@@ -154,7 +154,81 @@ const (
 
 	RoleManaged = "managed"
 	RoleContext = "context"
+	// RoleProject marks a record from the install's project repository: project
+	// memory that only the named planner reads. A project record never carries
+	// SharedTag, is never served on the shared query subject, never enters the
+	// shared Hindsight bank or the blueprint digest, and must carry sources.
+	RoleProject = "project"
 )
+
+// Source types a record may cite (RecordSource.Type): a closed set. A fact
+// derived from several items lists every one.
+const (
+	SourceTypePR       = "pr"
+	SourceTypeIssue    = "issue"
+	SourceTypeIncident = "incident"
+)
+
+// Write-side source refusals, named as the read-side check names them, so a
+// record refused at write and one refused at read say the same thing.
+const (
+	SourceRefusalNone        = "no-source"
+	SourceRefusalUnknownType = "unknown-source-type"
+	SourceRefusalBadRef      = "unparseable-ref"
+)
+
+// ProjectTagPrefix tags a project record with its repository: project:<repo>.
+// The shared query subject refuses it, as it refuses user: tags.
+const ProjectTagPrefix = "project:"
+
+// sourceTagPrefix tags a record with each source type it cites: source:<type>.
+const sourceTagPrefix = "source:"
+
+var (
+	// reSourceForgeRef is a pr or issue ref: owner/repo#N.
+	reSourceForgeRef = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*#[1-9][0-9]*$`)
+	// reSourceIncidentRef is an incident ref: <project>/<location>/<cluster>/<namespace>@<id>.
+	reSourceIncidentRef = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]/[a-z0-9-]{1,63}/[a-z]([a-z0-9-]{0,38}[a-z0-9])?/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?@[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$`)
+)
+
+// RecordSource is one item a record's claim rests on.
+type RecordSource struct {
+	Type string `json:"type" yaml:"type"`
+	Ref  string `json:"ref" yaml:"ref"`
+}
+
+// SourceRefusal is why one source can't be checked, or "" when it parses: a
+// type outside the closed set, or a ref its type's grammar refuses.
+func SourceRefusal(src RecordSource) string {
+	ref := strings.TrimSpace(src.Ref)
+	switch strings.TrimSpace(src.Type) {
+	case SourceTypePR, SourceTypeIssue:
+		if !reSourceForgeRef.MatchString(ref) {
+			return SourceRefusalBadRef
+		}
+	case SourceTypeIncident:
+		if !reSourceIncidentRef.MatchString(ref) {
+			return SourceRefusalBadRef
+		}
+	default:
+		return SourceRefusalUnknownType
+	}
+	return ""
+}
+
+// SourcesRefusal is why a record's sources can't stand, or "": no source at
+// all, or the first source that fails. Every source must pass.
+func SourcesRefusal(sources []RecordSource) string {
+	if len(sources) == 0 {
+		return SourceRefusalNone
+	}
+	for _, src := range sources {
+		if why := SourceRefusal(src); why != "" {
+			return why
+		}
+	}
+	return ""
+}
 
 // OutcomeEvent is the structured payload carried inside the DataPart of an
 // a2a.topics.shared.annotations topic-update artifact.
@@ -191,6 +265,8 @@ type OutcomeEvent struct {
 	Scope           *RecordScope `json:"scope,omitempty"`
 	Guard           *RecordGuard `json:"guard,omitempty"`
 	Supersedes      []string     `json:"supersedes,omitempty"`
+	// Sources are the items the proposed record's claim rests on (RecordMeta.Sources).
+	Sources []RecordSource `json:"sources,omitempty"`
 }
 
 // RecordScope defines which GitOps paths, Kubernetes resources, clusters, and
@@ -265,6 +341,9 @@ type RecordMeta struct {
 	Evidence     RecordEvidence `json:"evidence,omitempty" yaml:"evidence,omitempty"`
 	Supersedes   []string       `json:"supersedes,omitempty" yaml:"supersedes,omitempty"`
 	SupersededBy string         `json:"superseded_by,omitempty" yaml:"superseded_by,omitempty"`
+	// Sources are the items the record's claim rests on. Required on a
+	// project record; checked wherever present.
+	Sources []RecordSource `json:"sources,omitempty" yaml:"sources,omitempty"`
 }
 
 // Record is a parsed OKF decision or lesson file.
@@ -450,12 +529,27 @@ func (r Record) UntrustedSource() string {
 	return ""
 }
 
-// Tags returns the sorted Hindsight tag list for this record.
+// IsProject reports whether the record is project memory (RoleProject).
+func (r Record) IsProject() bool {
+	return strings.EqualFold(strings.TrimSpace(r.Meta.Role), RoleProject)
+}
+
+// Tags returns the sorted Hindsight tag list for this record. A project
+// record carries project:<repo> and never SharedTag.
 func (r Record) Tags() []string {
 	seen := map[string]struct{}{
-		SharedTag:                         {},
 		"kind:" + string(r.Meta.Type):     {},
 		"status:" + string(r.Meta.Status): {},
+	}
+	if r.IsProject() {
+		seen[ProjectTagPrefix+strings.TrimSpace(r.Meta.Repo)] = struct{}{}
+	} else {
+		seen[SharedTag] = struct{}{}
+	}
+	for _, src := range r.Meta.Sources {
+		if t := strings.TrimSpace(src.Type); t != "" {
+			seen[sourceTagPrefix+t] = struct{}{}
+		}
 	}
 	if r.Meta.ID != "" {
 		seen["id:"+r.Meta.ID] = struct{}{}
@@ -538,6 +632,9 @@ func cloneRecord(r Record) Record {
 	if r.Meta.Evidence.RejectedProposals != nil {
 		cp.Meta.Evidence.RejectedProposals = append([]string(nil), r.Meta.Evidence.RejectedProposals...)
 	}
+	if r.Meta.Sources != nil {
+		cp.Meta.Sources = append([]RecordSource(nil), r.Meta.Sources...)
+	}
 	if r.Meta.Supersedes != nil {
 		cp.Meta.Supersedes = append([]string(nil), r.Meta.Supersedes...)
 	}
@@ -619,6 +716,8 @@ func sanitizeUntrustedRecordID(r Record) string {
 }
 
 // NormalizeRepoRecords returns a deep copy of recs stamped with repository and role metadata.
+// The configured role always wins over a role the file declares, so a project repository's
+// records are project records whatever their frontmatter says.
 // When role is "context", it marks records untrusted, strips machine assertions, and downgrades blocking guards.
 func NormalizeRepoRecords(repoID, role string, recs []Record) []Record {
 	if len(recs) == 0 {
@@ -626,7 +725,7 @@ func NormalizeRepoRecords(repoID, role string, recs []Record) []Record {
 	}
 	cleanRepo := strings.TrimSpace(repoID)
 	normRole := strings.ToLower(strings.TrimSpace(role))
-	if normRole != RoleManaged && normRole != RoleContext {
+	if normRole != RoleManaged && normRole != RoleContext && normRole != RoleProject {
 		normRole = ""
 	}
 	seenIDs := make(map[string]bool, len(recs))
@@ -903,6 +1002,11 @@ func ValidateRecord(r Record) []string {
 	}
 	if r.Meta.Status == StatusSuperseded && r.Meta.SupersededBy == "" {
 		errs = append(errs, "a superseded record requires superseded_by")
+	}
+	if r.IsProject() || len(r.Meta.Sources) > 0 {
+		if why := SourcesRefusal(r.Meta.Sources); why != "" {
+			errs = append(errs, "sources: "+why)
+		}
 	}
 	return errs
 }
@@ -1842,6 +1946,11 @@ func BuildBlueprintDigest(repoID string, records []Record, lastEvent string, gra
 		Records:            make([]BlueprintRecordDigest, 0, len(records)),
 	}
 	for _, r := range records {
+		// Every subscribed profile reads the digest; project memory is the
+		// named planner's alone.
+		if r.IsProject() {
+			continue
+		}
 		switch r.Meta.Status {
 		case StatusActive:
 			digest.Counts.Active++

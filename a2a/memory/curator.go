@@ -1750,6 +1750,7 @@ func (c *Curator) buildProposedRecord(ctx context.Context, ev OutcomeEvent, byID
 			SoakWindow:    firstNonEmpty(ev.SoakWindow, existing.Meta.Evidence.SoakWindow),
 		},
 		Supersedes: firstSlice(ev.Supersedes, existing.Meta.Supersedes),
+		Sources:    firstSources(ev.Sources, existing.Meta.Sources),
 	}
 	body := buildRecordBody(rtype, ev, synth, existing.Body, StatusProposed, "")
 	return Record{
@@ -1851,6 +1852,7 @@ func (c *Curator) buildApprovedRecord(ctx context.Context, ev OutcomeEvent, byID
 			SoakWindow:    firstNonEmpty(ev.SoakWindow, existing.Meta.Evidence.SoakWindow),
 		},
 		Supersedes: supersedes,
+		Sources:    firstSources(ev.Sources, existing.Meta.Sources),
 	}
 	body := existing.Body
 	if strings.TrimSpace(body) == "" {
@@ -1982,6 +1984,7 @@ func (c *Curator) buildModifiedMergedRecord(ctx context.Context, ev OutcomeEvent
 			RejectedProposals: rejected,
 		},
 		Supersedes: supersedes,
+		Sources:    firstSources(ev.Sources, existing.Meta.Sources),
 	}
 	body := buildRecordBody(rtype, ev, synth, existing.Body, status, reason)
 	modSection := "## Reviewer Modification Before Merge\n\n" + reason
@@ -2057,6 +2060,7 @@ func (c *Curator) buildResolvedMergedRecord(ctx context.Context, ev OutcomeEvent
 			SoakWindow:    firstNonEmpty(ev.SoakWindow, existing.Meta.Evidence.SoakWindow),
 		},
 		Supersedes: firstSlice(ev.Supersedes, existing.Meta.Supersedes),
+		Sources:    firstSources(ev.Sources, existing.Meta.Sources),
 	}
 	body := buildRecordBody(rtype, ev, synth, existing.Body, status, "")
 	return Record{
@@ -2586,6 +2590,38 @@ func firstSlice(a, b []string) []string {
 	return b
 }
 
+// dropProjectRecallResults removes any project record from a shared recall:
+// one the bank tagged project or role:project, or whose document the curator
+// knows as a project record. The curator never retains project records in the
+// shared bank; this holds the line if one is there anyway.
+func dropProjectRecallResults(results []HindsightRecallResult, byDocID map[string]Record) []HindsightRecallResult {
+	out := results[:0:0]
+	for _, hr := range results {
+		if rec, ok := byDocID[hr.DocumentID]; ok && rec.IsProject() {
+			continue
+		}
+		project := false
+		for _, t := range hr.Tags {
+			lower := strings.ToLower(strings.TrimSpace(t))
+			if strings.HasPrefix(lower, ProjectTagPrefix) || lower == roleTagPrefix+RoleProject {
+				project = true
+				break
+			}
+		}
+		if !project {
+			out = append(out, hr)
+		}
+	}
+	return out
+}
+
+func firstSources(a, b []RecordSource) []RecordSource {
+	if len(a) > 0 {
+		return append([]RecordSource(nil), a...)
+	}
+	return append([]RecordSource(nil), b...)
+}
+
 func (c *Curator) handleQueryMsg(ctx context.Context, msg *nats.Msg, expectedSubj string) {
 	if msg == nil || msg.Reply == "" {
 		return
@@ -2694,6 +2730,8 @@ func (c *Curator) HandleQuery(ctx context.Context, req MemoryQueryRequest) (resp
 		digest := BuildBlueprintDigest(repoID, records, "pending-query", nil)
 		wantRepo := strings.TrimSpace(req.Repo)
 		var pending []BlueprintRecordDigest
+		// BuildBlueprintDigest already leaves project records out: pending
+		// lists every proposed record, unfiltered by caller.
 		for _, rec := range digest.Records {
 			if rec.Status != StatusProposed {
 				continue
@@ -2733,7 +2771,8 @@ func (c *Curator) HandleQuery(ctx context.Context, req MemoryQueryRequest) (resp
 	}
 	for _, rawTag := range req.Tags {
 		trimmed := strings.TrimSpace(rawTag)
-		if strings.HasPrefix(strings.ToLower(trimmed), "user:") {
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "user:") || strings.HasPrefix(lower, ProjectTagPrefix) || lower == roleTagPrefix+RoleProject {
 			return MemoryQueryResponse{
 				Schema: MemoryQueryReplySchema,
 				Bank:   bank,
@@ -2804,6 +2843,11 @@ func (c *Curator) HandleQuery(ctx context.Context, req MemoryQueryRequest) (resp
 	qLower := strings.ToLower(strings.TrimSpace(req.Query))
 	for _, entry := range scopedRecords {
 		r := entry.rec
+		// Project memory is never a shared answer, whatever tags the query
+		// names: only the named planner's recall serves it.
+		if r.IsProject() {
+			continue
+		}
 		entryRepoID := entry.repoID
 		recTags := r.Tags()
 		if !matchTagSlice(recTags, tags, tagsMatch) {
@@ -2897,7 +2941,7 @@ func (c *Curator) HandleQuery(ctx context.Context, req MemoryQueryRequest) (resp
 		hsErr = err
 		if hsErr == nil {
 			backend = "hindsight"
-			results = FilterRecallResultsForRepo(rawResults, c.cfg.RepoID, byID, byDocID, req.Cluster, req.Path)
+			results = dropProjectRecallResults(FilterRecallResultsForRepo(rawResults, c.cfg.RepoID, byID, byDocID, req.Cluster, req.Path), byDocID)
 		}
 	}
 
