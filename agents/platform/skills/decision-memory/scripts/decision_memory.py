@@ -802,7 +802,8 @@ def validate_record(rec: Record, require_sources: bool = False) -> List[str]:
     if rec.status == "superseded" and not rec.meta.get("superseded_by"):
         errs.append("a superseded record must name superseded_by")
     is_project = require_sources or str(rec.meta.get("role") or "").strip().lower() == ROLE_PROJECT
-    if is_project or rec.meta.get("sources") is not None:
+    # An empty list on a non-project record is no sources, as in Go.
+    if is_project or rec.meta.get("sources") not in (None, []):
         why = sources_refusal(rec.meta.get("sources"))
         if why:
             errs.append(f"sources: {why}")
@@ -2112,13 +2113,15 @@ def cmd_index(a) -> Dict[str, Any]:
                 r_meta["status"] = "proposed"
             records.append(Record(path=r.path, meta=r_meta, body=r.body))
     else:
-        # A project record never enters the shared bank (the curator's
-        # RetainRecord skips it the same way).
-        records = [r for r in load_records(repo) if not validate_record(r) and r.role != ROLE_PROJECT]
+        records = [r for r in load_records(repo) if not validate_record(r)]
     records.extend(load_external_doc_records(repo, extra_repos))
     if explicit_role == ROLE_CONTEXT:
         for rec in records:
-            rec.meta["role"] = ROLE_CONTEXT
+            if rec.role != ROLE_PROJECT:  # never downgraded, as in NormalizeRepoRecords
+                rec.meta["role"] = ROLE_CONTEXT
+    # A project record, from any repo, never enters the shared bank (the
+    # curator's RetainRecord skips it the same way).
+    records = [r for r in records if r.role != ROLE_PROJECT]
     wanted = {r.document_id(repo_id): r for r in records}
     existing = {d["id"]: d for d in hs.documents() if str(d.get("id", "")).startswith(f"{DOC_PREFIX}{repo_id}:")}
     upserted, unchanged, deleted = [], [], []

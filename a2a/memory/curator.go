@@ -4398,9 +4398,14 @@ func SyncRecordListToHindsight(ctx context.Context, hs *HindsightClient, repoID 
 		return nil, nil, err
 	}
 	keepDocIDs := map[string]bool{}
+	projectDocIDs := map[string]bool{}
 	upserted := make([]string, 0, len(records))
 	for _, r := range records {
 		if strings.TrimSpace(r.Meta.ID) == "" {
+			continue
+		}
+		if r.IsProject() {
+			projectDocIDs[r.DocumentID(repoID)] = true // never retained; an earlier shared copy is deleted below
 			continue
 		}
 		if err := hs.RetainRecord(ctx, repoID, r); err != nil {
@@ -4426,7 +4431,7 @@ func SyncRecordListToHindsight(ctx context.Context, hs *HindsightClient, repoID 
 		if repoID == "" && strings.Count(strings.TrimPrefix(doc.ID, DocPrefix), ":") > 0 {
 			continue
 		}
-		if keepDocIDs[doc.ID] || !docStatusIsGitGoverned(doc) {
+		if keepDocIDs[doc.ID] || (!projectDocIDs[doc.ID] && !docStatusIsGitGoverned(doc)) {
 			continue
 		}
 		if err := hs.DeleteDocument(ctx, doc.ID); err != nil {

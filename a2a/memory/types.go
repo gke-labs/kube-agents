@@ -735,7 +735,9 @@ func NormalizeRepoRecords(repoID, role string, recs []Record) []Record {
 		if cleanRepo != "" {
 			cp.Meta.Repo = cleanRepo
 		}
-		if normRole != "" {
+		// The configured role wins, except that a record the file marks
+		// project is never downgraded into a shared role.
+		if normRole != "" && (normRole == RoleProject || !cp.IsProject()) {
 			cp.Meta.Role = normRole
 		}
 		if normRole == RoleContext {

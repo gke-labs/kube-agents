@@ -383,3 +383,95 @@ func TestAGitVerifiedProjectRecordNeverBacksAnOutcome(t *testing.T) {
 		t.Fatal("a project record verified as an outcome's git record")
 	}
 }
+
+// A repo indexed as managed or context never turns a file's project record
+// into a shared one.
+func TestAFileProjectRoleIsNeverDowngradedByTheConfiguredRole(t *testing.T) {
+	for _, role := range []string{RoleManaged, RoleContext} {
+		out := NormalizeRepoRecords("acme/gitops", role, []Record{projectRecord("LES-2026-180", goodPR)})
+		if len(out) != 1 || !out[0].IsProject() {
+			t.Errorf("configured %s: %+v, want the project role kept", role, out)
+		}
+	}
+	shared := projectRecord("LES-2026-181", goodPR)
+	shared.Meta.Role = RoleContext
+	if out := NormalizeRepoRecords("acme/gitops", RoleManaged, []Record{shared}); len(out) != 1 || out[0].Meta.Role != RoleManaged {
+		t.Errorf("control: the configured role should still win over a non-project file role: %+v", out)
+	}
+}
+
+// A project record is never upserted by a sync, and a shared copy left in the
+// bank from before is deleted whatever its status.
+func TestASyncDeletesAnEarlierSharedCopyOfAProjectRecord(t *testing.T) {
+	var writes atomic.Int32
+	var deleted []string
+	projDoc := "okf:" + testProjectRepo + ":LES-2026-190"
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/documents"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []HindsightDocument{
+				{ID: projDoc, Tags: []string{SharedTag}, DocumentMetadata: map[string]string{"status": "proposed"}},
+				{ID: "okf:" + testProjectRepo + ":LES-2026-191", Tags: []string{SharedTag}, DocumentMetadata: map[string]string{"status": "proposed"}},
+			}})
+		case r.Method == http.MethodDelete:
+			deleted = append(deleted, r.URL.Path)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			if strings.Contains(r.URL.Path, "/memories") {
+				writes.Add(1) // bank setup (PUT bank, PATCH config) is not a record write
+			}
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	up, del, err := SyncRecordListToHindsight(context.Background(), NewHindsightClient(srv.URL, DefaultBankID), testProjectRepo,
+		[]Record{projectRecord("LES-2026-190", goodPR)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(up) != 0 || writes.Load() != 0 {
+		t.Errorf("upserted %v (%d writes), want none", up, writes.Load())
+	}
+	if !slices.Equal(del, []string{projDoc}) {
+		t.Errorf("deleted %v, want only the project record's stale copy %s (the other proposed doc is kept)", del, projDoc)
+	}
+}
+
+// An event with no record id must not dedupe onto a project record's id.
+func TestAnOutcomeWithoutAnIDNeverMatchesAProjectRecord(t *testing.T) {
+	repoDir := t.TempDir()
+	proj := projectRecord("LES-2026-195", goodPR)
+	proj.Meta.Repo = "acme/infra"
+	proj.Meta.Evidence.PullRequest = "https://github.com/acme/infra/pull/297 (#297)"
+	if err := SaveRecord(repoDir, &proj); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, RepoID: "acme/gitops"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cur.ProcessOutcome(context.Background(), OutcomeEvent{
+		Schema: OutcomeSchema, Kind: OutcomeProposed, RecordType: RecordTypeLesson,
+		Repo: "acme/infra", PRNumber: 297, Title: proj.Meta.Title, Rule: "Keep checkout memory >= 512Mi.",
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := LoadRecords(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawNew bool
+	for _, r := range recs {
+		if r.Meta.ID == "LES-2026-195" && !r.IsProject() {
+			t.Fatalf("project record rewritten as shared: %+v", r.Meta)
+		}
+		if r.Meta.ID != "LES-2026-195" {
+			sawNew = true
+		}
+	}
+	if !sawNew {
+		t.Fatal("the event built no record of its own")
+	}
+}

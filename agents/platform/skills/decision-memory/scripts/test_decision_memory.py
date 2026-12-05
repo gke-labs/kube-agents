@@ -285,10 +285,8 @@ class RecordSourceTests(unittest.TestCase):
         self.assertNotIn(dm.SHARED_TAG, tags)
         self.assertFalse(any("acme/gitops#297" in t for t in tags), tags)
 
-    def test_index_never_retains_a_project_record(self):
-        self.r.write("knowledge/lessons/LES-2026-020-checkout.md",
-                     PROJECT_LESSON.format(sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
-        retained = []
+    def _index_calls(self, *index_args):
+        calls = []
 
         class FakeHS:
             def __init__(self, *_a, **_k):
@@ -299,14 +297,39 @@ class RecordSourceTests(unittest.TestCase):
 
             def __getattr__(self, name):
                 def call(*args, **kwargs):
-                    retained.append((name, args, kwargs))
+                    calls.append((name, args, kwargs))
                     return {}
                 return call
 
         with mock.patch.object(dm, "Hindsight", FakeHS):
-            self.r.run("--hindsight-url", "http://127.0.0.1:9", "index")
-        self.assertTrue(retained, "control: the shared records should be retained")
-        self.assertNotIn("LES-2026-020", repr(retained))
+            self.r.run("--hindsight-url", "http://127.0.0.1:9", "index", *index_args)
+        self.assertTrue(calls, "control: the shared records should be retained")
+        return repr(calls)
+
+    def test_index_never_retains_a_project_record(self):
+        lesson = PROJECT_LESSON.format(sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n")
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md", lesson)
+        calls = self._index_calls()
+        self.assertNotIn("LES-2026-020", calls)
+        self.assertIn("LES-2026-001", calls)
+        # --role context stamps every record context, but never a project one.
+        self.assertNotIn("LES-2026-020", self._index_calls("--role", "context"))
+
+    def test_index_never_retains_a_project_record_from_an_extra_repo(self):
+        extra = self.r.path.parent / "extra-project"
+        p = extra / "knowledge" / "lessons" / "LES-2026-021-checkout.md"
+        p.parent.mkdir(parents=True)
+        p.write_text(PROJECT_LESSON.replace("LES-2026-020", "LES-2026-021").format(
+            sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        calls = self._index_calls("--extra-repo", str(extra))
+        self.assertNotIn("LES-2026-021", calls)
+
+    def test_empty_sources_on_a_shared_record_is_no_sources(self):
+        path = "knowledge/lessons/LES-2026-001-checkout-oom.md"
+        text = (self.r.path / path).read_text()
+        self.r.write(path, text.replace("---\n", "---\nsources: []\n", 1))
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 0, out)
 
 
 class GuardTests(unittest.TestCase):
