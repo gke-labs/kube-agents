@@ -525,3 +525,21 @@ func TestACutStoredReportPointsAtTheStore(t *testing.T) {
 		t.Fatalf("cut result ends %q", plain[len(plain)-120:])
 	}
 }
+
+// TestTheBrokerReaderIsARelayClient: the reader's client takes no proxy
+// variables, as the gateway's other relay clients don't, and follows no
+// redirect.
+func TestTheBrokerReaderIsARelayClient(t *testing.T) {
+	t.Parallel()
+	reader, ok := newBrokerReportStore("http://broker.invalid", "/dev/null").(brokerReportStore)
+	if !ok {
+		t.Fatal("not the broker reader")
+	}
+	transport, ok := reader.client.Transport.(*http.Transport)
+	if !ok || transport.Proxy != nil {
+		t.Fatalf("transport = %#v, want an http.Transport with no proxy", reader.client.Transport)
+	}
+	if reader.client.CheckRedirect == nil {
+		t.Fatal("the reader follows redirects")
+	}
+}
