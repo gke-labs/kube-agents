@@ -1615,9 +1615,8 @@ election, with one gateway pod of surge room for a rollout, unless `operator.ext
 `A2A_GATEWAY_ELECTION` to `false`. It also counts the
 scope publisher's Job pod, sized in `files/transient-pods.yaml`, which the operator starts every
 15 minutes, one at a time, where the gateway pod admission policy is on (rendered by the chart,
-or `A2A_GATEWAY_POD_POLICY` set through `operator.extraEnv`) and `platformAgent.scope` names a
-folder, organization, Shared VPC host or Metrics Scope. A list added to the `PlatformAgent` by
-hand is not seen. The footprint summary prices that pod as if it ran all month, as it does the
+or `A2A_GATEWAY_POD_POLICY` set through `operator.extraEnv`), whatever `platformAgent.scope`
+declares. The footprint summary prices that pod as if it ran all month, as it does the
 provisioning Job, so it overstates both.
 It counts the session pods the gateway spawns on demand at their cap:
 `platformAgent.harness.tuning.maxSessions` (10 by default) times one session pod, from
@@ -1767,7 +1766,7 @@ also raises the Pod to its per-Pod minimums, 250m CPU and 512 MiB, the manager r
 and the admitted pod differs from the rendered manifest. Either way the manager reads the admitted
 limit. A cluster with bursting admits the manifest as rendered.
 
-### Optional AgentProfiles (`profiles.tse`, `profiles.cluster`, `profiles.fleetAudit`, `profiles.helpers`)
+### Optional AgentProfiles (`profiles.tse`, `profiles.cluster`, `profiles.fleetAudit`, `profiles.helpers`, `profiles.helpersCluster`)
 
 `profiles.tse.enabled` (default `false`) renders the optional `AgentProfile/tse`
 (GKE Support Agent — Customer-Side Technical Solutions Engineer)
@@ -1802,11 +1801,14 @@ inventory. It takes no target: it reads no cluster itself, and each cluster's
 checks run as a delegated `cluster` task. Its one parameter, `dry_run`, marks a
 shadow run. Its persona is the `persona-fleet-audit`
 image, built from `agents/fleet-audit/persona`, and its report scripts are in the
-`a2a-worker` image under `/opt/kube-agents/scripts/fleet-audit`. `profiles.fleetAudit.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+`a2a-worker` image under `/opt/kube-agents/scripts/fleet-audit`. `profiles.fleetAudit.{description,persona.image,harness,allowedTiers,delegates,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a scheduled audit runs
 at. It has no `read` tier until its persona can do an on-demand run, since a
-`read` tier would make it a delegate target of every chat session. No schedule
-runs on it yet.
+`read` tier would make it a delegate target of every chat session. With it
+enabled and the operator's schedules on, the operator runs the
+`compliance-audit-canary` built-in on it daily, a shadow run that keeps its report
+in the report store and posts nothing. Its children go to the `cluster` profile,
+which must list `unattended` for a scheduled run's children.
 
 `profiles.helpers.enabled` (default `false`) renders `AgentProfile/helpers`, which
 runs the install's deterministic helper scripts as script-run tasks: each task
@@ -1821,6 +1823,24 @@ optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,life
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
 at. Nothing yet holds it to script runs: a prompt task sent to it gets a model
 turn with no tools.
+
+`profiles.helpersCluster.enabled` (default `false`) renders
+`AgentProfile/helpers-cluster`, the cluster-target sibling of `helpers`. It runs
+the install's deterministic helper scripts that read one target cluster, as
+script-run tasks. It is meant for a helper that reads every cluster in scope, as
+one task per cluster, each confined to the cluster it names; nothing sends it
+those tasks yet. Its parameters are that
+target, `project`, `cluster` and `location`, all required. Its one tier is
+`read`, and `spec.scriptsOnly` is always set; neither is a value. So the gateway
+refuses a prompt task sent to it, and no chat session sees it as a delegate
+target. It can't run anything yet: it ships with an empty allowlist, and the
+dispatcher runs a script only at an unattended-mode tier, so a script run at
+`read` waits on later work. As a `scriptsOnly` profile it gets no warm pool. Its
+persona is the `persona-helpers-cluster` image, built from
+`agents/helpers-cluster/persona`, which grants no tools and has no skills.
+`profiles.helpersCluster.{description,persona.image,harness,lifecycle,concurrency,resources}`
+control the rest of its spec. A tool image mounted on this profile alone assumes
+every task on it is a helper script run.
 
 `profiles.custom` is a list of profiles of your own, rendered when
 `platformAgent.enabled` is set, like the built-ins. Each entry renders one
@@ -1847,7 +1867,7 @@ design has the worker refuse a task when the profile's list and the persona's
 differ; nothing checks a custom profile's list for you.
 
 The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
-`tse`, `cluster`, `fleet-audit`, `helpers`, `platform` or `session`. An entry takes no
+`tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `platform` or `session`. An entry takes no
 other field of the spec, such as a ServiceAccount of its own, topic grants,
 tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`
 resource; a profile that needs one is an `AgentProfile` manifest applied

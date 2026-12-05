@@ -291,6 +291,7 @@ check_literal_from debian a2a/Dockerfile.persona-cluster . /files/
 check_literal_from debian a2a/Dockerfile.persona-tse . /files/
 check_literal_from debian a2a/Dockerfile.persona-fleet-audit . /files/
 check_literal_from debian a2a/Dockerfile.persona-helpers . /files/
+check_literal_from debian a2a/Dockerfile.persona-helpers-cluster . /files/
 
 # The calls above name their files, so a third plugin copied from the pair
 # (agentplugins/README.md, "Adding a plugin"), or a second persona image copied
@@ -365,6 +366,8 @@ check_go_directive a2a/Dockerfile.gateway GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.verifier GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.dispatcher GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.worker GOLANG_VERSION a2a/go.mod
+# The worker's build stage also builds go-licenses from this module.
+check_go_directive a2a/Dockerfile.worker GOLANG_VERSION hack/licenses/go.mod
 check_go_directive a2a/Dockerfile.hermes-bridge GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.console GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.teams-inbound GOLANG_VERSION a2a/go.mod
@@ -732,6 +735,8 @@ check_toggle profiles.tse --set profiles.tse.enabled=true
 check_toggle profiles.fleetAudit --set profiles.fleetAudit.enabled=true
 # The helpers AgentProfile (#5622) adds its persona image the same way.
 check_toggle profiles.helpers --set profiles.helpers.enabled=true
+# The helpers-cluster AgentProfile (#5622) adds its persona image the same way.
+check_toggle profiles.helpersCluster --set profiles.helpersCluster.enabled=true
 # The Hindsight memory store adds its API and Postgres images. hindsight.enabled
 # is a tri-state that follows the memory provider when null; true turns the
 # store on whatever the provider says.

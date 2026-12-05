@@ -193,7 +193,8 @@ func resolveProfileWarmReplicas(agent *agentv1alpha1.PlatformAgent, profile *age
 }
 
 // interactiveProfileTiers counts the warm pools the profiles need: one per
-// (profile, tier) whose tier's mode is interactive (#3659).
+// (profile, tier) whose tier's mode is interactive (#3659), of a profile that
+// isn't scriptsOnly (warmPoolTier).
 func interactiveProfileTiers(profiles []agentv1alpha1.AgentProfile) int {
 	n := 0
 	for i := range profiles {
@@ -202,12 +203,12 @@ func interactiveProfileTiers(profiles []agentv1alpha1.AgentProfile) int {
 	return n
 }
 
-// profileInteractiveTiers counts one profile's interactive tiers: the warm
-// pools it needs.
+// profileInteractiveTiers counts one profile's interactive tiers that get a
+// warm pool (warmPoolTier): the warm pools it needs.
 func profileInteractiveTiers(profile *agentv1alpha1.AgentProfile) int {
 	n := 0
 	for _, tier := range profile.AllowedTierList() {
-		if interactiveTier(profile, tier) {
+		if warmPoolTier(profile, tier) {
 			n++
 		}
 	}
