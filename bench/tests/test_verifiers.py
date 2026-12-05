@@ -12599,6 +12599,8 @@ def _stash_route(commands: list[str], reads: list[dict]) -> None:
         # the terminal: the chat record, the collector, the store
         (_ON_DEMAND_GREEN_COMMANDS, [], "pass"),
         (_COLLECTOR_COMMANDS, [], "pass"),
+        # the collector's report reader (#5619), which the on-demand step is to run once #8171 moves it there
+        (["python3 /opt/data/profiles/platform/skills/fleet-audit/scripts/upgrade_retrospective.py --latest-report"], [], "pass"),
         (["ls -l /opt/data/upgrade-retrospective/reports/", "readlink /opt/data/upgrade-retrospective/reports/upgrade-retro-report.md", "cat /opt/data/upgrade-retrospective/reports/20261020t204516z.json"], [], "pass"),
         # the same sources with read_file and no terminal command that names them
         ([], [_worker_read(_CHAT_RECORD_PATH)], "pass"),
