@@ -47,7 +47,8 @@ differently:
   snapshot resolved it to and could read, which the agent reads through its
   platform tools and hands to each collector, so `spec.scope`
   is what sets their scope too, and a project the identity can list but the
-  scope never named is not swept. Every install the installer or the Terraform
+  scope never named is not swept. The networking audit also reads declared
+  Shared VPC hosts' firewall rules, subnets and other Compute objects. Every install the installer or the Terraform
   composition makes declares a scope: the chart renders `spec.scope` on each,
   empty lists included, so with no `SCOPE_*` key set the audits sweep the
   host project alone, and a project reached by an IAM grant alone is not swept
@@ -136,7 +137,8 @@ which is the canonical list. Set them once:
 ```bash
 AGENT_SA="kubeagents-platform-gsa@<INSTALL_PROJECT_ID>.iam.gserviceaccount.com"
 ROLES="roles/container.clusterViewer roles/container.viewer roles/compute.viewer
-  roles/monitoring.viewer roles/logging.viewer roles/iam.securityReviewer roles/gkehub.viewer"
+  roles/monitoring.viewer roles/logging.viewer roles/iam.securityReviewer
+  roles/gkehub.viewer roles/recommender.viewer"
 ```
 
 Then bind them with **either** per-project bindings or a single folder-level
@@ -182,6 +184,8 @@ gcloud services enable \
   logging.googleapis.com \
   --project="<OTHER_PROJECT_ID>"
 ```
+
+Enable `recommender.googleapis.com` as well if you want the cost and upgrade-readiness audits to attach Cloud Recommender corroboration for that project; otherwise the audits note the disabled API and continue.
 
 ### 4. Onboard clusters for Cluster Agent profiles and event watching (choose one approach)
 

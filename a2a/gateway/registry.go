@@ -252,6 +252,16 @@ type TriggerRun struct {
 	Trigger *capability.Trigger `json:"trigger,omitempty"`
 	// Published says the run's submission is on the bus.
 	Published bool `json:"published,omitempty"`
+	// Tier, Creator, ScheduledRun and RunClaims are a user schedule's run's
+	// (#5624, Track 7), pinned at mint like Trigger so a pending run is
+	// published again exactly as minted: the creator's tier it runs at, the
+	// creator as its requester, the schedule it belongs to (<ns>/<name>),
+	// and the run claims its grant binds, which its authority must equal.
+	// Empty on a built-in schedule's run, which runs at the unattended tier.
+	Tier         string              `json:"tier,omitempty"`
+	Creator      *TaskRequester      `json:"creator,omitempty"`
+	ScheduledRun string              `json:"scheduledRun,omitempty"`
+	RunClaims    *AuthorityRunClaims `json:"runClaims,omitempty"`
 }
 
 // idleSince is when the conversation went quiet: its last user message, or,
@@ -365,6 +375,17 @@ type TaskRequester struct {
 type TaskRef struct {
 	ID        string `json:"id"`
 	Addressee string `json:"addressee"`
+	// Delivery is a schedule trigger's run's delivery, recorded at submit
+	// (publishTriggerRun): the conversation's own Delivery is the newest
+	// submission's, and a later run's must not route this one's report.
+	// nil on every other task.
+	Delivery *lib.ScheduleDelivery `json:"delivery,omitempty"`
+	// SubmissionKey is the door's hash of the caller, the messageId and the
+	// text of the turn that started this task (InboundMessage.SubmissionKey),
+	// on a chain's root only. A repeat of it on the conversation is answered with
+	// this task (matchSubmission). An older gateway drops it when it
+	// rewrites the record, and a repeat then starts the task again.
+	SubmissionKey string `json:"submissionKey,omitempty"`
 	// RelayedSeqs are the stream sequences of this task's most recent
 	// events the relay rendered (at most relayedSeqCap), written with the
 	// render. A redelivered event found here was rendered by a gateway that
@@ -393,6 +414,11 @@ type TaskRef struct {
 	// mint, like ProfileChain, so a grandchild's profile is held to the
 	// same card check as a child's even though both run at read.
 	Scheduled bool `json:"scheduled,omitempty"`
+	// ScheduledRun is the user schedule (<ns>/<name>) a task's chain runs
+	// for (#5624, Track 7): set on a user schedule's run and carried down to
+	// every task below it, so each mints the schedule's run claims
+	// (runClaimsFor). Empty on every other task.
+	ScheduledRun string `json:"scheduledRun,omitempty"`
 	// CorrelationID is the task's, kept past ActiveTask so a cancel for a
 	// task the record has released can still ride the task's own chain.
 	// Empty on entries written before it was recorded.
@@ -409,6 +435,34 @@ type TaskRef struct {
 	// which copy it from here rather than from anything the session wrote.
 	// False on entries written before it existed.
 	ChangeRequested bool `json:"changeRequested,omitempty"`
+	// Interactive records that the task's grant carries the interactive run
+	// claim (runClaimsFor), or that it is a session turn that qualifies for a
+	// session turn credential, which claims the same (credentialed:
+	// mintsSessionTurnCredential at a person's tier), whether or not the mint
+	// itself succeeded: it is a person's own turn, which may do what only that
+	// person's turn may
+	// (#6791's schedule writes). A steer from anyone
+	// but its requester is refused (steerTask), so no one else's text rides
+	// that grant. Never copied to a child or a wake. False on entries written
+	// before it existed, and on every task while the mint is off.
+	Interactive bool `json:"interactive,omitempty"`
+	// SessionCredential is the jti and expiry of the session turn credential
+	// this task's submission carried (sessionTurnCredential), kept until its
+	// end is published (publishSessionTurnEnd), which clears it. Nil on every
+	// other task, on a turn whose mint failed, and on entries written before
+	// it existed; an older gateway drops it when it rewrites the record, and
+	// that turn's credential then lasts until it expires.
+	SessionCredential *SessionCredentialRef `json:"sessionCredential,omitempty"`
+	// InteractiveBelow marks a task minted below a turn whose grant carries
+	// the interactive claim, and InteractiveOwner is that turn's requester:
+	// the one person who may steer it (steerTask). Both are copied down the
+	// chain when each task is minted, so the rule holds even once the turn's
+	// own entry has left the history. The owner is a requester copy, so the
+	// ask bound clears it past AskTTL like the others; the mark stays, so
+	// the task then refuses every steer, as its turn's entry does once its
+	// Requester is cleared. Neither marks anything on the task's grant.
+	InteractiveBelow bool           `json:"interactiveBelow,omitempty"`
+	InteractiveOwner *TaskRequester `json:"interactiveOwner,omitempty"`
 	// WakeDelegate marks a wake the gateway let delegate again
 	// (wakeMayDelegate): its pod is started with the delegate tool on
 	// (delegateToolFor), and its submission's via says so to a reused pod's
@@ -488,17 +542,19 @@ type TaskRef struct {
 	// existed.
 	// StatusMsgID is the rolling-line message of a turn that delegated:
 	// the child takes ActiveTask, and with it the only other copy, so the
-	// parent's line is kept here to close on the parent's terminal. A batch
-	// child, which never takes ActiveTask, keeps its own line here too.
+	// parent's line is kept here to close on the parent's terminal
+	// (relayTerminal) or return to the active task (deliverChildResult).
+	// A batch child, which never takes ActiveTask, keeps its own line here too.
 	StatusMsgID string `json:"statusMsgId,omitempty"`
 	// Lineless marks a task started with no rolling line at all: its
 	// backend shows task status itself (startTaskWith). A canceled one has
 	// no line to close at 🛑, so its terminal posts its one "🛑 canceled"
 	// (relayTerminal). Entries written before it read false, as before.
 	Lineless bool `json:"lineless,omitempty"`
-	// LineNote is a batch child's "(delegated to <addressee>)" note, kept
-	// with its line because the child never holds the active task, whose
-	// LineNote the single-child path reads.
+	// LineNote is the task's "(delegated to <addressee>)" note, kept on
+	// the entry so a batch child, an ending parent (relayTerminal), or a
+	// profile parent restored after its child ends (deliverChildResult)
+	// keeps its line note.
 	LineNote     string   `json:"lineNote,omitempty"`
 	Role         string   `json:"role,omitempty"`
 	ParentTaskID string   `json:"parentTaskId,omitempty"`

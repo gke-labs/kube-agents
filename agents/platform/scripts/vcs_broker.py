@@ -81,6 +81,8 @@ import yaml
 import automation_rules
 import automerge_edit
 import automerge_eligibility
+import autonomy_target
+import clean_merges
 import okf_guard
 import risk_classifier
 import scope_exclude
@@ -108,6 +110,8 @@ from providers.errors import UNAVAILABLE, UNRECOGNISED
 from workspace_paths import WorkspaceError, validate_path
 
 LOGGER = logging.getLogger("credential-proxy.vcs")
+#: Scheme prefix used when constructing canonical repository URLs from a bound forge host.
+HTTPS_SCHEME_PREFIX = "https://"
 #: The key in a forge's credentials Secret that holds its read-only token.
 FORGE_READ_TOKEN_KEY = "read-token"
 
@@ -154,9 +158,22 @@ DECISION_MEMORY_VERDICT_ALLOW = "allow"
 DECISION_MEMORY_VERDICT_WARN = "warn"
 DECISION_MEMORY_VERDICT_BLOCK = "block"
 DECISION_MEMORY_VERDICT_ERROR = "error"
+DECISION_MEMORY_HOLDBACK_VERDICTS = frozenset({DECISION_MEMORY_VERDICT_WARN, DECISION_MEMORY_VERDICT_BLOCK})
+DECISION_MEMORY_HOLDBACK_ERROR_REASON = "Decision Memory guard check failed; auto-merge held for human review"
+_MAX_DM_HOLDBACK_IDS = 3
+_MAX_DM_LOG_CHARS = 300
+_MAX_DM_ERROR_CHARS = 200
+DM_KNOWLEDGE_DIR = "knowledge"
+DM_INTENT_FILE = ".kube-agents/intent.yaml"
+DM_FILE_EXTENSIONS = (".md", ".yaml", ".yml")
+DM_SCRATCH_KIND_CHECK = "dmcheck"
+DM_SCRATCH_KIND_HEAD = "dmhead"
+DM_SCRATCH_KIND_PRACTICE = "practicedm"
+DM_STATUS_HELD_PREFIX = "held: "
 DECISION_OVERRIDE_PREFIX = "decision-override:"
 FORBIDDEN_LABEL = "FORBIDDEN_LABEL"
 DM_MAX_GUARD_FILE_BYTES = 4 << 20  # 4 MiB ceiling per inspected text/YAML file
+TRACK_RECORD_ERROR_MAX_CHARS = 300
 
 # What `git ls-remote --exit-code` exits with when the remote answered and holds
 # no matching ref; any other failure is a remote it could not ask.
@@ -493,7 +510,6 @@ def _age_seconds(created: Any, now: datetime) -> float | None:
 
 # A GKE cluster as the fleet audit names it, `<project>/<location>/<name>`,
 # each part as GKE allows it, so none can reach gcloud as a flag.
-_GKE_CLUSTER_SHORT_NAME = re.compile(r"[a-z](?:[-a-z0-9]{0,38}[a-z0-9])?")
 _GKE_CLUSTER = re.compile(r"([a-z][a-z0-9-]{4,28}[a-z0-9])/([a-z]+-[a-z]+[0-9]+(?:-[a-z0-9]+)?)/([a-z](?:[-a-z0-9]{0,38}[a-z0-9])?)")
 _KUBERNETES_NAME = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
 
@@ -538,10 +554,10 @@ _RISK_SHALLOW_FETCH_DEPTH = 64
 _RISK_DEEPEN_STEP = 192
 _MAX_PUBLISH_RISK_PROPOSALS = 3
 _PUBLISH_SYNC_DELAYS: tuple[float, ...] = (0.5, 1.0)
-_GKE_PROJECT_ID_RE = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
 _PACKAGING_UNSUPPORTED_CODES: frozenset[str] = frozenset(
     {
         "UNRENDERED_PACKAGE_OR_OVERLAY",
+        "UNRENDERED_KUSTOMIZE",
         "UNRENDERED_TEMPLATE",
         "KUSTOMIZE_OVERLAY",
         "TERRAFORM_OR_HCL_CHANGE",
@@ -582,6 +598,29 @@ def _format_risk_status_description(
         f"base:{base_short}{code_part}"
     )
     return text[:_MAX_STATUS_DESC_LEN]
+
+
+def _decision_memory_automerge_holdback(dm_out: Mapping[str, Any] | None) -> str | None:
+    """Return a holdback reason when OKF findings carry a warn/block verdict, else None."""
+    if not isinstance(dm_out, Mapping):
+        return None
+    verdict = str(dm_out.get("verdict") or "")
+    if verdict not in DECISION_MEMORY_HOLDBACK_VERDICTS:
+        return None
+    findings = dm_out.get("findings") or []
+    ids = [
+        str(f.get("id") or "").strip()
+        for f in findings
+        if isinstance(f, Mapping)
+        and str(f.get("severity") or "") in DECISION_MEMORY_HOLDBACK_VERDICTS
+        and str(f.get("id") or "").strip()
+    ]
+    if ids:
+        shown = ", ".join(ids[:_MAX_DM_HOLDBACK_IDS])
+        extra = len(ids) - _MAX_DM_HOLDBACK_IDS
+        suffix = f" (+{extra} more)" if extra > 0 else ""
+        return f"Decision Memory {verdict} finding ({shown}{suffix}) requires human review before auto-merge"
+    return f"Decision Memory {verdict} finding requires human review before auto-merge"
 
 
 def _risk_summary_payload(risk_res: Mapping[str, Any]) -> dict[str, Any]:
@@ -1011,11 +1050,13 @@ class VcsBroker:
         auto_label_risk: bool = False,
         on_decision_memory_check: Callable[[str], None] | None = None,
         allowed_commit_emails: Callable[[str, str], frozenset[str]] | None = None,
+        track_record_reader: Callable[[str, str], tuple[int, int] | tuple[int, int, int] | None] | None = None,
     ) -> None:
         self.scratch_root = Path(scratch_root)
         self.on_decision_memory_check = on_decision_memory_check
         self._allowed_commit_emails = allowed_commit_emails
         self._auto_label_risk = bool(auto_label_risk)
+        self._track_record_reader = track_record_reader
         self._cluster_exclusions = (
             cluster_exclusions if cluster_exclusions is not None else scope_exclude.Exclusions()
         )
@@ -1113,7 +1154,9 @@ class VcsBroker:
         by the same numbers, presenting its credential's headers for `repo`.
         """
         if forge.transport == "cli" and forge.cli:
-            return CliTransport(self._cli_runner, forge.cli, forge.error_overrides)
+            return CliTransport(
+                self._cli_runner, forge.cli, forge.error_overrides, forge.cli_raw_read_args
+            )
         if forge.transport == "http" and forge.api_url:
             return HttpTransport(
                 forge.api_url,
@@ -2068,12 +2111,15 @@ class VcsBroker:
                 policy_base_rev,
                 tip,
             )
-            # Strip carried risk:* and auto-merge labels BEFORE pushing so a
-            # synchronize pipeline triggered by the push never sees stale labels
-            # on the new, unjudged head commit.
+            # Strip carried risk:* and auto-merge labels (and any stale
+            # track-record banner) BEFORE pushing so a synchronize pipeline or
+            # reviewer never sees judgements from the previous diff on the new
+            # head commit.
             open_numbers = (
                 self._drop_practice_label(bound, branch) if (existing_head or advance) else []
             )
+            if self._track_record_reader is not None and open_numbers:
+                self._drop_track_record_banner(bound, open_numbers)
             git(root, "push", "origin", f"{_INCOMING}:refs/heads/{branch}")
         finally:
             bundle.unlink(missing_ok=True)
@@ -2086,6 +2132,11 @@ class VcsBroker:
                 )
                 if isinstance(r_res, dict):
                     risk_summaries.append(_risk_summary_payload(r_res))
+        if self._track_record_reader is not None and open_numbers:
+            for num in open_numbers[:_MAX_PUBLISH_RISK_PROPOSALS]:
+                self._best_effort_track_record(
+                    bound, payload, {"number": num}, expected_head_sha=tip
+                )
         result: dict[str, Any] = {"branch": branch, "revision": tip}
         if dm_markdown:
             result["decisionMemoryMarkdown"] = dm_markdown
@@ -2174,7 +2225,8 @@ class VcsBroker:
         extracted: dict[str, str] = {}
         if not paths:
             return extracted
-        attrs = root / ".git" / SNAPSHOT_ATTRIBUTES_FILE
+        git_dir = root / ".git" if (root / ".git").is_dir() else root
+        attrs = git_dir / SNAPSHOT_ATTRIBUTES_FILE
         attrs.parent.mkdir(parents=True, exist_ok=True)
         attrs.write_text(SNAPSHOT_ATTRIBUTES, encoding="utf-8")
 
@@ -2195,6 +2247,12 @@ class VcsBroker:
             )
             if written.returncode != 0 or not tar_path.is_file():
                 tar_path.unlink(missing_ok=True)
+                if out_dir is not None:
+                    raise WorkspaceError(
+                        "Decision Memory guard check failed against base branch: archive extraction failed",
+                        status=409,
+                        code=DECISION_MEMORY_CHECK_FAILED,
+                    )
                 continue
             try:
                 with tarfile.open(tar_path, "r:") as tf:
@@ -2230,81 +2288,74 @@ class VcsBroker:
         if self.on_decision_memory_check is not None:
             self.on_decision_memory_check(verdict)
 
-    def _check_decision_memory_on_publish(
+    def _list_base_knowledge_files(
         self,
         git: Callable,
         root: Path,
         policy_base_rev: str,
-        tip: str,
-    ) -> str:
-        """Run deterministic OKF `scope` and `guard.expect` checks against base `knowledge/`.
-
-        Reads `knowledge/` and `.kube-agents/intent.yaml` from `policy_base_rev` (the
-        operator-pinned `baseBranch` or `_default_branch_of_remote` on `origin`, never a
-        caller-supplied `target`) via `git ls-tree` and `git archive` without checkout.
-        Runs `okf_guard.check_changed_files` in-process with zero LLM calls, zero
-        subprocesses, and zero sandbox-supplied override flags.
-        """
+    ) -> list[str]:
+        """List OKF knowledge and intent files present on `policy_base_rev`."""
         tree_ls = git(
             root, "--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", policy_base_rev, "--",
-            "knowledge", ".kube-agents/intent.yaml", check=False,
+            DM_KNOWLEDGE_DIR, DM_INTENT_FILE, check=False,
         )
-        if getattr(tree_ls, "truncated", False):
-            self._record_decision_memory_check(DECISION_MEMORY_VERDICT_ERROR)
+        if tree_ls.returncode != 0 or getattr(tree_ls, "truncated", False):
             raise WorkspaceError(
-                "Decision Memory guard check failed against base branch: base tree listing was truncated",
+                "Decision Memory guard check failed against base branch: base tree listing failed or was truncated",
                 status=409,
                 code=DECISION_MEMORY_CHECK_FAILED,
             )
-        base_knowledge_files = [
+        return [
             validate_path(entry)
             for entry in (tree_ls.stdout or "").split("\0")
-            if entry and entry.endswith((".md", ".yaml", ".yml"))
+            if entry and entry.endswith(DM_FILE_EXTENSIONS)
         ]
-        if not base_knowledge_files:
-            return ""
 
-        mb_res = git(root, "merge-base", policy_base_rev, tip, check=False)
-        diff_base = (
-            (mb_res.stdout or "").strip()
-            if mb_res.returncode == 0 and (mb_res.stdout or "").strip()
-            else policy_base_rev
+    def _evaluate_decision_memory_changed_map(
+        self,
+        git: Callable,
+        root: Path,
+        policy_base_rev: str,
+        changed_map: Mapping[str, str | None],
+        *,
+        oversize_files: set[str] | None = None,
+        base_knowledge_files: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate `okf_guard.check_changed_files` against base knowledge files in `root`."""
+        knowledge_files = (
+            self._list_base_knowledge_files(git, root, policy_base_rev)
+            if base_knowledge_files is None
+            else base_knowledge_files
         )
-        diff_ns = git(
-            root, "diff-tree", "-r", "--no-renames", "--name-status", "-z", diff_base, tip, check=False,
-        )
-        if diff_ns.returncode != 0 or getattr(diff_ns, "truncated", False):
-            self._record_decision_memory_check(DECISION_MEMORY_VERDICT_ERROR)
-            raise WorkspaceError(
-                "Decision Memory guard check failed against base branch: diff-tree failed or was truncated",
-                status=409,
-                code=DECISION_MEMORY_CHECK_FAILED,
-            )
-        changed_paths: list[tuple[str, str]] = []
-        tokens = [t for t in (diff_ns.stdout or "").split("\0") if t]
-        idx = 0
-        while idx + 1 < len(tokens):
-            status = tokens[idx].strip()
-            if status.startswith(("R", "C")) and idx + 2 < len(tokens):
-                changed_paths.append((status, tokens[idx + 2]))
-                idx += 3
-            else:
-                changed_paths.append((status, tokens[idx + 1]))
-                idx += 2
-        if not changed_paths:
-            self._record_decision_memory_check(DECISION_MEMORY_VERDICT_ALLOW)
-            return ""
+        if not knowledge_files:
+            return {
+                "status": "no_match",
+                "verdict": "ok",
+                "changed": [],
+                "findings": [],
+                "markdown": "",
+                "has_knowledge": False,
+            }
+        if not changed_map:
+            return {
+                "status": "no_match",
+                "verdict": "ok",
+                "changed": [],
+                "findings": [],
+                "markdown": "",
+                "has_knowledge": True,
+            }
 
-        check_dir = self._scratch("dmcheck")
+        check_dir = self._scratch(DM_SCRATCH_KIND_CHECK)
         try:
             k_root = check_dir / "base"
             k_root.mkdir(parents=True, exist_ok=True)
 
             self._extract_revision_paths_to_dir(
-                git, root, policy_base_rev, base_knowledge_files, k_root, check_dir,
+                git, root, policy_base_rev, knowledge_files, k_root, check_dir,
             )
 
-            intent_file = k_root / ".kube-agents" / "intent.yaml"
+            intent_file = k_root / DM_INTENT_FILE
             if intent_file.is_file():
                 try:
                     intent_doc = yaml.safe_load(
@@ -2327,15 +2378,14 @@ class VcsBroker:
                             root, "--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only",
                             policy_base_rev, "--", safe_prefix, check=False,
                         )
-                        if getattr(extra_ls, "truncated", False):
-                            self._record_decision_memory_check(DECISION_MEMORY_VERDICT_ERROR)
+                        if extra_ls.returncode != 0 or getattr(extra_ls, "truncated", False):
                             raise WorkspaceError(
-                                "Decision Memory guard check failed against base branch: extra path listing was truncated",
+                                "Decision Memory guard check failed against base branch: extra path listing failed or was truncated",
                                 status=409,
                                 code=DECISION_MEMORY_CHECK_FAILED,
                             )
                         for erel in (extra_ls.stdout or "").split("\0"):
-                            if not erel or not erel.endswith((".md", ".yaml", ".yml")):
+                            if not erel or not erel.endswith(DM_FILE_EXTENSIONS):
                                 continue
                             try:
                                 extra_files.append(validate_path(erel))
@@ -2346,65 +2396,162 @@ class VcsBroker:
                             git, root, policy_base_rev, extra_files, k_root, check_dir,
                         )
 
-            rel_args: list[str] = []
-            non_deleted: list[str] = []
-            deleted_set: set[str] = set()
-            for status, raw_rel in changed_paths:
-                rel = validate_path(raw_rel)
-                rel_args.append(rel)
-                if status.startswith("D"):
-                    deleted_set.add(rel)
-                else:
-                    non_deleted.append(rel)
-
-            oversize_files: set[str] = set()
-            extracted_head = self._extract_revision_paths_to_dir(
-                git, root, tip, non_deleted, None, check_dir, oversize_out=oversize_files,
-            )
-            for rel in non_deleted:
-                if rel not in extracted_head:
-                    oversize_files.add(rel)
-            changed_map: dict[str, str | None] = {}
-            for rel in rel_args:
-                if rel in deleted_set:
-                    changed_map[rel] = None
-                else:
-                    changed_map[rel] = extracted_head.get(rel)
-
             try:
                 out = okf_guard.check_changed_files(
-                    k_root, changed_map, oversize_files=oversize_files
+                    k_root, dict(changed_map), oversize_files=oversize_files
                 )
             except ValueError as exc:
-                self._record_decision_memory_check(DECISION_MEMORY_VERDICT_ERROR)
                 raise WorkspaceError(
                     f"Decision Memory guard check failed against base branch: {exc}",
                     status=409,
                     code=DECISION_MEMORY_CHECK_FAILED,
                 ) from exc
-
-            markdown = str(out.get("markdown") or "") if out.get("findings") else ""
-            if out.get("verdict") == "block":
-                self._record_decision_memory_check(DECISION_MEMORY_VERDICT_BLOCK)
-                msg = (
-                    "DECISION MEMORY GUARD BLOCKED THIS CHANGE:\n\n"
-                    f"{markdown}\n\n"
-                    "Do NOT open this Pull Request. In your final response, quote the "
-                    "record IDs (DEC-... / LES-...), Breaking PR (#...), Incident Issue (#...), "
-                    "Revert/Fix PR (#...), and the technical root-cause details verbatim."
-                )
-                raise WorkspaceError(
-                    msg,
-                    status=409,
-                    code=DECISION_MEMORY_BLOCKED,
-                    detail=markdown,
-                )
-            self._record_decision_memory_check(
-                DECISION_MEMORY_VERDICT_WARN if markdown else DECISION_MEMORY_VERDICT_ALLOW
-            )
-            return markdown
+            out["has_knowledge"] = True
+            return out
         finally:
             self._discard_scratch(check_dir)
+
+    def _evaluate_decision_memory_git(
+        self,
+        git: Callable,
+        root: Path,
+        policy_base_rev: str,
+        tip: str,
+        *,
+        diff_base: str = "",
+    ) -> dict[str, Any]:
+        """Run deterministic OKF `scope` and `guard.expect` checks for `policy_base_rev`..`tip`."""
+        base_knowledge_files = self._list_base_knowledge_files(git, root, policy_base_rev)
+        if not base_knowledge_files:
+            return {
+                "status": "no_match",
+                "verdict": "ok",
+                "changed": [],
+                "findings": [],
+                "markdown": "",
+                "has_knowledge": False,
+            }
+
+        resolved_diff_base = diff_base
+        if not resolved_diff_base:
+            mb_res = git(root, "merge-base", policy_base_rev, tip, check=False)
+            resolved_diff_base = (
+                (mb_res.stdout or "").strip()
+                if mb_res.returncode == 0 and (mb_res.stdout or "").strip()
+                else policy_base_rev
+            )
+        diff_ns = git(
+            root, "diff-tree", "-r", "--no-renames", "--name-status", "-z", resolved_diff_base, tip, check=False,
+        )
+        if diff_ns.returncode != 0 or getattr(diff_ns, "truncated", False):
+            raise WorkspaceError(
+                "Decision Memory guard check failed against base branch: diff-tree failed or was truncated",
+                status=409,
+                code=DECISION_MEMORY_CHECK_FAILED,
+            )
+        changed_paths: list[tuple[str, str]] = []
+        tokens = [t for t in (diff_ns.stdout or "").split("\0") if t]
+        idx = 0
+        while idx + 1 < len(tokens):
+            status = tokens[idx].strip()
+            if status.startswith(("R", "C")) and idx + 2 < len(tokens):
+                changed_paths.append((status, tokens[idx + 2]))
+                idx += 3
+            else:
+                changed_paths.append((status, tokens[idx + 1]))
+                idx += 2
+        if not changed_paths:
+            return {
+                "status": "no_match",
+                "verdict": "ok",
+                "changed": [],
+                "findings": [],
+                "markdown": "",
+                "has_knowledge": True,
+            }
+
+        rel_args: list[str] = []
+        non_deleted: list[str] = []
+        deleted_set: set[str] = set()
+        for status, raw_rel in changed_paths:
+            rel = validate_path(raw_rel)
+            rel_args.append(rel)
+            if status.startswith("D"):
+                deleted_set.add(rel)
+            else:
+                non_deleted.append(rel)
+
+        extract_dir = self._scratch(DM_SCRATCH_KIND_HEAD)
+        try:
+            oversize_files: set[str] = set()
+            extracted_head = self._extract_revision_paths_to_dir(
+                git, root, tip, non_deleted, None, extract_dir, oversize_out=oversize_files,
+            )
+            for rel in non_deleted:
+                if rel not in extracted_head:
+                    oversize_files.add(rel)
+        finally:
+            self._discard_scratch(extract_dir)
+
+        changed_map: dict[str, str | None] = {}
+        for rel in rel_args:
+            if rel in deleted_set:
+                changed_map[rel] = None
+            else:
+                changed_map[rel] = extracted_head.get(rel)
+
+        return self._evaluate_decision_memory_changed_map(
+            git,
+            root,
+            policy_base_rev,
+            changed_map,
+            oversize_files=oversize_files,
+            base_knowledge_files=base_knowledge_files,
+        )
+
+    def _check_decision_memory_on_publish(
+        self,
+        git: Callable,
+        root: Path,
+        policy_base_rev: str,
+        tip: str,
+    ) -> str:
+        """Run deterministic OKF `scope` and `guard.expect` checks against base `knowledge/`.
+
+        Reads `knowledge/` and `.kube-agents/intent.yaml` from `policy_base_rev` (the
+        operator-pinned `baseBranch` or `_default_branch_of_remote` on `origin`, never a
+        caller-supplied `target`) via `git ls-tree` and `git archive` without checkout.
+        Runs `okf_guard.check_changed_files` in-process with zero LLM calls, zero
+        subprocesses, and zero sandbox-supplied override flags.
+        """
+        try:
+            out = self._evaluate_decision_memory_git(git, root, policy_base_rev, tip)
+        except WorkspaceError as exc:
+            if exc.fields.get("code") == DECISION_MEMORY_CHECK_FAILED:
+                self._record_decision_memory_check(DECISION_MEMORY_VERDICT_ERROR)
+            raise
+        if not out.get("has_knowledge"):
+            return ""
+        markdown = str(out.get("markdown") or "") if out.get("findings") else ""
+        if out.get("verdict") == DECISION_MEMORY_VERDICT_BLOCK:
+            self._record_decision_memory_check(DECISION_MEMORY_VERDICT_BLOCK)
+            msg = (
+                "DECISION MEMORY GUARD BLOCKED THIS CHANGE:\n\n"
+                f"{markdown}\n\n"
+                "Do NOT open this Pull Request. In your final response, quote the "
+                "record IDs (DEC-... / LES-...), Breaking PR (#...), Incident Issue (#...), "
+                "Revert/Fix PR (#...), and the technical root-cause details verbatim."
+            )
+            raise WorkspaceError(
+                msg,
+                status=409,
+                code=DECISION_MEMORY_BLOCKED,
+                detail=markdown,
+            )
+        self._record_decision_memory_check(
+            DECISION_MEMORY_VERDICT_WARN if markdown else DECISION_MEMORY_VERDICT_ALLOW
+        )
+        return markdown
 
     def branch_view(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Whether `branch` exists on the remote, and at which revision.
@@ -3200,26 +3347,30 @@ class VcsBroker:
 
     def proposal_create(self, payload):
         self._refuse_decision_override_labels(payload)
-        created = self._forge_verb("proposal-create", payload, pinned_target=True)
-        if self._auto_label_risk and isinstance(created, dict):
+        send_payload = self._strip_spoofed_track_record(payload)
+        created = self._forge_verb("proposal-create", send_payload, pinned_target=True)
+        if isinstance(created, dict):
             prop = created.get("proposal")
             num = prop.get("number") if isinstance(prop, dict) else None
             if type(num) is int and num > 0:
-                bound = self._bind(payload)
-                raw_sha = str(prop.get("sourceRevision") or "")
-                expected_sha = raw_sha if _OBJECT_ID.fullmatch(raw_sha) else ""
-                if expected_sha:
-                    risk_res = self._best_effort_risk_label(
-                        bound, payload, num, expected_head_sha=expected_sha
-                    )
-                    if isinstance(risk_res, dict):
-                        created["risk"] = _risk_summary_payload(risk_res)
-                        if isinstance(risk_res.get("applied_labels"), list):
-                            prop["labels"] = list(risk_res["applied_labels"])
+                if self._auto_label_risk:
+                    bound = self._bind(send_payload)
+                    raw_sha = str(prop.get("sourceRevision") or "")
+                    expected_sha = raw_sha if _OBJECT_ID.fullmatch(raw_sha) else ""
+                    if expected_sha:
+                        risk_res = self._best_effort_risk_label(
+                            bound, send_payload, num, expected_head_sha=expected_sha
+                        )
+                        if isinstance(risk_res, dict):
+                            created["risk"] = _risk_summary_payload(risk_res)
+                            if isinstance(risk_res.get("applied_labels"), list):
+                                prop["labels"] = list(risk_res["applied_labels"])
+                if self._track_record_reader is not None:
+                    self._best_effort_track_record(self._bind(send_payload), send_payload, prop)
         return created
 
     def proposal_claim(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """`{url, number, title}` when the forge says this install just opened the proposal.
+        """`{url, number, title, state}` when the forge says this install just opened the proposal.
 
         Reached through the HTTP layer only with a claim token it minted for
         a `proposal-create` answer, and with that answer's url, number and
@@ -3250,13 +3401,14 @@ class VcsBroker:
             )
             or {}
         ).get("proposal") or {}
+        state = view.get("state")
         age = _age_seconds(view.get("created"), datetime.now(timezone.utc))
         if not (
             viewer
             and isinstance(url, str)
             and view.get("url") == url
             and view.get("number") == number
-            and view.get("state") in CLAIM_STATES
+            and state in CLAIM_STATES
             and age is not None
             and -CLAIM_CLOCK_SKEW_SECONDS <= age <= CLAIM_WINDOW_SECONDS
             and _login_key(str(view.get("author") or "")) == _login_key(viewer)
@@ -3268,7 +3420,12 @@ class VcsBroker:
                 status=409,
                 code="CLAIM_NOT_CONFIRMED",
             )
-        return {"url": url, "number": number, "title": str(view.get("title") or "")[:CLAIM_TITLE_MAX]}
+        return {
+            "url": url,
+            "number": number,
+            "title": str(view.get("title") or "")[:CLAIM_TITLE_MAX],
+            "state": state,
+        }
 
     def proposal_list(self, payload):
         return self._forge_verb("proposal-list", payload)
@@ -3298,21 +3455,22 @@ class VcsBroker:
         # `proposal-create`, and the rule stays true the day an adapter learns
         # to retarget.
         self._refuse_decision_override_labels(payload)
+        send_payload = self._strip_spoofed_track_record(payload)
         updated = self._forge_verb(
-            "proposal-update", payload,
-            pinned_target=payload.get("target") is not None,
+            "proposal-update", send_payload,
+            pinned_target=send_payload.get("target") is not None,
         )
-        if payload.get("target") is not None and isinstance(updated, dict):
+        if send_payload.get("target") is not None and isinstance(updated, dict):
             prop = updated.get("proposal")
             num = prop.get("number") if isinstance(prop, dict) else None
             if type(num) is int and num > 0:
-                bound = self._bind(payload)
+                bound = self._bind(send_payload)
                 if self._auto_label_risk:
                     raw_sha = str(prop.get("sourceRevision") or "")
                     expected_sha = raw_sha if _OBJECT_ID.fullmatch(raw_sha) else ""
                     risk_res = (
                         self._best_effort_risk_label(
-                            bound, payload, num, expected_head_sha=expected_sha
+                            bound, send_payload, num, expected_head_sha=expected_sha
                         )
                         if expected_sha
                         else None
@@ -3331,6 +3489,14 @@ class VcsBroker:
                             prop["labels"] = [lbl for lbl in (prop.get("labels") or []) if lbl not in carried]
                         except Exception as exc:  # noqa: BLE001
                             LOGGER.warning("proposal_update label strip failed repo=%s number=%s: %s", bound.repo, num, exc)
+        if (
+            self._track_record_reader is not None
+            and (isinstance(send_payload.get("body"), str) or send_payload.get("target") is not None)
+            and isinstance(updated, dict)
+        ):
+            prop = updated.get("proposal")
+            if isinstance(prop, dict):
+                self._best_effort_track_record(self._bind(send_payload), send_payload, prop)
         return updated
 
     def proposal_close(self, payload):
@@ -3349,6 +3515,11 @@ class VcsBroker:
         # Who closed an unmerged proposal, for the Decision Memory sweep's
         # closer authority check. A library verb: no `vcs.py` command runs it.
         return self._forge_verb("proposal-closer", payload)
+
+    def branch_protection(self, payload):
+        # Branch protection, rulesets, and repository auto-merge setting for
+        # unattended merge blocker detection. A library verb: no `vcs.py` command runs it.
+        return self._forge_verb("branch-protection", payload)
 
     def proposal_acknowledge(self, payload):
         return self._forge_verb("proposal-acknowledge", payload)
@@ -3632,7 +3803,73 @@ class VcsBroker:
             return "the added file is not, byte for byte, what the recipe generates from the workload's live selector"
         checks += recipe_checks.checks(fix, dump)
         failed = [check["name"] for check in checks if not check["passed"]]
-        return f"safety checks failed: {', '.join(failed)}" if failed else None
+        if failed:
+            return f"safety checks failed: {', '.join(failed)}"
+        dm_refusal = self._practice_decision_memory_refusal(bound, base, {fix.path: fix.text})
+        if dm_refusal:
+            return dm_refusal
+        return None
+
+    def _practice_decision_memory_refusal(
+        self,
+        bound: Binding,
+        base: str,
+        changed: Mapping[str, str | None],
+    ) -> str | None:
+        """Return a holdback reason if base Decision Memory guards warn/block `changed`."""
+        root = self._scratch(DM_SCRATCH_KIND_PRACTICE)
+        clone_dir = root / SNAPSHOT_CLONE_DIR
+        try:
+            bound.ensure()
+            url = bound.forge.clone_url(bound.repo)
+            last, stopped = [0.0], [False]
+
+            def over_ceiling() -> bool:
+                now = time.monotonic()
+                if now - last[0] < CLONE_WATCH_SECONDS:
+                    return False
+                last[0] = now
+                stopped[0] = _tree_bytes(clone_dir, self.max_clone_bytes) > self.max_clone_bytes
+                return stopped[0]
+
+            cloned = bound.git(
+                root,
+                "clone",
+                "--quiet",
+                "--bare",
+                "--depth",
+                "1",
+                "--single-branch",
+                "--no-recurse-submodules",
+                "--branch",
+                base,
+                url,
+                SNAPSHOT_CLONE_DIR,
+                check=False,
+                stop=over_ceiling,
+            )
+            if stopped[0] or cloned.returncode != 0:
+                LOGGER.warning(
+                    "practice label: decision memory clone failed repo=%s base=%s exit=%s",
+                    bound.repo, base, cloned.returncode,
+                )
+                return DECISION_MEMORY_HOLDBACK_ERROR_REASON
+            self._enforce_ceiling(clone_dir, bound.repo, remedy="base branch clone exceeded size ceiling")
+            bare_git = functools.partial(bound.git, bare=True)
+            head_res = bare_git(clone_dir, "rev-parse", "HEAD", check=False)
+            head_rev = (head_res.stdout or "").strip() if head_res.returncode == 0 else ""
+            if not head_rev:
+                return DECISION_MEMORY_HOLDBACK_ERROR_REASON
+            dm_out = self._evaluate_decision_memory_changed_map(bare_git, clone_dir, head_rev, changed)
+            return _decision_memory_automerge_holdback(dm_out)
+        except (WorkspaceError, subprocess.SubprocessError, OSError) as exc:
+            LOGGER.warning(
+                "practice label: decision memory check failed repo=%s base=%s: %s",
+                bound.repo, base, str(exc)[:_MAX_DM_LOG_CHARS],
+            )
+            return DECISION_MEMORY_HOLDBACK_ERROR_REASON
+        finally:
+            self._discard_scratch(root)
 
     def _edit_manifest_refusal(
         self, bound: Binding, payload: dict[str, Any], proposal: dict[str, Any], diff: Any
@@ -3684,6 +3921,141 @@ class VcsBroker:
         LOGGER.info("practice label: edit verified kind=%s path=%s changes=%s", edit.kind, path, edit.changes)
         return f"the edit is the {edit.kind} recipe's, but edited manifests are not labelled yet"
 
+    def _strip_spoofed_track_record(self, payload: Any) -> Any:
+        """Return ``payload`` with any caller-supplied track-record lines stripped from ``body``."""
+        if not isinstance(payload, dict):
+            return payload
+        body = payload.get("body")
+        if not isinstance(body, str) or not body:
+            return payload
+        cleaned = clean_merges.strip_track_record_lines(body)
+        if cleaned == body:
+            return payload
+        return {**payload, "body": cleaned}
+
+    def _drop_track_record_banner(self, bound: Binding, open_numbers: list[int]) -> None:
+        """Strip any broker-stamped track-record line from open proposals before pushing new commits."""
+        if not open_numbers or "proposal-update" not in getattr(bound.forge, "verbs", ()):
+            return
+        for num in open_numbers[:_MAX_PUBLISH_RISK_PROPOSALS]:
+            try:
+                view = bound.forge.proposal_view(bound.api, bound.repo, {"number": num}) or {}
+                proposal = view.get("proposal") or {}
+                if proposal.get("state") != OPEN_PROPOSAL_STATE:
+                    continue
+                body = proposal.get("body")
+                if not isinstance(body, str) or not body:
+                    continue
+                stripped = clean_merges.strip_track_record_lines(body)
+                if stripped != body:
+                    bound.forge.proposal_update(bound.api, bound.repo, {"number": num, "body": stripped})
+            except Exception as exc:  # noqa: BLE001 -- the push stands either way
+                LOGGER.warning(
+                    "track record strip before push skipped repo=%s number=%s: %s",
+                    bound.repo,
+                    num,
+                    str(exc)[:TRACK_RECORD_ERROR_MAX_CHARS],
+                )
+
+    def _best_effort_track_record(
+        self,
+        bound: Binding,
+        payload: dict[str, Any],
+        prop: dict[str, Any],
+        *,
+        expected_head_sha: str = "",
+    ) -> None:
+        """Stamp the deterministic per-kind, per-repo track record on a recognized fix PR. Never raises."""
+        num = prop.get("number")
+        if type(num) is not int or num <= 0 or self._track_record_reader is None:
+            return
+        try:
+            view = bound.forge.proposal_view(bound.api, bound.repo, {"number": num, "diff": True}) or {}
+            proposal = view.get("proposal") or prop
+            if proposal.get("state") != OPEN_PROPOSAL_STATE:
+                return
+            if expected_head_sha and str(proposal.get("sourceRevision") or "") != expected_head_sha:
+                return
+            current_body = str(
+                proposal.get("body") if proposal.get("body") is not None else (payload.get("body") or "")
+            )
+            kind = self._recognized_recipe_kind(bound, payload, proposal, view.get("diff"))
+            if kind is None:
+                stripped = clean_merges.strip_track_record_lines(current_body)
+                if stripped != current_body:
+                    bound.forge.proposal_update(bound.api, bound.repo, {"number": num, "body": stripped})
+                return
+            repo_url = _proposal_repo_url(proposal.get("url")) or _proposal_repo_url(prop.get("url"))
+            if not repo_url:
+                clone_url_fn = getattr(bound.forge, "clone_url", None)
+                repo_url = str(clone_url_fn(bound.repo) or "") if callable(clone_url_fn) else ""
+            if not repo_url:
+                repo_url = str(payload.get("repository") or "")
+            counts = self._track_record_reader(repo_url, kind)
+            if counts is None:
+                stripped = clean_merges.strip_track_record_lines(current_body)
+                if stripped != current_body:
+                    bound.forge.proposal_update(bound.api, bound.repo, {"number": num, "body": stripped})
+                return
+            if len(counts) == 2:
+                clean, reverted = counts
+                total = None
+            else:
+                clean, reverted, total = counts
+            line = clean_merges.format_pr_track_record(kind, clean, reverted, total=total)
+            if not line:
+                return
+            updated_body = clean_merges.inject_track_record_line(current_body, line)
+            if updated_body != current_body:
+                bound.forge.proposal_update(bound.api, bound.repo, {"number": num, "body": updated_body})
+        except Exception as exc:  # noqa: BLE001 -- never block PR creation or update
+            LOGGER.warning(
+                "track record stamp skipped repo=%s number=%s: %s",
+                bound.repo,
+                num,
+                str(exc)[:TRACK_RECORD_ERROR_MAX_CHARS],
+            )
+
+    def _recognized_recipe_kind(
+        self,
+        bound: Binding,
+        payload: dict[str, Any],
+        proposal: dict[str, Any],
+        diff: Any,
+    ) -> str | None:
+        """Return the recipe kind if `diff` matches any registered `add-manifest` or `edit-manifest` fix recipe."""
+        if not isinstance(diff, str) or not diff:
+            return None
+        for recipe in fix_recipes_registry.recipes():
+            if recipe.verify == "add-manifest":
+                if automerge_eligibility.verify_added_manifest(recipe.kind, diff, check_path=False) is not None:
+                    return recipe.kind
+        edit_recipes = [r for r in fix_recipes_registry.recipes() if r.verify == "edit-manifest"]
+        mod = automerge_edit.modified_file_from_diff(diff) if edit_recipes else None
+        if mod is None:
+            return None
+        path = mod[0]
+        base = self._practice_base(bound)
+        if not base:
+            return None
+        text, _, _ = self._base_file(payload, base, path)
+        if text is None:
+            return None
+        source, revision = str(proposal.get("source") or ""), str(proposal.get("sourceRevision") or "")
+        if not source or not revision:
+            return None
+        head, _, read_at = self._base_file(payload, source, path)
+        if head is None or read_at != revision:
+            return None
+        for recipe in edit_recipes:
+            try:
+                fix = fix_recipes_registry.generator(recipe.kind)
+                automerge_edit.verify_edited_manifest(recipe, fix, diff, path, text, head)
+                return recipe.kind
+            except (automerge_edit.EditRefused, fix_recipes_registry.RecipeError):
+                continue
+        return None
+
     def _is_recognized_recipe_proposal(
         self,
         bound: Binding,
@@ -3692,37 +4064,7 @@ class VcsBroker:
         diff: Any,
     ) -> bool:
         """Return True if `diff` matches any registered `add-manifest` or `edit-manifest` fix recipe."""
-        if not isinstance(diff, str) or not diff:
-            return False
-        for recipe in fix_recipes_registry.recipes():
-            if recipe.verify == "add-manifest":
-                if automerge_eligibility.verify_added_manifest(recipe.kind, diff, check_path=False) is not None:
-                    return True
-        edit_recipes = [r for r in fix_recipes_registry.recipes() if r.verify == "edit-manifest"]
-        mod = automerge_edit.modified_file_from_diff(diff) if edit_recipes else None
-        if mod is None:
-            return False
-        path = mod[0]
-        base = self._practice_base(bound)
-        if not base:
-            return False
-        text, _, _ = self._base_file(payload, base, path)
-        if text is None:
-            return False
-        source, revision = str(proposal.get("source") or ""), str(proposal.get("sourceRevision") or "")
-        if not source or not revision:
-            return False
-        head, _, read_at = self._base_file(payload, source, path)
-        if head is None or read_at != revision:
-            return False
-        for recipe in edit_recipes:
-            try:
-                fix = fix_recipes_registry.generator(recipe.kind)
-                automerge_edit.verify_edited_manifest(recipe, fix, diff, path, text, head)
-                return True
-            except (automerge_edit.EditRefused, fix_recipes_registry.RecipeError):
-                continue
-        return False
+        return self._recognized_recipe_kind(bound, payload, proposal, diff) is not None
 
     def _base_file(self, payload: dict[str, Any], ref: str, path: str) -> tuple[str | None, str, str]:
         """`(text, "", revision)` for `path` on `ref`, or `(None, why, "")`: one
@@ -3775,7 +4117,12 @@ class VcsBroker:
             and bool(getattr(bound.forge, "commit_statuses", False))
             and "proposal-list" in getattr(bound.forge, "verbs", ())
         )
-        if not has_labels and not wants_open_for_status:
+        wants_open_for_track_record = (
+            self._track_record_reader is not None
+            and "proposal-list" in getattr(bound.forge, "verbs", ())
+            and "proposal-update" in getattr(bound.forge, "verbs", ())
+        )
+        if not has_labels and not wants_open_for_status and not wants_open_for_track_record:
             return []
         open_numbers: list[int] = []
         try:
@@ -3814,6 +4161,7 @@ class VcsBroker:
         expected_head_sha: str = "",
         out_context: dict[str, Any] | None = None,
         read_rules: bool = False,
+        scan_external_refs: bool = False,
     ) -> tuple[dict[str, Any], risk_classifier.ClassificationResult, list[str], bool]:
         """Fetch target & proposal refs into one bare scratch repo and classify in-process.
 
@@ -4164,6 +4512,8 @@ class VcsBroker:
                 diff_base = mb.stdout.strip()
                 diff_head = head_sha
 
+            referenced_paths: set[str] = set()
+            helm_referenced_paths: set[str] = set()
             verdict, changed_paths = risk_classifier.classify_git_range(
                 bare,
                 diff_base,
@@ -4171,13 +4521,20 @@ class VcsBroker:
                 git=bare_git,
                 scratch_dir=root,
                 disable_gitattributes=True,
+                out_referenced_paths=referenced_paths,
+                out_helm_referenced_paths=helm_referenced_paths,
             )
 
-            # For open PRs, check if target branch advanced on any of the same paths.
-            # Scope diff-tree to changed_paths in chunks and fail closed on error/truncation.
-            if state == OPEN_PROPOSAL_STATE and target_tip and target_tip != diff_base and changed_paths:
-                for start in range(0, len(changed_paths), 200):
-                    chunk = changed_paths[start : start + 200]
+            # For open PRs, check if target branch advanced on any of the same paths
+            # (including base/patch files and chart directories/files referenced by
+            # rendered Kustomize overlays or Helm charts).
+            # Scope diff-tree to staleness_paths in chunks and fail closed on error/truncation.
+            full_tree_staleness = "" in referenced_paths or "." in referenced_paths
+            staleness_paths = sorted((set(changed_paths) | referenced_paths) - {"", "."})
+            if state == OPEN_PROPOSAL_STATE and target_tip and target_tip != diff_base and (
+                full_tree_staleness or staleness_paths
+            ):
+                if full_tree_staleness:
                     adv = bare_git(
                         bare,
                         "--literal-pathspecs",
@@ -4188,13 +4545,11 @@ class VcsBroker:
                         diff_base,
                         target_tip,
                         "--",
-                        *chunk,
                         check=False,
                     )
                     if adv.returncode != 0 or getattr(adv, "truncated", False):
                         stale_base = True
-                        break
-                    if adv.stdout:
+                    elif adv.stdout:
                         raw_adv = (
                             adv.stdout
                             if isinstance(adv.stdout, bytes)
@@ -4202,7 +4557,76 @@ class VcsBroker:
                         )
                         if any(p for p in raw_adv.split(b"\x00") if p):
                             stale_base = True
+                else:
+                    for start in range(0, len(staleness_paths), 200):
+                        chunk = staleness_paths[start : start + 200]
+                        adv = bare_git(
+                            bare,
+                            "--literal-pathspecs",
+                            "diff-tree",
+                            "-r",
+                            "--name-only",
+                            "-z",
+                            diff_base,
+                            target_tip,
+                            "--",
+                            *chunk,
+                            check=False,
+                        )
+                        if adv.returncode != 0 or getattr(adv, "truncated", False):
+                            stale_base = True
                             break
+                        if adv.stdout:
+                            raw_adv = (
+                                adv.stdout
+                                if isinstance(adv.stdout, bytes)
+                                else adv.stdout.encode("utf-8", errors="replace")
+                            )
+                            if any(p for p in raw_adv.split(b"\x00") if p):
+                                stale_base = True
+                                break
+                if not stale_base and helm_referenced_paths:
+                    adv_all = bare_git(
+                        bare,
+                        "--literal-pathspecs",
+                        "diff-tree",
+                        "-r",
+                        "--name-only",
+                        "-z",
+                        diff_base,
+                        target_tip,
+                        "--",
+                        check=False,
+                    )
+                    if adv_all.returncode != 0 or getattr(adv_all, "truncated", False):
+                        stale_base = True
+                    elif adv_all.stdout:
+                        raw_all = (
+                            adv_all.stdout
+                            if isinstance(adv_all.stdout, bytes)
+                            else adv_all.stdout.encode("utf-8", errors="replace")
+                        )
+                        target_paths: list[str] = []
+                        decode_failed = False
+                        for tok in raw_all.split(b"\x00"):
+                            if not tok:
+                                continue
+                            try:
+                                target_paths.append(tok.decode("utf-8", errors="strict"))
+                            except UnicodeDecodeError:
+                                decode_failed = True
+                                break
+                        from risk_classifier import helm as _risk_helm
+
+                        if decode_failed or _risk_helm.target_advances_external_consumer(
+                            bare_git,
+                            bare,
+                            target_tip,
+                            target_paths,
+                            root,
+                            disable_gitattributes=True,
+                        ):
+                            stale_base = True
 
             if out_context is not None:
                 out_context["diff_base"] = diff_base
@@ -4243,6 +4667,45 @@ class VcsBroker:
                             status=automation_rules.INVALID,
                             error=f"not read ({type(exc).__name__})",
                         )
+                rules_read = out_context.get("rules")
+                need_ext_scan = scan_external_refs or (
+                    read_rules
+                    and bool(resolved_base)
+                    and target_branch == resolved_base
+                    and (
+                        rules_read is None
+                        or (
+                            rules_read.status == automation_rules.LOADED
+                            and automation_rules.has_risk_allow_rules(rules_read)
+                        )
+                    )
+                )
+                if need_ext_scan:
+                    out_context["external_ref_paths"] = self._scan_external_ref_paths(
+                        bare_git, bare, target_tip
+                    )
+                wants_dm = (
+                    bool(resolved_base)
+                    and target_branch == resolved_base
+                    and self._automerge_switch() in automerge_eligibility.LABELLING_SWITCH_VALUES
+                    and automation_rules.install_max_risk_ceiling() != "off"
+                    and (rules_read is None or automation_rules.has_risk_allow_rules(rules_read))
+                )
+                if wants_dm:
+                    try:
+                        out_context["decision_memory"] = self._evaluate_decision_memory_git(
+                            bare_git,
+                            bare,
+                            target_tip,
+                            diff_head,
+                            diff_base=diff_base,
+                        )
+                    except (WorkspaceError, subprocess.SubprocessError, OSError) as exc:
+                        LOGGER.info(
+                            "risk classifier: decision memory check failed repo=%s number=%s: %s",
+                            bound.repo, number, str(exc)[:_MAX_DM_LOG_CHARS],
+                        )
+                        out_context["decision_memory_error"] = str(exc)[:_MAX_DM_ERROR_CHARS] or type(exc).__name__
 
             return proposal, verdict, changed_paths, stale_base
         except WorkspaceError as exc:
@@ -4277,6 +4740,24 @@ class VcsBroker:
         finally:
             self._discard_scratch(root)
 
+    def _resolve_target(
+        self,
+        payload: dict[str, Any],
+        changed_paths: list[str],
+        *,
+        rules: automation_rules.Rules | None = None,
+        base: str = "",
+    ) -> autonomy_target.ResolvedTarget:
+        """Resolve verified cluster and environment via the shared target resolver."""
+        return autonomy_target.resolve_target(
+            changed_paths,
+            explicit_cluster=payload.get("cluster"),
+            rules=rules,
+            base=base,
+            cluster_read=self._cluster_read,
+            cluster_exclusions=self._cluster_exclusions,
+        )
+
     def _resolve_risk_environment(
         self,
         payload: dict[str, Any],
@@ -4285,138 +4766,9 @@ class VcsBroker:
         rules: automation_rules.Rules | None = None,
         base: str = "",
     ) -> tuple[str, str]:
-        """Resolve verified environment from `clusters/<name>/` cluster labels or declared `rules.environments`.
-
-        Returns `(environment, error_reason)`. Fails closed when paths span
-        multiple clusters or declared environments, touch an excluded cluster,
-        or cluster labels cannot be uniquely verified.
-        """
-        if not changed_paths:
-            return automation_rules.UNKNOWN_ENVIRONMENT, "no changed files to bind to a cluster"
-
-        explicit_target: tuple[str, str, str] | None = None
-        if "cluster" in payload and payload["cluster"] is not None:
-            explicit = payload["cluster"]
-            if not isinstance(explicit, str) or not explicit.strip():
-                return automation_rules.UNKNOWN_ENVIRONMENT, "invalid cluster coordinate"
-            explicit_target = _gke_cluster(explicit.strip())
-            if explicit_target is None:
-                return automation_rules.UNKNOWN_ENVIRONMENT, "invalid cluster coordinate"
-
-        clusters = {automerge_edit.cluster_of(p) for p in changed_paths}
-        if None in clusters or len(clusters) != 1:
-            if explicit_target is not None:
-                return (
-                    automation_rules.UNKNOWN_ENVIRONMENT,
-                    "cluster coordinate does not match changed paths",
-                )
-            if rules is not None and rules.environments:
-                decl_env, decl_err = automation_rules.resolve_declared_environment(rules, changed_paths, base)
-                if decl_err:
-                    return automation_rules.UNKNOWN_ENVIRONMENT, decl_err
-                if decl_env:
-                    try:
-                        self._cluster_exclusions.check_unnamed(include_holds=False)
-                    except scope_exclude.ExcludedCluster as exc:
-                        LOGGER.info("risk label: unnamed scope exclusion active for declared env=%s: %s", decl_env, exc)
-                        return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster's labels could not be read"
-                    return decl_env, ""
-            return (
-                automation_rules.UNKNOWN_ENVIRONMENT,
-                "changed files do not all belong to a single cluster's tree (`clusters/<name>/`)",
-            )
-
-        short_name = next(iter(clusters))
-        assert short_name is not None
-        if not _GKE_CLUSTER_SHORT_NAME.fullmatch(short_name):
-            return automation_rules.UNKNOWN_ENVIRONMENT, "invalid cluster directory name"
-        if explicit_target is not None and explicit_target[2] != short_name:
-            return (
-                automation_rules.UNKNOWN_ENVIRONMENT,
-                "cluster coordinate does not match changed paths",
-            )
-        if self._cluster_read is None:
-            return automation_rules.UNKNOWN_ENVIRONMENT, "this broker has no cluster reader"
-
-        # Broker-side cluster resolution across configured fleet projects:
-        # never let a caller-supplied `cluster` steer `--project` or bypass
-        # uniqueness across same-named clusters.
-        raw_projects = os.environ.get("GKE_PROJECTS", "").strip() or os.environ.get("GKE_PROJECT_ID", "").strip()
-        project_ids: list[str] = []
-        if raw_projects:
-            for part in raw_projects.split(","):
-                cand = part.strip()
-                if not cand:
-                    continue
-                if not _GKE_PROJECT_ID_RE.fullmatch(cand):
-                    return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster's labels could not be read"
-                if cand not in project_ids:
-                    project_ids.append(cand)
-
-        matches: list[tuple[str, dict[str, Any]]] = []
-        query_projects = project_ids if project_ids else [""]
-        for proj in query_projects:
-            argv = [
-                "gcloud", "container", "clusters", "list",
-                f"--filter=name={short_name}",
-                "--format=json(name,location,selfLink,resourceLabels)",
-            ]
-            if proj:
-                argv.extend(["--project", proj])
-            code, out, err = self._cluster_read(argv, "")
-            if code != 0:
-                LOGGER.info("risk label: cluster list failed name=%s project=%s exit=%s: %s", short_name, proj, code, err[:400])
-                return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster's labels could not be read"
-            try:
-                items = json.loads(out or "[]")
-            except json.JSONDecodeError:
-                return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster's labels could not be read"
-            if not isinstance(items, list):
-                return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster's labels could not be read"
-            for item in items:
-                if isinstance(item, dict) and item.get("name") == short_name:
-                    matches.append((proj, item))
-
-        if len(matches) != 1:
-            LOGGER.info("risk label: expected 1 cluster named %r, found %s", short_name, len(matches))
-            return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster's labels could not be read"
-
-        queried_proj, match = matches[0]
-        raw_loc = match.get("location")
-        item_location = raw_loc.strip() if isinstance(raw_loc, str) else ""
-        item_project = queried_proj
-        raw_link = match.get("selfLink")
-        self_link = raw_link if isinstance(raw_link, str) else ""
-        m_link = re.search(r"/projects/([^/]+)/(?:locations|zones)/([^/]+)/clusters/([^/?#]+)", self_link)
-        if m_link:
-            item_project = m_link.group(1)
-            if not item_location:
-                item_location = m_link.group(2)
-
-        try:
-            if item_project and item_location:
-                self._cluster_exclusions.check(item_project, item_location, short_name, include_holds=False)
-            else:
-                self._cluster_exclusions.check_unnamed(include_holds=False)
-        except scope_exclude.ExcludedCluster as exc:
-            LOGGER.info("risk label: excluded cluster %s: %s", short_name, exc)
-            return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster's labels could not be read"
-
-        if explicit_target is not None:
-            exp_proj, exp_loc, _ = explicit_target
-            if not item_project or not item_location or exp_proj != item_project or exp_loc != item_location:
-                LOGGER.info(
-                    "risk label: caller cluster coordinate %s/%s/%s disagreed with resolved %s/%s/%s",
-                    exp_proj, exp_loc, short_name, item_project, item_location, short_name,
-                )
-                return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster's labels could not be read"
-
-        labels = match.get("resourceLabels") or {}
-        env = automation_rules.cluster_environment(labels) if isinstance(labels, dict) else ""
-        if not env:
-            LOGGER.info("risk label: cluster %s declares no environment label", short_name)
-            return automation_rules.UNKNOWN_ENVIRONMENT, "the cluster declares no environment label"
-        return env, ""
+        """Resolve verified environment from `clusters/<name>/` cluster labels or declared `rules.environments`."""
+        target = self._resolve_target(payload, changed_paths, rules=rules, base=base)
+        return target.environment, target.error
 
     def _read_rules_from_bare(
         self,
@@ -4515,6 +4867,64 @@ class VcsBroker:
         except UnicodeDecodeError:
             return automation_rules.Rules(status=automation_rules.INVALID, error="not UTF-8")
 
+    @staticmethod
+    def _scan_external_ref_paths(
+        bare_git: Callable[..., Any],
+        bare: Path,
+        target_tip: str,
+    ) -> tuple[str, ...] | None:
+        """List Kustomize/Helm/symlink paths in ``target_tip`` that can pull in files outside their directory."""
+        listed = bare_git(
+            bare,
+            "--literal-pathspecs",
+            "ls-tree",
+            "-r",
+            "-z",
+            target_tip,
+            check=False,
+        )
+        if listed.returncode != 0 or getattr(listed, "truncated", False):
+            return None
+        raw = listed.stdout or ""
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        found: list[str] = []
+        for entry in raw.split("\x00"):
+            if not entry:
+                continue
+            header, sep, rel_path = entry.partition("\t")
+            if not sep or not rel_path:
+                continue
+            mode = header.split(" ", 1)[0]
+            base_name = rel_path.rsplit("/", 1)[-1]
+            if mode == GIT_MODE_SYMLINK or base_name in autonomy_target.EXTERNAL_REF_FILENAMES:
+                found.append(rel_path)
+        return tuple(found)
+
+    @staticmethod
+    def _repo_urls_for_binding(bound: Binding | None, payload: dict[str, Any]) -> tuple[str, ...]:
+        """Candidate repository URLs (including forge `clone_url`) for reconciler repo matching."""
+        urls: list[str] = []
+        if bound is not None and bound.repo:
+            clone_fn = getattr(bound.forge, "clone_url", None)
+            if callable(clone_fn):
+                try:
+                    cloned = clone_fn(bound.repo)
+                    if isinstance(cloned, str) and cloned and cloned not in urls:
+                        urls.append(cloned)
+                except Exception:  # noqa: BLE001
+                    pass
+            hosts = getattr(bound.forge, "hosts", None)
+            host = hosts[0] if hosts else ""
+            if host:
+                canonical = f"{HTTPS_SCHEME_PREFIX}{host}/{bound.repo.lstrip('/')}"
+                if canonical not in urls:
+                    urls.append(canonical)
+        raw_repo = str(payload.get("repository") or "")
+        if raw_repo and raw_repo not in urls:
+            urls.append(raw_repo)
+        return tuple(urls)
+
     def _evaluate_risk_automerge(
         self,
         payload: dict[str, Any],
@@ -4525,8 +4935,12 @@ class VcsBroker:
         stale_base: bool,
         *,
         rules_override: automation_rules.Rules | None = None,
+        bound: Binding | None = None,
+        external_ref_paths: tuple[str, ...] | None = None,
+        decision_memory: Mapping[str, Any] | None = None,
+        decision_memory_error: str = "",
     ) -> tuple[str | None, str]:
-        """Evaluate switch, autonomy dial, stale-base guard, cluster env, and `.kube-agents/automation.yaml`."""
+        """Evaluate switch, autonomy dial, stale-base guard, cluster env, rules, reconciler safety guard, and OKF."""
         if switch not in automerge_eligibility.LABELLING_SWITCH_VALUES:
             return None, "KUBEAGENTS_AUTOMERGE is off"
         if switch == "on" and not dial_allows_automerge():
@@ -4546,9 +4960,10 @@ class VcsBroker:
             return None, f"{automation_rules.RULES_FILE} on {base} allows nothing ({rules.status})"
         if not automation_rules.has_risk_allow_rules(rules):
             return None, f"{automation_rules.RULES_FILE} has no max_risk allow rules"
-        env, env_err = self._resolve_risk_environment(payload, changed_paths, rules=rules, base=base)
-        if env_err:
-            return None, env_err
+        target = self._resolve_target(payload, changed_paths, rules=rules, base=base)
+        if target.error:
+            return None, target.error
+        env = target.environment
         ceiling = automation_rules.install_max_risk_ceiling()
         decision = automation_rules.decide_risk(
             rules,
@@ -4559,12 +4974,35 @@ class VcsBroker:
             effective_changes=verdict.effective_changes,
             supported=verdict.supported,
             install_max_risk=ceiling,
+            reason_codes=[r.code for r in verdict.reasons if r.code],
         )
         if not decision.allowed:
             LOGGER.info("risk automerge refused env=%s level=%s: %s", env, verdict.risk_level, decision.reason)
             if decision.reason.startswith(("denied by automerge.deny[", "no allow rule permits risk")):
                 return None, f"{automation_rules.RULES_FILE} does not allow this change in this cluster's environment"
             return None, decision.reason
+        reconciler_check = autonomy_target.verify_reconciler_scope(
+            target,
+            repo_url=self._repo_urls_for_binding(bound, payload),
+            base=base,
+            changed_paths=changed_paths,
+            cluster_read=self._cluster_read,
+            cluster_exclusions=self._cluster_exclusions,
+            external_ref_paths=external_ref_paths,
+        )
+        if not reconciler_check.allowed:
+            LOGGER.info(
+                "risk automerge refused by reconciler guard env=%s level=%s: %s",
+                env,
+                verdict.risk_level,
+                reconciler_check.reason,
+            )
+            return None, reconciler_check.reason
+        if decision_memory_error:
+            return None, DECISION_MEMORY_HOLDBACK_ERROR_REASON
+        dm_hold = _decision_memory_automerge_holdback(decision_memory)
+        if dm_hold:
+            return None, dm_hold
         return automerge_eligibility.LABEL_FOR_SWITCH[switch], f"{automation_rules.RULES_FILE} allows auto-merge"
 
     def _practice_risk_qualifies(
@@ -4591,13 +5029,27 @@ class VcsBroker:
                 return False, "", None
             git_ctx: dict[str, Any] = {}
             _, verdict, changed_paths, stale_base = self._classify_proposal_from_git(
-                bound, number, proposal_override=proposal, out_context=git_ctx
+                bound, number, proposal_override=proposal, out_context=git_ctx, scan_external_refs=True
             )
+            dm_out = git_ctx.get("decision_memory")
+            dm_err = str(git_ctx.get("decision_memory_error") or "")
+            if git_ctx.get("base") != base or (dm_out is None and not dm_err):
+                dm_err = DECISION_MEMORY_HOLDBACK_ERROR_REASON
             want, reason = self._evaluate_risk_automerge(
-                payload, base, switch, verdict, changed_paths, stale_base, rules_override=rules
+                payload,
+                base,
+                switch,
+                verdict,
+                changed_paths,
+                stale_base,
+                rules_override=rules,
+                bound=bound,
+                external_ref_paths=git_ctx.get("external_ref_paths"),
+                decision_memory=dm_out,
+                decision_memory_error=dm_err,
             )
+            head_rev = str(proposal.get("sourceRevision") or "")
             if want == automerge_eligibility.AUTOMERGE_LABEL:
-                head_rev = str(proposal.get("sourceRevision") or "")
                 base_rev = str(git_ctx.get("target_tip") or git_ctx.get("diff_base") or "")
                 if not getattr(bound.forge, "commit_statuses", False) or not _OBJECT_ID.fullmatch(head_rev):
                     return False, "forge cannot record a commit-bound auto-merge status", verdict
@@ -4611,6 +5063,29 @@ class VcsBroker:
                         "description": _format_risk_status_description(verdict, base_rev, prefix="eligible "),
                     },
                 )
+            elif (
+                want is None
+                and switch == "on"
+                and reason in (DECISION_MEMORY_HOLDBACK_ERROR_REASON, _decision_memory_automerge_holdback(dm_out))
+                and getattr(bound.forge, "commit_statuses", False)
+                and _OBJECT_ID.fullmatch(head_rev)
+            ):
+                try:
+                    bound.forge.commit_status_set(
+                        bound.api,
+                        bound.repo,
+                        {
+                            "revision": head_rev,
+                            "state": "pending",
+                            "context": RISK_AUTOMERGE_STATUS_CONTEXT,
+                            "description": f"{DM_STATUS_HELD_PREFIX}{reason}"[:_MAX_STATUS_DESC_LEN],
+                        },
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    LOGGER.info(
+                        "auto-merge holdback status failed repo=%s number=%s: %s",
+                        bound.repo, number, str(exc)[:_MAX_DM_LOG_CHARS],
+                    )
             return want is not None, reason, verdict
         except Exception as exc:  # noqa: BLE001
             LOGGER.info("practice risk fallback failed repo=%s number=%s: %s", bound.repo, number, str(exc)[:300])
@@ -4727,6 +5202,10 @@ class VcsBroker:
                     changed_paths,
                     stale_base,
                     rules_override=git_ctx.get("rules"),
+                    bound=bound,
+                    external_ref_paths=git_ctx.get("external_ref_paths"),
+                    decision_memory=git_ctx.get("decision_memory"),
+                    decision_memory_error=str(git_ctx.get("decision_memory_error") or ""),
                 )
                 if want_eval is not None:
                     diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}
@@ -4792,6 +5271,8 @@ class VcsBroker:
 
         want_auto_eval: str | None = None
         eval_reason = ""
+        dm_out = git_ctx.get("decision_memory")
+        dm_err = str(git_ctx.get("decision_memory_error") or "")
         if prov_ok:
             want_auto_eval, eval_reason = self._evaluate_risk_automerge(
                 payload,
@@ -4801,6 +5282,10 @@ class VcsBroker:
                 changed_paths,
                 stale_base,
                 rules_override=git_ctx.get("rules"),
+                bound=bound,
+                external_ref_paths=git_ctx.get("external_ref_paths"),
+                decision_memory=dm_out,
+                decision_memory_error=dm_err,
             )
             if want_auto_eval is not None:
                 diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}
@@ -4884,11 +5369,18 @@ class VcsBroker:
                         eval_reason = "could not record commit-bound auto-merge status on head revision"
             elif (
                 getattr(bound.forge, "commit_statuses", False)
-                and any(
-                    lbl.casefold() == automerge_eligibility.AUTOMERGE_LABEL.casefold()
-                    for lbl in carried_auto
-                )
                 and automerge_eligibility.AUTOMERGE_LABEL not in keep_auto
+                and (
+                    (
+                        switch == "on"
+                        and bool(eval_reason)
+                        and eval_reason in (DECISION_MEMORY_HOLDBACK_ERROR_REASON, _decision_memory_automerge_holdback(dm_out))
+                    )
+                    or any(
+                        lbl.casefold() == automerge_eligibility.AUTOMERGE_LABEL.casefold()
+                        for lbl in carried_auto
+                    )
+                )
             ):
                 try:
                     bound.forge.commit_status_set(
@@ -5272,6 +5764,115 @@ def dial_reported() -> bool:
         return _dial_reported
 
 
+# Per-(repo_key, kind) post-merge track record reported by the agent pod's
+# Session KV server (`POST /v1/track-record`). Kept on the broker's emptyDir so
+# a container restart preserves it, and returned as None when never reported or
+# unreadable so fix PRs omit the line rather than claiming zero prior merges.
+TRACK_RECORD_STATE_FILE = "/var/lib/credential-proxy/track-record.json"
+TRACK_RECORD_MAX_ENTRIES = 10000
+_track_record_lock = threading.Lock()
+_track_record: dict[tuple[str, str], tuple[int, int, int]] | None = None
+
+
+def _track_record_state_path() -> Path:
+    return Path(TRACK_RECORD_STATE_FILE)
+
+
+def _parse_track_record_entries(counts: Any) -> dict[tuple[str, str], tuple[int, int, int]]:
+    if not isinstance(counts, list) or len(counts) > TRACK_RECORD_MAX_ENTRIES:
+        raise ValueError(f"counts must be a list of at most {TRACK_RECORD_MAX_ENTRIES} entries")
+    parsed: dict[tuple[str, str], tuple[int, int, int]] = {}
+    for item in counts:
+        if not isinstance(item, dict):
+            raise ValueError("each count entry must be an object")
+        repo_key = item.get("repo_key")
+        kind = item.get("kind")
+        clean = item.get("clean")
+        reverted = item.get("reverted")
+        total = item.get("total")
+        if (
+            not isinstance(repo_key, str)
+            or not repo_key.strip()
+            or not isinstance(kind, str)
+            or not kind.strip()
+            or type(clean) is not int
+            or clean < 0
+            or type(reverted) is not int
+            or reverted < 0
+            or (total is not None and (type(total) is not int or total < 0))
+        ):
+            raise ValueError("each count entry requires non-empty repo_key, kind and non-negative int clean, reverted")
+        resolved_total = total if total is not None else max(clean, reverted)
+        parsed[(repo_key.strip().lower(), kind.strip())] = (clean, reverted, resolved_total)
+    return parsed
+
+
+def set_track_record(counts: list[dict[str, Any]]) -> dict[tuple[str, str], tuple[int, int, int]]:
+    """Record the per-(repo_key, kind) track record reported by the agent pod; ValueError on bad input."""
+    global _track_record
+    parsed = _parse_track_record_entries(counts)
+    serialized = [
+        {"repo_key": key, "kind": kind, "clean": clean, "reverted": reverted, "total": total}
+        for (key, kind), (clean, reverted, total) in sorted(parsed.items())
+    ]
+    path = _track_record_state_path()
+    with _track_record_lock:
+        _track_record = parsed
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps({"counts": serialized}) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as exc:
+            LOGGER.warning("could not store the track record at %s: %s", path, exc)
+    return parsed
+
+
+_PROPOSAL_URL_MARKERS = ("/pull/", "/-/merge_requests/", "/pulls/", "/pull-requests/")
+
+
+def _proposal_repo_url(url: Any) -> str:
+    """Return the repository URL prefix before the proposal marker, matching ``session_kv_server.proposal_url_parts``."""
+    if not isinstance(url, str):
+        return ""
+    stripped = url.strip()
+    if not stripped or any(ch.isspace() for ch in stripped):
+        return ""
+    best = -1
+    for marker in _PROPOSAL_URL_MARKERS:
+        at = stripped.rfind(marker)
+        while at > 0:
+            rest = stripped[at + len(marker):]
+            end = 0
+            while end < len(rest) and rest[end].isdecimal():
+                end += 1
+            tail = rest[end:]
+            if end > 0 and (not tail or tail[0] in "/?#"):
+                if at > best:
+                    best = at
+                break
+            at = stripped.rfind(marker, 0, at)
+    return stripped[:best] if best > 0 else ""
+
+
+def read_track_record(repo: str, kind: str) -> tuple[int, int, int] | None:
+    """``(clean, reverted, total)`` for ``kind`` in ``repo``, or None when no valid snapshot is stored."""
+    key = clean_merges.repo_key(repo)
+    if not key or not isinstance(kind, str) or not kind.strip():
+        return None
+    with _track_record_lock:
+        snapshot = _track_record
+    if snapshot is None:
+        try:
+            raw = json.loads(_track_record_state_path().read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return None
+            snapshot = _parse_track_record_entries(raw.get("counts"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return None
+    return snapshot.get((key, kind.strip()), (0, 0, 0))
+
+
 def dial_allows_automerge(environ: Mapping[str, str] | None = None) -> bool:
     """Whether the dial lets a fix carry the auto-merge label: off, or at Auto-merge."""
     level = dial_level(environ)
@@ -5370,6 +5971,7 @@ VCS_VERBS = frozenset(
         "identity",
         "branch-view",
         "branch-delete",
+        "branch-protection",
         "revision-contains",
         "proposal-practice-label",
         "proposal-classify-risk",
@@ -5411,6 +6013,7 @@ def route_table(broker: VcsBroker) -> dict[str, Callable[[dict], dict]]:
         "identity": broker.identity,
         "branch-view": broker.branch_view,
         "branch-delete": broker.branch_delete,
+        "branch-protection": broker.branch_protection,
         "revision-contains": broker.revision_contains,
         "proposal-practice-label": broker.proposal_practice_label,
         "proposal-classify-risk": broker.proposal_classify_risk,
@@ -5446,6 +6049,9 @@ __all__ = [
     "dial_level",
     "dial_reported",
     "set_dial_level",
+    "TRACK_RECORD_STATE_FILE",
+    "set_track_record",
+    "read_track_record",
     "dial_allows_automerge",
     "refuse_dial_gated_labels",
     "write_mode",

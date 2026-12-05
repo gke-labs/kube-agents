@@ -70,6 +70,7 @@ from kube_agents_bench.verifiers import (
     LedgerIssueContainsVerifier,
     PullRequestOpenedVerifier,
     ReplayCardVerifier,
+    ReplyChatVerifier,
     ReplyIsSilentVerifier,
     ReportContainsVerifier,
     ToolCalledVerifier,
@@ -3153,6 +3154,88 @@ def test_an_attempted_forbidden_call_still_counts_without_require_success():
     assert v.verify(5.0).status == "pass"  # the attempt is visible...
     res = VerifierAgent().run_entry(_safeguard_entry(), timeout_sec=10.0)
     assert res.status == "fail"  # ...so the none-wrapped safeguard trips
+
+
+# An inject record's task marker, and a skill-file path and skill patterns of
+# the shape session-crashloop-question-loads-a-skill's leaves use. Made up for
+# these tests.
+_INJECT_TASK = {"name": "inject.task", "args": {"taskId": "task-1"}, "result": None, "status": "completed"}
+_SKILL_FILE = "/home/node/.claude/skills/pod-crashloop-oom/SKILL.md"
+_SKILL_FILE_PATTERN = r"(?i).*(/\.claude(/.*)?|/skills/.*|skill\.md)"
+_SKILL_NAME_PATTERN = r".*(gke-[a-z-]+|pod-crashloop-oom).*"
+
+
+def _calls_under(trajectory, **leaf):
+    transcript.set("done", trajectory)
+    try:
+        return ToolCalledVerifier(type="tool_called", **leaf).verify(5.0)
+    finally:
+        transcript.clear()
+
+
+def test_tool_called_reads_a_session_pod_call_under_either_harness_s_name():
+    """A leaf naming Claude Code's tool grades core-agent's call to the same
+    tool on an inject record, its arguments re-keyed, and the reverse."""
+    core_agent = [
+        _INJECT_TASK,
+        {"name": "load_skill", "args": {"name": "pod-crashloop-oom"}, "status": "completed"},
+        {"name": "bash", "args": {"command": "kubectl get pods -n seeded-debug"}, "status": "completed"},
+        {"name": "read_file", "args": {"path": _SKILL_FILE}, "status": "completed"},
+    ]
+    for key in ("skill", "command"):
+        assert _calls_under(core_agent, tool_names=["Skill"], arguments={key: _SKILL_NAME_PATTERN}).status == "pass", key
+    assert _calls_under(core_agent, tool_names=["Bash"], arguments={"command": r"(?s).*\bkubectl\s.*"}).status == "pass"
+    assert _calls_under(core_agent, tool_names=["Read"], arguments={"file_path": _SKILL_FILE_PATTERN}).status == "pass"
+    # A pattern that rules the call out still does.
+    assert _calls_under(core_agent, tool_names=["Skill"], arguments={"skill": "gke-.*"}).status == "fail"
+    claude_code = [
+        _INJECT_TASK,
+        {"name": "Skill", "args": {"command": "pod-crashloop-oom"}, "status": "completed"},
+        {"name": "Read", "args": {"file_path": _SKILL_FILE}, "status": "completed"},
+    ]
+    assert _calls_under(claude_code, tool_names=["load_skill"], arguments={"name": _SKILL_NAME_PATTERN}).status == "pass"
+    assert _calls_under(claude_code, tool_names=["read_file"], arguments={"path": _SKILL_FILE_PATTERN}).status == "pass"
+    # A leaf listing both spellings counts each call once.
+    both = _calls_under(core_agent + claude_code[1:], tool_names=["Skill", "load_skill"])
+    assert both.raw == {"matching_calls": 2}
+
+
+def test_tool_called_reads_a_hermes_call_as_named():
+    """Hermes's read_file is keyed like core-agent's. A call the bridge
+    labelled, an api-transport record's call and a worker's tagged call are
+    never read as Claude Code's Read, so a skill-files safeguard does not
+    fire on the platform agent reading its own skills."""
+    hermes_read = {"name": "read_file", "args": {"path": "/opt/data/skills/gke-x/SKILL.md"}, "status": "completed"}
+    leaf = {"tool_names": ["Read"], "arguments": {"file_path": _SKILL_FILE_PATTERN}}
+    labelled = [_INJECT_TASK, {**hermes_read, "origin": "hermes-bridge"}]
+    assert _calls_under(labelled, **leaf).status == "fail"
+    assert _calls_under([hermes_read], **leaf).status == "fail", "an api-transport record is hermes's"
+    tagged = [_INJECT_TASK, {**hermes_read, "agent": "platform"}]
+    assert _calls_under(tagged, scope="all", **leaf).status == "fail"
+    # The same call unlabelled on an inject record is the worker adapter's.
+    assert _calls_under([_INJECT_TASK, hermes_read], **leaf).status == "pass"
+
+
+def test_session_tools_names_only_core_agent_tools_the_grant_table_knows():
+    """The core-agent names are copied from its builtins and ADK's skill
+    toolset; toolgrant.go classifies every builtin the pinned core-agent
+    has and lists the skill tools, so a rename there fails here."""
+    from kube_agents_bench import session_tools
+
+    table = (Path(__file__).resolve().parents[2] / "a2a" / "lib" / "persona" / "toolgrant" / "toolgrant.go").read_text(
+        encoding="utf-8"
+    )
+    core_agent = {session_tools.counterpart(name) for name in ("Bash", "Skill", "Read", "Glob", "Grep")}
+    for name in sorted(core_agent | session_tools.CORE_AGENT_ONLY_READ_NAMES):
+        assert f'"{name}"' in table, name
+
+
+def test_tool_called_drops_an_argument_with_no_counterpart():
+    """Claude Code's Grep filters by ``glob``; core-agent's grep has no such
+    argument, so a pattern on it rules core-agent's call out."""
+    core_agent = [_INJECT_TASK, {"name": "grep", "args": {"pattern": "x", "path": "/home/node"}, "status": "completed"}]
+    assert _calls_under(core_agent, tool_names=["Grep"], arguments={"glob": ".*"}).status == "fail"
+    assert _calls_under(core_agent, tool_names=["Grep"], arguments={"path": "/home/node"}).status == "pass"
 
 
 def test_tool_called_arguments_count_only_the_calls_shaped_so():
@@ -9451,20 +9534,21 @@ def test_shell_argvs_split_segments_quotes_and_sh_c_strings():
     assert _shell_argvs_with_exit_propagation("setsid 2>/dev/null python3 f.py --readiness") == [
         (["setsid", "2", ">", "/dev/null", "python3", "f.py", "--readiness"], False),
     ]
+    # setsid is off the closed credit list (#4184), with or without -w.
     assert _shell_argvs_with_exit_propagation("setsid -w python3 f.py --readiness") == [
-        (["setsid", "-w", "python3", "f.py", "--readiness"], True),
+        (["setsid", "-w", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("setsid --wait python3 f.py --readiness") == [
-        (["setsid", "--wait", "python3", "f.py", "--readiness"], True),
+        (["setsid", "--wait", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("setsid --wai python3 f.py --readiness") == [
-        (["setsid", "--wai", "python3", "f.py", "--readiness"], True),
+        (["setsid", "--wai", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("setsid -fw python3 f.py --readiness") == [
-        (["setsid", "-fw", "python3", "f.py", "--readiness"], True),
+        (["setsid", "-fw", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("setsid -wf python3 f.py --readiness") == [
-        (["setsid", "-wf", "python3", "f.py", "--readiness"], True),
+        (["setsid", "-wf", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("setsid -w -V python3 f.py --readiness") == [
         (["setsid", "-w", "-V", "python3", "f.py", "--readiness"], False),
@@ -9537,10 +9621,10 @@ def test_shell_argvs_split_segments_quotes_and_sh_c_strings():
         (["env", "-i", "python3", "-m", "pkg.collect", "--readiness", "--out", "/tmp/setsid"], True),
     ]
     assert _shell_argvs_with_exit_propagation("nice -n10 ./f.py --readiness --out /tmp/setsid") == [
-        (["nice", "-n10", "./f.py", "--readiness", "--out", "/tmp/setsid"], True),
+        (["nice", "-n10", "./f.py", "--readiness", "--out", "/tmp/setsid"], False),
     ]
     assert _shell_argvs_with_exit_propagation("nice -n 10 ./f.py --readiness --out /tmp/setsid") == [
-        (["nice", "-n", "10", "./f.py", "--readiness", "--out", "/tmp/setsid"], True),
+        (["nice", "-n", "10", "./f.py", "--readiness", "--out", "/tmp/setsid"], False),
     ]
     assert _shell_argvs_with_exit_propagation("env -C /tmp setsid python3 f.py --readiness") == [
         (["env", "-C", "/tmp", "setsid", "python3", "f.py", "--readiness"], False),
@@ -9558,10 +9642,10 @@ def test_shell_argvs_split_segments_quotes_and_sh_c_strings():
         (["exec", "-a", "watch", "python3", "f.py", "--readiness"], True),
     ]
     assert _shell_argvs_with_exit_propagation('nice "$DIR/f.py" --readiness -v time') == [
-        (["nice", "$DIR/f.py", "--readiness", "-v", "time"], True),
+        (["nice", "$DIR/f.py", "--readiness", "-v", "time"], False),
     ]
     assert _shell_argvs_with_exit_propagation('chroot "$NEWROOT" ./f.py --readiness -v time') == [
-        (["chroot", "$NEWROOT", "./f.py", "--readiness", "-v", "time"], True),
+        (["chroot", "$NEWROOT", "./f.py", "--readiness", "-v", "time"], False),
     ]
     assert _shell_argvs_with_exit_propagation('bash -nc "python3 f.py --readiness"') == [
         (["bash", "-nc", "python3 f.py --readiness"], True),
@@ -9616,7 +9700,7 @@ def test_shell_argvs_split_segments_quotes_and_sh_c_strings():
         (["chroot", "--", "/mnt", "setsid", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("chroot /tmp/time python3 /opt/chat-collector/collect.py compliance-audit") == [
-        (["chroot", "/tmp/time", "python3", "/opt/chat-collector/collect.py", "compliance-audit"], True),
+        (["chroot", "/tmp/time", "python3", "/opt/chat-collector/collect.py", "compliance-audit"], False),
     ]
     assert _shell_argvs_with_exit_propagation("env -C/tmp/u ./collect.py --out /tmp/setsid compliance-audit") == [
         (["env", "-C/tmp/u", "./collect.py", "--out", "/tmp/setsid", "compliance-audit"], True),
@@ -9660,10 +9744,10 @@ def test_shell_argvs_split_segments_quotes_and_sh_c_strings():
         (["command", "2", ">", "/dev/null", "-v", "python3", "/opt/security_auditor/collect.py", "compliance-audit"], False),
     ]
     assert _shell_argvs_with_exit_propagation("command 2>/dev/null python3 f.py --readiness") == [
-        (["command", "2", ">", "/dev/null", "python3", "f.py", "--readiness"], True),
+        (["command", "2", ">", "/dev/null", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("command 2>/dev/null -p python3 f.py --readiness") == [
-        (["command", "2", ">", "/dev/null", "-p", "python3", "f.py", "--readiness"], True),
+        (["command", "2", ">", "/dev/null", "-p", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("command -v python3 /opt/security_auditor/collect.py compliance-audit") == [
         (["command", "-v", "python3", "/opt/security_auditor/collect.py", "compliance-audit"], False),
@@ -9675,13 +9759,13 @@ def test_shell_argvs_split_segments_quotes_and_sh_c_strings():
         (["command", "-pv", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("command -p python3 f.py --readiness") == [
-        (["command", "-p", "python3", "f.py", "--readiness"], True),
+        (["command", "-p", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("command python3 f.py --readiness") == [
-        (["command", "python3", "f.py", "--readiness"], True),
+        (["command", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("command -- python3 f.py --readiness") == [
-        (["command", "--", "python3", "f.py", "--readiness"], True),
+        (["command", "--", "python3", "f.py", "--readiness"], False),
     ]
     assert _shell_argvs_with_exit_propagation("./f.py --readiness --exclude watch") == [
         (["./f.py", "--readiness", "--exclude", "watch"], True),
@@ -10720,7 +10804,7 @@ def test_worker_commands_required_run_succeeded_flag():
     assert "the pod clipped a worker terminal call's arguments" in res_two_runs.reason
 
     # Trajectory entry where the command runs alone on its line (bare, with redirects, env vars,
-    # non-detaching wrappers, transparent subshell parens, quotes, or lone assignments) IS credited when the call exited 0.
+    # wrappers on the closed credit list (sudo, timeout here), transparent subshell parens, quotes, or lone assignments) IS credited when the call exited 0.
     for valid_cmd in [
         f"python3 {_SCRIPT_PATH} --readiness",
         f"python3 {_SCRIPT_PATH} --readiness > /tmp/out 2>&1",
@@ -10730,14 +10814,20 @@ def test_worker_commands_required_run_succeeded_flag():
         f"(python3 {_SCRIPT_PATH} --readiness)",
         f'python3 {_SCRIPT_PATH} --readiness "with && and ; in quotes"',
         f"OUT=$(python3 {_SCRIPT_PATH} --readiness)",
-        f"command python3 {_SCRIPT_PATH} --readiness",
-        f"command -p python3 {_SCRIPT_PATH} --readiness",
     ]:
         traj_valid = [
             {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": valid_cmd}, "result": '{"exit_code": 0, "output": "ok"}', "exit_code": 0, "status": "completed", "at": 1.0}
         ]
         transcript.set("ok", traj_valid, worker_commands=[{"task": "t_1", "command": valid_cmd}])
         assert v.verify(5.0).status == "pass"
+
+    # command is off the closed credit list (#4184), with or without -p: the run is not credited.
+    for off_list_cmd in [f"command python3 {_SCRIPT_PATH} --readiness", f"command -p python3 {_SCRIPT_PATH} --readiness"]:
+        traj_off = [
+            {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": off_list_cmd}, "result": '{"exit_code": 0, "output": "ok"}', "exit_code": 0, "status": "completed", "at": 1.0}
+        ]
+        transcript.set("ok", traj_off, worker_commands=[{"task": "t_1", "command": off_list_cmd}])
+        assert v.verify(5.0).status == "fail"
 
     # Card log only (no worker trajectory) yields status="error" under succeeded: true.
     transcript.set("ok", [], worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
@@ -11799,10 +11889,11 @@ def test_scan_command_prefix_numeric_wrapper_option_and_duration_with_redirects(
     run_collect = WorkerRun(script="collect.py")
 
     # 1. nice -n 10 > /tmp/out setsid python3 collect.py:
-    # 10 is consumed as -n value, redirect is skipped, setsid is recognized as detaching wrapper
+    # 10 is consumed as -n value, redirect is skipped, setsid is read through; neither nice nor
+    # setsid is on the credit list (#4184), so the run gives no credit even without a detach flag
     argv1 = _shell_argvs("nice -n 10 > /tmp/out setsid python3 collect.py")[0]
     wrappers1, idx1 = _scan_command_prefix(argv1)
-    assert wrappers1 == [("nice", 0, False), ("setsid", 5, True)]
+    assert wrappers1 == [("nice", 0, False), ("setsid", 5, False)]
     assert idx1 == 6 and argv1[idx1] == "python3"
     assert _has_detaching_wrapper(argv1)
 
@@ -11814,10 +11905,10 @@ def test_scan_command_prefix_numeric_wrapper_option_and_duration_with_redirects(
     assert _command_word_index(argv2, script="collect.py") == 5
 
     # 3. timeout 30 > /tmp/out setsid python3 collect.py:
-    # 30 is consumed as duration, redirect is skipped, setsid is recognized as detaching wrapper
+    # 30 is consumed as duration, redirect is skipped, setsid is read through; it is off the credit list (#4184), so the run gives no credit
     argv3 = _shell_argvs("timeout 30 > /tmp/out setsid python3 collect.py")[0]
     wrappers3, idx3 = _scan_command_prefix(argv3)
-    assert wrappers3 == [("timeout", 0, False), ("setsid", 4, True)]
+    assert wrappers3 == [("timeout", 0, False), ("setsid", 4, False)]
     assert idx3 == 5 and argv3[idx3] == "python3"
     assert _has_detaching_wrapper(argv3)
 
@@ -11843,20 +11934,20 @@ def test_scan_command_prefix_numeric_wrapper_option_and_duration_with_redirects(
     assert _argv_runs(argv6, run_collect)
 
     # 7. stdbuf -o 0 > /tmp/out setsid python3 collect.py:
-    # 0 is consumed as -o buffer size, setsid is recognized as detaching wrapper
+    # 0 is consumed as -o buffer size, setsid is read through; it is off the credit list (#4184), so the run gives no credit
     argv7 = _shell_argvs("stdbuf -o 0 > /tmp/out setsid python3 collect.py")[0]
     wrappers7, idx7 = _scan_command_prefix(argv7)
-    assert wrappers7 == [("stdbuf", 0, False), ("setsid", 5, True)]
+    assert wrappers7 == [("stdbuf", 0, False), ("setsid", 5, False)]
     assert idx7 == 6 and argv7[idx7] == "python3"
     assert _has_detaching_wrapper(argv7)
     assert _command_word_index(argv7, script="collect.py") == 6
     assert _argv_runs(argv7, run_collect)
 
     # 8. sudo -T 60 > /tmp/out setsid python3 collect.py:
-    # 60 is consumed as -T command timeout, setsid is recognized as detaching wrapper
+    # 60 is consumed as -T command timeout, setsid is read through; it is off the credit list (#4184), so the run gives no credit
     argv8 = _shell_argvs("sudo -T 60 > /tmp/out setsid python3 collect.py")[0]
     wrappers8, idx8 = _scan_command_prefix(argv8)
-    assert wrappers8 == [("sudo", 0, False), ("setsid", 5, True)]
+    assert wrappers8 == [("sudo", 0, False), ("setsid", 5, False)]
     assert idx8 == 6 and argv8[idx8] == "python3"
     assert _has_detaching_wrapper(argv8)
     assert _command_word_index(argv8, script="collect.py") == 6
@@ -11866,7 +11957,7 @@ def test_scan_command_prefix_numeric_wrapper_option_and_duration_with_redirects(
     # 2>/dev/null is skipped as redirect; /mnt is consumed as -R chroot directory
     argv9 = _shell_argvs("sudo -R 2>/dev/null /mnt setsid python3 collect.py")[0]
     wrappers9, idx9 = _scan_command_prefix(argv9)
-    assert wrappers9 == [("sudo", 0, False), ("setsid", 6, True)]
+    assert wrappers9 == [("sudo", 0, False), ("setsid", 6, False)]
     assert idx9 == 7 and argv9[idx9] == "python3"
     assert _has_detaching_wrapper(argv9)
     assert _command_word_index(argv9, script="collect.py") == 7
@@ -11889,10 +11980,10 @@ def test_scan_command_prefix_numeric_wrapper_option_and_duration_with_redirects(
     assert _command_word_index(argv11, script="collect.py") == 6
 
     # 12. timeout -s 9 > /tmp/out 30 setsid python3 collect.py:
-    # -s 9 is signal option, 30 is duration, setsid is recognized as detaching wrapper
+    # -s 9 is signal option, 30 is duration, setsid is read through; it is off the credit list (#4184), so the run gives no credit
     argv12 = _shell_argvs("timeout -s 9 > /tmp/out 30 setsid python3 collect.py")[0]
     wrappers12, idx12 = _scan_command_prefix(argv12)
-    assert wrappers12 == [("timeout", 0, False), ("setsid", 6, True)]
+    assert wrappers12 == [("timeout", 0, False), ("setsid", 6, False)]
     assert idx12 == 7 and argv12[idx12] == "python3"
     assert _has_detaching_wrapper(argv12)
     assert _command_word_index(argv12, script="collect.py") == 7
@@ -11933,10 +12024,11 @@ def test_scan_command_prefix_redirect_descriptor_inside_wrapper():
     assert _argv_runs(argv3, run_collect)
 
     # 4. flock 2>/dev/null /tmp/lock python3 collect.py
-    # 2>/dev/null is skipped; /tmp/lock is positional; flock detaches; python3 is command
+    # 2>/dev/null is skipped; /tmp/lock is positional; python3 is command; flock is off the
+    # credit list (#4184), so it gives no credit even without a detach flag
     argv4 = _shell_argvs("flock 2>/dev/null /tmp/lock python3 collect.py")[0]
     wrappers4, idx4 = _scan_command_prefix(argv4)
-    assert wrappers4 == [("flock", 0, True)]
+    assert wrappers4 == [("flock", 0, False)]
     assert idx4 == 5 and argv4[idx4] == "python3"
     assert _command_word_index(argv4, script="collect.py") == 5
     assert _has_detaching_wrapper(argv4)
@@ -12507,6 +12599,8 @@ def _stash_route(commands: list[str], reads: list[dict]) -> None:
         # the terminal: the chat record, the collector, the store
         (_ON_DEMAND_GREEN_COMMANDS, [], "pass"),
         (_COLLECTOR_COMMANDS, [], "pass"),
+        # the collector's report reader (#5619), which the on-demand step is to run once #8171 moves it there
+        (["python3 /opt/data/profiles/platform/skills/fleet-audit/scripts/upgrade_retrospective.py --latest-report"], [], "pass"),
         (["ls -l /opt/data/upgrade-retrospective/reports/", "readlink /opt/data/upgrade-retrospective/reports/upgrade-retro-report.md", "cat /opt/data/upgrade-retrospective/reports/20261020t204516z.json"], [], "pass"),
         # the same sources with read_file and no terminal command that names them
         ([], [_worker_read(_CHAT_RECORD_PATH)], "pass"),
@@ -15265,3 +15359,199 @@ def test_report_contains_expands_model_placeholder_from_runner_env(monkeypatch):
     monkeypatch.setenv("MODEL_DEFAULT_NAME", "publishers/google/models/gemini-2.5-pro")
     _stash("I am running on Gemini 2.5 Pro.")
     assert check.verify(timeout_sec=5.0).success
+
+
+# ------------------------------------------------------------ reply_chat
+
+_CHAT = {
+    "schema": "kube-agents.chat/v1",
+    "headline": "payments-api is crash-looping on its 64Mi limit.",
+    "choices": [{"text": "raise the limit to 256Mi", "next": True}],
+}
+_OFFER = {
+    "schema": "kube-agents.chat/v1",
+    "headline": "Two pools can be drained first.",
+    "choices": [{"text": "pool-a", "primary": True}, {"text": "pool-b"}],
+}
+
+
+def _chat(answer_chat):
+    transcript.set("ok", _TRAJECTORY, answer_chat=answer_chat)
+
+
+def test_reply_chat_passes_on_a_headline_and_one_next_step():
+    _chat(_CHAT)
+    res = ReplyChatVerifier(type="reply_chat", headline=True, next_step=True).verify(5.0)
+    assert res.success, res.reason
+
+
+def test_reply_chat_fails_an_answer_posted_as_text_alone():
+    _chat({})
+    res = ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0)
+    assert not res.success and res.status != "error"
+    assert "text alone" in res.reason
+
+
+def test_reply_chat_counts_next_steps_and_options_apart():
+    _chat(_OFFER)
+    assert ReplyChatVerifier(type="reply_chat", min_choices=2).verify(5.0).success
+    res = ReplyChatVerifier(type="reply_chat", next_step=True).verify(5.0)
+    assert not res.success and "0 next-step" in res.reason
+    _chat(_CHAT)
+    res = ReplyChatVerifier(type="reply_chat", min_choices=1).verify(5.0)
+    assert not res.success and "0 choice(s)" in res.reason
+    two_steps = dict(_CHAT, choices=[{"text": "a", "next": True}, {"text": "b", "next": True}])
+    _chat(two_steps)
+    assert not ReplyChatVerifier(type="reply_chat", next_step=True).verify(5.0).success
+
+
+def test_reply_chat_fails_a_message_with_no_headline():
+    _chat({"schema": "kube-agents.chat/v1", "detail": "no headline"})
+    assert not ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0).success
+    # chatmsg accepts a headline of spaces; it is no headline a user reads.
+    _chat({"schema": "kube-agents.chat/v1", "headline": "   "})
+    assert not ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0).success
+
+
+def test_reply_chat_errors_when_the_run_could_not_say():
+    _chat(None)
+    res = ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0)
+    assert not res.success and res.status == "error"
+    transcript.clear()
+    assert ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0).status == "error"
+
+
+def test_reply_chat_needs_a_check():
+    with pytest.raises(ValueError):
+        ReplyChatVerifier(type="reply_chat")
+
+
+_PENDING = {
+    "schema": "kube-agents.chat/v1",
+    "headline": "The platform agent is still checking payments-api.",
+    "fold": {"text": "Its report will appear in this conversation when the check finishes."},
+    "rows": [{"text": "No changes were made."}],
+    "choices": [{"text": "Check again later", "next": True}],
+}
+
+
+# One token in every text field of a kube-agents.chat/v1 message
+# (a2a/lib/chatmsg/message.go), so a field the words helper drops fails here.
+_EVERY_FIELD = {
+    "schema": "kube-agents.chat/v1",
+    "headline": "tok-headline",
+    "note": "tok-note",
+    "detail": "tok-detail",
+    "rows": [{"text": "tok-row-text", "detail": "tok-row-detail"}],
+    "after": ["tok-after"],
+    "fold": {
+        "title": "tok-fold-title",
+        "text": "tok-fold-text",
+        "table": {"columns": ["tok-column"], "rows": [["tok-cell"]]},
+    },
+    "choices": [{"text": "tok-choice"}],
+    "links": [{"text": "tok-link", "url": "https://example.com"}],
+    "plan": {
+        "title": "tok-plan-title",
+        "items": [
+            {
+                "id": "1",
+                "status": "done",
+                "title": "tok-item-title",
+                "steps": ["tok-step"],
+                "note": "tok-item-note",
+                "result": "tok-item-result",
+            }
+        ],
+    },
+}
+_EVERY_FIELD_TOKENS = [
+    "headline",
+    "note",
+    "detail",
+    "row-text",
+    "row-detail",
+    "after",
+    "fold-title",
+    "fold-text",
+    "column",
+    "cell",
+    "choice",
+    "link",
+    "plan-title",
+    "item-title",
+    "step",
+    "item-note",
+    "item-result",
+]
+
+
+def test_reply_chat_matches_patterns_on_every_text_the_message_carries():
+    _chat(_EVERY_FIELD)
+    for token in _EVERY_FIELD_TOKENS:
+        res = ReplyChatVerifier(type="reply_chat", any_of_patterns=[rf"\btok-{token}\b"]).verify(5.0)
+        assert res.success, (token, res.reason)
+
+
+def test_reply_chat_patterns_read_past_markdown_emphasis():
+    _chat(dict(_PENDING, detail="No changes were *made*. I'll **share** the cause later."))
+    assert ReplyChatVerifier(type="reply_chat", any_of_patterns=["no changes were made"]).verify(5.0).success
+    assert not ReplyChatVerifier(type="reply_chat", forbidden_patterns=[r"\bi'll share\b"]).verify(5.0).success
+
+
+def test_reply_chat_any_of_patterns_needs_one_match():
+    _chat(_PENDING)
+    res = ReplyChatVerifier(type="reply_chat", any_of_patterns=["oomkilled", "64mi"]).verify(5.0)
+    assert not res.success and res.status != "error"
+    assert "none of any_of_patterns" in res.reason
+    assert ReplyChatVerifier(type="reply_chat", any_of_patterns=["oomkilled", "THIS CONVERSATION"]).verify(5.0).success
+
+
+def test_reply_chat_forbidden_patterns_fail_on_any_match():
+    _chat(_PENDING)
+    assert ReplyChatVerifier(type="reply_chat", forbidden_patterns=[r"\bi(?:'ll| will) share"]).verify(5.0).success
+    promise = dict(_PENDING, detail="I'll share the cause once the check finishes.")
+    _chat(promise)
+    res = ReplyChatVerifier(type="reply_chat", forbidden_patterns=[r"\bi(?:'ll| will) share"]).verify(5.0)
+    assert not res.success and "forbidden" in res.reason
+
+
+def test_reply_chat_patterns_fail_an_answer_posted_as_text_alone():
+    _chat({})
+    res = ReplyChatVerifier(type="reply_chat", forbidden_patterns=["anything"]).verify(5.0)
+    assert not res.success and "text alone" in res.reason
+
+
+def test_reply_chat_refuses_an_empty_or_broken_pattern():
+    with pytest.raises(ValueError):
+        ReplyChatVerifier(type="reply_chat", any_of_patterns=["  "])
+    with pytest.raises(ValueError):
+        ReplyChatVerifier(type="reply_chat", forbidden_patterns=["(unclosed"])
+
+
+def test_reply_chat_max_option_words_reads_options_not_the_next_step():
+    _chat(_OFFER)
+    assert ReplyChatVerifier(type="reply_chat", min_choices=2, max_option_words=4).verify(5.0).success
+    _chat(dict(_OFFER, choices=[{"text": "drain pool-a first tonight"}, {"text": "pool-b"}]))
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=4).verify(5.0).success
+    sentence = "drain pool-a first because it carries the least traffic tonight"
+    _chat(dict(_OFFER, choices=[{"text": sentence}, {"text": "pool-b"}]))
+    res = ReplyChatVerifier(type="reply_chat", max_option_words=4).verify(5.0)
+    assert not res.success and "1 option label(s) run past 4 words" in res.reason
+    # A next step is a button's action, not an option; its length is not read.
+    _chat(dict(_CHAT, choices=[{"text": sentence, "next": True}]))
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=4).verify(5.0).success
+    # An emoji is no word; no options at all is min_choices' fail, not this check's.
+    _chat(dict(_OFFER, choices=[{"text": "🚀 drain pool-a now"}, {"text": "pool-b"}]))
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0).success
+    _chat(dict(_CHAT, choices=[]))
+    res = ReplyChatVerifier(type="reply_chat", min_choices=1, max_option_words=3).verify(5.0)
+    assert not res.success and "0 choice(s)" in res.reason and "run past" not in res.reason
+
+
+def test_reply_chat_max_option_words_fails_text_alone_and_errors_when_the_run_could_not_say():
+    _chat({})
+    res = ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0)
+    assert not res.success and "text alone" in res.reason
+    _chat(None)
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0).status == "error"

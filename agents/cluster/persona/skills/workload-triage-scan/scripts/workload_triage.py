@@ -115,6 +115,18 @@ BROKER_ADMISSION_WAIT_SECONDS = 60
 BROKER_KUBECTL_RUN_SECONDS = 60
 KUBECTL_CAP_MARGIN_SECONDS = 5
 KUBECTL_CAP_SECONDS = BROKER_ADMISSION_WAIT_SECONDS + BROKER_KUBECTL_RUN_SECONDS + KUBECTL_CAP_MARGIN_SECONDS
+# Node Warning events that indicate active DiskPressure or kubelet log-rotation
+# stalls are surfaced directly in WARNING EVENTS even without --include-system,
+# so triage catches boot-disk saturation before or during pod evictions while
+# routine Node/ warnings (such as KubeletStart) stay folded into the summary.
+NODE_DISK_PRESSURE_EVENT_REASONS = frozenset(
+    {"NodeHasDiskPressure", "EvictionThresholdMet", "FreeDiskSpaceFailed", "ImageGCFailed"}
+)
+NODE_LOG_ROTATION_MESSAGE_MARKERS = (
+    "failed to rotate log for container",
+    "no space left on device",
+    "diskpressure",
+)
 MAX_KUBECONFIG_BYTES = 1 << 20
 DEFAULT_KUBECONFIG_RELPATH = (".kube", "config")
 UNKNOWN_CONTEXT = "unknown"
@@ -161,6 +173,7 @@ SYSTEM_NAMESPACE_PREFIXES = ("gke-", "gke-managed-", "config-management-")
 DEFAULT_INIT_GRACE_MINUTES = 10
 DEFAULT_EVENTS_MINUTES = 60
 EVENT_MESSAGE_CHARS = 140
+EVENT_MESSAGE_ELLIPSIS = " ... "
 # How many restarted pods a system namespace's summary line names, newest
 # restart first; the rest are counted.
 SYSTEM_RESTARTS_NAMED = 5
@@ -967,6 +980,40 @@ def event_first_time(ev: dict) -> datetime | None:
     )
 
 
+def _find_disk_pressure_marker_span(message: str) -> tuple[int, int] | None:
+    message_lower = message.lower()
+    best: tuple[int, int] | None = None
+    for marker in NODE_LOG_ROTATION_MESSAGE_MARKERS:
+        idx = message_lower.find(marker)
+        if idx != -1 and (best is None or idx < best[0]):
+            best = (idx, idx + len(marker))
+    return best
+
+
+def _message_has_disk_pressure_marker(message: str) -> bool:
+    return _find_disk_pressure_marker_span(message) is not None
+
+
+def _truncate_event_message(full_message: str, *, preserve_disk_marker: bool) -> str:
+    """Clamp an event message to ``EVENT_MESSAGE_CHARS`` while keeping any
+    matched node disk-pressure / log-rotation marker visible for routing."""
+    if len(full_message) <= EVENT_MESSAGE_CHARS:
+        return full_message
+    truncated = full_message[:EVENT_MESSAGE_CHARS]
+    if not preserve_disk_marker or _message_has_disk_pressure_marker(truncated):
+        return truncated
+    span = _find_disk_pressure_marker_span(full_message)
+    if span is None:
+        return truncated
+    match_start, match_end = span
+    max_tail = max(match_end - match_start, EVENT_MESSAGE_CHARS // 2)
+    tail = full_message[match_start : match_start + max_tail]
+    prefix_budget = EVENT_MESSAGE_CHARS - len(EVENT_MESSAGE_ELLIPSIS) - len(tail)
+    if prefix_budget > 0:
+        return f"{full_message[:prefix_budget].rstrip()}{EVENT_MESSAGE_ELLIPSIS}{tail}"
+    return tail[:EVENT_MESSAGE_CHARS]
+
+
 def group_events(events: list[dict], now: datetime, window: timedelta) -> list[dict]:
     """Warning events inside the window, one row per (namespace, object, reason), newest first."""
     groups: dict[tuple[str, str, str], dict] = {}
@@ -985,7 +1032,9 @@ def group_events(events: list[dict], now: datetime, window: timedelta) -> list[d
             count = int((ev.get("series") or {}).get("count") or ev.get("count") or 1)
         key = (namespace, obj, reason)
         row = groups.get(key)
-        message = " ".join((ev.get("message") or ev.get("note") or "").split())[:EVENT_MESSAGE_CHARS]
+        full_message = " ".join((ev.get("message") or ev.get("note") or "").split())
+        has_disk_marker = obj.startswith("Node/") and _message_has_disk_pressure_marker(full_message)
+        message = _truncate_event_message(full_message, preserve_disk_marker=has_disk_marker)
         if row is None:
             groups[key] = {
                 "namespace": namespace,
@@ -994,16 +1043,30 @@ def group_events(events: list[dict], now: datetime, window: timedelta) -> list[d
                 "count": count,
                 "last_seen": seen,
                 "message": message,
+                "disk_pressure": has_disk_marker,
             }
         else:
             row["count"] += count
+            if has_disk_marker:
+                row["disk_pressure"] = True
             if seen > row["last_seen"]:
                 row["last_seen"] = seen
+                if has_disk_marker or not row["disk_pressure"]:
+                    row["message"] = message
+            elif has_disk_marker and not _message_has_disk_pressure_marker(row["message"]):
                 row["message"] = message
     rows = sorted(groups.values(), key=lambda r: r["last_seen"], reverse=True)
     for row in rows:
         row["last_seen"] = format_age(row["last_seen"], now) + " ago"
     return rows
+
+
+def _is_node_disk_pressure_event(row: dict) -> bool:
+    if row.get("reason") in NODE_DISK_PRESSURE_EVENT_REASONS:
+        return True
+    if row.get("disk_pressure"):
+        return True
+    return _message_has_disk_pressure_marker(str(row.get("message") or ""))
 
 
 def triage(
@@ -1175,10 +1238,16 @@ def triage(
     warnings = []
     node_events = {"count": 0, "nodes": set(), "reasons": {}}
     for row in event_rows:
+        is_node_disk = _is_node_disk_pressure_event(row)
+        row.pop("disk_pressure", None)
         if row["object"].startswith("Node/") and not include_system:
-            node_events["count"] += row["count"]
-            node_events["nodes"].add(row["object"])
-            node_events["reasons"][row["reason"]] = node_events["reasons"].get(row["reason"], 0) + row["count"]
+            if is_node_disk:
+                row["state"] = EVENT_STATE_OTHER
+                warnings.append(row)
+            else:
+                node_events["count"] += row["count"]
+                node_events["nodes"].add(row["object"])
+                node_events["reasons"][row["reason"]] = node_events["reasons"].get(row["reason"], 0) + row["count"]
         elif shown(row["namespace"]):
             kind, _, name = row["object"].partition("/")
             if kind == "Pod":

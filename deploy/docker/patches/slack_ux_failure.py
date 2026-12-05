@@ -516,8 +516,10 @@ def layout(content: str, in_thread: bool) -> Optional[dict]:
     step = (step or _held.get()) if in_thread else ""
     content = _moments.visible_text(content) or content if _moments is not None else content
     _bolded, offer = present(content)
-    if step and _chat.command_word(step):
+    if step and _chat.command_word(_chat._button_text(step)):
         # A step the gateway would act on as a command is no choice; the question's Try again stands.
+        # Read as its button reads it, format characters gone, so a command hidden by a zero-width
+        # character falls back to Try again here rather than leaving the reply with no button.
         step = ""
     return _chat.failure_message(content, bool((step or offer) and in_thread), step)
 

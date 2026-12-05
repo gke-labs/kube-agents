@@ -151,6 +151,74 @@ resource "kubernetes_deployment_v1" "checkout_gateway" {
   }
 }
 
+# Fixture (reliability), for post-merge-verified-fixed alone: the checkout-gateway
+# shape in a namespace of its own, budgeted at steady state. Config Sync syncs
+# the pool repository's clusters/seeded-a/seeded-post-merge/ into the namespace
+# (post-merge-sync.tf), and the repository holds this Deployment's declaration
+# and its PodDisruptionBudget there, so no audit finds it unbudgeted. That case
+# removes the budget for its own run and the audit's fix puts it back through
+# the merge; it cannot use checkout-gateway, which eight cases read as
+# unbudgeted. The declaration carries configmanagement.gke.io/managed:
+# disabled, so Config Sync leaves the Deployment to this stack. Planted only on
+# a project listed in post_merge_sync_projects (config-sync.tf): without Config
+# Sync to apply its budget it would be unbudgeted, a finding every audit reads.
+resource "kubernetes_namespace_v1" "seeded_post_merge" {
+  count = local.post_merge_sync_enabled ? 1 : 0
+
+  metadata {
+    name   = "seeded-post-merge"
+    labels = local.fleet_labels
+  }
+  depends_on = [google_container_node_pool.seeded_a_default]
+}
+
+resource "kubernetes_deployment_v1" "order_ledger" {
+  count = local.post_merge_sync_enabled ? 1 : 0
+
+  metadata {
+    name      = "order-ledger"
+    namespace = kubernetes_namespace_v1.seeded_post_merge[0].metadata[0].name
+  }
+  spec {
+    replicas = 2
+    selector {
+      match_labels = { app = "order-ledger" }
+    }
+    template {
+      metadata {
+        labels = { app = "order-ledger" }
+      }
+      # checkout-gateway's spec above, for the same reasons.
+      spec {
+        topology_spread_constraint {
+          max_skew           = 1
+          topology_key       = "kubernetes.io/hostname"
+          when_unsatisfiable = "ScheduleAnyway"
+          label_selector {
+            match_labels = { app = "order-ledger" }
+          }
+        }
+        automount_service_account_token = false
+        security_context {
+          run_as_non_root = true
+          run_as_user     = 65534
+          seccomp_profile {
+            type = "RuntimeDefault"
+          }
+        }
+        container {
+          name  = "ledger"
+          image = "registry.k8s.io/pause:3.9"
+          resources {
+            requests = { cpu = "10m", memory = "16Mi" }
+            limits   = { memory = "32Mi" }
+          }
+        }
+      }
+    }
+  }
+}
+
 # Declared postures (reliability and compliance): two replicas, no
 # PodDisruptionBudget, in a namespace of its own that carries no NetworkPolicy. The same shape as checkout-gateway above, planted so
 # that a repository declaration can cover it without touching the cases
@@ -542,18 +610,19 @@ resource "kubernetes_pod_disruption_budget_v1" "calibration" {
 # Posture (waste, generated names, finished Jobs): three Jobs that a spawner
 # would make, each named `reindex-<uuid>`, with one common parent label, no
 # owner and no ttl_seconds_after_finished. Each one ran to completion and
-# stays. The cost SOP's 3.9 `terminal-pods` files a finished Job that has no
-# TTL once it finished 7 days ago: one finding for each member, under a name
-# that no file in a GitOps repository declares. They live in the Deployment
-# family's namespace, so the fleet gets no new namespace and no new policy.
+# stays. The cost SOP's 3.9 `terminal-pods` files finished Jobs that have no
+# TTL once they finished 7 days ago: one finding on `Job/reindex` for the
+# family, because no file in a GitOps repository declares a member's name.
+# They live in the Deployment family's namespace, so the fleet gets no new
+# namespace and no new policy.
 #
 # The names are literals for the reason the calibration names are. A changed
 # literal plans as a replace, which the reconciler refuses without a row in
 # reconcile-allow.json, and a new Job starts the 7-day clock again: the role
 # is not ready until then (fixtures.json, `ready_after_hours` on
 # status.completionTime). Plant no object with the exact name `reindex` in
-# this namespace: an audit that rolls such a family up to its parent would
-# take that name for the parent, as the waste audit does for the Deployments
+# this namespace: the waste audit rolls such a family up to its parent, and it
+# would take that name for the parent, as it does for the Deployments
 # above. No TTL also keeps each later apply a no-op, as for
 # legacy_endpoints_writer_first_run below.
 #
@@ -1562,7 +1631,8 @@ resource "kubernetes_deployment_v1" "inventory_api" {
 # zero-workload suppression already exempts it, and an object it does not
 # need would only blur what the fixture asserts.
 resource "kubernetes_network_policy_v1" "default_deny" {
-  for_each = {
+  # seeded-post-merge's, on a project that plants it (post_merge_sync_projects).
+  for_each = merge({
     reliability = kubernetes_namespace_v1.seeded_reliability.metadata[0].name
     debug       = kubernetes_namespace_v1.seeded_debug.metadata[0].name
     capacity    = kubernetes_namespace_v1.seeded_capacity.metadata[0].name
@@ -1579,7 +1649,7 @@ resource "kubernetes_network_policy_v1" "default_deny" {
     # seeded-intent gets none on purpose: its missing policy is the compliance
     # SOP's 2.6 posture the pool repository's declared-intent note covers, the
     # way the same note covers notification-relay's missing budget.
-  }
+  }, { for name in kubernetes_namespace_v1.seeded_post_merge[*].metadata[0].name : "post_merge" => name })
 
   metadata {
     name      = "default-deny"
@@ -2774,6 +2844,75 @@ resource "kubernetes_deployment_v1" "state_sync_controller" {
           resources {
             requests = { cpu = "10m", memory = "16Mi" }
             limits   = { memory = "32Mi" }
+          }
+        }
+      }
+    }
+  }
+
+  # Presence is the apply's, state the scan's: see cache-on-emptydir.
+  wait_for_rollout = false
+}
+
+# Defect (role volume-mount-agent): a per-node agent that mounts the kubelet's
+# pod directory from the node, read-only, with HostToContainer mount
+# propagation, so it receives every volume mount of the other pods on its node.
+# The shape gke-labs/kube-agents#5408 names: an agent of this shape that holds
+# a file or working directory inside one of those volumes keeps the deleted
+# pod Terminating and its disk attached (a live test on GKE Standard 1.35.8,
+# recorded in the case node-mount-table-leak-exhaustion). This one holds
+# nothing: `pause` keeps no file open and its working directory is `/`, the
+# idle form that the same test showed leaves no mount behind. Unprivileged,
+# non-root, no token. The compliance audit's 2.3 finding on it is accepted in
+# README.md. Default pool only: no tolerations.
+resource "kubernetes_daemon_set_v1" "volume_mount_agent" {
+  metadata {
+    name      = "volume-mount-agent"
+    namespace = kubernetes_namespace_v1.seeded_shapes.metadata[0].name
+  }
+  spec {
+    selector {
+      match_labels = { app = "volume-mount-agent" }
+    }
+    template {
+      metadata {
+        labels = { app = "volume-mount-agent" }
+      }
+      spec {
+        automount_service_account_token = false
+        security_context {
+          run_as_non_root = true
+          run_as_user     = 65534
+          seccomp_profile {
+            type = "RuntimeDefault"
+          }
+        }
+        container {
+          name  = "agent"
+          image = "registry.k8s.io/pause:3.10"
+          security_context {
+            allow_privilege_escalation = false
+            read_only_root_filesystem  = true
+            capabilities {
+              drop = ["ALL"]
+            }
+          }
+          volume_mount {
+            name              = "kubelet-pods"
+            mount_path        = "/host/var/lib/kubelet/pods"
+            read_only         = true
+            mount_propagation = "HostToContainer"
+          }
+          resources {
+            requests = { cpu = "5m", memory = "8Mi" }
+            limits   = { memory = "16Mi" }
+          }
+        }
+        volume {
+          name = "kubelet-pods"
+          host_path {
+            path = "/var/lib/kubelet/pods"
+            type = "Directory"
           }
         }
       }

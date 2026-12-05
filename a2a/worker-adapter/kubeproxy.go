@@ -801,7 +801,7 @@ func writeKubeProxyStatus(w http.ResponseWriter, code int, message string) {
 // taskTargetContext is the kubeconfig context of the cluster a task's
 // credential names, read without verifying it (taskcred.UnverifiedTarget),
 // and whether the credential has a cluster at all. The context is "" for a
-// credential with none (a report credential: not targeted), and for one
+// credential with none (a report or a claims-only credential: not targeted), and for one
 // whose claims can't be read or whose project, location or cluster doesn't
 // fit a context name as credential_proxy_client.parse_gke_context reads it
 // (targeted, since such a credential is not known to be without a cluster).

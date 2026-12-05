@@ -102,7 +102,7 @@ class FakeGcloud:
     find the fleet's own versions valid there unless a test says otherwise.
     """
 
-    def __init__(self, clusters_by_project, config_by_location, failing_projects=(), failing_locations=(), backend_services_by_project=None, instances_by_project=None, operations_by_project=None, failing_project_reads=(), quotas_by_region=None):
+    def __init__(self, clusters_by_project, config_by_location, failing_projects=(), failing_locations=(), backend_services_by_project=None, instances_by_project=None, operations_by_project=None, failing_project_reads=(), quotas_by_region=None, diagnosis_insights_by_location=None, diagnosis_insight_errors=None):
         self.clusters_by_project = clusters_by_project
         self.config_by_location = config_by_location
         self.failing_projects = set(failing_projects)
@@ -112,6 +112,8 @@ class FakeGcloud:
         self.operations_by_project = operations_by_project or {}
         self.quotas_by_region = quotas_by_region or {}
         self.failing_project_reads = set(failing_project_reads)  # the read names (`backend-services`, `instances`, `operations`, `region-quotas`) whose list fails
+        self.diagnosis_insights_by_location = diagnosis_insights_by_location or {}
+        self.diagnosis_insight_errors = diagnosis_insight_errors or {}
         self.calls = []
 
     def default_instances(self, project):
@@ -154,6 +156,13 @@ class FakeGcloud:
                 return 1, "", f"ERROR: (gcloud.compute.regions.describe) PERMISSION_DENIED on {project}/{region}"
             quotas = self.quotas_by_region.get((project, region), self.quotas_by_region.get(region, []))
             return 0, json.dumps({"quotas": quotas}), ""
+        if cmd[:4] == ["gcloud", "recommender", "insights", "list"]:
+            project = next((a.split("=", 1)[1] for a in cmd if a.startswith("--project=")), "")
+            location = next((a.split("=", 1)[1] for a in cmd if a.startswith("--location=")), "")
+            err = self.diagnosis_insight_errors.get((project, location)) or self.diagnosis_insight_errors.get(project)
+            if err:
+                return 1, "", err
+            return 0, json.dumps(self.diagnosis_insights_by_location.get((project, location), self.diagnosis_insights_by_location.get(location, []))), ""
         raise AssertionError(f"unexpected command {cmd}")
 
 
@@ -1594,6 +1603,18 @@ class DeclaredScopeFromTheToolTest(unittest.TestCase):
             self.assertEqual(report.get_target_projects(["123456789012"], errors), [])
         self.assertIn("got no collector_args", errors[0])
 
+    def test_a_profile_task_runs_the_project_it_names_and_refuses_to_discover_one(self):
+        # A profile worker pod says "profile-task": the task's one project, named, runs as
+        # given (the broker confines it); a run naming none refuses and lists nothing.
+        errors: list[str] = []
+        with mock.patch.dict(os.environ, {**self.ENV, "KUBEAGENTS_SCOPE_DECLARED": "profile-task"}), mock.patch.object(report, "run_cmd", side_effect=lambda *a, **k: (1, "", "")):
+            report.declared_scope.set(None, None)
+            self.assertEqual(report.get_target_projects(["payments-prod"], errors), ["payments-prod"])
+            self.assertFalse(any("profile task" in e or "collector_args" in e for e in errors), errors)
+            self.assertEqual(report.get_target_projects(None, errors), [])
+        self.assertTrue(any("this is a profile task" in e for e in errors), errors)
+        self.assertFalse(any("fleet_scope" in e for e in errors), errors)
+
     def test_a_project_number_whose_describe_fails_is_reported_as_unresolved_not_outside(self):
         errors: list[str] = []
         report.declared_scope.set("ops-mgmt", None)
@@ -2259,6 +2280,33 @@ class ReadinessTest(unittest.TestCase):
         blocking = {f["webhook"]: f["upgrade_path"] for f in webhooks["robot-host"]["blocking"]}
         self.assertEqual(blocking["policy-gate/roles.example.com"], ["CREATE roles in kube-system,kube-public"])
 
+    def test_system_crd_webhook_blocks_on_gke_1_35_and_stays_outage_below_1_35(self):
+        crd_gate = k8s_webhook(
+            "ValidatingWebhookConfiguration",
+            "seeded-crd-gate",
+            "crd-gate.seeded.invalid",
+            "Fail",
+            ("seeded-upgrade", "nonexistent-crd-gate"),
+            ["capacitybuffers"],
+        )
+        crd_gate["webhooks"][0]["rules"][0]["apiGroups"] = ["autoscaling.x-k8s.io"]
+        crd_gate["webhooks"][0]["rules"][0]["apiVersions"] = ["*"]
+        crd_gate["webhooks"][0]["rules"][0]["operations"] = ["CREATE", "UPDATE"]
+        crd_gate["webhooks"][0]["rules"][0]["scope"] = "Namespaced"
+        objects = {**self.objects, "seeded-a": self.objects["seeded-a"] + [crd_gate]}
+        # Default self.clusters has seeded-a on 1.35.1-gke.1000 (self.TARGET >= 1.35): graded blocking.
+        _, on135_text, on135_data = self._run(FakeReadinessCommands(self.clusters, {}, objects))
+        on135_a = next(m for m in on135_data["members"] if m["cluster"] == "seeded-a")["readiness"]
+        self.assertEqual([f["webhook"] for f in on135_a["webhooks"]["blocking"]], ["seeded-crd-gate/crd-gate.seeded.invalid"])
+        self.assertEqual(on135_a["status"], "blocked")
+        self.assertIn("or (on clusters running or upgrading to GKE >= 1.35) intercepting non-add-on system CRD writes", on135_text)
+        # Both master and target below 1.35: stays outage, not blocking.
+        below_clusters = {"p1": [cluster("seeded-a", "us-central1-a", "1.34.11-gke.1000", [("default-pool", "1.34.11-gke.1000")])]}
+        _, _, below_data = self._run(FakeReadinessCommands(below_clusters, {}, objects), "--target-version", "1.34.11-gke.1000")
+        below_a = next(m for m in below_data["members"] if m["cluster"] == "seeded-a")["readiness"]
+        self.assertEqual([f["webhook"] for f in below_a["webhooks"]["outage"]], ["seeded-crd-gate/crd-gate.seeded.invalid"])
+        self.assertEqual(below_a["webhooks"]["blocking"], [])
+
     def test_url_backend_is_counted_in_the_json_and_not_noted(self):
         url_hook = {"kind": "ValidatingWebhookConfiguration", "metadata": {"name": "warden"}, "webhooks": [{"name": "warden.example.com", "failurePolicy": "Fail", "rules": [{"apiGroups": [""], "operations": ["CREATE"], "resources": ["pods"]}], "clientConfig": {"url": "https://localhost:5443/validate"}}]}
         objects = {**self.objects, "seeded-a": self.objects["seeded-a"] + [url_hook]}
@@ -2308,7 +2356,7 @@ class ReadinessTest(unittest.TestCase):
         self.assertIn("retry with backoff", cells[risks])
         host_row = next(l for l in lines if l.startswith("| p1 | robot-host |") and "| blocked |" in l)
         self.assertNotIn("control plane is zonal", host_row)
-        self.assertIn(f"Readiness at 2026-09-14T15:00:00Z: 2 blocked, 1 ready, 0 unknown; {with_risks} with risks; a maintenance exclusion holds back GKE's automatic upgrades only, a drain-blocking PDB, a fail-closed webhook with an unreachable backend in the upgrade's path or able to refuse the control plane's bootstrap RBAC writes (ClusterRoles and ClusterRoleBindings; Roles and RoleBindings in kube-system and kube-public), skew or an other blocker any upgrade; a risk does not block.", text)
+        self.assertIn(f"Readiness at 2026-09-14T15:00:00Z: 2 blocked, 1 ready, 0 unknown; {with_risks} with risks; a maintenance exclusion holds back GKE's automatic upgrades only, a drain-blocking PDB, a fail-closed webhook with an unreachable backend in the upgrade's path, able to refuse the control plane's bootstrap RBAC writes (ClusterRoles and ClusterRoleBindings; Roles and RoleBindings in kube-system and kube-public), or (on clusters running or upgrading to GKE >= 1.35) intercepting non-add-on system CRD writes, skew or an other blocker any upgrade; a risk does not block.", text)
 
     def test_an_unknown_from_a_rule_that_cannot_block_stays_in_the_note(self):
         odd = cluster("odd", "everywhere", self.TARGET, [("p", self.TARGET)])
@@ -2840,3 +2888,223 @@ class ReadinessTest(unittest.TestCase):
             self.assertEqual(report.main(self._args("--at", self.AT)), report.EXIT_USAGE)
             self.assertEqual(report.main(self._args("--kubeconfig-dir", self.kubeconfig_dir)), report.EXIT_USAGE)
         self.assertEqual(fake.calls, [])
+
+    def test_diagnosis_insights_are_cached_per_location_and_attached_as_evidence(self):
+        two_clusters = {
+            "p1": [
+                cluster("c1", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c2", "us-central1", self.TARGET, [("default", self.TARGET)]),
+            ]
+        }
+        objects = {"c1": [], "c2": []}
+        insight_name = "projects/123/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/wh-1"
+        insights = {
+            ("p1", "us-central1"): [
+                {
+                    "name": insight_name,
+                    "insightSubtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE",
+                    "severity": "HIGH",
+                    "description": "Webhook service has no ready endpoints",
+                    "stateInfo": {"state": "ACTIVE"},
+                    "targetResources": ["//container.googleapis.com/projects/123/locations/us-central1/clusters/c1"],
+                    "content": {},
+                }
+            ]
+        }
+        fake = FakeReadinessCommands(two_clusters, {}, objects, diagnosis_insights_by_location=insights)
+        rc, _, written = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        diag_calls = [c for c in fake.calls if c[:4] == ["gcloud", "recommender", "insights", "list"]]
+        self.assertEqual(len(diag_calls), 1, "must cache DiagnosisInsight once per (project, location)")
+        by_cluster = {m["cluster"]: m["readiness"] for m in written["members"]}
+        self.assertEqual(by_cluster["c1"]["status"], readiness.READINESS_READY)
+        self.assertEqual(len(by_cluster["c1"]["diagnosis_insights"]), 1)
+        self.assertEqual(by_cluster["c1"]["diagnosis_insights"][0]["insight"], insight_name)
+        self.assertIn("diagnosis-insights:", by_cluster["c1"]["note"])
+        self.assertEqual(by_cluster["c2"]["diagnosis_insights"], [])
+
+    def test_diagnosis_insights_permission_denied_degrades_cleanly_without_exit_1(self):
+        two_locations = {
+            "p1": [
+                cluster("c1", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c2", "us-east1", self.TARGET, [("default", self.TARGET)]),
+            ]
+        }
+        fake = FakeReadinessCommands(
+            two_locations,
+            {},
+            {"c1": [], "c2": []},
+            diagnosis_insight_errors={"p1": "ERROR: PERMISSION_DENIED: recommender.containerDiagnosisInsights.list"},
+        )
+        rc, _, written = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        diag_calls = [c for c in fake.calls if c[:4] == ["gcloud", "recommender", "insights", "list"]]
+        self.assertEqual(len(diag_calls), 1, "project-level 403 must short-circuit subsequent locations")
+        self.assertEqual(written["errors"], [])
+        for member in written["members"]:
+            self.assertEqual(member["readiness"]["status"], readiness.READINESS_READY)
+            self.assertIn("roles/recommender.viewer", member["readiness"]["diagnosis_insights_limitation"])
+
+    def test_diagnosis_insights_api_disabled_degrades_without_limitation(self):
+        fake = FakeReadinessCommands(
+            self.clusters,
+            {},
+            self.objects,
+            diagnosis_insight_errors={"p1": "ERROR: SERVICE_DISABLED: Recommender API has not been used in project 123"},
+        )
+        rc, _, written = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        self.assertEqual(written["errors"], [])
+        self.assertIsNone(written["members"][0]["readiness"]["diagnosis_insights_limitation"])
+        self.assertIn("Recommender API is disabled", written["members"][0]["readiness"]["note"])
+
+    def test_skip_diagnosis_insights_flag_suppresses_recommender_call(self):
+        fake = FakeReadinessCommands(self.clusters, {}, self.objects)
+        rc, _, written = self._run(fake, report.SKIP_DIAGNOSIS_INSIGHTS_FLAG)
+        self.assertEqual(rc, report.EXIT_OK)
+        diag_calls = [c for c in fake.calls if c[:4] == ["gcloud", "recommender", "insights", "list"]]
+        self.assertEqual(diag_calls, [])
+        self.assertEqual(written["members"][0]["readiness"]["diagnosis_insights"], [])
+
+    def test_diagnosis_insights_partial_location_denied_preserves_cache_and_queries_remaining(self):
+        insight_central = "projects/123/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/ins-central"
+        insight_west = "projects/123/locations/us-west1/insightTypes/google.container.DiagnosisInsight/insights/ins-west"
+        clusters = {
+            "p1": [
+                cluster("c1", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c2", "us-east1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c3", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c4", "us-west1", self.TARGET, [("default", self.TARGET)]),
+            ]
+        }
+        objects = {name: [] for name in ("c1", "c2", "c3", "c4")}
+        insights = {
+            ("p1", "us-central1"): [
+                {
+                    "name": insight_central,
+                    "insightSubtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE",
+                    "stateInfo": {"state": "ACTIVE"},
+                    "targetResources": [
+                        "//container.googleapis.com/projects/123/locations/us-central1/clusters/c1",
+                        "//container.googleapis.com/projects/123/locations/us-central1/clusters/c3",
+                    ],
+                    "content": {},
+                }
+            ],
+            ("p1", "us-west1"): [
+                {
+                    "name": insight_west,
+                    "insightSubtype": "K8S_API_DEPRECATION",
+                    "stateInfo": {"state": "ACTIVE"},
+                    "targetResources": ["//container.googleapis.com/projects/123/locations/us-west1/clusters/c4"],
+                    "content": {},
+                }
+            ],
+        }
+        fake = FakeReadinessCommands(
+            clusters,
+            {},
+            objects,
+            diagnosis_insights_by_location=insights,
+            diagnosis_insight_errors={("p1", "us-east1"): "ERROR: PERMISSION_DENIED: location restricted"},
+        )
+        rc, _, written = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        diag_locs = [
+            arg.split("=", 1)[1]
+            for c in fake.calls
+            if c[:4] == ["gcloud", "recommender", "insights", "list"]
+            for arg in c
+            if arg.startswith("--location=")
+        ]
+        self.assertEqual(diag_locs, ["us-central1", "us-east1", "us-west1"])
+        by_cluster = {m["cluster"]: m["readiness"] for m in written["members"]}
+        self.assertEqual(by_cluster["c1"]["diagnosis_insights"][0]["insight"], insight_central)
+        self.assertIsNone(by_cluster["c1"]["diagnosis_insights_limitation"])
+        self.assertEqual(by_cluster["c2"]["diagnosis_insights"], [])
+        self.assertIn("roles/recommender.viewer", by_cluster["c2"]["diagnosis_insights_limitation"])
+        self.assertEqual(by_cluster["c3"]["diagnosis_insights"][0]["insight"], insight_central)
+        self.assertIsNone(by_cluster["c3"]["diagnosis_insights_limitation"])
+        self.assertEqual(by_cluster["c4"]["diagnosis_insights"][0]["insight"], insight_west)
+        self.assertIsNone(by_cluster["c4"]["diagnosis_insights_limitation"])
+
+    def test_diagnosis_insights_later_service_disabled_preserves_cached_location_and_blocks_new(self):
+        insight_central = "projects/123/locations/us-central1/insightTypes/google.container.DiagnosisInsight/insights/ins-central"
+        clusters = {
+            "p1": [
+                cluster("c1", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c2", "us-east1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c3", "us-central1", self.TARGET, [("default", self.TARGET)]),
+                cluster("c4", "us-west1", self.TARGET, [("default", self.TARGET)]),
+            ]
+        }
+        objects = {name: [] for name in ("c1", "c2", "c3", "c4")}
+        insights = {
+            ("p1", "us-central1"): [
+                {
+                    "name": insight_central,
+                    "insightSubtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE",
+                    "stateInfo": {"state": "ACTIVE"},
+                    "targetResources": [
+                        "//container.googleapis.com/projects/123/locations/us-central1/clusters/c1",
+                        "//container.googleapis.com/projects/123/locations/us-central1/clusters/c3",
+                    ],
+                    "content": {},
+                }
+            ],
+        }
+        fake = FakeReadinessCommands(
+            clusters,
+            {},
+            objects,
+            diagnosis_insights_by_location=insights,
+            diagnosis_insight_errors={("p1", "us-east1"): "ERROR: SERVICE_DISABLED: Recommender API has not been used"},
+        )
+        rc, _, written = self._run(fake)
+        self.assertEqual(rc, report.EXIT_OK)
+        diag_locs = [
+            arg.split("=", 1)[1]
+            for c in fake.calls
+            if c[:4] == ["gcloud", "recommender", "insights", "list"]
+            for arg in c
+            if arg.startswith("--location=")
+        ]
+        self.assertEqual(diag_locs, ["us-central1", "us-east1"])
+        by_cluster = {m["cluster"]: m["readiness"] for m in written["members"]}
+        self.assertEqual(by_cluster["c1"]["diagnosis_insights"][0]["insight"], insight_central)
+        self.assertEqual(by_cluster["c3"]["diagnosis_insights"][0]["insight"], insight_central)
+        self.assertIn("Recommender API is disabled", by_cluster["c2"]["note"])
+        self.assertIn("Recommender API is disabled", by_cluster["c4"]["note"])
+
+    def test_multi_pool_topology_audit_grades_25_specialized_node_pools_and_renders_table(self):
+        v134 = "1.34.13-gke.1051000"
+        v135 = "1.35.8-gke.1796000"
+        v132 = "1.32.1-gke.1000"
+        pool_specs = [(f"pool-{i:02d}", v134) for i in range(1, 26)]
+        rec = cluster("seeded-c", "us-central1", v134, pool_specs)
+        # Pool 01: untainted ComputeClass pool; Pool 02: tainted ComputeClass pool; Pool 03: skew-blocked pool.
+        rec["nodePools"][0]["config"] = {"labels": {"cloud.google.com/compute-class": "general-ccc"}}
+        rec["nodePools"][1]["config"] = {
+            "labels": {"cloud.google.com/compute-class": "reserved-ccc"},
+            "taints": [{"key": "cloud.google.com/compute-class", "value": "reserved-ccc", "effect": "NO_SCHEDULE"}],
+        }
+        rec["nodePools"][2]["version"] = v132
+        fake = FakeReadinessCommands(
+            {"p1": [rec]},
+            {"us-central1": {"channels": [{"channel": "REGULAR", "defaultVersion": v135, "validVersions": [v134, v135, v132]}]}},
+            {"seeded-c": []},
+        )
+        rc, text, written = self._run(fake, "--target-version", v135)
+        self.assertEqual(rc, report.EXIT_OK)
+        node_pools = written["members"][0]["readiness"]["node_pools"]
+        self.assertEqual(len(node_pools), 25)
+        by_pool = {p["name"]: p for p in node_pools}
+        self.assertEqual(by_pool["pool-01"]["status"], readiness.READINESS_READY)
+        self.assertEqual([ri["rule"] for ri in by_pool["pool-01"]["risks"]], ["compute-class-pool-taint"])
+        self.assertEqual(by_pool["pool-02"]["status"], readiness.READINESS_READY)
+        self.assertEqual(by_pool["pool-02"]["risks"], [])
+        self.assertEqual(by_pool["pool-03"]["status"], readiness.READINESS_BLOCKED)
+        self.assertEqual(by_pool["pool-03"]["skew"]["verdict"], readiness.SKEW_BLOCKS)
+        self.assertIn(report.NODE_POOL_READINESS_HEADING, text)
+        self.assertIn("| p1 | seeded-c | us-central1 | pool-01 |", text)
+        self.assertIn("compute-class-pool-taint: pool pool-01 carries label cloud.google.com/compute-class=general-ccc", text)

@@ -50,16 +50,16 @@ console off and Hindsight off. The default column is declared. The fleet column 
 CPU is in vCPU, memory in GiB, and each cell reads requests then limits. A test derives the
 declared column from the two files and fails when the page falls behind them.
 
-| Workload                                                     | Pods | Runtime                                                                | Default (declared)                  | Fleet (modeled)                                | Ephemeral (declared)     | Persistent                                               |
-| ------------------------------------------------------------ | ---- | ---------------------------------------------------------------------- | ----------------------------------- | ---------------------------------------------- | ------------------------ | -------------------------------------------------------- |
-| Credential proxy (Envoy and the broker)                      | 1    | standard                                                               | 0.5 / 1 then 2 / 2                  | 4 / 8 then 8 / 8                               | 8 GiB, request and limit | none                                                     |
-| Gateway pod: agent, dashboard, log sidecar, `agent-api-auth` | 1    | gVisor under the installer default `runtimeClassName`                  | 1.506 / 5 then 5.5 / 12.25          | 1.9 / 8.6 then 5.5 / 18.25                     | 3 GiB (the two sidecars) | data claim 50 GiB default, 100 GiB fleet; 4 GiB metadata |
-| Shell sandbox `<name>-shell-0`                               | 1    | node default; its own `shellSandbox.runtimeClassName` opts into gVisor | 0.2 / 0.5 then 2 / 2                | unchanged; its own `resources` field raises it | none declared            | data claim follows the gateway's; 4 GiB for `sshd`       |
-| Kubernetes API proxy                                         | 2    | standard                                                               | 0.1 / 0.5 then 1 / 1, each          | unchanged                                      | none declared            | none                                                     |
-| Operator                                                     | 1    | standard                                                               | 0.1 / 0.25 then 0.5 / 0.5           | 0.25 / 1 then 0.5 / 1                          | none declared            | none                                                     |
-| LiteLLM                                                      | 2    | standard                                                               | 0.1 / 2 then 0.5 / 3, each          | unchanged                                      | 1.25 GiB each            | none                                                     |
-| GitHub token minter                                          | 2    | standard                                                               | 0.05 / 0.0625 then 0.5 / 0.25, each | unchanged                                      | none declared            | none                                                     |
-| **Total**                                                    | 10   |                                                                        | **2.806 / 11.875 then 14 / 25.25**  | **6.8 / 23.25 then 20 / 37.75**                | **13.5 GiB**             | **228 GiB default, 328 GiB fleet**                       |
+| Workload                                                     | Pods | Runtime                                                                 | Default (declared)                  | Fleet (modeled)                                | Ephemeral (declared)     | Persistent                                               |
+| ------------------------------------------------------------ | ---- | ----------------------------------------------------------------------- | ----------------------------------- | ---------------------------------------------- | ------------------------ | -------------------------------------------------------- |
+| Credential proxy (Envoy and the broker)                      | 1    | standard                                                                | 0.5 / 1 then 2 / 2                  | 4 / 8 then 8 / 8                               | 8 GiB, request and limit | none                                                     |
+| Gateway pod: agent, dashboard, log sidecar, `agent-api-auth` | 1    | standard (separate `availability.runtimeClassName` is unset by default) | 1.506 / 5 then 5.5 / 12.25          | 1.9 / 8.6 then 5.5 / 18.25                     | 3 GiB (the two sidecars) | data claim 50 GiB default, 100 GiB fleet; 4 GiB metadata |
+| Shell sandbox `<name>-shell-0`                               | 1    | gVisor under the default `shellSandbox.runtimeClassName`                | 0.2 / 0.5 then 2 / 2                | unchanged; its own `resources` field raises it | none declared            | data claim follows the gateway's; 4 GiB for `sshd`       |
+| Kubernetes API proxy                                         | 2    | standard                                                                | 0.1 / 0.5 then 1 / 1, each          | unchanged                                      | none declared            | none                                                     |
+| Operator                                                     | 1    | standard                                                                | 0.1 / 0.25 then 0.5 / 0.5           | 0.25 / 1 then 0.5 / 1                          | none declared            | none                                                     |
+| LiteLLM                                                      | 2    | standard                                                                | 0.1 / 2 then 0.5 / 3, each          | unchanged                                      | 1.25 GiB each            | none                                                     |
+| GitHub token minter                                          | 2    | standard                                                                | 0.05 / 0.0625 then 0.5 / 0.25, each | unchanged                                      | none declared            | none                                                     |
+| **Total**                                                    | 10   |                                                                         | **2.806 / 11.875 then 14 / 25.25**  | **6.8 / 23.25 then 20 / 37.75**                | **13.5 GiB**             | **228 GiB default, 328 GiB fleet**                       |
 
 On GKE Autopilot the operator renders the credential proxy's requests at 2 vCPU and 2 GiB
 instead of 0.5 and 1, because Autopilot without bursting clamps a container's limits to its
@@ -84,10 +84,11 @@ where the validating webhook is enabled or flagged `Degraded`.
 
 The shell sandbox's 2 vCPU and 2 GiB limits are the operator's defaults.
 [`shellSandbox.resources`](/kube-agents/operator/platformagent-crd/#shellsandbox) raises them one
-key at a time. The sandbox runs on the node's default runtime unless
-[`spec.harness.experimental.shellSandbox.runtimeClassName`](/kube-agents/operator/platformagent-crd/#shellsandbox)
-names `gvisor`; the gateway pod's class is the separate `availability.runtimeClassName`, which
-the installer sets.
+key at a time. The shell sandbox, `AgentProfile` workers, and A2A session pods run under `gvisor`
+by default via
+[`spec.harness.experimental.shellSandbox.runtimeClassName`](/kube-agents/operator/platformagent-crd/#shellsandbox);
+the gateway pod stays on the standard runtime unless its separate `availability.runtimeClassName`
+is set.
 
 `maxInProgress` counts kanban workers, not the memory of one command. A single
 `kubectl get … -A -o json` of a cluster of 100,000 Pods holds about 14 GiB.
@@ -103,8 +104,8 @@ Many small commands are bounded by the kubectl admission instead. Its limits com
 sandbox's memory limit: at the default 2 GiB, 13 kubectl reads run at once and 13 more may wait
 (fewer under gVisor). A read that finds both full fails at once with a `capacity:` reason.
 
-The shell's kubectl admission, and the credential broker's for the kubectl it runs for profile workers, refuses such a read before it starts, with a reason that names a
-narrower read, when its measured cost does not fit. Costs are measured per fleet size: on a fleet
+The shell's kubectl admission, and the credential broker's for the kubectl it runs for unrouted profile workers, refuses such a read before it starts, with a reason that names a
+narrower read, when its measured cost does not fit. A profile worker routed through `<name>-kube-proxy` runs the same admission in its own pod, at the default tier. Costs are measured per fleet size: on a fleet
 whose clusters hold tens of thousands of Pods, set `KUBEAGENTS_KUBECTL_COST_TIER=fleet` in
 the chart value `platformAgent.deployment.env`; [Applying it](#applying-it) shows the `install.env` line that carries such an entry. A hand edit of the CR's [`spec.deployment.env`](/kube-agents/operator/platformagent-crd/#specdeployment) can be lost at the next chart apply.
 
@@ -112,13 +113,26 @@ The tier applies to every cluster the install reads, so on a fleet that mixes la
 
 The operator passes the tier to the shell sandbox and, under the session cluster view, to the
 session Pods the A2A gateway starts. On the `default` tier at the default session memory limit
-(2 GiB), their kubectl runs with no admission. On the `fleet` tier at that limit, a session Pod
-runs the admission against its own memory limit. It refuses a cluster-wide list that the fleet
-figures charge above what one read may take there, such as `kubectl get pods -A`, whatever the
-cluster's real size, as the shell does. Raise the session Pods' limit with
-[`harness.tuning.sessionResources.limits.memory`](/kube-agents/operator/platformagent-fields/#spec),
-or read per namespace or with a selector. A session Pod never refuses a read for being busy; it
-waits, then runs.
+(2 GiB), their kubectl skips the admission, except under gVisor. On the `fleet` tier, a session Pod runs the
+admission against its own memory limit, and that limit defaults to 6 GiB rather than 2 GiB (the
+request stays 320 MiB).
+
+At 6 GiB a session Pod admits every cluster-wide list the fleet figures charge,
+`kubectl get pods -A` included, except the full-object Pod lists (`kubectl get pods -A -o json`,
+about 14 GiB). The shell and the credential broker refuse those on the `fleet` tier too, whatever
+the cluster's real size: read them per namespace or with a selector. A session Pod never refuses
+a read for being busy; it waits, then runs.
+
+[`harness.tuning.sessionResources`](/kube-agents/operator/platformagent-fields/#spec) still
+overrides the limit. The default follows the tier alone, with or without the session cluster
+view, and the quota preflight counts 6 GiB of limits for each session Pod at the cap, on Autopilot
+too. On GKE Autopilot without Pod bursting, a Pod's limit follows its request, so the 6 GiB limit
+takes effect there only with `sessionResources.requests.memory: 6Gi`, which Autopilot bills for
+every session Pod. Where Pod bursting is on, the 6 GiB limit applies as it does on Standard. The operator never raises the request itself. A `LimitRange` whose memory
+`maxLimitRequestRatio` is below 19.2 (6 GiB over 320 MiB) refuses fleet-tier session Pods; set
+`sessionResources` to fit it.
+
+The cost and upgrade-readiness audit collectors also run read-only `gcloud recommender` queries (`recommendations list` and `insights list`, requiring `roles/recommender.viewer` and `recommender.googleapis.com`). The cost collector caches `recommendations list` once per `(project, location, recommender)`, and the upgrade-readiness collector and standalone readiness report cache `insights list` once per `(project, location)` for the run. Both short-circuit a project on permission denial or a disabled API, so large multi-cluster projects do not multiply Recommender API traffic.
 
 Two more stacks add to the total:
 
@@ -198,10 +212,10 @@ allocatable capacity. It rolls back a `Pending` surge pod past two minutes with 
 request (`e2-standard-8` or larger) before load or count reaches `fleet` (`medium`'s 1 vCPU request fits an `e2-standard-4`). A `LimitRange` whose `max`, per container or per pod, is below a row's figure holds
 the tier at the row it admits, and the CR's `SizingCappedByQuota` condition names it.
 
-| Pool             | Shape (modeled)                                                                                                                                         | Carries                                                               |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| Default          | 3 × `n2-standard-8` (or `c3-standard-8`), 200 GB `pd-balanced` boot disk, autoscale 2 to 4                                                              | proxy, operator, LiteLLM, minter, the A2A stack                       |
-| gVisor (sandbox) | 1 × `n2-standard-4` from the profile, 150 GB boot disk, autoscale 1 to 2; the A2A gateway pod needs `n2-standard-8`, so set `gvisor_machine_type` to it | gateway pod; the shell sandbox once its own `runtimeClassName` is set |
+| Pool             | Shape (modeled)                                                                            | Carries                                                              |
+| ---------------- | ------------------------------------------------------------------------------------------ | -------------------------------------------------------------------- |
+| Default          | 3 × `n2-standard-8` (or `c3-standard-8`), 200 GB `pd-balanced` boot disk, autoscale 2 to 4 | gateway pod, proxy, operator, LiteLLM, minter, the A2A control plane |
+| gVisor (sandbox) | 1 × `n2-standard-4` from the profile, 150 GB boot disk, autoscale 1 to 2                   | shell sandbox, `AgentProfile` workers, and A2A session pods          |
 
 Create the gVisor pool with `--sandbox type=gvisor`, so it carries the taint only the sandboxed
 pods tolerate. The boot disk sizes are modeled: the measured fleet's evictions were disk

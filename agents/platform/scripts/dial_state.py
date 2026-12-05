@@ -37,11 +37,14 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -88,8 +91,17 @@ SWITCH_SCRIPT = "/opt/defaults/scripts/automerge_switch.py"
 SWITCH_TIMEOUT_SECONDS = 300
 CHECK_TIMEOUT_SECONDS = 20
 CHECK_EVERY_SECONDS = 60
+BLOCKER_CHECK_TIMEOUT_SECONDS = 60
+BLOCKER_CHECK_EVERY_SECONDS = 3600
+MERGE_BLOCKER_KEY = "merge_blocker"
+SWITCH_MERGE_BLOCKER_KEY = "mergeBlocker"
 BROKER_PATH = "/v1/dial"
+TRACK_RECORD_BROKER_PATH = "/v1/track-record"
 BROKER_TIMEOUT_SECONDS = 5
+POST_MERGE_SWITCH = "POST_MERGE_CHECK"
+SESSION_KV_DB_ENV = "SESSION_KV_DB_PATH"
+SESSION_KV_DB_DEFAULT = "/var/lib/kube-agents/session/session_kv.db"
+DB_READ_TIMEOUT_SECONDS = 5.0
 
 OFF = "The autonomy dial is off on this install."
 NOT_ADMIN = "Only an install admin can change this."
@@ -117,6 +129,8 @@ _busy_lock = threading.Lock()
 _last_checked: dict[str, float] = {}
 _check_lock = threading.Lock()
 _checking = False
+_last_blocker_checked: dict[str, float] = {}
+_blocker_checking = False
 _reporter_started = False
 REPORT_EVERY_SECONDS = 60
 
@@ -304,9 +318,12 @@ def adopt_step_downs(session_db: Any, state: dict) -> dict:
             # A closed rules pull request puts the kind back on as of this fix, so the same step-down
             # is not taken up again; only a later one is.
             merged = math.ceil(down["merged_at"].timestamp())
+            before: dict[str, Any] = {"on": True, "state": STATE_ON, "set_at": merged}
+            if isinstance(entry.get(MERGE_BLOCKER_KEY), str) and entry[MERGE_BLOCKER_KEY]:
+                before[MERGE_BLOCKER_KEY] = entry[MERGE_BLOCKER_KEY]
             repos[key] = {"on": False, "state": SWITCH_PROPOSED, "url": entry.get("url"), "pr": down["pr"],
                           "number": down["number"], "stepped_down": down["fix"], "set_at": merged,
-                          "before": {"on": True, "state": STATE_ON, "set_at": merged}}
+                          "before": before}
 
     try:
         _write(change)
@@ -350,7 +367,8 @@ def snapshot_section(session_db: Any, now: datetime | None = None, repos: list[s
             if not key:
                 continue
             earned = counts.get((key, kind, environment), {})
-            switch, pending = _repo_state(recorded.get(key, {}))
+            entry = recorded.get(key, {})
+            switch, pending = _repo_state(entry)
             row = {
                 "repo": _display(url),
                 "repo_key": key,
@@ -363,12 +381,18 @@ def snapshot_section(session_db: Any, now: datetime | None = None, repos: list[s
             }
             if pending is not None:
                 row["pending_pr"] = pending
-            note = recorded.get(key, {}).get("note") or _step_down_note(recorded.get(key, {}), switch)
+            blocker = entry.get(MERGE_BLOCKER_KEY) if switch in (STATE_PENDING, STATE_ON) else ""
+            if isinstance(blocker, str) and blocker:
+                row[MERGE_BLOCKER_KEY] = blocker
+            else:
+                blocker = ""
+            note = entry.get("note") or _step_down_note(entry, switch) or blocker
             if isinstance(note, str) and note:
                 row["note"] = note
             rows.append(row)
         kinds.append({"kind": kind, "title": title, "environment": environment, "repos": rows})
     refresh_pending_async(state)
+    refresh_blockers_async(state)
     return {
         "enabled": True,
         "level": state["level"],
@@ -478,6 +502,79 @@ def _refresh_then_clear(due: list[tuple[str, str, dict]]) -> None:
             _checking = False
 
 
+def refresh_blockers_async(state: dict) -> None:
+    """Re-check unattended merge blockers off the request's thread for repos with auto-merge on."""
+    active: dict[str, str] = {}
+    for repos in state["kinds"].values():
+        for key, entry in repos.items():
+            if _repo_state(entry)[0] == STATE_ON and entry.get("url"):
+                active.setdefault(key, str(entry["url"]))
+    if not active:
+        return
+    now = time.monotonic()
+    global _blocker_checking
+    with _check_lock:
+        if _blocker_checking:
+            return
+        due = [
+            (key, url)
+            for key, url in active.items()
+            if now - _last_blocker_checked.get(key, -BLOCKER_CHECK_EVERY_SECONDS) >= BLOCKER_CHECK_EVERY_SECONDS
+        ]
+        if not due:
+            return
+        for key, _url in due:
+            _last_blocker_checked[key] = now
+        _blocker_checking = True
+    try:
+        _spawn(_refresh_blockers_then_clear, due)
+    except BaseException:
+        with _check_lock:
+            _blocker_checking = False
+        raise
+
+
+def _refresh_blockers_then_clear(due: list[tuple[str, str]]) -> None:
+    global _blocker_checking
+    try:
+        refresh_blockers(due)
+    finally:
+        with _check_lock:
+            _blocker_checking = False
+
+
+def refresh_blockers(due: list[tuple[str, str]]) -> None:
+    """Run `--check-blockers` for each active repository and update its recorded blocker note."""
+    for key, url in due:
+        argv = ["python3", SWITCH_SCRIPT, "--check-blockers", "--repo", url]
+        try:
+            results = _switch_results(run_switch(argv, BLOCKER_CHECK_TIMEOUT_SECONDS))
+        except Exception as exc:  # noqa: BLE001 — keep previous state; retried on next window
+            logger.warning("dial: could not check merge blockers in %s: %s", key, exc)
+            continue
+        answer = next((r for r in results if clean_merges.repo_key(r.get("repo")) == key), results[0] if results else None)
+        if not isinstance(answer, dict) or answer.get("reason") or SWITCH_MERGE_BLOCKER_KEY not in answer:
+            continue
+        blocker = str(answer.get(SWITCH_MERGE_BLOCKER_KEY) or "")
+
+        def update(state: dict, key: str = key, blocker: str = blocker) -> None:
+            for repos in (state.get("kinds") or {}).values():
+                if not isinstance(repos, dict):
+                    continue
+                current = repos.get(key)
+                if not isinstance(current, dict) or _repo_state(current)[0] != STATE_ON:
+                    continue
+                if blocker:
+                    current[MERGE_BLOCKER_KEY] = blocker
+                else:
+                    current.pop(MERGE_BLOCKER_KEY, None)
+
+        try:
+            _write(update)
+        except (UnreadableRecord, OSError) as exc:
+            logger.warning("dial: not recording merge blocker refresh for %s: %s", key, exc)
+
+
 def _spawn(target: Callable[..., None], *args: Any) -> None:
     """Run ``target`` off the request's thread (the tests run it in place)."""
     threading.Thread(target=target, args=args, name="dial-work", daemon=True).start()
@@ -493,13 +590,61 @@ def report_recorded() -> bool:
     return report_level(raw.get("level") if raw.get("level") in LEVELS else DEFAULT_LEVEL)
 
 
+def report_track_record(db_path: str | None = None, now: datetime | None = None) -> bool:
+    """Push per-(repo, kind) clean-merge and revert counts to the credential broker. Never raises.
+
+    Skips reporting when ``KUBEAGENTS_POST_MERGE_CHECK`` is ``off`` so installs
+    that do not record post-merge outcomes do not falsely stamp zero prior merges.
+    """
+    if kubeagents_switches.switch(POST_MERGE_SWITCH) == kubeagents_switches.OFF:
+        return False
+    base, token_file = broker_url(), os.environ.get("CREDENTIAL_PROXY_TOKEN_FILE", "").strip()
+    if not base or not token_file:
+        return False
+    path = (db_path or os.environ.get(SESSION_KV_DB_ENV, "")).strip() or SESSION_KV_DB_DEFAULT
+    if not os.path.isfile(path):
+        return False
+    try:
+        uri = f"file:{urllib.parse.quote(path, safe='/')}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=DB_READ_TIMEOUT_SECONDS)) as conn:
+            summary = clean_merges.repo_kind_summary(
+                clean_merges.read_rows(conn), now or datetime.now(timezone.utc)
+            )
+    except (sqlite3.Error, clean_merges.SchemaIncomplete, OSError) as exc:
+        logger.warning("dial: could not read post-merge track record from %s: %s", path, exc)
+        return False
+    counts = [
+        {
+            "repo_key": key,
+            "kind": kind,
+            "clean": vals["clean"],
+            "reverted": vals["reverted"],
+            "total": vals["total"],
+        }
+        for (key, kind), vals in sorted(summary.items())
+    ]
+    try:
+        token = Path(token_file).read_text(encoding="utf-8").strip()
+        request = urllib.request.Request(
+            base + TRACK_RECORD_BROKER_PATH,
+            data=json.dumps({"counts": counts}).encode(),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with _BROKER_OPENER.open(request, timeout=BROKER_TIMEOUT_SECONDS) as response:
+            answer = json.loads(response.read() or b"{}")
+    except Exception as exc:  # noqa: BLE001 — reported again on the next minute
+        logger.warning("dial: could not report track record to the broker: %s", exc)
+        return False
+    return isinstance(answer, dict) and answer.get("entries") == len(counts)
+
+
 def start_reporter() -> None:
-    """Report the level every minute while the switch is on, once per process.
+    """Report the dial level and post-merge track record every minute, once per process.
 
     The broker treats an install that has not reported as Explain, and loses
-    what it heard when its pod restarts; this keeps it on the dial's level.
-    The thread starts whatever the switch says and reads it each minute, so
-    turning the dial on later needs no restart.
+    what it heard when its pod restarts; this keeps it on the dial's level and
+    keeps its per-kind track record fresh for fix PR bodies.
     """
     global _reporter_started
     with _check_lock:
@@ -511,6 +656,7 @@ def start_reporter() -> None:
         while True:
             if enabled():
                 report_recorded()
+            report_track_record()
             time.sleep(REPORT_EVERY_SECONDS)
 
     threading.Thread(target=loop, name="dial-report", daemon=True).start()
@@ -539,7 +685,10 @@ def refresh_pending(due: list[tuple[str, str, dict]]) -> None:
                 return
             wanted_on = current.get("on") is True
             if merged:
-                repos[key] = {**current, "state": STATE_ON if wanted_on else STATE_OFF}
+                settled = {**current, "state": STATE_ON if wanted_on else STATE_OFF}
+                if not wanted_on:
+                    settled.pop(MERGE_BLOCKER_KEY, None)
+                repos[key] = settled
             else:
                 before = current.get("before") if isinstance(current.get("before"), dict) else {"on": not wanted_on}
                 was_on = before.get("on") is True and before.get("state", STATE_ON) == STATE_ON
@@ -547,6 +696,8 @@ def refresh_pending(due: list[tuple[str, str, dict]]) -> None:
                 # The request's time travels back with it, so a later step-down still counts against it.
                 if was_on and type(before.get("set_at")) is int:
                     repos[key]["set_at"] = before["set_at"]
+                if was_on and isinstance(before.get(MERGE_BLOCKER_KEY), str) and before[MERGE_BLOCKER_KEY]:
+                    repos[key][MERGE_BLOCKER_KEY] = before[MERGE_BLOCKER_KEY]
 
         try:
             _write(settle)
@@ -664,7 +815,9 @@ def _run_switch(action: str, user: str, kind: str, environment: str, key: str, u
             return
         before = previous.get("before") if pending and isinstance(previous.get("before"), dict) else {
             "on": previous.get("on") is True, "state": previous.get("state") or STATE_OFF,
-            **({"set_at": previous["set_at"]} if type(previous.get("set_at")) is int else {})}
+            **({"set_at": previous["set_at"]} if type(previous.get("set_at")) is int else {}),
+            **({MERGE_BLOCKER_KEY: previous[MERGE_BLOCKER_KEY]}
+               if isinstance(previous.get(MERGE_BLOCKER_KEY), str) and previous[MERGE_BLOCKER_KEY] else {})}
         entry = {
             "on": turning_on,
             "state": outcome,
@@ -674,6 +827,9 @@ def _run_switch(action: str, user: str, kind: str, environment: str, key: str, u
             "before": before,
             **{k: result[k] for k in ("pr", "number", "reason") if k in result},
         }
+        blocker = result.get(SWITCH_MERGE_BLOCKER_KEY)
+        if turning_on and isinstance(blocker, str) and blocker:
+            entry[MERGE_BLOCKER_KEY] = blocker
         try:
             write_repo(kind, key, entry)
         except (UnreadableRecord, OSError) as exc:

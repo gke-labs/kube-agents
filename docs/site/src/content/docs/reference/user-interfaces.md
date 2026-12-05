@@ -11,7 +11,7 @@ Chat is the primary way to talk to kube-agents ([ChatOps](/kube-agents/concepts/
 
 | Surface                               | Where it runs                                                        | Port   | Default                                                        | How you reach it                                                                                              |
 | ------------------------------------- | -------------------------------------------------------------------- | ------ | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| [A2A console](#a2a-console)           | The `<name>-a2a-console` pod, part of the A2A stack                  | `8080` | On, on every install                                           | `kubectl -n kubeagents-system port-forward svc/<name>-a2a-console 8080:8080`, then `http://localhost:8080`    |
+| [A2A console](#a2a-console)           | The `<name>-a2a-console` pod, part of the A2A stack                  | `8080` | On, unless the install enforces no NetworkPolicy               | `kubectl -n kubeagents-system port-forward svc/<name>-a2a-console 8080:8080`, then `http://localhost:8080`    |
 | [Web console](#web-console)           | The chart's `<release>-web-console` pod                              | `8080` | Off; `install.sh --enable-web-console` or `webConsole.enabled` | `kubectl -n kubeagents-system port-forward svc/<release>-web-console 8080:8080`, then `http://localhost:8080` |
 | [Hermes dashboard](#hermes-dashboard) | The `platform-agent-dashboard` container of the `<name>-gateway` pod | `9119` | Off in `install.sh`; `--enable-hermes-dashboard` turns it on   | `./scripts/hermes-dashboard-tunnel.py`, then `http://127.0.0.1:9119`                                          |
 | [Admin console](#admin-console)       | Your workstation, from a repository checkout                         | `8501` | Not deployed; started by hand                                  | `./scripts/admin_portal.sh`, then `http://127.0.0.1:8501`                                                     |
@@ -20,7 +20,9 @@ Chat is the primary way to talk to kube-agents ([ChatOps](/kube-agents/concepts/
 
 ## A2A console
 
-The A2A console is a status page over the install's message bus with a chat pane under it. It is served by the `<name>-a2a-console` pod, which the operator renders on every install beside the bus, the auth callout, the verifier and the A2A gateway ([Architecture](/kube-agents/overview/architecture/#deployment-topology)).
+The A2A console is a status page over the install's message bus with a chat pane under it. It is served by the `<name>-a2a-console` pod, which the operator renders beside the bus, the auth callout, the verifier and the A2A gateway ([Architecture](/kube-agents/overview/architecture/#deployment-topology)).
+
+The A2A console requires NetworkPolicy enforcement: on an install whose `PlatformAgent` carries `kubeagents.x-k8s.io/network-policy-enforcement: absent-accepted`, the operator runs no console pod and reports the `A2AConsole` condition ([Installing without NetworkPolicy enforcement](/kube-agents/install/prerequisites/#installing-without-networkpolicy-enforcement)).
 
 The page shows what the bus knows: sessions and their liveness, recent tasks and why they failed, conversations by chat backend, the standing topics, stream capacity and protocol anomalies. The chat pane talks to the A2A gateway through its console door, the same way a Google Chat or Slack message does, `/session` and `/feedback` included ([Conversations through the A2A gateway](/kube-agents/concepts/chatops/#conversations-through-the-a2a-gateway)). A message typed there reaches the Planning Agent, which answers or files kanban cards as it does for any chat message.
 
@@ -43,7 +45,7 @@ The web console is a browser chat page for installs with no chat platform: an ev
 
 The Hermes dashboard is the runtime's own debugging view of the gateway pod: the `default` profile's sessions and the shared kanban board. It runs as the `platform-agent-dashboard` container in the `<name>-gateway` pod when `spec.harness.hermes.dashboardEnabled` is true. The CRD's default is on, but `install.sh` records it off unless you pass `--enable-hermes-dashboard`.
 
-The dashboard binds loopback inside the pod, and on a stock install the agent pod runs under GKE Sandbox (gVisor), where `kubectl port-forward` cannot see a loopback listener. So the way in is the relay over `kubectl exec` in the table, which finds the gateway pod by label and prints the URL; on a node pool without the sandbox, `kubectl port-forward svc/<name> 9119:9119` works too. [`PlatformAgent` CRD → `spec.harness`](/kube-agents/operator/platformagent-crd/#specharness) is canonical for the field, the access path and why the listener stays on loopback.
+The dashboard binds loopback inside the pod. On a default install, the gateway pod runs on the standard runtime and `kubectl port-forward svc/<name> 9119:9119` works directly. If you opt the gateway pod into GKE Sandbox (gVisor) via `availability.runtimeClassName`, `kubectl port-forward` cannot see loopback listeners, so use the `kubectl exec` relay in the table instead. [`PlatformAgent` CRD → `spec.harness`](/kube-agents/operator/platformagent-crd/#specharness) is canonical for the field, the access path and why the listener stays on loopback.
 
 ## Admin console
 

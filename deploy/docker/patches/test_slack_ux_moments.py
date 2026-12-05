@@ -439,6 +439,39 @@ class PrEventTest(unittest.TestCase):
         adapter.fail = False
         self.assertTrue(_run(runtime.pr_opened(adapter, SUB, f"Opened {self.EVENT['url']}")))
 
+    def test_a_merged_pr_event_says_it_auto_merged_on_slack_and_chat_notify(self):
+        merged_event = {**self.EVENT, "state": "merged"}
+        adapter = _Adapter()
+        self.assertTrue(_run(runtime.pr_event(adapter, SUB, merged_event, self.NOTE)))
+        self.assertIn("I opened PR #99 in fleet-config and it auto-merged.", adapter.posts[0]["text"])
+        self.assertNotIn("yours to review", adapter.posts[0]["text"])
+        self.assertEqual(
+            adapter.posts[0]["blocks"][0]["text"]["text"],
+            "*I opened PR #99 in fleet-config and it auto-merged.*",
+        )
+
+        runtime._announced.clear()
+        sent = []
+
+        class StandIn:
+            async def send_chat(self, chat_id, content, chat, update="", metadata=None):
+                sent.append((content, chat))
+                return SimpleNamespace(success=True)
+
+        self.assertTrue(_run(runtime.pr_event(StandIn(), SUB, merged_event, self.NOTE)))
+        (content, chat), = sent
+        self.assertTrue(content.startswith("I opened PR #99 in fleet-config and it auto-merged."))
+        self.assertEqual(chat["headline"], "I opened PR #99 in fleet-config and it auto-merged.")
+
+    def test_open_or_non_string_state_falls_back_to_review_headline(self):
+        for state in ("open", "", None, 42):
+            with self.subTest(state=state):
+                runtime._announced.clear()
+                adapter = _Adapter()
+                payload = {**self.EVENT, "state": state}
+                self.assertTrue(_run(runtime.pr_event(adapter, SUB, payload, self.NOTE)))
+                self.assertIn("I opened PR #99 in fleet-config. It's yours to review.", adapter.posts[0]["text"])
+
 
 class NeedsYouTest(unittest.TestCase):
     def setUp(self):

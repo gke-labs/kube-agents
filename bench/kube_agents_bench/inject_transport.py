@@ -73,6 +73,7 @@ __all__ = [
     "EVENT_ENTRY_POST",
     "EVENT_ENTRY_STATUS",
     "EVENT_ENTRY_TASK",
+    "ROUTE_ENTRY",
     "GRACE_MARGIN_SECONDS",
     "INFRASTRUCTURE_REASONS",
     "INTENTS",
@@ -128,6 +129,12 @@ _log = logging.getLogger("kube_agents_bench.inject_transport")
 INJECT_PATH = "/inject"
 CONVERSATIONS_PATH = "/conversations/"
 CANCEL_SUFFIX = "/cancel"
+# The eval-only route's plant: POST ``CONVERSATIONS_PATH + <key> + PLANT_REPORT_SUFFIX``
+# with ``{"text": ...}`` posts a report into the conversation the way the notify
+# route posts a scheduled report, keeps it under a root task id the gateway
+# mints, and answers with that ``root`` (:mod:`planted_report`). A door without
+# the eval route answers the path as unknown.
+PLANT_REPORT_SUFFIX = "/plant-report"
 
 # The bearer credential the door requires on every request. There is no
 # unauthenticated mode: the gateway refuses to arm the door without a token,
@@ -188,6 +195,16 @@ ENTRY_POST = "post"
 ENTRY_EDIT = "edit"
 ENTRY_TASK = "task"
 ENTRY_TERMINAL = "terminal"
+# The chat message a post was laid out with (kube-agents.chat/v1), recorded by
+# the door just ahead of the text posts it falls back to, with that text whole
+# (``gateway/inject.go``, InjectEntryChat). Not a message: kept apart
+# (`Fold.chats`) and never read into the deliverable.
+ENTRY_CHAT = "chat"
+ENTRY_CHAT_FIELD = "chat"
+# On a chat entry that lays out a chain's final answer: the chain root's task
+# id, the task the caller submitted (InjectEntry.AnswerTo). A question, a
+# notice or an earlier turn's answer carries none.
+ENTRY_ANSWER_TO_FIELD = "answerTo"
 # A post or edit the door marks `report`: a relayed report (a kanban card's,
 # delivered over the inject notify route), not the turn's reply. It is kept
 # apart (`Fold.reports`) and never read into the deliverable, so a card report
@@ -278,12 +295,34 @@ PROBE_USAGE_PARTIAL_KEY = "usagePartial"
 # older than the field omits the key, which reads as ``None`` here, "can't
 # say", never as "delegated nothing" (``delegated_to`` errors on it).
 PROBE_CHILD_ADDRESSEES_KEY = "childAddressees"
+# The install's front door (``"session"`` or ``"platform"``) and the session
+# pod that ran the read's task: its name, ``""`` for none, ``null`` when the
+# read had no task, absent on a door older than the fields (#7653). A
+# warm-pool pod carries no session-key annotation, so this is how the harness
+# names the pod that ran a turn.
+PROBE_ROUTE_KEY = "route"
+PROBE_SESSION_POD_KEY = "sessionPod"
+ROUTE_PLATFORM = "platform"
+ROUTE_SESSION = "session"
+#: The trajectory entry the harness writes for a turn whose door reported its
+#: front door: ``args.route`` is what the door said. devops-bench keeps no
+#: metadata block, so this is how the scorer learns the route a record ran on,
+#: for a case that declares ``requires_route`` (``cases.REQUIRES_ROUTE_KEY``,
+#: #7741). A door that reports no route writes none.
+ROUTE_ENTRY = "harness_door_route"
 # How many child tasks the chain minted, every delegation counted, so two to
 # platform read 2 where ``childAddressees`` names platform once. Sent on every
 # read like the addressees: ``0`` when nothing was delegated, ``null`` for a
 # task the door could not find, and absent on an older door, which reads as
 # ``None``, "can't say", never as zero (``delegated_to`` errors on it).
 PROBE_CHILD_COUNT_KEY = "childCount"
+# Each child task the chain delegated, as the door read its stream: only on a
+# read that asks for the chain (``usage=chain``, :meth:`InjectTask._read_usage`),
+# ``[]`` when nothing was delegated, absent on every other read and on a door
+# older than the field (#8119). It says what each child returned, not what the
+# room was shown; the harness folds a child's text into what it grades only
+# where the room was shown it (``harness._session_child_sections``).
+PROBE_CHILDREN_KEY = "children"
 USAGE_READ_ATTEMPTS = 2
 # How the usage read went, on ``Fold.usage_read``, so a result with null
 # buckets can say why (``tokens_note`` on the harness's result): no read was made (the
@@ -311,6 +350,16 @@ ACTIVITY_DROPPED_KEY = "dropped"
 ACTIVITY_CALL_ID_KEY = "callId"
 # The trajectory entry's field for the part's ``callId`` (above).
 ENTRY_CALL_ID_FIELD = "call_id"
+# The trajectory entry's field naming where a router call came from, written
+# only on a part the hermes bridge labelled with the router's session
+# (:data:`ACTIVITY_WORKER_KEY`): ``hermes-bridge``. A part with no label is
+# the worker adapter's, a session or profile pod's, whose harness spells
+# tools its own way; the verifier reads such a call under either harness's
+# names (``session_tools``). The hermes bridge's cli executor leaves its
+# parts unlabelled too; the api executor, its default, labels every part.
+# ``session_tools`` duplicates the literals for the verifier and the scorer.
+ENTRY_ORIGIN_FIELD = "origin"
+ORIGIN_HERMES_BRIDGE = "hermes-bridge"
 # The trajectory entry's mark, ``true``, for a call that arrived with no
 # ``input`` and took none from the session pod's capture
 # (:meth:`Fold.fill_inputs`). Its ``args`` are then ``{}`` because the
@@ -760,6 +809,63 @@ def _child_addressees(raw: Any) -> list[str] | None:
     return list(raw)
 
 
+@dataclass(frozen=True)
+class ProbeChild:
+    """One delegated child on the read route (:data:`PROBE_CHILDREN_KEY`).
+
+    ``state`` is ``""`` when its stream holds no events, and ``unread`` says
+    the door could not read the stream, so only the id and addressee are
+    known. ``result`` is its result's text, ``reason`` its terminal message's,
+    ``question`` the ask of a child paused input-required. ``terminal_source``
+    is whose word a final child's end is, ``"executor"`` or ``"supervisor"``
+    (the gateway or dispatcher wrote it), and ``""`` until it is final or on
+    a door older than the field. Read it with ``state``: an executor that
+    failed on its own account still reads ``"executor"``. The bench's fold of
+    a child into a delegated section doesn't read it; a case may.
+    """
+
+    task_id: str
+    addressee: str = ""
+    state: str = ""
+    final: bool = False
+    unread: bool = False
+    result: str = ""
+    reason: str = ""
+    question: str = ""
+    terminal_source: str = ""
+
+
+def _children(raw: Any) -> tuple[ProbeChild, ...] | None:
+    """The probe's ``children``, or ``None`` when it sent no list. An entry
+    that is no object or names no task id is dropped: it can't be folded
+    under a header, and the rest still can."""
+    if not isinstance(raw, list):
+        return None
+    out = []
+    for entry in raw:
+        if not isinstance(entry, dict) or not isinstance(entry.get("taskId"), str) or not entry["taskId"]:
+            continue
+
+        def text(key: str, entry: dict[str, Any] = entry) -> str:
+            value = entry.get(key)
+            return value if isinstance(value, str) else ""
+
+        out.append(
+            ProbeChild(
+                task_id=entry["taskId"],
+                addressee=text("addressee"),
+                state=text("executorState"),
+                final=entry.get("final") is True,
+                unread=entry.get("unread") is True,
+                result=text("result"),
+                reason=text("reason"),
+                question=text("question"),
+                terminal_source=text("terminalSource"),
+            )
+        )
+    return tuple(out)
+
+
 def _child_count(raw: Any) -> int | None:
     """The probe's ``childCount``, or ``None`` when it can't say: absent, null,
     a bool, a float, or negative. A bad value is never read as zero, which
@@ -883,6 +989,10 @@ class Fold:
     posts: list[dict[str, Any]] = field(default_factory=list)
     # Relayed reports (ENTRY_REPORT_FIELD), in arrival order: never the reply.
     reports: list[dict[str, Any]] = field(default_factory=list)
+    # Chat entries (ENTRY_CHAT), in arrival order: each the chat message a
+    # post was laid out with, its text fallback, and whether it fell in this
+    # task's window. Never the reply; ``answer_chat`` picks the answer's.
+    chats: list[dict[str, Any]] = field(default_factory=list)
     edited: set[str] = field(default_factory=set)
     # The lifecycle and conversation entries, in the order they were folded.
     # :attr:`trajectory` is these plus the activity block.
@@ -922,6 +1032,17 @@ class Fold:
     # from the same reads as ``child_addressees``; ``None`` until one answers
     # with it.
     child_count: int | None = None
+    # Each delegated child as the chain read after the terminal reported it
+    # (:data:`PROBE_CHILDREN_KEY`); ``None`` until a read answers with it,
+    # which only that read does.
+    children: tuple[ProbeChild, ...] | None = None
+    # The door's front door and the session pod that ran this task
+    # (:data:`PROBE_SESSION_POD_KEY`), from the latest read about it that
+    # carried them; ``session_pod_reported`` stays false on a door older than
+    # the field.
+    route: str = ""
+    session_pod_reported: bool = False
+    session_pod: str | None = None
     terminal: str = ""
     terminal_source: str = ""
     terminal_reason: str = ""
@@ -1012,16 +1133,18 @@ class Fold:
         "status": ...}``, the api transport's ``ToolCall.to_dict`` shape,
         with the part's own status word (``completed``, ``error``,
         ``interrupted``) or the api shape's ``called`` when the part has
-        none. A part with no ``input`` takes the one the session pod's
-        capture holds for it (:meth:`fill_inputs`), or maps to empty args
-        and carries :data:`ENTRY_INPUT_ABSENT_FIELD`;
+        none, plus ``call_id`` (:data:`ENTRY_CALL_ID_FIELD`) when the part
+        carries a non-empty ``callId``. A part with no ``input`` takes the
+        one the session pod's capture holds for it (:meth:`fill_inputs`),
+        or maps to empty args and carries :data:`ENTRY_INPUT_ABSENT_FIELD`;
         an input that is not an object is kept under the key it arrived by. The bridge's
         ``truncated`` stand-in for calls past its budget is a count and not
         a call: its ``dropped`` joins the door's ``activityDropped`` in the
         marker and no entry is written for it, and a part with no tool name
         is counted as malformed rather than written as a call to nothing.
         A part the bridge labels with a card worker's session is left out as
-        the worker's call, not the router's (:data:`ACTIVITY_WORKER_KEY`).
+        the worker's call, not the router's (:data:`ACTIVITY_WORKER_KEY`); one
+        it labels as the router's carries :data:`ENTRY_ORIGIN_FIELD`.
         Empty when no read carried the key.
         """
         mapped = self._map_activity()
@@ -1100,6 +1223,8 @@ class Fold:
             if raw_input is None:
                 entry[ENTRY_INPUT_ABSENT_FIELD] = True
                 input_absent += 1
+            if worker:
+                entry[ENTRY_ORIGIN_FIELD] = ORIGIN_HERMES_BRIDGE
             call_id = part.get(ACTIVITY_CALL_ID_KEY)
             if isinstance(call_id, str) and call_id:
                 entry[ENTRY_CALL_ID_FIELD] = call_id
@@ -1140,7 +1265,53 @@ class Fold:
         """
         if self.stream_result:
             return self.stream_result
-        return "".join(post["text"] for post in self.window_posts if post["messageId"] not in self.edited)
+        return self.shown
+
+    @property
+    def shown(self) -> str:
+        """What the room was shown for this task: its window's posts that
+        nothing rewrote, reassembled as :attr:`deliverable` joins them, with
+        no fallback to the stream's result, which the relay never posted. On
+        the session route the window holds the delegated children's posts
+        too, which is what decides whether a child's text was seen
+        (``harness._session_child_sections``)."""
+        return "".join(self.shown_posts)
+
+    @property
+    def shown_posts(self) -> list[str]:
+        """The texts of :attr:`shown`, one per post, in order: a relayed
+        child's answer is posts of its own, which the session's answer only
+        quotes inside its own (``harness._session_child_sections``)."""
+        return [post["text"] for post in self.window_posts if post["messageId"] not in self.edited]
+
+    @property
+    def answer_chat(self) -> dict[str, Any] | None:
+        """The chat message the answer was laid out with: ``{}`` for none,
+        ``None`` when the transcript cannot say.
+
+        The door records a chat entry just ahead of the text posts it falls
+        back to (ENTRY_CHAT), and tags the one that lays out a chain's final
+        answer with the chain root's task id, the task this fold reads
+        (ENTRY_ANSWER_TO_FIELD). The answer's chat message is the last entry
+        tagged with this task. A question, a notice or an earlier turn's
+        answer carries no tag, so an answer posted as text alone reads as
+        ``{}`` even when the window holds other laid-out messages.
+
+        When the relay's terminal never came and the stream's result was
+        adopted, the tagged entry still answers if the door recorded one (the
+        answer posted before the gateway restarted); ``{}`` when it didn't.
+        ``None`` when the answer's posts were rebuilt by the door after a
+        restart (``recovered``), which keeps no chat entry, so the check says
+        it cannot tell rather than fail. A door older than the tag records
+        none, and reads as an answer laid out with none.
+        """
+        posts = [p for p in self.window_posts if p["messageId"] not in self.edited]
+        if any(p.get("recovered") for p in posts):
+            return None
+        for chat in reversed(self.chats):
+            if chat["answerTo"] and chat["answerTo"] == self.task_id:
+                return dict(chat["chat"])
+        return {}
 
     @property
     def window_posts(self) -> list[dict[str, Any]]:
@@ -1270,9 +1441,17 @@ class Fold:
             })
             self._record(EVENT_ENTRY_POST if kind == ENTRY_POST else EVENT_ENTRY_EDIT,
                          {"messageId": entry_message_id, ENTRY_REPORT_FIELD: True}, text)
+        elif kind == ENTRY_CHAT:
+            chat = entry.get(ENTRY_CHAT_FIELD)
+            if not isinstance(chat, dict):
+                self.malformed += 1
+                return
+            self.chats.append({"text": text, "chat": chat, "inWindow": self.in_window, "seq": entry["seq"],
+                               "answerTo": str(entry.get(ENTRY_ANSWER_TO_FIELD) or "")})
         elif kind == ENTRY_POST:
             self.posts.append(
-                {"messageId": entry_message_id, "text": text, "inWindow": self.in_window}
+                {"messageId": entry_message_id, "text": text, "inWindow": self.in_window,
+                 "seq": entry["seq"], "recovered": entry.get("recovered") is True}
             )
             self._record(EVENT_ENTRY_POST, {"messageId": entry_message_id}, text)
         elif kind == ENTRY_EDIT:
@@ -1391,6 +1570,15 @@ class Probe:
     # The body's ``childCount`` (:data:`PROBE_CHILD_COUNT_KEY`): ``None`` when
     # the key was absent, null, or not a non-negative integer.
     child_count: int | None = None
+    # The body's ``children`` (:data:`PROBE_CHILDREN_KEY`): ``None`` when the
+    # key was absent or not a list.
+    children: tuple[ProbeChild, ...] | None = None
+    # The body's ``route`` (:data:`PROBE_ROUTE_KEY`), ``""`` when absent, and
+    # its ``sessionPod``: ``session_pod_reported`` says the key was there at
+    # all, and ``session_pod`` is its value, ``None`` for null.
+    route: str = ""
+    session_pod_reported: bool = False
+    session_pod: str | None = None
     last_post: str = ""
     error: str = ""
     # The conversation's A2A contextId, from the gateway's session record;
@@ -1456,6 +1644,10 @@ class Probe:
             usage_partial=raw.get(PROBE_USAGE_PARTIAL_KEY) is True,
             child_addressees=_child_addressees(raw.get(PROBE_CHILD_ADDRESSEES_KEY)),
             child_count=_child_count(raw.get(PROBE_CHILD_COUNT_KEY)),
+            children=_children(raw.get(PROBE_CHILDREN_KEY)),
+            route=str(raw.get(PROBE_ROUTE_KEY) or ""),
+            session_pod_reported=PROBE_SESSION_POD_KEY in raw,
+            session_pod=raw[PROBE_SESSION_POD_KEY] if isinstance(raw.get(PROBE_SESSION_POD_KEY), str) else None,
             last_post=str(last_post.get("text") or "") if isinstance(last_post, dict) else "",
             error=str(raw.get("error") or ""),
             context_id=str(raw.get("contextId") or ""),
@@ -1832,39 +2024,6 @@ class InjectTask:
             )
         return self.task_id
 
-    def await_relayed_report(self, root: str, deadline: float) -> dict[str, Any] | None:
-        """Read the conversation until a relayed report post about ``root`` lands.
-
-        A post the door marks ``report`` (:data:`ENTRY_REPORT_FIELD`, kept
-        apart in :attr:`Fold.reports`) whose ``replyTo`` names ``root``: the
-        task whose turn filed the work, which is the root the gateway keeps
-        the report by for the next human turn on the conversation. An edit
-        is not one (it rewrites a post already relayed), and neither is a
-        relayed post about another task or a post on another conversation:
-        the read route serves this conversation's transcript alone.
-
-        Returns that report (:attr:`Fold.reports`' shape, with its ``seq``),
-        or ``None`` when none landed by ``deadline`` (``time.monotonic()``).
-        The reads are unprobed and name no task, so they start nothing and
-        ask the record nothing; the transcript is read from its start.
-
-        Raises:
-            InjectUnavailable: The gateway could not be reached or was lost.
-        """
-        fold = Fold(self.task_id)
-        after = 0
-        while True:
-            for report in fold.reports:
-                if report["kind"] == ENTRY_POST and report["kept"] and report["replyTo"] == root:
-                    return report
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            body = self._poll("", after, remaining, probe=False)
-            after, fresh = self._absorb(fold, body, after)
-            if not fresh:
-                time.sleep(min(POLL_PAUSE_SECONDS, max(0.0, deadline - time.monotonic())))
-
     def leave_line(self) -> bool:
         """Take a turn the gateway queued at the session cap out of its line.
 
@@ -2177,6 +2336,12 @@ class InjectTask:
                 fold.child_addressees = answered.child_addressees
             if answered.child_count is not None:
                 fold.child_count = answered.child_count
+            if answered.children is not None:
+                fold.children = answered.children
+            if answered.route:
+                fold.route = answered.route
+            if answered.session_pod_reported:
+                fold.session_pod_reported, fold.session_pod = True, answered.session_pod
             if answered.usage is None and answered.child_usage is None and not answered.usage_partial:
                 return
             fold.usage = answered.usage
@@ -2235,6 +2400,10 @@ class InjectTask:
                 fold.child_addressees = probe.child_addressees
             if probe.child_count is not None:
                 fold.child_count = probe.child_count
+            if probe.route:
+                fold.route = probe.route
+            if probe.session_pod_reported:
+                fold.session_pod_reported, fold.session_pod = True, probe.session_pod
         if probe.could_look and probe.concerns(task_id) and not probe.final and not fold.final:
             if probe.reached_working:
                 # The read shows the latest state; ``working`` may have come
@@ -2260,6 +2429,14 @@ class InjectTask:
         last_seq = body.get("lastSeq")
         if isinstance(last_seq, int) and last_seq > after:
             after = last_seq
+        elif isinstance(last_seq, int) and last_seq < after:
+            # The door's numbering restarted below the cursor: a gateway
+            # rolled back to one that numbers each conversation from 1, or
+            # that no longer holds it. Its entries are all new to this
+            # reader, so read from the start rather than filter them all
+            # out as seen. A door that numbers from its serving start never
+            # answers below a cursor it issued (#7456).
+            after = 0
         # The terminal is answered out of band as well as in the entries, so
         # a reader that arrived after the event still learns it rather than
         # waiting for one that has been and gone.

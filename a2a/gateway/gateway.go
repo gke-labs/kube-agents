@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -241,9 +242,36 @@ type Gateway struct {
 	// triggerMint, when set, mints trigger run grants in place of the cap
 	// bucket's minter (tests: a mint that fails).
 	triggerMint func(ctx context.Context, taskID string, e capability.Entry) (capability.Ref, error)
+	// homeReporters post a schedule trigger's report to the install's home
+	// channel (scheduled_reports.go), the chat.notify routes of this term
+	// (SetHomeReporters); guarded by homeReportersMu.
+	homeReportersMu sync.Mutex
+	homeReporters   []homeReporter
+	// scheduledRetry is how long a terminal whose scheduled report failed
+	// to post waits before it is redelivered: scheduledPostRetryDelay, per
+	// gateway so a test can shorten it on its own.
+	scheduledRetry time.Duration
+	// scheduleClock is a scheduled run's finish time, which names its
+	// thread's day (schedule_threads.go): time.Now, unless a test steps it.
+	scheduleClock func() time.Time
+	// claimClock is what a day's thread claim is aged by against the time
+	// the server stored it: time.Now, unless a test skews it.
+	claimClock func() time.Time
+	// scheduledKVHook, when a test sets it, runs before each scheduled
+	// record or thread operation, with the bucket's name: a slow store.
+	scheduledKVHook func(bucket string)
+	// reportIncidents keeps each posted report against the thread it
+	// landed in, for a reply there to be answered with it
+	// (schedule_threads.go); nil keeps nothing.
+	reportIncidents reportIncidentWriter
 	// reports keeps the notify route's posts into conversations for the
 	// replies under them (reports.go).
 	reports pushedReports
+	// planted holds the reports the inject door's eval-only plant route
+	// kept (inject_plant.go), apart from reports so a plant can never evict
+	// a report the notify route kept for a real conversation; a turn naming
+	// a planted root reads it here alone (relayedReport).
+	planted pushedReports
 	// resolvedScope reads the scope publisher's ConfigMap (SetResolvedScope);
 	// nil when none is configured.
 	resolvedScope resolvedScopeSource
@@ -485,6 +513,10 @@ type Gateway struct {
 	termWaitBus atomic.Bool
 	// which the provision Job creates, so Readiness names that wait.
 	termWaiting atomic.Bool
+	// heartbeatEvery paces the session turn end heartbeat
+	// (sessionTurnEndHeartbeatLoop); zero is
+	// lib.SessionTurnEndHeartbeatInterval. Tests shorten it.
+	heartbeatEvery time.Duration
 }
 
 // Options are the injectable pieces; tests provide fakes.
@@ -709,6 +741,9 @@ func New(o Options) (*Gateway, error) {
 		peopleKeyer:      peopleKeys,
 		peoplePurgeRetry: peopleRetryInterval,
 		feedbackRetry:    feedbackRetryInterval,
+		scheduledRetry:   scheduledPostRetryDelay,
+		scheduleClock:    time.Now,
+		claimClock:       time.Now,
 		peopleRetry:      peopleRetryInterval,
 		peoplePurgeList:  listPeopleKeys,
 		log:              log,
@@ -756,6 +791,11 @@ func New(o Options) (*Gateway, error) {
 	if sink, ok := o.Adapter.(TaskLocatorSink); ok {
 		sink.SetTaskLocator(g.reg.LocateDoorTask)
 	}
+	// The record's task list, for a door that rebuilds a conversation it
+	// didn't hold (a handover): see ConversationTasks.
+	if sink, ok := o.Adapter.(ConversationTasksSink); ok {
+		sink.SetConversationTasks(g.conversationTasks)
+	}
 	// The session registry as a read, for an adapter that has to decide on
 	// its own goroutine whether a conversation is one the gateway is in (the
 	// Slack adapter's session-thread rule, and the side door composite in
@@ -781,13 +821,19 @@ func New(o Options) (*Gateway, error) {
 			return g.slackRosterPrincipal(member) != "", g.slackAllowAll && !g.slackAllowed[member]
 		}, busBoardReader(o.Client))
 	}
+	// A posted scheduled report, kept against its thread by the bridge over
+	// the incident route (report_incident.go).
+	if o.Client != nil {
+		g.reportIncidents = busIncidentWriter{client: o.Client}
+	}
 	// The board-health card's Retry and Drop, over the same route
 	// (slack_board.go); the adapter admits the presser by the Home tab's rule.
 	if sink, ok := o.Adapter.(BoardActSink); ok {
 		sink.SetBoardActor(busBoardActor(o.Client))
 	}
-	// On a backend with no Home tab (Google Chat), a tap is admitted by the
-	// rule an inbound message is (gchat_board.go).
+	// On a backend with no Home tab (Google Chat, Microsoft Teams), a tap is
+	// admitted by the rule an inbound message is (gchat_board.go,
+	// teams_board.go).
 	if sink, ok := o.Adapter.(BoardAdmitSink); ok {
 		sink.SetBoardAdmits(func(backend, author string) bool { return g.resolvePrincipal(backend, author) != "" })
 	}
@@ -1072,6 +1118,17 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	if g.warmPoolOn() {
 		go g.warmPoolLoop(ctx)
 	}
+	// The heartbeat stops with the run, before RunWith returns, so a
+	// replica that lost its lease has published its last one by then.
+	heartbeatStopped := make(chan struct{})
+	if g.heartbeatsSessionTurnEnds() {
+		go func() {
+			defer close(heartbeatStopped)
+			g.sessionTurnEndHeartbeatLoop(ctx)
+		}()
+	} else {
+		close(heartbeatStopped)
+	}
 
 	// The adapter's delivery goroutines only enqueue (or refuse a console
 	// turn whose queue is full); per-conversation order is the queue's job,
@@ -1083,6 +1140,7 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	cancel(nil)
 	<-bound
 	<-watched
+	<-heartbeatStopped
 	// The adapter's own failure wins over a give-up that raced it.
 	if busErr != nil && (err == nil || errors.Is(err, context.Canceled)) {
 		return busErr
@@ -1362,7 +1420,97 @@ func (g *Gateway) runTurn(ctx context.Context, msg InboundMessage, backend, prin
 			"conversation", msg.Conversation, "messageId", msg.MessageID, "err", err)
 		return
 	}
+	if taskID := g.matchSubmission(ctx, msg); taskID != "" {
+		// The door answers with the task only if it can read it back; if it
+		// can't, the turn goes on as a new one, as before the key existed,
+		// rather than ending with nothing a retry could change.
+		if g.observeSubmissionMatched(ctx, msg.Conversation, taskID) {
+			g.log.Info("turn repeats a submission the record holds; answered with its task",
+				"conversation", msg.Conversation, "messageId", msg.MessageID, "taskId", taskID)
+			return
+		}
+		g.log.Info("turn repeats a submission the door can't read back; taking it as a new turn",
+			"conversation", msg.Conversation, "messageId", msg.MessageID, "taskId", taskID)
+	}
 	g.routeTurn(ctx, msg, backend, principal)
+}
+
+// matchSubmission is the task the conversation's record holds for the
+// turn's submission key, or "": the dedupe that survives a handover. Run
+// under the session lock, so a repeat racing its first attempt waits for
+// that attempt's record write and finds its entry.
+//
+// A match counts only when the gateway can answer for the task: a terminal
+// on its stream, or still the record's active task. A task whose publish
+// failed has neither, nor has one whose end has left the stream. Such an
+// entry is skipped, not the end of the search: a retry of it was taken as a
+// new turn and stamped with the same key, so the newest entry the gateway can
+// answer for is the one a further retry is answered with. With none, the turn
+// goes on as a new one, as it did before the key existed. A record or stream
+// that can't be read is no match either. (The door can also answer from an
+// end it holds that the stream lacks; the gateway doesn't see those, and
+// takes such a retry as new.)
+func (g *Gateway) matchSubmission(ctx context.Context, msg InboundMessage) string {
+	if msg.SubmissionKey == "" {
+		return ""
+	}
+	rec, err := g.reg.Get(ctx, msg.Conversation)
+	if err != nil || rec == nil {
+		return ""
+	}
+	for i := len(rec.Tasks) - 1; i >= 0; i-- {
+		ref := rec.Tasks[i]
+		if ref.SubmissionKey != msg.SubmissionKey || ref.rootID() != ref.ID {
+			continue
+		}
+		st, err := g.probeConversation(ctx, msg.Conversation, ref.ID)
+		// An active task nothing has taken past the grace is not one to
+		// answer with: the heal in routeTurn ends it as never started, and
+		// the retry runs.
+		neverStarted := st.Active && st.ExecutorState == "" && st.Age > st.Grace
+		if err != nil || neverStarted || !(st.Final || (st.Active && st.TaskID == ref.ID)) {
+			g.log.Info("turn repeats a submission whose task can't be answered; looking further",
+				"conversation", msg.Conversation, "taskId", ref.ID, "err", err)
+			continue
+		}
+		return ref.ID
+	}
+	return ""
+}
+
+// conversationTasks is the ConversationTasks the gateway offers a door: the
+// chain roots a door session's record lists, oldest first, read with
+// nothing changed. A key that isn't a door session's reads as nothing, as
+// does a record filed under another key, so what a door rebuilds from is
+// only ever its own conversation's.
+func (g *Gateway) conversationTasks(ctx context.Context, conversation string) ([]string, error) {
+	if !isDoorSession(conversation) {
+		return nil, nil
+	}
+	rec, err := g.reg.Get(ctx, conversation)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil || rec.Key != conversation {
+		return nil, nil
+	}
+	var ids []string
+	for _, ref := range rec.Tasks {
+		if rec.doorVisible(ref.ID) {
+			ids = append(ids, ref.ID)
+		}
+	}
+	return ids, nil
+}
+
+// observeSubmissionMatched tells a SubmissionObserver that a turn repeated a
+// submission the record holds, and reports whether it answered the turn with
+// the task. No observer answers nothing.
+func (g *Gateway) observeSubmissionMatched(ctx context.Context, conversation, taskID string) bool {
+	if observer, ok := g.adapter.(SubmissionObserver); ok {
+		return observer.SubmissionMatched(ctx, conversation, taskID)
+	}
+	return false
 }
 
 // droppedNoticeKey is the once-per-sender memory's key: the backend the
@@ -1415,7 +1563,8 @@ func (g *Gateway) verifySender(msg InboundMessage) (backend, principal string, o
 		// counted as notified, so their first real ask still gets the notice.
 		//
 		// Nor for a shortcut: the conversation is a thread under someone
-		// else's message, and the adapter tells the clicker privately
+		// else's message. The Slack adapter tells the clicker privately;
+		// a Teams clicker has the receiver's confirmation and no more
 		// (InboundMessage.Shortcut).
 		//
 		// Nor for a press of a Stop button, Slack's, Google Chat's or
@@ -2293,7 +2442,9 @@ func (g *Gateway) relayUnrelayedDelegation(ctx context.Context, rec *SessionReco
 	g.runFoldedDelegate(ctx, rec, rs, taskID, addressee, task)
 	status := lib.StatusUpdate{TaskID: taskID, ContextID: task.ContextID,
 		Status: lib.TaskStatus{State: task.State, Message: task.FinalMessage}, Final: true}
-	g.relayTerminal(ctx, rec, rs, taskID, status, source)
+	// The heal has no delivery to hand back: a scheduled report's failed post
+	// is its last (terminalTry zero).
+	g.relayTerminal(ctx, rec, rs, taskID, status, source, terminalTry{})
 }
 
 // runFoldedDelegate runs the delegate request a task's fold carries, if any,
@@ -2384,6 +2535,10 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 		Backend:    g.backend,
 		InjectOnly: g.backend == injectBackend,
 		Grace:      g.cfg.FirstEventGrace,
+		Route:      "platform",
+	}
+	if g.cfg.DefaultAddressee == RouteSession {
+		state.Route = RouteSession
 	}
 	rec, err := g.reg.Get(ctx, key)
 	if err != nil {
@@ -2547,9 +2702,12 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 		if terr != nil {
 			readTask = nil
 		}
-		state.Usage, state.ChildUsage, state.UsagePartial = g.chainUsage(ctx, rec, taskID, read, readTask)
+		// terminalSubject is "" when the read found nothing (a transport
+		// failure returned above).
+		state.Usage, state.ChildUsage, state.UsagePartial, state.Children = g.chainUsage(ctx, rec, taskID, read, readTask, terminalSubject)
 	}
 	state.ChildAddressees = chainChildAddressees(rec, taskID)
+	state.SessionPod = turnSessionPod(rec, taskID)
 	state.ChildCount = chainChildCount(rec, taskID)
 	// A session turn whose request minted no child: its own completed is
 	// the hand-off line, and the observers were told the root failed with
@@ -2584,12 +2742,18 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 // them). Either is nil when none of its turns published usage. partial
 // reports that a link's stream could not be read, so the sums leave out
 // whatever that link cost. The stream the probe already folded (read,
-// readTask; nil when it found no events) is not read twice.
-func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, read string, readTask *lib.Task) (front, children *lib.Usage, partial bool) {
+// readTask, and the subject its terminal arrived on, readSubject; nil and ""
+// when it found no events) is not read twice. kids is each
+// child link as its stream reads (ConversationState.Children), from the same
+// reads: empty when the chain minted no child, and nil only when taskID is
+// not a chain's root (a child or wake read as itself has no children of its
+// own here).
+func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, read string, readTask *lib.Task, readSubject string) (front, children *lib.Usage, partial bool, kids []ChildState) {
 	links := []TaskRef{{ID: taskID}}
 	if ref, ok := rec.TaskRefFor(taskID); ok {
 		links[0] = ref
 		if ref.Role != taskRoleChild && ref.rootID() == taskID {
+			kids = []ChildState{}
 			for _, other := range rec.Tasks {
 				if other.ID != taskID && other.rootID() == taskID {
 					links = append(links, other)
@@ -2599,18 +2763,24 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 	}
 	var frontTurns, childTurns []lib.Usage
 	for i, link := range links {
-		folded := readTask
+		folded, subject := readTask, readSubject
 		if link.ID != read {
-			t, _, err := g.client.TasksGetAttributed(ctx, link.Addressee, link.ID)
+			t, s, err := g.client.TasksGetAttributed(ctx, link.Addressee, link.ID)
 			switch {
 			case err == nil:
-				folded = t
+				folded, subject = t, s
 			case isTaskNotFound(err):
 				folded = nil
 			default:
 				partial = true
+				if i > 0 && link.Role == taskRoleChild {
+					kids = append(kids, ChildState{TaskID: link.ID, Addressee: link.Addressee, Unread: true})
+				}
 				continue
 			}
+		}
+		if i > 0 && link.Role == taskRoleChild {
+			kids = append(kids, childStateOf(link, folded, subject))
 		}
 		if folded == nil {
 			continue
@@ -2627,7 +2797,35 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 			}
 		}
 	}
-	return usageSum(frontTurns), usageSum(childTurns), partial
+	return usageSum(frontTurns), usageSum(childTurns), partial, kids
+}
+
+// childStateOf is a child link as its folded stream reads (ChildState):
+// folded nil is a stream with no events yet. subject is the one its terminal
+// arrived on, which says whose word the end is, as the root's read says it
+// (TerminalSource).
+func childStateOf(link TaskRef, folded *lib.Task, subject string) ChildState {
+	kid := ChildState{TaskID: link.ID, Addressee: link.Addressee}
+	if folded == nil {
+		return kid
+	}
+	kid.State, kid.Final = folded.State, folded.Final
+	if folded.Final {
+		kid.TerminalSource = TerminalFromExecutor
+		if lib.IsTaskSupervisorSubject(subject, link.Addressee, link.ID) {
+			kid.TerminalSource = TerminalFromSupervisor
+		}
+	}
+	if art := folded.Artifact(lib.ArtifactResult); art != nil {
+		kid.Result = joinTextParts(art.Parts)
+	}
+	if folded.FinalMessage != nil {
+		kid.Reason = joinTextParts(folded.FinalMessage.Parts)
+	}
+	if folded.State == lib.StateInputRequired && folded.AskMessage != nil {
+		kid.Question = joinTextParts(folded.AskMessage.Parts)
+	}
+	return kid
 }
 
 // chainChildAddressees is whom the delegation chain rooted at taskID's root
@@ -2636,6 +2834,38 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 // profile's own name, or platform), once each, in the record's order, which is the order
 // they were delegated. Empty, not nil, when the chain delegated nothing, so
 // the wire tells "none" from "unknown"; nil only when taskID is unknown.
+// turnSessionPod is the session pod that ran taskID, a task rec owns: the
+// record's pod when the turn's latest front-door task was published to it,
+// "" when it went elsewhere (the platform, or a pod the conversation has
+// since replaced), and nil for a task rec doesn't own, so a read never yields
+// a pod for another conversation's task (#7653).
+//
+// A delegation chain's root is read for the whole turn, and its wake can run
+// on a fresh pod when it can't reuse the live one (startWake,
+// freshIncarnation): the root stays addressed to the old pod. So for a root
+// the front-door task is its chain's last wake when there is one, as the
+// probe's own stream read follows the chain (chainLast); a child never runs
+// on the session pod, and is compared as itself.
+func turnSessionPod(rec *SessionRecord, taskID string) *string {
+	ref, ok := rec.TaskRefFor(taskID)
+	if !ok {
+		return nil
+	}
+	front := ref
+	if ref.rootID() == ref.ID {
+		for _, t := range rec.Tasks {
+			if t.Role == taskRoleWake && t.rootID() == ref.ID {
+				front = t
+			}
+		}
+	}
+	pod := ""
+	if rec.PodName != "" && front.Addressee == rec.PodName {
+		pod = rec.PodName
+	}
+	return &pod
+}
+
 func chainChildAddressees(rec *SessionRecord, taskID string) []string {
 	ref, ok := rec.TaskRefFor(taskID)
 	if !ok {
@@ -3135,8 +3365,12 @@ func (g *Gateway) consoleFrame(rec *SessionRecord, taskID string, state lib.Task
 // The addressee is the one the task was published to, which is what ingress
 // logged; after a Delegate re-home rec.Addressee is not it, so each caller
 // passes the one it holds. Chat already showed the user the reason; the log
-// keeps only its token (reasonToken), so a failing install's log says how
-// each task ended without copying executor output into it.
+// keeps its token (reasonToken), and for an executor's failed terminal a
+// cause classified from its detail (terminalCause): fixed words and a status
+// code only, never the executor's text. Without it a failure whose token
+// says nothing on its own (a harness's API error reads "success", #7966)
+// can only be explained from the task store, which a torn-down install
+// doesn't keep.
 //
 // The state and reason are the ones the adapter and the read route report:
 // a session turn whose delegate request minted no child ends failed with
@@ -3145,17 +3379,190 @@ func (g *Gateway) consoleFrame(rec *SessionRecord, taskID string, state lib.Task
 // rewrite is here rather than at each caller so no path can log the raw
 // end; it reads the record, so a caller logs after settleHandOff.
 func (g *Gateway) logTaskTerminal(rec *SessionRecord, addressee, taskID string, state lib.TaskState, source TerminalSource, reason string) {
+	// Every terminal path logs the task's own end here, so this is where a
+	// session turn's credential is ended too.
+	g.publishSessionTurnEnd(rec, taskID)
 	if replaced, why, handOff := rec.handOffEnd(taskID, state); handOff {
 		state, reason = replaced, why
 	}
-	g.log.Info("task terminal",
+	attrs := []any{
 		"taskId", taskID,
 		"conversation", rec.Key,
 		"addressee", addressee,
 		"state", state,
 		"source", source,
-		"reason", reasonToken(reason))
+		"reason", reasonToken(reason),
+	}
+	if state == lib.StateFailed && source == TerminalFromExecutor {
+		if c := terminalCause(reason); c != "" {
+			attrs = append(attrs, "cause", c)
+		}
+	}
+	g.log.Info("task terminal", attrs...)
 }
+
+var (
+	// claudeAPIErrorStatus is Claude Code's API error result line with a
+	// status code: "API Error: 529 ...".
+	claudeAPIErrorStatus = regexp.MustCompile(`^API Error: ([1-5][0-9]{2})\b`)
+	// genaiErrorStatus is a genai.APIError as core-models surfaces it in
+	// core-agent's error detail: "Error 500, Message: ...".
+	genaiErrorStatus = regexp.MustCompile(`\bError ([1-5][0-9]{2}), Message:`)
+	// providerErrorTypes are the error type words a harness's API error may
+	// carry (an Anthropic-format error event, a mid-stream one included,
+	// names one and no status code). Only these reach a cause.
+	providerErrorTypes = []string{"overloaded_error", "rate_limit_error", "api_error", "invalid_request_error",
+		"authentication_error", "permission_error", "not_found_error", "request_too_large", "timeout_error"}
+)
+
+// terminalCause classifies a failed executor terminal's message into a short
+// cause made only of fixed words and a status code, so the "task terminal"
+// line can say why a task failed (#7966: a harness's API error reads
+// "success" as its token) without copying executor text into a log CI
+// collects as public. It reads two shapes:
+//   - The token error_during_execution (core-agent's, and agy's) with its
+//     error on the reason line: core-models' cut stream gives
+//     "incomplete-stream" (a core-models release after v0.16.1 adds it),
+//     a genai.APIError gives "api-error-<status>", and an expired
+//     deadline or core-models' header timeout gives "timeout". So that a
+//     late failure in a long turn names its kind (#7966), these come first:
+//     "context-length" (a refusal of an over-long request), "max-tokens",
+//     "empty-response" (llm.ErrEmptyResponse), "compaction" (ADK's
+//     compaction failing mid-turn), "panic" (core-agent's recovered panic)
+//     and "blocked" (a content finish reason, after the status code); a
+//     failing connection gives "transport". The adapter collapses the
+//     detail's whitespace and cuts it at 200 runes before it reaches the
+//     reason line, so a marker that comes late in a long chain of wrapped
+//     errors is cut off and reads "unknown". Otherwise the next shape is
+//     tried, since Claude Code uses the token too.
+//   - Claude Code (the worker adapter puts the result text after a
+//     "partial output:" heading): if the first non-blank line after the
+//     reason line starts "API Error", the cause is "api-error", then the
+//     status code if one follows, then the known error type word that
+//     comes first on the line; "Request timed out" and "Connection error"
+//     give "api-error-timeout" and "api-error-connection".
+//
+// Anything else under error_during_execution (core-agent's token, which
+// Claude Code also uses) gives "unknown" (#7966). A failed turn whose detail
+// matches no shape here still says so: no cause at all would read the same
+// as a line from before the cause existed. Any other token with no match
+// gives no cause.
+func terminalCause(message string) string {
+	if c := knownTerminalCause(message); c != "" {
+		return c
+	}
+	first, _, _ := strings.Cut(message, "\n")
+	if reasonToken(first) == coreAgentFailedReason {
+		return unknownTerminalCause
+	}
+	return ""
+}
+
+var (
+	// contextLengthWords are the phrases a model API uses to refuse a
+	// request longer than its context window (Gemini's 400, and the
+	// OpenAI- and Anthropic-shaped servers core-models also speaks to).
+	contextLengthWords = []string{"exceeds the maximum number of tokens", "input token count",
+		"context length", "context_length_exceeded", "prompt is too long", "too many tokens"}
+	// blockedFinishReason matches a Gemini finish reason that stops an
+	// answer for its content, as core-models and core-agent name them, as a
+	// whole word.
+	blockedFinishReason = regexp.MustCompile(`\b(SAFETY|RECITATION|PROHIBITED_CONTENT|BLOCKLIST|SPII)\b`)
+	// transportErrorWords are a connection failing under a model call.
+	transportErrorWords = []string{"connection reset by peer", "unexpected EOF", "broken pipe",
+		"TLS handshake timeout", "no such host", "connection refused", "http2: ", "i/o timeout"}
+)
+
+// containsAny is whether s contains one of words.
+func containsAny(s string, words []string) bool {
+	for _, w := range words {
+		if strings.Contains(s, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// unknownTerminalCause is terminalCause's answer for an error_during_execution
+// detail that matches none of knownTerminalCause's shapes.
+const unknownTerminalCause = "unknown"
+
+// knownTerminalCause is terminalCause's classification of the shapes it
+// knows, and "" for anything else.
+func knownTerminalCause(message string) string {
+	first, rest, _ := strings.Cut(message, "\n")
+	if reasonToken(first) == coreAgentFailedReason {
+		switch {
+		case strings.Contains(first, "streamed answer ended before the model finished it"):
+			return "incomplete-stream"
+		// Before the status code: Gemini answers an over-long request with
+		// a 400 whose message says so, and the bucket names more than the
+		// code does.
+		case containsAny(first, contextLengthWords):
+			return "context-length"
+		case strings.Contains(first, "MAX_TOKENS"):
+			return "max-tokens"
+		// llm.ErrEmptyResponse, which core-models' gemini dialect wraps.
+		case strings.Contains(first, "model returned no usable content"):
+			return "empty-response"
+		// ADK's compaction.ErrCompaction, from a summary run mid-turn.
+		case strings.Contains(first, "context compaction failed"):
+			return "compaction"
+		// core-agent's recovered panic in a turn.
+		case strings.Contains(first, "panic in agent turn"):
+			return "panic"
+		case genaiErrorStatus.MatchString(first):
+			return "api-error-" + genaiErrorStatus.FindStringSubmatch(first)[1]
+		// After the status code: a 400's message may name a safety
+		// setting, and the status says more than "blocked" would. Whole
+		// words only, so a word that merely contains one doesn't count.
+		case blockedFinishReason.MatchString(first):
+			return "blocked"
+		case strings.Contains(first, "context deadline exceeded"),
+			strings.Contains(first, "no response headers within the header timeout"):
+			return "timeout"
+		case containsAny(first, transportErrorWords):
+			return "transport"
+		}
+		// Claude Code also ends a turn with this token; its error, if any,
+		// is after the heading as below.
+	}
+	for _, line := range strings.Split(rest, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || line == "partial output:" {
+			continue
+		}
+		if !strings.HasPrefix(line, "API Error") {
+			return ""
+		}
+		switch {
+		case strings.HasPrefix(line, "API Error: Request timed out"):
+			return "api-error-timeout"
+		case strings.HasPrefix(line, "API Error: Connection error"):
+			return "api-error-connection"
+		}
+		cause := "api-error"
+		if m := claudeAPIErrorStatus.FindStringSubmatch(line); m != nil {
+			cause += "-" + m[1]
+		}
+		at, kind := -1, ""
+		for _, t := range providerErrorTypes {
+			if i := strings.Index(line, t); i >= 0 && (at < 0 || i < at) {
+				at, kind = i, t
+			}
+		}
+		if kind != "" {
+			cause += "-" + kind
+		}
+		return cause
+	}
+	return ""
+}
+
+// coreAgentFailedReason is the worker adapter's reason token for a core-agent
+// turn that failed (driver_coreagent.go), whose detail follows on the same
+// line.
+const coreAgentFailedReason = "error_during_execution"
 
 // observeDelivered, observeEnded and observeCancel are the three above as a
 // task of the record is announced: under its chain's root, and only for the
@@ -3278,8 +3685,13 @@ func (g *Gateway) observeMessageDropped(conversation, authorID string) {
 }
 
 // observeInboundVerified tells a VerifiedObserver whether a message passed
-// sender verification. See VerifiedObserver.
+// sender verification. A shortcut's turn goes to a ShortcutVerifiedObserver
+// when the adapter is one. See VerifiedObserver.
 func (g *Gateway) observeInboundVerified(msg InboundMessage, verified bool) {
+	if msg.Shortcut {
+		shortcutVerified(g.adapter, msg, verified)
+		return
+	}
 	if observer, ok := g.adapter.(VerifiedObserver); ok {
 		observer.InboundVerified(msg.Conversation, msg.MessageID, verified)
 	}
@@ -3389,6 +3801,8 @@ type taskStart struct {
 	// gateway starts on its own (a child, a wake) has no backend message.
 	MessageID string
 	Principal string
+	// SubmissionKey is InboundMessage's, stamped on the task's history entry.
+	SubmissionKey string
 	// Click and Answer are InboundMessage's: the turn continues the
 	// conversation's previous ask, whose message its chain marks. A click
 	// names no message of its own; an answer with no earlier chain marks
@@ -3414,6 +3828,9 @@ type taskStart struct {
 	// Scheduled goes onto the task's history entry (TaskRef.Scheduled): a
 	// profile task's below a scheduled run, or a wake's continuing one.
 	Scheduled bool
+	// ScheduledRun is the user schedule the task's chain runs for, copied
+	// from the parent's entry (TaskRef.ScheduledRun).
+	ScheduledRun string
 	// Role, ParentTaskID and Depth go onto the history entry as the
 	// delegation chain; all zero for a human turn.
 	Role         string
@@ -3499,16 +3916,17 @@ func childKeepsLine(rec *SessionRecord, ts taskStart) bool {
 func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg InboundMessage, backend, principal string, authority Authority, route *profileRoute) string {
 	g.noteUnreadQuote(rec.Key, msg)
 	taskID, _ := g.startTaskWith(ctx, rec, taskStart{
-		Route:     route,
-		Text:      agentText(msg),
-		ReplyTo:   msg.ReplyTo,
-		MessageID: msg.MessageID,
-		Click:     msg.Click,
-		Answer:    msg.Answer,
-		ArrivedAt: msg.ArrivedAt,
-		Principal: principal,
-		Requester: TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)},
-		Authority: authority,
+		Route:         route,
+		Text:          agentText(msg),
+		ReplyTo:       msg.ReplyTo,
+		MessageID:     msg.MessageID,
+		SubmissionKey: msg.SubmissionKey,
+		Click:         msg.Click,
+		Answer:        msg.Answer,
+		ArrivedAt:     msg.ArrivedAt,
+		Principal:     principal,
+		Requester:     TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)},
+		Authority:     authority,
 		// A structured confirm action only: free text never sets it.
 		ChangeRequested: msg.Intent == IntentConfirm,
 	})
@@ -3559,7 +3977,14 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// A mint that fails refuses the turn. The alternative is a submission
 	// with no capability, which the executor refuses anyway, one round trip
 	// and a pod later, with the reason in a different component's log.
-	capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route)
+	//
+	// A profile task's run claims are worked out once, here, and go both
+	// into its grant and onto its submission's authority block, which the
+	// verifier holds equal both ways. Whatever block the caller handed in
+	// is overwritten, so none is ever carried from another task.
+	claims := g.runClaimsFor(ts)
+	ts.Authority.RunClaims = authorityRunClaims(claims)
+	capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)
 	if err != nil {
 		g.log.Error("capability mint failed", "taskId", taskID, "addressee", addressee, "err", err)
 		// A profile task never goes without its grant, whatever the switch
@@ -3580,13 +4005,27 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			"taskId", taskID, "addressee", addressee)
 		capRef = nil
 	}
+	// Below a user schedule's run (#5624), a profile task that would carry no
+	// scheduledRun claim isn't started (checked after the mint, so nothing runs between
+	// runClaimsFor and the mint but the block's rendering; its unused grant
+	// is left to expire): the claim is the marker the broker's
+	// scheduled-work rule reads, so a task that dropped it (the switch turned
+	// off mid-run, or a requester that no longer validates) would run
+	// unmarked. Refused, whatever the switch says.
+	if ts.ScheduledRun != "" && ts.Route != nil && claims.ScheduledRun == nil {
+		g.log.Error("a task below a user schedule's run would carry no scheduledRun claim; not started",
+			"taskId", taskID, "addressee", addressee, "scheduledRun", ts.ScheduledRun)
+		g.post(rec.Key, noticeProfileNoCapability)
+		return "", false
+	}
 
 	// A turn for the conversation's own session pod carries the agents its
 	// requester may delegate to, which the pod's delegate tool names. Per
 	// turn, so a reused pod sees profiles as they come and go.
 	// A wake the gateway didn't let delegate again runs without the tool, so
 	// it carries none; one it did (WakeDelegate, #6861) carries the list a
-	// human turn by its requester would, checked against the same authors.
+	// human turn by its requester would, checked against the same authors,
+	// without platform (delegateTargetsFor: a wake delegates only to a profile).
 	var extra []lib.Part
 	if ts.Route == nil && (ts.Role != taskRoleWake || ts.WakeDelegate) && ownSession {
 		authors, unknown, approximate := delegateAuthors(rec, ts.Requester)
@@ -3602,12 +4041,33 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		if unknown && approximate {
 			// The record's people overflow the cap, but the pod's seeded set
 			// (the primer's turns) may not: no list, so the tool falls back
-			// to platform rather than being told there is no one.
+			// to platform rather than being told there is no one. A wake
+			// can't use that fallback (it delegates only to a profile), so
+			// it is told there is no one instead.
 			g.log.Info("delegate targets not attached: the record's people pass the author cap before the primer's turns are known", "taskId", taskID)
-		} else if part, err := lib.DelegateTargetsPart(g.delegateTargets(ts.Requester, authors, unknown, g.profiles)); err != nil {
-			g.log.Warn("delegate targets not attached; the session's delegate tool falls back to platform", "taskId", taskID, "err", err)
+			extra = appendWakeNoTargets(extra, ts.Role)
+		} else if part, err := lib.DelegateTargetsPart(g.delegateTargetsFor(ts.Role, ts.Requester, authors, unknown, g.profiles)); err != nil {
+			g.log.Warn("delegate targets not attached; the session's delegate tool falls back to platform (a wake is told there is no one)", "taskId", taskID, "err", err)
+			extra = appendWakeNoTargets(extra, ts.Role)
 		} else {
 			extra = append(extra, part)
+		}
+	}
+	// A person's own turn on the conversation's own session pod carries a
+	// claims-only credential for the broker (#5624, Track 7) when every
+	// condition holds (mintsSessionTurnCredential) and the mint succeeds
+	// (sessionTurnCredential); otherwise it runs without one, as before.
+	// A turn that qualifies is marked Interactive below whether or not the
+	// mint succeeds, so the steer rule holds it to its requester's text
+	// alone and doesn't vary with a transient failure (a cold pod, an
+	// unreadable seed).
+	credentialed := false
+	var sessionCredential *SessionCredentialRef
+	if g.mintsSessionTurnCredential(ts, ownSession) && capability.IsInteractiveProfileTier(g.tierOf(ts.Requester)) {
+		credentialed = true
+		if part, cred, ok := g.sessionTurnCredential(ctx, rec, ts, taskID, addressee, time.Now()); ok {
+			extra = append(extra, part)
+			sessionCredential = &cred
 		}
 	}
 	// A profile task submitted on its own, neither a child nor a wake (no
@@ -3732,15 +4192,32 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		Depth:        ts.Depth,
 		RootTaskID:   ts.RootTaskID,
 		Request:      ts.Request,
+		LineNote:     ts.LineNote,
 		// What a child of this task inherits (handleDelegateRequest).
 		ChangeRequested: ts.ChangeRequested,
 		WakeDelegate:    ts.WakeDelegate,
+		// The grant's own claim, from the block startTaskWith rendered it
+		// onto, or a qualifying session turn's (with or without its
+		// credential): only this task's, never inherited.
+		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
+		// The credential the submission carries, whose end the turn's
+		// terminal publishes (publishSessionTurnEnd).
+		SessionCredential: sessionCredential,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
 	}
+	if ts.ParentTaskID != "" {
+		if owner, ok := interactiveOwner(rec, ts.ParentTaskID); ok {
+			ref.InteractiveBelow = true
+			if owner != nil {
+				o := *owner
+				ref.InteractiveOwner = &o
+			}
+		}
+	}
 	if ts.KeepActive {
-		ref.StatusMsgID, ref.LineNote = statusMsgID, ts.LineNote
+		ref.StatusMsgID = statusMsgID
 	}
 	ref.BatchIndex, ref.Target, ref.BatchRound = ts.BatchIndex, ts.Target, ts.BatchRound
 	ref.Lineless = lineless
@@ -3766,6 +4243,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// scheduled run, and a wake continuing such a chain, which has no route
 	// (startWake), so a delegation from it is refused as one below a schedule.
 	ref.Scheduled = ts.Scheduled
+	ref.ScheduledRun = ts.ScheduledRun
+	if ts.SubmissionKey != "" && ref.rootID() == taskID {
+		ref.SubmissionKey = ts.SubmissionKey
+	}
 	rec.Tasks = append(rec.Tasks, ref)
 	if ts.LinkParent {
 		for i := range rec.Tasks {
@@ -3780,7 +4261,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		rec.addTurnToSession(requester, ref.SteerAuthors, ref.SteerAuthorsOverflow)
 	}
 	rec.LastTaskActivity = time.Now().UTC()
+	held := sessionCredentialsHeld(rec)
+	untrimmed := rec.Tasks
 	trimmed := rec.trimHistory()
+	trimmed = rec.keepUnpublished(untrimmed, trimmed, g.publishTrimmedSessionTurnEnds(held, trimmed, time.Now()))
 	g.mu.Lock()
 	g.taskSessions[taskID] = rec.Key
 	g.relays[taskID] = &relayState{local: true}
@@ -3938,11 +4422,42 @@ var steerRefusalWhy = map[string]string{
 
 // ruleSteerChangeRequested names the refusal of a steer into a task that
 // holds ChangeRequested (steerTask), and noticeSteerChangeRequested is what
-// its conversation is told.
+// its conversation is told. ruleSteerNotRequester and noticeSteerNotRequester
+// are the same for a steer into a task whose grant carries the interactive
+// claim, or any task below such a turn, from someone other than that turn's
+// requester. noticeSteerOwnerCleared replaces the latter once the ask bound has
+// cleared who the requester was, when every steer is refused.
 const (
+	ruleSteerNotRequester      = "steer-not-requester"
+	noticeSteerNotRequester    = "⚠️ not sent: the running task was asked for by someone else, and only they can add to it while it runs. Ask for what you need in a new message once it's done."
+	noticeSteerOwnerCleared    = "⚠️ not sent: the running task has been going long enough that it no longer takes more input. Ask for what you need in a new message once it's done."
 	ruleSteerChangeRequested   = "steer-change-requested"
 	noticeSteerChangeRequested = "⚠️ not sent: the running task is making a confirmed change, and what it's asked to do can't change while it runs. Stop it, then send what you want as a new confirm."
 )
+
+// interactiveOwner reports whether taskID is, or sits below, a turn whose
+// grant carries the interactive run claim, and if so whose turn it is: the
+// task's own requester, the owner copied onto it when it was minted
+// (TaskRef.InteractiveOwner), or its chain root's requester (nil when the
+// entry records none, which refuses every steer).
+func interactiveOwner(rec *SessionRecord, taskID string) (*TaskRequester, bool) {
+	ref, ok := rec.TaskRefFor(taskID)
+	if !ok {
+		return nil, false
+	}
+	if ref.Interactive {
+		return ref.Requester, true
+	}
+	if ref.InteractiveBelow || ref.InteractiveOwner != nil {
+		return ref.InteractiveOwner, true
+	}
+	if ref.RootTaskID != "" && ref.RootTaskID != ref.ID {
+		if root, ok := rec.TaskRefFor(ref.RootTaskID); ok && root.Interactive {
+			return root.Requester, true
+		}
+	}
+	return nil, false
+}
 
 // steerTask forwards a message that arrived while the task runs as a
 // follow-up on the same taskId — injected, absorbed at the executor's next
@@ -3984,6 +4499,25 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		g.log.Warn("steer refused", "rule", ruleSteerChangeRequested, "taskId", active.TaskID, "conversation", rec.Key,
 			"steerBackend", author.Backend, "steerAuthor", author.Subject)
 		g.post(rec.Key, noticeSteerChangeRequested)
+		return
+	}
+	// A task whose grant carries the interactive claim is its requester's
+	// own turn, and may do what only that person's turn may. A steer from
+	// anyone else would put their text under that grant, so it is refused,
+	// before the author is recorded, whatever their tier. The same holds for
+	// a task below such a turn: its grant lacks the claim, but what it
+	// reports goes back to the turn that holds it.
+	if owner, ok := interactiveOwner(rec, active.TaskID); ok && (owner == nil || *owner != author) {
+		g.log.Warn("steer refused", "rule", ruleSteerNotRequester, "taskId", active.TaskID, "conversation", rec.Key,
+			"steerBackend", author.Backend, "steerAuthor", author.Subject, "ownerCleared", owner == nil)
+		// Past AskTTL the ask bound has cleared who the requester was, so
+		// even their own steer is refused; the notice says that rather than
+		// naming someone else.
+		if owner == nil {
+			g.post(rec.Key, noticeSteerOwnerCleared)
+		} else {
+			g.post(rec.Key, noticeSteerNotRequester)
+		}
 		return
 	}
 	// A profile task's grant was minted once, at its authors' tier: a steer

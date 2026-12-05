@@ -99,14 +99,26 @@ const (
 	teamsSummaryMax = 140
 
 	// teamsSeenCap bounds the inbound dedupe map; teamsServiceURLCap bounds
-	// the per-conversation serviceUrl memory.
-	teamsSeenCap       = 2048
-	teamsServiceURLCap = 1024
+	// the per-conversation serviceUrl memory; teamsRosterCacheCap bounds the
+	// per-conversation memory of the members read.
+	teamsSeenCap        = 2048
+	teamsServiceURLCap  = 1024
+	teamsRosterCacheCap = 1024
 
 	teamsRelayTimeout       = 60 * time.Second
 	teamsPullRetryDelay     = 2 * time.Second
 	teamsPullIdleDelay      = 200 * time.Millisecond
 	teamsEventCountInterval = 5 * time.Minute
+	// teamsRosterTimeout bounds the members read (Roster), which a turn
+	// waits on under its own budget when the conversation has no fresh
+	// answer kept; past it the turn goes on with the requester alone.
+	teamsRosterTimeout = 5 * time.Second
+	// teamsRosterCacheTTL is how long a conversation's successful members
+	// read is served again without a call, counted from when the read was
+	// sent: the read takes over a second at Microsoft, so a turn answered
+	// from a kept read does not wait on it, and the membership a turn
+	// records may be this old.
+	teamsRosterCacheTTL = 5 * time.Minute
 	// teamsRelayErrorBodyMaxBytes bounds a refused call's body read.
 	teamsRelayErrorBodyMaxBytes = 4096
 
@@ -118,6 +130,23 @@ const (
 	// relays: v3/conversations/<id>/activities.
 	teamsConversationsPath = "v3/conversations/"
 	teamsActivitiesSuffix  = "/activities"
+	// teamsCreateConversationPath is Bot Framework's Create Conversation,
+	// which the passthrough relays for a one-to-one chat with one person
+	// and writes the body of itself: the adapter names the member only.
+	teamsCreateConversationPath = "v3/conversations"
+	teamsCreateMembersKey       = "members"
+	teamsCreateMemberIDKey      = "id"
+	// teamsMembersSuffix ends Bot Framework's Get Conversation Paged
+	// Members, v3/conversations/<id>/pagedmembers: one of the two GETs the
+	// passthrough relays (teamsMemberSegment is the other's). The broker
+	// writes the query and answers member ids only.
+	teamsMembersSuffix = "/pagedmembers"
+	// The keys of the envelope a passthrough call posts to the broker.
+	teamsEnvelopeServiceURLKey = "serviceUrl"
+	teamsEnvelopeEndpointKey   = "endpoint"
+	teamsEnvelopeMethodKey     = "method"
+	// teamsBotIDPrefix starts a bot's Bot Framework id; a person's is "29:…".
+	teamsBotIDPrefix = "28:"
 	// teamsCardContentType is an Adaptive Card attachment's content type.
 	teamsCardContentType = "application/vnd.microsoft.card.adaptive"
 	// teamsCardVersion and teamsCardSchema are the Adaptive Card version
@@ -146,14 +175,32 @@ var teamsBotFrameworkHosts = []string{"smba.trafficmanager.net", "api.botframewo
 // preview; an underscore stays, since it is part of a name as often as a mark.
 var teamsSummaryMarks = []string{"#", "*", "`", "|", ">"}
 
-// errTeamsNoOpenDirect is OpenDirect's answer: creating a conversation is a
-// POST to v3/conversations, outside the passthrough's allowed paths.
-var errTeamsNoOpenDirect = errors.New("teams: opening a direct conversation is not served by the relay")
+// The errors OpenDirect answers before it calls the relay, or when the
+// relay's answer names no personal chat.
+var (
+	errTeamsOpenDirectNoUser = errors.New("teams: opening a direct conversation needs a user id")
+	errTeamsOpenDirectNoChat = errors.New("teams: the relay opened no personal conversation")
+)
+
+// errTeamsRosterNoMembers is Roster's answer to a relay response that
+// carries no member list: an error, never an empty complete membership.
+var errTeamsRosterNoMembers = errors.New("teams: the relay answered no member list")
+
+// teamsRosterEntry is one conversation's last successful members read: the
+// ids and the complete flag Roster answered, and when the read was sent.
+type teamsRosterEntry struct {
+	ids      []string
+	complete bool
+	read     time.Time
+}
 
 // teamsActivity is the part of a Bot Framework activity the adapter reads.
 type teamsActivity struct {
 	Type string `json:"type"`
 	ID   string `json:"id"`
+	// Name is an invoke's name: the one the adapter serves is a message
+	// action's (teams_shortcut.go).
+	Name string `json:"name"`
 	// Timestamp is read for the ingress lag alone and kept raw, so a
 	// timestamp of an unexpected JSON type cannot fail the decode and drop
 	// the turn.
@@ -230,6 +277,12 @@ type TeamsAdapter struct {
 	allowAll bool
 	client   *http.Client
 	log      *slog.Logger
+	// rosterTimeout bounds one members read (teamsRosterTimeout; a test
+	// shortens it).
+	rosterTimeout time.Duration
+	// tenantTimeout bounds one read of a sender's member record
+	// (teamsSenderTenantTimeout; a test shortens it).
+	tenantTimeout time.Duration
 	// metrics counts each pull by outcome, times each passthrough call and
 	// observes each turn's ingress lag (SetMetrics; nil counts nothing).
 	metrics *Metrics
@@ -245,6 +298,28 @@ type TeamsAdapter struct {
 	// to the global host; serviceURLOrder is its eviction queue.
 	serviceURLs     map[string]string
 	serviceURLOrder []string
+	// rosters keeps each conversation's last successful members read for
+	// teamsRosterCacheTTL, keyed by the conversation id the members path
+	// names (a channel's threads share the channel's entry); rosterOrder is
+	// its eviction queue. now is the clock an entry's age is read from
+	// (time.Now; a test moves it).
+	rosters     map[string]teamsRosterEntry
+	rosterOrder []string
+	now         func() time.Time
+	// senderTenants keeps, per conversation and sender, whether the sender's
+	// member record names the install's tenant, for teamsSenderTenantTTL;
+	// senderTenantOrder is its eviction queue. foreignNoticed is the senders
+	// of another tenant already told why they are refused, and noticing
+	// counts those notices in flight, for a test to wait on
+	// (teams_tenant.go).
+	senderTenants     map[string]teamsSenderTenant
+	senderTenantOrder []string
+	foreignNoticed    map[string]bool
+	noticing          sync.WaitGroup
+	// absentNoticed is the clicked messages, by conversation, clicker and
+	// message id, whose clicker was already told the bot is not in the chat
+	// they clicked in (noticeBotNotInChat).
+	absentNoticed map[string]bool
 	// recorder is the gateway's feedback desk, nil until it is handed over
 	// (SetFeedbackRecorder): without one no rating controls are drawn.
 	// rated remembers each message posted with them, by its id, so a press
@@ -264,6 +339,15 @@ type TeamsAdapter struct {
 	editing map[string]*teamsEditLock
 	// rating counts the ratings in flight, for a test to wait on.
 	rating sync.WaitGroup
+	// boardActor and boardAdmits are the board route and the admission
+	// rule a press of a board row's Retry or Drop takes (SetBoardActor,
+	// SetBoardAdmits); boardTaps is the rows being pressed, by message and
+	// row, and boarding counts the presses in flight, for a test to wait
+	// on (teams_board.go).
+	boardActor  BoardActor
+	boardAdmits BoardAdmits
+	boardTaps   map[string]bool
+	boarding    sync.WaitGroup
 	// ux is the adapter's record of its laid-out messages: the questions
 	// open, the answers waiting on the gateway's verdict, and what each
 	// card shows (teams_clicks.go). rewrites counts the answered
@@ -300,9 +384,14 @@ func NewTeamsAdapter(relayURL, tokenPath, tenantID string, adaptiveCards bool, l
 		adaptiveCards:  adaptiveCards,
 		messageMarks:   true,
 		client:         newRelayHTTPClient(teamsRelayTimeout),
+		rosterTimeout:  teamsRosterTimeout,
+		tenantTimeout:  teamsSenderTenantTimeout,
 		log:            log,
 		seen:           map[string]bool{},
 		serviceURLs:    map[string]string{},
+		rosters:        map[string]teamsRosterEntry{},
+		senderTenants:  map[string]teamsSenderTenant{},
+		now:            time.Now,
 		rated:          map[string]teamsRated{},
 		editing:        map[string]*teamsEditLock{},
 		allowed:        map[string]bool{},
@@ -402,7 +491,7 @@ func teamsStripBotMentions(a *teamsActivity) string {
 
 // classify turns one activity into a turn, or names why it is not one.
 func (a *TeamsAdapter) classify(act *teamsActivity) (InboundMessage, string) {
-	if act.Type != teamsActivityMessage {
+	if act.Type != teamsActivityMessage && act.Type != teamsActivityInvoke {
 		return InboundMessage{}, "not a message activity (" + act.Type + ")"
 	}
 	conversation := strings.TrimSpace(act.Conversation.ID)
@@ -422,9 +511,29 @@ func (a *TeamsAdapter) classify(act *teamsActivity) (InboundMessage, string) {
 	if strings.EqualFold(act.Conversation.ConversationType, teamsConversationPerson) {
 		kind = sessionKindDM
 	}
+	// A click on the app's message action arrives as an invoke that carries
+	// the picked message (teams_shortcut.go); no other invoke is a turn.
+	if act.Type == teamsActivityInvoke {
+		// The click takes the sender's tenant check a message does
+		// (teams_tenant.go). The receiver has already answered it, so a
+		// refused clicker is told nothing, as on a Stop press, but for one
+		// whose record cannot be read because the bot is not in the chat:
+		// the check tells them so in their personal chat
+		// (noticeBotNotInChat).
+		if reason := a.senderTenantRefused(act, conversation, kind, false); reason != "" {
+			return InboundMessage{}, reason
+		}
+		return a.classifyShortcut(act, conversation, kind)
+	}
 	// A press of a button the adapter drew arrives as a message whose value
 	// is the button's data and whose text is empty (teams_press.go).
-	if press := teamsCardPress(act.Value); press.Action != "" {
+	press := teamsCardPress(act.Value)
+	// Where every user is allowed, a sender of another tenant is refused
+	// before the activity is read as anything (teams_tenant.go).
+	if reason := a.senderTenantRefused(act, conversation, kind, press.Action == "" || press.Action == teamsPressActionChoice); reason != "" {
+		return InboundMessage{}, reason
+	}
+	if press.Action != "" {
 		return a.classifyPress(act, press, conversation, kind)
 	}
 	text := teamsStripBotMentions(act)
@@ -486,6 +595,33 @@ func (a *TeamsAdapter) rememberServiceURLLocked(conversation, serviceURL string)
 		}
 	}
 	a.serviceURLs[conversation] = serviceURL
+}
+
+// cachedRoster is the members read kept for convID, as a copy the caller may
+// append to, when its read was sent less than teamsRosterCacheTTL ago.
+func (a *TeamsAdapter) cachedRoster(convID string) (ids []string, complete, ok bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	entry, known := a.rosters[convID]
+	if !known || a.now().Sub(entry.read) >= teamsRosterCacheTTL {
+		return nil, false, false
+	}
+	return append(entry.ids[:0:0], entry.ids...), entry.complete, true
+}
+
+// rememberRosterLocked keeps a successful members read for convID, its own
+// copy of ids, in place of any earlier one, bounded at teamsRosterCacheCap.
+// sent is when the read was sent, which the entry's age is counted from, so
+// the time the answer took is part of it. Caller holds a.mu.
+func (a *TeamsAdapter) rememberRosterLocked(convID string, ids []string, complete bool, sent time.Time) {
+	if _, known := a.rosters[convID]; !known {
+		a.rosterOrder = append(a.rosterOrder, convID)
+		if len(a.rosterOrder) > teamsRosterCacheCap {
+			delete(a.rosters, a.rosterOrder[0])
+			a.rosterOrder = a.rosterOrder[1:]
+		}
+	}
+	a.rosters[convID] = teamsRosterEntry{ids: append(ids[:0:0], ids...), complete: complete, read: sent}
 }
 
 // serviceURLFor is the serviceUrl a reply to conversation goes to: the one
@@ -680,7 +816,8 @@ func teamsRelayError(prefix string, body []byte) error {
 		Error  string `json:"error"`
 		Detail string `json:"detail"`
 		Teams  struct {
-			Status int `json:"status"`
+			Status int    `json:"status"`
+			Code   string `json:"code"`
 		} `json:"teams"`
 	}
 	if len(body) == 0 || json.Unmarshal(body, &parsed) != nil {
@@ -697,7 +834,7 @@ func teamsRelayError(prefix string, body []byte) error {
 		err = fmt.Errorf("%s: %s", prefix, strings.Join(parts, " "))
 	}
 	if parsed.Teams.Status != 0 {
-		return &teamsUpstreamError{Status: parsed.Teams.Status, Err: err}
+		return &teamsUpstreamError{Status: parsed.Teams.Status, Code: parsed.Teams.Code, Err: err}
 	}
 	return err
 }
@@ -834,6 +971,26 @@ func teamsIsHomeConversationID(id string) bool {
 // "messageId", and an operator may paste either into teams.homeChannel.
 func teamsHasThreadToken(id string) bool {
 	return strings.Contains(strings.ToLower(id), teamsThreadToken)
+}
+
+// teamsThreadTokenIndex is where the thread suffix teamsHasThreadToken
+// reports starts in id, or -1 when there is none. It lowers rune by rune,
+// as strings.ToLower does, and counts in id's own bytes: an index into the
+// lowered copy is off wherever a rune's lower case has another length.
+func teamsThreadTokenIndex(id string) int {
+	for start := range id {
+		matched := 0
+		for _, r := range id[start:] {
+			if matched == len(teamsThreadToken) || unicode.ToLower(r) != rune(teamsThreadToken[matched]) {
+				break
+			}
+			matched++
+		}
+		if matched == len(teamsThreadToken) {
+			return start
+		}
+	}
+	return -1
 }
 
 // teamsIsChannelID reports a channel conversation id with no thread suffix:
@@ -974,13 +1131,119 @@ func (a *TeamsAdapter) EditNotifyMessage(home, thread, messageID string, m OutMe
 	return a.EditMessage(teamsConversationID(conversation), messageID, m)
 }
 
-// Roster reports an incomplete, empty membership: the passthrough serves no
-// conversation member read, and guessing would be worse than saying so.
-func (a *TeamsAdapter) Roster(string) ([]string, bool, error) { return nil, false, nil }
+// Roster returns one page of the conversation's membership (Adapter.Roster),
+// read through the broker's passthrough, which relays Bot Framework's paged
+// members read and answers each member's two ids and whether a further page
+// exists. A channel thread has no membership of its own, so the thread
+// token is dropped and the channel is read. Each member is named as an
+// inbound message names its author (authorForLocked), never a bot.
+// Complete only when the broker reports no further page; one page, and an
+// error once the read has taken teamsRosterTimeout. A successful read is
+// kept per conversation for teamsRosterCacheTTL from when it was sent and
+// answered from there, as a copy, without a call; an error is returned and
+// never kept, and no kept answer is served past its time.
+func (a *TeamsAdapter) Roster(conversation string) ([]string, bool, error) {
+	keyed := teamsConversationFromID(conversation)
+	convID := keyed
+	if at := teamsThreadTokenIndex(keyed); at >= 0 {
+		convID = keyed[:at]
+	}
+	if !teamsIsConversationID(convID) {
+		return nil, false, fmt.Errorf("teams: not a teams conversation: %q", conversation)
+	}
+	// No single flight: two first messages at once may both read.
+	if ids, complete, ok := a.cachedRoster(convID); ok {
+		return ids, complete, nil
+	}
+	endpoint := teamsConversationsPath + convID + teamsMembersSuffix
+	payload, err := json.Marshal(map[string]any{
+		teamsEnvelopeServiceURLKey: a.serviceURLFor(keyed),
+		teamsEnvelopeEndpointKey:   endpoint,
+		teamsEnvelopeMethodKey:     http.MethodGet,
+	})
+	if err != nil {
+		return nil, false, fmt.Errorf("teams: encoding the members read: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), a.rosterTimeout)
+	defer cancel()
+	sent := a.now()
+	raw, err := a.apiPost(ctx, http.MethodGet, endpoint, payload)
+	if err != nil {
+		return nil, false, err
+	}
+	var body struct {
+		Response struct {
+			Members []struct {
+				ID          string `json:"id"`
+				AadObjectID string `json:"aadObjectId"`
+			} `json:"members"`
+			// A pointer: an answer without the flag is not a complete list.
+			More *bool `json:"more"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, false, fmt.Errorf("teams: decoding the members read: %w", err)
+	}
+	if body.Response.Members == nil {
+		return nil, false, errTeamsRosterNoMembers
+	}
+	var ids []string
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, m := range body.Response.Members {
+		if strings.HasPrefix(strings.TrimSpace(m.ID), teamsBotIDPrefix) {
+			continue
+		}
+		if id := a.authorForLocked(m.AadObjectID, m.ID); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	complete := body.Response.More != nil && !*body.Response.More
+	a.rememberRosterLocked(convID, ids, complete, sent)
+	return ids, complete, nil
+}
 
-// OpenDirect is not served (errTeamsNoOpenDirect); everything posts to the
-// conversation it came from.
-func (a *TeamsAdapter) OpenDirect(string) (string, error) { return "", errTeamsNoOpenDirect }
+// OpenDirect opens the personal chat between the bot and one person and
+// returns its conversation key (Adapter.OpenDirect). userID is the id an
+// inbound message carried for them, the Microsoft Entra object id or the
+// bot-scoped user id; Teams takes no email. The relay writes the request
+// (the bot, the tenant, one member, no group, no first activity) and refuses
+// any other, so the adapter sends the member's id and nothing else.
+// Microsoft documents a 403 for a person the app is not installed for. The
+// call goes to the global service URL, since no activity has named a
+// regional one for the person; posts to the chat go there too until an
+// inbound activity names its own (serviceURLFor). Like the other backends'
+// OpenDirect, it does not consult the user allowlist.
+func (a *TeamsAdapter) OpenDirect(userID string) (string, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return "", errTeamsOpenDirectNoUser
+	}
+	payload, err := json.Marshal(map[string]any{
+		"serviceUrl": teamsDefaultServiceURL, "endpoint": teamsCreateConversationPath, "method": http.MethodPost,
+		"payload": map[string]any{teamsCreateMembersKey: []map[string]any{{teamsCreateMemberIDKey: userID}}},
+	})
+	if err != nil {
+		return "", fmt.Errorf("teams: encoding the conversation to open: %w", err)
+	}
+	raw, err := a.apiPost(context.Background(), http.MethodPost, teamsCreateConversationPath, payload)
+	if err != nil {
+		return "", fmt.Errorf("teams: openDirect: %w", err)
+	}
+	var body struct {
+		Response struct {
+			ID string `json:"id"`
+		} `json:"response"`
+	}
+	chat := ""
+	if json.Unmarshal(raw, &body) == nil {
+		chat = strings.TrimSpace(body.Response.ID)
+	}
+	if !strings.HasPrefix(chat, teamsPersonalConversationPrefix) || !teamsIsConversationID(chat) {
+		return "", errTeamsOpenDirectNoChat
+	}
+	return teamsConversationID(chat), nil
+}
 
 // AnswersOnLine is true for every Teams conversation (LineAnswerer): the
 // adapter draws no Working… status and its reaction on the ask comes off
@@ -1051,6 +1314,8 @@ func teamsCardActivity(text string) map[string]any {
 // the card's own actions key; none leaves the card as it was.
 func teamsCardActivityWith(text string, actions []map[string]any) map[string]any {
 	card := teamsMarkdownToCard(text)
+	// A board row's buttons go in the body, under their row (teams_board.go).
+	actions = teamsPlaceBoardRows(card, actions)
 	if len(actions) > 0 {
 		card[teamsCardActionsKey] = actions
 	}

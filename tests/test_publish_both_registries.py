@@ -27,6 +27,7 @@ _MAIN_ONLY = "github.ref == 'refs/heads/main'"
 _DOCKERIGNORE = _REPO_ROOT / ".dockerignore"
 # What google-github-actions/auth names the credentials file it writes into the workspace.
 _AUTH_CREDENTIALS_FILE_PATTERN = "gha-creds-*.json"
+_COSIGN_SIGN = "cosign sign"
 _ARTIFACT_REGISTRY_PREFIX = re.compile(r"^([a-z0-9-]+-docker\.pkg\.dev)/[a-z0-9-]+/[a-z0-9-]+$")
 
 
@@ -98,6 +99,10 @@ class PublishToBothRegistriesTest(unittest.TestCase):
                 self.assertIn("github.repository == 'gke-labs/kube-agents'", job["if"])
                 for step in steps:
                     self.assertIsNone(step.get("continue-on-error"), step.get("name"))
+                signing = [i for i, step in enumerate(steps) if _COSIGN_SIGN in str(step.get("run", ""))]
+                last_build = max(i for i, step in enumerate(steps) if _uses(step) == _BUILD_ACTION)
+                self.assertEqual(len(signing), 1, "an image is signed apart from the others of its job")
+                self.assertGreater(signing[0], last_build, "an image is built after its job's signing step")
 
     def test_the_google_credentials_file_stays_out_of_every_build_context(self):
         """The auth step writes it into the workspace, which is the context of

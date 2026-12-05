@@ -1,18 +1,14 @@
-// session-persona builds the session agent's Claude Code home: the persona
-// as CLAUDE.md and the cluster agent's read-only skills as
-// skills/<name>/SKILL.md, adapted for a session (transform.go). It runs at
-// image build time (a2a/Dockerfile.worker), so agents/cluster/skills stays
-// the one source of those skills and a2a/persona/session/persona.md the one
-// source of the persona. It also writes the tree's content manifest
-// (persona.IntegrityManifestFile) over CLAUDE.md and skills/, which the
-// session worker checks the shipped tree against at start.
+// session-persona builds the session agent's persona tree: the persona and
+// the cluster agent's read-only skills as skills/<name>/SKILL.md, adapted for
+// a session (transform.go), in the core-agent harness's layout
+// (coreagent.InstructionsFile and coreagent.SkillsDir) with its content
+// manifest. Its text names core-agent's tools (coreAgentLayout's toolNames).
+// It runs at image build time (a2a/Dockerfile.worker), so agents/cluster/skills
+// stays the one source of those skills and a2a/persona/session/persona.md the
+// one source of the persona, and the image ships the tree read-only for a
+// core-agent session pod.
 //
-//	session-persona -skills agents/cluster/skills -persona a2a/persona/session/persona.md -out /out/claude [-core-agent-out /out/core-agent-session]
-//
-// With -core-agent-out it also writes the same persona and skills in the
-// core-agent harness's layout (coreagent.InstructionsFile and
-// coreagent.SkillsDir, with its own content manifest), which the worker
-// image ships read-only for a core-agent session pod.
+//	session-persona -skills agents/cluster/skills -persona a2a/persona/session/persona.md -core-agent-out /out/core-agent-session
 //
 // Of each skill, only SKILL.md is shipped. The skills' scripts and assets are not: the
 // session pod has no shell beyond the cluster view's kubectl and gcloud, and
@@ -27,22 +23,21 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 
-	"github.com/gke-labs/kube-agents/a2a/lib"
 	personafmt "github.com/gke-labs/kube-agents/a2a/lib/persona"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona/coreagent"
 )
 
 const (
-	// skillFile is the file Claude Code loads from each skill directory.
-	skillFile = "SKILL.md"
-	// personaFile is the user-level memory file Claude Code reads from its
-	// config directory ($CLAUDE_CONFIG_DIR, else ~/.claude) on every run.
-	// It and skillsDir are lib's names, which the worker's start-up check of
-	// the shipped tree (lib.SessionHomeCovers) uses too.
-	personaFile = lib.SessionHomePersonaFile
-	// skillsDir is the user-level skills directory under that same root.
-	skillsDir = lib.SessionHomeSkillsDir
+	// skillFile is the file the skills toolset loads from each skill
+	// directory.
+	skillFile = personafmt.SkillFile
+	// personaFile and skillsDir are a core-agent rendering's names
+	// (coreagent.Names), which the worker's start-up check of the shipped
+	// tree (coreagent.Covers) and the harness's --persona-dir read.
+	personaFile = coreagent.InstructionsFile
+	skillsDir   = coreagent.SkillsDir
 	// dirMode and fileMode leave the shipped tree readable, and the
 	// Dockerfile copies it in owned by root, so the harness (uid 1000)
 	// cannot edit a shipped file or the skills directory in place. It owns
@@ -73,22 +68,15 @@ var sessionSkills = []string{
 func main() {
 	skills := flag.String("skills", "", "the cluster agent's skills directory (agents/cluster/skills)")
 	persona := flag.String("persona", "", "the session persona source (a2a/persona/session/persona.md)")
-	out := flag.String("out", "", "the directory to write CLAUDE.md and skills/ into")
-	coreAgentOut := flag.String("core-agent-out", "", "also write the persona and skills in the core-agent harness's layout into this directory")
+	coreAgentOut := flag.String("core-agent-out", "", "the directory to write the persona and skills into, in the core-agent harness's layout")
 	flag.Parse()
-	if *skills == "" || *persona == "" || *out == "" {
+	if *skills == "" || *persona == "" || *coreAgentOut == "" {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := build(*skills, *persona, *out); err != nil {
+	if err := build(*skills, *persona, *coreAgentOut); err != nil {
 		fmt.Fprintln(os.Stderr, "session-persona:", err)
 		os.Exit(1)
-	}
-	if *coreAgentOut != "" {
-		if err := buildLayout(*skills, *persona, *coreAgentOut, coreAgentLayout); err != nil {
-			fmt.Fprintln(os.Stderr, "session-persona:", err)
-			os.Exit(1)
-		}
 	}
 }
 
@@ -96,21 +84,44 @@ func main() {
 // tree's root.
 type layout struct {
 	personaFile, skillsDir string
+	// toolNames rewrites the source's tool references (the session persona
+	// names the Skill tool) to this harness's names, in the persona and
+	// every skill.
+	toolNames []toolRename
+}
+
+// toolRename is one tool reference and this harness's name for it. The
+// pattern matches across the source's hard line wraps.
+type toolRename struct {
+	from *regexp.Regexp
+	to   string
 }
 
 var (
-	// claudeLayout is Claude Code's config directory: CLAUDE.md and skills/.
-	claudeLayout = layout{personaFile: personaFile, skillsDir: skillsDir}
 	// coreAgentLayout is a core-agent rendering: instructions.md and skills/,
 	// the names coreagent.Snapshot and coreagent.VerifyRendering accept.
-	coreAgentLayout = layout{personaFile: coreagent.InstructionsFile, skillsDir: coreagent.SkillsDir}
+	coreAgentLayout = layout{
+		personaFile: coreagent.InstructionsFile,
+		skillsDir:   coreagent.SkillsDir,
+		// core-agent surfaces skills through list_skills, load_skill and
+		// load_skill_resource (toolgrant.CoreAgentSkillTools).
+		toolNames: []toolRename{{regexp.MustCompile(`with\s+the\s+Skill\s+tool\b`), "with `load_skill`"}},
+	}
 )
+
+// rename applies the layout's tool-name rewrites to text.
+func (l layout) rename(text []byte) []byte {
+	for _, r := range l.toolNames {
+		text = r.from.ReplaceAll(text, []byte(r.to))
+	}
+	return text
+}
 
 // build writes the persona and every session skill under out, then the
 // tree's content manifest (personafmt.IntegrityManifestFile), which the worker
 // checks the shipped tree against at start.
 func build(skillsSrc, personaSrc, out string) error {
-	return buildLayout(skillsSrc, personaSrc, out, claudeLayout)
+	return buildLayout(skillsSrc, personaSrc, out, coreAgentLayout)
 }
 
 // buildLayout is build with the file names l gives.
@@ -123,6 +134,7 @@ func buildLayout(skillsSrc, personaSrc, out string, l layout) error {
 	if err := mkdirOut(out); err != nil {
 		return err
 	}
+	persona = l.rename(persona)
 	if err := writeFile(filepath.Join(out, l.personaFile), persona); err != nil {
 		return err
 	}
@@ -136,6 +148,7 @@ func buildLayout(skillsSrc, personaSrc, out string, l layout) error {
 		if err != nil {
 			return err
 		}
+		adapted = l.rename(adapted)
 		dir := filepath.Join(out, l.skillsDir, name)
 		if err := mkdir(filepath.Join(out, l.skillsDir)); err != nil {
 			return err

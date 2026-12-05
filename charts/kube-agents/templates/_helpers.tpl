@@ -173,10 +173,10 @@ values.yaml.
 {{- define "kube-agents.a2aBusImageDefaults" -}}
 nats:
   repository: docker.io/library/nats
-  tag: "2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"
+  tag: "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
 natsBox:
   repository: docker.io/natsio/nats-box
-  tag: "0.14.5"
+  tag: "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
 configReloader:
   repository: docker.io/natsio/nats-server-config-reloader
   tag: "0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c"
@@ -209,6 +209,19 @@ the operator's A2A_GATEWAY_POD_POLICY is set from it, so an operator feature gat
 that signal cannot be on where the policy is not rendered.
 */}}
 {{- define "kube-agents.a2aGatewayPodPolicyEnabled" -}}
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/*
+Whether the chart renders the AgentSchedule creator admission policy
+(templates/agentschedule-creator-admission-policy.yaml): the admissionPolicy
+values gate, on Kubernetes >= 1.30, where ValidatingAdmissionPolicy is v1. The
+operator Deployment sets A2A_AGENTSCHEDULE_CREATOR_POLICY from the same helper,
+and the operator admits no user schedule without it (CreatorPolicyMissing).
+*/}}
+{{- define "kube-agents.agentScheduleCreatorPolicyEnabled" -}}
 {{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}
 true
 {{- end -}}
@@ -390,6 +403,61 @@ which is the NetworkPolicy API's own reading of it.
 {{- $excepts := list -}}
 {{- range .except -}}
 {{- $excepts = append $excepts (include "kube-agents.cidrWithHostPrefix" .) -}}
+{{- end -}}
+{{- with $excepts -}}
+{{- $_ := set $block "except" . -}}
+{{- end -}}
+{{- $peers = append $peers (dict "ipBlock" $block) -}}
+{{- end -}}
+{{- $rule := dict "to" $peers -}}
+{{- with .ports -}}
+{{- $ports := list -}}
+{{- range . -}}
+{{- $ports = append $ports (dict "port" .port "protocol" .protocol) -}}
+{{- end -}}
+{{- $_ := set $rule "ports" $ports -}}
+{{- end -}}
+{{- $rules = append $rules $rule -}}
+{{- end -}}
+{{- toYaml $rules -}}
+{{- end }}
+
+{{/*
+platformAgent.proxy.egress as NetworkPolicyEgressRule items, one YAML list,
+for a policy the chart renders (the token minter's). The entries are written
+as given: values.schema.json holds the list to the rules the PlatformAgent
+CRD holds spec.proxy.egress to (a peer in every rule, the /12 and /48 floors,
+a port from 1 to 65535, TCP, UDP or SCTP), so what reaches this helper is
+what the operator reads for the policies it manages. A bare address, as a
+peer or an except, is written out as a /32 or /128, as the operator
+canonicalises one; the NetworkPolicy API rejects an ipBlock without a prefix.
+The pattern is not an address parser: a malformed address it lets through,
+and an except that is not inside its peer, are written as given and the API
+server refuses the policy, where the operator drops such an entry. One kind
+of peer the pattern admits fails here, because the API server would take it:
+an IPv6 peer or except whose first group is zero (0000::/16). That range holds the
+IPv4-mapped blocks, which the operator rewrites as the IPv4 block they map
+and then holds to the IPv4 floor; they have many spellings, and no proxy
+listens in the rest of the range.
+Takes the list.
+*/}}
+{{- define "kube-agents.proxyEgressRules" -}}
+{{- $rules := list -}}
+{{- range . -}}
+{{- $peers := list -}}
+{{- range .to -}}
+{{- $cidr := include "kube-agents.cidrWithHostPrefix" .cidr -}}
+{{- if regexMatch "^(::|0{1,4}:)" $cidr -}}
+{{- fail (printf "platformAgent.proxy.egress peer %q is in the IPv6 range 0000::/16, which holds the IPv4-mapped addresses: write an IPv4-mapped block as the IPv4 block it maps." $cidr) -}}
+{{- end -}}
+{{- $block := dict "cidr" $cidr -}}
+{{- $excepts := list -}}
+{{- range .except -}}
+{{- $except := include "kube-agents.cidrWithHostPrefix" . -}}
+{{- if regexMatch "^(::|0{1,4}:)" $except -}}
+{{- fail (printf "platformAgent.proxy.egress except %q is in the IPv6 range 0000::/16, which holds the IPv4-mapped addresses: write an IPv4-mapped block as the IPv4 block it maps." $except) -}}
+{{- end -}}
+{{- $excepts = append $excepts $except -}}
 {{- end -}}
 {{- with $excepts -}}
 {{- $_ := set $block "except" . -}}
@@ -1086,7 +1154,7 @@ callbacks is the formatted list of LiteLLM callbacks, built by the caller.
   `thought`, where nothing downstream can tell it from the answer; asking for
   the thoughts gives them a channel of their own. Of the
   settings LiteLLM maps to includeThoughts, this is the one that changes
-  nothing else: with no budget_tokens, LiteLLM v1.108.6
+  nothing else: with no budget_tokens, LiteLLM v1.108.18
   (VertexGeminiConfig._map_thinking_param) sends includeThoughts alone on
   Gemini 3.x, no thinkingLevel, so the model keeps its own depth; on 2.5 it
   sends no thinkingBudget either.
@@ -1125,12 +1193,21 @@ callbacks is the formatted list of LiteLLM callbacks, built by the caller.
   serves nothing else, vertex_ai serves Claude under claude-* names, sap (SAP
   AI Core) under anthropic--* names and forwards temperature and top_p into
   its orchestration request, and a Gemini or OpenAI render stays
-  byte-identical. $claudeDrop is that set; $claude, which also gates prompt
-  caching below, leaves sap out, because the cache_control markers have not
-  been shown to pass SAP's orchestration API.
+  byte-identical. $claudeDrop is that set: $claude plus sap.
+
+  $claudeCache, which gates prompt caching below, is $claude plus a Claude
+  model behind openrouter, named anthropic/claude-* there (a literal,
+  case-sensitive prefix), or ~anthropic/claude-* for one of OpenRouter's
+  latest aliases such as ~anthropic/claude-opus-latest. It leaves sap out, because the cache_control markers
+  have not been shown to pass SAP's orchestration API. Through OpenRouter a
+  marked prefix is billed as a cache write and then as cache reads, and an
+  unmarked one in full on every call. The openrouter model is not in
+  $claudeDrop: OpenRouter answered temperature, top_p and top_k for Claude
+  Opus 5 without the 400 Anthropic gives, so there is nothing to drop.
 */}}
 {{- $claude := or (eq .provider "anthropic") (and (eq .provider "vertex_ai") (hasPrefix "claude-" .model)) -}}
 {{- $claudeDrop := or $claude (and (eq .provider "sap") (hasPrefix "anthropic--" .model)) -}}
+{{- $claudeCache := or $claude (and (eq .provider "openrouter") (hasPrefix "anthropic/claude-" (trimPrefix "~" .model))) -}}
 {{- /*
   openai_compatible goes through LiteLLM's hosted_vllm handler, which speaks the
   same OpenAI chat-completions API, rather than through openai/. Read from
@@ -1181,7 +1258,7 @@ callbacks is the formatted list of LiteLLM callbacks, built by the caller.
 {{- /*
   The spend ceiling, as router_settings.provider_budget_config for the one
   provider every alias routes to. LiteLLM's router budget limiter
-  (litellm/router_strategy/budget_limiter.py, v1.108.6) adds each response's
+  (litellm/router_strategy/budget_limiter.py, v1.108.18) adds each response's
   cost to a per-provider counter in the router's cache, filters the provider's
   deployments out once the counter reaches budget_limit, and lets the counter
   expire time_period after the window opened (at router start for the first
@@ -1279,7 +1356,7 @@ litellm_settings:
   callbacks: {{ .callbacks }}
   {{- /*
     /metrics stays open to the scrape, as it was while the gateway had no
-    master key: LiteLLM v1.108.6 runs its auth on /metrics unless this is
+    master key: LiteLLM v1.108.18 runs its auth on /metrics unless this is
     false (litellm/__init__.py, prometheus_auth_middleware.py), and the
     managed-Prometheus scrape sends no key. Set as an attribute of the
     litellm module, like every other key here (proxy_server.py, load_config).
@@ -1296,8 +1373,9 @@ general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
   custom_auth: litellm_caller_auth.caller_auth
 {{- /*
-  Prompt caching, for Anthropic-family models only: the $claude gate, which
-  leaves sap out, where additional_drop_params above uses $claudeDrop. On Gemini, LiteLLM turns these markers into
+  Prompt caching, for Anthropic-family models only: the $claudeCache gate, which
+  leaves sap out and takes in a Claude model behind openrouter, where
+  additional_drop_params above uses $claudeDrop. On Gemini, LiteLLM turns these markers into
   Vertex explicit context caching: a cachedContents list before every call,
   and a create whenever the cached prefix is new. A create that Vertex holds
   past its request credential's life fails the whole turn (a 401 after a
@@ -1306,7 +1384,7 @@ general_settings:
   only in its anthropic overlay; see that file for why the breakpoints live
   here rather than in the agent's own config.
 */}}
-{{- if or $claude $fallbackName (gt $timeout 0) (gt $numRetries 0) (gt $retryAfter 0) $budgetShare }}
+{{- if or $claudeCache $fallbackName (gt $timeout 0) (gt $numRetries 0) (gt $retryAfter 0) $budgetShare }}
 router_settings:
   {{- if $fallbackName }}
   fallbacks:
@@ -1341,7 +1419,7 @@ router_settings:
       budget_limit: {{ $budgetShare }}
       time_period: {{ $budgetPeriod | quote }}
   {{- end }}
-  {{- if $claude }}
+  {{- if $claudeCache }}
   default_litellm_params:
     cache_control_injection_points:
       - location: message
@@ -3138,6 +3216,110 @@ quoted. The caller indents it under its `resources:` key with nindent. Takes the
 {{- end }}
 
 {{/*
+The proxy variables of platformAgent.proxy as env entries, for a container the
+chart renders; nothing when no proxy is set. NO_PROXY holds the defaults the
+operator sets on its own pods (proxyEnv in
+k8s-operator/internal/controller/platformagent_proxy.go; tests/test_chart_proxy.py
+holds the two lists equal), then extraNoProxy, then platformAgent.proxy.noProxy.
+Takes (dict "root" $ "extraNoProxy" <list of hosts>).
+*/}}
+{{- define "kube-agents.proxyVariables" -}}
+{{- $proxy := .root.Values.platformAgent.proxy | default dict -}}
+{{- if or $proxy.httpProxy $proxy.httpsProxy -}}
+{{- $noProxy := list "localhost" "127.0.0.1" "::1" ".svc" ".cluster.local" "metadata.google.internal" "169.254.169.254" "169.254.169.252" "$(KUBERNETES_SERVICE_HOST)" -}}
+{{- range concat (.extraNoProxy | default list) ($proxy.noProxy | default list) -}}
+{{- if not (has . $noProxy) -}}
+{{- $noProxy = append $noProxy . -}}
+{{- end -}}
+{{- end -}}
+{{- with $proxy.httpProxy }}
+- name: HTTP_PROXY
+  value: {{ . | quote }}
+- name: http_proxy
+  value: {{ . | quote }}
+{{- end }}
+{{- with $proxy.httpsProxy }}
+- name: HTTPS_PROXY
+  value: {{ . | quote }}
+- name: https_proxy
+  value: {{ . | quote }}
+{{- end }}
+- name: NO_PROXY
+  value: {{ join "," $noProxy | quote }}
+- name: no_proxy
+  value: {{ join "," $noProxy | quote }}
+{{- end -}}
+{{- end }}
+
+{{/*
+The proxy variables platformAgent.proxy sets on the LiteLLM container, as env
+entries; nothing when no proxy is set. The operator renders the same variables
+on the pods it owns (proxyEnv in
+k8s-operator/internal/controller/platformagent_proxy.go), and
+tests/test_chart_proxy.py holds the NO_PROXY defaults in
+kube-agents.proxyVariables equal to its list:
+the loopback names, the cluster's DNS suffixes, the metadata server under its
+name and both addresses, and the Kubernetes API's Service address, which the
+kubelet expands from the container's service environment.
+
+LiteLLM's list also holds the host of litellm.openaiCompatible.apiBase when
+the chart reaches that model server directly, that is, when
+kube-agents.openaiCompatibleEgress renders an egress rule for it (an
+in-cluster Service, or egressCIDRs): an in-cluster one may be written as a
+bare Service name, which no default matches. A public endpoint gets no such
+rule and stays behind the proxy.
+
+The operator adds the proxy's egress rules to the litellm-policy it manages.
+The chart's own static litellm-policy, rendered when the operator or the
+PlatformAgent is off, takes none, and the render cannot tell a proxy that
+policy already admits (a public address on port 443) from one it blocks: a
+NetworkPolicy matches addresses, and the proxy is given as a name. So a proxy
+is refused there, whatever its address, rather than leaving LiteLLM with
+variables that may point at an address its policy blocks.
+*/}}
+{{- define "kube-agents.litellmProxyEnv" -}}
+{{- $proxy := .Values.platformAgent.proxy | default dict -}}
+{{- if or $proxy.httpProxy $proxy.httpsProxy -}}
+{{- if and .Values.litellm.networkPolicy (not (and .Values.platformAgent.enabled .Values.operator.enabled)) -}}
+{{- fail "platformAgent.proxy is set, but the operator-managed litellm-policy is off (platformAgent.enabled or operator.enabled is false): the chart's static litellm-policy takes no rule for the proxy, so LiteLLM may not reach it. Enable both, set litellm.networkPolicy=false, or unset platformAgent.proxy." -}}
+{{- end -}}
+{{- $extra := list -}}
+{{- $apiBase := "" -}}
+{{- if eq (.Values.litellm.modelProvider | default "" | toString) "openai_compatible" -}}
+{{- if include "kube-agents.openaiCompatibleEgress" . -}}
+{{- $apiBase = (.Values.litellm.openaiCompatible | default dict).apiBase | default "" | toString -}}
+{{- end -}}
+{{- end -}}
+{{- if $apiBase -}}
+{{- $hostport := $apiBase | trimPrefix "https://" | trimPrefix "http://" | splitList "/" | first -}}
+{{- $host := splitList ":" $hostport | first -}}
+{{- if hasPrefix "[" $hostport -}}
+{{- $host = regexFind "^\\[[^\\]]*\\]" $hostport | trimPrefix "[" | trimSuffix "]" -}}
+{{- end -}}
+{{- $host = lower $host -}}
+{{- if $host -}}
+{{- $extra = append $extra $host -}}
+{{- end -}}
+{{- end -}}
+{{- include "kube-agents.proxyVariables" (dict "root" . "extraNoProxy" $extra) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+The CA bundle of a proxy that re-signs HTTPS (platformAgent.proxy.caBundleRef),
+as {"name": ..., "key": ...}, or nothing when no bundle applies. It applies
+only with httpsProxy set: platform-agent-cr.yaml refuses the bundle without
+one, and this repeats the test for a render with the PlatformAgent off.
+*/}}
+{{- define "kube-agents.outboundCABundle" -}}
+{{- $proxy := .Values.platformAgent.proxy | default dict -}}
+{{- $ref := $proxy.caBundleRef | default dict -}}
+{{- if and $proxy.httpsProxy $ref.name -}}
+{{- dict "name" $ref.name "key" ($ref.key | default "ca.crt") | toJson -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Fails the render when the installed PlatformAgent CRD does not declare a field a set value
 needs. `helm upgrade` never applies crds/, and an API server serving a CRD from before the
 field admits the CR with the value pruned, so the operator reads nothing while the release
@@ -3231,6 +3413,13 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
 {{- /* The surge pods every chart workload's rollout can add (kube-agents.surgePods), the figure
        kube-agents.chartQuotaPods stamps. */ -}}
 {{- $chartSurgePods := 0 -}}
+{{- /* The scope publisher's Job pods in the totals, for the refusal's note. */ -}}
+{{- $spPods := 0 -}}
+{{- $spCountedBefore := false -}}
+{{- $spReqCpu := 0 -}}
+{{- $spLimCpu := 0 -}}
+{{- $spReqMem := 0 -}}
+{{- $spLimMem := 0 -}}
 {{- $surgeCpuReq := 0 -}}
 {{- $surgeCpuLim := 0 -}}
 {{- $surgeMemReq := 0 -}}
@@ -3302,11 +3491,11 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
          default of 1; an explicit 0 means 0, and the CRD allows it. */ -}}
   {{- $agentReplicas := include "kube-agents.replicaCount" (((.Values.platformAgent.deployment | default dict).availability | default dict).replicas) | int64 -}}
   {{- /* The A2A stack (NATS, the auth callouts, the verifiers, the console, the A2A
-         gateway, the provisioning Job, the hermes-bridge container in the agent pod and
+         gateway, the provisioning Job, the session-state compact Job, the hermes-bridge container in the agent pod and
          the JetStream claims) sits in footprint.yaml beside the rest of the operator's
          workloads, and the generator refuses a golden without it. A footprint missing one
          of those entries would count the stack as zero, so each is required here. */ -}}
-  {{- range $key := list "a2aNats" "a2aCallout" "a2aVerifier" "a2aConsole" "a2aGateway" "a2aProvision" -}}
+  {{- range $key := list "a2aNats" "a2aCallout" "a2aVerifier" "a2aConsole" "a2aGateway" "a2aProvision" "a2aKvCompact" -}}
     {{- if not (hasKey $op $key) -}}
       {{- fail (printf "quota preflight: footprint.yaml has no operatorRendered.%s entry, so the A2A stack cannot be counted. Reinstall from an intact chart, or set quotaPreflight.enabled=false to skip the check." $key) -}}
     {{- end -}}
@@ -3446,20 +3635,22 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
          dashboard it scales with the agent's replicas and adds no pod. The operator sizes it
          from its own env (a2aRenderedBridgeResources), which this chart sets through
          operator.extraEnv. The chart does not re-implement that reader -- its JSON decoding,
-         refusal rules and valueFrom are the operator's -- it bounds it from above. With
-         neither A2A_BRIDGE_EXECUTOR nor A2A_BRIDGE_RESOURCES set, the bridge is the api
-         default (hermesBridge). With either set, in any form, it is counted at no less than
-         the agent container's size (hermesBridgeCli), the operator's fallback under cli; and
-         an A2A_BRIDGE_RESOURCES whose figures read cleanly as quantities can only raise that,
-         per key, never lower it, since a value the operator refuses falls back. Nothing here
+         refusal rules and valueFrom are the operator's -- it bounds it from above. With no
+         A2A_BRIDGE_RESOURCES set, the bridge is the operator's default (hermesBridge). With
+         it set, in any form, the bridge is counted at no less than the agent container's size
+         (hermesBridgeOverrideFloor): a stand-in above the default for an override this
+         cannot read, such as one given by valueFrom. An A2A_BRIDGE_RESOURCES whose figures
+         read cleanly as quantities can only raise that, per key, never lower it. Nothing here
          fails the render: a figure it cannot read is left out, and the agent-size floor
-         stands. Over-counting is this preflight's direction of error. */ -}}
+         stands. Over-counting is this preflight's direction of error. A2A_BRIDGE_EXECUTOR
+         does not change the count: the bridge runs one executor, and the operator sizes it
+         the same whatever that variable says. */ -}}
   {{- $bridge := index $op.agentPod "hermesBridge" -}}
   {{- $overridden := false -}}
   {{- $bridgeResources := "" -}}
   {{- range $e := (.Values.operator.extraEnv | default list) -}}
     {{- $name := toString (index ($e | default dict) "name") -}}
-    {{- if or (eq $name "A2A_BRIDGE_EXECUTOR") (eq $name "A2A_BRIDGE_RESOURCES") -}}
+    {{- if eq $name "A2A_BRIDGE_RESOURCES" -}}
       {{- $overridden = true -}}
     {{- end -}}
     {{- if and (eq $name "A2A_BRIDGE_RESOURCES") (kindIs "string" (index $e "value")) -}}
@@ -3467,7 +3658,7 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
     {{- end -}}
   {{- end -}}
   {{- if $overridden -}}
-    {{- $bridge = deepCopy (index $op.agentPod "hermesBridgeCli" | default dict) -}}
+    {{- $bridge = deepCopy (index $op.agentPod "hermesBridgeOverrideFloor" | default dict) -}}
     {{- with $bridgeResources -}}
       {{- $parsed := fromJson . -}}
       {{- if not (hasKey $parsed "Error") -}}
@@ -3751,19 +3942,15 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
     {{- end -}}
   {{- end -}}
   {{- /* The scope publisher's Job pod (files/transient-pods.yaml, #4816): the operator
-         starts one every 15 minutes, never two at once, where the gateway pod policy is on
-         and the scope names something to resolve. No golden declares such a scope, so
-         footprint.yaml has no entry for it. The policy is on where the chart renders it, or
+         starts one every 15 minutes, never two at once, where the gateway pod policy is on,
+         whatever the scope declares (#7106). No golden renders the Job, so footprint.yaml
+         has no entry for it. The policy is on where the chart renders it, or
          where operator.extraEnv sets A2A_GATEWAY_POD_POLICY to "true" or in a form the chart
          cannot read. extraEnv overrides the chart's entry, so one setting it off would turn the
-         publisher off; this counts the pod anyway, an over-count by design. A list declared on
-         the PlatformAgent by hand, outside platformAgent.scope, is not seen here. */ -}}
+         publisher off; this counts the pod anyway, an over-count by design. */ -}}
   {{- $transientFile := .Files.Get "files/transient-pods.yaml" | fromYaml -}}
   {{- $sp := index $transientFile "scopePublisher" -}}
-  {{- $spOK := and (kindIs "map" $sp) (kindIs "slice" (index $sp "scopeMembers")) -}}
-  {{- range $field := (ternary (index ($sp | default dict) "scopeMembers") list $spOK) -}}
-    {{- $spOK = and $spOK (kindIs "string" $field) -}}
-  {{- end -}}
+  {{- $spOK := kindIs "map" $sp -}}
   {{- range $key := list "pods" "cpuMillisRequest" "cpuMillisLimit" "memoryBytesRequest" "memoryBytesLimit" "ephemeralStorageBytesRequest" "ephemeralStorageBytesLimit" -}}
     {{- $spOK = and $spOK (or (kindIs "float64" (index ($sp | default dict) $key)) (kindIs "int64" (index ($sp | default dict) $key)) (kindIs "int" (index ($sp | default dict) $key))) -}}
   {{- end -}}
@@ -3777,24 +3964,46 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
       {{- $policy = or $policy (hasKey $e "valueFrom") (and (hasKey $e "value") (not (kindIs "string" $v)) (not (kindIs "invalid" $v))) (and (kindIs "string" $v) (or (eq $v "true") (contains "$(" $v))) -}}
     {{- end -}}
   {{- end -}}
-  {{- $scope := .Values.platformAgent.scope -}}
-  {{- $members := false -}}
-  {{- if kindIs "map" $scope -}}
-    {{- range $field := $sp.scopeMembers -}}
-      {{- if gt (len (index $scope $field | default list)) 0 -}}
-        {{- $members = true -}}
+  {{- if $policy -}}
+    {{- $n := $sp.pods | default 1 | int64 -}}
+    {{- $spPods = $n -}}
+    {{- /* Before #7106 the pod counted only for a scope naming one of these; the
+           refusal says what changed only where this release changed it. */ -}}
+    {{- $scope := .Values.platformAgent.scope -}}
+    {{- if kindIs "map" $scope -}}
+      {{- range $field := list "folders" "organizations" "sharedVpcHosts" "metricsScopes" -}}
+        {{- if gt (len (index $scope $field | default list)) 0 -}}
+          {{- $spCountedBefore = true -}}
+        {{- end -}}
       {{- end -}}
     {{- end -}}
-  {{- end -}}
-  {{- if and $policy $members -}}
-    {{- $n := $sp.pods | default 1 | int64 -}}
+    {{- $spCpuReq := $sp.cpuMillisRequest | default 0 | int64 -}}
+    {{- $spCpuLim := $sp.cpuMillisLimit | default 0 | int64 -}}
+    {{- $spMemReq := $sp.memoryBytesRequest | default 0 | int64 -}}
+    {{- $spMemLim := $sp.memoryBytesLimit | default 0 | int64 -}}
+    {{- $spEphReq := $sp.ephemeralStorageBytesRequest | default 0 | int64 -}}
+    {{- $spEphLim := $sp.ephemeralStorageBytesLimit | default 0 | int64 -}}
+    {{- if include "kube-agents.gkeAutopilot" . -}}
+      {{- $spCpuReq = max (include "kube-agents.clampInt64" (mulf (ceil (divf (float64 $spCpuReq) 250.0)) 250.0) | int64) 250 | int64 -}}
+      {{- $spMemReq = max $spMemReq 536870912 | int64 -}}
+      {{- $memFloor := include "kube-agents.clampInt64" (ceil (divf (mulf (float64 $spCpuReq) 1073741824.0) 1000.0)) | int64 -}}
+      {{- $spMemReq = max $spMemReq $memFloor | int64 -}}
+      {{- $cpuFloor := include "kube-agents.clampInt64" (mulf (ceil (divf (float64 $spMemReq) 1744830464.0)) 250.0) | int64 -}}
+      {{- $spCpuReq = max $spCpuReq $cpuFloor | int64 -}}
+      {{- $spCpuLim = max $spCpuLim $spCpuReq | int64 -}}
+      {{- $spMemLim = max $spMemLim $spMemReq | int64 -}}
+    {{- end -}}
+    {{- $spReqCpu = mul $n $spCpuReq -}}
+    {{- $spLimCpu = mul $n $spCpuLim -}}
+    {{- $spReqMem = mul $n $spMemReq -}}
+    {{- $spLimMem = mul $n $spMemLim -}}
     {{- $reqPods = include "kube-agents.satAdd" (dict "a" $reqPods "b" $n) | int64 -}}
-    {{- $reqCpu = include "kube-agents.satAdd" (dict "a" $reqCpu "b" (mul $n ($sp.cpuMillisRequest | default 0 | int64))) | int64 -}}
-    {{- $limCpu = include "kube-agents.satAdd" (dict "a" $limCpu "b" (mul $n ($sp.cpuMillisLimit | default 0 | int64))) | int64 -}}
-    {{- $reqMem = include "kube-agents.satAdd" (dict "a" $reqMem "b" (mul $n ($sp.memoryBytesRequest | default 0 | int64))) | int64 -}}
-    {{- $limMem = include "kube-agents.satAdd" (dict "a" $limMem "b" (mul $n ($sp.memoryBytesLimit | default 0 | int64))) | int64 -}}
-    {{- $reqEph = include "kube-agents.satAdd" (dict "a" $reqEph "b" (mul $n ($sp.ephemeralStorageBytesRequest | default 0 | int64))) | int64 -}}
-    {{- $limEph = include "kube-agents.satAdd" (dict "a" $limEph "b" (mul $n ($sp.ephemeralStorageBytesLimit | default 0 | int64))) | int64 -}}
+    {{- $reqCpu = include "kube-agents.satAdd" (dict "a" $reqCpu "b" (mul $n $spCpuReq)) | int64 -}}
+    {{- $limCpu = include "kube-agents.satAdd" (dict "a" $limCpu "b" (mul $n $spCpuLim)) | int64 -}}
+    {{- $reqMem = include "kube-agents.satAdd" (dict "a" $reqMem "b" (mul $n $spMemReq)) | int64 -}}
+    {{- $limMem = include "kube-agents.satAdd" (dict "a" $limMem "b" (mul $n $spMemLim)) | int64 -}}
+    {{- $reqEph = include "kube-agents.satAdd" (dict "a" $reqEph "b" (mul $n $spEphReq)) | int64 -}}
+    {{- $limEph = include "kube-agents.satAdd" (dict "a" $limEph "b" (mul $n $spEphLim)) | int64 -}}
   {{- end -}}
   {{- /* The A2A gateway's standby: the operator runs it at two replicas under the
          election (on unless operator.extraEnv sets A2A_GATEWAY_ELECTION to "false"),
@@ -3885,6 +4094,10 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
       "surgeRequestsMemory" $surgeMemReq "surgeLimitsMemory" $surgeMemLim
       "surgeRequestsEphemeral" $surgeEphReq "surgeLimitsEphemeral" $surgeEphLim
       "chartSurgePods" $chartSurgePods
+      "scopePublisherPods" $spPods
+      "scopePublisherCountedBefore" $spCountedBefore
+      "scopePublisherRequestsCpu" $spReqCpu "scopePublisherLimitsCpu" $spLimCpu
+      "scopePublisherRequestsMemory" $spReqMem "scopePublisherLimitsMemory" $spLimMem
       "maxSessions" (include "kube-agents.clampInt64" ($session.maxSessions | default 0) | int64)
       "sessionPods" (include "kube-agents.clampInt64" ($session.pods | default 0) | int64)
       "sessionRequestsCpu" (include "kube-agents.clampInt64" ($session.requestsCpu | default 0) | int64) "sessionLimitsCpu" (include "kube-agents.clampInt64" ($session.limitsCpu | default 0) | int64)
@@ -3956,7 +4169,28 @@ true
        would refuse at start) keeps its default. Negative is read off the sign before
        parsing, since the quantity parsers take no sign. */ -}}
 {{- $set := dict -}}
-{{- $figures := dict "requests.cpu" ($pod.cpuMillisRequest | int64) "limits.cpu" ($pod.cpuMillisLimit | int64) "requests.memory" ($pod.memoryBytesRequest | int64) "limits.memory" ($pod.memoryBytesLimit | int64) -}}
+{{- /* The memory limit's default follows the install's kubectl cost tier (#6988): the
+       operator's kubectlCostTier reads spec.deployment.env's first literal
+       KUBEAGENTS_KUBECTL_COST_TIER entry, trimmed and lowercased, and on "fleet" the session
+       pod's limit defaults to the footprint's memoryBytesLimitFleet
+       (ResolveSessionResourcesForTier). An entry with a valueFrom is never read; an empty
+       valueFrom counts as none, since the CR template drops it. */ -}}
+{{- $memoryLimit := $pod.memoryBytesLimit | int64 -}}
+{{- $tier := "" -}}
+{{- $tierSeen := false -}}
+{{- range $e := (((.Values.platformAgent | default dict).deployment | default dict).env | default list) -}}
+  {{- if and (not $tierSeen) (kindIs "map" $e) (eq (toString (index $e "name")) "KUBEAGENTS_KUBECTL_COST_TIER") (not (index $e "valueFrom")) -}}
+    {{- $tierSeen = true -}}
+    {{- $tier = lower (trim (toString (index $e "value" | default ""))) -}}
+  {{- end -}}
+{{- end -}}
+{{- if eq $tier "fleet" -}}
+  {{- if not (hasKey $pod "memoryBytesLimitFleet") -}}
+    {{- fail "quota preflight: footprint.yaml's sessionPod has no memoryBytesLimitFleet, so a fleet-tier install's session pods cannot be sized. Reinstall from an intact chart, or set quotaPreflight.enabled=false to skip the check." -}}
+  {{- end -}}
+  {{- $memoryLimit = $pod.memoryBytesLimitFleet | int64 -}}
+{{- end -}}
+{{- $figures := dict "requests.cpu" ($pod.cpuMillisRequest | int64) "limits.cpu" ($pod.cpuMillisLimit | int64) "requests.memory" ($pod.memoryBytesRequest | int64) "limits.memory" $memoryLimit -}}
 {{- range $side, $sideOverride := dict "requests" $oReq "limits" $oLim -}}
   {{- range $resource := list "cpu" "memory" -}}
     {{- $raw := index $sideOverride $resource -}}
@@ -4224,6 +4458,13 @@ true
           {{- $sessionScale = "platformAgent.harness.tuning.maxSessions, warmSessions and sessionResources scale them" -}}
         {{- end -}}
         {{- $ephNote = printf "%s\n(required includes %s: %d pods, %dm CPU and %dMi memory requested%s; %s)" $ephNote $sessionWhat (include "kube-agents.clampInt64" $r.sessionPods | int64) (include "kube-agents.clampInt64" $r.sessionRequestsCpu | int64) (div (include "kube-agents.clampInt64" $r.sessionRequestsMemory | int64) 1048576) (ternary ", at GKE Autopilot's per-Pod minimums (250m and 512Mi without Pod bursting) where those exceed the configured request" "" (eq (include "kube-agents.gkeAutopilot" $ctx) "true")) $sessionScale -}}
+      {{- end -}}
+      {{- /* The scope publisher's Job pod, counted on every scope since #7106 (only for a
+             scope naming a folder, organization, Shared VPC host or Metrics Scope before), so
+             a quota that fit the release before reads what changed. */ -}}
+      {{- if gt (int64 ($r.scopePublisherPods | default 0)) 0 -}}
+        {{- $spSince := ternary "" ", for every scope since this release; before, only for a scope naming a folder, organization, Shared VPC host or Metrics Scope" (eq (toString $r.scopePublisherCountedBefore) "true") -}}
+        {{- $ephNote = printf "%s\n(required includes the scope publisher's Job pod, which the operator starts every 15 minutes wherever the gateway pod policy is on%s: %d pod, %dm CPU and %dMi memory requested, %dm CPU and %dMi memory limit)" $ephNote $spSince (int64 $r.scopePublisherPods) (int64 $r.scopePublisherRequestsCpu) (div (int64 $r.scopePublisherRequestsMemory) 1048576) (int64 $r.scopePublisherLimitsCpu) (div (int64 $r.scopePublisherLimitsMemory) 1048576) -}}
       {{- end -}}
       {{- $report := printf "ResourceQuota %q in namespace %q has insufficient capacity for release %q:\n%s\n\nRemediation: increase the quota with:\n  %s\n(those values leave room for one rollout surge Pod, except for claim counts and storage, which a surge Pod does not add to)%s" $qName $ctx.Release.Namespace $ctx.Release.Name (join "\n" $shortfalls) $patchCmd $ephNote -}}
       {{- $quotaReports = append $quotaReports $report -}}

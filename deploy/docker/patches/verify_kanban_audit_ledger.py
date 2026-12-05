@@ -149,6 +149,32 @@ out = complete("Five jobs are enabled.")
 row = card(tid)
 check("the completion is accepted unchanged", out.get("ok") and row is not None and row[1] == "Five jobs are enabled.", repr(row))
 
+print("a card that names the SOP, answered on the chat route:")
+os.environ.pop("HERMES_KANBAN_TASK", None)
+created = json.loads(kt._handle_create({
+    "assignee": "platform", "title": "Run the stockout audit",
+    "body": "Run the fleet stockout prevention and capacity audit, following the stockout-prevention SOP.",
+}))
+tid = created["task_id"]
+K.claim_task(conn, tid)
+sessions.create_session("sess-chat-route", "kanban")
+os.environ["HERMES_KANBAN_TASK"] = tid
+os.environ["HERMES_SESSION_ID"] = "sess-chat-route"
+tool_round(
+    "sess-chat-route",
+    "python3 fleet_stockout.py > /opt/data/scratch/chat_manifest_stockout-prevention.json", "", 0,
+)
+first = complete("One idle reservation.")
+check("the completion is refused", not first.get("ok"), str(first))
+check("the refusal names start", "audit_report.py start --audit stockout-prevention" in json.dumps(first), str(first))
+second = complete("One idle reservation.")
+row = card(tid)
+check(
+    "the retry closes the card, marked not published",
+    second.get("ok") and row is not None and row[0] == "done" and str(row[1]).startswith("⚠️ **Not published:**"),
+    repr(row),
+)
+
 if FAILURES:
     print(f"verify_kanban_audit_ledger: {len(FAILURES)} failure(s)")
     sys.exit(1)

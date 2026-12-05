@@ -28,6 +28,9 @@
           "kubeagents.x-k8s.io/a2a-component": "agentprofile-worker",
           "kubeagents.x-k8s.io/agentprofile": "tse",
           "kubeagents.x-k8s.io/agentprofile-tier": "unattended"
+        },
+        "annotations": {
+          "cluster-autoscaler.kubernetes.io/safe-to-evict": "false"
         }
       },
       "spec": {
@@ -98,9 +101,22 @@
             }
           },
           {
+            "name": "gitops-state",
+            "configMap": {
+              "name": "test-agent-gitops-state",
+              "optional": true
+            }
+          },
+          {
             "name": "persona",
             "emptyDir": {
               "sizeLimit": "512Mi"
+            }
+          },
+          {
+            "name": "agent-persona",
+            "emptyDir": {
+              "sizeLimit": "64Mi"
             }
           }
         ],
@@ -138,6 +154,60 @@
                   "ALL"
                 ]
               },
+              "readOnlyRootFilesystem": true,
+              "allowPrivilegeEscalation": false
+            }
+          },
+          {
+            "name": "persona-render",
+            "image": "registry.example/agent-worker:1",
+            "command": [
+              "/usr/local/bin/worker-adapter",
+              "render-persona",
+              "--harness",
+              "core-agent",
+              "--in",
+              "/persona",
+              "--out",
+              "/var/lib/agent-persona-render/persona"
+            ],
+            "env": [
+              {
+                "name": "CREDENTIAL_PROXY_URL",
+                "value": "http://test-agent-credential-proxy.test-ns.svc.cluster.local:8765"
+              }
+            ],
+            "resources": {
+              "limits": {
+                "cpu": "500m",
+                "ephemeral-storage": "64Mi",
+                "memory": "128Mi"
+              },
+              "requests": {
+                "cpu": "50m",
+                "ephemeral-storage": "64Mi",
+                "memory": "64Mi"
+              }
+            },
+            "volumeMounts": [
+              {
+                "name": "persona",
+                "readOnly": true,
+                "mountPath": "/persona"
+              },
+              {
+                "name": "agent-persona",
+                "mountPath": "/var/lib/agent-persona-render"
+              }
+            ],
+            "securityContext": {
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "runAsUser": 1001,
+              "runAsNonRoot": true,
               "readOnlyRootFilesystem": true,
               "allowPrivilegeEscalation": false
             }
@@ -191,6 +261,10 @@
                 "value": "true"
               },
               {
+                "name": "KUBEAGENTS_SCOPE_DECLARED",
+                "value": "profile-task"
+              },
+              {
                 "name": "A2A_PROFILE_TIER",
                 "value": "unattended"
               },
@@ -235,6 +309,10 @@
                 "value": "/var/run/kube-agents/task-token/token"
               },
               {
+                "name": "FLEET_AUDIT_REPORT_STORE",
+                "value": "broker"
+              },
+              {
                 "name": "A2A_MODEL",
                 "value": "model-default"
               },
@@ -245,6 +323,10 @@
               {
                 "name": "PROFILE_WORKER_ONE_SHOT",
                 "value": "1"
+              },
+              {
+                "name": "A2A_CORE_AGENT_PERSONA_REQUIRED",
+                "value": "true"
               },
               {
                 "name": "A2A_PROFILE_RESET_PATHS",
@@ -258,12 +340,12 @@
             "resources": {
               "limits": {
                 "cpu": "1",
-                "ephemeral-storage": "4928Mi",
+                "ephemeral-storage": "4992Mi",
                 "memory": "2Gi"
               },
               "requests": {
                 "cpu": "250m",
-                "ephemeral-storage": "4928Mi",
+                "ephemeral-storage": "4992Mi",
                 "memory": "512Mi"
               }
             },
@@ -304,9 +386,20 @@
                 "mountPath": "/etc/a2a-nats-ca"
               },
               {
+                "name": "gitops-state",
+                "readOnly": true,
+                "mountPath": "/etc/gitops"
+              },
+              {
                 "name": "persona",
                 "readOnly": true,
                 "mountPath": "/persona"
+              },
+              {
+                "name": "agent-persona",
+                "readOnly": true,
+                "mountPath": "/var/lib/agent-persona",
+                "subPath": "persona"
               }
             ],
             "livenessProbe": {

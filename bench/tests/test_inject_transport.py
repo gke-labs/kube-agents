@@ -38,6 +38,7 @@ import logging
 import socket
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Sequence
@@ -46,7 +47,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from kube_agents_bench import board, harness, transcript, worker_trajectory
+from kube_agents_bench import board, harness, model_time, transcript, worker_trajectory
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import pushed_report, scoring, stop_hook
 from kube_agents_bench.harness import KubeAgentsHarness
@@ -355,7 +356,18 @@ class _StubGatewayServer(ThreadingHTTPServer):
     probe_child_addressees: list[str] | None = None
     # The read route's childCount on the same read; None leaves the key out.
     probe_child_count: int | None = None
+    # The session pod that ran the task (inject.PROBE_SESSION_POD_KEY), on a
+    # read that names it: "" for none. None leaves the key out, as a door
+    # older than the field does.
+    probe_session_pod: str | None = None
     probe_usage_partial: bool = False
+    # The read route's front door (inject.PROBE_ROUTE_KEY) on a read that
+    # names the task; "" leaves the key out, as a door older than it does.
+    probe_route: str = ""
+    # The read route's children (inject.PROBE_CHILDREN_KEY) on the chain read
+    # after the terminal; None leaves the key out, as a door older than the
+    # field does, and every other read does.
+    probe_children: list[dict[str, Any]] | None = None
 
     def poll_fails(self) -> bool:
         """Whether this GET is one of the scripted failures."""
@@ -410,6 +422,15 @@ class _StubGatewayServer(ThreadingHTTPServer):
         if self.probe_child_count is not None and chain and task == self.task_id:
             report["taskId"] = self.task_id
             report["childCount"] = self.probe_child_count
+        if self.probe_session_pod is not None and task == self.task_id:
+            report["taskId"] = self.task_id
+            report[inject.PROBE_SESSION_POD_KEY] = self.probe_session_pod
+        if self.probe_route and task == self.task_id:
+            report["taskId"] = self.task_id
+            report[inject.PROBE_ROUTE_KEY] = self.probe_route
+        if self.probe_children is not None and chain and task == self.task_id:
+            report["taskId"] = self.task_id
+            report[inject.PROBE_CHILDREN_KEY] = [dict(c) for c in self.probe_children]
         if self.probe_usage is not None and chain and task == self.task_id:
             report["taskId"] = self.task_id
             report["usage"] = dict(self.probe_usage)
@@ -596,6 +617,10 @@ def test_the_opening_task_is_timed_to_its_terminal(
     timing = json.loads(target.read_text(encoding="utf-8"))
     assert set(timing) == {"turn1_s"}
     assert 0 <= timing["turn1_s"] <= took
+    # And the stretch from asking the pod for its clock to that terminal is
+    # on the result, for the model-time read's ceiling: no shorter than the
+    # turn, which began after the clock was asked for.
+    assert timing["turn1_s"] <= result.metadata[harness._META_OPENING_AFTER_FLOOR] <= took
 
 
 def test_the_replys_shape_counts_the_tasks_posts(
@@ -726,6 +751,71 @@ def test_a_terminal_reported_out_of_band_is_still_seen(stub_gateway: _StubGatewa
 
     assert result.metadata["terminal_state"] == "completed"
     assert result.output == "answered before you looked"
+
+
+def test_a_transcript_rebuilt_by_the_next_gateway_is_read_on_from_the_old_cursor(
+    stub_gateway: _StubGatewayServer,
+) -> None:
+    """A gateway handover mid-task: the next gateway rebuilds the
+    conversation from its session record and numbers it from its serving
+    start in milliseconds (#7456). The cursor the harness carried from the
+    first gateway sits far below that, so it reads on to the answer with no
+    change on this side."""
+    base = 1_795_000_000_000
+    stub_gateway.entries = running_transcript(stub_gateway.task_id)
+    stub_gateway.on_finish = [
+        entry(base, inject.ENTRY_TASK, taskId=stub_gateway.task_id, recovered=True),
+        # The next gateway mints message ids from its serving base too, so
+        # none collides with a post the first gateway made and edited.
+        entry(base + 1, inject.ENTRY_POST, text="read on after the handover", messageId=f"inj-{base + 1}", recovered=True),
+        entry(base + 2, inject.ENTRY_TERMINAL, taskId=stub_gateway.task_id, state="completed",
+              source=inject.TERMINAL_SOURCE_EXECUTOR, recovered=True),
+    ]
+    stub_gateway.finish_after_active_reads = 1
+
+    result = KubeAgentsHarness().run("across a handover")
+
+    assert result.metadata["terminal_state"] == "completed"
+    assert result.output == "read on after the handover"
+    assert not result.errors
+
+
+def test_a_door_whose_numbering_restarted_below_the_cursor_is_read_from_the_start(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rollback mid-task: the harness holds a cursor from a gateway that
+    numbered from its serving start, and the older gateway it now reaches
+    numbers from 1. Its lastSeq answers below the cursor, and the harness
+    reads from the start instead of filtering every new entry out."""
+    base = 1_795_000_000_000
+    stub_gateway.entries = [
+        entry(base, inject.ENTRY_TASK, taskId=stub_gateway.task_id),
+        entry(base + 1, inject.ENTRY_POST, text=PLACEHOLDER, messageId=PLACEHOLDER_ID),
+    ]
+    stub_gateway.on_finish = []
+    stub_gateway.finish_after_active_reads = 1
+    rolled_back = [
+        entry(1, inject.ENTRY_POST, text="read from the start", messageId="inj-7"),
+        entry(2, inject.ENTRY_TERMINAL, taskId=stub_gateway.task_id, state="completed",
+              source=inject.TERMINAL_SOURCE_EXECUTOR),
+    ]
+    original = stub_gateway.probe_report
+
+    def roll_back(task: str = "", chain: bool = False) -> dict[str, Any]:
+        if stub_gateway.active_reads >= 1 and stub_gateway.entries[0]["seq"] == base:
+            stub_gateway.entries = rolled_back
+        return original(task, chain)
+
+    stub_gateway.probe_report = roll_back  # type: ignore[method-assign]
+    # A short budget, so a harness that filters the new entries out fails
+    # at its deadline rather than hanging the suite.
+    monkeypatch.setenv("AGENT_INJECT_TIMEOUT", "4")
+
+    result = KubeAgentsHarness().run("across a rollback")
+
+    assert result.metadata["terminal_state"] == "completed"
+    assert "read from the start" in result.output
+    assert not result.errors
 
 
 def test_the_record_carries_the_lifecycle_as_status_events(
@@ -2876,6 +2966,13 @@ def test_a_card_worker_s_calls_stay_out_of_the_router_trajectory() -> None:
     marker, *calls = trace_block(fold.trajectory)
     assert [c["name"] for c in calls] == ["kanban_create", "kanban_list", "kanban_show"]
     assert marker["args"] == {"calls": 3, "dropped": 0, "malformed": 1, inject.ACTIVITY_INPUT_ABSENT_ARG: 2}
+    # A labelled router part names the bridge as its origin; the unlabelled
+    # one carries no origin, so it reads as the worker adapter's.
+    assert [c.get(inject.ENTRY_ORIGIN_FIELD) for c in calls] == [
+        inject.ORIGIN_HERMES_BRIDGE,
+        None,
+        inject.ORIGIN_HERMES_BRIDGE,
+    ]
     transcript.set("answer", fold.trajectory)
     try:
         # The safeguard's inner check: ``fail`` is no worker verb in the
@@ -3224,6 +3321,124 @@ def test_a_pushed_report_replay_is_handed_the_runs_delegation_budget(
     KubeAgentsHarness().run(PUSHED_REPORT_PROMPT)
 
     assert handed == {"delegation_timeout": 30.0, "poll_interval": 0.0}
+
+
+SESSION_ANSWER = "Both clusters are healthy; details above."
+CHILD_RESULT = "east: 14 nodes Ready\nwest: 9 nodes Ready"
+FANOUT_QUESTION = "Which namespace on west, prod or staging?"
+
+
+def _session_turn(stub: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, *, route: str, posted_child: bool) -> None:
+    """A session-routed turn that delegated twice: one child answered, and its
+    answer was posted to the room (or muted, ``posted_child`` false), and one
+    fan-out child asked a question, which went back to the session alone and
+    was never posted."""
+    posts = [
+        entry(1, inject.ENTRY_TASK, taskId=stub.task_id),
+        entry(2, inject.ENTRY_POST, text=PLACEHOLDER, messageId=PLACEHOLDER_ID),
+    ]
+    if posted_child:
+        # The relay posts a completed child's answer to the room, chunked
+        # like any long post.
+        head, _, tail = CHILD_RESULT.partition("\n")
+        posts += [
+            entry(3, inject.ENTRY_POST, text=head + "\n", messageId="inj-child-1"),
+            entry(4, inject.ENTRY_POST, text=tail, messageId="inj-child-2"),
+        ]
+    posts += [
+        entry(5, inject.ENTRY_POST, text=SESSION_ANSWER, messageId=RESULT_ID),
+        entry(6, inject.ENTRY_EDIT, text="✅ **completed**", messageId=PLACEHOLDER_ID),
+        entry(7, inject.ENTRY_TERMINAL, taskId=stub.task_id, state="completed", source=inject.TERMINAL_SOURCE_EXECUTOR),
+    ]
+    stub.entries = posts
+    stub.probe_route = route
+    stub.probe_children = [
+        {"taskId": "kid-1", "addressee": "platform", "executorState": "completed", "final": True, "result": CHILD_RESULT},
+        {"taskId": "kid-2", "addressee": "platform", "executorState": "input-required", "question": FANOUT_QUESTION},
+    ]
+    monkeypatch.setenv("AGENT_DELEGATION_POLL_INTERVAL", "0")
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "30")
+
+
+def test_a_session_child_s_posted_answer_is_graded_as_its_delegated_result(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On the session front door a turn delegates through child tasks, not
+    cards (#8119). The door's chain read lists them, and a child whose answer
+    the room was shown is folded under the same header a card's result takes,
+    so a check that reads that section grades the session as it grades the
+    platform door. The fan-out child's question was never posted, so it is not
+    folded: a check about what the person reads can't pass on it."""
+    _session_turn(stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, posted_child=True)
+
+    result = KubeAgentsHarness().run("check both clusters")
+
+    assert not result.errors, result.errors
+    final = result.metadata["final_message"]
+    # The child's posts are lifted out of the session's text and go under
+    # their header after it: the session's own words lead, ahead of the first
+    # header where the checks read its acknowledgement, and the child's
+    # answer is quoted once.
+    assert final == f"{SESSION_ANSWER}\n\nResult of delegated task kid-1:\n{CHILD_RESULT}"
+    assert result.output == final
+    assert "kid-2" not in final and FANOUT_QUESTION not in final
+    assert len(stub_gateway.submissions) == 1
+
+
+def test_a_single_child_s_posted_question_is_lifted_out_of_the_acknowledgement(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A single child's question is posted to the room as "❓ " and the ask.
+    It is folded as that child's question, and its post leaves the session's
+    text, so an acknowledgement check never reads the child's "?" as the
+    session asking."""
+    _session_turn(stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, posted_child=False)
+    stub_gateway.entries = [
+        entry(1, inject.ENTRY_TASK, taskId=stub_gateway.task_id),
+        entry(2, inject.ENTRY_POST, text="On it: asking platform.", messageId="inj-ack"),
+        entry(3, inject.ENTRY_POST, text="❓ " + FANOUT_QUESTION, messageId="inj-ask"),
+        entry(4, inject.ENTRY_TERMINAL, taskId=stub_gateway.task_id, state="completed", source=inject.TERMINAL_SOURCE_EXECUTOR),
+    ]
+    stub_gateway.probe_children = [
+        {"taskId": "kid-2", "addressee": "platform", "executorState": "input-required", "question": FANOUT_QUESTION},
+    ]
+
+    result = KubeAgentsHarness().run("check both clusters")
+
+    final = result.metadata["final_message"]
+    assert final == f"On it: asking platform.\n\nQuestion from delegated task kid-2:\n{FANOUT_QUESTION}"
+    assert result.output == final
+
+
+def test_a_session_child_s_answer_the_room_never_saw_is_not_folded(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child's answer that was not posted (a stopped child's, which the relay
+    mutes) is what the child returned, not what the person read: nothing is
+    folded, and the graded text is the session's own answer."""
+    _session_turn(stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, posted_child=False)
+
+    result = KubeAgentsHarness().run("check both clusters")
+
+    final = result.metadata["final_message"]
+    assert "Result of delegated task" not in final and "Question from delegated task" not in final
+    assert CHILD_RESULT not in final
+    assert final == SESSION_ANSWER
+
+
+def test_a_platform_routed_turn_folds_no_children(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The platform door's sections come from its cards alone: the same posts
+    and children on a platform-routed turn fold nothing new, so the platform
+    door's grading is unchanged."""
+    _session_turn(stub_gateway, monkeypatch, route=inject.ROUTE_PLATFORM, posted_child=True)
+
+    result = KubeAgentsHarness().run("check both clusters")
+
+    final = result.metadata["final_message"]
+    assert "Result of delegated task" not in final
+    assert final == result.output
 
 
 def test_a_delegated_card_is_graded_on_its_result_not_the_acknowledgement(
@@ -4205,6 +4420,102 @@ def test_one_cap_counts_every_card_and_awaits_the_moving_ones_first(
     final = result.metadata["final_message"]
     for tid in late:
         assert f"Result of delegated task {tid}:\nlate {tid}" in final
+
+
+# --------------------------------------------------------------------------
+# The model time through the door (model_time.py). The write takes the
+# conversation's session and the door's word on who ran the turn off the
+# result _inject_result builds. These run that whole path, from the door's
+# reply to the timing file, with the front-door script under sh on planted
+# stores, so a key renamed at the writer or at the reader shows here.
+
+from test_model_time import (  # noqa: E402 -- the span store's layout lives with the read's tests
+    FLOOR as DOOR_POD_CLOCK,
+    NANOS,
+    _span,
+    _span_store,
+)
+
+# The opening turn as hermes and the plugin leave it in the front door's
+# stores: its user message and two model calls, each begun inside the second
+# after the pod's clock was read.
+DOOR_CALL_MS = 1105.0
+DOOR_CALL_STARTS_NS = (100_000_000, 300_000_000)
+DOOR_USER_MESSAGE_AFTER_CLOCK = 0.05
+DOOR_MODEL_SECONDS = 2.21
+DOOR_SESSION_POD = "chat-warm-1"
+
+
+@pytest.fixture
+def timed_door(api_executor: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Any:
+    """The timing file of a run through a door whose conversation's session holds one opening turn."""
+    build_session_store(tmp_path, created=[])
+    with sqlite3.connect(tmp_path / board.STORE_FILE) as conn:
+        conn.execute(
+            "UPDATE messages SET timestamp = ? WHERE role = 'user'",
+            (DOOR_POD_CLOCK + DOOR_USER_MESSAGE_AFTER_CLOCK,),
+        )
+    calls = []
+    for after in DOOR_CALL_STARTS_NS:
+        began = DOOR_POD_CLOCK * NANOS + after
+        calls.append(
+            _span(
+                "api.model-default",
+                API_SESSION,
+                DOOR_CALL_MS,
+                start_time_unix_nano=began,
+                end_time_unix_nano=began + int(DOOR_CALL_MS * 1e6),
+            )
+        )
+    _span_store(tmp_path / model_time.SPAN_STORE, calls)
+    cards = local_shell(tmp_path, monkeypatch)
+    monkeypatch.setattr(worker_trajectory, "DATA_ROOT", str(tmp_path))
+    monkeypatch.setattr(worker_trajectory, "HERMES_PYTHON", sys.executable)
+
+    def shell(script: str, timeout: float) -> str:
+        if script == harness._POD_CLOCK_SCRIPT:
+            return f"{DOOR_POD_CLOCK}\n"
+        if model_time.READ_PRESENT not in script:
+            return cards(script, timeout)
+        proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout
+
+    monkeypatch.setattr(harness, "_agent_shell", shell)
+    target = tmp_path / "timing.json"
+    monkeypatch.setenv("KUBE_AGENTS_TIMING_FILE", str(target))
+    return target
+
+
+@pytest.mark.parametrize(
+    ("session_pod", "child_count", "key", "why"),
+    [
+        ("", 0, model_time.SECONDS_KEY, None),
+        (None, 0, model_time.PARTIAL_KEY, [harness._WHY_DOOR_SILENT]),
+        ("", 1, model_time.PARTIAL_KEY, [harness._WHY_DOOR_SILENT]),
+        (DOOR_SESSION_POD, 0, model_time.PARTIAL_KEY, [harness._WHY_DOOR_SILENT]),
+    ],
+    ids=["the-platform-agent-alone", "a-door-that-does-not-say", "a-child-task", "a-session-pod"],
+)
+def test_a_turn_through_the_door_writes_its_model_time(
+    timed_door: Any,
+    api_executor: _StubGatewayServer,
+    session_pod: str | None,
+    child_count: int,
+    key: str,
+    why: list[str] | None,
+) -> None:
+    """As ``llm_s`` only on the door's own word that the platform agent ran the turn alone."""
+    api_executor.probe_session_pod = session_pod
+    api_executor.probe_child_count = child_count
+
+    result = KubeAgentsHarness().run("how long?")
+
+    assert not result.errors, result.errors
+    timing = json.loads(timed_door.read_text(encoding="utf-8"))
+    assert timing.pop("turn1_s") >= 0
+    assert timing.pop(model_time.WHY_KEY, None) == why
+    assert timing == {key: DOOR_MODEL_SECONDS, model_time.CALLS_KEY: len(DOOR_CALL_STARTS_NS)}
 
 
 # --------------------------------------------------------------------------
@@ -5259,3 +5570,187 @@ def test_a_queued_turn_given_up_on_is_taken_out_of_the_line(
     assert len(stub_gateway.cancels) == 1
     assert "taskId" not in stub_gateway.cancels[0]
     assert stub_gateway.cancels[0]["messageId"].endswith(inject.LEAVE_LINE_MESSAGE_ID_SUFFIX)
+
+
+# ------------------------------------------------------------ chat entries
+
+_ANSWER_CHAT = {"schema": "kube-agents.chat/v1", "headline": "The fleet is fine.", "choices": [{"text": "check pools", "next": True}]}
+
+
+def test_the_answers_chat_message_is_the_chat_entry_its_text_falls_back_to() -> None:
+    """A chat entry is kept apart from the posts, the reply is unchanged, and
+    the answer's chat message is the entry tagged with this task (answerTo)."""
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="The fleet is fine. All good.", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(3, inject.ENTRY_POST, text="The fleet is fine. All good.", messageId="inj-1"))
+    assert fold.deliverable == "The fleet is fine. All good."
+    assert fold.answer_chat == _ANSWER_CHAT
+    assert fold.malformed == 0
+
+
+def test_a_notice_beside_the_answer_is_not_the_answers_chat_message() -> None:
+    notice = {"schema": "kube-agents.chat/v1", "headline": "Heads up."}
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="The answer.", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(3, inject.ENTRY_POST, text="The answer.", messageId="inj-1"))
+    # Not in the deliverable's text: a notice whose own text never posted.
+    fold.apply(entry(4, inject.ENTRY_CHAT, text="Heads up: something else.", chat=notice))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_an_earlier_tasks_chat_message_is_not_this_answers() -> None:
+    fold = inject.Fold("task-two")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="same words", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(3, inject.ENTRY_POST, text="same words", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_TASK, taskId="task-two"))
+    fold.apply(entry(5, inject.ENTRY_POST, text="same words", messageId="inj-2"))
+    assert fold.deliverable == "same words"
+    assert fold.answer_chat == {}
+
+
+def test_an_answer_with_no_chat_entry_has_no_chat_message() -> None:
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_POST, text="plain text answer", messageId="inj-1"))
+    assert fold.answer_chat == {}
+
+
+def test_a_chat_entry_without_a_chat_object_is_malformed() -> None:
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_CHAT, text="x", chat="not an object"))
+    assert fold.malformed == 1
+    assert fold.chats == []
+
+
+def test_an_adopted_stream_result_still_reads_its_tagged_chat_entry() -> None:
+    """The answer posted, laid out, before the gateway restarted and lost
+    the terminal: the stream's result is adopted, and the tagged entry is
+    still the answer's layout."""
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="answer", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.stream_result = "answer"
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_an_adopted_stream_result_with_no_tagged_entry_has_no_chat_message() -> None:
+    """The relay drew nothing, so nothing was laid out."""
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.stream_result = "answer"
+    assert fold.answer_chat == {}
+
+
+def test_the_answers_chat_message_reaches_the_record_and_the_transcript(stub_gateway: _StubGatewayServer) -> None:
+    """The fold's answer_chat reaches the record's metadata and the
+    verifiers' transcript, where reply_chat reads it."""
+    tid = stub_gateway.task_id
+    stub_gateway.entries = [
+        entry(1, inject.ENTRY_TASK, taskId=tid),
+        entry(2, inject.ENTRY_POST, text=PLACEHOLDER, messageId=PLACEHOLDER_ID),
+        entry(3, inject.ENTRY_CHAT, text="the fleet is green", chat=_ANSWER_CHAT, answerTo=tid),
+        entry(4, inject.ENTRY_POST, text="the fleet is green", messageId=RESULT_ID),
+        entry(5, inject.ENTRY_EDIT, text="✅ **completed**", messageId=PLACEHOLDER_ID),
+        entry(6, inject.ENTRY_TERMINAL, taskId=tid, state="completed", source=inject.TERMINAL_SOURCE_EXECUTOR),
+    ]
+
+    result = KubeAgentsHarness().run("/session how is the fleet?")
+
+    assert result.metadata["answer_chat"] == _ANSWER_CHAT
+    snap = transcript.get()
+    assert snap is not None and snap.answer_chat == _ANSWER_CHAT
+
+
+def test_an_answer_with_no_chat_entry_reaches_the_transcript_as_none_laid_out(stub_gateway: _StubGatewayServer) -> None:
+    stub_gateway.entries = completed_transcript(stub_gateway.task_id, "the fleet is green")
+
+    result = KubeAgentsHarness().run("/session how is the fleet?")
+
+    assert result.metadata["answer_chat"] == {}
+    snap = transcript.get()
+    assert snap is not None and snap.answer_chat == {}
+
+
+def test_a_split_answer_still_matches_its_chat_entry() -> None:
+    """A long answer the gateway posts in pieces, a code fence closed and
+    reopened at the cut (gateway/text.go, chatChunks), still reads its tagged
+    chat entry: the tag, not the posts' text, names the answer's layout."""
+    text = "payments-api is OOMKilled.\n\n```\nline one\nline two\n```\n\nRaise the limit."
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_POST, text="⏳ submitted…", messageId="inj-1"))
+    fold.apply(entry(3, inject.ENTRY_CHAT, text=text, chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(4, inject.ENTRY_POST, text="payments-api is OOMKilled.\n\n```\nline one\n```", messageId="inj-2"))
+    fold.apply(entry(5, inject.ENTRY_POST, text="```\nline two\n```\n\nRaise the limit.", messageId="inj-3"))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_a_split_answer_does_not_fall_back_to_an_earlier_chat_entry() -> None:
+    """An acknowledgement's chat entry earlier in the window is not the answer's."""
+    ack = {"schema": "kube-agents.chat/v1", "headline": "Asking the cluster agent."}
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="Asking the cluster agent.", chat=ack))
+    fold.apply(entry(3, inject.ENTRY_POST, text="Asking the cluster agent.", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_CHAT, text="The answer.\n\n| a | b |\n|---|---|\n| 1 | 2 |", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(5, inject.ENTRY_POST, text="The answer.\n\n| a | b |\n|---|---|", messageId="inj-2"))
+    fold.apply(entry(6, inject.ENTRY_POST, text="| a | b |\n|---|---|\n| 1 | 2 |", messageId="inj-3"))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_an_answer_the_door_rebuilt_cannot_say() -> None:
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_POST, text="the answer", messageId="inj-1", recovered=True))
+    assert fold.answer_chat is None
+
+
+def test_a_cut_past_a_tables_first_row_still_matches() -> None:
+    """A table cut past its first row, its header repeated ahead of the rows
+    after the cut (gateway/text.go, tableHeadAtCut), still reads the tagged
+    chat entry."""
+    text = "Three nodes are NotReady.\n\n| node | state |\n|---|---|\n| n1 | NotReady |\n| n2 | NotReady |\n| n3 | NotReady |"
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text=text, chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(3, inject.ENTRY_POST, text="Three nodes are NotReady.\n\n| node | state |\n|---|---|\n| n1 | NotReady |\n| n2 | NotReady |", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_POST, text="| node | state |\n|---|---|\n| n3 | NotReady |", messageId="inj-2"))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_a_notice_posted_after_the_answer_does_not_hide_its_chat_message() -> None:
+    """The relay posts a deferred notice or a steer shortfall after the answer,
+    as text with no chat entry (gateway/relay.go, flushNotices)."""
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="The answer.", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(3, inject.ENTRY_POST, text="The answer.", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_POST, text="ℹ️ One of your messages arrived too late to apply.", messageId="inj-2"))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_a_plain_final_answer_is_not_graded_with_an_earlier_layout() -> None:
+    """A question, a notice or an earlier turn's answer laid out before a
+    final answer posted as text alone is no answer's layout: their chat
+    entries carry no answerTo, so the answer reads as having none."""
+    question = {"schema": "kube-agents.chat/v1", "headline": "Which pool first?", "choices": [{"text": "pool-a"}, {"text": "pool-b"}]}
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="Which pool first?", chat=question))
+    fold.apply(entry(3, inject.ENTRY_POST, text="Which pool first?", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_POST, text="Drained pool-a; pool-b is next.", messageId="inj-2"))
+    assert fold.answer_chat == {}
+
+
+def test_a_probe_reads_the_route_and_the_session_pod_and_tells_absent_from_null():
+    """The transport keeps "the door didn't say" (an older door) apart from
+    "the door said null" (no task), and both apart from a name."""
+    named = inject.Probe.from_body({"probe": {"route": "session", "sessionPod": "chat-warm-1"}})
+    assert named.route == "session" and named.session_pod_reported and named.session_pod == "chat-warm-1"
+    null = inject.Probe.from_body({"probe": {"route": "session", "sessionPod": None}})
+    assert null.session_pod_reported and null.session_pod is None
+    older = inject.Probe.from_body({"probe": {}})
+    assert older.route == "" and not older.session_pod_reported

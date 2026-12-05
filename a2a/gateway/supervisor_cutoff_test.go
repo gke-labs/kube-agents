@@ -428,7 +428,7 @@ func TestEveryGatewayReadTakesTheCutoffForAProfileTask(t *testing.T) {
 			return !empty, true
 		}},
 		{name: "chainUsage", read: func(rec *SessionRecord, taskID string) (bool, bool) {
-			r.g.chainUsage(ctx, rec, taskID, "", nil)
+			r.g.chainUsage(ctx, rec, taskID, "", nil, "")
 			return false, false
 		}},
 		{name: "rehydration primer", shape: func(rec *SessionRecord, taskID string) *SessionRecord {
@@ -616,7 +616,7 @@ func TestTheRelaysTerminalReplayTakesTheCutoff(t *testing.T) {
 		r.g.terminalReplayHook = func(string) error { replays++; return nil }
 		status := lib.StatusUpdate{TaskID: v.taskID, ContextID: "ctx-" + v.taskID, Status: lib.TaskStatus{State: lib.StateCompleted}, Final: true}
 		before := r.client.ProfileSupervisorDrops()
-		r.g.relayTerminal(ctx, rec, rs, v.taskID, status, TerminalFromExecutor)
+		r.g.relayTerminal(ctx, rec, rs, v.taskID, status, TerminalFromExecutor, terminalTry{})
 		r.g.terminalReplayHook = nil
 		if replays != 1 {
 			t.Fatalf("%s: the terminal replay ran %d times, want once", v.taskID, replays)

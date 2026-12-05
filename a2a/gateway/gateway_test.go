@@ -176,6 +176,13 @@ func provision(t *testing.T, url string) {
 	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: capability.Bucket, History: 1}); err != nil {
 		t.Fatalf("create cap: %v", err)
 	}
+	// `nats kv add SCHEDULED_REPORTS`: a schedule trigger's runs.
+	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: lib.ScheduledReportsBucket, History: 1}); err != nil {
+		t.Fatalf("create %s: %v", lib.ScheduledReportsBucket, err)
+	}
+	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: lib.ScheduleThreadsBucket, History: 1, TTL: 48 * time.Hour}); err != nil {
+		t.Fatalf("create %s: %v", lib.ScheduleThreadsBucket, err)
+	}
 }
 
 // deleteTasksStream takes the task stream away, which is how a test makes the
@@ -298,6 +305,9 @@ type fakeAdapter struct {
 	reactions []string
 	// verified records InboundVerified calls (verifiedCalls).
 	verified []string
+	// answerTos records every PostMessage's final-answer tag
+	// (OutMessage.AnswerTo), when it has one, with the text it carried.
+	answerTos []fakeAnswerTo
 	// feedbacks records every PostMessage's feedback mark, when it has one,
 	// and markedTexts the text each marked post carried.
 	feedbacks []string
@@ -378,6 +388,11 @@ func (a *fakeAdapter) Edit(conversation, messageID, text string) error {
 }
 
 func (a *fakeAdapter) PostMessage(conversation string, m OutMessage) (string, error) {
+	if m.AnswerTo != "" {
+		a.mu.Lock()
+		a.answerTos = append(a.answerTos, fakeAnswerTo{task: m.AnswerTo, text: m.Text})
+		a.mu.Unlock()
+	}
 	if m.Feedback != "" {
 		a.mu.Lock()
 		a.feedbacks = append(a.feedbacks, m.Feedback)
@@ -1168,6 +1183,7 @@ func TestStaleActiveTaskHealsInsteadOfSteering(t *testing.T) {
 		}
 		return false
 	})
+	waitIdle(t, r, conv)
 
 	// Fake the relay having missed the terminal: restore ActiveTask in KV,
 	// the exact state a transient KV failure on the final event leaves.
@@ -1451,6 +1467,11 @@ type fakeSpawner struct {
 	// started is each pod's start time for PodStarted; startedErr fails it.
 	started    map[string]time.Time
 	startedErr error
+	// uids is each pod's UID for SessionPodUID, uidErr fails it, and
+	// uidReads records the pods it was asked about.
+	uids     map[string]string
+	uidErr   error
+	uidReads []string
 	// warm is what WarmPods lists; warmSpawns records SpawnWarm's names,
 	// each added to warm as a pod not yet Ready; warmSpawnErr fails
 	// SpawnWarm and warmErr fails WarmPods.
@@ -1472,6 +1493,36 @@ func (s *fakeSpawner) Reusable(_ context.Context, podName string) (bool, error) 
 		return false, s.reusableErr
 	}
 	return s.reusable[podName], nil
+}
+
+// SessionPodUID answers from uids; a pod not in it is not found.
+func (s *fakeSpawner) SessionPodUID(_ context.Context, podName string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.uidReads = append(s.uidReads, podName)
+	if s.uidErr != nil {
+		return "", s.uidErr
+	}
+	uid, ok := s.uids[podName]
+	if !ok {
+		return "", fmt.Errorf("pods %q not found", podName)
+	}
+	return uid, nil
+}
+
+func (s *fakeSpawner) uidReadsFor() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.uidReads...)
+}
+
+func (s *fakeSpawner) setUID(pod, uid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.uids == nil {
+		s.uids = map[string]string{}
+	}
+	s.uids[pod] = uid
 }
 
 // PodStarted answers from started; a pod not in it has no start time.
@@ -3130,6 +3181,7 @@ func TestStartTaskWithCarriesTheChain(t *testing.T) {
 		Role:          taskRoleChild,
 		ParentTaskID:  "task-parent",
 		Depth:         1,
+		LineNote:      "(delegated to platform)",
 	})
 	if !ok || taskID == "" {
 		t.Fatalf("startTaskWith = (%q, %v), want a task id and true", taskID, ok)
@@ -3141,9 +3193,13 @@ func TestStartTaskWithCarriesTheChain(t *testing.T) {
 	if rec.ActiveTask == nil || rec.ActiveTask.CorrelationID != "corr-parent" {
 		t.Fatalf("active task = %+v, want correlationId corr-parent", rec.ActiveTask)
 	}
+	if rec.ActiveTask.LineNote != "(delegated to platform)" {
+		t.Fatalf("active task line note = %q, want (delegated to platform)", rec.ActiveTask.LineNote)
+	}
 	ref := rec.Tasks[len(rec.Tasks)-1]
 	if ref.ID != taskID || ref.CorrelationID != "corr-parent" || ref.Role != taskRoleChild ||
-		ref.ParentTaskID != "task-parent" || ref.Depth != 1 || ref.Children != nil {
+		ref.ParentTaskID != "task-parent" || ref.Depth != 1 || ref.Children != nil ||
+		ref.LineNote != "(delegated to platform)" {
 		t.Fatalf("history entry = %+v", ref)
 	}
 	if ref.Requester == nil || *ref.Requester != req {
@@ -3945,5 +4001,27 @@ func TestPollUntilTimeoutForReadsEnvOverride(t *testing.T) {
 		if got := pollUntilTimeoutFor(); got != pollUntilTimeout {
 			t.Fatalf("pollUntilTimeoutFor() with %q = %v, want default %v", bad, got, pollUntilTimeout)
 		}
+	}
+}
+
+// The authority block the gateway writes today carries its own top-level
+// requester (AuthorityRequester), another shape from the run claims, which
+// live under runClaims (#5624, Track 7 piece 2a). The dispatcher's reader
+// must read today's blocks as carrying no run claims, not refuse them.
+func TestTodaysAuthorityBlockReadsAsNoRunClaims(t *testing.T) {
+	ps := NewPseudonymizer([]byte("salt"))
+	pm := &PrincipalMap{m: map[string]string{"1001": "test:bnaylor"}}
+	auth := BuildAuthority(ps, pm.Resolve, "test:bnaylor", "discord", "1001", "principal-map",
+		"discord:g/x", "group", []string{"1001"}, true)
+	raw := auth.Render(&capability.Ref{Key: "root.t", Revision: 1})
+	if !strings.Contains(string(raw), `"requester"`) {
+		t.Fatalf("the block carries no top-level requester, so this test no longer pins the clash: %s", raw)
+	}
+	claims, err := capability.RunClaimsFromAuthority(raw)
+	if err != nil {
+		t.Fatalf("today's authority block was refused as run claims: %v", err)
+	}
+	if claims.Requester != nil || claims.Interactive || claims.ScheduledRun != nil {
+		t.Fatalf("today's authority block read as run claims %+v, want none", claims)
 	}
 }

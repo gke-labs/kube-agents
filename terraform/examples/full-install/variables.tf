@@ -26,7 +26,7 @@ variable "create_cluster" {
 }
 
 variable "accept_no_network_policy" {
-  description = "With create_cluster = false, install onto a cluster that enforces no NetworkPolicy instead of refusing the plan. The cluster is left as it is; every NetworkPolicy the install ships — the agent's ingress and egress confinement, the shell sandbox's deny-all, LiteLLM's, the minter's, Hindsight's, the web console's — is accepted by the API server and enforced by nothing (and web_console_enabled = true is refused when NetworkPolicy is not enforced). The choice is stamped onto the PlatformAgent as the kubeagents.x-k8s.io/network-policy-enforcement annotation so it outlives the run. install.sh sets this from --accept-no-network-policy. No effect on a created cluster or one that already enforces."
+  description = "With create_cluster = false, install onto a cluster that enforces no NetworkPolicy instead of refusing the plan. The cluster is left as it is; every NetworkPolicy the install ships — the agent's ingress and egress confinement, the shell sandbox's deny-all, LiteLLM's, the minter's, Hindsight's, the web console's — is accepted by the API server and enforced by nothing (and web_console_enabled = true is refused when NetworkPolicy is not enforced). The choice is stamped onto the PlatformAgent as the kubeagents.x-k8s.io/network-policy-enforcement annotation so it outlives the run, and the operator then runs no A2A console, which requires NetworkPolicy enforcement. install.sh sets this from --accept-no-network-policy. No effect on a created cluster or one that already enforces."
   type        = bool
   default     = false
 }
@@ -109,9 +109,9 @@ variable "gvisor_disk_type" {
 }
 
 variable "agent_runtime_class" {
-  description = "RuntimeClass for the agent pod, overriding what enable_gvisor_node_pool implies. Autopilot ships the gvisor RuntimeClass with no node pool to manage — and enable_gvisor_node_pool fails the plan there — so \"gvisor\" here is how an Autopilot install asks for the sandbox without reaching for extra_helm_values. Empty derives the value from enable_gvisor_node_pool."
+  description = "RuntimeClass for model-executing workloads (the shell sandbox <agent>-shell, AgentProfile workers, and A2A session pods), overriding what enable_gvisor_node_pool and cluster_mode imply. Null (the default) resolves to \"gvisor\" when creating an Autopilot cluster (create_cluster = true, cluster_mode = \"autopilot\") and whenever enable_gvisor_node_pool = true on Standard, and to \"\" on Standard without a gVisor pool or adopted clusters (create_cluster = false, where cluster_mode is not authoritative — set \"gvisor\" explicitly when adopting an Autopilot cluster by hand). Set \"\" explicitly to opt out (requires enable_gvisor_node_pool = false). When the kube-agents-a2a-gateway-pod ValidatingAdmissionPolicy is enabled, A2A session pods only admit unset or \"gvisor\"; custom runtime classes require disabling or customizing that policy."
   type        = string
-  default     = ""
+  default     = null
 }
 
 variable "deletion_protection" {
@@ -190,6 +190,12 @@ variable "project_roles" {
   description = "Project-level IAM roles granted to the agent's service account. Leave null to take the bundle permission_set names; set explicitly (including []) to manage the roles yourself, which overrides permission_set."
   type        = list(string)
   default     = null
+}
+
+variable "enable_calendar_mode_advice" {
+  description = "Create a project-level custom role carrying compute.advice.calendarMode alone (kubeAgentsCalendarModeAdvice) and bind it to the agent's service account beside its permission set. The permission is what `gcloud beta compute advice calendar-mode`, the capacity-obtainability skill's future-window probe, needs; no viewer role carries it, and the predefined roles that do carry reservation writes with it. Off by default: an install that never plans a future capacity window gets no new role."
+  type        = bool
+  default     = false
 }
 
 variable "scoped_pool_enabled" {
@@ -1197,7 +1203,7 @@ variable "extra_helm_values" {
 }
 
 variable "disallow_secrets_read" {
-  description = "Omit core secrets (get, list, watch) from the reader ClusterRole (spec.security.disallowSecretsRead on the PlatformAgent CR). Null leaves the field unset on the CR so new installs grant secrets read access and existing installs keep their current ClusterRole permissions."
+  description = "Omit core secrets (get, list, watch) from the reader ClusterRole (spec.security.disallowSecretsRead on the PlatformAgent CR). Null leaves the field unset on the CR so new installs omit secrets and existing installs keep their current ClusterRole permissions."
   type        = bool
   default     = null
 }

@@ -1178,15 +1178,18 @@ func TestAChildsEndWakesWithTheOutcome(t *testing.T) {
 
 // TestRejectionsCannotGrowTheChainPastTheBound: a wake inherits its child's
 // depth, so a session that delegates on every wake stops at the bound however
-// often platform rejects it.
+// often its children are rejected.
 func TestRejectionsCannotGrowTheChainPastTheBound(t *testing.T) {
 	t.Parallel()
-	r, spawn := startRigWithSpawner(t)
+	r, spawn := startBatchProfileRig(t, 10, nil)
 	ctx := context.Background()
 	conv := "discord:g1/t-wake-loop"
 	_, _, child := delegated(t, r, spawn, conv, "")
+	// The first child is platform's (a human turn); each wake's is a
+	// profile's, since a wake delegates only to one (delegateEntryCheck).
+	childAddressee := targetPlatform
 	for depth := 1; depth <= defaultDelegationDepthMax; depth++ {
-		publishFinal(t, r, child, targetPlatform, lib.StateRejected, "capability refused")
+		publishFinal(t, r, child, childAddressee, lib.StateRejected, "capability refused")
 		waitFor(t, "wake spawn", func() bool { return len(spawn.calls()) == depth+1 })
 		wakeSession := spawn.calls()[depth].Session
 		wake := r.awaitTask(t, wakeSession)
@@ -1205,23 +1208,33 @@ func TestRejectionsCannotGrowTheChainPastTheBound(t *testing.T) {
 		}
 		exec := r.execFor(t, wake, wakeSession)
 		_ = exec.PublishStatus(ctx, lib.StateWorking, false)
-		_ = exec.PublishArtifact(ctx, delegateArtifact(t, "platform", "try again"))
+		_ = exec.PublishArtifact(ctx, delegateArtifact(t, "triage", "try again"))
 		if depth == defaultDelegationDepthMax {
 			waitFor(t, "depth refusal", loggedContaining(r, "delegation refused", "rule="+ruleDelegationDepth, wake.TaskID))
-			completeTask(t, exec, "delegated to platform")
+			completeTask(t, exec, "delegated to triage")
 			waitFor(t, "depth notice", postedContaining(r, "delegated as deep as it may"))
 			break
 		}
-		child = awaitSubmission(t, r, targetPlatform, depth)
+		child = awaitProfileChildN(t, r, "triage", depth-1)
+		childAddressee = "triage"
 		waitFor(t, "chain on the record", func() bool {
 			rec, _ := r.g.reg.Get(ctx, conv)
 			w, _ := rec.TaskRefFor(wake.TaskID)
 			return len(w.Children) == 1
 		})
-		completeTask(t, exec, "delegated to platform")
+		completeTask(t, exec, "delegated to triage")
 	}
-	if n := platformSubmissions(t, r); n != defaultDelegationDepthMax {
-		t.Fatalf("platform received %d submissions, want %d", n, defaultDelegationDepthMax)
+	if n := platformSubmissions(t, r); n != 1 {
+		t.Fatalf("platform received %d submissions, want the human turn's one", n)
+	}
+	var triage int
+	for _, e := range streamEnvelopes(t, r.url, lib.SubmitSubjectPrefix+"triage.>") {
+		if e.env.Kind == lib.KindMessage {
+			triage++
+		}
+	}
+	if triage != defaultDelegationDepthMax-1 {
+		t.Fatalf("triage received %d submissions, want %d (one per wake under the bound)", triage, defaultDelegationDepthMax-1)
 	}
 	if n := len(spawn.calls()); n != defaultDelegationDepthMax+1 {
 		t.Fatalf("spawns = %d, want %d", n, defaultDelegationDepthMax+1)
@@ -1818,8 +1831,11 @@ func TestAnOffListSteerIntoTheChildIsRefusedAndNotSent(t *testing.T) {
 // (TestAnOffListSteerIntoTheChildIsRefusedAndNotSent).
 func TestASteerIntoTheChildTravelsToTheWake(t *testing.T) {
 	t.Parallel()
-	r, spawn := startRigWithSpawnerCap(t, "platform", 0, func(c *Config) {
-		c.TargetAllowedUsers = map[string]map[string][]string{targetPlatform: {"discord": {"1001", "1002"}}}
+	r, spawn := startBatchProfileRig(t, 10, func(c *Config) {
+		c.TargetAllowedUsers = map[string]map[string][]string{
+			targetPlatform: {"discord": {"1001", "1002"}},
+			"triage":       {"discord": {"1001", "1002"}},
+		}
 	})
 	ctx := context.Background()
 	conv := "discord:g1/t-steer-child"
@@ -1839,17 +1855,18 @@ func TestASteerIntoTheChildTravelsToTheWake(t *testing.T) {
 	}
 	wexec := r.execFor(t, wake, wakeSession)
 	_ = wexec.PublishStatus(ctx, lib.StateWorking, false)
-	_ = wexec.PublishArtifact(ctx, delegateArtifact(t, "platform", "again"))
+	_ = wexec.PublishArtifact(ctx, delegateArtifact(t, "triage", "again"))
 	waitFor(t, "mint line", loggedContaining(r, "delegation minted", "parent="+wake.TaskID))
-	// Tasks, not messages: the steer into the child is a message too.
+	// The wake's delegation passed triage's list with the steer author on
+	// it (a wake delegates only to a profile, delegateEntryCheck).
 	tasks := map[string]bool{}
-	for _, e := range inSubjectEnvelopes(t, r.url, targetPlatform) {
-		if e.Kind == lib.KindMessage {
-			tasks[e.TaskID] = true
+	for _, e := range streamEnvelopes(t, r.url, lib.SubmitSubjectPrefix+"triage.>") {
+		if e.env.Kind == lib.KindMessage {
+			tasks[e.env.TaskID] = true
 		}
 	}
-	if len(tasks) != 2 {
-		t.Fatalf("platform received %d tasks, want 2", len(tasks))
+	if len(tasks) != 1 {
+		t.Fatalf("triage received %d tasks, want the wake's one", len(tasks))
 	}
 }
 
@@ -3239,13 +3256,42 @@ func wokenSession(t *testing.T, r *rig, spawn *fakeSpawner, conv, result string)
 	return wake, wakeSession, r.execFor(t, wake, wakeSession), child
 }
 
+// awaitProfileChild is the first child task submitted to profile, which a
+// profile route puts on the dispatcher's submit subject rather than the
+// profile's task subject.
+func awaitProfileChild(t *testing.T, r *rig, profile string) *lib.Envelope {
+	t.Helper()
+	return awaitProfileChildN(t, r, profile, 0)
+}
+
+// awaitProfileChildN is the nth (from 0) child task submitted to profile.
+func awaitProfileChildN(t *testing.T, r *rig, profile string, n int) *lib.Envelope {
+	t.Helper()
+	var got *lib.Envelope
+	waitFor(t, fmt.Sprintf("child %d submitted to %s", n, profile), func() bool {
+		seen := 0
+		for _, e := range streamEnvelopes(t, r.url, lib.SubmitSubjectPrefix+profile+".>") {
+			if e.env.Kind != lib.KindMessage {
+				continue
+			}
+			if seen == n {
+				got = e.env
+				return true
+			}
+			seen++
+		}
+		return false
+	})
+	return got
+}
+
 // TestAWokenSessionMayDelegateAgainOneLevelDeeper (#6861; bnaylor,
 // 2026-11-20): a wake under the depth bound delegates as a human turn does,
 // and its child is one level deeper, so the existing bound still counts the
 // whole chain.
 func TestAWokenSessionMayDelegateAgainOneLevelDeeper(t *testing.T) {
 	t.Parallel()
-	r, spawn := startRigWithSpawner(t)
+	r, spawn := startBatchProfileRig(t, 10, nil)
 	conv := "discord:g1/t-wake-again"
 	wake, _, wexec, child := wokenSession(t, r, spawn, conv, "checkout-gateway on seeded-a has no PodDisruptionBudget")
 	var auth Authority
@@ -3258,10 +3304,10 @@ func TestAWokenSessionMayDelegateAgainOneLevelDeeper(t *testing.T) {
 	if !refOf(t, r, conv, wake.TaskID).WakeDelegate {
 		t.Fatal("a wake let delegate isn't on record as such")
 	}
-	if err := wexec.PublishArtifact(context.Background(), delegateArtifact(t, "platform", "open the PodDisruptionBudget pull request")); err != nil {
+	if err := wexec.PublishArtifact(context.Background(), delegateArtifact(t, "triage", "read the PodDisruptionBudgets on seeded-a")); err != nil {
 		t.Fatal(err)
 	}
-	second := awaitSubmission(t, r, targetPlatform, 1)
+	second := awaitProfileChild(t, r, "triage")
 	rec := waitForRecord(t, r, conv, "the second child on the record", func(rec *SessionRecord) bool {
 		_, ok := rec.TaskRefFor(second.TaskID)
 		return ok
@@ -3279,14 +3325,14 @@ func TestAWokenSessionMayDelegateAgainOneLevelDeeper(t *testing.T) {
 // delegated, which a walk down Children alone never did.
 func TestAStopReachesAWakesOwnChild(t *testing.T) {
 	t.Parallel()
-	r, spawn := startRigWithSpawner(t)
+	r, spawn := startBatchProfileRig(t, 10, nil)
 	ctx := context.Background()
 	conv := "discord:g1/t-wake-stop"
 	wake, _, wexec, child := wokenSession(t, r, spawn, conv, "checkout-gateway on seeded-a has no PodDisruptionBudget")
-	if err := wexec.PublishArtifact(ctx, delegateArtifact(t, "platform", "open the PodDisruptionBudget pull request")); err != nil {
+	if err := wexec.PublishArtifact(ctx, delegateArtifact(t, "triage", "read the PodDisruptionBudgets on seeded-a")); err != nil {
 		t.Fatal(err)
 	}
-	second := awaitSubmission(t, r, targetPlatform, 1)
+	second := awaitProfileChild(t, r, "triage")
 	waitForRecord(t, r, conv, "the second child on the record", func(rec *SessionRecord) bool {
 		_, ok := rec.TaskRefFor(second.TaskID)
 		return ok
@@ -3297,7 +3343,7 @@ func TestAStopReachesAWakesOwnChild(t *testing.T) {
 	rec, _ := r.g.reg.Get(ctx, conv)
 	r.g.stopTree(ctx, rec, first, Authority{}, false)
 	l.Unlock()
-	if !cancelSentTo(t, r, targetPlatform, second.TaskID) {
+	if !cancelSentTo(t, r, "triage", second.TaskID) {
 		t.Fatalf("the stop from %s never reached the wake %s's child %s", first, wake.TaskID, second.TaskID)
 	}
 	if ref, _ := rec.TaskRefFor(second.TaskID); !ref.Canceled {
@@ -3311,14 +3357,14 @@ func TestAStopReachesAWakesOwnChild(t *testing.T) {
 // is), a stop of the wake still reaches the wake's own child.
 func TestAStopReachesTheStoppedTasksSubtreeWhenItsLinkWasTrimmed(t *testing.T) {
 	t.Parallel()
-	r, spawn := startRigWithSpawner(t)
+	r, spawn := startBatchProfileRig(t, 10, nil)
 	ctx := context.Background()
 	conv := "discord:g1/t-wake-stop-trim"
 	wake, _, wexec, child := wokenSession(t, r, spawn, conv, "checkout-gateway on seeded-a has no PodDisruptionBudget")
-	if err := wexec.PublishArtifact(ctx, delegateArtifact(t, "platform", "open the PodDisruptionBudget pull request")); err != nil {
+	if err := wexec.PublishArtifact(ctx, delegateArtifact(t, "triage", "read the PodDisruptionBudgets on seeded-a")); err != nil {
 		t.Fatal(err)
 	}
-	second := awaitSubmission(t, r, targetPlatform, 1)
+	second := awaitProfileChild(t, r, "triage")
 	waitForRecord(t, r, conv, "the second child on the record", func(rec *SessionRecord) bool {
 		_, ok := rec.TaskRefFor(second.TaskID)
 		return ok
@@ -3337,7 +3383,7 @@ func TestAStopReachesTheStoppedTasksSubtreeWhenItsLinkWasTrimmed(t *testing.T) {
 	rec, _ := r.g.reg.Get(ctx, conv)
 	r.g.stopTree(ctx, rec, wake.TaskID, Authority{}, false)
 	l.Unlock()
-	if !cancelSentTo(t, r, targetPlatform, second.TaskID) {
+	if !cancelSentTo(t, r, "triage", second.TaskID) {
 		t.Fatal("a stop of the wake never reached its child once the first child's entry was trimmed")
 	}
 }
@@ -3475,6 +3521,45 @@ func TestAWakeNotLetDelegateIsRefusedIfItDelegatesAnyway(t *testing.T) {
 	}
 }
 
+// TestAGrantedWakeIsRefusedADelegationToPlatform: a wake hands work on only
+// to an agent profile (bnaylor, 2026-11-28). A wake the gateway let delegate
+// is refused a delegation to platform under the target rule, before any
+// other check, and a change the person still needs is theirs to ask for.
+func TestAGrantedWakeIsRefusedADelegationToPlatform(t *testing.T) {
+	g := &Gateway{}
+	wake := TaskRef{ID: "wake-1", Role: taskRoleWake, WakeDelegate: true, Requester: &TaskRequester{Backend: "discord", Subject: "u1"}}
+	for _, addressee := range []string{targetPlatform, " platform", "platform ", "\tplatform\n"} {
+		route, no := g.delegateEntryCheck(&SessionRecord{}, wake, false, lib.DelegateTask{Addressee: addressee}, true)
+		if no == nil || route != nil {
+			t.Fatalf("%q: route %+v, refusal %+v; want a refusal and no route", addressee, route, no)
+		}
+		if no.rule != ruleDelegationTarget || !strings.Contains(no.notice, noticeWakeToPlatform) {
+			t.Errorf("%q: refused %s %q, want %s with the wake-to-platform notice", addressee, no.rule, no.notice, ruleDelegationTarget)
+		}
+	}
+}
+
+// TestAWokenSessionDelegatingToPlatformIsRefusedAndStartsNothing: end to
+// end, a granted wake that asks platform anyway gets the refusal posted, and
+// platform has only the first child.
+func TestAWokenSessionDelegatingToPlatformIsRefusedAndStartsNothing(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawner(t)
+	conv := "discord:g1/t-wake-platform"
+	wake, _, wexec, _ := wokenSession(t, r, spawn, conv, "checkout-gateway on seeded-a has no PodDisruptionBudget")
+	if !refOf(t, r, conv, wake.TaskID).WakeDelegate {
+		t.Fatal("the wake wasn't let delegate, so this tests the grant, not the target")
+	}
+	if err := wexec.PublishArtifact(context.Background(), delegateArtifact(t, "platform", "open the PodDisruptionBudget pull request")); err != nil {
+		t.Fatal(err)
+	}
+	_ = wexec.PublishStatus(context.Background(), lib.StateCompleted, true)
+	waitFor(t, "the wake-to-platform notice", postedContaining(r, noticeWakeToPlatform))
+	if n := platformSubmissions(t, r); n != 1 {
+		t.Fatalf("%d submissions to platform, want only the first child's", n)
+	}
+}
+
 func TestASessionTurnBelowAScheduleIsRefusedIfItDelegatesAnyway(t *testing.T) {
 	g := &Gateway{}
 	for _, addressee := range []string{targetPlatform, "cluster"} {
@@ -3485,5 +3570,62 @@ func TestASessionTurnBelowAScheduleIsRefusedIfItDelegatesAnyway(t *testing.T) {
 		if no.rule != ruleDelegationUnattendedChild || !strings.Contains(no.notice, noticeBelowScheduleSession) {
 			t.Errorf("%s: refused %s %q, want %s with the below-schedule notice", addressee, no.rule, no.notice, ruleDelegationUnattendedChild)
 		}
+	}
+}
+
+// fakeAnswerTo is one post the relay tagged as a chain's final answer.
+type fakeAnswerTo struct{ task, text string }
+
+func (a *fakeAdapter) answerTosCopy() []fakeAnswerTo {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]fakeAnswerTo(nil), a.answerTos...)
+}
+
+// The relay tags only a chain's final answer, with the chain root: in a
+// delegated chain the wake's answer carries the delegating turn's task id,
+// and neither the delegating turn's acknowledgement nor the child's relayed
+// result carries one (SessionRecord.answerTarget, OutMessage.AnswerTo).
+func TestTheWakesAnswerIsTaggedWithTheChainRoot(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawner(t)
+	conv := "discord:g1/t-answer-to"
+	origin, _, child := delegated(t, r, spawn, conv, "")
+	completeTask(t, r.execFor(t, child, targetPlatform), "fleet is green")
+	waitFor(t, "wake spawn", func() bool { return len(spawn.calls()) == 2 })
+	wakeSession := spawn.calls()[1].Session
+	wake := r.awaitTask(t, wakeSession)
+	exec := r.execFor(t, wake, wakeSession)
+	ctx := context.Background()
+	if err := exec.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+		t.Fatal(err)
+	}
+	answer := "The fleet is green. All clusters answered their probes."
+	chatPart, err := chatmsg.Part(chatmsg.Result, chatmsg.Message{Schema: chatmsg.Schema, Headline: "The fleet is green."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := []lib.Part{{Kind: "text", Text: answer}, chatPart}
+	payload, err := json.Marshal(lib.ArtifactUpdate{TaskID: wake.TaskID, ContextID: wake.ContextID,
+		Artifact:  lib.Artifact{ArtifactID: "artifact-" + wake.TaskID, Name: lib.ArtifactResult, Parts: parts},
+		LastChunk: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := lib.NewArtifactUpdateEnvelope(lib.Party{Session: wakeSession, AgentType: "test-executor"},
+		wake.TaskID, wake.ContextID, wake.CorrelationID, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.bus.Publish(ctx, lib.TaskEventsSubject(wakeSession, wake.TaskID), env); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the wake's answer", func() bool { return len(r.adapter.answerTosCopy()) > 0 })
+	got := r.adapter.answerTosCopy()
+	if len(got) != 1 || got[0].task != origin.TaskID || got[0].text != answer {
+		t.Fatalf("final-answer tags %+v, want the wake's answer alone, tagged with the root %s", got, origin.TaskID)
 	}
 }

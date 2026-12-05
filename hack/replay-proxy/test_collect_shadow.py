@@ -466,6 +466,28 @@ class DeadlineTest(CollectorTestCase):
                                 input=b"abc")
         self.assertEqual((proc.returncode, proc.stdout), (0, b"cba"))
 
+    def test_default_runner_feeds_all_input_to_a_command_that_reads_late(self):
+        # `gcloud storage cp -I` reads its paths only once it has started. On
+        # Python 3.13 and older, the communicate() retry after a slice's
+        # timeout wrote no more of a piped input and never closed it, so the
+        # command got the first pipe buffer and waited for EOF until killed.
+        lines = [f"/stage/{i:06d}-{'a' * 64}.json" for i in range(20000)]
+        data = ("\n".join(lines) + "\n").encode()
+        self.assertGreater(len(data), 1 << 20)
+        script = "import sys, time; time.sleep(0.5); print(sum(1 for _ in sys.stdin))"
+        started = time.monotonic()
+        with mock.patch.object(C, "SLEEP_SLICE_SECONDS", 0.1):
+            proc = C.default_runner([sys.executable, "-c", script], input=data,
+                                    remaining=lambda: 10 - (time.monotonic() - started))
+        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, str(len(lines)).encode()))
+
+    def test_default_runner_feeds_input_from_a_file_not_a_pipe(self):
+        # Pins the fix where the interpreter running the tests (3.14 and
+        # later) no longer loses a piped input on the retry.
+        script = "import os, stat, sys; sys.stdout.write(str(stat.S_ISFIFO(os.fstat(0).st_mode)) + sys.stdin.read())"
+        proc = C.default_runner([sys.executable, "-c", script], input=b"abc")
+        self.assertEqual((proc.returncode, proc.stdout), (0, b"Falseabc"))
+
 
 class RunLoopTest(CollectorTestCase):
     def test_a_pass_that_raises_is_counted_and_the_loop_goes_on(self):
@@ -831,6 +853,51 @@ class ReplayModeTest(CollectorTestCase):
         with tarfile.open(self.collector._seed_tar()) as tar:
             self.assertEqual(sorted(tar.getnames()), [f"answers/{fp(1)}.json", f"variants/{fp(2)}/{'b' * 16}.json"])
 
+    def test_the_seed_timeout_grows_with_the_tar_within_the_floor_and_the_cap(self):
+        floor = C.SEED_FLOOR_BYTES_PER_SECOND
+        self.assertEqual(C.seed_timeout(0), C.KUBECTL_TIMEOUT_SECONDS)
+        self.assertEqual(C.seed_timeout(10 * 1024 * 1024), C.KUBECTL_TIMEOUT_SECONDS, "never below the generic timeout")
+        self.assertEqual(C.seed_timeout(300 * floor), 300.0)
+        self.assertLess(C.seed_timeout(300 * floor), C.seed_timeout(400 * floor))
+        self.assertEqual(C.seed_timeout(1024 * 1024 * 1024), 512.0, "a 1 GiB cache gets its time at the floor")
+        self.assertEqual(C.seed_timeout(10 * 1024 ** 3), C.SEED_MAX_TIMEOUT_SECONDS)
+
+    def test_the_seed_exec_runs_under_the_tars_timeout(self):
+        timeouts = []
+        cluster = self.cluster
+
+        def runner(cmd, input=None, remaining=None, env=None, stdin_path=None):
+            if C.SEED_SCRIPT in cmd:
+                timeouts.append(remaining())
+            return cluster(cmd, input=input, remaining=remaining, env=env, stdin_path=stdin_path)
+
+        self.collector.runner = runner
+        original = C.seed_timeout
+        C.seed_timeout = lambda size: 345.0
+        self.addCleanup(setattr, C, "seed_timeout", original)
+        self.collector.seed_all()
+        self.assertEqual(timeouts, [345.0])
+
+    def test_each_seeds_wall_clock_is_logged(self):
+        self.cluster.add_pod("proxy-b")
+        cluster = self.cluster
+
+        def slow(cmd, input=None, remaining=None, env=None, stdin_path=None):
+            if C.SEED_SCRIPT in cmd:
+                self.now += 12.5
+            return cluster(cmd, input=input, remaining=remaining, env=env, stdin_path=stdin_path)
+
+        self.collector.runner = slow
+        self.assertEqual(self.collector.seed_all(), (2, 2))
+        self.assertEqual(self.collector.totals.seed_seconds, [12.5, 12.5])
+        self.assertIn('"seed_ready"', self.out.getvalue())
+        ready = next(json.loads(line) for line in self.out.getvalue().splitlines() if '"seed_ready"' in line)
+        self.assertEqual(ready["timeout_seconds"], C.KUBECTL_TIMEOUT_SECONDS)
+        self.assertGreater(ready["bytes"], 0)
+        self.collector.report({}, final=False)
+        last = json.loads(self.out.getvalue().splitlines()[-1])
+        self.assertEqual(last["seed_seconds"], [12.5, 12.5])
+
     def test_seed_all_reports_how_many_pods_took_it(self):
         self.cluster.add_pod("proxy-b")
         self.assertEqual(self.collector.seed_all(), (2, 2))
@@ -1050,6 +1117,8 @@ class ProcessTest(unittest.TestCase):
                                "--seed-dir", seed, "--seed-once"],
                               env=dict(self.env, FAKE_NO_PODS="1"), capture_output=True, timeout=PROCESS_WAIT_SECONDS)
         self.assertEqual(none.returncode, 1, none.stdout)
+        event = next(json.loads(line) for line in none.stdout.decode().splitlines() if '"seed_once"' in line)
+        self.assertEqual(event["seed_seconds"], [], "the event names each seed's wall clock, none here")
 
     def test_a_build_or_bucket_that_could_make_a_dot_segment_is_refused(self):
         base = ["--namespace", NAMESPACE, "--selector", SELECTOR, "--container", CONTAINER, "--kind", "presubmit"]

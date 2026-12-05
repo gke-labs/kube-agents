@@ -10,7 +10,7 @@ import { Tabs, TabItem } from "@astrojs/starlight/components";
 The web console is a browser workspace for reviewing incident triage and talking to the agent inside your cluster. Use it on evaluation clusters, workshops, or environments where Slack or Google Chat is not set up yet. It is off by default and reached over `kubectl port-forward`.
 
 :::note
-The web console is distinct from the A2A console, which every install serves without a flag. See [User interfaces](/kube-agents/reference/user-interfaces/) for a comparison of the browser pages.
+The web console is distinct from the A2A console, which every install that enforces NetworkPolicy serves without a flag. See [User interfaces](/kube-agents/reference/user-interfaces/) for a comparison of the browser pages.
 :::
 
 ## Examples in action
@@ -131,7 +131,7 @@ When the install finishes, forward the `kube-agents-web-console` Service in the 
 kubectl port-forward -n kubeagents-system svc/kube-agents-web-console 8080:8080
 ```
 
-The console pod runs outside the gVisor sandbox, so `kubectl port-forward` works on sandboxed installs as well.
+The console pod runs on the standard runtime, so `kubectl port-forward` works even if you opt the gateway pod into gVisor.
 
 ## Triage cluster alerts
 
@@ -149,15 +149,19 @@ For desktop alerts while the tab is in the background, select **Turn on notifica
 
 Start a thread under **Threads** to ask the Planning Agent questions across your clusters, inspect unhealthy workloads, or trace configuration drift. While a turn runs, the thread streams each reasoning excerpt and tool call live. When the turn finishes, those steps fold into a **Worked for N s · M steps** summary above the reply.
 
-If the Planning Agent delegates work to specialist kanban cards, the console waits up to 15 minutes for those cards to complete and returns the combined report. You can run turns in several threads at once, and local slash commands (`/feedback`, `/help`) still respond while a thread turn is busy. If you reload the page mid-turn, the console finishes reading the stream in the background so the reply is waiting when you return.
+If the Planning Agent delegates work to specialist kanban cards, the console waits up to 15 minutes for those cards to complete and returns the combined report. You can run turns in several threads at once, and local slash commands (`/feedback`, `/feedback summary`, `/help`) still respond while a thread turn is busy. `/feedback summary` prints the install's [usage summary](/kube-agents/concepts/chatops/#feedback-summary), the block the same command posts in chat, without the chat-turns roll-up. It needs the `PlatformAgent` read that `webConsole.environment.enabled` grants; without it the command prints a notice that the summary is unavailable. If you reload the page mid-turn, the console finishes reading the stream in the background so the reply is waiting when you return.
 
 ![Web console conversation thread and skill catalog drawer](../../../assets/web-console/web-console-chat-skills.png)
 
 To run a specific runbook, type `$` in the message box for autocomplete or open **Skills** in the header to browse the platform skill catalog and insert `$skill-name`. Open **Agents** in the header to inspect `@platform` turn status, the install cluster, built-in components, and specialists seen in opened threads. That drawer also lists the **Scoped Projects & Clusters** connectivity roster (`ok`, `denied`, `unreachable`, `api-disabled`, `over-cap`), per-cluster profile readiness, and per-cluster Event Watcher activity; `@cluster-<name>` turn activity itself is not tracked. Use **Export** to save or copy a conversation transcript.
 
-From the header bar, you can also test a model against the cluster's inference gateway and record a preferred model or reasoning level. Saving updates the console banner and writes `kubeagents.x-k8s.io/active-model`, `kubeagents.x-k8s.io/active-model-target`, and `kubeagents.x-k8s.io/reasoning-level` on the `PlatformAgent` resource.
+From the header bar, you can also test a model against the cluster's inference gateway and record a preferred model or reasoning level. The selector lists the models the gateway names, and a fixed preset list when the gateway cannot be asked or names no model. Picking a model does not switch the model in use: only a Helm change does.
 
-Beside the model selector, the banner shows token and cost totals since install, read from the counters the operator keeps on the `PlatformAgent` status across LiteLLM restarts. The note beneath says so as of the operator's last poll, with the answering LiteLLM replica count in its hover tooltip. The operator refreshes those totals every few minutes, so the live LiteLLM figure can run ahead of them between polls.
+A pick that answers the test writes `kubeagents.x-k8s.io/active-model` and `kubeagents.x-k8s.io/active-model-target` on the `PlatformAgent` resource, and `kubeagents.x-k8s.io/reasoning-level` for a preset model that has a reasoning level. A console with no inference gateway to ask records the pick untested. A note under the header then shows the Helm values that switch the agent to it. A pick that fails the test records nothing, and the note shows the failure with the same Helm values.
+
+A recorded model the gateway no longer serves, as after a Helm change of the default model, is ignored, and the header shows the model in use. On a gateway that routes models by pattern the record stands, because such a gateway can serve a model it does not name.
+
+Beside the model selector, the banner shows token and cost totals since install, read from the counters the operator keeps on the `PlatformAgent` status across LiteLLM restarts. The usage note beneath says so as of the operator's last poll, with the answering LiteLLM replica count in its hover tooltip. The operator refreshes those totals every few minutes, so the live LiteLLM figure can run ahead of them between polls.
 
 That status reading needs the console's `PlatformAgent` read, which `webConsole.environment.enabled` (the default) grants. Without it, or while the status carries no totals yet, the banner shows the counters summed across reachable LiteLLM replicas since each last restarted, and the note says that instead. Treat the cost figure as LiteLLM's price-table estimate rather than your cloud bill.
 

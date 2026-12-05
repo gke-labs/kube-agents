@@ -36,11 +36,23 @@ const rosterCap = 32
 // AuthorityRequester identifies who asked. All identifiers are pseudonymous:
 // HMAC under the install salt (decided 8/24).
 type AuthorityRequester struct {
-	Principal  string `json:"principal"`
-	Backend    string `json:"backend"`
-	Subject    string `json:"subject"`
-	VerifiedBy string `json:"verifiedBy"`
+	Principal  string       `json:"principal"`
+	Backend    string       `json:"backend"`
+	Subject    AuditSubject `json:"subject"`
+	VerifiedBy string       `json:"verifiedBy"`
 }
+
+// AuditSubject is the block's requester subject: the hash of the raw,
+// case-preserved author id, which the cross-surface audit join keys on
+// (resolvePrincipal's Google Chat case says why it keeps the case). It is the
+// AUDIT pseudonym, not the MEMBERSHIP one: tier membership, the allow lists,
+// the schedule creator and a task's run claims key on requesterSubject
+// (TaskRequester.Subject, runClaims.requester.subject), which normalizes the
+// id per backend, so the two differ for a mixed-case Google Chat or Teams id.
+// Its own type, so an authorization check that takes a membership subject (a
+// string) can't be handed this one without a visible conversion; nothing
+// should compare the two.
+type AuditSubject string
 
 // AuthorityAudience snapshots the room at the moment of the ask. Snapshots,
 // deliberately: when the classifier later asks "who could have read this,"
@@ -98,7 +110,24 @@ type Authority struct {
 	// verifier holds equal to the grant's. Only the trigger ingress sets it,
 	// and Attribution leaves it out, so no later task inherits it.
 	Trigger *capability.Trigger `json:"trigger,omitempty"`
-	Grants  json.RawMessage     `json:"grants"`
+	// RunClaims are the run claims a profile task's submission claims
+	// (#4685, Track 7), which the dispatcher reads back
+	// (capability.RunClaimsFromAuthority) and the verifier holds equal to
+	// the grant's. Only startTaskWith sets it, from runClaimsFor, the one
+	// value it also mints into the grant; it overwrites whatever the block
+	// it was handed carried, and Attribution leaves it out, so no later task
+	// inherits it. Nil, rendered as no key at all, names none.
+	RunClaims *AuthorityRunClaims `json:"runClaims,omitempty"`
+	Grants    json.RawMessage     `json:"grants"`
+}
+
+// AuthorityRunClaims is the authority block's runClaims object: the claims
+// under the keys the grant spells them with: requester and interactive for a
+// human turn, requester and scheduledRun for a user schedule's run (#5624).
+type AuthorityRunClaims struct {
+	Requester    *capability.Requester    `json:"requester,omitempty"`
+	Interactive  bool                     `json:"interactive,omitempty"`
+	ScheduledRun *capability.ScheduledRun `json:"scheduledRun,omitempty"`
 }
 
 // Render marshals the block for one envelope. A nil ref renders `grants: null`,
@@ -170,7 +199,7 @@ func BuildAuthority(ps *Pseudonymizer, resolve func(string) string, principal, b
 		Requester: AuthorityRequester{
 			Principal:  ps.Hash(principal),
 			Backend:    backend,
-			Subject:    ps.Hash(subjectID),
+			Subject:    AuditSubject(ps.Hash(subjectID)),
 			VerifiedBy: verifiedBy,
 		},
 		Audience: AuthorityAudience{

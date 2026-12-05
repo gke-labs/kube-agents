@@ -1,5 +1,5 @@
 {
-  "version": "9985436bb6a787be",
+  "version": "98f65c0a3593a557",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -28,6 +28,8 @@
           "$JS.API.STREAM.CREATE.KV_PROFILE_LEASES",
           "$JS.API.STREAM.CREATE.PROFILE_SUBMITS",
           "$JS.API.STREAM.CREATE.DISPATCH_STOPS",
+          "$JS.API.STREAM.CREATE.KV_SCHEDULED_REPORTS",
+          "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.STREAM.INFO.DIRECTORY",
           "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -40,6 +42,8 @@
           "$JS.API.STREAM.INFO.KV_PROFILE_LEASES",
           "$JS.API.STREAM.INFO.PROFILE_SUBMITS",
           "$JS.API.STREAM.INFO.DISPATCH_STOPS",
+          "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
+          "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
           "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
           "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -51,6 +55,24 @@
         "subscribe": [
           "a2a.topics.>",
           "_INBOX.provision.>"
+        ]
+      }
+    },
+    {
+      "serviceAccount": "system:serviceaccount:kubeagents-system:agent-a2a-kv-compact",
+      "user": "kv-compact",
+      "account": "TRUSTED",
+      "grants": {
+        "publish": [
+          "$JS.API.STREAM.INFO.KV_session-state",
+          "$JS.API.CONSUMER.CREATE.KV_session-state.*.$KV.session-state.>",
+          "$JS.API.CONSUMER.DELETE.KV_session-state.*",
+          "$JS.FC.KV_session-state.>",
+          "$JS.API.STREAM.PURGE.KV_session-state",
+          "_INBOX.kv-compact.>"
+        ],
+        "subscribe": [
+          "_INBOX.kv-compact.>"
         ]
       }
     },
@@ -110,6 +132,22 @@
       }
     },
     {
+      "serviceAccount": "system:serviceaccount:kubeagents-system:agent",
+      "user": "session-revocations",
+      "account": "TRUSTED",
+      "grants": {
+        "publish": [
+          "_INBOX.session-revocations.>"
+        ],
+        "subscribe": [
+          "credential.session.turnend"
+        ],
+        "denyPublish": [
+          ">"
+        ]
+      }
+    },
+    {
       "serviceAccount": "system:serviceaccount:kubeagents-operator:kubeagents-controller-manager",
       "user": "operator",
       "account": "TRUSTED",
@@ -141,11 +179,15 @@
           "$KV.session-state.>",
           "$KV.feedback.>",
           "$KV.people.>",
+          "$KV.SCHEDULED_REPORTS.>",
+          "$KV.SCHEDULE_THREADS.>",
           "chat.console.*.out",
           "chat.notify.reply.agent.>",
           "$KV.cap.root.*",
           "chat.board",
           "a2a.trigger.reply.>",
+          "chat.incident",
+          "credential.session.turnend",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.CONSUMER.CREATE.TASKS.>",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -163,6 +205,10 @@
           "$JS.API.DIRECT.GET.KV_people.>",
           "$JS.API.CONSUMER.CREATE.KV_people.>",
           "$JS.API.CONSUMER.DELETE.KV_people.*",
+          "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
+          "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
+          "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+          "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
           "$JS.API.STREAM.INFO.DIRECTORY",
           "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
           "$JS.ACK.TASKS.>",
@@ -188,6 +234,7 @@
           "a2a.trigger.*.submit",
           "a2a.trigger.*.status",
           "a2a.trigger.*.stop",
+          "chat.incident.reply.gateway.>",
           "_INBOX.gateway.>"
         ],
         "denyPublish": [

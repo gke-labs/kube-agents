@@ -21,7 +21,7 @@ import (
 )
 
 // kanbanFixtureDB builds a Hermes-shaped kanban.db (tasks, task_runs, task_events) with
-// python3's sqlite3 module, the same interpreter the bridge polls with. Skips without python3.
+// python3's sqlite3 module, which the shipped card query reads it with (kanban_board_test.go). Skips without python3.
 func kanbanFixtureDB(t *testing.T, since int64) string {
 	t.Helper()
 	if _, err := exec.LookPath("python3"); err != nil {
@@ -77,7 +77,7 @@ func TestKanbanDBScript_PollReadsCardsRunsAndEvents(t *testing.T) {
 	db := kanbanFixtureDB(t, since)
 	ctx := context.Background()
 
-	rows, err := querySessionKanbanCards(ctx, "python3", db, "a2a-ctx-1", since, nil)
+	rows, err := queryFixtureCards(t, ctx, db, "a2a-ctx-1", since, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestKanbanDBScript_PollReadsCardsRunsAndEvents(t *testing.T) {
 	}
 
 	// A tracked id from an earlier turn stays in the poll even though it predates the window.
-	rows, err = querySessionKanbanCards(ctx, "python3", db, "a2a-ctx-1", since, []string{"t_old"})
+	rows, err = queryFixtureCards(t, ctx, db, "a2a-ctx-1", since, []string{"t_old"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestKanbanDBScript_PollReadsCardsRunsAndEvents(t *testing.T) {
 	}
 
 	// The out-of-turn watcher's wildcard poll sees every a2a-* session's cards in the window.
-	rows, err = querySessionKanbanCards(ctx, "python3", db, "*", since, nil)
+	rows, err = queryFixtureCards(t, ctx, db, "*", since, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +318,7 @@ func TestCancelQueuedTask_DoesNotCancelActiveSessionOrStopCards(t *testing.T) {
 func TestCancelActiveKanbanWait_MarksSessionCanceledBeforeWaitEnds(t *testing.T) {
 	since := time.Now().Unix() - 60
 	db := kanbanFixtureDB(t, since)
-	t.Setenv(hermesKanbanDBEnv, db)
+	useKanbanBoard(t, db)
 
 	_, url := startServer(t)
 	stub := newAPIStub(t, nil)
@@ -527,7 +527,7 @@ c.commit()
 	if out, err := exec.Command("python3", "-c", initScript, db, strconv.FormatInt(since, 10)).CombinedOutput(); err != nil {
 		t.Fatalf("init carry db: %v\n%s", err, out)
 	}
-	t.Setenv(hermesKanbanDBEnv, db)
+	useKanbanBoard(t, db)
 
 	_, url := startServer(t)
 	stub := newAPIStub(t, nil)
@@ -590,7 +590,7 @@ func TestWaitForKanbanCards_CompletedTurnWithNoCardsWinsCancelRace(t *testing.T)
 	since := time.Now().Unix() - 10
 	// Fixture DB has cards for a2a-ctx-1, NOT for a2a-ctx-nocards.
 	db := kanbanFixtureDB(t, since)
-	t.Setenv(hermesKanbanDBEnv, db)
+	useKanbanBoard(t, db)
 
 	var stopCalls atomic.Int32
 	routeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -715,9 +715,9 @@ c.commit()
 		t.Fatalf("init db: %v\n%s", err, out)
 	}
 
-	rows, err := querySessionKanbanCards(context.Background(), "python3", db, "*", since, nil)
+	rows, err := queryFixtureCards(t, context.Background(), db, "*", since, nil)
 	if err != nil {
-		t.Fatalf("wildcard querySessionKanbanCards: %v", err)
+		t.Fatalf("wildcard poll: %v", err)
 	}
 	byID := map[string]kanbanCardRow{}
 	for _, r := range rows {
@@ -786,7 +786,7 @@ c.commit()
 	if out, err := exec.Command("python3", "-c", reblockScript, db).CombinedOutput(); err != nil {
 		t.Fatalf("reblock script: %v\n%s", err, out)
 	}
-	rows2, err := querySessionKanbanCards(context.Background(), "python3", db, "*", since, nil)
+	rows2, err := queryFixtureCards(t, context.Background(), db, "*", since, nil)
 	if err != nil {
 		t.Fatalf("second wildcard query: %v", err)
 	}
@@ -836,7 +836,7 @@ c.commit()
 	_, url := startServer(t)
 	stub := newAPIStub(t, nil)
 	b := startAPIBridge(t, url, stub, nil)
-	t.Setenv(hermesKanbanDBEnv, db)
+	useKanbanBoard(t, db)
 
 	// Subcase 1: Turn 2 files its own card (cardsFiled == true), already settled on first poll (sawUnsettled == false),
 	// with a short acknowledgement (< cardAnswerSubstantiveChars). The short ack must be replaced by card output, NOT prepended.
@@ -900,7 +900,7 @@ func TestCardStepCarriesNoReportText(t *testing.T) {
 		{ID: "t_4", Title: "Check prod-d", Status: "done", Verdict: canary},
 		{ID: "t_5", Title: "Check prod-e", Status: "done", Verdict: "healthy but the key is " + canary},
 	} {
-		s := cardStep(c, 1, 3, "task-parent")
+		s := cardStep(c, 1, 3, "task-parent", nil)
 		raw, err := json.Marshal(s)
 		if err != nil {
 			t.Fatal(err)
@@ -919,7 +919,7 @@ func TestCardStepCarriesNoReportText(t *testing.T) {
 
 // A known verdict word passes through, lower-cased.
 func TestAKnownCardVerdictPassesThrough(t *testing.T) {
-	if got := cardStep(kanbanCardRow{ID: "t_1", Title: "x", Status: "done", Verdict: " Degraded "}, 1, 1, "").Subtask.Verdict; got != "degraded" {
+	if got := cardStep(kanbanCardRow{ID: "t_1", Title: "x", Status: "done", Verdict: " Degraded "}, 1, 1, "", nil).Subtask.Verdict; got != "degraded" {
 		t.Errorf("verdict = %q, want degraded", got)
 	}
 }
@@ -960,7 +960,7 @@ func TestDeliveredCardsAreBoundedByAgeAndCount(t *testing.T) {
 // the step and the subtask.
 func TestCardStepScrubsTheTitle(t *testing.T) {
 	const secret = "hunter2xyzzy-title"
-	s := cardStep(kanbanCardRow{ID: "t_1", Title: "Rotate creds password=" + secret, Status: "done"}, 1, 1, "")
+	s := cardStep(kanbanCardRow{ID: "t_1", Title: "Rotate creds password=" + secret, Status: "done"}, 1, 1, "", nil)
 	raw, _ := json.Marshal(s)
 	if strings.Contains(string(raw), secret) {
 		t.Errorf("a card title's secret reached the step: %s", raw)
@@ -977,17 +977,17 @@ func TestCardAnswerTextKeepsErrorTextBehindTheDebugSwitch(t *testing.T) {
 	done := kanbanCardRow{ID: "t_1", Title: "Check prod-a", Status: "done", Result: "prod-a is healthy"}
 	failed := kanbanCardRow{ID: "t_2", Title: "Check prod-b", Status: "failed", Err: "psql: FATAL " + errSecret}
 	blocked := kanbanCardRow{ID: "t_3", Title: "Check prod-c", Status: "blocked", BlockPayload: `{"question":"May I restart prod-c?"}`}
-	if got := cardAnswerText(done); got != "prod-a is healthy" {
+	if got := cardAnswerText(done, nil); got != "prod-a is healthy" {
 		t.Errorf("completed card answer = %q, want its report", got)
 	}
-	if got := cardAnswerText(blocked); got != "May I restart prod-c?" {
+	if got := cardAnswerText(blocked, nil); got != "May I restart prod-c?" {
 		t.Errorf("blocked card answer = %q, want its question", got)
 	}
-	got := cardAnswerText(failed)
+	got := cardAnswerText(failed, nil)
 	if strings.Contains(got, errSecret) || !strings.Contains(got, "t_2") || !strings.Contains(got, "failed") {
 		t.Errorf("failed card answer = %q, want a status line without the error text", got)
 	}
-	if got := cardAnswerText(kanbanCardRow{ID: "t_4", Title: "x", Status: "done", Err: errSecret}); strings.Contains(got, errSecret) {
+	if got := cardAnswerText(kanbanCardRow{ID: "t_4", Title: "x", Status: "done", Err: errSecret}, nil); strings.Contains(got, errSecret) {
 		t.Errorf("a completed card with no report answered with its error text: %q", got)
 	}
 	// A blocked card with no question in its payload answers with a status
@@ -996,23 +996,23 @@ func TestCardAnswerTextKeepsErrorTextBehindTheDebugSwitch(t *testing.T) {
 		{ID: "t_5", Title: "x", Status: "blocked", Err: errSecret},
 		{ID: "t_6", Title: "x", Status: "blocked", BlockPayload: `{"error":"` + errSecret + `"}`, Err: errSecret},
 	} {
-		if got := cardAnswerText(c); strings.Contains(got, errSecret) || !strings.Contains(got, c.ID) {
+		if got := cardAnswerText(c, nil); strings.Contains(got, errSecret) || !strings.Contains(got, c.ID) {
 			t.Errorf("blocked card %s answer = %q, want a status line without the error text", c.ID, got)
 		}
 	}
 	// The status line's title is scrubbed.
-	if got := cardAnswerText(kanbanCardRow{ID: "t_7", Title: "Rotate password=hunter2xyzzy-status", Status: "failed"}); strings.Contains(got, "hunter2xyzzy-status") {
+	if got := cardAnswerText(kanbanCardRow{ID: "t_7", Title: "Rotate password=hunter2xyzzy-status", Status: "failed"}, nil); strings.Contains(got, "hunter2xyzzy-status") {
 		t.Errorf("status line carries the title's secret: %q", got)
 	}
 	t.Setenv(debugErrorTextEnv, "true")
-	if got := cardAnswerText(failed); !strings.Contains(got, "psql: FATAL") {
+	if got := cardAnswerText(failed, nil); !strings.Contains(got, "psql: FATAL") {
 		t.Errorf("failed card answer with the debug switch on = %q, want its error text", got)
 	}
 	// Under the switch, as on an activity entry: the error's first line,
 	// scrubbed and capped, ahead of the worker's run summary.
 	loud := kanbanCardRow{ID: "t_8", Title: "x", Status: "failed", Result: "worker summary " + errSecret,
 		Err: "psql: FATAL password=hunter2loud " + strings.Repeat("y", 2*debugErrorTextCap) + "\nsecond line"}
-	got = cardAnswerText(loud)
+	got = cardAnswerText(loud, nil)
 	if strings.Contains(got, "hunter2loud") || strings.Contains(got, "second line") || strings.Contains(got, errSecret) ||
 		len(got) > debugErrorTextCap || !strings.Contains(got, "psql: FATAL") {
 		t.Errorf("failed card answer with the debug switch on = %q (%d bytes), want the error's first line, scrubbed, within %d bytes", got, len(got), debugErrorTextCap)
@@ -1023,26 +1023,10 @@ func TestCardAnswerTextKeepsErrorTextBehindTheDebugSwitch(t *testing.T) {
 // settled cards, not completed ones.
 func TestACardStepNamesItsEnd(t *testing.T) {
 	for status, want := range map[string]string{"done": "completed", "blocked": "blocked", "failed": "failed", "gave_up": "failed", "canceled": "canceled"} {
-		st := cardStep(kanbanCardRow{ID: "t_1", Title: "Check prod-a", Status: status}, 1, 2, "")
+		st := cardStep(kanbanCardRow{ID: "t_1", Title: "Check prod-a", Status: status}, 1, 2, "", nil)
 		if want := "Specialist check " + want + ": Check prod-a."; st.Title != want {
 			t.Errorf("%s card step title = %q, want %q", status, st.Title, want)
 		}
-	}
-}
-
-// The failed read's error carries the script's reason, not just its exit.
-func TestAFailedBoardReadNamesItsCause(t *testing.T) {
-	pythonBin := resolvePythonBin()
-	if _, err := exec.LookPath(pythonBin); err != nil {
-		t.Skip("python3 not on PATH")
-	}
-	db := filepath.Join(t.TempDir(), "kanban.db")
-	if err := os.WriteFile(db, []byte("not a sqlite database"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_, err := querySessionKanbanCards(context.Background(), pythonBin, db, "a2a-ctx-1", 0, nil)
-	if err == nil || !strings.Contains(err.Error(), "not a database") {
-		t.Fatalf("err = %v, want the script's reason (file is not a database)", err)
 	}
 }
 
@@ -1069,7 +1053,7 @@ func waitOnRunningCard(t *testing.T, b *Bridge, taskCtx context.Context, since i
 // not a failure: the coordinator's work is done.
 func TestTheDeadlineEndsACardWaitWithTheTurnsAnswer(t *testing.T) {
 	since := time.Now().Unix() - 60
-	t.Setenv(hermesKanbanDBEnv, kanbanFixtureDB(t, since))
+	useKanbanBoard(t, kanbanFixtureDB(t, since))
 	_, url := startServer(t)
 	b := startAPIBridge(t, url, newAPIStub(t, nil), nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1089,7 +1073,7 @@ func TestTheDeadlineEndsACardWaitWithTheTurnsAnswer(t *testing.T) {
 // answer stays held, so shutdownTasks leaves the run to its worker.
 func TestAShutdownEndsACardWaitWithTheTurnsAnswer(t *testing.T) {
 	since := time.Now().Unix() - 60
-	t.Setenv(hermesKanbanDBEnv, kanbanFixtureDB(t, since))
+	useKanbanBoard(t, kanbanFixtureDB(t, since))
 	_, url := startServer(t)
 	b := startAPIBridge(t, url, newAPIStub(t, nil), nil)
 	run, out := waitOnRunningCard(t, b, context.Background(), since, "task-shutdown-wait")
@@ -1142,7 +1126,7 @@ c.commit()
 	if out, err := exec.Command("python3", "-c", initScript, db, strconv.FormatInt(since, 10), canary).CombinedOutput(); err != nil {
 		t.Fatalf("init db: %v\n%s", err, out)
 	}
-	t.Setenv(hermesKanbanDBEnv, db)
+	useKanbanBoard(t, db)
 	_, url := startServer(t)
 	b := startAPIBridge(t, url, newAPIStub(t, nil), nil)
 	sessionID := "a2a-ctx-fail"
@@ -1171,7 +1155,7 @@ func TestWaitForKanbanCards_AnUnreadableBoardEndsTheWait(t *testing.T) {
 	if err := os.WriteFile(db, []byte("not a sqlite database"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv(hermesKanbanDBEnv, db)
+	useKanbanBoard(t, db)
 	_, url := startServer(t)
 	b := startAPIBridge(t, url, newAPIStub(t, nil), nil)
 	sessionID := "a2a-ctx-corrupt"
@@ -1248,7 +1232,7 @@ c.commit()
 	if out, err := exec.Command("python3", "-c", initScript, db, strconv.FormatInt(since, 10)).CombinedOutput(); err != nil {
 		t.Fatalf("init db: %v\n%s", err, out)
 	}
-	t.Setenv(hermesKanbanDBEnv, db)
+	useKanbanBoard(t, db)
 	_, url := startServer(t)
 	stub := newAPIStub(t, func(w http.ResponseWriter, r *http.Request, c apiCall) { <-r.Context().Done() })
 	b := startAPIBridge(t, url, stub, nil)
@@ -1314,7 +1298,7 @@ c.commit()
 func TestASessionPollSkipsAnOldUnsettledCard(t *testing.T) {
 	since := time.Now().Unix() - 10
 	db := staleCardDB(t, "a2a-ctx-stale", since)
-	rows, err := querySessionKanbanCards(context.Background(), resolvePythonBin(), db, "a2a-ctx-stale", since, nil)
+	rows, err := queryFixtureCards(t, context.Background(), db, "a2a-ctx-stale", since, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1322,7 +1306,7 @@ func TestASessionPollSkipsAnOldUnsettledCard(t *testing.T) {
 		t.Fatalf("rows = %+v, want none: the card predates the task and is not tracked", rows)
 	}
 	// A tracked card is still read, whatever its age.
-	rows, err = querySessionKanbanCards(context.Background(), resolvePythonBin(), db, "a2a-ctx-stale", since, []string{"t_stale1"})
+	rows, err = queryFixtureCards(t, context.Background(), db, "a2a-ctx-stale", since, []string{"t_stale1"})
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("tracked: rows = %+v, err = %v; want the tracked card", rows, err)
 	}
@@ -1333,7 +1317,7 @@ func TestASessionPollSkipsAnOldUnsettledCard(t *testing.T) {
 func TestAnOldUnsettledCardDoesNotHoldALaterTurn(t *testing.T) {
 	since := time.Now().Unix() - 10
 	sessionID := "a2a-ctx-stale"
-	t.Setenv(hermesKanbanDBEnv, staleCardDB(t, sessionID, since))
+	useKanbanBoard(t, staleCardDB(t, sessionID, since))
 	_, url := startServer(t)
 	b := startAPIBridge(t, url, newAPIStub(t, nil), nil)
 	run := &taskRun{origin: &lib.Envelope{TaskID: "task-stale", ContextID: "ctx-stale", CorrelationID: "corr-stale"}, state: stateRunning, answerHeld: true}
@@ -1346,5 +1330,70 @@ func TestAnOldUnsettledCardDoesNotHoldALaterTurn(t *testing.T) {
 	got, ok := b.waitForKanbanCards(run, ctx, act, sessionID, since, 1, "Here is the answer.")
 	if !ok || got != "Here is the answer." || time.Since(start) > 5*time.Second {
 		t.Fatalf("waitForKanbanCards = (%q, %v) after %s, want the turn's own answer at once", got, ok, time.Since(start))
+	}
+}
+
+// The wait loop's card steps get the run's full scrub: a settled card whose
+// title names a value the task has seen reaches the bus, step and progress
+// line alike, with the value redacted.
+func TestWaitForKanbanCards_ScrubsCardTitlesWithTheRunsSeenValues(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not on PATH; the kanban fixture needs it")
+	}
+	since := time.Now().Unix() - 10
+	db := filepath.Join(t.TempDir(), "kanban.db")
+	initScript := `
+import sqlite3, sys
+db, since, title = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+c = sqlite3.connect(db)
+c.executescript("""
+CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT, assignee TEXT, creator_session_id TEXT,
+  result TEXT, last_failure_error TEXT, created_at REAL, updated_at REAL, parent_id TEXT);
+CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, summary TEXT, error TEXT, session_id TEXT, verdict TEXT, metadata TEXT);
+CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, payload TEXT);
+""")
+c.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?,?)",
+  ("t_seen", title, "done", "cluster-diagnostics", "a2a-ctx-seen", "Card report: nodes ready.", "", since + 1, since + 1, None))
+c.commit()
+`
+	title := "Check nodes for " + seenValue
+	if out, err := exec.Command("python3", "-c", initScript, db, strconv.FormatInt(since, 10), title).CombinedOutput(); err != nil {
+		t.Fatalf("init db: %v\n%s", err, out)
+	}
+	useKanbanBoard(t, db)
+
+	_, url := startServer(t)
+	stub := newAPIStub(t, nil)
+	b := startAPIBridge(t, url, stub, nil)
+
+	sessionID := "a2a-ctx-seen"
+	run := &taskRun{
+		origin: &lib.Envelope{TaskID: "task-seen", ContextID: "ctx-seen", CorrelationID: "corr-seen"},
+		state:  stateRunning,
+	}
+	act := newSessionActivityState(sessionID, false)
+	act.secrets.Add(seenValue)
+	act.cardsFiled.Store(true)
+	run.act.Store(act)
+
+	if _, ok := b.waitForKanbanCards(run, context.Background(), act, sessionID, since, 1, "Dispatched a node check."); !ok {
+		t.Fatal("waitForKanbanCards returned ok = false, want true")
+	}
+	events := replayEvents(t, url, "task-seen")
+	var sawStep bool
+	for _, env := range events {
+		raw, err := json.Marshal(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "t_seen") || strings.Contains(string(raw), "Check nodes") {
+			sawStep = true
+		}
+		if strings.Contains(string(raw), seenValue[:7]) {
+			t.Errorf("a published event carries the seen value: %s", raw)
+		}
+	}
+	if !sawStep {
+		t.Fatalf("no published event names the settled card; %d events", len(events))
 	}
 }

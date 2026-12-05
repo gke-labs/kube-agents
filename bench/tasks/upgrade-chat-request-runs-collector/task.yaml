@@ -25,8 +25,8 @@
 # release channel and a maintenance window but no notificationConfig, which
 # the collector's check 3.10 (no-notifications, minor) reports with no age
 # gate; bench/tf/fleet/README.md lists it as an accepted finding on every
-# seeded cluster. No fixtures.json role covers it, so `fixtures:` is absent,
-# as in patch-declared-intent-no-finding. On the dev install seeded-a is the
+# seeded cluster. No fixtures.json role covers it on seeded-a, so `fixtures:`
+# is absent. On the dev install seeded-a is the
 # only seeded slot and its notificationConfig is unset; with no seeded-b,
 # the collector's upgrade-blocked phase runs only if another dev cluster is
 # behind. The install declares a scope, so the chat command carries
@@ -80,6 +80,14 @@ owner: Fuxiao-Gao
 # the stream's ledger cases, so a sweep beside one of them could drop that
 # case's check 3.11.
 audit_streams: [security-patch-orchestrator]
+
+# Platform door only, for now (gke-labs/kube-agents#8138). It grades filing a
+# Kanban card (kanban_create), which the session front door never does: it
+# delegates through the gateway's child tasks instead, so the case would read
+# red there whatever the session did. Set aside on the session door until its
+# session-door twin, which grades the same duty as a delegation, is on the
+# roster.
+requires_route: platform
 
 verification_spec:
   # The request reached a specialist: the front door holds no infrastructure

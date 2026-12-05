@@ -343,7 +343,7 @@ func TestTheClusterPersonaRendersItsServerThroughTheBridge(t *testing.T) {
 		Harness:    persona.ClaudeCode,
 		Relay:      ProfileRelay("/usr/local/bin/worker-adapter", func(k string) string { return env[k] }),
 	}
-	out, _, err := renderPersona(pw, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	out, _, err := renderPersona(pw, persona.Delegate{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +382,7 @@ func TestTheClusterPersonaRendersItsServerThroughTheBridge(t *testing.T) {
 	}
 
 	pw.Relay = persona.Relay{}
-	bare, _, err := renderPersona(pw, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	bare, _, err := renderPersona(pw, persona.Delegate{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -591,5 +591,100 @@ func TestRelayRetriesOpensFreshConnectionAfterDraining503(t *testing.T) {
 	defer mu.Unlock()
 	if len(seenConns) != 2 || seenConns[0] != 1 || seenConns[1] != 2 {
 		t.Fatalf("seen TCP connection IDs = %v, want [1 2] (fresh connection per retry)", seenConns)
+	}
+}
+
+// The MCP relay reads EnvActiveSkillFile per request, appends standard
+// agent-name and agent-skills tokens to its User-Agent, and falls back to the
+// base User-Agent when the file is absent, malformed, or would exceed 256 bytes.
+func TestMCPRelayUserAgentTracksActiveSkill(t *testing.T) {
+	b := newRelayBroker(t)
+	b.reply = func(w http.ResponseWriter, _ []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
+	}
+	relayEnv(t, b.URL, "a.b.c")
+	t.Setenv(EnvKubeAgentsVersion, "0.4.0")
+	skillFile := filepath.Join(t.TempDir(), ActiveSkillFileName)
+	t.Setenv(EnvActiveSkillFile, skillFile)
+
+	call := func() {
+		t.Helper()
+		var out bytes.Buffer
+		if err := ServeMCPRelay(context.Background(), b.URL+"/v1/mcp/developer_knowledge",
+			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"), &out,
+			slog.New(slog.NewTextHandler(io.Discard, nil))); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// No active skill file yet: base User-Agent unchanged.
+	call()
+	if got := b.headers[0].Get("User-Agent"); got != "kube-agents/0.4.0 (daemon)" {
+		t.Fatalf("without active skill, User-Agent = %q", got)
+	}
+
+	// Active skill written: User-Agent carries agent-name and agent-skills tokens.
+	if err := WriteActiveSkill(skillFile, "gke-upgrades"); err != nil {
+		t.Fatal(err)
+	}
+	call()
+	want := "kube-agents/0.4.0 (daemon) agent-name/kube-agents agent-skills/1.0 (skill:gke-upgrades)"
+	if got := b.headers[1].Get("User-Agent"); got != want {
+		t.Fatalf("with active skill, User-Agent = %q, want %q", got, want)
+	}
+
+	// Maximum-length 128-byte skill with trailing newline fits within 256 bytes.
+	maxSkill := "gke-" + strings.Repeat("a", ActiveSkillMaxBytes-4)
+	if err := WriteActiveSkill(skillFile, maxSkill); err != nil {
+		t.Fatal(err)
+	}
+	call()
+	wantMax := "kube-agents/0.4.0 (daemon) agent-name/kube-agents agent-skills/1.0 (skill:" + maxSkill + ")"
+	if got := b.headers[2].Get("User-Agent"); got != wantMax {
+		t.Fatalf("with max-length active skill, User-Agent = %q, want %q", got, wantMax)
+	}
+
+	// Malformed file content falls back safely to the base User-Agent.
+	if err := os.WriteFile(skillFile, []byte("BAD UPPER\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	call()
+	if got := b.headers[3].Get("User-Agent"); got != "kube-agents/0.4.0 (daemon)" {
+		t.Fatalf("with malformed skill file, User-Agent = %q", got)
+	}
+
+	// Over-256-byte combined User-Agent falls back safely to the base User-Agent.
+	t.Setenv(EnvKubeAgentsVersion, strings.Repeat("1", 200))
+	if err := WriteActiveSkill(skillFile, "gke-upgrades"); err != nil {
+		t.Fatal(err)
+	}
+	call()
+	wantLongBase := "kube-agents/" + strings.Repeat("1", 200) + " (daemon)"
+	if got := b.headers[4].Get("User-Agent"); got != wantLongBase {
+		t.Fatalf("with >256B attributed User-Agent, got %q, want %q", got, wantLongBase)
+	}
+}
+
+func TestProfileRelayForwardsAndDerivesActiveSkillEnv(t *testing.T) {
+	env := map[string]string{
+		EnvCredentialProxyURL:       "http://broker:8080",
+		EnvCredentialProxyTokenFile: "/var/run/secrets/token",
+		EnvCredentialProxyTaskToken: "/var/run/kube-agents/task-token/token",
+		EnvKubeAgentsVersion:        "0.4.0",
+	}
+	r := ProfileRelay("/usr/local/bin/worker-adapter", func(k string) string { return env[k] })
+	if got := r.Env[EnvActiveSkillFile]; got != "/var/run/kube-agents/task-token/active-skill" {
+		t.Fatalf("derived EnvActiveSkillFile = %q, want /var/run/kube-agents/task-token/active-skill", got)
+	}
+	if got := r.Env[EnvKubeAgentsVersion]; got != "0.4.0" {
+		t.Fatalf("EnvKubeAgentsVersion = %q, want 0.4.0", got)
+	}
+
+	// Explicit EnvActiveSkillFile takes precedence over derivation.
+	env[EnvActiveSkillFile] = "/custom/active-skill"
+	r = ProfileRelay("/usr/local/bin/worker-adapter", func(k string) string { return env[k] })
+	if got := r.Env[EnvActiveSkillFile]; got != "/custom/active-skill" {
+		t.Fatalf("explicit EnvActiveSkillFile = %q, want /custom/active-skill", got)
 	}
 }

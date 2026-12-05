@@ -434,8 +434,8 @@ LOG_TIMESTAMP_KEY = "timestamp"
 # A node pool's nodes are the instances of a managed instance group, and the
 # group names each one with its base name, a hyphen and four characters. The
 # filter names a listed node's group by that base name, in one regex term (as
-# the broker's own exclusion clause is: Cloud Logging can refuse a filter with
-# many AND/OR terms). It so returns the lines of the pool's nodes, the ones
+# the broker's own exclusion clause keeps one term for each label: Cloud
+# Logging can refuse a filter with many AND/OR terms). It so returns the lines of the pool's nodes, the ones
 # that a repair or the autoscaler deleted since too, and no line of any other
 # instance: not of a cluster that the declared scope excludes, and not of a
 # VM that is no GKE node. A node pool that was made again under the same name
@@ -617,6 +617,14 @@ STARTUP_SCRIPT_KEYS = (
 # what the check should do, because a stub on a node Google manages is not the
 # operator's to act on; both matter to a reader deciding from the ledger
 # whether to trust a `not applicable` on this slug.
+# Every instance that runs a startup script is named as an excluded cluster's
+# node (excluded_node_name), so §2.1 asks for no console. No count: the
+# instances are an excluded cluster's.
+EXCLUDED_STARTUP_TARGETS_REASON = (
+    "Each RUNNING instance whose console §2.1 would read here is named as a node of a "
+    "cluster that the install excludes, and the credential broker refuses those consoles, so "
+    "§2.1 reads none on this project. Structural, not a missed read."
+)
 NO_STARTUP_SCRIPT_REASON = (
     "No Compute Engine instance on this project runs a startup script: none of "
     "the {total} RUNNING instance(s) visible to the audit identity carries a "
@@ -726,7 +734,7 @@ NO_GKE_NODES_REASON = (
 # leaves out. The operator's choice, so not a coverage gap.
 EXCLUDED_GKE_NODES_REASON = (
     "Every RUNNING GKE node on this project belongs to a cluster that the install's "
-    "declared scope leaves out ({total} node(s)), so §2.6 has no node in scope whose "
+    "declared scope leaves out, so §2.6 has no node in scope whose "
     "connection tracking table could be full. Structural, not a missed read."
 )
 # The `checks_unevaluated` cases for §2.6: a read of this run failed, so
@@ -773,6 +781,16 @@ SERIAL_LOGGING_OFF_NOTE = (
     "{count} node pool(s) on this project. Their serial console does not reach Cloud "
     "Logging (`serial-port-logging-enable` is not `true`): {names}."
 )
+# The broker leaves out every log entry of an excluded cluster's nodes by the
+# node's instance name (scope_exclude._node_prefix), and a node name can't tell
+# cluster `prod` with pool `eu-x` from cluster `prod-eu` with pool `x`. So the
+# serial console entries of an in-scope node pool whose node names start like
+# an excluded cluster's never reach §2.6: a note, and the pools are held.
+HIDDEN_BY_EXCLUSION_NOTE = (
+    "node-conntrack-saturation: a full connection tracking table is not visible on nodes of "
+    "{count} node pool(s) on this project. Their node names start like those of a cluster that "
+    "the install excludes, so their serial console entries are left out of every log read: {names}."
+)
 # No names, and short. On an install with no ledger the report's notes line is
 # `<lead>: project/<id>: <note>`, and a line over the chat card's 300 characters
 # costs the summary its card. This note fits for one noted project with the
@@ -814,6 +832,11 @@ GKE_MIG_PREFIXES = ("gke-", "gk3-")
 # A GKE node instance carries its node pool's MIG prefix. §2.1's universe
 # excludes GKE nodes, so a rotated console on one is not noted.
 GKE_INSTANCE_PREFIXES = GKE_MIG_PREFIXES
+# The broker's rule for an excluded cluster's node names (scope_exclude.
+# _node_prefix, in step by tests/test_excluded_node_names_in_step.py): the
+# cluster's name and a hyphen, or its first 16 characters when it is longer.
+EXCLUDED_NODE_CLUSTER_CHARS = 16
+EXCLUDED_NODE_SEPARATOR = "-"
 
 REDACTED = "[REDACTED]"
 # Serial console output is untrusted text from inside the guest, and §2.1's
@@ -896,6 +919,11 @@ class SlugReads:
         self.commands.append(command)
         self.duration_s += result.duration_s
         self._digest.update((result.stdout or "").encode("utf-8"))
+
+    def lead(self, command: str) -> None:
+        """Move one recorded command to the front. Only the order of the
+        record changes; the digest keeps the order in which the reads came."""
+        self.commands.insert(0, self.commands.pop(self.commands.index(command)))
 
     def hexdigest(self) -> str:
         return self._digest.hexdigest()
@@ -1005,7 +1033,7 @@ def get_target_projects(
         # Refused before anything is read: a scoped sandbox without the flags
         # must not describe a project the worker named, since the refusal that
         # follows says the collector may not touch it.
-        if declared_scope.args_missing:
+        if declared_scope.bare_override_refused():
             if notes is not None:
                 notes.append(declared_scope.empty_error())
             return []
@@ -1525,6 +1553,22 @@ def check_sole_tenant_headroom(group: dict, nodes: list) -> tuple[dict | None, b
     )
 
 
+def excluded_node_name(name: str) -> bool:
+    """Whether the broker reads `name` as a node of a cluster the install
+    excludes: it refuses that node's serial port and leaves its log entries out
+    of every log read. Excluded clusters match in any project, as the broker's
+    clause does."""
+    for _project, _location, cluster in declared_scope.excluded_clusters:
+        prefix = (
+            cluster + EXCLUDED_NODE_SEPARATOR
+            if len(cluster) <= EXCLUDED_NODE_CLUSTER_CHARS
+            else cluster[:EXCLUDED_NODE_CLUSTER_CHARS]
+        )
+        if any(name.startswith(start + prefix) for start in GKE_INSTANCE_PREFIXES):
+            return True
+    return False
+
+
 def gke_nodes(instances: list) -> dict[tuple[str, str], dict]:
     """`{(zone, name): {"cluster", "location", "pool"}}` for each RUNNING
     instance that carries GKE's cluster label. An instance name is unique per
@@ -1660,13 +1704,17 @@ def shown_names(names: list[str]) -> str:
     return shown
 
 
-def check_conntrack_saturation(entries: list, units: dict[str, dict], *, at_least: bool = False) -> list[dict]:
+def check_conntrack_saturation(
+    entries: list, units: dict[str, dict], *, at_least: bool = False, floors: frozenset = frozenset()
+) -> list[dict]:
     """§2.6: one hit for each GKE node pool whose nodes' serial console log
     carries the kernel's line for a full connection tracking table.
 
     `entries` are Cloud Logging entries, `units` is `conntrack_units`' answer,
     and `at_least` says that a read filled its page, so every count is a
-    floor. A pool is the unit because a node's name changes with each repair
+    floor. `floors` holds the `ledger_segment` of each pool whose count alone
+    is a floor: a pool of several zones read through one instance group and
+    not another. A pool is the unit because a node's name changes with each repair
     and upgrade, and a finding per node would open a new one each time; the
     lines of a node that was deleted since count for its pool, because its
     name still carries the group's base name. An entry of an instance that is
@@ -1689,9 +1737,9 @@ def check_conntrack_saturation(entries: list, units: dict[str, dict], *, at_leas
         if stamp:
             group["stamps"].append(stamp)
     hits: list[dict] = []
-    prefix = CONNTRACK_AT_LEAST if at_least else ""
     for key in sorted(groups):
         group = groups[key]
+        prefix = CONNTRACK_AT_LEAST if at_least or key in floors else ""
         objects = sorted(group["objects"])
         pools = [group["objects"][obj] for obj in objects if group["objects"][obj]]
         total = sum(group["lines"].values())
@@ -1801,9 +1849,10 @@ def within_window(entries: list, since: datetime.datetime) -> list:
     """The entries stamped at or after the start of the second that holds `since`.
 
     `gcloud` and the relay add a read's time bound only to a filter without
-    the word `timestamp`, and a clause that is added to the filter after this
-    collector wrote it (an excluded cluster's name) can hold that word. So the
-    collector holds the window itself too, on each entry's own time. An entry
+    the word `timestamp`. The broker's exclusion clause, added to the filter
+    after this collector wrote it, spells the word out of the names it writes,
+    and any other clause a later change adds might not. So the collector holds
+    the window itself too, on each entry's own time. An entry
     with no time that reads as one stays. A finding says that the time is
     unknown only when none of its lines carries a timestamp.
     """
@@ -2019,6 +2068,12 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
             if project_wide
             else running_instances(instances, require_startup_script=True)
         )
+        # The broker refuses the serial port of an instance named as an
+        # excluded cluster's node, so §2.1 does not ask for it: an excluded
+        # cluster is not this audit's to read, and a refusal would read as a
+        # console it could not reach on every run.
+        excluded_targets = [target for target in targets if excluded_node_name(target[0])]
+        targets = [target for target in targets if target not in excluded_targets]
         scripted = set(running_instances(instances, require_startup_script=True))
         # The instances a script is known to run on: its own metadata sets
         # one, or the common metadata read succeeded and sets one. Only on
@@ -2072,6 +2127,8 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
                     ),
                 }
             )
+        elif not targets and excluded_targets:
+            not_applicable.append({"check": STARTUP_SLUG, "reason": EXCLUDED_STARTUP_TARGETS_REASON})
         elif not targets:
             not_applicable.append(
                 {
@@ -2247,7 +2304,7 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
             conntrack_cause = UNREAD_GKE_NODES_REASON
             conntrack_error = _failure_text(nodes_argv, nodes_result)
         elif not nodes:
-            reason = EXCLUDED_GKE_NODES_REASON.format(total=len(left_out)) if left_out else NO_GKE_NODES_REASON
+            reason = EXCLUDED_GKE_NODES_REASON if left_out else NO_GKE_NODES_REASON
             not_applicable.append({"check": CONNTRACK_SLUG, "reason": reason})
         else:
             reads.setdefault(CONNTRACK_SLUG, SlugReads()).add(shlex.join(nodes_argv), nodes_result)
@@ -2262,8 +2319,12 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
             else:
                 switch_command = shlex.join(logging_argv)
                 reads[CONNTRACK_SLUG].add(switch_command, logged_result)
-                covered = instance_keys(logged) & set(nodes)
-                uncovered = sorted(set(nodes) - covered)
+                # In-scope nodes whose names the broker reads as an excluded
+                # cluster's: their serial console entries are left out of
+                # every log read, so they are not covered either.
+                hidden = sorted(key for key in nodes if excluded_node_name(key[1]))
+                covered = (instance_keys(logged) & set(nodes)) - set(hidden)
+                uncovered = sorted(set(nodes) - covered - set(hidden))
                 # The node pools this run could not see. The value is the read of
                 # the logging switch where that read says why, else empty.
                 unseen: dict[str, str] = {}
@@ -2271,6 +2332,11 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
                     named = pool_names(nodes, uncovered)
                     notes.append(SERIAL_LOGGING_OFF_NOTE.format(count=len(named), names=shown_names(named)))
                     unseen.update(dict.fromkeys(node_objects(nodes, uncovered), switch_command))
+                if hidden:
+                    named = pool_names(nodes, hidden)
+                    notes.append(HIDDEN_BY_EXCLUSION_NOTE.format(count=len(named), names=shown_names(named)))
+                    for obj in node_objects(nodes, hidden):
+                        unseen.setdefault(obj, "")
                 # The findings of this run, as the ledger spells their objects.
                 found: set[str] = set()
                 units = conntrack_units(nodes, covered)
@@ -2299,22 +2365,44 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
                                 unit = conntrack_unit(units, instance)
                                 if unit:
                                     first_read.setdefault(ledger_segment(units[unit]["object"]), command)
+                        # The first log read leads the record, ahead of the two list
+                        # reads, where it fits whole with the count of the reads after
+                        # it: a clipped record keeps its first part whole and counts the
+                        # rest. A read of many long group names (about 28) does not fit, and
+                        # the record keeps its run order.
+                        first_command = lines.pages[0][0]
+                        if len(first_command) <= MAX_COMMAND_CHARS - JOIN_TAIL_BUDGET_CHARS:
+                            reads[CONNTRACK_SLUG].lead(first_command)
                         # A full page anywhere makes every count a floor.
                         floor = any(len(page) >= CONNTRACK_LOG_LIMIT for _command, _result, page in lines.pages)
-                        for hit in check_conntrack_saturation(entries, units, at_least=floor):
+                        # A pool with an instance group that no read reached has a
+                        # count that is a floor of its own.
+                        partly = frozenset(ledger_segment(units[unit]["object"]) for unit in lines.unread)
+                        for hit in check_conntrack_saturation(entries, units, at_least=floor, floors=partly):
                             spelled = ledger_segment(hit["object"])
                             candidates.append(_emit(CONNTRACK_SLUG, hit, first_read[spelled]))
                             found.add(spelled)
                         if lines.unread:
                             # The node pools that no read reached: not reported
                             # this run, and an earlier finding on one stays open.
-                            missed = sorted({units[unit]["object"] for unit in lines.unread})
-                            limitation = (
-                                CONNTRACK_UNREAD_FAILED_LIMITATION if lines.failed else CONNTRACK_UNREAD_FULL_LIMITATION
+                            # A pool of several zones has one instance group for
+                            # each, so it can be read through one and not another:
+                            # with a finding this run it was reached, and its
+                            # count says "At least".
+                            missed = sorted(
+                                {
+                                    units[unit]["object"]
+                                    for unit in lines.unread
+                                    if ledger_segment(units[unit]["object"]) not in found
+                                }
                             )
-                            unread_limitation = limitation.format(count=len(missed), reads=len(lines.pages))
                             if lines.failed:
                                 log(CONNTRACK_LATER_READ_FAILED_LOG.format(project=project, error=_failure_text(*lines.failed)))
+                            if missed:
+                                limitation = (
+                                    CONNTRACK_UNREAD_FAILED_LIMITATION if lines.failed else CONNTRACK_UNREAD_FULL_LIMITATION
+                                )
+                                unread_limitation = limitation.format(count=len(missed), reads=len(lines.pages))
                             for obj in missed:
                                 unseen.setdefault(obj, "")
                         if not entries:
@@ -2358,8 +2446,8 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
                     # switch read is written on an entry: it is the same text on
                     # every run. A log read names that day's groups, and its text
                     # on every entry would be most of a large manifest; the
-                    # target's `commands` record shows the first reads whole and
-                    # counts the rest.
+                    # target's `commands` record leads with the first log read
+                    # where it fits, and counts the reads that do not.
                     noted: dict[str, dict] = {}
                     for obj, command in sorted(unseen.items()):
                         if ledger_segment(obj) not in found:

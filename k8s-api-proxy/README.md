@@ -13,7 +13,7 @@ structured audit records (`pkg/k8sapiproxy/audit.go`), Prometheus metrics
 flags, environment variables and lifecycle.
 
 `tokenreview.NewAuthenticator` (`pkg/tokenreview`) is the binary's default `CallerAuthenticator` (`--auth-mode=token-review`): it accepts a bearer token
-that a TokenReview on the host cluster finds valid for any configured audience (`Audience`, `Audiences`, or `AudienceCallers`), from a username in that audience's allowlist, and caches each acceptance or refusal for ten seconds by default. The audiences should
+that a TokenReview on the host cluster finds valid for any configured audience (`Audience`, `Audiences`, `AudienceCallers` or `ReloadableAudienceCallers`), from a username in that audience's allowlist, and caches each TokenReview's answer for ten seconds by default (the allowlist check runs on every request). The audiences should
 be ones the API server does not accept, so a token sent to the proxy cannot be used against the API
 server directly; the operator picks them. A review that fails is a 503 rather than a 401. It also
 holds each request to the pod its token was issued to (`podbinding.go`): the TokenReview names the pod
@@ -241,6 +241,19 @@ over it is answered `429 Too Many Requests` with `Retry-After: 1`, which client-
 `portforward` and `proxy` subresources stay open for as long as the caller follows them, and take
 no slot.
 
+Gauges on the metrics listener show how full the proxy is.
+`kubeagents_kube_proxy_in_flight_slots_in_use` is the shared slots held right now and
+`kubeagents_kube_proxy_in_flight_slots_capacity` is the cap, so the first over the second is the
+saturation; both are `0` when there is no cap. `kubeagents_kube_proxy_long_running_requests` is
+the admitted watches and long-running subresource requests open, which take no slot.
+`kubeagents_kube_proxy_in_flight_requests` counts every request the handler is working on, those
+long-running ones and the ones it is about to refuse included, so it is not comparable with the
+cap. `kubeagents_kube_proxy_in_flight_slots_refused_total` counts the requests the shared cap
+answered `429`. It is the shared cap's part of `outcome="throttled"` in
+`kubeagents_kube_proxy_requests_total`, which counts every `429`; the per-caller and group part
+is `kubeagents_kube_proxy_rejected_requests_total` under the `caller_*` reasons below, where the
+shared cap's `429` is not counted.
+
 That cap does not stop one caller from holding all of it, or from opening watches without end.
 `Config.CallerLimits` does. It returns, for a caller, a `CallerLimits`: `MaxInFlight`, the most
 requests of the kind the shared cap counts that the caller may have in flight, and
@@ -382,6 +395,23 @@ caller that another audience already admits; and a non-empty map when `--auth-mo
 `token-review`. Each is an `*AudienceCallersError`, so an embedder that fills the map from settings
 of its own can find it with `errors.As` and name those settings. An empty map changes nothing.
 
+`Options.ReloadableAudienceCallers` maps a TokenReview audience to a `tokenreview.CallerSet` whose
+members may change while the server runs, such as a `tokenreview.CallerList` an embedder refills
+from a file it watches. Every request is checked against the set as it is at that moment, so a
+caller added to the set is admitted from its next request and a caller taken off it is refused from
+its next request, with no restart. The token review cache keeps reviews, not admissions, so it
+doesn't delay either change. The check is made once per request: a long-running request (a
+`watch`, an `exec` or `attach` stream, `logs -f`) admitted before its caller left the set runs
+on until it ends, so an embedder that revokes callers this way closes those itself. As with
+`Options.AudienceCallers`, a caller is held to its pod, so the proxy's ServiceAccount needs `get`
+on `pods` in the caller's namespace. The audiences themselves are fixed at startup and follow the
+`Options.AudienceCallers` rules: one audience name per key, none the server or
+`Options.AudienceCallers` already accepts, a non-nil set, and `token-review` in `--auth-mode`.
+Breaking any of these is an `*AudienceCallersError` at startup. Because a set can change, the rule
+that a caller is admitted for one audience is checked on every request instead of at startup: a
+caller that `--allowed-callers`, the session callers, `Options.AudienceCallers` or another
+reloadable set admits is refused for a reloadable audience. An empty set admits no one.
+
 `proxyserver.NewHandler` returns the handler `Run` would serve for the same arguments and options,
 with the flags registered on a `flag.FlagSet` the caller passes and nothing started. It is for a
 program that serves the handler itself and for an embedder's tests of its `Options`. With `mtls`
@@ -399,10 +429,25 @@ starts nothing.
 Each kube-agents GitHub Release attaches the binary for Linux and macOS on amd64 and arm64
 (`k8s-api-proxy_<X.Y.Z>_<os>_<arch>.tar.gz`), for running the proxy outside a cluster; verify an
 archive against the release's signed `checksums.txt`. `k8s-api-proxy --version` prints the release an
-archive was built for; the `kube-proxy` image prints the commit it was built from, and a local build
-prints `dev`. The image runs [`kube-proxy/cmd/kube-proxy`](../kube-proxy/README.md), the same server
-with the kube-agents task credential gate. Archives from releases before the flag existed have no `--version`. Releases published before the pipeline built
+archive was built for; an image prints the commit it was built from, and a local build
+prints `dev`. Archives from releases before the flag existed have no `--version`. Releases published before the pipeline built
 it carry none.
+
+Two container images hold the proxy, and they are not the same binary:
+
+- `ghcr.io/gke-labs/kube-agents/k8s-api-proxy` runs `cmd/k8s-api-proxy`, the binary this README
+  describes, with no kube-agents code in it. Use it to run the proxy for another platform; the
+  [examples](examples/) do. Each publish run that completes on `main` pushes it under that commit's
+  SHA and `latest`, signed with Cosign; not every commit gets a run. A kube-agents release that
+  ships it tags it `X.Y.Z` and attaches its SBOM, `k8s-api-proxy-<X.Y.Z>.spdx.json`: look for that
+  asset on the release. A release without it has no image of this name, which covers releases cut
+  before the image joined the release and later patches on those lines. Until a release ships it,
+  pin a commit SHA tag.
+- `ghcr.io/gke-labs/kube-agents/kube-proxy` is the image a kube-agents install runs. It runs
+  [`kube-proxy/cmd/kube-proxy`](../kube-proxy/README.md), the same server with the kube-agents task
+  credential gate linked in, and is not meant for use outside an install.
+
+Both are for `linux/amd64`.
 
 For standalone sidecar or loopback bridge deployments outside a host cluster, `cmd/k8s-api-proxy`
 provides opt-in flags. `--auth-mode=none` (`KUBE_PROXY_AUTH_MODE`; default `token-review`)
@@ -692,6 +737,6 @@ go get github.com/gke-labs/kube-agents/k8s-api-proxy@latest  # or @vX.Y.Z
 
 The module is v0: `Config`, `Policy` and its modes, `CallerAuthenticator`, `CallerIdentity`,
 `AuthorizeAttributes`, `AuthorizeError`, `CallerLimits`, `UpstreamTransport`, `AuditSink`, `CacheStore`,
-`AuditEvent`, `ValidateCallerHeaderNames`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError` and `pkg/mtlsauth` may change in any release. The version moves with every
+`AuditEvent`, `ValidateCallerHeaderNames`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError`, `tokenreview.CallerSet`, `tokenreview.CallerList` and `pkg/mtlsauth` may change in any release. The version moves with every
 kube-agents release, whether or not this module changed; a release at `1.0.0` or later tags no
 module until the module's own versioning is decided.

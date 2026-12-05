@@ -121,6 +121,17 @@ TALLY_QUALIFIERS = {
 # The issue event that records a close, and who made it.
 CLOSED_EVENT = "closed"
 
+# Branch protection and ruleset inspection constants (`branch_protection`).
+PROTECTION_STATUS_OK = "ok"
+PROTECTION_STATUS_NONE = "none"
+PROTECTION_STATUS_UNREADABLE = "unreadable"
+BRANCH_NOT_PROTECTED_MARKER = "branch not protected"
+RULESET_PR_RULE_TYPE = "pull_request"
+BYPASS_ALLOWANCE_KEYS = ("users", "teams", "apps")
+HTTP_FORBIDDEN = 403
+HTTP_NOT_FOUND = 404
+MAX_RULESET_LOOKUPS = 10
+
 
 #: The hosts the github.com forge resolves: github.com and the spelling of it a
 #: registered URL may carry.
@@ -183,6 +194,11 @@ class GitHubForge(Forge):
     verbs = COLLABORATION_VERBS
     transport = "cli"
     cli = "gh"
+    # From gh 2.97 `gh api` refuses a body that is not JSON and holds ESC, and
+    # from 2.106 a C1 character too: exit 1 and nothing on stdout, even into a
+    # pipe. A raw read is a diff, which can hold either in a changed file. gh
+    # before 2.97 refuses the flag, so it ships with the image's gh.
+    cli_raw_read_args = ("--allow-escape-sequences",)
     error_overrides = ERROR_OVERRIDES
     acknowledges = True
     labels = True
@@ -1057,4 +1073,113 @@ class GitHubForge(Forge):
                 "context": context,
                 "description": description,
             }
+        }
+
+    def branch_protection(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """Read branch protection, active rulesets, and repository auto-merge setting."""
+        branch = validate_branch(payload.get("branch"), "branch")
+        quoted = quote(branch, safe="")
+
+        allow_auto_merge: bool | None = None
+        try:
+            repo_node = api("GET", f"repos/{repo}")
+            if isinstance(repo_node, dict) and isinstance(repo_node.get("allow_auto_merge"), bool):
+                allow_auto_merge = repo_node["allow_auto_merge"]
+        except WorkspaceError as exc:
+            if exc.status not in (HTTP_FORBIDDEN, HTTP_NOT_FOUND):
+                raise
+
+        branch_protected: bool | None = None
+        try:
+            branch_node = api("GET", f"repos/{repo}/branches/{quoted}")
+            if isinstance(branch_node, dict) and isinstance(branch_node.get("protected"), bool):
+                branch_protected = branch_node["protected"]
+        except WorkspaceError as exc:
+            if exc.status not in (HTTP_FORBIDDEN, HTTP_NOT_FOUND):
+                raise
+
+        required_approvals = 0
+        require_code_owners = False
+        has_bypass_actors = False
+        protection_status = PROTECTION_STATUS_NONE
+        protection_reason = ""
+        if branch_protected is not False:
+            try:
+                prot = api("GET", f"repos/{repo}/branches/{quoted}/protection")
+                protection_status = PROTECTION_STATUS_OK
+                reviews = prot.get("required_pull_request_reviews") if isinstance(prot, dict) else None
+                if isinstance(reviews, dict):
+                    count = reviews.get("required_approving_review_count")
+                    if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                        required_approvals = count
+                    require_code_owners = bool(reviews.get("require_code_owner_reviews"))
+                    bypass = reviews.get("bypass_pull_request_allowances")
+                    if isinstance(bypass, dict) and any(bool(bypass.get(key)) for key in BYPASS_ALLOWANCE_KEYS):
+                        has_bypass_actors = True
+            except WorkspaceError as exc:
+                detail = f"{exc} {exc.fields.get('detail', '')}".lower()
+                if exc.status == HTTP_NOT_FOUND and BRANCH_NOT_PROTECTED_MARKER in detail:
+                    protection_status = PROTECTION_STATUS_NONE
+                elif exc.status in (HTTP_FORBIDDEN, HTTP_NOT_FOUND):
+                    protection_status = PROTECTION_STATUS_UNREADABLE
+                    protection_reason = f"HTTP {exc.status}"
+                else:
+                    raise
+
+        rulesets_status = PROTECTION_STATUS_NONE
+        rulesets_reason = ""
+        ruleset_ids: list[int] = []
+        try:
+            rules = api("GET", f"repos/{repo}/rules/branches/{quoted}")
+            if isinstance(rules, list) and rules:
+                rulesets_status = PROTECTION_STATUS_OK
+                for rule in rules:
+                    if not isinstance(rule, dict) or rule.get("type") != RULESET_PR_RULE_TYPE:
+                        continue
+                    params = rule.get("parameters")
+                    if isinstance(params, dict):
+                        count = params.get("required_approving_review_count")
+                        if isinstance(count, int) and not isinstance(count, bool) and count > required_approvals:
+                            required_approvals = count
+                        if params.get("require_code_owner_review"):
+                            require_code_owners = True
+                    ruleset_id = rule.get("ruleset_id")
+                    if (
+                        isinstance(ruleset_id, int)
+                        and not isinstance(ruleset_id, bool)
+                        and ruleset_id not in ruleset_ids
+                        and len(ruleset_ids) < MAX_RULESET_LOOKUPS
+                    ):
+                        ruleset_ids.append(ruleset_id)
+        except WorkspaceError as exc:
+            if exc.status in (HTTP_FORBIDDEN, HTTP_NOT_FOUND):
+                rulesets_status = PROTECTION_STATUS_UNREADABLE
+                rulesets_reason = f"HTTP {exc.status}"
+            else:
+                raise
+
+        if ruleset_ids and not has_bypass_actors:
+            for ruleset_id in ruleset_ids:
+                try:
+                    ruleset = api("GET", f"repos/{repo}/rulesets/{ruleset_id}")
+                except WorkspaceError as exc:
+                    if exc.status in (HTTP_FORBIDDEN, HTTP_NOT_FOUND):
+                        continue
+                    raise
+                if isinstance(ruleset, dict) and ruleset.get("bypass_actors"):
+                    has_bypass_actors = True
+                    break
+
+        return {
+            "branch": branch,
+            "allowAutoMerge": allow_auto_merge,
+            "protection": {
+                "status": protection_status,
+                "reason": protection_reason,
+                "requiredApprovals": required_approvals,
+                "requireCodeOwners": require_code_owners,
+                "hasBypassActors": has_bypass_actors,
+                "rulesetsStatus": rulesets_status,
+                "rulesetsReason": rulesets_reason,
+            },
         }

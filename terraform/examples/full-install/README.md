@@ -28,7 +28,10 @@ install without the interview.
 - The agent's GCP identity ([`kube-agents-iam`](../../modules/kube-agents-iam)
   module): a service account (`kubeagents-platform-gsa` by default; a second
   install in the same project sets `agent_service_account_id` — see
-  [Remote state](#remote-state)), its read-only project roles, and the Workload
+  [Remote state](#remote-state)), its read-only project roles, optionally
+  (`enable_calendar_mode_advice = true`) a project custom role carrying
+  `compute.advice.calendarMode` alone for the capacity-obtainability skill's
+  future-window probe, and the Workload
   Identity binding to the agent KSA (`agent_ksa_name`,
   `kubeagents-platform-agent` by default; see
   [IAM roles](#iam-roles-permission_set-and-project_roles) below), and, when
@@ -156,7 +159,10 @@ install without the interview.
   slug (its driver's variables; `model_default_name` is then required and the
   plan fails without it) and an `openai_compatible` gateway behind OAuth2
   client credentials (`OPENAI_COMPATIBLE_OAUTH_TOKEN_URL`, `_CLIENT_ID`,
-  `_CLIENT_SECRET`) get their credentials.
+  `_CLIENT_SECRET`) get their credentials. With `model_provider = "vertex_ai"`
+  it carries a custom endpoint host under `VERTEXAI_API_BASE`, beside
+  `vertex_project_id` and `vertex_location`:
+  [Vertex AI and Model Garden](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#vertex-ai-and-model-garden).
 - Optionally (`model_provider = "vertex_ai"`) the Vertex AI / Model Garden path:
   a second [`kube-agents-iam`](../../modules/kube-agents-iam) instantiation for
   the gateway's service account, `roles/aiplatform.user` on
@@ -755,6 +761,11 @@ equivalent set exists). Deliberately no admin list is pre-staged in
 `terraform.tfvars.example` — widening access should be an explicit, reviewed
 choice.
 
+`enable_calendar_mode_advice = true` adds one grant beside either set rather
+than widening it: a project custom role carrying `compute.advice.calendarMode`
+alone, bound to the agent, for the capacity-obtainability skill's
+future-window probe. Off by default.
+
 ### Projects, folders, organisations and selectors in scope (`scope`)
 
 `scope` is the `PlatformAgent`'s `spec.scope`, declared once and reaching both halves of the
@@ -811,7 +822,7 @@ Monitoring API for a scope's monitored projects, Resource Manager to name each o
 Monitoring API returns by number), made with the google provider's own token so they are answered
 for the identity that applies, and hands the members to the IAM module, which binds the allowlist
 in every project resolved and in each scoping project, and `roles/compute.viewer` alone in a host
-not otherwise in scope, which is all the reconcile's lookup of its service projects reads. The resolver is a module of its own, called without a `depends_on`, because the IAM
+not otherwise in scope, which is all the reconcile's lookup of its service projects and the networking audit's Compute reads need. The resolver is a module of its own, called without a `depends_on`, because the IAM
 module's module-level `depends_on` would defer a read inside it to apply time and fail the plan on
 a first install. A read that identity cannot make fails the plan before anything is applied,
 naming the selector and the API's answer: it needs

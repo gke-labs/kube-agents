@@ -482,6 +482,24 @@ class InstallerCommonTest(unittest.TestCase):
                 self.assertNotIn("enable_drift_pubsub", content)
                 self.assertNotIn("enable_drift_detector", content)
 
+    # ── the calendar-mode advice role: always written, off unless asked ──────
+
+    def test_tfvars_writes_the_calendar_mode_advice_key_on_and_off(self):
+        """ENABLE_CALENDAR_MODE_ADVICE reaches enable_calendar_mode_advice the
+        way enable_gke_backup_plan does: always written, so the key absent from
+        install.env reads false and a later apply deletes the role, and every
+        truthy spelling install.env accepts turns it on.
+        """
+        for value in ("true", "True", "yes", "1", "on"):
+            with self.subTest(value=value):
+                content = self._drift_tfvars(ENABLE_CALENDAR_MODE_ADVICE=value)
+                self.assertIn("enable_calendar_mode_advice = true", content)
+        for value in ("false", "no", "0", "off", ""):
+            with self.subTest(value=repr(value)):
+                content = self._drift_tfvars(ENABLE_CALENDAR_MODE_ADVICE=value)
+                self.assertIn("enable_calendar_mode_advice = false", content)
+                self.assertNotIn("enable_calendar_mode_advice = true", content)
+
     def test_tfvars_writes_both_drift_keys_when_nobody_says_anything(self):
         """Saying nothing provisions the trio, which is what flipping
         DEFAULT_ENABLE_DRIFT_DETECTOR to true means and the one arm that
@@ -1972,11 +1990,18 @@ class InstallerCommonTest(unittest.TestCase):
         self.assertIn("keeps the agent sandboxed on Autopilot", proc.stderr)
 
     @staticmethod
-    def _release_state(runtime_class, extra_values=None, quote='"', cluster="autopilot"):
+    def _release_state(runtime_class, extra_values=None, quote='"', cluster="autopilot",
+                       shell_sandbox_runtime_class=None):
         q = quote
-        values = (f'{q}platformAgent{q}:\n  {q}deployment{q}:\n    {q}availability{q}:\n'
-                  f'      {q}runtimeClassName{q}: {q}{runtime_class}{q}\n'
-                  f'{q}harness{q}:\n  {q}enabled{q}: true\n')
+        if shell_sandbox_runtime_class is None:
+            values = (f'{q}platformAgent{q}:\n  {q}deployment{q}:\n    {q}availability{q}:\n'
+                      f'      {q}runtimeClassName{q}: {q}{runtime_class}{q}\n'
+                      f'{q}harness{q}:\n  {q}enabled{q}: true\n')
+        else:
+            values = (f'{q}platformAgent{q}:\n  {q}deployment{q}:\n    {q}availability{q}:\n'
+                      f'      {q}runtimeClassName{q}: {q}{runtime_class}{q}\n'
+                      f'  {q}harness{q}:\n    {q}experimental{q}:\n      {q}shellSandbox{q}:\n'
+                      f'        {q}runtimeClassName{q}: {q}{shell_sandbox_runtime_class}{q}\n')
         return _state_doc([
             {"mode": "managed", "type": "google_container_cluster", "name": cluster,
              "instances": [_cluster_instance()]},
@@ -1985,11 +2010,26 @@ class InstallerCommonTest(unittest.TestCase):
         ])
 
     def test_tfvars_unset_gvisor_reads_only_the_agents_own_runtime_class(self):
-        # extra_helm_values is the second document; a runtimeClassName there
-        # belongs to something else (the shell sandbox), not the agent.
+        # extra_helm_values is the second document; a runtimeClassName placed
+        # there rather than in the composition's own values[0] is ignored.
         extra = '"harness":\n  "experimental":\n    "shellSandbox":\n      "runtimeClassName": "gvisor"\n'
         proc, content = self._tfvars_unset_gvisor("exit 1", autopilot=True,
                                                   state=self._release_state("", extra_values=[extra]))
+        self.assertIn('agent_runtime_class        = ""', content)
+
+    def test_tfvars_unset_gvisor_on_autopilot_reads_shell_sandbox_runtime_class_in_state(self):
+        # Current installs record gvisor under harness.experimental.shellSandbox
+        # in values[0] while leaving deployment.availability.runtimeClassName
+        # empty; upgrades with ENABLE_GVISOR unset must keep gVisor on.
+        state = self._release_state("", shell_sandbox_runtime_class="gvisor")
+        proc, content = self._tfvars_unset_gvisor("exit 1", autopilot=True, state=state)
+        self.assertIn('agent_runtime_class        = "gvisor"', content)
+        self.assertIn("enable_gvisor_node_pool    = false", content)
+        self.assertIn("Terraform state runs the agent sandboxed", proc.stderr)
+
+    def test_tfvars_unset_gvisor_ignores_custom_gvisor_prefixed_runtime_class(self):
+        state = self._release_state("", shell_sandbox_runtime_class="gvisor-custom")
+        proc, content = self._tfvars_unset_gvisor("exit 1", autopilot=True, state=state)
         self.assertIn('agent_runtime_class        = ""', content)
 
     def test_tfvars_unset_gvisor_reads_a_single_quoted_release(self):

@@ -504,6 +504,42 @@ class CollectProjectTest(unittest.TestCase):
         responses.update(overrides)
         return responses
 
+    def test_the_startup_script_read_skips_a_node_the_broker_reads_as_an_excluded_clusters(self):
+        """An Autopilot node sets a startup script. The broker refuses the serial
+        port of an excluded cluster's node, so §2.1 does not ask for it: no read,
+        and no limitation that names it."""
+        cf.declared_scope.set("proj-1", None, "proj-1/us-central1/scratch")
+        self.addCleanup(cf.declared_scope.set, None, None)
+        node = "gk3-scratch-pool-1-362a4fd7-6qhq"
+        both = json.loads(one_running_instance()) + json.loads(one_running_instance(node))
+        issued = []
+        inner = self.fake_run(self.clean(**{"instances list": run_of(0, json.dumps(both))}))
+
+        def run(argv, **kwargs):
+            issued.append(" ".join(argv))
+            return inner(argv, **kwargs)
+
+        entry = cf.collect_project("proj-1", run=run)
+        serial = [line for line in issued if "get-serial-port-output" in line]
+        self.assertEqual(len(serial), 1)
+        self.assertIn("vm-1", serial[0])
+        self.assertNotIn(node, json.dumps(entry))
+
+    def test_a_project_whose_every_scripted_instance_is_an_excluded_node_has_its_own_reason(self):
+        """The common metadata sets a startup script, and the only running
+        instance is an excluded cluster's node: not "no startup script"."""
+        cf.declared_scope.set("proj-1", None, "proj-1/us-central1/scratch")
+        self.addCleanup(cf.declared_scope.set, None, None)
+        node = "gk3-scratch-pool-1-362a4fd7-6qhq"
+        common = '{"commonInstanceMetadata": {"items": [{"key": "startup-script", "value": "#!/bin/sh"}]}}'
+        responses = self.clean(**{
+            "instances list": run_of(0, one_running_instance(node)),
+            "project-info describe": run_of(0, common),
+        })
+        entry = cf.collect_project("proj-1", run=self.fake_run(responses))
+        reasons = {d["check"]: d["reason"] for d in entry["checks_not_applicable"]}
+        self.assertEqual(reasons[cf.STARTUP_SLUG], cf.EXCLUDED_STARTUP_TARGETS_REASON)
+
     # --- schema conformance ------------------------------------------------ #
 
     def test_a_collected_target_carries_every_required_key(self):
@@ -2753,6 +2789,18 @@ class DeclaredScopeFromTheToolTest(unittest.TestCase):
             self.assertEqual(cf.get_target_projects("123456789012", notes, run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("nothing may be read"))), [])
         self.assertIn("got no collector_args", notes[0])
 
+    def test_a_profile_task_runs_the_project_it_names_and_refuses_to_discover_one(self):
+        # A profile worker pod says "profile-task": the task's one project, named, runs as
+        # given (the broker confines it); a run naming none refuses and lists nothing.
+        notes: list[str] = []
+        with mock.patch.dict(os.environ, {**self.ENV, "KUBEAGENTS_SCOPE_DECLARED": "profile-task"}):
+            cf.declared_scope.set(None, None)
+            self.assertEqual(cf.get_target_projects("payments-prod", notes, run=lambda *a, **k: run_of(1)), ["payments-prod"])
+            self.assertFalse(any("profile task" in n or "collector_args" in n for n in notes), notes)
+            self.assertEqual(cf.get_target_projects(None, notes, run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("nothing may be listed"))), [])
+        self.assertTrue(any("this is a profile task" in n for n in notes), notes)
+        self.assertFalse(any("fleet_scope" in n for n in notes), notes)
+
     def test_a_project_number_whose_describe_fails_is_reported_as_unresolved_not_outside(self):
         notes: list[str] = []
         cf.declared_scope.set("ops-mgmt", None)
@@ -3212,6 +3260,30 @@ class WithinWindowTest(unittest.TestCase):
         self.assertEqual(cf.within_window(entries, self.SINCE), entries)
 
 
+class ExcludedNodeNameTest(unittest.TestCase):
+    """The broker's rule for an excluded cluster's node names, as the collector reads it."""
+
+    def setUp(self):
+        self.addCleanup(cf.declared_scope.set, None, None)
+
+    def test_a_short_name_matches_its_nodes_and_a_cluster_that_starts_with_it_and_a_hyphen(self):
+        cf.declared_scope.set("proj-1", None, "proj-1/us-central1-a/scratch")
+        self.assertTrue(cf.excluded_node_name("gke-scratch-default-pool-87211b12-yw3r"))
+        self.assertTrue(cf.excluded_node_name("gk3-scratch-pool-1-362a4fd7-6qhq"))
+        self.assertTrue(cf.excluded_node_name("gke-scratch-dev-default-pool-87211b12-yw3r"))
+        self.assertFalse(cf.excluded_node_name("gke-scratchpad-default-pool-87211b12-yw3r"))
+        self.assertFalse(cf.excluded_node_name("scratch-vm"))
+
+    def test_a_long_name_matches_on_its_first_16_characters(self):
+        cf.declared_scope.set("proj-1", None, "proj-1/us-central1-a/agent-harness-dev-cluster")
+        self.assertTrue(cf.excluded_node_name("gke-agent-harness-de-batch-processing-9d3b8e42-6sfr"))
+        self.assertFalse(cf.excluded_node_name("gke-agent-harness-pool-1-28db1083-iczk"))
+
+    def test_nothing_excluded_matches_nothing(self):
+        cf.declared_scope.set(None, None)
+        self.assertFalse(cf.excluded_node_name("gke-scratch-default-pool-87211b12-yw3r"))
+
+
 class ConntrackInCollectProjectTest(unittest.TestCase):
     """§2.6 inside `collect_project`: its reads, and what each outcome leaves
     in the manifest entry."""
@@ -3554,11 +3626,43 @@ class ConntrackInCollectProjectTest(unittest.TestCase):
         self.assertNotIn("seeded-a", entry.get("notes", ""))
         self.assertEqual(self.noted(entry), [])
 
+    def test_an_in_scope_pool_whose_node_names_start_like_an_excluded_clusters_is_noted_and_held(self):
+        """Excluding cluster `seeded` makes the broker leave out every node log entry
+        whose instance name starts with gke-seeded-, which is every node of in-scope
+        cluster seeded-a too: those pools are not read clean but noted and held."""
+        cf.declared_scope.set("proj-1", None, "proj-1/us-central1-a/seeded")
+        entry, issued = self.collect(self.responses())
+        self.assertEqual(self.day_reads(issued), [])
+        self.assertIn(cf.HIDDEN_BY_EXCLUSION_NOTE.format(count=1, names="default-pool in cluster seeded-a (us-central1-a)"), entry["notes"])
+        self.assertEqual([n["object"] for n in self.noted(entry)], [POOL_A])
+        self.assertNotIn(cf.CONNTRACK_SLUG, unevaluated(entry))
+
+    def test_the_other_pools_are_still_read_beside_a_hidden_one(self):
+        cf.declared_scope.set("proj-1", None, "proj-1/us-central1-a/seeded")
+        other = "gke-other-pool-1-0a1b2c3d-abcd"
+        nodes = [gke_node(NODE_A), gke_node(other, cluster="other", pool="pool-1")]
+        entry, issued = self.collect(self.responses(nodes=nodes, entries=[conntrack_entry(other)]))
+        (read,) = self.day_reads(issued)
+        self.assertIn("gke-other-pool-1-0a1b2c3d", read)
+        self.assertNotIn("seeded-a", read)
+        self.assertEqual([c["object"] for c in self.conntrack(entry)], ["NodePool/us-central1-a/other/pool-1"])
+        self.assertEqual([n["object"] for n in self.noted(entry)], [POOL_A])
+
     def test_a_project_whose_every_node_is_excluded_declares_the_check_inapplicable(self):
         cf.declared_scope.set("proj-1", None, "proj-1/us-central1-a/seeded-a")
         entry, issued = self.collect(self.responses())
-        self.assertEqual(self.declared(entry)[cf.CONNTRACK_SLUG], cf.EXCLUDED_GKE_NODES_REASON.format(total=1))
+        self.assertEqual(self.declared(entry)[cf.CONNTRACK_SLUG], cf.EXCLUDED_GKE_NODES_REASON)
         self.assertEqual([argv for argv in issued if "logging" in argv], [])
+
+    def test_the_reason_for_an_all_excluded_project_does_not_change_with_the_node_count(self):
+        """The reason is part of the manifest digest, so a count in it would move the digest with each scale-up."""
+        reasons = []
+        for count in (1, 3):
+            cf.declared_scope.set("proj-1", None, "proj-1/us-central1-a/seeded-a")
+            names = [f"gke-seeded-a-default-pool-91f4e43e-{suffix}" for suffix in ("aaaa", "bbbb", "cccc")[:count]]
+            entry, _ = self.collect(self.responses(nodes=[gke_node(name) for name in names]))
+            reasons.append(self.declared(entry)[cf.CONNTRACK_SLUG])
+        self.assertEqual(reasons[0], reasons[1])
 
     def test_a_project_with_no_gke_node_declares_the_check_inapplicable_and_reads_no_log(self):
         entry, issued = self.collect(self.responses(nodes=[]))
@@ -3730,7 +3834,9 @@ class ConntrackInCollectProjectTest(unittest.TestCase):
         self.assertNotIn(cf.CONNTRACK_SLUG, unevaluated(entry))
 
     def test_a_line_from_late_in_the_day_is_counted(self):
-        entry, _ = self.collect(self.responses(entries=[conntrack_entry(stamp=stamp_ago(hours=cf.CONNTRACK_FRESHNESS_HOURS - 1))]))
+        """A line 23 hours 50 minutes old: a window of 23 or 23.5 hours would drop it."""
+        late = stamp_ago(hours=23, minutes=50)
+        entry, _ = self.collect(self.responses(entries=[conntrack_entry(stamp=late)]))
         (finding,) = self.conntrack(entry)
         self.assertIn("1 kernel line(s)", finding["excerpt"])
 
@@ -3813,6 +3919,117 @@ class ConntrackInCollectProjectTest(unittest.TestCase):
         self.assertIn("node-conntrack-saturation could not be evaluated", entry["limitations"])
         self.assertNotIn(cf.CONNTRACK_UNREAD_FAILED_LIMITATION.format(count=5, reads=1), entry["limitations"])
         self.assertEqual(self.noted(entry), [])
+
+    def test_a_pool_with_a_finding_is_not_one_that_no_read_reached(self):
+        """A pool of two zones has an instance group for each. The first read returns
+        lines of one group and the next read fails: the pool has its finding, so the
+        run says nothing about pools that no read reached."""
+        zone_a, zone_b = "gke-prod-web-pool-1a2b3c4d-aaaa", "gke-prod-web-pool-5e6f7a8b-bbbb"
+        nodes = [
+            gke_node(zone_a, cluster="prod", pool="web-pool", zone="us-central1-a", location="us-central1"),
+            gke_node(zone_b, cluster="prod", pool="web-pool", zone="us-central1-b", location="us-central1"),
+        ]
+        switch = json.dumps(
+            [
+                {"name": name, "zone": f"https://www.googleapis.com/compute/v1/projects/proj-1/zones/{zone}"}
+                for name, zone in ((zone_a, "us-central1-a"), (zone_b, "us-central1-b"))
+            ]
+        )
+        failed = run_of(1, "", "ERROR: DEADLINE_EXCEEDED")
+        answers = self.responses(
+            nodes=nodes, entries=self.full_page(zone_a), later_pages=[failed], **{cf.SERIAL_LOGGING_KEY: run_of(0, switch)}
+        )
+        entry, issued = self.collect(answers)
+        self.assertEqual(len(self.day_reads(issued)), 2)
+        self.assertEqual([c["object"] for c in self.conntrack(entry)], ["NodePool/us-central1/prod/web-pool"])
+        self.assertNotIn("limitations", entry)
+        self.assertEqual(self.noted(entry), [])
+
+    def test_another_pool_that_no_read_reached_is_still_counted_beside_one_with_a_finding(self):
+        zone_a, zone_b = "gke-prod-web-pool-1a2b3c4d-aaaa", "gke-prod-web-pool-5e6f7a8b-bbbb"
+        batch = "gke-prod-idle-pool-9a8b7c6d-cccc"
+        nodes = [
+            gke_node(zone_a, cluster="prod", pool="web-pool", zone="us-central1-a", location="us-central1"),
+            gke_node(zone_b, cluster="prod", pool="web-pool", zone="us-central1-b", location="us-central1"),
+            gke_node(batch, cluster="prod", pool="idle-pool", zone="us-central1-a", location="us-central1"),
+        ]
+        switch = json.dumps(
+            [
+                {"name": name, "zone": f"https://www.googleapis.com/compute/v1/projects/proj-1/zones/{zone}"}
+                for name, zone in ((zone_a, "us-central1-a"), (zone_b, "us-central1-b"), (batch, "us-central1-a"))
+            ]
+        )
+        failed = run_of(1, "", "ERROR: DEADLINE_EXCEEDED")
+        answers = self.responses(
+            nodes=nodes, entries=self.full_page(zone_a), later_pages=[failed], **{cf.SERIAL_LOGGING_KEY: run_of(0, switch)}
+        )
+        entry, _ = self.collect(answers)
+        self.assertIn(cf.CONNTRACK_UNREAD_FAILED_LIMITATION.format(count=1, reads=1), entry["limitations"])
+        self.assertEqual([n["object"] for n in self.noted(entry)], ["NodePool/us-central1/prod/idle-pool"])
+
+    def test_the_commands_record_keeps_a_log_read_when_pool_names_are_long(self):
+        """25 pools whose group names are about 70 characters: the log read fits the
+        record alone, and the two list reads before it would leave it out."""
+        nodes = []
+        for index in range(cf.CONNTRACK_GROUPS_PER_READ):
+            pool = f"long-node-pool-name-for-the-probe-{index:02d}"
+            nodes.append(gke_node(f"gke-fleet-cluster-{pool}-{index:08x}-aaaa", cluster="fleet-cluster", pool=pool))
+        entry, _ = self.collect(self.responses(nodes=nodes, entries=[conntrack_entry(nodes[0]["name"])]))
+        (record,) = [c for c in entry["commands"] if c["check"] == cf.CONNTRACK_SLUG]
+        self.assertLessEqual(len(record["command"]), cf.MAX_COMMAND_CHARS)
+        self.assertIn("logging read", record["command"])
+
+    def test_a_pool_read_through_one_zone_only_has_a_floor_count(self):
+        """Zone a's group is in the first read set, zone b's in the second. The first
+        read returns one line on a short page and the second fails: the pool's count
+        is a floor, though no page was full."""
+        nodes = [pool_node(i) for i in range(cf.CONNTRACK_GROUPS_PER_READ - 1)]
+        zone_a, zone_b = "gke-zz-web-pool-1a2b3c4d-aaaa", "gke-zz-web-pool-5e6f7a8b-bbbb"
+        nodes += [
+            gke_node(zone_a, cluster="zz", pool="web-pool", zone="us-central1-a", location="us-central1"),
+            gke_node(zone_b, cluster="zz", pool="web-pool", zone="us-central1-b", location="us-central1"),
+        ]
+        switch = json.dumps(
+            [
+                {"name": item["name"], "zone": f"https://www.googleapis.com/compute/v1/projects/proj-1/zones/{item['zone'].rsplit('/', 1)[-1]}"}
+                for item in nodes
+            ]
+        )
+        failed = run_of(1, "", "ERROR: DEADLINE_EXCEEDED")
+        answers = self.responses(
+            nodes=nodes, entries=[conntrack_entry(zone_a)], later_pages=[failed], **{cf.SERIAL_LOGGING_KEY: run_of(0, switch)}
+        )
+        entry, issued = self.collect(answers)
+        self.assertEqual(len(self.day_reads(issued)), 2)
+        (finding,) = self.conntrack(entry)
+        self.assertEqual(finding["object"], "NodePool/us-central1/zz/web-pool")
+        self.assertTrue(finding["excerpt"].startswith("At least 1 kernel line(s)"), finding["excerpt"])
+
+    def test_a_first_log_read_too_long_for_the_record_does_not_lead_it(self):
+        nodes = []
+        for index in range(cf.CONNTRACK_GROUPS_PER_READ_MAX * 2):
+            pool = f"a-very-long-node-pool-name-for-the-probe-{index:03d}"
+            nodes.append(gke_node(f"gke-fleet-cluster-{pool}-{index:08x}-aaaa", cluster="fleet-cluster", pool=pool))
+        entry, issued = self.collect(self.responses(nodes=nodes, entries=[conntrack_entry(nodes[0]["name"])]))
+        self.assertGreater(len(self.day_reads(issued)[0]), cf.MAX_COMMAND_CHARS)
+        (record,) = [c for c in entry["commands"] if c["check"] == cf.CONNTRACK_SLUG]
+        self.assertLessEqual(len(record["command"]), cf.MAX_COMMAND_CHARS)
+        self.assertTrue(record["command"].startswith("gcloud compute instances list"), record["command"][:80])
+        self.assertIn("more read(s) of the same shape", record["command"])
+
+    def test_a_first_log_read_that_fits_the_limit_but_not_the_count_does_not_lead(self):
+        """A first log read of about 1,980 characters fits the report tool's limit
+        but not with the count of the reads after it: leading it would clip the count."""
+        nodes = []
+        for index in range(cf.CONNTRACK_GROUPS_PER_READ):
+            pool = f"long-node-pool-name-for-the-probexxx-{index:02d}"
+            nodes.append(gke_node(f"gke-fleet-cluster-{pool}-{index:08x}-aaaa", cluster="fleet-cluster", pool=pool))
+        entry, issued = self.collect(self.responses(nodes=nodes, entries=[conntrack_entry(nodes[0]["name"])]))
+        first = next(argv for argv in issued if argv[1:3] == ["logging", "read"] and cf.CONNTRACK_FULL_TEXT in argv[3])
+        self.assertGreater(len(shlex.join(first)), cf.MAX_COMMAND_CHARS - cf.JOIN_TAIL_BUDGET_CHARS)
+        self.assertLessEqual(len(shlex.join(first)), cf.MAX_COMMAND_CHARS)
+        (record,) = [c for c in entry["commands"] if c["check"] == cf.CONNTRACK_SLUG]
+        self.assertTrue(record["command"].endswith("more read(s) of the same shape"), record["command"][-60:])
 
     def test_a_read_that_fails_leaves_every_group_after_it_unread(self):
         nodes = [pool_node(i) for i in range(cf.CONNTRACK_GROUPS_PER_READ * 2 + 10)]

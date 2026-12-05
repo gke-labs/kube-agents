@@ -45,6 +45,7 @@ import findings_nudge_card
 import findings_queue
 import gitops_workspace
 import kanban_board_health
+import kanban_session_cards
 import slack_audit_report
 import slack_blocks_post
 import slack_presenter
@@ -98,6 +99,7 @@ PROPOSAL_OPENED_AT_MAX_CHARS = 64
 # derived from that id here, never taken from the caller. Both this and the
 # pr_opened plugin read the kinds from fix_recipes/registry.py.
 POST_MERGE_KINDS = tuple(sorted(fix_recipes_registry.kinds()))
+POST_MERGE_RISK_PENDING_KIND = "risk:pending"
 POST_MERGE_FIELD_MAX_CHARS = 256
 # The upward compression walk `_session_origin` takes, as
 # deploy/docker/patches/kanban_event_routing.py `_compression_ancestors` takes it.
@@ -386,10 +388,21 @@ TRIAGE_RETRY_MAX_DELAY_S = 60.0
 TRIAGE_RETRY_JITTER = (0.5, 1.0)
 # The gateway's loopback address, when PLATFORM_API_URL does not name one.
 PLATFORM_API_URL_DEFAULT = "http://127.0.0.1:8642"
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """A 3xx from the gateway API is an error, not a place to send the key to again."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
+        return None
+
+
 # The gateway API is on the pod's loopback address by default: a proxy from the
 # environment must not get a turn's prompt, and urllib does not leave out a
-# loopback host by itself.
-_GATEWAY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# loopback host by itself. It follows no redirect either: urllib sends the
+# `Authorization` header again to the next URL, and a 200 answer there reads as
+# a session made or a turn started.
+_GATEWAY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects())
 # A start queued longer than this still gets one attempt, then no retry, whatever
 # the budget says: the wait bounds the retries, never the first try.
 TRIAGE_QUEUE_WAIT_LIMIT_S = 1200.0
@@ -552,9 +565,9 @@ CONVERSATION_HASHED_PREFIX = "h-"
 CONVERSATION_HASHED_HEX_CHARS = 32
 # The conversation key's prefix for each platform the A2A gateway can hold, as
 # the gateway spells its session-record keys (gchatConversationID,
-# slackConversationID, teamsConversationID); a key for another backend is
-# refused.
-CONVERSATION_KEY_PREFIXES = {"google_chat": "gchat:", "slack": "slack:", "teams": "teams:", "console": "console:"}
+# slackConversationID, teamsConversationID, and the eval inject door's
+# injectConversationKey); a key for another backend is refused.
+CONVERSATION_KEY_PREFIXES = {"google_chat": "gchat:", "slack": "slack:", "teams": "teams:", "console": "console:", "inject": "inject:"}
 # The metadata key the route is kept under. Its own key, not the row's
 # platform/chat_id/thread_id: those are a chat thread's address, which other
 # readers (send_notification, the delegation headers) use as one, and a
@@ -590,6 +603,9 @@ CONVERSATION_ROUTE_TASK_KEY = "task_id"
 # kanban_chat_notify.CONSOLE_THREAD_TASK_SEP spell it too). The card stop
 # matches such a thread to its conversation by the key before it.
 CONSOLE_CONVERSATION_PREFIX = "console:"
+# An eval install's inject conversations (the inject notify route), whose card
+# threads carry the turn's task after the key as a console card's do.
+INJECT_CONVERSATION_PREFIX = "inject:"
 CONSOLE_THREAD_TASK_SEP = "#"
 CONVERSATION_TASK_ID_TOKEN = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 
@@ -1366,9 +1382,9 @@ DRIFT_UNKNOWN_FIELD = "unknown"
 # misstate it. The title is stored on the session's routing row, where
 # gateway/slack_ux_incident.py reads it; Slack's rename refuses `·`, so " in ".
 SLACK_PLATFORM = "slack"
-# The platforms a cron report's card goes to: Slack, and Google Chat where the gateway
-# routes it and lays the card out (kanban_notifier.CHAT_UX_PLATFORMS).
-CARD_PLATFORMS = (SLACK_PLATFORM, chat_notify.GCHAT_PLATFORM)
+# The platforms a cron report's card goes to: Slack, and Google Chat and Microsoft Teams
+# where the gateway routes it and lays the card out (kanban_notifier.CHAT_UX_PLATFORMS).
+CARD_PLATFORMS = (SLACK_PLATFORM, chat_notify.GCHAT_PLATFORM, chat_notify.TEAMS_PLATFORM)
 CRASHLOOP_REASON = "CrashLoopBackOff"
 BACKOFF_REASON = "BackOff"
 IMAGE_PULL_MARKER = "pulling image"
@@ -1771,10 +1787,21 @@ def init_db() -> None:
                     thread_id TEXT NOT NULL,
                     report    TEXT NOT NULL,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    source    TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (chat_id, thread_id)
                 )
                 """
             )
+            # `source` names the writer whose `replace` may update a row
+            # (POST /v1/incidents); it arrived after the table shipped, so
+            # an existing database gains it here, every older row reading ''
+            # (the writers that never replace).
+            if "source" not in {row[1] for row in conn.execute("PRAGMA table_info(incidents)")}:
+                try:
+                    conn.execute("ALTER TABLE incidents ADD COLUMN source TEXT NOT NULL DEFAULT ''")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
             # One row per `apply` in an incident's thread (INCIDENT_APPLY_CARD_WINDOW_S).
             # applied_at is epoch seconds, the unit kanban.db's tasks.created_at
             # is compared in; created_at is what cleanup_old_records ages.
@@ -2138,16 +2165,33 @@ def init_db() -> None:
                     followup_state  TEXT,
                     followup_attempts INTEGER,
                     followup_detail TEXT,
-                    changed_paths   TEXT
+                    changed_paths   TEXT,
+                    risk_level      TEXT,
+                    reason_codes    TEXT
                 )
                 """
             )
-            # `changed_paths` arrived after the table did: the files a merged fix
-            # changed, read from its diff once by `post_merge_check.py health`
-            # and kept, since a merged pull request's files never change.
-            if "changed_paths" not in {row[1] for row in conn.execute("PRAGMA table_info(post_merge_records)")}:
+            # Columns added after the initial table: `changed_paths` (files changed
+            # by a merged fix), `risk_level`, and `reason_codes` (broker-verified
+            # classification metadata populated on merge for risk-gated proposals).
+            # Each ALTER TABLE stays a string literal so check_sqlite_query_plans.py
+            # does not count it as an unreadable dynamic statement.
+            existing_pm_cols = {row[1] for row in conn.execute("PRAGMA table_info(post_merge_records)")}
+            if "changed_paths" not in existing_pm_cols:
                 try:
                     conn.execute("ALTER TABLE post_merge_records ADD COLUMN changed_paths TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "risk_level" not in existing_pm_cols:
+                try:
+                    conn.execute("ALTER TABLE post_merge_records ADD COLUMN risk_level TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "reason_codes" not in existing_pm_cols:
+                try:
+                    conn.execute("ALTER TABLE post_merge_records ADD COLUMN reason_codes TEXT")
                 except sqlite3.OperationalError as exc:
                     if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
                         raise
@@ -3025,9 +3069,10 @@ CHAT_PLATFORMS = ("google_chat", "slack", "teams")
 # (`chat_notify.routes`); no config file or environment signal enables them
 # here. Teams on the Hermes path has its own cron delivery (`deliver: teams`)
 # and was never a destination of these callers; the gateway's Teams backend
-# (the operator's A2A_TEAMS_BACKEND switch) is, through its chat.notify route,
-# so an install moves to it only with that switch, never on an upgrade. The
-# twin in chat_platforms.py carries the same tuple.
+# is, through its chat.notify route. The gateway serves Teams unless
+# spec.integration.teams.backend is "hermes", or the CR names no backend and
+# the operator runs with A2A_TEAMS_BACKEND=false.
+# The twin in chat_platforms.py carries the same tuple.
 ROUTE_ONLY_PLATFORMS = ("teams",)
 
 # Per-platform environment signals, consulted only when no config file settles
@@ -5361,7 +5406,7 @@ def trigger_agent_troubleshooter(
 
     ``slack_alert_msg`` replaces ``alert_msg`` when the alert goes to Slack, and
     ``alert_title`` is recorded for a thread on a card platform: Slack, or Google
-    Chat through the gateway, with ``alert_kind`` beside it.
+    Chat or Microsoft Teams through the gateway, with ``alert_kind`` beside it.
 
     An exception releases the row's fold anchor before it propagates: the
     ledger row was written as admitted before this task was queued, and a task
@@ -5918,8 +5963,8 @@ class AuditHeadline(NamedTuple):
 def _card_platform(platform: str, chat_id: str) -> bool:
     """Whether a cron report's card goes to ``platform``: with ``KAGE_SLACK_UX`` on, Slack
     (Block Kit through the relay, or a chat message through the gateway when
-    it holds Slack), or Google Chat when the gateway routes it, where the gateway
-    lays the chat message out; and a destination, the thread's chat or the home
+    it holds Slack), or Google Chat or Microsoft Teams when the gateway routes it, where
+    the gateway lays the chat message out; and a destination, the thread's chat or the home
     channel, which the gateway holds itself for the platform it routes."""
     routed = chat_notify.routes(platform)
     if not slack_presenter.enabled() or platform not in CARD_PLATFORMS or not (platform == SLACK_PLATFORM or routed):
@@ -5931,7 +5976,7 @@ def _slack_audit_headline(
     platform: str, message: str, chat_id: str, profile: str, job_id: str, deadline: float
 ) -> AuditHeadline | None:
     """With ``KAGE_SLACK_UX`` on, the headline a fleet-audit report leads with on a
-    card platform: Slack, or Google Chat through the gateway.
+    card platform: Slack, or Google Chat or Microsoft Teams through the gateway.
 
     None, and the leg posts `message` as it always has, unless every condition
     holds: the flag is on, the leg is a card platform with a channel known
@@ -6289,11 +6334,11 @@ def _slack_summary_text(platform: str, report: str, chat_id: str, profile: str, 
 def _board_health_card(platform: str, report: str, chat_id: str, job_id: str) -> dict | None:
     """With ``KAGE_SLACK_UX`` on, the board-health card the report was said with (:mod:`board_health_card`).
 
-    None, and the leg posts the report as written, unless the leg is Slack, the
-    flag is on, a channel is known (the leg's chat id or the Slack home
-    channel), the job is ``kanban-board-health``, and its card file was written
-    for this very report. Never raises: a card that cannot be read posts as
-    text.
+    None, and the leg posts the report as written, unless the leg is a card
+    platform (:func:`_card_platform`), the flag is on, a channel is known (the
+    leg's chat id or the home channel), the job is ``kanban-board-health``, and
+    its card file was written for this very report. Never raises: a card that
+    cannot be read posts as text.
     """
     if job_id != kanban_board_health.JOB_ID or not _card_platform(platform, chat_id):
         return None
@@ -6839,6 +6884,12 @@ def relay_cron_report(
     nudge = None if truncation_notice else _load_findings_nudge_card(report, job_id)
     for platform in platforms:
         leg_chat_id, leg_thread_id = known_threads.get(platform, ("", ""))
+        if leg_thread_id and not chat_notify.names_thread(platform, leg_thread_id):
+            # The day's earlier report landed in a home with no threads (a
+            # Teams personal or group chat). This one is a post of its own
+            # there, so it goes out as the first did and the gateway draws
+            # it as a report, rating controls included, not as a reply.
+            leg_chat_id, leg_thread_id = "", ""
         try:
             headline = _slack_audit_headline(
                 platform, report, leg_chat_id, profile, job_id, posts_deadline
@@ -9121,22 +9172,39 @@ def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
     if sent_number is not None and sent_number != number:
         raise HTTPException(status_code=400, detail="number must match the pull request url")
     finding_id = _bounded_text(request_data, "finding_id")
-    kind = finding_id.split(".", 1)[0]
-    if kind not in POST_MERGE_KINDS:
-        raise HTTPException(
-            status_code=400, detail=f"finding_id must name a finding of one of {list(POST_MERGE_KINDS)}"
-        )
-    cluster = _bounded_text(request_data, "cluster")
-    workload = _bounded_text(request_data, "object")
-    if not cluster or not workload:
-        raise HTTPException(status_code=400, detail="cluster and object must name the workload the fix is for")
+    track_risk = not finding_id and request_data.get("track_risk") is True
+    if track_risk:
+        # Never trust opener-supplied kind, risk_level, reason_codes, cluster,
+        # object, or environment: post_merge_check populates them on merge from
+        # broker-verified `proposal-classify-risk`.
+        kind = POST_MERGE_RISK_PENDING_KIND
+        cluster = ""
+        workload = ""
+        project = ""
+        location = ""
+        namespace = ""
+        environment = None
+    else:
+        kind = finding_id.split(".", 1)[0]
+        if kind not in POST_MERGE_KINDS:
+            raise HTTPException(
+                status_code=400, detail=f"finding_id must name a finding of one of {list(POST_MERGE_KINDS)}"
+            )
+        cluster = _bounded_text(request_data, "cluster")
+        workload = _bounded_text(request_data, "object")
+        if not cluster or not workload:
+            raise HTTPException(status_code=400, detail="cluster and object must name the workload the fix is for")
+        project, location = _cluster_coordinates(cluster)
+        namespace = _bounded_text(request_data, "namespace")
+        # NULL when not sent, so post_merge_environment.py can tell "not read
+        # yet" from a cluster read and found unlabelled, which it stores as "".
+        environment = _bounded_text(request_data, "environment") or None
     origin, platform = _origin_fields(request_data)
     opened_at = request_data.get("opened_at") or datetime.now(timezone.utc).isoformat()
     if not isinstance(opened_at, str) or len(opened_at) > PROPOSAL_OPENED_AT_MAX_CHARS:
         raise HTTPException(
             status_code=400, detail=f"opened_at must be a string of at most {PROPOSAL_OPENED_AT_MAX_CHARS} characters"
         )
-    project, location = _cluster_coordinates(cluster)
     row = (
         url.strip(),
         repository,
@@ -9146,11 +9214,9 @@ def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
         project,
         location,
         cluster,
-        _bounded_text(request_data, "namespace"),
+        namespace,
         workload,
-        # NULL when not sent, so post_merge_environment.py can tell "not read
-        # yet" from a cluster read and found unlabelled, which it stores as "".
-        _bounded_text(request_data, "environment") or None,
+        environment,
         origin,
         platform,
         opened_at,
@@ -9313,19 +9379,58 @@ def list_sessions(limit: int = 100) -> Dict[str, Any]:
     return {"sessions": sessions}
 
 
+# A writer's name on the incidents it stores (POST /v1/incidents `source`).
+_INCIDENT_SOURCE_RE = re.compile(r"[a-z0-9-]{1,32}")
+
+
 @app.post("/v1/incidents", dependencies=[Depends(verify_api_key)])
 def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
+    """Stores a report against the thread it was posted in.
+
+    By default the FIRST report per thread is kept (the one carrying the
+    options): a later write for the same thread changes nothing. With
+    ``replace: true`` and a ``source`` the write replaces the thread's report,
+    and restarts its ``created_at`` so the cleanup TTL counts from the newest,
+    but only on a row the same source wrote: a row any other writer stored
+    (a relayed cron report, a triage card's, any row from before the column,
+    whose source is '') stays first-write-wins, and the answer says it was
+    kept. That is the A2A gateway's scheduled reports, which post into one
+    thread per schedule per UTC day and whose replies are answered with the
+    newest (a2a/hermes-bridge/report_incident.go, source ``a2a-schedule``).
+    Replace without a source is refused, so it can never reach the '' rows.
+    """
     chat_id, thread_id, report = body.get("chat_id"), body.get("thread_id"), body.get("report")
     if not (chat_id and thread_id and report):
         raise HTTPException(status_code=400, detail="chat_id, thread_id, report required")
+    replace = body.get("replace", False)
+    if not isinstance(replace, bool):
+        raise HTTPException(status_code=400, detail="replace must be a boolean")
+    source = body.get("source", "")
+    if not isinstance(source, str) or (source and not _INCIDENT_SOURCE_RE.fullmatch(source)):
+        raise HTTPException(status_code=400, detail="source must be 1-32 of a-z, 0-9 and -")
+    if replace and not source:
+        raise HTTPException(status_code=400, detail="replace needs a source")
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         with conn:
-            # keep the FIRST report per thread (the one carrying the options)
-            conn.execute(
-                "INSERT OR IGNORE INTO incidents (chat_id, thread_id, report) VALUES (?, ?, ?)",
-                (chat_id, thread_id, report),
-            )
+            if replace:
+                cur = conn.execute(
+                    "INSERT INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(chat_id, thread_id) DO UPDATE SET report = excluded.report, "
+                    "created_at = CURRENT_TIMESTAMP WHERE incidents.source = excluded.source",
+                    (chat_id, thread_id, report, source),
+                )
+                stored = cur.rowcount > 0
+            else:
+                # keep the FIRST report per thread (the one carrying the options)
+                conn.execute(
+                    "INSERT OR IGNORE INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?)",
+                    (chat_id, thread_id, report, source),
+                )
+                stored = True
             cleanup_old_records(conn)
+    if not stored:
+        # Another writer's row: kept as it was.
+        return {"status": "kept"}
     return {"status": "stored"}
 
 
@@ -10916,10 +11021,11 @@ def _collect_card_tree(
 
     frontier = reach([r[0] for r in _ids_where_in(conn, "SELECT id FROM tasks WHERE session_id IN ({marks})", sessions)], "session")
     if conversation and _has_table(conn, "kanban_notify_subs"):
-        # A console card's thread carries its turn's task after the key
-        # (CONSOLE_THREAD_TASK_SEP), so it is matched by that prefix too.
+        # A console card's thread, and an inject card's on an eval install,
+        # carries its turn's task after the key (CONSOLE_THREAD_TASK_SEP), so
+        # it is matched by that prefix too.
         thread_match, thread_args = "s.thread_id = ?", [conversation]
-        if conversation.startswith(CONSOLE_CONVERSATION_PREFIX):
+        if conversation.startswith((CONSOLE_CONVERSATION_PREFIX, INJECT_CONVERSATION_PREFIX)):
             prefix = conversation + CONSOLE_THREAD_TASK_SEP
             thread_match = "(s.thread_id = ? OR substr(s.thread_id, 1, ?) = ?)"
             thread_args = [conversation, len(prefix), prefix]
@@ -11853,6 +11959,19 @@ def get_board() -> Dict[str, Any]:
                 return board_snapshot.snapshot(session_db, kanban, datetime.now(timezone.utc))
     except Exception as exc:  # noqa: BLE001 — a source that cannot be read is a 503, whatever raised
         raise HTTPException(status_code=503, detail=f"the board could not be read: {exc}") from None
+
+
+@app.post("/v1/kanban/session-cards", dependencies=[Depends(verify_api_key)])
+def post_kanban_session_cards(body: Dict[str, Any]) -> Dict[str, Any]:
+    """A session's cards for the Hermes bridge's card wait.
+
+    A POST so the tracked ids travel in the body. The whole answer, and what
+    each status means, is `kanban_session_cards.answer`.
+    """
+    status, payload = kanban_session_cards.answer(_kanban_db_path(), body)
+    if status != kanban_session_cards.STATUS_OK:
+        raise HTTPException(status_code=status, detail=payload["detail"])
+    return payload
 
 
 @app.get("/v1/post-merge/clean-merges", dependencies=[Depends(verify_api_key)])

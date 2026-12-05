@@ -291,6 +291,21 @@ readonly EVAL_LITELLM_RETRY_AFTER_SECONDS="${EVAL_LITELLM_RETRY_AFTER_SECONDS:-2
 # admits at least the slot cap, and the chart rendering it onto the CR.
 readonly EVAL_CREDENTIAL_PROXY_MEMORY_LIMIT="2Gi"
 
+# EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS: IPv4 CIDRs separated by commas, with no
+# spaces and no leading zeros. The cap and the floor below mirror the chart's
+# copies of the operator's bounds (openaiCompatibleEgress and
+# openaiCompatibleCIDRRefusal in charts/kube-agents/templates/_helpers.tpl),
+# and tests/test_scripted_model_smoke.py holds them to the chart's. Checking
+# them here stops a bad list before the image build instead of at step 5c.
+# The chart still applies the rest of its rule (no overlap with link-local) at
+# the render.
+readonly OPENAI_COMPATIBLE_EGRESS_CIDR='(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}/[1-9][0-9]?'
+readonly OPENAI_COMPATIBLE_EGRESS_CIDRS_FORM="^${OPENAI_COMPATIBLE_EGRESS_CIDR}(,${OPENAI_COMPATIBLE_EGRESS_CIDR})*\$"
+readonly OPENAI_COMPATIBLE_EGRESS_MAX_CIDRS=50
+readonly OPENAI_COMPATIBLE_EGRESS_MIN_PREFIX=12
+readonly OPENAI_COMPATIBLE_EGRESS_MAX_OCTET=255
+readonly OPENAI_COMPATIBLE_EGRESS_MAX_PREFIX=32
+
 # The gateway's session-affinity hook (litellm.vertex.sessionAffinity) routes
 # each Gemini conversation to one of a few replicas per prompt, so a worker's
 # first turn can read the system prompt and tools another worker warmed. It
@@ -309,6 +324,8 @@ readonly EVAL_LITELLM_SESSION_AFFINITY_SLOTS="${EVAL_LITELLM_SESSION_AFFINITY_SL
 readonly EVAL_AGENT_GEMINI_KEY_SECRET="${EVAL_AGENT_GEMINI_KEY_SECRET:-kube-agents-eval-gemini-api-key}"
 # The MODEL_PROVIDER value under which the agent reads that key.
 readonly MODEL_PROVIDER_GEMINI="gemini"
+readonly MODEL_PROVIDER_OPENAI_COMPATIBLE="openai_compatible"
+readonly MAX_TCP_PORT=65535
 # Both reach `helm --set` and the chart's schema, which refuses anything but a
 # boolean and a positive integer only at step 5c, after the image build. This
 # check is stricter than Helm: lowercase true/false, at most three digits.
@@ -369,8 +386,8 @@ readonly SANDBOX_SSH_KEY_COMMENT="kube-agents-ci-eval"
 #     images from a2a/Dockerfile.* (the pull request's own builds, the same
 #     way the images above are; the operator would derive these same
 #     references from its own image, and step 5 names them anyway so the
-#     deploy's inputs are explicit) and the Hermes bridge sidecar image, FROM
-#     the platform-agent image of the same build; on the release-candidate
+#     deploy's inputs are explicit) and the Hermes bridge sidecar image, the
+#     bridge binary on the distroless base; on the release-candidate
 #     path it builds nothing and names the candidate's published images of
 #     the same six instead;
 #   - step 5 passes those references to the operator through the chart's
@@ -616,8 +633,8 @@ readonly BRIDGE_TEMPLATE_READ_ATTEMPTS=3
 # unset the rendered bridge carries no BRIDGE_EXECUTOR, and the bridge picks
 # api when BRIDGE_EXECUTOR is unset and the API_SERVER_KEY the operator sets on
 # it is present (bridgeExecutor in a2a/cmd/hermes-bridge/main.go).
-# A bridge without the key falls back to cli with a warning, so the start-line
-# wait below requires this executor rather than trusting the default. Under api
+# api is the one executor the bridge runs (without the key it refuses to
+# start), and the start-line wait below still requires it by name. Under api
 # a task is a turn in the pod's Hermes API server, whose profile is the chat
 # path's own (docs/designs/eval-next-transport.md, "What the lane grades").
 readonly BRIDGE_EXECUTOR_EXPECTED="api"
@@ -675,8 +692,9 @@ readonly FRONT_DOOR_SESSION_HEADROOM=2
 # inject transport ends as infrastructure.
 readonly BRIDGE_CONSUMING_LOG_MSG='"msg":"hermes bridge consuming"'
 readonly BRIDGE_CONSUMING_LOG_PROFILE='"profile":"platform"'
-# The executor field of that line, for BRIDGE_EXECUTOR_EXPECTED; a bridge that
-# fell back to cli logs the same line with "executor":"cli" and fails the wait.
+# The executor field of that line, for BRIDGE_EXECUTOR_EXPECTED; a bridge
+# without its key or told another executor exits at start, logs no such line,
+# and fails the wait.
 readonly BRIDGE_CONSUMING_LOG_EXECUTOR='"executor":"api"'
 readonly MODE_NEXT_BRIDGE_LOG_ATTEMPTS=60
 # The provisioning Job depends on NATS and on the callout. The operator now
@@ -838,21 +856,36 @@ readonly BUILD_FAILED_STATUSES="FAILURE INTERNAL_ERROR TIMEOUT CANCELLED EXPIRED
 readonly BUILD_ID_RE='^[0-9a-fA-F-]+$'
 # A build that ended failed on BuildKit's "flightcontrol: exceeded retry
 # timeout" is a Cloud Build builder flake, not the source: the same commit
-# builds on a second submit (#3911). That fixed string, and only it, earns one
-# resubmit; .github/scripts/cloud_build_submit.sh does the same for main's
-# publish and says why. Submits allowed in total: the first, plus one retry.
+# builds on a second submit (#3911). That fixed string earns one resubmit;
+# .github/scripts/cloud_build_submit.sh does the flightcontrol half for main's
+# publish and says why.
 readonly BUILD_FLIGHTCONTROL_ERROR="flightcontrol: exceeded retry timeout"
-readonly BUILD_MAX_ATTEMPTS=2
+readonly BUILD_FLIGHTCONTROL_MAX_RESUBMITS=1
+# A base-image pull that mirror.gcr.io answered with "429 Too Many Requests"
+# is a registry rate limit, not the source (#7033). It earns up to two
+# resubmits, each after a pause long enough to outlast the limit's window: a
+# 120 s pause with one resubmit lost three smokes on 12-02/03, two to a second
+# 429 and one to a flightcontrol flake on the resubmit. The two budgets are
+# counted apart, so a rate-limited build whose resubmit meets flightcontrol
+# still gets that flake's own resubmit. Nothing else is resubmitted. The worst
+# case is four submits, each under its own BUILD_WAIT_CAP_SECONDS, plus two
+# backoffs; the Prow job's timeout ends a run that long before section 4 does.
+readonly BUILD_RATE_LIMIT_ERROR="429 Too Many Requests"
+readonly BUILD_RATE_LIMIT_BACKOFF_SECONDS="${CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS:-300}"
+readonly BUILD_RATE_LIMIT_MAX_RESUBMITS=2
 
 # ─── 1. Validation & Pre-checks ───────────────────────────────────────────────
-# Required on every provider: the judge reads it (JUDGE_API_KEY in
+# Required on every eval provider: the judge reads it (JUDGE_API_KEY in
 # ci-eval-pr.sh). Under vertex_ai the chart's credentials secret also carries it;
 # under gemini the agent uses the leased project's own key instead
-# (resolve_agent_gemini_api_key below).
-if [ -z "${GEMINI_API_KEY:-}" ]; then
+# (resolve_agent_gemini_api_key below). Exempt under openai_compatible (used by
+# zero-token install smoke, which runs no judge).
+# --- gemini api key required: begin
+if [ "${MODEL_PROVIDER:-}" != "${MODEL_PROVIDER_OPENAI_COMPATIBLE}" ] && [ -z "${GEMINI_API_KEY:-}" ]; then
   echo "ERROR: GEMINI_API_KEY environment variable is required"
   exit 1
 fi
+# --- gemini api key required: end
 
 # Checked here rather than where the key is generated, because the failure it
 # prevents is invisible for fifteen minutes: with no public half in
@@ -1160,7 +1193,7 @@ export MODEL_PROVIDER="${MODEL_PROVIDER:-vertex_ai}"
 # stored value (a trailing newline, a CRLF's \r) is dropped.
 resolve_agent_gemini_api_key() {
   if [ "${MODEL_PROVIDER}" != "${MODEL_PROVIDER_GEMINI}" ]; then
-    AGENT_GEMINI_API_KEY="${GEMINI_API_KEY}"
+    AGENT_GEMINI_API_KEY="${GEMINI_API_KEY:-}"
     return 0
   fi
   local key=""
@@ -1197,6 +1230,56 @@ case "${EVAL_REASONING_EFFORT}" in
 esac
 echo "Agent model for this install: ${MODEL_PROVIDER}/${MODEL_DEFAULT_NAME}, reasoning effort: ${EVAL_REASONING_EFFORT:-model default}"
 # --- reasoning effort: end
+# --- openai_compatible endpoint: begin
+OPENAI_COMPATIBLE_HELM_ARGS=()
+if [ "${MODEL_PROVIDER}" = "${MODEL_PROVIDER_OPENAI_COMPATIBLE}" ]; then
+  if [ -z "${EVAL_OPENAI_COMPATIBLE_API_BASE:-}" ]; then
+    echo "FATAL: MODEL_PROVIDER=openai_compatible requires EVAL_OPENAI_COMPATIBLE_API_BASE." >&2
+    exit 1
+  fi
+  OPENAI_COMPATIBLE_HELM_ARGS=(--set-string "litellm.openaiCompatible.apiBase=${EVAL_OPENAI_COMPATIBLE_API_BASE}")
+  if [ -n "${EVAL_OPENAI_COMPATIBLE_TARGET_PORT:-}" ]; then
+    if [[ ! "${EVAL_OPENAI_COMPATIBLE_TARGET_PORT}" =~ ^[1-9][0-9]{0,4}$ ]] || [ "${EVAL_OPENAI_COMPATIBLE_TARGET_PORT}" -gt "${MAX_TCP_PORT}" ]; then
+      echo "FATAL: EVAL_OPENAI_COMPATIBLE_TARGET_PORT must be numeric (1-${MAX_TCP_PORT})." >&2
+      exit 1
+    fi
+    OPENAI_COMPATIBLE_HELM_ARGS+=(--set "litellm.openaiCompatible.targetPort=${EVAL_OPENAI_COMPATIBLE_TARGET_PORT}")
+  fi
+  # The CIDRs the server is reached at: the chart's
+  # litellm.openaiCompatible.egressCIDRs. Its render refuses a server outside
+  # the cluster at a private address, or on a port the gateway's 443 rule does
+  # not reach, unless this names where it is. The FATAL lines here name the
+  # variable and not its value. The chart's own refusals at step 5c (an entry
+  # that overlaps link-local; a private address with this unset) quote the
+  # entry or the base URL.
+  if [ -n "${EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS:-}" ]; then
+    if [[ ! "${EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS}" =~ ${OPENAI_COMPATIBLE_EGRESS_CIDRS_FORM} ]]; then
+      echo "FATAL: EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS must be IPv4 CIDRs separated by commas, with no spaces and no leading zeros, each with a prefix from /${OPENAI_COMPATIBLE_EGRESS_MIN_PREFIX} to /${OPENAI_COMPATIBLE_EGRESS_MAX_PREFIX}." >&2
+      exit 1
+    fi
+    IFS=',' read -r -a openai_compatible_egress_cidrs <<< "${EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS}"
+    if [ "${#openai_compatible_egress_cidrs[@]}" -gt "${OPENAI_COMPATIBLE_EGRESS_MAX_CIDRS}" ]; then
+      echo "FATAL: EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS holds more than ${OPENAI_COMPATIBLE_EGRESS_MAX_CIDRS} entries." >&2
+      exit 1
+    fi
+    for openai_compatible_egress_cidr in "${openai_compatible_egress_cidrs[@]}"; do
+      openai_compatible_egress_prefix="${openai_compatible_egress_cidr##*/}"
+      IFS='.' read -r -a openai_compatible_egress_octets <<< "${openai_compatible_egress_cidr%/*}"
+      for openai_compatible_egress_octet in "${openai_compatible_egress_octets[@]}"; do
+        if [ "${openai_compatible_egress_octet}" -gt "${OPENAI_COMPATIBLE_EGRESS_MAX_OCTET}" ]; then
+          echo "FATAL: EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS holds an entry with an octet above ${OPENAI_COMPATIBLE_EGRESS_MAX_OCTET}." >&2
+          exit 1
+        fi
+      done
+      if [ "${openai_compatible_egress_prefix}" -lt "${OPENAI_COMPATIBLE_EGRESS_MIN_PREFIX}" ] || [ "${openai_compatible_egress_prefix}" -gt "${OPENAI_COMPATIBLE_EGRESS_MAX_PREFIX}" ]; then
+        echo "FATAL: EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS holds an entry whose prefix is outside /${OPENAI_COMPATIBLE_EGRESS_MIN_PREFIX} to /${OPENAI_COMPATIBLE_EGRESS_MAX_PREFIX}." >&2
+        exit 1
+      fi
+    done
+    OPENAI_COMPATIBLE_HELM_ARGS+=(--set "litellm.openaiCompatible.egressCIDRs={${EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS}}")
+  fi
+fi
+# --- openai_compatible endpoint: end
 # Default to enforcing CMEK database encryption on CI evaluation clusters.
 # Set ALLOW_UNENCRYPTED_SECRETS=true to bypass CMEK checks on unencrypted test clusters.
 export ALLOW_UNENCRYPTED_SECRETS="${ALLOW_UNENCRYPTED_SECRETS:-false}"
@@ -2113,10 +2196,10 @@ if [ -n "${RC_COMMIT_SHA:-}" ]; then
 else
   STEP_START=$SECONDS
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Building Container Images (platform, credential-proxy, sandbox, operator) ==="
-  # One build, not four. The two agent images share the agent-base chain, so
-  # building them as consecutive steps on one worker lets the second reuse the
-  # first's layers instead of rebuilding that chain on a cold daemon; the sandbox
-  # and operator builds run alongside them. See the header of cloudbuild-ci.yaml,
+  # One build, not four. The platform and credential-proxy images share the
+  # Dockerfile's builder stages, so building them as consecutive steps on one
+  # worker lets the second reuse those instead of rebuilding them on a cold
+  # daemon; the sandbox and operator builds run alongside them. See the header of cloudbuild-ci.yaml,
   # and #635.
   # Set REQUIRE_CACHE=true in the job environment to fail the build on a cache
   # miss instead of cold-building. Default false so a broken cache source cannot
@@ -2162,8 +2245,9 @@ else
   # A retry gets its own BUILD_WAIT_CAP_SECONDS: the cap bounds one build
   # (cloudbuild-ci.yaml's timeout plus queueing), and a shared one could cut off
   # a healthy resubmit of a build that failed late. The job's own timeout still
-  # bounds the pair.
-  CLOUD_BUILD_ATTEMPT=1
+  # bounds them all (see BUILD_RATE_LIMIT_MAX_RESUBMITS for the worst case).
+  CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS=0
+  CLOUD_BUILD_RATE_LIMIT_RESUBMITS=0
   while :; do
     CLOUD_BUILD_ID=""
     CLOUD_BUILD_LOG_URL=""
@@ -2226,25 +2310,38 @@ else
              --project="${PROJECT_ID}" ${BUILD_REGION_ARGS[@]+"${BUILD_REGION_ARGS[@]}"} >/dev/null \
              || echo "WARNING: gcloud builds cancel ${CLOUD_BUILD_ID} exited $?; it runs until its own timeout" >&2 ;;
       esac
-      # Kept as well as printed, for the flightcontrol check below.
+      # Kept as well as printed, for the flightcontrol and rate-limit checks below.
       CLOUD_BUILD_LOG="$(mktemp)"
       with_deadline "${BUILD_CALL_TIMEOUT_SECONDS}" gcloud builds log "${CLOUD_BUILD_ID}" \
         --project="${PROJECT_ID}" ${BUILD_REGION_ARGS[@]+"${BUILD_REGION_ARGS[@]}"} | tee "${CLOUD_BUILD_LOG}" \
         || echo "WARNING: gcloud builds log ${CLOUD_BUILD_ID} exited $?; read it at ${CLOUD_BUILD_LOG_URL:-the Cloud Build console}" >&2
       # Only a build that ended FAILURE is resubmitted. One the loop gave up on
-      # (the cap, or describe failing) is not a flightcontrol flake, and one
-      # that timed out, was cancelled or expired ended for another reason even
-      # when the line is in its log.
+      # (the cap, or describe failing) is not a flightcontrol flake or a rate
+      # limit, and one that timed out, was cancelled or expired ended for
+      # another reason even when the line is in its log.
       case "${CLOUD_BUILD_OUTCOME}" in
         "ended FAILURE")
-          if [ "${CLOUD_BUILD_ATTEMPT}" -lt "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
-            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}', a builder flake (#3911) (attempt ${CLOUD_BUILD_ATTEMPT} of ${BUILD_MAX_ATTEMPTS}); submitting it again" >&2
+          # The 429 is asked first: a log carrying both lines (a rate-limited pull
+          # that BuildKit then reports as flightcontrol) gets the backoff, and a
+          # spent budget on one line still leaves the other's to try.
+          if [ "${CLOUD_BUILD_RATE_LIMIT_RESUBMITS}" -lt "${BUILD_RATE_LIMIT_MAX_RESUBMITS}" ] && grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            CLOUD_BUILD_RATE_LIMIT_RESUBMITS=$((CLOUD_BUILD_RATE_LIMIT_RESUBMITS + 1))
+            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' (#7033) (resubmit ${CLOUD_BUILD_RATE_LIMIT_RESUBMITS} of ${BUILD_RATE_LIMIT_MAX_RESUBMITS}); submitting it again in ${BUILD_RATE_LIMIT_BACKOFF_SECONDS}s" >&2
             rm -f "${CLOUD_BUILD_LOG}"
-            CLOUD_BUILD_ATTEMPT=$((CLOUD_BUILD_ATTEMPT + 1))
+            sleep "${BUILD_RATE_LIMIT_BACKOFF_SECONDS}"
             continue
           fi
-          if [ "${CLOUD_BUILD_ATTEMPT}" -ge "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
-            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}' again, on the one resubmit it gets (#3911)" >&2
+          if [ "${CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS}" -lt "${BUILD_FLIGHTCONTROL_MAX_RESUBMITS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS=$((CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS + 1))
+            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}', a builder flake (#3911) (resubmit ${CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS} of ${BUILD_FLIGHTCONTROL_MAX_RESUBMITS}); submitting it again" >&2
+            rm -f "${CLOUD_BUILD_LOG}"
+            continue
+          fi
+          if grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' again, after its ${BUILD_RATE_LIMIT_MAX_RESUBMITS} resubmits (#7033)" >&2
+          fi
+          if grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}' again, after its ${BUILD_FLIGHTCONTROL_MAX_RESUBMITS} resubmit(s) (#3911)" >&2
           fi ;;
       esac
       rm -f "${CLOUD_BUILD_LOG}"
@@ -2271,17 +2368,12 @@ fi
 # no cert-manager, and admission-webhook coverage belongs to the operator's
 # own test suite rather than this smoke pipeline.
 #
-# runtimeClassName is pinned empty rather than left at the chart's default,
-# which is `gvisor`. Step 7 reaches the agent over `kubectl port-forward`, and
-# that does not work against a sandboxed pod -- the forward is set up in the
-# host-side CNI netns while the listener lives in the sandbox's own network
-# stack, so the connection is refused
-# (docs/site/src/content/docs/operator/platformagent-crd.md is canonical on
-# this; scripts/exec_tunnel.py is the relay that reaches one instead, as
-# tests/e2e does). On a pool cluster with no `gvisor` RuntimeClass the pod
-# would not schedule at all. Either way this job wants the standard runtime;
-# what the sandbox does to the agent is the release pipeline's to exercise,
-# not a smoke test's.
+# harness.experimental.shellSandbox.runtimeClassName is pinned empty rather than
+# left at the chart's default, which is `gvisor`. CI pool clusters may have no
+# `gvisor` RuntimeClass registered, in which case the operator parks the
+# PlatformAgent on Degraded (RuntimeClassNotFound) and reconciles no workloads.
+# What gVisor sandboxing does to the model-executing workloads is the release
+# pipeline's to exercise, not a smoke test's.
 STEP_START=$SECONDS
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Deploying the kube-agents chart ==="
 
@@ -2522,12 +2614,13 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set-string "litellm.modelProvider=${MODEL_PROVIDER}" \
     --set-string "litellm.modelDefaultName=${MODEL_DEFAULT_NAME}" \
     --set-string "litellm.reasoningEffort=${EVAL_REASONING_EFFORT:-}" \
+    ${OPENAI_COMPATIBLE_HELM_ARGS[@]+"${OPENAI_COMPATIBLE_HELM_ARGS[@]}"} \
     --set "litellm.fallback.numRetries=${EVAL_LITELLM_NUM_RETRIES}" \
     --set "litellm.fallback.retryAfterSeconds=${EVAL_LITELLM_RETRY_AFTER_SECONDS}" \
     --set-string "litellm.vertex.serviceAccountAnnotations.iam\.gke\.io/gcp-service-account=${LITELLM_GSA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com" \
     --set "litellm.vertex.sessionAffinity.enabled=${EVAL_LITELLM_SESSION_AFFINITY}" \
     --set "litellm.vertex.sessionAffinity.slots=${EVAL_LITELLM_SESSION_AFFINITY_SLOTS}" \
-    --set "platformAgent.deployment.availability.runtimeClassName=" \
+    --set "platformAgent.harness.experimental.shellSandbox.runtimeClassName=" \
     --set "platformAgent.harness.tuning.maxInProgress=${EVAL_KANBAN_MAX_IN_PROGRESS}" \
     ${MAX_SESSIONS_HELM_SETS[@]+"${MAX_SESSIONS_HELM_SETS[@]}"} \
     ${FRONT_DOOR_HELM_SETS[@]+"${FRONT_DOOR_HELM_SETS[@]}"} \
@@ -3430,8 +3523,8 @@ for _ in $(seq 1 "${MODE_NEXT_BRIDGE_LOG_ATTEMPTS}"); do
 done
 if [ -z "${BRIDGE_CONSUMING}" ]; then
   echo "ERROR: the ${BRIDGE_SIDECAR_NAME} sidecar never logged ${BRIDGE_CONSUMING_LOG_MSG} with ${BRIDGE_CONSUMING_LOG_PROFILE} and ${BRIDGE_CONSUMING_LOG_EXECUTOR}"
-  echo "       The lane runs the bridge's default executor, ${BRIDGE_EXECUTOR_EXPECTED}. A consuming line with another executor means the"
-  echo "       bridge started without the agent container's API_SERVER_KEY, or the operator sets ${A2A_BRIDGE_EXECUTOR_OPERATOR_ENV_VAR}."
+  echo "       The lane runs the bridge's default executor, ${BRIDGE_EXECUTOR_EXPECTED}. A bridge that never logs the line may have refused to start:"
+  echo "       it needs the agent container's API_SERVER_KEY, and it refuses a BRIDGE_EXECUTOR other than ${BRIDGE_EXECUTOR_EXPECTED} (the operator's ${A2A_BRIDGE_EXECUTOR_OPERATOR_ENV_VAR})."
   echo "--- ${BRIDGE_SIDECAR_NAME} log ---"
   kubectl logs -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}" -c "${BRIDGE_SIDECAR_NAME}" --tail="${MODE_NEXT_DIAG_LOG_LINES}" || true
   kubectl logs -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}" -c "${BRIDGE_SIDECAR_NAME}" --previous --tail="${MODE_NEXT_DIAG_LOG_LINES}" 2>/dev/null || true

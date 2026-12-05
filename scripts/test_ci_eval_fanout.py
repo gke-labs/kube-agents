@@ -245,7 +245,16 @@ class DelegationCeilingTest(unittest.TestCase):
             "gce-startup-script-failure",
             "gce-rotated-console-notes",
             "networking-world-open-ingress",
+            "networking-audit-sop-run-publishes-the-ledger",
             "networking-health-check-shadowed",
+            "networking-health-check-shadowed-partial",
+            "networking-health-check-shadowed-destination",
+            "networking-shared-vpc-host-subnet-exhaustion",
+            "networking-shared-vpc-host-read",
+            "networking-orphaned-cluster-firewall-rule",
+            "networking-service-owned-firewall-rules",
+            "stockout-shared-reservation-consumers",
+            "stockout-shared-reservation-owner-reference",
             "obtainability-pdb-kustomize-overlay",
             "fleet-audit-manifest-fix-names-stalled-config-connector",
         ):
@@ -520,20 +529,23 @@ EVAL_CLUSTER_NAME=c; EVAL_DEFAULT_LOCATION=l; SEEDED_TASK_CLUSTER=; SEEDED_TASK_
         with tempfile.TemporaryDirectory() as tmp:
             record = pathlib.Path(tmp) / "ports"
             ports = (
-                f'uv() {{ echo "PORTS rep=${{rep}} api=${{AGENT_LOCAL_PORT}} inject=${{AGENT_INJECT_LOCAL_PORT}}" >> "{record}"; '
+                f'uv() {{ echo "PORTS rep=${{rep}} api=${{AGENT_LOCAL_PORT}} inject=${{AGENT_INJECT_LOCAL_PORT}} door=${{AGENT_A2A_DOOR_LOCAL_PORT}}" >> "{record}"; '
                 'echo "ran 1 task(s); results: /tmp/fake/run_${rep}/results.json"; }'
             )
             result = self.run_reps(ports)
             self.assertEqual(result.returncode, 0, result.stderr)
             recorded = record.read_text(encoding="utf-8") if record.exists() else ""
-        seen = re.findall(r"^PORTS rep=(\d) api=(\d+) inject=(\d+)$", recorded, re.MULTILINE)
-        self.assertEqual([rep for rep, _, _ in seen], ["1", "2", "3"], recorded)
+        seen = re.findall(r"^PORTS rep=(\d) api=(\d+) inject=(\d+) door=(\d+)$", recorded, re.MULTILINE)
+        self.assertEqual([rep for rep, _, _, _ in seen], ["1", "2", "3"], recorded)
         base = int(lifted_constant("EVAL_INJECT_LOCAL_PORT_BASE").split("=")[1])
-        for rep, api, inject in seen:
+        for rep, api, inject, door in seen:
             self.assertEqual(int(api), 28642 + int(rep))
             self.assertEqual(int(inject), base + int(rep))
-        self.assertEqual(len({inject for _, _, inject in seen}), 3)
-        self.assertFalse({api for _, api, _ in seen} & {inject for _, _, inject in seen})
+            self.assertEqual(int(door), base + 1000 + int(rep))
+        self.assertEqual(len({inject for _, _, inject, _ in seen}), 3)
+        self.assertEqual(len({door for _, _, _, door in seen}), 3)
+        apis, injects, doors = ({row[i] for row in seen} for i in (1, 2, 3))
+        self.assertFalse(apis & injects or apis & doors or injects & doors)
 
     def stamps(self, audit_id: str, gitops_override: str = "") -> list[str]:
         """EVAL_STREAM_STARTED_AT, EVAL_AUDIT_STREAM and EVAL_STREAM_REPO as each of case-y's

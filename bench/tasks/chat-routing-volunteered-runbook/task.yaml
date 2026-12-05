@@ -66,6 +66,16 @@ domain: chat-and-routing
 # Who answers when this case flakes -- see bench/CONTRIBUTING.md.
 owner: fkc1e100
 
+# Platform door only. It grades the platform front door's kanban_create (the
+# session front door delegates through the gateway's child tasks, not cards),
+# and it reaches turn 2 through the pushed-report plant, a hermes-bridge row
+# the session front door never reads. The reply-under-a-report journey's
+# session-door counterpart is chat-reply-under-planted-report
+# (gke-labs/kube-agents#7275). A session-door runbook case, which would also
+# grade the two memory objectives there, waits on the bench grading a
+# session's delegated results (gke-labs/kube-agents#8119).
+requires_route: platform
+
 verification_spec:
   # Confirm the two-turn pushed-report plant ran so turn 2 is genuinely a
   # follow-up turn rather than turn 1.

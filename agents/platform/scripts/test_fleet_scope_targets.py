@@ -159,6 +159,24 @@ class DeclaredScopeTargetsTest(unittest.TestCase):
             self.assertEqual(targets.excluded, ("*-sandbox",))
             self.assertEqual(targets.declared_containers, ("folders/123456789012", "metricsScopes/ops-mon"))
 
+    def test_the_render_answer_hands_the_declared_hosts_on_beside_the_management_project(self):
+        render = self.home / "scope.json"
+        render.write_text(json.dumps({"present": True, "projects": [], "sharedVpcHosts": ["net-host", "ops-mgmt"]}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {fst.SCOPE_FILE_ENV: str(render), "GCP_PROJECT_ID": "ops-mgmt"}):
+            targets = fst.declared_scope_targets(self.home)
+        self.assertEqual(targets.network_hosts, ("net-host",))
+        self.assertIn("--scope-network-hosts net-host", targets.collector_args())
+
+    def test_no_host_rides_when_nothing_is_readable(self):
+        """With no readable project the collector must report and publish
+        nothing; a host alone would make it publish."""
+        render = self.home / "scope.json"
+        render.write_text(json.dumps({"present": True, "projects": [], "sharedVpcHosts": ["net-host"]}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {fst.SCOPE_FILE_ENV: str(render), "GCP_PROJECT_ID": "123456789012"}):
+            targets = fst.declared_scope_targets(self.home)
+        self.assertEqual(targets.projects, ())
+        self.assertNotIn("--scope-network-hosts", targets.collector_args())
+
     def test_a_numeric_host_is_not_handed_on_by_the_render_answer(self):
         render = self.home / "scope.json"
         render.write_text(json.dumps({"present": True, "projects": []}), encoding="utf-8")
@@ -282,7 +300,8 @@ class DeclaredScopeTargetsTest(unittest.TestCase):
         # the snapshot's `containers[].id` spells them, sorted, so a reader
         # that holds a project's cause across a failed lookup can tell a
         # container the declaration had from one it has gained; never in the
-        # sweep or the collector flags, and none on a declaration of projects.
+        # sweep, and none on a declaration of projects. A Shared VPC host also
+        # rides on --scope-network-hosts, for the networking audit's Compute reads.
         declared = dict(DECLARED, projects=[], folders=["222222222222", "111111111111"], organizations=["333333333333"], sharedVpcHosts=["net-host"], metricsScopes=["ops-mon"])
         self._write(_snapshot([{"id": "ops-mgmt", "via": ["management"], "outcome": "ok", "state": "in-scope"}], declared=declared, present=True))
         targets = fst.declared_scope_targets(self.home)
@@ -290,9 +309,36 @@ class DeclaredScopeTargetsTest(unittest.TestCase):
             targets.declared_containers,
             ("folders/111111111111", "folders/222222222222", "metricsScopes/ops-mon", "organizations/333333333333", "sharedVpcHosts/net-host"),
         )
-        self.assertEqual(targets.collector_argv(), ("--scope-projects", "ops-mgmt"))
+        self.assertEqual(targets.collector_argv(), ("--scope-projects", "ops-mgmt", "--scope-network-hosts", "net-host"))
         self._write(_snapshot([{"id": "ops-mgmt", "via": ["management"], "outcome": "ok", "state": "in-scope"}], declared=dict(DECLARED, folders="123"), present=True))
         self.assertEqual(fst.declared_scope_targets(self.home).declared_containers, ())
+
+    def test_network_hosts_are_the_declared_hosts_a_sweep_does_not_cover(self):
+        """A host the sweep already reads, an unread one, an excluded one and a
+        repeat are not handed on again; the rest go to --scope-network-hosts."""
+        declared = dict(
+            DECLARED,
+            projects=["svc-a", "denied-host"],
+            sharedVpcHosts=["net-b", "svc-a", "denied-host", "skip-host", "net-a", "net-b"],
+            exclude={"projects": ["skip-*"]},
+        )
+        rows = [
+            {"id": "ops-mgmt", "via": ["management"], "outcome": "ok", "state": "in-scope"},
+            {"id": "svc-a", "outcome": "ok", "state": "in-scope"},
+            {"id": "denied-host", "outcome": "denied", "state": "in-scope"},
+        ]
+        self._write(_snapshot(rows, declared=declared, present=True))
+        targets = fst.declared_scope_targets(self.home)
+        self.assertEqual(targets.network_hosts, ("net-a", "net-b"))
+        self.assertEqual(targets.collector_argv()[-2:], ("--scope-network-hosts", "net-a,net-b"))
+        # A host the reconcile dropped (excludedProjects) is not handed on either.
+        snapshot = _snapshot(rows, declared=dict(declared, exclude={}), present=True)
+        snapshot["excludedProjects"] = ["net-b"]
+        self._write(snapshot)
+        self.assertNotIn("net-b", fst.declared_scope_targets(self.home).network_hosts)
+        # No host declared: no flag.
+        self._write(_snapshot(rows[:1], declared=dict(DECLARED, projects=[]), present=True))
+        self.assertNotIn("--scope-network-hosts", fst.declared_scope_targets(self.home).collector_argv())
 
     def test_collector_args_without_an_unread_project_carries_the_sweep_alone(self):
         self._write(_snapshot([{"id": "ops-mgmt", "outcome": "ok", "state": "in-scope"}], declared=dict(DECLARED, projects=[]), present=True))
@@ -509,6 +555,49 @@ class ListScopeClustersTest(unittest.TestCase):
         self.assertEqual(by["member-b"].clusters, ())
         self.assertEqual(by["member-b"].at, "2026-11-09T08:00:00Z")
         self.assertNotIn("ghost-proj", by)
+
+    def test_an_explicit_only_scopes_answer_does_not_depend_on_the_document(self):
+        # #7106: the publisher now runs for a scope of explicit projects alone,
+        # or no scope block, so those installs gain a document. Their projects
+        # and statuses (the management project and the explicit projects to
+        # list live) and the excluded clusters must be the ones they get with
+        # none. The `note` may differ: a current document clears the "cannot
+        # be read" note, which nothing acts on without an unread row.
+        for name, render in (
+            ("explicit projects only", {"present": True, "projects": ["explicit-a", "explicit-b"],
+                                        "exclude": {"projects": ["explicit-b"],
+                                                    "clusters": [{"projectId": "explicit-a", "location": "l", "clusterName": "gone"}]}}),
+            ("no scope block", {"present": False}),
+        ):
+            def answer(document):
+                self._render(render)
+                if document is None:
+                    os.environ[fst.RESOLVED_SCOPE_FILE_ENV] = str(self.home / "absent-resolved-scope.json")
+                else:
+                    if isinstance(document, dict) and document.get("memberHash") == "sha256:x":
+                        import scope_publisher
+                        document = {**document, "memberHash": scope_publisher.member_hash(render)}
+                    self._resolved_file(document)
+                got = fst.list_scope_clusters(self.home, management_project="mgmt")
+                return ([(e.project, e.status, e.clusters) for e in got.projects], got.excluded_clusters)
+
+            clusters = {"mgmt": {"at": "2026-11-10T12:00:00Z", "clusters": [["l", "m1"]]},
+                        "explicit-a": {"at": "2026-11-10T12:00:00Z", "clusters": [["l", "a1"], ["l", "gone"]]}}
+            want = answer(None)
+            with self.subTest(name):
+                self.assertNotIn(fst.UNRESOLVED_SCOPE_ROW, [project for project, _, _ in want[0]])
+                self.assertEqual(want[0][0], ("mgmt", fst.STATUS_LIST_LIVE, None))
+                if render.get("present"):
+                    self.assertEqual(want[0][1:], [("explicit-a", fst.STATUS_LIST_LIVE, None)])
+            stale = _resolved([], clusters=clusters)
+            stale["memberHash"] = "sha256:" + "0" * 64
+            for case, document in (
+                ("unparseable", "{not json"),
+                ("for another declaration", stale),
+                ("current, with a clusters map", _resolved([], clusters=clusters)),
+            ):
+                with self.subTest(f"{name}, document {case}"):
+                    self.assertEqual(answer(document), want)
 
     def test_management_falls_back_to_the_project_env(self):
         os.environ[fst.MANAGEMENT_PROJECT_ENVS[0]] = "env-mgmt"

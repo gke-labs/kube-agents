@@ -62,7 +62,18 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # image only to add Google's apt repository in the credential-proxy stage, and
 # a sandbox that can add an apt repository is a sandbox that can install a real
 # gcloud. ca-certificates is already in the python base.
+#
+# `apt-get upgrade` because `install` leaves a package the python base already
+# holds at the base's version, even when Debian has published a security
+# update for it. It runs on the same `apt-get update` as the install, so both
+# take the newest version the base's sources (trixie, trixie-updates and
+# trixie-security) offer when the layer is built. A build that reuses this
+# layer from a cache (deploy/sandbox/cloudbuild.yaml passes --cache-from) gets
+# the versions of the day the layer was first built, until the base tag or
+# these lines change; the release build and the pull request build use no
+# cache.
 RUN apt-get update && \
+    apt-get upgrade -y && \
     apt-get install -y --no-install-recommends \
       bsdextrautils \
       curl \
@@ -76,8 +87,8 @@ RUN apt-get update && \
       wget && \
     rm -rf /var/lib/apt/lists/*
 
-# The credential-free utility CLIs: yq and helm (at the versions the agent
-# image carried before #737 moved them here) plus leeway, below. This is their
+# The credential-free utility CLIs: yq and helm (which the agent image carried
+# before #737 moved them here) plus leeway, below. This is their
 # only home — deploy/docker's step 2 says so and its guard enforces it — so a
 # version bump has one place to happen.
 # k9s did not come across: it is a full-screen terminal UI, and every command
@@ -89,28 +100,62 @@ RUN apt-get update && \
 # replaced that path with the raw path (client-go's `Request.RequestURI` set
 # `pathPrefix = locator.Path`; since v0.34.0 it goes through `AbsPath`). On 1.32
 # every --raw read reached the proxy with no cluster in it (#4739), which the
-# proxy now refuses. The pin is 1.35 rather than the floor because the fleet runs
-# GKE 1.35 and 1.36 (REGULAR's default), and kubectl is supported within one
-# minor of the server: 1.34 would be outside it for 1.36. Keep it within one
-# minor of the fleet. check_kubectl_base_path.py below fails the build for a
+# proxy now refuses. The pin is 1.36 rather than the floor because the fleet runs
+# GKE 1.35 and 1.36 (REGULAR's default), RAPID's default is 1.37, and kubectl
+# is supported within one minor of the server: 1.36 is the one minor inside
+# that for all three. Keep it within one minor of the fleet. A version change
+# re-profiles kubectl-costs.json (.agents/skills/update-kubectl-cost-table),
+# and test_kubectl_admit.py holds the table's recorded kubectl equal to this
+# pin. 1.36.7 is ahead of the table: its figures are still the 1.35.10
+# measurements, because neither tier's reference cluster existed to measure on
+# when the pin moved. That test admits this one pair (PIN_AHEAD_OF_TABLE) until
+# the table is measured again (#8113), so the admission charges 1.35.10's
+# figures meanwhile. check_kubectl_base_path.py below fails the build for a
 # kubectl that drops the path, smoke-test.sh section 5 proves it against the
 # running image, and tests/test_sandbox_kubectl_pin.py holds the pin at or above
 # the floor.
-ARG KUBECTL_VERSION=1.35.10
-ARG KUBECTL_SHA256_AMD64=c49a28f1f4efc4d475ed05f47f2ce8e563bf7bef69ed77fe1b924ea6d83b6327
-ARG KUBECTL_SHA256_ARM64=283f1be6a46b3695b625e25030106b8ffe18bd0d3a900f5b65c259ca407f04f5
+ARG KUBECTL_VERSION=1.36.7
+ARG KUBECTL_SHA256_AMD64=b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26
+ARG KUBECTL_SHA256_ARM64=4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163d4f544aaf
+# yq and helm are pinned and checked per architecture like kubectl above. yq
+# publishes the bare binary, so its hash is the SHA-256 column of the release's
+# `checksums` file; helm's is the archive's, from the `.sha256sum` file beside
+# it on get.helm.sh. A version bump moves both hashes with it.
+#
+# helm stays on the 3.x line. No skill renders or installs with it; the
+# governance SOPs read a chart's defaults with `helm show values`, which Helm 4
+# keeps, but a major bump changes more than this image's CVE count and is its
+# own change. 3.22 is the last Helm 3 minor.
+ARG YQ_VERSION=4.54.3
+ARG YQ_SHA256_AMD64=129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
+ARG YQ_SHA256_ARM64=89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67
+ARG HELM_VERSION=3.22.1
+ARG HELM_SHA256_AMD64=896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea
+ARG HELM_SHA256_ARM64=4c29e286b279d170fa048ddfc3e4e83dcd069ca9c52102766ba672d7149e694d
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
 # It then unsets the session pod's admission settings (session-kubectl.sh), so a sandbox session
 # keeps the sandbox's state directory, guard and refusals.
+# Last, it names kubectl's preferences file in KUBERC (deploy/sandbox/kubectl-kuberc.yaml,
+# installed with the cost table below): kubectl 1.36 prints no Events for a describe that
+# matches more than one object, and that file's one entry defaults `describe` to
+# --show-events=true. The wrapper sets the variable on every call (and unsets KUBECTL_KUBERC,
+# which switches preferences off when false and is read first), so a value the session
+# exported, or a ~/.kube/kuberc the session wrote, is not what kubectl reads; the file is
+# root-owned, so a session cannot change it. It does not refuse --kuberc on the command
+# line, which kubectl takes ahead of the variable, as before this file existed: a session
+# here can already put any flag on its own command line, and the cluster credential is held
+# at kube-proxy, not in this image. The brokered path is separate and unchanged: the
+# credential proxy refuses --kuberc and runs kubectl with KUBECTL_KUBERC=false.
 COPY --chmod=0755 deploy/sandbox/kubectl_context_registered.sh /usr/local/libexec/kubectl-context-registered
 RUN ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
-      amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}" ;; \
-      arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}" ;; \
-      *) echo "no kubectl checksum pinned for ${ARCH}" >&2; exit 1 ;; \
+      amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}"; YQ_SHA256="${YQ_SHA256_AMD64}"; HELM_SHA256="${HELM_SHA256_AMD64}" ;; \
+      arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}"; YQ_SHA256="${YQ_SHA256_ARM64}"; HELM_SHA256="${HELM_SHA256_ARM64}" ;; \
+      *) echo "no kubectl, yq and helm checksums pinned for ${ARCH}" >&2; exit 1 ;; \
     esac && \
-    curl -sSLf --retry 8 --retry-all-errors -o /usr/local/bin/yq "https://github.com/mikefarah/yq/releases/download/v4.53.3/yq_linux_${ARCH}" && \
+    curl -sSLf --retry 8 --retry-all-errors -o /usr/local/bin/yq "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_${ARCH}" && \
+    echo "${YQ_SHA256}  /usr/local/bin/yq" | sha256sum -c - && \
     chmod +x /usr/local/bin/yq && \
     install -d -m 0755 /usr/local/libexec && \
     curl -sSLf --retry 5 --retry-all-errors -o /usr/local/libexec/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" && \
@@ -128,17 +173,29 @@ RUN ARCH=$(dpkg --print-architecture) && \
       '  esac' \
       'fi' \
       'unset KUBECTL_ADMIT_RUN_DIR KUBECTL_ADMIT_GUARD_PATH KUBECTL_ADMIT_ON_BUSY' \
+      'export KUBERC=/usr/local/share/kube-agents/kubectl-kuberc.yaml' \
+      'unset KUBECTL_KUBERC' \
       'exec python3 -I /usr/local/libexec/kubectl-admit "$@"' \
       >/usr/local/bin/kubectl && \
     chmod 0755 /usr/local/bin/kubectl && \
-    curl -sSLf --retry 5 --retry-all-errors -o /tmp/helm.tar.gz "https://get.helm.sh/helm-v3.15.2-linux-${ARCH}.tar.gz" && \
+    curl -sSLf --retry 5 --retry-all-errors -o /tmp/helm.tar.gz "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${ARCH}.tar.gz" && \
+    echo "${HELM_SHA256}  /tmp/helm.tar.gz" | sha256sum -c - && \
     tar -xzf /tmp/helm.tar.gz --no-same-owner -C /tmp && \
     mv /tmp/linux-${ARCH}/helm /usr/local/bin/helm && \
-    rm -rf /tmp/helm.tar.gz /tmp/linux-${ARCH}
+    rm -rf /tmp/helm.tar.gz /tmp/linux-${ARCH} && \
+    yq --version && \
+    helm version --short
 
 # leeway, for GKE capacity, spot, and zonal topology-skew diagnostics. It holds
 # no credentials of its own; inside the sandbox session `CREDENTIAL_PROXY_URL`
-# is set (`pkg/clusters/broker.go`: `BrokerFromEnv` sets `ShellMode: true`), so
+# is set, and since v0.1.8 that alone means native `client-go`.
+# `BrokerFromEnv` (`pkg/clusters/broker.go`) sets `ShellMode: true` when
+# `LEEWAY_CREDENTIAL_PROXY_MODE=kubectl`, or, with `kubectl` on `PATH`, when it
+# finds a kube-agents sandbox marker; this image carries several
+# (`KUBE_PROXY_URL` in the session, `/opt/credential-proxy/bin` on `PATH`,
+# `/opt/credential-proxy/libexec/credential-proxy-exec`,
+# `/usr/local/libexec/kubectl-admit`), so renaming one does not flip it, and
+# deploy/sandbox/smoke-test.sh fails if none is left. In ShellMode
 # `leeway report` (`v0.1.3+`) leaves `Cluster.Config = nil` and
 # `fetchViaKubectl` (`pkg/report/collector.go`) shells out to the sandbox's
 # stock `kubectl` on `PATH` (`/usr/local/bin/kubectl`, which reaches
@@ -147,9 +204,9 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # Pinned and checked against the release's SHA256SUMS, per architecture; a
 # version bump moves the hashes and the `leeway version` check in
 # deploy/sandbox/smoke-test.sh with it.
-ARG LEEWAY_VERSION=0.1.7
-ARG LEEWAY_SHA256_AMD64=b95a89c6b7d92b6a683138e3e2f3bd2523e344190644496352d78ff2b65c2b2a
-ARG LEEWAY_SHA256_ARM64=58d5f6c242f6761b363f7a541f243a697e4cd7d8bb038c8a46b77c12ece190b5
+ARG LEEWAY_VERSION=0.1.9
+ARG LEEWAY_SHA256_AMD64=ad897d43404d88273d41a8bcf81a63a05b654a596550961f11f356a1e5c2318f
+ARG LEEWAY_SHA256_ARM64=7b4148fb91ee3b091cbd9b697fc1104f822cb2b4f25b43a86e7c9528098d8d28
 RUN ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
       amd64) LEEWAY_SHA256="${LEEWAY_SHA256_AMD64}" ;; \
@@ -174,9 +231,9 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # is nothing here for it to reach. OpenTofu rather than Terraform for its MPL
 # licence. Pinned and checked against the release's SHA256SUMS, per
 # architecture.
-ARG OPENTOFU_VERSION=1.13.1
-ARG OPENTOFU_SHA256_AMD64=378ada19d4bc70c43732004e8159be771b23b9a5afdf059e5f8a2b3fa2c70a69
-ARG OPENTOFU_SHA256_ARM64=9c1ef375aa1852db0b2888aa921b640c71f8140d4682aa4fec99378a64fa7dc3
+ARG OPENTOFU_VERSION=1.13.11
+ARG OPENTOFU_SHA256_AMD64=a1a6709a90d0e83a8ad8108df9a1aeec7e9d33127670e5a4ccbe244125a79e44
+ARG OPENTOFU_SHA256_ARM64=f161e2190a1b1c743748bc73acb2a0d9f139e01334d10fbf5213ced0cf7484aa
 RUN ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
       amd64) TOFU_SHA256="${OPENTOFU_SHA256_AMD64}" ;; \
@@ -205,7 +262,41 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # needing one goes through the wrapped CLIs, or through the broker's read-only
 # Cloud API relay (`credential_proxy_client.ApiSession`, over `requests`)
 # for the REST reads no CLI exposes, which is the whole arrangement.
-RUN pip install --no-cache-dir pyyaml requests
+#
+# Every distribution is pinned, the two named above and the four `requests`
+# depends on, and `--no-deps` with `pip check` fails the build when a bump of
+# one needs another that the list does not carry.
+#
+# pip then removes itself. Nothing installs a package here at run time: no
+# skill or script calls pip, site-packages is root's and the agent's user site
+# is unwritable, and where the NetworkPolicy is enforced the pod reaches no
+# package index. What pip brought was its vendored copies of urllib3, msgpack
+# and setuptools, which scanners report and no upgrade of the packages above
+# reaches. The standard library's `ensurepip` wheel stays, so
+# `python3 -m venv` still builds a venv with a pip of its own. `hash -r`
+# before the guard: the shell remembers where it found `pip` a line earlier,
+# and `command -v` answers from that memory.
+ARG PYYAML_VERSION=6.0.4
+ARG REQUESTS_VERSION=2.34.2
+ARG URLLIB3_VERSION=2.8.0
+ARG CERTIFI_VERSION=2026.11.20
+ARG CHARSET_NORMALIZER_VERSION=3.5.3
+ARG IDNA_VERSION=3.20
+RUN pip install --no-cache-dir --no-deps \
+      "pyyaml==${PYYAML_VERSION}" \
+      "requests==${REQUESTS_VERSION}" \
+      "urllib3==${URLLIB3_VERSION}" \
+      "certifi==${CERTIFI_VERSION}" \
+      "charset-normalizer==${CHARSET_NORMALIZER_VERSION}" \
+      "idna==${IDNA_VERSION}" && \
+    pip check && \
+    pip uninstall -y pip && \
+    hash -r && \
+    if python3 -m pip --version >/dev/null 2>&1 || command -v pip >/dev/null 2>&1 || command -v pip3 >/dev/null 2>&1; then \
+        echo "pip is still in the sandbox image" >&2; \
+        exit 1; \
+    fi && \
+    python3 -c 'import yaml, requests'
 
 # Precompile the standard library to bytecode at build time (#4027).
 # python:3.14-slim ships no precompiled .pyc files in the standard library, and
@@ -541,9 +632,20 @@ COPY --chmod=0755 deploy/sandbox/kubectl-admit.py /usr/local/libexec/kubectl-adm
 # keeps its mode; the RUN after the table checks it as that user.
 RUN mkdir -p /usr/local/share/kube-agents
 COPY --chmod=0644 deploy/sandbox/kubectl-costs.json /usr/local/share/kube-agents/kubectl-costs.json
+# kubectl's preferences file, which the wrapper above names in KUBERC. Root-owned
+# and 0644 like the table: a session reads it and cannot write it.
+COPY --chmod=0644 deploy/sandbox/kubectl-kuberc.yaml /usr/local/share/kube-agents/kubectl-kuberc.yaml
 # Root reads through any mode, so only a read as the agent's login sees a table
-# that login can't read.
-RUN su agent -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json'
+# that login can't read. kubectl exits 1 on every command, `version` included,
+# when the file KUBERC names is missing, unreadable or not a preferences document
+# it knows; a login that could write the file could set any flag's default. The
+# read and write tests cover the modes. The last step runs the installed kubectl
+# through the installed wrapper as that login: `describe --help` needs no server,
+# and kubectl applies the file's `describe` entry to it, so it fails on a file
+# kubectl cannot decode, an option `describe` does not have, or a value the option
+# does not take (`version --client` fails on the first only). It does not show the
+# default took effect: smoke-test.sh section 5 does, on the running image.
+RUN su agent -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents && /usr/local/bin/kubectl describe --help >/dev/null'
 
 # What the agent's shell actually reads and runs, staged at /opt/defaults for the
 # entrypoint to copy onto the volume (step 1a). Same two-part arrangement as the
@@ -644,7 +746,7 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          in-pod sources are left off (exec is a write verb to
 #                          the broker's command policy)
 #   fleet_scope_args.py    the flags (`--scope-projects`, `--scope-unread`,
-#                          `--scope-exclude-clusters`) the
+#                          `--scope-exclude-clusters`, `--scope-network-hosts`) the
 #                          fleet-audit collectors take the install's declared scope
 #                          by. The scope's snapshot sits on the agent pod's data
 #                          volume, which this container does not share, so the agent
@@ -690,6 +792,10 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          before it asks for a copy. The broker delegates to
 #                          this same file, so the two ends cannot drift into
 #                          disagreeing about what is under `.git`
+#   declared_intent_search.py  the declared-intent search fleet-audit's
+#                          audit_report imports when it loads; the broker
+#                          imports the same file, so the harness and the broker
+#                          read a note the same way (#7950)
 #   gke_endpoint.py        the DNS-endpoint decision gke-networking sends the model
 #                          to read; stdlib only, and nothing in it is agent-pod-bound
 #   cluster_preflight.sh   the Cluster Agent's first command on every kanban task
@@ -772,6 +878,7 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/kubeagents_switches.py \
      agents/platform/scripts/automation_rules.py \
      agents/platform/scripts/post_merge_stepdown.py \
+     agents/platform/scripts/automerge_blockers.py \
      agents/platform/scripts/automerge_switch.py \
      agents/platform/scripts/post_merge_offer.py \
      agents/platform/scripts/clean_merges.py \
@@ -780,6 +887,7 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/logging_reads.py \
      agents/platform/scripts/vcs_client.py \
      agents/platform/scripts/workspace_paths.py \
+     agents/platform/scripts/declared_intent_search.py \
      agents/platform/scripts/gke_endpoint.py \
      agents/platform/scripts/cluster_preflight.sh \
      agents/platform/scripts/stall_report.py \

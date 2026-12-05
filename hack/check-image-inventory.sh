@@ -187,10 +187,15 @@ check_base_image envoy deploy/docker/Dockerfile ENVOY_IMAGE ENVOY_VERSION
 check_base_image golang deploy/docker/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image golang deploy/kube-proxy/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static deploy/kube-proxy/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
+# The stock proxy image is built and published but no install pulls it, so it has
+# no first-party inventory entry (nothing should mirror it); its bases are held here.
+check_base_image golang deploy/k8s-api-proxy/Dockerfile GOLANG_IMAGE GOLANG_VERSION
+check_base_image distroless-static deploy/k8s-api-proxy/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image golang k8s-operator/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static k8s-operator/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image python examples/inference-replay/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 check_base_image python deploy/sandbox/Dockerfile PYTHON_IMAGE PYTHON_VERSION
+check_base_image python deploy/docker/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 # The a2a images. All parameterize their builder bases: the auth callout and
 # the gateway already did, the worker arrived with #1334, and the capability
 # verifier and the console are added here, and the AgentProfile dispatcher
@@ -206,19 +211,19 @@ check_base_image distroless-static a2a/Dockerfile.dispatcher DISTROLESS_IMAGE DI
 check_base_image golang a2a/Dockerfile.web-console GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static a2a/Dockerfile.web-console DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image golang a2a/Dockerfile.worker GOLANG_IMAGE GOLANG_VERSION
-check_base_image node a2a/Dockerfile.worker NODE_IMAGE NODE_VERSION
+check_base_image debian a2a/Dockerfile.worker DEBIAN_IMAGE DEBIAN_VERSION
 check_base_image node a2a/Dockerfile.console NODE_IMAGE NODE_VERSION
 check_base_image golang a2a/Dockerfile.console GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static a2a/Dockerfile.console DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image golang a2a/Dockerfile.teams-inbound GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static a2a/Dockerfile.teams-inbound DISTROLESS_IMAGE DISTROLESS_VERSION
-# The Hermes bridge sidecar (a2a/Dockerfile.hermes-bridge) has only its
-# builder base to compare: its runtime base is the platform-agent image of the
-# same build, passed as a build arg with no default, so there is no runtime
-# pin in the Dockerfile. The image itself is a first-party inventory entry
-# (hermes-bridge), published by the release workflow beside the A2A images,
-# and the operator renders it under next (check 2 holds its compiled name).
+# The Hermes bridge sidecar (a2a/Dockerfile.hermes-bridge): the bridge binary
+# on the distroless base, like the a2a images above. The image itself is a
+# first-party inventory entry (hermes-bridge), published by the release
+# workflow beside the A2A images, and the operator renders it under next
+# (check 2 holds its compiled name).
 check_base_image golang a2a/Dockerfile.hermes-bridge GOLANG_IMAGE GOLANG_VERSION
+check_base_image distroless-static a2a/Dockerfile.hermes-bridge DISTROLESS_IMAGE DISTROLESS_VERSION
 # The GHES proxy, an eval fixture (hack/ghes-proxy/README.md): built and
 # deployed by hand or by an eval lane, never by an install.
 check_base_image golang hack/ghes-proxy/Dockerfile GOLANG_IMAGE GOLANG_VERSION
@@ -276,13 +281,13 @@ check_literal_from() {
     fail "$dockerfile: FROM pins '$got', but $INVENTORY has '$want' for '$name'."
 }
 
-check_literal_from busybox agentplugins/pubsub-platform/Dockerfile files/platforms/pubsub/
-check_literal_from busybox agentplugins/gke-stockout-investigator/Dockerfile files/
+check_literal_from debian agentplugins/pubsub-platform/Dockerfile files/platforms/pubsub/
+check_literal_from debian agentplugins/gke-stockout-investigator/Dockerfile files/
 # A persona image has the same two-line shape, with the persona directory as
 # its build context and the payload under /files, where profilepod mounts it.
-check_literal_from busybox a2a/Dockerfile.persona-cluster . /files/
-check_literal_from busybox a2a/Dockerfile.persona-tse . /files/
-check_literal_from busybox a2a/Dockerfile.persona-fleet-audit . /files/
+check_literal_from debian a2a/Dockerfile.persona-cluster . /files/
+check_literal_from debian a2a/Dockerfile.persona-tse . /files/
+check_literal_from debian a2a/Dockerfile.persona-fleet-audit . /files/
 
 # The calls above name their files, so a third plugin copied from the pair
 # (agentplugins/README.md, "Adding a plugin"), or a second persona image copied
@@ -350,12 +355,15 @@ check_go_directive() {
 
 check_go_directive deploy/docker/Dockerfile GOLANG_VERSION
 check_go_directive deploy/kube-proxy/Dockerfile GOLANG_VERSION kube-proxy/go.mod
+check_go_directive deploy/k8s-api-proxy/Dockerfile GOLANG_VERSION k8s-api-proxy/go.mod
 check_go_directive k8s-operator/Dockerfile GOLANG_VERSION
 check_go_directive a2a/Dockerfile.authcallout GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.gateway GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.verifier GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.dispatcher GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.worker GOLANG_VERSION a2a/go.mod
+# The worker's build stage also builds go-licenses from this module.
+check_go_directive a2a/Dockerfile.worker GOLANG_VERSION hack/licenses/go.mod
 check_go_directive a2a/Dockerfile.hermes-bridge GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.console GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.teams-inbound GOLANG_VERSION a2a/go.mod
@@ -537,18 +545,19 @@ bus_image_env_refs() {
   image_env_refs "$BUS_IMAGE_ENV_NAME_RE" | sort -u
 }
 
-# Split a reference into repository and tag. The digest, if any, goes first;
-# the tag is then the part after a colon in the final path segment, so a
-# registry port (host:5000/name) is not mistaken for one. ref_pin keeps the
-# digest (tag@sha256:...), because that is the form images.json pins a tag and
-# a digest together with and what the chart's default render must match byte for
-# byte. Three env vars reach that branch: A2A_NATS_IMAGE, A2A_NATS_RELOADER_IMAGE
-# and A2A_NATS_EXPORTER_IMAGE, which the default render carries with their
-# digests (the mirrored render drops them, since `make mirror-images` pushes by
-# tag). images.json pins four more entries as tag@digest — hindsight-api,
-# hindsight-postgresql, busybox and, through tags.env, the Hermes base. busybox
-# and the Hermes base are build-time; the Hindsight pair reaches that branch
-# through the hindsight toggle's default render, digests included.
+# Split a reference into repository and tag. The digest, if any, goes first; the
+# tag is then the part after a colon in the final path segment, so a registry
+# port (host:5000/name) is not mistaken for one. ref_pin keeps the digest
+# (tag@sha256:...), because that is the form images.json pins a tag and a digest
+# together with and what the chart's default render must match byte for byte.
+# Four env vars reach that branch: A2A_NATS_IMAGE, A2A_PROVISION_IMAGE,
+# A2A_NATS_RELOADER_IMAGE and A2A_NATS_EXPORTER_IMAGE, which the default render
+# carries with their digests (the mirrored render drops them, since `make
+# mirror-images` pushes by tag). images.json pins four more entries as
+# tag@digest — hindsight-api, hindsight-postgresql, debian and, through
+# tags.env, the Hermes base. debian and the Hermes base are build-time; the
+# Hindsight pair reaches that branch through the hindsight toggle's default
+# render, digests included.
 split_ref() {
   local ref=${1%%@*} digest=""
   case "$1" in

@@ -36,6 +36,9 @@ jobs:
     uses: ./.github/workflows/rc-create-tag.yml
     permissions:
       contents: write
+      # rc-create-tag.yml's job asks for it, for the Google login its image
+      # check takes when the registry is an Artifact Registry repository.
+      id-token: write
     with:
       commit_sha: ${{ inputs.commit_sha }}
       rc_tag: ${{ inputs.rc_tag }}
@@ -103,7 +106,7 @@ jobs:
       # the `rc` suite's `env_vars` in e2e_config.yaml. `slack` is optional too: it
       # skips until the Slack test account exists, then reports.
       blocking_suite: "gchat"
-      optional_suites: "rc,slack"
+      optional_suites: "rc,slack,gvisor"
     secrets: inherit
 
   step-4-tag-validated:

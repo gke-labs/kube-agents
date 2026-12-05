@@ -207,18 +207,19 @@ operator:
   slackTestUsers: []
   # How many delegate requests one AgentProfile task may make, each minted or
   # refused using one up (the A2A gateway's delegation.rounds rule). 1, the
-  # only value supported until a profile task's later rounds ship: the schema
+  # only value supported for now (lifting it is a later change): the schema
   # and the render refuse anything else. Rendered onto the gateway as
   # A2A_DELEGATION_ROUNDS_MAX by the controller manager, which renders 1 for
   # any other value it carries and says so in its log.
   delegation:
     roundsMax: 1
-  # The A2A gateway's Microsoft Teams backend is off until the operator runs
-  # with A2A_TEAMS_BACKEND=true (an extraEnv entry; no value key yet): with it,
-  # a PlatformAgent whose integration.teams is enabled has the gateway, not the
-  # Planning Agent's adapter, consume the broker's Teams queue. Without it the
-  # Planning Agent path stays, which is what an upgrade must not move on its
-  # own. docs/chatops/microsoft-teams.md has the details.
+  # The A2A gateway's Microsoft Teams backend consumes the broker's Teams queue
+  # for a PlatformAgent whose integration.teams is enabled, unless the CR's
+  # spec.integration.teams.backend is hermes. With A2A_TEAMS_BACKEND=false (an
+  # extraEnv entry; no value key) every PlatformAgent that names no backend
+  # stays on the Planning Agent's adapter; the field on the CR wins either way.
+  # platformAgent.integration.teams.backend sets the field.
+  # docs/chatops/microsoft-teams.md has the details.
   # The manager's own metrics listener, port 8080, plain HTTP on the pod
   # network: controller-runtime's series plus the operator's view of every
   # PlatformAgent, status.usage and status.phase as three gauge families
@@ -387,8 +388,10 @@ litellm:
   # AICORE_RESOURCE_GROUP for sap, AZURE_API_KEY and AZURE_API_BASE for azure,
   # and for openai_compatible the OAuth2 client-credentials trio
   # OPENAI_COMPATIBLE_OAUTH_TOKEN_URL / _CLIENT_ID / _CLIENT_SECRET, which turns
-  # on the gateway's token-exchange hook. A key the chart also sets from the
-  # credentials Secret (GEMINI_API_KEY, HOSTED_VLLM_API_KEY, ...) wins over the
+  # on the gateway's token-exchange hook; and for vertex_ai a custom endpoint
+  # host in VERTEXAI_API_BASE (README, "Vertex AI"). A key the chart also sets
+  # (GEMINI_API_KEY, HOSTED_VLLM_API_KEY, ... from the credentials Secret;
+  # VERTEXAI_PROJECT and VERTEXAI_LOCATION from vertex below) wins over the
   # same name here. envFrom does not roll the pods on a Secret change:
   # `kubectl rollout restart deployment/litellm` after rotating it.
   envFromSecret: ""
@@ -597,7 +600,7 @@ litellm:
     # copies: a chart pinned to a version the mirror was never populated with
     # is an ImagePullBackOff. This pin sat a release behind the kustomize base
     # for exactly that reason.
-    tag: v1.108.6
+    tag: v1.108.18
     pullPolicy: IfNotPresent
   replicaCount: 2
   # Rollout strategy — the canonical home for this argument. The chart template
@@ -910,7 +913,7 @@ hindsight:
     # this tag — the pg15 line among them. Read them there before changing it.
     image:
       repository: docker.io/pgvector/pgvector
-      tag: "0.8.7-pg15@sha256:88164492558c9773a1e17a8305abaca7863e05b3d8bbcdb792774890a2047e06"
+      tag: "0.8.7-pg15@sha256:e0b617fffc06dd37323ee99873c7a8683f19f1dce34633670262b0113ce32638"
       pullPolicy: IfNotPresent
     # Ephemeral storage is the run and tmp emptyDirs' sizeLimits (64Mi and 1Gi,
     # templates/hindsight.yaml) plus 64Mi for the container's logs; the limit
@@ -1026,7 +1029,7 @@ githubMinter:
 fluentBit:
   image:
     repository: docker.io/fluent/fluent-bit
-    tag: "5.1.5"
+    tag: "5.2.1"
 
 # The A2A NATS bus the operator renders for every install: the nats-server
 # StatefulSet, the nats-box provision Job it runs against it, and the config
@@ -1048,10 +1051,10 @@ a2aBus:
   images:
     nats:
       repository: docker.io/library/nats
-      tag: "2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"
+      tag: "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
     natsBox:
       repository: docker.io/natsio/nats-box
-      tag: "0.14.5"
+      tag: "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
     configReloader:
       repository: docker.io/natsio/nats-server-config-reloader
       tag: "0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c"
@@ -1164,6 +1167,9 @@ platformAgent:
   # passes through, except that with litellm.otel=true an otlp-collector-namespace
   # entry that is not a namespace name (a lowercase RFC 1123 label) fails the
   # render too.
+  # kubeagents.x-k8s.io/network-policy-enforcement: absent-accepted records an
+  # install onto a cluster that enforces no NetworkPolicy; the operator then runs
+  # no A2A console, which requires NetworkPolicy enforcement.
   annotations: {}
   # GKE managed-Prometheus PodMonitorings for the agent's pods: the gateway,
   # where the k8s-event-watcher serves its metrics on the agent-api-auth
@@ -1367,24 +1373,36 @@ platformAgent:
         # top-level agentSandbox block — so a mirrored install needs the mirror
         # pointed at that block, not at this key.
         image: ""
-        # Runs the sandbox pod under a sandboxed container runtime — `gvisor`
-        # on GKE. Empty leaves the node's default runtime, which is what every
-        # install renders today.
+        # Runs the model-executing pods — the shell sandbox (<agent>-shell),
+        # AgentProfile workers, and A2A session pods — under a sandboxed
+        # container runtime. "gvisor" asks for GKE Sandbox kernel isolation and
+        # is the default so model-authored commands run behind a user-space
+        # kernel rather than directly on the node kernel. Set "" to leave
+        # spec.runtimeClassName unset and run on the node's default runtime.
         #
         # Separate from deployment.availability.runtimeClassName, and
-        # deliberately: the agent pod holds SQLite whose WAL mode gVisor
-        # corrupts (that field pins Hermes' databases to DELETE for the
-        # reason; the CRD reference has the detail), and the sandbox pod
-        # holds none. This is the field that lets an install put a user-space
-        # kernel between the model's code and the node without doing the same
-        # to the agent.
+        # deliberately: the agent gateway pod (<agent>-gateway) no longer runs
+        # model-authored shell commands and holds SQLite databases whose WAL
+        # mode gVisor corrupts (that field pins Hermes' databases to DELETE for
+        # the reason; the CRD reference has the detail), whereas the
+        # model-executing pods hold none.
         #
-        # On Standard, needs a node pool created with `--sandbox type=gvisor`;
-        # the gke-cluster module's enable_gvisor_node_pool creates one.
-        # Autopilot ships the RuntimeClass natively. Either way the operator
-        # reports Degraded rather than leaving the pod Pending if the named
-        # class does not exist.
-        runtimeClassName: ""
+        # Autopilot ships the gvisor RuntimeClass natively (GKE
+        # 1.27.4-gke.800 and later). On Standard, this needs a node pool
+        # created with `--sandbox type=gvisor`; the gke-cluster module's
+        # enable_gvisor_node_pool creates one. Without it the operator refuses
+        # to reconcile the workloads and reports Degraded with
+        # RuntimeClassNotFound on the PlatformAgent. When
+        # admissionPolicy.enabled is true, kube-agents-a2a-gateway-pod admits
+        # only unset or "gvisor" for A2A session pods; a custom RuntimeClass
+        # requires customizing or disabling that policy.
+        #
+        # The Terraform composition passes this explicitly (derived from
+        # agent_runtime_class, enable_gvisor_node_pool, and cluster_mode;
+        # install.sh writes agent_runtime_class from --enable-gvisor). A direct
+        # `helm install` or `helm upgrade` of a release that never set the key
+        # adopts this default; see the chart README's Usage section.
+        runtimeClassName: "gvisor"
         # The shell container's requests and limits, forwarded to the CR as
         # spec.harness.experimental.shellSandbox.resources when any key is set.
         # Each key merges over the operator's defaults (200m CPU and 512Mi
@@ -1438,6 +1456,15 @@ platformAgent:
       # sessionIdleMinutes. A value above sessionIdleMinutes has no effect
       # beyond it.
       # dmSessionIdleMinutes: 5
+      # runClaims turns on the gateway's run claims and session turn
+      # credentials (spec.harness.tuning.runClaims; default off). The operator
+      # renders it only when the gateway and broker images are the ones it
+      # derives from its own image (OPERATOR_IMAGE, which must match the image
+      # the operator runs), or the PlatformAgent carries the
+      # kubeagents.x-k8s.io/run-claims-images-verified annotation naming them;
+      # the RunClaims condition says which. Set it after an upgrade has
+      # finished rolling out, and use pinned image tags.
+      # runClaims: true
       # sessionResources are the session pods' CPU and memory requests and
       # limits; only cpu and memory are read. Each key you set to a positive
       # value replaces its default (requests 150m / 320Mi, limits 2 / 2Gi) and
@@ -1537,27 +1564,15 @@ platformAgent:
       # ReadWriteOnce. The chart's quota preflight still multiplies by this
       # value, so above 1 it over-counts the agent pod.
       replicas: null
-      # RuntimeClass for the agent pod. "gvisor" asks for GKE Sandbox kernel
-      # isolation, and is the default because the agent executes model-authored
-      # commands and an unsandboxed pod shares the node kernel with everything
-      # else scheduled there.
-      #
-      # Autopilot ships the RuntimeClass natively (GKE 1.27.4-gke.800 and
-      # later). A Standard cluster needs the sandbox node pool that the
-      # gke-cluster module's enable_gvisor_node_pool creates; without it the
-      # operator refuses to write the agent Deployment and reports
-      # RuntimeClassNotFound on the PlatformAgent. Set "" to omit the field and
-      # run on the standard container runtime.
-      #
-      # The Terraform composition always passes this explicitly (from
-      # agent_runtime_class, which install.sh derives from --enable-gvisor), so this
-      # default is what a direct `helm install` gets -- and what a `helm
-      # upgrade` of a release that never set the key adopts, since Helm merges
-      # the new chart's defaults. That upgrade path fails quietly where the
-      # RuntimeClass is missing: the operator stops before reconciling the
-      # workload, so the previous unsandboxed Deployment keeps running while
-      # .status says Degraded. See the chart README's Usage section.
-      runtimeClassName: "gvisor"
+      # RuntimeClass for the agent gateway pod (<agent>-gateway). Empty by
+      # default: model-authored commands run in the shell sandbox, AgentProfile
+      # workers, and A2A session pods (governed by
+      # harness.experimental.shellSandbox.runtimeClassName, which defaults to
+      # "gvisor"), while the gateway pod holds SQLite databases whose WAL mode
+      # gVisor corrupts on the gofer mount. Set "gvisor" here only if you also
+      # want to isolate the gateway pod itself (which pins Hermes' SQLite
+      # databases to DELETE journal mode; the session KV store stays in WAL).
+      runtimeClassName: ""
     # Extra environment for the agent container, applied after the operator's own
     # values so it overrides them. Telemetry is the case this exists for, though
     # a cluster with no collector no longer needs it: when discovery completes
@@ -1667,6 +1682,54 @@ platformAgent:
     # entry for it fails the render while this key is set. The site's chatops
     # page, "One incident per workload", has the rules.
     incidentWorkloadDedupSeconds: 3600
+    # Earned Autonomy pilot preset. When enabled is true, expands into
+    # KUBEAGENTS_* entries in spec.deployment.env so a pilot does not have to
+    # set the raw switches by hand:
+    #
+    #   KUBEAGENTS_DIAL="on"
+    #   KUBEAGENTS_POST_MERGE_CHECK="report"
+    #   KUBEAGENTS_AUTOMERGE="<mode>"              # "practice" (default) or "on"
+    #   KUBEAGENTS_DIAL_ADMINS="<admins joined>"   # emitted only when admins is non-empty
+    #   KUBEAGENTS_AUTOMERGE_MAX_RISK="<maxRisk>"  # emitted only when maxRisk is non-empty
+    #
+    # Leave enabled false (the default) to render no entries. Multi-project
+    # fleets that also need GKE_PROJECTS for clusters/<cluster>/ environment
+    # resolution keep setting GKE_PROJECTS in env above.
+    #
+    # admins takes Slack member IDs (U... or W..., matching ^[UW][A-Z0-9]{2,20}$).
+    # Emails and display names are rejected. Leaving admins empty omits
+    # KUBEAGENTS_DIAL_ADMINS, so the operator pins it empty and the Slack Home
+    # tab dial panel stays read-only for everyone.
+    #
+    # mode selects KUBEAGENTS_AUTOMERGE: "practice" marks qualifying pull
+    # requests with kube-agents:would-auto-merge and performs no unattended
+    # merges; "on" enables auto-merge signals for your merge pipeline. Quote
+    # "on" and "off" in YAML files so YAML 1.1 parsers do not read them as
+    # booleans.
+    #
+    # maxRisk optionally sets KUBEAGENTS_AUTOMERGE_MAX_RISK ("", "off", "low",
+    # or "medium"). Empty (the default) omits the variable; "off" emits "off".
+    # The credential broker treats both unset and "off" as disabling risk-tier
+    # auto-merge even when mode is "on".
+    #
+    # An explicit entry with the same name in env above wins over the preset
+    # without creating duplicate env names. For KUBEAGENTS_DIAL,
+    # KUBEAGENTS_POST_MERGE_CHECK, KUBEAGENTS_AUTOMERGE, and (when admins is
+    # non-empty) KUBEAGENTS_DIAL_ADMINS, a valueFrom entry fails the render
+    # while enabled is true, because the operator forwards only literal values
+    # to the agent pod's managed .env and the shell sandbox. For
+    # KUBEAGENTS_AUTOMERGE_MAX_RISK, a valueFrom entry overrides the preset
+    # because the credential broker receives valueFrom entries.
+    #
+    # Changing KUBEAGENTS_DIAL, KUBEAGENTS_POST_MERGE_CHECK, or
+    # KUBEAGENTS_AUTOMERGE rolls the agent, sandbox, and credential-broker
+    # pods; KUBEAGENTS_AUTOMERGE_MAX_RISK applies to the credential-broker pod,
+    # and KUBEAGENTS_DIAL_ADMINS applies to the agent pod.
+    autonomyPilot:
+      enabled: false
+      admins: []
+      mode: practice
+      maxRisk: ""
     # The credential-proxy container's requests and limits, forwarded to the CR as
     # spec.deployment.credentialProxy.resources when any key is set. Each key
     # merges over the operator's defaults (500m CPU and 1Gi requests, or 2 CPU
@@ -1790,7 +1853,7 @@ platformAgent:
     # images.json like every other third-party image.
     image:
       repository: docker.io/alpine/k8s
-      tag: "1.36.6"
+      tag: "1.36.7"
     # How long to wait for AgentProfile finalizers to clear before deleting
     # the PlatformAgent CR.
     agentProfileTimeout: 30s
@@ -1888,12 +1951,13 @@ platformAgent:
       serviceAccountEmail: ""
     # Omit core `secrets` (`get`, `list`, `watch`) from the reader ClusterRole
     # (`kubeagents:minimal:<ns>:<name>`).
-    # - `null` (unset): new installs grant `secrets` read access (`<name>-kube-proxy`
-    #   strips secret payloads from every response with `KUBE_PROXY_REDACT_SECRETS=true`).
-    #   Existing installs keep the `secrets` permission their ClusterRole already holds.
+    # - `null` (unset): new installs omit `secrets`. Existing installs keep the
+    #   `secrets` permission their ClusterRole already holds; one whose ClusterRole
+    #   was deleted or renamed is treated as new.
     # - `true`: omit `secrets` from the reader ClusterRole.
-    # - `false`: grant `secrets` on the reader ClusterRole, including on upgraded
-    #   existing installs.
+    # - `false`: grant `secrets` on the reader ClusterRole, on new and existing
+    #   installs (`<name>-kube-proxy` strips secret payloads from every response
+    #   with `KUBE_PROXY_REDACT_SECRETS=true`).
     disallowSecretsRead: null
   # The GCP projects, folders, organisations, Shared VPC hosts and Metrics
   # Scopes, beyond the project the agent runs in, whose GKE clusters the hourly
@@ -2013,6 +2077,49 @@ platformAgent:
   #
   # Reference: docs/site/src/content/docs/operator/platformagent-crd.md
   networkPolicy: {}
+  # The outbound HTTP proxy, for an install whose traffic leaves the cluster
+  # through one (PlatformAgent.spec.proxy). The operator sets HTTP_PROXY,
+  # HTTPS_PROXY and NO_PROXY, in both spellings, on the credential broker, the
+  # A2A gateway, the Teams inbound receiver and kube-proxy, and this chart sets
+  # them on LiteLLM and the GitHub token minter. The agent container gets none.
+  # NO_PROXY always holds localhost, the cluster's .svc and .cluster.local
+  # names, the metadata server and the Kubernetes API address, and on LiteLLM
+  # the host of a litellm.openaiCompatible.apiBase the chart reaches directly
+  # (an in-cluster Service, or egressCIDRs); noProxy adds to that list.
+  # An in-cluster host written in a shorter form (<svc> or <svc>.<ns>) matches
+  # none of those: list it in noProxy. egress says where the proxy listens,
+  # in the form networkPolicy.additionalEgress takes: a NetworkPolicy cannot
+  # name a host, so the egress policies of the A2A gateway, the Teams inbound
+  # receiver and LiteLLM reach a proxy on a private address only through these
+  # rules (the policies of the broker and kube-proxy limit no egress). The
+  # token minter's policy, which this chart renders, gains the same rules as
+  # written; the values schema holds egress to the PlatformAgent's rules. A proxy
+  # needs the operator and the PlatformAgent enabled, which manage LiteLLM's
+  # policy, unless litellm.networkPolicy is off. A proxy URL
+  # carries no credentials. Empty, the default, sets nothing; literal proxy
+  # entries in deployment.env then pass as before, and with a proxy set here
+  # none of them reaches the broker or the gateway.
+  #
+  # caBundleRef is for a proxy that re-signs HTTPS with a private CA: it names
+  # a Secret key, in the release namespace, holding that CA's certificates in
+  # PEM (key defaults to ca.crt). The same pods trust them beside the
+  # public CAs for every request they make out of the cluster, so whoever
+  # holds that CA's private key can read and change those requests. It needs
+  # httpsProxy. A pod reads the bundle when it starts: restart the credential
+  # broker and its exec tier, the A2A gateway, the Teams inbound receiver,
+  # kube-proxy, LiteLLM and the token minter after creating or changing the
+  # Secret.
+  #
+  #   proxy:
+  #     httpsProxy: http://proxy.corp.example:3128
+  #     httpProxy: http://proxy.corp.example:3128
+  #     noProxy: [".corp.example"]
+  #     egress:
+  #       - to: [{ cidr: "10.50.0.10/32" }]
+  #         ports: [{ protocol: TCP, port: 3128 }]
+  #     caBundleRef:
+  #       name: corp-proxy-ca
+  proxy: {}
   # PlatformAgent.spec.schedules, passed through as written: which built-in
   # scheduled jobs run. Unset, every built-in follows its shipped default.
   # suspendAll turns every built-in off; an entry in overrides wins over it, so
@@ -2089,6 +2196,18 @@ platformAgent:
     #     repository: runbooks
     #     namespace: other-org    # qualifies a bare name, overriding the forge's namespace
     #     role: context           # read-only reference material
+    #
+    # role is what the agent does with the repository. The list holds up to
+    # 64 entries.
+    #   gitops   At most one. Read-write. By default, the fleet audit puts its
+    #            ledger issue and its fix pull requests here.
+    #   managed  Any number. Read-write, with the same access as the gitops
+    #            repository.
+    #   context  Any number. Read-only: the agent never writes to it.
+    # With more than one writable repository (gitops or managed), a pull
+    # request that a person asks for outside the fleet audit has no default
+    # repository: the agent uses the one that the request or the resource
+    # names, or asks.
     #
     # baseBranch, on a gitops or managed repository, is the branch every pull
     # request onto it must target. The credential broker refuses a proposal
@@ -2180,12 +2299,26 @@ platformAgent:
       # Bot Framework user IDs (from.id). An inbound Teams activity carries no UPN or email.
       # When empty and allowAllUsers is false, interactions are rejected.
       allowedUsers: []
-      # Set to true to allow any authenticated user in the tenant to interact with the bot.
+      # Set to true to allow every sender in a conversation of the tenant to interact with the bot.
+      # Where tenantId is set, on either backend, each sender's member record is read in a channel
+      # or a group chat, and a sender whose record names another tenant is refused.
+      # A sender whose record cannot be read, or names no tenant, gets no answer. In a channel or a
+      # group chat, with an older credential broker, every sender whose Entra object ID is not in
+      # allowedUsers gets no answer. A guest account of the install's tenant is served, and an Entra
+      # object ID listed in allowedUsers admits one outside person.
       allowAllUsers: false
       # Default conversation ID / channel for asynchronous alerts and reports.
       homeChannel: ""
       # Render responses with Microsoft Adaptive Cards v1.5 (markdown fallback if false).
       adaptiveCards: true
+      # Which component serves Teams: "gateway" is the A2A gateway; "hermes"
+      # is the agent's own Teams platform. Empty names no backend: the gateway,
+      # unless the operator runs with A2A_TEAMS_BACKEND=false, which keeps
+      # Teams on the agent's own platform.
+      backend: ""
+      # Set to false to leave the thumbs-up and thumbs-down buttons off the
+      # agent's answers in Teams. Read only when the gateway serves Teams.
+      answerFeedback: true
       # The receiver for the messages Microsoft delivers to the bot. Off, the
       # bot can post to Teams but a message typed in Teams does not reach the
       # agent: Bot Framework delivers by an HTTPS request to the address
@@ -2413,8 +2546,9 @@ profiles:
   # The fleet-audit profile (#5623, #5620): the parent of the install's
   # fleet-wide scheduled audits and of onboarding's first inventory
   # (`agents/fleet-audit/persona`). It reads no cluster itself: each cluster's
-  # checks run as a delegated `cluster` task. Off until the onboarding PR runs
-  # a schedule on it.
+  # checks run as a delegated `cluster` task, so the cluster profile must list
+  # `unattended` for a scheduled run's children. Off by default; while on, the
+  # operator runs the compliance-audit-canary built-in (a shadow run) on it.
   fleetAudit:
     enabled: false
     description: >-
@@ -2438,6 +2572,11 @@ profiles:
     # only says it can't and stops.
     allowedTiers:
       - unattended
+    # The profile's tasks delegate each cluster's checks to the cluster
+    # profile (spec.delegates, #6789): its worker offers them the delegate
+    # tool. A child is still held to the gateway's delegation checks (tier,
+    # scope, chain), whatever this says.
+    delegates: true
     lifecycle:
       activeDeadlineSeconds: 3600
       ttlSecondsAfterFinished: 600
@@ -2449,3 +2588,42 @@ profiles:
       limits:
         cpu: "1"
         memory: 2Gi
+  # Profiles of your own, one AgentProfile per entry. name is the profile's
+  # name, its address on the bus. An entry sets what the cluster profile above
+  # lets you set, plus parameters; only name, description and persona.image
+  # are required, and the rest defaults as shown. persona.image is your
+  # image's full reference, with a tag or a digest (a bare repository is
+  # refused), used as written: global.imageRegistry does not rewrite it.
+  # parameters repeats the list the persona image declares, in its order:
+  # the design has the worker refuse a task when the profile's list and the
+  # persona's differ, and nothing checks a custom profile's list for you.
+  # A name is a lowercase DNS label of at most 44 characters, and not one of
+  # tse, cluster, fleet-audit, platform or session. Off unless
+  # platformAgent.enabled, like the built-ins.
+  #
+  #   custom:
+  #     - name: finops
+  #       description: Answers cost questions from billing and usage data.
+  #       persona:
+  #         image: registry.example/personas/finops:1.0
+  #       harness:
+  #         image:
+  #           repository: ghcr.io/gke-labs/kube-agents/a2a-worker
+  #           tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+  #         model: model-default
+  #         maxTurns: 90
+  #       allowedTiers:
+  #         - read
+  #       parameters: []
+  #       lifecycle:
+  #         activeDeadlineSeconds: 1800
+  #         ttlSecondsAfterFinished: 600
+  #       concurrency: 1
+  #       resources:
+  #         requests:
+  #           cpu: 250m
+  #           memory: 512Mi
+  #         limits:
+  #           cpu: "1"
+  #           memory: 2Gi
+  custom: []

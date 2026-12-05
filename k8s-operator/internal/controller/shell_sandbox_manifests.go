@@ -115,6 +115,10 @@ const (
 	// Read by agents/platform/scripts/fleet_scope_args.py; always set, so that a
 	// value a plugin or an operator env override supplied is never the only one.
 	envScopeDeclared = "KUBEAGENTS_SCOPE_DECLARED"
+	// profileWorkerScopeDeclared is envScopeDeclared's value on an
+	// AgentProfile worker pod: "true" on the sandbox means the install
+	// declares a scope; this means a profile task, whose scope is its task's.
+	profileWorkerScopeDeclared = "profile-task"
 	// The fleet audits' automatic remediation sweep, off when the value is
 	// "false": audit_report.py's finish then opens no pull request nobody asked
 	// for (an explicit /remediate still does). An operator sets it in
@@ -579,6 +583,12 @@ func buildShellSandboxStatefulSet(agent *agentv1alpha1.PlatformAgent, authorized
 		env = append(env,
 			corev1.EnvVar{Name: "KUBE_PROXY_URL", Value: kubeProxyURL(agent)},
 			corev1.EnvVar{Name: "KUBE_PROXY_CA_FILE", Value: kubeProxyCACertFile},
+			// The fleet-audit scripts read and write the report store through
+			// the broker (#5619): the store is on the gateway's volume, where
+			// the A2A gateway and profile workers find it, not this pod's.
+			// Inside this block because the switch needs the broker's address
+			// and the shell's token above.
+			corev1.EnvVar{Name: fleetAuditReportStoreEnv, Value: fleetAuditReportStoreBroker},
 		)
 	}
 	if harness := agent.Spec.Harness; harness != nil && harness.ProjectID != "" && harness.Location != "" && harness.ClusterName != "" {

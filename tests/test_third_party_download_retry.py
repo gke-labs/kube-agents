@@ -107,9 +107,10 @@ COMMAND_SEPARATORS = ("||", "&&", ";", "|")
 #: restarting it, so on `curl ... | consumer` the consumer has already been fed
 #: the bytes of the failed attempt; a piped download has to be rewritten to
 #: fetch to a file before it can retry at all, which is a change of its own.
-#: The guard exempts the shape rather than naming the lines -- the one in
-#: DOWNLOAD_SOURCES today is the Cloud SDK apt key going into `gpg --dearmor`
-#: -- and the cost is that a piped download added later is exempt silently.
+#: The guard exempts the shape rather than naming the lines, and the cost is
+#: that a piped download added later is exempt silently. DOWNLOAD_SOURCES holds
+#: none today: the last, the Cloud SDK apt key going into `gpg --dearmor`, now
+#: fetches to a file, and the count below keeps a new one from arriving unseen.
 PIPE = "|"
 
 #: Quotes the separator scan honours. A `;` inside `-H "Accept: ...;q=0.9"` is
@@ -1179,11 +1180,12 @@ class ShippedDownloadsRetryTest(unittest.TestCase):
         )
         exempt = [number for number, _, piped in fetches if piped]
         self.assertEqual(
-            len(exempt),
-            1,
-            "exactly one fetch is exempt as a pipeline today (the Cloud SDK apt key); "
-            "%s are, so either a download needs rewriting to fetch to a file first or "
-            "the separator scan is reading a shape wrong" % (exempt,),
+            exempt,
+            [],
+            "no fetch is exempt as a pipeline today (the Cloud SDK apt key was the "
+            "last, and fetches to a file now); %s are, so either a download needs "
+            "rewriting to fetch to a file first or the separator scan is reading a "
+            "shape wrong" % (exempt,),
         )
 
 

@@ -905,9 +905,11 @@ Flags for AI Agents & Automation:
                                 names it. Carries the SAP AI Core service key for
                                 --model-provider=sap (AICORE_SERVICE_KEY,
                                 AICORE_RESOURCE_GROUP), another LiteLLM provider's
-                                variables (any slug with --model-default-name), or the
+                                variables (any slug with --model-default-name), the
                                 OAuth2 client credentials of an openai_compatible gateway
-                                (OPENAI_COMPATIBLE_OAUTH_TOKEN_URL, _CLIENT_ID, _CLIENT_SECRET)
+                                (OPENAI_COMPATIBLE_OAUTH_TOKEN_URL, _CLIENT_ID, _CLIENT_SECRET),
+                                or a custom Vertex AI endpoint host for
+                                --model-provider=vertex_ai (VERTEXAI_API_BASE)
   --gitops-org=ORG              GitHub organization of the GitOps repo (GitHub only)
   --gitops-repo=REPO            GitOps IaC repository: on GitHub its name (default:
                                 DEFAULT_GITOPS_REPO, currently gke-fleet-iac); on GitLab the
@@ -1011,8 +1013,8 @@ Flags for AI Agents & Automation:
   --disallow-secrets-read[=true|false]
                                 Omit core secrets (get, list, watch) from the reader
                                 ClusterRole (kubeagents:minimal:<ns>:<name>); when unset,
-                                new installs grant secrets read access and existing installs
-                                keep their current ClusterRole permissions
+                                new installs omit secrets and existing installs keep
+                                their current ClusterRole permissions
   --user-profile-enabled=BOOL   Enable user profile persona extensions
                                 (default: DEFAULT_USER_PROFILE_ENABLED,
                                 currently false)
@@ -3201,6 +3203,10 @@ bootstrap_install_env_file() {
   if [ "${PLATFORM_AGENT_PERMISSION_SET:-}" = "custom" ]; then
     write_env_var "$tmp" PLATFORM_AGENT_CUSTOM_ROLES "${PLATFORM_AGENT_CUSTOM_ROLES:-}"
   fi
+  # No flag and no interview question, like GVISOR_POOL_NAME: install.env is
+  # the one place that sets it, and the generator applies the default when
+  # nothing does. Recorded so the file carries the key an upgrade reads.
+  write_env_var "$tmp" ENABLE_CALENDAR_MODE_ADVICE "${ENABLE_CALENDAR_MODE_ADVICE:-$DEFAULT_ENABLE_CALENDAR_MODE_ADVICE}"
   # Recorded even when empty: the generator renders the scope block from these
   # on every run, and a later upgrade.sh that finds no line renders the same
   # empty block, so the presence of the keys is what tells an operator where
@@ -8945,7 +8951,8 @@ main() {
   if [ -n "${PARAM_ACCEPT_NO_NETWORK_POLICY:-}" ]; then
     export ACCEPT_NO_NETWORK_POLICY="$PARAM_ACCEPT_NO_NETWORK_POLICY"
   fi
-  # No GVISOR_POOL_NAME. It has no flag and no interview question, so anything
+  # No GVISOR_POOL_NAME, and no ENABLE_CALENDAR_MODE_ADVICE for the same
+  # reason. Neither has a flag or an interview question, so anything
   # exported here would be a constant written over whatever install.env says --
   # the generator already applies DEFAULT_GVISOR_POOL_NAME when nothing sets it,
   # which leaves the operator's value free to win.

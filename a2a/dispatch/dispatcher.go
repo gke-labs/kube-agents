@@ -128,6 +128,10 @@ type holding struct {
 	// (#4685), and with no cluster at the unattended tier it is what makes
 	// that token a report credential (#5619).
 	trigger *taskcred.Trigger
+	// claims are the run claims the verifier compared with the grant's
+	// (#4685, Track 7), none when it didn't or the submission named none:
+	// its credential-proxy token carries them, beside the trigger.
+	claims runClaims
 	// script is the helper script the task runs, resolved at admission from
 	// the profile's spec.scripts (#5622), nil for a model task. The confirm
 	// carries it.
@@ -882,7 +886,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	}
 	d.offeringWaiting(hk)
 	h.cluster, h.changeRequested = adm.cluster, adm.changeRequested
-	h.trigger = adm.trigger
+	h.trigger, h.claims = adm.trigger, adm.claims
 	h.script = adm.script
 
 	// Job mode needs the profile's Job template; without it (the chart
@@ -1342,8 +1346,11 @@ func (d *Dispatcher) offerTo(ctx context.Context, log *slog.Logger, envelope []b
 // confirmed (#3889). A task that names no cluster gets a credential-proxy
 // token only as a report credential (#5619): at the unattended tier with a
 // checked trigger, and then with no target, which the broker holds to the
-// audit-report routes. Any other checked trigger on a task with no cluster
-// is logged as dropped, and nothing is minted for it. Both name the task,
+// audit-report routes; or as a claims-only credential (#5624, claimsOnlyTurn):
+// a top-level turn whose checked claims are interactive, carrying the
+// requester and interactive and nothing else. Any other checked trigger or
+// run claims on a task with no cluster are logged as dropped, and nothing is
+// minted for them. Both name the task,
 // its profile and tier, the pod and the UID it had at the offer; a pod whose UID has changed since (deleted
 // and re-created under its name) is not the pod that accepted, and gets
 // nothing. Both expire at the offer's deadline plus the callout's clock-skew
@@ -1363,11 +1370,28 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		expires = limit
 	}
 	base := taskcred.Claims{Task: h.taskID, Profile: h.profile, Tier: h.tier, Pod: pod, PodUID: uid, Expires: expires}
-	natsToken, err = d.mintOne(log, base, taskcred.AudienceNATS, nil, nil, now)
+	natsToken, err = d.mintOne(log, base, taskcred.AudienceNATS, nil, nil, runClaims{}, now)
 	if err != nil {
 		return "", "", err
 	}
-	if h.cluster != nil {
+	if claimsOnlyTurn(h) {
+		// A claims-only credential (#5624, Track 7): a person's own top-level
+		// turn naming no cluster, whose checked claims say it is interactive.
+		// It carries the requester and interactive and nothing else, so a
+		// later step (a schedule tool) can read interactive from the turn
+		// itself. The broker grants it nothing: it admits the holder as a pod
+		// with no task. Only those two claims go on it, never a scheduled run.
+		rc := runClaims{requester: h.claims.requester, interactive: true}
+		if h.claims.scheduledRun != nil {
+			// Can't happen today (interactive with a scheduled run fails
+			// the grant's own validation), but say so if it ever does.
+			log.Warn("run claims dropped: a claims-only credential carries only the requester and interactive, so none carries the scheduled run", "claims", runClaims{scheduledRun: h.claims.scheduledRun}.names(), "tier", h.tier, "pod", pod)
+		}
+		proxyToken, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, nil, rc, now)
+		if err != nil {
+			return "", "", err
+		}
+	} else if h.cluster != nil {
 		proxy := base
 		// The permit goes only on a Job's pod, the task's alone. A pool
 		// pod runs the next task too, so a permit task that reached one
@@ -1380,7 +1404,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 				log.Error("a task with a confirmed change reached a pool pod; minting no write permit", "task", h.taskID, "profile", h.profile, "tier", h.tier)
 			}
 		}
-		proxyToken, err = d.mintOne(log, proxy, taskcred.AudienceCredentialProxy, h.cluster, h.trigger, now)
+		proxyToken, err = d.mintOne(log, proxy, taskcred.AudienceCredentialProxy, h.cluster, h.trigger, h.claims, now)
 		if err != nil {
 			return "", "", err
 		}
@@ -1390,7 +1414,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		// broker takes it on the audit-report routes alone. The tier is the
 		// literal one taskcred and the broker require, not any
 		// unattended-mode tier: a grant binds a trigger only at it.
-		proxyToken, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, h.trigger, now)
+		proxyToken, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, h.trigger, h.claims, now)
 		if err != nil {
 			return "", "", err
 		}
@@ -1400,11 +1424,32 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		// nothing is minted: a credential with no target confines nothing.
 		log.Warn("trigger dropped: the task names no cluster and is not at the unattended tier, so no credential-proxy token carries it", "trigger", h.trigger.Name, "tier", h.tier, "pod", pod)
 	}
+	if proxyToken == "" && h.claims.any() {
+		// Only the credential-proxy token carries the run claims, and this
+		// task gets none. Named by field, never by value: a requester's
+		// subject is a person's pseudonym.
+		log.Warn("run claims dropped: no credential-proxy token is minted for the task, so none carries them", "claims", h.claims.names(), "tier", h.tier, "pod", pod)
+	}
 	return natsToken, proxyToken, nil
 }
 
+// claimsOnlyTurn reports whether h gets a claims-only credential-proxy
+// token (#5624, taskcred.Claims.ClaimsOnly): a top-level task, never a child,
+// naming no cluster and no trigger, below the report tier, whose
+// verifier-checked run claims (h.claims is empty unless the verifier answered
+// RunClaimsChecked) name a requester and say interactive. A requester alone
+// is not enough: it never implies interactive, and nothing reads it here.
+// Admission already refuses an interactive child; the kind is checked again
+// so a child never holds one even if that check moved.
+func claimsOnlyTurn(h *holding) bool {
+	return h.kind == lib.SubmitKindTop && h.cluster == nil && h.trigger == nil &&
+		h.tier != taskcred.ReportTier && h.claims.requester != nil && h.claims.interactive
+}
+
 // mintOne mints one credential for aud, reads it back and logs its jti.
-func (d *Dispatcher) mintOne(log *slog.Logger, c taskcred.Claims, aud taskcred.Audience, target *taskcred.Target, trigger *taskcred.Trigger, now time.Time) (string, error) {
+// rc goes on the credential as its run claims; taskcred takes them on
+// AudienceCredentialProxy alone, so every other audience is minted with none.
+func (d *Dispatcher) mintOne(log *slog.Logger, c taskcred.Claims, aud taskcred.Audience, target *taskcred.Target, trigger *taskcred.Trigger, rc runClaims, now time.Time) (string, error) {
 	c.Audience = aud
 	if target != nil {
 		t := *target
@@ -1413,6 +1458,15 @@ func (d *Dispatcher) mintOne(log *slog.Logger, c taskcred.Claims, aud taskcred.A
 	if trigger != nil {
 		t := *trigger
 		c.Trigger = &t
+	}
+	if rc.requester != nil {
+		r := *rc.requester
+		c.Requester = &r
+	}
+	c.Interactive = rc.interactive
+	if rc.scheduledRun != nil {
+		sr := *rc.scheduledRun
+		c.ScheduledRun = &sr
 	}
 	token, err := d.mint(c)
 	if err != nil {
