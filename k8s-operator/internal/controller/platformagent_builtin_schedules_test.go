@@ -817,23 +817,55 @@ func TestABuiltinWhoseProfileIsNotInstalledIsNotRendered(t *testing.T) {
 	}
 }
 
-// The shipped table holds one row, the compliance-audit canary: a shadow run on the fleet-audit
-// profile, local delivery and dry_run=true forced, at the Hermes job's time.
-func TestTheShippedTableIsTheComplianceAuditCanary(t *testing.T) {
+// The shipped table holds the fleet-audit canaries: each a shadow run on the fleet-audit
+// profile, local delivery and dry_run=true forced, at its Hermes job's time, with a prompt
+// naming its audit id.
+func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
+	want := map[string]string{
+		"compliance-audit-canary":  "20 6 * * *",
+		"ai-security-audit-canary": "50 8 * * *",
+	}
 	rows := builtinSchedules(builtinTestAgent())
-	if len(rows) != 1 {
-		t.Fatalf("shipped rows %d, want 1", len(rows))
+	if len(rows) != len(want) {
+		t.Fatalf("shipped rows %d, want %d", len(rows), len(want))
 	}
-	row := rows[0]
-	if row.Name != "compliance-audit-canary" || !row.Canary || row.RunNowOnly {
-		t.Errorf("row %+v, want the compliance-audit canary, not run-now-only", row)
+	for _, row := range rows {
+		schedule, ok := want[row.Name]
+		if !ok || !row.Canary || row.RunNowOnly {
+			t.Errorf("row %+v, want one of the fleet-audit canaries, not run-now-only", row)
+			continue
+		}
+		if row.Spec.ProfileRef.Name != "fleet-audit" || row.Spec.Schedule != schedule {
+			t.Errorf("%s runs %q at %q, want fleet-audit at the Hermes job's %s", row.Name, row.Spec.ProfileRef.Name, row.Spec.Schedule, schedule)
+		}
+		audit := strings.TrimSuffix(row.Name, "-canary")
+		if !strings.Contains(row.Spec.Prompt, "(audit id "+audit+")") {
+			t.Errorf("%s prompt %q doesn't name audit id %s", row.Name, row.Spec.Prompt, audit)
+		}
+		if row.Spec.ActiveDeadlineSeconds == nil || *row.Spec.ActiveDeadlineSeconds != 3600 {
+			t.Errorf("%s deadline %v, want 3600", row.Name, row.Spec.ActiveDeadlineSeconds)
+		}
+		spec, _ := desiredBuiltinSpec(builtinTestAgent(), row, nil)
+		if spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || spec.Parameters["dry_run"] != "true" {
+			t.Errorf("%s rendered delivery %q and dry_run %q, want local and true", row.Name, spec.Delivery.Mode, spec.Parameters["dry_run"])
+		}
 	}
-	if row.Spec.ProfileRef.Name != "fleet-audit" || row.Spec.Schedule != "20 6 * * *" {
-		t.Errorf("row runs %q at %q, want fleet-audit at the Hermes job's 20 6 * * *", row.Spec.ProfileRef.Name, row.Spec.Schedule)
+}
+
+// With the shipped table and no fleet-audit profile (it's off by default), no built-in renders.
+func TestNoShippedBuiltinRendersWithoutTheFleetAuditProfile(t *testing.T) {
+	agent := builtinTestAgent()
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
 	}
-	spec, _ := desiredBuiltinSpec(builtinTestAgent(), row, nil)
-	if spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || spec.Parameters["dry_run"] != "true" {
-		t.Errorf("rendered delivery %q and dry_run %q, want local and true", spec.Delivery.Mode, spec.Parameters["dry_run"])
+	var list agentv1alpha1.AgentScheduleList
+	if err := c.List(context.Background(), &list, client.InNamespace(agent.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("with no fleet-audit profile, schedules %v were rendered", list.Items)
 	}
 }
 

@@ -91,18 +91,38 @@ const (
 	complianceAuditCanaryPrompt = "Run the compliance-audit fleet audit (audit id compliance-audit) on every cluster the delegate tool lists as in scope."
 )
 
+// The ai-security-audit canary (#5620): the AI workload security audit in shadow on the
+// fleet-audit profile, on the compliance canary's terms above. Each child runs the stream's
+// collector (`collect.py ai-security-audit`, already in the worker image) for its one cluster.
+// It runs at the Hermes job's time (agents/platform/cron/jobs.json: ai-security-audit,
+// "50 8 * * *") so the two runs see the same fleet.
+const (
+	aiSecurityAuditCanaryName     = "ai-security-audit" + builtinCanarySuffix
+	aiSecurityAuditCanarySchedule = "50 8 * * *"
+	aiSecurityAuditCanaryPrompt   = "Run the ai-security-audit fleet audit (audit id ai-security-audit) on every cluster the delegate tool lists as in scope."
+)
+
 // builtinSchedules is the install's built-in table. Onboarding (#5623) adds its row later.
 func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
-	return []builtinSchedule{{
-		Name:   complianceAuditCanaryName,
+	return []builtinSchedule{
+		fleetAuditCanaryRow(complianceAuditCanaryName, complianceAuditCanarySchedule, complianceAuditCanaryPrompt),
+		fleetAuditCanaryRow(aiSecurityAuditCanaryName, aiSecurityAuditCanarySchedule, aiSecurityAuditCanaryPrompt),
+	}
+}
+
+// fleetAuditCanaryRow is one fleet audit's shadow row on the fleet-audit profile, with the
+// audit's hour-long deadline.
+func fleetAuditCanaryRow(name, schedule, prompt string) builtinSchedule {
+	return builtinSchedule{
+		Name:   name,
 		Canary: true,
 		Spec: agentv1alpha1.AgentScheduleSpec{
-			Schedule:              complianceAuditCanarySchedule,
+			Schedule:              schedule,
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
-			Prompt:                complianceAuditCanaryPrompt,
+			Prompt:                prompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
-	}}
+	}
 }
 
 func ptrInt64(v int64) *int64 { return &v }
