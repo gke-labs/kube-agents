@@ -105,7 +105,7 @@ const (
 	// (credential_proxy.REPORT_PROFILES_ENV): a task whose profile is named
 	// here reads every stream, and writes with its schedule's trigger; with
 	// it set, a task of any other profile reads and writes only the stream
-	// its builtin schedule's trigger names (#5622). Unset means no profile
+	// its builtin schedule's trigger names. Unset means no profile
 	// task reaches the store.
 	auditReportProfilesEnv = "CREDENTIAL_PROXY_REPORT_PROFILES"
 	// The fleet-audit profile the builtin audits run on, and the platform
