@@ -1858,6 +1858,73 @@ def project_map(*projects: str) -> dict:
 MIXED_SHARE = project_map(OUT_OF_SCOPE_CONSUMER, IN_SCOPE_CONSUMER)
 
 
+class SharedReservationReferenceTest(unittest.TestCase):
+    """The owner-qualified reference that follows the idle count of a shared
+    reservation's excerpt, which a consumer project's node pool uses (#7886)."""
+
+    OWNER = "owner-project"
+
+    def reference(self, name: str = SHARED_RES) -> str:
+        return fs.SHARED_RESERVATION_REFERENCE.format(owner=self.OWNER, name=name)
+
+    def excerpt(self, reservation: dict, owner: str | None = OWNER) -> str:
+        return fs.check_reservation(reservation, frozenset({self.OWNER}), owner=owner)["excerpt"]
+
+    def test_a_specific_projects_share_names_the_owner_and_the_reservation(self):
+        excerpt = self.excerpt(v1_reservation(SHARED_RES, shareSettings=project_map(OUT_OF_SCOPE_CONSUMER)))
+        self.assertEqual(excerpt.split(fs.EXCERPT_SEPARATOR)[1], self.reference())
+        self.assertIn(f"projects/{self.OWNER}/reservations/{SHARED_RES}", excerpt)
+
+    def test_an_organization_share_names_it_too(self):
+        excerpt = self.excerpt(v1_reservation(ORG_RES))
+        self.assertEqual(excerpt.split(fs.EXCERPT_SEPARATOR)[1:], [self.reference(ORG_RES), fs.SHARED_WITH_ORGANIZATION])
+
+    def test_no_reference_where_only_the_owner_consumes_it(self):
+        """A local reservation, or a share that names no consumer besides the
+        owner, is consumed by the owner alone, which uses the bare name."""
+        for share in (None, {"shareType": "LOCAL"}, {"shareType": "SPECIFIC_PROJECTS"}, project_map()):
+            with self.subTest(share=share):
+                excerpt = self.excerpt(v1_reservation(SHARED_RES, shareSettings=share))
+                self.assertNotIn("reservations/", excerpt)
+
+    def test_a_share_whose_every_consumer_entry_is_unreadable_still_names_it(self):
+        """An entry neither keyed nor carrying a project ID is still a project the
+        reservation is shared with, so a consumer besides the owner may exist."""
+        share = {"shareType": "SPECIFIC_PROJECTS", "projectMap": {"not a project": {}}}
+        excerpt = self.excerpt(v1_reservation(SHARED_RES, shareSettings=share))
+        self.assertEqual(excerpt.split(fs.EXCERPT_SEPARATOR)[1], self.reference())
+
+    def test_no_reference_for_share_settings_it_cannot_read(self):
+        for share in ("not-an-object", {"shareType": 7}, {"shareType": "SPECIFIC_PROJECTS", "projectMap": []}):
+            with self.subTest(share=share):
+                self.assertNotIn("reservations/", self.excerpt(v1_reservation(SHARED_RES, shareSettings=share)))
+
+    def test_no_reference_without_an_owner(self):
+        excerpt = self.excerpt(v1_reservation(SHARED_RES, shareSettings=project_map(OUT_OF_SCOPE_CONSUMER)), owner=None)
+        self.assertNotIn("reservations/", excerpt)
+
+    def test_the_live_plant_of_the_owner_reference_case(self):
+        """The shape bench case stockout-shared-reservation-owner-reference
+        plants: 4 idle VMs shared with one project the scope does not hold,
+        stored under its number, on an install whose scope is the owner alone."""
+        captured = v1_reservation(SHARED_RES, idle=False)
+        numbers = fs.ScopeNumbers({"100000000001": self.OWNER}, True)
+        hit = fs.check_reservation(captured, frozenset({self.OWNER}), lambda wanted: numbers, owner=self.OWNER)
+        self.assertEqual(
+            hit["excerpt"],
+            f"inUseCount=0/4 (0% used, 4 idle); a project besides the owner may consume it as projects/{self.OWNER}/reservations/{SHARED_RES}; "
+            "shareType=SPECIFIC_PROJECTS with 1 consumer project(s) besides the owner; "
+            f"in the declared scope (0): none; outside the declared scope (1): {CAPTURED_CONSUMER_NUMBER}",
+        )
+
+    def test_the_procedure_says_the_excerpt_carries_the_owner_qualified_reference(self):
+        """§3.10(c) tells the worker what the excerpt's reference is."""
+        sop = Path(__file__).resolve().parents[3] / "governance" / "stockout_prevention_sop.md"
+        section = sop.read_text().split("(`reservation-mismatch-risk`)")[1].split("\n#### ")[0]
+        shared = next(line for line in section.splitlines() if line.startswith("- **Shared reservations (c):**"))
+        self.assertIn("`projects/<owner>/reservations/<name>`", shared)
+
+
 class ReservationShareTest(unittest.TestCase):
     """`reservation_share`, the reader #6954 item 3 calls as it is."""
 
@@ -2308,7 +2375,24 @@ class SharedReservationScopeTest(unittest.TestCase):
         self.assertIn(f"in the declared scope (1): {IN_SCOPE_CONSUMER}", shared)
         self.assertIn(f"outside the declared scope (1): {OUT_OF_SCOPE_CONSUMER}", shared)
         self.assertEqual(excerpts["Reservation/us-east4-b:prod-local-res"], "inUseCount=1/8 (12% used, 7 idle)")
-        self.assertEqual(excerpts["Reservation/us-east4-b:prod-org-res"], f"inUseCount=1/8 (12% used, 7 idle); {fs.SHARED_WITH_ORGANIZATION}")
+        self.assertEqual(
+            excerpts["Reservation/us-east4-b:prod-org-res"],
+            "inUseCount=1/8 (12% used, 7 idle); a project besides the owner may consume it as "
+            f"projects/capacity-host/reservations/capacity-host-prod-org-res; {fs.SHARED_WITH_ORGANIZATION}",
+        )
+
+    def test_the_shared_excerpt_carries_the_owner_qualified_reference(self):
+        """The owner is the project whose listing holds the reservation; a
+        consumer's node pool or ComputeClass names it by that project (#7886)."""
+        fs.declared_scope.set("capacity-host", None)
+        shared = self.reservation_excerpt()["Reservation/us-east4-b:prod-shared-res"]
+        self.assertTrue(
+            shared.startswith(
+                "inUseCount=1/8 (12% used, 7 idle); a project besides the owner may consume it as "
+                "projects/capacity-host/reservations/capacity-host-prod-shared-res; shareType=SPECIFIC_PROJECTS"
+            ),
+            shared,
+        )
 
     def test_a_declared_shared_vpc_host_is_in_the_scope(self):
         fs.declared_scope.set("capacity-host", None, None, OUT_OF_SCOPE_CONSUMER)
