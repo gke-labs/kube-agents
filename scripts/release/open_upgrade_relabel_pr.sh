@@ -60,6 +60,16 @@ if git diff --cached --quiet; then
   exit 0
 fi
 
+# The commit below takes the whole index, so only the relabel's own files may be in it: the page, the
+# fragments it moved and the traces file. Anything else staged, by a later step or a dirty checkout,
+# stops the run rather than riding into the bot's pull request.
+unexpected="$(git diff --cached --name-only | grep -v -x -e "${UPGRADE_PAGE}" -e 'scripts/upgrade_table_traces.txt' | grep -v '^docs/upgrade-pending/' || true)"
+if [[ -n "${unexpected}" ]]; then
+  echo "❌ Staged files outside the relabel's own, refusing to commit them:" >&2
+  printf '   %s\n' ${unexpected} >&2
+  exit 1
+fi
+
 # A change cell can hold its own code span, so a cell with a backtick is fenced with two.
 rows="$(printf '%s\n' "${relabelled}" | awk -F '\t' '{f = index($2, "`") ? "``" : "`"; s = index($2, "`") ? " " : ""; printf "- %s%s%s%s%s → %s\n", f, s, $2, s, f, $1}')"
 # The releases the rows are labelled with, which are not always RELEASE_VERSION: a row an earlier release

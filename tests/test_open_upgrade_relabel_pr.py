@@ -251,6 +251,20 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         self.assertEqual(traces, f"{added} a fragment change\n")
         self.assertIn("`a fragment change` → 1.0.0", self.log.read_text(encoding="utf-8"))
 
+    def test_a_staged_file_outside_the_relabels_own_stops_the_commit(self):
+        """The commit takes the whole index, so a file staged by anything but the relabel stops the run
+        instead of riding into the bot's pull request."""
+        self.repo.commit("feat: shipped", row=row("pending", "a shipped change"))
+        self.repo.tag("1.0.0")
+        stray = self.repo.root / "stray.txt"
+        stray.write_text("not the relabel's\n", encoding="utf-8")
+        subprocess.run(["git", "add", "stray.txt"], cwd=self.repo.root, check=True)
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("stray.txt", result.stderr)
+        self.assertFalse(self.origin_has(f"refs/heads/{BRANCH}"))
+        self.assertEqual([c for c in self.calls() if c.startswith("gh ")], [])
+
     def test_a_version_that_is_not_a_release_number_is_refused(self):
         result = self.run_script(version="v1.0")
         self.assertEqual(result.returncode, 1)
