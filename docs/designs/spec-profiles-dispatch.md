@@ -634,7 +634,8 @@ leave open:
   `no-worker` (an unattended task with no runner, under Job mode below),
   `change-needs-job` (a confirmed change whose tier has no Job runner), `verifier-refused`, `parameters-invalid`,
   `queue-timeout`, `script-not-allowed` (the trigger names a script its profile's `spec.scripts` doesn't list, or one
-  where the profile has no Job mode at an unattended tier, #5622), and for a child of an AgentProfile task
+  where the profile has no Job mode at an unattended tier, #5622), `scripts-only` (the submission names no script
+  and its profile sets `spec.scriptsOnly`, #5622; the gateway refuses the same from the card first), and for a child of an AgentProfile task
   `parent-unchecked`, `parent-cycle` and `outside-parent-scope` (the dispatcher's re-check of the
   gateway's chain and scope rules, from the parent's chain and scope in the child's `via`) at
   admission, and `lease-expired`
