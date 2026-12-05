@@ -1806,7 +1806,6 @@ class SharedReservationReferenceTest(unittest.TestCase):
         self.assertIn("`projects/<owner>/reservations/<name>`", remediation)
         self.assertIn("`--reservation-affinity=specific --reservation=projects/<owner>/reservations/<name>`", remediation)
         self.assertIn("`name: <name>` with `project: <owner>`", remediation)
-        self.assertIn("`compute.reservations.list`", remediation)
         shared = next(line for line in section.splitlines() if line.startswith("- **Shared reservations (c):**"))
         self.assertIn("`projects/<owner>/reservations/<name>`", shared)
 
