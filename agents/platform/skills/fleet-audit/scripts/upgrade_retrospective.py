@@ -210,6 +210,8 @@ private kubeconfig, and `kubectl get`.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import contextlib
 import errno
 import fcntl
@@ -225,6 +227,7 @@ import subprocess  # noqa: F401 -- the tests patch subprocess.run through this m
 import sys
 import tempfile
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -7596,13 +7599,19 @@ def reset_ledger(store: Path, now: datetime, ledger_path: Path | None = None, gu
 # ledger entry and guards kept, and the report names the gap.
 
 CLUSTER_REVIEW_KIND = "upgrade-retrospective-cluster-review"
-CLUSTER_REVIEW_VERSION = 1
+# Version 2 carries the reads compressed (`_encode_calls`): a live lane
+# cluster's reads came to 66 KB as JSON, over the cap below.
+CLUSTER_REVIEW_VERSION = 2
 CLUSTER_REVIEW_PREFIX = "UPGRADE_RETROSPECTIVE_REVIEW "
 STATE_SLICE_KIND = "upgrade-retrospective-state-slice"
 STATE_SLICE_PREFIX = "UPGRADE_RETROSPECTIVE_SLICE "
 # A child's result is cut at lib.ChildResultTextCap (64 KiB); a record that
 # would not fit is refused whole by its child, and the cluster is a gap.
 CLUSTER_REVIEW_MAX_BYTES = 60 * 1024
+# The most a record's reads may decompress to: well past what a cluster's
+# reads come to, and short of what a crafted record could make the parent
+# allocate.
+REVIEW_CALLS_DECODED_MAX_BYTES = 8 * 1024 * 1024
 # A slice travels in a delegate task's text, which lib.DelegateTextCap holds
 # to 16 KiB with the instructions around it.
 STATE_SLICE_MAX_BYTES = 12 * 1024
@@ -7760,14 +7769,45 @@ def cluster_review(target: str, slice_text: str, *, run: RunFn | None = None, no
     return body
 
 
+def _encode_calls(calls: dict) -> str:
+    """The reads as one string: their canonical JSON, zlib-compressed and
+    base64-encoded. A cluster's listing and review repeat their keys, so
+    this is several times smaller than the JSON, and the parent replays
+    exactly what the child read."""
+    return base64.b64encode(zlib.compress(_canonical(calls).encode(), 9)).decode("ascii")
+
+
+def _decode_calls(text: object) -> object:
+    """`_encode_calls` undone. Raises ValueError for anything else: not a
+    string, not base64, not a whole zlib stream, more than
+    REVIEW_CALLS_DECODED_MAX_BYTES once decompressed, or not JSON."""
+    if not isinstance(text, str):
+        raise ValueError("the review's reads are not an encoded string")
+    try:
+        raw = base64.b64decode(text.encode("ascii"), validate=True)
+        inflater = zlib.decompressobj()
+        out = inflater.decompress(raw, REVIEW_CALLS_DECODED_MAX_BYTES + 1)
+    except (UnicodeEncodeError, binascii.Error, zlib.error) as exc:
+        raise ValueError(f"the review's reads could not be decoded ({type(exc).__name__})") from exc
+    if len(out) > REVIEW_CALLS_DECODED_MAX_BYTES or inflater.unconsumed_tail:
+        raise ValueError("the review's reads decompress past the cap")
+    if not inflater.eof or inflater.unused_data:
+        raise ValueError("the review's reads are not one whole compressed stream")
+    try:
+        return json.loads(out)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("the review's reads are not JSON") from exc
+
+
 def seal_review(body: dict) -> str:
-    """The record as one line, with its digest; a record over the cap is
-    replaced by one that says so, so the parent names the gap."""
-    sealed = {**body, "digest": _sealed_digest(body, "digest")}
-    line = CLUSTER_REVIEW_PREFIX + _canonical(sealed)
+    """The record as one line, its reads encoded (`_encode_calls`), with its
+    digest; a record over the cap is replaced by one that says so, so the
+    parent names the gap."""
+    encoded = {**body, "calls": _encode_calls(body["calls"])}
+    line = CLUSTER_REVIEW_PREFIX + _canonical({**encoded, "digest": _sealed_digest(encoded, "digest")})
     if len(line.encode()) <= CLUSTER_REVIEW_MAX_BYTES:
         return line
-    over = {**body, "calls": {}, "error": f"the review is {len(line.encode())} bytes, over the {CLUSTER_REVIEW_MAX_BYTES}-byte cap a child's result carries"}
+    over = {**body, "calls": _encode_calls({}), "error": f"the review is {len(line.encode())} bytes, over the {CLUSTER_REVIEW_MAX_BYTES}-byte cap a child's result carries"}
     return CLUSTER_REVIEW_PREFIX + _canonical({**over, "digest": _sealed_digest(over, "digest")})
 
 
@@ -7798,6 +7838,10 @@ def parse_review(text: str, target: str, expected_slice: str) -> tuple[dict | No
         return None, str(body["error"])[:ERROR_EXCERPT_CHARS]
     if body["slice_digest"] != expected_slice:
         return None, "the review was made over another state slice than this run's"
+    try:
+        body = {**body, "calls": _decode_calls(body["calls"])}
+    except ValueError as exc:
+        return None, str(exc)
     problem = _review_shape_problem(body["calls"], target)
     if problem:
         return None, problem

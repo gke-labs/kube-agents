@@ -12,14 +12,17 @@ from the same shapes.
 
 import argparse
 import copy
+import base64
 import errno
 import inspect
 import io
 import json
+import secrets
 import shutil
 import os
 import re
 import stat
+import zlib
 import subprocess
 import sys
 import tempfile
@@ -7501,7 +7504,9 @@ class ClusterReviewMergeTest(unittest.TestCase):
 
     def test_a_refused_record_is_its_clusters_gap_and_the_rest_still_merge(self):
         good = self.results(FakeFleet, NOW)
-        bad_line = good[1][1].replace('"REGULAR"', '"RAPID"')
+        # One character of the encoded reads changed on the way.
+        at = good[1][1].index('"calls":"') + len('"calls":"') + 40
+        bad_line = good[1][1][:at] + ("A" if good[1][1][at] != "A" else "B") + good[1][1][at + 1:]
         cases = {
             "changed": ((GEMMA, bad_line), "digest"),
             "cut short": ((GEMMA, good[1][1][: len(good[1][1]) // 2]), "not JSON"),
@@ -7533,8 +7538,51 @@ class ClusterReviewMergeTest(unittest.TestCase):
         self.assertEqual(after["clusters"][GEMMA], ledger["clusters"][GEMMA])
         self.assertEqual([g for g in after_guards["guards"] if g["cluster"] == GEMMA], [g for g in guards["guards"] if g["cluster"] == GEMMA])
 
+    def test_a_review_whose_json_is_over_the_cap_fits_encoded_and_round_trips(self):
+        # A live lane cluster's reads came to 66 KB as JSON (12-05); the
+        # listing's node pools and the review repeat their keys.
+        pools = [{"name": f"nap-{i}", "config": {"machineType": "e2-standard-4", "diskSizeGb": 100, "imageType": "COS_CONTAINERD",
+                  "oauthScopes": ["https://www.googleapis.com/auth/cloud-platform"], "shieldedInstanceConfig": {"enableIntegrityMonitoring": True}},
+                  "version": "1.33.5-gke.1000", "status": "RUNNING", "autoscaling": {"enabled": True, "autoprovisioned": True}} for i in range(200)]
+        calls = {"review": {"cluster": SEEDED, "pools": pools}}
+        self.assertGreater(len(json.dumps(calls)), ur.CLUSTER_REVIEW_MAX_BYTES)
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": calls, "error": None}
+        line = ur.seal_review(body)
+        self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
+        sealed = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
+        self.assertIsNone(sealed["error"])
+        self.assertEqual(ur._decode_calls(sealed["calls"]), calls)
+
+    def test_reads_that_dont_decode_are_refused_not_read(self):
+        def encoded(raw: bytes) -> str:
+            return base64.b64encode(raw).decode()
+
+        whole = zlib.compress(b'{"review":{}}')
+        cases = {
+            "not a string": {"review": {}},
+            "not base64": "!!not base64!!",
+            "base64 of nothing compressed": encoded(b"plain text"),
+            "a cut-short stream": encoded(whole[: len(whole) // 2]),
+            "data after the stream": encoded(whole + b"tail"),
+            "past the decompressed cap": encoded(zlib.compress(b"0" * (ur.REVIEW_CALLS_DECODED_MAX_BYTES + 10))),
+            "not JSON": encoded(zlib.compress(b"{not json")),
+            "nested past the interpreter": encoded(zlib.compress(b"[" * 200000 + b"]" * 200000)),
+        }
+        for name, value in cases.items():
+            with self.subTest(case=name), self.assertRaises(ValueError):
+                ur._decode_calls(value)
+        # Through parse_review: a record sealed around undecodable reads is
+        # refused with the reason, never merged.
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": cases["past the decompressed cap"], "error": None}
+        line = ur.CLUSTER_REVIEW_PREFIX + ur._canonical({**body, "digest": ur._sealed_digest(body, "digest")})
+        parsed, reason = ur.parse_review(line, SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("past the cap", reason)
+
     def test_an_oversized_review_is_replaced_by_one_naming_the_cap(self):
-        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": 1, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": {"review": {"cluster": SEEDED, "pad": "x" * ur.CLUSTER_REVIEW_MAX_BYTES}}, "error": None}
+        # Hex doesn't compress below half its length, so this is over the cap encoded.
+        pad = secrets.token_hex(ur.CLUSTER_REVIEW_MAX_BYTES)
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": {"review": {"cluster": SEEDED, "pad": pad}}, "error": None}
         line = ur.seal_review(body)
         self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
         parsed, reason = ur.parse_review(line, SEEDED, "x")
@@ -7597,6 +7645,7 @@ class ClusterReviewMergeTest(unittest.TestCase):
         line = next(l for l in text.splitlines() if l.startswith(ur.CLUSTER_REVIEW_PREFIX))
         body = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
         body.pop("digest")
+        body["calls"] = ur._decode_calls(body["calls"])
         mutate(body["calls"])
         return ur.seal_review(body)
 
