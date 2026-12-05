@@ -42,13 +42,24 @@ refuses outright is one too. A dry-run that fails for any other reason, such
 as a missing RuntimeClass on this cluster, is a note, not a finding, since
 it says nothing about the policy.
 
-The objects are the fixtures the operator's and dispatcher's tests hold equal
-to what they render (`TestTheBuiltJobMatchesTheAdmissionFixture`,
-`TestRenderedSessionPodsFixture` and their neighbours), so a change to a
-template reaches this step on the same pull request. Each is created under a
-fresh generated name in `--namespace`, as the namespace's default
-ServiceAccount, since the fixture's own ServiceAccount isn't on this cluster:
-the ServiceAccount is not a field compared here.
+The objects are fixtures the code's own tests hold equal to what it renders:
+the dispatcher's (`TestTheBuiltJobMatchesTheAdmissionFixture`,
+a2a/dispatch/kubejobs_test.go) for the Job, and the gateway's
+(`TestSpawnedSessionPodsMatchTheAdmissionFixture`,
+a2a/gateway/session_pod_admission_fixture_test.go) for the session pods. So a
+change to a template reaches this step on the same pull request. Each is
+created under a fresh generated name as its namespace's default
+ServiceAccount, since the fixture's own isn't on this cluster.
+
+The Job is compared as the policy compares it. The operator writes the
+template the policy holds a Job to from a server-side dry-run of a
+PodTemplate (defaultedJobTemplate, agentprofile_job_template.go), so this
+step dry-runs the same template as a PodTemplate and as a Job, in the
+namespace dispatch Jobs run in (`--profiles-namespace`), and requires the
+two pod specs to be equal, as the policy does. It also applies the policy's
+placement rule to the Job. In a profiles namespace with no Job-mode
+templates, the dispatcher policy itself denies any dispatch-marked Job (its
+params are missing), so the step falls back to `--namespace` and says so.
 
 Advisory by default: it prints its findings and writes them to `--out`, and
 exits 0 unless `--strict` is set.
@@ -78,6 +89,9 @@ JOB_CONTROLLER_LABELS = frozenset(
 SESSION_SCHEDULERS = frozenset({"default-scheduler", "gke.io/optimize-utilization-scheduler"})
 DEFAULT_SCHEDULER = "default-scheduler"
 KUBECTL_TIMEOUT_SECONDS = 60
+# kubectl's own request bound, under the process bound, so it fails cleanly.
+KUBECTL_REQUEST_TIMEOUT = "30s"
+DISPATCH_JOB_POLICY = "kube-agents-a2a-dispatcher-job"
 # A refusal by admission, as kubectl prints it: a webhook or an admission
 # policy denied the object. Anything else is a note, including a bare
 # "is forbidden", which is also how RBAC and a missing RuntimeClass read.
@@ -92,22 +106,50 @@ def _resources(spec: dict[str, Any]) -> list[Any]:
     return [c.get("resources") or {} for c in (spec.get("containers") or []) + (spec.get("initContainers") or [])]
 
 
-def job_pinned(template: dict[str, Any]) -> dict[str, Any]:
-    """The dispatcher Job policy's pinned fields of a Job's pod template."""
-    spec = template.get("spec") or {}
-    meta = template.get("metadata") or {}
+def job_placement_broken(spec: dict[str, Any]) -> list[str]:
+    """What a Job's pod spec breaks of the dispatcher Job policy's placement rule."""
+    broken = []
+    if any(not (tl.get("key") == "kubernetes.io/arch" and tl.get("effect") == "NoSchedule") for tl in spec.get("tolerations") or []):
+        broken.append("tolerations")
+    for field in ("nodeSelector", "affinity", "priorityClassName"):
+        if field in spec:
+            broken.append(field)
+    if "schedulerName" in spec and spec["schedulerName"] != DEFAULT_SCHEDULER:
+        broken.append("schedulerName")
+    return broken
+
+
+def _diff_paths(a: Any, b: Any, path: str = "") -> list[str]:
+    if isinstance(a, dict) and isinstance(b, dict):
+        out: list[str] = []
+        for k in sorted(set(a) | set(b)):
+            out += _diff_paths(a.get(k), b.get(k), f"{path}.{k}" if path else k) if (k in a and k in b) else [f"{path}.{k}" if path else k]
+        return out
+    if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+        out = []
+        for i, (x, y) in enumerate(zip(a, b)):
+            out += _diff_paths(x, y, f"{path}[{i}]")
+        return out
+    return [] if a == b else [path or "(root)"]
+
+
+def job_findings(job_template: dict[str, Any], defaulted: dict[str, Any]) -> dict[str, Any]:
+    """Where a dry-run Job's pod template parts from the defaulted template, as the Job policy reads them."""
+    spec, want = job_template.get("spec") or {}, defaulted.get("spec") or {}
+    meta, want_meta = job_template.get("metadata") or {}, defaulted.get("metadata") or {}
     labels = {k: v for k, v in (meta.get("labels") or {}).items() if k not in JOB_CONTROLLER_LABELS}
-    return {
-        "affinity": spec.get("affinity"),
-        "nodeSelector": spec.get("nodeSelector"),
-        "tolerations": spec.get("tolerations"),
-        "priorityClassName": spec.get("priorityClassName"),
-        "priority": spec.get("priority"),
-        "schedulerName": _scheduler(spec),
-        "resources": _resources(spec),
-        "annotations": meta.get("annotations") or {},
-        "labels": labels,
-    }
+    out: dict[str, Any] = {}
+    unequal = _diff_paths(want, spec)
+    if unequal:
+        out["podSpecNotEqual"] = unequal
+    placement = job_placement_broken(spec)
+    if placement:
+        out["placementRuleBroken"] = placement
+    if (meta.get("annotations") or {}) != (want_meta.get("annotations") or {}):
+        out["annotations"] = _diff_paths(want_meta.get("annotations") or {}, meta.get("annotations") or {}, "annotations")
+    if labels != (want_meta.get("labels") or {}):
+        out["labels"] = _diff_paths(want_meta.get("labels") or {}, labels, "labels")
+    return out
 
 
 def _session_toleration_allowed(t: dict[str, Any], gvisor: bool) -> bool:
@@ -139,6 +181,9 @@ def session_pinned(pod: dict[str, Any]) -> dict[str, Any]:
     broken += sorted(
         "toleration " + str(t.get("key", "")) for t in (spec.get("tolerations") or []) if not _session_toleration_allowed(t, gvisor)
     )
+    selector = spec.get("nodeSelector")
+    if selector is not None and not (gvisor and selector == {"sandbox.gke.io/runtime": "gvisor"}):
+        broken.append("nodeSelector " + ",".join(sorted(selector)))
     return {"placementRuleBroken": broken}
 
 
@@ -155,9 +200,20 @@ def _for_dry_run(obj: dict[str, Any], namespace: str) -> dict[str, Any]:
     return out
 
 
+def _pod_template(job: dict[str, Any]) -> dict[str, Any]:
+    """The Job's pod template as a PodTemplate, as the operator dry-runs it to default it."""
+    return {
+        "apiVersion": "v1",
+        "kind": "PodTemplate",
+        "metadata": {"generateName": "autopilot-dry-run-", "namespace": job["metadata"]["namespace"]},
+        "template": copy.deepcopy(job["spec"]["template"]),
+    }
+
+
 def dry_run(obj: dict[str, Any], context: str | None) -> tuple[dict[str, Any] | None, str]:
     """The object as the cluster's admission returned it, or None and kubectl's error."""
-    argv = ["kubectl"] + (["--context", context] if context else []) + ["create", "--dry-run=server", "-o", "json", "-f", "-"]
+    argv = (["kubectl"] + (["--context", context] if context else [])
+            + [f"--request-timeout={KUBECTL_REQUEST_TIMEOUT}", "create", "--dry-run=server", "-o", "json", "-f", "-"])
     try:
         done = subprocess.run(
             argv, input=json.dumps(obj), capture_output=True, text=True, timeout=KUBECTL_TIMEOUT_SECONDS
@@ -165,44 +221,85 @@ def dry_run(obj: dict[str, Any], context: str | None) -> tuple[dict[str, Any] | 
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, f"kubectl did not run: {exc}"
     if done.returncode != 0:
-        return None, (done.stderr.strip().splitlines() or [f"kubectl exited {done.returncode}"])[-1]
+        lines = [line for line in done.stderr.strip().splitlines() if line.strip()]
+        # The error line, not a warning before it; the whole text is classified.
+        errors = [line for line in lines if line.startswith(("Error", "error"))]
+        return None, (errors or lines or [f"kubectl exited {done.returncode}"])[-1] + ("\n" + "\n".join(lines) if len(lines) > 1 else "")
     try:
         return json.loads(done.stdout), ""
     except ValueError:
         return None, "kubectl printed no JSON"
 
 
-def check(label: str, obj: dict[str, Any], pinned, context: str | None, namespace: str) -> dict[str, Any]:
-    sent = _for_dry_run(obj, namespace)
+def _refused(error: str) -> bool:
+    return any(marker in error for marker in REFUSED_MARKERS)
+
+
+def _first_line(error: str) -> str:
+    return error.splitlines()[0] if error else error
+
+
+def check_job(label: str, job: dict[str, Any], context: str | None, namespaces: list[str]) -> dict[str, Any]:
+    notes = []
+    for namespace in namespaces:
+        sent = _for_dry_run(job, namespace)
+        got, error = dry_run(sent, context)
+        if got is None and DISPATCH_JOB_POLICY in error:
+            # The dispatcher policy denies any dispatch-marked Job here: no Job-mode params in this namespace.
+            notes.append(f"{namespace}: the dispatcher Job policy has no templates here")
+            continue
+        if got is None:
+            return {"object": label, "namespace": namespace, "result": "refused" if _refused(error) else "not-checked",
+                    "detail": _first_line(error), "notes": notes}
+        defaulted, error = dry_run(_pod_template(sent), context)
+        if defaulted is None:
+            return {"object": label, "namespace": namespace, "result": "not-checked",
+                    "detail": "the PodTemplate dry-run failed: " + _first_line(error), "notes": notes}
+        changed = job_findings(got["spec"]["template"], defaulted["template"])
+        return {"object": label, "namespace": namespace, "result": "mutated" if changed else "unchanged",
+                "changed": changed, "notes": notes}
+    return {"object": label, "result": "not-checked", "detail": "no namespace to dry-run in", "notes": notes}
+
+
+def check_pod(label: str, pod: dict[str, Any], context: str | None, namespace: str) -> dict[str, Any]:
+    sent = _for_dry_run(pod, namespace)
     got, error = dry_run(sent, context)
     if got is None:
-        refused = any(marker in error for marker in REFUSED_MARKERS)
-        return {"object": label, "result": "refused" if refused else "not-checked", "detail": error}
-    template = (lambda o: o["spec"]["template"]) if obj.get("kind") == "Job" else (lambda o: o)
-    before, after = pinned(template(sent)), pinned(template(got))
-    changed = {k: {"sent": before[k], "got": after[k]} for k in before if before[k] != after[k]}
-    return {"object": label, "result": "mutated" if changed else "unchanged", "changed": changed}
+        return {"object": label, "namespace": namespace, "result": "refused" if _refused(error) else "not-checked",
+                "detail": _first_line(error)}
+    after = session_pinned(got)["placementRuleBroken"]
+    return {"object": label, "namespace": namespace, "result": "mutated" if after else "unchanged",
+            "changed": {"placementRuleBroken": after} if after else {}}
 
 
-def objects() -> list[tuple[str, dict[str, Any], Any]]:
-    out: list[tuple[str, dict[str, Any], Any]] = [
-        ("dispatch Job", json.loads(DISPATCH_JOB_FIXTURE.read_text(encoding="utf-8")), job_pinned)
-    ]
+def run(context: str | None, namespace: str, profiles_namespace: str | None) -> list[dict[str, Any]]:
+    results = []
+    job_namespaces = [n for n in (profiles_namespace, namespace) if n]
+    try:
+        job = json.loads(DISPATCH_JOB_FIXTURE.read_text(encoding="utf-8"))
+        results.append(check_job("dispatch Job", job, context, job_namespaces))
+    except Exception as exc:  # an odd reply must not cost the other objects their check
+        results.append({"object": "dispatch Job", "result": "not-checked", "detail": f"{type(exc).__name__}: {exc}"})
     pods = json.loads(SESSION_PODS_FIXTURE.read_text(encoding="utf-8"))
     for i, pod in enumerate(pods if isinstance(pods, list) else [pods]):
-        name = (pod.get("metadata") or {}).get("name") or (pod.get("metadata") or {}).get("generateName") or str(i)
-        out.append((f"session pod {name}", pod, session_pinned))
-    return out
+        meta = pod.get("metadata") or {}
+        label = f"session pod {meta.get('name') or meta.get('generateName') or i}"
+        try:
+            results.append(check_pod(label, pod, context, namespace))
+        except Exception as exc:
+            results.append({"object": label, "result": "not-checked", "detail": f"{type(exc).__name__}: {exc}"})
+    return results
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--context", default=None, help="kubectl context (default: the current one)")
-    parser.add_argument("--namespace", default="default", help="an existing namespace to dry-run in")
+    parser.add_argument("--namespace", default="default", help="an existing namespace: the session pods', and the Job's fallback")
+    parser.add_argument("--profiles-namespace", default=None, help="the namespace dispatch Jobs run in, tried first for the Job")
     parser.add_argument("--out", default=None, help="write the results as JSON here")
     parser.add_argument("--strict", action="store_true", help="exit 1 on a finding")
     args = parser.parse_args(argv)
-    results = [check(label, obj, pinned, args.context, args.namespace) for label, obj, pinned in objects()]
+    results = run(args.context, args.namespace, args.profiles_namespace)
     findings = [r for r in results if r["result"] in ("mutated", "refused")]
     for r in results:
         if r["result"] == "mutated":
@@ -211,6 +308,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"AUTOPILOT DRY-RUN: {r['object']}: the cluster refused it: {r['detail']}")
         elif r["result"] == "not-checked":
             print(f"note: autopilot dry-run of {r['object']} not checked: {r['detail']}")
+        for note in r.get("notes") or []:
+            print(f"note: autopilot dry-run of {r['object']}: {note}; dry-run in {r.get('namespace', 'no namespace')} instead")
     print(f"autopilot dry-run: {len(results)} object(s), {len(findings)} finding(s)")
     if args.out:
         pathlib.Path(args.out).write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
