@@ -74,6 +74,13 @@ func notifyThreadID(platform, chatID, thread string) (string, bool) {
 	return "", false
 }
 
+// notifyThreadPlatform reports whether a thread delivery can name a thread
+// on platform: Slack and Google Chat, whose thread ids notifyThreadID reads.
+// Teams has no thread form here yet.
+func notifyThreadPlatform(platform string) bool {
+	return platform == lib.NotifyPlatformSlack || platform == lib.NotifyPlatformGchat
+}
+
 // notifyThreadStore is the NOTIFY_THREADS store, every operation inside ctx.
 func (g *Gateway) notifyThreadStore(ctx context.Context) scheduledStore {
 	return scheduledStore{g: g, ctx: ctx, bucket: lib.NotifyThreadsBucket}
@@ -83,6 +90,10 @@ func (g *Gateway) notifyThreadStore(ctx context.Context) scheduledStore {
 // on the record, in the background. A failed write is logged and costs only
 // a later thread delivery into it, which is refused.
 func (g *Gateway) recordNotifyThread(platform, chatID, landed string) {
+	if !notifyThreadPlatform(platform) {
+		// No thread delivery can name it, so there is nothing to record.
+		return
+	}
 	thread, ok := notifyThreadID(platform, chatID, landed)
 	if !ok {
 		g.log.Warn("notify thread not recorded: not a thread of the home channel", "platform", platform, "chatId", chatID, "thread", landed)
@@ -148,6 +159,9 @@ func (g *Gateway) threadDeliveryRefusal(ctx context.Context, source string, d li
 	if !slices.Contains(g.cfg.TriggerThreadSources, source) {
 		return lib.TriggerRefusedInvalid, fmt.Sprintf("trigger source %q may not name a thread delivery", source)
 	}
+	if !notifyThreadPlatform(d.Platform) {
+		return lib.TriggerRefusedInvalid, fmt.Sprintf("thread delivery is not supported on platform %q", d.Platform)
+	}
 	_, home := g.homeReporterFor(d.Platform)
 	if home == "" {
 		return lib.TriggerRefusedInvalid, fmt.Sprintf("a thread delivery needs a home channel on %q, and the install has none there", d.Platform)
@@ -165,7 +179,12 @@ func (g *Gateway) threadDeliveryRefusal(ctx context.Context, source string, d li
 		return lib.TriggerRefusedUnavailable, "the gateway's thread record could not be read"
 	}
 	if !known {
-		return lib.TriggerRefusedInvalid, "thread delivery thread is not one the gateway opened"
+		// Refused as worth a retry, not as final: the record of a thread
+		// the gateway just opened is written in the background after its
+		// post (recordNotifyThread), so a source that submits right after
+		// its alert can read before the write lands. A thread the gateway
+		// never opened is refused on every try all the same.
+		return lib.TriggerRefusedUnavailable, "thread delivery thread is not on the gateway's record (yet)"
 	}
 	return "", ""
 }

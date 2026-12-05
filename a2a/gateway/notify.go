@@ -976,9 +976,10 @@ func (n *Notifier) post(job notifyJob) {
 			first = message
 			if job.req.Conversation == "" && job.req.Update != "" && job.req.Thread == "" && thread != "" && n.threadRecorder != nil {
 				// A keyed home post too long for postHome opened its
-				// thread with this first chunk: on the record before the
-				// reply, as postHome's is, so a later chunk's failure
-				// can't leave a thread the caller was told of unrecorded.
+				// thread with this first chunk: its record write starts
+				// before the reply, as postHome's does, so a later chunk's
+				// failure can't leave a thread the caller was told of
+				// unrecorded. The write itself lands in the background.
 				n.threadRecorder(n.backend, job.home, thread)
 			}
 			n.reply(job, lib.NotifyReply{MessageID: first, ThreadID: thread})

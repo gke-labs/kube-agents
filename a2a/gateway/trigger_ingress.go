@@ -321,7 +321,7 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	// after the key's own run is answered: a retry of a run already started
 	// gets its task, whatever the home channel, the source list or the
 	// thread's record say now.
-	if s.Delivery.Mode == lib.ScheduleDeliveryThread {
+	if s.Delivery.Mode == lib.ScheduleDeliveryThread && rec.triggerRun(s.IdempotencyKey) == nil {
 		if reason, detail := g.threadDeliveryRefusal(ctx, source, s.Delivery); reason != "" {
 			return g.triggerRefused(s.Trigger.Name, reason, detail)
 		}

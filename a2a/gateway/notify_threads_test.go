@@ -79,25 +79,33 @@ func TestAThreadDeliveryIsRefusedUnlessEveryCheckHolds(t *testing.T) {
 		name string
 		tr   *triggerRig
 		body lib.TriggerSubmit
+		want string // the refusal's reason; invalid when empty
 	}{
-		{"a source the install does not trust for it", untrusted, threadSubmit(nil)},
-		{"an install with no home channel", noHome, threadSubmit(nil)},
-		{"another platform", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.Platform = lib.NotifyPlatformGchat })},
-		{"a chat that is not the home channel, though on the record", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.ChatID = otherChannelID })},
-		{"a thread qualified by another channel", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.ThreadID = otherChannelID + "/" + alertThreadTS })},
-		{"a thread the gateway never opened", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.ThreadID = unrecordedTS })},
+		{"a source the install does not trust for it", untrusted, threadSubmit(nil), ""},
+		{"an install with no home channel", noHome, threadSubmit(nil), ""},
+		{"another platform", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.Platform = lib.NotifyPlatformGchat }), ""},
+		{"a platform with no thread form (Teams)", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.Platform = lib.NotifyPlatformTeams }), ""},
+		{"a chat that is not the home channel, though on the record", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.ChatID = otherChannelID }), ""},
+		{"a thread qualified by another channel", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.ThreadID = otherChannelID + "/" + alertThreadTS }), ""},
+		// Worth a retry: a thread the gateway just opened may not be on
+		// the record yet.
+		{"a thread not on the gateway's record", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.ThreadID = unrecordedTS }), lib.TriggerRefusedUnavailable},
 		{"a thread named without the thread mode", trusted, func() lib.TriggerSubmit {
 			s := threadSubmit(nil)
 			s.Delivery.Mode = lib.ScheduleDeliveryChat
 			return s
-		}()},
-		{"an incident source outside the gateway's", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.IncidentSource = "kanban" })},
+		}(), ""},
+		{"an incident source outside the gateway's", trusted, threadSubmit(func(d *lib.ScheduleDelivery) { d.IncidentSource = "kanban" }), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := len(tc.tr.submissions())
 			reply := tc.tr.submit(t, "schedule", tc.body)
-			if reply.Refused == nil || reply.Refused.Reason != lib.TriggerRefusedInvalid || reply.TaskID != "" {
-				t.Fatalf("reply = %+v, want invalid", reply)
+			want := tc.want
+			if want == "" {
+				want = lib.TriggerRefusedInvalid
+			}
+			if reply.Refused == nil || reply.Refused.Reason != want || reply.TaskID != "" {
+				t.Fatalf("reply = %+v, want %s", reply, want)
 			}
 			time.Sleep(100 * time.Millisecond)
 			if n := len(tc.tr.submissions()); n != before {
@@ -152,6 +160,33 @@ func TestARetryOfAStartedThreadDeliveryGetsItsTask(t *testing.T) {
 	tr.g.cfg.TriggerThreadSources = nil
 	if retry := tr.submit(t, "schedule", s); retry.Refused != nil || retry.TaskID != first.TaskID {
 		t.Fatalf("retry from a source no longer trusted = %+v, want task %s", retry, first.TaskID)
+	}
+}
+
+// TestAPendingThreadDeliveryRetryIsPublishedAgain: a run recorded but not
+// marked published (its publish may have landed) is published again on a
+// retry of its key without the thread check, as its task may already run.
+func TestAPendingThreadDeliveryRetryIsPublishedAgain(t *testing.T) {
+	tr := startTriggerRig(t, func(c *Config) { c.TriggerThreadSources = []string{"schedule"} })
+	tr.g.setHomeReporters(&threadedReporter{})
+	recordAlertThread(t, tr.g, threadedHomeID, alertThreadTS)
+	s := threadSubmit(nil)
+	first := tr.submit(t, "schedule", s)
+	if first.Refused != nil || first.TaskID == "" {
+		t.Fatalf("first reply = %+v, want a task", first)
+	}
+	ctx := context.Background()
+	rec, err := tr.g.reg.Get(ctx, scheduleConversation)
+	if err != nil || rec == nil || len(rec.TriggerRuns) != 1 {
+		t.Fatalf("trigger record = %+v, %v", rec, err)
+	}
+	rec.TriggerRuns[0].Published = false
+	if err := tr.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	tr.g.cfg.TriggerThreadSources = nil
+	if retry := tr.submit(t, "schedule", s); retry.Refused != nil || retry.TaskID != first.TaskID {
+		t.Fatalf("pending run's retry = %+v, want task %s", retry, first.TaskID)
 	}
 }
 
