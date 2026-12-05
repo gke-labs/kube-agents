@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -30,7 +31,7 @@ func (f *fakeScheduleSource) get(name string) (scheduleView, bool) {
 	s, ok := f.schedules[name]
 	return s, ok
 }
-func (f *fakeScheduleSource) settled(name string, _ time.Time) bool { return !f.fresh[name] }
+func (f *fakeScheduleSource) settled(name, _ string, _ time.Time) bool { return !f.fresh[name] }
 
 // compliance is the built-in the trigger rig's goodScheduleSubmit names.
 func complianceSchedule() scheduleView {
@@ -307,6 +308,12 @@ func TestTheInformerScheduleSourceReadsTheNamespacesSchedules(t *testing.T) {
 	src.now = func() time.Time { return clock }
 	src.mu.Unlock()
 	waitFor(t, "the watch to sync", src.synced)
+	// The sync and event clocks are what this test reads, so every settled
+	// call below names a key whose first miss is long past.
+	const oldKey = "schedule/kubeagents-system/real/0"
+	src.mu.Lock()
+	src.misses[oldKey] = clock.Add(-time.Hour)
+	src.mu.Unlock()
 
 	got, ok := src.get("real")
 	if !ok || !got.Builtin || got.Profile != "fleet-audit" || got.Prompt != "Run." || !got.Suspend ||
@@ -327,10 +334,10 @@ func TestTheInformerScheduleSourceReadsTheNamespacesSchedules(t *testing.T) {
 	if _, ok := src.get("elsewhere"); ok {
 		t.Error("a schedule in another namespace was read")
 	}
-	if src.settled("real", clock) {
+	if src.settled("real", oldKey, clock) {
 		t.Error("settled at the sync itself; want only after the grace")
 	}
-	if !src.settled("real", clock.Add(scheduleCheckGrace)) || !src.settled("absent", clock.Add(scheduleCheckGrace)) {
+	if !src.settled("real", oldKey, clock.Add(scheduleCheckGrace)) || !src.settled("absent", oldKey, clock.Add(scheduleCheckGrace)) {
 		t.Error("not settled once the grace has passed since the sync")
 	}
 
@@ -360,7 +367,7 @@ func TestTheInformerScheduleSourceReadsTheNamespacesSchedules(t *testing.T) {
 		got, _, _ := unstructured.NestedString(obj.(*unstructured.Unstructured).Object, "status", "lastOutcome")
 		return got == "Succeeded"
 	})
-	if !src.settled("real", later) {
+	if !src.settled("real", oldKey, later) {
 		t.Error("a status write restarted the grace")
 	}
 	cur, err = res.Get(ctx, "real", metav1.GetOptions{})
@@ -378,7 +385,7 @@ func TestTheInformerScheduleSourceReadsTheNamespacesSchedules(t *testing.T) {
 			t.Fatal("the edit never reached the cache")
 		}
 		v, _ := src.get("real")
-		fresh := !src.settled("real", later)
+		fresh := !src.settled("real", oldKey, later)
 		if v.Prompt == "Run something else." {
 			if !fresh {
 				t.Fatal("get returned the edited view while settled still read the old one")
@@ -387,8 +394,53 @@ func TestTheInformerScheduleSourceReadsTheNamespacesSchedules(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if !src.settled("real", later.Add(scheduleCheckGrace)) {
+	if !src.settled("real", oldKey, later.Add(scheduleCheckGrace)) {
 		t.Error("not settled once the grace has passed since the edit")
+	}
+}
+
+// The operator can act on a change before this watch delivers it: a run-now
+// annotation on a schedule this watch last saw change long ago, or a new
+// schedule. No event of this watch dates that change, so a refused key's own
+// first miss starts a grace too: the key is unavailable until the grace has
+// passed since then, and the operator's retries with it run the slot once the
+// watch catches up. Past twice the grace a key is forgotten, and a key past
+// the bound is never recorded, so it stays unavailable.
+func TestAKeysFirstMissStartsItsOwnGrace(t *testing.T) {
+	clock := time.Now()
+	src := &informerScheduleSource{now: time.Now, events: map[string]time.Time{}, views: map[string]string{},
+		misses: map[string]time.Time{}, syncedAt: clock.Add(-time.Hour)}
+	src.events["quiet"] = clock.Add(-time.Hour)
+	const key = "run-now/kubeagents-system/quiet/tok"
+	if src.settled("quiet", key, clock) {
+		t.Fatal("a key's first miss read as settled: the watch's lag would be answered invalid")
+	}
+	if src.settled("quiet", key, clock.Add(scheduleCheckGrace-time.Second)) {
+		t.Error("settled within the grace of the key's first miss")
+	}
+	if !src.settled("quiet", key, clock.Add(scheduleCheckGrace)) {
+		t.Error("not settled once the grace has passed since the key's first miss")
+	}
+	// Another key forgets one past twice the grace.
+	if src.settled("quiet", "other", clock.Add(2*scheduleCheckGrace+time.Second)) {
+		t.Error("a new key's first miss read as settled")
+	}
+	if _, kept := src.misses[key]; kept {
+		t.Error("a key past twice the grace was kept")
+	}
+	// At the bound a new key isn't recorded, and stays unavailable.
+	full := &informerScheduleSource{now: time.Now, events: map[string]time.Time{}, views: map[string]string{},
+		misses: map[string]time.Time{}, syncedAt: clock.Add(-time.Hour)}
+	for i := 0; i < scheduleMissesMax; i++ {
+		full.misses[fmt.Sprintf("k%d", i)] = clock
+	}
+	for _, at := range []time.Time{clock, clock.Add(scheduleCheckGrace)} {
+		if full.settled("quiet", "past-the-bound", at) {
+			t.Errorf("a key past the bound read as settled at %v", at.Sub(clock))
+		}
+	}
+	if len(full.misses) != scheduleMissesMax {
+		t.Errorf("misses = %d, want the bound %d", len(full.misses), scheduleMissesMax)
 	}
 }
 

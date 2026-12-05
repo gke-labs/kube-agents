@@ -94,10 +94,15 @@ type scheduleSource interface {
 	// get is the named schedule in the install's namespace, if the cache
 	// holds it.
 	get(name string) (scheduleView, bool)
-	// settled says the cache's view of name has held since before
-	// now-scheduleCheckGrace, the watch's first sync included: a miss or a
-	// mismatch then is the schedule's, not the watch's lag.
-	settled(name string, now time.Time) bool
+	// settled says a miss or a mismatch for the submission keyed key, of
+	// schedule name, is the schedule's and not the watch's lag: the cache's
+	// view of name has held since before now-scheduleCheckGrace, the
+	// watch's first sync included, and so has key's first miss. The second
+	// clock covers a change the operator acted on before this watch
+	// delivered it, which no event of this watch dates: the operator
+	// retries unavailable with the same key, so its first miss here starts
+	// the grace that change gets.
+	settled(name, key string, now time.Time) bool
 }
 
 // scheduleCheck answers a schedule submission against the source: "" when
@@ -111,7 +116,7 @@ func scheduleCheck(src scheduleSource, s lib.TriggerSubmit, now time.Time) (reas
 	}
 	name := s.Schedule.Name
 	lag := func(detail string) (string, string) {
-		if src.settled(name, now) {
+		if src.settled(name, s.IdempotencyKey, now) {
 			return lib.TriggerRefusedInvalid, detail
 		}
 		return lib.TriggerRefusedUnavailable, detail + " (the gateway's view of it may not be current yet)"
@@ -226,7 +231,14 @@ type informerScheduleSource struct {
 	syncedAt time.Time
 	events   map[string]time.Time // the last change to each name's view
 	views    map[string]string    // each name's view as last stamped
+	misses   map[string]time.Time // each refused key's first miss
 }
+
+// scheduleMissesMax bounds the misses the source remembers. Only the
+// operator submits, a slot or a run-now at a time, so the bound is far above
+// what it keeps in flight; a key past it is never recorded, so it stays
+// unavailable, and the operator skips its slot at the slot's deadline.
+const scheduleMissesMax = 4096
 
 // newInformerScheduleSource watches namespace's AgentSchedules with client
 // until ctx ends. A watch the Role doesn't allow never syncs, so every
@@ -235,7 +247,7 @@ type informerScheduleSource struct {
 func newInformerScheduleSource(ctx context.Context, client dynamic.Interface, namespace string, logf func(msg string, args ...any)) *informerScheduleSource {
 	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, namespace, nil)
 	inf := factory.ForResource(agentScheduleGVR).Informer()
-	src := &informerScheduleSource{informer: inf, now: time.Now, events: map[string]time.Time{}, views: map[string]string{}}
+	src := &informerScheduleSource{informer: inf, now: time.Now, events: map[string]time.Time{}, views: map[string]string{}, misses: map[string]time.Time{}}
 	// The stamp is taken in the transform, which runs before the store
 	// holds the object, so get never returns a view that settled reads as
 	// older than it is (an event handler runs after the store write). Only
@@ -268,7 +280,10 @@ func newInformerScheduleSource(ctx context.Context, client dynamic.Interface, na
 		},
 	})
 	_ = inf.SetWatchErrorHandler(func(_ *cache.Reflector, err error) {
-		logf("AgentSchedule watch failed; schedule submissions are answered unavailable until it lists", "err", err)
+		// Before the first list, every schedule submission is answered
+		// unavailable; after it, the check keeps reading the cache's last
+		// view until the watch lists again.
+		logf("AgentSchedule watch failed; until it lists again, schedule submissions are answered unavailable before the first list and checked against the last list after it", "err", err)
 	})
 	go inf.Run(ctx.Done())
 	go func() {
@@ -287,12 +302,30 @@ func (s *informerScheduleSource) synced() bool {
 	return !s.syncedAt.IsZero()
 }
 
-func (s *informerScheduleSource) settled(name string, now time.Time) bool {
+func (s *informerScheduleSource) settled(name, key string, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	first, seen := s.misses[key]
+	if !seen {
+		// A key past twice the grace has had its invalid answer, which
+		// the operator doesn't retry, so it is forgotten.
+		for k, t := range s.misses {
+			if now.Sub(t) > 2*scheduleCheckGrace {
+				delete(s.misses, k)
+			}
+		}
+		if len(s.misses) >= scheduleMissesMax {
+			return false
+		}
+		s.misses[key] = now
+		first = now
+	}
 	last := s.syncedAt
 	if t := s.events[name]; t.After(last) {
 		last = t
+	}
+	if first.After(last) {
+		last = first
 	}
 	return !last.IsZero() && now.Sub(last) >= scheduleCheckGrace
 }
