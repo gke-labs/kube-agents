@@ -11,6 +11,8 @@ They also hold the log rule in the relay's body step
 (CredentialProxyHandler._api_relay_body): a profile caller's Logging filter
 gets the clause that leaves out the container logs of the profile namespace
 and of the platform namespace, and a filter that can't take it is refused.
+That step also refuses the read, with a scope rule, when the broker can't
+read the scope file.
 The route table still refuses the profile role on the relay; a test here
 widens it for its own server.
 """
@@ -752,6 +754,47 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
                     ],
                     messages,
                 )
+
+    def test_a_logging_read_is_refused_in_the_body_step_when_the_scope_file_can_not_be_read(self):
+        # The body step asks the scope file for the clause of the excluded
+        # clusters before the profile check runs, so the refusal is its own:
+        # the answer and the line `scope refusal` (_refuse_excluded_cluster).
+        self.widen()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        missing = os.path.join(folder.name, "scope.json")
+        exclusions = scope_exclude.Exclusions(path=lambda: missing, holds=scope_exclude.Holds(path=lambda: ""))
+        CredentialProxyHandler.exclusions = exclusions
+        with self.assertRaises(scope_exclude.ExcludedCluster) as body_step:
+            exclusions.log_exclusion_clause()
+        rule = scope_exclude.RULE_EXCLUDE_UNREADABLE
+        self.assertEqual(rule, body_step.exception.rule)
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            answer = self.logging_read()
+        # The message of the body step's read. The profile check refuses the
+        # same file with another message, so this is not its answer.
+        self.assert_refused(answer, rule, str(body_step.exception))
+        messages = [record.getMessage() for record in logs.records]
+        # The audit record of the refusal is on the warning line. Without the
+        # line, the read leaves `started` and no verdict.
+        refusals = [record for record in logs.records if record.getMessage().startswith("scope refusal ")]
+        self.assertEqual(1, len(refusals), messages)
+        self.assertEqual(logging.WARNING, refusals[0].levelno)
+        self.assertIn(f" rule={rule} ", refusals[0].getMessage())
+        audit = getattr(refusals[0], credential_proxy.AUDIT_EXTRA_KEY, {})
+        self.assertEqual(credential_proxy.AUDIT_STATUS_BLOCKED, audit.get("status"), audit)
+        self.assertEqual(rule, audit.get("rule"), audit)
+        self.assertEqual(credential_proxy.API_RELAY_AUDIT_TOOL, audit.get("tool"), audit)
+        # One verdict: the profile check, which reads the same file, adds no second one.
+        self.assertEqual(
+            [credential_proxy.AUDIT_STATUS_STARTED, credential_proxy.AUDIT_STATUS_BLOCKED],
+            [
+                getattr(record, credential_proxy.AUDIT_EXTRA_KEY)["status"]
+                for record in logs.records
+                if hasattr(record, credential_proxy.AUDIT_EXTRA_KEY)
+            ],
+            messages,
+        )
 
     def test_an_exec_pod_holds_a_profile_caller_the_same_way(self):
         # The exec tier serves the relay too (credential_proxy.exec_pod_serves).

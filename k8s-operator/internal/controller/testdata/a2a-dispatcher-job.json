@@ -261,6 +261,10 @@
                 "value": "true"
               },
               {
+                "name": "KUBEAGENTS_SCOPE_DECLARED",
+                "value": "profile-task"
+              },
+              {
                 "name": "A2A_PROFILE_TIER",
                 "value": "unattended"
               },

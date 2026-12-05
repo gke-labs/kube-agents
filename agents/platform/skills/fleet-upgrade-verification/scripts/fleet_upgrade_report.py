@@ -692,7 +692,7 @@ def get_target_projects(cli_projects: list[str] | None = None, listing_errors: l
     if cli_projects:
         # Refused before anything is read: a scoped sandbox without the flags
         # must not describe a project the worker named.
-        if declared_scope.args_missing:
+        if declared_scope.bare_override_refused():
             if listing_errors is not None:
                 listing_errors.append(declared_scope.empty_error())
             return []
@@ -703,7 +703,7 @@ def get_target_projects(cli_projects: list[str] | None = None, listing_errors: l
             # main prints is the right answer, and this remedy would name a
             # scope the install does not have.
             if listing_errors is not None and declared_scope.declared:
-                listing_errors.append(fleet_scope_args.EMPTY_PROJECT_OVERRIDE_ERROR)
+                listing_errors.append(fleet_scope_args.empty_project_override_error())
             return []
         for raw in (p.strip() for p in cli_projects if p.strip()):
             project = _normalise_project_id(raw, listing_errors)
