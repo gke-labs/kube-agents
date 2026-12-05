@@ -5,7 +5,7 @@ sidebar:
   order: 11
 ---
 
-This pilot starts in safe practice mode where nothing merges unattended, and the Slack Autonomy dial pauses new auto-merge grants without redeploying ([details](#pausing-or-turning-it-off-permanently)).
+This pilot starts in safe practice mode where nothing merges unattended, and the Slack Autonomy dial pauses new auto-merge grants without redeploying ([details](#pausing-or-turning-it-off-permanently)). If your install does not use Slack, see [Without Slack](#without-slack).
 
 ## 1. Upgrade and enable practice mode
 
@@ -123,6 +123,20 @@ Omit `KUBEAGENTS_AUTOMERGE_MAX_RISK` if you only want to pilot recipe-based `no-
 Every current install routes Slack through the A2A gateway (the former `spec.mode: next` path; `spec.mode` is deprecated). Confirm your Slack app manifest enables `features.app_home.home_tab_enabled: true`, subscribes to `app_home_opened`, and has interactivity turned on ([Slack app setup](/kube-agents/install/slack-app/#for-the-a2a-gateway)). If `allowedUsers` is empty, the Home tab also requires the `users:read` scope.
 
 Apps migrated from the older Hermes Slack listener must drop `features.slash_commands` and add the Home tab settings ([Moving an app made for the Hermes listener](/kube-agents/install/slack-app/#moving-an-app-made-for-the-hermes-listener)). On Slack, the **Autonomy dial** panel appears above the Home channel panel ([The Slack Home tab](/kube-agents/concepts/chatops/#the-slack-home-tab)).
+
+### Without Slack
+
+Installs that use the Web Console or another chat interface without Slack can control the same three autonomy levels through `platformAgent.deployment.env` (or `spec.deployment.env` on a standalone `PlatformAgent` CR):
+
+| Autonomy level | Environment settings                                                                                                                                                                                            | Behavior                                                                                                                                                                              |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Explain**    | `KUBEAGENTS_WRITE_MODE=none`                                                                                                                                                                                    | Broker opens no pull requests (audit issues and reads still work). Any misspelt value fails closed to `none` ([details](/kube-agents/reference/security-and-iam/#explain-only-mode)). |
+| **Propose**    | Default (`KUBEAGENTS_WRITE_MODE` unset or `propose`), plus optional `KUBEAGENTS_AUTOMERGE=practice` and `KUBEAGENTS_POST_MERGE_CHECK=report`                                                                    | Broker opens pull requests for human review. Practice mode adds `kube-agents:would-auto-merge` labels without allowing unattended merges.                                             |
+| **Auto-merge** | Leave `KUBEAGENTS_DIAL` off (`off` or unset), set `KUBEAGENTS_AUTOMERGE=on` (plus optional `KUBEAGENTS_AUTOMERGE_MAX_RISK` and `KUBEAGENTS_POST_MERGE_CHECK=report`), and commit `.kube-agents/automation.yaml` | With `KUBEAGENTS_DIAL` off, there is no dial ceiling; qualifying pull requests receive the auto-merge signal for your merge pipeline.                                                 |
+
+Do **not** set `KUBEAGENTS_DIAL=on` — and do **not** enable the `platformAgent.deployment.autonomyPilot` Helm preset, which sets `KUBEAGENTS_DIAL=on` — on an install without Slack. When `KUBEAGENTS_DIAL=on`, `session-kv` reports the stored default level (**Propose fixes**) to the credential broker, and only the Slack Home tab can raise the dial to **Auto-merge proven fixes** — keeping the install capped at **Propose** even when `KUBEAGENTS_AUTOMERGE=on`.
+
+Changing levels without Slack requires editing `platformAgent.deployment.env` and running an upgrade, which rolls the Pods; there is no one-click instant pause like the Slack dial. To stop unattended merges or all pull requests, set `KUBEAGENTS_AUTOMERGE=off` or `KUBEAGENTS_WRITE_MODE=none` and apply the upgrade, or pause your repository's merge workflow for an immediate halt.
 
 ### Dial restart behavior
 
