@@ -54,9 +54,10 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # the sandbox must not have. Those packages are in the agent image because the
 # agent's shell tools call them, and the shell is what moved here: a skill that
 # pipes kubectl through jq works in the agent container today and has to keep
-# working. bsdextrautils is the one addition rather than a copy — `column`
+# working. bsdextrautils is an addition rather than a copy — `column`
 # appears 24 times across the shipped skills and is in neither image, because
-# trixie split it out of util-linux.
+# trixie split it out of util-linux. dnsutils is here alone: the agent image
+# dropped it, since the shell that might run dig or nslookup is this one.
 #
 # Left behind on purpose: apt-transport-https and gnupg exist in the agent
 # image only to add Google's apt repository in the credential-proxy stage, and
