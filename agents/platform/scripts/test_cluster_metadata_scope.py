@@ -650,30 +650,6 @@ class ListingScopeTest(unittest.TestCase):
         with self.assertRaises(ExcludedCluster):
             self.listing(["gcloud", "compute", "instances", "list", "--filter=(a"], self.exclusions(EXCLUDED))
 
-    def test_an_excluded_clusters_node_disk_or_group_is_not_described(self):
-        for argv in (
-            ["gcloud", "compute", "instances", "describe", self.NODE, "--zone", "us-central1-a"],
-            ["gcloud", "compute", "disks", "describe", f"projects/{PROJECT}/zones/us-central1-a/disks/{self.NODE}"],
-            ["gcloud", "compute", "instance-groups", "managed", "describe", "gk3-scratch-pool-1-362a4fd7-grp", "--zone=us-central1-a"],
-        ):
-            with self.subTest(argv=argv):
-                with self.assertRaises(ExcludedCluster) as caught:
-                    check_cluster_reads(argv, self.exclusions(EXCLUDED))
-                self.assertEqual(caught.exception.rule, RULE_EXCLUDED_CLUSTER)
-                self.assertIn("not described", str(caught.exception))
-                check_cluster_reads(argv, self.exclusions())
-        check_cluster_reads(["gcloud", "compute", "instances", "describe", self.OTHER_NODE], self.exclusions(EXCLUDED))
-
-    def test_a_describe_by_id_is_refused_while_anything_is_excluded(self):
-        argv = ["gcloud", "compute", "instances", "describe", "4518279911203456789"]
-        with self.assertRaises(ExcludedCluster):
-            check_cluster_reads(argv, self.exclusions(EXCLUDED))
-        check_cluster_reads(argv, self.exclusions())
-
-    def test_an_unwalkable_describe_is_refused_while_anything_is_excluded(self):
-        argv = ["gcloud", "compute", "disks", "describe", self.OTHER_NODE, "--no-such-flag"]
-        with self.assertRaises(ExcludedCluster):
-            check_cluster_reads(argv, self.exclusions(EXCLUDED))
 
 
 class NamespaceLogClauseTest(unittest.TestCase):

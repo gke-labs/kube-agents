@@ -4373,8 +4373,7 @@ class A3AnExcludedClustersNodesAreLeftOutOfComputeAndAssetReads(unittest.TestCas
     names, a disk listing also drops a disk attached to such a node, a
     snapshot listing drops snapshots of such a disk, a sole-tenant node
     listing drops a host of one, and the asset search drops the cluster's own
-    resources (the gate admits only the Cluster asset type today). A describe of one
-    of them is refused, as the serial port read is.
+    resources (the gate admits only the Cluster asset type today).
     """
 
     EXCLUDED = {"projectId": "proj-a", "location": "us-central1", "clusterName": "scratch"}
@@ -4452,30 +4451,6 @@ class A3AnExcludedClustersNodesAreLeftOutOfComputeAndAssetReads(unittest.TestCas
         ):
             with self.subTest(kept=name):
                 self.assertFalse(self._dropped(argv, name), argv)
-
-    def test_A3_a_describe_of_an_excluded_clusters_node_disk_or_group_is_refused(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            exclusions = self._exclusions(directory)
-            for words, name in (
-                (("instances", "describe"), self.NODE),
-                (("disks", "describe"), f"{self.ZONE}/disks/{self.NODE}"),
-                (("instance-groups", "managed", "describe"), self.GROUP),
-            ):
-                with self.subTest(words=words):
-                    with self.assertRaises(h.scope_exclude.ExcludedCluster):
-                        h.cluster_metadata_scope.check_cluster_reads(
-                            ["gcloud", "compute", *words, name, "--zone=us-central1-a"], exclusions,
-                        )
-            # A numeric id names no node the broker can check, so it is refused
-            # while anything is excluded.
-            with self.assertRaises(h.scope_exclude.ExcludedCluster):
-                h.cluster_metadata_scope.check_cluster_reads(
-                    ["gcloud", "compute", "instances", "describe", "4518279911203456789", "--zone=us-central1-a"],
-                    exclusions,
-                )
-            h.cluster_metadata_scope.check_cluster_reads(
-                ["gcloud", "compute", "instances", "describe", self.OTHER_NODE, "--zone=us-central1-a"], exclusions,
-            )
 
 
 class A2EffectiveAuthorityIsAnIntersection(unittest.TestCase):
