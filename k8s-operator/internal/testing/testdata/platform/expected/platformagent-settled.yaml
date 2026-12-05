@@ -5250,6 +5250,10 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/part-of: a2a-next
+              kubeagents.x-k8s.io/a2a-component: tasks-raise
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: a2a-next
               kubeagents.x-k8s.io/a2a-component: bus-migration
         - podSelector:
             matchLabels:
@@ -6763,7 +6767,7 @@ metadata:
     app.kubernetes.io/name: platform-agent
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: provision
-  name: platformagent-a2a-provision-647b909e
+  name: platformagent-a2a-provision-3888a5e0
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -7212,12 +7216,16 @@ spec:
               >&2\n  echo \"  (the replay share of that reserve is sized for 10 bridge
               workers: the operator renders the bridge, at the\" >&2\n  echo \"  A2A_BRIDGE_CONCURRENCY
               in its own environment, or 10 when that is unset, 2 when it is not a count).\"
-              >&2\n  echo \"Provisioning does not change this limit on an existing stream,
-              and it could not be\" >&2\n  echo \"edited anyway: nats-server refuses a
-              max_consumers change on a stream that exists,\" >&2\n  echo \"  \\\"stream
-              configuration update can not change MaxConsumers\\\"\" >&2\n  echo \"and
-              the bus this operator renders is pinned to nats:2.10, where that refusal
-              holds.\" >&2\n  fits=$(( (live_consumers - 80) / 3 ))\n  workers_fit=$((
+              >&2\n  echo \"Provisioning does not change this limit on an existing stream.
+              nats-server before 2.12\" >&2\n  echo \"refuses a max_consumers change on
+              a stream that exists,\" >&2\n  echo \"  \\\"stream configuration update
+              can not change MaxConsumers\\\"\" >&2\n  echo \"and the bus this operator
+              renders by default runs nats:2.10, where that refusal holds.\" >&2\n  echo
+              \"Once every bus server runs nats-server 2.12 or later, the bus is at rest
+              and no bus\" >&2\n  echo \"  migration is under way, the operator raises
+              TASKS to 110 in place instead, with the\" >&2\n  echo \"  one-shot Job platformagent-a2a-tasks-raise-110,
+              and runs this Job again once it has.\" >&2\n  echo \"On an older bus, the
+              ways out are these.\" >&2\n  fits=$(( (live_consumers - 80) / 3 ))\n  workers_fit=$((
               (live_consumers - 30 - 20) / 6 ))\n  if [ \"${fits}\" -ge 1 ]; then\n    echo
               \"So either lower spec.harness.tuning.maxSessions to at most ${fits} - the
               most a\" >&2\n    echo \"  stream holding ${live_consumers} consumers has

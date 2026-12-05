@@ -126,16 +126,20 @@ const (
 	// the cap unwritten before the next attempt, the status.usage cadence.
 	sessionCapPrunedReprobe = usageStatusReprobeInterval
 
-	// sessionCapRemedy is what lifts the fit: a wider TASKS. A live stream's
-	// max_consumers can't change in place. On a one-server bus, moving to
-	// busReplicas: 3 restores TASKS at the larger of its width and the
-	// rendered one, history kept (gke-labs/kube-agents#6462); on any bus a
-	// reshape (a2aBusReshapeAnnotation) recreates it at the rendered width.
-	sessionCapRemedy = "the cap stays fitted until TASKS is widened: on a one-server bus, setting " +
-		"spec.harness.tuning.busReplicas to 3 widens it and keeps its history; on any bus, a new value on the " +
-		"PlatformAgent's " + a2aBusReshapeAnnotation + " annotation recreates it at the rendered width, keeping its messages"
+	// sessionCapRemedy is what lifts the fit: a wider TASKS. Once every bus
+	// server runs nats-server 2.12 or later, the bus is at rest and no bus
+	// migration is under way, the operator raises TASKS in place
+	// (platformagent_a2a_tasks_raise_job.go, #8095). Before 2.12 a live
+	// stream's max_consumers can't change in place: on a one-server bus,
+	// moving to busReplicas: 3 restores TASKS at the larger of its width and
+	// the rendered one, history kept (gke-labs/kube-agents#6462); on any bus
+	// a reshape (a2aBusReshapeAnnotation) recreates it at the rendered width.
+	sessionCapRemedy = "the cap stays fitted until TASKS is widened: once every bus server runs nats-server 2.12 or later, " +
+		"the bus is at rest and no bus migration is under way, the operator raises it in place with a one-shot Job; " +
+		"on an older bus, setting spec.harness.tuning.busReplicas to 3 on a one-server bus widens it and keeps its history, and on any bus " +
+		"a new value on the PlatformAgent's " + a2aBusReshapeAnnotation + " annotation recreates it at the rendered width, keeping its messages"
 	sessionCapNarrowMessage = "the TASKS stream has room for fewer sessions than spec.harness.tuning.maxSessions on the session route, " +
-		"and a stream's max_consumers cannot change once it exists, so the session cap is fitted to it (status.effectiveSessionCap); " +
+		"so the session cap is fitted to it (status.effectiveSessionCap); " +
 		sessionCapRemedy
 	sessionCapNoRoomMessage = "the TASKS stream has no room for one session's consumers on the session route, " +
 		"so plain conversations go to platform (status.effectiveSessionCap is 0); " + sessionCapRemedy

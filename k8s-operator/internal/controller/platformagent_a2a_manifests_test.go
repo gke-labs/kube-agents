@@ -1156,6 +1156,7 @@ func TestBuildA2ANATSNetworkPolicy(t *testing.T) {
 		{"app": "test-agent-credential-proxy", "kubeagents.x-k8s.io/component": "credential-proxy"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "provision"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "kv-compact"},
+		{labelPartOf: a2aPartOf, a2aComponentLabel: "tasks-raise"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "bus-migration"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "seed"},
 	}
@@ -1968,6 +1969,7 @@ func TestEveryA2AContainerHasAHardenedSecurityContext(t *testing.T) {
 		{"nats", "buildA2ANATSStatefulSet", sts.Spec.Template.Spec},
 		{"provision", "buildA2AProvisionJob", job.Spec.Template.Spec},
 		{"kv-compact", "buildA2ASessionStateCompactJob", buildA2ASessionStateCompactJob(agent, time.Time{}).Spec.Template.Spec},
+		{"tasks-raise", "buildA2ATasksRaiseJob", buildA2ATasksRaiseJob(agent, 200).Spec.Template.Spec},
 		{"gateway", "buildA2AGatewayDeployment", dep.Spec.Template.Spec},
 		{"callout", "buildA2ACalloutDeployment", callout.Spec.Template.Spec},
 		{"verifier", "buildA2AVerifierDeployment", verifier.Spec.Template.Spec},
@@ -2086,6 +2088,10 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 		// nothing, so traversable is enough.
 		{render: "kv-compact", builder: "buildA2ASessionStateCompactJob", container: a2aKVCompactContainerName,
 			spec:         buildA2ASessionStateCompactJob(agent, time.Time{}).Spec.Template.Spec,
+			imageWorkDir: "/", traversable: true},
+		// The TASKS raise runs on the same image and writes nothing either.
+		{render: "tasks-raise", builder: "buildA2ATasksRaiseJob", container: a2aTasksRaiseContainerName,
+			spec:         buildA2ATasksRaiseJob(agent, 200).Spec.Template.Spec,
 			imageWorkDir: "/", traversable: true},
 		// distroless static nonroot -- WORKDIR /home/nonroot, drwx------
 		// owned by 65532, and the pod runs as 1000. Latent rather than broken

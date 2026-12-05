@@ -1177,33 +1177,9 @@ func busServers(sts *appsv1.StatefulSet) int32 {
 	return *sts.Spec.Replicas
 }
 
-// busSettled reads the bus StatefulSet and reports whether it is at rest: the
-// controller has seen its spec, every replica is updated and ready on one
-// revision, and it runs the server count the CR resolves to (not
-// mid-conversion). Only a StatefulSet this CR controls counts.
+// busSettled is busStatefulSetSettled through the reconciler's reader.
 func (p *BusStreamPoller) busSettled(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (*appsv1.StatefulSet, bool, error) {
-	sts := &appsv1.StatefulSet{}
-	if err := p.r.a2aReader().Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aNATSName(agent)}, sts); err != nil {
-		return nil, false, client.IgnoreNotFound(err)
-	}
-	if owner := metav1.GetControllerOf(sts); owner == nil || owner.UID != agent.UID {
-		return nil, false, nil
-	}
-	replicas := busServers(sts)
-	// The count the CR records for the running bus, when it records one. A
-	// CRD that predates status.busReplicas prunes it, and a2aNATSReplicas
-	// would then answer its default for a new bus, not the running one; the
-	// StatefulSet is the count then.
-	want := replicas
-	if recorded := agent.Status.BusReplicas; recorded == 1 || recorded == 3 {
-		want = recorded
-	}
-	return sts, sts.Status.ObservedGeneration >= sts.Generation &&
-		replicas == want &&
-		sts.Status.Replicas == replicas &&
-		sts.Status.ReadyReplicas == replicas &&
-		sts.Status.UpdatedReplicas == replicas &&
-		sts.Status.CurrentRevision == sts.Status.UpdateRevision, nil
+	return p.r.busStatefulSetSettled(ctx, agent)
 }
 
 // scrapeServers reads each bus server's exporter. The pods are read by the

@@ -71,8 +71,10 @@ type StreamPolicy struct {
 	// MaxConsumers is the max_consumers the render creates the stream with
 	// (the provision script's --max-consumers); zero is a stream the script
 	// leaves at the server's default, on which Check does not compare it.
-	// JetStream never changes a stream's max_consumers after it is created,
-	// so a restore is the one moment a stream can take a new one. The
+	// Before nats-server 2.12 JetStream never changes a stream's
+	// max_consumers after it is created, so a restore is the one moment a
+	// stream can take a new one (from 2.12 the operator also raises TASKS in
+	// place, controller.reconcileA2ATasksRaise). The
 	// forward restore raises a narrower snapshot to it and keeps a wider
 	// one (widenedMaxConsumers); the way back keeps the snapshot's own. An
 	// older restore pod ignores the field and keeps the snapshot's own,

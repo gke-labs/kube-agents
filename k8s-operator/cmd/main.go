@@ -50,6 +50,7 @@ import (
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/controller"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/kvcompact"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/memlimit"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/tasksraise"
 	agentwebhook "github.com/gke-labs/kube-agents/k8s-operator/internal/webhook"
 	"k8s.io/apimachinery/pkg/api/meta"
 	// +kubebuilder:scaffold:imports
@@ -104,6 +105,13 @@ func main() {
 			// The session-state compact's Job (#7600), on the same binary.
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			code := kvcompact.Main(ctx, os.Args[2:], os.Stdout, os.Stderr)
+			stop()
+			os.Exit(code)
+		case "tasks-raise":
+			// The one-shot TASKS max_consumers raise's Job (#8095), on the
+			// same binary.
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			code := tasksraise.Main(ctx, os.Args[2:], os.Stdout, os.Stderr)
 			stop()
 			os.Exit(code)
 		}

@@ -262,6 +262,10 @@ const (
 // (kvCompactIdentity), and so its inbox prefix (_INBOX.kv-compact).
 const a2aKVCompactUser = "kv-compact"
 
+// a2aTasksRaiseUser is the one-shot TASKS max_consumers raise's bus principal
+// (tasksRaiseIdentity), and so its inbox prefix (_INBOX.tasks-raise).
+const a2aTasksRaiseUser = "tasks-raise"
+
 // The two principal names A5 split `worker` into. They are spelled once here
 // because each is used three times over — the identity's user field, the inbox
 // prefix its own grants carry, and (for the agent) the value the operator
@@ -997,6 +1001,51 @@ func kvCompactIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"_INBOX.kv-compact.>",
 		},
 		subscribe: []string{"_INBOX.kv-compact.>"},
+	}
+}
+
+// tasksRaiseIdentity is the principal of the one-shot Job that raises TASKS's
+// max_consumers in place (platformagent_a2a_tasks_raise_job.go, #8095). It
+// is in the identity map only while that Job is wanted: TASKS reads narrower
+// than this PlatformAgent renders, and the raise gate (tasksRaiseGate) is
+// open - every bus server on nats-server 2.12 or later, the bus at rest, no
+// bus migration in flight. At any other time no entry carries these grants,
+// so there is no standing grant to update a stream.
+//
+// Its own principal rather than a verb on provision: provision creates every
+// stream and can change none of them (no UPDATE, DELETE or PURGE anywhere),
+// which is what keeps a provision run from altering what it made. Provision's
+// grants are unchanged by this principal.
+//
+// The grants are what the raise (internal/tasksraise, the operator binary's
+// tasks-raise) asks, measured against the rendered config on an embedded
+// server (TestTasksRaiseRaisesTasksOnARealServer): read TASKS's config
+// (STREAM.INFO) and send it back with max_consumers changed (STREAM.UPDATE),
+// then read it again to check nothing else moved. Replies come to its own
+// inbox.
+//
+// The residue: the update is a request body, so a holder of the token could
+// send TASKS any config the server accepts (retention, limits, subjects), not
+// only a wider max_consumers. That is why the grant exists only for the
+// Job's lifetime, the token is projected only into the Job's pod, and the
+// Job reads the config back and fails unless max_consumers is the only
+// change. Nothing on any other stream, no consumer, no topic, no
+// account-level request.
+//
+// Spelled as literals, as provision's are, so the conformance reader
+// (tests/conformance) reads the list exactly.
+func tasksRaiseIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
+	return a2aIdentity{
+		user:           a2aTasksRaiseUser,
+		account:        a2aAccountControl,
+		comment:        "the one-shot TASKS max_consumers raise: reads and updates TASKS's config; nothing on any other stream",
+		auth:           a2aAuthCallout,
+		serviceAccount: a2aServiceAccountName(ns, a2aTasksRaiseServiceAccountName(agent)),
+		publish: []string{
+			"$JS.API.STREAM.INFO.TASKS",
+			"$JS.API.STREAM.UPDATE.TASKS",
+		},
+		subscribe: []string{"_INBOX.tasks-raise.>"},
 	}
 }
 

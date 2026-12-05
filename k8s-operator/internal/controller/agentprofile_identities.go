@@ -168,21 +168,22 @@ type agentProfileTierIdentity struct {
 // identity to all of them.
 func reservedProfileServiceAccounts(agent *agentv1alpha1.PlatformAgent) map[string]string {
 	return map[string]string{
-		"default":                             "the namespace's default ServiceAccount, which every pod naming none runs as",
-		agentServiceAccountName(agent):        "the credential broker's ServiceAccount, which carries the cloud binding",
-		gatewayServiceAccountName(agent):      "the platform agent gateway's own ServiceAccount",
-		a2aSessionServiceAccountName(agent):   "the gateway's session pods' ServiceAccount",
-		a2aProvisionServiceAccountName(agent): "the bus provisioner's ServiceAccount",
-		a2aKVCompactServiceAccountName(agent): "the session-state compact Job's ServiceAccount, which carries its bus principal",
-		a2aGatewayName(agent):                 "the A2A gateway's ServiceAccount",
-		a2aVerifierName(agent):                "the capability verifier's ServiceAccount",
-		a2aCalloutName(agent):                 "the auth callout's ServiceAccount",
-		shellSandboxServiceAccountName(agent): "the shell sandbox's ServiceAccount",
-		a2aMCPServiceAccountName(agent):       "the A2A MCP server's ServiceAccount, the broker's mcp caller",
-		a2aCuratorName(agent):                 "the OKF memory curator's ServiceAccount",
-		scopePublisherName(agent):             "the scope publisher's ServiceAccount, the broker's scope caller",
-		a2aDispatcherName(agent):              "the profile dispatcher's ServiceAccount, which carries its bus principal and Jobs RBAC",
-		teamsInboundName(agent):               "the Teams inbound receiver's ServiceAccount, the broker's teams-inbound caller",
+		"default":                              "the namespace's default ServiceAccount, which every pod naming none runs as",
+		agentServiceAccountName(agent):         "the credential broker's ServiceAccount, which carries the cloud binding",
+		gatewayServiceAccountName(agent):       "the platform agent gateway's own ServiceAccount",
+		a2aSessionServiceAccountName(agent):    "the gateway's session pods' ServiceAccount",
+		a2aProvisionServiceAccountName(agent):  "the bus provisioner's ServiceAccount",
+		a2aKVCompactServiceAccountName(agent):  "the session-state compact Job's ServiceAccount, which carries its bus principal",
+		a2aTasksRaiseServiceAccountName(agent): "the TASKS raise Job's ServiceAccount, which carries its bus principal while the raise is wanted",
+		a2aGatewayName(agent):                  "the A2A gateway's ServiceAccount",
+		a2aVerifierName(agent):                 "the capability verifier's ServiceAccount",
+		a2aCalloutName(agent):                  "the auth callout's ServiceAccount",
+		shellSandboxServiceAccountName(agent):  "the shell sandbox's ServiceAccount",
+		a2aMCPServiceAccountName(agent):        "the A2A MCP server's ServiceAccount, the broker's mcp caller",
+		a2aCuratorName(agent):                  "the OKF memory curator's ServiceAccount",
+		scopePublisherName(agent):              "the scope publisher's ServiceAccount, the broker's scope caller",
+		a2aDispatcherName(agent):               "the profile dispatcher's ServiceAccount, which carries its bus principal and Jobs RBAC",
+		teamsInboundName(agent):                "the Teams inbound receiver's ServiceAccount, the broker's teams-inbound caller",
 	}
 }
 

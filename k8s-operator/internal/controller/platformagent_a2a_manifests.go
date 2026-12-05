@@ -3998,6 +3998,15 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 						labelPartOf:       a2aPartOf,
 						a2aComponentLabel: a2aKVCompactComponent,
 					}}},
+					// The TASKS raise Job's pod, the tasks-raise principal,
+					// only while the raise is wanted
+					// (platformagent_a2a_tasks_raise_job.go). A peer that
+					// selects no pod admits nothing, so it is here either
+					// way.
+					{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
+						labelPartOf:       a2aPartOf,
+						a2aComponentLabel: a2aTasksRaiseComponent,
+					}}},
 					// The bus migration's Jobs and pods
 					// (platformagent_a2a_bus_migration.go). Reaching the port
 					// grants nothing: each authenticates as its run's
@@ -4725,10 +4734,14 @@ fi
   echo "TASKS holds max_consumers=${live_consumers} but this PlatformAgent needs ${required_consumers}:" >&2
   echo "  ` + sessionsIs + `, each session ` + perSessionWhat + `," >&2
 ` + warmNote + `  echo "  plus ` + reserve + ` reserved for the standing durables, the web rail and tasks/get replays." >&2
-` + bridgeNote + `  echo "Provisioning does not change this limit on an existing stream, and it could not be" >&2
-  echo "edited anyway: nats-server refuses a max_consumers change on a stream that exists," >&2
+` + bridgeNote + `  echo "Provisioning does not change this limit on an existing stream. nats-server before 2.12" >&2
+  echo "refuses a max_consumers change on a stream that exists," >&2
   echo "  \"stream configuration update can not change MaxConsumers\"" >&2
-  echo "and the bus this operator renders is pinned to nats:2.10, where that refusal holds." >&2
+  echo "and the bus this operator renders by default runs nats:2.10, where that refusal holds." >&2
+  echo "Once every bus server runs nats-server 2.12 or later, the bus is at rest and no bus" >&2
+  echo "  migration is under way, the operator raises TASKS to ` + strconv.Itoa(a2aTasksMaxConsumers(agent)) + ` in place instead, with the" >&2
+  echo "  one-shot Job ` + a2aTasksRaiseJobName(agent, a2aTasksMaxConsumers(agent)) + `, and runs this Job again once it has." >&2
+  echo "On an older bus, the ways out are these." >&2
 ` + fitsInRefusal + workersFit + `  if [ "${fits}" -ge 1 ]; then
     echo "So either lower spec.harness.tuning.maxSessions to at most ${fits} - the most a" >&2
     echo "  stream holding ${live_consumers} consumers has room for, with ` + reserve + ` of them reserved and" >&2
@@ -7044,8 +7057,8 @@ func a2aProvisionRefusalStatus(agent *agentv1alpha1.PlatformAgent) string {
 		}
 	}
 	return fmt.Sprintf(
-		" That reason means the script exited 2, the refusal a re-run reaches again: a TASKS stream holding fewer consumers than %s. max_consumers cannot be widened in place — nats-server refuses that edit on a stream that exists — so %s and let provisioning recreate it at %d, which discards the task history it is holding. The pod log has what the stream actually holds, and therefore %s. %s Deleting the stream does not — nothing re-reads the bus until the Job runs again. Delete the Job to re-run it now, or leave it and the 24h TTL will; then, once TASKS is back, the operator restarts the clients that held a durable consumer on it, provided it saw the stream missing on three five-minute polls in a row; after a quicker fix (inside 15 minutes), restart them yourself: kubectl rollout restart deployment/%s -n %s, and the agent workload %s-gateway with it where a Hermes bridge sidecar runs. Deleting a stream deletes its consumers and neither client re-creates one, so without a restart there is a gateway accepting delegations and spawning session pods while relaying no events, and a CR reading Ready over it. A gateway restarted before the stream is back waits for it and for its durable, which provisioning creates with the stream, and binds once both exist; a bridge restarted early can restart in a loop until the stream is back, so restart its workload after the stream is back.",
-		need, ways, a2aTasksMaxConsumers(agent), fits, finish,
+		" That reason means the script exited 2, the refusal a re-run reaches again: a TASKS stream holding fewer consumers than %s. On a bus whose every server runs nats-server 2.12 or later, the operator raises TASKS to %d in place once the bus is at rest, with the one-shot Job %s, and then runs this Job again; nothing below is needed there. Before 2.12, max_consumers cannot be widened in place — the server refuses that edit on a stream that exists — so %s and let provisioning recreate it at %d, which discards the task history it is holding. The pod log has what the stream actually holds, and therefore %s. %s Deleting the stream does not — nothing re-reads the bus until the Job runs again. Delete the Job to re-run it now, or leave it and the 24h TTL will; then, once TASKS is back, the operator restarts the clients that held a durable consumer on it, provided it saw the stream missing on three five-minute polls in a row; after a quicker fix (inside 15 minutes), restart them yourself: kubectl rollout restart deployment/%s -n %s, and the agent workload %s-gateway with it where a Hermes bridge sidecar runs. Deleting a stream deletes its consumers and neither client re-creates one, so without a restart there is a gateway accepting delegations and spawning session pods while relaying no events, and a CR reading Ready over it. A gateway restarted before the stream is back waits for it and for its durable, which provisioning creates with the stream, and binds once both exist; a bridge restarted early can restart in a loop until the stream is back, so restart its workload after the stream is back.",
+		need, a2aTasksMaxConsumers(agent), a2aTasksRaiseJobName(agent, a2aTasksMaxConsumers(agent)), ways, a2aTasksMaxConsumers(agent), fits, finish,
 		a2aGatewayName(agent), agent.Namespace, agent.Name)
 }
 
@@ -8333,6 +8346,11 @@ type a2aProvisionState struct {
 	// an earlier run holds this one back. Zero when the bus isn't
 	// provisioned.
 	kvCompactRequeue time.Duration
+	// tasksRaiseWant is the max_consumers the TASKS raise sets this pass,
+	// or 0 when it is not wanted (tasksRaiseWanted). tasksRaiseRequeue is how soon the raise wants a
+	// pass (reconcileA2ATasksRaise); zero for no need.
+	tasksRaiseWant    int
+	tasksRaiseRequeue time.Duration
 	// busPodRequeue is how long until a bus pod stuck on an old revision is
 	// due for replacement (replaceStuckA2ANATSPod); zero when none waits.
 	busPodRequeue time.Duration
@@ -8639,7 +8657,11 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	if err := r.applyA2AProfileNames(ctx, agent, gateProfiles, gateErr); err != nil {
 		return state, err
 	}
-	authMaps, authMapVersion, err := buildA2AAuthMapConfigMapsHeld(agent, profiles, dispatchable, draining)
+	// Whether this pass raises TASKS in place (#8095): only then does the
+	// map carry the raise's principal, and the Job is reconciled below once
+	// the callouts serve it.
+	state.tasksRaiseWant, _ = r.tasksRaiseWanted(ctx, agent)
+	authMaps, authMapVersion, err := buildA2AAuthMapConfigMapsRaising(agent, profiles, dispatchable, draining, state.tasksRaiseWant > 0)
 	if err != nil {
 		return state, fmt.Errorf("failed to render the A2A identity map: %w", err)
 	}
@@ -9070,12 +9092,17 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 				// log still says what happened either way.
 				//
 				// No way out it names is a stream edit, because
-				// max_consumers is the one limit nats-server will not
-				// change on a stream that exists — an update carrying
-				// a different MaxConsumers comes back "stream
-				// configuration update can not change MaxConsumers",
-				// and the bus this operator renders is pinned to
-				// nats:2.10, where that holds. What is left is
+				// before nats-server 2.12 max_consumers is the one
+				// limit the server will not change on a stream that
+				// exists — an update carrying a different
+				// MaxConsumers comes back "stream configuration
+				// update can not change MaxConsumers", and the bus
+				// this operator renders by default runs nats:2.10,
+				// where that holds. On a bus whose every server runs
+				// 2.12 or later the operator raises TASKS in place
+				// itself (platformagent_a2a_tasks_raise_job.go, #8095)
+				// and re-runs this Job; the script's note says so.
+				// What is left on an older bus is
 				// lowering maxSessions until the budget fits the
 				// stream — or, where the CR declares a bridge sidecar
 				// with more workers than the bridge's default, its
@@ -9172,6 +9199,13 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	if a2aKVCompactWanted(agent, state.done) {
 		state.kvCompactRequeue = r.reconcileA2ASessionStateCompact(ctx, agent, a2aKVCompactClock())
 	}
+
+	// The TASKS raise (platformagent_a2a_tasks_raise_job.go): its Job once
+	// every callout serves the map with its principal, or the Job and its
+	// ServiceAccount cleared away once it is not wanted. Best effort: it
+	// returns no error.
+	served := state.calloutMap != nil && state.calloutMap.reason == a2aIdentityMapServing
+	state.tasksRaiseRequeue = r.reconcileA2ATasksRaise(ctx, agent, state.tasksRaiseWant, served)
 
 	// Identity before workload: the gateway pod must not start before the
 	// ServiceAccount its pod spec names exists.

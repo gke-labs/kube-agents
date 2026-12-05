@@ -188,10 +188,16 @@ func a2aKVCompactPodSpec(agent *agentv1alpha1.PlatformAgent) corev1.PodSpec {
 // keeps what fits and ends in a digest of the whole name, so it stays one
 // name per agent per hour.
 func a2aKVCompactJobName(agent *agentv1alpha1.PlatformAgent, now time.Time) string {
-	suffix := a2aKVCompactJobNameInfix + now.UTC().Format(a2aKVCompactHourLayout)
-	prefix := agent.Name
+	return a2aFitJobName(agent.Name, a2aKVCompactJobNameInfix+now.UTC().Format(a2aKVCompactHourLayout))
+}
+
+// a2aFitJobName is name+suffix fitted to a DNS-1123 label: a name too long to
+// fit keeps what fits and ends in a digest of the whole name, so two agents
+// whose names share the kept prefix don't share a Job name.
+func a2aFitJobName(name, suffix string) string {
+	prefix := name
 	if limit := validation.DNS1123LabelMaxLength - len(suffix); len(prefix) > limit {
-		sum := sha256.Sum256([]byte(agent.Name))
+		sum := sha256.Sum256([]byte(name))
 		digest := hex.EncodeToString(sum[:])[:a2aKVCompactNameHashLength]
 		prefix = strings.TrimRight(prefix[:limit-len(digest)-1], "-") + "-" + digest
 	}

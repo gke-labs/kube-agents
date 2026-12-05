@@ -266,6 +266,14 @@ func renderA2AAuthMapDraining(agent *agentv1alpha1.PlatformAgent, profiles []age
 // renderA2AAuthMapHeld is renderA2AAuthMapDraining with the dispatcher's
 // grant built from dispatchable alone.
 func renderA2AAuthMapHeld(agent *agentv1alpha1.PlatformAgent, profiles, dispatchable []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile) (a2aAuthMapDocument, error) {
+	return renderA2AAuthMapRaising(agent, profiles, dispatchable, draining, false)
+}
+
+// renderA2AAuthMapRaising is renderA2AAuthMapHeld with the TASKS raise's
+// principal (tasksRaiseIdentity) in the map when raise is set: the pass
+// found the raise wanted (tasksRaiseWanted). Every other entry is the same
+// either way.
+func renderA2AAuthMapRaising(agent *agentv1alpha1.PlatformAgent, profiles, dispatchable []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile, raise bool) (a2aAuthMapDocument, error) {
 	identities := make([]a2aAuthMapIdentity, 0)
 	ids := mappedIdentities(agent)
 	if busMigrationFreezeActive(agent) {
@@ -323,6 +331,19 @@ func renderA2AAuthMapHeld(agent *agentv1alpha1.PlatformAgent, profiles, dispatch
 			}
 		}
 		id := curatorIdentity(agent, agent.Namespace)
+		identities = append(identities, a2aAuthMapIdentity{
+			ServiceAccount: id.serviceAccount,
+			User:           id.user,
+			Account:        id.account,
+			Grants:         a2aAuthMapGrants{Publish: id.publish, Subscribe: id.subscribe},
+		})
+	}
+	// The TASKS raise's principal, only while its Job is wanted, and never
+	// under a bus migration's freeze, which admits only the migration's own
+	// principals (tasksRaiseWanted refuses a pass with a run in flight as
+	// well).
+	if raise && !busMigrationFreezeActive(agent) {
+		id := tasksRaiseIdentity(agent, agent.Namespace)
 		identities = append(identities, a2aAuthMapIdentity{
 			ServiceAccount: id.serviceAccount,
 			User:           id.user,
@@ -442,7 +463,13 @@ func buildA2AAuthMapConfigMaps(agent *agentv1alpha1.PlatformAgent, profiles []ag
 // has loaded (a2aDispatchableProfiles), while every bound profile keeps its
 // own identities.
 func buildA2AAuthMapConfigMapsHeld(agent *agentv1alpha1.PlatformAgent, profiles, dispatchable []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile) ([]*corev1.ConfigMap, string, error) {
-	doc, err := renderA2AAuthMapHeld(agent, profiles, dispatchable, draining)
+	return buildA2AAuthMapConfigMapsRaising(agent, profiles, dispatchable, draining, false)
+}
+
+// buildA2AAuthMapConfigMapsRaising is buildA2AAuthMapConfigMapsHeld with the
+// TASKS raise's principal when raise is set (renderA2AAuthMapRaising).
+func buildA2AAuthMapConfigMapsRaising(agent *agentv1alpha1.PlatformAgent, profiles, dispatchable []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile, raise bool) ([]*corev1.ConfigMap, string, error) {
+	doc, err := renderA2AAuthMapRaising(agent, profiles, dispatchable, draining, raise)
 	if err != nil {
 		return nil, "", err
 	}
