@@ -36,7 +36,22 @@ func startCluster(t *testing.T, base string) (*server.Server, *server.Server, *s
 	s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), "nats://127.0.0.1:0")
 	s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), fmt.Sprintf("nats://%s", s0.ClusterAddr()))
 	s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), fmt.Sprintf("nats://%s", s0.ClusterAddr()), fmt.Sprintf("nats://%s", s1.ClusterAddr()))
+	waitMetaCluster(t, s0, s1, s2)
 	return s0, s1, s2
+}
+
+func waitMetaCluster(t *testing.T, ss ...*server.Server) {
+	t.Helper()
+	expires := time.Now().Add(10 * time.Second)
+	for time.Now().Before(expires) {
+		for _, s := range ss {
+			if s.JetStreamIsLeader() && len(s.JetStreamClusterPeers()) == len(ss) {
+				return
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d meta peers", len(ss))
 }
 
 func shutdown(ss ...*server.Server) {
