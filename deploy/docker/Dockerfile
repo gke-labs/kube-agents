@@ -2699,6 +2699,16 @@ COPY --chown=hermes:hermes a2a/persona/platform/skills/ /opt/a2a-template/skills
 
 COPY --chown=hermes:hermes agents/platform/cron/ /opt/platform-template/cron/
 COPY --chown=hermes:hermes agents/platform/governance/ /opt/platform-template/governance/
+# A prompt of the roster may hold a placeholder where its SOP's line count and
+# checks-section line range go (agents/platform/cron/README.md, "Hard-coded
+# line numbers in prompts"). Write the numbers from the SOPs copied above, so
+# the prompt states the geography of the SOP that this image ships. The script
+# exits non-zero, and the build stops, if a placeholder would stay.
+COPY scripts/generate_sop_geography.py /tmp/generate_sop_geography.py
+RUN /opt/hermes/.venv/bin/python3 /tmp/generate_sop_geography.py --fill \
+        --roster /opt/platform-template/cron/jobs.json \
+        --sop-dir /opt/platform-template/governance && \
+    rm /tmp/generate_sop_geography.py
 # The specialist's Hindsight connection file. Profile-scoped: a kanban worker
 # runs with HERMES_HOME pointed at profiles/platform, and the plugin resolves
 # $HERMES_HOME/hindsight/config.json, so the default profile's copy is not

@@ -17,7 +17,9 @@ Run:
 
 from __future__ import annotations
 
+import contextlib
 import difflib
+import io
 import re
 import sys
 import tempfile
@@ -69,6 +71,11 @@ ROSTER = """{
   ]
 }
 """
+
+# The same roster with a placeholder in place of each pin of `sample-audit`.
+HELD_ROSTER = ROSTER.replace("all 999 lines of it", "all {sop-line-count} lines of it").replace(
+    "section 2, lines 1-2", "section 2, lines {section-line-range}"
+)
 
 
 class RewriteTest(unittest.TestCase):
@@ -256,6 +263,96 @@ class RewriteTest(unittest.TestCase):
         self.assertIn("are section 2, lines 8-13", gen.rewrite_roster(roster, self.sop_dir))
 
 
+class PlaceholderTest(unittest.TestCase):
+    """A prompt may hold a placeholder for each pin; only ``--fill`` writes the numbers."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.sop_dir = Path(self.tmp.name)
+        (self.sop_dir / SOP_NAME).write_text(SOP, encoding="utf-8")
+
+    def main(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = gen.main(list(argv))
+        return code, out.getvalue()
+
+    def test_the_rewrite_leaves_placeholders_as_they_are(self):
+        self.assertEqual(HELD_ROSTER, gen.rewrite_roster(HELD_ROSTER, self.sop_dir))
+
+    def test_the_fill_writes_what_the_rewrite_writes_over_numbers(self):
+        filled = gen.rewrite_roster(HELD_ROSTER, self.sop_dir, fill=True)
+        self.assertEqual(gen.rewrite_roster(ROSTER, self.sop_dir), filled)
+        self.assertIn(f"all {SOP_LINES} lines of it", filled)
+        self.assertIn("are section 2, lines 8-13", filled)
+
+    def test_the_fill_does_not_read_a_pin_that_is_a_number(self):
+        # The image build fills; it does not correct. A stale number stays for
+        # `--check` to report, and an SOP that is not there is not an error.
+        self.assertEqual(ROSTER, gen.rewrite_roster(ROSTER, self.sop_dir / "absent", fill=True))
+
+    def test_one_number_and_one_placeholder_is_refused(self):
+        half = [
+            ROSTER.replace("all 999 lines of it", "all {sop-line-count} lines of it"),
+            ROSTER.replace("section 2, lines 1-2", "section 2, lines {section-line-range}"),
+        ]
+        for roster in half:
+            for fill in (False, True):
+                with self.subTest(roster=roster[70:130], fill=fill):
+                    with self.assertRaisesRegex(ValueError, "one pin as a number"):
+                        gen.rewrite_roster(roster, self.sop_dir, fill=fill)
+
+    def test_a_placeholder_that_the_fill_does_not_reach_is_refused(self):
+        # A placeholder in a sentence of another shape, or in another field,
+        # would reach the agent as text. Both modes refuse it, so `--check`
+        # fails before an image build does.
+        cases = [
+            HELD_ROSTER.replace("and do what it says", "and read {sop-line-count} lines"),
+            HELD_ROSTER.replace('"skills": []', '"skills": ["{section-line-range}"]'),
+        ]
+        for roster in cases:
+            self.assertNotEqual(HELD_ROSTER, roster)
+            for fill in (False, True):
+                with self.subTest(fill=fill):
+                    with self.assertRaisesRegex(ValueError, r"1 placeholder\(s\) are in a place"):
+                        gen.rewrite_roster(roster, self.sop_dir, fill=fill)
+
+    def test_a_placeholder_prompt_is_measured_without_the_fill(self):
+        (self.sop_dir / SOP_NAME).unlink()
+        with self.assertRaisesRegex(ValueError, "which is not in"):
+            gen.rewrite_roster(HELD_ROSTER, self.sop_dir)
+
+    def test_fill_rewrites_the_roster_it_is_given(self):
+        roster = self.sop_dir / "jobs.json"
+        roster.write_text(HELD_ROSTER, encoding="utf-8")
+        code, out = self.main("--fill", "--roster", str(roster), "--sop-dir", str(self.sop_dir))
+        self.assertEqual(0, code, out)
+        self.assertIn("filled", out)
+        self.assertEqual(gen.rewrite_roster(ROSTER, self.sop_dir), roster.read_text(encoding="utf-8"))
+
+    def test_fill_exits_1_and_writes_nothing_when_a_placeholder_would_stay(self):
+        text = HELD_ROSTER.replace("and do what it says", "and read {sop-line-count} lines")
+        roster = self.sop_dir / "jobs.json"
+        roster.write_text(text, encoding="utf-8")
+        code, out = self.main("--fill", "--roster", str(roster), "--sop-dir", str(self.sop_dir))
+        self.assertEqual(1, code, out)
+        self.assertIn("placeholder(s) are in a place", out)
+        self.assertEqual(text, roster.read_text(encoding="utf-8"))
+
+    def test_check_does_not_report_a_placeholder_as_stale(self):
+        roster = self.sop_dir / "jobs.json"
+        roster.write_text(HELD_ROSTER, encoding="utf-8")
+        code, out = self.main("--check", "--roster", str(roster), "--sop-dir", str(self.sop_dir))
+        self.assertEqual(0, code, out)
+        self.assertEqual(HELD_ROSTER, roster.read_text(encoding="utf-8"))
+
+    def test_check_and_fill_do_not_go_together(self):
+        with self.assertRaises(SystemExit) as stopped, contextlib.redirect_stderr(io.StringIO()):
+            gen.main(["--check", "--fill"])
+        self.assertEqual(2, stopped.exception.code)
+
+
 class CommittedTreeTest(unittest.TestCase):
     def test_the_committed_roster_is_current(self):
         """An SOP edit without `make docs-generate` fails here, not at 06:20."""
@@ -270,6 +367,12 @@ class CommittedTreeTest(unittest.TestCase):
             ref = gen.SOP_REF_RE.search(line)
             self.assertIsNotNone(ref, line)
             self.assertTrue((gen.SOP_DIR / ref.group(1)).is_file(), ref.group(1))
+
+    def test_the_fill_of_the_committed_roster_states_each_pin_as_a_number(self):
+        """What the image build ships: no prompt gives the agent a placeholder."""
+        filled = gen.rewrite_roster(gen.ROSTER.read_text(encoding="utf-8"), fill=True)
+        self.assertIsNone(gen.PLACEHOLDER_RE.search(filled))
+        self.assertEqual([], gen.stale_prompts(filled, gen.rewrite_roster(filled)))
 
 
 if __name__ == "__main__":
