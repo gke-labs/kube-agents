@@ -3952,6 +3952,57 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
             with self.subTest(name):
                 self.assertIsNotNone(refused)
 
+    def test_A3_the_vcs_dispatch_asks_the_project_gate_before_any_snapshot(self) -> None:
+        # Driven through the handler's own dispatch, so a dispatch that stops
+        # asking the gate (for role-selected verbs or any other) is red: the
+        # shell's snapshot of a project repository never reaches the broker's
+        # snapshot, the curator's does only while a planner is named, and a
+        # repository that is not a project one is served as before.
+        cp = h.credential_proxy
+
+        class Forge:
+            name, hosts, scheme = "github", ("github.com",), "https"
+
+        ran: list = []
+
+        class Vcs(types.SimpleNamespace):
+            def __getattr__(self, name):
+                return lambda payload: {}
+
+        vcs = Vcs(
+            registry=types.SimpleNamespace(resolve=lambda named: (Forge(), named.rsplit("github.com/", 1)[-1])),
+            snapshot_source=lambda named: (named, None),
+            snapshot=lambda payload: ran.append(payload["repository"]) or {"role": "x"},
+        )
+
+        def snapshot(role: str, repo: str, planner: str = self.PLANNER) -> int:
+            body = json.dumps({"repository": f"https://github.com/{repo}"}).encode()
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal = cp.Principal(workload="w", uid="u", role=role, pod="p", pod_uid="u")
+            handler.vcs, handler.planner_profile = vcs, planner
+            handler.headers = email.message.Message()
+            handler.headers["Content-Length"] = str(len(body))
+            handler.rfile = io.BytesIO(body)
+            handler.max_request_bytes = 1 << 20
+            handler._session_slot = lambda role: contextlib.nullcontext()
+            handler._request_slot = lambda klass=None: contextlib.nullcontext()
+            handler._repository_is_permitted = lambda repository, forge: True
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            handler._dispatch_vcs_post("snapshot")
+            return replies[0][0] if replies else 0
+
+        with mock.patch.object(cp, "_project_repository_cache", None), \
+                mock.patch("gitops_workspace.get_project_repo_keys", return_value=["github:github.com/acme/plans"]):
+            self.assertEqual(403, snapshot(cp.CALLER_ROLE_SHELL, "acme/plans"))
+            self.assertEqual(403, snapshot(cp.CALLER_ROLE_CURATOR, "acme/plans", planner=""))
+            self.assertEqual([], ran, "a refused snapshot reached the broker's snapshot")
+            snapshot(cp.CALLER_ROLE_CURATOR, "acme/plans")
+            self.assertEqual(["https://github.com/acme/plans"], ran, "the curator's snapshot must still be served")
+            ran.clear()
+            snapshot(cp.CALLER_ROLE_SHELL, "acme/infra")
+            self.assertEqual(["https://github.com/acme/infra"], ran, "a repository that is not a project one is served")
+
     def test_A3_a_project_repository_is_never_a_managed_one(self) -> None:
         # Every write gate asks repository_is_managed; a repository that
         # `project_repos` lists is never one, whatever else lists it, and its

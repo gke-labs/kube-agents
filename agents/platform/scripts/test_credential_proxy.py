@@ -26604,8 +26604,10 @@ class ProjectRepositoryTest(unittest.TestCase):
                     if want == credential_proxy.TOOL_STATUS_BLOCKED:
                         status, payload = handler.replies[0]
                         self.assertEqual(HTTPStatus.FORBIDDEN, status)
-                        self.assertEqual("PROJECT_REPOSITORY", payload["code"])
-                        self.assertTrue(payload["rule"].startswith("project-repo."))
+                        # The unregistered repository's answer: no rule, no "project".
+                        self.assertEqual("REPOSITORY_NOT_MANAGED", payload["code"])
+                        self.assertNotIn("rule", payload)
+                        self.assertNotIn("project", json.dumps(payload).lower())
                     else:
                         self.assertEqual([], handler.replies)
             # A repository that is not a project one is left to the managed list.
@@ -26613,14 +26615,14 @@ class ProjectRepositoryTest(unittest.TestCase):
             self.assertIsNone(handler._project_repository_answer("snapshot", profile, "acme/gitops", None))
             self.assertEqual([], handler.replies)
 
-    def test_the_vcs_gate_answers_an_unreadable_project_list_as_a_fault(self):
+    def test_an_unreadable_project_list_is_left_to_the_later_gates(self):
+        # As before project repositories existed: the managed list's own gate
+        # answers a gated verb, and a role-selected snapshot clones with none.
         handler = self._handler(credential_proxy.CALLER_ROLE_CURATOR)
         with mock.patch("gitops_workspace.get_project_repo_keys", side_effect=RuntimeError("kubectl exited 1")), \
                 self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-            self.assertEqual(credential_proxy.TOOL_STATUS_ERROR, handler._project_repository_answer("snapshot", handler.principal.role, "acme/plans", None))
-        status, payload = handler.replies[0]
-        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
-        self.assertEqual("REPOSITORY_LISTS_UNAVAILABLE", payload["code"])
+            self.assertIsNone(handler._project_repository_answer("snapshot", handler.principal.role, "acme/plans", None))
+        self.assertEqual([], handler.replies)
 
 
 if __name__ == "__main__":

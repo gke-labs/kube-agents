@@ -19252,23 +19252,26 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         return TOOL_STATUS_SUCCESS
 
     def _project_repository_answer(self, verb: str, role: Any, repository: str, forge: Any) -> str | None:
-        """None when ``repository`` is not a project repository; PROJECT_ADMITTED
-        when it is and project_read_refusal admits the caller; else the tool
-        status of the refusal or fault this has already answered.
+        """None when ``repository`` is not a project repository, or when the
+        lists cannot be read; PROJECT_ADMITTED when it is one and
+        project_read_refusal admits the caller; else TOOL_STATUS_BLOCKED,
+        having answered the refusal.
 
-        A project repository skips the managed list (it is never on it): the
-        curator's snapshot reaches it only through here.
+        An unreadable list is left to the paths after this one, as before
+        project repositories existed: a gated verb answers the managed list's
+        503, and a role-selected snapshot clones with no credential, which
+        reads nothing a project's read-only credential would add.
+
+        A refused caller gets the answer an unregistered repository gets, so
+        the refusal does not say which names are project repositories; the
+        rule is logged.
         """
         try:
             if not repository_is_project(repository, forge):
                 return None
-        except Exception as exc:  # noqa: BLE001 - unreadable lists are a fault, not a pass
-            LOGGER.warning("vcs %s: the repository lists could not be read type=%s", verb, type(exc).__name__)
-            self._json(
-                HTTPStatus.SERVICE_UNAVAILABLE,
-                {"error": "the repository lists could not be read", "code": "REPOSITORY_LISTS_UNAVAILABLE"},
-            )
-            return TOOL_STATUS_ERROR
+        except Exception as exc:  # noqa: BLE001 - the later gates answer an unreadable list
+            LOGGER.warning("vcs %s: the project repository list could not be read type=%s", verb, type(exc).__name__)
+            return None
         principal = self.principal
         task = getattr(principal, "task", None) if role == CALLER_ROLE_PROFILE else None
         profile = getattr(task, "profile", None) if task is not None else None
@@ -19278,7 +19281,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         LOGGER.info("vcs %s refused on a project repository rule=%s", verb, rule)
         self._json(
             HTTPStatus.FORBIDDEN,
-            {"error": "this repository is open only to the install's project planner", "code": "PROJECT_REPOSITORY", "rule": rule},
+            {
+                "error": (
+                    "this repository is not one the agent manages; register it "
+                    "in the gitops-state ConfigMap first"
+                ),
+                "code": "REPOSITORY_NOT_MANAGED",
+            },
         )
         return TOOL_STATUS_BLOCKED
 

@@ -522,6 +522,16 @@ MUTATIONS: list[Mutation] = [
         "then open to the curator and whoever it indexes for",
     ),
     Mutation(
+        "A3-project-gate-not-asked",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                    project = self._project_repository_answer(verb, role, repository, forge)\n",
+         "                    project = None\n"),
+        "test_A3_the_vcs_dispatch_asks_the_project_gate_before_any_snapshot",
+        "drop the project question from the dispatch, since the rule has its own "
+        "tests -- the shell's snapshot of a project repository then clones it on "
+        "the read-only credential",
+    ),
+    Mutation(
         "A3-project-counts-as-managed",
         "agents/platform/scripts/credential_proxy.py",
         (" in managed_repositories() and not repository_is_project(repository, forge)\n",
