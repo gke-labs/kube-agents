@@ -4496,6 +4496,23 @@ class SnapshotTest(unittest.TestCase):
             self.configs(),
         )
 
+    def test_a_project_repository_presents_the_read_credential_never_the_managed_one(self):
+        # The HTTP layer has admitted the caller (project_read_refusal); the
+        # clone then rides the read-only credential, as a context one does.
+        forge = ContextReadingForge(
+            self.forges, self.refreshed, read_config=(("http.extraheader", "AUTHORIZATION: basic eA=="),)
+        )
+        forge.credential.config = (("credential.helper", "!managed"),)
+        broker = self.make_broker(forge, repository_role=lambda forge, repo: "project")
+        answer = broker.snapshot({"repository": self.REPOSITORY})
+        self.assertEqual("project", answer["role"])
+        self.assertEqual(["acme/infra"], forge.read_ensured)
+        self.assertEqual([], self.refreshed)
+        self.assertEqual(
+            {(self.HELPER_CLEARED, ("http.extraheader", "AUTHORIZATION: basic eA=="))},
+            self.configs(),
+        )
+
     def test_a_read_credential_that_clears_the_helper_itself_is_not_given_a_second_clear(self):
         config = (("http.extraheader", "x"), self.HELPER_CLEARED)
         forge = ContextReadingForge(self.forges, self.refreshed, read_config=config)

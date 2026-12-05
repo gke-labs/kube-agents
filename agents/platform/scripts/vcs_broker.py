@@ -243,6 +243,10 @@ PROPOSAL_HISTORY_ON_A_BRANCH = MAX_PAGE_SIZE
 # `snapshot` reads it here, to choose the credential its clone presents.
 ROLE_MANAGED = "managed"
 ROLE_CONTEXT = "context"
+# `project`: in `project_repos`, whatever else it is in. The HTTP layer has
+# already admitted the caller (`project_read_refusal` in credential_proxy.py)
+# before `snapshot` gets here; the clone presents the read-only credential.
+ROLE_PROJECT = "project"
 ROLE_UNREGISTERED = "unregistered"
 
 # An empty `credential.helper` in the per-invocation config layer clears every
@@ -1740,9 +1744,9 @@ class VcsBroker:
 
         - managed: the forge's managed credential, made current, as `clone`
           presents it;
-        - context: the forge's read-only credential, never the write one, with
-          the ambient helper cleared. A forge with no read-only credential
-          presents none;
+        - context or project: the forge's read-only credential, never the
+          write one, with the ambient helper cleared. A forge with no read-only
+          credential presents none;
         - unregistered, or lists that cannot be read: no credential, with the
           ambient helper cleared. A forge token can often read more than the
           install lists, so a private repository nobody registered fails at
@@ -1769,7 +1773,7 @@ class VcsBroker:
         if role == ROLE_MANAGED:
             bound.ensure()
             return role, bound.git
-        if role == ROLE_CONTEXT:
+        if role in (ROLE_CONTEXT, ROLE_PROJECT):
             credential = forge.read_credential(repo)
             warn_without_read_token(forge, credential, f"snapshot credential repo={repo}")
             credential.ensure(repo)

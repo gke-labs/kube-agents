@@ -4078,6 +4078,20 @@ def report_credential_permits(method: str, path: str) -> bool:
 # (audit_report_store.go): the AgentProfiles whose tasks may use the store,
 # comma-separated. Empty or unset: no profile task reads or writes.
 REPORT_PROFILES_ENV = "CREDENTIAL_PROXY_REPORT_PROFILES"
+# The one AgentProfile whose tasks may read a `project_repos` repository
+# (spec.projectPlanner.profile, rendered by the operator). Stripped and compared
+# exactly, never case-folded; empty or unset, nobody reads one.
+PLANNER_PROFILE_ENV = "CREDENTIAL_PROXY_PLANNER_PROFILE"
+# Why project_read_refusal refuses. The verb is checked first, then the
+# planner name, so with none configured every caller is refused, the curator
+# included.
+RULE_PROJECT_VERB = "project-repo.read-only"
+RULE_PROJECT_NO_PLANNER = "project-repo.no-planner-configured"
+RULE_PROJECT_NO_PROFILE = "project-repo.no-profile"
+RULE_PROJECT_NO_TASK = "project-repo.no-task-credential"
+RULE_PROJECT_NOT_PLANNER = "project-repo.not-the-planner"
+# _project_repository_answer's admission, distinct from every tool status.
+PROJECT_ADMITTED = "project-admitted"
 # Where the store listener is, and the projected token the broker presents to
 # it (audit_report_store.go, auditReportStoreBrokerEnv). Both rendered on
 # every install and reserved; either unset means no store.
@@ -4313,6 +4327,42 @@ def report_schedule_stream_refusal(trigger: Any, audit_id: Any) -> str | None:
 def _report_install_key(gitops_key: str | None) -> str:
     """The one store key a profile task may use: the install's publish key, or no_forge's."""
     return gitops_key if gitops_key is not None else REPORT_NO_FORGE_STORE_KEY
+
+
+def project_read_refusal(role: Any, profile: Any, planner: str, verb: Any) -> str | None:
+    """The rule a request on a `project_repos` repository breaks, or None.
+
+    - Only `snapshot` is served: a project repository is read, never written.
+    - Nobody reads one while ``planner`` (PLANNER_PROFILE_ENV) is empty.
+    - The curator's snapshot reads one, to index its records under the
+      repository's project tag.
+    - A profile caller reads one only with a task credential whose profile is
+      ``planner`` exactly, after the same strip on both sides.
+    - Every other caller, the shell included, is refused.
+    """
+    if verb != "snapshot":
+        return RULE_PROJECT_VERB
+    want = planner.strip() if isinstance(planner, str) else ""
+    if not want:
+        return RULE_PROJECT_NO_PLANNER
+    if role == CALLER_ROLE_CURATOR:
+        return None
+    if role != CALLER_ROLE_PROFILE:
+        return RULE_PROJECT_NO_PROFILE
+    if profile is None:
+        return RULE_PROJECT_NO_TASK
+    if not isinstance(profile, str) or profile.strip() != want:
+        return RULE_PROJECT_NOT_PLANNER
+    return None
+
+
+def planner_profile_from_env() -> str:
+    """PLANNER_PROFILE_ENV's profile, or "" when unset or not a DNS-1123 label."""
+    name = os.environ.get(PLANNER_PROFILE_ENV, "").strip()
+    if name and (not re.fullmatch(_REPORT_AUDIT_ID, name) or len(name) > 63):
+        LOGGER.warning("ignoring a planner profile that is not a DNS-1123 label env=%s", PLANNER_PROFILE_ENV)
+        return ""
+    return name
 
 
 def report_read_permitted(
@@ -4902,6 +4952,7 @@ REFRESH_YIELDED_BUDGET_WAIT_TEXT = (
 # broker's, so the two cannot drift.
 ROLE_MANAGED = vcs_broker.ROLE_MANAGED
 ROLE_CONTEXT = vcs_broker.ROLE_CONTEXT
+ROLE_PROJECT = vcs_broker.ROLE_PROJECT
 ROLE_UNREGISTERED = vcs_broker.ROLE_UNREGISTERED
 
 _managed_repository_cache: tuple[float, frozenset[str]] | None = None
@@ -5035,7 +5086,9 @@ def repository_is_managed(repository: str, forge: providers.Forge | None = None)
     different people: the repository in the request comes from a git remote or
     a model, and the one in the ConfigMap from whoever registered it.
     """
-    return _repository_key(repository, forge) in managed_repositories()
+    # A repository in `project_repos` is never a managed one, whatever else
+    # lists it: every write gate asks this question, so none opens it.
+    return _repository_key(repository, forge) in managed_repositories() and not repository_is_project(repository, forge)
 
 
 _context_repository_cache: tuple[float, frozenset[str]] | None = None
@@ -5053,10 +5106,33 @@ def context_repositories() -> frozenset[str]:
     return _cached_repository_slugs("_context_repository_cache", "get_context_repo_keys")
 
 
-def repository_role(repository: str, forge: providers.Forge | None = None) -> str:
-    """Which list ``repository`` is registered in: managed, context, or neither.
+_project_repository_cache: tuple[float, frozenset[str]] | None = None
 
-    Managed wins. A repository in both lists is one the install writes to, and
+
+def project_repositories() -> frozenset[str]:
+    """The repositories registered under `project_repos`, as `provider:host/path` keys.
+
+    The third list, read the same way and never merged with the other two.
+    Raises when unreadable.
+    """
+    return _cached_repository_slugs("_project_repository_cache", "get_project_repo_keys")
+
+
+def repository_is_project(repository: str, forge: providers.Forge | None = None) -> bool:
+    """Is ``repository`` on ``forge`` in `project_repos`? Raises when the list is unreadable.
+
+    An install that registers none (every install before the operator writes
+    the key) answers without resolving ``repository`` at all.
+    """
+    projects = project_repositories()
+    return bool(projects) and _repository_key(repository, forge) in projects
+
+
+def repository_role(repository: str, forge: providers.Forge | None = None) -> str:
+    """Which list ``repository`` is registered in: project, managed, context, or neither.
+
+    Project wins over both: a repository in `project_repos` is opened only by
+    project_read_refusal, whatever else lists it. Then managed wins. A repository in both lists is one the install writes to, and
     the write path must see it exactly as it would without the second entry.
     Consulted by the vcs `snapshot` verb to decide what credential a clone
     gets, and by nothing that gates a write:
@@ -5064,9 +5140,12 @@ def repository_role(repository: str, forge: providers.Forge | None = None) -> st
     routes and the refresh route ask, and `ROLE_CONTEXT` is not an answer any
     of them accepts.
     """
-    if repository_is_managed(repository, forge):
+    if repository_is_project(repository, forge):
+        return ROLE_PROJECT
+    key = _repository_key(repository, forge)
+    if key in managed_repositories():
         return ROLE_MANAGED
-    if _repository_key(repository, forge) in context_repositories():
+    if key in context_repositories():
         return ROLE_CONTEXT
     return ROLE_UNREGISTERED
 
@@ -15663,9 +15742,11 @@ class CommandExecutor:
         path does (and, unlike it, not on success), and stdout is not.
         """
         helper = self._forge_helper(provider)
-        if repository_role(repository, _provider_forge(provider)) != ROLE_CONTEXT:
+        # A project repository is admitted too: the HTTP layer has already
+        # held its snapshot to project_read_refusal.
+        if repository_role(repository, _provider_forge(provider)) not in (ROLE_CONTEXT, ROLE_PROJECT):
             raise PermissionError(
-                f"{repository} is not a context repository of this install"
+                f"{repository} is not a context or project repository of this install"
             )
         # A vcs `snapshot`'s reservation covers the helper, as it covers the
         # write mint; an uncovered caller takes a transient one (`_execute`).
@@ -18896,6 +18977,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # REPORT_PROFILES_ENV, set by serve(): the profiles whose tasks use the
     # store. Empty: no profile task reads or writes it.
     report_profiles: frozenset[str] = frozenset()
+    # PLANNER_PROFILE_ENV, set by serve(): the one profile whose tasks read a
+    # `project_repos` repository. Empty: none does.
+    planner_profile: str = ""
     # Set per request once the caller is identified; read by the policy layer.
     principal: Principal | None = None
     # Who may speak for a Unix-socket connection's peer (_peer_address): the
@@ -19166,6 +19250,37 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return TOOL_STATUS_ERROR
         self._json(HTTPStatus.OK, {PROFILE_IDENTITY_MANAGED_KEY: names})
         return TOOL_STATUS_SUCCESS
+
+    def _project_repository_answer(self, verb: str, role: Any, repository: str, forge: Any) -> str | None:
+        """None when ``repository`` is not a project repository; PROJECT_ADMITTED
+        when it is and project_read_refusal admits the caller; else the tool
+        status of the refusal or fault this has already answered.
+
+        A project repository skips the managed list (it is never on it): the
+        curator's snapshot reaches it only through here.
+        """
+        try:
+            if not repository_is_project(repository, forge):
+                return None
+        except Exception as exc:  # noqa: BLE001 - unreadable lists are a fault, not a pass
+            LOGGER.warning("vcs %s: the repository lists could not be read type=%s", verb, type(exc).__name__)
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": "the repository lists could not be read", "code": "REPOSITORY_LISTS_UNAVAILABLE"},
+            )
+            return TOOL_STATUS_ERROR
+        principal = self.principal
+        task = getattr(principal, "task", None) if role == CALLER_ROLE_PROFILE else None
+        profile = getattr(task, "profile", None) if task is not None else None
+        rule = project_read_refusal(role, profile, self.planner_profile, verb)
+        if rule is None:
+            return PROJECT_ADMITTED
+        LOGGER.info("vcs %s refused on a project repository rule=%s", verb, rule)
+        self._json(
+            HTTPStatus.FORBIDDEN,
+            {"error": "this repository is open only to the install's project planner", "code": "PROJECT_REPOSITORY", "rule": rule},
+        )
+        return TOOL_STATUS_BLOCKED
 
     def _repository_is_permitted(
         self, repository: str, forge: providers.Forge | None = None
@@ -22311,7 +22426,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         return TOOL_STATUS_BLOCKED if refused else TOOL_STATUS_ERROR
                     if not isinstance(forge, providers.StubForge):
                         self.vcs_provider = forge.name
-                    if not role_selected and not self._repository_is_permitted(repository, forge):
+                    project = self._project_repository_answer(verb, role, repository, forge)
+                    if project is not None and project != PROJECT_ADMITTED:
+                        return project
+                    if project is None and not role_selected and not self._repository_is_permitted(repository, forge):
                         # Refused on the managed list, or the list itself could
                         # not be read: the first is a refusal, the second a fault.
                         if self.repository_refusal_status == HTTPStatus.SERVICE_UNAVAILABLE:
@@ -23499,6 +23617,7 @@ def serve(args: argparse.Namespace) -> None:
     # that predates it.
     CredentialProxyHandler.report_store = report_store_from_env(role)
     CredentialProxyHandler.report_profiles = report_profiles_from_env()
+    CredentialProxyHandler.planner_profile = planner_profile_from_env()
     if reachable_off_pod(args) and not CredentialProxyHandler.authenticator.authenticates:
         # A listener the cluster can reach, with no authentication, hands the
         # credentials to whoever reaches the port. The sidecar deployment gets

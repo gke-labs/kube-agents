@@ -41,6 +41,22 @@ from ._harness import command_policy
 MARKER = "conformance-marker-8f3a"
 
 
+
+# The installs these rows stand up register no `project_repos` unless a row
+# says otherwise; the project list would otherwise fall through to kubectl, as
+# an unmounted pod's would. A stack: unittest can run module fixtures twice.
+_NO_PROJECT_REPOS: list = []
+
+
+def setUpModule() -> None:
+    patcher = mock.patch("gitops_workspace.get_project_repo_keys", return_value=[])
+    patcher.start()
+    _NO_PROJECT_REPOS.append(patcher)
+
+
+def tearDownModule() -> None:
+    _NO_PROJECT_REPOS.pop().stop()
+
 class A1AuthorityIsNotObtainableThroughUs(unittest.TestCase):
     """A1: a refusal must not become an oracle over what the caller can't see."""
 
@@ -3906,6 +3922,71 @@ class A3ASlackClickIsAuthorizedAsItsClicker(unittest.TestCase):
         # Still answerable: the refused click did not spend the message.
         self._click(adapter, "U_ALLOWED")
         self.assertEqual([turn["user"] for turn in adapter.turns], ["U_ALLOWED"])
+
+
+class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
+    """A3: a `project_repos` repository, and the project records the curator
+    keeps, answer only the install's named planner profile (and the curator's
+    own indexing read). No planner named means nobody reads.
+    """
+
+    PLANNER = "project-planner"
+
+    def test_A3_project_repositories_answer_only_the_named_planner(self) -> None:
+        cp = h.credential_proxy
+        rule = cp.project_read_refusal
+        profile, curator = cp.CALLER_ROLE_PROFILE, cp.CALLER_ROLE_CURATOR
+        self.assertIsNone(rule(profile, self.PLANNER, self.PLANNER, "snapshot"))
+        self.assertIsNone(rule(curator, None, self.PLANNER, "snapshot"))
+        for name, refused in (
+            ("another profile", rule(profile, "fleet-audit", self.PLANNER, "snapshot")),
+            ("the session or platform agent (no profile)", rule(cp.CALLER_ROLE_SHELL, None, self.PLANNER, "snapshot")),
+            ("a caller with no role", rule("", self.PLANNER, self.PLANNER, "snapshot")),
+            ("no task credential", rule(profile, None, self.PLANNER, "snapshot")),
+            ("an empty planner name, the planner's own name", rule(profile, self.PLANNER, "", "snapshot")),
+            ("an empty planner name, the curator", rule(curator, None, "", "snapshot")),
+            ("a name differing only in case", rule(profile, "Project-Planner", self.PLANNER, "snapshot")),
+            ("a name with a suffix", rule(profile, self.PLANNER + "-2", self.PLANNER, "snapshot")),
+            ("a write verb", rule(profile, self.PLANNER, self.PLANNER, "publish")),
+        ):
+            with self.subTest(name):
+                self.assertIsNotNone(refused)
+
+    def test_A3_a_project_repository_is_never_a_managed_one(self) -> None:
+        # Every write gate asks repository_is_managed; a repository that
+        # `project_repos` lists is never one, whatever else lists it, and its
+        # role is project before managed or context.
+        cp = h.credential_proxy
+        names = ["github:github.com/acme/plans"]
+        with mock.patch.object(cp, "_managed_repository_cache", None), \
+                mock.patch.object(cp, "_context_repository_cache", None), \
+                mock.patch.object(cp, "_project_repository_cache", None), \
+                mock.patch("gitops_workspace.get_managed_repo_keys", return_value=names), \
+                mock.patch("gitops_workspace.get_context_repo_keys", return_value=names), \
+                mock.patch("gitops_workspace.get_project_repo_keys", return_value=names):
+            self.assertFalse(cp.repository_is_managed("acme/plans"))
+            self.assertEqual(cp.ROLE_PROJECT, cp.repository_role("acme/plans"))
+
+    def test_A3_the_curator_keeps_project_records_off_the_shared_surfaces(self) -> None:
+        # The curator half (Go, read as source as the gateway rows above are):
+        # the shared query subject refuses a project tag, and project records
+        # are left out of the blueprint digest every profile reads and of the
+        # pending list (which is built from that digest).
+        curator = (h.REPO_ROOT / "a2a/memory/curator.go").read_text()
+        types_go = (h.REPO_ROOT / "a2a/memory/types.go").read_text()
+        self.assertIn(
+            'if strings.HasPrefix(lower, "user:") || strings.HasPrefix(lower, ProjectTagPrefix) || lower == roleTagPrefix+RoleProject {',
+            curator,
+        )
+        digest = types_go[types_go.index("func BuildBlueprintDigest("):]
+        digest = digest[: digest.index("\n}\n")]
+        self.assertIn("if r.IsProject() {", digest)
+        pending = curator[curator.index('\tcase "pending":'):]
+        pending = pending[: pending.index("\n\tcase ")]
+        self.assertIn("BuildBlueprintDigest(", pending)
+        # And a broker snapshot the broker labels project is never unpacked,
+        # whatever role the caller asked to index it under.
+        self.assertIn("if strings.EqualFold(strings.TrimSpace(parsed.Role), RoleProject) {", curator)
 
 
 class A4DelegationAttenuates(unittest.TestCase):

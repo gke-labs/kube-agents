@@ -1288,6 +1288,26 @@ class TestContextRepos(WorkspaceTestCase):
             )
             mock_run.assert_not_called()
 
+    def test_the_project_key_is_its_own_list_beside_the_other_two(self):
+        project = '[{"type": "github", "url": "https://github.com/acme/plans"}]'
+        state_file = self.mount(managed_repos=self.MANAGED, context_repos=self.CONTEXT, project_repos=project)
+        with patch.dict(os.environ, {"GITOPS_STATE_PATH": str(state_file)}), patch("subprocess.run") as mock_run:
+            self.assertEqual(
+                gitops_workspace.get_project_repo_entries(),
+                [{"type": "github", "url": "https://github.com/acme/plans"}],
+            )
+            self.assertEqual(gitops_workspace.get_project_repo_keys(), ["github:github.com/acme/plans"])
+            # Never folded into either other list.
+            self.assertNotIn("github:github.com/acme/plans", gitops_workspace.get_managed_repo_keys())
+            self.assertNotIn("github:github.com/acme/plans", gitops_workspace.get_context_repo_keys())
+            mock_run.assert_not_called()
+        # A mount without the key: nothing registered, and no kubectl.
+        state_file = self.mount(managed_repos=self.MANAGED)
+        (state_file.parent / "project_repos").unlink()
+        with patch.dict(os.environ, {"GITOPS_STATE_PATH": str(state_file)}), patch("subprocess.run") as mock_run:
+            self.assertEqual(gitops_workspace.get_project_repo_keys(), [])
+            mock_run.assert_not_called()
+
     def test_a_mount_without_the_key_is_a_known_empty_list(self):
         state_file = self.mount(managed_repos=self.MANAGED)
         with patch.dict(os.environ, {"GITOPS_STATE_PATH": str(state_file)}), patch(
