@@ -559,11 +559,12 @@ bus_image_env_refs() {
 # Four env vars reach that branch: A2A_NATS_IMAGE, A2A_PROVISION_IMAGE,
 # A2A_NATS_RELOADER_IMAGE and A2A_NATS_EXPORTER_IMAGE, which the default render
 # carries with their digests (the mirrored render drops them, since `make
-# mirror-images` pushes by tag). images.json pins four more entries as
-# tag@digest — hindsight-api, hindsight-postgresql, debian and, through
-# tags.env, the Hermes base. debian and the Hermes base are build-time; the
-# Hindsight pair reaches that branch through the hindsight toggle's default
-# render, digests included.
+# mirror-images` pushes by tag). images.json pins six more entries as
+# tag@digest — hindsight-api, hindsight-postgresql, debian, the two NATS hops
+# and, through tags.env, the Hermes base. debian and the Hermes base are
+# build-time; the Hindsight pair reaches that branch through the hindsight
+# toggle's default render, digests included; the hops reach
+# A2A_NATS_HOP_IMAGES, which check 3e holds to their pins.
 split_ref() {
   local ref=${1%%@*} digest=""
   case "$1" in
@@ -774,7 +775,7 @@ hop_pairs() {
 }
 
 check_hop_images() {
-  local label=$1 render=$2 mirrored=$3 pairs name repo tag version want pair rendered_version
+  local label=$1 render=$2 mirrored=$3 pairs name repo tag version want pair rendered_version expected='' dup
   pairs="$(hop_pairs <<<"$render")"
   [ -n "$pairs" ] || {
     fail "$label: the chart renders no $HOP_OVERRIDE, so a mirrored install has no reference to the hop images a bus upgrade steps through."
@@ -789,6 +790,7 @@ check_hop_images() {
     else
       want="$repo:$tag"
     fi
+    expected+="$version=$want"$'\n'
     grep -qxF "$version=$want" <<<"$pairs" ||
       fail "$label: $INVENTORY lists hop image '$name' ($repo:$tag), but $HOP_OVERRIDE does not carry '$version=$want' — the operator would not know the copy 'make mirror-images' writes."
   done < <(jq -r --arg hop "$HOP_OVERRIDE" '.images[] | select(.override == $hop) | "\(.name)\t\(.repository)\t\(.tag)"' "$INVENTORY")
@@ -798,9 +800,14 @@ check_hop_images() {
       fail "$label: $HOP_OVERRIDE carries '$pair', which is not a version=image pair."
       continue
     }
-    jq -e --arg hop "$HOP_OVERRIDE" --arg v "$rendered_version" '[.images[] | select(.override == $hop) | .tag | startswith($v + "-") or startswith($v + "@")] | any' "$INVENTORY" >/dev/null ||
-      fail "$label: $HOP_OVERRIDE carries hop $rendered_version, which no $INVENTORY entry with override $HOP_OVERRIDE pins — 'make mirror-images' would not copy it."
+    # The whole pair, not just its version: an extra pair reusing a pinned
+    # version with another image would otherwise pass.
+    grep -qxF "$pair" <<<"$expected" ||
+      fail "$label: $HOP_OVERRIDE carries '$pair', which is not a hop $INVENTORY pins (override $HOP_OVERRIDE) at that version and image — 'make mirror-images' would not copy it."
   done <<<"$pairs"
+  dup="$(cut -d= -f1 <<<"$pairs" | sort | uniq -d | paste -sd, -)"
+  [ -z "$dup" ] ||
+    fail "$label: $HOP_OVERRIDE lists hop $dup more than once; each version must appear once, at its pin."
 }
 check_hop_images "$LABEL_DEFAULT" "$default_render" 0
 check_hop_images "$LABEL_MIRRORED" "$mirrored_render" 1

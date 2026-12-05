@@ -108,8 +108,20 @@ class HopImagesCheckTest(unittest.TestCase):
     def test_a_hop_the_inventory_lacks_is_reported(self):
         result = _check(_GOOD + ",2.13.0=docker.io/library/nats:2.13.0-alpine")
         self.assertEqual(result.returncode, 1)
-        self.assertIn("carries hop 2.13.0, which no ", result.stderr)
-        self.assertIn("with override A2A_NATS_HOP_IMAGES pins", result.stderr)
+        self.assertIn("carries '2.13.0=docker.io/library/nats:2.13.0-alpine', which is not a hop", result.stderr)
+
+    def test_an_extra_pair_reusing_a_pinned_version_is_reported(self):
+        """Every pinned pair is present, so only the whole-pair check and the
+        duplicate check can catch an extra one at a pinned version."""
+        for value, mirrored, extra in (
+            (_GOOD, 0, "2.12.15=docker.io/library/nats:2.12.15-alpine"),
+            (_GOOD_MIRRORED, 1, f"2.12.15={_MIRROR}/nats:2.12.15-alpine"),
+        ):
+            with self.subTest(mirrored=mirrored):
+                result = _check(f"{value},{extra}", mirrored)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"carries '{extra}', which is not a hop", result.stderr)
+                self.assertIn("lists hop 2.12.15 more than once", result.stderr)
 
     def test_a_pair_without_a_version_is_reported(self):
         result = _check(_GOOD + ",docker.io/library/nats:2.13.0-alpine")
