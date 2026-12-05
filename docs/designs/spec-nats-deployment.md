@@ -88,8 +88,9 @@ another `busReplicas` change while one runs.
   and web logins drop, and the gateway and bridge cannot publish), the operator's pods
   snapshot every stream to a one-pod staging volume, a pod with no bus identity digests the
   snapshots, the operator deletes the single server's streams (the snapshot holds them), the bus renders three servers, and the operator's restore pod restores each
-  stream, checked against the operator's policy for it before and after, raises it to
-  three replicas, and waits (up to 5 minutes for all streams) until every replica is
+  stream, checked against the operator's policy for it before and after (a failed attempt is
+  retried only after the server's cleanup of it has had time to run, and every restored stream
+  is checked to be still there at the end), raises it to three replicas, and waits (up to 5 minutes for all streams) until every replica is
   current and every restored durable consumer answers from its leader. Each stream comes back
   at the rendered `max_bytes` and `max_age`, and its `max_consumers` is widened to the render's
   but never narrowed: JetStream fixes it when a stream is created, so the restore is the one

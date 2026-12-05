@@ -1118,7 +1118,7 @@ ride the carriers above. The plan is on #2149
 ([the 10/8 comment](https://github.com/gke-labs/kube-agents/issues/2149#issuecomment-6065582878)).
 
 On the chat platforms the gateway holds (`slack` and `gchat`), the Planning Agent often answers "on it", hands the work to kanban cards, and
-its task ends (whereas on console, MCP and A2A door origins only, `waitsForCardsInTurn`, the `api` executor holds the turn open while polling `kanban.db`, emits `subtask` steps as cards settle, and synthesizes multi-card results into the task's `result` artifact; see `a2a/docs/hermes-bridge.md`). Where the task ends at the acknowledgement, the cards keep going outside that A2A task, so none of the carriers above
+its task ends (whereas on console, MCP and A2A door origins only, `waitsForCardsInTurn`, the `api` executor holds the turn open while polling the agent container's session-kv server for the session's cards (`POST /v1/kanban/session-cards`), emits `subtask` steps as cards settle, and synthesizes multi-card results into the task's `result` artifact; see `a2a/docs/hermes-bridge.md`). Where the task ends at the acknowledgement, the cards keep going outside that A2A task, so none of the carriers above
 reach them. Their updates reach the conversation on the chat.notify route instead,
 addressed to the asking conversation and checked against the gateway's session record
 (spec-chatops-gateway, the conversation-addressed notify of #2679). A notify request may
@@ -1261,7 +1261,7 @@ and only when the operator renders `A2A_CARD_STOP=true` (spec-chatops-gateway, S
 
 - **The text fallback is the answer.** It stands alone, because a consumer that is not a
   chat renderer (another agent, the eval's answer checks, an older gateway) reads only it; the
-  eval's `reply_chat` check reads the chat message the inject door records, for its layout alone. The chat
+  eval's `reply_chat` check reads the chat message the inject door records, for its layout and its words. The chat
   message lays out the same content and adds no fact the text lacks, except an answer's
   next step (`next`), an optional follow-up the text's own offer, if any, already makes. A
   chat message with no text fallback is invalid, except the terminal mark-only one above.
