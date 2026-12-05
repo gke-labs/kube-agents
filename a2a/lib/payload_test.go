@@ -1060,3 +1060,40 @@ func TestSessionTurnCredentialSizeCap(t *testing.T) {
 		t.Errorf("a token of %d bytes: read %v %v, want refused", len(over), ok, err)
 	}
 }
+
+// Every shape a sender marshals from DelegateRequest decodes strictly - the
+// single fields, a batch, parameters on either - and a key the shape doesn't
+// name, at the top or in an entry, or anything after the object, doesn't.
+func TestADelegateRequestDecodesStrictly(t *testing.T) {
+	for name, r := range map[string]DelegateRequest{
+		"single":                 {Addressee: "platform", Text: "x"},
+		"single with parameters": {Addressee: "auditor", Text: "x", Parameters: map[string]string{"cluster": "c1"}},
+		"batch": {Tasks: []DelegateTask{
+			{Addressee: "auditor", Text: "x", Parameters: map[string]string{"cluster": "c1"}},
+			{Addressee: "platform", Text: "y"},
+		}},
+	} {
+		data, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ParseDelegateRequest(data)
+		if err != nil {
+			t.Errorf("%s: %s doesn't decode: %v", name, data, err)
+			continue
+		}
+		if !reflect.DeepEqual(got, r) {
+			t.Errorf("%s: decoded %+v, want %+v", name, got, r)
+		}
+	}
+	for _, raw := range []string{
+		`{"addressee":"platform","text":"x","script":"stall-scan"}`,
+		`{"tasks":[{"addressee":"platform","text":"x","script":"stall-scan"}]}`,
+		`{"addressee":"platform","text":"x"} {}`,
+		`not json`,
+	} {
+		if _, err := ParseDelegateRequest([]byte(raw)); err == nil {
+			t.Errorf("%s decodes", raw)
+		}
+	}
+}

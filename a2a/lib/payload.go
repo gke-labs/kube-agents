@@ -227,6 +227,25 @@ const DelegateTextCap = 16 * 1024
 // use is the gateway's setting, advertised as DelegateTargets.WidthMax.
 const DelegateBatchMax = 16
 
+// ParseDelegateRequest decodes an ArtifactDelegate data part strictly: a key
+// DelegateRequest or DelegateTask doesn't name, or anything after the object,
+// is an error. A field a newer sender adds is then refused by this reader
+// rather than dropped, so it can't be silently stripped from what the sender
+// asked for. The adapter marshals lib.DelegateRequest itself, so everything it
+// sends is a field here.
+func ParseDelegateRequest(data []byte) (DelegateRequest, error) {
+	var r DelegateRequest
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&r); err != nil {
+		return DelegateRequest{}, fmt.Errorf("delegate: %w", err)
+	}
+	if dec.More() {
+		return DelegateRequest{}, errors.New("delegate: trailing data after the request")
+	}
+	return r, nil
+}
+
 // IsBatch reports a request that carries a tasks list (possibly empty, which
 // ValidateDelegateRequest refuses).
 func (r DelegateRequest) IsBatch() bool {

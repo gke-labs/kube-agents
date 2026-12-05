@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -147,7 +146,12 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 	session, _, _, _ := lib.ParseTaskSubject(subject)
 	parent, known := rec.TaskRefFor(taskID)
 	var req lib.DelegateRequest
-	parsed := len(parts) == 1 && parts[0].Kind == "data" && json.Unmarshal(parts[0].Data, &req) == nil
+	parsed := len(parts) == 1 && parts[0].Kind == "data"
+	if parsed {
+		var err error
+		req, err = lib.ParseDelegateRequest(parts[0].Data)
+		parsed = err == nil
+	}
 
 	log := g.log.With("task", taskID, "session", session, "conversation", rec.Key)
 	// The addressee is the session's to write and nothing upstream bounds
