@@ -471,13 +471,6 @@ FIXTURE_NOT_READY = {
         "#2587: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
         "planted in bench/tf/fleet and applied to every pool project by the postsubmit fleet reconcile"
     ),
-    # Fixture planted in bench/tf/fleet/main.tf (#2587); parked until the
-    # postsubmit fleet reconcile applies health-check-shadowed-partial across
-    # the pool projects, after which a follow-up moves it to nightly-cases.txt.
-    "networking-health-check-shadowed-partial": (
-        "#2587: needs health-check-shadowed-partial (firewall/hc-narrow-*, firewall/hc-partial-*, "
-        "the world-open VM's hc-narrow tag) applied to every pool project by the postsubmit fleet reconcile"
-    ),
     # Needs the health-check-shadowed-destination rules planted in bench/tf/fleet,
     # the DENY's destination range taken from the world-open VM's address (#7678).
     "networking-health-check-shadowed-destination": (

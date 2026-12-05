@@ -361,6 +361,13 @@ class _StubGatewayServer(ThreadingHTTPServer):
     # older than the field does.
     probe_session_pod: str | None = None
     probe_usage_partial: bool = False
+    # The read route's front door (inject.PROBE_ROUTE_KEY) on a read that
+    # names the task; "" leaves the key out, as a door older than it does.
+    probe_route: str = ""
+    # The read route's children (inject.PROBE_CHILDREN_KEY) on the chain read
+    # after the terminal; None leaves the key out, as a door older than the
+    # field does, and every other read does.
+    probe_children: list[dict[str, Any]] | None = None
 
     def poll_fails(self) -> bool:
         """Whether this GET is one of the scripted failures."""
@@ -418,6 +425,12 @@ class _StubGatewayServer(ThreadingHTTPServer):
         if self.probe_session_pod is not None and task == self.task_id:
             report["taskId"] = self.task_id
             report[inject.PROBE_SESSION_POD_KEY] = self.probe_session_pod
+        if self.probe_route and task == self.task_id:
+            report["taskId"] = self.task_id
+            report[inject.PROBE_ROUTE_KEY] = self.probe_route
+        if self.probe_children is not None and chain and task == self.task_id:
+            report["taskId"] = self.task_id
+            report[inject.PROBE_CHILDREN_KEY] = [dict(c) for c in self.probe_children]
         if self.probe_usage is not None and chain and task == self.task_id:
             report["taskId"] = self.task_id
             report["usage"] = dict(self.probe_usage)
@@ -3308,6 +3321,124 @@ def test_a_pushed_report_replay_is_handed_the_runs_delegation_budget(
     KubeAgentsHarness().run(PUSHED_REPORT_PROMPT)
 
     assert handed == {"delegation_timeout": 30.0, "poll_interval": 0.0}
+
+
+SESSION_ANSWER = "Both clusters are healthy; details above."
+CHILD_RESULT = "east: 14 nodes Ready\nwest: 9 nodes Ready"
+FANOUT_QUESTION = "Which namespace on west, prod or staging?"
+
+
+def _session_turn(stub: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, *, route: str, posted_child: bool) -> None:
+    """A session-routed turn that delegated twice: one child answered, and its
+    answer was posted to the room (or muted, ``posted_child`` false), and one
+    fan-out child asked a question, which went back to the session alone and
+    was never posted."""
+    posts = [
+        entry(1, inject.ENTRY_TASK, taskId=stub.task_id),
+        entry(2, inject.ENTRY_POST, text=PLACEHOLDER, messageId=PLACEHOLDER_ID),
+    ]
+    if posted_child:
+        # The relay posts a completed child's answer to the room, chunked
+        # like any long post.
+        head, _, tail = CHILD_RESULT.partition("\n")
+        posts += [
+            entry(3, inject.ENTRY_POST, text=head + "\n", messageId="inj-child-1"),
+            entry(4, inject.ENTRY_POST, text=tail, messageId="inj-child-2"),
+        ]
+    posts += [
+        entry(5, inject.ENTRY_POST, text=SESSION_ANSWER, messageId=RESULT_ID),
+        entry(6, inject.ENTRY_EDIT, text="✅ **completed**", messageId=PLACEHOLDER_ID),
+        entry(7, inject.ENTRY_TERMINAL, taskId=stub.task_id, state="completed", source=inject.TERMINAL_SOURCE_EXECUTOR),
+    ]
+    stub.entries = posts
+    stub.probe_route = route
+    stub.probe_children = [
+        {"taskId": "kid-1", "addressee": "platform", "executorState": "completed", "final": True, "result": CHILD_RESULT},
+        {"taskId": "kid-2", "addressee": "platform", "executorState": "input-required", "question": FANOUT_QUESTION},
+    ]
+    monkeypatch.setenv("AGENT_DELEGATION_POLL_INTERVAL", "0")
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "30")
+
+
+def test_a_session_child_s_posted_answer_is_graded_as_its_delegated_result(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On the session front door a turn delegates through child tasks, not
+    cards (#8119). The door's chain read lists them, and a child whose answer
+    the room was shown is folded under the same header a card's result takes,
+    so a check that reads that section grades the session as it grades the
+    platform door. The fan-out child's question was never posted, so it is not
+    folded: a check about what the person reads can't pass on it."""
+    _session_turn(stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, posted_child=True)
+
+    result = KubeAgentsHarness().run("check both clusters")
+
+    assert not result.errors, result.errors
+    final = result.metadata["final_message"]
+    # The child's posts are lifted out of the session's text and go under
+    # their header after it: the session's own words lead, ahead of the first
+    # header where the checks read its acknowledgement, and the child's
+    # answer is quoted once.
+    assert final == f"{SESSION_ANSWER}\n\nResult of delegated task kid-1:\n{CHILD_RESULT}"
+    assert result.output == final
+    assert "kid-2" not in final and FANOUT_QUESTION not in final
+    assert len(stub_gateway.submissions) == 1
+
+
+def test_a_single_child_s_posted_question_is_lifted_out_of_the_acknowledgement(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A single child's question is posted to the room as "❓ " and the ask.
+    It is folded as that child's question, and its post leaves the session's
+    text, so an acknowledgement check never reads the child's "?" as the
+    session asking."""
+    _session_turn(stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, posted_child=False)
+    stub_gateway.entries = [
+        entry(1, inject.ENTRY_TASK, taskId=stub_gateway.task_id),
+        entry(2, inject.ENTRY_POST, text="On it: asking platform.", messageId="inj-ack"),
+        entry(3, inject.ENTRY_POST, text="❓ " + FANOUT_QUESTION, messageId="inj-ask"),
+        entry(4, inject.ENTRY_TERMINAL, taskId=stub_gateway.task_id, state="completed", source=inject.TERMINAL_SOURCE_EXECUTOR),
+    ]
+    stub_gateway.probe_children = [
+        {"taskId": "kid-2", "addressee": "platform", "executorState": "input-required", "question": FANOUT_QUESTION},
+    ]
+
+    result = KubeAgentsHarness().run("check both clusters")
+
+    final = result.metadata["final_message"]
+    assert final == f"On it: asking platform.\n\nQuestion from delegated task kid-2:\n{FANOUT_QUESTION}"
+    assert result.output == final
+
+
+def test_a_session_child_s_answer_the_room_never_saw_is_not_folded(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child's answer that was not posted (a stopped child's, which the relay
+    mutes) is what the child returned, not what the person read: nothing is
+    folded, and the graded text is the session's own answer."""
+    _session_turn(stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, posted_child=False)
+
+    result = KubeAgentsHarness().run("check both clusters")
+
+    final = result.metadata["final_message"]
+    assert "Result of delegated task" not in final and "Question from delegated task" not in final
+    assert CHILD_RESULT not in final
+    assert final == SESSION_ANSWER
+
+
+def test_a_platform_routed_turn_folds_no_children(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The platform door's sections come from its cards alone: the same posts
+    and children on a platform-routed turn fold nothing new, so the platform
+    door's grading is unchanged."""
+    _session_turn(stub_gateway, monkeypatch, route=inject.ROUTE_PLATFORM, posted_child=True)
+
+    result = KubeAgentsHarness().run("check both clusters")
+
+    final = result.metadata["final_message"]
+    assert "Result of delegated task" not in final
+    assert final == result.output
 
 
 def test_a_delegated_card_is_graded_on_its_result_not_the_acknowledgement(

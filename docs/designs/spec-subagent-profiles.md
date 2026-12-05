@@ -382,8 +382,8 @@ What the operator renders per profile, as built (amended 10/6):
   route, `kubectl` and `gcloud` only, with the session pods' `kubectl` flag allowlist; with a
   task credential, the MCP relay for Developer Knowledge's two document reads alone
   (`mcp_policy.PROFILE_SERVER_TOOLS`); the version-control routes under the permit rule
-  below; and the audit-report store's `/v1/audit-reports` routes under the reports allowlist
-  and the builtin-schedule write rule (#5619,
+  below; and the audit-report store's `/v1/audit-reports` routes under the reports allowlist,
+  the own-stream rule (#5622) and the builtin-schedule write rule (#5619,
   [`scheduling-on-profiles.md`](scheduling-on-profiles.md) §1 item 4).
   What the exec route, the MCP relay, the audit-report reads and the forge-text
   version-control reads return to this role, and to the session role, has every credential
