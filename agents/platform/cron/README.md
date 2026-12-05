@@ -1310,8 +1310,14 @@ tier default fail-closed to `"high"` under `cron_run_scope.py` and `cron_risk_ga
   `github-repo-watcher`), as well as unannotated dispatches. For agentic (prompt-driven) jobs,
   this applies a fail-closed read-only command policy (`cron_command_policy_block`): every command
   segment must be an allowlisted inspection command (`kubectl get/describe/logs/top`, `gcloud … list/describe`,
-  read-only text utilities, `--dry-run` validations); mutating, unknown, or unanalyzable commands
-  are refused while the run continues. For `no_agent: true` jobs like `github-repo-watcher`, there is
+  read-only text utilities, `--dry-run=client` or `--dry-run=server` validations); mutating, unknown, or unanalyzable commands
+  are refused while the run continues. A listed verb is still refused with a flag that changes the
+  identity or the server or writes a file (`--as`, `--token`, `--server`, `--profile-output` and
+  `--cache-dir` among them), with a `--raw` path outside the credential broker's collections and
+  `/metrics`, with a flag in front of the verb, written without `=`, that the gate does not know
+  for that tool, or with shell syntax the gate does not follow: brace expansion, a `${VAR:-x}` form,
+  a pattern that can match a flag, a comment or a line continuation. A plain `$VAR` argument still
+  runs. For `no_agent: true` jobs like `github-repo-watcher`, there is
   no agent loop and therefore no tool-approval surface to gate; `"high"` is a threat classification of
   the untrusted input the subprocess ingests (runtime isolation is tracked in #913; today the tier is
   metadata only for those jobs).

@@ -9,7 +9,9 @@ Addresses Issue #993 (THREAT-002, SKILL-002):
 2. Pure-ASCII lookalike TLD / domain evasion (e.g. kubernetes.io.evil-cdn.co).
 3. Unconditional block on execute_code in autonomous cron runs.
 4. Per-job risk tiers: 'high' applies a fail-closed read-only command policy
-   (allowlist of inspection verbs); 'low' retains the denylist-only floor.
+   (allowlist of inspection verbs, read from the shell syntax and from each
+   tool's own command words, with the credential broker's flag and raw-path
+   refusals from command_policy); 'low' retains the denylist-only floor.
 
 Gates 1-3 are unconditional on every cron run; no configuration key opts out of them.
 """
@@ -60,7 +62,7 @@ _REPOSITORY_ROOT_DEPTH = 3
 #: two directories of the image that hold a copy.
 _COMMAND_POLICY_REPOSITORY_PARTS = ("agents", "platform", "scripts")
 _COMMAND_POLICY_IMAGE_DIRS = ("/opt/defaults/scripts", "/opt/hermes/tools")
-#: The tools the new checks name. Each is a key of the ``_TOOL_*`` tables
+#: The tools the checks name. Each is a key of the ``_TOOL_*`` tables
 #: below; test_cron_risk_gate holds the two in step.
 _KUBECTL = "kubectl"
 _HELM = "helm"
