@@ -39,8 +39,9 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// The JetStream meta group of a multi-server bus, and the one repair the
-// operator makes to it (#5708).
+// The JetStream meta group of a multi-server bus, and the repairs the
+// operator makes to it before the bus is provisioned (#5708, #6273). A
+// provisioned bus's is the bus poller's (platformagent_a2a_bus_meta_repair.go).
 //
 // A fresh three-server bus starts its servers in turn (OrderedReady), and a
 // member reports ready before a meta leader exists (a2aNATSReadinessPath), so
@@ -126,6 +127,9 @@ type a2aBusMetaPeer struct {
 	Name    string
 	Current bool
 	Offline bool
+	// Lag is how many meta-log entries the peer is behind, as the leader
+	// reports it.
+	Lag uint64
 }
 
 // a2aBusMetaVerdict is what the views say about the meta group. Down lists
@@ -262,6 +266,7 @@ func decodeA2ABusServerView(podName string, resp *http.Response) a2aBusServerVie
 				Name    string `json:"name"`
 				Current bool   `json:"current"`
 				Offline bool   `json:"offline"`
+				Lag     uint64 `json:"lag"`
 			} `json:"replicas"`
 		} `json:"meta_cluster"`
 	}
@@ -274,7 +279,7 @@ func decodeA2ABusServerView(podName string, resp *http.Response) a2aBusServerVie
 	if jsz.Meta != nil {
 		view.Leader, view.ClusterSize = jsz.Meta.Leader, jsz.Meta.ClusterSize
 		for _, p := range jsz.Meta.Replicas {
-			view.Replicas = append(view.Replicas, a2aBusMetaPeer{Name: p.Name, Current: p.Current, Offline: p.Offline})
+			view.Replicas = append(view.Replicas, a2aBusMetaPeer{Name: p.Name, Current: p.Current, Offline: p.Offline, Lag: p.Lag})
 		}
 	}
 	return view

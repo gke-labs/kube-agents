@@ -809,6 +809,9 @@ type PlatformAgentReconciler struct {
 	// busServerViews stands in for reading each bus server's /jsz
 	// (readA2ABusServerViews) in tests.
 	busServerViews func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet) ([]a2aBusServerView, error)
+	// busServerStreams stands in for reading one bus server's streams and
+	// their replica groups (readA2ABusServerStreams), for tests.
+	busServerStreams func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod string) (map[string]a2aBusStreamCluster, error)
 	// busTopicsStateConn opens the bus connection used to append missing
 	// rendered subjects to TOPICS-STATE when the provision Job reports them
 	// missing (appendTopicsStateSubjects). Nil defaults to
