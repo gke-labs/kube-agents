@@ -115,6 +115,13 @@ func SessionTurnCredentialDueOf(parts []Part) (bool, error) {
 	return found, nil
 }
 
+// ValidateSessionTurnCredentialToken holds a fetched token to
+// SessionTurnCredentialPart's bounds: present, at most
+// SessionTurnCredentialMaxBytes, and one compact JWT.
+func ValidateSessionTurnCredentialToken(token string) error {
+	return validateSessionTurnCredential(SessionTurnCredential{Token: token})
+}
+
 // SessionTurnCredentialAsk is a pod's ask: the task its current turn runs.
 type SessionTurnCredentialAsk struct {
 	Task string `json:"task"`
