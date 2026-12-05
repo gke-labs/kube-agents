@@ -318,10 +318,10 @@ ARG UV_SHA256_AMD64=926d1122d4033fc7ff0d710d65430d98fdb2fad1fd527ee7fb78ad244910
 ARG UV_SHA256_ARM64=f6eab0649a3544e687ef5ecacac27130054fbbb53251f9bc97302bd10cd95fbe
 ARG NPM_VERSION=11.21.3
 RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
-    --mount=type=bind,source=deploy/docker/patches/apply_python_overrides.py,target=/tmp/python-overrides/apply_python_overrides.py \
-    --mount=type=bind,source=deploy/docker/patches/patchlib.py,target=/tmp/python-overrides/patchlib.py \
+    --mount=type=bind,source=deploy/docker/patches/apply_python_overrides.py,target=/tmp/apply_python_overrides.py \
+    --mount=type=bind,source=deploy/docker/patches/patchlib.py,target=/tmp/patchlib.py \
     set -eu; \
-    overrides() { /opt/hermes/.venv/bin/python3 -B /tmp/python-overrides/apply_python_overrides.py "$@"; }; \
+    overrides() { /opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py "$@"; }; \
     at_least() { overrides at-least "$1" "$2"; }; \
     echo "${DEBIAN_SNAPSHOT}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' || { echo "DEBIAN_SNAPSHOT is not YYYYMMDDTHHMMSSZ: '${DEBIAN_SNAPSHOT}'" >&2; exit 1; }; \
     export DEBIAN_FRONTEND=noninteractive; \
@@ -521,7 +521,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # installed feature as missing; and the Google Chat sign-in helper finds its
 # packages.
 RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
-    --mount=type=bind,source=deploy/docker/patches/apply_python_overrides.py,target=/tmp/python-overrides/apply_python_overrides.py \
+    --mount=type=bind,source=deploy/docker/patches/apply_python_overrides.py,target=/tmp/apply_python_overrides.py \
     /usr/local/bin/uv pip install --no-cache --python /opt/hermes/.venv/bin/python \
     --override /tmp/python-security-overrides.txt \
     ddgs \
@@ -537,7 +537,7 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     pysocks && \
     /usr/local/bin/uv pip freeze --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-installed.txt && \
     { /usr/local/bin/uv pip check --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-check.txt 2>&1 || true; } && \
-    /opt/hermes/.venv/bin/python3 -B /tmp/python-overrides/apply_python_overrides.py gates \
+    /opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py gates \
       /tmp/python-security-overrides.txt /opt/hermes /tmp/python-check.txt /tmp/python-installed.txt && \
     rm -f /tmp/python-installed.txt /tmp/python-check.txt && \
     /opt/hermes/.venv/bin/python3 -c "import httplib2; \
