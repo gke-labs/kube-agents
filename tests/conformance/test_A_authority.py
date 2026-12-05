@@ -760,6 +760,30 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         confined = h.task_confinement.confine(["kubectl", "get", "pods"], None, self.TARGET)
         self.assertEqual(self.TARGET.context_name, confined.kubeconfig_context)
 
+    def test_A3_a_profile_workers_collector_run_without_scope_flags_refuses_and_sweeps_nothing(self) -> None:
+        # The operator tells a profile worker pod that its scope is its task's (KUBEAGENTS_SCOPE_DECLARED),
+        # so a fleet collector run there without scope flags lists nothing rather than falling back to its
+        # own project discovery. The value is not the sandbox's "true": that one sends the run to the
+        # fleet_scope tool, which a profile worker doesn't have.
+        pool = h.text("agentprofile_pool_go")
+        self.assertIn("{Name: envScopeDeclared, Value: profileWorkerScopeDeclared}", pool)
+        value = re.search(r'profileWorkerScopeDeclared = "([^"]*)"', h.text("shell_sandbox_manifests_go"))
+        self.assertIsNotNone(value, "the operator's profile-worker value is gone")
+        fsa = h.fleet_scope_args
+        self.assertEqual(fsa.SCOPE_DECLARED_PROFILE_TASK, value.group(1))
+        self.assertNotEqual(fsa.SCOPE_DECLARED_TRUE, value.group(1))
+        scope = fsa.DeclaredScope()
+        with mock.patch.object(fsa, "SCOPE_DECLARED_FILE", "/nonexistent/scope-declared"), \
+                mock.patch.dict("os.environ", {fsa.SCOPE_DECLARED_ENV: value.group(1)}):
+            scope.set(None, None)
+            self.assertTrue(scope.declared and scope.args_missing)
+            self.assertEqual([], scope.projects)
+            refusal = scope.empty_error()
+            self.assertNotIn("fleet_scope", refusal)
+            self.assertIn("--scope-projects", refusal)
+            # The task's one project, named, runs as given; the broker confines it.
+            self.assertIsNone(scope.override_error("proj-a"))
+
     def test_A3_a_profile_caller_without_a_task_credential_reaches_no_cluster(self) -> None:
         for argv in (["kubectl", "get", "pods"], ["gcloud", "container", "clusters", "list"]):
             with self.subTest(argv=argv):

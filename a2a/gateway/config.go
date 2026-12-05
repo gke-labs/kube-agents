@@ -874,9 +874,10 @@ type Config struct {
 	// verified human's turn starts (runClaimsFor): the requester on every one
 	// of them, and interactive on the turn's own root alone, the same values
 	// on the grant and on the submission's authority block. Off, the
-	// default, neither carries any, as before the claims. Nothing renders it
-	// yet: it is flipped only once every dispatcher and verifier an install
-	// can roll back to reads the claims, so an older reader never meets them.
+	// default, neither carries any, as before the claims. The operator renders
+	// it only for spec.harness.tuning.runClaims, and only while the gateway and
+	// broker images are its own release or are vouched for (the RunClaims
+	// condition).
 	// Should one meet them anyway, the task runs without them: a dispatcher
 	// that forwards none is allowed unchecked by the verifier's downgrade
 	// (capability.PermitsProfile), so it mints none, and is not refused.
