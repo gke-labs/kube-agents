@@ -849,7 +849,7 @@ func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
 // The retrospective canary's prompt names the three collector modes the split runs on, the
 // slice's and the record's prefixes, and a collector path the worker image carries.
 func TestTheRetrospectiveCanaryRunsSlicesReviewsAndTheMerge(t *testing.T) {
-	for _, part := range []string{"--slices", "--cluster-review", "--slice-file -", "--merge-reviews", "=<that child's file>", "UPGRADE_RETROSPECTIVE_SLICE", "UPGRADE_RETROSPECTIVE_REVIEW", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py"} {
+	for _, part := range []string{"--slices", "--cluster-review", "--slice-file -", "--merge-reviews", "=<that child's saved path>", "UPGRADE_RETROSPECTIVE_SLICE", "UPGRADE_RETROSPECTIVE_REVIEW", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py"} {
 		if !strings.Contains(upgradeRetroCanaryPrompt, part) {
 			t.Errorf("the retrospective canary's prompt doesn't name %q", part)
 		}
@@ -860,11 +860,13 @@ func TestTheRetrospectiveCanaryRunsSlicesReviewsAndTheMerge(t *testing.T) {
 }
 
 // A merge that refuses a review leaves that cluster not reviewed: the prompt says to run it once
-// and never to edit a review file. A live run's parent, told nothing, rewrote a refused review by
+// and never to edit a review file. A record reaches the merge only as the file the worker saved
+// (#8359): never retyped, and a report with no saved path, as on a worker from before that
+// change, is not reviewed. A live run's parent, told nothing, rewrote a refused review by
 // hand and ran the merge again, which a sealed record refuses anyway and the write-once state
 // record refuses as a second save.
 func TestTheRetrospectiveCanaryMergesOnceAndNeverEditsAReview(t *testing.T) {
-	for _, part := range []string{"Run that merge once.", "that cluster is not reviewed", "never edit a review file or run the merge again"} {
+	for _, part := range []string{"Run that merge once.", "that cluster is not reviewed", "never edit a review file or run the merge again", "Saved verbatim to <path>", "Never copy a child's quoted text into a file yourself.", "has no `Saved verbatim to` line, or no report, is not reviewed"} {
 		if !strings.Contains(upgradeRetroCanaryPrompt, part) {
 			t.Errorf("the retrospective canary's prompt doesn't say %q", part)
 		}

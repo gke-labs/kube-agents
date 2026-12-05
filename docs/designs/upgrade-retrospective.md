@@ -968,9 +968,10 @@ at most 1 MiB and nest at most 64 levels; its digest covers the decoded record; 
 `checks_revision` must be this collector's. A record that is missing, refused or from another
 revision holds its cluster: its state is kept and the cluster is named as not reviewed. A held
 cluster also leaves its project's listing and operations read incomplete, so nothing in that
-project is pruned and its operation guards are held that week. The records reach the parent
-through its model's copy of each child's result, which a long record doesn't survive; #8359 hands
-each result over as a file. The canary is not yet compared with the Hermes `upgrade-retrospective`
+project is pruned and its operation guards are held that week. A record reaches the merge only
+as the file the worker saves for each child's result (#8359), never as the model's copy of it,
+which a long record doesn't survive. A report with no saved file, as on a worker from before
+#8359, leaves its cluster held. The canary is not yet compared with the Hermes `upgrade-retrospective`
 job.
 
 ### 3.7 What the run may not do

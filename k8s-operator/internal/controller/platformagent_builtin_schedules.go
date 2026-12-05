@@ -130,8 +130,9 @@ const (
 		"It prints one line per cluster: the cluster, a space, and that cluster's slice line, starting UPGRADE_RETROSPECTIVE_SLICE.\n\n" +
 		"Each cluster task's text: run `python3 " + upgradeRetroCollector + " --scope-projects <project> --cluster-review <project>/<location>/<cluster> --slice-file - <<'SLICE'`, " +
 		"then that cluster's slice line exactly as printed, then a line `SLICE`; and return the line it prints, starting UPGRADE_RETROSPECTIVE_REVIEW, exactly as printed: unchanged, whole, on one line.\n\n" +
-		"When every result is in, write each child's result text to its own file, then run " +
-		"`python3 " + upgradeRetroCollector + " --full --scope-projects <the same projects> --merge-reviews <project>/<location>/<cluster>=<that child's file> ... --manifest-file <path>`, one pair for each cluster you delegated, a child with no result naming an empty file. " +
+		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
+		"Run `python3 " + upgradeRetroCollector + " --full --scope-projects <the same projects> --merge-reviews <project>/<location>/<cluster>=<that child's saved path> ... --manifest-file <path>`, one pair for each cluster you delegated. " +
+		"A cluster whose report has no `Saved verbatim to` line, or no report, is not reviewed: name an empty file for it. " +
 		"Run that merge once. If it refuses a review, that cluster is not reviewed: never edit a review file or run the merge again. " +
 		"Compose the findings document from that manifest, reporting each cluster it holds or names under reads that failed as a cluster not reviewed, " +
 		"and finish with `--manifest-file` naming it."
