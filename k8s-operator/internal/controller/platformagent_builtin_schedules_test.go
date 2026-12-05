@@ -867,6 +867,20 @@ func TestNoShippedBuiltinRendersWithoutTheFleetAuditProfile(t *testing.T) {
 	if len(list.Items) != 0 {
 		t.Fatalf("with no fleet-audit profile, schedules %v were rendered", list.Items)
 	}
+	// The control: with the profile installed, every shipped row renders.
+	profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit", Namespace: agent.Namespace}}
+	if err := c.Create(context.Background(), profile); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range builtinScheduleNames(builtinSchedules(agent)) {
+		var sched agentv1alpha1.AgentSchedule
+		if err := c.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: name}, &sched); err != nil {
+			t.Errorf("with the fleet-audit profile installed, %s wasn't rendered: %v", name, err)
+		}
+	}
 }
 
 // An operator role that can't read AgentProfiles renders no built-in and fails nothing.

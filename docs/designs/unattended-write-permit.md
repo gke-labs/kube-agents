@@ -175,10 +175,10 @@ holds no trigger claim. The proof is a run that a built-in schedule starts.
   file names that variable today. The lane opts in through the PlatformAgent override of its own
   install, with an entry that has only `writes`;
   no environment variable, chart default or build flag sets `writes`. The stack
-  `bench/tf/prebuilt/builtin-schedule-run-now` sets the run-now annotation; no bench case uses
-  it yet.
+  `bench/tf/prebuilt/builtin-schedule-run-now` sets the run-now annotation; the fleet-audit
+  canary cases use it.
 - Before the proof. Four things are not there today, and the proof needs each: the row (the
-  table's one row, the canary, is not a write row); the fleet-audit profile on the lane's install (it is off by default);
+  table's rows, the fleet-audit canaries, are not write rows); the fleet-audit profile on the lane's install (it is off by default);
   the schedules switch on the lane; and `unattended` on the card of that install's cluster
   profile, because the child of a scheduled run needs it and the chart's default card lists only
   `read`.

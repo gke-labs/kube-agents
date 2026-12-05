@@ -11536,14 +11536,6 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
         """What a fresh envelope that passed every rule above still lacks, or ""."""
         return ""
 
-    def _reads_every_excerpt(self) -> bool:
-        """Whether the read fetches every finding's evidence excerpt, not just the matched ones'."""
-        return False
-
-    def _without_report(self, reason: str) -> tuple[VerificationStatus, str]:
-        """The verdict when no envelope of this run was stored: a fail, saying why."""
-        return "fail", reason
-
     def _read_listing(
         self,
         shell: Callable[[str, float], str],
@@ -11586,7 +11578,7 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
         unread: list[str] = []
         for shell in self._store_shells():
             listing, why = self._read_listing(
-                shell, stream, read_timeout, keys, bool(self.required_evidence_phrases) or self._reads_every_excerpt(), state
+                shell, stream, read_timeout, keys, bool(self.required_evidence_phrases), state
             )
             if listing is not None:
                 read_any = True
@@ -11640,11 +11632,12 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
             )
             errors = [str(e["error"]) for e in envelopes if e.get("error")]
             said = f"; unread: {'; '.join(errors)}" if errors else ""
-            status, reason = self._without_report(
+            return (
+                "fail",
                 f"no {stream} report in {REPORT_STORE_ROOT} finished since {window} "
-                f"({len(envelopes) - started_early} older or unreadable{early}){said}"
+                f"({len(envelopes) - started_early} older or unreadable{early}){said}",
+                raw,
             )
-            return status, reason, raw
         failures = []
         for envelope in fresh:
             ids = [str(fid) for fid in envelope.get("finding_ids") or []]

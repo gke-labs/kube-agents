@@ -291,7 +291,7 @@ list for a credential with no target; the role set of the listing filter; the re
 whose own target is excluded or held, and that a metadata read does not apply a hold; that the
 broker reads only excluded clusters from the scope file, and the holds from the hold file, for
 callers other than the `scope` role; the IAM roles that Terraform binds on a scoped project;
-the built-in schedule table (the shadow canary alone); the `fleet-audit` profile's parameters and its persona's
+the built-in schedule table (the shadow fleet-audit canaries alone); the `fleet-audit` profile's parameters and its persona's
 rule on `kubectl` and `gcloud`; section 8 of `scheduling-on-profiles.md`; the attenuation rule
 in the architecture specification.
 

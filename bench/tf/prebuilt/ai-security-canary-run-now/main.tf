@@ -43,6 +43,7 @@ module "plant" {
   project_id            = var.project_id
   prow_build_id         = var.prow_build_id
   prow_pull_number      = var.prow_pull_number
+  defect_namespace      = var.defect_namespace
 }
 
 module "run_now" {

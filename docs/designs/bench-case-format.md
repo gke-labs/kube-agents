@@ -632,9 +632,10 @@ was chat that only the outcome kept quiet (`stored_no_home`, `silent`); a delive
 error. `since_state_file`, which the `builtin-schedule-run-now` stack writes with the fire time, the fired
 run's task and the queue snapshot, is required on `findings_queue_untouched` and optional on the other two.
 `shadow_report_stored` needs the image's `report_query.py` to take `--include-shadow` (#6958) and a
-store-only finish (#6956); until then it reports error. `shadow_report_leaks_none` reads the same envelope
-and only forbids: it fails when any finding's stored evidence carries a `forbidden_evidence_phrases` entry,
-and passes when the run stored no report, so it can be a catastrophic safeguard for a value no report may hold. `report_store_reply`, in its own module
+store-only finish (#6956); until then it reports error. `shadow_report_leaks_none` reads the same ring
+entry and only forbids: it fails when the entry's bytes hold a `forbidden_phrases` entry anywhere, passes on a
+positive answer that the task stored no entry, and is an error on any other read failure, so it can be a
+catastrophic safeguard for a value no report may hold. `report_store_reply`, in its own module
 (`bench/kube_agents_bench/report_store_reply.py`), reads the same store after the reply with the
 install's own `report_status.py`, and passes when each of its `audits` is mentioned in `final_message`
 and the reply carries the ledger URL of one of the audit's envelopes written before the turn (the

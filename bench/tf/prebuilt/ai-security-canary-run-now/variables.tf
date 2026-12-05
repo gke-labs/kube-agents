@@ -13,9 +13,9 @@
 # limitations under the License.
 
 # The union of the two wrapped stacks' inputs that a case or the deployer sets;
-# each is passed straight through. The plant's own defaults (namespace,
-# workload, image, fake credential) are kept, so the case's checks key on the
-# same values as bench/tasks/ai-security-planted-model-audit's.
+# each is passed straight through. The plant's other defaults (workload, image,
+# fake credential) are kept, so the case's checks key on the same values as
+# bench/tasks/ai-security-planted-model-audit's.
 
 variable "host_cluster_name" {
   type        = string
@@ -61,6 +61,15 @@ variable "delivery_wait" {
   type        = number
   description = "Seconds to wait, after the run ends, for the gateway to say how its report was delivered"
   default     = 660
+}
+
+# Not the plant's default namespace, which ai-security-planted-model-audit plants
+# on the same host cluster: two cases sharing one install would otherwise each
+# tear down the other's plant.
+variable "defect_namespace" {
+  type        = string
+  description = "Namespace the defective AI workload is planted in, and torn down with"
+  default     = "eval-ai-canary-defects"
 }
 
 variable "prow_build_id" {
