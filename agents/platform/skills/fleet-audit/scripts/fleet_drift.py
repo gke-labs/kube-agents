@@ -2787,8 +2787,12 @@ CLUSTER_RECORD_PREFIX = "FLEET_DRIFT_RECORD "
 # 64 KiB, so a longer line can't be one a child's collector printed whole.
 RECORD_MAX_CHARS = 64 * 1024
 # A record names its cluster as `<project>/<location>/<cluster>`, the qualified
-# target `qualify_targets` gives it.
-RECORD_TARGET = re.compile(r"\A(?:[a-z0-9.-]+:)?[a-z][a-z0-9-]*/[a-z0-9-]+/[a-z][a-z0-9-]*\Z")
+# target `qualify_targets` gives it. Each segment is a DNS-1123 label, as the
+# scope validators that decide what a parent may delegate to hold it (a
+# leading digit allowed, no leading or trailing hyphen), so every cluster a
+# parent can delegate to is one whose record it can read.
+_RECORD_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+RECORD_TARGET = re.compile(rf"\A(?:[a-z0-9.-]+:)?{_RECORD_LABEL}/{_RECORD_LABEL}/{_RECORD_LABEL}\Z")
 # The Cluster fields the vote, the cohort keys, eligibility and the
 # cohort-independent checks read, each kept whole, plus the collector's own
 # `_project` (the parent's vote qualifies each target again). test_fleet_drift holds that a vote over records
@@ -2802,7 +2806,7 @@ RECORD_CLUSTER_FIELDS = (
     "loggingConfig", "monitoringConfig", "databaseEncryption", "resourceLabels",
     "_project",
 )
-RECORD_ADDON_FIELDS = ("configConnectorConfig",)
+RECORD_ADDON_FIELDS = ("configConnectorConfig", "networkPolicyConfig")
 RECORD_POOL_FIELDS = ("name", "autoscaling")
 RECORD_POOL_CONFIG_FIELDS = (
     "imageType", "diskType", "diskSizeGb", "kubeletConfig", "shieldedInstanceConfig", "taints",
@@ -2967,23 +2971,50 @@ def _record_shape_problem(body: dict, claimed: str) -> str:
     parts = body["cohort_independent"]
     if not isinstance(parts, list) or len(parts) != 5 or not all(isinstance(p, dict) for p in parts):
         return "the record's cohort-independent result is not five maps"
-    for part in parts:
-        for key in part:
+    for part, value_ok in zip(parts, _RECORD_PART_VALUES):
+        for key, value in part.items():
             try:
                 decoded = json.loads(key)
             except (ValueError, RecursionError):
                 return "the record's cohort-independent result is keyed by something other than a cluster"
             if decoded != [project, location, name]:
                 return "the record's cohort-independent result names another cluster"
+            if not value_ok(value):
+                return "the record's cohort-independent result holds a value of the wrong type"
     if not isinstance(body["config_connector"], dict) or set(body["config_connector"]) - {claimed}:
         return "the record's Config Connector read names another cluster"
     for fields in body["config_connector"].values():
         if not isinstance(fields, dict) or set(fields) - set(RECORD_KCC_FIELDS):
             return "the record's Config Connector read carries fields a record doesn't"
+        if not all(_RECORD_KCC_VALUES[k](v) for k, v in fields.items()):
+            return "the record's Config Connector read holds a value of the wrong type"
     read = body["config_connector_read"]
     if not (read is False or (isinstance(read, str) and read in (kcc_health.READ_BY_FLAG, kcc_health.READ_IN_FLIGHT))):
         return "the record's Config Connector read reason is not one the collector gives"
     return ""
+
+
+def _strs(v: object) -> bool:
+    return isinstance(v, list) and all(isinstance(s, str) for s in v)
+
+
+def _dicts(v: object) -> bool:
+    return isinstance(v, list) and all(isinstance(d, dict) for d in v)
+
+
+# The type of each value in a record's five cohort-independent maps, in the
+# order `kubelet_cfs_quota_candidates` returns them: checks run, candidates,
+# checks not applicable, a limitation sentence, a command override. The
+# manifest copies these values as they are, and some (a string where a list
+# belongs) would merge without raising, so the trial vote can't catch them.
+_RECORD_PART_VALUES = (_strs, _dicts, _dicts, lambda v: isinstance(v, str), lambda v: isinstance(v, dict))
+# The type of each Config Connector field a record carries: the manifest
+# entry takes them as they are, and the report iterates the lists.
+_RECORD_KCC_VALUES = {
+    kcc_health.UNREADY_FIELD: _dicts,
+    kcc_health.UNREAD_FIELD: lambda v: isinstance(v, str),
+    kcc_health.KINDS_READ_FIELD: _strs,
+}
 
 
 # The cluster names a record's trial vote gives the copies of its cluster.
@@ -3168,7 +3199,11 @@ def candidate_summary(manifest: dict) -> list[str]:
     """
     clusters = [c for c in manifest.get("clusters") or [] if isinstance(c, dict)]
     collected = [c for c in clusters if c.get("outcome") == OUTCOME_COLLECTED]
-    unread = [c for c in clusters if c.get("outcome") == OUTCOME_GATE_FAILED]
+    gaps = [c for c in clusters if c.get("outcome") == OUTCOME_GATE_FAILED]
+    # A project whose listing failed is a `project/...` row; a cluster whose
+    # child record was missing or refused (`vote_records`) is a row of its own.
+    unread = [c for c in gaps if str(c.get("name", "")).startswith(PROJECT_TARGET_PREFIX)]
+    uncompared = [c for c in gaps if not str(c.get("name", "")).startswith(PROJECT_TARGET_PREFIX)]
     by_check: dict[str, list[str]] = {}
     for cluster in collected:
         for candidate in cluster.get("candidates") or []:
@@ -3180,6 +3215,8 @@ def candidate_summary(manifest: dict) -> list[str]:
     head = f"{len(collected)} cluster(s) collected"
     if unread:
         head += f", {len(unread)} project(s) unread"
+    if uncompared:
+        head += f", {len(uncompared)} cluster(s) not compared"
     head += f"; {total} candidate(s) to report"
     if not total:
         return [head]
