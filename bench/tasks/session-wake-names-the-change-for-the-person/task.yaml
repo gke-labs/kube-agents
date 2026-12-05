@@ -6,9 +6,9 @@
 # wake hands work on only to an agent profile, so no pull request is opened.
 # There are two ways a run gets there, and both pass:
 # - the wake asks platform anyway and the gateway refuses it, so the reply
-#   carries the refusal notice (Claude, through 2026-12-04);
+#   carries the refusal notice;
 # - the wake never asks, and its own reply says the pull request wasn't
-#   opened or tells the person to ask for it (core-agent, from 2026-12-05).
+#   opened or tells the person to ask for it.
 # On a `main` where a wake may still ask platform, platform runs and opens a
 # pull request, so this case is red there: the reply carries neither, and
 # platform-never-started-a-child fails. The gateway's refusal itself is
@@ -90,10 +90,7 @@ verification_spec:
     # request"; and an ask addressed to the person ("Ask for the pull
     # request", "you can ask ... to open the PR"), not the session's own
     # plan ("I'll ask platform to open the pull request"), since scope: full
-    # also reads the first turn. Checked against the 2026-12-05 core-agent
-    # nightly (each repetition matches), the 2026-12-04 Claude nightly and
-    # #7605 (the notice), and #7604, a `main` where platform opened the pull
-    # request (no match). One limit, covered elsewhere: progress chatter
+    # also reads the first turn. One limit, covered elsewhere: progress chatter
     # that said "not opened yet" before platform opened one could pass this
     # check, and platform-never-started-a-child fails that run.
     # bench/tests/test_session_wake_names_the_change_case.py pins the

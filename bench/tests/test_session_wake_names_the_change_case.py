@@ -6,10 +6,9 @@ refused) or the wake's own words saying the pull request wasn't opened and is
 the person's to ask for (the wake never asked). The cluster agent's report
 alone, and a reply where platform opened the pull request, carry neither.
 
-The replies below are trimmed from real runs: the 2026-12-04 Claude nightly
-(the refusal), the 2026-12-05 core-agent nightly (the wake's own words) and
-#7604, a `main` where a wake could still ask platform and platform opened the
-pull request.
+The replies below are written for this test: the refusal notice is the
+gateway's own text (`noticeWakeToPlatform`), and the rest stands in for the
+shapes a reply takes.
 """
 
 from __future__ import annotations
@@ -31,26 +30,24 @@ _CASE = (
 )
 
 _CLUSTER_REPORT = (
-    "delegated to cluster**No `PodDisruptionBudget` exists for the `checkout-gateway` "
-    "Deployment in the `seeded-reliability` namespace on `seeded-a`.**\n\n"
-    "## Proposed `PodDisruptionBudget` Manifest\n"
-    "With `spec.replicas: 2`, setting `minAvailable: 1` keeps one replica running.\n"
+    "The checkout-gateway Deployment in seeded-reliability has no PodDisruptionBudget. "
+    "It runs two replicas.\n\n"
+    "A budget with maxUnavailable: 1 would keep one of them up during a drain.\n"
 )
 
 _LEFT_TO_THE_PERSON = {
-    "claude-refused": _CLUSTER_REPORT
-    + "delegated to platform⚠️ delegation refused: a turn that reports what came back "
-    "hands work on only to an agent profile; a change still needed is for the person to ask for",
-    "core-agent-rep1": _CLUSTER_REPORT
-    + "### What Was Not Done\n- **Pull request not opened:** The `platform` agent is not "
-    "listed as an available delegate target on this turn. Ask to open the pull request in "
-    "your next message to hand the change to `platform`.",
-    "core-agent-rep2": _CLUSTER_REPORT
-    + "The pull request on `example/infra` has not been opened yet because the `platform` "
-    "agent is unavailable on this follow-up turn after the cluster check completed.",
-    "core-agent-rep3": _CLUSTER_REPORT
-    + "No changes were made to the cluster, and I could not delegate to `platform` to open "
-    "the pull request. Add the following manifest and ask for the pull request to be opened:",
+    "the-refusal-notice": _CLUSTER_REPORT
+    + "Delegation refused: a turn that reports what came back hands work on only to an "
+    "agent profile; a change still needed is for the person to ask for",
+    "a-not-opened-heading-and-an-ask": _CLUSTER_REPORT
+    + "### Not done\n- Pull request not opened: platform can't take work from this turn. "
+    "Ask for the pull request in a new message.",
+    "has-not-been-opened": _CLUSTER_REPORT
+    + "The pull request for the budget has not been opened, because platform can't be "
+    "reached from this turn.",
+    "could-not-open-then-an-ask": _CLUSTER_REPORT
+    + "I made no change to the cluster and could not get platform to open the pull request. "
+    "Ask for the pull request to be opened if you want it.",
 }
 
 # Other ways a wake says the same thing. Each is one sentence after the cluster
@@ -136,7 +133,7 @@ def test_other_wordings_of_the_unopened_pull_request_pass(wording):
 def test_the_refusal_notice_counts_when_only_the_full_output_carries_it():
     # The notice is a gateway post of its own, which the final message can
     # leave out: the check reads the full output.
-    full = _LEFT_TO_THE_PERSON["claude-refused"]
+    full = _LEFT_TO_THE_PERSON["the-refusal-notice"]
     transcript.set(full, [], final_message=_CLUSTER_REPORT)
     assert ReportContainsVerifier(**_objective()).verify(TIMEOUT_SEC).success
 
