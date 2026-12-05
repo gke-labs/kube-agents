@@ -111,5 +111,59 @@ class SessionKubectlWrapperTest(unittest.TestCase):
         self.assertFalse(self.kubectl_log.exists())
 
 
+    def test_a_missing_kubeconfig_is_refused_not_sent_to_localhost(self):
+        # #7965: with KUBECONFIG naming a file that doesn't exist, kubectl
+        # asked localhost:8080, the profile worker's status port, and read
+        # its 404 as the API server's.
+        missing = str(self.tmp / "kubeconfigs" / "kubeconfig_p_c_l.yaml")
+        result = self.run_wrapper("get", "--raw", "/api/v1/pods?limit=500", **self.session_env(KUBECONFIG=missing))
+        self.assertEqual(1, result.returncode)
+        self.assertIn(missing, result.stderr)
+        self.assertIn("does not exist", result.stderr)
+        self.assertIn("unset KUBECONFIG", result.stderr)
+        self.assertFalse(self.kubectl_log.exists(), "kubectl never ran")
+        self.assertEqual([], self.client_calls(), "a refusal records no write attempt: nothing reached kube-proxy")
+
+    def test_a_missing_kubeconfig_leaves_what_names_its_own_cluster_or_none(self):
+        missing = str(self.tmp / "absent.yaml")
+        present = self.tmp / "present.yaml"
+        present.write_text("{}\n")
+        for args, env in (
+            (("--kubeconfig", str(present), "get", "pods"), {"KUBECONFIG": missing}),
+            (("--kubeconfig=" + str(present), "get", "pods"), {"KUBECONFIG": missing}),
+            (("config", "view"), {"KUBECONFIG": missing}),
+            (("version", "--client"), {"KUBECONFIG": missing}),
+            (("--help",), {"KUBECONFIG": missing}),
+            (("-h",), {"KUBECONFIG": missing}),
+            (("help",), {"KUBECONFIG": missing}),
+            (("completion", "bash"), {"KUBECONFIG": missing}),
+            (("plugin", "list"), {"KUBECONFIG": missing}),
+            (("kustomize", "."), {"KUBECONFIG": missing}),
+            (("options",), {"KUBECONFIG": missing}),
+            (("version", "--client=true"), {"KUBECONFIG": missing}),
+            (("set", "image", "--local=true", "-o", "yaml"), {"KUBECONFIG": missing}),
+            (("-shttps://kube-proxy", "version"), {"KUBECONFIG": missing}),
+            (("--server", "https://kube-proxy", "version"), {"KUBECONFIG": missing}),
+            (("-s", "https://kube-proxy", "version"), {"KUBECONFIG": missing}),
+            (("--server=https://kube-proxy", "version"), {"KUBECONFIG": missing}),
+            (("set", "image", "--local", "-o", "yaml"), {"KUBECONFIG": missing}),
+            (("create", "secret", "generic", "x", "--dry-run=client", "-o", "yaml"), {"KUBECONFIG": missing}),
+            (("get", "pods"), {"KUBECONFIG": str(present)}),
+            (("get", "pods"), {"KUBECONFIG": missing + ":" + str(present)}),
+            (("get", "pods"), {}),
+        ):
+            with self.subTest(args=args, env=env):
+                if self.kubectl_log.exists():
+                    self.kubectl_log.unlink()
+                result = self.run_wrapper(*args, **self.session_env(**env))
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertTrue(self.kubectl_log.exists())
+
+    def test_a_missing_kubeconfig_is_not_checked_without_kube_proxy(self):
+        result = self.run_wrapper("get", "pods", KUBECONFIG=str(self.tmp / "absent.yaml"))
+        self.assertEqual(0, result.returncode)
+        self.assertTrue(self.kubectl_log.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
