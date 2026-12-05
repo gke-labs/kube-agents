@@ -1670,10 +1670,10 @@ class VcsBroker:
         refused for files the search never opens. Each read is a bare clone
         one revision deep, never checked out, held to the clone and tar
         ceilings `snapshot` holds every caller to; the HTTP layer runs this
-        inside the caller's request slot. With no bound, a bound naming
-        nothing at this commit, or more paths than one snapshot names, the
-        whole tree is read instead, and the search still applies the bound it
-        reads from the copy. Both reads must be of one commit: a repository
+        inside the caller's request slot. With no bound, a bound path that
+        names nothing at this commit or holds nothing in the copy (a link),
+        or more paths than one snapshot names, the whole tree is read instead,
+        and the search still applies the bound it reads from the copy. Both reads must be of one commit: a repository
         that moved between them raises. Only a managed repository is read.
 
         The tars are written into one scratch directory of this broker's
@@ -1685,32 +1685,44 @@ class VcsBroker:
 
         root = self._scratch("declared")
         try:
-            tree = root / "tree"
-            tree.mkdir()
+            # Each read is extracted into a directory of its own, so no
+            # archive is ever written over another one.
+            intent_tree = root / "intent"
+            intent_tree.mkdir()
             intent = self._declared_snapshot(repository, [DECLARED_INTENT_DIR])
             revision = str(intent.get("revision") or "") if intent is not None else ""
             prefixes: list[str] = []
             if intent is not None:
-                declared_intent_search.extract_archive(base64.b64decode(intent["archiveBase64"], validate=True), tree)
-                prefixes = declared_intent_search.read_intent_paths(tree, repository)
-            copy = None
-            if prefixes and len(prefixes) <= MAX_SNAPSHOT_PATHS:
-                copy = self._declared_snapshot(repository, prefixes)
+                declared_intent_search.extract_archive(base64.b64decode(intent["archiveBase64"], validate=True), intent_tree)
+                prefixes = declared_intent_search.read_intent_paths(intent_tree, repository)
+            tree, copy = None, None
+            if prefixes and len(prefixes) < MAX_SNAPSHOT_PATHS:
+                # The bound and the intent file in one read, so the search reads
+                # the same bound from the copy it walks.
+                copy = self._declared_snapshot(repository, [DECLARED_INTENT_DIR, *prefixes])
+                if copy is not None:
+                    tree = root / "bounded"
+                    tree.mkdir()
+                    declared_intent_search.extract_archive(base64.b64decode(copy["archiveBase64"], validate=True), tree)
+                    # A prefix the copy holds nothing behind (one that names a
+                    # link, say) leaves the search walking a partial tree it
+                    # would credit as whole, as the harness's copy step guards
+                    # against: the whole tree is read instead.
+                    if declared_intent_search._unmatched_prefixes(tree, prefixes):
+                        tree, copy = None, None
             if copy is None:
-                # The whole tree, written over a fresh directory: the bound is
-                # read again from this copy by the search itself.
-                _remove_tree(tree)
-                tree.mkdir()
                 copy = self._declared_snapshot(repository, None)
                 if copy is None:
                     raise WorkspaceError(f"{repository} has no tree to search", status=502, code="GIT_FAILED")
+                tree = root / "whole"
+                tree.mkdir()
+                declared_intent_search.extract_archive(base64.b64decode(copy["archiveBase64"], validate=True), tree)
             if revision and str(copy.get("revision") or "") != revision:
                 raise WorkspaceError(
                     f"{repository} moved between its copies; its declared intent is not read",
                     status=409,
                     code="DECLARED_INTENT_MOVED",
                 )
-            declared_intent_search.extract_archive(base64.b64decode(copy["archiveBase64"], validate=True), tree)
             return declared_intent_search.broker_record(
                 tree,
                 repo=repository,

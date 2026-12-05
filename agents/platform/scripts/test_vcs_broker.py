@@ -5503,7 +5503,7 @@ class DeclaredIntentRecordTest(unittest.TestCase):
         broker.max_snapshot_bytes = 20000
         seen = self.snapshot_paths(broker)
         record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
-        self.assertEqual([[".kube-agents"], ["knowledge"]], seen)
+        self.assertEqual([[".kube-agents"], [".kube-agents", "knowledge"]], seen)
         self.assertEqual([f"{self.REPOSITORY}@{tip}"], record["searched"])
         self.assertEqual(["knowledge"], record["paths"])
         self.assertEqual(1, len(record["declarations"]))
@@ -5520,6 +5520,44 @@ class DeclaredIntentRecordTest(unittest.TestCase):
                 self.assertEqual(None, seen[-1])
                 self.assertEqual(1, len(record["searched"]))
                 self.assertEqual(1, len(record["declarations"]))
+
+    def test_a_bound_naming_a_link_reads_the_whole_tree(self):
+        # The bounded copy holds the link and nothing behind it: the whole
+        # tree is read, as the harness's copy step does, and the record is
+        # the whole tree's.
+        (self.seed / "elsewhere").mkdir()
+        self.commit_in(
+            self.seed, "elsewhere/outside.md",
+            "---\ntype: decision\ndeclares:\n  - check: netpol-missing\n"
+            "    namespace: payments\n    object: Deployment/outside\n---\nWhy.\n",
+            "outside",
+        )
+        (self.seed / "linked").symlink_to("elsewhere")
+        git(self.seed, "add", "linked")
+        git(self.seed, "commit", "--quiet", "-m", "a link")
+        self.bound("paths:\n  - linked/\n")
+        broker = self.managed_broker()
+        seen = self.snapshot_paths(broker)
+        record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual([[".kube-agents"], [".kube-agents", "linked"], None], seen)
+        self.assertEqual([], record["paths"])
+        self.assertEqual(
+            {"knowledge/checkout.md", "elsewhere/outside.md"}, {d["path"] for d in record["declarations"]}
+        )
+
+    def test_a_bound_inside_the_intent_directory_is_read(self):
+        (self.seed / ".kube-agents" / "notes").mkdir(parents=True)
+        self.commit_in(
+            self.seed, ".kube-agents/notes/pin.md",
+            "---\ntype: decision\ndeclares:\n  - check: netpol-missing\n"
+            "    namespace: payments\n    object: Deployment/pinned\n---\nWhy.\n",
+            "a note beside the bound",
+        )
+        self.bound("paths:\n  - .kube-agents/notes/\n")
+        record = self.managed_broker().declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual([".kube-agents/notes"], record["paths"])
+        self.assertEqual([".kube-agents/notes/pin.md"], [d["path"] for d in record["declarations"]])
+        self.assertEqual([], list(self.scratch.iterdir()))
 
     def test_a_repository_that_moves_between_its_reads_is_not_searched(self):
         self.bound()
