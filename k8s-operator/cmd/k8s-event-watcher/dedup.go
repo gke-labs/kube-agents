@@ -15,14 +15,92 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	// maxDedupEntries caps active deduplication entries per cluster to bound
+	// resident memory.
+	maxDedupEntries = 10_000
+	// dedupInitialMapCap is the initial map capacity allocated lazily on first
+	// entry insertion so idle clusters hold a nil map.
+	dedupInitialMapCap = 8
+	// dedupSnapshotBufInitCap is the initial capacity of pooled snapshot
+	// encoding buffers.
+	dedupSnapshotBufInitCap = 4096
+	// dedupSnapshotBufMaxCap bounds the capacity of buffers returned to the
+	// snapshot pool so occasional spikes to maxDedupEntries do not pin
+	// multi-MiB buffers indefinitely, while retaining typical medium-cache
+	// buffers (~500 entries plus Flush headroom).
+	dedupSnapshotBufMaxCap = 512 * 1024
+	// dedupSnapshotEstBytesPerEntry estimates compact JSON size per entry
+	// including >25% headroom so jsontext.Encoder.Flush does not double the
+	// backing slice at EndObject.
+	dedupSnapshotEstBytesPerEntry = 512
+	// dedupSnapshotObjOverhead accounts for the outer braces and trailing
+	// newline in a compact JSON snapshot.
+	dedupSnapshotObjOverhead = 3
+	// dedupKeyStackBufSize is the stack buffer size for assembling UID|Reason
+	// keys before quoting; longer keys grow onto the heap automatically.
+	dedupKeyStackBufSize = 128
+	// dedupKeyDelimiter separates UID and canonical Reason in persisted keys.
+	dedupKeyDelimiter = '|'
+	// dedupSnapshotTmpSuffix is appended to persistPath for atomic writes.
+	dedupSnapshotTmpSuffix = ".tmp"
+	// dedupSnapshotFileMode restricts persisted snapshot files to owner r/w.
+	dedupSnapshotFileMode = 0o600
+	// jsonStringQuote delimits RFC 3339 timestamps written as raw JSON values.
+	jsonStringQuote = '"'
+)
+
+var (
+	emptyDedupSnapshotJSON = []byte("{}\n")
+
+	// Pre-built JSON member-name tokens matching dedupEntry's struct tags.
+	// Kept in sync with dedupEntry via TestDedupSnapshotMatchesJSONMarshal.
+	tokSessionID         = jsontext.String("session_id")
+	tokFirstSeen         = jsontext.String("first_seen")
+	tokLastSeen          = jsontext.String("last_seen")
+	tokEventLastTS       = jsontext.String("event_last_ts")
+	tokCount             = jsontext.String("count")
+	tokPolicyFiltered    = jsontext.String("policy_filtered")
+	tokReopened          = jsontext.String("reopened")
+	tokNamespace         = jsontext.String("namespace")
+	tokKind              = jsontext.String("kind")
+	tokName              = jsontext.String("name")
+	tokEventFirstSeen    = jsontext.String("event_first_seen")
+	tokEventCount        = jsontext.String("event_count")
+	tokFollowupSupported = jsontext.String("followup_supported")
+	tokQuietNotified     = jsontext.String("quiet_notified")
+	tokLastDelivered     = jsontext.String("last_delivered")
+
+	dedupSnapshotEncOpts = []jsontext.Options{
+		// Keys come from map[EventKey]*dedupEntry, so skipping jsontext's
+		// internal duplicate-name hash table avoids per-snapshot map allocations.
+		jsontext.AllowDuplicateNames(true),
+		// Match encoding/json.Marshal by replacing invalid UTF-8 with U+FFFD
+		// rather than failing the snapshot.
+		jsontext.AllowInvalidUTF8(true),
+	}
+
+	dedupSnapshotPool = sync.Pool{
+		New: func() any {
+			s := &dedupSnapshotEncoder{}
+			s.buf.Grow(dedupSnapshotBufInitCap)
+			s.enc = jsontext.NewEncoder(&s.buf, dedupSnapshotEncOpts...)
+			return s
+		},
+	}
 )
 
 // dedupEntry holds deduplication metadata tracked for a specific event key.
@@ -75,6 +153,12 @@ type dedupEntry struct {
 	// the scale-up hold) is still being sighted. Written by Sighted, read by
 	// QuietIncidents beside LastSeen.
 	LastDelivered time.Time `json:"last_delivered,omitzero"`
+
+	// Intrusive doubly-linked LRU links ordered by LastSeen ascending
+	// (head = oldest, tail = newest). Unexported so JSON snapshots ignore them.
+	key  EventKey
+	prev *dedupEntry
+	next *dedupEntry
 }
 
 // quietIncident is an incident whose alert went out and whose object has
@@ -117,21 +201,24 @@ const (
 // dedupCache is an in-memory store that suppresses repeat alerts for the same failure
 // within a rolling time window (e.g., 5 minutes). To prevent the program from running out
 // of memory, the cache is limited to a maximum of 10,000 active incidents. If this limit
-// is reached, the oldest (least recently seen) incidents are automatically evicted to make room.
+// is reached, the least-recently-seen entry (earliest LastSeen) is evicted in O(1) via an
+// intrusive doubly-linked list to make room.
 type dedupCache struct {
 	mu sync.Mutex
 	// writeMu serialises Snapshot's encode-write-rename: the snapshot loop and
 	// the dispatcher's sweep both call it, and two writers on one .tmp path
 	// would interleave into a file neither wrote.
-	writeMu     sync.Mutex
-	entries     map[EventKey]*dedupEntry
-	window      time.Duration
-	max         int
-	persistPath string
-	now         func() time.Time
+	writeMu       sync.Mutex
+	entries       map[EventKey]*dedupEntry
+	head          *dedupEntry // oldest LastSeen
+	tail          *dedupEntry // newest LastSeen
+	dirty         bool
+	persistedOnce bool
+	window        time.Duration
+	max           int
+	persistPath   string
+	now           func() time.Time
 }
-
-const maxDedupEntries = 10_000
 
 // newDedupCache constructs a new deduplication cache with a rolling window.
 func newDedupCache(window time.Duration, persistPath string) (*dedupCache, error) {
@@ -139,7 +226,6 @@ func newDedupCache(window time.Duration, persistPath string) (*dedupCache, error
 		return nil, fmt.Errorf("dedup: window must be > 0 (got %s)", window)
 	}
 	c := &dedupCache{
-		entries:     make(map[EventKey]*dedupEntry),
 		window:      window,
 		max:         maxDedupEntries,
 		persistPath: persistPath,
@@ -192,48 +278,72 @@ func canonicalizeReason(reason, message string) string {
 //     Result: suppressed as a duplicate. LastSeen is advanced.
 func (c *dedupCache) Observe(key EventKey, message string, eventLastTS time.Time) dedupResult {
 	key.Reason = canonicalizeReason(key.Reason, message)
-	now := c.clock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[key]
 	if !ok {
 		// First sighting for this key.
-		c.evictIfFull()
-		c.entries[key] = &dedupEntry{
+		now := c.clock()
+		var reused *dedupEntry
+		if c.max > 0 && len(c.entries) >= c.max {
+			for len(c.entries) > c.max {
+				if c.evictOldest() == nil {
+					break
+				}
+			}
+			reused = c.evictOldest()
+		}
+		if reused == nil {
+			reused = &dedupEntry{}
+		}
+		*reused = dedupEntry{
 			FirstSeen:   now,
 			LastSeen:    now,
 			EventLastTS: eventLastTS,
 			Count:       1,
+			key:         key,
 		}
+		if c.entries == nil {
+			c.entries = make(map[EventKey]*dedupEntry, dedupInitialMapCap)
+		}
+		c.entries[key] = reused
+		c.lruPushBack(reused)
+		c.dirty = true
 		return dedupResult{Kind: dedupNewIncident, Count: 1}
 	}
 	if !eventLastTS.After(entry.EventLastTS) {
 		// Case 1: Replay of an event we already processed.
 		entry.Count++
+		c.dirty = true
 		return dedupResult{Kind: dedupDuplicate, SessionID: entry.SessionID, Count: entry.Count, Replay: true}
 	}
+	now := c.clock()
 	if now.Sub(entry.LastSeen) > c.window {
-		// Case 2: Cooldown expired. Create a new session.
-		c.evictIfFull()
-		c.entries[key] = &dedupEntry{
+		// Case 2: Cooldown expired. Overwrite the existing entry in place to avoid allocation.
+		c.lruUnlink(entry)
+		*entry = dedupEntry{
 			FirstSeen:   now,
 			LastSeen:    now,
 			EventLastTS: eventLastTS,
 			Count:       1,
+			key:         key,
 		}
+		c.lruPushBack(entry)
+		c.dirty = true
 		return dedupResult{Kind: dedupNewIncident, Count: 1}
 	}
 	// Case 3: Incident is ongoing within the active window.
 	entry.Count++
 	entry.LastSeen = now
 	entry.EventLastTS = eventLastTS
+	c.lruMoveToBack(entry)
+	c.dirty = true
 	return dedupResult{Kind: dedupDuplicate, SessionID: entry.SessionID, Count: entry.Count}
 }
 
 // BindSession attaches the SessionID from a successful CreateSession
-// call to the entry created by the preceding Observe. No-op if the
-// entry has since been evicted (window elapsed AND the LRU sweep
-// dropped it), which is a possible but harmless race.
+// call to the entry created by the preceding Observe. No-op if capacity
+// eviction has since dropped the entry, which is a possible but harmless race.
 //
 // Applies the same reason canonicalization Observe does so a caller
 // that saw a `dedupNewIncident` result on one reason variant can
@@ -245,6 +355,7 @@ func (c *dedupCache) BindSession(key EventKey, message string, sessionID string)
 	defer c.mu.Unlock()
 	if entry, ok := c.entries[key]; ok {
 		entry.SessionID = sessionID
+		c.dirty = true
 	}
 }
 
@@ -260,6 +371,7 @@ func (c *dedupCache) BindObject(key EventKey, message, namespace, kind, name str
 	if entry, ok := c.entries[key]; ok {
 		entry.Namespace, entry.Kind, entry.Name = namespace, kind, name
 		entry.EventFirstSeen, entry.EventCount = firstSeen, count
+		c.dirty = true
 	}
 }
 
@@ -272,6 +384,7 @@ func (c *dedupCache) MarkFollowupSupported(key EventKey, message string) {
 	defer c.mu.Unlock()
 	if entry, ok := c.entries[key]; ok {
 		entry.FollowupSupported = true
+		c.dirty = true
 	}
 }
 
@@ -320,6 +433,7 @@ func (c *dedupCache) MarkQuietNotified(key EventKey) {
 	defer c.mu.Unlock()
 	if entry, ok := c.entries[key]; ok {
 		entry.QuietNotified = true
+		c.dirty = true
 	}
 }
 
@@ -330,7 +444,6 @@ func (c *dedupCache) MarkQuietNotified(key EventKey) {
 // to Observe afterwards. No-op for a key with no entry.
 func (c *dedupCache) Sighted(key EventKey, message string, eventLastTS time.Time) {
 	key.Reason = canonicalizeReason(key.Reason, message)
-	now := c.clock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[key]
@@ -338,7 +451,8 @@ func (c *dedupCache) Sighted(key EventKey, message string, eventLastTS time.Time
 		return
 	}
 	entry.EventLastTS = eventLastTS
-	entry.LastDelivered = now
+	entry.LastDelivered = c.clock()
+	c.dirty = true
 }
 
 // MarkPolicyFiltered flags the entry for a key as being held on behalf
@@ -378,10 +492,13 @@ func (c *dedupCache) MarkPolicyFiltered(key EventKey, message string) {
 		return
 	}
 	if entry.Reopened {
+		c.lruUnlink(entry)
 		delete(c.entries, key)
+		c.dirty = true
 		return
 	}
 	entry.PolicyFiltered = true
+	c.dirty = true
 }
 
 // ReopenIfPolicyFiltered re-opens an incident whose entry is held by a
@@ -413,20 +530,24 @@ func (c *dedupCache) MarkPolicyFiltered(key EventKey, message string) {
 // Warning, so the daemon posts those rather than grading them Info.
 func (c *dedupCache) ReopenIfPolicyFiltered(key EventKey, message string, eventLastTS time.Time) bool {
 	key.Reason = canonicalizeReason(key.Reason, message)
-	now := c.clock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[key]
 	if !ok || !entry.PolicyFiltered || entry.Reopened {
 		return false
 	}
-	c.entries[key] = &dedupEntry{
+	now := c.clock()
+	c.lruUnlink(entry)
+	*entry = dedupEntry{
 		FirstSeen:   now,
 		LastSeen:    now,
 		EventLastTS: eventLastTS,
 		Count:       1,
 		Reopened:    true,
+		key:         key,
 	}
+	c.lruPushBack(entry)
+	c.dirty = true
 	return true
 }
 
@@ -442,8 +563,8 @@ func (c *dedupCache) ReopenIfPolicyFiltered(key EventKey, message string, eventL
 // to chat, so a failure after that point is beyond what any caller here
 // can observe. Observe writes the entry before CreateSession or Inject
 // is attempted, and nothing else
-// removes entries — evictIfFull is capacity-driven and there is no
-// expiry sweep — so without this an entry created for an alert that
+// removes entries — capacity eviction (evictOldest) is capacity-driven and
+// there is no expiry sweep — so without this an entry created for an alert that
 // never went out stays live, and every later sighting of that failure
 // takes Case 3 and slides LastSeen forward. Case 2 is then the only
 // escape, and it needs a quiet gap longer than the whole window, which
@@ -461,27 +582,58 @@ func (c *dedupCache) Forget(key EventKey, message string) {
 	key.Reason = canonicalizeReason(key.Reason, message)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.entries, key)
+	if entry, ok := c.entries[key]; ok {
+		c.lruUnlink(entry)
+		delete(c.entries, key)
+		c.dirty = true
+	}
 }
 
-// evictIfFull is called under lock. If the cache is at capacity,
-// evicts the LRU entry (lowest LastSeen). Bounded O(N) scan; called
-// only on new-incident cache-miss paths so amortized cost is fine.
-func (c *dedupCache) evictIfFull() {
-	if len(c.entries) < c.max {
+func (c *dedupCache) lruPushBack(e *dedupEntry) {
+	e.prev = c.tail
+	e.next = nil
+	if c.tail != nil {
+		c.tail.next = e
+	} else {
+		c.head = e
+	}
+	c.tail = e
+}
+
+func (c *dedupCache) lruUnlink(e *dedupEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else if c.head == e {
+		c.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else if c.tail == e {
+		c.tail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+}
+
+func (c *dedupCache) lruMoveToBack(e *dedupEntry) {
+	if c.tail == e {
 		return
 	}
-	var oldestKey EventKey
-	var oldestTs time.Time
-	first := true
-	for k, e := range c.entries {
-		if first || e.LastSeen.Before(oldestTs) {
-			oldestKey = k
-			oldestTs = e.LastSeen
-			first = false
-		}
+	c.lruUnlink(e)
+	c.lruPushBack(e)
+}
+
+// evictOldest is called under lock. It removes the least-recently-seen entry
+// (head of the intrusive LRU list) in O(1) and returns its *dedupEntry for
+// in-place reuse.
+func (c *dedupCache) evictOldest() *dedupEntry {
+	oldest := c.head
+	if oldest == nil {
+		return nil
 	}
-	delete(c.entries, oldestKey)
+	c.lruUnlink(oldest)
+	delete(c.entries, oldest.key)
+	return oldest
 }
 
 // Len returns the current cache size. Test / metrics helper.
@@ -491,41 +643,250 @@ func (c *dedupCache) Len() int {
 	return len(c.entries)
 }
 
+type dedupSnapshotEncoder struct {
+	buf bytes.Buffer
+	enc *jsontext.Encoder
+}
+
+func (s *dedupSnapshotEncoder) encode(entries map[EventKey]*dedupEntry) ([]byte, error) {
+	s.buf.Reset()
+	if need := len(entries)*dedupSnapshotEstBytesPerEntry + dedupSnapshotObjOverhead; s.buf.Cap() < need {
+		s.buf.Grow(need)
+	}
+	s.enc.Reset(&s.buf, dedupSnapshotEncOpts...)
+	if err := s.enc.WriteToken(jsontext.BeginObject); err != nil {
+		return nil, err
+	}
+	for k, e := range entries {
+		if err := writeDedupKeyJSON(s.enc, k); err != nil {
+			return nil, err
+		}
+		if err := writeDedupEntryJSON(s.enc, e); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.enc.WriteToken(jsontext.EndObject); err != nil {
+		return nil, err
+	}
+	return s.buf.Bytes(), nil
+}
+
+// writeDedupKeyJSON writes the same UID|Reason key as serializeKey using a
+// stack buffer and stdlib jsontext.AppendQuote to avoid a per-entry heap string.
+func writeDedupKeyJSON(enc *jsontext.Encoder, k EventKey) error {
+	var keyBuf [dedupKeyStackBufSize]byte
+	kb := append(keyBuf[:0], k.UID...)
+	kb = append(kb, dedupKeyDelimiter)
+	kb = append(kb, k.Reason...)
+	// AppendQuote always produces a valid RFC 8785 JSON string, replacing
+	// invalid UTF-8 with U+FFFD even when it returns an invalid-UTF-8 error.
+	// That matches encoding/json.Marshal, and enc.WriteValue still validates
+	// the quoted token.
+	qb, _ := jsontext.AppendQuote(enc.AvailableBuffer(), kb)
+	return enc.WriteValue(qb)
+}
+
+func writeJSONTime(enc *jsontext.Encoder, t time.Time) error {
+	b := enc.AvailableBuffer()
+	b = append(b, jsonStringQuote)
+	var err error
+	// AppendText uses time's strict RFC 3339 encoder (matching time.Time.MarshalJSON),
+	// enforcing both year [0, 9999] and timezone hour [0, 23] bounds with zero allocations.
+	b, err = t.AppendText(b)
+	if err != nil {
+		return err
+	}
+	b = append(b, jsonStringQuote)
+	return enc.WriteValue(b)
+}
+
+func writeDedupEntryJSON(enc *jsontext.Encoder, e *dedupEntry) error {
+	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
+		return err
+	}
+	if err := enc.WriteToken(tokSessionID); err != nil {
+		return err
+	}
+	if err := enc.WriteToken(jsontext.String(e.SessionID)); err != nil {
+		return err
+	}
+	if err := enc.WriteToken(tokFirstSeen); err != nil {
+		return err
+	}
+	if err := writeJSONTime(enc, e.FirstSeen); err != nil {
+		return err
+	}
+	if err := enc.WriteToken(tokLastSeen); err != nil {
+		return err
+	}
+	if err := writeJSONTime(enc, e.LastSeen); err != nil {
+		return err
+	}
+	if err := enc.WriteToken(tokEventLastTS); err != nil {
+		return err
+	}
+	if err := writeJSONTime(enc, e.EventLastTS); err != nil {
+		return err
+	}
+	if err := enc.WriteToken(tokCount); err != nil {
+		return err
+	}
+	if err := enc.WriteToken(jsontext.Int(int64(e.Count))); err != nil {
+		return err
+	}
+	if e.PolicyFiltered {
+		if err := enc.WriteToken(tokPolicyFiltered); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.True); err != nil {
+			return err
+		}
+	}
+	if e.Reopened {
+		if err := enc.WriteToken(tokReopened); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.True); err != nil {
+			return err
+		}
+	}
+	if e.Namespace != "" {
+		if err := enc.WriteToken(tokNamespace); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.String(e.Namespace)); err != nil {
+			return err
+		}
+	}
+	if e.Kind != "" {
+		if err := enc.WriteToken(tokKind); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.String(e.Kind)); err != nil {
+			return err
+		}
+	}
+	if e.Name != "" {
+		if err := enc.WriteToken(tokName); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.String(e.Name)); err != nil {
+			return err
+		}
+	}
+	if !e.EventFirstSeen.IsZero() {
+		if err := enc.WriteToken(tokEventFirstSeen); err != nil {
+			return err
+		}
+		if err := writeJSONTime(enc, e.EventFirstSeen); err != nil {
+			return err
+		}
+	}
+	if e.EventCount != 0 {
+		if err := enc.WriteToken(tokEventCount); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.Int(int64(e.EventCount))); err != nil {
+			return err
+		}
+	}
+	if e.FollowupSupported {
+		if err := enc.WriteToken(tokFollowupSupported); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.True); err != nil {
+			return err
+		}
+	}
+	if e.QuietNotified {
+		if err := enc.WriteToken(tokQuietNotified); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.True); err != nil {
+			return err
+		}
+	}
+	if !e.LastDelivered.IsZero() {
+		if err := enc.WriteToken(tokLastDelivered); err != nil {
+			return err
+		}
+		if err := writeJSONTime(enc, e.LastDelivered); err != nil {
+			return err
+		}
+	}
+	return enc.WriteToken(jsontext.EndObject)
+}
+
+func (c *dedupCache) encodeSnapshot() (*dedupSnapshotEncoder, []byte, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.persistedOnce && !c.dirty {
+		return nil, nil, true, nil
+	}
+	if len(c.entries) == 0 {
+		c.dirty = false
+		return nil, emptyDedupSnapshotJSON, false, nil
+	}
+	state := dedupSnapshotPool.Get().(*dedupSnapshotEncoder)
+	data, err := state.encode(c.entries)
+	if err != nil {
+		if state.buf.Cap() <= dedupSnapshotBufMaxCap {
+			state.buf.Reset()
+			dedupSnapshotPool.Put(state)
+		}
+		return nil, nil, false, err
+	}
+	c.dirty = false
+	return state, data, false, nil
+}
+
 // Snapshot writes the current cache state to persistPath. Idempotent;
-// no-op when persistPath is empty. Callers should call this on
-// graceful shutdown (SIGTERM handler in main.go) and periodically
-// while running (e.g., every 30s ticker) so a crash doesn't lose
-// more than 30s of dedup state.
+// no-op when persistPath is empty or when already persisted with no changes.
+// Callers should call this on graceful shutdown (SIGTERM handler in main.go)
+// and periodically while running (e.g., every 30s ticker) so a crash doesn't
+// lose more than 30s of dedup state.
 //
-// Format: pretty-printed JSON — small enough that a human can
-// inspect it during incident debugging, and simple enough that the
-// on-disk shape doesn't need its own migration story.
+// Format: compact RFC 8259 JSON streamed via encoding/json/jsontext directly
+// into a pooled buffer, avoiding an intermediate map copy and key sort.
+// On-disk schema is identical to older pretty-printed snapshots, and restore
+// parses both formats through encoding/json.
 func (c *dedupCache) Snapshot() error {
 	if c.persistPath == "" {
 		return nil
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	c.mu.Lock()
-	// Copy values under lock; encode outside so we don't hold the mutex during I/O.
-	snapshot := make(map[string]dedupEntry, len(c.entries))
-	for k, v := range c.entries {
-		snapshot[serializeKey(k)] = *v
-	}
-	c.mu.Unlock()
-	data, err := json.MarshalIndent(snapshot, "", "  ")
+
+	state, data, skip, err := c.encodeSnapshot()
 	if err != nil {
 		return fmt.Errorf("dedup: marshal snapshot: %w", err)
 	}
+	if skip {
+		return nil
+	}
 	// Atomic write: temp file + rename so an interrupted write
 	// doesn't corrupt the persisted state.
-	tmp := c.persistPath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return fmt.Errorf("dedup: write %s: %w", tmp, err)
+	tmp := c.persistPath + dedupSnapshotTmpSuffix
+	writeErr := os.WriteFile(tmp, data, dedupSnapshotFileMode)
+	if state != nil && state.buf.Cap() <= dedupSnapshotBufMaxCap {
+		state.buf.Reset()
+		dedupSnapshotPool.Put(state)
+	}
+	if writeErr != nil {
+		c.mu.Lock()
+		c.dirty = true
+		c.mu.Unlock()
+		return fmt.Errorf("dedup: write %s: %w", tmp, writeErr)
 	}
 	if err := os.Rename(tmp, c.persistPath); err != nil {
+		c.mu.Lock()
+		c.dirty = true
+		c.mu.Unlock()
 		return fmt.Errorf("dedup: rename %s → %s: %w", tmp, c.persistPath, err)
 	}
+	c.mu.Lock()
+	c.persistedOnce = true
+	c.mu.Unlock()
 	return nil
 }
 
@@ -560,14 +921,38 @@ func (c *dedupCache) restore() {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.entries == nil && len(snapshot) > 0 {
+		c.entries = make(map[EventKey]*dedupEntry, len(snapshot))
+	}
 	for keyStr, entry := range snapshot {
 		key, ok := deserializeKey(keyStr)
 		if !ok {
 			continue // silently skip malformed keys
 		}
 		e := entry
+		e.key = key
 		c.entries[key] = &e
 	}
+	if len(c.entries) > 0 {
+		ordered := make([]*dedupEntry, 0, len(c.entries))
+		for _, e := range c.entries {
+			ordered = append(ordered, e)
+		}
+		slices.SortFunc(ordered, func(a, b *dedupEntry) int {
+			if cmp := a.LastSeen.Compare(b.LastSeen); cmp != 0 {
+				return cmp
+			}
+			if cmp := strings.Compare(a.key.UID, b.key.UID); cmp != 0 {
+				return cmp
+			}
+			return strings.Compare(a.key.Reason, b.key.Reason)
+		})
+		for _, e := range ordered {
+			c.lruPushBack(e)
+		}
+	}
+	c.persistedOnce = true
+	c.dirty = false
 }
 
 // serializeKey / deserializeKey encode an EventKey for use as a
@@ -579,12 +964,12 @@ func (c *dedupCache) restore() {
 // separate snapshot file, and the file path already identifies the
 // cluster (see dedupPersistPath).
 func serializeKey(k EventKey) string {
-	return k.UID + "|" + k.Reason
+	return k.UID + string(dedupKeyDelimiter) + k.Reason
 }
 
 func deserializeKey(s string) (EventKey, bool) {
 	for i := 0; i < len(s); i++ {
-		if s[i] == '|' {
+		if s[i] == dedupKeyDelimiter {
 			return EventKey{UID: s[:i], Reason: s[i+1:]}, true
 		}
 	}
