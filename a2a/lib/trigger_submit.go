@@ -100,8 +100,10 @@ func ValidateScheduleDelivery(d ScheduleDelivery) error {
 	return nil
 }
 
-// ScheduleRef names the AgentSchedule a submission is for, for the record
-// and the audit log: the gateway does not read it back from Kubernetes.
+// ScheduleRef names the AgentSchedule a submission is for: the record and the
+// audit log carry it, and with the schedule check on (A2A_SCHEDULE_CHECK) the
+// gateway holds the submission to the AgentSchedule of that name, read from
+// its own watch of the install's namespace.
 type ScheduleRef struct {
 	Namespace string `json:"namespace"`
 	Name      string `json:"name"`

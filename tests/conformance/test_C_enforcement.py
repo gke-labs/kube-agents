@@ -3833,7 +3833,11 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         Deployment by name (the ownerReference UID); its own PlatformAgent by
         name (/feedback summary); the home-channel ConfigMap by name
         (get/patch); its own election Lease by name (get/update, created by
-        the operator); the resolved-scope ConfigMap by name (get). The Role is
+        the operator); the resolved-scope ConfigMap by name (get). A seventh,
+        AgentSchedules get/list/watch in the namespace, rides with the
+        schedule check the operator arms while AgentSchedules are on: it is
+        the one rule the set may hold besides, and only in exactly that
+        read-only shape. The Role is
         bound to exactly one subject, the ServiceAccount of the same name in
         the agent's namespace; the admission policy that holds the pod creates
         to the session shape is C5's `kube-agents-a2a-gateway-pod` tests.
@@ -3862,6 +3866,15 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
                 )
             )
             got = sorted(self._rule_shape(rule) for rule in role.get("rules") or [])
+            # The AgentSchedule read the schedule check makes (the operator
+            # renders it with the check, while AgentSchedules are on): a
+            # namespaced Role, so the install's schedules only, and read
+            # only. Any other shape of it, a write verb or another kind
+            # beside it, still falls off the audited set below.
+            schedule_read = self._rule_shape(
+                {"apiGroups": ["kubeagents.x-k8s.io"], "resources": ["agentschedules"], "verbs": ["get", "list", "watch"]})
+            if schedule_read in got:
+                expected = sorted(expected + [schedule_read])
             self.assertEqual(expected, got, f"{fixture}: the spawner Role's rules moved off the audited set")
             bindings = [
                 binding
