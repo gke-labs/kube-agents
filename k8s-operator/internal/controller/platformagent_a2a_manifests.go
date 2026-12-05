@@ -183,7 +183,7 @@ const (
 	// A bump changes this string, images.json and the docs table together,
 	// and rolls every running bus once.
 	a2aNATSImageEnvVar      = "A2A_NATS_IMAGE"
-	defaultA2ANATSImage     = "nats:2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"
+	defaultA2ANATSImage     = "nats:2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
 	a2aProvisionImageEnvVar = "A2A_PROVISION_IMAGE"
 	// nats-box carries the nats CLI the provisioning script drives.
 	defaultA2AProvisionImage = "natsio/nats-box:0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
@@ -3044,6 +3044,7 @@ accounts {
       { stream: "a2a.cap.reply.>", accounts: [ APP ] }
       { stream: "chat.notify.reply.agent.>", accounts: [ APP ] }
       { stream: "chat.board", accounts: [ APP ] }
+      { stream: "chat.incident", accounts: [ APP ] }
       { stream: "_INBOX.bridge.>", accounts: [ APP ] }
       { stream: "_INBOX.web.>", accounts: [ APP ] }
       { stream: "chat.console.*.out", accounts: [ CONSOLE ] }
@@ -3061,6 +3062,7 @@ accounts {
       { stream: { account: APP, subject: "chat.notify.teams" } }
       { stream: { account: APP, subject: "chat.notify.console" } }
 ` + a2aInjectNotifyImportLines() + `      { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
+      { stream: { account: APP, subject: "chat.incident.reply.gateway.>" } }
     ]
     users [
 ` + renderA2AStaticUsers(agent, pw, a2aAccountControl, profiles) + `    ]
@@ -3099,6 +3101,7 @@ accounts {
       { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
       { stream: "chat.notify.console", accounts: [ TRUSTED ] }
 ` + a2aInjectNotifyExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
+      { stream: "chat.incident.reply.gateway.>", accounts: [ TRUSTED ] }
     ]
     imports [
       { service: { account: TRUSTED, subject: "$JS.API.INFO" } }
@@ -3120,6 +3123,7 @@ accounts {
       { stream: { account: TRUSTED, subject: "a2a.cap.reply.>" } }
       { stream: { account: TRUSTED, subject: "chat.notify.reply.agent.>" } }
       { stream: { account: TRUSTED, subject: "chat.board" } }
+      { stream: { account: TRUSTED, subject: "chat.incident" } }
       { stream: { account: TRUSTED, subject: "_INBOX.bridge.>" } }
       { stream: { account: TRUSTED, subject: "_INBOX.web.>" } }
     ]
@@ -4728,7 +4732,7 @@ fi
 ` + bridgeNote + `  echo "Provisioning does not change this limit on an existing stream, and it could not be" >&2
   echo "edited anyway: nats-server refuses a max_consumers change on a stream that exists," >&2
   echo "  \"stream configuration update can not change MaxConsumers\"" >&2
-  echo "and the bus this operator renders is pinned to nats:2.10, where that refusal holds." >&2
+  echo "and the bus this operator renders is pinned to nats:2.11, where that refusal holds." >&2
 ` + fitsInRefusal + workersFit + `  if [ "${fits}" -ge 1 ]; then
     echo "So either lower spec.harness.tuning.maxSessions to at most ${fits} - the most a" >&2
     echo "  stream holding ${live_consumers} consumers has room for, with ` + reserve + ` of them reserved and" >&2
@@ -8090,6 +8094,12 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	if t := a2aSessionHarness(agent); t != "" {
 		env = append(env, corev1.EnvVar{Name: a2aSessionHarnessEnvVar, Value: t})
 	}
+	// The run claims' mint (spec.harness.tuning.runClaims), only while the
+	// field is on and runClaimsDecide allows it: absent otherwise, so an
+	// install that leaves it off renders the gateway it had.
+	if runClaimsDecide(agent).on {
+		env = append(env, corev1.EnvVar{Name: a2aMintRunClaimsEnvVar, Value: "true"})
+	}
 	// The session pod's RuntimeClass (spec.harness.experimental.shellSandbox.runtimeClassName),
 	// only when set: an install that leaves it out renders the gateway it had,
 	// so an operator upgrade doesn't roll the gateway when no runtime class is
@@ -9078,7 +9088,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 				// a different MaxConsumers comes back "stream
 				// configuration update can not change MaxConsumers",
 				// and the bus this operator renders is pinned to
-				// nats:2.10, where that holds. What is left is
+				// nats:2.11, where that holds. What is left is
 				// lowering maxSessions until the budget fits the
 				// stream — or, where the CR declares a bridge sidecar
 				// with more workers than the bridge's default, its
