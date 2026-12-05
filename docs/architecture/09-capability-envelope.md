@@ -272,7 +272,9 @@ target is inside the grant's scope, `tier` is the grant's own tier and `profile`
 profile, and `trigger` and each run claim equal the grant's in both directions (a claimed trigger
 the grant lacks, or a grant trigger the request omits, is refused). The verifier also reads an
 optional `childScript` request field, which no dispatcher sends yet. It must equal the grant's
-the same way, with no downgrade, so for now a grant binding a child script is refused. It answers
+the same way, with no downgrade, so for now a grant binding a child script is refused. A permit that compared a named child script says so
+(`childScriptChecked`), and a caller puts the script on a credential only then, since a verifier
+from before the claim permits without comparing it. It answers
 yes or no, and on a
 yes says it compared the run claims (`runClaimsChecked`), so the dispatcher puts them on the task's
 credential only past a verifier that checked them; the dispatcher never reads a tier, a trigger or a

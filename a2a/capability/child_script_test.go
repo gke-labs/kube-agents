@@ -76,6 +76,10 @@ func TestTheVerifierMatchesTheChildScriptAgainstTheGrant(t *testing.T) {
 			if got.Allowed != tc.allowed || !strings.Contains(got.Reason, tc.reasonContain) {
 				t.Errorf("got %+v, want allowed=%v with a reason naming %q", got, tc.allowed, tc.reasonContain)
 			}
+			// Checked only on a permit that compared a named script.
+			if want := tc.allowed && tc.asked != ""; got.ChildScriptChecked != want {
+				t.Errorf("childScriptChecked %v, want %v", got.ChildScriptChecked, want)
+			}
 		})
 	}
 	// The client's own check sends no child script, so it is refused against
@@ -85,6 +89,23 @@ func TestTheVerifierMatchesTheChildScriptAgainstTheGrant(t *testing.T) {
 	ref := s.write(t, rootKey(t, gwTask), childScriptGrant("drift-record"))
 	nc := serveVerifier(t, s)
 	mustRefuse(t, clientAs(t, nc, podA).CheckProfileRun(context.Background(), ref, "cluster", TierRead, targetInScope, nil), "names no child script")
+}
+
+// The client hands back the verifier's answer, so a caller can see the child
+// script was compared. An answer without the flag, as a verifier from before
+// the claim gives, reads as not compared.
+func TestTheClientSaysTheChildScriptWasCompared(t *testing.T) {
+	s := newStore()
+	ref := s.write(t, rootKey(t, gwTask), childScriptGrant("drift-record"))
+	nc := serveVerifier(t, s)
+	answer, err := clientAs(t, nc, podA).CheckProfileRunScript(context.Background(), ref, "cluster", TierRead, targetInScope, nil, "drift-record", RunClaims{})
+	if err != nil || !answer.ChildScriptChecked {
+		t.Fatalf("the grant's own script: %+v, %v; want a permit with childScriptChecked", answer, err)
+	}
+	var older Response
+	if err := json.Unmarshal([]byte(`{"allowed":true,"requestId":"r"}`), &older); err != nil || older.ChildScriptChecked {
+		t.Fatalf("an older verifier's permit reads as checked: %+v, %v", older, err)
+	}
 }
 
 // A child script on any other verb is refused rather than ignored.
