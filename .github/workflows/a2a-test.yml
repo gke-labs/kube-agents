@@ -93,6 +93,10 @@ on:
       # keep the bridge's copy of its frame and token list in step; an edit
       # to the hook alone has to run that test.
       - "agents/platform/plugins/incident_context/**"
+      # hermes-bridge's kanban tests read fixture boards through the card
+      # query session-kv serves the bridge (kanban_board_test.go), so an edit
+      # to the query alone has to run them.
+      - "agents/platform/scripts/kanban_session_cards.py"
       # lib/chatmsg validates every shared chat case, and lints every shared
       # lint case, so a case-only change has to run it.
       - "tests/conformance/chat/**"
@@ -184,6 +188,7 @@ jobs:
               - ".github/workflows/docker-publish-ghcr.yml"
               - "agents/platform/skills/fleet-audit/references/findings-document.md"
               - "agents/platform/plugins/incident_context/**"
+              - "agents/platform/scripts/kanban_session_cards.py"
               - "tests/conformance/chat/**"
               - "tests/conformance/chat-ux/**"
               - "tests/conformance/fixtures/credential-shapes.json"

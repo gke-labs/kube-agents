@@ -1,11 +1,14 @@
 // Package hermesbridge is the stand-in executor for tasks addressed to the
 // platform profile: it consumes a2a.tasks.{profile}.*.in, answers each task
-// as a turn on the pod's Hermes API server (one session per contextId) or,
-// on the cli executor, by one `hermes -p {profile} chat -Q --query=<prompt>` per
-// task, and publishes the payload spec's lifecycle events with the answer as
-// the result artifact. On the API executor a follow-up message that arrives
-// mid-task is queued and run as the next turn in the same session; the cli
-// executor cannot continue a session and refuses it no-resume. It is
+// as a turn on the pod's Hermes API server (one session per contextId), and
+// publishes the payload spec's lifecycle events with the answer as the result
+// artifact. A follow-up message that arrives mid-task is queued and run as
+// the next turn in the same session. The package still holds the original
+// cli executor (one `hermes -p {profile} chat -Q --query=<prompt>` per task,
+// which cannot continue a session and refuses a follow-up no-resume), but the
+// daemon does not offer it: the bridge image carries no Hermes to run, and
+// only this package's tests select it. That executor is test-only code
+// awaiting removal (ExecutorCLI in api.go says what removal takes). It is
 // scaffolding for the Hermes-first world - when the stage-3 dispatcher and
 // the W4 worker adapter land, the bridge retires. Design:
 // a2a/docs/hermes-bridge.md.
@@ -159,7 +162,8 @@ type Config struct {
 	// conversation's Hermes session through the pod's API server;
 	// ExecutorCLI spawns Command per task (api.go has the why). The zero
 	// value is ExecutorCLI, so a bridge under test calls no server it did
-	// not ask for; the daemon defaults to ExecutorAPI.
+	// not ask for; the daemon runs ExecutorAPI and refuses ExecutorCLI,
+	// which is test-only code awaiting removal.
 	Executor string
 	// APIURL, APIKey and APIModel are the API executor's endpoint, bearer
 	// token (the pod's API_SERVER_KEY, which the server needs before it
@@ -178,6 +182,13 @@ type Config struct {
 	// (route.go, InjectRouteFromEnv): set only on an eval install, where
 	// the operator names the inject platform in A2A_NOTIFY_CONVERSATIONS.
 	InjectRoute bool
+	// CardWaitStoreRestart is how long the card wait tolerates a session
+	// store that refuses connections before the refusals count as failed
+	// polls (kanban.go, storeRestartTolerated); zero is
+	// DefaultCardWaitStoreRestart. Its own figure, not APIConnectRetry:
+	// that one bounds how long a task waits to start, this one how long a
+	// finished turn keeps waiting on its cards through a restart.
+	CardWaitStoreRestart time.Duration
 	// CardStopTimeout bounds a card stop's request to session-kv
 	// (cardstop.go); zero is DefaultCardStopTimeout. The wait for the
 	// session's turn before it is bounded apart (cardStopTurnWait).
@@ -296,6 +307,9 @@ func (c *Config) defaults() {
 	}
 	if c.APIConnectRetry <= 0 {
 		c.APIConnectRetry = DefaultAPIConnectRetry
+	}
+	if c.CardWaitStoreRestart <= 0 {
+		c.CardWaitStoreRestart = DefaultCardWaitStoreRestart
 	}
 	if c.BusWaitMax <= 0 {
 		c.BusWaitMax = DefaultBusWaitMax
@@ -546,6 +560,9 @@ type Bridge struct {
 	// retrying, so a store that has died costs one window, not one per task,
 	// unless the API server has started refusing too (a restarting container).
 	storeDown atomic.Bool
+	// kanbanNoStoreLogged logs once that the card wait has no session store
+	// to read the board from (readSessionKanbanCards).
+	kanbanNoStoreLogged sync.Once
 	// routesMu guards routes, the route each session last recorded
 	// (route.go), so a failed PUT that would have written the same route
 	// is not reported as a lost one.

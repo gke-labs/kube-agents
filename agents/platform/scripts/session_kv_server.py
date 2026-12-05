@@ -45,6 +45,7 @@ import findings_nudge_card
 import findings_queue
 import gitops_workspace
 import kanban_board_health
+import kanban_session_cards
 import slack_audit_report
 import slack_blocks_post
 import slack_presenter
@@ -11908,6 +11909,19 @@ def get_board() -> Dict[str, Any]:
                 return board_snapshot.snapshot(session_db, kanban, datetime.now(timezone.utc))
     except Exception as exc:  # noqa: BLE001 — a source that cannot be read is a 503, whatever raised
         raise HTTPException(status_code=503, detail=f"the board could not be read: {exc}") from None
+
+
+@app.post("/v1/kanban/session-cards", dependencies=[Depends(verify_api_key)])
+def post_kanban_session_cards(body: Dict[str, Any]) -> Dict[str, Any]:
+    """A session's cards for the Hermes bridge's card wait.
+
+    A POST so the tracked ids travel in the body. The whole answer, and what
+    each status means, is `kanban_session_cards.answer`.
+    """
+    status, payload = kanban_session_cards.answer(_kanban_db_path(), body)
+    if status != kanban_session_cards.STATUS_OK:
+        raise HTTPException(status_code=status, detail=payload["detail"])
+    return payload
 
 
 @app.get("/v1/post-merge/clean-merges", dependencies=[Depends(verify_api_key)])

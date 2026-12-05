@@ -1,5 +1,5 @@
-# One image: the Hermes bridge sidecar, built FROM a platform-agent image that is
-# already in the registry. dev_rebuild_agent.sh submits it after its agent build.
+# One image: the Hermes bridge sidecar, the bridge binary on a distroless base.
+# dev_rebuild_agent.sh submits it after its agent build, under the same tag.
 # It is the `a2a-bridge` step of deploy/docker/cloudbuild-ci.yaml, alone:
 # deploy/docker/cloudbuild.yaml builds one --target of deploy/docker/Dockerfile,
 # and the bridge has a Dockerfile of its own in the a2a module.
@@ -11,8 +11,6 @@ steps:
       - "linux/amd64"
       - "-t"
       - "$_BRIDGE_URI"
-      - "--build-arg"
-      - "PLATFORM_AGENT_IMAGE=$_PLATFORM_URI"
       - "-f"
       - "a2a/Dockerfile.hermes-bridge"
       - "a2a"
@@ -21,4 +19,3 @@ images:
   - "$_BRIDGE_URI"
 substitutions:
   _BRIDGE_URI: ""
-  _PLATFORM_URI: ""

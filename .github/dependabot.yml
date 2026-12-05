@@ -39,6 +39,7 @@ updates:
       - "/hack/licenses"
       - "/k8s-api-proxy"
       - "/kube-proxy"
+      - "/hack/ghes-proxy"
     schedule:
       interval: "weekly"
     cooldown:
