@@ -195,11 +195,9 @@ The sample declares one message action, "Ask Kage about this message", which onl
 
 An app uploaded from an earlier sample has no such entry, and Teams no longer accepts that sample's manifest. Teams currently refuses an upload without the `supportsChannelFeatures` line, which its manifest schema marks optional. The refusal reads "Update your manifest to include `supportsChannelFeatures=tier1`": the earlier sample at version 1.16, and manifests at 1.24 and 1.30 without the line, were each refused that way. To add the action, copy the sample's `$schema`, `manifestVersion` and `supportsChannelFeatures` line, remove `packageName`, spell the scope `groupchat` as `groupChat` wherever it appears, and put the sample's `composeExtensions` block in your manifest. Then raise its `version` and upload the package again.
 
-The `supportsChannelFeatures` line also lets the app be added to shared and private channels, and a shared channel can hold members of other organizations. On the chat gateway, with `allowAllUsers` on and `tenantId` set, the gateway reads each sender's member record in a channel or a group chat. A sender whose record names another tenant gets no answer and is told once. A sender whose record cannot be read, or names no tenant, gets no answer. In a channel or a group chat, with an older credential broker, every sender whose Entra object id is not in `allowedUsers` gets no answer.
+The `supportsChannelFeatures` line also lets the app be added to shared and private channels, and a shared channel can hold members of other organizations. With `allowAllUsers` on and `tenantId` set, each sender's member record is read in a channel or a group chat, whether the chat gateway or the Planning Agent serves Teams. A sender whose record names another tenant gets no answer and is told once. A sender whose record cannot be read, or names no tenant, gets no answer. In a channel or a group chat, with an older credential broker, every sender whose Entra object id is not in `allowedUsers` gets no answer.
 
 A guest account of your own tenant is still served. To admit one outside person, add their Entra object id to `allowedUsers`.
-
-Where the Planning Agent serves Teams, the tenant check is on the conversation, not on each sender, so with `allowAllUsers` on a member of another organization can use the agent. There, keep `allowedUsers` to a list, or keep the app out of shared channels.
 
 ## Talk to the bot
 
@@ -217,7 +215,7 @@ If nothing comes back:
 - The receiver logs each kind of refusal with its reason, such as a request from another tenant or one not signed for your bot.
 - A person outside the allowlist does get a reply, a short refusal. On the chat gateway the refusal comes the first time they write and names their id, which is the value to add to `allowedUsers`. On the Planning Agent's adapter the id is in the agent's log instead, on the line that says it rejected an unauthorized user.
 - In a channel, check that the bot's name was a mention and not plain text.
-- With `allowAllUsers` on, a person in a channel or a group chat gets no reply when their member record could not be read or names no tenant. The gateway's log has a line for each. The one exception is a person who uses the message action in a chat the bot is not in: where `tenantId` is set, the bot tells them so in their personal chat.
+- With `allowAllUsers` on, a person in a channel or a group chat gets no reply when their member record could not be read or names no tenant. The log has a line for each: the chat gateway's, or the agent's on the Planning Agent's adapter. The one exception is a person who uses the message action in a chat the bot is not in: where `tenantId` is set, the bot tells them so in their personal chat.
 
 ## The chat gateway
 
