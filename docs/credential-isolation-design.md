@@ -1029,9 +1029,11 @@ Consequences:
   it, and a BEGIN line inside such a block extends it by its own block
   (`_PrivateKeyBlocks`); a key the cap cut goes from its BEGIN line to the
   cut (`redact_cut_private_key`); and a token a tool wrapped past a line
-  break goes whole (`redact_wrapped_tokens`), when its head ends in `-`, `_`
-  or `.` and the next line holds only the rest, up to its end or a closing
-  bracket not followed by `:` or `=`. The output cap is applied while the command runs,
+  break goes whole (`redact_wrapped_tokens`): a Google API key or OAuth
+  token, a fine-grained GitHub token, a prefixed provider key, a Slack token
+  or a JWT whose first part ends in `-`, `_` or `.`, when the next line holds
+  only the rest, up to its end or closing brackets that a `:` or `=` doesn't
+  follow, and the two parts joined are the token's shape. The output cap is applied while the command runs,
   so the bytes past a cut are never held; the redaction is carried across the
   cut instead: the characters just before it also get the shapes' leading
   literals matched, with their leading boundary and at least four characters

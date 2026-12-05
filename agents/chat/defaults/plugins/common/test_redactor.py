@@ -695,6 +695,9 @@ class TestWrappedToken(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(text, AuditRedactor.redact_text(text))
 
+    def test_brackets_then_blanks_then_another_bracket_still_end_the_rest(self):
+        self.assertEqual(f"f({self.MARK}) )\n", AuditRedactor.redact_text(f"f({self.HEAD}\n{self.REST}) )\n"))
+
     def test_many_heads_with_no_wrap_are_read_in_linear_time(self):
         # Heads with no line break after them: a pattern that required the
         # break after the head backtracked through the rest of the text from

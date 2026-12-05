@@ -300,10 +300,10 @@ class AuditRedactor:
     # run that starts that line. The head, the break and the run become one
     # marker when:
     # - the run is all its line holds up to the line's end (trailing spaces or
-    #   tabs allowed) or a closing bracket (WRAPPED_TOKEN_ENDS) not followed by
-    #   a `:` or `=`. Anything else after the run is the text's own next line,
-    #   and keeps it: a key and its separator, a quoted value, a sentence, a
-    #   command, a URL;
+    #   tabs allowed), or up to closing brackets (WRAPPED_TOKEN_ENDS) that
+    #   blanks and then a `:` or `=` don't follow. Anything else after the
+    #   run is the text's own next line, and keeps it: a key and its
+    #   separator, a quoted value, a sentence, a command, a URL;
     # - and the head and the run, joined, are one of WRAPPED_TOKEN_SHAPES that
     #   runs on into the run. So a head shorter than its shape's minimum length
     #   still goes, a token already whole on its line keeps the next line, and
@@ -334,11 +334,6 @@ class AuditRedactor:
         r"|(?<![\w-])sk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9_\-]*"
     )
     WRAPPED_TOKEN_REST_PATTERN = re.compile(r"\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.\-]*)")
-    # What may follow the rest on its line: blanks then the line's end, or
-    # closing brackets then blanks with no `:` or `=` after them. The
-    # lookahead also refuses a blank or a bracket, so backtracking can't stop
-    # short of a `:`.
-    WRAPPED_TOKEN_REST_END_PATTERN = re.compile(r"[ \t]*(?:[\r\n]|\Z)|[)\]}>]+[ \t]*(?![)\]}> \t:=])")
     # The key name may carry a prefix — `SESSION_KV_API_KEY` and
     # `ANTHROPIC_API_KEY` are the two this repository writes most often, and a
     # bare `\b` before `api_key` matches neither, because `_` is a word
@@ -939,12 +934,34 @@ class AuditRedactor:
         return "".join(pieces)
 
     @classmethod
+    def _wrapped_rest_ends_its_line(cls, text: str, at: int) -> bool:
+        """Whether what follows a wrapped token's rest, from `at`, lets the rest be taken.
+
+        Blanks then the line's end, or closing brackets (WRAPPED_TOKEN_ENDS)
+        that blanks and then a `:` or `=` don't follow.
+        """
+        end = len(text)
+        i = at
+        while i < end and text[i] in " \t":
+            i += 1
+        if i == end or text[i] in "\r\n":
+            return True
+        if text[at] not in cls.WRAPPED_TOKEN_ENDS:
+            return False
+        i = at
+        while i < end and text[i] in cls.WRAPPED_TOKEN_ENDS:
+            i += 1
+        while i < end and text[i] in " \t":
+            i += 1
+        return i == end or text[i] not in ":="
+
+    @classmethod
     def _wrapped_token_end(cls, text: str, head: "re.Match[str]") -> Optional[int]:
         """Where the wrapped token that `head` starts ends, or None when it isn't wrapped (see WRAPPED_TOKEN_JOINERS)."""
         if head.end() == head.start() or text[head.end() - 1] not in cls.WRAPPED_TOKEN_JOINERS:
             return None
         rest = cls.WRAPPED_TOKEN_REST_PATTERN.match(text, head.end())
-        if rest is None or cls.WRAPPED_TOKEN_REST_END_PATTERN.match(text, rest.end()) is None:
+        if rest is None or not cls._wrapped_rest_ends_its_line(text, rest.end()):
             return None
         joined = head.group(0) + rest.group(1)
         for shape in cls.WRAPPED_TOKEN_SHAPES:

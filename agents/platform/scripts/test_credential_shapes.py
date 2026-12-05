@@ -458,11 +458,35 @@ class WrappedTokenTest(unittest.TestCase):
         text = f"xoxb-SYNTHETIC-WHOLE-VALUE0\n{WRAPPED_HEAD}\n{WRAPPED_REST}\n"
         self.assertEqual((f"{cs.REDACTED}\n{cs.REDACTED}\n", 2), cs.redact_tool_output_counted(text))
 
-    def test_every_plain_token_shape_takes_part(self) -> None:
-        for head in ("sk-proj-SYNTHETICxNOTxAxKEYxABCDEFGHIJKLMN-", "ya29.SYNTHETIC-NOT-A-TOKEN-", "github_pat_SYNTHETIC_NOT_A_TOKEN_"):
+    def test_every_shape_whose_alphabet_holds_a_joiner_takes_part(self) -> None:
+        # Synthetic values, each wrapped before its shape's minimum length.
+        for head, rest in (
+            ("AIzaSyNOTAKEY0123456789-", "abcdefghijklmnop"),
+            ("ya29.SYNTHETIC-", "NOTATOKEN0123456789"),
+            ("github_pat_SYNTHETIC_", "NOTATOKEN0123456789"),
+            ("xoxb-SYN-", "NOTATOKEN0"),
+            ("eyJhbGciOiJIUzI1.eyJzdWIiOiIx.SflKxw-", "NOTATOKEN0"),
+            ("sk-proj-SYNTHETICxNOTxA-", "KEYxABCDEFGHIJKLMNOP"),
+            ("sk-ant-SYNTHETIC_", "NOTxAxKEYxABCDEFGHIJKLMNOP"),
+        ):
             with self.subTest(head=head):
-                out, _ = cs.redact_tool_output_counted(f"v: {head}\nRESTxPART\n")
-                self.assertEqual(f"v: {cs.REDACTED}\n", out)
+                self.assertEqual((f"v: {cs.REDACTED}\n", 1), cs.redact_tool_output_counted(f"v: {head}\n{rest}\n"))
+
+    def test_a_token_whole_on_its_line_keeps_the_next_line(self) -> None:
+        key = "AIza" + "SyNOTAKEY" * 3 + "0123456-"
+        self.assertEqual((f"{cs.REDACTED}\nREST1234\n", 1), cs.redact_tool_output_counted(f"{key}\nREST1234\n"))
+
+    def test_a_prefix_with_a_word_after_it_is_not_a_token(self) -> None:
+        for text in ("Use ya29.\nThanks\n", "the xoxb-\nprefix\n", "eyJ-\nnot\n"):
+            with self.subTest(text=text):
+                self.assertEqual((text, 0), cs.redact_tool_output_counted(text))
+
+    def test_brackets_then_blanks_then_another_bracket_still_end_the_rest(self) -> None:
+        # As the answer scrubber reads it: brackets, then blanks, then
+        # anything but `:` or `=`.
+        self.assertEqual(
+            (f"f({cs.REDACTED}) )\n", 1), cs.redact_tool_output_counted(f"f({WRAPPED_HEAD}\n{WRAPPED_REST}) )\n")
+        )
 
     def test_many_heads_with_no_wrap_are_read_in_linear_time(self) -> None:
         # Heads with no line break after them, one after another: a pattern
@@ -481,6 +505,17 @@ class WrappedTokenTest(unittest.TestCase):
         text = f"v: {WRAPPED_HEAD}\n{WRAPPED_REST}\nmore output"
         out, _ = credential_proxy.redact_tool_output(text, cut_at=len(text))
         self.assertNotIn(WRAPPED_REST, out)
+
+    def test_a_cut_inside_the_rest_leaves_no_fragment(self) -> None:
+        import credential_proxy
+
+        text = f"v: {WRAPPED_HEAD}\n{WRAPPED_REST}"
+        start = text.index(WRAPPED_REST)
+        for cut in range(start + 1, len(text) + 1):
+            with self.subTest(cut=cut):
+                out, _ = credential_proxy.redact_tool_output(text[:cut], cut_at=cut)
+                self.assertNotIn("SYNTHETIC", out)
+                self.assertNotIn(text[start:cut], out.replace(cs.REDACTED, ""))
 
 
 if __name__ == "__main__":

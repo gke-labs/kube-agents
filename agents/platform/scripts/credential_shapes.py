@@ -325,40 +325,75 @@ CUT_PREFIX_SHAPES: tuple[re.Pattern[str], ...] = tuple(
 
 
 # A token a tool wrapped across a line break (#8296, the tool-output side of
-# #8092, under the same rule the answer scrubber takes): a token shape whose
-# match ends in one of WRAPPED_TOKEN_JOINERS, a line break, the next line's
-# indent, and the run that starts that line. The match, line break included,
-# becomes one REDACTED, but only where the run is all its line holds up to the
-# line's end (trailing spaces or tabs allowed) or a closing bracket
-# (WRAPPED_TOKEN_ENDS), and the bracket isn't followed by a `:` or `=`.
-# Anything else after the run is the output's own next line and keeps it: a
-# key and its separator, a quoted value, a sentence, a command, a URL. The
-# head must be a whole shape by itself; a token that ends in a letter or
-# digit before the break isn't read as wrapped, since a whole token may end
-# there. Only the plain token shapes take part: the header value, a URL's
-# password and the PEM block have forms of their own.
+# #8092, under the same rule the answer scrubber takes). The head is a
+# token's prefix and as much of its alphabet as follows it
+# (WRAPPED_TOKEN_HEAD), ending in one of WRAPPED_TOKEN_JOINERS; then a line
+# break, the next line's indent, and the run that starts that line. The head,
+# the break and the run become one REDACTED when:
+# - the run is all its line holds up to the line's end (trailing spaces or
+#   tabs allowed), or up to closing brackets (WRAPPED_TOKEN_ENDS) that blanks
+#   and then a `:` or `=` don't follow. Anything else after the run is the
+#   output's own next line and keeps it: a key and its separator, a quoted
+#   value, a sentence, a command, a URL;
+# - and the head and the run, joined, are one of WRAPPED_TOKEN_SHAPES that runs
+#   on into the run. So a head shorter than its shape's minimum length still
+#   goes, a token already whole on its line keeps the next line, and a prefix
+#   with a word after it ("ya29." then "Thanks") is not a token.
+# A token that ends in a letter or digit before the break isn't read as
+# wrapped, since a whole token may end there. The shapes whose alphabet holds
+# no joiner (GitHub's classic tokens, the bare sk- key, an AWS key id) can't
+# be read as wrapped; the header value, a URL's password and the PEM block
+# have forms of their own.
 WRAPPED_TOKEN_JOINERS = "-_."
-# The shapes that aren't one token: named here rather than read off
-# _TOOL_OUTPUT_OWN_FORMS, so the head list doesn't change with how tool
-# output spells them.
-_WRAPPED_TOKEN_NOT_TOKENS = (PRIVATE_KEY_SHAPE_NAME, HEADER_VALUE_SHAPE_NAME, URL_PASSWORD_SHAPE_NAME)
 WRAPPED_TOKEN_ENDS = ")]}>"
+_WRAPPED_TOKEN_SHAPE_NAMES = (
+    "a fine-grained GitHub token",
+    "a Google API key",
+    "a Google OAuth token",
+    "a provider API key",
+    "a Slack token",
+    "a signed JWT",
+)
+WRAPPED_TOKEN_SHAPES: tuple[re.Pattern[str], ...] = tuple(
+    pattern for name, pattern in CREDENTIAL_SHAPES if name in _WRAPPED_TOKEN_SHAPE_NAMES
+)
 # The head is found by itself and the line after it is read from where the
-# head ends, so a head that isn't followed by a wrap costs no backtracking
-# into its body: a text of many heads with no line break between them is
-# read once, as the single-line shapes read it.
+# head ends, so a head that isn't followed by a wrap costs no backtracking:
+# a text of many heads with no line break between them is read once. Each
+# head keeps its shape's leading boundary, in the tool-output form.
 WRAPPED_TOKEN_HEAD = re.compile(
     "|".join(
-        "(?:" + _tool_output_form(pattern).pattern + ")"
-        for name, pattern in CREDENTIAL_SHAPES
-        if name not in _WRAPPED_TOKEN_NOT_TOKENS
+        "(?:" + _tool_output_form(re.compile(source)).pattern + ")"
+        for source in (
+            r"github_pat_[A-Za-z0-9_]*",
+            r"\bAIza[0-9A-Za-z_-]*",
+            r"\bya29\.[0-9A-Za-z_.-]*",
+            r"(?<![\w-])sk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]*",
+            r"\bxox[abprs]-[A-Za-z0-9-]*",
+            r"\beyJ[A-Za-z0-9_.-]*",
+        )
     )
 )
-WRAPPED_TOKEN_REST = re.compile(r"\r?\n[ \t]*[A-Za-z0-9][A-Za-z0-9_.-]*")
-# What may follow the rest on its line: blanks then the line's end, or closing
-# brackets then blanks with no `:` or `=` after them. The lookahead also
-# refuses a blank or a bracket, so backtracking can't stop short of a `:`.
-WRAPPED_TOKEN_REST_END = re.compile(r"[ \t]*(?:[\r\n]|\Z)|[)\]}>]+[ \t]*(?![)\]}> \t:=])")
+WRAPPED_TOKEN_REST = re.compile(r"\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)")
+_BLANKS = " \t"
+
+
+def _wrapped_rest_ends_its_line(text: str, at: int) -> bool:
+    """Whether what follows a wrapped token's rest, from `at`, lets the rest be taken (see WRAPPED_TOKEN_JOINERS)."""
+    end = len(text)
+    i = at
+    while i < end and text[i] in _BLANKS:
+        i += 1
+    if i == end or text[i] in "\r\n":
+        return True
+    if text[at] not in WRAPPED_TOKEN_ENDS:
+        return False
+    i = at
+    while i < end and text[i] in WRAPPED_TOKEN_ENDS:
+        i += 1
+    while i < end and text[i] in _BLANKS:
+        i += 1
+    return i == end or text[i] not in ":="
 
 
 def _wrapped_token_end(text: str, head: re.Match[str]) -> int | None:
@@ -366,9 +401,14 @@ def _wrapped_token_end(text: str, head: re.Match[str]) -> int | None:
     if head.end() == head.start() or text[head.end() - 1] not in WRAPPED_TOKEN_JOINERS:
         return None
     rest = WRAPPED_TOKEN_REST.match(text, head.end())
-    if rest is None or WRAPPED_TOKEN_REST_END.match(text, rest.end()) is None:
+    if rest is None or not _wrapped_rest_ends_its_line(text, rest.end()):
         return None
-    return rest.end()
+    joined = head.group(0) + rest.group(1)
+    for shape in WRAPPED_TOKEN_SHAPES:
+        token = shape.match(joined)
+        if token is not None and token.end() > len(head.group(0)):
+            return rest.end()
+    return None
 
 
 def redact_wrapped_tokens(text: str) -> tuple[str, int]:
