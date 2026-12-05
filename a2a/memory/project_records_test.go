@@ -475,3 +475,128 @@ func TestAnOutcomeWithoutAnIDNeverMatchesAProjectRecord(t *testing.T) {
 		t.Fatal("the event built no record of its own")
 	}
 }
+
+// Every outcome kind carries the event's sources onto the record it writes, or
+// keeps the record's own; none drops them.
+func TestEveryOutcomeKindKeepsOrCarriesSources(t *testing.T) {
+	srcs := []RecordSource{goodPR, {Type: SourceTypeIssue, Ref: "acme/gitops#12"}}
+	for _, kind := range []OutcomeKind{OutcomePRMergedPersists, OutcomeRefused, OutcomeRetired} {
+		t.Run(string(kind), func(t *testing.T) {
+			repoDir := t.TempDir()
+			cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, RepoID: "acme/gitops"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := cur.ProcessOutcome(context.Background(), OutcomeEvent{
+				Schema: OutcomeSchema, Kind: kind, RecordType: RecordTypeLesson,
+				Repo: "acme/infra", PRNumber: 310, Title: "Checkout memory floor", Rule: "Keep checkout memory >= 512Mi.",
+				Sources: srcs,
+			}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			recs, err := LoadRecords(repoDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range recs {
+				if r.Meta.ID == res.RecordID {
+					if !slices.Equal(r.Meta.Sources, srcs) {
+						t.Fatalf("%s wrote sources %+v, want %+v", kind, r.Meta.Sources, srcs)
+					}
+					return
+				}
+			}
+			t.Fatalf("%s saved no record %q (have %d)", kind, res.RecordID, len(recs))
+		})
+	}
+}
+
+func TestAPersistsOutcomeKeepsTheRecordsOwnSources(t *testing.T) {
+	repoDir := t.TempDir()
+	rec := projectRecord("LES-2026-210", goodPR)
+	rec.Meta.Role, rec.Meta.Repo = "", "acme/infra"
+	rec.Meta.Evidence.PullRequest = "https://github.com/acme/infra/pull/311 (#311)"
+	if err := SaveRecord(repoDir, &rec); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, RepoID: "acme/gitops"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cur.ProcessOutcome(context.Background(), OutcomeEvent{
+		Schema: OutcomeSchema, Kind: OutcomePRMergedPersists, RecordID: "LES-2026-210", RecordType: RecordTypeLesson,
+		Repo: "acme/infra", PRNumber: 311,
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	recs, _ := LoadRecords(repoDir)
+	for _, r := range recs {
+		if r.Meta.ID == "LES-2026-210" {
+			if !slices.Equal(r.Meta.Sources, []RecordSource{goodPR}) {
+				t.Fatalf("persists rewrote sources to %+v", r.Meta.Sources)
+			}
+			return
+		}
+	}
+	t.Fatal("LES-2026-210 missing")
+}
+
+func TestAnOutcomeWithABadSourceWritesNothing(t *testing.T) {
+	repoDir := t.TempDir()
+	cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, RepoID: "acme/gitops"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range [][]RecordSource{{{Type: "ticket", Ref: "X-1"}}, {goodPR, {Type: SourceTypePR, Ref: "acme/gitops"}}} {
+		_, err := cur.ProcessOutcome(context.Background(), OutcomeEvent{
+			Schema: OutcomeSchema, Kind: OutcomeProposed, RecordType: RecordTypeLesson,
+			Repo: "acme/infra", PRNumber: 312, Title: "x", Rule: "y", Sources: bad,
+		}, "")
+		if err == nil || !strings.Contains(err.Error(), "outcome sources") {
+			t.Errorf("sources %+v: err = %v, want the sources refusal", bad, err)
+		}
+	}
+	if recs, _ := LoadRecords(repoDir); len(recs) != 0 {
+		t.Fatalf("a refused event wrote %d records", len(recs))
+	}
+}
+
+// Refusing or retiring a record in place takes the event's sources when it
+// carries any.
+func TestAnInPlaceRefusalOrRetirementTakesTheEventsSources(t *testing.T) {
+	newer := []RecordSource{{Type: SourceTypeIssue, Ref: "acme/infra#40"}}
+	for _, kind := range []OutcomeKind{OutcomeRefused, OutcomeRetired} {
+		t.Run(string(kind), func(t *testing.T) {
+			repoDir := t.TempDir()
+			rec := projectRecord("LES-2026-220", goodPR)
+			rec.Meta.Role, rec.Meta.Repo = "", "acme/infra"
+			if err := SaveRecord(repoDir, &rec); err != nil {
+				t.Fatal(err)
+			}
+			cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, RepoID: "acme/gitops"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cur.ProcessOutcome(context.Background(), OutcomeEvent{
+				Schema: OutcomeSchema, Kind: kind, RecordID: "LES-2026-220", RecordType: RecordTypeLesson,
+				Repo: "acme/infra", PRNumber: 313, ReviewerReason: "closed", Sources: newer,
+			}, ""); err != nil {
+				t.Fatal(err)
+			}
+			recs, _ := LoadRecords(repoDir)
+			for _, r := range recs {
+				if r.Meta.ID == "LES-2026-220" {
+					if r.Meta.Status == StatusProposed {
+						t.Fatalf("%s left the record proposed; the in-place path wasn't taken", kind)
+					}
+					if !slices.Equal(r.Meta.Sources, newer) {
+						t.Fatalf("%s kept sources %+v, want the event's %+v", kind, r.Meta.Sources, newer)
+					}
+					return
+				}
+			}
+			t.Fatal("LES-2026-220 missing")
+		})
+	}
+}

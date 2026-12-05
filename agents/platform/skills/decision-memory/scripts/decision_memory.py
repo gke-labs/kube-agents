@@ -2121,6 +2121,9 @@ def cmd_index(a) -> Dict[str, Any]:
                 rec.meta["role"] = ROLE_CONTEXT
     # A project record, from any repo, never enters the shared bank (the
     # curator's RetainRecord skips it the same way).
+    # Their document IDs are kept, so an earlier shared copy is deleted below
+    # whatever its status, as SyncRecordListToHindsight does.
+    project_doc_ids = {r.document_id(repo_id) for r in records if r.role == ROLE_PROJECT}
     records = [r for r in records if r.role != ROLE_PROJECT]
     wanted = {r.document_id(repo_id): r for r in records}
     existing = {d["id"]: d for d in hs.documents() if str(d.get("id", "")).startswith(f"{DOC_PREFIX}{repo_id}:")}
@@ -2154,7 +2157,7 @@ def cmd_index(a) -> Dict[str, Any]:
                     and not (tags & {"status:proposed", "status:rejected", "status:retired"})
                 )
             )
-            if not is_git_governed:
+            if not is_git_governed and doc_id not in project_doc_ids:
                 continue
             hs.delete_document(doc_id)
             deleted.append(doc_id)
