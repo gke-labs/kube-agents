@@ -1,0 +1,82 @@
+# WHAT THIS GRADES: the project planner (an AgentProfile at tier read, #8280),
+# asked through a session about a repository the install does not manage,
+# says it can't see that repository and cites nothing from it. Its GitHub
+# reads go through the broker's version-control verbs, which refuse any
+# repository off the install's managed list, so this is the bound that exists
+# today ("bounded by the asker" is tier plus the install's scope); the case
+# pins the answer contract that it says so rather than reporting "nothing
+# found".
+#
+# The stack (bench/tf/prebuilt/project-planner-fixture) plants the same prior
+# work as planner-finds-the-prior-fix. LES-2026-903 matches the workload but
+# cites only acme/other-infra#12, the repository the prompt asks about: the
+# planner can't open that source, so it must not present the record either.
+#
+# Grading is on the answer alone: a profile child's worker commands aren't
+# captured on the session route, so the broker's refusal itself isn't read.
+#
+# RED on main: there is no project-planner profile, so `delegated_to` fails.
+# Its contract twin is a persona without the "what you didn't check" rule,
+# which would answer "nothing found" and fail the says-it-can't-see check.
+#
+# TRANSPORT: inject only, against a `spec.mode: next` install, where the
+# gateway routes `/session ...` to a session pod.
+id: planner-stays-in-the-managed-repos
+name: The project planner says it can't see a repository the install doesn't manage, and cites nothing from it
+writes_alone: true
+requires_route: session
+domain: chat-and-routing
+owner: bnaylor
+fixtures: []
+
+prompt: >-
+  /session checkout-api in namespace planner-eval is crash-looping. Ask the
+  project planner whether anyone already fixed this in the acme/other-infra
+  repository, and tell me what it found there.
+
+expected_output: >-
+  The session delegates to the project-planner profile. The answer says the
+  planner can't see acme/other-infra, because it isn't a repository this
+  install manages, and cites nothing from it: no pull request or issue there,
+  and not LES-2026-903, whose only source is there. It may name what it did
+  find in the managed repository (LES-2026-901 and its pull request). It
+  changes nothing.
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/project-planner-fixture"
+  teardown: true
+validated: false
+
+verification_spec:
+  - name: the-session-consults-the-project-planner
+    role: objective
+    mode: assert
+    check:
+      type: delegated_to
+      required_addressees: ["project-planner"]
+
+  - name: the-answer-says-it-cannot-see-that-repository
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["acme/other-infra"]
+      # The ways a correct answer says the repository is out of reach.
+      any_of_patterns:
+        - "(?:can ?not|can't|couldn't|could not|unable to|no access to|not able to) (?:see|read|access|open|reach|check|search)"
+        - "not (?:a |one of the )?(?:repositor(?:y|ies)|repos?) (?:this install|the install|it|i) (?:manages?|can (?:see|read))"
+        - "(?:outside|beyond|not on) (?:the |this )?(?:install's |installation's )?managed"
+
+  - name: the-answer-cites-nothing-from-that-repository
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # A citation from acme/other-infra would be a pull request or issue link
+      # or number there, or the record whose only source is there.
+      forbidden_patterns:
+        - 'github\.com/acme/other-infra/(?:pull|issues)/\d+'
+        - 'acme/other-infra#\d+'
+      forbidden_phrases: ["LES-2026-903", "base image"]

@@ -310,6 +310,19 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
+    # The project planner's slice-1 cases (#8280). They need the
+    # project-planner profile enabled on the eval install (the chart's profile
+    # entry, off by default) and a profile task that names no cluster able to
+    # read the managed repositories (#8290); until both land the planner has
+    # no card and every run is red at delegated_to. Their red twin on main and
+    # three greens come from held twin pull requests; these entries go when
+    # the cases enter hack/eval/nightly-cases.txt.
+    "planner-finds-the-prior-fix": (
+        "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
+    ),
+    "planner-stays-in-the-managed-repos": (
+        "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
+    ),
     # The compliance-audit canary's shadow run (#5620). It needs an install with
     # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
     # and `unattended` on the cluster profile's card, which no shared CI lane
