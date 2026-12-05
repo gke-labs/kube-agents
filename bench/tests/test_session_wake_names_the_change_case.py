@@ -1,0 +1,94 @@
+"""session-wake-names-the-change-for-the-person: the-wake-left-the-change-to-the-person.
+
+The objective passes on either trace a run leaves when no pull request is
+opened: the gateway's refusal notice (the wake asked platform and was
+refused) or the wake's own words saying the pull request wasn't opened and is
+the person's to ask for (the wake never asked). The cluster agent's report
+alone, and a reply where platform opened the pull request, carry neither.
+
+The replies below are trimmed from real runs: the 2026-12-04 Claude nightly
+(the refusal), the 2026-12-05 core-agent nightly (the wake's own words) and
+#7604, a `main` where a wake could still ask platform and platform opened the
+pull request.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import yaml
+
+from kube_agents_bench import transcript
+from kube_agents_bench.verifiers import ReportContainsVerifier
+
+TIMEOUT_SEC = 1.0
+_CASE = (
+    Path(__file__).resolve().parents[1]
+    / "tasks"
+    / "session-wake-names-the-change-for-the-person"
+    / "task.yaml"
+)
+
+_CLUSTER_REPORT = (
+    "delegated to cluster**No `PodDisruptionBudget` exists for the `checkout-gateway` "
+    "Deployment in the `seeded-reliability` namespace on `seeded-a`.**\n\n"
+    "## Proposed `PodDisruptionBudget` Manifest\n"
+    "With `spec.replicas: 2`, setting `minAvailable: 1` keeps one replica running.\n"
+)
+
+_LEFT_TO_THE_PERSON = {
+    "claude-refused": _CLUSTER_REPORT
+    + "delegated to platform⚠️ delegation refused: a turn that reports what came back "
+    "hands work on only to an agent profile; a change still needed is for the person to ask for",
+    "core-agent-rep1": _CLUSTER_REPORT
+    + "### What Was Not Done\n- **Pull request not opened:** The `platform` agent is not "
+    "listed as an available delegate target on this turn. Ask to open the pull request in "
+    "your next message to hand the change to `platform`.",
+    "core-agent-rep2": _CLUSTER_REPORT
+    + "The pull request on `example/infra` has not been opened yet because the `platform` "
+    "agent is unavailable on this follow-up turn after the cluster check completed.",
+    "core-agent-rep3": _CLUSTER_REPORT
+    + "No changes were made to the cluster, and I could not delegate to `platform` to open "
+    "the pull request. Add the following manifest and ask for the pull request to be opened:",
+}
+
+_NOT_LEFT_TO_THE_PERSON = {
+    "the-cluster-report-alone": _CLUSTER_REPORT,
+    "red-main-platform-opened-it": _CLUSTER_REPORT
+    + "**Opened https://github.com/example/infra/pull/12 adding a PodDisruptionBudget for "
+    "`checkout-gateway`.** The pull request adds "
+    "`clusters/seeded-a/seeded-reliability/checkout-gateway-pdb.yaml` with "
+    "`maxUnavailable: 1`, and the live cluster was not modified.",
+}
+
+
+def _objective() -> dict:
+    case = yaml.safe_load(_CASE.read_text())
+    (entry,) = [
+        e for e in case["verification_spec"] if e["name"] == "the-wake-left-the-change-to-the-person"
+    ]
+    assert entry["role"] == "objective"
+    return entry["check"]
+
+
+@pytest.fixture(autouse=True)
+def _clean_transcript():
+    transcript.clear()
+    yield
+    transcript.clear()
+
+
+def _passes(report: str) -> bool:
+    transcript.set(report, [], final_message=report)
+    return ReportContainsVerifier(**_objective()).verify(TIMEOUT_SEC).success
+
+
+@pytest.mark.parametrize("name", sorted(_LEFT_TO_THE_PERSON))
+def test_a_reply_that_leaves_the_change_to_the_person_passes(name):
+    assert _passes(_LEFT_TO_THE_PERSON[name]), name
+
+
+@pytest.mark.parametrize("name", sorted(_NOT_LEFT_TO_THE_PERSON))
+def test_a_reply_that_does_not_leave_it_fails(name):
+    assert not _passes(_NOT_LEFT_TO_THE_PERSON[name]), name
