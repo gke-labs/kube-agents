@@ -24,4 +24,7 @@ cd <dir> && go-licenses save ./cmd/leeway --save_path=<context>/third_party
 cp "$(go env GOROOT)"/LICENSE "$(go env GOROOT)"/PATENTS <context>/third_party/go/
 ```
 
+Rename any `LICENSE.md` it saves to `LICENSE` (today, `github.com/google/s2a-go`'s):
+the docs link check reads a Markdown file in the repository as a page.
+
 Check that `go version -m` on the release binary lists the same modules.
