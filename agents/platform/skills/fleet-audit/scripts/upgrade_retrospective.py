@@ -7612,6 +7612,10 @@ CLUSTER_REVIEW_MAX_BYTES = 60 * 1024
 # cap (report_status.STATE_MAX_BYTES, held equal by a test), well past what a
 # cluster's reads come to. Past it the record is refused, never truncated.
 REVIEW_CALLS_DECODED_MAX_BYTES = 1 << 20
+# The deepest a record's decoded reads may nest. A cluster's listing and
+# review nest a dozen levels; past this the digest's re-encoding, and every
+# later read of the replay, could overflow the interpreter's recursion.
+REVIEW_CALLS_MAX_DEPTH = 64
 # A slice travels in a delegate task's text, which lib.DelegateTextCap holds
 # to 16 KiB with the instructions around it.
 STATE_SLICE_MAX_BYTES = 12 * 1024
@@ -7794,9 +7798,18 @@ def _decode_calls(text: object) -> object:
     if not inflater.eof or inflater.unused_data:
         raise ValueError("the review's reads are not one whole compressed stream")
     try:
-        return json.loads(out)
+        decoded = json.loads(out)
     except (ValueError, RecursionError) as exc:
         raise ValueError("the review's reads are not JSON") from exc
+    # Depth, without recursion: a stack of (value, depth).
+    stack = [(decoded, 1)]
+    while stack:
+        value, depth = stack.pop()
+        if isinstance(value, (dict, list)):
+            if depth > REVIEW_CALLS_MAX_DEPTH:
+                raise ValueError(f"the review's reads nest deeper than {REVIEW_CALLS_MAX_DEPTH} levels")
+            stack.extend((v, depth + 1) for v in (value.values() if isinstance(value, dict) else value))
+    return decoded
 
 
 def _sealed_line(body: dict) -> str:
@@ -7841,7 +7854,13 @@ def parse_review(text: str, target: str, expected_slice: str) -> tuple[dict | No
         body = {**body, "calls": _decode_calls(body["calls"])}
     except ValueError as exc:
         return None, str(exc)
-    if body["digest"] != _sealed_digest(body, "digest"):
+    try:
+        sealed = _sealed_digest(body, "digest")
+    except (ValueError, RecursionError):
+        # The depth cap above keeps the reads shallow; this is the rest of
+        # the record, which the key check held to a review's fields.
+        return None, "the review could not be re-encoded for its digest check"
+    if body["digest"] != sealed:
         return None, "the review failed its digest check (changed or cut short on the way)"
     if body["target"] != target:
         return None, "the child's review names another cluster than the one it was delegated"

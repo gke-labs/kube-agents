@@ -7575,6 +7575,7 @@ class ClusterReviewMergeTest(unittest.TestCase):
             "past the decompressed cap": encoded(zlib.compress(b"0" * (ur.REVIEW_CALLS_DECODED_MAX_BYTES + 10))),
             "not JSON": encoded(zlib.compress(b"{not json")),
             "nested past the interpreter": encoded(zlib.compress(b"[" * 200000 + b"]" * 200000)),
+            "nested past the depth cap": encoded(zlib.compress(b'{"a":' * (ur.REVIEW_CALLS_MAX_DEPTH + 1) + b"1" + b"}" * (ur.REVIEW_CALLS_MAX_DEPTH + 1))),
         }
         for name, value in cases.items():
             with self.subTest(case=name), self.assertRaises(ValueError):
@@ -7588,6 +7589,21 @@ class ClusterReviewMergeTest(unittest.TestCase):
         parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(body), SEEDED, "x")
         self.assertIsNone(parsed)
         self.assertIn("past the cap", reason)
+
+    def test_a_record_nested_deep_is_refused_not_a_crash(self):
+        # Deep enough that re-encoding it for the digest would overflow the
+        # interpreter, small enough to pass the size caps.
+        deep = b"[" * 20000 + b"]" * 20000
+        calls = base64.b64encode(zlib.compress(deep, 9)).decode()
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": calls, "error": None, "digest": "0" * 64}
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(body), SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("nest deeper", reason)
+        # Its peers still merge.
+        good = self.results(FakeFleet, NOW, targets=(SEEDED,))
+        merged = self.merged_with([good[0], (GEMMA, "the child said:\n" + ur.CLUSTER_REVIEW_PREFIX + ur._canonical({**body, "target": GEMMA}) + "\n")])
+        self.assertIn(GEMMA, merged["refused_reviews"])
+        self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
 
     def test_the_decode_cap_is_the_parents_own_state_cap(self):
         import report_status  # noqa: PLC0415
