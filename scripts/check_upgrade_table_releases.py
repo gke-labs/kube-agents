@@ -185,7 +185,8 @@ class Row:
 
 @dataclass(frozen=True)
 class Fragment:
-    """A fragment's cells, each with its whitespace collapsed to single spaces, as a table row holds them."""
+    """A fragment's cells as written, each with its whitespace collapsed to single spaces so it fits on one
+    table line; compared by text_key()."""
     path: str
     change: str
     meets: str
@@ -283,6 +284,14 @@ def change_key(change: str) -> str:
     return CHANGE_PREFIX.sub("", change.strip())
 
 
+def text_key(change: str) -> str:
+    """change_key() with runs of whitespace as one space: how a fragment's change text is compared with a
+    table row's or another fragment's. A fragment's cells are written with their whitespace collapsed and a
+    row's are not, so only this key matches them either way. For comparison only: rows and fragments are
+    written as they are."""
+    return " ".join(change_key(change).split())
+
+
 def removed_pending_problems(base: str, tags: set[str], traced: dict[str, str],
                              base_traced: dict[str, str]) -> list[str]:
     """The `pending` rows of the base page that a release, or an open release candidate, already contains
@@ -296,13 +305,15 @@ def removed_pending_problems(base: str, tags: set[str], traced: dict[str, str],
     found = []
     current = page_rows()
     texts = {row.change for row in current}
+    # A row moved into a fragment keeps its text, as the migration to fragments does (#8356).
+    fragment_texts = {text_key(fragment.change) for fragment in fragments()[0]}
     base_rows = rows(page_at(base))
     base_texts = {row.change for row in base_rows}
     # Rows this change adds with a trace entry: a recorded reword, if one is labelled with the release.
     recorded = [row for row in current if row.change not in base_texts and row.change in traced]
     candidates = None  # read once, and only if a removed row is in no release
     for row in base_rows:
-        if row.release != PENDING or row.change in texts:
+        if row.release != PENDING or row.change in texts or text_key(row.change) in fragment_texts:
             continue
         # As for a `pending` row on the page, the base's trace entry names the row's commit if it has one.
         commit = base_traced.get(row.change.strip()) or row_commit(row.change, base)
@@ -674,7 +685,7 @@ def parse_fragment(path: str, text: str) -> tuple[Fragment | None, list[str]]:
                      "fragment was moved from, in quotes")
     if found:
         return None, found
-    return Fragment(path, change_key(cells[FRAGMENT_CHANGE]), cells[FRAGMENT_MEETS], origin), []
+    return Fragment(path, cells[FRAGMENT_CHANGE], cells[FRAGMENT_MEETS], origin), []
 
 
 def fragments(ref: str | None = None) -> tuple[list[Fragment], list[tuple[str, str]]]:
@@ -691,11 +702,13 @@ def fragments(ref: str | None = None) -> tuple[list[Fragment], list[tuple[str, s
 
 
 def adding_commit(path: str, ref: str = "HEAD") -> str | None:
-    """The newest commit in `ref`'s history that added `path`, following renames; None when none did.
+    """The newest commit in `ref`'s history that added `path`; None when none did.
 
     The newest, not the oldest: the relabel deletes a fragment it moves, so a later change can use the
-    same slug again, and the commit that added the earlier file is not this one's."""
-    commits = git("log", "--format=%H", "--diff-filter=A", "--follow", ref, "--", path).split()
+    same slug again, and the commit that added the earlier file is not this one's. Renames are not
+    followed: git guesses them by similarity, and two short fragments look alike, so a new fragment
+    added beside a deleted one would take the deleted one's commit."""
+    commits = git("log", "--format=%H", "--diff-filter=A", "--no-renames", ref, "--", path).split()
     return commits[0] if commits else None
 
 
@@ -709,8 +722,9 @@ def fragment_commit(fragment: Fragment, ref: str = "HEAD") -> str | None:
 
 @cache
 def tag_changes(tag: str) -> frozenset[str]:
-    """The change texts a release's own tree holds: its table's rows and its fragments."""
-    return frozenset({row.change for row in rows(page_at(tag))} | {f.change for f in fragments(tag)[0]})
+    """The change texts a release's own tree holds, its table's rows and its fragments, by text_key()."""
+    return frozenset({text_key(row.change) for row in rows(page_at(tag))}
+                     | {text_key(f.change) for f in fragments(tag)[0]})
 
 
 def fragment_release(fragment: Fragment, tags: set[str], ref: str = "HEAD") -> tuple[str, bool] | None:
@@ -724,7 +738,7 @@ def fragment_release(fragment: Fragment, tags: set[str], ref: str = "HEAD") -> t
     for tag in sorted(tags, key=version_key):
         if commit and git_ok("merge-base", "--is-ancestor", commit, f"refs/tags/{tag}"):
             return tag, True
-        if fragment.change in tag_changes(tag):
+        if text_key(fragment.change) in tag_changes(tag):
             return tag, False
     return None
 
@@ -752,18 +766,19 @@ def fragment_in_grace(fragment: Fragment, tags: set[str]) -> bool:
 def duplicate_fragment_problems(found: list[Fragment]) -> list[tuple[str, str]]:
     """(path, problem) for each fragment whose change text a table row or an earlier fragment already has: a
     change has one row, and the change text is its key."""
-    table = {row.change for row in table_rows(working_file(UPGRADE_PAGE))}
+    table = {text_key(row.change) for row in table_rows(working_file(UPGRADE_PAGE))}
     seen: dict[str, str] = {}
     problems_ = []
     for fragment in found:
-        if fragment.change in table:
+        key = text_key(fragment.change)
+        if key in table:
             problems_.append((fragment.path, f"{fragment.path}: the change text \"{fragment.change}\" is also a row "
                                              f"of the table in {UPGRADE_PAGE}; a change has one row"))
-        elif fragment.change in seen:
+        elif key in seen:
             problems_.append((fragment.path, f"{fragment.path}: the change text \"{fragment.change}\" is also "
-                                             f"{seen[fragment.change]}'s; a change has one row"))
+                                             f"{seen[key]}'s; a change has one row"))
         else:
-            seen[fragment.change] = fragment.path
+            seen[key] = fragment.path
     return problems_
 
 
@@ -811,13 +826,13 @@ def removed_fragment_problems(base: str, tags: set[str], traced: dict[str, str])
     if not base_fragments:
         return []
     current = page_rows()
-    texts = {fragment.change for fragment in fragments()[0]} | {row.change for row in current}
+    texts = {text_key(fragment.change) for fragment in fragments()[0]} | {text_key(row.change) for row in current}
     base_texts = {row.change for row in rows(page_at(base))}
     recorded = [row for row in current if row.change not in base_texts and row.change in traced]
     candidates = None  # read once, and only if a removed fragment is in no release
     found = []
     for fragment in base_fragments:
-        if fragment.change in texts:
+        if text_key(fragment.change) in texts:
             continue
         shipping = fragment_release(fragment, tags, base)
         if shipping is None:
@@ -825,7 +840,7 @@ def removed_fragment_problems(base: str, tags: set[str], traced: dict[str, str])
             commit = fragment_commit(fragment, base)
             candidate = next((tag for tag in candidates
                               if (commit and git_ok("merge-base", "--is-ancestor", commit, f"refs/tags/{tag}"))
-                              or fragment.change in tag_changes(tag)), None)
+                              or text_key(fragment.change) in tag_changes(tag)), None)
             if candidate is not None:
                 found.append(f"{fragment.path}: this change removes the fragment \"{fragment.change}\", which the "
                              f"release candidate {candidate} already contains, so its release ships the old text. "

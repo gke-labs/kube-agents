@@ -5,14 +5,15 @@
 #
 # Run by release-publish.yml after it tags RELEASE_VERSION, from a full clone of main with the tags
 # fetched. scripts/relabel_upgrade_table_pending.py rewrites each `pending` row a release contains to
-# that release, by the rule `make docs-check-upgrade-releases` checks, and puts the table back in newest-first
-# order, so the check on main is not left
-# failing until someone relabels the rows by hand. It also moves each fragment under docs/upgrade-pending/
-# that a release contains into the table, deletes the fragment and adds the row's entry to
-# scripts/upgrade_table_traces.txt (#8356); it stages every file it changes, and this commits what is staged. With nothing to relabel it changes nothing. Otherwise
-# it pushes the relabel to one fixed branch and opens a pull request against main, or updates the branch,
-# title and description of the one already open (a re-run, or a later release while the first is unmerged). The pull request still needs a reviewer: this
-# writes no commit to main itself.
+# that release, by the rule `make docs-check-upgrade-releases` checks, and puts the table back in
+# newest-first order, so the check on main is not left failing until someone relabels the rows by
+# hand. It also moves each fragment under docs/upgrade-pending/ that a release contains into the
+# table, deletes the fragment and adds the row's entry to scripts/upgrade_table_traces.txt (#8356);
+# it stages every file it changes, and this commits what is staged. With nothing to relabel it
+# changes nothing. Otherwise it pushes the relabel to one fixed branch and opens a pull request
+# against main, or updates the branch, title and description of the one already open (a re-run, or a
+# later release while the first is unmerged). The pull request still needs a reviewer: this writes no
+# commit to main itself.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

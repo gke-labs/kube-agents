@@ -4,13 +4,15 @@
     python3 scripts/render_upgrade_pending.py
 
 Each unshipped change has its own fragment file (#8356), so no two pull requests edit the same lines of
-the upgrade page. The docs site's build runs this script (docs/site/plugins/remark-upgrade-pending.mjs)
-and puts the rows it prints on top of the "Breaking changes in recent releases" table; the page itself
-holds released rows alone. The rows run in order of their change text, ignoring case, backticks and a
-`#<number>: ` prefix (pending_key in check_upgrade_table_releases.py), the order `pending` rows of the
-table are held to. With no fragment it prints nothing. A malformed fragment fails the run, so the site
-does not leave a change out without saying so; `make docs-check-upgrade-releases` names the same problem
-on the pull request that adds it.
+the upgrade page. The docs site's build runs this script (docs/site/plugins/upgrade-pending.mjs, an
+Astro integration that adds a Markdown plugin) and puts the rows it prints on top of the "Breaking
+changes in recent releases" table; the page itself holds released rows alone. The rows run in order of
+their change text, ignoring case, backticks and a `#<number>: ` prefix (pending_key in
+check_upgrade_table_releases.py), the order `pending` rows of the table are held to. With no fragment
+it prints nothing. A malformed fragment fails the run, so the site does not leave a change out without
+saying so; `make docs-check-upgrade-releases` names the same problem on the pull request that adds it.
+It needs PyYAML, which the GitHub runner image's python3 provides (the docs checks import it there
+too).
 """
 
 from __future__ import annotations

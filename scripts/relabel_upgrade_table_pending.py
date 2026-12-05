@@ -114,10 +114,10 @@ def shipped_commit(fragment: check.Fragment, release: str, by_commit: bool) -> s
         return check.fragment_commit(fragment)
     tag = f"refs/tags/{release}"
     held = next((path for path, text in check.fragment_files(tag).items()
-                 if (parsed := check.parse_fragment(path, text)[0]) and parsed.change == fragment.change), None)
+                 if (parsed := check.parse_fragment(path, text)[0]) and check.text_key(parsed.change) == check.text_key(fragment.change)), None)
     if held is not None:
         return check.adding_commit(held, tag)
-    return check.row_commit(fragment.change, tag)
+    return check.row_commit(check.change_key(fragment.change), tag)
 
 
 def moves(found: list[check.Fragment], tags: set[str],
@@ -140,11 +140,12 @@ def moves(found: list[check.Fragment], tags: set[str],
         if commit is None:
             left.append(f"left {fragment.path}: no commit in {release}'s history adds \"{fragment.change}\"")
             continue
-        if fragment.change in entries:
+        key = check.change_key(fragment.change)
+        if key in entries:
             left.append(f"left {fragment.path}: {check.TRACES_FILE} already has an entry for \"{fragment.change}\"")
             continue
-        row = check.Row(0, release, fragment.change)
-        if problem := check.labelled_row_problem(row, {**traced, fragment.change: commit}):
+        row = check.Row(0, release, key)
+        if problem := check.labelled_row_problem(row, {**traced, key: commit}):
             left.append(f"left {fragment.path}: {problem}")
             continue
         found_moves.append((fragment, release, commit))

@@ -156,6 +156,50 @@ class FragmentCheckTest(unittest.TestCase):
         self.add_fragment("fix", "change two")
         self.assertEqual(self.repo.check(GITHUB_EVENT_NAME="push"), (0, ""))
 
+    def test_a_fragment_git_guesses_is_a_rename_of_a_shipped_one_is_not_shipped(self):
+        """Delete a shipped fragment and add a similar one in one commit: git's rename guess must not give the
+        new fragment the old one's commit."""
+        meets = "Every install with a bus of more than one server, after the operator restarts it once"
+        self.add_fragment("a", "change one", meets=meets)
+        self.repo.tag("1.0.0")
+        (self.repo.root / FRAGMENTS / "a.yaml").unlink()
+        write_fragment(self.repo, "b", "change two", meets=meets)
+        self.repo.commit("docs: replace a with b", code=False)
+        guessed = self.repo.git("show", "-M", "--name-status", "--format=", "HEAD")
+        self.assertTrue(guessed.startswith("R"), guessed)  # the repro needs git to guess a rename
+        self.assertEqual(self.repo.check(GITHUB_EVENT_NAME="push"), (0, ""))
+        self.assertEqual(relabel(self.repo), (0, "", ""))
+
+    def test_moving_a_pending_row_a_candidate_contains_into_a_fragment_passes_and_deleting_it_fails(self):
+        """The migration to fragments: the row's text is kept in a fragment, so the removal rule passes it;
+        deleting the row outright still fails."""
+        origin = self.repo.commit("feat: q", row=row("pending", "change q"))
+        self.repo.tag("staging_2611100000_abc1234")
+        self.repo.git("update-ref", BASE_REF, "HEAD")
+        drop_row(self.repo, "change q")
+        code, err = self.repo.check()
+        self.assertEqual(code, 1)
+        self.assertIn('removes the pending row "change q", which the release candidate', err)
+        write_fragment(self.repo, "change-q", "change q", origin=origin)
+        self.assertEqual(self.repo.check(), (0, ""))
+
+    def test_whitespace_does_not_hide_a_duplicate_or_a_shipped_text(self):
+        self.assertEqual(check.text_key("#12:  a   change "), "a change")
+        self.repo.commit("feat: d", row=row("pending", "change  d"))
+        write_fragment(self.repo, "change-d", "change d")
+        code, err = self.repo.check(GITHUB_EVENT_NAME="push")
+        self.assertEqual(code, 1)
+        self.assertIn('the change text "change d" is also a row of the table', err)
+
+    def test_a_number_prefix_is_kept_in_what_is_written_and_ignored_in_comparisons(self):
+        rows, _ = render.rendered({f"{FRAGMENTS}/a.yaml": fragment_text("#1234: change n")})
+        self.assertEqual(rows, "| pending | #1234: change n | x |\n")
+        self.repo.commit("feat: n", row=row("pending", "change n"))
+        write_fragment(self.repo, "change-n", "#1234: change n")
+        code, err = self.repo.check(GITHUB_EVENT_NAME="push")
+        self.assertEqual(code, 1)
+        self.assertIn("is also a row of the table", err)
+
     def test_removing_a_fragment_a_release_contains_fails_a_pull_request(self):
         self.add_fragment("change-q", "change q")
         self.repo.tag("1.0.0")
@@ -342,6 +386,17 @@ class FragmentRelabelTest(unittest.TestCase):
         relabel(self.repo)
         self.repo.commit("docs: relabel", code=False)
         self.assertEqual(self.repo.check(), (0, ""))
+
+    def test_a_moved_fragment_keeps_its_number_prefix(self):
+        write_fragment(self.repo, "change-n", "#1234: change n")
+        added = self.repo.commit("feat: n")
+        self.repo.tag("1.0.0")
+        code, out, err = relabel(self.repo)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("| 1.0.0 | #1234: change n | x |", page(self.repo))
+        self.assertIn(f"{added} #1234: change n\n", (self.repo.root / TRACES).read_text(encoding="utf-8"))
+        self.repo.commit("docs: relabel", code=False)
+        self.assertEqual(self.repo.check(GITHUB_EVENT_NAME="push"), (0, ""))
 
     def test_nothing_shipped_changes_nothing_and_stages_nothing(self):
         write_fragment(self.repo, "change-f", "change f")

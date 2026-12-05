@@ -11,10 +11,20 @@
 // processor, as Starlight adds its own (Sätteri, Astro's default, reads
 // `mdastPlugins`). With no fragment it leaves the page alone and does not run
 // Python; with fragments it needs python3 with PyYAML, as the check that
-// validates them does. A renderer failure, or a page with no such table,
-// fails the build rather than publish the table with a change left out.
+// validates them does (the GitHub runner image's python3 provides it). A
+// renderer failure, or a page with no such table, fails the build rather than
+// publish the table with a change left out.
+//
+// Astro caches each compiled page in its content store, keyed on the page's
+// own source, so a local `npm run build` after a change to the fragments
+// alone can reuse the old table. CI builds from a clean checkout and is not
+// affected. `astro dev` watches the fragments and the renderer (addWatchFile
+// below) and restarts on a change. For a local build, clear the cache first:
+// `rm -rf node_modules/.astro`. No supported hook lets an integration add the
+// fragments to what the store is keyed on, so this does not try.
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REPO = fileURLToPath(new URL('../../../', import.meta.url));
@@ -96,7 +106,7 @@ export default function upgradePending() {
   return {
     name: NAME,
     hooks: {
-      'astro:config:setup': ({ config }) => {
+      'astro:config:setup': ({ config, addWatchFile }) => {
         const plugins = config.markdown?.processor?.options?.mdastPlugins;
         if (!Array.isArray(plugins)) {
           throw new Error(
@@ -104,6 +114,14 @@ export default function upgradePending() {
           );
         }
         plugins.push(upgradePendingPlugin);
+        // So `astro dev` restarts when a fragment or the renderer changes.
+        addWatchFile(RENDERER);
+        if (existsSync(FRAGMENT_DIR) && statSync(FRAGMENT_DIR).isDirectory()) {
+          addWatchFile(FRAGMENT_DIR);
+          for (const name of readdirSync(FRAGMENT_DIR)) {
+            addWatchFile(join(FRAGMENT_DIR, name));
+          }
+        }
       },
     },
   };
