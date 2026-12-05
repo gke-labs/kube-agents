@@ -1379,9 +1379,9 @@ certificate is refused. Every client the operator renders is handed `tls://` on 
 Service name and trusts the bus CA. The monitoring port, 8222, stays plain HTTP: it carries
 health and stats, not payloads or tokens. The operator reads it by pod IP where it needs one
 particular server: `/varz` for a server's `start`, `config_load_time` and running `version`,
-and `/jsz` for the meta group. The bus migration's stream and config listing,
-`/jsz?streams=true&config=true`, goes by the NATS Service name, since any server can answer
-it.
+and `/jsz` for the meta group. The stream and config listing,
+`/jsz?streams=true&config=true`, which the bus migration, a reshape and the session cap read,
+goes by the NATS Service name: every server holds a copy of each stream and its config.
 
 **Reloading permissions without a restart.** The bus pod runs nats-io's
 `nats-server-config-reloader` beside nats-server, in one PID namespace. When the kubelet
