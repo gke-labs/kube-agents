@@ -974,9 +974,18 @@ operator renders on the gateway beside the seed). It goes only on a person's own
 requester, on an install whose session pods have the cluster view, and only to a session pod that
 is running when the turn is submitted (a reused pod, or a warm pod the turn claimed; the gateway reads
 the pod and mints nothing for one that isn't in the Running phase or is being deleted). A
-conversation's first turn on a pod spawned for it gets none, since that pod has no UID until after
-the submission is on the bus, and neither does any turn when pod reuse is off; such a turn can't
-write a schedule. A seed that can't be read, a pod UID that can't be fetched, or any
+conversation's first turn on a pod spawned for it has no UID to bind when its submission goes on
+the bus, so it carries `{"sessionTurnCredentialDue": {}}` instead (#7878), and so does any turn
+when pod reuse is off. Once the pod runs, its worker asks for the turn's credential on
+`credential.session.turn.<pod>` and reads the answer on `credential.session.turnreply.<pod>.<id>`.
+The gateway mints it with the same code, against the pod that asked, once per turn: only for a
+turn its conversation runs on that pod, that carried the marker, has no credential yet and has not
+ended. It records the credential on the turn before it answers, so the turn's end revokes it. Both
+subjects are outside `a2a.*`, beyond every `a2a.>` grant. The callout grants each session pod its
+own ask and answer subjects alone, and only the gateway reads asks and writes answers. The worker
+waits at most ten seconds, asking again every two, and a refusal, no answer or an error runs the
+turn without a credential, as before. An older gateway sends no marker, so a newer worker never
+asks; an older worker ignores it. A seed that can't be read, a pod UID that can't be fetched, or any
 other failure mints nothing and is logged; the turn runs without the part. The token is never
 logged or posted; the mint is logged by its `jti`. A turn that qualifies has its entry marked
 `interactive`, whether or not the mint succeeded, so a steer from anyone but its requester is refused (rule `steer-not-requester`,
