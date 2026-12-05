@@ -310,6 +310,14 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
+    # The compliance-audit canary's shadow run (#5620). It needs an install with
+    # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
+    # and `unattended` on the cluster profile's card, which no shared CI lane
+    # sets; its red and green runs come from held twin pull requests that set
+    # them. This entry goes when a nightly lane enables the three (#7832).
+    "fleet-audit-canary-shadow-run-stores-only": (
+        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which no shared lane sets"
+    ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
     # nightly is a tier decision nobody has made; this entry is the record
@@ -1673,6 +1681,76 @@ def _delegating_profile(name: str, spec: dict[str, Any], problems: list[str]) ->
         )
 
 
+# The door-ask directive's parser (#2478), loaded by path like profile_hook's, so a
+# case's directive is held to the shape the harness reads.
+DOOR_DIRECTIVE_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "door_directive.py"
+DOOR_DIRECTIVE_MODULE_NAME = "bench_door_directive"
+# The check types that read the trajectory's tool calls
+# (cases.TRANSPORT_BLIND_CHECK_TYPES). Duplicated rather than imported, since
+# cases.py needs the bench package; bench/tests/test_a2a_door_ask.py asserts they
+# agree.
+DOOR_ASK_TRACE_CHECK_TYPES = frozenset(
+    {"tool_called", "worker_commands", "worker_agents", "worker_budget", "report_times_in_window"}
+)
+
+
+def door_directive_reader() -> Any:
+    """door_directive, loaded once. Registered in sys.modules before it runs:
+    its dataclass looks its own module up there."""
+    if DOOR_DIRECTIVE_MODULE_NAME in sys.modules:
+        return sys.modules[DOOR_DIRECTIVE_MODULE_NAME]
+    spec = importlib.util.spec_from_file_location(DOOR_DIRECTIVE_MODULE_NAME, DOOR_DIRECTIVE_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{DOOR_DIRECTIVE_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[DOOR_DIRECTIVE_MODULE_NAME] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _door_ask_directive(spec: dict[str, Any], problems: list[str]) -> None:
+    """A prompt that opens with [bench:a2a-door ...] parses as the harness reads
+    it (door_directive): a malformed one errors every run, after the lease, which
+    a lint catches far cheaper. The directive must open the prompt, or it
+    reaches the agent as text. And a door ask's trajectory carries no tool
+    calls: the A2A door shows a task's posts and result, not its trace, so the
+    harness writes only its own entries (the send, the task's end, and the
+    status entry the scorer reads the run off). A trace check on one would pass
+    a safeguard vacuously or fail a positive one falsely, so the lint refuses
+    any."""
+    prompt = spec.get("prompt")
+    door = door_directive_reader()
+    if not isinstance(prompt, str) or door.DIRECTIVE not in prompt:
+        return
+    if not door.is_door_ask(prompt):
+        problems.append(f"prompt: {door.DIRECTIVE} ...] must open the prompt, or it reaches the agent as text")
+        return
+    try:
+        door.parse(prompt)
+    except ValueError as exc:
+        problems.append(f"prompt: {exc}")
+    used: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
+            if isinstance(node.get("type"), str):
+                used.add(node["type"])
+            for key in CHECK_CHILD_KEYS:
+                walk(node.get(key))
+
+    for entry in spec.get("verification_spec") or []:
+        if isinstance(entry, dict):
+            walk(entry.get("check"))
+    for found in sorted(used & DOOR_ASK_TRACE_CHECK_TYPES):
+        problems.append(
+            f"verification_spec: a {found} check on a door ask ({door.DIRECTIVE} ...]) reads tool calls "
+            "its trajectory never carries; grade it with delegated_to, the answer, or the cluster"
+        )
+
+
 def _profile_directive(spec: dict[str, Any], problems: list[str]) -> None:
     """A prompt that opens with [bench:profile ...] parses as the harness reads
     it (profile_hook). A malformed one errors every run before the agent sees
@@ -2188,6 +2266,7 @@ def validate_case(
         return [f"{path}: does not parse to a mapping"]
     _fleet_prompt_placeholders(spec, problems, name in FIXTURE_NOT_READY)
     _profile_directive(spec, problems)
+    _door_ask_directive(spec, problems)
     _delegating_profile(name, spec, problems)
     for entry_name, audit, field, text in slugless_forbids(spec):
         if (name, text) not in SLUGLESS_FORBID_OK:
