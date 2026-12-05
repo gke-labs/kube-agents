@@ -715,6 +715,38 @@ func TestADirectoryEntryIsCurrentOnlyWhenItIsTheSameCard(t *testing.T) {
 	}
 }
 
+// A profile with scripts: the card it publishes reads back as current, so a
+// reconcile doesn't republish it, and a card without them (an operator from
+// before the field) is stale, so the upgraded operator republishes it with
+// the names the gateway checks a script child against.
+func TestACardWithScriptsIsCurrentOnlyWithThem(t *testing.T) {
+	p := testAgentProfile("ns", "helpers-cluster", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.Lifecycle.ActiveDeadlineSeconds = 600
+		p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{
+			{Name: "stall-scan", Path: "/opt/kube-agents/scripts/stall_scan.py", TimeoutSeconds: 300},
+			{Name: "leeway-scan", Path: "/opt/kube-agents/scripts/leeway_scan.py", TimeoutSeconds: 120},
+		}
+	})
+	want := desiredAgentCard(&p)
+	at := time.Now()
+	cardBytes, _ := renderDirectoryEnvelope("helpers-cluster", &want, at, "a")
+	noScripts := want
+	noScripts.Scripts = nil
+	noScriptsBytes, _ := renderDirectoryEnvelope("helpers-cluster", &noScripts, at, "b")
+	for name, tc := range map[string]struct {
+		raw  []byte
+		want bool
+	}{"card with the scripts": {cardBytes, true}, "card without scripts": {noScriptsBytes, false}} {
+		entry, err := parseDirectoryEntry(tc.raw)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := entry.current(want); got != tc.want {
+			t.Errorf("%s: current = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
 // --- the reconciler ---------------------------------------------------------
 
 // fakeDirectory is the directory as a map, with a switch to fail every call.
