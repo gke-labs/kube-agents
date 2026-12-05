@@ -826,7 +826,8 @@ coverage-check: ## Fail if total Python coverage is below COVERAGE_FLOOR. Run `m
 # bench does that before any of this package is imported). One test reads the
 # specs directly -- the roster-collision sweep in tests/test_verifiers.py,
 # which has to see every task's phrases at once -- so the parser belongs with
-# the test runner. Keep in step with bench/pyproject.toml's `dev` group.
+# the test runner. pytest-xdist is what `test-bench` spreads the suite over
+# the cores with. Keep in step with bench/pyproject.toml's `dev` group.
 #
 # The install is retried because the devops-bench pin is a git clone from
 # github.com, and pip retries its HTTP downloads but not that clone: one
@@ -848,7 +849,7 @@ BENCH_DEPS_INSTALL_ATTEMPTS ?= 3
 BENCH_DEPS_RETRY_DELAY_SECONDS ?= 5
 BENCH_PIP ?= python3 -m pip
 
-test-bench-deps: ## Install what `make test-bench` needs: bench/ editable plus pytest and pyyaml. Resolves devops-bench from the git SHA pinned in bench/pyproject.toml, so the first run needs network; the install is retried up to BENCH_DEPS_INSTALL_ATTEMPTS times.
+test-bench-deps: ## Install what `make test-bench` needs: bench/ editable plus pytest, pytest-xdist and pyyaml. Resolves devops-bench from the git SHA pinned in bench/pyproject.toml, so the first run needs network; the install is retried up to BENCH_DEPS_INSTALL_ATTEMPTS times.
 	@attempts="$(BENCH_DEPS_INSTALL_ATTEMPTS)"; \
 	delay="$(BENCH_DEPS_RETRY_DELAY_SECONDS)"; \
 	bad=0; \
@@ -860,7 +861,7 @@ test-bench-deps: ## Install what `make test-bench` needs: bench/ editable plus p
 	fi; \
 	attempt=1; \
 	while :; do \
-		if $(BENCH_PIP) install -e bench/ pytest pyyaml; then \
+		if $(BENCH_PIP) install -e bench/ pytest pytest-xdist pyyaml; then \
 			exit 0; \
 		fi; \
 		if [ "$$attempt" -ge "$$attempts" ]; then \
@@ -872,8 +873,18 @@ test-bench-deps: ## Install what `make test-bench` needs: bench/ editable plus p
 		attempt=$$((attempt + 1)); \
 	done
 
-test-bench: ## Run the bench harness tests under pytest.
-	@python3 -m pytest bench/tests/
+# How many pytest-xdist workers `test-bench` runs, each a `python3` of its own
+# that takes the next test when it is free. In one process the suite took 12
+# to 15 minutes of the required check, on one of the runner's four cores.
+# tests/test_bench_test_workers.py holds the recipe's `-n`. The default is the count the sweep above uses, not xdist's `auto`,
+# which counts physical cores where psutil is installed. Set it to 0 to run in
+# one process, in file order, to reproduce a failure you suspect the workers
+# or the order of:
+#   make test-bench BENCH_TEST_JOBS=0
+BENCH_TEST_JOBS ?= $(PYTHON_TEST_JOBS)
+
+test-bench: ## Run the bench harness tests under pytest, on BENCH_TEST_JOBS pytest-xdist workers.
+	@python3 -m pytest -n $(BENCH_TEST_JOBS) bench/tests/
 
 # The harness-scale measurement (docs/designs/agent-harness-bottlenecks.md). SCALE_CONFIG is a plan
 # file; the target project and clusters come from it and from SCALE_* in the environment
