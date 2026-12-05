@@ -98,14 +98,6 @@ DISPATCH_JOB_POLICY = "kube-agents-a2a-dispatcher-job"
 REFUSED_MARKERS = ("admission webhook", "denied the request", "ValidatingAdmissionPolicy", "violates PodSecurity")
 
 
-def _scheduler(spec: dict[str, Any]) -> str:
-    return spec.get("schedulerName") or DEFAULT_SCHEDULER
-
-
-def _resources(spec: dict[str, Any]) -> list[Any]:
-    return [c.get("resources") or {} for c in (spec.get("containers") or []) + (spec.get("initContainers") or [])]
-
-
 def job_placement_broken(spec: dict[str, Any]) -> list[str]:
     """What a Job's pod spec breaks of the dispatcher Job policy's placement rule."""
     broken = []
