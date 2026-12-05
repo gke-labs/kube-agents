@@ -619,6 +619,16 @@ class HelmFleetAuditNoScheduledChildNoteTest(unittest.TestCase):
         self._check(True, "--set", "profiles.fleetAudit.enabled=true", "--set", "profiles.cluster.enabled=true")
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_fleet_audit_with_the_cluster_profile_at_unattended_alone_warns(self):
+        # A scheduled run's child runs at read, which this card refuses.
+        self._check(
+            True,
+            "--set", "profiles.fleetAudit.enabled=true",
+            "--set", "profiles.cluster.enabled=true",
+            "--set", "profiles.cluster.allowedTiers={unattended}",
+        )
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_fleet_audit_with_the_cluster_profile_at_unattended_does_not_warn(self):
         self._check(
             False,
