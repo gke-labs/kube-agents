@@ -215,7 +215,10 @@ const (
 	// envTriggerEventKinds lists the event triggers the trigger ingress
 	// admits (Config.TriggerEventKinds).
 	envTriggerEventKinds = "A2A_TRIGGER_EVENT_KINDS"
-	imagePullRefSep      = ","
+	// envTriggerThreadSources lists the trigger sources a delivery.mode
+	// thread is taken from (Config.TriggerThreadSources).
+	envTriggerThreadSources = "A2A_TRIGGER_THREAD_SOURCES"
+	imagePullRefSep         = ","
 )
 
 // defaultInjectPrincipalMapPath is where the operator mounts the inject
@@ -1201,7 +1204,7 @@ func FromEnv() (*Config, error) {
 		}
 	}
 	cfg.GchatAllowAllUsers = os.Getenv("A2A_GCHAT_ALLOW_ALL_USERS") == "true"
-	for _, src := range strings.Split(os.Getenv("A2A_TRIGGER_THREAD_SOURCES"), ",") {
+	for _, src := range strings.Split(os.Getenv(envTriggerThreadSources), ",") {
 		if src = strings.TrimSpace(src); src != "" {
 			cfg.TriggerThreadSources = append(cfg.TriggerThreadSources, src)
 		}

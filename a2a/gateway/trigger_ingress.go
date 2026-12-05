@@ -280,13 +280,6 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	case !event && (g.cfg.Namespace == "" || s.Schedule.Namespace != g.cfg.Namespace):
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "schedule "+s.Schedule.Namespace+"/"+s.Schedule.Name+" is not in the install's namespace")
 	}
-	// A thread delivery posts into a thread the gateway opened, and only
-	// from a source the install trusts for it (notify_threads.go).
-	if s.Delivery.Mode == lib.ScheduleDeliveryThread {
-		if reason, detail := g.threadDeliveryRefusal(ctx, source, s.Delivery); reason != "" {
-			return g.triggerRefused(s.Trigger.Name, reason, detail)
-		}
-	}
 	key := triggerConversationKey(source, s.Schedule)
 	bucket := key
 	if event {
@@ -321,6 +314,16 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	if rec.triggerRun(s.IdempotencyKey) == nil {
 		if task, ok := rec.triggerKeyTask(s.IdempotencyKey, time.Now()); ok {
 			return lib.TriggerSubmitReply{TaskID: task}
+		}
+	}
+	// A thread delivery posts into a thread the gateway opened, and only
+	// from a source the install trusts for it (notify_threads.go). Checked
+	// after the key's own run is answered: a retry of a run already started
+	// gets its task, whatever the home channel, the source list or the
+	// thread's record say now.
+	if s.Delivery.Mode == lib.ScheduleDeliveryThread {
+		if reason, detail := g.threadDeliveryRefusal(ctx, source, s.Delivery); reason != "" {
+			return g.triggerRefused(s.Trigger.Name, reason, detail)
 		}
 	}
 	// The tier the run goes at: unattended for a built-in schedule or an

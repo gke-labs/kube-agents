@@ -123,6 +123,37 @@ func TestAThreadDeliveryOnTheRecordIsTaken(t *testing.T) {
 	}
 }
 
+// TestARetryOfAStartedThreadDeliveryGetsItsTask: a retry of a key whose run
+// already started is answered with that run's task, even when the thread
+// check would now refuse it (the record gone, or the source no longer
+// trusted), so a caller that timed out never delivers the result twice.
+func TestARetryOfAStartedThreadDeliveryGetsItsTask(t *testing.T) {
+	tr := startTriggerRig(t, func(c *Config) { c.TriggerThreadSources = []string{"schedule"} })
+	tr.g.setHomeReporters(&threadedReporter{})
+	recordAlertThread(t, tr.g, threadedHomeID, alertThreadTS)
+	s := threadSubmit(nil)
+	first := tr.submit(t, "schedule", s)
+	if first.Refused != nil || first.TaskID == "" {
+		t.Fatalf("first reply = %+v, want a task", first)
+	}
+	js, err := jetstream.New(tr.nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := js.DeleteKeyValue(ctx, lib.NotifyThreadsBucket); err != nil {
+		t.Fatal(err)
+	}
+	if retry := tr.submit(t, "schedule", s); retry.Refused != nil || retry.TaskID != first.TaskID {
+		t.Fatalf("retry with the record gone = %+v, want task %s", retry, first.TaskID)
+	}
+	tr.g.cfg.TriggerThreadSources = nil
+	if retry := tr.submit(t, "schedule", s); retry.Refused != nil || retry.TaskID != first.TaskID {
+		t.Fatalf("retry from a source no longer trusted = %+v, want task %s", retry, first.TaskID)
+	}
+}
+
 // TestAThreadRecordThatCannotBeReadRefusesAsUnavailable: with the record's
 // bucket gone, a thread delivery is refused as worth a retry, never taken
 // on trust.
@@ -179,6 +210,17 @@ func TestAKeyedHomePostRecordsItsThread(t *testing.T) {
 	}
 	if want := lib.NotifyPlatformGchat + "|" + testHome + "|" + testHome + "/threads/T2"; len(got) != 2 || got[1] != want {
 		t.Fatalf("recorded = %v, want the long post's %s second", got, want)
+	}
+	// One whose later chunk fails: the first chunk opened the thread and the
+	// caller was told of it, so it is on the record all the same.
+	p.mu.Lock()
+	p.landsIn, p.failAt = testHome+"/threads/T3", len(p.posts)+2
+	p.mu.Unlock()
+	if r := serveJSON(t, n, lib.NotifyRequest{Text: strings.Repeat("x", discordChunk+10), Update: "alert-s4"}); r.Error != "" || r.ThreadID == "" {
+		t.Fatalf("long keyed post whose second chunk fails: %+v, want the first chunk's success", r)
+	}
+	if want := lib.NotifyPlatformGchat + "|" + testHome + "|" + testHome + "/threads/T3"; len(got) != 3 || got[2] != want {
+		t.Fatalf("recorded = %v, want %s third", got, want)
 	}
 }
 

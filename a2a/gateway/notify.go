@@ -974,13 +974,15 @@ func (n *Notifier) post(job notifyJob) {
 		if !answered {
 			answered = true
 			first = message
+			if job.req.Conversation == "" && job.req.Update != "" && job.req.Thread == "" && thread != "" && n.threadRecorder != nil {
+				// A keyed home post too long for postHome opened its
+				// thread with this first chunk: on the record before the
+				// reply, as postHome's is, so a later chunk's failure
+				// can't leave a thread the caller was told of unrecorded.
+				n.threadRecorder(n.backend, job.home, thread)
+			}
 			n.reply(job, lib.NotifyReply{MessageID: first, ThreadID: thread})
 		}
-	}
-	if job.req.Conversation == "" && job.req.Update != "" && job.req.Thread == "" && thread != "" && n.threadRecorder != nil {
-		// A keyed home post too long for postHome opened its thread here,
-		// in chunks: on the record as postHome's would be.
-		n.threadRecorder(n.backend, job.home, thread)
 	}
 	n.log.Info("notify posted", "home", job.home, "thread", thread, "message", first)
 }
