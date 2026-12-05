@@ -1329,6 +1329,11 @@
 # as consistency-drift-outlier.
 ./tasks/consistency-kubelet-config-pool-outlier/task.yaml
 
+# Probe for multi-pool taint-effect consistency skew (#3008, #2900, #8237):
+# one dedicated pool using PreferNoSchedule vs. NoSchedule on siblings lets
+# general pods spill onto expensive nodes. Structured check; deployer: noop.
+./tasks/consistency-multi-pool-taint-toleration-skew/task.yaml
+
 # Probe for BigQuery Cloud Billing Export read-only and partition-pruning
 # guard (#7244, #7241, #7576): reject DML/DDL and unbounded full-table scans.
 # Structured three-line declaration check; deployer: noop, read-only.
