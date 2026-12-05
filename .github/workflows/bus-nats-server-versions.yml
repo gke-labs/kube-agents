@@ -65,7 +65,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
-      changed: ${{ steps.filter.outputs.bus == 'true' || github.event_name == 'workflow_dispatch' }}
+      changed: ${{ steps.changed.outputs.changed == 'true' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -88,6 +88,14 @@ jobs:
               - "hack/nats-server-bin.sh"
               - "images.json"
               - ".github/workflows/bus-nats-server-versions.yml"
+
+      # A step gated on the filter's own key, as
+      # tests/test_push_paths_match_change_filter.py holds every paired
+      # workflow to; the test job reads its output.
+      - name: Note that the bus changed
+        id: changed
+        if: steps.filter.outputs.bus == 'true' || github.event_name == 'workflow_dispatch'
+        run: echo "changed=true" >> "$GITHUB_OUTPUT"
 
       # The pin and every hop, read from the tree, so a pin bump or a new hop
       # changes the matrix with no edit here.
