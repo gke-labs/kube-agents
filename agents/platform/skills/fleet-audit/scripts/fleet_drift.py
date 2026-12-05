@@ -2783,6 +2783,9 @@ CLUSTER_RECORD_VERSION = 1
 # The line a record is printed on starts with this, so a parent finds it in a
 # child's result whatever prose surrounds it.
 CLUSTER_RECORD_PREFIX = "FLEET_DRIFT_RECORD "
+# The longest record line a parent reads: the gateway cuts a child's result at
+# 64 KiB, so a longer line can't be one a child's collector printed whole.
+RECORD_MAX_CHARS = 64 * 1024
 # A record names its cluster as `<project>/<location>/<cluster>`, the qualified
 # target `qualify_targets` gives it.
 RECORD_TARGET = re.compile(r"\A(?:[a-z0-9.-]+:)?[a-z][a-z0-9-]*/[a-z0-9-]+/[a-z][a-z0-9-]*\Z")
@@ -2919,9 +2922,12 @@ def parse_record(text: str) -> tuple[dict | None, str, str]:
 
     The body is None when the record is refused; the claimed target is "" when
     even that can't be read. Nothing in a refused record is voted on."""
+    if len(text) > RECORD_MAX_CHARS:
+        return None, "", "the record is longer than a child's result can carry"
     try:
         body = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
+        # RecursionError: nesting deeper than the decoder follows.
         return None, "", "the record is not JSON"
     if not isinstance(body, dict):
         return None, "", "the record is not a JSON object"
@@ -2965,7 +2971,7 @@ def _record_shape_problem(body: dict, claimed: str) -> str:
         for key in part:
             try:
                 decoded = json.loads(key)
-            except ValueError:
+            except (ValueError, RecursionError):
                 return "the record's cohort-independent result is keyed by something other than a cluster"
             if decoded != [project, location, name]:
                 return "the record's cohort-independent result names another cluster"
@@ -2974,6 +2980,47 @@ def _record_shape_problem(body: dict, claimed: str) -> str:
     for fields in body["config_connector"].values():
         if not isinstance(fields, dict) or set(fields) - set(RECORD_KCC_FIELDS):
             return "the record's Config Connector read carries fields a record doesn't"
+    read = body["config_connector_read"]
+    if not (read is False or (isinstance(read, str) and read in (kcc_health.READ_BY_FLAG, kcc_health.READ_IN_FLIGHT))):
+        return "the record's Config Connector read reason is not one the collector gives"
+    return ""
+
+
+# The cluster names a record's trial vote gives the copies of its cluster.
+_TRIAL_COPY_SUFFIX = "-record-trial-"
+
+
+def _record_vote_problem(body: dict, now: datetime) -> str:
+    """Why the vote can't take this record's cluster, found by voting on it alone.
+
+    The record's shape is checked field by field (`_record_shape_problem`), but
+    not the type of every value inside a cluster's fields, and the digest is no
+    signature, so a child could send a record whose values the vote can't read.
+    This votes on the record's cluster with renamed copies of it, enough to
+    fill a cohort (`COHORT_FLOOR`) so every facet reads it, and on its own
+    cohort-independent results. A record the vote raises on is refused here,
+    as its own cluster's gap, before it can reach the vote over its peers."""
+    if not body["clusters"]:
+        return ""
+    try:
+        original = json.loads(_canonical(body["clusters"][0]))
+        copies = [original]
+        for i in range(1, COHORT_FLOOR):
+            copy = json.loads(_canonical(original))
+            copy["name"] = f"{original['name']}{_TRIAL_COPY_SUFFIX}{i}"
+            copies.append(copy)
+        parts = tuple({tuple(json.loads(k)): v for k, v in part.items()} for part in body["cohort_independent"])
+        vote_manifest(
+            copies,
+            command_for=lambda _c: body["command"],
+            failed_projects={},
+            discovery=Discovery([body["project"]], None, None),
+            cohort_independent=lambda _clusters: parts,
+            now=now,
+            started_at=time.strftime(TIMESTAMP_FORMAT, time.gmtime()),
+        )
+    except Exception as exc:  # noqa: BLE001 -- a child's values, not this code's state
+        return f"the vote could not read the record's cluster ({type(exc).__name__})"
     return ""
 
 
@@ -3025,11 +3072,18 @@ def vote_records(results: list[tuple[str, str]], *, now: datetime | None = None)
         if len(lines) > 1:
             refused[target] = f"the child's result carried {len(lines)} records, not one"
             continue
-        body, claimed, reason = parse_record(lines[0])
+        try:
+            body, claimed, reason = parse_record(lines[0])
+        except RecursionError:
+            # Nesting deeper than the interpreter follows, reached past the
+            # decoder (the digest's encoder, say, on an older Python).
+            body, claimed, reason = None, "", "the record nests deeper than the vote reads"
         if body is None:
             refused[target] = reason
         elif claimed != target:
             refused[target] = "the child's record names another cluster than the one it was delegated"
+        elif problem := _record_vote_problem(body, now):
+            refused[target] = problem
         else:
             good[target] = body
     for target in refused:
@@ -3055,15 +3109,32 @@ def vote_records(results: list[tuple[str, str]], *, now: datetime | None = None)
             f"no cluster could be read: {len(refused)} child record(s) were refused or missing"
             if refused else "no child record to vote on"
         )
-    manifest = vote_manifest(
-        all_clusters,
-        command_for=lambda c: command_by_target.get(target_name(c)),
-        failed_projects={},
-        discovery=Discovery(projects, error, None),
-        cohort_independent=lambda _clusters: tuple(merged),
-        now=now,
-        started_at=started_at,
-    )
+    try:
+        manifest = vote_manifest(
+            all_clusters,
+            command_for=lambda c: command_by_target.get(target_name(c)),
+            failed_projects={},
+            discovery=Discovery(projects, error, None),
+            cohort_independent=lambda _clusters: tuple(merged),
+            now=now,
+            started_at=started_at,
+        )
+    except Exception as exc:  # noqa: BLE001 -- the records' values, each voted on alone above
+        # Every record passed its own trial vote, so this is values that only
+        # clash between records. No cluster is compared rather than a manifest
+        # that leaves some out: each becomes a gap, and the error says why.
+        for target in good:
+            refused.setdefault(target, f"the vote over the children's records failed ({type(exc).__name__})")
+        good = {}
+        manifest = vote_manifest(
+            [],
+            command_for=lambda _c: None,
+            failed_projects={},
+            discovery=Discovery(projects, f"the vote over the children's records failed ({type(exc).__name__})", None),
+            cohort_independent=lambda _clusters: ({}, {}, {}, {}, {}),
+            now=now,
+            started_at=started_at,
+        )
     by_name = {entry["name"]: entry for entry in manifest["clusters"]}
     for body in good.values():
         for name, fields in body["config_connector"].items():

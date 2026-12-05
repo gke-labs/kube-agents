@@ -40,6 +40,7 @@ SOURCES = (
     "agents/platform/scripts/fleet_scope_args.py",
     "agents/platform/scripts/collector_run.py",
     "agents/platform/scripts/broker_admission.py",
+    "agents/platform/scripts/declared_intent_search.py",
     # The fleet consistency drift collector (#5620): collect.py's closure.
     "agents/platform/skills/fleet-audit/scripts/fleet_drift.py",
     # The upgrade retrospective's collector (#5620) and the Monitoring

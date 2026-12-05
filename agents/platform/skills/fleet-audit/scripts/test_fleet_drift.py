@@ -3914,6 +3914,70 @@ class ClusterRecordVoteTest(unittest.TestCase):
                 manifest = fd.vote_records([(T("c0"), self._resealed(body))], now=NOW)
                 self.assertEqual([e["outcome"] for e in manifest["clusters"]], ["gate-failed"], manifest["clusters"])
 
+    def test_a_record_the_vote_cannot_read_is_its_own_gap_and_its_peers_still_vote(self):
+        # The digest is no signature, so a child can reseal values of any
+        # type; and any text it relays can nest deeper than the decoder
+        # follows. Either is that child's cluster's gap: the vote still runs
+        # for its peers and prints a manifest.
+        base = self._one("c1")
+        c = base["clusters"][0]
+        cases = {
+            "nesting deeper than the decoder follows": fd.CLUSTER_RECORD_PREFIX + "[" * 30000 + "]" * 30000,
+            "a line longer than a child's result": fd.CLUSTER_RECORD_PREFIX + "{" + " " * fd.RECORD_MAX_CHARS + "}",
+            "labels that are not a map": self._resealed({**base, "clusters": [{**c, "resourceLabels": "x"}]}),
+            "a network config that is a number": self._resealed({**base, "clusters": [{**c, "networkConfig": 7}]}),
+            "a release channel that is a list": self._resealed({**base, "clusters": [{**c, "releaseChannel": ["RAPID"]}]}),
+            "node pools that are not a list": self._resealed({**base, "clusters": [{**c, "nodePools": {"a": 1}}]}),
+            "a cohort-independent result that is not a list": self._resealed(
+                {**base, "cohort_independent": [{json.dumps(["acme", "us-central1", "c1"]): 7}, {}, {}, {}, {}]}),
+            "a Config Connector read reason the collector never gives": self._resealed({**base, "config_connector_read": {"x": 1}}),
+        }
+        peers = [(T(f"c{i}"), fd.seal_record(self._one(f"c{i}"))) for i in (0, 2, 3)]
+        for name, line in cases.items():
+            with self.subTest(case=name):
+                manifest = fd.vote_records([*peers, (T("c1"), "result:\n" + line)], now=NOW)
+                outcomes = {e["name"]: e["outcome"] for e in manifest["clusters"]}
+                self.assertEqual(outcomes[T("c1")], "gate-failed", manifest["clusters"])
+                self.assertEqual({outcomes[t] for t, _ in peers}, {"collected"})
+                self.assertNotIn("error", manifest)
+                self.assertIs(manifest[fd.kcc_health.READ_STAMP_FIELD], False)
+
+    def test_a_record_nested_past_the_interpreters_limit_is_its_own_gap(self):
+        peers = [(T(f"c{i}"), fd.seal_record(self._one(f"c{i}"))) for i in (0, 2, 3)]
+        line = fd.seal_record(self._one("c1"))
+        real = fd.record_digest
+
+        def digest(body):
+            if body.get("target") == T("c1"):
+                raise RecursionError("deep")
+            return real(body)
+
+        with mock.patch.object(fd, "record_digest", side_effect=digest):
+            manifest = fd.vote_records([*peers, (T("c1"), line)], now=NOW)
+        entry = {e["name"]: e for e in manifest["clusters"]}
+        self.assertEqual(entry[T("c1")]["outcome"], "gate-failed")
+        self.assertIn("nests deeper", entry[T("c1")]["error"])
+        self.assertEqual({entry[t]["outcome"] for t, _ in peers}, {"collected"})
+
+    def test_values_that_clash_only_between_records_leave_every_cluster_a_gap_not_a_crash(self):
+        # Each record passes its own trial vote; if the vote over them still
+        # raises, no cluster is compared and each is a named gap.
+        results = [(T(f"c{i}"), fd.seal_record(self._one(f"c{i}"))) for i in range(3)]
+        real = fd.vote_manifest
+        calls = []
+
+        def vote(clusters, **kwargs):
+            calls.append(len(clusters))
+            if len(calls) == 4:  # the three trials pass; the vote over the three raises
+                raise TypeError("clash")
+            return real(clusters, **kwargs)
+
+        with mock.patch.object(fd, "vote_manifest", side_effect=vote):
+            manifest = fd.vote_records(results, now=NOW)
+        self.assertEqual({e["outcome"] for e in manifest["clusters"]}, {"gate-failed"})
+        self.assertEqual(len(manifest["clusters"]), 3)
+        self.assertIn("TypeError", manifest["error"])
+
     def test_two_records_or_two_results_for_one_cluster_are_refused(self):
         base = self._one()
         other = {**base, "error": None, "config_connector_read": "flag"}
