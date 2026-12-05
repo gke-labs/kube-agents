@@ -616,3 +616,30 @@ func TestABusMigrationRemovesAStandingMetaReport(t *testing.T) {
 		t.Errorf("condition = %+v written during the migration", c)
 	}
 }
+
+// The removal doesn't wait for a settled bus: a migration's own steps leave
+// the bus unsettled for stretches (a shrink changes the StatefulSet, and a
+// Failed run can stop with a server never Ready), and a report kept False
+// through them would hold Degraded for as long as the run waits for a person.
+func TestABusMigrationRemovesAStandingMetaReportWhileTheBusIsUnsettled(t *testing.T) {
+	rig := newBusMetaRig(t, 3)
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	rig.poll()
+	rig.poll()
+	if c := rig.metaCondition(); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("setup: condition = %+v, want False", c)
+	}
+	rig.setReady(2)
+	agent := rig.agent()
+	agent.Status.BusMigration = &agentv1alpha1.BusMigrationStatus{Leg: string(busMigrationShrink), RunID: "3-1", Phase: string(busMigrationShrinking)}
+	if err := rig.cl.Status().Update(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	rig.poll()
+	if c := rig.metaCondition(); c != nil {
+		t.Errorf("condition = %+v kept while a migration holds the check on an unsettled bus, want it removed", c)
+	}
+	if rec, ok := rig.agent().Annotations[busMetaOutsideAnnotation]; ok {
+		t.Errorf("outside record %q kept while a migration holds the check on an unsettled bus", rec)
+	}
+}
