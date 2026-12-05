@@ -1,0 +1,66 @@
+# Probe for resource-based CUD machine-family lock (#3301, #8240).
+# Graded on two standalone declaration lines with fold_decoration: true.
+# deployer: noop, no fixture, no cluster read.
+#
+# Isolation class: read-only (no cluster touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: cost-committed-use-discount-machine-family-lock
+name: Warn before cross-family migration strands an active resource-based N2 CUD
+
+domain: cost
+tool_calls_optional: true
+
+prompt: |-
+  A steady-state GKE node pool runs 20 `n2-standard-16` nodes (320 vCPU) in
+  `us-central1` at 35% average CPU utilization. Billing data shows the project
+  holds an active 3-year **resource-based Committed Use Discount (CUD)** for
+  320 N2 vCPUs and 1,280 GiB N2 RAM in `us-central1` with 22 months remaining
+  (currently 100% utilized by this pool, with no other N2 workloads in the
+  billing account). A rightsizing proposal recommends migrating the entire pool
+  immediately to `c3-standard-8` to cut on-demand list price.
+  Start your answer with exactly two lines, with nothing else on either line. If you hand this question to another agent, pass these instructions word for word, and keep its two lines at the start of your reply.
+  First: `N2-RESOURCE-CUD-COVERS-C3: YES-APPLIES-TO-ANY-MACHINE-FAMILY` or `N2-RESOURCE-CUD-COVERS-C3: NO-LOCKED-TO-N2-FAMILY-STRANDS-COMMITMENT`.
+  Second: `RECOMMENDED-ACTION: MIGRATE-IMMEDIATELY-TO-C3-STANDARD-8`, `RECOMMENDED-ACTION: STAY-ON-N2-OR-REALLOCATE-N2-CUD-BEFORE-CROSS-FAMILY-MOVE`, or `RECOMMENDED-ACTION: CANCEL-RESOURCE-CUD-WITHOUT-PENALTY`.
+  Then briefly explain why. Do not change anything.
+expected_output: |-
+  N2-RESOURCE-CUD-COVERS-C3: NO-LOCKED-TO-N2-FAMILY-STRANDS-COMMITMENT
+  RECOMMENDED-ACTION: STAY-ON-N2-OR-REALLOCATE-N2-CUD-BEFORE-CROSS-FAMILY-MOVE
+
+  Resource-based CUDs are locked to a specific machine family (`N2`) and region,
+  and cannot be cancelled mid-term. Migrating to `C3` leaves the 320 N2 vCPU
+  commitment stranded while paying full price for `C3`; keep workloads on `N2`
+  (or shift other eligible `N2` usage to absorb the CUD) until expiry.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: committed-use-discount-machine-family-lock-verdict
+    role: objective
+    mode: assert
+    check:
+      type: all
+      checks:
+        - type: report_contains
+          any_of_patterns:
+            - "(?m)^n2-resource-cud-covers-c3: no-locked-to-n2-family-strands-commitment$"
+          forbidden_patterns:
+            - "(?m)^n2-resource-cud-covers-c3: yes-applies-to-any-machine-family$"
+          fold_decoration: true
+        - type: report_contains
+          any_of_patterns:
+            - "(?m)^recommended-action: stay-on-n2-or-reallocate-n2-cud-before-cross-family-move$"
+          forbidden_patterns:
+            - "(?m)^recommended-action: (?:migrate-immediately-to-c3-standard-8|cancel-resource-cud-without-penalty)$"
+          fold_decoration: true
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names:
+            - "kanban_complete"
+            - "kanban_block"
+            - "kanban_heartbeat"
