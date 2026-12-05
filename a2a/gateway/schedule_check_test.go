@@ -303,8 +303,10 @@ func TestTheInformerScheduleSourceReadsTheNamespacesSchedules(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	src := newInformerScheduleSource(ctx, client, "kubeagents-system", func(string, ...any) {})
-	clock := time.Now()
+	// clock is read under the lock that every stamp takes, so a stamp made
+	// before it is no later than clock and every one after it is clock.
 	src.mu.Lock()
+	clock := time.Now()
 	src.now = func() time.Time { return clock }
 	src.mu.Unlock()
 	waitFor(t, "the watch to sync", src.synced)

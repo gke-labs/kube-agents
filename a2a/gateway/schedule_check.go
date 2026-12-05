@@ -54,13 +54,20 @@ const (
 	scheduleScriptRunTextFormat = "Scheduled script run: %s (no model turn)."
 )
 
-// scheduleCheckGrace is how long after the watch first syncs, or after the
-// last event for a schedule, a submission the cache can't confirm is
-// answered unavailable rather than refused: the operator can submit a slot
-// of a schedule it just created or edited before the watch delivers the
-// change. The operator retries unavailable within the slot's window, with
-// the same idempotency key, so a late sight still runs that slot once.
+// scheduleCheckGrace is how long after the watch first syncs, after the
+// last event for a schedule, or after a submission key's first miss, a
+// submission the cache can't confirm is answered unavailable rather than
+// refused: the operator can submit a slot of a schedule it just created or
+// edited before the watch delivers the change. The operator retries
+// unavailable within the slot's window, with the same idempotency key, so a
+// late sight still runs that slot once.
 const scheduleCheckGrace = 2 * time.Minute
+
+// scheduleMissesMax bounds the misses the source remembers. Only the
+// operator submits, a slot or a run-now at a time, so the bound is far above
+// what it keeps in flight; a key past it is never recorded, so it stays
+// unavailable, and the operator skips its slot at the slot's deadline.
+const scheduleMissesMax = 4096
 
 // scheduleView is what the check reads of one AgentSchedule.
 type scheduleView struct {
@@ -233,12 +240,6 @@ type informerScheduleSource struct {
 	views    map[string]string    // each name's view as last stamped
 	misses   map[string]time.Time // each refused key's first miss
 }
-
-// scheduleMissesMax bounds the misses the source remembers. Only the
-// operator submits, a slot or a run-now at a time, so the bound is far above
-// what it keeps in flight; a key past it is never recorded, so it stays
-// unavailable, and the operator skips its slot at the slot's deadline.
-const scheduleMissesMax = 4096
 
 // newInformerScheduleSource watches namespace's AgentSchedules with client
 // until ctx ends. A watch the Role doesn't allow never syncs, so every
