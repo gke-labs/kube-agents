@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -363,5 +364,164 @@ func TestARetriedScheduledPostKeepsItsFirstStoredReport(t *testing.T) {
 	}
 	if asked := store.calls(); len(asked) != 1 {
 		t.Fatalf("read the store %d times, want once", len(asked))
+	}
+}
+
+// builtinAuditRun is goodScheduleSubmit's run as the relay sees it at its
+// terminal, ended in state, for the cases that call deliverScheduledReport
+// directly.
+func builtinAuditRun(state lib.TaskState, silentWhenClean bool) (*SessionRecord, TaskRef, lib.StatusUpdate) {
+	d := &lib.ScheduleDelivery{Mode: lib.ScheduleDeliveryChat, JobKey: "compliance-audit", SilentWhenClean: silentWhenClean}
+	rec := &SessionRecord{Key: scheduleConversation, Delivery: d}
+	ref := TaskRef{ID: goodRunTask, Addressee: "fleet-audit", Delivery: d,
+		TriggerStream: "compliance-audit", TriggerOrigin: lib.TriggerOriginBuiltin,
+		Requester: &TaskRequester{Backend: triggerRequesterBackend, Subject: "schedule/compliance-audit"}}
+	return rec, ref, lib.StatusUpdate{TaskID: goodRunTask, Status: lib.TaskStatus{State: state}, Final: true}
+}
+
+// TestAFailedBuiltinRunPostsItsNoticeAndNeverAsksTheStore: only a completed
+// run reads the store; a failed one posts its own notice, even with this
+// run's report stored.
+func TestAFailedBuiltinRunPostsItsNoticeAndNeverAsksTheStore(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	home := &fakeHomeReporter{home: "C0HOME"}
+	r.g.setHomeReporters(home)
+	store := &fakeReportStore{answer: func(id string) (*reportEnvelope, error) {
+		return storedEnvelope(t, id, time.Now().UTC(), storedReportJSON), nil
+	}}
+	r.g.reportStore = store
+	rec, ref, s := builtinAuditRun(lib.StateFailed, false)
+	r.g.deliverScheduledReport(context.Background(), rec, ref, goodRunTask, s, "", terminalTry{redeliverable: true, delivery: 1})
+	if asked := store.calls(); len(asked) != 0 {
+		t.Fatalf("a failed run asked the store for %q", asked)
+	}
+	if posts := home.calls(); len(posts) != 1 || strings.Contains(posts[0], "Compliance audit: 2 critical findings") {
+		t.Fatalf("posted %q, want the run's own notice", posts)
+	}
+}
+
+// TestAStoredReportThatIsNotSilentPostsThoughTheResultIs: the stored silent
+// flag decides in both directions; a result of [SILENT] doesn't quiet a
+// stored report that isn't.
+func TestAStoredReportThatIsNotSilentPostsThoughTheResultIs(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	home := &fakeHomeReporter{home: "C0HOME"}
+	r.g.setHomeReporters(home)
+	r.g.reportStore = &fakeReportStore{answer: func(id string) (*reportEnvelope, error) {
+		return storedEnvelope(t, id, time.Now().UTC(), storedReportJSON), nil
+	}}
+	rec, ref, s := builtinAuditRun(lib.StateCompleted, true)
+	r.g.deliverScheduledReport(context.Background(), rec, ref, goodRunTask, s, "[SILENT]", terminalTry{redeliverable: true, delivery: 1})
+	if posts := home.calls(); len(posts) != 1 || !strings.HasPrefix(posts[0], "Compliance audit: 2 critical findings") {
+		t.Fatalf("posted %q, want the stored report", posts)
+	}
+}
+
+// TestAFirstTryWithNoTimeLeftReadsTheStoreOnItsNextTry: a first try whose
+// batch has no time left to post goes back untried, and its store read (cut
+// short by the same deadline) doesn't settle the report: the next try reads
+// the store again and posts this run's report.
+func TestAFirstTryWithNoTimeLeftReadsTheStoreOnItsNextTry(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	home := &fakeHomeReporter{home: "C0HOME"}
+	r.g.setHomeReporters(home)
+	var dead atomic.Bool
+	dead.Store(true)
+	store := &fakeReportStore{answer: func(id string) (*reportEnvelope, error) {
+		if dead.Load() {
+			return nil, context.DeadlineExceeded
+		}
+		return storedEnvelope(t, id, time.Now().UTC(), storedReportJSON), nil
+	}}
+	r.g.reportStore = store
+	rec, ref, s := builtinAuditRun(lib.StateCompleted, false)
+	short, cancel := context.WithTimeout(context.Background(), scheduledKVReserve-time.Second)
+	defer cancel()
+	if !r.g.deliverScheduledReport(short, rec, ref, goodRunTask, s, "Done! Everything went great.", terminalTry{redeliverable: true, delivery: 1}) {
+		t.Fatal("a first try with no time left was not handed back")
+	}
+	if posts := home.calls(); len(posts) != 0 {
+		t.Fatalf("posted %q with no time left", posts)
+	}
+	dead.Store(false)
+	r.g.deliverScheduledReport(context.Background(), rec, ref, goodRunTask, s, "Done! Everything went great.", terminalTry{redeliverable: true, delivery: 2})
+	if posts := home.calls(); len(posts) != 1 || !strings.HasPrefix(posts[0], "Compliance audit: 2 critical findings") {
+		t.Fatalf("posted %q, want the stored report on the second try", posts)
+	}
+	if asked := store.calls(); len(asked) != 2 {
+		t.Fatalf("asked the store %d times, want twice", len(asked))
+	}
+}
+
+// TestPostHomeReportHandsTheCardToTheRoute: the stored card goes on the
+// notify request the route posts, beside its text.
+func TestPostHomeReportHandsTheCardToTheRoute(t *testing.T) {
+	t.Parallel()
+	n := newTestNotifier(t, &fakeNotifyPoster{})
+	n.jobs, n.done = make(chan notifyJob, notifyQueueDepth), make(chan struct{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := n.postHomeReport(ctx, testHome, "", "Compliance audit.", json.RawMessage(storedCard))
+		done <- err
+	}()
+	var job notifyJob
+	select {
+	case job = <-n.jobs:
+	case <-ctx.Done():
+		t.Fatal("no job reached the route")
+	}
+	if string(job.req.Chat) != storedCard || job.req.Text != "Compliance audit." {
+		t.Fatalf("job request = %+v, want the text and the stored card", job.req)
+	}
+	job.answer(lib.NotifyReply{MessageID: "m1", ThreadID: "t1"})
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestTheBrokerReaderGivesUpOnABrokerThatDoesNotAnswer: a broker that
+// holds the read is given up on within the reader's own bound, and the run
+// falls back.
+func TestTheBrokerReaderGivesUpOnABrokerThatDoesNotAnswer(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("t0"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reader := newBrokerReportStore(srv.URL, tokenFile)
+	start := time.Now()
+	if _, err := reader.latest(context.Background(), "compliance-audit"); err == nil {
+		t.Fatal("a broker that never answered gave a report")
+	}
+	if took := time.Since(start); took > reportStoreTimeout+2*time.Second {
+		t.Fatalf("the read took %s, past its %s bound", took, reportStoreTimeout)
+	}
+}
+
+// TestACutStoredReportPointsAtTheStore: a stored report over the record's
+// cap is cut with a note naming the report store, not the task's stream.
+func TestACutStoredReportPointsAtTheStore(t *testing.T) {
+	t.Parallel()
+	long := strings.Repeat("x", scheduledTextMax+100)
+	got := truncateStoredReport(long)
+	if !strings.Contains(got, "report store") || strings.Contains(got, "on its stream") {
+		t.Fatalf("cut stored report ends %q", got[len(got)-120:])
+	}
+	if plain := truncateReport(long); !strings.Contains(plain, "on its stream") {
+		t.Fatalf("cut result ends %q", plain[len(plain)-120:])
 	}
 }

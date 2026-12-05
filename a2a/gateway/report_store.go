@@ -114,12 +114,12 @@ func newBrokerReportStore(base, tokenFile string) reportStoreReader {
 	if base == "" || tokenFile == "" {
 		return nil
 	}
-	return brokerReportStore{base: base, tokenFile: tokenFile, client: &http.Client{
-		Timeout: reportStoreTimeout,
-		// A redirect is an answer, not followed: the token goes to the
-		// broker's URL and nowhere else.
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	// A relay client, as the gateway's other broker calls are: no proxy
+	// variables (newRelayHTTPClient). A redirect is an answer, not
+	// followed: the token goes to the broker's URL and nowhere else.
+	client := newRelayHTTPClient(reportStoreTimeout)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return brokerReportStore{base: base, tokenFile: tokenFile, client: client}
 }
 
 func (s brokerReportStore) latest(ctx context.Context, auditID string) (*reportEnvelope, error) {

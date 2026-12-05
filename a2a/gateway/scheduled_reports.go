@@ -107,6 +107,9 @@ const (
 	scheduledTextMax = 24 << 10
 	// scheduledTruncatedNote ends a cut report.
 	scheduledTruncatedNote = "\n\n[report truncated: %d bytes not shown; the task's full result is on its stream]"
+	// scheduledStoredTruncatedNote ends a cut report read from the report
+	// store, where the whole report stays.
+	scheduledStoredTruncatedNote = "\n\n[report truncated: %d bytes not shown; the full report is in the fleet audit's report store]"
 	// scheduledJobKeyFill replaces the characters of a trigger's name that
 	// can't stand in one key token. '_' is in no DNS-1123 name, so a derived
 	// key can't collide with a schedule's own job key.
@@ -158,6 +161,16 @@ type ScheduledReport struct {
 // truncateReport cuts text to scheduledTextMax bytes at a rune boundary and
 // says how much was cut.
 func truncateReport(text string) string {
+	return truncateReportWith(text, scheduledTruncatedNote)
+}
+
+// truncateStoredReport is truncateReport for a report read from the report
+// store, whose cut note points there rather than at the task's stream.
+func truncateStoredReport(text string) string {
+	return truncateReportWith(text, scheduledStoredTruncatedNote)
+}
+
+func truncateReportWith(text, note string) string {
 	if len(text) <= scheduledTextMax {
 		return text
 	}
@@ -165,7 +178,7 @@ func truncateReport(text string) string {
 	for cut > 0 && !utf8.RuneStart(text[cut]) {
 		cut--
 	}
-	return text[:cut] + fmt.Sprintf(scheduledTruncatedNote, len(text)-cut)
+	return text[:cut] + fmt.Sprintf(note, len(text)-cut)
 }
 
 // settled reports whether the record's status is final: a redelivered
@@ -336,15 +349,6 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 		g.log.Debug("scheduled report already settled", append(logArgs, "status", have.Status)...)
 		return false
 	}
-	if have == nil && s.Status.State == lib.StateCompleted {
-		// A builtin audit's completed run reads its report from the store,
-		// ahead of the result text, on its first try only: a redelivery
-		// keeps the record's. Anything short of this run's falls back.
-		if stored := g.storedReportFor(ctx, ref, logArgs); stored != nil {
-			report.Text, report.Silent, report.Chat, report.Source = truncateReport(stored.Text), stored.Silent, stored.Card, scheduledSourceStore
-			report.Status = scheduledStatusFor(d, stored.Silent)
-		}
-	}
 	if have != nil {
 		report = *have
 		if !report.PostStartedAt.IsZero() {
@@ -360,6 +364,17 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 			}
 			g.log.Warn("scheduled report post outcome unknown; not posting again", logArgs...)
 			return false
+		}
+	}
+	if s.Status.State == lib.StateCompleted && report.Source == "" && report.Attempts == 0 && report.PostStartedAt.IsZero() {
+		// A builtin audit's completed run reads its report from the store,
+		// ahead of the result text, until a try has posted: a try that went
+		// back untried (no time left) reads it again, and a retried post
+		// keeps the report its first post had. Anything short of this
+		// run's falls back.
+		if stored := g.storedReportFor(ctx, ref, logArgs); stored != nil {
+			report.Text, report.Silent, report.Chat, report.Source = truncateStoredReport(stored.Text), stored.Silent, stored.Card, scheduledSourceStore
+			report.Status = scheduledStatusFor(d, stored.Silent)
 		}
 	}
 	var reporter homeReporter
