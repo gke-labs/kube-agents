@@ -87,6 +87,14 @@ func (g *Gateway) mintsSessionTurnCredential(ts taskStart, ownSession bool) bool
 // gateway between turns. The token is never logged: the mint is logged by
 // its jti, read back with the key's public half before it is used.
 func (g *Gateway) sessionTurnCredential(ctx context.Context, rec *SessionRecord, ts taskStart, taskID, addressee string, now time.Time) (lib.Part, SessionCredentialRef, bool) {
+	return g.sessionTurnCredentialFor(ctx, rec, ts.Requester, taskID, addressee, now)
+}
+
+// sessionTurnCredentialFor is sessionTurnCredential given the turn's
+// requester alone, which is all of the turn it reads: the mint at submission
+// and the mint a session pod asks for once it runs (#7878,
+// handleSessionCredentialAsk) are one code path.
+func (g *Gateway) sessionTurnCredentialFor(ctx context.Context, rec *SessionRecord, requester TaskRequester, taskID, addressee string, now time.Time) (lib.Part, SessionCredentialRef, bool) {
 	pod := sessionTurnCredentialPod(rec, addressee)
 	if pod == "" {
 		g.log.Info("no session turn credential: the turn's session pod is started after its submission, so there is no pod UID to bind",
@@ -98,7 +106,7 @@ func (g *Gateway) sessionTurnCredential(ctx context.Context, rec *SessionRecord,
 			"taskId", taskID, "err", g.cfg.TaskCredentialMaxLifetimeInvalid)
 		return lib.Part{}, SessionCredentialRef{}, false
 	}
-	tier := g.tierOf(ts.Requester)
+	tier := g.tierOf(requester)
 	if !capability.IsInteractiveProfileTier(tier) {
 		g.log.Warn("no session turn credential: the requester's tier is not one a person holds", "taskId", taskID, "tier", tier)
 		return lib.Part{}, SessionCredentialRef{}, false
@@ -124,11 +132,11 @@ func (g *Gateway) sessionTurnCredential(ctx context.Context, rec *SessionRecord,
 	if limit := now.Add(maxLifetime); expires.After(limit) {
 		expires = limit
 	}
-	requester := taskcred.Requester{Backend: ts.Requester.Backend, Subject: ts.Requester.Subject}
+	credRequester := taskcred.Requester{Backend: requester.Backend, Subject: requester.Subject}
 	token, pub, err := mintSessionTurnCredential(g.cfg.SessionSigningSeedFile, taskcred.Claims{
 		Task: taskID, Profile: sessionProfile, Tier: string(tier), Pod: pod, PodUID: uid,
 		Audience: taskcred.AudienceCredentialProxy, Expires: expires,
-		Requester: &requester, Interactive: true,
+		Requester: &credRequester, Interactive: true,
 	})
 	if err != nil {
 		g.log.Error("no session turn credential: the mint failed", "taskId", taskID, "pod", pod, "err", err)

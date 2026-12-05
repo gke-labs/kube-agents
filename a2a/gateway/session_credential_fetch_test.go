@@ -1,0 +1,297 @@
+package gateway
+
+import (
+	"context"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/nats-io/nats.go"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/taskcred"
+)
+
+// coldTurn submits a person's own first turn on a conversation whose pod is
+// spawned after the submission, then makes the pod's UID readable, as it is
+// once the pod runs. It returns the task, the submission's parts and the pod.
+func (c *credRig) coldTurn(t *testing.T, key, pod string) (string, []lib.Part) {
+	t.Helper()
+	rec := &SessionRecord{Key: key, ContextID: "ctx-" + pod, Kind: "group", Profile: sessionProfile,
+		SessionRouted: true, BusSession: pod, Addressee: pod}
+	taskID, parts := c.submitTurn(t, rec, humanSessionTurn())
+	c.spawn.setUID(pod, credPodUID)
+	waitFor(t, "the conversation to record its pod", func() bool {
+		got, err := c.g.reg.Get(context.Background(), key)
+		return err == nil && got != nil && got.PodName == pod
+	})
+	return taskID, parts
+}
+
+func (c *credRig) ask(t *testing.T, pod, taskID string) lib.SessionTurnCredentialAnswer {
+	t.Helper()
+	data, err := lib.MarshalSessionTurnCredentialAsk(lib.SessionTurnCredentialAsk{Task: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.g.handleSessionCredentialAsk(context.Background(), pod, data)
+}
+
+func (c *credRig) taskRef(t *testing.T, key, taskID string) TaskRef {
+	t.Helper()
+	rec, err := c.g.reg.Get(context.Background(), key)
+	if err != nil || rec == nil {
+		t.Fatalf("reading %s: %v", key, err)
+	}
+	ref, ok := rec.TaskRefFor(taskID)
+	if !ok {
+		t.Fatalf("%s holds no task %s", key, taskID)
+	}
+	return ref
+}
+
+// A cold pod's first turn carries the due marker and no credential, and its
+// entry says it is due; a turn that got its credential carries no marker.
+func TestSessionCredentialDue_ACodePodsFirstTurnCarriesTheMarker(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, nil)
+	key, pod := "discord:g1/t-due-cold", "chat-otter-0101"
+	taskID, parts := c.coldTurn(t, key, pod)
+	if hasSessionCredential(t, parts) {
+		t.Fatal("a cold pod's first turn carried a credential")
+	}
+	if due, err := lib.SessionTurnCredentialDueOf(parts); err != nil || !due {
+		t.Fatalf("due = %v, %v; want the marker", due, err)
+	}
+	if ref := c.taskRef(t, key, taskID); !ref.SessionCredentialDue || ref.SessionCredential != nil {
+		t.Fatalf("entry due=%v credential=%v; want due and none yet", ref.SessionCredentialDue, ref.SessionCredential)
+	}
+
+	live := c.liveSessionRecord(t, "discord:g1/t-due-live", "chat-otter-0102")
+	_, liveParts := c.submitTurn(t, live, humanSessionTurn())
+	if due, _ := lib.SessionTurnCredentialDueOf(liveParts); due {
+		t.Fatal("a turn that carried its credential also carried the due marker")
+	}
+}
+
+// A turn whose mint failed for any reason but a cold pod gets no marker: the
+// pod's ask could not fix an unreadable seed.
+func TestSessionCredentialDue_AnotherMintFailureCarriesNoMarker(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, nil)
+	if err := os.Remove(c.seed); err != nil {
+		t.Fatal(err)
+	}
+	rec := c.liveSessionRecord(t, "discord:g1/t-due-noseed", "chat-otter-0103")
+	_, parts := c.submitTurn(t, rec, humanSessionTurn())
+	if due, _ := lib.SessionTurnCredentialDueOf(parts); due {
+		t.Fatal("a live pod's turn whose mint failed carried the due marker")
+	}
+}
+
+// A turn that does not qualify for a credential gets no marker either.
+func TestSessionCredentialDue_ATurnThatDoesNotQualifyCarriesNoMarker(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, func(cfg *Config) { cfg.MintRunClaims = false })
+	_, parts := c.coldTurn(t, "discord:g1/t-due-off", "chat-otter-0104")
+	if due, _ := lib.SessionTurnCredentialDueOf(parts); due {
+		t.Fatal("a turn with the mint off carried the due marker")
+	}
+}
+
+// The pod's ask mints the turn's credential, bound to the pod that asked and
+// its UID, records it on the entry before answering (so the turn's end
+// revokes it) and clears the mark; a second ask is refused.
+func TestSessionCredentialAsk_MintsOnceForThePodThatAsked(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, nil)
+	key, pod := "discord:g1/t-ask-ok", "chat-otter-0111"
+	taskID, _ := c.coldTurn(t, key, pod)
+
+	ans := c.ask(t, pod, taskID)
+	if ans.Token == "" {
+		t.Fatalf("the ask was refused: %q", ans.Refused)
+	}
+	keys, err := taskcred.ParseSessionKeys(c.pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, err := taskcred.VerifySession(ans.Token, keys, time.Now(), taskcred.DefaultMaxLifetime, taskcred.Skew)
+	if err != nil {
+		t.Fatalf("VerifySession: %v", err)
+	}
+	if claims.Pod != pod || claims.PodUID != credPodUID || claims.Task != taskID || !claims.Interactive {
+		t.Fatalf("claims pod=%q uid=%q task=%q interactive=%v", claims.Pod, claims.PodUID, claims.Task, claims.Interactive)
+	}
+	if claims.Requester == nil || claims.Requester.Subject != rigRequester.Subject {
+		t.Fatalf("claims requester %+v, want the turn's", claims.Requester)
+	}
+	ref := c.taskRef(t, key, taskID)
+	if ref.SessionCredential == nil || ref.SessionCredential.ID != claims.ID || ref.SessionCredentialDue {
+		t.Fatalf("entry credential=%+v due=%v; want the minted jti recorded and the mark cleared", ref.SessionCredential, ref.SessionCredentialDue)
+	}
+	if again := c.ask(t, pod, taskID); again.Token != "" {
+		t.Fatal("a second ask minted a second credential")
+	}
+}
+
+// Every refusal leaves the turn without a credential and mints nothing.
+func TestSessionCredentialAsk_RefusesEveryOtherCase(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, nil)
+
+	t.Run("another pod's ask", func(t *testing.T) {
+		key := "discord:g1/t-ask-other"
+		taskID, _ := c.coldTurn(t, key, "chat-otter-0121")
+		c.spawn.setUID("chat-otter-0999", credPodUID)
+		if ans := c.ask(t, "chat-otter-0999", taskID); ans.Token != "" || ans.Refused != "the pod does not run the task's conversation" {
+			t.Fatalf("answer %+v; want the other-pod refusal", ans)
+		}
+		if ref := c.taskRef(t, key, taskID); ref.SessionCredential != nil || !ref.SessionCredentialDue {
+			t.Fatal("a refused ask changed the entry")
+		}
+	})
+	t.Run("an unknown task", func(t *testing.T) {
+		if ans := c.ask(t, "chat-otter-0121", "task-nobody-holds"); ans.Token != "" || ans.Refused == "" {
+			t.Fatalf("answer %+v; want a refusal", ans)
+		}
+	})
+	t.Run("a turn not due one", func(t *testing.T) {
+		rec := c.liveSessionRecord(t, "discord:g1/t-ask-live", "chat-otter-0122")
+		taskID, _ := c.submitTurn(t, rec, humanSessionTurn())
+		if ans := c.ask(t, "chat-otter-0122", taskID); ans.Token != "" {
+			t.Fatal("a turn that carried its credential got a second one")
+		}
+	})
+	t.Run("a turn not due one and carrying none", func(t *testing.T) {
+		// Its own rig: submitted with the mint off, so not due, then switched on.
+		late := startCredRig(t, func(cfg *Config) { cfg.MintRunClaims = false })
+		key, pod := "discord:g1/t-ask-notdue", "chat-otter-0126"
+		taskID, _ := late.coldTurn(t, key, pod)
+		late.g.cfg.MintRunClaims = true
+		if ans := late.ask(t, pod, taskID); ans.Token != "" || ans.Refused != "the turn is not due a credential" {
+			t.Fatalf("answer %+v; want the not-due refusal", ans)
+		}
+	})
+	t.Run("a turn due one that already has one", func(t *testing.T) {
+		// Only a mix of gateway versions writes this; the ask still mints once.
+		key, pod := "discord:g1/t-ask-both", "chat-otter-0127"
+		taskID, _ := c.coldTurn(t, key, pod)
+		rec, _ := c.g.reg.Get(context.Background(), key)
+		for i := range rec.Tasks {
+			if rec.Tasks[i].ID == taskID {
+				rec.Tasks[i].SessionCredential = &SessionCredentialRef{ID: "jti-earlier", Expires: time.Now().Add(time.Hour).Unix()}
+			}
+		}
+		if err := c.g.reg.Put(context.Background(), rec); err != nil {
+			t.Fatal(err)
+		}
+		if ans := c.ask(t, pod, taskID); ans.Token != "" || ans.Refused != "the turn's credential was already minted" {
+			t.Fatalf("answer %+v; want the already-minted refusal", ans)
+		}
+	})
+	t.Run("an ended turn", func(t *testing.T) {
+		key, pod := "discord:g1/t-ask-ended", "chat-otter-0123"
+		taskID, _ := c.coldTurn(t, key, pod)
+		rec, _ := c.g.reg.Get(context.Background(), key)
+		rec.MarkTerminalObserved(taskID)
+		if err := c.g.reg.Put(context.Background(), rec); err != nil {
+			t.Fatal(err)
+		}
+		if ans := c.ask(t, pod, taskID); ans.Token != "" {
+			t.Fatal("an ended turn got a credential")
+		}
+	})
+	t.Run("an ask that is not well formed", func(t *testing.T) {
+		if ans := c.g.handleSessionCredentialAsk(context.Background(), "chat-otter-0121", []byte(`{"task":"a.b"}`)); ans.Token != "" {
+			t.Fatal("a malformed ask got a credential")
+		}
+	})
+	t.Run("the mint turned off since the submission", func(t *testing.T) {
+		// Its own rig: the switch is flipped on this gateway alone.
+		off := startCredRig(t, nil)
+		key, pod := "discord:g1/t-ask-off", "chat-otter-0124"
+		taskID, _ := off.coldTurn(t, key, pod)
+		off.g.cfg.MintRunClaims = false
+		if ans := off.ask(t, pod, taskID); ans.Token != "" {
+			t.Fatal("a gateway with the mint off minted on an ask")
+		}
+	})
+	t.Run("a pod UID that can't be read", func(t *testing.T) {
+		key, pod := "discord:g1/t-ask-nouid", "chat-otter-0125"
+		taskID, _ := c.coldTurn(t, key, pod)
+		c.spawn.mu.Lock()
+		c.spawn.uidErr = context.DeadlineExceeded
+		c.spawn.mu.Unlock()
+		defer func() { c.spawn.mu.Lock(); c.spawn.uidErr = nil; c.spawn.mu.Unlock() }()
+		if ans := c.ask(t, pod, taskID); ans.Token != "" {
+			t.Fatal("a pod whose UID wasn't read got a credential")
+		}
+		if ref := c.taskRef(t, key, taskID); ref.SessionCredential != nil || !ref.SessionCredentialDue {
+			t.Fatalf("a failed mint changed the entry: credential=%+v due=%v", ref.SessionCredential, ref.SessionCredentialDue)
+		}
+	})
+}
+
+func mustAsk(t *testing.T, taskID string) []byte {
+	t.Helper()
+	data, err := lib.MarshalSessionTurnCredentialAsk(lib.SessionTurnCredentialAsk{Task: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// Over the bus: the gateway answers an ask on the pod's own reply namespace,
+// and drops one that names any other reply subject.
+func TestSessionCredentialAsk_AnsweredOnThePodsOwnReplySubjectAlone(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, nil)
+	key, pod := "discord:g1/t-ask-bus", "chat-otter-0131"
+	taskID, _ := c.coldTurn(t, key, pod)
+	nc, err := nats.Connect(c.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+
+	// Another pod's reply namespace: no answer.
+	other := lib.SessionTurnCredentialReplySubject("chat-otter-0999", "r1")
+	otherSub, err := nc.SubscribeSync(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the gateway's ask subscription", func() bool {
+		_ = nc.PublishRequest(lib.SessionTurnCredentialAskSubject(pod), other, mustAsk(t, taskID))
+		_ = nc.Flush()
+		return true
+	})
+	if m, err := otherSub.NextMsg(1500 * time.Millisecond); err == nil {
+		t.Fatalf("the gateway answered on another pod's namespace: %s", m.Data)
+	}
+	if ref := c.taskRef(t, key, taskID); ref.SessionCredential != nil {
+		t.Fatal("an ask with a foreign reply subject minted a credential")
+	}
+
+	// Its own: the credential.
+	reply := lib.SessionTurnCredentialReplySubject(pod, "r2")
+	sub, err := nc.SubscribeSync(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ans lib.SessionTurnCredentialAnswer
+	waitFor(t, "the gateway's answer", func() bool {
+		if err := nc.PublishRequest(lib.SessionTurnCredentialAskSubject(pod), reply, mustAsk(t, taskID)); err != nil {
+			return false
+		}
+		m, err := sub.NextMsg(time.Second)
+		if err != nil {
+			return false
+		}
+		ans, err = lib.ParseSessionTurnCredentialAnswer(m.Data)
+		return err == nil
+	})
+	if ans.Token == "" {
+		t.Fatalf("the gateway refused the pod's own ask: %q", ans.Refused)
+	}
+}

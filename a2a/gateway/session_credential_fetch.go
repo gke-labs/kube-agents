@@ -1,0 +1,189 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/nats-io/nats.go"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
+
+// A session pod's ask for its turn's credential (#7878). A qualifying turn
+// whose pod was started after its submission carried the due marker
+// (TaskRef.SessionCredentialDue) instead of a credential, since there was no
+// pod UID to bind. Once the pod runs, its worker asks on
+// lib.SessionTurnCredentialAskSubject(pod), and the gateway mints the turn's
+// credential with the code that mints every other turn's
+// (sessionTurnCredentialFor), against the pod that asked.
+//
+// The transport is this file's alone: startSessionCredentialAsks subscribes
+// and answers, handleSessionCredentialAsk decides. Another way to carry the
+// ask or the answer changes the first and not the second.
+
+// sessionCredentialAskRetry paces the subscription's retries, as
+// triggerIngressRetry paces the trigger ingress's: a gateway rolled before the
+// bus has loaded its grant subscribes again once it has.
+const sessionCredentialAskRetry = 10 * time.Second
+
+// sessionCredentialAskTimeout bounds one ask's handling: the record read, the
+// pod UID read, the mint and the record write.
+const sessionCredentialAskTimeout = 10 * time.Second
+
+var errSessionCredentialAskRefused = errors.New("the server refused the session credential ask subscription (permissions violation)")
+
+// startSessionCredentialAsks subscribes to every session pod's ask on the
+// elected gateway, and answers each only on the asking pod's own reply
+// namespace: an ask naming any other reply subject is dropped unanswered.
+func (g *Gateway) startSessionCredentialAsks(ctx context.Context) {
+	denied := make(chan struct{}, 1)
+	remove := g.client.OnAsyncError(func(err error) {
+		if isSessionCredentialAskRefusal(err) {
+			select {
+			case denied <- struct{}{}:
+			default:
+			}
+		}
+	})
+	go func() {
+		defer remove()
+		for {
+			select {
+			case <-denied:
+			default:
+			}
+			sub, err := g.client.SubscribeCore(lib.SessionTurnCredentialAskWildcard, func(m *nats.Msg) {
+				pod, err := lib.ParseSessionTurnCredentialAskSubject(m.Subject)
+				if err != nil || !lib.ValidSessionTurnCredentialReplySubject(pod, m.Reply) {
+					g.log.Info("session credential ask dropped: no reply subject in the pod's own namespace", "subject", m.Subject)
+					return
+				}
+				data, err := lib.MarshalSessionTurnCredentialAnswer(g.handleSessionCredentialAsk(ctx, pod, m.Data))
+				if err != nil {
+					g.log.Warn("session credential answer not encodable", "pod", pod, "err", err)
+					return
+				}
+				if err := m.Respond(data); err != nil {
+					g.log.Warn("session credential answer failed", "pod", pod, "err", err)
+				}
+			})
+			if err == nil {
+				select {
+				case <-ctx.Done():
+					sub.Stop()
+					return
+				case <-denied:
+					sub.Stop()
+					err = errSessionCredentialAskRefused
+				}
+			}
+			g.log.Warn("session credential ask subscription failed; retrying", "err", err, "in", sessionCredentialAskRetry)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(sessionCredentialAskRetry):
+			}
+		}
+	}()
+}
+
+// isSessionCredentialAskRefusal reports whether err is the server refusing
+// the ask subscription; nats.go hands it with a nil subscription, so the
+// subject comes from the error text.
+func isSessionCredentialAskRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := err.Error()
+	return (errors.Is(err, nats.ErrPermissionViolation) || strings.Contains(text, "Permissions Violation")) &&
+		strings.Contains(text, "Subscription to \""+lib.SessionTurnCredentialAskWildcard+"\"")
+}
+
+func refusedAsk(reason string) lib.SessionTurnCredentialAnswer {
+	return lib.SessionTurnCredentialAnswer{Refused: reason}
+}
+
+// handleSessionCredentialAsk answers pod's ask: the credential of the turn it
+// names, minted against pod, or a refusal, which the worker treats as no
+// credential. It mints only when every one of these holds:
+//   - the mint is armed as at submission (MintRunClaims, SessionClusterView,
+//     the seed mounted): an install that turned it off since answers none;
+//   - the task is one a conversation holds, and that conversation's pod is
+//     the pod that asked (sessionTurnCredentialPod), so a pod gets only its
+//     own turn's credential, whatever task id it names;
+//   - the turn carried the due marker and has no credential yet: each turn
+//     is minted once, and never one its submission did not qualify;
+//   - the turn has not ended.
+//
+// The credential is recorded on the turn (TaskRef.SessionCredential) before
+// it is answered, so the turn's end revokes it (publishSessionTurnEnd); a
+// record that can't be written is a refusal, never an unrevocable credential.
+func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, data []byte) lib.SessionTurnCredentialAnswer {
+	ask, err := lib.ParseSessionTurnCredentialAsk(data)
+	if err != nil {
+		return refusedAsk("the ask is not well formed")
+	}
+	if !g.cfg.MintRunClaims || !g.cfg.SessionClusterView || g.cfg.SessionSigningSeedFile == "" {
+		return refusedAsk("this gateway mints no session turn credentials")
+	}
+	ctx, cancel := context.WithTimeout(ctx, sessionCredentialAskTimeout)
+	defer cancel()
+	key, err := g.lookupTaskSession(ctx, ask.Task)
+	if err != nil || key == "" {
+		return refusedAsk("no conversation holds the task")
+	}
+	l := g.lockSession(key)
+	l.Lock()
+	defer l.Unlock()
+
+	var rec *SessionRecord
+	if err := withRetry(kvRetryAttempts, func() error {
+		var e error
+		rec, e = g.reg.Get(ctx, key)
+		return e
+	}); err != nil || rec == nil {
+		g.log.Warn("session credential ask refused: the conversation could not be read", "taskId", ask.Task, "err", err)
+		return refusedAsk("the conversation could not be read")
+	}
+	if sessionTurnCredentialPod(rec, pod) != pod {
+		g.log.Warn("session credential ask refused: the pod does not run the task's conversation", "taskId", ask.Task, "pod", pod)
+		return refusedAsk("the pod does not run the task's conversation")
+	}
+	i := -1
+	for j := range rec.Tasks {
+		if rec.Tasks[j].ID == ask.Task {
+			i = j
+			break
+		}
+	}
+	switch {
+	case i < 0:
+		return refusedAsk("no conversation holds the task")
+	case rec.Tasks[i].TerminalObserved || rec.Tasks[i].Canceled:
+		return refusedAsk("the turn has ended")
+	case rec.Tasks[i].SessionCredential != nil:
+		return refusedAsk("the turn's credential was already minted")
+	case !rec.Tasks[i].SessionCredentialDue:
+		return refusedAsk("the turn is not due a credential")
+	case rec.Tasks[i].Requester == nil:
+		return refusedAsk("the turn has no requester")
+	}
+	part, cred, ok := g.sessionTurnCredentialFor(ctx, rec, *rec.Tasks[i].Requester, ask.Task, pod, time.Now())
+	if !ok {
+		return refusedAsk("the credential could not be minted")
+	}
+	c, found, err := lib.SessionTurnCredentialOf([]lib.Part{part})
+	if err != nil || !found {
+		return refusedAsk("the credential could not be minted")
+	}
+	rec.Tasks[i].SessionCredential = &cred
+	rec.Tasks[i].SessionCredentialDue = false
+	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
+		g.log.Warn("session credential ask refused: the turn's credential could not be recorded, so its end could not revoke it", "taskId", ask.Task, "err", err)
+		return refusedAsk("the credential could not be recorded")
+	}
+	g.log.Info("session turn credential minted on the pod's ask", "taskId", ask.Task, "pod", pod, "expires", cred.Expires)
+	return lib.SessionTurnCredentialAnswer{Token: c.Token}
+}

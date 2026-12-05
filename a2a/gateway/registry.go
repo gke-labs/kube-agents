@@ -453,6 +453,14 @@ type TaskRef struct {
 	// it existed; an older gateway drops it when it rewrites the record, and
 	// that turn's credential then lasts until it expires.
 	SessionCredential *SessionCredentialRef `json:"sessionCredential,omitempty"`
+	// SessionCredentialDue marks a qualifying turn whose session pod was
+	// started after its submission, so it carried the due marker rather than
+	// a credential (#7878). The gateway mints that turn's credential once,
+	// when its pod asks (handleSessionCredentialAsk), and clears the mark.
+	// False on every other task and on entries written before it existed; an
+	// older gateway drops it when it rewrites the record, and the pod's ask
+	// is then refused: the turn runs without a credential, as before.
+	SessionCredentialDue bool `json:"sessionCredentialDue,omitempty"`
 	// InteractiveBelow marks a task minted below a turn whose grant carries
 	// the interactive claim, and InteractiveOwner is that turn's requester:
 	// the one person who may steer it (steerTask). Both are copied down the
