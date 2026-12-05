@@ -385,6 +385,14 @@ class ProjectTargetConfinementTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertIn(message, self.refused(argv))
 
+    def test_a_describe_names_exactly_one_cluster(self):
+        for argv in (
+            ["gcloud", "container", "clusters", "describe", "--location=us-east1"],
+            ["gcloud", "container", "clusters", "describe", "cluster-b", "cluster-c", "--location=us-east1"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertIn("names one cluster", self.refused(argv))
+
     def test_an_empty_location_or_cluster_value_is_refused(self):
         # gcloud reads an empty --location (or --cluster) as absent and falls
         # back to a stored default, which row 5 rules out.
