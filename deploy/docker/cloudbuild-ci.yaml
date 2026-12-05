@@ -270,6 +270,7 @@ steps:
           docker build --platform linux/amd64 -t "$$2" -f "a2a/Dockerfile.$$1" \
             --build-arg GOLANG_IMAGE="$_DOCKER_HUB_MIRROR/library/golang" \
             --build-arg NODE_IMAGE="$_DOCKER_HUB_MIRROR/library/node" \
+            --build-arg DEBIAN_IMAGE="$_DOCKER_HUB_MIRROR/library/debian" \
             "$${@:4}" \
             "$$3"
           docker push "$$2"
