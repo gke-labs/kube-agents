@@ -1,0 +1,24 @@
+{
+  "_comment": "Cases both record-source checkers must agree on: a2a/memory/types.go SourceRefusal and decision_memory.py source_refusal. want is the refusal name, empty when the source parses.",
+  "cases": [
+    {"type": "pr", "ref": "acme/gitops#297", "want": ""},
+    {"type": "issue", "ref": "acme/gitops#1", "want": ""},
+    {"type": "pr", "ref": "Acme.Inc/git_ops-2#10", "want": ""},
+    {"type": "incident", "ref": "acme-prod/us-central1/web/checkout@INC-42", "want": ""},
+    {"type": "incident", "ref": "acme-prod/us-central1-a/web/checkout@2026-12-01T10:00:00Z", "want": ""},
+    {"type": "record", "ref": "LES-2026-001", "want": "unknown-source-type"},
+    {"type": "", "ref": "acme/gitops#297", "want": "unknown-source-type"},
+    {"type": "PR", "ref": "acme/gitops#297", "want": "unknown-source-type"},
+    {"type": "pr", "ref": "acme/gitops#0", "want": "unparseable-ref"},
+    {"type": "pr", "ref": "acme/gitops", "want": "unparseable-ref"},
+    {"type": "pr", "ref": "https://github.com/acme/gitops/pull/297", "want": "unparseable-ref"},
+    {"type": "pr", "ref": "acme/gitops#297\n", "want": ""},
+    {"type": "issue", "ref": "acme/gitops#12 and more", "want": "unparseable-ref"},
+    {"type": "issue", "ref": "-acme/gitops#12", "want": "unparseable-ref"},
+    {"type": "incident", "ref": "web/checkout@INC-42", "want": "unparseable-ref"},
+    {"type": "incident", "ref": "acme-prod/us-central1/web/checkout", "want": "unparseable-ref"},
+    {"type": "incident", "ref": "acme-prod/us-central1/web/checkout@has space", "want": "unparseable-ref"},
+    {"type": "incident", "ref": "acme-prod/us-central1/web/checkout@INC-42/../x", "want": "unparseable-ref"},
+    {"type": "incident", "ref": "Acme-Prod/us-central1/web/checkout@INC-42", "want": "unparseable-ref"}
+  ]
+}

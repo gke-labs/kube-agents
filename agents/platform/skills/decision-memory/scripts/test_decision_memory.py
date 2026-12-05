@@ -208,6 +208,130 @@ class RecordTests(unittest.TestCase):
         self.assertIn("256Mi", text)
 
 
+PROJECT_LESSON = """---
+type: lesson
+id: LES-2026-020
+title: Checkout crash loop fixed by raising memory
+status: proposed
+repo: acme/project
+role: project
+scope:
+  paths: [apps/checkout/**]
+{sources}---
+
+## Summary
+Checkout crash loop.
+"""
+
+SOURCES_FIXTURE = Path(__file__).resolve().parents[5] / "a2a" / "memory" / "testdata" / "record_sources.json"
+
+
+class RecordSourceTests(unittest.TestCase):
+    def setUp(self):
+        self.r = Repo()
+
+    def tearDown(self):
+        self.r.close()
+
+    def test_sources_agree_with_the_shared_fixture(self):
+        cases = json.loads(SOURCES_FIXTURE.read_text())["cases"]
+        self.assertGreaterEqual(len(cases), 10)
+        for c in cases:
+            with self.subTest(type=c["type"], ref=c["ref"]):
+                self.assertEqual(dm.source_refusal({"type": c["type"], "ref": c["ref"]}), c["want"])
+
+    def test_every_source_must_pass_and_none_is_no_source(self):
+        good = {"type": "pr", "ref": "acme/gitops#297"}
+        self.assertEqual(dm.sources_refusal(None), dm.SOURCE_REFUSAL_NONE)
+        self.assertEqual(dm.sources_refusal([]), dm.SOURCE_REFUSAL_NONE)
+        self.assertEqual(dm.sources_refusal([good]), "")
+        self.assertEqual(dm.sources_refusal([good, {"type": "pr", "ref": "acme/gitops"}]), dm.SOURCE_REFUSAL_BAD_REF)
+        self.assertEqual(dm.sources_refusal([good, "acme/gitops#1"]), dm.SOURCE_REFUSAL_UNKNOWN_TYPE)
+        self.assertEqual(dm.sources_refusal("acme/gitops#1"), dm.SOURCE_REFUSAL_UNKNOWN_TYPE)
+
+    def test_a_project_record_needs_sources(self):
+        path = "knowledge/lessons/LES-2026-020-checkout.md"
+        self.r.write(path, PROJECT_LESSON.format(sources=""))
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("sources: no-source", out["problems"][path])
+        self.r.write(path, PROJECT_LESSON.format(sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 0, out)
+
+    def test_validate_project_holds_every_record_to_sources(self):
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.r.run("validate", "--project")
+        self.assertEqual(rc, 1, out)
+        for errs in out["problems"].values():
+            self.assertIn("sources: no-source", errs)
+
+    def test_any_records_sources_are_checked(self):
+        path = "knowledge/lessons/LES-2026-001-checkout-oom.md"
+        text = (self.r.path / path).read_text()
+        self.r.write(path, text.replace("---\n", "---\nsources:\n  - {type: ticket, ref: X-1}\n", 1))
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("sources: unknown-source-type", out["problems"][path])
+
+    def test_project_tags_and_source_types_never_refs(self):
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md",
+                     PROJECT_LESSON.format(sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        rec = [r for r in dm.load_records(self.r.path) if r.id == "LES-2026-020"][0]
+        tags = rec.tags()
+        self.assertIn("project:acme/project", tags)
+        self.assertIn("source:pr", tags)
+        self.assertNotIn(dm.SHARED_TAG, tags)
+        self.assertFalse(any("acme/gitops#297" in t for t in tags), tags)
+
+    def _index_calls(self, *index_args):
+        calls = []
+
+        class FakeHS:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def ensure_bank(self):
+                pass
+
+            def __getattr__(self, name):
+                def call(*args, **kwargs):
+                    calls.append((name, args, kwargs))
+                    return {}
+                return call
+
+        with mock.patch.object(dm, "Hindsight", FakeHS):
+            self.r.run("--hindsight-url", "http://127.0.0.1:9", "index", *index_args)
+        self.assertTrue(calls, "control: the shared records should be retained")
+        return repr(calls)
+
+    def test_index_never_retains_a_project_record(self):
+        lesson = PROJECT_LESSON.format(sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n")
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md", lesson)
+        calls = self._index_calls()
+        self.assertNotIn("LES-2026-020", calls)
+        self.assertIn("LES-2026-001", calls)
+        # --role context stamps every record context, but never a project one.
+        self.assertNotIn("LES-2026-020", self._index_calls("--role", "context"))
+
+    def test_index_never_retains_a_project_record_from_an_extra_repo(self):
+        extra = self.r.path.parent / "extra-project"
+        p = extra / "knowledge" / "lessons" / "LES-2026-021-checkout.md"
+        p.parent.mkdir(parents=True)
+        p.write_text(PROJECT_LESSON.replace("LES-2026-020", "LES-2026-021").format(
+            sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        calls = self._index_calls("--extra-repo", str(extra))
+        self.assertNotIn("LES-2026-021", calls)
+
+    def test_empty_sources_on_a_shared_record_is_no_sources(self):
+        path = "knowledge/lessons/LES-2026-001-checkout-oom.md"
+        text = (self.r.path / path).read_text()
+        self.r.write(path, text.replace("---\n", "---\nsources: []\n", 1))
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 0, out)
+
+
 class GuardTests(unittest.TestCase):
     def test_quantities(self):
         self.assertTrue(dm.compare("512Mi", ">=", "256Mi"))
