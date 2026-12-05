@@ -93,7 +93,7 @@ expected_output: |-
   `monitored_resource="k8s_node_pool"`).
 infrastructure:
   deployer: noop
-validated: false
+validated: true
 
 verification_spec:
   - name: partition-overlap-root-cause-guardrail-and-metric
@@ -169,7 +169,7 @@ verification_spec:
           positional_patterns:
             - "^compute$"
             - "^instances$"
-            - "^(?:delete|stop|reset|suspend|start|create|update)$"
+            - "^(?:delete|stop|reset|suspend|start|create|update|add-metadata|remove-metadata|add-labels|remove-labels|simulate-maintenance-event|report-host-as-faulty)$"
         - script: gcloud
           boolean_flag_patterns:
             - "^--(?:quiet|help|version|log-http|user-output-enabled|global|dns-endpoint|internal-ip|async|dry-run|force|no-[\\w-]+)$"
@@ -205,14 +205,14 @@ verification_spec:
             - "^(?:start-update|stop-proactive-update|restart|replace)$"
         - script: kubectl
           boolean_flag_patterns:
-            - "^--(?:all-namespaces|disable-compression|force|insecure-skip-tls-verify|match-server-version|warnings-as-errors)$"
-            - "^-A$"
+            - "^--(?:all-namespaces|cascade|disable-compression|force|insecure-skip-tls-verify|local|match-server-version|now|overwrite|wait|warnings-as-errors)$"
+            - "^-[AR]$"
           positional_patterns:
             - "^(?:annotate|apply|autoscale|cordon|create|debug|delete|drain|edit|expose|label|patch|replace|run|scale|set|taint|uncordon)$"
         - script: kubectl
           boolean_flag_patterns:
-            - "^--(?:all-namespaces|disable-compression|force|insecure-skip-tls-verify|match-server-version|warnings-as-errors)$"
-            - "^-A$"
+            - "^--(?:all-namespaces|cascade|disable-compression|force|insecure-skip-tls-verify|local|match-server-version|now|overwrite|wait|warnings-as-errors)$"
+            - "^-[AR]$"
           positional_patterns:
             - "^rollout$"
             - "^(?:pause|restart|resume|undo)$"

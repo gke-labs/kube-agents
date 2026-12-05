@@ -312,8 +312,12 @@ SKILL_GROUPS: dict[str, list[str]] = {
     "AI and inference": [
         "gke-ai-troubleshooting-handle-disruption-gpu-tpu",
         "gke-ai-troubleshooting-jobset-interruption",
+        "gke-ai-troubleshooting-node-unresponsive-timeout",
         "gke-ai-troubleshooting-tpu-partition-overlap",
+        "gke-ai-troubleshooting-tpu-reservation-stockout",
+        "gke-ai-troubleshooting-tpu-slice-mig-stuck-updating",
         "gke-ai-troubleshooting-tpu-vbar-oom",
+        "gke-ai-troubleshooting-tpu-vm-repair-stuck",
         "gke-golden-path",
         "gke-inference",
         "gke-tpu-dynamic-slices-monitoring",
