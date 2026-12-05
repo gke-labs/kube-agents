@@ -5734,6 +5734,9 @@ grade_case() { # <task-path> <task-name>
     [ -n "${run_dir}" ] && rep_result="${run_dir}/results.json"
     analyze_eval_phases "${EVAL_LOG_DIR}/eval_${name}_rep${rep}.log" "${start_ms}" "${end_ms}" "${name} rep ${rep}" "${rep_result}"
     if [ -n "${run_dir}" ]; then
+      # The broker's own record of a forge rate-limit refusal in this
+      # repetition's window, beside its results (hack/ci-env.sh, #8277).
+      extract_rep_forge_rate_limits "${run_dir}" "${start_ms}" "${end_ms}"
       result_args+=(--result "${run_dir}")
       cp "${run_dir}/results.json" "results_${name}_rep${rep}.json" 2>/dev/null || true
     else
