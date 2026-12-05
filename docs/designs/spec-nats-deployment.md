@@ -1377,8 +1377,8 @@ Every connection to the client listener on 4222 is TLS. nats.conf carries a top-
 clear; a client that dials `nats://` is told to upgrade, and one that cannot verify the
 certificate is refused. Every client the operator renders is handed `tls://` on the NATS
 Service name and trusts the bus CA. The monitoring port, 8222, stays plain HTTP: it carries
-health and stats, not payloads or tokens. The operator reads it for one thing, `config_load_time` in
-`/varz`.
+health and stats, not payloads or tokens. The operator reads it by pod IP: `/varz` for a
+server's `start`, `config_load_time` and running `version`, and `/jsz` for the meta group.
 
 **Reloading permissions without a restart.** The bus pod runs nats-io's
 `nats-server-config-reloader` beside nats-server, in one PID namespace. When the kubelet
