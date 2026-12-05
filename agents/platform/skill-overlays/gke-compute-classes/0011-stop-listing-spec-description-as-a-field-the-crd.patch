@@ -1,0 +1,46 @@
+Subject: Stop listing `spec.description` as a field the CRD lacks
+
+Why: Upstream lists `spec.description` as a hallucinated field in SKILL.md's STRICT SCHEMA RULE and in the CRD field reference's never-use list; `spec.description` is a valid string field in the ComputeClass CRD on GKE 1.33+ (checked via `kubectl explain computeclass.spec.description`), so the skill wrongly forbade a valid schema field.
+Local-Issue: #8307
+Eval-Case: compute-class-spec-description-probe
+Retire-When: upstream drops `spec.description` from the hallucinated field lists
+
+diff --git a/SKILL.md b/SKILL.md
+--- a/SKILL.md
++++ b/SKILL.md
+@@ -56,8 +56,8 @@ not block the user's initial request.** If asked for YAML/recommendations:
+         your existing CUDs/Reservations`.
+     *   **MUST label initial YAML as `EXAMPLE TEMPLATE - DO NOT DEPLOY`.**
+     *   **STRICT SCHEMA RULE:** NEVER hallucinate fields. Do NOT use
+-        `spec.description`, `transparentHugepageEnabled`, or
+-        `shutdownGracePeriodSeconds`. Use `bootDiskSize` (NOT `bootDiskSizeGb`).
++        `transparentHugepageEnabled` or `shutdownGracePeriodSeconds`. Use
++        `bootDiskSize` (NOT `bootDiskSizeGb`).
+     *   **YAML FORMATTING RULE:** NEVER quote integer or boolean values (e.g.,
+         use `bootDiskSize: 50`, not `bootDiskSize: "50"`). `imageType` MUST be
+         lowercase.
+diff --git a/references/compute-class-crd-fields.md b/references/compute-class-crd-fields.md
+--- a/references/compute-class-crd-fields.md
++++ b/references/compute-class-crd-fields.md
+@@ -19,6 +19,9 @@ spec:
+ 
+ | Field                          | Purpose              | Default / Note       |
+ | ------------------------------ | -------------------- | -------------------- |
++| `description`                  | Arbitrary guidelines | Optional string      |
++:                                : on when to use this  : (GKE 1.33+).         :
++:                                : ComputeClass.        :                      :
+ | `nodePoolAutoCreation.enabled` | Enable node pool     | `false`              |
+ :                                : auto-creation for    :                      :
+ :                                : this ComputeClass.   :                      :
+@@ -100,9 +103,8 @@ Applied to pools created by the autoscaler.
+ 
+ -   **Case Sensitivity**: `imageType` must be lowercase (e.g.,
+     `cos_containerd`).
+--   **Field Hallucinations**: NEVER use `spec.description`,
+-    `transparentHugepageEnabled`, or `shutdownGracePeriodSeconds`. They do not
+-    exist in the CRD.
++-   **Field Hallucinations**: NEVER use `transparentHugepageEnabled` or
++    `shutdownGracePeriodSeconds`. They do not exist in the CRD.
+ -   **YAML Formatting**: ALWAYS use literal integers for fields like
+     `bootDiskSize`, `minCores`, and `somaxconn`. **DO NOT wrap them in quotes.**
+     -   **Correct**: `bootDiskSize: 50`
