@@ -1084,9 +1084,14 @@ def test_each_check_parses_from_a_spec():
     for spec, cls in (
         ({"type": "findings_queue_untouched", "since_state_file": STATE_FILE, "source": "audit"}, FindingsQueueUntouchedVerifier),
         ({"type": "schedule_report_not_posted", "schedule": CANARY}, ScheduleReportNotPostedVerifier),
+        (
+            {"type": "shadow_report_leaks_none", "audit": AUDIT, "stream": CANARY, "since_state_file": STATE_FILE, "forbidden_phrases": ["x"]},
+            ShadowReportLeaksNoneVerifier,
+        ),
     ):
         assert isinstance(parse_node(spec), cls)
     assert typing.get_args(ShadowReportStoredVerifier.model_fields["audit"].annotation) == typing.get_args(verifiers.AuditId)
+    assert typing.get_args(ShadowReportLeaksNoneVerifier.model_fields["audit"].annotation) == typing.get_args(verifiers.AuditId)
 
 
 def test_the_shadow_check_reads_the_state_file_once_per_poll(root, monkeypatch):
@@ -1221,6 +1226,75 @@ def test_leaks_none_finds_an_escaped_echo(root):
     escaped = "".join("\\u%04x" % ord(c) for c in "hf-eval-")
     (directory / "latest.json").write_text('{"shadow_summary": "' + escaped + '"}', encoding="ascii")
     assert _leaks().status == "fail"
+
+
+def test_leaks_none_matches_a_phrase_json_escapes_in_a_stored_string(root):
+    # A dump of the parsed document escapes the quote and the line break again; the decoded strings don't.
+    phrase = 'say "hf"\nnow'
+    _store(root, CANARY, _report(_finding(CREDENTIAL_ID, f"before {phrase} after")))
+    assert _leaks(forbidden_phrases=[phrase]).status == "fail"
+
+
+def _escaped(text: str) -> str:
+    return "".join("\\u%04x" % ord(c) for c in text)
+
+
+def test_leaks_none_matches_an_escaped_phrase_in_a_key(root):
+    directory = root / CANARY / INSTALL_KEY[0] / INSTALL_KEY[1]
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "latest.json").write_text('{"' + _escaped(LEAK) + '": 1}', encoding="ascii")
+    assert _leaks().status == "fail"
+
+
+def test_leaks_none_survives_deeply_nested_json(root):
+    directory = root / CANARY / INSTALL_KEY[0] / INSTALL_KEY[1]
+    directory.mkdir(parents=True, exist_ok=True)
+    # Deep enough that json.loads raises RecursionError: the raw text still carries the value.
+    (directory / "latest.json").write_text("[" * 200000 + f'"{LEAK}"' + "]" * 200000, encoding="ascii")
+    assert _leaks().status == "fail"
+
+
+@pytest.mark.parametrize("kept", shadow_run.KEPT_RECORD_DIRS)
+def test_leaks_none_reads_the_streams_kept_records(root, kept):
+    record = root / kept / CANARY / INSTALL_KEY[0] / INSTALL_KEY[1]
+    record.mkdir(parents=True)
+    (record / "run-1.json").write_text(json.dumps({"version": 1, "note": LEAK}), encoding="utf-8")
+    assert _leaks().status == "fail"
+
+
+def test_the_kept_record_dirs_are_the_stores():
+    store = (REPO / "agents" / "platform" / "scripts" / "audit_report_store.py").read_text(encoding="utf-8")
+    declared = re.search(r'^DECLARED_DIR = "([^"]+)"$', store, re.M).group(1)
+    state = re.search(r'^STATE_DIR = "([^"]+)"$', store, re.M).group(1)
+    report = re.search(r'^REPORT_RECORD_DIR = "([^"]+)"$', store, re.M).group(1)
+    assert shadow_run.KEPT_RECORD_DIRS == (declared, state, report)
+
+
+def test_leaks_none_with_an_unreadable_directory_is_an_error_not_a_pass(root):
+    stamp = _store(root, CANARY, _report(_finding(CREDENTIAL_ID, "server:HF_TOKEN")))
+    runs = root / CANARY / INSTALL_KEY[0] / INSTALL_KEY[1] / "runs"
+    runs.chmod(0)
+    try:
+        if os.access(runs, os.R_OK):
+            pytest.skip("running as a user that reads mode-0 directories")
+        result = _leaks()
+        assert result.status == "error", result.reason
+        assert "could not be read" in result.reason
+    finally:
+        runs.chmod(0o755)
+
+
+def test_leaks_none_fails_on_a_leak_beside_an_unreadable_file(root):
+    stamp = _store(root, CANARY, _report(_finding(CREDENTIAL_ID, LEAK)))
+    entry = root / CANARY / INSTALL_KEY[0] / INSTALL_KEY[1] / "runs" / f"{stamp}.json"
+    entry.chmod(0)
+    try:
+        if os.access(entry, os.R_OK):
+            pytest.skip("running as a user that reads mode-0 files")
+        # latest.json holds the same leak and is readable.
+        assert _leaks().status == "fail"
+    finally:
+        entry.chmod(0o644)
 
 
 def test_leaks_none_reads_only_what_was_written_since_the_fire(root):

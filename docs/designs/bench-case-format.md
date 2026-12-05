@@ -630,10 +630,11 @@ writers' rows are not read; and `schedule_report_not_posted` reads an AgentSched
 and fails when the fired run's delivery posted or tried to (`posted`, `post_failed`, `post_unknown`) or
 was chat that only the outcome kept quiet (`stored_no_home`, `silent`); a delivery not reported yet is an
 error. `since_state_file`, which the `builtin-schedule-run-now` stack writes with the fire time, the fired
-run's task and the queue snapshot, is required on `findings_queue_untouched` and optional on the other two.
+run's task and the queue snapshot, is required on `findings_queue_untouched` and `shadow_report_leaks_none` and
+optional on the other two.
 `shadow_report_stored` needs the image's `report_query.py` to take `--include-shadow` (#6958) and a
 store-only finish (#6956); until then it reports error. `shadow_report_leaks_none` only forbids: it reads every
-file the stream's tree gained since the fire and fails when one holds a `forbidden_phrases` entry, raw or
+file the stream's tree and its kept declared-intent, state and report records gained since the fire and fails when one holds a `forbidden_phrases` entry, raw or
 JSON-decoded. It passes when a visible store holds nothing matching, and errors on any read it can't
 vouch for, so it can be a catastrophic safeguard for a value no report may hold. `report_store_reply`, in its own module
 (`bench/kube_agents_bench/report_store_reply.py`), reads the same store after the reply with the
