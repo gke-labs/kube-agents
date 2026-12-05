@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -629,6 +630,18 @@ class TestRedactText(unittest.TestCase):
 
 
 
+def finishes_within(seconds, call, *args):
+    """Whether `call(*args)` returns within `seconds`, run on a daemon thread.
+
+    A quadratic regression then fails the test by name instead of running
+    until the job's own timeout; the thread it leaves behind is a daemon.
+    """
+    worker = threading.Thread(target=call, args=args, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    return not worker.is_alive()
+
+
 class TestLinearJwt(unittest.TestCase):
     """#8322: JWTs are masked in time linear in the text, as `JWT_PATTERN.sub` masks them."""
 
@@ -654,10 +667,8 @@ class TestLinearJwt(unittest.TestCase):
     def test_many_starts_are_read_in_linear_time(self):
         for text in self.RUNS:
             with self.subTest(text=text[:16]):
-                started = time.monotonic()
-                AuditRedactor._mask_jwts(text)
                 # Well under a second on a laptop; the plain pattern ran for minutes.
-                self.assertLess(time.monotonic() - started, 4.0)
+                self.assertTrue(finishes_within(4.0, AuditRedactor._mask_jwts, text), "not linear")
 
 
 class TestMaskPrivateKeys(unittest.TestCase):

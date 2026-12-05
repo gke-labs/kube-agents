@@ -6,6 +6,7 @@ Run: python3 -m unittest test_credential_shapes   (from agents/platform/scripts)
 from __future__ import annotations
 
 import json
+import threading
 import time
 import tracemalloc
 import unittest
@@ -393,6 +394,18 @@ class CredentialShapesTest(unittest.TestCase):
 
 
 
+def finishes_within(seconds: float, call, *args) -> bool:
+    """Whether `call(*args)` returns within `seconds`, run on a daemon thread.
+
+    A quadratic regression then fails the test by name instead of running
+    until the job's own timeout; the thread it leaves behind is a daemon.
+    """
+    worker = threading.Thread(target=call, args=args, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    return not worker.is_alive()
+
+
 # Text that takes many starts of the JWT shape, near the broker's 4 MiB output
 # cap: a run of prefixes with no `.`, prefixes each with a short first segment
 # and a `.`, prefixes glued to a letter (whose boundary fails), and a JSON
@@ -426,6 +439,12 @@ class LinearJwtShapeTest(unittest.TestCase):
         tool = next(shape for shape in cs.TOOL_OUTPUT_SHAPES if getattr(shape, "regex", None) is not None)
         return {"log": log, "tool output": tool}
 
+    def test_a_negative_pos_reads_as_zero(self) -> None:
+        text = "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q xx"
+        for form, shape in self.shapes().items():
+            with self.subTest(form=form):
+                self.assertEqual(shape.regex.search(text, -3).span(), shape.search(text, -3).span())
+
     def test_matches_are_the_plain_patterns(self) -> None:
         for form, shape in self.shapes().items():
             for text in JWT_LAYOUTS:
@@ -439,19 +458,15 @@ class LinearJwtShapeTest(unittest.TestCase):
         for form, shape in self.shapes().items():
             for text in JWT_ADVERSARIAL_RUNS:
                 with self.subTest(form=form, text=text[:16]):
-                    started = time.monotonic()
-                    shape.subn(cs.REDACTED, text)
                     # Under half a second on a laptop; the bound leaves room
                     # for a loaded runner. The plain pattern ran for minutes.
-                    self.assertLess(time.monotonic() - started, 4.0)
+                    self.assertTrue(finishes_within(4.0, shape.subn, cs.REDACTED, text), "not linear")
 
     def test_the_redaction_passes_read_a_capped_run_in_linear_time(self) -> None:
         text = JWT_ADVERSARIAL_RUNS[0]
         for name, redact in (("log", cs.redact_counted), ("tool output", cs.redact_tool_output_counted)):
             with self.subTest(form=name):
-                started = time.monotonic()
-                redact(text)
-                self.assertLess(time.monotonic() - started, 8.0)
+                self.assertTrue(finishes_within(8.0, redact, text), "not linear")
 
 
 if __name__ == "__main__":

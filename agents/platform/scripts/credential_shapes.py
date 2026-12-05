@@ -71,7 +71,9 @@ class _JwtShape:
         self._lead = re.compile(lead + _JWT_PREFIX)
 
     def search(self, text: str, pos: int = 0) -> re.Match[str] | None:
-        at = text.find(_JWT_PREFIX, pos)
+        # A negative `pos` is 0, as `re` reads it; `str.find` would count it
+        # from the end.
+        at = text.find(_JWT_PREFIX, max(pos, 0))
         while at != -1:
             if self._lead.match(text, at) is None:
                 at = text.find(_JWT_PREFIX, at + 1)
