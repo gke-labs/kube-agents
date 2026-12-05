@@ -68,7 +68,7 @@ jobs:
           GO_LICENSES_BIN: ${{ runner.temp }}/go-licenses
         run: |
           # Every tracked go.mod but the tool pin's and test fixtures'.
-          modules=$(git ls-files -- '*go.mod' | grep -v -e '^hack/licenses/' -e '/testdata/' | xargs -r -n1 dirname)
+          modules=$(git ls-files -- ':(glob)**/go.mod' | grep -v -e '^hack/licenses/' -e '/testdata/' | xargs -r -n1 dirname)
           if [ -z "$modules" ]; then
             echo "::error::no Go module found to check"
             exit 1
