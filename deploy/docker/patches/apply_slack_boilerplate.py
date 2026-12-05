@@ -29,9 +29,9 @@ the exception (already logged there) out of a Slack reply.
 ``final_response`` is built through ``error_reply``, which logs the exception
 and gives Slack the plain reply.
 
-Hermes' own Slack adapter (``plugins/platforms/slack/adapter.py``) is not
-patched. An operator install does not run it, so a reword there reached no
-one; the module docstring of ``slack_boilerplate.py`` has the detail.
+This patch does not touch Hermes' own Slack adapter
+(``plugins/platforms/slack/adapter.py``). An operator install does not run it;
+the module docstring of ``slack_boilerplate.py`` has the detail.
 
 With the flag off every helper returns its input unchanged, so the calls are
 upstream's. What the flag changes, and why, is in the module docstring of

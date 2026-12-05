@@ -32,8 +32,9 @@ Three things are checked:
    off, and for any platform other than Slack, every helper returns its input
    and ``drop_notice`` is false.
 
-Hermes' own Slack adapter is not patched and not checked: an operator install
-does not run it (see the module docstring of ``slack_boilerplate.py``).
+This patch does not touch Hermes' own Slack adapter and does not check it: an
+operator install does not run it (see the module docstring of
+``slack_boilerplate.py``).
 """
 
 from __future__ import annotations

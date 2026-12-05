@@ -50,20 +50,22 @@ platform still gets it).
 **The two replies built around an exception.** The ``/steer`` failure and the
 provider authentication failure are replaced where they are built:
 ``error_reply`` returns the plain reply for a Slack source, so no exception of
-any length or shape reaches it, and logs the exception instead.
+any length or shape reaches it, and logs the exception instead. On an operator
+install a turn with a Slack source is a card wake's turn; a user's own turn
+runs through the API server, which builds its own reply and is not patched
+here.
 
 What it leaves alone
 --------------------
 Every other system reply the gateway words itself: the busy acks, the drain and
 restart refusals, the ``/restart``, ``/stop`` and ``/steer`` replies, the
 shutdown and restarting notices, and the provider error replies built after a
-turn has started. This module used to reword those in ``SlackAdapter.send`` and
+turn has started. This module does not touch ``SlackAdapter.send`` or
 ``SlackAdapter.edit_message``, Hermes' own Slack adapter. An operator install
 does not run that adapter: the A2A gateway holds the Slack connection, and a
 turn's text leaves the agent through the bridge or the kanban notifier's
-stand-in adapter, neither of which is a ``SlackAdapter``. The table reworded
-nothing on those paths, so it is gone, and those replies carry upstream's
-wording there as they did before.
+stand-in adapter, neither of which is a ``SlackAdapter``. Those replies carry
+upstream's wording on those paths.
 """
 
 from __future__ import annotations
