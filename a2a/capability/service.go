@@ -143,6 +143,10 @@ type Request struct {
 	// which must equal the grant's (nil only against a grant with none).
 	// Refused on any other verb, like Profile and Tier.
 	Trigger *Trigger `json:"trigger,omitempty"`
+	// ChildScript is profile.run's too (#8282): the child script the
+	// submission claims, which must equal the grant's ("" only against a
+	// grant with none). Refused on any other verb, like Profile and Tier.
+	ChildScript string `json:"childScript,omitempty"`
 	// Requester, Interactive and ScheduledRun are profile.run's run claims
 	// (#4685, Track 7), each of which must equal the grant's, as Trigger
 	// must. Refused on any other verb, like Profile and Tier.
@@ -319,7 +323,7 @@ func (s *Service) decide(ctx context.Context, caller string, req Request) Respon
 	}
 	if req.Verb == VerbProfileRun {
 		claims := RunClaims{Requester: req.Requester, Interactive: req.Interactive, ScheduledRun: req.ScheduledRun}
-		checked, err := PermitsProfile(leaf, req.Profile, req.Tier, req.Resource, req.Trigger, claims)
+		checked, err := PermitsProfileScript(leaf, req.Profile, req.Tier, req.Resource, req.Trigger, req.ChildScript, claims)
 		if err != nil {
 			return Response{Reason: Reason(err)}
 		}
@@ -332,8 +336,8 @@ func (s *Service) decide(ctx context.Context, caller string, req Request) Respon
 		}
 		return Response{Allowed: true, RunClaimsChecked: checked}
 	}
-	if req.Profile != "" || req.Tier != "" || req.Trigger != nil {
-		return Response{Reason: "profile, tier and trigger are only read for profile.run"}
+	if req.Profile != "" || req.Tier != "" || req.Trigger != nil || req.ChildScript != "" {
+		return Response{Reason: "profile, tier, trigger and child script are only read for profile.run"}
 	}
 	if req.Requester != nil || req.Interactive || req.ScheduledRun != nil {
 		return Response{Reason: "the run claims are only read for profile.run"}

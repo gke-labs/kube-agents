@@ -158,6 +158,16 @@ func Permits(e Entry, v Verb, r Scope) error {
 // grant lacks, is still refused, and so is a claimless request against a
 // grant binding a scheduled run (a restriction, not an authority).
 func PermitsProfile(e Entry, profile string, tier Tier, r Scope, trigger *Trigger, claims RunClaims) (claimsChecked bool, err error) {
+	return PermitsProfileScript(e, profile, tier, r, trigger, "", claims)
+}
+
+// PermitsProfileScript is PermitsProfile for a request that also names the
+// child script it claims (#8282), "" for none. The request's script must
+// equal the grant's both ways, with no downgrade: a request naming none
+// against a grant binding one is refused, since that grant is for one
+// script's run only, and a request naming one against a grant with none is
+// refused, since nothing else lets a read task run a script.
+func PermitsProfileScript(e Entry, profile string, tier Tier, r Scope, trigger *Trigger, childScript string, claims RunClaims) (claimsChecked bool, err error) {
 	if err := Permits(e, VerbProfileRun, r); err != nil {
 		return false, err
 	}
@@ -183,6 +193,14 @@ func PermitsProfile(e Entry, profile string, tier Tier, r Scope, trigger *Trigge
 		return false, refuse("the request names a trigger and the grant binds no trigger")
 	case !trigger.equal(e.Trigger):
 		return false, refuse("the request's trigger is not the grant's")
+	}
+	switch {
+	case childScript == "" && e.ChildScript != "":
+		return false, refuse("the request names no child script and the grant binds one")
+	case childScript != "" && e.ChildScript == "":
+		return false, refuse("the request names a child script and the grant binds none")
+	case childScript != e.ChildScript:
+		return false, refuse("the request's child script is not the grant's")
 	}
 	// The downgrade, above: none asked, some bound, so permitted unchecked.
 	// Never for a grant that binds a scheduled run: that claim is a deny

@@ -341,6 +341,10 @@ const TriggerOriginBuiltin = lib.TriggerOriginBuiltin
 // at, and the Python verifier's REPORT_TIER.
 const ReportTier = "unattended"
 
+// ChildScriptTier is the one tier a credential's child script may appear at
+// (#8282): capability.TierRead, the script child's tier.
+const ChildScriptTier = "read"
+
 // Claims is a task credential's content.
 type Claims struct {
 	// Task is the task id: a2a.tasks.<Profile>.<Task>.… on the bus.
@@ -388,6 +392,13 @@ type Claims struct {
 	// ScheduledRun, and never at ReportTier. Readers came first: nothing mints
 	// it yet.
 	ReportRun *ReportRun
+	// ChildScript is for AudienceCredentialProxy only, and optional there:
+	// the one profile script a script child may run (#8282), the name of an
+	// entry in its profile's spec.scripts. Only at ChildScriptTier, and never
+	// beside a Trigger or Interactive. Mint omits it when empty, so a
+	// credential without it is the same bytes as before, and Verify refuses
+	// it present and empty. Readers came first: nothing mints it yet.
+	ChildScript string
 
 	// IssuedAt, ID (the jti) and Issuer are set by Mint and read back by
 	// Verify; Mint ignores what a caller puts in them.
@@ -418,6 +429,7 @@ type payload struct {
 	Interactive  bool          `json:"interactive,omitempty"`
 	ScheduledRun *ScheduledRun `json:"scheduled_run,omitempty"`
 	ReportRun    *ReportRun    `json:"report_run,omitempty"`
+	ChildScript  string        `json:"child_script,omitempty"`
 }
 
 // Mint signs a credential with a task-signing key.
@@ -484,6 +496,9 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 	if c.ReportRun != nil {
 		gc.Data["report_run"] = *c.ReportRun
 	}
+	if c.ChildScript != "" {
+		gc.Data["child_script"] = c.ChildScript
+	}
 	return gc.Encode(kp)
 }
 
@@ -518,6 +533,9 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 //     only under AudienceCredentialProxy; interactive, when present, is true
 //     and needs a requester; neither interactive nor scheduled_run appears
 //     beside a trigger, with each other, or at ReportTier.
+//   - child_script, likewise only under AudienceCredentialProxy, is a valid
+//     script name, only at ChildScriptTier, never beside trigger or
+//     interactive, and never present and empty.
 //   - report_run, likewise only under AudienceCredentialProxy, stands alone:
 //     never beside a trigger, requester, interactive or scheduled_run, and
 //     never at ReportTier.
@@ -562,6 +580,10 @@ func Verify(token string, trusted []string, aud Audience, now time.Time, maxLife
 	// (or null) wasn't minted here: one credential has one spelling.
 	if _, present := gc.Data["permits"]; present && len(p.Permits) == 0 {
 		return Claims{}, fmt.Errorf("task credential permits is present but empty")
+	}
+	// The same for child_script: Mint writes it only when set.
+	if _, present := gc.Data["child_script"]; present && p.ChildScript == "" {
+		return Claims{}, fmt.Errorf("task credential child_script is present but empty")
 	}
 	// The same for interactive: Mint writes it only when true.
 	if v, present := gc.Data["interactive"]; present && v != true {
@@ -627,6 +649,7 @@ func Verify(token string, trusted []string, aud Audience, now time.Time, maxLife
 		Interactive:  p.Interactive,
 		ScheduledRun: p.ScheduledRun,
 		ReportRun:    p.ReportRun,
+		ChildScript:  p.ChildScript,
 		IssuedAt:     iat,
 		ID:           gc.ID,
 		Issuer:       gc.Issuer,
@@ -694,6 +717,9 @@ func (c Claims) validate() error {
 	if err := c.validateRunClaims(); err != nil {
 		return err
 	}
+	if err := c.validateChildScript(); err != nil {
+		return err
+	}
 	if slices.Contains(c.Permits, PermitVCSUnattendedWrite) {
 		if slices.Contains(c.Permits, PermitVCSProposalCreate) {
 			return fmt.Errorf("a task credential may not carry both %q and %q", PermitVCSUnattendedWrite, PermitVCSProposalCreate)
@@ -722,7 +748,7 @@ func (c Claims) ReportOnly() bool {
 // ClaimsOnly reports whether c is a claims-only credential (#5624, Track 7):
 // a proxy credential with no target that carries a person's own turn's run
 // claims and nothing else. It names its Requester and is Interactive, and
-// carries no Permits, no Trigger, no ScheduledRun and no ReportRun, at any tier but
+// carries no Permits, no Trigger, no ScheduledRun, no ReportRun and no ChildScript, at any tier but
 // ReportTier. It confines no cluster and grants nothing: every reader treats
 // its holder as a pod with no task, bound to its pod, UID, profile and tier.
 // The checks are stated here in full, not left to validateRunClaims, so a
@@ -730,7 +756,7 @@ func (c Claims) ReportOnly() bool {
 func (c Claims) ClaimsOnly() bool {
 	return c.Audience == AudienceCredentialProxy && c.Target == nil &&
 		c.Requester != nil && c.Interactive &&
-		len(c.Permits) == 0 && c.Trigger == nil && c.ScheduledRun == nil && c.ReportRun == nil &&
+		len(c.Permits) == 0 && c.Trigger == nil && c.ScheduledRun == nil && c.ReportRun == nil && c.ChildScript == "" &&
 		c.Tier != ReportTier
 }
 
@@ -789,6 +815,29 @@ func (c Claims) validateRunClaims() error {
 	return nil
 }
 
+// validateChildScript is the child-script claim's rule (#8282): only
+// AudienceCredentialProxy carries one, at ChildScriptTier, never beside a
+// trigger or interactive, and in lib.ValidateChildScript's shape.
+func (c Claims) validateChildScript() error {
+	if c.ChildScript == "" {
+		return nil
+	}
+	switch {
+	case c.Audience != AudienceCredentialProxy:
+		return fmt.Errorf("a %q task credential may not carry a child script; only %q does", c.Audience, AudienceCredentialProxy)
+	case c.Tier != ChildScriptTier:
+		return fmt.Errorf("task credential names a child script at a tier that is not %q", ChildScriptTier)
+	case c.Trigger != nil:
+		return fmt.Errorf("task credential names both a child script and a trigger")
+	case c.Interactive:
+		return fmt.Errorf("task credential is interactive and names a child script")
+	}
+	if err := lib.ValidateChildScript(c.ChildScript); err != nil {
+		return fmt.Errorf("task credential %w", err)
+	}
+	return nil
+}
+
 // validate is a trigger's shape check, lib.ValidateTrigger's.
 func (t Trigger) validate() error {
 	if err := lib.ValidateTrigger(t.Name, t.Origin, t.Stream, t.Script); err != nil {
@@ -826,7 +875,7 @@ func checkHeader(token string) error {
 var (
 	topLevelClaims = map[string]bool{"jti": true, "iat": true, "iss": true, "name": true, "sub": true, "aud": true, "exp": true, "nbf": true, "nats": true}
 	natsClaims     = map[string]bool{"type": true, "version": true, "task": true, "profile": true, "tier": true, "pod": true, "pod_uid": true, "target": true, "permits": true, "trigger": true,
-		"requester": true, "interactive": true, "scheduled_run": true, "report_run": true}
+		"requester": true, "interactive": true, "scheduled_run": true, "report_run": true, "child_script": true}
 	targetClaims       = map[string]bool{"project": true, "location": true, "cluster": true}
 	triggerClaims      = map[string]bool{"name": true, "origin": true, "stream": true, "script": true}
 	requesterClaims    = map[string]bool{"backend": true, "subject": true}

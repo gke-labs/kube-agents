@@ -105,7 +105,7 @@ ED25519_SIGNATURE_LENGTH = 64
 TOP_LEVEL_CLAIMS = frozenset({"jti", "iat", "iss", "name", "sub", "aud", "exp", "nbf", "nats"})
 NATS_CLAIMS = frozenset({
     "type", "version", "task", "profile", "tier", "pod", "pod_uid", "target", "trigger", "permits",
-    "requester", "interactive", "scheduled_run", "report_run",
+    "requester", "interactive", "scheduled_run", "report_run", "child_script",
 })
 # Every nats key but target, trigger, permits and the run claims is required. Permits is
 # taskcred's Permits, which Mint omits when there is none (#3993). Target may be
@@ -148,6 +148,13 @@ SCHEDULED_RUN_ORIGIN_USER = "user"
 # scheduled_run, and never at REPORT_TIER. Read here before anything mints it,
 # since a reader refuses a nats key it doesn't know.
 REPORT_RUN_CLAIMS = frozenset({"task", "stream"})
+# The child script (#8282), taskcred's ChildScript: the one profile script a
+# script child may run, the name of an entry in its profile's spec.scripts
+# (lib.ValidateChildScript), a dot-free DNS-1123 label. Only on this audience,
+# only at CHILD_SCRIPT_TIER, never beside a trigger or interactive, and never
+# present and empty. Read here before anything mints it, since a reader
+# refuses a nats key it doesn't know.
+CHILD_SCRIPT_TIER = "read"
 HEADER_KEYS = frozenset({"typ", "alg"})
 
 # taskcred.PermitVCSProposalCreate: what a profile worker's credential carries
@@ -281,6 +288,8 @@ class TaskClaims:
     scheduled_run: TaskScheduledRun | None = None
     # The report run (#7950), None when absent.
     report_run: TaskReportRun | None = None
+    # The child script (#8282), "" when absent.
+    child_script: str = ""
 
     @property
     def report_only(self) -> bool:
@@ -310,6 +319,7 @@ class TaskClaims:
             and self.trigger is None
             and self.scheduled_run is None
             and self.report_run is None
+            and not self.child_script
             and self.tier != REPORT_TIER
         )
 
@@ -648,6 +658,9 @@ def verify(
         )
     requester, interactive, scheduled_run = _run_claims(nats, trigger)
     report_run = _report_run_claim(nats, trigger, requester, interactive, scheduled_run)
+    if "child_script" in nats and audience != AUDIENCE:
+        raise TaskCredentialError(f"task credential child_script may appear only on a {AUDIENCE!r} credential")
+    child_script = _child_script_claim(nats, trigger, interactive)
     if type(audience) is not str or audience != AUDIENCE:
         raise TaskCredentialError(f"task credential is not for {AUDIENCE!r}")
 
@@ -701,6 +714,7 @@ def verify(
         interactive=interactive,
         scheduled_run=scheduled_run,
         report_run=report_run,
+        child_script=child_script,
     )
     # Only two shapes omit the target, taskcred's ReportOnly and ClaimsOnly: a
     # report credential (an unattended task that a trigger started) and a
@@ -890,6 +904,28 @@ def _report_run_claim(
     if not _is_label(stream):
         raise TaskCredentialError("task credential report run stream is not a dot-free DNS-1123 label")
     return TaskReportRun(task=task, stream=stream)
+
+
+def _child_script_claim(nats: Mapping[str, Any], trigger: TaskTrigger | None, interactive: bool) -> str:
+    """The nats.child_script claim, checked as taskcred's validateChildScript.
+
+    A null, an empty string or anything but a string is refused, not read as
+    absent: Mint omits the key when there is no script.
+    """
+    if "child_script" not in nats:
+        return ""
+    script = nats["child_script"]
+    if type(script) is not str or not script:
+        raise TaskCredentialError("task credential child_script is present but empty or not a string")
+    if nats.get("tier") != CHILD_SCRIPT_TIER:
+        raise TaskCredentialError(f"task credential names a child script at a tier that is not {CHILD_SCRIPT_TIER!r}")
+    if trigger is not None:
+        raise TaskCredentialError("task credential names both a child script and a trigger")
+    if interactive:
+        raise TaskCredentialError("task credential is interactive and names a child script")
+    if not _is_label(script):
+        raise TaskCredentialError("task credential child script is not a dot-free DNS-1123 label")
+    return script
 
 
 def _trigger(claim: Any) -> TaskTrigger:
