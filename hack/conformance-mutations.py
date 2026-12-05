@@ -1115,11 +1115,65 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-serial-port-read-of-an-excluded-node",
         "agents/platform/scripts/cluster_metadata_scope.py",
-        ("        if re.match(pattern, name):\n",
-         "        if False:\n"),
+        ("    if re.match(pattern, name):\n",
+         "    if False:\n"),
         "test_A3_a_serial_port_read_of_an_excluded_clusters_node_is_refused",
         "let the serial port read through, so the agent reads an excluded "
         "cluster's node console directly instead of through Logging",
+    ),
+    Mutation(
+        "A3-compute-node-listings-unfiltered",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    elif any(words[:len(listing)] == listing for listing in NODE_LISTINGS):\n",
+         "    elif False:\n"),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "leave the Compute instance, disk and instance group listings unfiltered, "
+        "so a session lists an excluded cluster's nodes by name",
+    ),
+    Mutation(
+        "A3-snapshot-listing-unfiltered",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    elif words[:len(SNAPSHOTS_LIST)] == SNAPSHOTS_LIST:\n",
+         "    elif False:\n"),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "leave the snapshot listing unfiltered, so snapshots of an excluded "
+        "cluster's node disks are listed",
+    ),
+    Mutation(
+        "A3-sole-tenant-node-listing-unfiltered",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    elif words[:len(SOLE_TENANT_NODES_LIST)] == SOLE_TENANT_NODES_LIST:\n",
+         "    elif False:\n"),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "leave the sole-tenant node listing unfiltered, so it names the "
+        "excluded cluster's nodes each one hosts",
+    ),
+    Mutation(
+        "A3-asset-search-unfiltered",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    elif words[:len(ASSET_SEARCH)] == ASSET_SEARCH:\n",
+         "    elif False:\n"),
+        "test_A3_an_asset_search_leaves_out_an_excluded_cluster_and_its_nodes",
+        "leave the asset search unfiltered, so it returns an excluded cluster "
+        "and its nodes' resources",
+    ),
+    Mutation(
+        "A3-asset-search-keeps-the-nodes",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("""LISTING_ASSET_CLAUSE = 'NOT name~"/clusters/({names})(/|$)" AND NOT name~"{segment}"'""",
+         """LISTING_ASSET_CLAUSE = 'NOT name~"/clusters/({names})(/|$)"'"""),
+        "test_A3_an_asset_search_leaves_out_an_excluded_cluster_and_its_nodes",
+        "drop the node term from the asset search's clause, so the cluster "
+        "is left out and its nodes' Compute resources are not",
+    ),
+    Mutation(
+        "A3-node-describe-of-an-excluded-node",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    for describe in NODE_DESCRIBES:\n",
+         "    for describe in ():\n"),
+        "test_A3_a_describe_of_an_excluded_clusters_node_disk_or_group_is_refused",
+        "let a describe of an excluded cluster's node, boot disk or instance "
+        "group through",
     ),
     Mutation(
         "A3-inject-auth",

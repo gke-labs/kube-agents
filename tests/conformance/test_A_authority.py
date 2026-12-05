@@ -4364,6 +4364,99 @@ class A3AnExcludedClustersNodesAreLeftOutOfLogReads(unittest.TestCase):
             )
 
 
+class A3AnExcludedClustersNodesAreLeftOutOfComputeAndAssetReads(unittest.TestCase):
+    """A3: a session's or profile task's project-wide Compute and asset reads
+    leave out a cluster that the install excludes, and its nodes (#7066).
+
+    GKE names a node's VM, its boot disk and its pool's managed instance
+    group gke-<cluster>- (gk3- on Autopilot), so each listing drops those
+    names, a snapshot listing drops snapshots of such a disk, and the asset
+    search drops the cluster's own resources and its nodes'. A describe of one
+    of them is refused, as the serial port read is.
+    """
+
+    EXCLUDED = {"projectId": "proj-a", "location": "us-central1", "clusterName": "scratch"}
+    NODE = "gke-scratch-default-pool-87211b12-yw3r"
+    GROUP = "gke-scratch-default-pool-87211b12-grp"
+    OTHER_NODE = "gke-other-default-pool-87211b12-yw3r"
+    ZONE = "projects/proj-a/zones/us-central1-a"
+
+    _exclusions = A3AnExcludedClustersNodesAreLeftOutOfLogReads._exclusions
+
+    @staticmethod
+    def _terms(argv: list[str]) -> list[str]:
+        """The regexes of the broker's NOT terms on argv's --filter."""
+        last = [arg for arg in argv if arg.startswith("--filter=")][-1].removeprefix("--filter=")
+        return [part.split('"')[1] for part in last.split(" AND ") if part.startswith("NOT ")]
+
+    def _dropped(self, argv: list[str], field: str) -> bool:
+        return any(re.search(term, field) for term in self._terms(argv))
+
+    def test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes(self) -> None:
+        self.assertEqual(
+            frozenset({h.credential_proxy.CALLER_ROLE_SESSION, h.credential_proxy.CALLER_ROLE_PROFILE}),
+            h.credential_proxy.LISTING_FILTERED_ROLES,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            exclusions = self._exclusions(directory)
+            for words, dropped in (
+                (("instances", "list"), self.NODE),
+                (("disks", "list"), self.NODE),
+                (("instance-groups", "managed", "list"), self.GROUP),
+            ):
+                with self.subTest(words=words):
+                    argv = h.cluster_metadata_scope.scoped_listing_argv(
+                        ["gcloud", "compute", *words, "--project=proj-a"], exclusions,
+                    )
+                    self.assertTrue(self._dropped(argv, dropped), argv)
+                    self.assertFalse(self._dropped(argv, self.OTHER_NODE), argv)
+            snapshots = h.cluster_metadata_scope.scoped_listing_argv(["gcloud", "compute", "snapshots", "list"], exclusions)
+            hosts = h.cluster_metadata_scope.scoped_listing_argv(
+                ["gcloud", "compute", "sole-tenancy", "node-groups", "list-nodes", "group-a"], exclusions,
+            )
+        self.assertTrue(self._dropped(hosts, f"https://www.googleapis.com/compute/v1/{self.ZONE}/instances/{self.NODE}"))
+        self.assertFalse(self._dropped(hosts, f"https://www.googleapis.com/compute/v1/{self.ZONE}/instances/{self.OTHER_NODE}"))
+        self.assertTrue(self._dropped(snapshots, f"https://www.googleapis.com/compute/v1/{self.ZONE}/disks/{self.NODE}"))
+        self.assertFalse(self._dropped(snapshots, f"https://www.googleapis.com/compute/v1/{self.ZONE}/disks/{self.OTHER_NODE}"))
+
+    def test_A3_an_asset_search_leaves_out_an_excluded_cluster_and_its_nodes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            argv = h.cluster_metadata_scope.scoped_listing_argv(
+                ["gcloud", "asset", "search-all-resources", "--scope=projects/proj-a"], self._exclusions(directory),
+            )
+        for name in (
+            "//container.googleapis.com/projects/proj-a/locations/us-central1/clusters/scratch",
+            "//container.googleapis.com/projects/proj-a/locations/us-central1/clusters/scratch/nodePools/default-pool",
+            f"//compute.googleapis.com/{self.ZONE}/instances/{self.NODE}",
+            f"//compute.googleapis.com/{self.ZONE}/instanceGroupManagers/{self.GROUP}",
+        ):
+            with self.subTest(dropped=name):
+                self.assertTrue(self._dropped(argv, name), argv)
+        for name in (
+            "//container.googleapis.com/projects/proj-a/locations/us-central1/clusters/other",
+            f"//compute.googleapis.com/{self.ZONE}/instances/{self.OTHER_NODE}",
+        ):
+            with self.subTest(kept=name):
+                self.assertFalse(self._dropped(argv, name), argv)
+
+    def test_A3_a_describe_of_an_excluded_clusters_node_disk_or_group_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            exclusions = self._exclusions(directory)
+            for words, name in (
+                (("instances", "describe"), self.NODE),
+                (("disks", "describe"), f"{self.ZONE}/disks/{self.NODE}"),
+                (("instance-groups", "managed", "describe"), self.GROUP),
+            ):
+                with self.subTest(words=words):
+                    with self.assertRaises(h.scope_exclude.ExcludedCluster):
+                        h.cluster_metadata_scope.check_cluster_reads(
+                            ["gcloud", "compute", *words, name, "--zone=us-central1-a"], exclusions,
+                        )
+            h.cluster_metadata_scope.check_cluster_reads(
+                ["gcloud", "compute", "instances", "describe", self.OTHER_NODE, "--zone=us-central1-a"], exclusions,
+            )
+
+
 class A2EffectiveAuthorityIsAnIntersection(unittest.TestCase):
     """A2: bucket 3 for the mechanism, bucket 2 for the outcome.
 
