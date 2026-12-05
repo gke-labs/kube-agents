@@ -506,7 +506,7 @@ def sanitize_untrusted_text(text: str, max_length: int = 8192) -> str:
         r"\[/?INST\]|<<SYS>>|<\|im_start\|>|<\|im_end\|>"
         r"|###\s*(?:system|instruction):"
         r"|</?(?:USER_REQUEST|TOOL_CALL)>"
-        r"|(?:===\s*)?\[SECURITY\s+NOTICE:",
+        r"|(?:===\s*)?\[\s*SECURITY\s+NOTICE\s*:",
         "[instruction_marker_neutralized]",
         cleaned,
         flags=re.IGNORECASE,
