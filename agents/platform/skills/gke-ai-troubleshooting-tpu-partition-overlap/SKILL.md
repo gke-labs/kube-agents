@@ -7,7 +7,7 @@ description: >-
   slice creation failures with SliceCreationFailed partition or node conflicts.
   Don't use for general slice lifecycle states or slice provisioning failures
   without node overlap (use
-  gke-ai-troubleshooting-tpu-dynamic-slices-monitoring), quota exhaustion, or
+  gke-tpu-dynamic-slices-monitoring), quota exhaustion, or
   unresponsive TPU nodes.
 metadata:
   version: "1.0.2"
@@ -127,7 +127,7 @@ To describe `{slice_name}`, follow the instructions in the section
   See
   [Slice status](https://docs.cloud.google.com/kubernetes-engine/docs/reference/crds/slice.md.txt)
   for what each reason means, and hand off to
-  `gke-ai-troubleshooting-tpu-dynamic-slices-monitoring`.
+  `gke-tpu-dynamic-slices-monitoring`.
 
 ---
 
@@ -143,7 +143,7 @@ slice creation also fails with `SliceCreationFailed` when:
   partition IDs.
 
 If either of those causes applies, hand off to
-`gke-ai-troubleshooting-tpu-dynamic-slices-monitoring`.
+`gke-tpu-dynamic-slices-monitoring`.
 
 Otherwise, follow
 [Verify the status of the nodes and the partitions](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/create-dynamic-slices.md.txt)
@@ -167,7 +167,7 @@ on `{node_pool_name}`:
   slice"), `UNSET`, or `INCOMPLETE` aren't available. If a requested partition
   is in `UNHEALTHY`, `UNSET`, or `INCOMPLETE`, suggest an available partition
   whose nodes no other slice uses (Step 4, item 2), hand off to
-  `gke-ai-troubleshooting-tpu-dynamic-slices-monitoring`, or escalate to Cloud
+  `gke-tpu-dynamic-slices-monitoring`, or escalate to Cloud
   Customer Care (Step 4, item 4).
 
 ---
@@ -234,7 +234,7 @@ kubernetes_io:accelerator_partition_state{
      then Step 4, item 4.
    - **Neither the current `Slice` custom resources nor the metric around
      `{issue_time}` shows another slice**: Node overlap isn't confirmed. Hand
-     off to `gke-ai-troubleshooting-tpu-dynamic-slices-monitoring` or escalate
+     off to `gke-tpu-dynamic-slices-monitoring` or escalate
      to Cloud Customer Care (Step 4, item 4).
 
 ---
@@ -328,7 +328,7 @@ Then apply the matching option:
      performance might be impacted.
    - **Still `SliceCreationFailed` after no other slice uses the nodes, or
      `FAILED`**: Hand off to
-     `gke-ai-troubleshooting-tpu-dynamic-slices-monitoring`, or advise the user
+     `gke-tpu-dynamic-slices-monitoring`, or advise the user
      to contact Cloud Customer Care following
      [Before you contact support](https://docs.cloud.google.com/kubernetes-engine/docs/getting-support.md.txt)
      and

@@ -2519,6 +2519,7 @@ class TheAllowlistCoversWhatTheProductActuallyRuns(unittest.TestCase):
         # them were refused when the allowlist first shipped, which would have
         # left the cron reporting a fleet it never measured.
         for argv, desc in (
+            (["gcloud", "compute", "reservations", "describe", "res-1", "--zone", "us-central1-a"], "reservation slot count"),
             (["gcloud", "compute", "reservations", "list"], "committed capacity"),
             (["gcloud", "compute", "regions", "describe", "us-central1"], "quota headroom"),
             (["gcloud", "compute", "machine-types", "list", "--filter=x"], "placeable shapes"),
@@ -2823,6 +2824,7 @@ class TheAllowlistCoversWhatTheProductActuallyRuns(unittest.TestCase):
             (["gcloud", "compute", "instance-groups", "managed", "describe",
               "mig-1", "--region=us-east4", "--format=json"],
              "SOP 2.2 describe"),
+            (["gcloud", "compute", "instance-groups", "managed", "list-instances", "mig-1", "--zone", "us-central1-a"], "per-instance MIG status"),
             (["gcloud", "compute", "instance-groups", "managed", "list",
               "--project=p", "--format=json"],
              "MIG discovery"),
