@@ -76,6 +76,9 @@ func a2aBusHops() []a2aBusHop {
 		return defaultA2ANATSHopImages
 	}
 	hops, err := parseA2ABusHops(raw)
+	if err == nil {
+		err = a2aBusHopsCoverTheDefaults(hops)
+	}
 	if err != nil {
 		a2aBusHopsLogOnce.Do(func() {
 			logf.Log.Error(err, "the A2A bus hop images can't be read; using the operator's own")
@@ -110,4 +113,32 @@ func nextA2ABusStep(rec, target a2aBusServerVersion, targetImage string, hops []
 		}
 	}
 	return a2aBusHop{Version: target, Image: targetImage}, true
+}
+
+// a2aBusHopsCoverTheDefaults refuses a hop list that would walk differently
+// from the operator's own: one that leaves out a version the operator steps
+// through, or adds one, or whose image's tag says another version than its
+// entry. A mirror changes the images, never the versions; a list that skips
+// a hop would jump the bus a minor line upstream doesn't support.
+func a2aBusHopsCoverTheDefaults(hops []a2aBusHop) error {
+	if len(hops) != len(defaultA2ANATSHopImages) {
+		return fmt.Errorf("%s lists %d versions; the operator steps through %d (%s)", a2aNATSHopImagesEnvVar, len(hops), len(defaultA2ANATSHopImages), a2aBusHopVersions(defaultA2ANATSHopImages))
+	}
+	for i, h := range hops {
+		if h.Version != defaultA2ANATSHopImages[i].Version {
+			return fmt.Errorf("%s lists %s; the operator steps through %s", a2aNATSHopImagesEnvVar, a2aBusHopVersions(hops), a2aBusHopVersions(defaultA2ANATSHopImages))
+		}
+		if v, ok := a2aBusImageVersion(h.Image); !ok || v != h.Version {
+			return fmt.Errorf("%s entry %s=%s: the image's tag must start with %s", a2aNATSHopImagesEnvVar, h.Version, h.Image, h.Version)
+		}
+	}
+	return nil
+}
+
+func a2aBusHopVersions(hops []a2aBusHop) string {
+	out := make([]string, len(hops))
+	for i, h := range hops {
+		out[i] = h.Version.String()
+	}
+	return strings.Join(out, ", ")
 }

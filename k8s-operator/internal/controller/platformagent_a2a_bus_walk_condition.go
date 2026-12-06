@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -52,14 +53,22 @@ type a2aBusVersionState struct {
 }
 
 // a2aBusWalkProgress is the walk's memory of the hop it is on: the passing
-// reads in a row, when the last was counted, and when the hop's roll was
-// first seen finished. It is kept in the operator only: a restart reads the
-// hop from the record and counts afresh, which only delays the next step.
+// reads in a row, when the last was counted, when the hop's roll was first
+// seen finished, and when the gate last passed at all. Done marks the
+// operator's own version reached and gated, after which the gate isn't read.
+// Stepped marks a hop this operator rendered, which the dwell applies to in
+// full; the target found already running (an operator restart, a fresh
+// install) needs one passing read. It is kept in the operator only: a
+// restart reads the hop from the record and counts afresh, which only
+// delays the next step.
 type a2aBusWalkProgress struct {
 	Hop       a2aBusServerVersion
 	Passes    int
 	LastPass  time.Time
 	SettledAt time.Time
+	PassedAt  time.Time
+	Stepped   bool
+	Done      bool
 }
 
 func (r *PlatformAgentReconciler) busWalkProgressOf(agent *agentv1alpha1.PlatformAgent, hop a2aBusServerVersion) *a2aBusWalkProgress {
@@ -71,48 +80,96 @@ func (r *PlatformAgentReconciler) busWalkProgressOf(agent *agentv1alpha1.Platfor
 	return p
 }
 
-// a2aBusHopImage is the image to keep rendering for hop: the live image when
-// it is that version, so a running bus isn't rolled to a respelling of what
-// it runs, else the hop table's. "" when neither has it.
-func a2aBusHopImage(hop a2aBusServerVersion, live, target string, hops []a2aBusHop) string {
-	if v, ok := a2aBusImageVersion(live); ok && v == hop {
-		return live
+// forgetA2ABusWalk drops a deleted PlatformAgent's walk memory.
+func (r *PlatformAgentReconciler) forgetA2ABusWalk(agent *agentv1alpha1.PlatformAgent) {
+	r.busWalkProgress.Delete(agent.UID)
+	prefix := string(agent.UID) + "/"
+	r.busWalkMigrationNoted.Range(func(k, _ any) bool {
+		if key, ok := k.(string); ok && strings.HasPrefix(key, prefix) {
+			r.busWalkMigrationNoted.Delete(k)
+		}
+		return true
+	})
+}
+
+// a2aBusWalkDone reports whether the walk is over at target: unless this
+// operator rendered target as a step and hasn't yet seen it pass its gate. A
+// bus found on target (a fresh install, an operator restart) is done; after
+// a restart in the middle of the last step's roll, that reports Current
+// before the roll ends, which only the step's own gate would catch.
+func (r *PlatformAgentReconciler) a2aBusWalkDone(agent *agentv1alpha1.PlatformAgent, target a2aBusServerVersion) bool {
+	v, ok := r.busWalkProgress.Load(agent.UID)
+	if !ok {
+		return true
 	}
+	p := v.(*a2aBusWalkProgress)
+	return p.Hop != target || !p.Stepped || p.Done
+}
+
+// a2aBusHopImage is the image to keep rendering for hop: the live image when
+// it is that version from the hop's own repository or the operator's (so a
+// running bus isn't rolled to a respelling of what it runs, and an image
+// edited into the StatefulSet isn't kept), else the operator's image when hop
+// is its version, else the hop table's. A version neither has (an older pin
+// the walk starts from) is kept from the operator's repository only. "" when
+// none has it.
+func a2aBusHopImage(hop a2aBusServerVersion, live, target string, hops []a2aBusHop) string {
+	own := ""
 	if v, ok := a2aBusImageVersion(target); ok && v == hop {
-		return target
+		own = target
 	}
 	for _, h := range hops {
-		if h.Version == hop {
-			return h.Image
+		if own == "" && h.Version == hop {
+			own = h.Image
 		}
 	}
-	return ""
+	if v, ok := a2aBusImageVersion(live); ok && v == hop {
+		repo := a2aBusImageRepository(live)
+		if repo == a2aBusImageRepository(target) || (own != "" && repo == a2aBusImageRepository(own)) {
+			return live
+		}
+	}
+	return own
 }
 
 // a2aBusWalkStep is what the walk renders this reconcile.
 type a2aBusWalkStep struct {
 	decision a2aBusImageDecision
 	version  a2aBusVersionState
+	// done is the walk finished: the bus is current on target.
+	done bool
 }
+
+// a2aBusRecordAhead: the record names a version neither the hop table nor
+// the running bus has, over a bus running another version.
+const a2aBusRecordAhead = "RecordNotRunning"
 
 // walkA2ABus decides one reconcile of the walk from start, the version the
 // bus has run (the record, or the live image's when there is none, in which
 // case seeded is that record to write), toward target. The hop is start. It
 // is kept until readA2ABusWalkGate has passed a2aBusWalkDwell reads in a row,
 // and never while a bus migration holds provisioning. The next step's
-// version is recorded before it is rendered, as the guard does.
+// version is recorded before it is rendered, as the guard does. At target
+// the gate is read until it holds, and the walk is done.
 func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string) a2aBusWalkStep {
 	hops := a2aBusHops()
 	hop := start
 	keep := a2aBusHopImage(hop, live, want, hops)
-	next, _ := nextA2ABusStep(hop, target, want, hops)
+	next, more := nextA2ABusStep(hop, target, want, hops)
 	progress := r.busWalkProgressOf(agent, hop)
 	now := a2aBusWalkNow()
 	if keep == "" {
-		// Nothing renders the recorded version (no bus running it, and no
-		// hop for it): the stores were last written by it, so the next hop
-		// up is the one step a server may take from them.
-		*progress = a2aBusWalkProgress{Hop: next.Version}
+		if liveV, ok := a2aBusImageVersion(live); ok && liveV != hop {
+			// The record names a version nothing renders, over a bus running
+			// another: stepping from the record could start a server two
+			// lines above the stores. The bus is held, as the guard holds it
+			// on a record it can't use.
+			return a2aBusWalkStep{decision: a2aBusImageDecision{Refused: a2aBusRecordAhead, Live: live}}
+		}
+		// No bus runs (the StatefulSet is gone, the volumes kept): the stores
+		// were last written by the recorded version, so the next hop up is
+		// the one step a server may take from them.
+		*progress = a2aBusWalkProgress{Hop: next.Version, Stepped: true}
 		return a2aBusWalkStep{
 			decision: a2aBusImageDecision{Image: next.Image, Record: &a2aBusVersionRecord{Version: next.Version}},
 			version:  a2aBusSteppingState(next.Version, target, nextAfter(next.Version, target, want, hops), ""),
@@ -135,14 +192,27 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 		progress.Passes++
 		progress.LastPass = now
 	}
+	if gate.Pass {
+		progress.PassedAt = now
+	}
 	if progress.Passes >= a2aBusWalkDwell {
-		*progress = a2aBusWalkProgress{Hop: next.Version}
+		if !more {
+			progress.Done = true
+			stay.version = a2aBusCurrentState(target)
+			stay.done = true
+			return stay
+		}
+		*progress = a2aBusWalkProgress{Hop: next.Version, Stepped: true}
 		return a2aBusWalkStep{
 			decision: a2aBusImageDecision{Image: next.Image, Record: &a2aBusVersionRecord{Version: next.Version}},
 			version:  a2aBusSteppingState(next.Version, target, nextAfter(next.Version, target, want, hops), ""),
 		}
 	}
-	if !gate.Pass && !progress.SettledAt.IsZero() && now.Sub(progress.SettledAt) >= a2aBusWalkStuckAfter {
+	since := progress.SettledAt
+	if progress.PassedAt.After(since) {
+		since = progress.PassedAt
+	}
+	if !gate.Pass && !since.IsZero() && now.Sub(since) >= a2aBusWalkStuckAfter {
 		stay.version = a2aBusVersionState{
 			status: metav1.ConditionFalse,
 			reason: a2aBusVersionReasonHopStuck,
@@ -225,23 +295,28 @@ func (r *PlatformAgentReconciler) warnA2ABusVersion(agent *agentv1alpha1.Platfor
 	if s.reason != a2aBusVersionReasonBelowFloor && s.reason != a2aBusVersionReasonHopStuck {
 		return
 	}
-	if existing := meta.FindStatusCondition(agent.Status.Conditions, a2aBusServerVersionConditionType); existing != nil && existing.Message == s.message {
+	existing := meta.FindStatusCondition(agent.Status.Conditions, a2aBusServerVersionConditionType)
+	if existing != nil && existing.Reason == s.reason && (s.reason == a2aBusVersionReasonHopStuck || existing.Message == s.message) {
+		// A stuck hop warns when it turns stuck, not each time its failing
+		// signal's detail changes; a floor breach when its message does.
 		return
 	}
 	r.recordEvent(agent, corev1.EventTypeWarning, s.reason, s.message)
 }
 
 // a2aBusWalking reports whether the bus is stepping toward the operator's
-// version: the record readable and below it, and the operator's image not
-// one someone pinned.
-func a2aBusWalking(agent *agentv1alpha1.PlatformAgent) bool {
-	want := a2aNATSImage()
-	pinned, wantV, _ := a2aBusPinned(want)
+// version: the record readable and below it, or at it and not yet gated,
+// and the operator's image not one someone pinned.
+func (r *PlatformAgentReconciler) a2aBusWalking(agent *agentv1alpha1.PlatformAgent) bool {
+	pinned, wantV, _ := a2aBusPinned(a2aNATSImage())
 	if pinned {
 		return false
 	}
 	rec, err := a2aBusVersionRecordOf(agent)
-	return err == nil && rec != nil && rec.Version.Less(wantV)
+	if err != nil || rec == nil {
+		return false
+	}
+	return rec.Version.Less(wantV) || (rec.Version == wantV && !r.a2aBusWalkDone(agent, wantV))
 }
 
 // noteBusMigrationWaitsForWalk says, once per recorded hop, that a

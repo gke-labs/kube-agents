@@ -56,8 +56,8 @@ func TestABadHopEnvFallsBackToTheDefaults(t *testing.T) {
 			t.Errorf("%s=%q: hops = %+v, want the compiled defaults", a2aNATSHopImagesEnvVar, s, got)
 		}
 	}
-	t.Setenv(a2aNATSHopImagesEnvVar, "2.12.15=mirror.example/x/nats-hop-2-12-15:2.12.15-alpine")
-	if got := a2aBusHops(); len(got) != 1 || got[0].Image != "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine" {
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.12.15=mirror.example/x/nats-hop-2-12-15:2.12.15-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine")
+	if got := a2aBusHops(); len(got) != 3 || got[1].Image != "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine" {
 		t.Errorf("a valid env value is not used: %+v", got)
 	}
 }

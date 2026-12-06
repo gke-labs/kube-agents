@@ -41,13 +41,13 @@ func (r *PlatformAgentReconciler) readA2ABusWalkGate(ctx context.Context, agent 
 		return fail(false, "the bus StatefulSet is still rolling")
 	}
 	if _, state, err := p.provisionJob(ctx, agent); err != nil {
-		return fail(true, "the provision Job can't be read (%v)", err)
+		return fail(true, "the provision Job can't be read")
 	} else if state == busJobRunning {
 		return fail(true, "the provision Job is running")
 	}
 	versions, err := r.readA2ABusRunningVersions(ctx, agent, sts)
 	if err != nil {
-		return fail(true, "the servers can't be listed (%v)", err)
+		return fail(true, "the bus servers can't be listed")
 	}
 	servers := map[string]bool{}
 	for _, v := range versions {
@@ -55,7 +55,7 @@ func (r *PlatformAgentReconciler) readA2ABusWalkGate(ctx context.Context, agent 
 		case v.Down:
 			return fail(true, "server %s isn't running", v.Pod)
 		case v.Err != nil:
-			return fail(true, "server %s's version can't be read (%v)", v.Pod, v.Err)
+			return fail(true, "server %s's version can't be read", v.Pod)
 		case v.Version != hop:
 			return fail(true, "server %s reports NATS server %s, not %s", v.Pod, v.Version, hop)
 		}
@@ -70,7 +70,7 @@ func (r *PlatformAgentReconciler) readA2ABusWalkGate(ctx context.Context, agent 
 	}
 	views, err := r.readA2ABusServerViews(ctx, agent, sts)
 	if err != nil {
-		return fail(true, "the meta group can't be read (%v)", err)
+		return fail(true, "the meta group can't be read")
 	}
 	switch v := judgeA2ABusMeta(views, replicas); {
 	case len(v.Down) > 0:
@@ -88,7 +88,7 @@ func (r *PlatformAgentReconciler) readA2ABusWalkGate(ctx context.Context, agent 
 	for name := range servers {
 		streams, err := r.readA2ABusServerStreams(ctx, agent, name)
 		if err != nil {
-			return fail(true, "server %s's streams can't be read (%v)", name, err)
+			return fail(true, "server %s's streams can't be read", name)
 		}
 		byServer[name] = streams
 	}

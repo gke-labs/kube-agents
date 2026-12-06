@@ -6048,7 +6048,7 @@ func (r *PlatformAgentReconciler) resolveA2ABusReplicas(ctx context.Context, age
 		// a bus whose streams are there.
 		logf.FromContext(ctx).Info("a busReplicas change waits for the A2A bus's provisioning after the last migration",
 			"want", want, "running", running)
-	} else if running != 0 && want != running && a2aBusWalking(agent) {
+	} else if running != 0 && want != running && r.a2aBusWalking(agent) {
 		// The bus is stepping its NATS server version (#8031): a migration
 		// restores at the running version and rolls the bus itself, so it
 		// starts once the walk has reached the operator's version.

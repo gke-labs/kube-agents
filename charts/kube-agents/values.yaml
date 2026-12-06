@@ -1068,8 +1068,10 @@ a2aBus:
   # name is the images.json entry, which is what `make mirror-images` names the
   # copy. Same pins as images.json and templates/_helpers.tpl's
   # kube-agents.a2aBusHopImageDefaults; hack/check-image-inventory.sh holds the
-  # three in step. An unset or empty list takes the template's pins. Nothing
-  # reads the variable yet (#8031).
+  # three in step. An unset or empty list takes the template's pins. The
+  # operator walks the bus through them, in order, to images.nats (#8031); a
+  # list that leaves out or adds a version, or whose tag says another, isn't
+  # used, and the operator's own hops are.
   hopImages:
     - version: "2.11.17"
       name: nats-hop-2-11-17

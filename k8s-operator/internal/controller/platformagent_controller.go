@@ -1215,6 +1215,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	// 1. Intercept Deletion
 	if !instance.ObjectMeta.DeletionTimestamp.IsZero() {
+		r.forgetA2ABusWalk(instance)
 		return r.handleDeletion(ctx, instance)
 	}
 

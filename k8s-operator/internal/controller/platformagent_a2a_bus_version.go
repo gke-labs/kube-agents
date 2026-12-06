@@ -214,6 +214,8 @@ type a2aBusImageDecision struct {
 	Image   string
 	Refused string
 	Record  *a2aBusVersionRecord
+	// Live is the image the bus StatefulSet runs, for a refusal's message.
+	Live string
 }
 
 // guardA2ABusImage decides the bus image from the one the operator would
@@ -338,9 +340,12 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			start = &liveV
 			seeded = &a2aBusVersionRecord{Version: liveV}
 		}
-		if start != nil && start.Less(wantV) {
+		if start != nil && (start.Less(wantV) || (*start == wantV && !r.a2aBusWalkDone(agent, wantV))) {
 			step := r.walkA2ABus(ctx, agent, stsRead, *start, seeded, wantV, want, live)
-			d, version, requeue = step.decision, step.version, a2aBusWalkPoll
+			d, version = step.decision, step.version
+			if !step.done {
+				requeue = a2aBusWalkPoll
+			}
 		} else {
 			d = guardA2ABusImage(want, rec, recErr, live)
 			if d.Refused == "" {
@@ -427,6 +432,11 @@ func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersi
 		kept = "The A2A bus StatefulSet isn't applied instead of " + want
 	case want:
 		kept = "The A2A bus keeps running " + want
+	}
+	if d.Refused == a2aBusRecordAhead {
+		liveV, _ := a2aBusImageVersion(d.Live)
+		return fmt.Sprintf("%s: the %s annotation says the bus has run NATS server %s, but the bus runs %s and no image this operator knows is %s, so it can't take the next step from there. Fix the annotation to the version the bus has run, or remove it to clear this guard; remove it only for a bus whose data you can lose.",
+			kept, a2aBusVersionAnnotation, rec.Version, liveV, rec.Version)
 	}
 	if d.Refused == a2aBusRecordUnreadable {
 		return fmt.Sprintf("%s: the %s annotation can't be read (%v), so the image can't be checked against the newest NATS server version the bus has run. Fix the annotation to {\"version\": \"<major.minor.patch>\"}, or remove it to clear this guard; remove it only for a bus whose data you can lose.",

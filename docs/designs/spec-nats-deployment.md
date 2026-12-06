@@ -75,8 +75,12 @@ The walk doesn't step during a bus migration, and no migration starts while it i
 is reported stuck (`A2ABusServerVersion` False, `HopStuck`, with `Degraded` and a Warning
 event), and the bus stays on it: every hop is a version upstream supports, so the operator never
 rolls back, and takes the next step itself once the hop passes. An image set in
-`A2A_NATS_IMAGE` at a version other than the pin's (a mirror of the pin isn't one) is pinned:
-not walked, still guarded, reported as `Pinned`, or `BelowSupportedFloor` under 2.11. The walk's
+`A2A_NATS_IMAGE` (the chart sets it from `a2aBus.images.nats`) at a version other than the
+pin's (a mirror of the pin isn't one) is pinned: rendered as set without stepping, still
+guarded, reported as `Pinned`, or `BelowSupportedFloor` under 2.11. A hop list that leaves out
+or adds a version, or whose image tag says another version, isn't used. A record naming a
+version no hop or running image has, over a bus running another version, holds the bus. The
+last step is gated before `Current`, except after an operator restart during its roll. The walk's
 progress is in the operator's memory; after a restart it resumes on the recorded hop and counts
 its reads afresh. An operator rolled back mid-walk to 0.51.0 or later keeps the newer server
 through the guard; the rollback floor is 0.51.0.

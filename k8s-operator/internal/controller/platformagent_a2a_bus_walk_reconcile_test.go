@@ -3,11 +3,13 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 
@@ -166,7 +168,9 @@ func TestTheLastHopRendersTheOperatorsOwnImage(t *testing.T) {
 		t.Fatalf("image %s record %s, want the pin and 2.14.10", g.image, rig.record())
 	}
 	rig.rolled("2.14.10")
-	g = rig.reconcile()
+	for i := 0; i < 4; i++ {
+		g = rig.reconcile()
+	}
 	if g.image != defaultA2ANATSImage || g.requeue != 0 || g.version.reason != a2aBusVersionReasonCurrent {
 		t.Fatalf("after the walk: guard = %+v, want the pin, no requeue, Current", g)
 	}
@@ -208,7 +212,7 @@ func TestAHopThatNeverPassesIsReportedStuckAfter15Minutes(t *testing.T) {
 func TestAMirroredHopIsRenderedAndNotRefused(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", "mirror.example/x/nats:2.11.17-alpine", recJSON("2.11.17"))
 	t.Setenv(a2aNATSImageEnvVar, "mirror.example/x/nats:2.14.10-alpine")
-	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.12.15=mirror.example/x/nats-hop-2-12-15:2.12.15-alpine")
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.12.15=mirror.example/x/nats-hop-2-12-15:2.12.15-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine")
 	var g a2aBusGuard
 	for i := 0; i < 4; i++ {
 		g = rig.reconcile()
@@ -321,5 +325,156 @@ func TestABusMigrationWaitsForTheWalk(t *testing.T) {
 	}
 	if m.agent.Status.BusMigration == nil {
 		t.Error("no migration started once the bus was on 2.14.10")
+	}
+}
+
+// The last step is gated like the others: Current only once every server is
+// current on the operator's version, and a migration waits until then.
+func TestTheLastStepIsGatedBeforeCurrent(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.12.15", busWalkImage21215, recJSON("2.12.15"))
+	for i := 0; i < 4; i++ {
+		rig.reconcile()
+	}
+	if rig.record() != "2.14.10" {
+		t.Fatalf("record %s, want 2.14.10", rig.record())
+	}
+	// The roll to the pin hasn't finished: servers still report 2.12.15.
+	g := rig.reconcile()
+	if g.version.reason != a2aBusVersionReasonStepping || g.requeue != a2aBusWalkPoll || !rig.poller.r.a2aBusWalking(rig.agent()) {
+		t.Fatalf("mid-roll to the pin: guard = %+v, walking %v; want Stepping, a requeue, still walking", g, rig.poller.r.a2aBusWalking(rig.agent()))
+	}
+	rig.rolled("2.14.10")
+	for i := 0; i < 3; i++ {
+		if g = rig.reconcile(); g.version.reason != a2aBusVersionReasonStepping {
+			t.Fatalf("read %d on the pin: %+v, want Stepping until the dwell", i, g.version)
+		}
+	}
+	g = rig.reconcile()
+	if g.version.reason != a2aBusVersionReasonCurrent || g.requeue != 0 || rig.poller.r.a2aBusWalking(rig.agent()) {
+		t.Fatalf("after the dwell on the pin: %+v, want Current, no requeue, not walking", g)
+	}
+}
+
+func TestTheLastStepCanBeStuck(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.12.15", busWalkImage21215, recJSON("2.12.15"))
+	for i := 0; i < 4; i++ {
+		rig.reconcile()
+	}
+	rig.rolled("2.14.10")
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	rig.reconcile()
+	rig.clock = rig.clock.Add(15 * time.Minute)
+	if g := rig.reconcile(); g.version.reason != a2aBusVersionReasonHopStuck {
+		t.Fatalf("a stuck last step: %+v, want HopStuck", g.version)
+	}
+}
+
+// A hop list that leaves a version out, or whose image says another version,
+// isn't used: the walk keeps the operator's own hops.
+func TestAHopEnvThatSkipsOrMislabelsAHopIsNotUsed(t *testing.T) {
+	for _, s := range []string{
+		"2.14.10=nats:2.14.10-alpine",
+		"2.12.15=nats:2.12.15-alpine,2.14.10=nats:2.14.10-alpine",
+		"2.11.17=nats:2.11.17-alpine,2.12.15=nats:2.14.10-alpine,2.14.10=nats:2.14.10-alpine",
+		"2.11.17=nats:latest,2.12.15=nats:2.12.15-alpine,2.14.10=nats:2.14.10-alpine",
+	} {
+		t.Setenv(a2aNATSHopImagesEnvVar, s)
+		if got := a2aBusHops(); !reflect.DeepEqual(got, defaultA2ANATSHopImages) {
+			t.Errorf("%q: hops = %+v, want the compiled defaults", s, got)
+		}
+	}
+}
+
+// An image edited into the StatefulSet at the hop's version, from another
+// repository, isn't kept: the walk renders the hop's own image.
+func TestAnEditedLiveImageIsNotKeptByTheWalk(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", "evil.example/nats:2.11.17-alpine", recJSON("2.11.17"))
+	if g := rig.reconcile(); g.image != busWalkImage21117 {
+		t.Fatalf("image %s, want the 2.11.17 hop's own image", g.image)
+	}
+}
+
+// A record no hop or running image matches, over a bus running another
+// version, holds the bus rather than step from the record.
+func TestARecordTheBusDoesntRunHoldsTheBus(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.10.29", busWalkImage21017, recJSON("2.11.20"))
+	g := rig.reconcile()
+	if g.image != "" || !strings.Contains(g.message, "2.11.20") || !strings.Contains(g.message, "2.10.29") {
+		t.Fatalf("guard = %+v, want the StatefulSet held, naming both versions", g)
+	}
+}
+
+// A gate that passes and then fails again after 15 minutes on the hop isn't
+// stuck at once: the clock runs from the last pass.
+func TestAFlappingGateIsNotStuckRightAfterAPass(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	rig.reconcile()
+	rig.clock = rig.clock.Add(20 * time.Minute)
+	rig.views(metaViews("test-agent-a2a-nats-0", "test-agent-a2a-nats-2"))
+	rig.reconcile()
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	if g := rig.reconcile(); g.version.reason == a2aBusVersionReasonHopStuck {
+		t.Fatalf("stuck one read after a pass: %+v", g.version)
+	}
+}
+
+// A stuck hop warns once, however its failing signal's detail changes.
+func TestAStuckHopWarnsOnce(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	rig.reconcile()
+	rig.clock = rig.clock.Add(15 * time.Minute)
+	writeVersion := func() {
+		agent := rig.agent()
+		setA2ABusVersionCondition(agent, rig.last.version, metav1.Now())
+		if err := rig.cl.Status().Update(context.Background(), agent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rig.reconcile()
+	writeVersion()
+	rig.version["test-agent-a2a-nats-1"] = "2.10.29"
+	rig.reconcile()
+	writeVersion()
+	warnings := 0
+	for len(rig.recorder.Events) > 0 {
+		if e := <-rig.recorder.Events; strings.Contains(e, a2aBusVersionReasonHopStuck) {
+			warnings++
+		}
+	}
+	if warnings != 1 {
+		t.Errorf("%d HopStuck warnings, want 1", warnings)
+	}
+}
+
+// A stuck hop sets Degraded with the condition's message and keeps Ready, below
+// a server outside the meta group and above the spec's resource refusals.
+func TestAStuckHopSetsDegradedWhileKeepingReadyTrue(t *testing.T) {
+	r, stored, state := settledA2AInstall(t)
+	ctx := context.Background()
+	markA2AWorkloadsReady(t, r, stored.Namespace)
+	state.busVersion = a2aBusVersionState{status: metav1.ConditionFalse, reason: a2aBusVersionReasonHopStuck, message: "stuck on 2.12.15"}
+	phase, _, err := r.updateStatusReady(ctx, stored, "", otlpSourceNone, r.resolveNetpolProfile(ctx, stored), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if phase != readyPhase {
+		t.Fatalf("phase = %q, want %q", phase, readyPhase)
+	}
+	if d := meta.FindStatusCondition(stored.Status.Conditions, degradedConditionType); d == nil || d.Reason != conditionReasonA2ABusVersionHopStuck || d.Message != "stuck on 2.12.15" {
+		t.Fatalf("Degraded = %+v, want %s", d, conditionReasonA2ABusVersionHopStuck)
+	}
+	if c := meta.FindStatusCondition(stored.Status.Conditions, a2aBusServerVersionConditionType); c == nil || c.Reason != a2aBusVersionReasonHopStuck {
+		t.Fatalf("%s = %+v, want HopStuck written", a2aBusServerVersionConditionType, c)
+	}
+	meta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{
+		Type: busMetaCurrentConditionType, Status: metav1.ConditionFalse, Reason: busMetaReasonServerOutside, Message: "outside",
+	})
+	if _, _, err := r.updateStatusReady(ctx, stored, "", otlpSourceNone, r.resolveNetpolProfile(ctx, stored), state); err != nil {
+		t.Fatal(err)
+	}
+	if d := meta.FindStatusCondition(stored.Status.Conditions, degradedConditionType); d == nil || d.Reason != conditionReasonA2ABusServerOutsideMetaGroup {
+		t.Fatalf("Degraded with a server outside = %+v, want the meta group to outrank the walk", d)
 	}
 }
