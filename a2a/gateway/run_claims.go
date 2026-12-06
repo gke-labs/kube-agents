@@ -92,7 +92,7 @@ func authorityRunClaims(c capability.RunClaims) *AuthorityRunClaims {
 // eval principal (resolveInjectPrincipal). The A2A doors (a2a, a2a-google,
 // a2a-entra) are left out: the Google and Entra classes verify a person, but
 // the person reaches the door through a program, and a door caller is held to
-// a rule of its own (doorUnlisted, delegation.go), so they mint nothing until
+// a rule of its own (doorRefusal, allowlist.go), so they mint nothing until
 // a decision admits them. The console is left out because every console user
 // is one author (consoleAuthor), so its requester names no one. An allow
 // list, so a backend added later mints nothing until it is listed here.
