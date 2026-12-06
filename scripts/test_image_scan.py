@@ -23,6 +23,7 @@ import image_scan  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO / ".github" / "workflows" / "image-scan.yml"
+KEEP_WORKFLOW = REPO / ".github" / "workflows" / "image-scan-baseline.yml"
 RELEASE = "1.2.3"
 IDS, IDS_WITH_FIX, COUNTS, NEW_COUNT = image_scan.PUBLIC_OUTPUTS
 # Each id in this file is made up: a real id has a year.
@@ -792,6 +793,33 @@ class WorkflowTest(unittest.TestCase):
             self.assertIs(self.steps[name]["continue-on-error"], True, name)
         # No step fails the job for an image that was not scanned.
         self.assertNotIn("check", " ".join(step.get("run", "") for step in self.steps.values()))
+
+
+class KeepWorkflowTest(unittest.TestCase):
+    """`image-scan-baseline.yml` keeps the baseline only while it restores the entry that the scan saves."""
+
+    @classmethod
+    def setUpClass(cls):
+        import yaml
+
+        scan = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        cls.scan_env = scan["env"]
+        cls.scan_restore = next(step for step in scan["jobs"]["scan"]["steps"] if step["name"] == "Restore the baseline")
+        cls.keep = yaml.safe_load(KEEP_WORKFLOW.read_text(encoding="utf-8"))
+
+    def test_it_restores_the_entry_that_the_scan_saves_and_does_nothing_else(self):
+        # One step: the job saves no entry and reads no file.
+        (restore,) = self.keep["jobs"]["keep"]["steps"]
+        # Another path or another version of the action is another cache version: the restore then finds no entry.
+        self.assertEqual(restore["uses"], self.scan_restore["uses"])
+        self.assertEqual(restore["with"]["path"], self.scan_restore["with"]["path"])
+        # Another prefix reads another entry, for example after a change of PUBLIC_OUTPUT.
+        self.assertEqual(self.keep["env"]["BASELINE_RESTORE_KEY"], f"{self.scan_env['BASELINE_CACHE']}-{self.scan_env['PUBLIC_OUTPUT']}-")
+        self.assertEqual(restore["with"]["restore-keys"], "${{ env.BASELINE_RESTORE_KEY }}")
+        # The key has the run of this workflow in it, so it is the key of no entry, and the newest entry under the prefix is restored.
+        self.assertEqual(restore["with"]["key"], "${{ env.BASELINE_RESTORE_KEY }}${{ github.run_id }}-${{ github.run_attempt }}")
+        # An entry that is gone is a miss, not a red job.
+        self.assertNotIn("fail-on-cache-miss", restore["with"])
 
 
 if __name__ == "__main__":

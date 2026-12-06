@@ -362,7 +362,12 @@ report, and it stops no merge and no release: its job is not a required check, a
 workflow has no step for it. Its job also stays green when a registry, the scanner or code scanning
 fails: the job summary then says what was not scanned. It runs on a pull request only when the pull
 request changes the workflow or `scripts/image_scan.py`. A bump of a pin in `images.json` shows in the scan after the
-release that ships it. The header of the workflow says what a run reports and where.
+release that ships it. A scheduled run compares with the last scheduled or manual run on `main`: a finding
+that the earlier run did not have is new. A run for a release reads that same result, and the runs on
+`main` do not read the result of a run for a release.
+[`image-scan-baseline.yml`](../.github/workflows/image-scan-baseline.yml) reads the kept result every
+fifteen minutes, so that the Actions cache keeps it until the next run. The header of the workflow says
+what a run reports and where.
 
 **Terraform module tests.** If you change a module or composition under `terraform/`, run
 `make terraform-test`. It runs the `terraform test` suite of each directory under

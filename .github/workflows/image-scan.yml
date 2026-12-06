@@ -33,10 +33,11 @@ name: Image Vulnerability Scan
 # run can save a cache only for its own ref, so a pull request cannot change
 # the baseline of the default branch, and a `release` run compares and does
 # not move it. The run of each pull request can restore the entry and read it,
-# so the baseline is not private, with any value of `PUBLIC_OUTPUT`. If GitHub
-# removes the entry (no run for seven days, or a full cache), the next run
-# says that it has no baseline. The repository holds no list of accepted
-# findings.
+# so the baseline is not private, with any value of `PUBLIC_OUTPUT`.
+# `image-scan-baseline.yml` reads the entry every fifteen minutes, because
+# GitHub removes the entries with the oldest last read first when the cache is
+# full. If GitHub removes the entry all the same, the next run says that it
+# has no baseline. The repository holds no list of accepted findings.
 #
 # `release-publish.yml` publishes the GitHub Release with the token of the
 # release App, so the `release` event starts this workflow with no step in the
