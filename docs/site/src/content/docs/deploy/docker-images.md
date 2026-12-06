@@ -158,7 +158,9 @@ There is no cluster or forge tooling in this image, in any form, and a build gua
 
 Its `git` holds no credential and reaches no forge, and there is no `gh`: repositories are fetched and changed through the version-control skill's verbs, which the broker serves. Agent-pod code that needs one of them reaches the sandbox over SSH through `agents/platform/scripts/sandbox_exec.py`, and the sandbox reaches the broker at the `<name>-credential-proxy` Service and the Kubernetes API proxy at `<name>-kube-proxy`.
 
-What is installed is the debugging set the agent's own processes use: `curl`, `jq`, `dnsutils`, `iputils-ping`, `patch`, `wget`, `nano`, `vim`.
+What is installed is the debugging set the agent's own processes use: `curl`, `jq`, `iputils-ping`, `patch`, `wget`, `nano`, `vim`.
+
+Neither this image nor the `agent-sandbox` image has `dig`, `nslookup` or `host`. `getent ahosts <name>` lists the addresses a name resolves to, and it applies the pod's search list. It cannot query a named DNS server or a record type other than an address. No skill or procedure that ships with kube-agents runs the three programs. An install whose own skills need them builds its own `agent-sandbox` image: add the `dnsutils` package to `deploy/sandbox/Dockerfile` and remove the two `dnsutils` checks from the last build step of that file. Then point the install at that image with `spec.harness.experimental.shellSandbox.image` or `AGENT_SANDBOX_IMAGE`.
 
 It also builds two Go binaries in a builder stage and copies them into the image: the `k8s-event-watcher` from `k8s-operator/cmd/k8s-event-watcher/` and the `drift-detector` from `k8s-operator/cmd/drift-detector/`. Both land in the shared `agent-base` stage, so the `credential-proxy` image below carries them too — which is the image that actually runs them, in the gateway pod's `agent-api-auth` sidecar.
 

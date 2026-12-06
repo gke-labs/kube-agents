@@ -54,12 +54,23 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # the sandbox must not have. Those packages are in the agent image because the
 # agent's shell tools call them, and the shell is what moved here: a skill that
 # pipes kubectl through jq works in the agent container today and has to keep
-# working. bsdextrautils is the one addition rather than a copy — `column`
+# working. bsdextrautils is an addition rather than a copy — `column`
 # appears 24 times across the shipped skills and is in neither image, because
 # trixie split it out of util-linux.
 #
-# Left behind on purpose: apt-transport-https and gnupg exist in the agent
-# image only to add Google's apt repository in the credential-proxy stage, and
+# No dnsutils, as in the agent image: no skill, procedure or script that ships
+# here runs dig, nslookup or host, and the package brought bind9's libraries
+# with it, liblmdb0 and libxml2 among them, which no other package here needs.
+# `getent ahosts <name>` resolves a name with the pod's search list. It asks
+# the resolver the shell's other programs use, so it cannot query a named
+# server or a record type other than an address. An install whose own skills
+# need the three programs adds `dnsutils` to the list below and removes both
+# dnsutils loops (the three programs and the three packages) from the last RUN
+# of this file; smoke-test.sh's check that they are absent then fails, as it
+# should for that image.
+#
+# Left behind on purpose: apt-transport-https and gnupg are in the agent
+# image from when the credential-proxy stage added Google's apt repository on it, and
 # a sandbox that can add an apt repository is a sandbox that can install a real
 # gcloud. ca-certificates is already in the python base.
 #
@@ -77,7 +88,6 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
       bsdextrautils \
       curl \
-      dnsutils \
       iputils-ping \
       jq \
       nano \
@@ -1040,6 +1050,9 @@ RUN set -e; \
 # filesystem, not this one. The `git` the agent does get is /opt/vcs/bin's,
 # which is not on the build PATH either, so a hit below still means a native
 # binary arrived by some other route.
+#
+# The same RUN holds the dnsutils removal (see the apt layer at the top): the
+# three programs, and the three packages that came only with it.
 RUN mkdir -p /opt/credential-proxy/bin && \
     ln -s /usr/local/bin/credential-proxy-exec /opt/credential-proxy/bin/gcloud && \
     test -x /usr/local/bin/kubectl && \
@@ -1047,6 +1060,18 @@ RUN mkdir -p /opt/credential-proxy/bin && \
     for binary in gcloud gh git; do \
         if command -v "${binary}" >/dev/null 2>&1; then \
             echo "unexpected credential-aware CLI in the sandbox image: ${binary}" >&2; \
+            exit 1; \
+        fi; \
+    done && \
+    for program in dig nslookup host; do \
+        if command -v "${program}" >/dev/null 2>&1; then \
+            echo "dnsutils was dropped from the sandbox image and is back: ${program}" >&2; \
+            exit 1; \
+        fi; \
+    done && \
+    for package in bind9-libs liblmdb0 libxml2; do \
+        if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^ii'; then \
+            echo "a package brought ${package} back; it came only with dnsutils" >&2; \
             exit 1; \
         fi; \
     done
