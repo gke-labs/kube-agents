@@ -20,7 +20,7 @@ processes (no container engine), so a cluster of 2,000 nodes and 60,000 pods fit
 
 - `kwok-cluster.sh`: `install-tools` downloads `kwokctl` and `kwok` (pinned version and sha256);
   `up NAME` creates a cluster (Kubernetes version pinned, scheduler off, Event TTL 24h); `down NAME`
-  removes it and the files `baseline.sh` kept beside its kubeconfig; `kubeconfig`, `ca`, `server` and `dir`
+  removes it and the files `baseline.sh` and `saturation.sh` kept beside its kubeconfig; `kubeconfig`, `ca`, `server` and `dir`
   print its coordinates; `pins` prints the two pinned versions, which the workflow uses as its
   download-cache key. Every CLI call passes `--kubeconfig`; nothing reads or writes
   `~/.kube/config`. The context is `kwok-NAME`.
@@ -28,15 +28,20 @@ processes (no container engine), so a cluster of 2,000 nodes and 60,000 pods fit
   through client-go, and writes a summary JSON.
 - `baseline.sh NAME PROFILE`: builds the two binaries, measures them against the seeded cluster and
   writes the record.
+- `saturation.sh NAME PROFILE`: sweeps the proxy's in-flight cap against a number of concurrent
+  callers and writes a table, a JSON file and one proxy log per cell
+  ([Proxy saturation sweep](#proxy-saturation-sweep)).
 - `profiles/`: the shapes, one JSON file each.
 - `.github/workflows/scale-lane.yml`: the `smoke` profile on pull requests that touch this lane; the
   `large-cluster` profile nightly; on dispatch, the profile chosen from the input's list, `smoke` by
-  default.
+  default. A second job runs the saturation sweep on a `smoke` cluster of its own: the small sweep
+  on pull requests, the full one nightly and on dispatch.
 
 ## Prerequisites
 
 Linux on x86_64 (the only platform with pinned binaries), the Go toolchain `k8s-operator/go.mod`
-names, `kubectl`, `jq`, `curl`, `openssl` and `sha256sum`. No Docker. The smoke profile needs about
+names, `kubectl`, `jq`, `curl`, `openssl` and `sha256sum`; `saturation.sh` also needs `timeout`,
+`pgrep` and `pkill`, and `sudo` on a cgroup v2 machine for its `cgroup` mode. No Docker. The smoke profile needs about
 2 GB of free memory. The full profile needs about 16 GB: on an 8 vCPU machine at 60,000 pods and
 150,000 Events the kwok API server peaked at 5.2 GB of resident memory, etcd at 0.9 GB, the
 controller manager at 1.3 GB, and the CLI's unpaged list of every pod and the watcher's initial sync
@@ -56,8 +61,8 @@ tests/scale/kwok/kwok-cluster.sh down scale
 ```
 
 `baseline.sh` prints a Markdown summary and writes `results/<profile>-<UTC timestamp>.json` next to the
-proxy and watcher logs of the run (`results/` is gitignored). Both scripts print their environment
-variables with `-h`; the ones you are likely to set are `KWOK_WORKDIR` (kwokctl's state and download
+proxy and watcher logs of the run (`results/` is gitignored). All three scripts print their
+environment variables with `-h`; the ones you are likely to set are `KWOK_WORKDIR` (kwokctl's state and download
 cache, default `~/.kwok`), `BASELINE_SKIP_BUILD` (reuse the binaries from an earlier run) and
 `BASELINE_OUT_DIR`.
 
@@ -104,6 +109,119 @@ resident set) and `VmRSS` (resident set at the moment of reading) from `/proc/<p
   and after the run and their `delta`, which says whether the informer's initial sync ran as a
   classic list or as a watch-list stream.
 - `started_at`, `finished_at`.
+
+## Proxy saturation sweep
+
+`saturation.sh` asks how many concurrent `kubectl` callers one proxy process serves before its
+shared in-flight cap (`--max-in-flight`) refuses requests that `kubectl`'s own retries do not
+absorb, and how much memory the proxy uses per slot, at the default cap and at higher candidates.
+[`docs/designs/kube-proxy.md`](../../../docs/designs/kube-proxy.md) has how the cap was sized. The
+sweep reports and does not gate.
+
+Each (cap, N) cell starts a fresh proxy as `baseline.sh` does, plus `--max-in-flight=<cap>`, and
+runs N caller loops for 30 seconds. A caller makes three reads in order, over and over, each one
+request for one 500-object page with the body discarded:
+
+```bash
+kubectl get --raw '/api/v1/pods?limit=500&fieldSelector=metadata.name%21%3Dsaturation-caller-<i>'
+kubectl get --raw '/api/v1/events?limit=500&fieldSelector=metadata.name%21%3Dsaturation-caller-<i>'
+kubectl get --raw '/api/v1/nodes?limit=500&fieldSelector=metadata.name%21%3Dsaturation-caller-<i>'
+```
+
+A page is the unit the cap was sized in, and a raw read costs the client almost nothing, so the
+callers load the proxy and not the machine they share with it. The field selector excludes no
+object; it makes each caller's request its own, because the proxy answers identical concurrent
+reads from one upstream fetch and N callers would otherwise hold N slots over one body
+(`SATURATION_DISTINCT_REQUESTS=0` sends every caller the same request). These numbers are not
+comparable with the baseline's: that table times whole `kubectl get -o json` commands, which page
+through a list, decode it and hold it.
+
+client-go retries a raw read answered `429` with `Retry-After` as it does any other request (ten
+times; `rest.Request.Stream` in client-go v0.37), and keeps the kubeconfig server's
+`/clusters/<id>` prefix on a raw path. That `kubectl get --raw` goes through that call is read
+from memory of kubectl's source, not checked here: on the first run, a cell with shared-cap
+refusals and few or no failures after retries confirms it.
+
+Before the first cell the script makes each read once and times it, through a proxy it starts
+for that alone and stops afterwards, so every cell's proxy has served only its own warm-up read
+when its callers start. If a read fails, or is still running after a cell's length, the run stops
+there with the reason and writes no table: on a cluster that large no caller could finish a read inside a cell. The sweep is for a
+`smoke`-sized cluster, and the workflow's `saturation` job always seeds one of its own.
+
+A read in flight when a cell ends has 15 more seconds to finish. Meanwhile the script reads the
+proxy's metrics and `/proc/<pid>/status` twice a second. On a seeded cluster:
+
+```bash
+tests/scale/kwok/saturation.sh scale smoke
+```
+
+It prints the table, appends it to the job summary, and writes into `results/` a table
+(`saturation-<profile>-<UTC timestamp>.md`), a JSON file of the same stem (every row with its
+request counts by outcome, exit-code counts and one sample of an unclassified failure; the
+calibration timings) and one proxy log per cell and for the calibration.
+
+| Column                    | What it is                                                                                                                                                                                                                                                 |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| N, cap                    | callers and `--max-in-flight` of the cell                                                                                                                                                                                                                  |
+| peak slots in use         | the highest `in_flight_slots_in_use` a sample saw; sampled, so a lower bound                                                                                                                                                                               |
+| capacity                  | `in_flight_slots_capacity`; the run fails if it is not the cap                                                                                                                                                                                             |
+| shared-cap refusals       | `in_flight_slots_refused_total` after the callers                                                                                                                                                                                                          |
+| throttled responses       | `requests_total{outcome="throttled"}`; equal to the refusals here, since no per-caller limit is set                                                                                                                                                        |
+| kubectl runs              | invocations that ended by themselves, successes and failures                                                                                                                                                                                               |
+| kubectl failures          | of those, the ones that exited non-zero                                                                                                                                                                                                                    |
+| of them 429 after retries | failures whose stderr matches `TooManyRequests` or `too many requests`, which is what `kubectl` prints once client-go's retries of a `429` are spent; the rest are in the JSON by exit code                                                                |
+| cut off                   | invocations ended by their deadline 15 seconds after the cell's end, or that failed once the cell was being stopped or the proxy was gone; neither a run nor a failure                                                                                     |
+| peak RSS MiB, VmHWM MiB   | the highest `VmRSS` a sample saw, and `VmHWM` at the last reading (after the callers; for a proxy that died, up to half a second before)                                                                                                                   |
+| MiB per slot              | peak RSS less the RSS before the callers started, over the peak slots in use                                                                                                                                                                               |
+| limit mode                | `cgroup` or `none`, below                                                                                                                                                                                                                                  |
+| outcome                   | `ok`; a proxy that was OOM-killed or exited, with its exit code, in which case the row's counters are the last sample before it died and its callers were stopped at once; callers stopped early and why; or a skipped cell, whose other columns are `n/a` |
+
+A row with refusals and no failures after retries is a load the retries still absorb; the first N
+at a cap where that column is not zero is where they stop.
+
+The memory limit is real where the machine allows it. In `cgroup` mode each cell's proxy runs
+alone in a cgroup v2 group made with `sudo`, with `memory.max` at the install's limit for the
+proxy and no swap, and with `GOMEMLIMIT` at the share of it the operator sets; a proxy that
+reaches the limit is OOM-killed, the row says so (`memory.events`), and the sweep goes on. In
+`none` mode there is no limit and no `GOMEMLIMIT`, and the peaks are only reported beside the
+limit. `SATURATION_MEMORY_LIMIT_MODE` is `auto` by default: `cgroup` when a group can be made,
+else `none` with the reason printed. The workflow demands `cgroup` on a pull request, so a runner
+that cannot apply the limit fails the step in its first seconds, and uses `auto` on the nightly
+and on dispatch, so that night still yields rows. The script prints the mode it used, and every
+row carries it.
+
+Two sweeps. The durations are estimates at about 55 seconds a cell (30 of callers, up to 15 of
+grace, about 10 to start and stop the proxy), not bounds: a proxy slow to answer its health path
+(up to 60 seconds), a cell stopped the hard way (up to 70) or a proxy slow to stop (up to 30)
+takes longer. The job adds about three minutes to create and seed the cluster and build the
+proxy.
+
+| Sweep   | Caps           | N                  | Cells | Estimate           | Runs              |
+| ------- | -------------- | ------------------ | ----: | ------------------ | ----------------- |
+| `small` | 24 64          | 16 64              |     4 | 220 s, about 4 min | pull request      |
+| `full`  | 24 32 48 64 96 | 8 16 32 64 128 250 |    30 | 1,650 s, 27.5 min  | nightly, dispatch |
+
+Run by hand, the sweep is `small` for the `smoke` profile and `full` otherwise. `SATURATION_SWEEP`
+picks one; `SATURATION_CAPS` and `SATURATION_CALLERS` replace its lists; `SATURATION_CELL_SECONDS`
+and `SATURATION_GRACE_SECONDS` set the cell. The script prints its estimate before it starts, and
+`-h` lists the rest.
+
+What the sweep does not say:
+
+- It is one proxy process, not the install's two-replica Deployment behind a Service.
+- The proxy runs `--auth-mode=none`: no TokenReview cost, every caller is the same
+  `unauthenticated` caller, and no per-caller or worker-group limit is in force. Only the shared
+  cap refuses.
+- Callers are local `kubectl` processes on the proxy's own machine and share its CPUs. Should
+  they take the host's `MemAvailable` under `SATURATION_HOST_MEMORY_FLOOR_BYTES` anyway, the cell
+  stops its callers, records what the proxy showed until then, and from there on the sweep skips
+  every cell with at least the smallest caller count that did so, at any cap.
+- A caller's read is one page, never a whole list, and every caller starts on the pods page at
+  the same moment.
+- The response cache is in the binary's default configuration, which
+  [`k8s-api-proxy/README.md`](../../../k8s-api-proxy/README.md) describes.
+- Each cell's counters include the one warm-up read made before the callers start.
+- A runner is a shared machine. Compare rows within one run before comparing runs.
 
 ## Known limits
 
