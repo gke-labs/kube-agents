@@ -64,8 +64,10 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # `getent ahosts <name>` resolves a name with the pod's search list. It asks
 # the resolver the shell's other programs use, so it cannot query a named
 # server or a record type other than an address. An install whose own skills
-# need the three programs adds `dnsutils` to the list below and removes the
-# three names from the guard in the last RUN of this file.
+# need the three programs adds `dnsutils` to the list below and removes both
+# dnsutils loops (the three programs and the three packages) from the last RUN
+# of this file; smoke-test.sh's check that they are absent then fails, as it
+# should for that image.
 #
 # Left behind on purpose: apt-transport-https and gnupg are in the agent
 # image from when the credential-proxy stage added Google's apt repository on it, and
@@ -1050,7 +1052,7 @@ RUN set -e; \
 # binary arrived by some other route.
 #
 # The same RUN holds the dnsutils removal (see the apt layer at the top): the
-# three programs, and the three packages the scan findings were in.
+# three programs, and the three packages that came only with it.
 RUN mkdir -p /opt/credential-proxy/bin && \
     ln -s /usr/local/bin/credential-proxy-exec /opt/credential-proxy/bin/gcloud && \
     test -x /usr/local/bin/kubectl && \

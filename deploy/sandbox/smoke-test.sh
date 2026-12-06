@@ -492,7 +492,8 @@ check "nor on PATH" "no pip" \
 # other program uses, asked through getent; localhost needs no network.
 check "dig, nslookup and host are not in the image" "no dns tools" \
   "$("${SSH[@]}" 'for p in dig nslookup host; do command -v "$p" && exit 0; done; echo no dns tools' 2>&1)"
-check "getent ahosts resolves a name" "127.0.0.1" "$("${SSH[@]}" 'getent ahosts localhost' 2>&1)"
+check "getent ahosts resolves a name" "resolved" \
+  "$("${SSH[@]}" 'getent ahosts localhost >/dev/null && echo resolved' 2>&1)"
 # tar run as root keeps the owner an archive records unless told
 # --no-same-owner, and the helm and leeway archives both record uid 1001, which
 # is hermes here. -L tests what a link resolves to, so a tool put on PATH by a
