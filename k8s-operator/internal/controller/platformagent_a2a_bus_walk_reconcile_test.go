@@ -1,0 +1,289 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+const (
+	busWalkImage21017 = "nats:2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"
+	busWalkImage21117 = "nats:2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
+	busWalkImage21215 = "nats:2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"
+)
+
+// walkRig drives guardA2ABusVersion over a busWalkRig, with the walk's clock.
+type walkRig struct {
+	*busWalkRig
+	clock time.Time
+	last  a2aBusGuard
+}
+
+func newWalkRig(t *testing.T, replicas int, running, liveImage string, rec string) *walkRig {
+	t.Helper()
+	t.Setenv(a2aNATSHopImagesEnvVar, "")
+	t.Setenv(a2aNATSImageEnvVar, "")
+	rig := &walkRig{busWalkRig: newBusWalkRig(t, replicas, running), clock: busStreamsTestNow}
+	prev := a2aBusWalkNow
+	a2aBusWalkNow = func() time.Time { return rig.clock }
+	t.Cleanup(func() { a2aBusWalkNow = prev })
+	rig.setLiveImage(liveImage)
+	if rec != "" {
+		agent := rig.agent()
+		if agent.Annotations == nil {
+			agent.Annotations = map[string]string{}
+		}
+		agent.Annotations[a2aBusVersionAnnotation] = rec
+		if err := rig.cl.Update(context.Background(), agent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return rig
+}
+
+func (rig *walkRig) setLiveImage(image string) {
+	rig.t.Helper()
+	sts := rig.sts()
+	sts.Spec.Template.Spec.Containers = []corev1.Container{{Name: a2aNATSServerContainer, Image: image}}
+	if err := rig.cl.Update(context.Background(), sts); err != nil {
+		rig.t.Fatal(err)
+	}
+}
+
+// reconcile runs the guard once and, as the reconcile does, applies its
+// image to the StatefulSet; it then moves the clock 15s.
+func (rig *walkRig) reconcile() a2aBusGuard {
+	rig.t.Helper()
+	g, err := rig.poller.r.guardA2ABusVersion(context.Background(), rig.agent())
+	if err != nil {
+		rig.t.Fatal(err)
+	}
+	if g.image != "" {
+		rig.setLiveImage(g.image)
+	}
+	rig.last = g
+	rig.clock = rig.clock.Add(15 * time.Second)
+	return g
+}
+
+// rolled makes every server report v, as a finished roll does.
+func (rig *walkRig) rolled(v string) {
+	for pod := range rig.version {
+		rig.version[pod] = v
+	}
+}
+
+func (rig *walkRig) record() string {
+	rig.t.Helper()
+	raw, ok := rig.agent().Annotations[a2aBusVersionAnnotation]
+	if !ok {
+		return ""
+	}
+	var rec a2aBusVersionRecord
+	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+		return "unreadable"
+	}
+	return rec.Version.String()
+}
+
+func recJSON(v string) string { return `{"version":"` + v + `"}` }
+
+func TestAFreshInstallRendersThePinWithNoWalk(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", "", "")
+	if err := rig.cl.Delete(context.Background(), rig.sts()); err != nil {
+		t.Fatal(err)
+	}
+	g, err := rig.poller.r.guardA2ABusVersion(context.Background(), rig.agent())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.image != defaultA2ANATSImage || g.requeue != 0 || g.version.reason != a2aBusVersionReasonCurrent {
+		t.Fatalf("guard = %+v, want the pin, no requeue, Current", g)
+	}
+}
+
+func TestABusOn2_11StepsTo2_12AfterTheGateHoldsFourReads(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
+	for i := 1; i <= 3; i++ {
+		g := rig.reconcile()
+		if g.image != busWalkImage21117 || g.requeue != a2aBusWalkPoll || g.version.reason != a2aBusVersionReasonStepping {
+			t.Fatalf("read %d: guard = %+v, want 2.11.17 kept, requeue %s, Stepping", i, g, a2aBusWalkPoll)
+		}
+	}
+	g := rig.reconcile()
+	if g.image != busWalkImage21215 || rig.record() != "2.12.15" {
+		t.Fatalf("fourth read: image %s record %s, want 2.12.15 rendered and recorded", g.image, rig.record())
+	}
+	for _, want := range []string{"2.14.10", "2.12.15"} {
+		if !strings.Contains(g.version.message, want) {
+			t.Errorf("message lacks %q: %s", want, g.version.message)
+		}
+	}
+}
+
+func TestPassesCloserThanTheDwellIntervalDontCount(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
+	for i := 0; i < 6; i++ {
+		g, err := rig.poller.r.guardA2ABusVersion(context.Background(), rig.agent())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g.image != busWalkImage21117 {
+			t.Fatalf("read %d, all within one second: stepped to %s", i, g.image)
+		}
+		rig.clock = rig.clock.Add(time.Second)
+	}
+}
+
+func TestAFailingReadResetsTheDwell(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
+	rig.reconcile()
+	rig.reconcile()
+	rig.version["test-agent-a2a-nats-1"] = "2.10.29"
+	rig.reconcile()
+	rig.version["test-agent-a2a-nats-1"] = "2.11.17"
+	rig.reconcile()
+	if g := rig.reconcile(); g.image != busWalkImage21117 {
+		t.Fatalf("stepped after pass, pass, fail, pass, pass: %s", g.image)
+	}
+}
+
+func TestTheLastHopRendersTheOperatorsOwnImage(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.12.15", busWalkImage21215, recJSON("2.12.15"))
+	var g a2aBusGuard
+	for i := 0; i < 4; i++ {
+		g = rig.reconcile()
+	}
+	if g.image != defaultA2ANATSImage || rig.record() != "2.14.10" {
+		t.Fatalf("image %s record %s, want the pin and 2.14.10", g.image, rig.record())
+	}
+	rig.rolled("2.14.10")
+	g = rig.reconcile()
+	if g.image != defaultA2ANATSImage || g.requeue != 0 || g.version.reason != a2aBusVersionReasonCurrent {
+		t.Fatalf("after the walk: guard = %+v, want the pin, no requeue, Current", g)
+	}
+}
+
+func TestARecordlessBusOn2_10WalksFrom2_10(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.10.29", busWalkImage21017, "")
+	g := rig.reconcile()
+	if g.image != busWalkImage21017 || rig.record() != "2.10.29" {
+		t.Fatalf("image %s record %s, want 2.10.29 kept and recorded", g.image, rig.record())
+	}
+	for i := 0; i < 3; i++ {
+		g = rig.reconcile()
+	}
+	if g.image != busWalkImage21117 || rig.record() != "2.11.17" {
+		t.Fatalf("image %s record %s, want the 2.11.17 hop", g.image, rig.record())
+	}
+}
+
+func TestAHopThatNeverPassesIsReportedStuckAfter15Minutes(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	g := rig.reconcile()
+	if g.version.reason != a2aBusVersionReasonStepping {
+		t.Fatalf("first read: %+v, want Stepping", g.version)
+	}
+	rig.clock = rig.clock.Add(15 * time.Minute)
+	g = rig.reconcile()
+	if g.image != busWalkImage21117 || g.version.reason != a2aBusVersionReasonHopStuck {
+		t.Fatalf("after 15 minutes: guard = %+v, want 2.11.17 kept and HopStuck", g)
+	}
+	for _, want := range []string{"2.11.17", "test-agent-a2a-nats-2", "image", "quorum"} {
+		if !strings.Contains(g.version.message, want) {
+			t.Errorf("message lacks %q: %s", want, g.version.message)
+		}
+	}
+}
+
+func TestAMirroredHopIsRenderedAndNotRefused(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", "mirror.example/x/nats:2.11.17-alpine", recJSON("2.11.17"))
+	t.Setenv(a2aNATSImageEnvVar, "mirror.example/x/nats:2.14.10-alpine")
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.12.15=mirror.example/x/nats-hop-2-12-15:2.12.15-alpine")
+	var g a2aBusGuard
+	for i := 0; i < 4; i++ {
+		g = rig.reconcile()
+	}
+	if g.image != "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine" || g.message != "" {
+		t.Fatalf("guard = %+v, want the mirrored 2.12.15 hop and no hold", g)
+	}
+}
+
+func TestAnUnreadableRecordHoldsTheWalk(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, "{")
+	g := rig.reconcile()
+	if g.message == "" || !strings.Contains(g.message, a2aBusVersionAnnotation) {
+		t.Fatalf("guard = %+v, want today's unreadable-record hold", g)
+	}
+	for i := 0; i < 4; i++ {
+		if g = rig.reconcile(); g.image == busWalkImage21215 {
+			t.Fatal("stepped on an unreadable record")
+		}
+	}
+}
+
+func TestAPinnedImageDoesNotWalk(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
+	t.Setenv(a2aNATSImageEnvVar, "nats:2.12.15-alpine")
+	g := rig.reconcile()
+	if g.image != "nats:2.12.15-alpine" || g.requeue != 0 || g.version.reason != a2aBusVersionReasonPinned {
+		t.Fatalf("guard = %+v, want the pinned image, no walk, Pinned", g)
+	}
+}
+
+func TestAPinBelowTheFloorIsLoud(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.10.29", busWalkImage21017, recJSON("2.10.29"))
+	t.Setenv(a2aNATSImageEnvVar, "nats:2.10.29-alpine")
+	g := rig.reconcile()
+	if g.version.reason != a2aBusVersionReasonBelowFloor || !strings.Contains(g.version.message, "2.11.0") {
+		t.Fatalf("version = %+v, want BelowSupportedFloor naming 2.11.0", g.version)
+	}
+	select {
+	case e := <-rig.recorder.Events:
+		if !strings.HasPrefix(e, corev1.EventTypeWarning) || !strings.Contains(e, "2.11.0") {
+			t.Errorf("event %q, want a Warning naming 2.11.0", e)
+		}
+	default:
+		t.Error("no event")
+	}
+}
+
+func TestNoHopWhileABusMigrationHolds(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
+	agent := rig.agent()
+	agent.Status.BusMigration = &agentv1alpha1.BusMigrationStatus{Leg: string(busMigrationGrow), RunID: "1-3", Phase: string(busMigrationSnapshot)}
+	if err := rig.cl.Status().Update(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	var g a2aBusGuard
+	for i := 0; i < 5; i++ {
+		g = rig.reconcile()
+	}
+	if g.image != busWalkImage21117 || !strings.Contains(g.version.message, "migration") {
+		t.Fatalf("guard = %+v, want 2.11.17 kept while the migration holds", g)
+	}
+}
+
+func TestAnOperatorRestartMidHopResumesAtTheRecordedHop(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.12.15", busWalkImage21215, recJSON("2.12.15"))
+	rig.reconcile()
+	rig.reconcile()
+	// A new operator: no memory.
+	rig.poller.r = &PlatformAgentReconciler{Client: rig.cl, APIReader: rig.cl, Scheme: rig.poller.r.Scheme, Recorder: rig.recorder,
+		busVarz: rig.poller.r.busVarz, busServerViews: rig.poller.r.busServerViews, busServerStreams: rig.poller.r.busServerStreams}
+	for i := 1; i <= 3; i++ {
+		if g := rig.reconcile(); g.image != busWalkImage21215 {
+			t.Fatalf("read %d after the restart: %s, want 2.12.15 kept", i, g.image)
+		}
+	}
+	if g := rig.reconcile(); g.image != defaultA2ANATSImage {
+		t.Fatalf("fourth read after the restart: %s, want the pin", g.image)
+	}
+}

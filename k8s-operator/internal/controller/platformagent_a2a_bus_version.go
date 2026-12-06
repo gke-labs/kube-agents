@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -289,6 +290,10 @@ const (
 // the operator's own image is applied).
 type a2aBusGuard struct {
 	image, message string
+	// version is the A2ABusServerVersion condition to write, and requeue how
+	// soon to read the walk's gate again (0 when no walk is under way).
+	version a2aBusVersionState
+	requeue time.Duration
 }
 
 // guardA2ABusVersion applies the guard before the bus StatefulSet is built:
@@ -307,7 +312,43 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	case !apierrors.IsNotFound(err):
 		return a2aBusGuard{}, fmt.Errorf("reading the A2A bus StatefulSet for its version guard: %w", err)
 	}
-	d := guardA2ABusImage(want, rec, recErr, live)
+	var stsRead *appsv1.StatefulSet
+	if live != "" {
+		stsRead = sts
+	}
+	var version a2aBusVersionState
+	var requeue time.Duration
+	var d a2aBusImageDecision
+	pinned, wantV, wantVersioned := a2aBusPinned(want)
+	switch {
+	case recErr != nil:
+		d = guardA2ABusImage(want, rec, recErr, live)
+	case pinned:
+		d = guardA2ABusImage(want, rec, recErr, live)
+		version = a2aBusPinnedState(want, wantV, wantVersioned)
+	default:
+		// The walk starts from the record, or with none from the version the
+		// bus runs, which is then written as the record (as the guard seeds
+		// one).
+		var start *a2aBusServerVersion
+		var seeded *a2aBusVersionRecord
+		if rec != nil {
+			start = &rec.Version
+		} else if liveV, ok := a2aBusImageVersion(live); ok {
+			start = &liveV
+			seeded = &a2aBusVersionRecord{Version: liveV}
+		}
+		if start != nil && start.Less(wantV) {
+			step := r.walkA2ABus(ctx, agent, stsRead, *start, seeded, wantV, want, live)
+			d, version, requeue = step.decision, step.version, a2aBusWalkPoll
+		} else {
+			d = guardA2ABusImage(want, rec, recErr, live)
+			if d.Refused == "" {
+				version = a2aBusCurrentState(wantV)
+			}
+		}
+	}
+	r.warnA2ABusVersion(agent, version)
 	if d.Record != nil {
 		raw, err := json.Marshal(d.Record)
 		if err != nil {
@@ -334,7 +375,7 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 		agent.ResourceVersion = patched.ResourceVersion
 	}
 	if d.Refused == "" {
-		return a2aBusGuard{image: d.Image}, nil
+		return a2aBusGuard{image: d.Image, version: version, requeue: requeue}, nil
 	}
 	if d.Record != nil {
 		rec = d.Record
@@ -343,7 +384,7 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	if existing := meta.FindStatusCondition(agent.Status.Conditions, a2aBusImageHeldConditionType); existing == nil || existing.Message != msg {
 		r.recordEvent(agent, corev1.EventTypeWarning, a2aBusImageHeldReason, msg)
 	}
-	return a2aBusGuard{image: d.Image, message: msg}, nil
+	return a2aBusGuard{image: d.Image, message: msg, version: version}, nil
 }
 
 // a2aBusServerImageOf is the image of the bus StatefulSet's server
