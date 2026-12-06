@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -240,6 +241,24 @@ class NatsServerBinTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("lists no linux/amd64 image", result.stderr)
 
+    def test_a_hop_at_the_pin_digest_is_left_out_of_the_matrix(self):
+        """The same binary twice would only run the same job twice."""
+        root = self.tmp / "tree"
+        (root / "hack").mkdir(parents=True)
+        shutil.copy(_SCRIPT, root / "hack" / _SCRIPT.name)
+        manifests = root / "k8s-operator/internal/controller/platformagent_a2a_manifests.go"
+        manifests.parent.mkdir(parents=True)
+        d_pin, d_hop = "sha256:" + "1" * 64, "sha256:" + "2" * 64
+        manifests.write_text(f'package controller\n\nconst (\n\tdefaultA2ANATSImage = "nats:2.11.17-alpine@{d_pin}"\n)\n')
+        hop = {"repository": "docker.io/library/nats", "override": "A2A_NATS_HOP_IMAGES"}
+        (root / "images.json").write_text(json.dumps({"images": [
+            dict(hop, name="nats-hop-2-11-17", tag=f"2.11.17-alpine@{d_pin}"),
+            dict(hop, name="nats-hop-2-12-15", tag=f"2.12.15-alpine@{d_hop}"),
+        ]}))
+        result = subprocess.run(["bash", str(root / "hack" / _SCRIPT.name), "--matrix"], check=False, capture_output=True, text=True, env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([(r["label"], r["digest"]) for r in json.loads(result.stdout)], [("pin", d_pin), ("hop 2.12.15", d_hop)])
+
     def test_the_matrix_is_the_pin_and_every_hop_in_the_tree(self):
         result = self.run_script("--matrix")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -248,6 +267,7 @@ class NatsServerBinTest(unittest.TestCase):
         pin = re.search(r'defaultA2ANATSImage\s*=\s*"([^"]+)"', manifests).group(1)
         inventory = json.loads((_REPO_ROOT / "images.json").read_text())
         hops = [f"{i['repository']}:{i['tag']}" for i in inventory["images"] if i.get("override") == "A2A_NATS_HOP_IMAGES"]
+        hops = [h for h in hops if h.split("@")[1] != pin.split("@")[1]]
         self.assertEqual([r["ref"] for r in rows], [pin, *hops])
         self.assertEqual(rows[0]["label"], "pin")
         for row in rows:

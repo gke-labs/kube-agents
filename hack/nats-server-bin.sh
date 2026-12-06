@@ -135,10 +135,14 @@ version_of() {
 }
 
 matrix() {
-	local refs=() labels=() ref
-	refs+=("$(pin_ref)")
+	local refs=() labels=() ref pin
+	pin="$(pin_ref)"
+	refs+=("$pin")
 	labels+=(pin)
 	while IFS= read -r ref; do
+		# A hop at the pin's digest is the same binary as the pin's row; the
+		# walk ignores a hop equal to the pin, and so does the matrix.
+		[[ "${ref##*@}" == "${pin##*@}" ]] && continue
 		refs+=("$ref")
 		labels+=("hop $(version_of "$ref")")
 	done < <(jq -r --arg hop "$HOP_OVERRIDE" '.images[] | select(.override == $hop) | "\(.repository):\(.tag)"' "$REPO_ROOT/$INVENTORY")
