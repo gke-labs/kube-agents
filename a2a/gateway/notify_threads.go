@@ -204,7 +204,7 @@ func (g *Gateway) postThreadDelivery(ctx context.Context, reporter homeReporter,
 	if !ok {
 		return homePost{}, errors.New("the thread delivery's thread is not a thread of the home channel")
 	}
-	post, err := reporter.postHomeReport(ctx, home, thread, report.Text)
+	post, err := reporter.postHomeReport(ctx, home, thread, report.Text, report.Chat)
 	if err != nil {
 		return homePost{}, err
 	}

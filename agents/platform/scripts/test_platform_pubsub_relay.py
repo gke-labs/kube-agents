@@ -245,6 +245,20 @@ class PlatformPubsubRelayOverTheSocketTest(unittest.TestCase):
         self.assertIn("the platform Pub/Sub relay forwards no query keys", json.loads(body)["error"])
         self.assertEqual(self.google_requests, [])
 
+    def test_a_query_with_a_raw_semicolon_is_refused_in_this_familys_name(self):
+        status, body = self._request("POST", PULL + "?alt=json;x=y", body=b'{"maxMessages":1}')
+        self.assertEqual(status, 400, body)
+        self.assertIn("the platform Pub/Sub relay forwards no query with a raw `;`", json.loads(body)["error"])
+        self.assertEqual(self.google_requests, [])
+
+    def test_a_query_with_a_broken_percent_escape_is_refused(self):
+        for query in ("alt=json%zz", "alt=json%", "alt=json%2"):
+            with self.subTest(query=query):
+                status, body = self._request("POST", f"{PULL}?{query}", body=b'{"maxMessages":1}')
+                self.assertEqual(status, 400, body)
+                self.assertEqual(json.loads(body)["code"], credential_proxy.API_RELAY_BAD_QUERY)
+        self.assertEqual(self.google_requests, [])
+
     def test_the_audit_lines_name_the_family_and_the_rule(self):
         with self.assertLogs("credential-proxy", "INFO") as logs:
             status, _ = self._request("POST", PULL, body=b'{"maxMessages":1}')
