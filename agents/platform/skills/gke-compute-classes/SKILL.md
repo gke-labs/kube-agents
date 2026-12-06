@@ -56,8 +56,8 @@ not block the user's initial request.** If asked for YAML/recommendations:
         your existing CUDs/Reservations`.
     *   **MUST label initial YAML as `EXAMPLE TEMPLATE - DO NOT DEPLOY`.**
     *   **STRICT SCHEMA RULE:** NEVER hallucinate fields. Do NOT use
-        `spec.description`, `transparentHugepageEnabled`, or
-        `shutdownGracePeriodSeconds`. Use `bootDiskSize` (NOT `bootDiskSizeGb`).
+        `transparentHugepageEnabled` or `shutdownGracePeriodSeconds`. Use
+        `bootDiskSize` (NOT `bootDiskSizeGb`).
     *   **YAML FORMATTING RULE:** NEVER quote integer or boolean values (e.g.,
         use `bootDiskSize: 50`, not `bootDiskSize: "50"`). `imageType` MUST be
         lowercase.
