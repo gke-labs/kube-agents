@@ -202,3 +202,99 @@ func TestSlackRichDocumentUnclosedFence(t *testing.T) {
 		t.Fatalf("kinds = %v", kinds)
 	}
 }
+
+// A wide table or a table holding a link draws as a rich_text bullet list
+// rather than a wrapped preformatted block, keeping bold leads and clickable
+// links intact and ending the list before following prose.
+func TestSlackRichDocumentWideAndLinkedTablesBecomeLists(t *testing.T) {
+	md := "Summary:\n" +
+		"| Cluster | Severity | Primary Findings | Link |\n" +
+		"|---|---|---|---|\n" +
+		"| seeded-a | Critical | `cluster-admin` bound to default SA | [seeded-a](https://console.cloud.google.com/kubernetes/clusters/details/us-central1/seeded-a) |\n" +
+		"| seeded-b | Medium | Default SA token automounted on 3 pods | <https://console.cloud.google.com/kubernetes/clusters/details/us-central1/seeded-b|seeded-b> |\n" +
+		"Next step."
+	got := slackRichDocument(md)
+	if kinds := slackRichKinds(got); strings.Join(kinds, " ") != "rich_text_section rich_text_list:bullet: rich_text_section" {
+		t.Fatalf("kinds = %v, want section, bullet list, section", kinds)
+	}
+	raw, _ := json.Marshal(got[1])
+	for _, want := range []string{
+		`{"style":{"bold":true},"text":"seeded-a","type":"text"}`,
+		`{"style":{"code":true},"text":"cluster-admin","type":"text"}`,
+		`{"text":"seeded-a","type":"link","url":"https://console.cloud.google.com/kubernetes/clusters/details/us-central1/seeded-a"}`,
+		`{"text":"seeded-b","type":"link","url":"https://console.cloud.google.com/kubernetes/clusters/details/us-central1/seeded-b"}`,
+		`{"text":"Severity: ","type":"text"},{"text":"Critical","type":"text"}`,
+		`{"text":"Primary Findings: ","type":"text"}`,
+	} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("list lacks %s:\n%s", want, raw)
+		}
+	}
+	if strings.Contains(string(raw), "---") {
+		t.Errorf("list should not carry a monospace rule:\n%s", raw)
+	}
+}
+
+// Lead cells holding code spans with ** or trailing *, star-edged globs, or
+// empty leads, and headers carrying markdown delimiters render cleanly as
+// structured rich_text elements without leaking raw ** or strikethrough.
+func TestSlackRichDocumentWideTableSpecialLeadsAndHeaders(t *testing.T) {
+	md := "| Pattern | `~est~` | Finding |\n" +
+		"|---|---|---|\n" +
+		"| `**/*.yaml` | 2m | " + strings.Repeat("matches every manifest ", 3) + "|\n" +
+		"| `kube-*` | 1m | excluded system namespace |\n" +
+		"| *.yaml | 0m | star-edged lead |\n" +
+		"| | 5m | unnamed lead |"
+	got := slackRichDocument(md)
+	if kinds := slackRichKinds(got); strings.Join(kinds, " ") != "rich_text_list:bullet:" {
+		t.Fatalf("kinds = %v, want single rich_text_list", kinds)
+	}
+	raw, _ := json.Marshal(got[0])
+	s := string(raw)
+	for _, want := range []string{
+		`{"style":{"bold":true,"code":true},"text":"**/*.yaml","type":"text"}`,
+		`{"style":{"bold":true,"code":true},"text":"kube-*","type":"text"}`,
+		`{"style":{"bold":true},"text":"*.yaml","type":"text"}`,
+		`{"text":"~est~: ","type":"text"}`,
+		`{"text":"5m","type":"text"}`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("list lacks %s:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, `"strike":true`) {
+		t.Errorf("header ~est~ was re-parsed as strikethrough:\n%s", s)
+	}
+	if strings.Contains(s, `"text":"**"`) {
+		t.Errorf("lead cell leaked raw ** markers:\n%s", s)
+	}
+}
+
+// A long wide table inside a fold chunks cleanly between rows through
+// slackRichListChunks without exceeding slackChatFoldChunk.
+func TestSlackRichWideTableChunksBetweenRows(t *testing.T) {
+	var md strings.Builder
+	md.WriteString("| Cluster | Finding |\n|---|---|\n")
+	for i := 1; i <= 25; i++ {
+		md.WriteString("| cluster-" + strconv.Itoa(i) + " | " + strings.Repeat("pod pending on pool ", 8) + " |\n")
+	}
+	blocks := slackRichBlocks(md.String(), slackChatFoldChunk)
+	if len(blocks) < 2 {
+		t.Fatalf("blocks = %d, want the wide table chunked across blocks", len(blocks))
+	}
+	rows := 0
+	for _, b := range blocks {
+		if n := slackRichLen(b); n > slackChatFoldChunk {
+			t.Errorf("block len %d exceeds %d", n, slackChatFoldChunk)
+		}
+		for _, el := range b["elements"].([]map[string]any) {
+			if el["type"] != "rich_text_list" {
+				t.Fatalf("element type = %v, want rich_text_list", el["type"])
+			}
+			rows += len(el["elements"].([]map[string]any))
+		}
+	}
+	if rows != 25 {
+		t.Fatalf("chunked rows = %d, want 25", rows)
+	}
+}
