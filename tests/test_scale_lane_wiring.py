@@ -247,6 +247,28 @@ class SaturationWiringTest(unittest.TestCase):
         self.assertEqual(self.script["TIMEOUT_KILLED_EXIT"], "137")
         self.assertIn('[ "$rc" -eq "$TIMEOUT_EXIT" ] || [ "$rc" -eq "$TIMEOUT_KILLED_EXIT" ]', text)
 
+    def test_record_is_built_from_the_arrays_and_moved_into_place(self):
+        """A list with a tab or a doubled space must not fail the record after the sweep, nor empty it."""
+        text = _SATURATION.read_text()
+        for raw in ('--arg caps "$CAPS"', '--arg callers "$CALLERS"', "}' >\"$RESULT_FILE\"\n"):
+            with self.subTest(raw=raw):
+                self.assertNotIn(raw, text)
+        self.assertIn('--argjson caps "$CAPS_JSON" --argjson callers "$CALLERS_JSON"', text)
+        self.assertIn('CAPS_JSON="$(printf \'%s\\n\' "${CAP_LIST[@]}" | jq -s -c .)"', text)
+        self.assertIn('CALLERS_JSON="$(printf \'%s\\n\' "${CALLER_LIST[@]}" | jq -s -c .)"', text)
+        for name in ("RESULT_FILE", "TABLE_FILE"):
+            with self.subTest(name=name):
+                self.assertIn(f'mv "${name}$PARTIAL_SUFFIX" "${name}"', text)
+
+    def test_calibration_has_a_proxy_of_its_own(self):
+        """A cell that also served the calibration reads would start from a larger idle RSS than the rest."""
+        text = _SATURATION.read_text()
+        cell = re.search(r"^run_cell\(\) \{\n(.*?)^\}\n", text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(cell)
+        self.assertNotIn("calibrate", cell.group(1))
+        self.assertIn('idle_rss="$(proc_mem "$PROXY_PID" VmRSS)"', cell.group(1))
+        self.assertIn('\nrun_calibration "${CAP_LIST[0]}"\n', text)
+
     def test_sweep_runs_in_its_own_job_on_the_smoke_profile_only(self):
         """On a larger profile no read finishes inside a cell; the baseline job must not run the sweep."""
         jobs = _workflow()["jobs"]

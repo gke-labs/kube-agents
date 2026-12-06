@@ -18,7 +18,9 @@
 # `kubectl get -o json` commands, which page, decode and hold a list, and its
 # numbers do not compare with these.
 #
-# Before the first cell each read is made once through the proxy and timed.
+# Before the first cell each read is made once, timed, through a proxy
+# started for that alone and stopped after it, so no cell's proxy has served
+# anything but its own warm-up read when its callers start.
 # A read that fails, or is still running when a cell would have ended, stops
 # the sweep there with the reason: on a cluster that large every row would
 # read "0 runs", and the sweep is meant for the smoke-sized cluster.
@@ -80,6 +82,8 @@ readonly SATURATION_SKIP_BUILD="${SATURATION_SKIP_BUILD:-}"
 readonly SATURATION_PROXY_PORT="${SATURATION_PROXY_PORT:-18443}"
 readonly SATURATION_PROXY_METRICS_PORT="${SATURATION_PROXY_METRICS_PORT:-18444}"
 readonly RECORD_PREFIX="saturation"
+# A record or table still being written; moved to its name when complete.
+readonly PARTIAL_SUFFIX=".partial"
 
 # The sweeps. The proxy's own default cap (defaultMaxInFlight in
 # k8s-api-proxy/pkg/proxyserver/server.go) leads both, so every run has the
@@ -220,6 +224,7 @@ readonly READ_PATHS
 readonly SATURATION_DISTINCT_REQUESTS="${SATURATION_DISTINCT_REQUESTS:-1}"
 readonly DISTINCT_SELECTOR_PREFIX="fieldSelector=metadata.name%21%3Dsaturation-caller-"
 readonly CALIBRATION_CALLER_INDEX=0
+readonly CALIBRATION_LABEL="calibration"
 readonly WARMUP_ARGS="get namespaces -o name"
 # How one CLI invocation ended, as a caller writes it down.
 readonly CLASS_OK="ok"
@@ -459,11 +464,10 @@ read_path() {
   echo "$path"
 }
 
-# calibrate LABEL LOG: each read once through the first cell's proxy, timed,
-# before any caller starts. A read that fails means the sweep's requests do
-# not work here; one still running after a cell's length means no caller
-# could finish one inside a cell. Either ends the run before a row is written.
-CALIBRATED=false
+# calibrate LABEL LOG: each read once through the running proxy, timed. A
+# read that fails means the sweep's requests do not work here; one still
+# running after a cell's length means no caller could finish one inside a
+# cell. Either ends the run before a row is written.
 CALIBRATION_JSON="[]"
 calibrate() {
   local label="$1" proxy_log="$2" name path start seconds rc bytes
@@ -490,7 +494,31 @@ calibrate() {
       --arg seconds "$seconds" --argjson bytes "$bytes" \
       '$acc + [{name: $name, path: $path, seconds: ($seconds | tonumber), bytes: $bytes}]')"
   done
-  CALIBRATED=true
+}
+
+# run_calibration CAP: the calibration reads against a proxy of their own,
+# started as a cell's is and stopped before the first cell. The reads fill
+# that proxy's heap, cache and counters and no cell's, so every cell's idle
+# memory and request counts are taken from the same state.
+run_calibration() {
+  local cap="$1"
+  local proxy_log="$RUN_STEM-$CALIBRATION_LABEL-proxy.log"
+  log "calibration: starting $PROXY_BINARY with --$PROXY_MAX_IN_FLIGHT_FLAG=$cap for one read of each kind (log $proxy_log)"
+  if [ "$LIMIT_MODE" = "$MODE_CGROUP" ]; then
+    CELL_CGROUP="$CGROUP_ROOT/$CGROUP_PREFIX-$$-$CALIBRATION_LABEL"
+    cgroup_create "$CELL_CGROUP"
+  fi
+  start_proxy "$cap" "$proxy_log"
+  wait_proxy_healthy "$proxy_log"
+  kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" "${WARMUP_READ[@]}" >/dev/null \
+    || die "calibration: the CLI cannot read through the proxy; see $proxy_log"
+  calibrate "$CALIBRATION_LABEL" "$proxy_log"
+  stop_process "$PROXY_PID"
+  PROXY_PID=""
+  if [ -n "$CELL_CGROUP" ]; then
+    cgroup_remove "$CELL_CGROUP"
+    CELL_CGROUP=""
+  fi
 }
 
 # caller_loop INDEX DEADLINE KILL_AT DIR: one caller, run in the background.
@@ -612,6 +640,8 @@ cleanup() {
     wait "$PROXY_PID" 2>/dev/null || true
   fi
   if [ -n "$CELL_CGROUP" ]; then cgroup_remove "$CELL_CGROUP"; fi
+  if [ -n "${RESULT_FILE:-}" ]; then rm -f "$RESULT_FILE$PARTIAL_SUFFIX"; fi
+  if [ -n "${TABLE_FILE:-}" ]; then rm -f "$TABLE_FILE$PARTIAL_SUFFIX"; fi
   if [ -n "$TMP_DIR" ]; then rm -rf "$TMP_DIR"; fi
   return 0
 }
@@ -657,7 +687,8 @@ run_cell() {
     || die "cell $label: the proxy's metrics carry no $PROXY_SLOTS_CAPACITY_METRIC series; the name in this script no longer matches the proxy's"
   [ "$capacity" -eq "$cap" ] \
     || die "cell $label: the proxy reports a capacity of $capacity slots after --$PROXY_MAX_IN_FLIGHT_FLAG=$cap; the flag did not take"
-  if [ "$CALIBRATED" = false ]; then calibrate "$label" "$proxy_log"; fi
+  # The cell's baseline, at the same point in every cell: a fresh proxy that
+  # has served the warm-up read and nothing else.
   idle_rss="$(proc_mem "$PROXY_PID" VmRSS)"
 
   started="$(now_seconds)"
@@ -745,7 +776,11 @@ run_cell() {
     outcome="$OUTCOME_OK"
   fi
   if [ -n "$CELL_STOP_REASON" ] && [ "$proxy_died" = false ]; then outcome="$outcome; callers stopped early: $CELL_STOP_REASON"; fi
-  if [ "$host_memory_cut" = true ] && [ -z "$HOST_MEMORY_CUT_CALLERS" ]; then HOST_MEMORY_CUT_CALLERS="$callers"; fi
+  # The smallest caller count that took the host under its floor, at any cap:
+  # the sweep skips that many callers or more from here on.
+  if [ "$host_memory_cut" = true ]; then
+    if [ -z "$HOST_MEMORY_CUT_CALLERS" ] || [ "$callers" -lt "$HOST_MEMORY_CUT_CALLERS" ]; then HOST_MEMORY_CUT_CALLERS="$callers"; fi
+  fi
 
   results_json="$(find "$CELL_DIR" -name 'caller-*.results' -exec cat {} + \
     | jq -R -s --arg ok "$CLASS_OK" --arg throttled "$CLASS_THROTTLED" --arg failed "$CLASS_FAILED" --arg cut_off "$CLASS_CUT_OFF" '
@@ -829,6 +864,15 @@ done
 for value in "${CALLER_LIST[@]}"; do
   [[ "$value" =~ $POSITIVE_INT_PATTERN ]] || die "caller count '$value' in '$CALLERS' is not a positive integer"
 done
+# From here on the lists are the arrays' contents, one space apart: the
+# environment may carry tabs or doubled, leading or trailing spaces, which
+# `read` drops and a later split on " " would not. The JSON arrays are built
+# now, from the arrays, so a list that cannot be recorded fails before the
+# sweep and not after it.
+CAPS="${CAP_LIST[*]}"
+CALLERS="${CALLER_LIST[*]}"
+CAPS_JSON="$(printf '%s\n' "${CAP_LIST[@]}" | jq -s -c .)"
+CALLERS_JSON="$(printf '%s\n' "${CALLER_LIST[@]}" | jq -s -c .)"
 for int_var in SATURATION_CELL_SECONDS SATURATION_GRACE_SECONDS SATURATION_MEMORY_LIMIT_BYTES SATURATION_HOST_MEMORY_FLOOR_BYTES \
   SATURATION_PROXY_PORT SATURATION_PROXY_METRICS_PORT; do
   [[ "${!int_var}" =~ $POSITIVE_INT_PATTERN ]] || die "$int_var=${!int_var} must be a positive integer"
@@ -864,6 +908,7 @@ STARTED_SECONDS="$(now_seconds)"
 RUN_STEM="$SATURATION_OUT_DIR/$RECORD_PREFIX-$PROFILE_NAME-$(date -u +%Y%m%dT%H%M%SZ)"
 RESULT_FILE="$RUN_STEM.json"
 TABLE_FILE="$RUN_STEM.md"
+ROWS_FALLBACK_FILE="$RUN_STEM-rows.json"
 PROXY_BIN="$SATURATION_BIN_DIR/$PROXY_BINARY"
 # NAME.<what>: kwok-cluster.sh down removes NAME.* and cluster names carry no dot.
 PROXY_TOKEN_FILE="$STATE_DIR/$NAME.$RECORD_PREFIX.token"
@@ -943,6 +988,7 @@ users:
 EOF
 
 # ─── 4. The sweep ────────────────────────────────────────────────────────────
+run_calibration "${CAP_LIST[0]}"
 for cap in "${CAP_LIST[@]}"; do
   for callers in "${CALLER_LIST[@]}"; do
     # What the callers themselves hold is the same at every cap: a caller
@@ -962,11 +1008,15 @@ ELAPSED_SECONDS=$(( $(now_seconds) - STARTED_SECONDS ))
 GIT_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
 HOST_NPROC="$(nproc 2>/dev/null || echo null)"
 HOST_MEM_TOTAL="$(meminfo_bytes "$MEMINFO_TOTAL_KEY")"
+# Written beside its final name and moved there only once jq has succeeded: a
+# redirect straight to the record would truncate it before jq ran, and a
+# failure here would leave an empty file where the sweep's data should be.
+# Should the record not build, the rows go out as they are.
 jq -n \
   --argjson schema_version "$SCHEMA_VERSION" --arg git_commit "$GIT_COMMIT" \
   --argjson profile "$(jq --arg name "$PROFILE_NAME" '{name: $name} + .' "$PROFILE_FILE")" \
   --arg cluster_name "$NAME" --argjson nproc "$HOST_NPROC" --argjson mem_total "${HOST_MEM_TOTAL:-null}" \
-  --arg sweep "$SWEEP" --arg caps "$CAPS" --arg callers "$CALLERS" \
+  --arg sweep "$SWEEP" --argjson caps "$CAPS_JSON" --argjson callers "$CALLERS_JSON" \
   --argjson cell_seconds "$SATURATION_CELL_SECONDS" --argjson grace_seconds "$SATURATION_GRACE_SECONDS" \
   --argjson expected_seconds "$EXPECTED_SECONDS" --argjson elapsed_seconds "$ELAPSED_SECONDS" \
   --arg limit_mode "$LIMIT_MODE" --arg limit_description "$LIMIT_DESCRIPTION" \
@@ -981,7 +1031,7 @@ jq -n \
     cluster: {name: $cluster_name},
     host: {nproc: $nproc, mem_total_bytes: $mem_total, mem_available_floor_bytes: $host_floor},
     sweep: {
-      name: $sweep, caps: ($caps | split(" ") | map(tonumber)), callers: ($callers | split(" ") | map(tonumber)),
+      name: $sweep, caps: $caps, callers: $callers,
       cell_seconds: $cell_seconds, grace_seconds: $grace_seconds,
       reads: $calibration, distinct_requests: ($distinct == 1),
       estimated_seconds: $expected_seconds, elapsed_seconds: $elapsed_seconds
@@ -993,8 +1043,14 @@ jq -n \
     rows: $rows,
     started_at: $started_at,
     finished_at: $finished_at
-  }' >"$RESULT_FILE"
+  }' >"$RESULT_FILE$PARTIAL_SUFFIX" || {
+  printf '%s\n' "$ROWS_JSON" >"$ROWS_FALLBACK_FILE"
+  die "the record could not be built; the sweep's rows are in $ROWS_FALLBACK_FILE"
+}
+mv "$RESULT_FILE$PARTIAL_SUFFIX" "$RESULT_FILE"
 
+# From the record on disk; if this fails the record stays, and the job
+# summary is only ever appended to.
 SUMMARY="$(jq -r --arg name "$NAME" --arg file "$RESULT_FILE" --argjson mib "$MIB" '
   def mib: if . == null then "n/a" else (((. / $mib * 10) | round) / 10 | tostring) end;
   def per_slot: if .skipped or .peak_slots_in_use == 0 or .proxy.peak_vm_rss_bytes == null or .proxy.idle_vm_rss_bytes == null
@@ -1019,6 +1075,7 @@ SUMMARY="$(jq -r --arg name "$NAME" --arg file "$RESULT_FILE" --argjson mib "$MI
   "Record: `\($file)`"
 ' "$RESULT_FILE")"
 echo "$SUMMARY"
-printf '%s\n' "$SUMMARY" >"$TABLE_FILE"
+printf '%s\n' "$SUMMARY" >"$TABLE_FILE$PARTIAL_SUFFIX"
+mv "$TABLE_FILE$PARTIAL_SUFFIX" "$TABLE_FILE"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then printf '%s\n' "$SUMMARY" >>"$GITHUB_STEP_SUMMARY"; fi
 log "wrote $RESULT_FILE and $TABLE_FILE after ${ELAPSED_SECONDS}s"

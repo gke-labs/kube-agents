@@ -142,9 +142,10 @@ times; `rest.Request.Stream` in client-go v0.37), and keeps the kubeconfig serve
 from memory of kubectl's source, not checked here: on the first run, a cell with shared-cap
 refusals and few or no failures after retries confirms it.
 
-Before the first cell the script makes each read once through the proxy and times it. If one
-fails, or is still running after a cell's length, the run stops there with the reason and writes
-no table: on a cluster that large no caller could finish a read inside a cell. The sweep is for a
+Before the first cell the script makes each read once and times it, through a proxy it starts
+for that alone and stops afterwards, so every cell's proxy has served only its own warm-up read
+when its callers start. If a read fails, or is still running after a cell's length, the run stops
+there with the reason and writes no table: on a cluster that large no caller could finish a read inside a cell. The sweep is for a
 `smoke`-sized cluster, and the workflow's `saturation` job always seeds one of its own.
 
 A read in flight when a cell ends has 15 more seconds to finish. Meanwhile the script reads the
@@ -157,7 +158,7 @@ tests/scale/kwok/saturation.sh scale smoke
 It prints the table, appends it to the job summary, and writes into `results/` a table
 (`saturation-<profile>-<UTC timestamp>.md`), a JSON file of the same stem (every row with its
 request counts by outcome, exit-code counts and one sample of an unclassified failure; the
-calibration timings) and one proxy log per cell.
+calibration timings) and one proxy log per cell and for the calibration.
 
 | Column                    | What it is                                                                                                                                                                                                                                                 |
 | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -213,14 +214,13 @@ What the sweep does not say:
   cap refuses.
 - Callers are local `kubectl` processes on the proxy's own machine and share its CPUs. Should
   they take the host's `MemAvailable` under `SATURATION_HOST_MEMORY_FLOOR_BYTES` anyway, the cell
-  stops its callers, records what the proxy showed until then, and the sweep skips every cell
-  with that many callers or more.
+  stops its callers, records what the proxy showed until then, and from there on the sweep skips
+  every cell with at least the smallest caller count that did so, at any cap.
 - A caller's read is one page, never a whole list, and every caller starts on the pods page at
   the same moment.
 - The response cache is in the binary's default configuration, which
   [`k8s-api-proxy/README.md`](../../../k8s-api-proxy/README.md) describes.
-- Each cell's counters include the warm-up read made before the callers start, and the first
-  cell's the three calibration reads.
+- Each cell's counters include the one warm-up read made before the callers start.
 - A runner is a shared machine. Compare rows within one run before comparing runs.
 
 ## Known limits
