@@ -1,4 +1,4 @@
-"""Tests for image_scan.py, and for the gates of the workflow that runs it.
+"""Tests for image_scan.py, for the gates of the workflow that runs it, and for the workflow that keeps its baseline.
 
     python3 -m unittest scripts.test_image_scan
 """
@@ -802,24 +802,31 @@ class KeepWorkflowTest(unittest.TestCase):
     def setUpClass(cls):
         import yaml
 
-        scan = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-        cls.scan_env = scan["env"]
-        cls.scan_restore = next(step for step in scan["jobs"]["scan"]["steps"] if step["name"] == "Restore the baseline")
+        cls.scan = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        cls.scan_env = cls.scan["env"]
+        cls.scan_restore = next(step for step in cls.scan["jobs"]["scan"]["steps"] if step["name"] == "Restore the baseline")
         cls.keep = yaml.safe_load(KEEP_WORKFLOW.read_text(encoding="utf-8"))
 
     def test_it_restores_the_entry_that_the_scan_saves_and_does_nothing_else(self):
         # One step: the job saves no entry and reads no file.
         (restore,) = self.keep["jobs"]["keep"]["steps"]
-        # Another path or another version of the action is another cache version: the restore then finds no entry.
+        # Another path is another cache version, and another version of the action can be one: the restore then finds no entry.
         self.assertEqual(restore["uses"], self.scan_restore["uses"])
         self.assertEqual(restore["with"]["path"], self.scan_restore["with"]["path"])
-        # Another prefix reads another entry, for example after a change of PUBLIC_OUTPUT.
+        # Another prefix reads another entry, for example after a change of PUBLIC_OUTPUT or of the key form of the scan.
+        self.assertEqual(self.scan_restore["with"]["restore-keys"], "${{ env.BASELINE_CACHE }}-${{ env.PUBLIC_OUTPUT }}-")
         self.assertEqual(self.keep["env"]["BASELINE_RESTORE_KEY"], f"{self.scan_env['BASELINE_CACHE']}-{self.scan_env['PUBLIC_OUTPUT']}-")
         self.assertEqual(restore["with"]["restore-keys"], "${{ env.BASELINE_RESTORE_KEY }}")
         # The key has the run of this workflow in it, so it is the key of no entry, and the newest entry under the prefix is restored.
         self.assertEqual(restore["with"]["key"], "${{ env.BASELINE_RESTORE_KEY }}${{ github.run_id }}-${{ github.run_attempt }}")
         # An entry that is gone is a miss, not a red job.
         self.assertNotIn("fail-on-cache-miss", restore["with"])
+
+    def test_it_starts_on_a_schedule_in_this_repository(self):
+        # A job that never starts is not red, and it keeps nothing. A wrong guard skips the job ...
+        self.assertEqual(self.keep["jobs"]["keep"]["if"], self.scan["jobs"]["scan"]["if"])
+        # ... and with no schedule, nothing starts it. PyYAML reads the key `on` as the boolean True.
+        self.assertIn("schedule", self.keep[True])
 
 
 if __name__ == "__main__":
