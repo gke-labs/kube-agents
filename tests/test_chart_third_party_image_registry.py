@@ -327,7 +327,9 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
         """A2A_NATS_HOP_IMAGES lists each hop as version=image, the image at its
         images.json pin, digest included, in the inventory's order."""
         hops = self._inventory_hops()
-        self.assertEqual([h["name"] for h in hops], ["nats-hop-2-12-15", "nats-hop-2-14-10"])
+        # 2.11.17 equals the bus pin today; the walk ignores a hop equal to the
+        # pin, and an install still on 2.10 needs it once the pin moves past it.
+        self.assertEqual([h["name"] for h in hops], ["nats-hop-2-11-17", "nats-hop-2-12-15", "nats-hop-2-14-10"])
         want = ",".join(f"{h['tag'].split('-')[0]}={h['repository']}:{h['tag']}" for h in hops)
         # The key absent while a2aBus.images is set is what `helm upgrade
         # --reuse-values` from a release before hopImages renders: the old
@@ -344,6 +346,7 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
         defaults, for a --reuse-values upgrade from before a2aBus."""
         third_mirror = "registry.example.invalid/mirror"
         want = (
+            f"2.11.17={third_mirror}/nats-hop-2-11-17:2.11.17-alpine,"
             f"2.12.15={third_mirror}/nats-hop-2-12-15:2.12.15-alpine,"
             f"2.14.10={third_mirror}/nats-hop-2-14-10:2.14.10-alpine"
         )
@@ -373,6 +376,23 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
             "--set-string", "a2aBus.hopImages[0].tag=2.12.15-alpine",
         ))
         self.assertEqual(env["A2A_NATS_HOP_IMAGES"], "2.12.15=registry.example.invalid/nats:2.12.15-alpine")
+
+    def test_a_values_list_of_three_hops_renders_three_pairs_in_order(self):
+        """2.10 -> 2.11 -> 2.12 -> 2.14 is three hops; each pair keeps its
+        list position, which is the walk's order."""
+        args = []
+        for i, version in enumerate(("2.11.17", "2.12.15", "2.14.10")):
+            args += [
+                "--set", f"a2aBus.hopImages[{i}].version={version}",
+                "--set", f"a2aBus.hopImages[{i}].name=nats-hop-{version.replace('.', '-')}",
+                "--set", f"a2aBus.hopImages[{i}].repository=registry.example.invalid/nats",
+                "--set-string", f"a2aBus.hopImages[{i}].tag={version}-alpine",
+            ]
+        env = self._operator_env(_render_chart(*args))
+        self.assertEqual(
+            env["A2A_NATS_HOP_IMAGES"].split(","),
+            [f"{v}=registry.example.invalid/nats:{v}-alpine" for v in ("2.11.17", "2.12.15", "2.14.10")],
+        )
 
     def test_extra_env_for_a_bus_image_is_appended_after_the_chart_entry(self):
         """operator.extraEnv wins by coming later in the container's env, the
