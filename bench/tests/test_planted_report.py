@@ -447,3 +447,57 @@ def test_the_retired_relayed_report_directive_is_unknown():
     rather than sent to the agent as an ordinary ask."""
     prompt = "[bench:reply-under-relayed-report]\nopening: Check node pool capacity on seeded-a."
     assert harness._unknown_directive(prompt) == "[bench:reply-under-relayed-report]"
+
+
+def test_the_retired_relayed_report_directive_names_its_retirement_and_reaches_no_agent(monkeypatch):
+    """The refusal says the directive was retired and where the case goes, not that the case is newer than
+    the grader, which would send its author looking for a harness change that will never land."""
+    monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)
+    monkeypatch.setattr(inject, "_request", lambda *a, **k: pytest.fail("sent to the door"))
+    got = harness.KubeAgentsHarness()._execute("[bench:reply-under-relayed-report]\nopening: Check node pools.")
+    assert got.errors and got.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "retired (#8000)" in got.errors[0] and DIRECTIVE in got.errors[0]
+    assert "newer than the grader" not in got.errors[0]
+    assert got.output == ""
+
+
+def test_a_refused_reply_is_unavailable_not_graded(monkeypatch):
+    """The door refused the reply's submission (not the agent's doing): infrastructure."""
+    refused = AgentResult(output="", trajectory=[], tokens={}, errors=["the door refused the submission"],
+                          metadata={"outcome": inject.OUTCOME_NOT_ACCEPTED})
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", lambda self, text, follow_up=None: refused)
+    t = harness._InjectPlantTransport(harness.KubeAgentsHarness(), "run-1", "case-1", "1")
+    with pytest.raises(planted_report.PlantUnavailable, match="refused the submission"):
+        t.reply("inject:c", "what was in the report?", "task-plant-1")
+
+
+def test_the_retired_directive_with_fields_glued_on_still_names_its_retirement():
+    got = harness.KubeAgentsHarness()._execute("[bench:reply-under-relayed-report]opening: Check node pools.")
+    assert got.errors and got.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "retired (#8000)" in got.errors[0]
+
+
+def test_an_unknown_directive_keeps_the_newer_than_the_grader_reason():
+    got = harness.KubeAgentsHarness()._execute("[bench:reply-under-some-future-thing]\nask: x")
+    assert got.errors and got.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "newer than the grader" in got.errors[0] and "retired" not in got.errors[0]
+
+
+# ── _with_context: the session record a fresh result would drop ──────────────
+
+
+def test_with_context_fills_a_result_that_carries_no_context_id():
+    # An infrastructure result is built fresh: without this the planted run's
+    # cleanup would lose the session the door had already reported.
+    got = harness._with_context(harness._infra_failure("the door went away"), "ctx-3")
+    assert got.metadata["context_id"] == "ctx-3"
+
+
+def test_with_context_keeps_the_context_id_a_result_already_carries():
+    res = _result("np-quartz-7 is at 92%.")
+    res.metadata["context_id"] = "ctx-own"
+    assert harness._with_context(res, "ctx-other").metadata["context_id"] == "ctx-own"
+
+
+def test_with_context_adds_nothing_when_no_context_id_is_known():
+    assert "context_id" not in harness._with_context(_result("x"), "").metadata
