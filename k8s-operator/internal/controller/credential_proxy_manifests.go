@@ -862,7 +862,8 @@ func buildCredentialProxyVolumeMounts(agent *agentv1alpha1.PlatformAgent) []core
 	_, tiersMount, _ := a2aTiersVolumeAndMount(agent)
 	mounts = append(mounts, tiersMount)
 	mounts = append(mounts, outboundCABrokerMounts(agent)...)
-	return append(mounts, buildVCSForgesVolumeMounts(agent)...)
+	mounts = append(mounts, buildVCSForgesVolumeMounts(agent)...)
+	return append(mounts, buildExternalMCPServersVolumeMounts(agent)...)
 }
 
 // buildCredentialProxyFederationEnv points the proxy's Google clients at a token
@@ -1085,6 +1086,7 @@ func buildCredentialProxyRuntimeVolumes(agent *agentv1alpha1.PlatformAgent) []co
 	// mode next the scope role reads it to bound its arguments.
 	volumes = append(volumes, scopeConfigVolume(agent), holdVolume(agent))
 	volumes = append(volumes, buildVCSForgesVolumes(agent)...)
+	volumes = append(volumes, buildExternalMCPServersVolumes(agent)...)
 	// The CA bundle of a proxy that re-signs HTTPS (spec.proxy.caBundleRef).
 	volumes = append(volumes, outboundCABrokerVolumes(agent)...)
 	// The token the broker presents to the audit-report store.
@@ -1209,9 +1211,9 @@ func validateExtraVolumeMounts(agent *agentv1alpha1.PlatformAgent, agentPlugins 
 	var reservedVolumes []string
 	var forgeVolumeSources []string
 	var forgeEnvRefs []string
-	var forgeSecrets []string
+	var brokerSecrets []string
 	if agent.Spec.Integration != nil {
-		forgeSecrets = agent.Spec.Integration.ForgeCredentialSecretNames()
+		brokerSecrets = agent.Spec.Integration.BrokerCredentialSecretNames()
 	}
 
 	if agent.Spec.Deployment != nil {
@@ -1248,7 +1250,7 @@ func validateExtraVolumeMounts(agent *agentv1alpha1.PlatformAgent, agentPlugins 
 					continue
 				}
 				if agent.Spec.Integration != nil {
-					for _, route := range agent.Spec.Integration.ForgeCredentialRoutes(vol) {
+					for _, route := range agent.Spec.Integration.BrokerCredentialRoutes(vol) {
 						forgeVolumeSources = append(forgeVolumeSources, fmt.Sprintf("%s[%d] (%s -> Secret %s)", volList.field, i, vol.Name, route.Secret))
 					}
 				}
@@ -1256,7 +1258,7 @@ func validateExtraVolumeMounts(agent *agentv1alpha1.PlatformAgent, agentPlugins 
 		}
 
 		for i, e := range agent.Spec.Deployment.Env {
-			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(forgeSecrets, e.ValueFrom.SecretKeyRef.Name) {
+			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(brokerSecrets, e.ValueFrom.SecretKeyRef.Name) {
 				forgeEnvRefs = append(forgeEnvRefs, fmt.Sprintf("spec.deployment.env[%d] (%s -> Secret %s)", i, e.Name, e.ValueFrom.SecretKeyRef.Name))
 			}
 		}
@@ -1269,12 +1271,12 @@ func validateExtraVolumeMounts(agent *agentv1alpha1.PlatformAgent, agentPlugins 
 		} {
 			for ci, c := range cList.containers {
 				for ei, e := range c.Env {
-					if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(forgeSecrets, e.ValueFrom.SecretKeyRef.Name) {
+					if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(brokerSecrets, e.ValueFrom.SecretKeyRef.Name) {
 						forgeEnvRefs = append(forgeEnvRefs, fmt.Sprintf("%s[%d].env[%d] (%s.%s -> Secret %s)", cList.field, ci, ei, c.Name, e.Name, e.ValueFrom.SecretKeyRef.Name))
 					}
 				}
 				for efi, ef := range c.EnvFrom {
-					if ef.SecretRef != nil && slices.Contains(forgeSecrets, ef.SecretRef.Name) {
+					if ef.SecretRef != nil && slices.Contains(brokerSecrets, ef.SecretRef.Name) {
 						forgeEnvRefs = append(forgeEnvRefs, fmt.Sprintf("%s[%d].envFrom[%d] (%s -> Secret %s)", cList.field, ci, efi, c.Name, ef.SecretRef.Name))
 					}
 				}
@@ -1287,7 +1289,7 @@ func validateExtraVolumeMounts(agent *agentv1alpha1.PlatformAgent, agentPlugins 
 			continue
 		}
 		for ei, e := range plugin.Spec.Env {
-			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(forgeSecrets, e.ValueFrom.SecretKeyRef.Name) {
+			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(brokerSecrets, e.ValueFrom.SecretKeyRef.Name) {
 				forgeEnvRefs = append(forgeEnvRefs, fmt.Sprintf("AgentPlugin %s spec.env[%d] (%s -> Secret %s)", plugin.Name, ei, e.Name, e.ValueFrom.SecretKeyRef.Name))
 			}
 		}
@@ -1319,17 +1321,17 @@ func validateExtraVolumeMounts(agent *agentv1alpha1.PlatformAgent, agentPlugins 
 	}
 	if len(forgeVolumeSources) > 0 {
 		messages = append(messages, fmt.Sprintf(
-			"Volume declarations reference forge credential Secrets owned by the credential proxy: %s. "+
-				"Forge credentialsRef Secrets are mounted into the credential proxy alone so "+
-				"forge credentials never reach the agent Pod. Remove those volume declarations from spec.deployment.",
+			"Volume declarations reference credential Secrets owned by the credential proxy: %s. "+
+				"The credentialsRef Secret of a forge or of an external MCP server is for the credential proxy alone. "+
+				"Remove those volume declarations from spec.deployment.",
 			strings.Join(forgeVolumeSources, ", "),
 		))
 	}
 	if len(forgeEnvRefs) > 0 {
 		messages = append(messages, fmt.Sprintf(
-			"Environment variable declarations reference forge credential Secrets owned by the credential proxy: %s. "+
-				"Forge credentialsRef Secrets are mounted into the credential proxy alone so "+
-				"forge credentials never reach the agent Pod. Remove those Secret references from spec.deployment or the offending AgentPlugin.",
+			"Environment variable declarations reference credential Secrets owned by the credential proxy: %s. "+
+				"The credentialsRef Secret of a forge or of an external MCP server is for the credential proxy alone. "+
+				"Remove those Secret references from spec.deployment or the offending AgentPlugin.",
 			strings.Join(forgeEnvRefs, ", "),
 		))
 	}
