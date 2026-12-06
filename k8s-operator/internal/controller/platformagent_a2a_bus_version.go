@@ -92,6 +92,7 @@ func parseA2ABusServerVersion(s string) (a2aBusServerVersion, bool) {
 // When the pin moves, its old digest is added here.
 var a2aBusEarlierPinDigests = map[string]string{
 	"sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927": "2.10.29", // nats:2.10.29-alpine
+	"sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00": "2.11.17", // nats:2.11.17-alpine
 }
 
 // a2aBusKnownDigestVersion is the version of a pinned image's digest: the
