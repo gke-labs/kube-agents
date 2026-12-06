@@ -312,6 +312,8 @@ SKILL_GROUPS: dict[str, list[str]] = {
     "AI and inference": [
         "gke-ai-troubleshooting-handle-disruption-gpu-tpu",
         "gke-ai-troubleshooting-jobset-interruption",
+        "gke-ai-troubleshooting-tpu-mxla-hang",
+        "gke-ai-troubleshooting-tpu-performance-degradation",
         "gke-ai-troubleshooting-tpu-vbar-oom",
         "gke-golden-path",
         "gke-inference",
