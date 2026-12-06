@@ -226,8 +226,8 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 		stay.version = a2aBusVersionState{
 			status: metav1.ConditionFalse,
 			reason: a2aBusVersionReasonHopStuck,
-			message: fmt.Sprintf("The A2A bus is stepping its NATS server to %s, one version at a time, and has been on %s without every server current on it for %s or more after its roll: %s. Check that the %s image pulled on every bus pod (a mirrored install needs every hop image), and that the bus has a quorum of running, current servers. The operator keeps the bus on %s, which upstream supports, and takes the next step by itself once they are.",
-				target, hop, a2aBusWalkStuckAfter, gate.Failed, hop, hop),
+			message: fmt.Sprintf("The A2A bus is stepping its NATS server to %s, one version at a time, and its step to %s hasn't had every server current for %s or more after its roll: %s. Check that the %s image pulled on every bus pod (a mirrored install needs every hop image), and that the bus has a quorum of running, current servers. The operator keeps the bus on that step, a version upstream supports, and takes the next by itself once they are; a pod that never pulled its image retries on its own once the image is there, and has to be deleted only if the image is changed instead.",
+				target, hop, a2aBusWalkStuckAfter, gate.Failed, hop),
 		}
 		return stay
 	}
