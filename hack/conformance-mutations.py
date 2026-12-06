@@ -1838,6 +1838,24 @@ Mutation(
         "for each fleet cluster that has client certificate issuance on",
     ),
     Mutation(
+        "C1-key-listed-relay-google-forwards-a-raw-semicolon",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if problem is None and KEY_LISTED_QUERY_REFUSED_SEPARATOR in parts.query:\n"
+         '            problem = (API_RELAY_BAD_QUERY, f"the {family} forwards no query with a raw `;`; percent-encode it")\n',
+         ""),
+        "test_C1_a_relay_with_a_query_key_list_forwards_no_raw_semicolon",
+        "drop the `;` refusal of the watcher and Pub/Sub relay as a duplicate of "
+        "its key check -- the relay then answers a raw `;` with no 400",
+    ),
+    Mutation(
+        "C1-key-listed-relay-kubernetes-forwards-a-raw-semicolon",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            or KEY_LISTED_QUERY_REFUSED_SEPARATOR in parts.query\n", ""),
+        "test_C1_a_relay_with_a_query_key_list_forwards_no_raw_semicolon",
+        "drop the `;` refusal of the watcher's Kubernetes route as a duplicate "
+        "of the query shape -- the route then answers a raw `;` with no 400",
+    ),
+    Mutation(
         "C1-gateway-metadata-dns-rule-widened-to-a-range",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent-egress-allowlist.yaml",
         ("        - port: 53\n          protocol: TCP\n      to:\n        - namespaceSelector:\n            matchLabels:\n              kubernetes.io/metadata.name: kube-system\n          podSelector:\n            matchLabels:\n              k8s-app: kube-dns\n        - namespaceSelector:\n            matchLabels:\n              kubernetes.io/metadata.name: kube-system\n          podSelector:\n            matchLabels:\n              k8s-app: node-local-dns\n        - ipBlock:\n            cidr: 169.254.20.10/32\n        - ipBlock:\n            cidr: 169.254.169.254/32\n        - ipBlock:\n            cidr: 10.96.0.10/32\n    - ports:\n        - port: 80\n",
