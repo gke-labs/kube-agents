@@ -111,6 +111,19 @@ type AgentProfileSpec struct {
 	// +optional
 	Delegates bool `json:"delegates,omitempty"`
 
+	// RepositoryReads lets this profile's read-tier tasks that name no
+	// cluster read the install's managed repositories. With it set, the
+	// dispatcher mints such a task a repository-read credential: no target,
+	// no permit, and the credential broker admits it to the version-control
+	// read verbs alone (identity, clone, issue list and view, pull request
+	// list and view, branch view). A task that names a cluster, carries a
+	// trigger or runs at another tier is minted as before. Such a task that is
+	// a person's own turn carries the requester on this credential but not
+	// interactive, which it can't carry beside the repository reads. Unset, a
+	// no-cluster task of this profile reaches no version-control verb.
+	// +optional
+	RepositoryReads bool `json:"repositoryReads,omitempty"`
+
 	// Lifecycle bounds one task's wall clock and how long the finished Job
 	// lingers.
 	// +required

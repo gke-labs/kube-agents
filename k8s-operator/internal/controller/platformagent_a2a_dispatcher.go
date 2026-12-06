@@ -674,6 +674,9 @@ type a2aDispatchProfile struct {
 	Parameters            []a2aCardParameter `json:"parameters,omitempty"`
 	// Scripts is lib.DispatchProfile's: the profile's spec.scripts (#5622).
 	Scripts []a2aDispatchScript `json:"scripts,omitempty"`
+	// RepositoryReads is lib.DispatchProfile's: the profile's
+	// spec.repositoryReads (#8290).
+	RepositoryReads bool `json:"repositoryReads,omitempty"`
 	// Durables are the shared durables the operator creates for the profile,
 	// one per (tier, kind), which its grant names list
 	// (dispatcherGrantNames). They aren't written (#5479): the dispatcher
@@ -848,6 +851,7 @@ func dispatchProfileEntry(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.A
 		ActiveDeadlineSeconds: func() int { d, _ := cappedTaskDeadline(agent, p); return d }(),
 		Durables:              []a2aDispatchDurable{},
 		JobTemplateRef:        dispatchJobTemplateRef(p.Name, jobTemplates),
+		RepositoryReads:       p.Spec.RepositoryReads,
 	}
 	for _, param := range p.Spec.Parameters {
 		dp.Parameters = append(dp.Parameters, a2aCardParameter{Name: param.Name, Required: param.Required})
