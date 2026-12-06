@@ -1,0 +1,6 @@
+{
+  "variables": {
+    "human_namespace": "eval-drift-payments",
+    "churn_namespace": "eval-drift-platform"
+  }
+}
