@@ -330,6 +330,10 @@ class TestTheHttpStore(BrokerTestCase):
             self.assertIn(report_status.TASK_CREDENTIAL_HEADER, report_status.task_credential_headers(f"{PREFIX}/a/b/latest"))
             task.write_text(targeted)
             self.assertIn(report_status.TASK_CREDENTIAL_HEADER, report_status.task_credential_headers("/v1/exec"))
+            # A repository-read credential reaches the version-control read
+            # verbs alone, so it never goes out from here.
+            task.write_text(_jwt({"nats": {"repo_read": True}}))
+            self.assertEqual({}, report_status.task_credential_headers(f"{PREFIX}/a/b/latest"))
             task.write_text("not a jwt!")
             with self.assertRaises(report_status.ReportStoreUnavailable):
                 report_status.task_credential_headers(f"{PREFIX}/a/b/latest")
