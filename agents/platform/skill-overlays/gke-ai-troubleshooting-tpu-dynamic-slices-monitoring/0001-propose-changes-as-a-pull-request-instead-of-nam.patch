@@ -10,14 +10,14 @@ diff --git a/SKILL.md b/SKILL.md
 +++ b/SKILL.md
 @@ -1,7 +1,7 @@
  ---
- name: gke-tpu-dynamic-slices-monitoring
+ name: gke-ai-troubleshooting-tpu-dynamic-slices-monitoring
  description: >-
 -  Monitors, troubleshoots, and manages GKE TPU Dynamic Slices custom resources. Use when checking TPU slice lifecycle states, troubleshooting slice provisioning failures, validating single-slice or multi-slice (JobSet) workload manifests, or safely patching stuck finalizers and disabling the slice controller. Don't use for generic GKE cluster node pool creation or standard non-TPU workload management (use gke-basics or gke-cluster-creation instead).
 +  Monitors, troubleshoots, and manages GKE TPU Dynamic Slices custom resources. Use when checking TPU slice lifecycle states, troubleshooting slice provisioning failures, validating single-slice or multi-slice (JobSet) workload manifests, or diagnosing stuck finalizers and the slice controller for the platform operator to clear. Don't use for generic GKE cluster node pool creation or standard non-TPU workload management (use gke-basics or gke-cluster-creation instead).
  metadata:
-   category: Containers
- ---
-@@ -9,7 +9,9 @@ metadata:
+   version: "1.0.2"
+   publisher: google
+@@ -11,7 +11,9 @@ metadata:
  # GKE TPU Dynamic Slices Monitoring & Management
  
  Monitors the status of TPU Slice custom resources, troubleshoots provisioning
@@ -26,9 +26,9 @@ diff --git a/SKILL.md b/SKILL.md
 +
 +> A change goes out as a pull request to the GitOps repository, never as a write from here: Kubernetes objects as YAML through `gke-manifest-generation`, cluster settings and other Google Cloud resources as Config Connector YAML through `gcp-config-connector`, opened with `submit-suggestion`. Each profile's config offers only the `gke` MCP server's read tools, and the broker refuses `kubectl` and `gcloud` writes.
  
- ## Prerequisites
+ ## Attribution
  
-@@ -140,14 +142,10 @@ If deploying a multi-slice JobSet, verify:
+@@ -120,14 +122,10 @@ If deploying a multi-slice JobSet, verify:
  If a slice is stuck in `DEACTIVATING` or deletion hangs indefinitely due to stuck finalizers:
  
  1. **Identify Cause**: Explain that finalizers on the slice resource (`metadata.finalizers`) are preventing Kubernetes from completing resource deletion.
@@ -45,7 +45,7 @@ diff --git a/SKILL.md b/SKILL.md
  
  --------------------------------------------------------------------------------
  
-@@ -163,26 +161,13 @@ If dynamic slicing needs to be disabled:
+@@ -143,26 +141,13 @@ If dynamic slicing needs to be disabled:
  
      Ensure all slices are deleted before disabling the controller.
  
