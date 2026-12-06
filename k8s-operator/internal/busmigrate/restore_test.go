@@ -26,7 +26,7 @@ func TestOneToThreeKeepsTheBus(t *testing.T) {
 	d0 := filepath.Join(base, "0")
 	streams := []string{"TASKS", "KV_cap"}
 
-	alone := startServer(t, "a2a-nats-0", d0, 0)
+	alone := startServer(t, "a2a-nats-0", d0)
 	seedBus(t, alone.ClientURL(), 1)
 	rendered := streamConfigs(t, alone.ClientURL(), streams...) // the operator's policy, in this test
 	nc, err := nats.Connect(alone.ClientURL())
@@ -45,9 +45,7 @@ func TestOneToThreeKeepsTheBus(t *testing.T) {
 	nc.Close()
 	shutdown(alone)
 
-	s0 := startServer(t, "a2a-nats-0", d0, 16251)
-	s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
-	s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
+	s0, s1, s2 := startCluster(t, base)
 	defer shutdown(s2, s1, s0)
 	nc, err = nats.Connect(s1.ClientURL())
 	if err != nil {
@@ -220,7 +218,7 @@ func withReplicas(cfg nats.StreamConfig, n int) nats.StreamConfig {
 // here a stream capturing another subject.
 func TestARestoredStreamOutsideItsPolicyIsDeleted(t *testing.T) {
 	ctx := context.Background()
-	s := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	s := startServer(t, "a2a-nats-0", t.TempDir())
 	defer shutdown(s)
 	nc, err := nats.Connect(s.ClientURL())
 	if err != nil {
@@ -265,7 +263,7 @@ func TestARestoredStreamOutsideItsPolicyIsDeleted(t *testing.T) {
 // stream and no held name, and the right snapshot restores straight after.
 func TestASnapshotConfigOutsideThePolicySendsNothing(t *testing.T) {
 	ctx := context.Background()
-	src := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	src := startServer(t, "a2a-nats-0", t.TempDir())
 	seedBus(t, src.ClientURL(), 1)
 	nc, err := nats.Connect(src.ClientURL())
 	if err != nil {
@@ -280,7 +278,7 @@ func TestASnapshotConfigOutsideThePolicySendsNothing(t *testing.T) {
 	shutdown(src)
 	policy := policyOf(meta.Config)
 
-	dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	dst := startServer(t, "a2a-nats-0", t.TempDir())
 	defer shutdown(dst)
 	nc, err = nats.Connect(dst.ClientURL())
 	if err != nil {

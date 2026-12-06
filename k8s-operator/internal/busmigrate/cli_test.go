@@ -18,7 +18,7 @@ import (
 // writes their digests to the termination log as the operator reads them:
 // each the digest of exactly the staged data.
 func TestTheSnapshotLegStagesWhatBusHashDigests(t *testing.T) {
-	s := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	s := startServer(t, "a2a-nats-0", t.TempDir())
 	defer shutdown(s)
 	seedBus(t, s.ClientURL(), 1)
 	dir := t.TempDir()
@@ -129,7 +129,7 @@ func readReport(t *testing.T, path string) Report {
 // and runs the restore leg into it.
 func restoreInto(t *testing.T, dir, streams string, run RunFile) (code int, report Report, url string, stderr string) {
 	t.Helper()
-	dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	dst := startServer(t, "a2a-nats-0", t.TempDir())
 	t.Cleanup(func() { shutdown(dst) })
 	log := filepath.Join(t.TempDir(), "restore-log")
 	var e bytes.Buffer
@@ -153,7 +153,7 @@ func streamExists(t *testing.T, url, name string) bool {
 // file: the streams come back with their messages, and the report carries
 // the warnings and no error.
 func TestTheRestoreLegRestoresWhatTheSnapshotLegStaged(t *testing.T) {
-	src := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	src := startServer(t, "a2a-nats-0", t.TempDir())
 	seedBus(t, src.ClientURL(), 1)
 	dir, digests, metas := stageAndHash(t, src.ClientURL(), "TASKS,KV_cap")
 	shutdown(src)
@@ -187,7 +187,7 @@ func TestTheRestoreLegRestoresWhatTheSnapshotLegStaged(t *testing.T) {
 	// Going forward, RestoreVerifiedCounting appends the missing rendered
 	// subject before restoring the stream, so restoreAllDirected reports no
 	// MissingSubjects warning and the restored stream carries the subject.
-	fwdDst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	fwdDst := startServer(t, "a2a-nats-0", t.TempDir())
 	defer shutdown(fwdDst)
 	fwdNC, err := nats.Connect(fwdDst.ClientURL())
 	if err != nil {
@@ -214,7 +214,7 @@ func TestTheRestoreLegRestoresWhatTheSnapshotLegStaged(t *testing.T) {
 // Metadata changed on the staging volume after the hashing pod read it is
 // refused before anything is sent, even when its config would pass.
 func TestTheRestoreLegRefusesMetadataChangedAfterHashing(t *testing.T) {
-	src := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	src := startServer(t, "a2a-nats-0", t.TempDir())
 	seedBus(t, src.ClientURL(), 1)
 	dir, digests, metas := stageAndHash(t, src.ClientURL(), "TASKS")
 	shutdown(src)
@@ -236,7 +236,7 @@ func TestTheRestoreLegRefusesMetadataChangedAfterHashing(t *testing.T) {
 // A staged config outside the operator's policy (here the policy renders a
 // narrower subject list than the stream had) is refused with nothing sent.
 func TestTheRestoreLegRefusesAConfigOutsideThePolicy(t *testing.T) {
-	src := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	src := startServer(t, "a2a-nats-0", t.TempDir())
 	seedBus(t, src.ClientURL(), 1)
 	dir, digests, metas := stageAndHash(t, src.ClientURL(), "TASKS")
 	shutdown(src)
@@ -287,12 +287,12 @@ func TestTheRestoreReportFitsATerminationMessage(t *testing.T) {
 // whose finish timed out after the server built the stream) takes them as
 // done, rather than retrying a name that is in use until it fails.
 func TestTheRestoreLegTakesAStreamItAlreadyRestoredAsDone(t *testing.T) {
-	src := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	src := startServer(t, "a2a-nats-0", t.TempDir())
 	seedBus(t, src.ClientURL(), 1)
 	dir, digests, metas := stageAndHash(t, src.ClientURL(), "TASKS")
 	shutdown(src)
 	run := RunFile{Digests: digests, Policies: []StreamPolicy{policyOf(metas["TASKS"].Config)}}
-	dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	dst := startServer(t, "a2a-nats-0", t.TempDir())
 	defer shutdown(dst)
 	for i := 1; i <= 2; i++ {
 		start := time.Now()
@@ -313,7 +313,7 @@ func TestTheRestoreLegTakesAStreamItAlreadyRestoredAsDone(t *testing.T) {
 // a stream already gone counts as cleared, so a second clear (a retry)
 // succeeds.
 func TestTheClearLegDeletesTheStreamsAndCanRunAgain(t *testing.T) {
-	s := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	s := startServer(t, "a2a-nats-0", t.TempDir())
 	defer shutdown(s)
 	seedBus(t, s.ClientURL(), 1)
 	for i := 1; i <= 2; i++ {

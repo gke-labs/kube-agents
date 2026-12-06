@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +19,7 @@ func TestTheDirectionDecidesTheRestoreNotTheServerCount(t *testing.T) {
 	ctx := context.Background()
 	open := func(t *testing.T) *nats.Conn {
 		t.Helper()
-		dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+		dst := startServer(t, "a2a-nats-0", t.TempDir())
 		t.Cleanup(func() { shutdown(dst) })
 		nc, err := nats.Connect(dst.ClientURL())
 		if err != nil {
@@ -87,9 +86,7 @@ func TestAThreeReplicaSnapshotRestoresIntoThreeServersBothWays(t *testing.T) {
 	ctx := context.Background()
 	for _, forward := range []bool{true, false} {
 		base := t.TempDir()
-		s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)
-		s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
-		s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
+		s0, s1, s2 := startCluster(t, base)
 		nc, err := nats.Connect(s1.ClientURL())
 		if err != nil {
 			t.Fatal(err)
@@ -143,9 +140,7 @@ func TestAThreeReplicaSnapshotRestoresIntoThreeServersBothWays(t *testing.T) {
 func TestTheWayBackIntoThreeServersWaitsForItsConsumers(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()
-	s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)
-	s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
-	s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
+	s0, s1, s2 := startCluster(t, base)
 	defer shutdown(s2, s1, s0)
 	nc, err := nats.Connect(s1.ClientURL())
 	if err != nil {

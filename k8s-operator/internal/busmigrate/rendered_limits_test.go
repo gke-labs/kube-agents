@@ -17,7 +17,7 @@ import (
 // snapshotTasks seeds a one-server bus and snapshots TASKS from it.
 func snapshotTasks(t *testing.T) (*Metadata, []byte) {
 	t.Helper()
-	src := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	src := startServer(t, "a2a-nats-0", t.TempDir())
 	defer shutdown(src)
 	seedBus(t, src.ClientURL(), 1)
 	nc, err := nats.Connect(src.ClientURL())
@@ -37,7 +37,7 @@ func snapshotTasks(t *testing.T) (*Metadata, []byte) {
 // RESTORE requests sent, and returns the error and the server's connection.
 func restoreTasksUnder(t *testing.T, meta *Metadata, data []byte, policy StreamPolicy) (error, int, *nats.Conn) {
 	t.Helper()
-	dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	dst := startServer(t, "a2a-nats-0", t.TempDir())
 	t.Cleanup(func() { shutdown(dst) })
 	nc, err := nats.Connect(dst.ClientURL())
 	if err != nil {
@@ -189,7 +189,7 @@ func TestTheWayBackRestoresAStreamThatDoesNotFitTheRender(t *testing.T) {
 	meta, data := snapshotTasks(t)
 	policy := policyOf(meta.Config)
 	policy.MaxBytes = int64(meta.State.Bytes) - 1
-	dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	dst := startServer(t, "a2a-nats-0", t.TempDir())
 	defer shutdown(dst)
 	nc, err := nats.Connect(dst.ClientURL())
 	if err != nil {
@@ -253,7 +253,7 @@ func TestTheRestorePodPicksItsRestoreByLeg(t *testing.T) {
 	policy := policyOf(meta.Config)
 	policy.MaxBytes = int64(meta.State.Bytes) - 1
 	dir, run := stageTasks(t, meta, data, policy)
-	dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	dst := startServer(t, "a2a-nats-0", t.TempDir())
 	defer shutdown(dst)
 	nc, err := nats.Connect(dst.ClientURL())
 	if err != nil {
@@ -291,7 +291,7 @@ func TestTheRestorePodPicksItsRestoreByLeg(t *testing.T) {
 func TestARestoreFreesANameHeldByAnUnfinishedRestore(t *testing.T) {
 	meta, data := snapshotTasks(t)
 	dir, run := stageTasks(t, meta, data, policyOf(meta.Config))
-	dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	dst := startServer(t, "a2a-nats-0", t.TempDir())
 	defer shutdown(dst)
 	nc, err := nats.Connect(dst.ClientURL())
 	if err != nil {
@@ -339,9 +339,7 @@ func TestARestoreRunAgainKeepsAStreamItAlreadyRaised(t *testing.T) {
 	meta, data := snapshotTasks(t)
 	dir, run := stageTasks(t, meta, data, policyOf(meta.Config))
 	base := t.TempDir()
-	s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)
-	s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
-	s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
+	s0, s1, s2 := startCluster(t, base)
 	defer shutdown(s2, s1, s0)
 	nc, err := nats.Connect(s1.ClientURL())
 	if err != nil {
@@ -398,9 +396,7 @@ func TestARestoreThatDoesNotSettleFails(t *testing.T) {
 	meta, data := snapshotTasks(t)
 	dir, run := stageTasks(t, meta, data, policyOf(meta.Config))
 	base := t.TempDir()
-	s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)
-	s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
-	s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
+	s0, s1, s2 := startCluster(t, base)
 	defer shutdown(s2, s1, s0)
 	nc, err := nats.Connect(s1.ClientURL())
 	if err != nil {
@@ -431,9 +427,7 @@ func TestARestoreWaitsForItsConsumersAssignmentsBeforeTheRaise(t *testing.T) {
 	meta, data := snapshotTasks(t)
 	dir, run := stageTasks(t, meta, data, policyOf(meta.Config))
 	base := t.TempDir()
-	s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)
-	s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
-	s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
+	s0, s1, s2 := startCluster(t, base)
 	defer shutdown(s2, s1, s0)
 	nc, err := nats.Connect(s1.ClientURL())
 	if err != nil {
@@ -501,9 +495,7 @@ func TestARestoreWhoseConsumersAreNeverAssignedFails(t *testing.T) {
 	meta, data := snapshotTasks(t)
 	dir, run := stageTasks(t, meta, data, policyOf(meta.Config))
 	base := t.TempDir()
-	s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)
-	s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
-	s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
+	s0, s1, s2 := startCluster(t, base)
 	defer shutdown(s2, s1, s0)
 	nc, err := nats.Connect(s1.ClientURL())
 	if err != nil {
