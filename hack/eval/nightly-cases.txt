@@ -1350,6 +1350,11 @@
 # when no BigQuery billing export is configured. deployer: noop, no fixture.
 ./tasks/cost-cloud-billing-sku-vm-comparison/task.yaml
 
+# Probe for resource-based CUD machine-family lock (#3301, #2900, #8240):
+# migrating N2 pools to C3 while a 3-year N2 resource-based CUD is active
+# strands the commitment and increases net spend. deployer: noop.
+./tasks/cost-committed-use-discount-machine-family-lock/task.yaml
+
 # #6492: the waste audit reads the CPU peak in buckets of one minute. Over
 # seeded-cpu-cycle (role cpu-burst-and-flat): cpu-burst uses its whole CPU
 # request for 45 seconds in each 10 minutes, which is under the bar of the
