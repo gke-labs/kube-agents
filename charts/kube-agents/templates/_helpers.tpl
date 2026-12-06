@@ -209,6 +209,10 @@ with values.yaml and images.json; hack/check-image-inventory.sh holds this copy 
 images.json through a render without a2aBus.
 */}}
 {{- define "kube-agents.a2aBusHopImageDefaults" -}}
+- version: "2.11.17"
+  name: nats-hop-2-11-17
+  repository: docker.io/library/nats
+  tag: "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
 - version: "2.12.15"
   name: nats-hop-2-12-15
   repository: docker.io/library/nats
