@@ -230,3 +230,33 @@ func (r *PlatformAgentReconciler) warnA2ABusVersion(agent *agentv1alpha1.Platfor
 	}
 	r.recordEvent(agent, corev1.EventTypeWarning, s.reason, s.message)
 }
+
+// a2aBusWalking reports whether the bus is stepping toward the operator's
+// version: the record readable and below it, and the operator's image not
+// one someone pinned.
+func a2aBusWalking(agent *agentv1alpha1.PlatformAgent) bool {
+	want := a2aNATSImage()
+	pinned, wantV, _ := a2aBusPinned(want)
+	if pinned {
+		return false
+	}
+	rec, err := a2aBusVersionRecordOf(agent)
+	return err == nil && rec != nil && rec.Version.Less(wantV)
+}
+
+// noteBusMigrationWaitsForWalk says, once per recorded hop, that a
+// busReplicas change waits for the version walk.
+func (r *PlatformAgentReconciler) noteBusMigrationWaitsForWalk(agent *agentv1alpha1.PlatformAgent, want, running int) {
+	rec, _ := a2aBusVersionRecordOf(agent)
+	target, _ := a2aBusImageVersion(a2aNATSImage())
+	key := fmt.Sprintf("%s/%s", agent.UID, rec.Version)
+	if _, seen := r.busWalkMigrationNoted.LoadOrStore(key, true); seen {
+		return
+	}
+	r.recordEvent(agent, corev1.EventTypeNormal, reasonA2ABusMigrationWaitsForWalk,
+		fmt.Sprintf("spec.harness.tuning.busReplicas asks for %d NATS servers and the bus runs %d; the migration starts once the bus has stepped its NATS server from %s to %s", want, running, rec.Version, target))
+}
+
+// reasonA2ABusMigrationWaitsForWalk is the Event a busReplicas change gets
+// while the version walk is under way.
+const reasonA2ABusMigrationWaitsForWalk = "A2ABusMigrationWaitsForVersionWalk"

@@ -284,7 +284,7 @@ operator as `A2A_NATS_HOP_IMAGES`, comma-separated `version=image` pairs, each
 image rendered like the four above but under the mirror as
 `<prefix>/<name>:<tag>`, the copy `make mirror-images` writes. An unset or empty
 list takes the chart's pins (`kube-agents.a2aBusHopImageDefaults`), which
-`make images-check` holds to `images.json`. Nothing reads the variable yet.
+`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin (#8031).
 
 ### LiteLLM gateway
 

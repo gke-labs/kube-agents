@@ -53,6 +53,34 @@ the record. The guard sees the bus only through its record and its StatefulSet: 
 a retained volume after both are deleted isn't protected. A later operator that steps the bus
 through several versions keeps the same record. Removing the annotation clears the guard.
 
+**Amended 12/06 (#8031):** the operator walks the bus to the NATS server version it pins one
+minor line at a time, since upstream supports upgrading a cluster that way and an install can
+take several operator releases at once. The hops are listed in `A2A_NATS_HOP_IMAGES` (the chart
+renders it from `a2aBus.hopImages`, with the registry prefix), or in the operator's compiled
+copy when that is unset or unreadable: 2.11.17, 2.12.15 and 2.14.10. From the version in the
+record (or the StatefulSet's, with no record), the operator renders each listed hop above it
+and below its pin in turn, then the pin itself; a hop at the pin's version is skipped. Each hop
+is a rolling restart, recorded before it starts as the guard records any newer version. The
+next is rendered only once the bus is current on the last: the StatefulSet settled, no
+provision Job running, every server's `/varz` reporting the hop, the meta group led by an
+agreed leader that lists every server as current, and every stream's replicas current by its
+own leader's report. A one-server bus needs its server at the hop and `BusStreamsPresent`. It
+has to hold for 4 reads at least 15 seconds apart, and the reconcile requeues every 15 seconds
+while walking. The gate reads servers only, never a client operation: an ephemeral consumer
+create can hang with a server down before 2.14.8 (#7104), which says nothing about the hop.
+That is also why the pin can't go below 2.14.8; a test holds it there.
+
+The walk doesn't step during a bus migration, and no migration starts while it is under way
+(a Normal event says so). A hop whose roll finished 15 minutes ago and that still hasn't passed
+is reported stuck (`A2ABusServerVersion` False, `HopStuck`, with `Degraded` and a Warning
+event), and the bus stays on it: every hop is a version upstream supports, so the operator never
+rolls back, and takes the next step itself once the hop passes. An image set in
+`A2A_NATS_IMAGE` at a version other than the pin's (a mirror of the pin isn't one) is pinned:
+not walked, still guarded, reported as `Pinned`, or `BelowSupportedFloor` under 2.11. The walk's
+progress is in the operator's memory; after a restart it resumes on the recorded hop and counts
+its reads afresh. An operator rolled back mid-walk to 0.51.0 or later keeps the newer server
+through the guard; the rollback floor is 0.51.0.
+
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
 server logs show the meta group's raft votes, terms and peer updates. It is never a CR field

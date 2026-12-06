@@ -558,6 +558,9 @@ type PlatformAgentReconciler struct {
 	// busWalkProgress is the bus version walk's memory per PlatformAgent UID
 	// (*a2aBusWalkProgress): the hop it is on and its passing reads.
 	busWalkProgress sync.Map
+	// busWalkMigrationNoted records, per CR and recorded hop, that the Event
+	// saying a busReplicas change waits for the walk has gone.
+	busWalkMigrationNoted sync.Map
 	// heldBusMigrationWarned records, per CR, the run and phase of an
 	// unknown-leg run whose hold Warning this process has sent, so the
 	// Warning goes once per run and phase rather than once per pass. Kept

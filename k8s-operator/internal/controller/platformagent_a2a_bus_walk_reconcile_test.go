@@ -8,6 +8,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -285,5 +287,39 @@ func TestAnOperatorRestartMidHopResumesAtTheRecordedHop(t *testing.T) {
 	}
 	if g := rig.reconcile(); g.image != defaultA2ANATSImage {
 		t.Fatalf("fourth read after the restart: %s, want the pin", g.image)
+	}
+}
+
+// No bus migration starts while the walk is under way; it starts once the
+// bus is on the operator's version.
+func TestABusMigrationWaitsForTheWalk(t *testing.T) {
+	t.Setenv(operatorImageEnvVar, "registry.example/operator:v1")
+	t.Setenv(a2aNATSImageEnvVar, "")
+	m := newMigrationRig(t, busMigrationShrink, busMigrationPinning, 3, time.Now().Add(time.Hour))
+	setBusProvisionedCondition(m.agent, true, "provision-job", metav1.Now())
+	recorder := record.NewFakeRecorder(16)
+	m.r.Recorder = recorder
+	m.agent.Status.BusMigration = nil
+	m.agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.11.17")}
+	if err := m.r.resolveA2ABusReplicas(context.Background(), m.agent); err != nil {
+		t.Fatal(err)
+	}
+	if run := m.agent.Status.BusMigration; run != nil {
+		t.Fatalf("a migration started during the version walk: %+v", run)
+	}
+	select {
+	case e := <-recorder.Events:
+		if !strings.Contains(e, "NATS server") || !strings.Contains(e, "2.14.10") {
+			t.Errorf("event %q, want one naming the walk to 2.14.10", e)
+		}
+	default:
+		t.Error("no Event for the waiting migration")
+	}
+	m.agent.Annotations[a2aBusVersionAnnotation] = recJSON("2.14.10")
+	if err := m.r.resolveA2ABusReplicas(context.Background(), m.agent); err != nil {
+		t.Fatal(err)
+	}
+	if m.agent.Status.BusMigration == nil {
+		t.Error("no migration started once the bus was on 2.14.10")
 	}
 }
