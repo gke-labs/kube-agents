@@ -355,7 +355,7 @@
       "name": "node",
       "origin": "build-time",
       "repository": "docker.io/library/node",
-      "tag": "24-slim",
+      "tag": "26-slim",
       "buildArg": "NODE_IMAGE",
       "pulledBy": "a2a/Dockerfile.console page build stage.",
       "description": "Node toolchain for the stage that builds the console page. No published image runs on it."

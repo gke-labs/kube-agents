@@ -264,7 +264,8 @@ verifier's permit runs the task without them (#5624, Track 7). So does a block w
 verifier allows it on everything else, without `runClaimsChecked` (#7733), rather than refuse
 every claimed run on an install that skipped or rolled back past the release that forwards them.
 A block naming some claims that differ from the grant's is still refused, and so is a block naming none against a grant binding a scheduled run, since that claim restricts rather than grants. The gateway is the one writer, and
-only once `A2A_MINT_RUN_CLAIMS=true` arms it (off in code, and nothing renders it yet): on a
+only once `A2A_MINT_RUN_CLAIMS=true` arms it (off by default; the operator renders it only for
+`spec.harness.tuning.runClaims: true`, and only while the gateway and broker images pass its version guard): on a
 profile task a verified human's turn starts, through a chat backend or the eval-only inject door,
 it writes `requester` (the turn's backend and the sender's membership pseudonym: the id normalized
 per backend, lowercased on Google Chat and Teams, then install-salted, the key tier membership and
@@ -989,8 +990,9 @@ mode never switches on for a session task. That variable is withheld from every 
 Every task removes any file already there before it starts, and the worker removes the task's file
 when the task ends, however it ends. A warm or restarted worker removes a file left there before
 it waits. A task without the part runs with no file, and its harness isn't told the variable, so
-it runs exactly as before. Today's broker client doesn't send a credential with no target outside
-the audit-report routes, so it sends none of these yet; the route that reads one will make it.
+it runs exactly as before. Today's broker client sends a credential with no target only on the
+audit-report routes, or on the version-control read verbs when it claims `repo_read`. So it sends
+none of these yet; the route that reads one will make it.
 
 - The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
   ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that

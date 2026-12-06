@@ -1474,6 +1474,15 @@ platformAgent:
       # sessionIdleMinutes. A value above sessionIdleMinutes has no effect
       # beyond it.
       # dmSessionIdleMinutes: 5
+      # runClaims turns on the gateway's run claims and session turn
+      # credentials (spec.harness.tuning.runClaims; default off). The operator
+      # renders it only when the gateway and broker images are the ones it
+      # derives from its own image (OPERATOR_IMAGE, which must match the image
+      # the operator runs), or the PlatformAgent carries the
+      # kubeagents.x-k8s.io/run-claims-images-verified annotation naming them;
+      # the RunClaims condition says which. Set it after an upgrade has
+      # finished rolling out, and use pinned image tags.
+      # runClaims: true
       # sessionResources are the session pods' CPU and memory requests and
       # limits; only cpu and memory are read. Each key you set to a positive
       # value replaces its default (requests 150m / 320Mi, limits 2 / 2Gi) and
