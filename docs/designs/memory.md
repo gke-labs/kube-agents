@@ -546,6 +546,12 @@ Each frontmatter field serves a specific operational purpose:
 | `status` and `supersedes`        | Tracks whether a rule is `proposed`, `active`, `rejected`, `superseded`, or `retired` so obsolete or rejected rules never block valid upgrades.                                       |
 | `scope` and `guard` (`expect`)   | Targets files (`paths`), Kubernetes objects (`Kind/namespace/name`), and clusters (`clusters`), and evaluates deterministic pre-push YAML/HCL assertions (`op`, `value`, `severity`). |
 | `evidence` (`pull_request`, ...) | Links the record to the exact pull requests, incident issues, and commits so the agent can cite verifiable provenance.                                                                |
+| `sources` (`type`, `ref`)        | Lists where a record came from. Each entry is a `pr` or `issue` (`owner/repo#N`) or an `incident` (`project/location/cluster/namespace@id`). Every entry must parse.                  |
+| `role: project`                  | Marks a project record. It must carry at least one source, and it stays out of the shared bank, the shared query subject, and the blueprint digest.                                   |
+
+A record's `sources` are checked wherever present, and `decision_memory.py validate --project` holds every record to having them. The refusals are `no-source`, `unknown-source-type`, and `unparseable-ref`. The Go and Python checkers share the cases in [`a2a/memory/testdata/record_sources.json`](../../a2a/memory/testdata/record_sources.json).
+
+A project record is tagged `project:<repo>` instead of `scope:shared`, and each source adds a `source:<type>` tag; a ref never becomes a tag. The Curator never retains a project record in `kube-agents-decisions` or returns one from a shared recall. The shared query subject refuses `project:*` and `role:project` tags. An outcome can't target, match, or supersede a project record, and project records never seed a recurrence. Indexing a repository as managed or context never downgrades a record that its file marks `project`, and a sync deletes any earlier shared copy of a project record.
 
 #### 1. How the agent learns across three core operational scenarios
 

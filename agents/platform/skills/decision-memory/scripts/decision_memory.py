@@ -336,7 +336,16 @@ class Record:
         return f"{DOC_PREFIX}{repo_id}:{key}" if repo_id else f"{DOC_PREFIX}{key}"
 
     def tags(self) -> List[str]:
-        tags = [SHARED_TAG, f"kind:{self.type}", f"status:{self.status}"]
+        # A project record is tagged with its repo instead of the shared
+        # scope; each source adds its type, never its ref (Record.Tags in Go).
+        scope_tag = SHARED_TAG
+        if self.role == ROLE_PROJECT:
+            scope_tag = "project:" + str(self.meta.get("repo") or "").strip()
+        tags = [scope_tag, f"kind:{self.type}", f"status:{self.status}"]
+        raw_sources = self.meta.get("sources")
+        if isinstance(raw_sources, list):
+            tags += [f"source:{str(src.get('type') or '').strip()}" for src in raw_sources
+                     if isinstance(src, dict) and str(src.get("type") or "").strip()]
         if self.id:
             tags.append(f"id:{self.id}")
         s = self.scope
@@ -696,7 +705,53 @@ def render_record(meta: Dict[str, Any], body: str) -> str:
     return "---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True) + "---\n\n" + body.strip() + "\n"
 
 
-def validate_record(rec: Record) -> List[str]:
+# A record's sources: the items its claim rests on, a closed set of types, each
+# ref held to its type's grammar. Mirrors a2a/memory/types.go (SourceRefusal);
+# testdata/record_sources.json holds both to the same cases.
+SOURCE_TYPES = ("pr", "issue", "incident")
+SOURCE_REFUSAL_NONE = "no-source"
+SOURCE_REFUSAL_UNKNOWN_TYPE = "unknown-source-type"
+SOURCE_REFUSAL_BAD_REF = "unparseable-ref"
+_SOURCE_FORGE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*#[1-9][0-9]*")
+_SOURCE_INCIDENT_REF = re.compile(
+    r"[a-z][a-z0-9-]{4,28}[a-z0-9]/[a-z0-9-]{1,63}/[a-z]([a-z0-9-]{0,38}[a-z0-9])?/"
+    r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?@[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}"
+)
+ROLE_PROJECT = "project"
+
+
+def source_refusal(src: Any) -> str:
+    """Why one source can't be checked, or "" when it parses."""
+    if not isinstance(src, dict):
+        return SOURCE_REFUSAL_UNKNOWN_TYPE
+    stype = str(src.get("type") or "").strip()
+    ref = str(src.get("ref") or "").strip()
+    if stype in ("pr", "issue"):
+        return "" if _SOURCE_FORGE_REF.fullmatch(ref) else SOURCE_REFUSAL_BAD_REF
+    if stype == "incident":
+        return "" if _SOURCE_INCIDENT_REF.fullmatch(ref) else SOURCE_REFUSAL_BAD_REF
+    return SOURCE_REFUSAL_UNKNOWN_TYPE
+
+
+def sources_refusal(sources: Any) -> str:
+    """Why a record's sources can't stand, or "": none at all, or the first
+    that fails. Every source must pass."""
+    if sources is None or sources == []:
+        return SOURCE_REFUSAL_NONE
+    if not isinstance(sources, list):
+        return SOURCE_REFUSAL_UNKNOWN_TYPE
+    for src in sources:
+        why = source_refusal(src)
+        if why:
+            return why
+    return ""
+
+
+def validate_record(rec: Record, require_sources: bool = False) -> List[str]:
+    """A record's frontmatter problems. ``require_sources`` (validate
+    --project) holds every record to having sources, as a project record must;
+    a record that declares ``role: project`` is held to it anyway, and any
+    record's sources are checked wherever present."""
     if rec.meta.get("_parse_error"):
         return [str(rec.meta["_parse_error"])]
     errs = []
@@ -746,6 +801,12 @@ def validate_record(rec: Record) -> List[str]:
         errs.append("an active lesson needs evidence.pull_request — it is learned from a merged fix")
     if rec.status == "superseded" and not rec.meta.get("superseded_by"):
         errs.append("a superseded record must name superseded_by")
+    is_project = require_sources or str(rec.meta.get("role") or "").strip().lower() == ROLE_PROJECT
+    # An empty list on a non-project record is no sources, as in Go.
+    if is_project or rec.meta.get("sources") not in (None, []):
+        why = sources_refusal(rec.meta.get("sources"))
+        if why:
+            errs.append(f"sources: {why}")
     return errs
 
 
@@ -2006,7 +2067,7 @@ def cmd_validate(a) -> Dict[str, Any]:
     problems, ids = {}, {}
     records = load_records(repo)
     for rec in records:
-        errs = validate_record(rec)
+        errs = validate_record(rec, require_sources=bool(getattr(a, "project", False)))
         if rec.id in ids:
             errs.append(f"duplicate id, also in {ids[rec.id]}")
         ids[rec.id] = rec.path
@@ -2056,7 +2117,11 @@ def cmd_index(a) -> Dict[str, Any]:
     records.extend(load_external_doc_records(repo, extra_repos))
     if explicit_role == ROLE_CONTEXT:
         for rec in records:
-            rec.meta["role"] = ROLE_CONTEXT
+            if rec.role != ROLE_PROJECT:  # never downgraded, as in NormalizeRepoRecords
+                rec.meta["role"] = ROLE_CONTEXT
+    # A project record, from any repo, never enters the shared bank (the
+    # curator's RetainRecord skips it the same way).
+    records = [r for r in records if r.role != ROLE_PROJECT]
     wanted = {r.document_id(repo_id): r for r in records}
     existing = {d["id"]: d for d in hs.documents() if str(d.get("id", "")).startswith(f"{DOC_PREFIX}{repo_id}:")}
     upserted, unchanged, deleted = [], [], []
@@ -3767,7 +3832,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--llm-model", default=None, help="Model name for OKF synthesis (default: model-default)")
     ap.add_argument("--no-llm", action="store_true", help="Disable LLM synthesis and use deterministic extraction")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("validate")
+    p_validate = sub.add_parser("validate")
+    p_validate.add_argument("--project", action="store_true",
+                            help="hold every record to the project repository's rule: it must cite its sources")
     p = sub.add_parser("index")
     p.add_argument("--force", action="store_true")
     p.add_argument("--role", default=None, help="Repository role (managed or context)")
