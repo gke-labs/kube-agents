@@ -22,7 +22,10 @@ import (
 // instead): the executor's session keeps what it was shown, and a later
 // turn is as likely to be about the next report, or the alert the thread
 // hangs under, as about this one; the executor's own lookup may still serve
-// it, as before this relay (a2a/docs/hermes-bridge.md).
+// it, as before this relay (a2a/docs/hermes-bridge.md). A click on a button
+// is not such a turn: it names the message it was made on, so the turn it
+// opens in a thread is under the report posted as that message, or under
+// none the gateway kept, whatever the thread's newest is (relayedReport).
 // Process memory, as notifyUpdates is: bounded, and lost on a restart,
 // after which the executor's own lookup (the replyTo part, the
 // hermes-bridge's session-kv read) is what serves a reply.
@@ -44,7 +47,8 @@ const (
 )
 
 // pushedReports is the cache: per conversation, its last reports in order,
-// each with the root of the task it reported on.
+// each with the root of the task it reported on and the id of the message
+// it was posted as.
 type pushedReports struct {
 	mu             sync.Mutex
 	byConversation map[string][]pushedReport
@@ -58,13 +62,13 @@ type pushedReports struct {
 }
 
 type pushedReport struct {
-	root, text string
-	seq        uint64
+	root, message, text string
+	seq                 uint64
 }
 
-// put keeps text as a report posted into conversation on root's behalf,
-// cut to the cap, and forgets what the bounds no longer hold.
-func (p *pushedReports) put(conversation, root, text string) {
+// put keeps text as a report posted into conversation as message on root's
+// behalf, cut to the cap, and forgets what the bounds no longer hold.
+func (p *pushedReports) put(conversation, root, message, text string) {
 	if len(text) > lib.PushedReportTextCap {
 		// truncateRunes appends its one-rune mark, so the budget leaves room
 		// for it as well as the note.
@@ -77,7 +81,7 @@ func (p *pushedReports) put(conversation, root, text string) {
 	}
 	posts, known := p.byConversation[conversation]
 	p.seq++
-	posts = append(posts, pushedReport{root: root, text: text, seq: p.seq})
+	posts = append(posts, pushedReport{root: root, message: message, text: text, seq: p.seq})
 	p.bytes += len(text)
 	if len(posts) > pushedReportsPerConversation {
 		p.bytes -= len(posts[0].text)
@@ -114,9 +118,28 @@ func (p *pushedReports) latest(conversation string) (string, uint64, bool) {
 	return newest.text, newest.seq, true
 }
 
+// byMessage is the report kept for conversation that was posted as message
+// (the newest, when an edit put a later report on the same message), and
+// that report's number, for forgetThrough: what a click on a button of that
+// message is under. An empty message names none.
+func (p *pushedReports) byMessage(conversation, message string) (string, uint64, bool) {
+	if message == "" {
+		return "", 0, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	posts := p.byConversation[conversation]
+	for i := len(posts) - 1; i >= 0; i-- {
+		if posts[i].message == message {
+			return posts[i].text, posts[i].seq, true
+		}
+	}
+	return "", 0, false
+}
+
 // forgetThrough drops the reports kept for conversation up to and including
-// the one numbered seq: the ones a turn read (latest), once that turn is on
-// the bus. A report kept since the read has a higher number and stays for
+// the one numbered seq: the ones a turn read (latest, byMessage), once that
+// turn is on the bus. A report kept since the read has a higher number and stays for
 // the next turn, whether or not the cap evicted older reports in between.
 func (p *pushedReports) forgetThrough(conversation string, seq uint64) {
 	p.mu.Lock()
@@ -179,13 +202,29 @@ func (p *pushedReports) byRoot(conversation, root string) (string, bool) {
 // the thread's key, and the number returned is that report's, through
 // which the caller forgets the thread's reports once the turn is on the bus
 // (forgetThrough), so the turn after it is not under a report it was not
-// about while one kept during the publish stays. A turn naming no task
-// anywhere else (a console turn with no reply, a whole-space or DM key)
-// carries none; the number is 0 for every turn but a thread's.
-func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string) (lib.PushedReport, uint64, bool) {
+// about while one kept during the publish stays. A click in a chat thread
+// (click, with clicked the id of the message it was made on) is under the
+// report kept as that message and no other, so that the letter of its
+// reply ("apply Option B") is read against the report of the clicked
+// message. The number returned is
+// the clicked report's, so the forget once the click is on the bus drops
+// that report and the older ones, and a newer one stays. With no report
+// kept as that message (an alert's triage, which the route does not keep;
+// one forgotten, or lost to a restart) the click carries none, the thread's
+// kept reports stay for the next typed turn, and the executor's own lookup
+// reads the report stored for the thread: the alert's triage, in an alert's
+// thread. An incident option's click that finds a task running opens no
+// turn: it is refused (routeTurn). A turn naming no
+// task anywhere else (a console turn with no reply, a whole-space or DM
+// key) carries none; the number is 0 for every turn but a thread's.
+func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string, click bool, clicked string) (lib.PushedReport, uint64, bool) {
 	if replyTo == "" {
 		if !lib.ThreadKeyedConversation(rec.Key) {
 			return lib.PushedReport{}, 0, false
+		}
+		if click {
+			text, seq, ok := g.reports.byMessage(rec.Key, clicked)
+			return lib.PushedReport{Text: text}, seq, ok
 		}
 		text, seq, ok := g.reports.latest(rec.Key)
 		return lib.PushedReport{Text: text}, seq, ok
