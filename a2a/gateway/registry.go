@@ -1459,7 +1459,7 @@ func kvKey(sessionKey string) string {
 		return '_'
 	}, sessionKey)
 	sum := sha256.Sum256([]byte(sessionKey))
-	return "sessions." + sanitized + "-" + hex.EncodeToString(sum[:4])
+	return sessionKeyPrefix + sanitized + "-" + hex.EncodeToString(sum[:4])
 }
 
 // taskKey is one token by construction: taskIds are dot-free DNS-1123 labels

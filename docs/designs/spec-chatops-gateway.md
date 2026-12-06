@@ -556,9 +556,10 @@ reached the session's current incarnation, requesters and steerers of every turn
 sixteen and cleared with the requester copy at `A2A_ASK_TTL` - a cleared or overflowed set refuses
 rather than admits. That third check is load-bearing: one incarnation serves every turn while
 its pod is live (Session lifecycle, "Stream") and keeps what each turn told it, and an incarnation
-started cold reads the transcript primer (below, "Rehydrate"), which carries every earlier turn
-the stream still holds. So when the pod is started, the requesters and steer authors of every turn
-the primer replays join the set, and each later turn the live pod takes adds its own. The set
+started cold reads the transcript primer (below, "Rehydrate"), which carries the earlier turns
+the stream still holds, up to its cap. So when the pod is started, the requesters and steer authors of every turn
+the primer replays join the set, and the set's age is that of the oldest turn it replays (the opening
+turn, once turns are dropped to fit), and each later turn the live pod takes adds its own. The set
 grows for the pod's life; one that overflows or reaches `A2A_ASK_TTL` refuses delegation until
 the next cold start, which fails closed. A turn whose requester is no longer on
 record (cleared at `A2A_ASK_TTL`, with its text) is left out of the primer whole, so the pod never
@@ -803,9 +804,8 @@ request is the reserved `delegate` artifact on the session's own task; the gatew
 task history entry, which carries the turn's requester (backend and pseudonymized author id,
 in the KV only) and its pseudonymized attribution, so a child minted later and the wake-up after
 it run under the turn that asked. Working
-state richer than the transcript primer rehydrate builds today - what the session has
-discovered and decided, keyed by `contextId` - is part of the same work, so a resumed
-conversation is a resumed agent.
+state richer than the transcript primer - what the session has discovered and decided - is the
+context checkpoint (Rehydrate, below), so a resumed conversation is a resumed agent.
 
 A new conversation's first turn takes a warm pod when one is ready, so it skips scheduling and
 the image pull; every later turn pays the harness start as before. On the session route the
@@ -1195,8 +1195,8 @@ the new pod as its first input. The primer carries both sides of each earlier tu
 the user asked (the copy session-state keeps until `AskTTL`) and each result, labelled by
 who answered, and how a turn that didn't finish ended (failed, stopped or rejected, with the
 executor's reason), each fenced so a user's text can't pass for an earlier answer. A turn past
-`A2A_ASK_TTL` is left out. It keeps the
-newest turns that fit 8 KiB and says when earlier ones were dropped. The pod gets it as a
+`A2A_ASK_TTL` is left out. When the turns don't all fit 8 KiB, it keeps the opening turn and the
+newest turns that fit beside it, and marks where turns in between were dropped. The pod gets it as a
 downward-API file from its own annotation, and the worker puts it ahead of the new message,
 framed as history rather than instructions. The annotation is readable by anyone who can get
 pods in the install namespace, and the copy of the user's text on it isn't cleared at
@@ -1204,11 +1204,22 @@ pods in the install namespace, and the copy of the user's text on it isn't clear
 already on the same annotation. Moving the primer to a per-pod Secret is tracked separately. Inside
 a live pod the shim resumes the harness's own session from turn to turn (`--resume`, Stream above);
 the session file goes with the pod, and correctness never depends on it - session files are cache,
-the stream is the record. Task-stream retention bounds how far
-back rehydration reaches (72h placeholder in the payload spec). I think that's a
-feature: a three-day-silent thread restarting with fresh context is better than a bot
-that suddenly remembers June. If review disagrees, the fix is a compacted transcript
-topic, not longer task retention.
+the stream is the record. Without a checkpoint, task-stream retention bounds how far back
+rehydration reaches (72h placeholder in the payload spec).
+
+**Context checkpoint.** A conversation may also have a checkpoint: the session's own summary of
+the conversation so far, published as the reserved `context-checkpoint` artifact and kept by the
+gateway under one key per conversation in session-state (`ctx.<record token>`). When one exists for
+this conversation and names a turn still in its history, the primer is the summary, fenced and
+labelled as the session's own, followed by the turns from that one on, newest first within the
+same 8 KiB cap. The opening-turn rule above applies only without a checkpoint. A checkpoint lives
+until its record is deleted at `SessionTTL`, so it reaches back past both task-stream retention and
+`A2A_ASK_TTL`. It carries the hashed ids of the people whose words it summarizes, kept as long as
+the checkpoint itself, and a delegation from the resumed pod is checked against them. Only those ids
+outlive `A2A_ASK_TTL`: the incarnation's live set and the request text keep that bound. A
+checkpoint whose set doesn't list everyone isn't replayed. Checkpoints are deleted with their
+record, by a sweep of any left without one, and by forget_all for every checkpoint that may carry
+the person.
 
 **Sweep**, as in the demo: a pod in a terminal phase whose task never emitted a final
 event gets a terminal event published by the gateway on the task's `…supervisor`
