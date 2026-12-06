@@ -573,10 +573,19 @@ func wrappedTokenRedacted(s string, m []int) bool {
 	if m[3] <= m[2] || strings.IndexByte(wrappedTokenJoiners, s[m[3]-1]) < 0 {
 		return false
 	}
-	if wrappedRestProsePattern.MatchString(s[m[4]:]) {
+	return wrappedRestTaken(s, m[4], m[5])
+}
+
+// wrappedRestTaken says whether the run s[start:end], read as a wrapped
+// value's rest, is one: it holds no prose secret's noun with its verb on a
+// later line (wrappedRestProsePattern), and it is the whole of what its line
+// holds up to the line's end or a closing bracket (wrappedTokenEnds) that is
+// not a key's.
+func wrappedRestTaken(s string, start, end int) bool {
+	if wrappedRestProsePattern.MatchString(s[start:]) {
 		return false
 	}
-	rest := s[m[1]:]
+	rest := s[end:]
 	// Spaces or tabs trailing the run before its line's end are still the
 	// line's end: the line holds nothing but the value's rest.
 	if eol := strings.TrimLeft(rest, " \t"); eol == "" || eol[0] == '\n' || eol[0] == '\r' {
@@ -590,6 +599,46 @@ func wrappedTokenRedacted(s string, m []int) bool {
 	after := strings.TrimLeft(rest, wrappedTokenEnds)
 	after = strings.TrimLeft(after, " \t")
 	return after == "" || (after[0] != ':' && after[0] != '=')
+}
+
+// wrappedContinuationPattern reads the next line's run after a wrapped
+// value's rest that ends in a joiner alone on its line (wrappedTokenNextLine).
+var wrappedContinuationPattern = regexp.MustCompile(`\A\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)`)
+
+// wrappedTokenNextLine extends a wrapped value past its rest when the value
+// was wrapped more than once: the rest, ending at end, ends in a joiner and
+// is alone on its line (no closing bracket after it), and the next line's
+// run is a rest by the same rule (wrappedRestTaken). It returns where the
+// next run starts and ends, or -1 when the value stops here. There is no
+// cap: a value wrapped across any number of lines, each line one run ending
+// in a joiner, is read whole.
+//
+// What this may swallow: after a wrapped credential, a line that is a single
+// word ending in a joiner and nothing else ("pre-", "foo_", "v1.") is read
+// as more of the value, and so is the line after it by the same rule, up to
+// the first line that is not one run alone or does not end in a joiner. That
+// line, if it is a lone run, is taken as the value's last part. Prose rarely
+// stacks words ending in a hyphen one per line, and a false positive redacts
+// text rather than leaking a secret.
+//
+// What this does not join: a value folded at a fixed width (base64 wrapped
+// at 64 or 76 characters) breaks wherever the width falls, usually not after
+// a joiner, so its lines after the first are not read as its rest. That is a
+// documented limit, not a rule this follows.
+func wrappedTokenNextLine(s string, end int) (int, int) {
+	if end <= 0 || strings.IndexByte(wrappedTokenJoiners, s[end-1]) < 0 {
+		return -1, -1
+	}
+	nl := end + len(s[end:]) - len(strings.TrimLeft(s[end:], " \t"))
+	m := wrappedContinuationPattern.FindStringSubmatchIndex(s[nl:])
+	if m == nil {
+		return -1, -1
+	}
+	start, stop := nl+m[2], nl+m[3]
+	if !wrappedRestTaken(s, start, stop) {
+		return -1, -1
+	}
+	return start, stop
 }
 
 // scrubWrappedTokens redacts each wrapped token (wrappedTokenPattern) whole,
@@ -616,9 +665,25 @@ func scrubWrappedTokens(s string, sink secretSink) string {
 		}
 		sb.WriteString(s[last:m[0]])
 		sb.WriteString(Redacted)
+		var joined strings.Builder
+		joined.WriteString(s[m[2]:m[3]])
+		joined.WriteString(s[m[4]:m[5]])
+		end := m[1]
+		// A value wrapped more than once: each further line that is one run
+		// alone on its line, after a rest ending in a joiner, is more of it.
+		// A builder, not string concatenation: a value over many lines would
+		// otherwise copy itself once per line.
+		for {
+			start, stop := wrappedTokenNextLine(s, end)
+			if start < 0 {
+				break
+			}
+			joined.WriteString(s[start:stop])
+			end = stop
+		}
 		sink.emit(s[m[2]:m[3]])
-		sink.emit(s[m[2]:m[3]] + s[m[4]:m[5]])
-		last, pos = m[1], m[1]
+		sink.emit(joined.String())
+		last, pos = end, end
 	}
 	if last == 0 {
 		return s

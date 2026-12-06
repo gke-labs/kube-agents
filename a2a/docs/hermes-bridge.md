@@ -881,6 +881,13 @@ a status message is the bridge's own text. There are two passes:
 
 2. **Shape rules.** `answerscrub.ScrubInline` runs over the answer (the classes are listed under
    "Activity" below).
+   A credential-shaped value that a line break splits is redacted whole when each break falls
+   after a joiner (`-`, `_` or `.`) at the end of the line, across any number of lines
+   (`scrubWrappedTokens`). Each further line must be one run alone on its line, and the last may
+   end at its line's end or a closing bracket. The limit: a value folded at a fixed width, such as
+   base64 wrapped at 64 or 76 characters, breaks wherever the width falls, usually not after a
+   joiner, so its lines after the first are not joined. And after a wrapped value, a line that is
+   one word ending in a joiner, alone, is read as more of the value.
 
 The bridge sees a tool's result only through the activity door. Hermes's `post_tool_call`
 delivery carries the tool's whole result (`extra.result`). Under `cli` that comes from the
