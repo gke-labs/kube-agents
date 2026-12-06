@@ -103,10 +103,14 @@ type proxyFixtureClaims struct {
 	ScheduledRun *ScheduledRun `json:"scheduled_run,omitempty"`
 	// ReportRun (#7950), omitted when the credential carries none.
 	ReportRun *ReportRun `json:"report_run,omitempty"`
-	// ReportOnly and ClaimsOnly are Claims.ReportOnly and Claims.ClaimsOnly
-	// (#5624), which the proxy's report_only and claims_only must match.
-	ReportOnly bool `json:"report_only,omitempty"`
-	ClaimsOnly bool `json:"claims_only,omitempty"`
+	// RepoRead (#8290), omitted when the credential does not claim it.
+	RepoRead bool `json:"repo_read,omitempty"`
+	// ReportOnly, ClaimsOnly and RepoReadOnly are Claims.ReportOnly,
+	// Claims.ClaimsOnly (#5624) and Claims.RepoReadOnly (#8290), which the
+	// proxy's report_only, claims_only and repo_read_only must match.
+	ReportOnly   bool `json:"report_only,omitempty"`
+	ClaimsOnly   bool `json:"claims_only,omitempty"`
+	RepoReadOnly bool `json:"repo_read_only,omitempty"`
 }
 
 // fixtureKey is a task-signing key from a fixed 32-byte seed.
@@ -631,6 +635,66 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	add(refused("a claims-only credential at the report tier with a trigger", claimsOnly(ReportTier, `,`+scheduleTriggerJSON)))
 	add(refused("a claims-only credential on the nats audience",
 		edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, `,`+requesterJSON+`,"interactive":true`)))
+	add(refused("a claims-only credential claiming repo_read", claimsOnly("read", `,"repo_read":true`)))
+
+	// A repository-read credential (#8290): no target, repo_read true, no
+	// permit, trigger, interactive or run claim, at any tier but the report
+	// tier; a requester may come with it. Both verifiers take it, and neither
+	// reads it as a report or claims-only credential. Nothing mints it yet.
+	repoRead := func(tier, claims string) string {
+		edits := []string{trig, `,"repo_read":true` + claims}
+		if tier != "read" {
+			edits = append(edits, `"tier":"read"`, `"tier":"`+tier+`"`)
+		}
+		return edited(edits...)
+	}
+	repoReadClaims := func(tier string) *proxyFixtureClaims {
+		c := *wantClaims
+		c.Tier, c.Target, c.RepoRead, c.RepoReadOnly = tier, nil, true, true
+		return &c
+	}
+	add(proxyFixture{Name: "a repository-read credential: repo_read, no target", Token: repoRead("read", ""),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: repoReadClaims("read")})
+	add(proxyFixture{Name: "a repository-read credential at a custom tier", Token: repoRead("nightly", ""),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: repoReadClaims("nightly")})
+	repoReadRequesterClaims := *repoReadClaims("read")
+	repoReadRequesterClaims.Requester = &requester
+	add(proxyFixture{Name: "a repository-read credential with a requester", Token: repoRead("read", `,`+requesterJSON),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: &repoReadRequesterClaims})
+	mintedRepoRead, err := Mint(kp, Claims{
+		Task: "task-1", Profile: "auditor", Tier: "read", Pod: "auditor-read-x7k2p",
+		PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: AudienceCredentialProxy,
+		Expires: mintNow.Add(10 * time.Minute), RepoRead: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mintedRepoReadClaims := *repoReadClaims("read")
+	mintedRepoReadClaims.Expires = mintNow.Add(10 * time.Minute).Unix()
+	add(proxyFixture{Name: "a repository-read credential minted by taskcred.Mint", Token: mintedRepoRead, Now: mintNow.Unix(), GoOK: true, ProxyOK: true,
+		Claims: &mintedRepoReadClaims})
+	for _, c := range []struct{ name, token string }{
+		{"a repository-read credential with a write permit", repoRead("read", `,"permits":["vcs:proposal-create"]`)},
+		{"a repository-read credential with the unattended write permit", repoRead("read", `,"permits":["vcs:unattended-write"]`)},
+		{"a repository-read credential with a trigger", repoRead("read", `,`+scheduleTriggerJSON)},
+		{"a repository-read credential with interactive", repoRead("read", `,`+requesterJSON+`,"interactive":true`)},
+		{"a repository-read credential with a scheduled run", repoRead("read", `,`+scheduledJSON)},
+		{"a repository-read credential with a report run", repoRead("read", `,`+reportRunJSON)},
+		{"a repository-read credential at the report tier", repoRead(ReportTier, "")},
+		{"a repository-read credential at the report tier with a trigger", repoRead(ReportTier, `,`+scheduleTriggerJSON)},
+		{"a repository-read credential with a target", withRun(`,"repo_read":true`)},
+		{"repo_read false", edited(trig, `,"repo_read":false`)},
+		{"repo_read null", edited(trig, `,"repo_read":null`)},
+		{"repo_read as a string", edited(trig, `,"repo_read":"true"`)},
+		{"repo_read as a number", edited(trig, `,"repo_read":1`)},
+		{"a case-variant repo_read claim", edited(trig, `,"Repo_Read":true`)},
+		{"a camelCase repoRead claim", edited(trig, `,"repoRead":true`)},
+		{"a duplicate repo_read", repoRead("read", `,"repo_read":true`)},
+		{"a repository-read credential on the nats audience",
+			edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, `,"repo_read":true`)},
+	} {
+		add(refused(c.name, c.token))
+	}
 
 	return proxyFixtureFile{
 		Comment: "Task credentials for the credential-proxy audience, with the verdict taskcred.Verify gives each (go_ok) " +
@@ -713,7 +777,8 @@ func TestCredentialProxyFixtures(t *testing.T) {
 				(got.ScheduledRun == nil) != (w.ScheduledRun == nil) || (got.ScheduledRun != nil && *got.ScheduledRun != *w.ScheduledRun) ||
 				(got.ReportRun == nil) != (w.ReportRun == nil) || (got.ReportRun != nil && *got.ReportRun != *w.ReportRun) ||
 				!slices.Equal(got.Permits, w.Permits) ||
-				got.ReportOnly() != w.ReportOnly || got.ClaimsOnly() != w.ClaimsOnly {
+				got.RepoRead != w.RepoRead ||
+				got.ReportOnly() != w.ReportOnly || got.ClaimsOnly() != w.ClaimsOnly || got.RepoReadOnly() != w.RepoReadOnly {
 				t.Errorf("%s: claims = %+v (target %+v), fixture says %+v", c.Name, got, got.Target, w)
 			}
 		}
