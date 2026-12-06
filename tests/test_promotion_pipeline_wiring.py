@@ -74,6 +74,7 @@ def _load_poller():
 _STAGING_DEPLOY = "staging-deploy.yml"
 
 _ROLLBACK_LEG_JOB = "step-3b-rollback-leg"
+_SLACK_CANARY_JOB = "step-3c-check-slack-canary"
 _NOMINATE_JOB = "step-4-nominate-candidate"
 _AWAIT_EVAL_JOB = "step-5-await-eval-verdict"
 _WITHDRAW_JOB = "step-5b-withdraw-nomination"
@@ -146,11 +147,31 @@ class PromotionPipelineWiringTest(unittest.TestCase):
                 )
 
     def test_the_nomination_runs_only_after_a_green_matrix(self):
-        """A red matrix nominates nothing and spends no eval capacity."""
+        """A red matrix or red Slack canary nominates nothing and spends no eval capacity."""
         job = self.jobs[_NOMINATE_JOB]
         self.assertIn("step-3-run-e2e-matrix", job["needs"])
+        self.assertIn(_SLACK_CANARY_JOB, job["needs"])
         self.assertIn("step-1-resolve-candidate", job["needs"])
         self.assertNotIn("always()", job.get("if", ""))
+
+    def test_slack_canary_gate_uses_read_only_prow_auth_and_never_tolerates_failure(self):
+        """Step 3c gates nomination on the last 3 Slack canary nightlies without write scope."""
+        job = self.jobs[_SLACK_CANARY_JOB]
+        self.assertIn("step-3-run-e2e-matrix", job["needs"])
+        self.assertIn("step-1-resolve-candidate", job["needs"])
+        self.assertEqual(job["permissions"].get("contents"), "read")
+        self.assertNotIn("continue-on-error", job)
+        runs = [step.get("run", "") for step in job["steps"]]
+        self.assertTrue(
+            any("gcloud auth login --cred-file=" in cmd for cmd in runs),
+            "step-3c must activate the Prow-archive reader credential before gcloud storage reads",
+        )
+        self.assertTrue(
+            any("scripts/release/check_slack_canary_gate.py" in cmd for cmd in runs),
+            "step-3c must invoke scripts/release/check_slack_canary_gate.py",
+        )
+        for step in job["steps"]:
+            self.assertNotEqual(step.get("continue-on-error"), True)
 
     def test_the_promotion_runs_only_after_a_green_eval(self):
         """The eval gate itself: no staging tag until the verdict job succeeds.
@@ -185,7 +206,7 @@ class PromotionPipelineWiringTest(unittest.TestCase):
         test_teardown_keeps_the_success_gate_on_the_jobs_it_does_depend_on is
         where that is held.
         """
-        for name in (_NOMINATE_JOB, _AWAIT_EVAL_JOB, _PROMOTE_JOB):
+        for name in (_SLACK_CANARY_JOB, _NOMINATE_JOB, _AWAIT_EVAL_JOB, _PROMOTE_JOB):
             condition = self.jobs[name].get("if", "")
             for function in _STATUS_FUNCTIONS:
                 with self.subTest(job=name, function=function):
