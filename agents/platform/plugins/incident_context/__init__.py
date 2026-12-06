@@ -189,7 +189,7 @@ _TOKENS = (
     (r"\[/INST\]", "[/INST_TEXT]"),
     (r"<untrusted_report>", "[untrusted_report_tag]"),
     (r"</untrusted_report>", "[/untrusted_report_tag]"),
-    (r"\[SECURITY NOTICE:", "[SECURITY_NOTICE_TEXT:"),
+    (r"\[\s*SECURITY\s+NOTICE\s*:", "[SECURITY_NOTICE_TEXT:"),
 )
 
 _TOKEN_PATTERNS = tuple(
