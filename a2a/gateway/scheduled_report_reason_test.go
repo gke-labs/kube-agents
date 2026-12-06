@@ -116,26 +116,26 @@ func TestPostHomeReportKeepsTheFailuresType(t *testing.T) {
 		return n
 	}
 
-	_, err := armed(mk(errNotifyPoster{slack.SlackErrorResponse{Err: "is_archived"}}, testHome)).postHomeReport(ctx, testHome, "", "Two findings.")
+	_, err := armed(mk(errNotifyPoster{slack.SlackErrorResponse{Err: "is_archived"}}, testHome)).postHomeReport(ctx, testHome, "", "Two findings.", nil)
 	if err == nil || err.Error() != "post failed: is_archived" || scheduledPostReason(err) != lib.ScheduleReportChannelRefused {
 		t.Errorf("a refused channel: err = %v, reason %q", err, scheduledPostReason(err))
 	}
-	_, err = armed(mk(errNotifyPoster{&gchatAPIError{Status: http.StatusTooManyRequests, Err: errors.New("relay 502")}}, testHome)).postHomeReport(ctx, testHome, "", "Two findings.")
+	_, err = armed(mk(errNotifyPoster{&gchatAPIError{Status: http.StatusTooManyRequests, Err: errors.New("relay 502")}}, testHome)).postHomeReport(ctx, testHome, "", "Two findings.", nil)
 	if got := scheduledPostReason(err); err == nil || got != lib.ScheduleReportRateLimited {
 		t.Errorf("a rate limit: err = %v, reason %q", err, got)
 	}
-	_, err = armed(mk(errNotifyPoster{timeoutError{}}, testHome)).postHomeReport(ctx, testHome, "", "Two findings.")
+	_, err = armed(mk(errNotifyPoster{timeoutError{}}, testHome)).postHomeReport(ctx, testHome, "", "Two findings.", nil)
 	if got := scheduledPostReason(err); err == nil || got != lib.ScheduleReportPlatformUnavailable {
 		t.Errorf("a transport timeout from the poster: err = %v, reason %q", err, got)
 	}
-	_, err = armed(mk(errNotifyPoster{errors.New(platformText)}, testHome)).postHomeReport(ctx, testHome, "", "Two findings.")
+	_, err = armed(mk(errNotifyPoster{errors.New(platformText)}, testHome)).postHomeReport(ctx, testHome, "", "Two findings.", nil)
 	if got := scheduledPostReason(err); err == nil || got != lib.ScheduleReportOther {
 		t.Errorf("an error of no class: err = %v, reason %q", err, got)
 	}
 
 	// The route's own refusals: not started, stopping, and its check of a
 	// home the file named.
-	_, err = mk(&fakeNotifyPoster{}, testHome).postHomeReport(ctx, testHome, "", "Two findings.")
+	_, err = mk(&fakeNotifyPoster{}, testHome).postHomeReport(ctx, testHome, "", "Two findings.", nil)
 	if got := scheduledPostReason(err); err == nil || got != lib.ScheduleReportRouteUnavailable {
 		t.Errorf("a route not started: err = %v, reason %q", err, got)
 	}
@@ -143,7 +143,7 @@ func TestPostHomeReportKeepsTheFailuresType(t *testing.T) {
 	stopping.jobs, stopping.done = make(chan notifyJob, notifyQueueDepth), make(chan struct{})
 	answered := make(chan error, 1)
 	go func() {
-		_, err := stopping.postHomeReport(ctx, testHome, "", "Two findings.")
+		_, err := stopping.postHomeReport(ctx, testHome, "", "Two findings.", nil)
 		answered <- err
 	}()
 	waitFor(t, "the queued post", func() bool { return len(stopping.jobs) == 1 })
@@ -158,7 +158,7 @@ func TestPostHomeReportKeepsTheFailuresType(t *testing.T) {
 	poster := &fakeNotifyPoster{}
 	checked := armed(mk(poster, ""))
 	checked.SetHomeVerifier(func(context.Context, string) (string, error) { return homeRefusedArchived, nil })
-	_, err = checked.postHomeReport(ctx, testHome, "", "Two findings.")
+	_, err = checked.postHomeReport(ctx, testHome, "", "Two findings.", nil)
 	if got := scheduledPostReason(err); err == nil || got != lib.ScheduleReportChannelRefused || len(poster.all()) != 0 {
 		t.Errorf("a home the check refused: err = %v, reason %q, posts %d", err, got, len(poster.all()))
 	}
