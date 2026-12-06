@@ -9,7 +9,7 @@ An `AgentPlugin` is one way to give the agent the tools of a remote MCP server t
 
 Know the level of support before you start. kube-agents ships no plugin that registers a tool, and its tests do not cover that path. The sample's code ran against stand-ins for the runtime and for the MCP server, and the statements about the runtime come from a read of its source. So treat the page as a starting point, and try it on a test install first.
 
-The steps of this page ran one time on a test install at release 0.48.0, with the sample of this page and a server address that does not resolve. The image built with Podman, and the operator applied the plugin. After the removal, the plugin list, the gateway's Pod template and the generation of the `PlatformAgent` were as before.
+The steps of this page ran one time on a test install at release 0.48.0, with a server address that does not resolve. Its sample was the sample of this page without the line of `_start_session()` that clears the session id. The image built with Podman, and the operator applied the plugin. After the removal, the plugin list, the gateway's Pod template and the generation of the `PlatformAgent` were as before.
 
 The address does not resolve, so no call can have reached an MCP server. The question went to the agent API and not through chat. The Planning Agent delegated it to the Platform Agent, which reported that the tool call failed with a connection error. The run has no record of the tool call itself.
 
@@ -115,6 +115,8 @@ def _post(message):
 
 def _start_session():
     """Do the MCP handshake one time for each process."""
+    # A handshake that failed can leave a session id. Do not send it with the new one.
+    _session["id"] = None
     headers, reply = _post(
         {
             "jsonrpc": "2.0",
@@ -193,12 +195,15 @@ FROM busybox:musl
 COPY examplemcp/ /
 ```
 
+`COPY` keeps the file modes of the build folder, and the agent reads the plugin files as a user that is not root. So make the files readable for every user before the build:
+
 ```bash
+chmod -R a+rX examplemcp
 docker build --platform linux/amd64 -t <registry>/examplemcp:1.0.0 .
 docker push <registry>/examplemcp:1.0.0
 ```
 
-The two `docker` commands were not run for this page; the run built and pushed the image with Podman. Use the image digest that the push prints in the next step. A tag that moves can roll a different plugin into the agent pod.
+These three commands were not run for this page; the run checked that the two files had the mode 644, and it built and pushed the image with Podman. Use the image digest that the push prints in the next step. A tag that moves can roll a different plugin into the agent pod.
 
 ### 3. Create the Secret and the AgentPlugin
 
@@ -254,11 +259,11 @@ To remove the server, delete the `AgentPlugin` and then the Secret. The removal 
 ## Security and isolation limits
 
 - The plugin's code is not sandboxed. It runs in the gateway container with that Pod's ServiceAccount and with the Pod's access to the credential broker.
-- The key is in the agent container's environment, outside the credential broker. This is a supported way to give a plugin its own key. It does not keep the broker's boundary, which covers only the credentials that the broker itself holds.
+- The key is in the gateway container's environment, outside the credential broker. The `hermes-bridge` container of the same Pod gets a copy of that environment, so the key is there too. This is a supported way to give a plugin its own key. It does not keep the broker's boundary, which covers only the credentials that the broker itself holds.
 - The broker's relay serves the servers of its own table, and your server is not in it, so the relay's tool table and bounds do not apply. The plugin registers the tools of its `TOOLS` table, and each call carries your key. So keep the table short and the scope of the key narrow.
 - The plugin's code connects where the gateway Pod's network policy lets it. By [Security & IAM](/kube-agents/reference/security-and-iam/#change-control--safety), the default policy admits public addresses on port 443 by address range and not by host name, so the plugin can reach any of them.
 - Treat the tools as available to every run of the target profile: a person's question, a scheduled job, and work that an alert started. The runtime picks a run's toolsets by its platform key (`cli` or `api_server` here), and that key does not name what started the work. So give the tools only to a profile whose every run can have them.
-- Only the target profile gets the tools. A Cluster Agent profile gets them only when a plugin targets that profile by its `cluster-<...>` name. The operator mounts a plugin into the gateway Pod only (the gateway container, and the init container that stages the files on some clusters), so an `AgentProfile` worker and an A2A session pod get no plugin.
+- Only the target profile gets the tools. A Cluster Agent profile gets them only when a plugin targets that profile by its `cluster-<...>` name. The operator mounts a plugin into the gateway Pod only: the gateway container, the `hermes-bridge` container that copies its mounts, and the init container that stages the files on some clusters. So an `AgentProfile` worker and an A2A session pod get no plugin.
 - A tool result is data from another system. It can hold text that the model reads as an instruction. Give the profile no tool whose result you would not show to an agent that can also act.
 - Each change of the plugin rolls the agent pod, and an image that cannot be pulled keeps the agent from starting.
 
