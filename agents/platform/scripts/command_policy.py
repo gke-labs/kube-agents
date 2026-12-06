@@ -522,6 +522,9 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         # tests assert it.
         ("compute", "instance-groups", "managed", "describe"),
         ("compute", "instance-groups", "managed", "list"),
+        # Per-instance status (`instanceStatus`, `currentAction`) for the TPU
+        # `vm-repair-stuck` and `slice-mig-stuck-updating` skills (#6971).
+        ("compute", "instance-groups", "managed", "list-instances"),
         ("compute", "sole-tenancy", "node-groups", "list"),
         ("compute", "sole-tenancy", "node-groups", "list-nodes"),
         # The daily `gcp-networking-fabric-audit` cron executes
@@ -573,6 +576,9 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("compute", "machine-types", "list"),
         ("compute", "regions", "describe"),
         ("compute", "regions", "list"),
+        # Specific reservation slot count (`count` vs `inUseCount`) for the
+        # `tpu-reservation-stockout` skill (#6971).
+        ("compute", "reservations", "describe"),
         ("compute", "reservations", "list"),
         ("compute", "snapshots", "describe"),
         ("compute", "snapshots", "list"),

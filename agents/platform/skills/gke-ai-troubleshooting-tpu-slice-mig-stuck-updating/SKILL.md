@@ -8,7 +8,7 @@ description: >-
   stuck in pending, or when MIG status reflects isStable=False or
   versionTarget.isReached=False during TPU slice formation. Don't use for
   SliceCreationFailed causes unrelated to MIG stability (use
-  gke-ai-troubleshooting-tpu-dynamic-slices-monitoring) or general pod
+  gke-tpu-dynamic-slices-monitoring) or general pod
   scheduling failures unrelated to TPU slices.
 metadata:
   version: "1.0.2"
@@ -167,7 +167,7 @@ to inspect the stability (`status.isStable`) and version target status
     instances are undergoing or scheduled for changes (`currentAction` is `NONE`
     for all instances), and the MIG itself isn't being modified. This rules out
     MIG instability. If the `Slice` is still in `SliceCreationFailed`, hand off
-    to `gke-ai-troubleshooting-tpu-dynamic-slices-monitoring`, or follow the
+    to `gke-tpu-dynamic-slices-monitoring`, or follow the
     "Create a Slice custom resource" and "Verify the status of the nodes and the
     partitions" sections of
     [Use dynamic slicing with a custom scheduler](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/create-dynamic-slices.md.txt).
