@@ -39,7 +39,7 @@ What it can do at the broker, with its per-task credential:
 - `/v1/exec`, kubectl and gcloud only: read-only, and confined to the one target cluster and project named in the task credential (`cp:2415-2422`, `tc`). `wait` and `rollout status` are refused, and so are watch, follow and timeout flags (`cp:2738-2766`). Server-side dry-run counts as a write (`cpol:148-153`).
 - 11 VCS verbs (`cp:2525-2563`). Read: `clone`, `proposal-view/list/commits`, `branch-view`, `identity`, `issue-list/view`. Write: `publish`, `proposal-create`, `proposal-update`, only with a `vcs:proposal-create` permit and only on the install's own branch.
 - The MCP relay for `developer_knowledge` search and get only (`mp:159-161`).
-- `/v1/audit-reports`: read if allowlisted; write only to its own builtin `schedule/<stream>` (`cp:3325-3395`).
+- `/v1/audit-reports`: read every stream if allowlisted, else (with the allowlist set) read only its own builtin `schedule/<stream>`; write only to that stream (`cp:3325-3395`).
 
 What it can't do:
 

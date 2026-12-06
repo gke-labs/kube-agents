@@ -67,10 +67,11 @@ relay, `/v1/vcs/`, and `/v1/audit-reports`. The last one is the only state route
   the agent's pod) serves that tree and nothing else.
 - Only the broker can call the listener: each request carries the broker's projected token, and a
   NetworkPolicy rule admits only the broker's pods.
-- The broker decides for each request. A profile reads only with a task credential whose profile
-  is on the install's allowlist. It writes only with such a credential and a trigger of origin
-  `builtin` that is named `schedule/<stream>`, only that stream, and only to the install's publish
-  key. The write rule reads no write permit. The broker stamps the writer on each run.
+- The broker decides for each request. A profile on the install's allowlist reads every stream
+  with a task credential. With the allowlist set, any other profile's task reads only the stream
+  its trigger of origin `builtin`, named `schedule/<stream>`, binds, with no listing. A profile
+  writes only with a task credential and such a trigger, only that stream, and only to the
+  install's publish key. The write rule reads no write permit. The broker stamps the writer on each run.
 - A scheduled run with no cluster target holds a report credential. For a run without the write
   permit, that credential reaches only the routes that `REPORT_CREDENTIAL_ROUTES` names. The
   write-permit design adds a named set of version-control verbs for a run that holds the permit.
