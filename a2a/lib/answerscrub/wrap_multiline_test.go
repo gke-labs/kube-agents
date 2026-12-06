@@ -133,10 +133,26 @@ func TestScrubKeepsStackedHyphenatedProseAfterAToken(t *testing.T) {
 // their line, are read as more of the value, and so is the lone word after
 // them (wrappedTokenNextLine's comment).
 func TestScrubSwallowsLoneJoinerWordsAfterAWrappedValue(t *testing.T) {
-	in := "xoxb-SYNTHETIC-WRAP-\n00-NOT-\nwell-\nknown\nThe rest of the answer."
-	want := "[redacted]\nThe rest of the answer."
-	if got := Scrub(in, nil); got != want {
-		t.Fatalf("Scrub(%q)\n got %q\nwant %q", in, got, want)
+	for _, tc := range []struct{ name, in, want string }{
+		{"after a wrapped value", "xoxb-SYNTHETIC-WRAP-\n00-NOT-\nwell-\nknown\nThe rest of the answer.", "[redacted]\nThe rest of the answer."},
+		// A whole token that ends in a joiner is read as a wrap's head.
+		{"after a whole token ending in a joiner", "token: xoxb-SYNTHETICWHOLE00NOTATOKEN-\nwell-\nknown-\nissue\nnext", "token: [redacted]\nnext"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Scrub(tc.in, nil); got != tc.want {
+				t.Fatalf("Scrub(%q)\n got %q\nwant %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// A line in the chain that is a whole token by its own shape is tracked on
+// its own as well as inside the joined value.
+func TestCollectToolResultTracksATokenLineInsideAChain(t *testing.T) {
+	var w Seen
+	w.CollectToolResult(terminalResult(t, "xoxb-SYNTHETIC-WRAP-\n00-NOT-\nghp_SYNTHETIC0000000000000000\n"))
+	if !w.Has("ghp_SYNTHETIC0000000000000000") {
+		t.Fatalf("the token on the chain's last line was not tracked on its own; seen holds %q", w.Values())
 	}
 }
 
@@ -153,16 +169,18 @@ func TestCollectToolResultTracksAValueWrappedAcrossManyLines(t *testing.T) {
 	}
 }
 
-// Linear time on a capped adversarial answer: a wrapped head followed by
-// many lone joiner lines (one long value), and many heads whose chain is
-// broken by a line that is not one run (each read and dropped). The growth
-// from n to sizeRatio*n lines must stay near linear.
+// Linear time on a capped adversarial answer, read on scrubWrappedTokens
+// alone so the other rules' cost cannot hide the growth: a wrapped head
+// followed by many lone joiner lines (one long value), and many heads whose
+// chain is broken by a line that is not one run (each read and dropped).
+// From n to sizeRatio*n lines the time must grow near linearly; a per-line
+// scan of the text's tail (a quadratic) grows by about sizeRatio squared.
 func TestScrubAManyLineWrapInLinearTime(t *testing.T) {
 	const (
-		shortLines = 4000
+		shortLines = 16000
 		sizeRatio  = 4
-		maxGrowth  = 8
-		maxRounds  = 3
+		maxGrowth  = 7
+		maxRounds  = 5
 	)
 	inputs := map[string]func(n int) string{
 		"one value over many lines": func(n int) string {
@@ -182,14 +200,14 @@ func TestScrubAManyLineWrapInLinearTime(t *testing.T) {
 			return b.String()
 		},
 	}
-	// The lowest of maxRounds readings, after one warm-up scrub: contention
-	// only adds time.
+	// The lowest of maxRounds readings, after one warm-up: contention only
+	// adds time.
 	reading := func(in string) time.Duration {
-		Scrub(in, nil)
+		scrubWrappedTokens(in, nil)
 		best := time.Duration(1<<63 - 1)
 		for r := 0; r < maxRounds; r++ {
 			start := time.Now()
-			Scrub(in, nil)
+			scrubWrappedTokens(in, nil)
 			if d := time.Since(start); d < best {
 				best = d
 			}

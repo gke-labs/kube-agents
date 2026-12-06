@@ -617,7 +617,10 @@ var wrappedContinuationPattern = regexp.MustCompile(`\A\r?\n[ \t]*([A-Za-z0-9][A
 // word ending in a joiner and nothing else ("pre-", "foo_", "v1.") is read
 // as more of the value, and so is the line after it by the same rule, up to
 // the first line that is not one run alone or does not end in a joiner. That
-// line, if it is a lone run, is taken as the value's last part. Prose rarely
+// line, if it is a lone run (a word, "Thanks", a bare key such as
+// "client_secret" whose separator is on the line after), is taken as the
+// value's last part. A whole token that happens to end in a joiner (a
+// base64url value does about one time in 32) starts such a chain too. Prose rarely
 // stacks words ending in a hyphen one per line, and a false positive redacts
 // text rather than leaking a secret.
 //
@@ -679,6 +682,11 @@ func scrubWrappedTokens(s string, sink secretSink) string {
 				break
 			}
 			joined.WriteString(s[start:stop])
+			// A line that is a whole token by its own shape is tracked on its
+			// own too, not only inside the joined value.
+			if run := s[start:stop]; inlineTokenValuePattern.FindString(run) == run {
+				sink.emit(run)
+			}
 			end = stop
 		}
 		sink.emit(s[m[2]:m[3]])
