@@ -363,11 +363,12 @@ workflow has no step for it. Its job also stays green when a registry, the scann
 fails: the job summary then says what was not scanned. It runs on a pull request only when the pull
 request changes the workflow or `scripts/image_scan.py`. A bump of a pin in `images.json` shows in the scan after the
 release that ships it. A scheduled run compares with the last scheduled or manual run on `main` that saved
-its result: a Critical or High finding is new when the earlier run had the image and not the finding. The
-first attempt of a run for a release reads that same result, and the runs on `main` do not read the result
-of a run for a release. [`image-scan-baseline.yml`](../.github/workflows/image-scan-baseline.yml) reads
-the saved result often, so that GitHub does not remove it from the Actions cache as unused. The header of
-`image-scan.yml` says what a run reports and where.
+its result: a Critical or High finding is new when the earlier run had the image and not the finding. By
+the cache rules of GitHub, the first attempt of a run for a release reads that same result, and the runs
+on `main` do not read the result of a run for a release.
+[`image-scan-baseline.yml`](../.github/workflows/image-scan-baseline.yml) reads the saved result often, so
+that GitHub does not remove it from the Actions cache as unused. The header of `image-scan.yml` says what a
+run reports and where.
 
 **Terraform module tests.** If you change a module or composition under `terraform/`, run
 `make terraform-test`. It runs the `terraform test` suite of each directory under
