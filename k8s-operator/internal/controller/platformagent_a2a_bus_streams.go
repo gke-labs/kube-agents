@@ -1198,21 +1198,12 @@ func (p *BusStreamPoller) busSettled(ctx context.Context, agent *agentv1alpha1.P
 	if owner := metav1.GetControllerOf(sts); owner == nil || owner.UID != agent.UID {
 		return nil, false, nil
 	}
-	replicas := busServers(sts)
-	// The count the CR records for the running bus, when it records one. A
-	// CRD that predates status.busReplicas prunes it, and a2aNATSReplicas
-	// would then answer its default for a new bus, not the running one; the
-	// StatefulSet is the count then.
-	want := replicas
-	if recorded := agent.Status.BusReplicas; recorded == 1 || recorded == 3 {
-		want = recorded
-	}
-	return sts, sts.Status.ObservedGeneration >= sts.Generation &&
-		replicas == want &&
-		sts.Status.Replicas == replicas &&
-		sts.Status.ReadyReplicas == replicas &&
-		sts.Status.UpdatedReplicas == replicas &&
-		sts.Status.CurrentRevision == sts.Status.UpdateRevision, nil
+	// The count the CR records for the running bus, when it records one, is
+	// the one to settle at (a2aBusSettledFor). A CRD that predates
+	// status.busReplicas prunes it, and a2aNATSReplicas would then answer its
+	// default for a new bus, not the running one; the StatefulSet is the
+	// count then.
+	return sts, a2aBusSettledFor(sts, agent), nil
 }
 
 // scrapeServers reads each bus server's exporter. The pods are read by the
