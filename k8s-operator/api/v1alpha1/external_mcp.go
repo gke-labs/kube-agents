@@ -35,7 +35,7 @@ const (
 
 	// externalMCPServerSkippedFmt is the warning for an item the operator
 	// does not give to the broker. It names the field path and no value.
-	externalMCPServerSkippedFmt = "spec.integration.mcpServers[%d] is not given to the credential broker: this operator does not know its name or its site, the list names the server a second time, or its credentialsRef names a Secret that the operator writes for its own workloads"
+	externalMCPServerSkippedFmt = "spec.integration.mcpServers[%d] is not given to the credential broker: this operator does not know its name or its site, the list names the server a second time, or its credentialsRef names a Secret whose name has one of the forms that the field credentialsRef lists"
 )
 
 // externalMCPServerSites is the closed list of sites of each code entry: the
@@ -75,9 +75,11 @@ type ExternalMCPServerSpec struct {
 	// CredentialsRef names the Secret key that holds the credential the broker
 	// sends to the server. For this reference the operator mounts that one
 	// key into the stateful credential broker's pod only. It may not name a
-	// Secret that the operator writes for its own workloads (the A2A bus
-	// credentials, the inference gateway's caller keys): the operator leaves
-	// such an item out.
+	// Secret with one of these name forms: a name that ends with
+	// -a2a-nats-creds, -a2a-nats-config, -a2a-callout-keys, -a2a-nats-tls,
+	// -a2a-nats-ca, -a2a-task-signing-key or -a2a-session-signing-key, a name
+	// of the form <name>-inference-key-<class>, and litellm-caller-keys. The
+	// operator leaves such an item out.
 	CredentialsRef ExternalMCPCredentialsRef `json:"credentialsRef"`
 }
 
@@ -104,13 +106,12 @@ func ExternalMCPServerSites(name string) []string {
 	return slices.Clone(externalMCPServerSites[name])
 }
 
-// IsOperatorCredentialSecretName reports whether name has the form of a Secret
-// that the operator writes for its own workloads, for a PlatformAgent of any
-// name: a Secret with a bus credential (a name and one of the endings of
-// A2ACredentialSecretNames), a Secret with a caller key of the inference
-// gateway (<name>-inference-key-<class>), or the caller-key map. An external
-// MCP server's credentialsRef may not name one: the operator would mount one
-// of its keys into the credential broker's pod. The rule reads the form of the
+// IsOperatorCredentialSecretName reports whether name has one of these name
+// forms, for a PlatformAgent of any name: a name and one of the endings of
+// A2ACredentialSecretNames, <name>-inference-key-<class>, or
+// InferenceCallerKeysSecretName. An external MCP server's credentialsRef may
+// not name a Secret with one of these name forms, so that only the named
+// server's credential reaches the broker's pod. The rule reads the form of the
 // name and no agent's name, so a Secret of an administrator's own that has
 // such a name is refused too.
 func IsOperatorCredentialSecretName(name string) bool {

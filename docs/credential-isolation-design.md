@@ -1221,7 +1221,9 @@ proposal to add servers that are not Google's, with a credential that only this 
 in [`designs/external-mcp-servers.md`](designs/external-mcp-servers.md). Of it, `mcp_policy.py` has the
 form of such an entry, and the operator part is built: `spec.integration.mcpServers` mounts one key
 of a Secret into this runtime and gives it the list of the servers that are on. The table holds no
-such entry, and the relay serves none.
+such entry. In this tree, no code outside the operator, the chart, the tests and the docs names the
+variable `EXTERNAL_MCP_SERVERS_CONFIG`, the list key `external-mcp-servers.json` or the mount folder
+`/var/run/kube-agents/external-mcp-credentials`.
 
 ### Chat
 

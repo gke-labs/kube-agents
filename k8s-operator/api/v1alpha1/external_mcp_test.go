@@ -132,7 +132,7 @@ func TestValidExternalMCPServersHoldsTheClosedLists(t *testing.T) {
 	}{
 		"a listed site":              {[]ExternalMCPServerSpec{datadogItem("us5.datadoghq.com", "s", "k")}, 1},
 		"a site outside the list":    {[]ExternalMCPServerSpec{datadogItem("ddog-gov.com", "s", "k")}, 0},
-		"a host that ends in a site": {[]ExternalMCPServerSpec{datadogItem("evil.example/datadoghq.com", "s", "k")}, 0},
+		"a host that ends in a site": {[]ExternalMCPServerSpec{datadogItem("other.example/datadoghq.com", "s", "k")}, 0},
 		"an unknown entry":           {[]ExternalMCPServerSpec{{Name: "other", Site: "datadoghq.com", CredentialsRef: ExternalMCPCredentialsRef{Name: "s", Key: "k"}}}, 0},
 		"no Secret name":             {[]ExternalMCPServerSpec{datadogItem("datadoghq.com", "", "k")}, 0},
 		"no key":                     {[]ExternalMCPServerSpec{datadogItem("datadoghq.com", "s", "")}, 0},
