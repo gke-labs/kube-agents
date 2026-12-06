@@ -107,10 +107,15 @@ const (
 	scheduledTextMax = 24 << 10
 	// scheduledTruncatedNote ends a cut report.
 	scheduledTruncatedNote = "\n\n[report truncated: %d bytes not shown; the task's full result is on its stream]"
+	// scheduledStoredTruncatedNote ends a cut report read from the report
+	// store, where the whole report stays.
+	scheduledStoredTruncatedNote = "\n\n[report truncated: %d bytes not shown; the full report is in the fleet audit's report store]"
 	// scheduledJobKeyFill replaces the characters of a trigger's name that
 	// can't stand in one key token. '_' is in no DNS-1123 name, so a derived
 	// key can't collide with a schedule's own job key.
 	scheduledJobKeyFill = "_"
+	// scheduledSourceStore marks a report read from the report store.
+	scheduledSourceStore = "store"
 	// scheduledOutcomeLostNote is the LastError of a record left saying a
 	// post started (lib.ScheduleReportOutcomeLost): the earlier attempt's
 	// error, if any, is not why this one's outcome is unknown.
@@ -127,7 +132,14 @@ type ScheduledReport struct {
 	State       lib.TaskState `json:"state"`
 	Silent      bool          `json:"silent,omitempty"`
 	Text        string        `json:"text"`
-	Status      string        `json:"status"`
+	// Chat is the run's kube-agents.chat/v1 card from the report store, laid
+	// out by a backend that renders it with Text as its fallback; empty
+	// when the report is the run's result (report_store.go).
+	Chat json.RawMessage `json:"chat,omitempty"`
+	// Source is where the report came from: "store", or empty for the
+	// run's result.
+	Source string `json:"source,omitempty"`
+	Status string `json:"status"`
 	// Where the post landed, once posted.
 	Platform string `json:"platform,omitempty"`
 	ChatID   string `json:"chatId,omitempty"`
@@ -149,6 +161,16 @@ type ScheduledReport struct {
 // truncateReport cuts text to scheduledTextMax bytes at a rune boundary and
 // says how much was cut.
 func truncateReport(text string) string {
+	return truncateReportWith(text, scheduledTruncatedNote)
+}
+
+// truncateStoredReport is truncateReport for a report read from the report
+// store, whose cut note points there rather than at the task's stream.
+func truncateStoredReport(text string) string {
+	return truncateReportWith(text, scheduledStoredTruncatedNote)
+}
+
+func truncateReportWith(text, note string) string {
 	if len(text) <= scheduledTextMax {
 		return text
 	}
@@ -156,7 +178,7 @@ func truncateReport(text string) string {
 	for cut > 0 && !utf8.RuneStart(text[cut]) {
 		cut--
 	}
-	return text[:cut] + fmt.Sprintf(scheduledTruncatedNote, len(text)-cut)
+	return text[:cut] + fmt.Sprintf(note, len(text)-cut)
 }
 
 // settled reports whether the record's status is final: a redelivered
@@ -187,11 +209,26 @@ func isScheduleConversation(key string) bool {
 	return strings.HasPrefix(key, triggerConversationPrefix+lib.TriggerSourceSchedule+"/")
 }
 
+// scheduledStatusFor is a new record's status for delivery d and whether the
+// run was clean.
+func scheduledStatusFor(d *lib.ScheduleDelivery, silent bool) string {
+	switch {
+	case d == nil:
+		return scheduledNoDelivery
+	case d.Mode == lib.ScheduleDeliveryLocal:
+		return scheduledLocal
+	case d.SilentWhenClean && silent:
+		return scheduledSilent
+	default:
+		return scheduledPosting
+	}
+}
+
 // scheduledReportFrom is the seam a run's report comes from: today the
 // task's result text (or, for a run that did not complete, the notice the
-// conversation would have read), clean when it is exactly [SILENT]. The
-// structured kube-agents.report/v1 artifact from the report store plugs in
-// here, ahead of the result text, in a later change.
+// conversation would have read), clean when it is exactly [SILENT]. A
+// builtin audit's completed run reads its kube-agents.report/v1 report from
+// the report store ahead of this (storedReportFor).
 func scheduledReportFrom(state lib.TaskState, result, reason string) (text string, silent bool) {
 	if state != lib.StateCompleted {
 		return terminalNotice(state, reason), false
@@ -220,7 +257,7 @@ type homePost struct {
 // the UTC day (postScheduledReport, schedule_threads.go).
 type homeReporter interface {
 	homeChannel() string
-	postHomeReport(ctx context.Context, home, thread, text string) (homePost, error)
+	postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage) (homePost, error)
 }
 
 // SetHomeReporters points scheduled reports at this term's chat.notify
@@ -294,16 +331,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	if d == nil {
 		d = rec.Delivery
 	}
-	switch {
-	case d == nil:
-		report.Status = scheduledNoDelivery
-	case d.Mode == lib.ScheduleDeliveryLocal:
-		report.Status = scheduledLocal
-	case d.SilentWhenClean && silent:
-		report.Status = scheduledSilent
-	default:
-		report.Status = scheduledPosting
-	}
+	report.Status = scheduledStatusFor(d, silent)
 	// One resolution for the writer here and the status reader
 	// (scheduledRunStatus), so the reader finds this record.
 	report.JobKey = scheduledRunJobKey(rec, taskID)
@@ -336,6 +364,17 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 			}
 			g.log.Warn("scheduled report post outcome unknown; not posting again", logArgs...)
 			return false
+		}
+	}
+	if s.Status.State == lib.StateCompleted && report.Source == "" && report.Attempts == 0 && report.PostStartedAt.IsZero() {
+		// A builtin audit's completed run reads its report from the store,
+		// ahead of the result text, until a try has posted: a try that went
+		// back untried (no time left) reads it again, and a retried post
+		// keeps the report its first post had. Anything short of this
+		// run's falls back.
+		if stored := g.storedReportFor(ctx, ref, logArgs); stored != nil {
+			report.Text, report.Silent, report.Chat, report.Source = truncateStoredReport(stored.Text), stored.Silent, stored.Card, scheduledSourceStore
+			report.Status = scheduledStatusFor(d, stored.Silent)
 		}
 	}
 	var reporter homeReporter
@@ -702,7 +741,7 @@ func (n *Notifier) homeChannel() string {
 // lands, with where it landed, or with why it did not. Queued behind the
 // route's other requests rather than posted here, since the worker alone
 // owns the route's state.
-func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string) (homePost, error) {
+func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage) (homePost, error) {
 	answers := make(chan lib.NotifyReply, 1)
 	// A thread is held to the home channel and put in the form the poster
 	// takes, as validate does for a chat.notify request's.
@@ -715,7 +754,7 @@ func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string
 	// cause is the error behind a refusal, written by the route's worker
 	// before it answers and read here only after the answer arrives.
 	var cause error
-	job := notifyJob{req: lib.NotifyRequest{Text: text, Thread: thread}, home: home, dropLate: true,
+	job := notifyJob{req: lib.NotifyRequest{Text: text, Thread: thread, Chat: chat}, home: home, dropLate: true,
 		answer: func(r lib.NotifyReply) { answers <- r },
 		failed: func(err error) { cause = err }}
 	if dl, ok := ctx.Deadline(); ok {

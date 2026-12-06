@@ -70,7 +70,7 @@ const (
 	forgeCredsSecretForbiddenFmt     = "volume %q mounts Secret %q, which a forge or an external MCP server names in credentialsRef for the credential proxy alone; it may not be mounted by the CR"                               // #nosec G101 -- Error message format, not a credential
 	forgeCredsEnvForbiddenFmt        = "container %q references Secret %q, which a forge or an external MCP server names in credentialsRef for the credential proxy alone; it may not be referenced by the CR"                     // #nosec G101 -- Error message format, not a credential
 	// externalMCPOperatorSecretForbiddenFmt is validateExternalMCPCredentialsRefs' refusal.
-	externalMCPOperatorSecretForbiddenFmt = "credentialsRef names Secret %q, which has the name of a Secret that the operator writes for its own workloads; an external MCP server may not use it as its credential" // #nosec G101 -- Error message format, not a credential
+	externalMCPOperatorSecretForbiddenFmt = "credentialsRef names Secret %q, a Secret whose name has one of the forms that the field credentialsRef lists; an external MCP server may not use it as its credential" // #nosec G101 -- Error message format, not a credential
 	// inferenceKeySecretForbiddenFmt is validateBusCredentialSource's refusal
 	// of a Secret with the name of an inference gateway caller key.
 	inferenceKeySecretForbiddenFmt = "volume %q mounts Secret %q, which has the name of a Secret that the operator writes inference gateway caller keys into; each caller is given its own class's key by the operator, and the CR may not mount one" // #nosec G101 -- Error message format, not a credential
@@ -705,9 +705,9 @@ func validateBusCredentialSource(vol corev1.Volume, path *field.Path) field.Erro
 }
 
 // validateExternalMCPCredentialsRefs refuses an external MCP server whose
-// credentialsRef names a Secret that the operator writes for its own workloads
-// (agentv1alpha1.IsOperatorCredentialSecretName): the operator would mount
-// one of its keys into the credential broker's pod. The render leaves such an
+// credentialsRef names a Secret with one of the name forms of
+// agentv1alpha1.IsOperatorCredentialSecretName, so that only the named
+// server's credential reaches the broker's pod. The render leaves such an
 // item out (ValidExternalMCPServers), because the chart's default
 // failurePolicy is Ignore. A guard against a misconfiguration by the CR's
 // author, as validateBusCredentialSource is.

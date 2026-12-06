@@ -1322,16 +1322,16 @@ func validateExtraVolumeMounts(agent *agentv1alpha1.PlatformAgent, agentPlugins 
 	if len(forgeVolumeSources) > 0 {
 		messages = append(messages, fmt.Sprintf(
 			"Volume declarations reference credential Secrets owned by the credential proxy: %s. "+
-				"The credentialsRef Secret of a forge or of an external MCP server is mounted into the credential proxy alone so "+
-				"the credential never reaches the agent Pod. Remove those volume declarations from spec.deployment.",
+				"The credentialsRef Secret of a forge or of an external MCP server is for the credential proxy alone. "+
+				"Remove those volume declarations from spec.deployment.",
 			strings.Join(forgeVolumeSources, ", "),
 		))
 	}
 	if len(forgeEnvRefs) > 0 {
 		messages = append(messages, fmt.Sprintf(
 			"Environment variable declarations reference credential Secrets owned by the credential proxy: %s. "+
-				"The credentialsRef Secret of a forge or of an external MCP server is mounted into the credential proxy alone so "+
-				"the credential never reaches the agent Pod. Remove those Secret references from spec.deployment or the offending AgentPlugin.",
+				"The credentialsRef Secret of a forge or of an external MCP server is for the credential proxy alone. "+
+				"Remove those Secret references from spec.deployment or the offending AgentPlugin.",
 			strings.Join(forgeEnvRefs, ", "),
 		))
 	}

@@ -83,8 +83,7 @@ func TestNoExternalMCPServerRendersNothing(t *testing.T) {
 	refused := datadogAgent()
 	refused.Spec.Integration.MCPServers[0].Site = "datadoghq.example"
 	// A credentialsRef that names one of the operator's own Secrets: the
-	// chart ships the webhook off, so the render is what keeps a key of such a
-	// Secret out of the broker's pod.
+	// render holds the same rule as admission.
 	busSecret := datadogAgent()
 	busSecret.Spec.Integration.MCPServers[0].CredentialsRef.Name = agentv1alpha1.A2ACredsSecretName(busSecret.Name)
 	inferenceKey := datadogAgent()
@@ -264,8 +263,8 @@ func TestTheExternalMCPServerListRollsTheBrokerNotTheGateway(t *testing.T) {
 }
 
 // An item that the operator does not give to the broker leaves a Warning
-// Event on the CR: the chart ships the webhook off, and without the Event the
-// item would turn nothing on with a Ready status.
+// Event: the Event on the CR tells the operator of the install that an item
+// was left out.
 func TestAnExternalMCPServerItemLeftOutIsAnEventOnTheCR(t *testing.T) {
 	agent := datadogAgent()
 	agent.Spec.Integration.MCPServers[0].Site = "datadoghq.example"

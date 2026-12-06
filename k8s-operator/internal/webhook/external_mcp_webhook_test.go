@@ -135,8 +135,8 @@ func TestWebhookRejectsExternalMCPCredentialVolumeAndEnvOverrides(t *testing.T) 
 }
 
 // An external MCP server may not take a Secret with the name of one of the
-// operator's own as its credential: the operator would mount a key of it into
-// the broker's pod. The name is read by its form, for an agent of any name. A
+// operator's own as its credential, so that only the named server's credential
+// reaches the broker's pod. The name is read by its form, for an agent of any name. A
 // Secret of the CR's author with another name is admitted.
 func TestWebhookRejectsAnExternalMCPCredentialsRefToAnOperatorSecret(t *testing.T) {
 	ctx := context.Background()

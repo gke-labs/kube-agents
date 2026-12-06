@@ -69,7 +69,7 @@ func TestTheAPIServerRefusesAnMCPServerItemOutsideTheClosedListsEnvtest(t *testi
 	}
 	for name, items := range map[string][]agentv1alpha1.ExternalMCPServerSpec{
 		"government-site":   {item("datadog", "ddog-gov.com", "datadog-mcp", "token")},
-		"site-with-a-path":  {item("datadog", "datadoghq.com/evil", "datadog-mcp", "token")},
+		"site-with-a-path":  {item("datadog", "datadoghq.com/path", "datadog-mcp", "token")},
 		"site-with-a-case":  {item("datadog", "Datadoghq.com", "datadog-mcp", "token")},
 		"site-with-a-dot":   {item("datadog", "datadoghq.com.", "datadog-mcp", "token")},
 		"empty-site":        {item("datadog", "", "datadog-mcp", "token")},
