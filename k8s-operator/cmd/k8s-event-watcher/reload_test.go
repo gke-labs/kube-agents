@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -618,5 +619,178 @@ func TestParseFlags_RescanAndGateDefaults(t *testing.T) {
 		if err := f.validate(); err == nil {
 			t.Errorf("validate(%v) = nil; want an error for the negative value", args)
 		}
+	}
+}
+
+func TestClusterSet_PacedLoopDelaysInitialTickAndRespectsStop(t *testing.T) {
+	fx := newReloadFixture(t, "host")
+	for _, p := range []string{"cluster-a", "cluster-b", "cluster-c"} {
+		if err := fx.set.start(fx.ctx, targetCluster{Name: p, ProjectID: "proj", Location: "us-central1", Profile: p, Client: fake.NewClientset()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fx.set.stop("cluster-b")
+
+	const interval = 90 * time.Millisecond
+	const step = interval / reloadLoopShards
+	const initialDelay = interval - step
+
+	var hits sync.Map
+	var firstOnce sync.Once
+	var firstElapsed atomic.Int64
+	done := make(chan struct{})
+	loopCtx, loopCancel := context.WithCancel(fx.ctx)
+	started := time.Now()
+	go func() {
+		defer close(done)
+		fx.set.runPacedClusterLoop(loopCtx, interval, func(run *clusterRun) {
+			firstOnce.Do(func() {
+				firstElapsed.Store(int64(time.Since(started)))
+			})
+			hits.Store(run.cluster.Profile, true)
+		})
+	}()
+
+	eventually(t, 5*time.Second, func() bool {
+		_, a := hits.Load("cluster-a")
+		_, c := hits.Load("cluster-c")
+		return a && c
+	}, "paced loop to visit remaining running clusters across shards")
+
+	if got := time.Duration(firstElapsed.Load()); got < initialDelay {
+		t.Fatalf("paced loop first tick fired after %s; want >= %s (initialDelay)", got, initialDelay)
+	}
+	if _, b := hits.Load("cluster-b"); b {
+		t.Fatal("paced loop visited stopped cluster-b")
+	}
+
+	loopCancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("paced loop did not exit on context cancel")
+	}
+}
+
+func TestClusterSet_StopWaitsForInFlightPacedOp(t *testing.T) {
+	fx := newReloadFixture(t, "host")
+	for _, p := range []string{"cluster-a", "cluster-b"} {
+		if err := fx.set.start(fx.ctx, targetCluster{Name: p, ProjectID: "proj", Location: "us-central1", Profile: p, Client: fake.NewClientset()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	entered := make(chan struct{})
+	ctxCanceledInCallback := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+	var aCalls, bCalls atomic.Int64
+	var aCompleted atomic.Bool
+
+	done := make(chan struct{})
+	loopCtx, loopCancel := context.WithCancel(fx.ctx)
+	defer func() {
+		loopCancel()
+		<-done
+	}()
+	go func() {
+		defer close(done)
+		fx.set.runPacedClusterLoop(loopCtx, 30*time.Millisecond, func(run *clusterRun) {
+			switch run.cluster.Profile {
+			case "cluster-a":
+				aCalls.Add(1)
+				enterOnce.Do(func() {
+					close(entered)
+					// Verify stop() cancels run.ctx before acquiring run.opMu
+					// so an in-flight Sweep(run.ctx) can abort promptly.
+					<-run.ctx.Done()
+					close(ctxCanceledInCallback)
+					<-release
+					aCompleted.Store(true)
+				})
+			case "cluster-b":
+				bCalls.Add(1)
+			}
+		})
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("paced loop did not enter cluster-a callback")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		fx.set.stop("cluster-a")
+		close(stopped)
+	}()
+
+	select {
+	case <-ctxCanceledInCallback:
+	case <-time.After(10 * time.Second):
+		t.Fatal("stop did not cancel run.ctx while paced callback held opMu")
+	}
+
+	select {
+	case <-stopped:
+		t.Fatal("stop returned while paced callback was still in flight")
+	case <-time.After(syncHoldProbe):
+	}
+
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("stop did not return after paced callback was released")
+	}
+
+	if !aCompleted.Load() {
+		t.Fatal("stop returned before in-flight paced callback completed")
+	}
+	if _, err := os.Stat(dedupPersistPath(fx.persist, "cluster-a")); err != nil {
+		t.Errorf("stopped cluster-a snapshot missing: %v", err)
+	}
+	if got := fx.clusterUpSeries(); got != 1 {
+		t.Errorf("cluster_up series after stopping cluster-a = %d; want 1 (cluster-b only)", got)
+	}
+
+	// Confirm the paced loop keeps running for cluster-b and never revisits cluster-a.
+	bAfterStop := bCalls.Load()
+	eventually(t, 5*time.Second, func() bool {
+		return bCalls.Load() >= bAfterStop+2
+	}, "paced loop to continue ticking cluster-b across full cycles")
+	if got := aCalls.Load(); got != 1 {
+		t.Fatalf("cluster-a paced callback ran %d times; want 1 (never revisited after stop)", got)
+	}
+}
+
+func TestClusterSet_WaitStopsSharedLoopsAndRejectsLateStart(t *testing.T) {
+	fx := newReloadFixture(t, "host")
+	fx.set.f.snapshotInterval = 30 * time.Millisecond
+	if err := fx.set.start(fx.ctx, targetCluster{Name: "a", ProjectID: "proj", Location: "us-central1", Profile: "cluster-a", Client: fake.NewClientset()}); err != nil {
+		t.Fatal(err)
+	}
+	fx.set.mu.Lock()
+	started := fx.set.loopsStarted
+	fx.set.mu.Unlock()
+	if !started {
+		t.Fatal("ensureSharedLoopsLocked did not mark loopsStarted")
+	}
+
+	// Verify the production snapshot loop started by ensureSharedLoopsLocked
+	// actually persists cluster-a's dedup snapshot before shutdown.
+	snapPath := dedupPersistPath(fx.persist, "cluster-a")
+	eventually(t, 5*time.Second, func() bool {
+		_, err := os.Stat(snapPath)
+		return err == nil
+	}, "shared paced snapshot loop to write cluster-a dedup snapshot")
+
+	fx.cancel()
+	fx.set.wait(fx.ctx)
+
+	// Even with a fresh uncancelled context, start after wait must be refused because s.closed is set.
+	if err := fx.set.start(context.Background(), targetCluster{Name: "late", ProjectID: "proj", Location: "us-central1", Profile: "cluster-late", Client: fake.NewClientset()}); err == nil {
+		t.Fatal("start with fresh context after wait must fail when clusterSet is closed")
 	}
 }
