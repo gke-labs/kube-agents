@@ -67,6 +67,7 @@ type a2aBusWalkProgress struct {
 	LastPass  time.Time
 	SettledAt time.Time
 	PassedAt  time.Time
+	StepAt    time.Time
 	Stepped   bool
 	Done      bool
 }
@@ -169,7 +170,7 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 		// No bus runs (the StatefulSet is gone, the volumes kept): the stores
 		// were last written by the recorded version, so the next hop up is
 		// the one step a server may take from them.
-		*progress = a2aBusWalkProgress{Hop: next.Version, Stepped: true}
+		*progress = a2aBusWalkProgress{Hop: next.Version, Stepped: true, StepAt: now}
 		return a2aBusWalkStep{
 			decision: a2aBusImageDecision{Image: next.Image, Record: &a2aBusVersionRecord{Version: next.Version}},
 			version:  a2aBusSteppingState(next.Version, target, nextAfter(next.Version, target, want, hops), ""),
@@ -180,6 +181,9 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 		progress.Passes = 0
 		stay.version = a2aBusSteppingState(hop, target, next.Version, "waits for the bus migration to finish before the next step")
 		return stay
+	}
+	if progress.StepAt.IsZero() {
+		progress.StepAt = now
 	}
 	gate := r.readA2ABusWalkGate(ctx, agent, sts, hop)
 	if gate.Settled && progress.SettledAt.IsZero() {
@@ -202,13 +206,19 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 			stay.done = true
 			return stay
 		}
-		*progress = a2aBusWalkProgress{Hop: next.Version, Stepped: true}
+		*progress = a2aBusWalkProgress{Hop: next.Version, Stepped: true, StepAt: now}
 		return a2aBusWalkStep{
 			decision: a2aBusImageDecision{Image: next.Image, Record: &a2aBusVersionRecord{Version: next.Version}},
 			version:  a2aBusSteppingState(next.Version, target, nextAfter(next.Version, target, want, hops), ""),
 		}
 	}
+	// The stuck clock runs from when the hop's roll finished, or its gate
+	// last passed; for a roll that never finishes (a pod that can't pull the
+	// hop's image), from the step once the roll has had as long to finish.
 	since := progress.SettledAt
+	if since.IsZero() {
+		since = progress.StepAt.Add(a2aBusWalkStuckAfter)
+	}
 	if progress.PassedAt.After(since) {
 		since = progress.PassedAt
 	}
@@ -216,7 +226,7 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 		stay.version = a2aBusVersionState{
 			status: metav1.ConditionFalse,
 			reason: a2aBusVersionReasonHopStuck,
-			message: fmt.Sprintf("The A2A bus is stepping its NATS server to %s, one version at a time, and has been on %s for %s or more since its roll finished without every server current on it: %s. Check that the %s image pulled on every bus pod (a mirrored install needs every hop image), and that the bus has a quorum of running, current servers. The operator keeps the bus on %s, which upstream supports, and takes the next step by itself once they are.",
+			message: fmt.Sprintf("The A2A bus is stepping its NATS server to %s, one version at a time, and has been on %s without every server current on it for %s or more after its roll: %s. Check that the %s image pulled on every bus pod (a mirrored install needs every hop image), and that the bus has a quorum of running, current servers. The operator keeps the bus on %s, which upstream supports, and takes the next step by itself once they are.",
 				target, hop, a2aBusWalkStuckAfter, gate.Failed, hop, hop),
 		}
 		return stay

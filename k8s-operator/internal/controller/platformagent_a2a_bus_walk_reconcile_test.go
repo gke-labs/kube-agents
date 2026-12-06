@@ -478,3 +478,22 @@ func TestAStuckHopSetsDegradedWhileKeepingReadyTrue(t *testing.T) {
 		t.Fatalf("Degraded with a server outside = %+v, want the meta group to outrank the walk", d)
 	}
 }
+
+// A step whose roll never finishes (a pod that can't pull the step's image,
+// the mirrored-install case) is reported stuck too: its clock runs from the
+// step once the roll has had as long again to finish.
+func TestAStepWhoseRollNeverFinishesIsReportedStuck(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
+	for i := 0; i < 4; i++ {
+		rig.reconcile()
+	}
+	if rig.record() != "2.12.15" {
+		t.Fatalf("record %s, want the 2.12.15 step taken", rig.record())
+	}
+	rig.setReady(2)
+	rig.reconcile()
+	rig.clock = rig.clock.Add(2 * a2aBusWalkStuckAfter)
+	if g := rig.reconcile(); g.version.reason != a2aBusVersionReasonHopStuck || !strings.Contains(g.version.message, "rolling") {
+		t.Fatalf("a roll stuck for %s: %+v, want HopStuck naming the roll", 2*a2aBusWalkStuckAfter, g.version)
+	}
+}
