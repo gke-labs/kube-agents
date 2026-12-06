@@ -643,6 +643,8 @@ var knownPlatformSkills = []string{
 	"gke-tpu-metrics-monitoring",
 	"gke-ai-troubleshooting-handle-disruption-gpu-tpu",
 	"gke-ai-troubleshooting-jobset-interruption",
+	"gke-ai-troubleshooting-tpu-mxla-hang",
+	"gke-ai-troubleshooting-tpu-performance-degradation",
 	"gke-ai-troubleshooting-tpu-vbar-oom",
 	"fleet-audit",
 	"fleet-audit-reports",
