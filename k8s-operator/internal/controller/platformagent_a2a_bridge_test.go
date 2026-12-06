@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -145,7 +146,7 @@ func TestANextInstallWithNoDeclaredBridgeGetsOne(t *testing.T) {
 // shipped default and what the next eval lane measures (hack/ci-deploy.sh sets
 // no A2A_BRIDGE_EXECUTOR): it carries no BRIDGE_EXECUTOR, and it keeps the
 // agent container's non-blank API_SERVER_KEY, which is what the bridge's
-// bridgeExecutor reads to pick api over its keyless cli fallback. The pod's
+// bridgeExecutor requires before it starts. The pod's
 // actual container is checked, not a2aRenderedBridgeSettings, so a copy that
 // dropped the key would show here even if the settings still listed it.
 func TestARenderedBridgeWithNoExecutorSettingRunsTheAPIExecutor(t *testing.T) {
@@ -156,10 +157,10 @@ func TestARenderedBridgeWithNoExecutorSettingRunsTheAPIExecutor(t *testing.T) {
 		t.Errorf("the rendered bridge sets %s=%q with no operator setting", a2aBridgeExecutorEnvVar, e.Value)
 	}
 	if key := env[a2aBridgeAPIServerKeyEnvVar]; strings.TrimSpace(key.Value) == "" && key.ValueFrom == nil {
-		t.Errorf("the rendered bridge has no %s, so the bridge would fall back to the cli executor", a2aBridgeAPIServerKeyEnvVar)
+		t.Errorf("the rendered bridge has no %s, so the bridge would refuse to start", a2aBridgeAPIServerKeyEnvVar)
 	}
 	if !a2aBridgeRunsAPIExecutor(b) {
-		t.Error("the operator reads the rendered bridge as a cli bridge, so it would render no activity hook for it")
+		t.Error("the operator does not read the rendered bridge as an api bridge, so it would render no activity hook for it")
 	}
 }
 
@@ -185,15 +186,15 @@ func TestADeclaredBridgeWins(t *testing.T) {
 func TestTheOperatorSettingsReachTheRenderedBridge(t *testing.T) {
 	t.Setenv(a2aBridgeImageEnvVar, "registry.example/hermes-bridge:pinned")
 	t.Setenv(a2aBridgeConcurrencyOperatorEnvVar, "6")
-	t.Setenv(a2aBridgeExecutorOperatorEnvVar, "cli")
+	t.Setenv(a2aBridgeExecutorOperatorEnvVar, a2aBridgeExecutorAPI)
 	agent := provisionedAgent()
 	b := containersNamed(bridgeTestPod(agent), a2aBridgeContainerName)[0]
 	env := envIndex(b)
 	if b.Image != "registry.example/hermes-bridge:pinned" {
 		t.Errorf("image = %q, want the override", b.Image)
 	}
-	if env[a2aBridgeConcurrencyEnvVar].Value != "6" || env[a2aBridgeExecutorEnvVar].Value != "cli" {
-		t.Errorf("concurrency/executor = %q/%q, want 6/cli", env[a2aBridgeConcurrencyEnvVar].Value, env[a2aBridgeExecutorEnvVar].Value)
+	if env[a2aBridgeConcurrencyEnvVar].Value != "6" || env[a2aBridgeExecutorEnvVar].Value != a2aBridgeExecutorAPI {
+		t.Errorf("concurrency/executor = %q/%q, want 6/api", env[a2aBridgeConcurrencyEnvVar].Value, env[a2aBridgeExecutorEnvVar].Value)
 	}
 	if n := a2aBridgeConcurrency(agent); n != 6 {
 		t.Errorf("the TASKS budget reads %d workers, the bridge runs 6", n)
@@ -407,10 +408,11 @@ func TestABridgeImageUnderAnotherNameWithNoConcurrencyStillWins(t *testing.T) {
 }
 
 // An executor value the bridge refuses would crash-loop the whole agent pod, so
-// the operator passes through only api or cli; anything else leaves the
-// shipped default to decide.
+// the operator passes through only api; anything else leaves the shipped
+// default to decide. That includes cli, which the bridge refuses at start now
+// that its image carries no Hermes.
 func TestAnUnknownExecutorSettingIsNotRendered(t *testing.T) {
-	for value, want := range map[string]string{"api": "api", "cli": "cli", "CLI": "", "subprocess": "", " cli": ""} {
+	for value, want := range map[string]string{"api": "api", "cli": "", "CLI": "", "subprocess": "", " cli": ""} {
 		t.Run(value, func(t *testing.T) {
 			t.Setenv(a2aBridgeExecutorOperatorEnvVar, value)
 			b := containersNamed(bridgeTestPod(provisionedAgent()), a2aBridgeContainerName)[0]
@@ -425,6 +427,51 @@ func TestAnUnknownExecutorSettingIsNotRendered(t *testing.T) {
 	}
 }
 
+// An operator still setting the retired cli executor says so where the
+// install's owner looks: a Warning Event on the PlatformAgent, with a fixed
+// message that names the setting and what runs instead. Unset, api, another
+// refused value, and a CR that declares its own bridge get none.
+func TestTheRetiredCliSettingIsAWarningEventOnThePlatformAgent(t *testing.T) {
+	declared := a2aTestAgent()
+	declared.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Sidecars: []corev1.Container{{Name: a2aBridgeContainerName, Image: "registry.example/declared-bridge:1"}}}
+	for _, tc := range []struct {
+		name, setting string
+		agent         *agentv1alpha1.PlatformAgent
+		want          bool
+	}{
+		{"cli", a2aBridgeExecutorRetiredCLI, a2aTestAgent(), true},
+		{"unset", "", a2aTestAgent(), false},
+		{"api", a2aBridgeExecutorAPI, a2aTestAgent(), false},
+		{"another refused value", "subprocess", a2aTestAgent(), false},
+		{"cli with a declared bridge", a2aBridgeExecutorRetiredCLI, declared, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(a2aBridgeExecutorOperatorEnvVar, tc.setting)
+			rec := record.NewFakeRecorder(4)
+			r := &PlatformAgentReconciler{Recorder: rec}
+			r.recordRetiredBridgeExecutor(tc.agent)
+			select {
+			case e := <-rec.Events:
+				if !tc.want {
+					t.Fatalf("an Event was written: %s", e)
+				}
+				for _, want := range []string{corev1.EventTypeWarning, reasonBridgeExecutorRetired, a2aBridgeExecutorOperatorEnvVar + "=cli", "runs the api executor"} {
+					if !strings.Contains(e, want) {
+						t.Errorf("Event %q does not carry %q", e, want)
+					}
+				}
+			default:
+				if tc.want {
+					t.Fatal("no Event was written")
+				}
+			}
+		})
+	}
+	// No recorder (the golden harness, most tests): nothing to write to, no panic.
+	t.Setenv(a2aBridgeExecutorOperatorEnvVar, a2aBridgeExecutorRetiredCLI)
+	(&PlatformAgentReconciler{}).recordRetiredBridgeExecutor(a2aTestAgent())
+}
+
 // An unreadable operator concurrency is reported in the provision script's
 // note against the operator setting, not against a CR sidecar.
 func TestTheProvisionNoteForAnUnreadableSettingNamesIt(t *testing.T) {
@@ -437,14 +484,21 @@ func TestTheProvisionNoteForAnUnreadableSettingNamesIt(t *testing.T) {
 
 // A refused executor value is recorded as logged, once per value, so the
 // typo shows up in the operator log instead of only as the bridge's start line.
-// Unset and the two accepted values are not refusals.
+// Unset and the accepted value are not refusals; the retired cli is one.
 func TestARefusedExecutorSettingIsLoggedOnce(t *testing.T) {
-	for _, v := range []string{"", a2aBridgeExecutorAPI, a2aBridgeExecutorCLI} {
+	for _, v := range []string{"", a2aBridgeExecutorAPI} {
 		t.Setenv(a2aBridgeExecutorOperatorEnvVar, v)
 		a2aRenderedBridgeExecutor()
 		if _, logged := a2aRefusedBridgeExecutors.Load(v); logged {
 			t.Errorf("%q was logged as refused", v)
 		}
+	}
+	t.Setenv(a2aBridgeExecutorOperatorEnvVar, a2aBridgeExecutorRetiredCLI)
+	if got := a2aRenderedBridgeExecutor(); got != "" {
+		t.Fatalf("the retired cli executor rendered %q", got)
+	}
+	if _, logged := a2aRefusedBridgeExecutors.Load(a2aBridgeExecutorRetiredCLI); !logged {
+		t.Error("the retired cli executor was not logged as refused")
 	}
 	t.Setenv(a2aBridgeExecutorOperatorEnvVar, "Cli-refused-once")
 	if got := a2aRenderedBridgeExecutor(); got != "" {
@@ -513,27 +567,32 @@ func TestTheBridgeResourcesSettingOverridesTheDefaults(t *testing.T) {
 	}
 }
 
-// A cli bridge runs a hermes chat per task, which the api defaults can't hold.
-// An install that pinned cli before A2A_BRIDGE_RESOURCES existed keeps the copy
-// of the agent container's resources it had, so the upgrade changes nothing;
-// so does one whose override can't be used. A usable override still wins.
-func TestACLIBridgeWithoutAnOverrideKeepsTheAgentsResources(t *testing.T) {
-	t.Setenv(a2aBridgeExecutorOperatorEnvVar, a2aBridgeExecutorCLI)
+// An operator that still sets the retired cli executor renders the api bridge
+// at the api size. It used to copy the agent container's resources for a
+// bridge that ran a hermes chat per task; the rendered bridge runs none, so
+// the copy would only double the pod's requests again (gke-labs#2748). An
+// override the operator can't use changes nothing, and a usable one still wins.
+func TestAnOperatorStillSettingCliRendersTheAPIBridgeAtItsOwnSize(t *testing.T) {
+	t.Setenv(a2aBridgeExecutorOperatorEnvVar, a2aBridgeExecutorRetiredCLI)
 	for name, value := range map[string]string{"unset": "", "unusable": `{"limits":{"foo":"1"}}`} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(a2aBridgeResourcesOperatorEnvVar, value)
-			pod := bridgeTestPod(provisionedAgent())
-			b := containersNamed(pod, a2aBridgeContainerName)[0]
-			agentC := containersNamed(pod, "platform-agent")[0]
-			if !reflect.DeepEqual(b.Resources, agentC.Resources) {
-				t.Errorf("a cli bridge with the override %s got %+v, want the agent container's %+v", name, b.Resources, agentC.Resources)
+			b := containersNamed(bridgeTestPod(provisionedAgent()), a2aBridgeContainerName)[0]
+			if !reflect.DeepEqual(b.Resources, a2aRenderedBridgeDefaultResources()) {
+				t.Errorf("with the cli setting and the override %s the bridge got %+v, want the api defaults", name, b.Resources)
+			}
+			if e, ok := envIndex(b)[a2aBridgeExecutorEnvVar]; ok {
+				t.Errorf("the rendered bridge sets %s=%q, which the bridge refuses at start", a2aBridgeExecutorEnvVar, e.Value)
+			}
+			if !a2aBridgeRunsAPIExecutor(b) {
+				t.Error("the operator does not read the rendered bridge as an api bridge")
 			}
 		})
 	}
 	t.Setenv(a2aBridgeResourcesOperatorEnvVar, `{"requests":{"memory":"2Gi"},"limits":{"memory":"5Gi"}}`)
 	b := containersNamed(bridgeTestPod(provisionedAgent()), a2aBridgeContainerName)[0]
 	if q := b.Resources.Limits[corev1.ResourceMemory]; q.String() != "5Gi" {
-		t.Errorf("a cli bridge with a usable override has a memory limit of %s, want the override's 5Gi", q.String())
+		t.Errorf("with a usable override the bridge has a memory limit of %s, want the override's 5Gi", q.String())
 	}
 }
 
@@ -752,5 +811,43 @@ func TestADeclaredBridgeBindsThePreCreatedIntake(t *testing.T) {
 	}
 	if v, ok := value(got[1]); ok {
 		t.Errorf("a sidecar that isn't the bridge got %s=%q", a2aBridgeDurablePrecreatedEnvVar, v)
+	}
+}
+
+// TestTheBridgeIsToldTheChannelsAnIncidentMayName: the rendered bridge names
+// the CR's Slack and Google Chat home channels and the projected learned
+// Slack and Google Chat homes' files, which an incident write must name before the bridge
+// stores it (a2a/hermes-bridge/report_incident.go); with no chat armed it
+// names none, and an inherited copy of any of them is dropped.
+func TestTheBridgeIsToldTheChannelsAnIncidentMayName(t *testing.T) {
+	envOf := func(env []corev1.EnvVar) map[string]string {
+		out := map[string]string{}
+		for _, e := range env {
+			out[e.Name] = e.Value
+		}
+		return out
+	}
+	got := envOf(a2aBridgeIncidentEnv(chatAgent()))
+	want := map[string]string{
+		a2aBridgeIncidentSlackHomeEnvVar: "C0SEEDED",
+		a2aBridgeIncidentSlackFileEnvVar: agentChatHomeDir + "/" + homeChannelProjectionKey,
+		a2aBridgeIncidentGchatHomeEnvVar: "spaces/SEEDED",
+		a2aBridgeIncidentGchatFileEnvVar: agentChatHomeDir + "/" + homeChannelProjectionGchatKey,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("incident env = %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	if env := a2aBridgeIncidentEnv(a2aTestAgent()); len(env) != 0 {
+		t.Errorf("an install with no chat names %v", env)
+	}
+	for _, name := range []string{a2aBridgeIncidentSlackHomeEnvVar, a2aBridgeIncidentGchatHomeEnvVar, a2aBridgeIncidentSlackFileEnvVar, a2aBridgeIncidentGchatFileEnvVar} {
+		if !a2aBridgeDroppedAgentEnv[name] {
+			t.Errorf("%s inherited from the agent container would reach the bridge", name)
+		}
 	}
 }
