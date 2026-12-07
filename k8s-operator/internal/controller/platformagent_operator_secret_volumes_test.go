@@ -27,9 +27,10 @@ import (
 )
 
 // TestRenderDropsVolumesWithTheNameOfAnOperatorSecret is the render half of
-// the one name rule (agentv1alpha1.IsOperatorCredentialSecretName). A volume
-// of spec.deployment that names a Secret with the form of one that the
-// operator writes for its own workloads stays out of the pod, together with
+// the name rule of the volume refusals
+// (agentv1alpha1.IsOperatorCredentialSecretName). A volume of
+// spec.deployment that names a Secret with the form of one that the operator
+// writes for its own workloads stays out of the pod, together with
 // each mount that names it, on each surface a mount can come from: for both
 // families (the bus credentials, the inference gateway's caller keys), with
 // the agent's own name or another name in front, as a secret volume and as a

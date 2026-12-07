@@ -469,11 +469,11 @@ const BusCredentialRouteVolumeSource = -1
 // the dispatcher's task-signing seed, and the seventh the gateway's
 // session-signing seed.
 //
-// The Secret route reads the form of the name, by the one rule
-// IsOperatorCredentialSecretName, and no agent's name. So it also finds a
-// Secret with the name of an inference gateway caller key, which the operator
-// gives to each caller itself, and a Secret of an administrator's own that
-// has such a name.
+// The Secret route reads the form of the name, by the name rule of the volume
+// refusals, IsOperatorCredentialSecretName, and no agent's name. So it also
+// finds a Secret with the name of an inference gateway caller key, which the
+// operator gives to each caller itself, and a Secret of an administrator's
+// own that has such a name.
 //
 // Volume shapes only. A `secret` volume and a projected `secret` source are
 // the two volume shapes that put a Secret's data in the container; the other
@@ -1754,8 +1754,9 @@ type DeploymentSpec struct {
 	// The same reserved names and reserved sources as SidecarVolumes are refused
 	// at admission -- a ServiceAccount token projection for the "a2a-bus"
 	// audience, or a reference to a Secret with the name of one that the
-	// operator writes for its own workloads -- and dropped from the render on
-	// an install running the A2A surface.
+	// operator writes for its own workloads (the A2A bus credentials, the
+	// inference gateway's caller keys) -- and dropped from the render on an
+	// install running the A2A surface.
 	// +listType=map
 	// +listMapKey=name
 	// +optional

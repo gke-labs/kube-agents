@@ -316,9 +316,9 @@ func TestBusCredentialRoutes(t *testing.T) {
 			[]BusCredentialRoute{{Kind: BusCredentialRouteSecret, Source: BusCredentialRouteVolumeSource, Secret: "test-agent-a2a-task-signing-key"}}},
 		{"another Secret", corev1.Volume{Name: "tls", VolumeSource: corev1.VolumeSource{
 			Secret: &corev1.SecretVolumeSource{SecretName: "my-tls"}}}, nil},
-		// The Secret route reads the form of the name, by the one rule
-		// IsOperatorCredentialSecretName, for both families of the operator's
-		// own Secrets and with any name in front.
+		// The Secret route reads the form of the name, by the name rule of the
+		// volume refusals, IsOperatorCredentialSecretName, for both families
+		// of that rule and with any name in front.
 		{"the creds Secret form with another name in front", corev1.Volume{Name: "cache", VolumeSource: corev1.VolumeSource{
 			Secret: &corev1.SecretVolumeSource{SecretName: "other-agent-a2a-nats-creds"}}},
 			[]BusCredentialRoute{{Kind: BusCredentialRouteSecret, Source: BusCredentialRouteVolumeSource, Secret: "other-agent-a2a-nats-creds"}}},

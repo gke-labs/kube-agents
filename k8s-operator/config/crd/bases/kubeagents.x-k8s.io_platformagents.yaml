@@ -1615,8 +1615,9 @@ spec:
                         The same reserved names and reserved sources as SidecarVolumes are refused
                         at admission -- a ServiceAccount token projection for the "a2a-bus"
                         audience, or a reference to a Secret with the name of one that the
-                        operator writes for its own workloads -- and dropped from the render on
-                        an install running the A2A surface.
+                        operator writes for its own workloads (the A2A bus credentials, the
+                        inference gateway's caller keys) -- and dropped from the render on an
+                        install running the A2A surface.
                       items:
                         description:
                           Volume represents a named volume in a pod that
