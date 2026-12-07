@@ -4677,13 +4677,7 @@ PARITY_ISSUE = re.compile(r"gke-labs/kube-agents#[0-9]+")
 MARKDOWN_HEADING_MARK = "#"
 # The rules with no kube-proxy counterpart and no recorded decision. A new gap
 # is added here on purpose, where a reviewer sees it; closing one takes it out.
-PROFILE_KUBECTL_GAPS = (
-    "call-ceiling",
-    "call-deadline",
-    "loop-breaker",
-    "output-cap",
-    "output-credential-redaction",
-)
+PROFILE_KUBECTL_GAPS = ("output-credential-redaction",)
 PARITY_NEW_SITE = (
     "{site}\n      is in the broker's source and not in " + PROFILE_KUBECTL_RULES_FIXTURE + ". A routed worker's "
     "kubectl goes through kube-proxy and never reaches the broker. If this is a rule on a profile caller's "

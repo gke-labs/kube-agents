@@ -4,13 +4,14 @@
   "rules": [
     {
       "id": "task-credential",
-      "rule": "A worker reaches a cluster only with a task credential that verifies and is bound to its pod, pod UID, profile and tier; a report credential reaches no cluster.",
+      "rule": "A worker reaches a cluster only with a task credential that verifies and is bound to its pod, pod UID, profile and tier; a report credential and a repository-read credential name no cluster and reach none.",
       "broker": {
         "file": "agents/platform/scripts/credential_proxy.py",
         "symbol": "class ProfileTaskGate:",
         "sites": [
           "rule:credential_proxy.RULE_TASK_CREDENTIAL",
           "rule:credential_proxy.RULE_REPORT_CREDENTIAL_ROUTE",
+          "rule:credential_proxy.RULE_REPO_READ_CREDENTIAL_ROUTE",
           "branch:credential_proxy.CredentialProxyHandler._authenticated*1"
         ]
       },
@@ -18,7 +19,7 @@
         "file": "kube-proxy/taskgate/taskgate.go",
         "symbol": "ReasonTaskCredential k8sapiproxy.RejectionReason = \"caller.task-credential\"",
         "corresponds": "stricter",
-        "how": "The gate verifies and binds the same credential, and refuses a worker with none, which the broker admits to commands that reach no cluster."
+        "how": "The gate verifies and binds the same credential, refuses one that names no cluster (a report, repository-read or claims-only one), and refuses a worker with none, which the broker admits to commands that reach no cluster."
       }
     },
     {
@@ -495,7 +496,7 @@
         "sites": ["table:credential_proxy.REDACTED_OUTPUT_ROLES"]
       },
       "gap": true,
-      "description": "The proxy redacts Secret objects only; a credential shape in a ConfigMap, a log line or an environment variable reaches the worker's model as the API server sent it."
+      "description": "The proxy redacts Secret objects only; a credential shape in a ConfigMap, a log line or an environment variable reaches the worker's model as the API server sent it. The redaction is not to be rebuilt on the kube-proxy path (gke-labs/kube-agents#7278, the decision comment of 2026-12-07, point 2): the inference gateway's redaction hook (litellm.redaction.enabled in charts/kube-agents/values.yaml, charts/kube-agents/files/litellm_redaction_callback.py) redacts what a tool returned on any path before the provider sees it, and it is off by default. The gap closes when that hook is on by default, which is taken up separately."
     },
     {
       "id": "call-ceiling",
@@ -508,8 +509,16 @@
           "table:credential_proxy.SESSION_BUDGET_CEILING_ROLES"
         ]
       },
-      "gap": true,
-      "description": "Nothing on the proxy path counts a task's kubectl calls; the in-flight limits bound what is open at once, not how many requests a task makes."
+      "exemption": {
+        "basis": "accepted",
+        "reason": "Nothing on the proxy path counts a task's kubectl calls; the per-pod and group limits bound what is open at once, and the task's own deadline bounds how long it runs.",
+        "decided": {
+          "issue": "gke-labs/kube-agents#7278",
+          "comment": "the decision comment of 2026-12-07 (issuecomment-7494711470), point 1",
+          "document": "docs/designs/kube-proxy.md",
+          "heading": "### 5a. Task credential gate for profile workers (`kube-proxy/taskgate`)"
+        }
+      }
     },
     {
       "id": "loop-breaker",
@@ -519,8 +528,16 @@
         "symbol": "RULE_SESSION_LOOP_BREAKER = \"session.loop-breaker\"",
         "sites": ["rule:credential_proxy.RULE_SESSION_LOOP_BREAKER"]
       },
-      "gap": true,
-      "description": "Nothing on the proxy path sees a repeated failing kubectl command."
+      "exemption": {
+        "basis": "accepted",
+        "reason": "Nothing on the proxy path sees a repeated failing kubectl command; the worker's stop on a refused write and the task's deadline remain.",
+        "decided": {
+          "issue": "gke-labs/kube-agents#7278",
+          "comment": "the decision comment of 2026-12-07 (issuecomment-7494711470), point 1",
+          "document": "docs/designs/kube-proxy.md",
+          "heading": "### 5a. Task credential gate for profile workers (`kube-proxy/taskgate`)"
+        }
+      }
     },
     {
       "id": "call-deadline",
@@ -531,8 +548,16 @@
         "sites": [],
         "derived": false
       },
-      "gap": true,
-      "description": "A routed worker's kubectl runs until it ends or its task does; the loopback and the proxy set no deadline on a request once the response has started."
+      "exemption": {
+        "basis": "accepted",
+        "reason": "A routed worker's kubectl runs until it ends or its task does, and the loopback closes what a task opened when the task ends.",
+        "decided": {
+          "issue": "gke-labs/kube-agents#7278",
+          "comment": "the decision comment of 2026-12-07 (issuecomment-7494711470), point 1",
+          "document": "docs/designs/kube-proxy.md",
+          "heading": "### 5a. Task credential gate for profile workers (`kube-proxy/taskgate`)"
+        }
+      }
     },
     {
       "id": "output-cap",
@@ -543,8 +568,16 @@
         "sites": [],
         "derived": false
       },
-      "gap": true,
-      "description": "The loopback and the proxy stream a response without a cap; what bounds a read is the wrapper's memory admission, which is not a cap on output."
+      "exemption": {
+        "basis": "accepted",
+        "reason": "The loopback and the proxy stream a response without a cap; the wrapper's memory admission bounds a read in the worker pod.",
+        "decided": {
+          "issue": "gke-labs/kube-agents#7278",
+          "comment": "the decision comment of 2026-12-07 (issuecomment-7494711470), point 1",
+          "document": "docs/designs/kube-proxy.md",
+          "heading": "### 5a. Task credential gate for profile workers (`kube-proxy/taskgate`)"
+        }
+      }
     }
   ],
   "outside": {
