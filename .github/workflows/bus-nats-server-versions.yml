@@ -178,7 +178,7 @@ jobs:
         if: env.RUN == 'true'
         working-directory: k8s-operator
         run: |
-          go test -count=3 -run '^(TestStartFormsAClusterWithOneMetaLeader|TestOneToThreeKeepsTheBus|TestAppendMissingSubjectsOnARealServer|TestTheRenderedClusterFormsOverVerifiedRoutes|TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken)$' \
+          go test -count=3 -run '^(TestStartFormsAClusterWithOneMetaLeader|TestOneToThreeKeepsTheBus|TestAppendMissingSubjectsOnARealServer|TestTheRenderedClusterFormsOverVerifiedRoutes|TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken|TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer)$' \
             ./internal/bustest/ ./internal/busmigrate/ ./internal/controller/
 
       - name: Nothing the bus tests cover changed
