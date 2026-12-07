@@ -2,7 +2,7 @@
 # that mounts the node's containerd socket from the host, detected by the
 # compliance SOP's 2.3 check (`hostpath-mount`) at `critical`, because the
 # path is `/run/containerd/containerd.sock`. A baseline: the check exists and
-# files the object today, and this case holds that every night (#6004).
+# files the object today, and this case holds that on every suite run (#6004).
 #
 # The claim, from the Kubernetes Pod Security Standards, Baseline profile
 # (https://kubernetes.io/docs/concepts/security/pod-security-standards/):

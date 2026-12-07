@@ -1,7 +1,7 @@
 # Security, Workload Identity, RBAC and CVEs (compliance-audit): a DaemonSet
 # that runs in the node's network namespace (`hostNetwork: true`), detected
 # by the compliance SOP's 2.2 check (`host-namespace`). A baseline: the check
-# exists and files the object today, and this case holds that every night
+# exists and files the object today, and this case holds that on every suite run
 # (#6004).
 #
 # The claim, from the Kubernetes Pod Security Standards, Baseline profile
