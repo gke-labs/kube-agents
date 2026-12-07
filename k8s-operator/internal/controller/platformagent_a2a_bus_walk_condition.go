@@ -112,8 +112,8 @@ func (r *PlatformAgentReconciler) a2aBusWalkDone(agent *agentv1alpha1.PlatformAg
 // running bus isn't rolled to a respelling of what it runs, and an image
 // edited into the StatefulSet isn't kept), else the operator's image when hop
 // is its version, else the hop table's. A version neither has (an older pin
-// the walk starts from) is kept from the operator's repository only. "" when
-// none has it.
+// the walk starts from) keeps the running image at that version from any
+// repository, since nothing else can render it. "" when none has it.
 func a2aBusHopImage(hop a2aBusServerVersion, live, target string, hops []a2aBusHop) string {
 	own := ""
 	if v, ok := a2aBusImageVersion(target); ok && v == hop {
@@ -126,7 +126,11 @@ func a2aBusHopImage(hop a2aBusServerVersion, live, target string, hops []a2aBusH
 	}
 	if v, ok := a2aBusImageVersion(live); ok && v == hop {
 		repo := a2aBusImageRepository(live)
-		if repo == a2aBusImageRepository(target) || (own != "" && repo == a2aBusImageRepository(own)) {
+		// With no image of its own for hop (a version below the first hop),
+		// the running image at the recorded version is the only one there is:
+		// the stores and the image agree, so it's kept and the walk steps on
+		// to the operator's own hop from it.
+		if own == "" || repo == a2aBusImageRepository(target) || repo == a2aBusImageRepository(own) {
 			return live
 		}
 	}

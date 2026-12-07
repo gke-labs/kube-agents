@@ -666,3 +666,67 @@ func TestEveryReturnKeepsTheWalksPace(t *testing.T) {
 		t.Errorf("requeue with no walk: %s, want 30s", got)
 	}
 }
+
+// A bus on another repository's image at the recorded version, below the
+// first hop, takes the next step from there: the stores and the image agree,
+// so the walk goes on to the operator's own hop image (#8526).
+func TestAForeignImageAtTheRecordedVersionTakesTheNextStep(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.10.29", "mirror.example/x/nats:2.10.29-alpine", recJSON("2.10.29"))
+	g := rig.reconcile()
+	if g.image != "mirror.example/x/nats:2.10.29-alpine" || g.message != "" {
+		t.Fatalf("first read: guard = %+v, want the running image kept and nothing held", g)
+	}
+	for i := 0; i < 3; i++ {
+		g = rig.reconcile()
+	}
+	if g.image != busWalkImage21117 || rig.record() != "2.11.17" {
+		t.Fatalf("after the dwell: image %s record %s, want the 2.11.17 hop", g.image, rig.record())
+	}
+}
+
+// The operator's own image set by hand over a bus whose servers still run an
+// older version isn't adopted as the record: the walk goes on from the record
+// and renders its next step, so no roll jumps several versions (#8526).
+func TestTheOperatorsImageSetByHandOverAnOlderBusIsNotAdopted(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.10.29", defaultA2ANATSImage, recJSON("2.10.29"))
+	g := rig.reconcile()
+	if rig.record() != "2.10.29" || g.version.reason == a2aBusVersionReasonCurrent {
+		t.Fatalf("record %s, condition %+v; want the record kept and no Current while the servers run 2.10.29", rig.record(), g.version)
+	}
+	if g.image == defaultA2ANATSImage {
+		t.Fatalf("rendered %s over servers on 2.10.29, want the walk's own step", g.image)
+	}
+}
+
+// Once a newer server has started on the stores, the record follows it: the
+// stores can't go back.
+func TestTheRecordFollowsANewerServerThatHasStarted(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.10.29", defaultA2ANATSImage, recJSON("2.10.29"))
+	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.reconcile()
+	if rig.record() != "2.14.10" {
+		t.Fatalf("record %s with a server already on 2.14.10, want 2.14.10", rig.record())
+	}
+}
+
+// The recordless hold's advice releases it: recording the version the bus
+// runs lets the walk step on from there, never straight to the operator's
+// version (#8526).
+func TestTheRecordlessHoldsAdviceReleasesIt(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.10.29", "mirror.example/x/nats:2.10.29-alpine", "")
+	g := rig.reconcile()
+	if g.image != "" || !strings.Contains(g.message, "Record the version the bus runs") || strings.Contains(g.message, "back to this operator's") {
+		t.Fatalf("guard = %+v, want a hold whose advice is to record the version", g)
+	}
+	agent := rig.agent()
+	agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.10.29")}
+	if err := rig.cl.Update(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		g = rig.reconcile()
+	}
+	if g.image != busWalkImage21117 {
+		t.Fatalf("after recording 2.10.29: %s, want the 2.11.17 hop", g.image)
+	}
+}

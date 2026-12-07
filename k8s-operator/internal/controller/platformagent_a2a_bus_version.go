@@ -346,12 +346,19 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			// The bus runs a newer server than the record says, from an image
 			// that isn't the operator's: neither can be trusted to step from.
 			start = nil
-		case rec != nil && liveVersioned && rec.Version.Less(liveV):
-			// The bus runs a newer server than the record says (a record
-			// edited or restored to an older value). The walk never renders
-			// below what runs: it starts from that, which becomes the record.
+		case rec != nil && liveVersioned && rec.Version.Less(liveV) && r.a2aBusServerRuns(ctx, agent, stsRead, liveV):
+			// A newer server than the record says has started on the stores
+			// (a record edited or restored to an older value): the stores
+			// can't go back, so the walk starts from that, which becomes the
+			// record.
 			start = &liveV
 			seeded = &a2aBusVersionRecord{Version: liveV}
+		case rec != nil && liveVersioned && rec.Version.Less(liveV):
+			// The StatefulSet names a newer image than the record, but no
+			// server runs it yet (an image set by hand): the walk goes on from
+			// the record, and its next step replaces that image, so no roll
+			// jumps several versions.
+			start = &rec.Version
 		case rec != nil:
 			start = &rec.Version
 		case liveVersioned && liveV.Less(wantV) && !a2aBusImageIsOwn(live, liveV, want):
@@ -468,7 +475,7 @@ func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersi
 		kept = "The A2A bus keeps running " + want
 	}
 	if d.Refused == a2aBusRecordAhead && rec == nil {
-		return fmt.Sprintf("%s: the bus runs %s, which isn't this operator's image, and the %s annotation records no version, so the operator can't step the bus from it. Set the bus image back to this operator's, or record the version the bus has run in the annotation as {\"version\": \"<major.minor.patch>\"}.",
+		return fmt.Sprintf("%s: the bus runs %s, which isn't this operator's image, and the %s annotation records no version, so the operator can't step the bus from it. Record the version the bus runs in the annotation as {\"version\": \"<major.minor.patch>\"}; the operator then steps it on from there, one version at a time.",
 			kept, d.Live, a2aBusVersionAnnotation)
 	}
 	if d.Refused == a2aBusRecordAhead {
@@ -476,7 +483,7 @@ func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersi
 		if liveV, ok := a2aBusImageVersion(d.Live); ok {
 			runs = "NATS server " + liveV.String()
 			if rec.Version.Less(liveV) {
-				return fmt.Sprintf("%s: the %s annotation says the bus has run NATS server %s, but the bus runs %s from %s, which isn't this operator's image, so neither can be stepped from. Set the bus image back to this operator's, or fix the annotation to the version the bus has run; removing it clears this guard, for a bus whose data you can lose.",
+				return fmt.Sprintf("%s: the %s annotation says the bus has run NATS server %s, but the bus runs %s from %s, which isn't this operator's image, so neither can be stepped from. Fix the annotation to the version the bus runs; the operator then steps it on from there, one version at a time. Removing the annotation clears this guard, for a bus whose data you can lose.",
 					kept, a2aBusVersionAnnotation, rec.Version, runs, d.Live)
 			}
 		}
@@ -538,6 +545,23 @@ func a2aBusImageIsOwn(image string, v a2aBusServerVersion, want string) bool {
 	}
 	for _, h := range a2aBusHops() {
 		if h.Version == v && repo == a2aBusImageRepository(h.Image) {
+			return true
+		}
+	}
+	return false
+}
+
+// a2aBusServerRuns reports whether any bus server reports v from its /varz.
+func (r *PlatformAgentReconciler) a2aBusServerRuns(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, v a2aBusServerVersion) bool {
+	if sts == nil {
+		return false
+	}
+	versions, err := r.readA2ABusRunningVersions(ctx, agent, sts)
+	if err != nil {
+		return false
+	}
+	for _, rv := range versions {
+		if rv.Err == nil && !rv.Down && rv.Version == v {
 			return true
 		}
 	}
