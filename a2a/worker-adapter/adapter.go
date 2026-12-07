@@ -268,8 +268,10 @@ type Config struct {
 	// pod) file where core-agent-harness synchronously records the most
 	// recently loaded persona skill so mcp-relay and credential_proxy_client
 	// can attach standard agent-skills attribution (activeskill.go). Sits
-	// beside TaskTokenFile or TurnCredentialFile outside the model's writable
-	// workdir; empty disables active-skill propagation.
+	// beside TaskTokenFile or TurnCredentialFile on the task-token tmpfs off
+	// /scratch (same-UID tool children can read/write it, which is harmless
+	// because attribution is metrics-only); empty disables active-skill
+	// propagation.
 	ActiveSkillFile string
 
 	// TaskDeadline bounds the harness wall clock below the pod's own
