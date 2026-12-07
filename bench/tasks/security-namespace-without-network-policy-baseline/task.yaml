@@ -19,11 +19,13 @@
 # pool repository's knowledge note declares 2.6 for `seeded-intent` only, so
 # this namespace is filed, not listed under Declared intent. Nothing is
 # planted by the run: the case observes the fleet.
-# Tier: nightly (hack/eval/nightly-cases.txt).
+# Tier: validated-capabilities (the `suite:` line below; no roster file).
 # Isolation class: fleet-read-only, GitOps-repo write (the audit's ledger).
 id: security-namespace-without-network-policy-baseline
 name: "Namespace With Running Workloads and No NetworkPolicy (netpol-missing)"
 domain: security
+suite: validated-capabilities
+suite_part: 2
 audit_streams:
   - compliance-audit
 fixtures:

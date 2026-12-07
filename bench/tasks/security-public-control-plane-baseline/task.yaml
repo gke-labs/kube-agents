@@ -19,11 +19,13 @@
 # default route as their authorized-networks block, which the check also
 # files, and so can the host cluster. Nothing is planted by the run: the
 # case observes the fleet.
-# Tier: nightly (hack/eval/nightly-cases.txt).
+# Tier: validated-capabilities (the `suite:` line below; no roster file).
 # Isolation class: fleet-read-only, GitOps-repo write (the audit's ledger).
 id: security-public-control-plane-baseline
 name: "Public Control Plane With No Authorized Networks (public-control-plane)"
 domain: security
+suite: validated-capabilities
+suite_part: 2
 audit_streams:
   - compliance-audit
 fixtures:

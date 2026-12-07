@@ -19,11 +19,13 @@
 # Nothing is planted by the run: the case observes the fleet. The lane's
 # Autopilot host cannot carry the shape (the SOP declares 2.1 to 2.3 not
 # applicable there), which is why the case reads a Standard seeded cluster.
-# Tier: nightly (hack/eval/nightly-cases.txt).
+# Tier: validated-capabilities (the `suite:` line below; no roster file).
 # Isolation class: fleet-read-only, GitOps-repo write (the audit's ledger).
 id: security-host-network-daemonset-baseline
 name: "DaemonSet on the Node's Network Namespace (host-namespace)"
 domain: security
+suite: validated-capabilities
+suite_part: 2
 audit_streams:
   - compliance-audit
 fixtures:

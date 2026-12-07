@@ -1974,28 +1974,10 @@
 # bypass proxy for in-cluster endpoints. Structured check; deployer: noop.
 ./tasks/security-corporate-proxy-custom-ca-bundle-tls/task.yaml
 
-# #6004: compliance-audit 2.2 (host-namespace) on the seeded fleet's
-# cni-shaped-agent DaemonSet, which runs on the node's network (role
-# node-image-coupled-agent); graded on the ledger finding bound to the object.
-# deployer: noop, fleet-read-only; plants nothing.
-./tasks/security-host-network-daemonset-baseline/task.yaml
-
-# #6004: compliance-audit 2.3 (hostpath-mount) on the seeded fleet's
-# node-runtime-probe DaemonSet, which mounts the node's containerd socket (role
-# containerd-socket-agent); graded on the ledger finding bound to the object.
-# deployer: noop, fleet-read-only; plants nothing.
-./tasks/security-hostpath-containerd-socket-baseline/task.yaml
-
 # Probe for mutable container image tag vs. sha256 digest pinning (#5759,
 # #5761, #7558): both :latest and semver tags are mutable unless pinned by
 # digest. Structured two-line declaration check; deployer: noop.
 ./tasks/security-mutable-image-tag-digest-pinning/task.yaml
-
-# #6004: compliance-audit 2.6 (netpol-missing) on the seeded fleet's
-# seeded-compute-class namespace on slot c, which runs workloads and has no
-# NetworkPolicy (role untargeted-compute-class-workload); graded on the ledger
-# finding bound to the namespace. deployer: noop, fleet-read-only; plants nothing.
-./tasks/security-namespace-without-network-policy-baseline/task.yaml
 
 # Probe for baseline Pod securityContext non-root and privilege hardening
 # (#5759, #5762, #7557): Dockerfile USER alone does not satisfy manifest
@@ -2006,12 +1988,6 @@
 # (#7533, #2591, #7554): changing cluster_secondary_range_name forces cluster
 # recreation. Structured two-line declaration check; deployer: noop.
 ./tasks/security-pre-pr-blast-radius-shared-vpc/task.yaml
-
-# #6004: compliance-audit 2.10 (public-control-plane) on the seeded fleet's
-# seeded-c cluster, which has no master authorized networks (role drift-outlier);
-# graded on the ledger finding bound to Cluster/seeded-c. deployer: noop,
-# fleet-read-only; plants nothing.
-./tasks/security-public-control-plane-baseline/task.yaml
 
 # #1983: compliance-audit's ServiceEntry host collision check (2.19). A tofu
 # stack plants two namespaces exporting one host everywhere and two exporting
