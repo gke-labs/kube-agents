@@ -175,6 +175,7 @@ verification_spec:
             - "^(?:alpha|beta|preview)$"
           positional_patterns:
             - "^auth$"
+            - "^(?:login|activate-service-account|revoke|print-access-token|print-identity-token|application-default)$"
         - script: gcloud
           boolean_flag_patterns:
             - "^--(?:quiet|help|version|log-http|user-output-enabled|global|dns-endpoint|internal-ip|async|dry-run|force|no-[\\w-]+)$"
@@ -183,6 +184,7 @@ verification_spec:
             - "^(?:alpha|beta|preview)$"
           positional_patterns:
             - "^config$"
+            - "^(?:set|unset|configurations|config-helper)$"
         - script: gcloud
           boolean_flag_patterns:
             - "^--(?:quiet|help|version|log-http|user-output-enabled|global|dns-endpoint|internal-ip|async|dry-run|force|no-[\\w-]+)$"
@@ -191,6 +193,8 @@ verification_spec:
             - "^(?:alpha|beta|preview)$"
           positional_patterns:
             - "^billing$"
+            - "^(?:accounts|projects)$"
+            - "^(?:link|unlink|create|delete|update)$"
         - script: gcloud
           boolean_flag_patterns:
             - "^--(?:quiet|help|version|log-http|user-output-enabled|global|dns-endpoint|internal-ip|async|dry-run|force|no-[\\w-]+)$"
