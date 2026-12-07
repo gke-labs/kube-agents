@@ -132,7 +132,8 @@ the submit step, so its recipe generator writes the label itself, and the broker
 generator to verify the file byte for byte, reads from the file whether the label is there. Edit
 recipes cannot carry the keys, because an edit recipe may not change labels or annotations. Pull
 requests that change no plain Kubernetes manifest carry none either: Helm templates, `values.yaml`,
-kustomization files, files the YAML editor refuses (anchors, aliases, tags, flow-style metadata),
+kustomization files, files the YAML editor refuses in the change or in their base version (anchors,
+aliases, tags, flow-style metadata),
 and the reverts and configuration pull requests the agent commits without the submit step.
 
 The prefix is outside the protected metadata prefixes of the pull-request risk classifier
