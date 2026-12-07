@@ -43,6 +43,10 @@ const (
 
 	projectQueryTimeout = 10 * time.Second
 
+	// serviceImportReplyPrefix starts the reply subject the NATS server mints
+	// in the exporting account for a request imported from another one.
+	serviceImportReplyPrefix = "_R_."
+
 	// projectSourcesMetadataKey holds a project document's sources, as JSON,
 	// in its Hindsight metadata (RetainProjectRecord).
 	projectSourcesMetadataKey = "sources"
@@ -283,17 +287,20 @@ func projectQueryEnabled() bool {
 // handleProjectQueryMsg answers one request on SubjectProjectQuery. A message
 // on any other subject, or with nowhere to reply, is dropped.
 func (c *Curator) handleProjectQueryMsg(ctx context.Context, msg *nats.Msg) {
-	if msg == nil || msg.Subject != SubjectProjectQuery || msg.Reply == "" {
+	// The reply subject must be one the server minted for an imported
+	// request (_R_.): the gateway's request crosses from TRUSTED, and the
+	// curator's response permission is for exactly those replies.
+	if msg == nil || msg.Subject != SubjectProjectQuery || !strings.HasPrefix(msg.Reply, serviceImportReplyPrefix) {
 		return
 	}
 	qCtx, cancel := context.WithTimeout(ctx, projectQueryTimeout)
 	defer cancel()
 	raw, err := json.Marshal(c.HandleProjectQuery(qCtx, msg.Data))
 	if err != nil {
-		c.log.Warn("curator: project reply not encoded", "err", err)
+		c.log.Warn("curator: project reply not encoded")
 		return
 	}
-	if err := msg.Respond(raw); err != nil {
-		c.log.Warn("curator: project reply not sent", "err", err)
+	if msg.Respond(raw) != nil {
+		c.log.Warn("curator: project reply not sent")
 	}
 }
