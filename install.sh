@@ -77,12 +77,14 @@ readonly ALERT_DAILY_LIMIT_DEFAULT_WARNING=5
 readonly ALERT_DAILY_LIMIT_DEFAULT_DRIFT=20
 readonly ALERT_DAILY_LIMIT_DOCS_URL="https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling"
 # What the closing summary reads from the first PlatformAgent of the
-# namespace: its name, spec.harness.eventWatcher.enabled,
-# spec.harness.driftDetector.enabled and spec.harness.eventWatcher.alertExclude,
-# with | between them. A name and a boolean hold no |, and the exclude list
+# namespace, with | between the fields: its name,
+# spec.harness.eventWatcher.enabled, spec.harness.driftDetector.enabled, the
+# name of a WATCHER_ALERT_EXCLUDE entry of spec.deployment.env, and
+# spec.harness.eventWatcher.alertExclude. The operator takes that entry when
+# the list is empty. A name and a boolean hold no |, and the exclude list
 # comes last. EVENT_WATCHER_STATE_UNREAD is what live_event_watcher_state
 # prints when the read failed.
-readonly EVENT_WATCHER_STATE_JSONPATH='{.items[0].metadata.name}|{.items[0].spec.harness.eventWatcher.enabled}|{.items[0].spec.harness.driftDetector.enabled}|{.items[0].spec.harness.eventWatcher.alertExclude}'
+readonly EVENT_WATCHER_STATE_JSONPATH='{.items[0].metadata.name}|{.items[0].spec.harness.eventWatcher.enabled}|{.items[0].spec.harness.driftDetector.enabled}|{.items[0].spec.deployment.env[?(@.name=="WATCHER_ALERT_EXCLUDE")].name}|{.items[0].spec.harness.eventWatcher.alertExclude}'
 readonly EVENT_WATCHER_STATE_UNREAD="unread"
 # How kubectl prints an alertExclude list that holds no rule.
 readonly EVENT_WATCHER_NO_EXCLUDE_RULES="[]"
@@ -1670,11 +1672,11 @@ print_web_console_access() {
   echo -e "    ${C_YELLOW}Browser URL:${C_RESET} ${C_UNDERLINE}http://localhost:${WEB_CONSOLE_PORT}${C_RESET}"
 }
 
-# The four fields of EVENT_WATCHER_STATE_JSONPATH on the live PlatformAgent,
-# as "name|watcher|drift|exclude". A field that the PlatformAgent does not set
-# is empty: the watcher then runs, the drift detector does not, and no event is
-# excluded. EVENT_WATCHER_STATE_UNREAD when the read failed. $1 namespace,
-# $2 context.
+# The five fields of EVENT_WATCHER_STATE_JSONPATH on the live PlatformAgent,
+# as "name|watcher|drift|exclude entry|exclude list". A field that the
+# PlatformAgent does not set is empty: the watcher then runs, the drift
+# detector does not, and no event is excluded. EVENT_WATCHER_STATE_UNREAD when
+# the read failed. $1 namespace, $2 context.
 live_event_watcher_state() {
   local value
   if value="$( (trap - ERR; kubectl --context "$2" --request-timeout="$KUBECTL_PROBE_REQUEST_TIMEOUT" \
@@ -1708,9 +1710,9 @@ alert_daily_limit_summary() {
 # about the detector. The ceilings are not read from the PlatformAgent, so an
 # entry that reached its spec.deployment.env another way is not in this text.
 print_event_watcher_summary() {
-  local agent="" watcher="${1:-}" drift="" exclude="" drift_ceiling=""
+  local agent="" watcher="${1:-}" drift="" exclude_entry="" exclude="" drift_ceiling=""
   if [ "$watcher" != "$EVENT_WATCHER_STATE_UNREAD" ]; then
-    IFS='|' read -r agent watcher drift exclude <<<"$watcher"
+    IFS='|' read -r agent watcher drift exclude_entry exclude <<<"$watcher"
   fi
   case "$watcher" in
     false)
@@ -1720,6 +1722,8 @@ print_event_watcher_summary() {
     *)
       if [ -n "$exclude" ] && [ "$exclude" != "$EVENT_WATCHER_NO_EXCLUDE_RULES" ]; then
         echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} ${C_GREEN}On${C_RESET} (PlatformAgent ${agent}: Warning and Critical events raise alerts, except the events that a spec.harness.eventWatcher.alertExclude rule matches)"
+      elif [ -n "$exclude_entry" ]; then
+        echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} ${C_GREEN}On${C_RESET} (PlatformAgent ${agent}: Warning and Critical events raise alerts, except the events that the ${exclude_entry} entry of spec.deployment.env excludes)"
       else
         echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} ${C_GREEN}On${C_RESET} (PlatformAgent ${agent}: Warning and Critical events in every watched cluster raise alerts)"
       fi ;;

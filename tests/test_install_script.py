@@ -14718,8 +14718,8 @@ class EventWatcherSummaryTest(unittest.TestCase):
         )
         return _run_installer_bash(script, env=env, cwd=_REPO_ROOT)
 
-    def _summary(self, state="platform-agent||true|", ceilings=None):
-        """state is live_event_watcher_state's answer: name|watcher|drift|exclude."""
+    def _summary(self, state="platform-agent||true||", ceilings=None):
+        """state is live_event_watcher_state's answer: name|watcher|drift|exclude entry|exclude list."""
         proc = self._run_bash(f"print_event_watcher_summary {shlex.quote(state)}", ceilings)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout
@@ -14748,54 +14748,70 @@ class EventWatcherSummaryTest(unittest.TestCase):
         self.assertNotIn("(default)", out)
 
     def test_only_an_explicit_false_reads_off(self):
-        off = self._summary("my-agent|false||")
+        off = self._summary("my-agent|false|||")
         # The line names the PlatformAgent that the run read.
         self.assertIn("Event Watcher: Off (spec.harness.eventWatcher.enabled is false on the PlatformAgent my-agent,", off)
-        self.assertIn("Event Watcher: On (PlatformAgent my-agent: ", self._summary("my-agent|true||"))
-        self.assertIn("Event Watcher: On (PlatformAgent my-agent: ", self._summary("my-agent|||"))
+        self.assertIn("Event Watcher: On (PlatformAgent my-agent: ", self._summary("my-agent|true|||"))
+        self.assertIn("Event Watcher: On (PlatformAgent my-agent: ", self._summary("my-agent||||"))
         unread = self._summary("unread")
         self.assertIn("Event Watcher: On by default (this run could not read its state", unread)
-        # The ceilings do not depend on the watcher: the drift detector counts against one too.
+        # The Critical and Warning ceilings do not depend on the read of the watcher.
         for out in (off, unread):
             self.assertIn("Daily Alert Ceiling (install.env): Critical 10 (default)", out)
 
     def test_the_drift_ceiling_is_named_only_when_the_detector_runs(self):
-        drift_off = "The drift detector is off on the PlatformAgent platform-agent"
-        for state in ("platform-agent|||", "platform-agent||false|", "platform-agent|false||"):
+        drift_off = "The drift detector is off"
+        for state in ("platform-agent||||", "platform-agent||false||", "platform-agent|false|||"):
             with self.subTest(state=state):
                 out = self._summary(state, ceilings={"ALERT_DAILY_LIMIT_DRIFT": "7"})
                 self.assertIn("Critical 10 (default), Warning 5 (default) alerts a day, counted across all clusters", out)
                 self.assertNotIn("GitOpsDrift 7", out)
-                self.assertIn(f"{drift_off} (spec.harness.driftDetector.enabled is not true)", out)
+                self.assertIn(
+                    f"{drift_off} on the PlatformAgent platform-agent (spec.harness.driftDetector.enabled is not true)",
+                    out,
+                )
         # A failed read says nothing about the detector, so the ceiling stays.
-        for state in ("platform-agent||true|", "unread"):
+        for state in ("platform-agent||true||", "unread"):
             with self.subTest(state=state):
                 out = self._summary(state, ceilings={"ALERT_DAILY_LIMIT_DRIFT": "7"})
                 self.assertIn("Warning 5 (default), GitOpsDrift 7 alerts a day", out)
                 self.assertNotIn(drift_off, out)
 
     def test_an_alert_exclusion_changes_the_on_line(self):
-        rules = '[{"namespace":"load-test"},{"cluster":{"clusterName":"dev-cluster"},"reason":"BackOff"}]'
-        excluded = self._summary(f"platform-agent||true|{rules}")
+        rules = '[{"namespace":"load-test"},{"cluster":{"clusterName":"dev-cluster"},"reason":"a|b"}]'
+        by_list = self._summary(f"platform-agent||true||{rules}")
         self.assertIn(
             "Event Watcher: On (PlatformAgent platform-agent: Warning and Critical events raise alerts, except the "
             "events that a spec.harness.eventWatcher.alertExclude rule matches)",
-            excluded,
+            by_list,
         )
-        self.assertNotIn("every watched cluster", excluded)
-        # The ceilings follow the exclude list: its | and its brackets do not reach another field.
-        self.assertIn("Warning 5 (default), GitOpsDrift 20 (default) alerts a day", excluded)
-        self.assertIn("in every watched cluster raise alerts", self._summary("platform-agent||true|[]"))
-        self.assertNotIn("every watched cluster", self._summary(f"platform-agent|false||{rules}"))
+        self.assertNotIn("every watched cluster", by_list)
+        # The exclude list is the last field: a | in it does not reach the drift field.
+        self.assertIn("Warning 5 (default), GitOpsDrift 20 (default) alerts a day", by_list)
+        # With no list, the operator takes a WATCHER_ALERT_EXCLUDE entry of spec.deployment.env.
+        by_entry = self._summary("platform-agent||true|WATCHER_ALERT_EXCLUDE|")
+        self.assertIn(
+            "Event Watcher: On (PlatformAgent platform-agent: Warning and Critical events raise alerts, except the "
+            "events that the WATCHER_ALERT_EXCLUDE entry of spec.deployment.env excludes)",
+            by_entry,
+        )
+        # With a list, the operator does not take the entry, and the line names the list.
+        self.assertIn("alertExclude rule matches", self._summary(f"platform-agent||true|WATCHER_ALERT_EXCLUDE|{rules}"))
+        self.assertIn("in every watched cluster raise alerts", self._summary("platform-agent||true||[]"))
+        self.assertIn("the WATCHER_ALERT_EXCLUDE entry", self._summary("platform-agent||true|WATCHER_ALERT_EXCLUDE|[]"))
+        off = self._summary(f"platform-agent|false||WATCHER_ALERT_EXCLUDE|{rules}")
+        self.assertIn("Event Watcher: Off (", off)
+        self.assertNotIn("except the events", off)
 
     def test_the_live_read_asks_for_the_fields_and_reports_a_failed_read(self):
         # The probe drops the stub's stderr, so the stub records its arguments in a file.
         args_file = pathlib.Path(self._tmp.name) / "kubectl-args"
         rules = '[{"namespace":"load-test"}]'
         cases = (
-            ("printf 'platform-agent|false||'", "platform-agent|false||"),
-            (f"printf '%s' {shlex.quote('platform-agent||true|' + rules)}", f"platform-agent||true|{rules}"),
-            ("printf 'platform-agent|||'", "platform-agent|||"),
+            ("printf 'platform-agent|false|||'", "platform-agent|false|||"),
+            (f"printf '%s' {shlex.quote('platform-agent||true|WATCHER_ALERT_EXCLUDE|' + rules)}",
+             f"platform-agent||true|WATCHER_ALERT_EXCLUDE|{rules}"),
+            ("printf 'platform-agent||||'", "platform-agent||||"),
             ("return 1", "unread"),
         )
         for kubectl_body, want in cases:
@@ -14810,7 +14826,9 @@ class EventWatcherSummaryTest(unittest.TestCase):
                     args_file.read_text(encoding="utf-8"),
                     "--context ctx-1 --request-timeout=10s get platformagents.kubeagents.x-k8s.io -n kubeagents-system "
                     "-o jsonpath={.items[0].metadata.name}|{.items[0].spec.harness.eventWatcher.enabled}|"
-                    "{.items[0].spec.harness.driftDetector.enabled}|{.items[0].spec.harness.eventWatcher.alertExclude}",
+                    "{.items[0].spec.harness.driftDetector.enabled}|"
+                    '{.items[0].spec.deployment.env[?(@.name=="WATCHER_ALERT_EXCLUDE")].name}|'
+                    "{.items[0].spec.harness.eventWatcher.alertExclude}",
                 )
 
     def test_the_defaults_are_the_session_servers(self):
