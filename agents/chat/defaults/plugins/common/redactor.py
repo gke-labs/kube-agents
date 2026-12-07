@@ -351,12 +351,27 @@ class AuditRedactor:
     # a list under the key (`"tokens": [`) and an existing marker are left
     # alone. The name's prefix is capped so a long hyphenated run is not
     # rescanned from every word boundary in it.
-    SECRET_KV_PATTERN = re.compile(
-        r"(?i)\b([\w.\-]{0,64}?" + CREDENTIAL_NAME_WORDS + r")\b"
-        r"([\"']?[ \t]*[:=][ \t]*)"
+    # What follows the credential-name word: its word boundary, the
+    # separator, and a value in one of the three forms below. Shared by
+    # SECRET_KV_PATTERN and SECRET_KV_TAIL_PATTERN so the two read one value.
+    SECRET_KV_TAIL = (
+        r"\b([\"']?[ \t]*[:=][ \t]*)"
         r"(?:\"(?P<dq>(?:[^\"\\\r\n]|\\.)*)\"|'(?P<sq>[^'\r\n]*)'"
         r"|(?P<bare>(?:[^\"'\s,}{\[\]\\]|\\(?![nrt\"/]))(?:[^\"'\s,}{\]\\]|\\(?![nrt\"/]))*))"
     )
+    SECRET_KV_PATTERN = re.compile(r"(?i)\b([\w.\-]{0,64}?" + CREDENTIAL_NAME_WORDS + r")" + SECRET_KV_TAIL)
+    # SECRET_KV_PATTERN's lazy prefix is tried at every word boundary, which
+    # on text full of boundaries and no credential word costs far more than
+    # one scan (#8467). _redact_kv_pairs finds the credential-name words
+    # first, with these, and runs SECRET_KV_PATTERN only near one:
+    # - every position a credential-name word starts at, overlapping;
+    # - the pattern's tail from such a position: the word, then the rest;
+    # - one character of the prefix's alphabet, for the walk back.
+    SECRET_KV_NAME_START_PATTERN = re.compile(r"(?i)(?=" + CREDENTIAL_NAME_WORDS + r")")
+    SECRET_KV_TAIL_PATTERN = re.compile(r"(?i)" + CREDENTIAL_NAME_WORDS + SECRET_KV_TAIL)
+    SECRET_KV_NAME_CHAR_PATTERN = re.compile(r"[\w.\-]")
+    SECRET_KV_PREFIX_MAX = 64
+    WORD_BOUNDARY_PATTERN = re.compile(r"\b")
     # A container env entry. Its value is a credential when its name is one,
     # but kubectl prints the two on separate lines (YAML) or as sibling fields
     # (JSON), where neither SECRET_KV_PATTERN nor a token shape sees them.
@@ -1086,9 +1101,44 @@ class AuditRedactor:
         text = cls.PREFIXED_SK_TOKEN_PATTERN.sub(REDACTED_SECRET_MARKER, text)
         text = cls.OPENAI_TOKEN_PATTERN.sub("[REDACTED_SECRET]", text)
         text = cls.AWS_ACCESS_KEY_ID_PATTERN.sub(REDACTED_SECRET_MARKER, text)
-        text = cls.SECRET_KV_PATTERN.sub(cls._mask_kv_value, text)
+        text = cls._redact_kv_pairs(text)
         text = cls._redact_emails(text)
         return text
+
+    @classmethod
+    def _redact_kv_pairs(cls, text: str) -> str:
+        """``SECRET_KV_PATTERN.sub(cls._mask_kv_value, text)``, the same result
+        in time near one scan of the text (#8467).
+
+        A match needs a credential-name word whose tail (SECRET_KV_TAIL_PATTERN)
+        matches where the word starts, and starts at the leftmost word boundary
+        at most SECRET_KV_PREFIX_MAX name characters before that word. The
+        words are visited in order, so the first one whose tail matches gives
+        the leftmost start, and SECRET_KV_PATTERN itself is matched there, so
+        the groups, and what _mask_kv_value is handed, are its own. A position
+        with no credential-name word costs one lookahead.
+        """
+        out: List[str] = []
+        last = 0
+        for found in cls.SECRET_KV_NAME_START_PATTERN.finditer(text):
+            word = found.start()
+            if word < last or cls.SECRET_KV_TAIL_PATTERN.match(text, word) is None:
+                continue
+            floor, start = max(last, word - cls.SECRET_KV_PREFIX_MAX), word
+            while start > floor and cls.SECRET_KV_NAME_CHAR_PATTERN.match(text, start - 1):
+                start -= 1
+            while start <= word and not cls.WORD_BOUNDARY_PATTERN.match(text, start):
+                start += 1
+            match = cls.SECRET_KV_PATTERN.match(text, start) if start <= word else None
+            if match is None:
+                continue
+            out.append(text[last:match.start()])
+            out.append(cls._mask_kv_value(match))
+            last = match.end()
+        if not out:
+            return text
+        out.append(text[last:])
+        return "".join(out)
 
     @classmethod
     def _redact_emails(cls, text: str) -> str:
