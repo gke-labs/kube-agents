@@ -662,3 +662,30 @@ func sessionPodUIDErr(t *testing.T, change func(*corev1.Pod)) error {
 	}
 	return err
 }
+
+// A cold conversation's record reaches the store before its pod's name does:
+// the spawn writes the name later, under the session lock. A pod that asks in
+// between is told to ask again, not refused, and gets its credential once the
+// name lands.
+func TestSessionCredentialAsk_APodAskingBeforeItsNameIsStoredAsksAgain(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, nil)
+	key, pod := "discord:g1/t-ask-early", "chat-otter-0157"
+	taskID, _ := c.coldTurn(t, key, pod)
+	rec, _ := c.g.reg.Get(context.Background(), key)
+	rec.PodName = "" // the record as the spawn first wrote it
+	if err := c.g.reg.Put(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	if ans := c.ask(t, pod, taskID); ans.Token != "" || ans.Refused != askReadFailed || !ans.Retry {
+		t.Fatalf("answer %+v; want a refusal to ask again", ans)
+	}
+	rec, _ = c.g.reg.Get(context.Background(), key)
+	rec.PodName = pod
+	if err := c.g.reg.Put(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	if ans := c.ask(t, pod, taskID); ans.Token == "" {
+		t.Fatalf("the ask after the pod's name landed was refused: %+v", ans)
+	}
+}

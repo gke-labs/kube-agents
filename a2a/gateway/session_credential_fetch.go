@@ -218,9 +218,12 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 	}
 	// The pod is checked once before the session lock, on a plain read, so a
 	// pod naming another conversation's task doesn't take that
-	// conversation's lock when the read succeeds; and again under the lock,
-	// on the record the mint is decided on, which is the check that decides.
-	if pre, err := g.reg.Get(ctx, key); err == nil && pre != nil && sessionTurnCredentialPod(pre, pod) != pod {
+	// conversation's lock when the read succeeds. It refuses only a record
+	// that already names another pod: a cold conversation's record reaches
+	// the store before its pod's name does (the spawn writes it under the
+	// lock), and a pod that asks in between is this conversation's. The
+	// check under the lock decides.
+	if pre, err := g.reg.Get(ctx, key); err == nil && pre != nil && pre.PodName != "" && sessionTurnCredentialPod(pre, pod) != pod {
 		return refusedAsk(askNotThisPods)
 	}
 	l := g.lockSession(key)
@@ -240,6 +243,12 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 		// Indexed, but the conversation is gone: its turn has ended, and
 		// the answer is the one a task no conversation holds gets.
 		return refusedAsk(askNotThisPods)
+	}
+	if rec.PodName == "" {
+		// The spawn's write of the pod's name did not land (it is only
+		// logged when it fails), or the record was rewritten without it:
+		// a later write may carry it, so the worker asks again.
+		return refusedAskForNow(askReadFailed)
 	}
 	if sessionTurnCredentialPod(rec, pod) != pod {
 		g.log.Warn("session credential ask refused: the pod does not run the task's conversation", "taskId", ask.Task, "pod", pod)
