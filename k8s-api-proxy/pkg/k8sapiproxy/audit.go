@@ -33,7 +33,8 @@ const (
 	// stream, so a session that breaks off later is recorded as forwarded.
 	OutcomeAborted Outcome = "aborted"
 	// OutcomeCanceled is a request the caller gave up on, by closing the connection or
-	// stopping a watch, before the response was complete.
+	// stopping a watch, before the response was complete, or a long-running request
+	// Streams.Close ended (Err is ErrStreamClosed).
 	OutcomeCanceled Outcome = "canceled"
 	// OutcomeThrottled is a request answered 429 because MaxInFlight requests were already
 	// in flight, or because its caller was at a limit of its own (Config.CallerLimits);
@@ -101,7 +102,7 @@ type AuditEvent struct {
 	// how long the stream stayed open.
 	Duration time.Duration
 	// Err is why authentication or the upstream failed, or the panic, as the authenticator or
-	// transport returned it. It can name the upstream endpoint or carry the outgoing URL, query
+	// transport returned it, or ErrStreamClosed for a stream Streams.Close ended. It can name the upstream endpoint or carry the outgoing URL, query
 	// included, so it goes to the operator's log and never to the caller.
 	Err error
 }
