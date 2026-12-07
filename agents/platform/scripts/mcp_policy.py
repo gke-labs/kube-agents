@@ -97,6 +97,7 @@ GKE_READ_TOOLS = frozenset(
         "list_k8s_events",
         "list_node_pools",
         "list_operations",
+        "run_preflight_check",
     }
 )
 
@@ -107,7 +108,7 @@ GKE_K8S_TOOLS = frozenset(tool for tool in GKE_READ_TOOLS if "_k8s_" in tool)
 # (`metadata_tool_clusters`). spec.scope.exclude.clusters holds these too; a
 # spec.hold, which pauses the agents' reach into a cluster, doesn't. The project-wide ones (list_clusters, the operations) name no
 # cluster and are left as they were.
-GKE_CLUSTER_METADATA_TOOLS = frozenset({"get_cluster", "get_node_pool", "list_node_pools"})
+GKE_CLUSTER_METADATA_TOOLS = frozenset({"get_cluster", "get_node_pool", "list_node_pools", "run_preflight_check"})
 
 # A cluster's resource name, as the gke server's in-cluster tools take it in
 # `parent` (or `name`), matched whole. A `-` location is every location, not
@@ -485,13 +486,24 @@ def metadata_tool_clusters(server_name: str, message: dict[str, Any] | None) -> 
         return None
     arguments = params.get("arguments")
     arguments = arguments if isinstance(arguments, dict) else {}
-    grammar = NODE_POOL_RESOURCE if params.get("name") == NODE_POOL_TOOL else CLUSTER_RESOURCE
+    tool_name = params.get("name")
+    if tool_name == NODE_POOL_TOOL:
+        grammars = (NODE_POOL_RESOURCE,)
+    elif tool_name == "run_preflight_check":
+        grammars = (CLUSTER_RESOURCE, NODE_POOL_RESOURCE)
+    else:
+        grammars = (CLUSTER_RESOURCE,)
     clusters = []
     for key in METADATA_NAME_ARGUMENTS:
         if key not in arguments:
             continue
         value = arguments[key]
-        match = grammar.fullmatch(value) if isinstance(value, str) else None
+        match = None
+        if isinstance(value, str):
+            for grammar in grammars:
+                match = grammar.fullmatch(value)
+                if match is not None:
+                    break
         if match is None or match["location"] == "-":
             return []
         clusters.append((match["project"], match["location"], match["cluster"]))

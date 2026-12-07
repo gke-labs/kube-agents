@@ -213,6 +213,7 @@ mcp_servers:
         - list_k8s_events
         - list_node_pools
         - list_operations
+        - run_preflight_check
 
 # Explicitly list platform_toolsets to bypass the upstream Hermes CLI/API loader prefix mapping bug.
 # platform_toolsets is a reserved framework key in Hermes. Other reserved top-level keys

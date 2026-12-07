@@ -29,8 +29,9 @@ Use `locations/-` to match all regions when listing.
 
 | Tool            | Mode | Purpose                                                 |
 | --------------- | ---- | ------------------------------------------------------- |
-| `list_clusters` | READ | Discover clusters in a project/region                   |
-| `get_cluster`   | READ | Inspect cluster config. Use `readMask` to select fields |
+| `list_clusters`       | READ | Discover clusters in a project/region                         |
+| `get_cluster`         | READ | Inspect cluster config. Use `readMask` to select fields       |
+| `run_preflight_check` | READ | Run GKE upgrade preflight checks for a cluster or node pool   |
 
 ### Node Pool Management
 
