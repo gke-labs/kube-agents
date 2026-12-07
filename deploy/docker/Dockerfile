@@ -1094,9 +1094,9 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # accepts (processing/suspended/closed) instead of Hermes's free-text phrase,
 # which it refuses on every call; title a channel thread's session after its
 # first ask; and show a thread's delegated cards as one plan message with a row
-# per card, edited in place. The status setter and the message-event builder
-# gain a guard handing over to gateway/slack_ux_status.py; kanban_progress_lines
-# calls it for a Slack card. slack_status.py is staged for the verifier as
+# per card, edited in place. kanban_progress_lines calls
+# gateway/slack_ux_status.py for a Slack card; Hermes' own Slack adapter is not
+# patched. slack_status.py is staged for the verifier as
 # slack_presenter.py is. Also rides this COPY and RUN. See
 # deploy/docker/patches/slack_ux_status.py.
 #
@@ -1160,7 +1160,6 @@ COPY deploy/docker/patches/apply_slack_code_emphasis.py \
      deploy/docker/patches/verify_slack_reactions_scope.py \
      deploy/docker/patches/verify_slack_ux_reactions.py \
      deploy/docker/patches/slack_ux_reactions.py \
-     deploy/docker/patches/apply_slack_ux_status.py \
      deploy/docker/patches/verify_slack_ux_status.py \
      deploy/docker/patches/slack_ux_status.py \
      deploy/docker/patches/apply_slack_ux_clicks.py \
@@ -1207,8 +1206,6 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_code_emphasis
     grep -qF '"reactions:write"' /opt/hermes/hermes_cli/slack_cli.py && \
     install -m 0644 /tmp/message-surface/slack_ux_reactions.py /opt/hermes/gateway/slack_ux_reactions.py && \
     install -m 0644 /tmp/message-surface/slack_ux_status.py /opt/hermes/gateway/slack_ux_status.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_status.py /opt/hermes && \
-    grep -qF "_kage_slack_status.enabled()" /opt/hermes/plugins/platforms/slack/adapter.py && \
     install -m 0644 /tmp/message-surface/slack_ux_clicks.py /opt/hermes/gateway/slack_ux_clicks.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_clicks.py /opt/hermes && \
     grep -qF "_kage_slack_clicks.enabled()" /opt/hermes/plugins/platforms/slack/adapter.py && \
