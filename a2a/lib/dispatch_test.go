@@ -349,6 +349,9 @@ func TestTheOperatorsDispatchConfigDecodesAndValidates(t *testing.T) {
 	if len(cfg.Profiles) != 1 || cfg.Profiles[0].Name != "tse" || len(cfg.Profiles[0].Parameters) != 3 || len(cfg.Profiles[0].DerivedDurables()) != 2 {
 		t.Errorf("profiles = %+v", cfg.Profiles)
 	}
+	if !cfg.Profiles[0].ScriptsOnly {
+		t.Error("scriptsOnly didn't decode: the operator's JSON name and lib's differ")
+	}
 	if cfg.Version == "" || cfg.Namespace == "" || cfg.ProfileNamespace != cfg.Namespace+"-profiles" {
 		t.Errorf("version %q, namespace %q, profile namespace %q", cfg.Version, cfg.Namespace, cfg.ProfileNamespace)
 	}

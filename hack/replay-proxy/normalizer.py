@@ -144,6 +144,21 @@ GCLOUD_PROGRESS_LINE_RE = re.compile(r"^Fetching server config for [a-z0-9-]+$")
 TOOL_ROLE = "tool"
 SKILL_VIEW_TOOL = "skill_view"
 SKILL_LISTING_KEYS = ("linked_files", "available_files")
+# Hermes' search_files(target="files") lists paths in ripgrep's parallel-walk
+# order by default (order="discovery", tools/file_operations_search.py
+# `_search_files_rg`), which differs from install to install for the same files.
+# Its `files` are sorted for the key (sorted_file_search) only for a call left in
+# that order, and only when the result is just `total_count` and every one of
+# those `files`: a truncated or paged result is a walk-order subset, and
+# order="modified" is newest-first, which means something.
+SEARCH_FILES_TOOL = "search_files"
+SEARCH_TARGET_ARG = "target"
+# Hermes' _handle_search_files maps the alias "find" to "files" (tools/file_tools.py).
+SEARCH_TARGETS_FILES = ("files", "find")
+SEARCH_ORDER_ARG = "order"
+SEARCH_DISCOVERY_ORDER = "discovery"
+SEARCH_FILES_KEY = "files"
+SEARCH_TOTAL_KEY = "total_count"
 NUMBER_CLASS = "NUM"
 # A swapped number with at least this many digits counts as repeated wherever an
 # answer has it as a whole token (`kill 4821`). A shorter one counts only next
@@ -581,8 +596,11 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     # Cloud Monitoring alert policy and condition ids, created afresh by
     # bench/tf/prebuilt/monitoring-alert-policy on every run:
     # alertPolicies/<id>[/conditions/<id>]. The condition is matched after the
-    # policy, so its policy id may already be a placeholder.
+    # policy, so its policy id may already be a placeholder. An answer links the
+    # same policy in the Cloud Console (`…/monitoring/alerting/policies/<id>?project=…`),
+    # where a whole-token swap does not reach an id that follows `/`.
     ("ALERTPOLICY", re.compile(r"\balertPolicies/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
+    ("ALERTPOLICY", re.compile(r"/monitoring/alerting/policies/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
     ("ALERTCOND", re.compile(r"\balertPolicies/(?:" + ALERT_ID_DIGITS + r"|" + re.escape(OPEN) + r"[A-Za-z0-9_]+"
                              + re.escape(CLOSE) + r")/conditions/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
     (NAP_CLASS, NAP_POOL_RE, 1),
@@ -928,6 +946,23 @@ def realign_tables(text: str, regions: List[Tuple[int, int, List[int]]]) -> str:
     return "\n".join(lines)
 
 
+def json_document_and_tail(text: str) -> Tuple[Any, Optional[str]]:
+    """A tool result's JSON document and the text Hermes appended after it (None when nothing was).
+
+    (None, None) when `text` does not start with JSON. A notice Hermes appends to
+    a result (the iteration-budget warning, toolguard guidance, its tool-loop
+    warning) makes the whole text unparseable, so the document is decoded alone.
+    """
+    parsed = Normalizer.parse_json_document(text)
+    if parsed is not None:
+        return parsed, None
+    try:
+        parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
+    except ValueError:
+        return None, None
+    return parsed, text.lstrip()[end:]
+
+
 def sorted_skill_listings(text: str) -> str:
     """A skill_view result with each SKILL_LISTING_KEYS group's file list sorted; any other text as it is.
 
@@ -936,14 +971,9 @@ def sorted_skill_listings(text: str) -> str:
     is JSON followed by text: its JSON is sorted and written in canonical form, so two pods'
     copies key alike whichever needed the sort, and the appended text is kept as it is.
     """
-    parsed = Normalizer.parse_json_document(text)
-    tail = None
+    parsed, tail = json_document_and_tail(text)
     if parsed is None:
-        try:
-            parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
-        except ValueError:
-            return text
-        tail = text.lstrip()[end:]
+        return text
     if not isinstance(parsed, dict):
         return text
     moved = False
@@ -969,6 +999,25 @@ def ls_parent_entry(m: "re.Match[str]") -> bool:
     # A table row's cell marks stand for spaces (mark_cell_starts).
     head = text[line_start:m.start()].replace(CELL_START_MARK, " ")
     return tail == LS_PARENT_ENTRY_TAIL and bool(LS_PARENT_ENTRY_HEAD_RE.match(head))
+
+
+def sorted_file_search(text: str) -> str:
+    """A complete search_files file listing with its `files` sorted; any other text as it is.
+
+    A listing Hermes appended a notice to is written in canonical form and the
+    notice kept, as sorted_skill_listings does, so two runs' copies key alike.
+    """
+    parsed, tail = json_document_and_tail(text)
+    if not (isinstance(parsed, dict) and set(parsed) == {SEARCH_TOTAL_KEY, SEARCH_FILES_KEY}):
+        return text
+    files = parsed[SEARCH_FILES_KEY]
+    if not (isinstance(files, list) and all(isinstance(f, str) for f in files)
+            and parsed[SEARCH_TOTAL_KEY] == len(files)):
+        return text
+    parsed[SEARCH_FILES_KEY] = sorted(files)
+    if tail is not None:
+        return json.dumps(parsed, sort_keys=True, ensure_ascii=False) + tail
+    return text if files == parsed[SEARCH_FILES_KEY] else json.dumps(parsed, ensure_ascii=False)
 
 
 def time_bucket(when: float, now: float) -> str:
@@ -1094,14 +1143,9 @@ def without_similar_files(text: str) -> Tuple[str, List[str]]:
     written in canonical form, with or without a list to drop, so two runs'
     copies key alike, and the appended text is kept as it is.
     """
-    parsed = Normalizer.parse_json_document(text)
-    tail = None
+    parsed, tail = json_document_and_tail(text)
     if parsed is None:
-        try:
-            parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
-        except ValueError:
-            return text, []
-        tail = text.lstrip()[end:]
+        return text, []
     error = parsed.get(READ_FILE_ERROR_KEY) if isinstance(parsed, dict) else None
     if not (isinstance(error, str) and error.startswith(READ_FILE_NOT_FOUND_PREFIX)):
         return text, []
@@ -1123,14 +1167,9 @@ def without_queue_fields(text: str) -> Tuple[str, bool, Any]:
     else it might write is read as a wait. A result Hermes appended a notice to
     is written in canonical form and the notice kept, as without_similar_files does.
     """
-    parsed = Normalizer.parse_json_document(text)
-    tail = None
+    parsed, tail = json_document_and_tail(text)
     if parsed is None:
-        try:
-            parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
-        except ValueError:
-            return text, False, None
-        tail = text.lstrip()[end:]
+        return text, False, None
     if not (isinstance(parsed, dict) and all(k in parsed for k in KANBAN_CREATE_RESULT_KEYS)):
         return text, False, None
     held = QUEUED_FIELD in parsed or QUEUE_FIELD in parsed
@@ -1501,6 +1540,8 @@ class Normalizer:
         self.skill_view_calls: Set[str] = set()
         # The tool_call ids of the kanban_create calls walked so far (walk_message).
         self.kanban_create_calls: Set[str] = set()
+        # The tool_call ids of the discovery-order file searches walked so far (walk_message).
+        self.file_search_calls: Set[str] = set()
 
     # -- structure ---------------------------------------------------------
     #
@@ -1529,11 +1570,13 @@ class Normalizer:
     def walk_message(self, message: Any) -> Any:
         """Walk one request message; an assistant message's text also gets the answer-only swaps (text).
 
-        An assistant message's read_file and skill_view calls are noted, so the
-        tool message answering one is walked without a not-found's
-        `similar_files` (without_similar_files), or with its file listings
-        sorted (sorted_skill_listings); and its kanban_create calls, so the
-        result answering one is walked without `queued` and `queue`
+        An assistant message's read_file, skill_view and discovery-order
+        search_files(target="files") calls are noted, so the tool message
+        answering one is walked without a not-found's `similar_files`
+        (without_similar_files), with its file listings sorted
+        (sorted_skill_listings), or with a complete result's `files` sorted
+        (sorted_file_search); and its kanban_create calls, so the result
+        answering one is walked without `queued` and `queue`
         (without_queue_fields).
         """
         outer = self.in_answer
@@ -1542,9 +1585,10 @@ class Normalizer:
             self.note_read_file_calls(message)
             self.note_skill_view_calls(message)
             self.note_kanban_create_calls(message)
+            self.note_file_search_calls(message)
         try:
-            return self.walk(self.queue_fields_dropped(self.similar_files_dropped(self.skill_listings_sorted(
-                runtime_kernel_fixed(message)))))
+            return self.walk(self.queue_fields_dropped(self.similar_files_dropped(self.file_search_sorted(
+                self.skill_listings_sorted(runtime_kernel_fixed(message))))))
         finally:
             self.in_answer = outer
 
@@ -1584,6 +1628,30 @@ class Normalizer:
                 and isinstance(message.get(CONTENT_FIELD), str)):
             return message
         content = sorted_skill_listings(message[CONTENT_FIELD])
+        return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
+
+    def note_file_search_calls(self, message: Dict[str, Any]) -> None:
+        calls = message.get(TOOL_CALLS_KEY)
+        for call in calls if isinstance(calls, list) else []:
+            function = call.get(FUNCTION_FIELD) if isinstance(call, dict) else None
+            if not (isinstance(function, dict) and function.get(NAME_FIELD) == SEARCH_FILES_TOOL
+                    and isinstance(call.get(ID_KEY), str) and isinstance(function.get(ARGUMENTS_FIELD), str)):
+                continue
+            try:
+                arguments = json.loads(function[ARGUMENTS_FIELD])
+            except ValueError:
+                continue
+            if (isinstance(arguments, dict) and arguments.get(SEARCH_TARGET_ARG) in SEARCH_TARGETS_FILES
+                    and arguments.get(SEARCH_ORDER_ARG, SEARCH_DISCOVERY_ORDER) == SEARCH_DISCOVERY_ORDER):
+                self.file_search_calls.add(call[ID_KEY])
+
+    def file_search_sorted(self, message: Any) -> Any:
+        """`message`, with its content's `files` sorted when it is a noted file search's complete result."""
+        if not (isinstance(message, dict) and message.get(ROLE_FIELD) == TOOL_ROLE
+                and isinstance(message.get(TOOL_CALL_ID_KEY), str) and message[TOOL_CALL_ID_KEY] in self.file_search_calls
+                and isinstance(message.get(CONTENT_FIELD), str)):
+            return message
+        content = sorted_file_search(message[CONTENT_FIELD])
         return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
 
     def note_kanban_create_calls(self, message: Dict[str, Any]) -> None:

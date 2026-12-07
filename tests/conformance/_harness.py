@@ -59,6 +59,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 import cluster_metadata_scope  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402
+import fleet_scope_args  # noqa: E402
 import mcp_policy  # noqa: E402
 import scope_exclude  # noqa: E402
 import task_confinement  # noqa: E402
@@ -306,6 +307,7 @@ SOURCES: dict[str, Source] = {
             "shellSandboxServiceAccountName",
             "iam.gke.io/gcp-service-account",
             "func shellSandboxRuntimeClassName(",
+            "profileWorkerScopeDeclared = ",
         ),
     ),
     "agentprofile_pool_go": Source(
@@ -812,6 +814,13 @@ SOURCES: dict[str, Source] = {
     "a2a_gateway_delegation": Source(
         "a2a/gateway/delegation.go",
         ("func (g *Gateway) handleDelegateRequest(", "lib.DelegateTextCap"),
+    ),
+    # The profile-parent rules a delegated child meets: no profile twice on a
+    # chain, and no child outside its parent's scope (#6744). A script run's
+    # delegation goes through them unchanged (#8282).
+    "a2a_gateway_delegation_chain": Source(
+        "a2a/gateway/delegation_chain.go",
+        ("func (g *Gateway) profileChildRefusal(", "func (g *Gateway) parentScopeHolds("),
     ),
     # The callout's reader of the static principal list and the fixed-name
     # addressee list the operator renders into its Deployment. The operator
