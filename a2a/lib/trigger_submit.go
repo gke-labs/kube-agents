@@ -551,6 +551,9 @@ const (
 	// ScheduleReportOutcomeLost: a post started and its outcome was never
 	// recorded, as when the gateway stopped mid-post (post_unknown).
 	ScheduleReportOutcomeLost = "outcome_lost"
+	// ScheduleReportNoTime: the batch the run's terminal came in had no time
+	// left to post, and the try could not go back for another (post_failed).
+	ScheduleReportNoTime = "no_time"
 	// ScheduleReportRecordUnavailable: the gateway could not read or write
 	// the report's record, so it posted nothing more.
 	ScheduleReportRecordUnavailable = "record_unavailable"
@@ -564,6 +567,6 @@ func ScheduleReportReasons() []string {
 	return []string{
 		ScheduleReportChannelRefused, ScheduleReportCredentialRefused, ScheduleReportRateLimited, ScheduleReportPlatformUnavailable,
 		ScheduleReportRouteUnavailable, ScheduleReportNoAnswer, ScheduleReportOutcomeLost,
-		ScheduleReportRecordUnavailable, ScheduleReportOther,
+		ScheduleReportNoTime, ScheduleReportRecordUnavailable, ScheduleReportOther,
 	}
 }
