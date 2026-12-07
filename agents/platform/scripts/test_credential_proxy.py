@@ -16598,8 +16598,9 @@ class DecisionMemoryChecksMetricTest(unittest.TestCase):
 class TeamsInboundCallerBindingTest(unittest.TestCase):
     """The teams-inbound role is bound to the inbound receiver's ServiceAccount in
     both directions, with the mcp binding's meaning: no callers named means the
-    audience confers nothing. The receiver is the one component the internet
-    reaches, so it holds no other audience and nobody else holds its role.
+    audience confers nothing. Under https delivery the receiver is the one
+    component the internet reaches, so it holds no other audience and nobody
+    else holds its role.
     """
 
     SHELL = "kubeagents-credential-proxy"

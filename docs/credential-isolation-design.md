@@ -274,7 +274,7 @@ alone (the event watcher and drift detector, whose fleet and Pub/Sub calls go th
 broker's watcher routes), `kubeagents-credential-proxy-a2a-reports` for the A2A gateway's
 audit-report reader on every install, when the A2A gateway serves Google Chat or Microsoft Teams, `kubeagents-credential-proxy-a2a-chat`
 for the A2A gateway, and, when the Teams inbound receiver is enabled, `kubeagents-credential-proxy-teams-inbound`
-for that receiver, which reaches one route by one method) as a bearer header, and the
+for that receiver, which reaches two routes, both by POST) as a bearer header, and the
 runtime verifies it with a `TokenReview` against `CREDENTIAL_PROXY_ALLOWED_CALLERS`, or, for the profile audience, against the profile identity map's keys.
 That list names the gateway's ServiceAccount and the sandbox's, the A2A gateway's on every
 install (bound to the `kubeagents-credential-proxy-a2a-reports` and `-a2a-chat` audiences), the Teams inbound receiver's while it runs (bound to `kubeagents-credential-proxy-teams-inbound` through `CREDENTIAL_PROXY_TEAMS_INBOUND_CALLERS`), and, under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it), the session pods' (bound to the audience `kubeagents-credential-proxy-session`; see

@@ -2907,8 +2907,10 @@ CURATOR_CALLERS_ENV = "CREDENTIAL_PROXY_CURATOR_CALLERS"
 # (#6090). The operator renders it beside CREDENTIAL_PROXY_A2A_CHAT_AUDIENCE,
 # only while Google Chat is armed on the A2A stack.
 A2A_CHAT_CALLERS_ENV = "CREDENTIAL_PROXY_A2A_CHAT_CALLERS"
-# The Teams inbound receiver (#1034): the one component the internet reaches,
-# which hands a verified Bot Framework activity to this broker. Its audience
+# The Teams inbound receiver (#1034): under https delivery the one component
+# the internet reaches; under socket delivery it opens its connections to
+# Microsoft itself. It hands each Bot Framework activity that passed its
+# checks to this broker. Its audience
 # confers a role that reaches two exact routes by one method, POST on
 # TEAMS_INBOUND_ROUTE (the Teams queue intake) and POST on TEAMS_SOCKET_ROUTE
 # (the socket-mode connect call), and nothing else under /v1/chat/: not the

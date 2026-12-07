@@ -3348,8 +3348,8 @@ nack route has no caller here), and posts through the passthrough. The gateway o
 for Teams. The public endpoint is its own pod, the Teams inbound receiver (`a2a/teamsinbound`,
 rendered by the operator under `spec.integration.teams.inbound`, behind an Ingress the admin
 owns): it verifies Bot Framework's JWT against Microsoft's published keys, pins the tenant, and
-posts the activity to the broker's intake under a role that reaches that one route by POST
-(`teams-inbound`). It answers each activity the broker queues "accepted", except a message
+posts the activity to the broker's intake under a role (`teams-inbound`) that reaches two routes
+by POST: that intake and the socket-mode connect call. It answers each activity the broker queues "accepted", except a message
 action's click, which it answers with the dialog Teams waits for ("The message shortcut"). The authority block still names what the gateway itself checked
 (`teams-relay+allowlist`); the JWT was verified a pod earlier, by the receiver. A second delivery
 method for the receiver, Microsoft's socket mode, is proposed in [teams-socket-mode.md](teams-socket-mode.md).

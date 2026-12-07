@@ -22,17 +22,20 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// The Microsoft Teams inbound receiver (#1034): the one component of an
-// install that accepts connections from the internet. Bot Framework
-// delivers each Teams message by an HTTPS request to the address registered
-// for the bot, so without a listener a message typed in Teams never reaches
-// the agent. The receiver (a2a/teamsinbound) verifies Microsoft's signed
-// token on each request, pins the tenant, and hands the activity to the
-// credential broker's Teams queue, which the install's Teams consumer
-// already reads. It holds no credential of the install's own, runs in a
-// pod of its own, and reaches the broker on one route under a role of its
+// The Microsoft Teams inbound receiver (#1034): under https delivery, the
+// one component of an install that accepts connections from the internet.
+// Bot Framework delivers each Teams message by an HTTPS request to the
+// address registered for the bot, so without a listener a message typed in
+// Teams never reaches the agent. The receiver (a2a/teamsinbound) verifies
+// Microsoft's signed token on each request, pins the tenant, and hands the
+// activity to the credential broker's Teams queue, which the install's Teams
+// consumer already reads. It holds no credential of the install's own, runs
+// in a pod of its own, and reaches the broker on two routes, both by POST
+// (the queue's intake and the socket-mode connect call), under a role of its
 // own (CALLER_ROLE_TEAMS_INBOUND). The admin exposes its Service with their
-// own Ingress and TLS certificate; the operator renders no Ingress.
+// own Ingress and TLS certificate; the operator renders no Ingress. Under
+// socket delivery nothing connects to the receiver from outside: it opens
+// its connections to Microsoft itself, and the operator renders no Service.
 const (
 	a2aTeamsInboundImageName   = "a2a-teams-inbound"
 	a2aTeamsInboundImageEnvVar = "A2A_TEAMS_INBOUND_IMAGE"
