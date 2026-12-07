@@ -122,8 +122,10 @@ The rules that keep this safe:
 - **Identifiers only, never state.** Counts, statuses, restart numbers, versions (bar the sandbox
   kernel in the system prompt, below), scores and zones stay literal; they are what the agent reasons about. A crashlooping pod's restart count
   rises between runs, so cases with a live defect replay less, and that is correct. A pod name's template
-  hash gets a placeholder of its own, shared with its ReplicaSet's name and `pod-template-hash`
-  label, so which ReplicaSet a pod belongs to stays in the key.
+  hash gets a placeholder of its own, which the ReplicaSet's name and `pod-template-hash` label
+  share once a pod name or label has bound it. A ReplicaSet named before any pod or label of it keeps
+  its hash as written for the whole request, so either way which ReplicaSet a pod belongs to stays in
+  the key.
 - **Only real ages are treated as ages, and they keep their unit.** `5m` and `3d` get different
   placeholders, because a pod being minutes old instead of days old can be the whole finding. And
   something only counts as an age when it clearly is one: in an `AGE` column, an `age:` or

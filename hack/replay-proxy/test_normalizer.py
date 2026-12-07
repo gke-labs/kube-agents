@@ -223,10 +223,67 @@ class TemplateHashTest(unittest.TestCase):
         # A hash the answer writes in no shape the swap reads is left literal, so the answer is not saved.
         self.assertTrue(recorded.identifier_left_literal(recorded.apply_to_answer("hash 7d4b9c8f6dz or x7d4b9c8f6d")))
 
-    def test_a_replicaset_named_before_any_pod_of_it_stays_literal_in_that_message(self):
-        n = normalizer.normalize_request(request("ReplicaSet/web-7d4b9c8f6d is stalled", "pod web-7d4b9c8f6d-x2k9p"), NOW)
-        self.assertEqual([m["content"] for m in n.messages],
-                         ["ReplicaSet/web-7d4b9c8f6d is stalled", "pod web-⟦PODHASH_1⟧-⟦POD_1⟧"])
+    def test_a_replicaset_named_before_any_pod_of_it_keeps_its_pods_hash_literal(self):
+        # Bound in the pod name only, the earlier literal would stop saying whether the pod is that ReplicaSet's.
+        a = request("ReplicaSet/web-7d4b9c8f6d is stalled", "web-7d4b9c8f6d-x2k9p   CrashLoopBackOff")
+        b = request("ReplicaSet/web-7d4b9c8f6d is stalled", "web-5c65f5fdf7-x2k9p   CrashLoopBackOff")
+        self.assertEqual([m["content"] for m in normalizer.normalize_request(a, NOW).messages],
+                         ["ReplicaSet/web-7d4b9c8f6d is stalled", "web-7d4b9c8f6d-⟦POD_1⟧   CrashLoopBackOff"])
+        self.assertNotEqual(fp(a), fp(b))
+        recorded = normalizer.normalize_request(a, NOW).mapping
+        stored = recorded.apply_to_answer("Pod web-7d4b9c8f6d-x2k9p belongs to ReplicaSet web-7d4b9c8f6d.")
+        self.assertEqual(stored, "Pod web-7d4b9c8f6d-⟦POD_1⟧ belongs to ReplicaSet web-7d4b9c8f6d.")
+        self.assertFalse(recorded.identifier_left_literal(stored))
+        self.assertFalse(recorded.has_identifier(stored))
+        again = normalizer.normalize_request(request("ReplicaSet/web-7d4b9c8f6d is stalled",
+                                                     "web-7d4b9c8f6d-jz8qt   CrashLoopBackOff"), NOW).mapping
+        self.assertEqual(again.restore(stored), ("Pod web-7d4b9c8f6d-jz8qt belongs to ReplicaSet web-7d4b9c8f6d.", []))
+
+    def test_every_earlier_place_a_replicaset_can_be_named_keeps_pods_apart(self):
+        later = "web-{h}-x2k9p   Running"
+        owner = json.dumps({"ownerReferences": [{"kind": "ReplicaSet", "name": "web-7d4b9c8f6d"}]})
+        for first in (owner, "NewReplicaSet: web-7d4b9c8f6d (1/1 replicas created)", "rs web-7d4b9c8f6d"):
+            self.assertNotEqual(fp(request(first, later.format(h="7d4b9c8f6d"))),
+                                fp(request(first, later.format(h="5c65f5fdf7"))), first)
+        # The model's own words before the tool listing, in its content or beside the call that lists the pods.
+        def convo(h, same_message):
+            call = {"id": "call_1", "type": "function",
+                    "function": {"name": "terminal", "arguments": json.dumps({"command": "kubectl get pod web-%s-x2k9p" % h})}}
+            said = {"role": "assistant", "content": "ReplicaSet web-7d4b9c8f6d looks stuck", "tool_calls": [call]}
+            messages = [said] if same_message else [said, {"role": "tool", "tool_call_id": "call_1", "content": later.format(h=h)}]
+            return {"model": "m", "messages": messages}
+        for same in (True, False):
+            self.assertNotEqual(fp(convo("7d4b9c8f6d", same)), fp(convo("5c65f5fdf7", same)))
+
+    def test_a_label_named_first_binds_and_keys_its_pods_with_it(self):
+        first = "Selector: app=web,pod-template-hash={h}"
+        self.assertNotEqual(fp(request(first.format(h="7d4b9c8f6d"), "web-7d4b9c8f6d-x2k9p")),
+                            fp(request(first.format(h="7d4b9c8f6d"), "web-5c65f5fdf7-x2k9p")))
+        self.assertEqual(fp(request(first.format(h="7d4b9c8f6d"), "web-7d4b9c8f6d-x2k9p")),
+                         fp(request(first.format(h="5c65f5fdf7"), "web-5c65f5fdf7-x2k9p")))
+
+    def test_a_hash_only_dropped_text_names_does_not_count(self):
+        # The recent-work digest is dropped from the key, so a pod it names binds nothing, in the
+        # whole request as in answer_after, which walks the next answer without the history's text.
+        card = "card t_11111111\n\n## Recent work by @w\n- t_22222222 fixed web-7d4b9c8f6d-q8rtz\n"
+        body = {"model": "m", "messages": [{"role": "tool", "tool_call_id": "c", "content": card},
+                                           {"role": "assistant", "content": "ReplicaSet web-7d4b9c8f6d owns it"}]}
+        full = normalizer.normalize_request(body, NOW)
+        self.assertEqual(full.messages[1]["content"], "ReplicaSet web-7d4b9c8f6d owns it")
+        before = normalizer.normalize_request(dict(body, messages=body["messages"][:1]), NOW)
+        self.assertEqual(normalizer.answer_after(before, body["messages"][1]), normalizer.answer_identity(full.messages[1]))
+
+    def test_answer_after_keeps_a_hash_the_history_left_literal(self):
+        body = {"model": "m", "messages": [{"role": "user", "content": "ReplicaSet/web-7d4b9c8f6d is stalled"},
+                                           {"role": "assistant", "content": "Its pod web-7d4b9c8f6d-x2k9p crashes"}]}
+        full = normalizer.normalize_request(body, NOW)
+        self.assertEqual(full.messages[1]["content"], "Its pod web-7d4b9c8f6d-⟦POD_1⟧ crashes")
+        before = normalizer.normalize_request(dict(body, messages=body["messages"][:1]), NOW)
+        self.assertEqual(normalizer.answer_after(before, body["messages"][1]), normalizer.answer_identity(full.messages[1]))
+
+    def test_a_job_pods_scheduled_minute_stays_with_its_suffix(self):
+        self.assertEqual(norm("pod backup-29945678-x2k9p of job backup-29945678; wrote 29945678 bytes"),
+                         "pod backup-⟦POD_1⟧ of job backup-29945678; wrote 29945678 bytes")
 
     def test_near_misses_stay_literal(self):
         self.assertEqual(norm("pod web-7d4b9c8f6d-x2k9p; x7d4b9c8f6d 7d4b9c8f6dz 7d4b9c8f6d-grp pod-template-hash=7d4b9c8f6dzz"),
