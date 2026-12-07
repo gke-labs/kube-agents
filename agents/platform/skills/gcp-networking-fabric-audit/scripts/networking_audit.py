@@ -104,6 +104,9 @@ import fleet_scope_args  # noqa: E402
 # The paged Kubernetes list reader the fleet-audit collectors share, for the
 # one Kubernetes read this collector makes (SOP 2.10's Services read).
 import collector_run  # noqa: E402
+Run = collector_run.Run
+list_argv = collector_run.list_argv
+paged_list = collector_run.paged_list
 
 # The scope this collector was handed, set by main from the scope flags.
 declared_scope = fleet_scope_args.DeclaredScope()
@@ -3295,14 +3298,14 @@ def read_cluster_services(cluster: dict) -> dict:
         project=cluster["project"], location=cluster["location"], name=cluster["name"]
     )
 
-    def run(argv: list[str], **_kwargs) -> collector_run.Run:
+    def run(argv: list[str], **_kwargs) -> Run:
         full = [*argv, flag]
         began = time.monotonic()
         rc, stdout, stderr = run_cmd(full, timeout=SERVICES_PAGE_TIMEOUT_SECONDS)
-        return collector_run.Run(full, rc, stdout, stderr, time.monotonic() - began)
+        return Run(full, rc, stdout, stderr, time.monotonic() - began)
 
-    command = shlex.join([*collector_run.list_argv(SERVICES_RESOURCE), flag])
-    items, result, _pages = collector_run.paged_list(SERVICES_RESOURCE, run=run)
+    command = shlex.join([*list_argv(SERVICES_RESOURCE), flag])
+    items, result, _pages = paged_list(SERVICES_RESOURCE, run=run)
     if items is None:
         error = f"`{command}` failed (rc={result.rc}): {(result.stderr or '').strip()}"
         return {SERVICES_KEY: None, SERVICES_COMMAND_KEY: command, SERVICES_ERROR_KEY: error[:ERROR_EXCERPT_CHARS],
