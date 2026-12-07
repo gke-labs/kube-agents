@@ -45,7 +45,9 @@ not the sum of its files' seconds: the workers take the shard's files in the
 order the split gives them, each worker the next file when it is free, as the
 sweep's xargs does, and the shard ends when the last worker does. So a shard
 takes at least its longest file, and about its sum over the workers when no
-file is that long. It prints each shard's wall seconds under both and, last,
+file is that long. That is the sweep alone: a shard job's step also joins
+and reports the coverage after it. `<workers>` is at most MAX_WORKERS. It
+prints each shard's wall seconds under both and, last,
 ``refresh=true`` when the slowest shard of the checked-in split is more than
 REFRESH_MARGIN_PERCENT longer than the slowest shard of the re-recorded one,
 else ``refresh=false``. It exits 0 for both answers. A durations file that is
@@ -58,8 +60,10 @@ from __future__ import annotations
 import heapq
 import os
 import re
+import stat
 import statistics
 import sys
+import tempfile
 from pathlib import Path
 
 #: What a malformed or empty shard prints; PYTHON_TEST_SHARD_BAD in the Makefile.
@@ -86,9 +90,10 @@ MIN_RECORDED_SECONDS = 5
 #: earlier runs of three shards, one run was up to 11.9 percent behind
 #: another, and one pair's medians up to 1.7 percent behind the other pair's.
 #: So the refresh records from five runs, and one run's difference stays
-#: under the margin in all but one pair of 42. The longest file holds the
-#: slowest shard at about 360 s whatever the split, so a margin under that
-#: figure's noise would open pull requests that change no check's time.
+#: under the margin in all but one pair of 42. At the time of writing one
+#: file is longer than a fifth of the sweep on four workers, and holds the
+#: slowest shard at its own time whatever the split, so a margin under the
+#: noise would open pull requests that change no check's time.
 REFRESH_MARGIN_PERCENT = 10
 #: The last line `compare` prints, for a caller to read.
 REFRESH_ANSWER = "refresh={}"
@@ -97,6 +102,10 @@ REFRESH_NO = "false"
 PERCENT = 100
 #: `<n>` alone, without a leading zero.
 COUNT_RE = re.compile(r"[1-9][0-9]*")
+#: The most workers `compare` predicts for. A shard job has its runner's
+#: cores; a number past this is a mistake, and the prediction holds one slot a
+#: worker, so it is a usage error here and not a MemoryError there.
+MAX_WORKERS = 256
 #: `<k>/<n>`, both without a leading zero.
 SHARD_RE = re.compile(r"([1-9][0-9]*)/([1-9][0-9]*)")
 #: The header the sweep prints above one file's output.
@@ -115,9 +124,13 @@ USAGE = (
     "       python_test_shards.py record <durations-file> <shard-log>...\n"
     "       python_test_shards.py compare <checked-in-durations> <new-durations> <n> <workers>   (files on stdin)"
 )
-#: What a durations file being written is called until it is whole: beside
-#: the file, so that the rename is within one filesystem.
+#: The end of the name a durations file being written has until it is whole.
+#: The name's middle is random (`tempfile.mkstemp`), so no file that is
+#: already there is written to, or through.
 PARTIAL_SUFFIX = ".partial"
+#: The mode of a durations file that was not there before: mkstemp's own is
+#: the owner's alone.
+NEW_FILE_MODE = 0o644
 EXIT_USAGE = 2
 #: The sweep's paths are relative to this: the repository root.
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -174,9 +187,16 @@ def shard_wall_seconds(shards: list[list[str]], durations: dict[str, float], wor
     The sweep hands a shard's files to `xargs -P <workers>` in the shard's
     order, and xargs starts the next file when a worker is free. So each file
     here goes to the worker that is free first, and the shard takes as long as
-    its last worker. On 2026-12-07 this was 3 s under to 29 s over the sweep's
-    own time in each of the 30 shard jobs of six runs on main, which took 188
-    to 422 s.
+    its last worker.
+
+    How close that is, on 2026-12-07: 3 s under to 29 s over the sweep's own
+    time in each of the 30 shard jobs of six runs on main, which took 188 to
+    422 s. That figure is in-sample: each job was predicted from the times its
+    own log records. A job predicted from the recorded medians of several
+    runs, which is what `compare` does, can sit tens of seconds off its sweep,
+    because a runner's speed differs from run to run. And the job's step is
+    longer than its sweep: after the sweep it joins and reports the coverage,
+    which this does not count.
     """
     walls = []
     for shard in shards:
@@ -258,13 +278,22 @@ def write_durations(path: Path, logs: list[str]) -> None:
     entries no log covers of the files that still exist."""
     recorded = read_durations(path)
     previous = {name: seconds for name, seconds in recorded.items() if (REPO_ROOT / name).is_file()}
+    text = record(logs, previous)
     # Whole or not at all: a run that stops part-way leaves the file as it was.
-    partial = path.with_name(path.name + PARTIAL_SUFFIX)
+    # The new text goes to a file of a new name beside the target, and is
+    # renamed over it. The target is the file a symlink at `path` names, so
+    # the link stays a link; the new file takes the mode of the one it replaces.
+    target = path.resolve()
+    mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else NEW_FILE_MODE
+    handle, name = tempfile.mkstemp(dir=target.parent, prefix=target.name + ".", suffix=PARTIAL_SUFFIX)
     try:
-        partial.write_text(record(logs, previous))
-        os.replace(partial, path)
-    finally:
-        partial.unlink(missing_ok=True)
+        with os.fdopen(handle, "w") as partial:
+            partial.write(text)
+        os.chmod(name, mode)
+        os.replace(name, target)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
 
 
 def main(argv: list[str]) -> int:
@@ -275,7 +304,12 @@ def main(argv: list[str]) -> int:
     if len(argv) >= 3 and argv[0] == "record":
         write_durations(Path(argv[1]), [Path(log).read_text(errors="replace") for log in argv[2:]])
         return 0
-    if len(argv) == 5 and argv[0] == "compare" and all(COUNT_RE.fullmatch(word) for word in argv[3:5]):
+    if (
+        len(argv) == 5
+        and argv[0] == "compare"
+        and all(COUNT_RE.fullmatch(word) for word in argv[3:5])
+        and int(argv[4]) <= MAX_WORKERS
+    ):
         files = sys.stdin.read().split()
         if not files:
             # No file gives every shard no seconds, and that reads as no refresh.

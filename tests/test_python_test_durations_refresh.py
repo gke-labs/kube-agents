@@ -156,8 +156,9 @@ class RefreshTargetTest(unittest.TestCase):
 
 
 class CompareTargetTest(unittest.TestCase):
-    def compare(self, checked_in, refreshed, extra=()):
+    def compare(self, checked_in, refreshed, extra=(), environment=None):
         with stand_ins() as (fixtures, env):
+            env = {**env, **(environment or {})}
             (fixtures / CHECKED_IN_FILE).write_text(checked_in)
             durations = fixtures / "durations.tsv"
             durations.write_text(refreshed)
@@ -186,11 +187,27 @@ class CompareTargetTest(unittest.TestCase):
     def test_it_predicts_for_the_workers_a_shard_job_has(self):
         text = "100\ttests/test_a.py\n90\ttests/test_b.py\n"
         count = make_variable(CI_JOBS_VARIABLE)
-        done, _ = self.compare(text, text, extra=("PYTHON_TEST_DURATIONS_REF=HEAD",))
+        done, _ = self.compare(text, text, extra=("PYTHON_TEST_DURATIONS_REF=HEAD", f"{CI_JOBS_VARIABLE}={count}"))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn(f"s wall on {count} workers with the checked-in durations", done.stdout)
         done, _ = self.compare(text, text, extra=(f"{CI_JOBS_VARIABLE}=3",))
         self.assertIn("s wall on 3 workers with the checked-in durations", done.stdout)
+
+    def test_the_environment_names_the_workers_in_place_of_the_makefiles_number(self):
+        # How the pull request job gets the record job's number to the script's own make.
+        text = "100\ttests/test_a.py\n90\ttests/test_b.py\n"
+        done, _ = self.compare(
+            text, text, extra=("PYTHON_TEST_DURATIONS_REF=HEAD",), environment={CI_JOBS_VARIABLE: "7"}
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("s wall on 7 workers with the checked-in durations", done.stdout)
+        for bad in ("", "0", str(shards.MAX_WORKERS + 1)):
+            with self.subTest(workers=bad):
+                done, _ = self.compare(
+                    text, text, extra=("PYTHON_TEST_DURATIONS_REF=HEAD",), environment={CI_JOBS_VARIABLE: bad}
+                )
+                self.assertNotEqual(done.returncode, 0)
+                self.assertNotIn("refresh=", done.stdout)
 
     def test_an_unchanged_file_is_not_a_refresh(self):
         text = "100\ttests/test_a.py\n90\ttests/test_b.py\n"

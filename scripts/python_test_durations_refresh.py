@@ -25,17 +25,17 @@ at the first run that does not count after one that did: the runs older than
 that one are from before the workflow had that many shards.
 
 A job's log comes from `gh run view --job <id> --log`, the same command that
-lists the run's jobs. The REST endpoint `actions/jobs/<id>/logs` gives the
-same lines without the job and step before each; `read_log` reads both forms.
-An empty log, or one with no file's block in it, fails the script and leaves
-the durations file as it was.
+lists the run's jobs. An empty log, or one with no file's block in it, fails
+the script and leaves the durations file as it was.
 
 `compare` prints what that script's `compare` prints, for the durations file
 `<git-ref>` holds against `<durations-file>`: each shard's predicted wall
 seconds on `<workers>` workers under both, then `refresh=true` or
-`refresh=false`. A file with no entry on either side is an error. The ref
-reaches git after `--end-of-options`, so a ref that starts with `-` is a
-revision git does not have, never an option.
+`refresh=false`. That is the sweep alone: a shard job's step also joins and
+reports the coverage. A file with no entry on either side is an error, and
+so is a `<workers>` past the other script's MAX_WORKERS. The ref reaches git
+after `--end-of-options`: git refuses a ref that starts with `-`, and it
+never acts as an option.
 """
 
 from __future__ import annotations
@@ -194,7 +194,12 @@ def compare(ref: str, durations: Path, shards: int, workers: int, files: list[st
 
 def main(argv: list[str]) -> int:
     recording = len(argv) == 4 and argv[0] == RECORD and all(COUNT_RE.fullmatch(word) for word in argv[2:4])
-    comparing = len(argv) == 5 and argv[0] == COMPARE and all(COUNT_RE.fullmatch(word) for word in argv[3:5])
+    comparing = (
+        len(argv) == 5
+        and argv[0] == COMPARE
+        and all(COUNT_RE.fullmatch(word) for word in argv[3:5])
+        and int(argv[4]) <= rules.MAX_WORKERS
+    )
     if not recording and not comparing:
         print(USAGE, file=sys.stderr)
         return EXIT_USAGE

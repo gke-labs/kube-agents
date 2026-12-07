@@ -313,10 +313,10 @@ PYTHON_TEST_SHARDS_SCRIPT := $(PYTHON_TEST_MAKEFILE_DIR)scripts/python_test_shar
 # CI runs the required job as five shards on five runners and joins their
 # coverage after (python-tests.yml). The script packs the files into n shards,
 # longest first, each into the shard with the least time so far, so the shards
-# take about the same time and each file is in exactly one. Five is where the
-# longest single file (about 320 s) becomes the slowest shard's whole sweep; a
-# sixth shard gains nothing until that file is shorter. The default, 1/1, is
-# the whole sweep.
+# take about the same time and each file is in exactly one. Five is where, at
+# the time of writing, the longest single file becomes the slowest shard's
+# whole sweep; a sixth shard gains nothing until that file is shorter. The
+# default, 1/1, is the whole sweep.
 PYTHON_TEST_SHARD ?= 1/1
 # Kept out of the environment of the tests the sweep runs, or a test that
 # drives the Makefile itself (tests/test_python_test_sweep.py) would shard its
@@ -528,12 +528,19 @@ e2e-tests: ## Run the live E2E promotion test suite against the target GKE clust
 # tests/test_python_test_durations_refresh.py holds it to the workflow's
 # matrix. python-test-durations-refresh.yml runs both targets each week, and
 # when a person starts it, and opens a pull request on `refresh=true`.
-# PYTHON_TEST_CI_JOBS is what PYTHON_TEST_JOBS comes to in a shard job: the
-# workflow does not set it, so it is `nproc` on the job's runner, which has
-# four cores. tests/test_python_test_durations_refresh.py holds the workflow
-# to that runner and to not setting the variable; the prediction with four
-# workers matched the shard jobs' own times (`shard_wall_seconds` in the
-# script has the figures).
+# PYTHON_TEST_CI_JOBS is what PYTHON_TEST_JOBS comes to in a shard job:
+# python-tests.yml does not set it, so it is `nproc` on the job's runner, which
+# has four cores. The value here is for a person's machine;
+# python-test-durations-refresh.yml overrides it with the `nproc` of its own
+# runner, and hands that number to its pull request job. Two tests hold the
+# rest: tests/test_open_python_test_durations_pr.py that runner to the shard
+# job's, and tests/test_python_test_durations_refresh.py this default to that
+# runner's cores and python-tests.yml to not setting the variable. The prediction is of the sweep alone, and close
+# only in-sample: with four workers it was within 3 s under and 29 s over each
+# shard job's sweep when the job was predicted from its own log's times; from
+# the recorded medians of several runs a job can sit tens of seconds off, and
+# the job's step also joins and reports the coverage, which the prediction
+# does not count (`shard_wall_seconds` in the script has the figures).
 PYTHON_TEST_CI_SHARDS ?= 5
 PYTHON_TEST_CI_JOBS ?= 4
 PYTHON_TEST_DURATIONS_RUNS ?= 5

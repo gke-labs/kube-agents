@@ -44,6 +44,7 @@ ISOLATED_ENV_VARS = (
     "STUB_OPEN_PRS",
     "STUB_REPORT",
     "STUB_LIST_STATUS",
+    "PYTHON_TEST_CI_JOBS",
     "WORKFLOW_RUN_URL",
     "GH_TOKEN",
 )
@@ -70,6 +71,7 @@ STUB = """#!/bin/sh
 echo "$(basename "$0") $*" >> "{log}"
 if [ "$(basename "$0")" = make ]; then
   echo "make GH_TOKEN=${{GH_TOKEN:-unset}}" >> "{log}"
+  echo "make PYTHON_TEST_CI_JOBS=${{PYTHON_TEST_CI_JOBS-unset}}" >> "{log}"
   printf '%s\\n' "$STUB_REPORT"
 fi
 if [ "$(basename "$0")" = gh ] && [ "$1" = "api" ]; then
@@ -88,6 +90,17 @@ REPORT_WITHIN_MARGIN = shards.compare_report([195.0, 189.0], [192.0, 192.0], Fal
 BOT = ["kube-agents-release-bot[bot]", "324943056+kube-agents-release-bot[bot]@users.noreply.github.com"]
 # The re-record step of the workflow, run here with a stub `make`.
 RECORD_STEP = "Re-record the durations file from main's shard logs"
+COMPARE_STEP = "Compare the split before and after"
+SWEEP_WORKFLOW = ROOT / ".github" / "workflows" / "python-tests.yml"
+SHARD_JOB = "test-shard"
+WORKERS_VARIABLE = "PYTHON_TEST_CI_JOBS"
+#: Stand-ins for the compare step: `nproc` answers a number no runner label has, and
+#: `make` records its words and prints a comparison.
+STEP_NPROC = "#!/bin/sh\necho 7\n"
+STEP_MAKE = """#!/bin/sh
+echo "$*" >> "$MAKE_WORDS"
+printf '%s\\n' "$STUB_REPORT"
+"""
 FAILING_MAKE = """#!/bin/sh
 echo "run 1: read 5 shard logs"
 echo "python_test_durations_refresh.py: 1 of the 5 runs asked for have one green job" >&2
@@ -386,6 +399,27 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
         self.assertNotIn("a-test-token", self.log.read_text(encoding="utf-8"))
         self.assertNotIn("a-test-token", result.stdout + result.stderr)
 
+    def test_the_comparison_gets_the_workers_the_environment_names(self):
+        self.re_record()
+        self.assertEqual(self.run_script(PYTHON_TEST_CI_JOBS="4").returncode, 0)
+        self.assertIn("make PYTHON_TEST_CI_JOBS=4", self.calls())
+
+    def test_the_comparison_gets_the_makefiles_workers_when_the_environment_names_none(self):
+        self.re_record()
+        self.assertEqual(self.run_script().returncode, 0)
+        self.assertIn("make PYTHON_TEST_CI_JOBS=unset", self.calls())
+
+    def test_workers_that_are_not_a_count_stop_the_run_before_make(self):
+        """The record job hands the value on, and make expands a variable from the environment."""
+        self.re_record()
+        for bad in ("", "0", "04", "4 ", "four", "$(shell id)", "4\n5"):
+            with self.subTest(workers=bad):
+                result = self.run_script(PYTHON_TEST_CI_JOBS=bad)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("PYTHON_TEST_CI_JOBS is set and is not a count", result.stderr)
+                self.assertFalse(self.log.exists() and self.calls(), "no stand-in ran")
+                self.assertFalse(self.origin_has_branch())
+
     # --- the description ---
 
     def test_the_body_answers_every_section_of_the_pull_request_template(self):
@@ -426,6 +460,7 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
         text = "\n".join(self.body_given_to("gh pr create"))
         self.assertIn(f"predicted wall seconds of each shard, with {WORKERS} worker(s) to a shard", text)
         self.assertIn("not the sum of its files' seconds", text)
+        self.assertIn("predicted sweep seconds from the recorded medians; a job's step takes longer", text)
 
     def test_a_comparison_for_one_worker_is_read_too(self):
         self.re_record()
@@ -606,6 +641,59 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(script_step["env"]["ARTIFACT_DIR"], where)
         names = [s.get("name") for s in self.open["steps"]]
         self.assertLess(names.index(download["name"]), names.index(script_step["name"]))
+
+    def test_the_record_job_runs_on_the_shard_jobs_runner(self):
+        # So that `nproc` in the compare step is the number of workers a shard has.
+        shard_job = yaml.safe_load(SWEEP_WORKFLOW.read_text(encoding="utf-8"))["jobs"][SHARD_JOB]
+        self.assertEqual(self.record["runs-on"], shard_job["runs-on"])
+
+    def test_the_pull_request_job_compares_for_the_record_jobs_workers(self):
+        self.assertEqual(self.record["outputs"]["workers"], "${{ steps.compare.outputs.workers }}")
+        (script_step,) = [s for s in self.open["steps"] if s.get("run", "").startswith(f"./{SCRIPT}")]
+        self.assertEqual(script_step["env"][WORKERS_VARIABLE], "${{ needs.record.outputs.workers }}")
+
+    def run_compare_step(self, report: str) -> tuple[subprocess.CompletedProcess, str, str, str]:
+        """Run the compare step's script with stand-ins; the result, the summary, the outputs, make's words."""
+        (step,) = [s for s in self.record["steps"] if s.get("name") == COMPARE_STEP]
+        self.assertEqual(step["id"], "compare")
+        self.assertNotIn("shell", step)
+        self.assertNotIn("env", step)
+        with tempfile.TemporaryDirectory() as tmp:
+            tools = Path(tmp, "bin")
+            tools.mkdir()
+            for name, text in (("make", STEP_MAKE), ("nproc", STEP_NPROC)):
+                (tools / name).write_text(text)
+                (tools / name).chmod(0o755)
+            summary, outputs, words = Path(tmp, "summary.md"), Path(tmp, "outputs"), Path(tmp, "words")
+            for file in (summary, outputs, words):
+                file.touch()
+            env = {k: v for k, v in os.environ.items() if k != WORKERS_VARIABLE}
+            env.update(
+                PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
+                GITHUB_STEP_SUMMARY=str(summary),
+                GITHUB_OUTPUT=str(outputs),
+                MAKE_WORDS=str(words),
+                STUB_REPORT=report,
+            )
+            script = Path(tmp, "step.sh")
+            script.write_text(step["run"])
+            done = subprocess.run(["bash", "-e", str(script)], capture_output=True, text=True, env=env, cwd=tmp)
+            return done, summary.read_text(), outputs.read_text(), words.read_text()
+
+    def test_the_compare_step_predicts_for_the_runners_cores_and_hands_the_number_on(self):
+        for report, answer in ((REPORT_PAST_MARGIN, "refresh=true"), (REPORT_WITHIN_MARGIN, "refresh=false")):
+            with self.subTest(answer=answer):
+                done, summary, outputs, words = self.run_compare_step(report)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(words.split(), ["--no-print-directory", "python-test-durations-compare", f"{WORKERS_VARIABLE}=7"])
+                self.assertEqual(sorted(outputs.split()), [answer, "workers=7"])
+                self.assertIn("slowest shard: ", summary)
+                self.assertIn("Predicted sweep seconds from the recorded medians; a job's step takes longer", summary)
+
+    def test_the_compare_step_fails_on_an_answer_it_does_not_know(self):
+        done, _, outputs, _ = self.run_compare_step("something else")
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertNotIn("refresh=", outputs)
 
     def test_the_script_is_executable(self):
         self.assertTrue(os.access(ROOT / SCRIPT, os.X_OK))

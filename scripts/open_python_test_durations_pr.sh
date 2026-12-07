@@ -50,6 +50,11 @@ readonly REPOSITORY_OWNER="${GITHUB_REPOSITORY_OWNER:-${REPOSITORY%%/*}}"
 readonly USAGE="usage: GITHUB_REPOSITORY=<owner>/<name> open_python_test_durations_pr.sh <artifact directory>"
 # The lines the compare target prints: one for each shard, one for the slowest, then the answer.
 readonly SHARD_LINE_RE='^(shard [0-9]+/[0-9]+|slowest shard): ([0-9]+) s wall on ([0-9]+) workers? with the checked-in durations, ([0-9]+) s re-recorded( \(margin [0-9]+%\))?$'
+# The one form PYTHON_TEST_CI_JOBS, which make reads the number of workers from, may have here.
+# The workflow's first job hands the value on, and that job reads downloaded logs. make expands a
+# variable it takes from the environment, a `$(shell ...)` in it too, so any other form stops the
+# run before make starts.
+readonly WORKERS_RE='^[1-9][0-9]*$'
 readonly REFRESH_WARRANTED="refresh=true"
 readonly REFRESH_WITHIN_MARGIN="refresh=false"
 readonly PR_TITLE="ci(python-tests): re-record the shard durations file"
@@ -65,6 +70,11 @@ if [ "$#" -ne 1 ] || [ -z "${1}" ] || [ -z "${REPOSITORY}" ] || [ -z "${REPOSITO
 fi
 if [ -L "${1}" ] || [ ! -d "${1}" ]; then
   echo "❌ ERROR: the artifact directory is not a directory." >&2
+  exit 1
+fi
+# Set and not a count, the empty string included: refused, and not replaced by the Makefile's number.
+if [ -n "${PYTHON_TEST_CI_JOBS+set}" ] && [[ ! "${PYTHON_TEST_CI_JOBS}" =~ ${WORKERS_RE} ]]; then
+  echo "❌ ERROR: PYTHON_TEST_CI_JOBS is set and is not a count of workers." >&2
   exit 1
 fi
 artifact_dir="$(cd "${1}" && pwd)"
@@ -136,7 +146,10 @@ if git diff --quiet -- "${DURATIONS_FILE}"; then
   exit 0
 fi
 
-# The comparison needs no token, so it gets none.
+# The comparison needs no token, so it gets none. It predicts for PYTHON_TEST_CI_JOBS workers when
+# the environment has that (the workflow hands on the count its first comparison used, checked
+# above), else for the Makefile's own number. One make, one count: every line of the report names
+# the same workers, so the check for two counts below is about the report's form alone.
 report="$(env -u GH_TOKEN make --no-print-directory "${COMPARE_TARGET}")"
 answer="$(printf '%s\n' "${report}" | tail -n 1)"
 if [ "${answer}" = "${REFRESH_WITHIN_MARGIN}" ]; then
@@ -207,7 +220,7 @@ The file on main no longer matches the time the test files take. With the re-rec
 
 \`${DURATIONS_FILE}\` only. \`make python-test-durations-refresh\` wrote it from the logs of the shard jobs of the last green \`push\` runs of \`python-tests.yml\` on main. Each entry is the median of those runs.
 
-The table gives the predicted wall seconds of each shard, with ${workers} worker(s) to a shard, as \`make ${COMPARE_TARGET}\` printed them. The two columns are the split from main's file and the split from the re-recorded file. Both columns use the re-recorded durations. A shard's wall time is not the sum of its files' seconds: the workers share the files, and the shard cannot end before its longest file does.
+The table gives the predicted wall seconds of each shard, with ${workers} worker(s) to a shard, as \`make ${COMPARE_TARGET}\` printed them. The two columns are the split from main's file and the split from the re-recorded file. Both columns use the re-recorded durations. A shard's wall time is not the sum of its files' seconds: the workers share the files, and the shard cannot end before its longest file does. These are predicted sweep seconds from the recorded medians; a job's step takes longer, because it also joins and reports the coverage, and one run can sit tens of seconds off the prediction.
 
 ${table}
 

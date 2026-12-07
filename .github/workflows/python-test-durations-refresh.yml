@@ -46,6 +46,8 @@ jobs:
     # A fork inherits the cron but not main's runs or the release bot. The
     # file is main's, so a dispatch from another branch has nothing to compare.
     if: github.repository == 'gke-labs/kube-agents' && github.ref == 'refs/heads/main'
+    # The shard job's runner in python-tests.yml, so that `nproc` here is the
+    # number of workers a shard has (tests/test_open_python_test_durations_pr.py).
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -54,6 +56,7 @@ jobs:
       actions: read
     outputs:
       refresh: ${{ steps.compare.outputs.refresh }}
+      workers: ${{ steps.compare.outputs.workers }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,17 +90,22 @@ jobs:
             exit "$status"
           fi
 
-      # No token: the comparison reads the checkout and the file alone.
+      # No token: the comparison reads the checkout and the file alone. It
+      # predicts for this runner's cores, which are a shard job's, and hands
+      # the number on so the pull request job asks about the same workers.
       - name: Compare the split before and after
         id: compare
         run: |
-          report="$(make --no-print-directory python-test-durations-compare)"
+          workers="$(nproc)"
+          report="$(make --no-print-directory python-test-durations-compare PYTHON_TEST_CI_JOBS="$workers")"
           printf '%s\n' "$report"
           {
             echo '```'
             printf '%s\n' "$report"
             echo '```'
+            echo "Predicted sweep seconds from the recorded medians; a job's step takes longer, because it also joins and reports the coverage, and one run can sit tens of seconds off."
           } >>"$GITHUB_STEP_SUMMARY"
+          echo "workers=$workers" >>"$GITHUB_OUTPUT"
           answer="$(printf '%s\n' "$report" | tail -n 1)"
           case "$answer" in
             refresh=true | refresh=false) echo "$answer" >>"$GITHUB_OUTPUT" ;;
@@ -167,4 +175,9 @@ jobs:
           GH_TOKEN: ${{ steps.durations-token.outputs.token }}
           WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           ARTIFACT_DIR: ${{ runner.temp }}/python-test-durations
+          # The workers the record job's comparison predicted for, so both
+          # jobs ask about one number whatever this runner has; make reads it
+          # from the environment in place of the Makefile's own number, and
+          # the script refuses a value that is not a count.
+          PYTHON_TEST_CI_JOBS: ${{ needs.record.outputs.workers }}
         run: ./scripts/open_python_test_durations_pr.sh "$ARTIFACT_DIR"

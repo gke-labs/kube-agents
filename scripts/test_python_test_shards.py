@@ -11,6 +11,8 @@ side: what make passes in and does with the answer.
 
 from __future__ import annotations
 
+import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -302,16 +304,76 @@ class WriteDurationsTest(unittest.TestCase):
         self.assertEqual(self.left_behind(), ["durations.tsv"])
 
     def test_a_write_that_fails_part_way_leaves_the_file_as_it_was(self):
-        def half_written(self_path, text, *args, **kwargs):
+        real_fdopen = os.fdopen
+
+        def half_written(handle, *args, **kwargs):
             # As a full disk does: some of the text is on disk when the write raises.
-            with open(self_path, "w") as partial:
-                partial.write(text[: len(text) // 2])
+            with real_fdopen(handle, *args, **kwargs) as partial:
+                partial.write("0\ttests/test_half")
             raise OSError("no space left on device")
 
-        with mock.patch.object(Path, "write_text", half_written), self.assertRaises(OSError):
+        with mock.patch.object(shards.os, "fdopen", half_written), self.assertRaises(OSError):
             shards.write_durations(self.path, [self.LOG])
         self.assertEqual(self.path.read_text(), self.BEFORE)
         self.assertEqual(self.left_behind(), ["durations.tsv"])
+
+    def test_a_failure_after_the_text_is_written_leaves_no_file_behind(self):
+        for step in ("chmod", "replace"):
+            with self.subTest(step=step):
+                with mock.patch.object(shards.os, step, side_effect=OSError("refused")), self.assertRaises(OSError):
+                    shards.write_durations(self.path, [self.LOG])
+                self.assertEqual(self.path.read_text(), self.BEFORE)
+                self.assertEqual(self.left_behind(), ["durations.tsv"])
+
+    def test_a_stop_from_the_keyboard_leaves_no_file_behind(self):
+        with mock.patch.object(shards.os, "replace", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            shards.write_durations(self.path, [self.LOG])
+        self.assertEqual(self.left_behind(), ["durations.tsv"])
+
+    def test_a_link_to_the_file_stays_a_link_and_the_file_it_names_is_replaced(self):
+        elsewhere = Path(self.tmp.name, "elsewhere")
+        elsewhere.mkdir()
+        real = elsewhere / "real.tsv"
+        real.write_text(self.BEFORE)
+        self.path.unlink()
+        self.path.symlink_to(real)
+        shards.write_durations(self.path, [self.LOG])
+        self.assertTrue(self.path.is_symlink())
+        self.assertEqual(Path(os.readlink(self.path)), real)
+        self.assertFalse(real.is_symlink())
+        self.assertEqual(shards.read_durations(real), {"tests/test_a.py": 20.0})
+        self.assertEqual(sorted(entry.name for entry in elsewhere.iterdir()), ["real.tsv"])
+        self.assertEqual(self.left_behind(), ["durations.tsv", "elsewhere"])
+
+    def test_the_file_keeps_its_mode(self):
+        for mode in (0o644, 0o600, 0o664):
+            with self.subTest(mode=oct(mode)):
+                self.path.chmod(mode)
+                shards.write_durations(self.path, [self.LOG])
+                self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), mode)
+
+    def test_a_file_that_was_not_there_gets_the_mode_of_a_new_file(self):
+        self.path.unlink()
+        shards.write_durations(self.path, [self.LOG])
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), shards.NEW_FILE_MODE)
+
+    def test_a_file_of_the_partial_name_is_neither_written_nor_removed(self):
+        """The name the write once used: a file there is someone else's, and a link there
+        would have had the new text written through it."""
+        victim = Path(self.tmp.name, "victim")
+        victim.write_text("mine\n")
+        beside = self.path.with_name(self.path.name + shards.PARTIAL_SUFFIX)
+        for plant in (lambda: beside.write_text("mine\n"), lambda: beside.symlink_to(victim)):
+            plant()
+            shards.write_durations(self.path, [self.LOG])
+            self.assertEqual(beside.read_text(), "mine\n")
+            self.assertEqual(victim.read_text(), "mine\n")
+            self.assertEqual(shards.read_durations(self.path), {"tests/test_a.py": 20.0})
+            self.assertEqual(self.left_behind(), ["durations.tsv", beside.name, "victim"])
+            with mock.patch.object(shards.os, "replace", side_effect=OSError("refused")), self.assertRaises(OSError):
+                shards.write_durations(self.path, [self.LOG])
+            self.assertEqual(self.left_behind(), ["durations.tsv", beside.name, "victim"])
+            beside.unlink()
 
     def test_a_rename_that_fails_leaves_the_file_as_it_was(self):
         with mock.patch.object(shards.os, "replace", side_effect=OSError("cross-device link")), self.assertRaises(OSError):
@@ -323,9 +385,9 @@ class WriteDurationsTest(unittest.TestCase):
         with mock.patch.object(shards.os, "replace", wraps=shards.os.replace) as replace:
             shards.write_durations(self.path, [self.LOG])
         ((source, target), _) = replace.call_args
-        self.assertEqual(Path(target), self.path)
-        self.assertNotEqual(Path(source), self.path)
-        self.assertEqual(Path(source).parent, self.path.parent)
+        self.assertEqual(Path(target), self.path.resolve())
+        self.assertNotEqual(Path(source), self.path.resolve())
+        self.assertEqual(Path(source).parent, self.path.resolve().parent)
 
 
 class CommandLineTest(unittest.TestCase):
@@ -395,6 +457,15 @@ class CommandLineTest(unittest.TestCase):
                     self.assertIn(str(absent), done.stderr)
                     self.assertNotIn("refresh=", done.stdout)
 
+    def test_compare_takes_the_most_workers_it_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            durations = Path(tmp, "durations.tsv")
+            durations.write_text("100\ttests/test_a.py\n")
+            most = str(shards.MAX_WORKERS)
+            done = self.run_script("compare", str(durations), str(durations), "2", most, stdin="tests/test_a.py\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(f"s wall on {most} workers", done.stdout)
+
     def test_compare_refuses_a_durations_file_with_no_entry(self):
         """Zero bytes, or the header alone: every test file would weigh the same, and the
         answer would be `refresh=false` about nothing."""
@@ -434,6 +505,8 @@ class CommandLineTest(unittest.TestCase):
             ("compare", "a", "b", "2/5", "4"),
             ("compare", "a", "b", "2", "0"),
             ("compare", "a", "b", "2", "four"),
+            ("compare", "a", "b", "2", str(shards.MAX_WORKERS + 1)),
+            ("compare", "a", "b", "2", "9" * 30),
             ("compare", "a", "b", "2", "4", "extra"),
         ):
             with self.subTest(args=args):

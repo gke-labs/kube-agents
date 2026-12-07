@@ -400,6 +400,8 @@ class UsageTest(unittest.TestCase):
             ("compare", "HEAD", "x", "0", "4"),
             ("compare", "HEAD", "x", "2", "0"),
             ("compare", "HEAD", "x", "2", "four"),
+            ("compare", "HEAD", "x", "2", str(shards.MAX_WORKERS + 1)),
+            ("compare", "HEAD", "x", "2", "9" * 30),
             ("record", "x", "5", "5", "4"),
             ("fetch", "x", "5", "5"),
         ):
