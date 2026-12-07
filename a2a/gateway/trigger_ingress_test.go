@@ -230,6 +230,41 @@ func TestATriggerSubmissionsScriptIsMintedIntoTheGrantAndTheAuthority(t *testing
 	}
 }
 
+// A profile whose card says scriptsOnly (spec.scriptsOnly, #5622) takes a
+// schedule run that names a script, and refuses one with a prompt as
+// invalid, a terminal refusal the operator doesn't retry, before anything is
+// recorded or minted. The same card without the flag takes the prompt run,
+// so the refusal is the flag's.
+func TestAScriptsOnlyProfileTakesAScheduleRunOnlyWhenItNamesAScript(t *testing.T) {
+	tr := startTriggerRig(t, nil)
+	tr.g.profiles.put("helpers", &lib.AgentCard{Name: "helpers", Tiers: []string{"unattended"}, ScriptsOnly: true})
+	prompt := goodScheduleSubmit()
+	prompt.Profile, prompt.Skills = "helpers", nil
+	reply := tr.submit(t, "schedule", prompt)
+	if reply.Refused == nil || reply.Refused.Reason != lib.TriggerRefusedInvalid || !strings.Contains(reply.Refused.Detail, "accepts scripts only") {
+		t.Fatalf("a prompt run of a scriptsOnly profile: reply %+v; want refused %s naming scripts only", reply, lib.TriggerRefusedInvalid)
+	}
+	if got := len(tr.submissions()); got != 0 {
+		t.Fatalf("a refused run published %d submission(s)", got)
+	}
+	if rec, _ := tr.g.reg.Get(context.Background(), "trigger:schedule/kubeagents-system/compliance-audit"); rec != nil && rec.triggerRun(prompt.IdempotencyKey) != nil {
+		t.Fatal("a refused run was recorded")
+	}
+
+	scripted := prompt
+	scripted.IdempotencyKey += "-script"
+	scripted.Trigger.Script = "compliance-audit"
+	if reply := tr.submit(t, "schedule", scripted); reply.Refused != nil || reply.TaskID == "" {
+		t.Fatalf("a script run of a scriptsOnly profile: reply %+v", reply)
+	}
+
+	tr.g.profiles.put("helpers", &lib.AgentCard{Name: "helpers", Tiers: []string{"unattended"}})
+	prompt.IdempotencyKey += "-plain"
+	if reply := tr.submit(t, "schedule", prompt); reply.Refused != nil {
+		t.Fatalf("a prompt run of the same profile without scriptsOnly: reply %+v", reply)
+	}
+}
+
 // A pending run published again carries the trigger its grant was minted
 // with, not the retry's: a retry naming another script (spec.script edited,
 // or an operator rolled back) would otherwise claim a trigger the grant
@@ -1481,6 +1516,10 @@ func TestAScheduledRunsChildRequestIsHeldToReadWithNoTrigger(t *testing.T) {
 			cards:  []*lib.AgentCard{{Name: "odd", Tiers: []string{"no-such-tier", "unattended"}}},
 			body:   map[string]any{"addressee": "odd", "text": "look"},
 			notice: fmt.Sprintf(noticeProfileTier, "odd", capability.TierRead)},
+		{name: "a profile that takes scripts only is refused a child, which is a model turn",
+			cards:  []*lib.AgentCard{{Name: "helpers", Tiers: []string{"read", "unattended"}, ScriptsOnly: true}},
+			body:   map[string]any{"addressee": "helpers", "text": "look"},
+			notice: fmt.Sprintf(noticeProfileScriptsOnly, "helpers")},
 		{name: "a card that lists no tiers takes no scheduled work",
 			cards:  []*lib.AgentCard{{Name: "legacy"}},
 			body:   map[string]any{"addressee": "legacy", "text": "look"},

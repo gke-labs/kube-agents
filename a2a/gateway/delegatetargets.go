@@ -130,6 +130,11 @@ func (g *Gateway) delegateTargetsFor(role string, r TaskRequester, authors []Tas
 		if len(c.Tiers) > 0 && !slices.Contains(c.Tiers, string(tier)) {
 			continue
 		}
+		// A scriptsOnly profile (#5622) takes no delegation, which is a
+		// model turn: profileRouteRunning refuses it, so it isn't offered.
+		if c.ScriptsOnly {
+			continue
+		}
 		next := lib.DelegateTarget{Name: c.Name, Description: lib.DelegateTargetDescription(c.Description), Parameters: offeredParameters(c)}
 		if !fits(lib.DelegateTargets{}, next) {
 			// A card whose parameters break the part's rules isn't offered;
