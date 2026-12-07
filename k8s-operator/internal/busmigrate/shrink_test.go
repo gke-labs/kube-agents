@@ -2,6 +2,7 @@ package busmigrate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -39,60 +40,178 @@ func shutdown(ss ...*server.Server) {
 	}
 }
 
-// seedBus creates a work stream and a KV bucket at R3, the shapes the
-// provision Job makes, with messages, a durable consumer partway through,
-// and a key at revision 3.
+// seedBus creates a work stream and a KV bucket at the given replica count,
+// the shapes the provision Job makes, with messages, a durable consumer
+// partway through, and a key at revision 3.
+//
+// Each step retries on its own while a three-server cluster forms, and
+// every step is safe to repeat: the creates are no-ops with an unchanged
+// config, publishes carry a message ID the stream's duplicate window drops,
+// and the ack and put steps check how far they got before acting. A retry
+// can't over-fill the seed (#8245). The key is read from the stream leader,
+// not by direct get, which a follower may answer before it applies a put.
+// The seed is checked exactly at the end, and the check is retried too.
 func seedBus(t *testing.T, url string, replicas int) {
 	t.Helper()
-	var last error
-	for i := 0; i < 30; i++ {
-		last = func() error {
-			nc, err := nats.Connect(url)
-			if err != nil {
-				return err
-			}
-			defer nc.Close()
-			js, _ := nc.JetStream()
-			if _, err := js.AddStream(&nats.StreamConfig{Name: "TASKS", Subjects: []string{"a2a.tasks.>"}, Replicas: replicas,
-				AllowDirect: true, MaxBytes: 1 << 30, Discard: nats.DiscardOld, Duplicates: 2 * time.Minute}); err != nil {
-				return err
-			}
-			for j := 0; j < 5; j++ {
-				if _, err := js.Publish("a2a.tasks.x", []byte(fmt.Sprint(j))); err != nil {
-					return err
-				}
-			}
-			if _, err := js.AddConsumer("TASKS", &nats.ConsumerConfig{Durable: "worker", AckPolicy: nats.AckExplicitPolicy}); err != nil {
-				return err
-			}
-			sub, err := js.PullSubscribe("a2a.tasks.>", "worker", nats.Bind("TASKS", "worker"))
-			if err != nil {
-				return err
-			}
-			msgs, err := sub.Fetch(2, nats.MaxWait(5*time.Second))
-			if err != nil {
-				return err
-			}
-			for _, m := range msgs {
-				m.AckSync()
-			}
-			kv, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "cap", Replicas: replicas, History: 1, MaxBytes: 1 << 28})
-			if err != nil {
-				return err
-			}
-			for _, v := range []string{"1", "2", "3"} {
-				if _, err := kv.Put("k", []byte(v)); err != nil {
-					return err
-				}
-			}
-			return nil
-		}()
-		if last == nil {
-			return
-		}
-		time.Sleep(time.Second)
+	seedBusCountingRetries(t, url, replicas)
+}
+
+// seedBusCountingRetries is seedBus, returning how many times a step failed
+// and was retried.
+func seedBusCountingRetries(t *testing.T, url string, replicas int) int {
+	t.Helper()
+	retries := 0
+	nc, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatalf("seeding the bus: %v", last)
+	defer nc.Close()
+	js, err := nc.JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry := func(step string, f func() error) {
+		t.Helper()
+		var err error
+		for i := 0; i < 30; i++ {
+			if err = f(); err == nil {
+				return
+			}
+			retries++
+			time.Sleep(time.Second)
+		}
+		t.Fatalf("seeding the bus: %s: %v", step, err)
+	}
+
+	retry("create TASKS", func() error {
+		_, err := js.AddStream(&nats.StreamConfig{Name: "TASKS", Subjects: []string{"a2a.tasks.>"}, Replicas: replicas,
+			AllowDirect: true, MaxBytes: 1 << 30, Discard: nats.DiscardOld, Duplicates: 2 * time.Minute})
+		return err
+	})
+	for j := 0; j < 5; j++ {
+		retry(fmt.Sprintf("publish %d", j), func() error {
+			_, err := js.Publish("a2a.tasks.x", []byte(fmt.Sprint(j)), nats.MsgId(fmt.Sprintf("seed-%d", j)))
+			return err
+		})
+	}
+	retry("create worker", func() error {
+		_, err := js.AddConsumer("TASKS", &nats.ConsumerConfig{Durable: "worker", AckPolicy: nats.AckExplicitPolicy})
+		return err
+	})
+	var sub *nats.Subscription
+	retry("bind worker", func() error {
+		s, err := js.PullSubscribe("a2a.tasks.>", "worker", nats.Bind("TASKS", "worker"))
+		sub = s
+		return err
+	})
+	defer sub.Unsubscribe()
+	// unacked holds messages fetched but not yet acked. An ack that failed is
+	// retried on the same message: fetching again would hand out the next
+	// ones, and the floor would skip past 2 once the first are redelivered.
+	var unacked []*nats.Msg
+	ackAll := func() error {
+		for len(unacked) > 0 {
+			if err := unacked[0].AckSync(); err != nil {
+				return err
+			}
+			unacked = unacked[1:]
+		}
+		return nil
+	}
+	retry("ack two", func() error {
+		if err := ackAll(); err != nil {
+			return err
+		}
+		ci, err := js.ConsumerInfo("TASKS", "worker")
+		if err != nil {
+			return err
+		}
+		if ci.AckFloor.Stream >= 2 {
+			return nil
+		}
+		if ci.Delivered.Stream >= 2 {
+			// Delivered, but the messages never reached us; a fetch now
+			// would take seq 3. Wait for the server's state to move.
+			return fmt.Errorf("worker delivered to seq %d, acked to %d", ci.Delivered.Stream, ci.AckFloor.Stream)
+		}
+		msgs, err := sub.Fetch(int(2-ci.Delivered.Stream), nats.MaxWait(5*time.Second))
+		unacked = append(unacked, msgs...)
+		if err != nil {
+			return err
+		}
+		if err := ackAll(); err != nil {
+			return err
+		}
+		if ci, err = js.ConsumerInfo("TASKS", "worker"); err != nil {
+			return err
+		}
+		if ci.AckFloor.Stream < 2 {
+			return fmt.Errorf("worker acked to %d after the fetch, want 2", ci.AckFloor.Stream)
+		}
+		return nil
+	})
+	var kv nats.KeyValue
+	retry("create cap", func() error {
+		b, err := js.CreateKeyValue(&nats.KeyValueConfig{Bucket: "cap", Replicas: replicas, History: 1, MaxBytes: 1 << 28})
+		kv = b
+		return err
+	})
+	// lastK reads cap/k from the KV stream's leader: revision 0 when unset.
+	lastK := func() (uint64, string, error) {
+		m, err := js.GetLastMsg("KV_cap", "$KV.cap.k")
+		if errors.Is(err, nats.ErrMsgNotFound) {
+			return 0, "", nil
+		}
+		if err != nil {
+			return 0, "", err
+		}
+		return m.Sequence, string(m.Data), nil
+	}
+	for rev, v := range []string{"1", "2", "3"} {
+		retry("put k="+v, func() error {
+			got, _, err := lastK()
+			if err != nil {
+				return err
+			}
+			if got >= uint64(rev+1) {
+				return nil
+			}
+			_, err = kv.Put("k", []byte(v))
+			return err
+		})
+	}
+
+	retry("check the seed", func() error {
+		si, err := js.StreamInfo("TASKS")
+		if err != nil {
+			return err
+		}
+		ci, err := js.ConsumerInfo("TASKS", "worker")
+		if err != nil {
+			return err
+		}
+		rev, val, err := lastK()
+		if err != nil {
+			return err
+		}
+		if si.State.Msgs != 5 || si.State.LastSeq != 5 || ci.AckFloor.Stream != 2 || ci.NumPending != 3 || val != "3" || rev != 3 {
+			return fmt.Errorf("TASKS %d msgs to seq %d (want 5 to 5), worker ack floor %d with %d pending (want 2, 3), cap/k %q at revision %d (want \"3\" at 3)",
+				si.State.Msgs, si.State.LastSeq, ci.AckFloor.Stream, ci.NumPending, val, rev)
+		}
+		return nil
+	})
+	return retries
+}
+
+// A seed on a one-server bus has nothing to wait for, so no step retries: a
+// step that reports itself unfinished on success costs every caller a retry's
+// sleep, and on the last attempt fails the seed.
+func TestASeedOnOneServerNeedsNoRetry(t *testing.T) {
+	s := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	defer shutdown(s)
+	if n := seedBusCountingRetries(t, s.ClientURL(), 1); n != 0 {
+		t.Errorf("seeding one server retried %d times, want 0", n)
+	}
 }
 
 func streamConfigs(t *testing.T, url string, names ...string) map[string]nats.StreamConfig {

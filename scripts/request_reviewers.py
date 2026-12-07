@@ -108,7 +108,7 @@ GITHUB_LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 # relative to the OWNERS file's directory; `no_parent_owners` stops the walk
 # once a file has matched something at that level. `OWNERS_ALIASES` expands
 # names in either list. This repository has three shapes today: root OWNERS
-# approvers, the eval-crew filters in `hack/OWNERS`,
+# approvers, the eval-crew filters in `hack/OWNERS` and `scripts/OWNERS`,
 # and `k8s-api-proxy/OWNERS` and `kube-proxy/OWNERS`, plain nested lists that
 # add to the root's.
 OWNERS_FILENAME = "OWNERS"

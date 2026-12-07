@@ -287,7 +287,9 @@ digest, and leaves a pin that is current.
 [`image-pin-report.yml`](../.github/workflows/image-pin-report.yml) runs each Monday and lists in
 its job summary the age of each pin, a newer patch release or release line where the registry has
 one, and a tag that has a new digest. Above the table, one line names the pins that are due: older
-than the cadence, with something newer upstream. The report changes no pin and opens no pull
+than the cadence, with something newer upstream. A NATS hop entry (override `A2A_NATS_HOP_IMAGES`)
+holds its release line, since it pins a version the bus upgrade steps through, so the report reads
+only its patch releases and digest. The report changes no pin and opens no pull
 request. It does not read the release date of a tag, so it also shows a release that is only some
 days old.
 
@@ -751,7 +753,10 @@ The two labels are the two people:
   the inject lane's exclusions and safeguards under `hack/eval/`, and `hack/replay-proxy/`, with [`OWNERS_ALIASES`](../OWNERS_ALIASES) expanding `eval-crew`. The last names only
   `eval-crew` and sets `no_parent_owners`, so a root approver's `/approve` does not clear a change
   to what the presubmit runs, what blocks, or what replay serves ([`eval-gate-roster.md`](eval-gate-roster.md)); the nightly file and the case directories under
-  `bench/tasks/` fall through to the root approvers (#1546). An approver's
+  `bench/tasks/` fall through to the root approvers (#1546). What the fleet reconcile's requirements backfill grants every pool project
+  is fenced the same way, to `eval-crew` alone with `no_parent_owners`: the requirement lists in `scripts/pool_requirements.py`
+  ([`scripts/OWNERS`](../scripts/OWNERS)) and `hack/fleet_reconcile.py`, which applies them (`hack/OWNERS`;
+  [`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). The rest of `scripts/`, the pool verifier included, falls through to the root approvers. An approver's
   "Approve" review sets both labels at once, which is why most pull requests here need exactly one
   review from one person (#1070). An approver's own pull request counts as self-approved, so a
   change from someone in `OWNERS` starts with the `approved` half already satisfied and waits only
