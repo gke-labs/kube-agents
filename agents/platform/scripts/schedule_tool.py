@@ -10,9 +10,11 @@ reaches any brokered MCP server, through the broker's relay route, here
 This release is the plumbing alone. Every verb, the reads included, fails
 closed with SCHEDULE_NOT_AVAILABLE and reads or writes nothing: no
 AgentSchedule, no Kubernetes call, no other service. Reads and writes arrive
-with the schedule writer the maintainers choose (the broker's ServiceAccount is
-shared with the exec tier, so it can't hold AgentSchedule RBAC itself). That
-change keeps SCHEDULE_NOT_AVAILABLE for anything it doesn't serve, and may only
+with the gateway as the schedule writer (decided on #4685): the broker relays
+each verb with the caller's credential to the gateway, which verifies it again
+and writes with its own ServiceAccount. The broker's ServiceAccount is shared
+with the exec tier, so it can't hold AgentSchedule RBAC itself. That change
+keeps SCHEDULE_NOT_AVAILABLE for anything it doesn't serve, and may only
 replace it, verb by verb, with an answer it serves.
 
 The broker offers the tool only while SCHEDULE_TOOL_ENV is "true" in the
