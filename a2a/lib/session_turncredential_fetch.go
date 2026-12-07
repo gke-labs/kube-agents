@@ -29,8 +29,8 @@ import (
 // newer worker never asks; an older worker ignores the part, so it runs
 // without a credential, as every such turn did before.
 const (
-	SessionTurnCredentialAskPrefix   = "credential.session.turn."
-	SessionTurnCredentialReplyPrefix = "credential.session.turnreply."
+	SessionTurnCredentialAskPrefix   = "credential.session.turn."      // #nosec G101 -- a subject, not a credential
+	SessionTurnCredentialReplyPrefix = "credential.session.turnreply." // #nosec G101 -- a subject, not a credential
 )
 
 // SessionTurnCredentialAskSubject is where pod asks for its turn's credential.
