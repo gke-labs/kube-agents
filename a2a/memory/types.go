@@ -1337,9 +1337,20 @@ func ParseExternalDocRecord(text, relPath string) Record {
 }
 
 func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) {
-	if parsed, err := ParseRecord(text, relPath); err == nil && len(ValidateRecord(parsed)) == 0 && isValidDocRecordID(parsed.Meta.ID) {
+	parsed, parseErr := ParseRecord(text, relPath)
+	if parseErr == nil && len(ValidateRecord(parsed)) == 0 && isValidDocRecordID(parsed.Meta.ID) {
 		return parsed, true
 	}
+	// A file that names itself project memory stays project memory on the
+	// fallback, valid or not, however its frontmatter fails to read: a
+	// record ParseRecord read as project, frontmatter the fallback reads
+	// (below), or, when neither can read it (a byte-order mark the fallback
+	// doesn't strip, no closing fence, YAML that doesn't parse), a file
+	// opening with a fence and holding a `role: project` line. Erring
+	// toward project keeps a file out of shared memory, never puts one in.
+	text = strings.TrimPrefix(text, "\ufeff")
+	projectRole := (parseErr == nil && parsed.IsProject()) ||
+		((strings.HasPrefix(text, "---\n") || strings.HasPrefix(text, "---\r\n")) && reProjectRoleLine.MatchString(text))
 	var fm map[string]any
 	body := strings.TrimSpace(text)
 	if strings.HasPrefix(text, "---\n") || strings.HasPrefix(text, "---\r\n") {
@@ -1449,7 +1460,7 @@ func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) 
 	// A file that names itself project memory stays project memory here too,
 	// valid or not: the fallback must never turn it into a shared record.
 	role := ""
-	if r, ok := fm["role"].(string); ok && strings.EqualFold(strings.TrimSpace(r), RoleProject) {
+	if r, ok := fm["role"].(string); projectRole || (ok && strings.EqualFold(strings.TrimSpace(r), RoleProject)) {
 		role = RoleProject
 	}
 	created := time.Now().UTC().Format("2006-01-02")
@@ -1478,6 +1489,10 @@ func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) 
 		Path: filepath.ToSlash(relPath),
 	}, explicitID
 }
+
+// reProjectRoleLine is a frontmatter line naming the project role, read by
+// the doc fallback when no parser can read the frontmatter itself.
+var reProjectRoleLine = regexp.MustCompile(`(?im)^role:[ \t]*["']?project["']?[ \t]*\r?$`)
 
 var (
 	reSafeRepoSegment = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)

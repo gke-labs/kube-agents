@@ -3,14 +3,17 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const testProjectRepo = "acme/project"
@@ -887,5 +890,64 @@ func TestANoHindsightReportNeverListsAProjectRecord(t *testing.T) {
 	}
 	if slices.Contains(report.Upserted, "LES-2026-201") || !slices.Contains(report.Upserted, "LES-2026-200") {
 		t.Fatalf("dream report upserted %v, want LES-2026-200 and not the project record", report.Upserted)
+	}
+}
+
+// A doc whose frontmatter no parser can read still keeps a project role it
+// names: a byte-order mark ahead of the fence, no closing fence, YAML that
+// doesn't parse. Each would otherwise come out shared, body and all.
+func TestAnUnreadableExternalDocNamingItselfProjectStaysProject(t *testing.T) {
+	for name, text := range map[string]string{
+		"byte-order mark":                     "\ufeff---\nid: ADR-0003\ntype: adr\nrole: project\ntitle: Pick a queue\n---\nBody.\n",
+		"valid record with a byte-order mark": "\ufeff---\nid: DEC-2026-011\ntype: decision\nrole: project\ntitle: Cut over\n---\nBody.\n",
+		"no closing fence":                    "---\nid: ADR-0004\nrole: project\ntitle: Pick a queue\nBody.\n",
+		"invalid YAML":                        "---\nid: ADR-0005\nrole: \"project\"\ntitle: [unclosed\n---\nBody.\n",
+		"CRLF, invalid YAML":                  "---\r\nrole: project\r\ntitle: [unclosed\r\n---\r\nBody.\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if rec, _ := parseExternalDocRecord(text, "docs/adr/ADR-0003.md"); !rec.IsProject() {
+				t.Fatalf("role %q, want the file's project role kept", rec.Meta.Role)
+			}
+		})
+	}
+	for name, text := range map[string]string{
+		"byte-order mark, no role": "\ufeff---\nid: ADR-0006\ntitle: Pick a cache\n---\nBody.\n",
+		"role in the body only":    "# Pick a cache\n\nrole: project\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if rec, _ := parseExternalDocRecord(text, "docs/adr/ADR-0006.md"); rec.IsProject() {
+				t.Fatal("a doc naming no project role came out as project memory")
+			}
+		})
+	}
+}
+
+// A new record's id never repeats one a Git-verified project record holds,
+// in the primary snapshot or a secondary repository's: those are in neither
+// the shared bank nor the digest.
+func TestANewRecordIDAvoidsAVerifiedProjectRecord(t *testing.T) {
+	year := time.Now().UTC().Year()
+	for name, sub := range map[string]string{
+		"primary snapshot":   "",
+		"secondary snapshot": filepath.Join(verifiedReposSubdir, verifiedRepoDirName(testProjectRepo)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			verified := t.TempDir()
+			proj := projectRecord(fmt.Sprintf("LES-%d-001", year), goodPR)
+			proj.Meta.Status = StatusActive
+			if err := SaveRecord(filepath.Join(verified, sub), &proj); err != nil {
+				t.Fatal(err)
+			}
+			cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), VerifiedRepoDir: verified, RepoID: "acme/gitops"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cur.mu.Lock()
+			id := cur.nextRecordIDLocked(context.Background(), RecordTypeLesson, year)
+			cur.mu.Unlock()
+			if id == proj.Meta.ID {
+				t.Fatalf("new record took %s, a verified project record's id", id)
+			}
+		})
 	}
 }

@@ -296,6 +296,18 @@ func (c *Curator) ensureKnownIDsLocked(ctx context.Context) {
 			}
 		}
 	}
+	// The verified snapshots too, read each time as RepoDir is: a project
+	// record there is in neither the shared bank nor the digest, so without
+	// this a new record could take its id.
+	for _, dir := range c.verifiedSnapshotDirs() {
+		if records, err := LoadRecords(dir); err == nil {
+			for _, r := range records {
+				if reRecordID.MatchString(r.Meta.ID) {
+					c.knownIDs[r.Meta.ID] = true
+				}
+			}
+		}
+	}
 	if c.knownIDsLoaded {
 		return
 	}
@@ -904,6 +916,27 @@ func newRandomHex(byteLen int) string {
 		return hex.EncodeToString(sum[:byteLen])
 	}
 	return hex.EncodeToString(buf)
+}
+
+// verifiedSnapshotDirs is every Git-verified snapshot directory: the base
+// (the primary repository's, with VerifiedRepoDir) and each one under its
+// .repos directory.
+func (c *Curator) verifiedSnapshotDirs() []string {
+	base := c.verifiedBaseDir()
+	if base == "" {
+		return nil
+	}
+	dirs := []string{base}
+	entries, err := os.ReadDir(filepath.Join(base, verifiedReposSubdir))
+	if err != nil {
+		return dirs
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			dirs = append(dirs, filepath.Join(base, verifiedReposSubdir, e.Name()))
+		}
+	}
+	return dirs
 }
 
 func (c *Curator) verifiedBaseDir() string {
