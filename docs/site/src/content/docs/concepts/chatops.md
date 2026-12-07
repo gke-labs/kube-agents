@@ -352,7 +352,7 @@ Four ceilings apply to that copy: 8 MiB per file, 16 files per card, 16 MiB acro
 
 With `KAGE_SLACK_UX` on, the harness's own messages stay out of the way on Slack. Scheduled reports arrive without the `Cronjob Response` header, job ID and footer. The long-turn heartbeat, if it is enabled for Slack, says the agent is still working without naming the tool running. The agent does not announce that it is back after a restart, post the session-database warnings (the error stays in the log), or append Hermes' tip about its queueing setting.
 
-Its replies about restarting, shutting down, stopping, being busy with an earlier message, a command sent while it is working, or a `/steer` it could not take are written plainly in its own voice. They carry no console commands or error text, and its replies about the model provider failing or turning a request down read the same way. That covers the English replies; an install set to another display language gets Hermes' translation of the restart and stop replies. Other chat platforms are unchanged, and with the flag off nothing changes.
+When a card fails and the model provider refuses the agent's credentials before the follow-up turn starts, that turn's reply on Slack is one plain sentence in the agent's own voice, and the error text goes to the log. Hermes' other system replies, such as a model provider failing during a turn, are not reworded. Other chat platforms are unchanged, and with the flag off nothing changes.
 
 ## Sending another message while it works
 
