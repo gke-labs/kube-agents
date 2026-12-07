@@ -96,12 +96,25 @@ updates:
     # agents/platform/scripts/test_mcp_package_contract.py, which fails by name
     # rather than falling back to a stub.
     #
-    # admin_console/requirements.txt bounds opentelemetry-api below 1.46:
+    # admin_console/requirements.txt caps websockets below 18. The cap is
+    # Streamlit's: 1.67.0 and 1.68.0 require websockets<18, so a higher floor
+    # makes the file unresolvable and takes the Python unit tests with it.
+    # `versions` and not `update-types`: a semver-major comparison needs a
+    # resolved current version, and the cap is a bare range, so there is none.
+    # Remove this rule and lift the cap in one change, once the console's
+    # Streamlit floor allows websockets 18, with a run of the console's proxy
+    # (api/streamlit_proxy.py) on the 18 line: its unit tests replace
+    # websockets.connect and do not see an API change.
+    #
+    # admin_console/requirements.txt also bounds opentelemetry-api below 1.46:
     # 1.46.0 changed get_logger, and fastapi 0.165's built-in telemetry still
     # calls the old form, so every FastAPI app raised TypeError on its first
     # request and the Python unit tests went red. Remove this rule and the
     # bound together, once a fastapi release handles 1.46.
     ignore:
+      - dependency-name: "websockets"
+        versions:
+          - ">=18"
       - dependency-name: "opentelemetry-api"
         versions:
           - ">=1.46"
