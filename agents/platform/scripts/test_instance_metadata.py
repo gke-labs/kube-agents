@@ -306,12 +306,33 @@ class ComputeAuditClauseTest(unittest.TestCase):
         for argv in (
             ["gcloud", "logging", "read", 'a="open'],
             ["gcloud", "logging", "read", "a=b", "c=d"],
-            ["gcloud", "logging", "read", "--no-such-flag"],
         ):
             with self.subTest(argv=argv):
                 with self.assertRaises(MetadataRefusal) as caught:
                     without_compute_audit_entries(argv)
                 self.assertEqual(instance_metadata.RULE_METADATA_LOG_READ, caught.exception.rule)
+
+    def test_a_logging_read_whose_flags_cant_be_walked_is_left_to_the_gates_then_refused(self):
+        for argv in (
+            ["gcloud", "logging", "read", "--no-such-flag"],
+            ["gcloud", "logging", "--no-such-flag", "x", "read"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertIs(without_compute_audit_entries(argv), argv)
+                with self.assertRaises(MetadataRefusal) as caught:
+                    instance_metadata.check_log_read(argv)
+                self.assertEqual(instance_metadata.RULE_METADATA_LOG_READ, caught.exception.rule)
+
+    def test_the_check_after_the_gates_passes_what_could_be_walked_or_isnt_a_log_read(self):
+        for argv in (
+            without_compute_audit_entries(["gcloud", "logging", "read", "severity>=ERROR"]),
+            ["gcloud", "logging", "read"],
+            ["gcloud", "compute", "instances", "list", "--no-such-flag"],
+            ["kubectl", "logs", "--no-such-flag", "read", "logging"],
+            [],
+        ):
+            with self.subTest(argv=argv):
+                instance_metadata.check_log_read(argv)
 
     def test_other_commands_are_unchanged(self):
         for argv in (["gcloud", "compute", "instances", "list"], ["kubectl", "logs", "p"], []):

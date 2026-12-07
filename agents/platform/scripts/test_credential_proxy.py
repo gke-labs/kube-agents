@@ -5017,6 +5017,33 @@ class ExecInstanceMetadataTest(unittest.TestCase):
         self.assertEqual(instance_metadata.RULE_METADATA_LOG_READ, body["rule"])
         self.assertFalse(ran.exists())
 
+    def test_a_logging_read_with_a_forbidden_flag_gets_that_flags_rule(self):
+        ran = Path(self.temp_dir.name) / "gcloud-ran"
+        self.gcloud_that(f"touch '{ran}'")
+        for argv, rule in (
+            (["gcloud", "logging", "read", "--output-path=/tmp/out"], "gcp.file-write-forbidden"),
+            (["gcloud", "logging", "--impersonate-service-account", "x@y.iam.gserviceaccount.com", "read"],
+             "identity.caller-supplied-impersonation"),
+            (["gcloud", "logging", "read", "--no-such-flag"], "gcp.unreadable-command"),
+        ):
+            for role in (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION):
+                with self.subTest(argv=argv, role=role):
+                    status, body = self.exec_as(role, argv)
+                    self.assertEqual((403, rule), (status, body.get("rule")), body)
+                    self.assertFalse(ran.exists())
+
+    def test_a_logging_read_the_gates_pass_unwalked_is_refused_before_it_runs(self):
+        ran = Path(self.temp_dir.name) / "gcloud-ran"
+        self.gcloud_that(f"touch '{ran}'")
+        # No gate refuses such a read today; with them passing it, this check
+        # still holds it.
+        with mock.patch.object(CredentialProxyHandler.policy, "blocked_by", return_value=None), \
+                mock.patch.object(credential_proxy, "read_only_refusal", return_value=None):
+            status, body = self.exec_as(credential_proxy.CALLER_ROLE_SHELL, ["gcloud", "logging", "read", "--no-such-flag"])
+        self.assertEqual(403, status, body)
+        self.assertEqual(instance_metadata.RULE_METADATA_LOG_READ, body["rule"])
+        self.assertFalse(ran.exists())
+
 
 class ExecResponseRedactionTest(unittest.TestCase):
     """`exec_response` and `redact_tool_output`, without a command behind them."""

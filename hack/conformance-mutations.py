@@ -1315,6 +1315,22 @@ MUTATIONS: list[Mutation] = [
         'stop adding the insert clause on the exec route',
     ),
     Mutation(
+        'A3-metadata-route-log-read-check-unasked',
+        'agents/platform/scripts/credential_proxy.py',
+        ('                instance_metadata.check_log_read(exec_argv)\n',
+         '                pass\n'),
+        'test_A3_the_exec_route_asks_the_metadata_rules_for_every_caller',
+        'run a logging read whose flags the broker cannot walk without the insert clause',
+    ),
+    Mutation(
+        'A3-metadata-log-read-check-passes-unwalked',
+        'agents/platform/scripts/instance_metadata.py',
+        ('    if frozenset(cluster_metadata_scope.LOGGING_READ) <= set(argv):\n        raise _log_refusal(UNREADABLE_LOG_COMMAND)\n',
+         '    return\n'),
+        'test_A3_every_callers_logging_read_leaves_out_instance_inserts',
+        'pass a logging read whose flags the broker cannot walk after the gates',
+    ),
+    Mutation(
         'A3-metadata-route-log-clause-sessions-only',
         'agents/platform/scripts/credential_proxy.py',
         ('            argv = instance_metadata.without_compute_audit_entries(argv)\n',

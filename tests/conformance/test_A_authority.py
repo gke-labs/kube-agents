@@ -4592,6 +4592,12 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
                          h.instance_metadata.filter_without_compute_audit_entries("severity>=ERROR"))
         with self.assertRaises(h.instance_metadata.MetadataRefusal):
             h.instance_metadata.filter_without_compute_audit_entries('a="open')
+        # A logging read whose flags the broker can't walk can't take the
+        # clause: the check after the gates refuses it.
+        unwalked = ["gcloud", "logging", "read", "--no-such-flag"]
+        self.assertIs(unwalked, h.instance_metadata.without_compute_audit_entries(unwalked))
+        with self.assertRaises(h.instance_metadata.MetadataRefusal):
+            h.instance_metadata.check_log_read(unwalked)
 
     def test_A3_an_unlisted_compute_methods_entry_never_comes_back(self) -> None:
         # A compute audit entry comes back only for a method on the kept list;
@@ -4613,7 +4619,8 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
         # confinement; all for every caller, with no role test around them.
         # The relay's Logging read gets the clause for every caller too.
         source = h.text("credential_proxy")
-        checked = source.index("                instance_metadata.check_argv(exec_argv)\n")
+        checked = source.index("                instance_metadata.check_argv(exec_argv)\n"
+                               "                instance_metadata.check_log_read(exec_argv)\n")
         ran = source.index("                result = self.executor.execute(\n                    exec_argv,", checked)
         rewritten = source.index("metadata_stdout, metadata_count = instance_metadata.redact_output(", ran)
         replied = source.index("response, redacted = exec_response(result,", rewritten)

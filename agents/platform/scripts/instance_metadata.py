@@ -357,16 +357,15 @@ def without_compute_audit_entries(argv: list[str]) -> list[str]:
     another command.
 
     For every caller (credential_proxy), before confinement and
-    policy read the argv. A `logging read` it can't hold, one whose flags
-    can't be walked or whose filter can't take the clause, raises
-    MetadataRefusal with RULE_METADATA_LOG_READ. A help query gets the clause
-    as each other read does: it changes nothing there."""
+    policy read the argv. A `logging read` whose filter can't take the clause
+    raises MetadataRefusal with RULE_METADATA_LOG_READ. One whose flags can't
+    be walked comes back as it is: the gates after refuse it with their own
+    rule, and check_log_read refuses it if it gets that far. A help query gets
+    the clause as each other read does: it changes nothing there."""
     if not argv or argv[0].rsplit("/", 1)[-1] != cluster_metadata_scope.GCLOUD:
         return argv
     walked = cluster_metadata_scope._gcloud_walk(argv)
     if walked is None:
-        if frozenset(cluster_metadata_scope.LOGGING_READ) <= set(argv):
-            raise _log_refusal(UNREADABLE_LOG_COMMAND)
         return argv
     _, surface, words = walked
     if words[:len(cluster_metadata_scope.LOGGING_READ)] != cluster_metadata_scope.LOGGING_READ:
@@ -375,6 +374,21 @@ def without_compute_audit_entries(argv: list[str]) -> list[str]:
         return cluster_metadata_scope._with_log_exclusion(argv, surface, COMPUTE_AUDIT_CLAUSE)
     except cluster_metadata_scope.scope_exclude.ExcludedCluster as exc:
         raise _log_refusal(UNREADABLE_LOG_FILTER) from exc
+
+
+def check_log_read(argv: list[str]) -> None:
+    """Raise MetadataRefusal with RULE_METADATA_LOG_READ for a gcloud argv that
+    may be a `logging read` and whose flags can't be walked, so
+    without_compute_audit_entries left it without the clause.
+
+    Called after confinement and the policy gates, on the argv that will run,
+    so a flag a gate refuses has had that gate's rule first."""
+    if not argv or argv[0].rsplit("/", 1)[-1] != cluster_metadata_scope.GCLOUD:
+        return
+    if cluster_metadata_scope._gcloud_walk(argv) is not None:
+        return
+    if frozenset(cluster_metadata_scope.LOGGING_READ) <= set(argv):
+        raise _log_refusal(UNREADABLE_LOG_COMMAND)
 
 
 def filter_without_compute_audit_entries(text: str) -> str:

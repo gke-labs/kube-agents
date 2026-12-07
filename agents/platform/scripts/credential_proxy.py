@@ -20333,8 +20333,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # A compute read that returns metadata runs with no filter, sort
             # or flatten the broker didn't pin, for every caller
             # (instance_metadata) ...
+            # A logging read whose flags the broker can't walk never got the
+            # compute audit clause, so it is refused here, after the gates
+            # had their own rule (instance_metadata.check_log_read).
             try:
                 instance_metadata.check_argv(exec_argv)
+                instance_metadata.check_log_read(exec_argv)
             except instance_metadata.MetadataRefusal as exc:
                 self._refuse_instance_metadata(exc, request_id, audit, count)
                 return
