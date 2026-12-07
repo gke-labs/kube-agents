@@ -397,9 +397,7 @@ authenticated but not yet tracked when it ran: that request is refused with a 40
 the upstream, audited as `unauthenticated` with the same error. So a caller the embedder revokes and
 then closes keeps no stream, however its request raced the revocation. A tracked stream that a
 `Close` ends before the upstream has answered gets the same 401, audited as `canceled`. `match`
-runs under the `Streams` lock and must not call back into it. A `match` that panics fails only the
-`Close` or the request it ran for: the lock is released, and streams the `Close` had already
-matched are still ended. Requests that aren't long-running are never tracked.
+runs under the `Streams` lock and must not call back into it. A `match` that panics fails the `Close` and each pending request it is then called for, and no other request: the lock is released, and streams the `Close` had already matched are still ended. Requests that aren't long-running are never tracked.
 Nil tracks nothing, which is what the stock binary does.
 
 `Options.Collectors` are the embedder's own Prometheus collectors, registered on the metrics
