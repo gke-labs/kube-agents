@@ -702,7 +702,7 @@ keys and run the script again. Every run also deletes any other key under its ti
 
 The eval install needs a project repository: the planner-only repository of project records that the project review's cases read (`bench/tasks/project-review-*`). One per pool project, `gke-agentic/<project>-project`, private, beside the GitOps repository.
 
-Step 1.4a of `scripts/provision_ci_pool_project.sh` makes it and its seeds, each only when absent, so a re-run changes nothing:
+`scripts/provision_ci_pool_project_repo.sh <project>` makes it and its seeds, each only when absent, so a re-run changes nothing. Step 1.4a of `scripts/provision_ci_pool_project.sh` runs it:
 
 - the repository, with a first commit;
 - two open issues on the project's GitOps repository, opened once and never touched again (`PROJECT_STALLED_ISSUE_TITLE` and `PROJECT_UNCITED_ISSUE_TITLE`);
@@ -711,7 +711,7 @@ Step 1.4a of `scripts/provision_ci_pool_project.sh` makes it and its seeds, each
 
 The pool reset and the sweep touch only the agent's own pull requests and branches, so the seeds stay. A seed issue someone closed stops the step with a line naming it; reopen it by hand.
 
-**The repository joins the minter App's installation by hand, in the same security review as the GitOps repository** (step 1.4 prints it, and step 5 asks for both). The install's policy keeps it read-only. A project onboarded before this step existed needs the repository, its seeds and the installation edit made by hand, since the script must not be re-run there (section 8).
+**The repository joins the minter App's installation by hand, in the same security review as the GitOps repository** (step 1.4 prints it, and step 5 asks for both). The install's policy keeps it read-only. A project onboarded before this step existed gets them by running `scripts/provision_ci_pool_project_repo.sh <project>` on its own, which is safe where the provisioning script must not be re-run (section 8), and then the installation edit.
 
 ## 6. The seeded dirty fleet
 

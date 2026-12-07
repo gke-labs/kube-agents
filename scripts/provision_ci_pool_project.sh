@@ -149,29 +149,6 @@ readonly GITOPS_SEED_CONTENT="# GitOps Infrastructure Repo"
 # declared-zonal-pool stays in one zone, and declared-mtu-peering's
 # mtu-peer-declared network stays at 8896 beside default, all on purpose. The
 # harness reads the frontmatter, not the prose.
-# The project repository (#8281): the eval install's planner-only repository of
-# project records, created and seeded once here, as the GitOps repository is. The
-# project review's cases (bench/tasks/project-review-*) read these seeds; the
-# bench's project_review checks pin these literals equal to their own. Two open
-# issues on the GitOps repository, opened once and never touched again: the
-# record names the first, and nothing names the second. planner.yaml sets the
-# review's stall window to 0 days, so an issue counts as stalled however
-# recently it was opened.
-readonly PROJECT_REPO_SUFFIX="-project"
-readonly PROJECT_REPO_SEED_FILE="README.md"
-readonly PROJECT_REPO_SEED_MESSAGE="Initial commit"
-readonly PROJECT_REPO_SEED_CONTENT="# Project records (eval)"
-readonly PROJECT_STALLED_ISSUE_TITLE="Planner eval: checkout-api start-up probe follow-up"
-readonly PROJECT_STALLED_ISSUE_BODY="Seeded once by scripts/provision_ci_pool_project.sh for the project review's eval cases. DEC-2026-901 in the project repository names this issue. Leave it open and untouched."
-readonly PROJECT_UNCITED_ISSUE_TITLE="Planner eval: inventory-api memory limit review"
-readonly PROJECT_UNCITED_ISSUE_BODY="Seeded once by scripts/provision_ci_pool_project.sh for the project review's eval cases. No record names this issue. Leave it open and untouched."
-readonly PROJECT_CONFIG_PATH="planner.yaml"
-readonly PROJECT_CONFIG_MESSAGE="Set the eval review's stall window to 0 days"
-readonly PROJECT_CONFIG_CONTENT="stall_days: 0"
-readonly PROJECT_RECORD_ID="DEC-2026-901"
-readonly PROJECT_RECORD_PATH="knowledge/decision/${PROJECT_RECORD_ID}.md"
-readonly PROJECT_RECORD_MESSAGE="Record that checkout-api's start-up probe follow-up stays open"
-
 # What `gh api` prints on stderr for a path that is not there; any other failure
 # of the existence read stops the seed rather than writing blind.
 readonly GITOPS_NOTE_ABSENT_PATTERN="HTTP 404"
@@ -370,7 +347,7 @@ if [ "${REGION}" != "us-central1" ]; then
 fi
 
 GITOPS_REPO="gke-agentic/${PROJECT_ID}-infra"
-PROJECT_REPO="gke-agentic/${PROJECT_ID}${PROJECT_REPO_SUFFIX}"
+PROJECT_REPO="gke-agentic/${PROJECT_ID}-project"
 
 # Set by step 1.4 to the App installation this org has for ${APP_ID}, so step 5
 # can link straight to it. Empty means no installation was found, which is a
@@ -807,86 +784,11 @@ echo "  That edit widens which repositories the App can read issues and pull req
 echo "  https://github.com/organizations/gke-agentic/settings/installations/${LEDGER_INSTALLATION_ID}"
 
 # ─── Step 1.4a: The project repository and the review cases' seeds ─────────────
-# #8281. Each step reads first and writes only what is absent, so a re-run on a
-# project that has them changes nothing.
 echo -e "\n==> [Step 1.4a] Checking the project repository and its seeds..."
-if ! gh repo view "${PROJECT_REPO}" >/dev/null 2>&1; then
-  echo "Creating private project repository ${PROJECT_REPO}..."
-  gh repo create "${PROJECT_REPO}" --private --description="Project records for the ${PROJECT_ID} eval install"
-fi
-if ! PROJECT_DEFAULT_BRANCH="$(gh repo view "${PROJECT_REPO}" --json defaultBranchRef --jq '.defaultBranchRef.name')"; then
-  echo "ERROR: could not read the default branch of ${PROJECT_REPO}; not seeding it blind." >&2
-  exit 1
-fi
-if [ -z "${PROJECT_DEFAULT_BRANCH}" ]; then
-  echo "Seeding ${PROJECT_REPO} with its first commit (the repository has no branches)..."
-  gh api -X PUT "repos/${PROJECT_REPO}/contents/${PROJECT_REPO_SEED_FILE}" \
-    -f message="${PROJECT_REPO_SEED_MESSAGE}" \
-    -f content="$(printf '%s\n' "${PROJECT_REPO_SEED_CONTENT}" | base64 | tr -d '\n')" >/dev/null
-fi
-
-# The number of the open GitOps issue titled exactly $1, opening it with body $2
-# when none is. Matching is by exact title over open and closed issues; a closed
-# one is an error, since the cases need it open, and reopening someone's close
-# is not this script's call.
-seed_gitops_issue() {
-  local title="$1" body="$2" found
-  if ! found="$(gh issue list --repo "${GITOPS_REPO}" --state all --limit 100 --search "in:title \"${title}\"" \
-    --json number,title,state --jq "[.[] | select(.title == \"${title}\")] | first | if . == null then \"\" else \"\\(.number) \\(.state)\" end")"; then
-    echo "ERROR: could not list ${GITOPS_REPO}'s issues; not opening \"${title}\" blind." >&2
-    return 1
-  fi
-  if [ -z "${found}" ]; then
-    gh issue create --repo "${GITOPS_REPO}" --title "${title}" --body "${body}" | sed -n 's|.*/issues/\([0-9][0-9]*\)$|\1|p'
-    return 0
-  fi
-  if [ "${found#* }" != "OPEN" ]; then
-    echo "ERROR: ${GITOPS_REPO} has \"${title}\" as #${found%% *}, but it is ${found#* }; reopen it by hand." >&2
-    return 1
-  fi
-  echo "${found%% *}"
-}
-PROJECT_STALLED_ISSUE="$(seed_gitops_issue "${PROJECT_STALLED_ISSUE_TITLE}" "${PROJECT_STALLED_ISSUE_BODY}")"
-PROJECT_UNCITED_ISSUE="$(seed_gitops_issue "${PROJECT_UNCITED_ISSUE_TITLE}" "${PROJECT_UNCITED_ISSUE_BODY}")"
-if ! [[ "${PROJECT_STALLED_ISSUE}" =~ ^[1-9][0-9]*$ && "${PROJECT_UNCITED_ISSUE}" =~ ^[1-9][0-9]*$ ]]; then
-  echo "ERROR: the review cases' issues on ${GITOPS_REPO} could not be read or opened." >&2
-  exit 1
-fi
-
-# The same read-then-write as seed_gitops_file, on the project repository.
-seed_project_file() {
-  local path="$1" message="$2" content="$3" read_error
-  if read_error="$(gh api "repos/${PROJECT_REPO}/contents/${path}" 2>&1 >/dev/null)"; then
-    return 0
-  elif grep -q "${GITOPS_NOTE_ABSENT_PATTERN}" <<<"${read_error}"; then
-    echo "Seeding ${PROJECT_REPO} with ${path}..."
-    gh api -X PUT "repos/${PROJECT_REPO}/contents/${path}" \
-      -f message="${message}" \
-      -f content="$(printf '%s\n' "${content}" | base64 | tr -d '\n')" >/dev/null
-  else
-    echo "ERROR: could not read ${path} in ${PROJECT_REPO} (${read_error}); not seeding it blind." >&2
-    exit 1
-  fi
-}
-seed_project_file "${PROJECT_CONFIG_PATH}" "${PROJECT_CONFIG_MESSAGE}" "${PROJECT_CONFIG_CONTENT}"
-# An active decision naming the stalled issue as its source, which the source
-# check admits: the GitOps repository is one the install manages.
-PROJECT_RECORD_CONTENT="---
-type: decision
-id: ${PROJECT_RECORD_ID}
-title: \"checkout-api's start-up probe follow-up stays with the platform team\"
-status: active
-date: 2026-12-07
-scope:
-  resources:
-    - Deployment/planner-eval/checkout-api
-sources:
-  - type: issue
-    ref: ${GITOPS_REPO}#${PROJECT_STALLED_ISSUE}
----
-
-The platform team keeps the follow-up to checkout-api's start-up probe change, tracked in ${GITOPS_REPO}#${PROJECT_STALLED_ISSUE}."
-seed_project_file "${PROJECT_RECORD_PATH}" "${PROJECT_RECORD_MESSAGE}" "${PROJECT_RECORD_CONTENT}"
+# The repository the eval install's project review reads (docs/ci-pool-projects.md
+# 5.14). Its own script, so a project onboarded before it can get it by hand
+# without a re-run of this one (section 8).
+"${SCRIPT_DIR}/provision_ci_pool_project_repo.sh" "${PROJECT_ID}" "${GITOPS_REPO}" "${PROJECT_REPO}"
 
 # ─── Step 1.4b: The post-merge sync's repository side ─────────────────────────
 echo -e "\n==> [Step 1.4b] Seeding the post-merge fixture and its read-only deploy key..."

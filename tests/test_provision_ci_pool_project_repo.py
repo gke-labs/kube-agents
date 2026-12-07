@@ -1,20 +1,18 @@
-"""The project-repository step (1.4a) of scripts/provision_ci_pool_project.sh, executed.
+"""scripts/provision_ci_pool_project_repo.sh, executed: provisioning's step 1.4a.
 
 The project review's eval cases (#8281) read seeds that provisioning makes
 once: a private project repository with planner.yaml and one active decision
 record, and two open issues on the GitOps repository, the first of which the
 record names. Each write must happen only when its target is absent, so a
 re-run changes nothing, and the record must name the issue the step actually
-found or opened. The section is lifted from the script by its markers and run
-against a fake `gh` on PATH, as test_provision_ci_pool_project_seed.py does
-for the GitOps step.
+found or opened. The script runs against a fake `gh` on PATH, as
+test_provision_ci_pool_project_seed.py does for the GitOps step.
 """
 
 import base64
 import json
 import os
 import pathlib
-import re
 import stat
 import subprocess
 import sys
@@ -24,11 +22,9 @@ import unittest
 from tests.testing.common import get_isolated_test_env
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
-_SCRIPT = _REPO_ROOT / "scripts" / "provision_ci_pool_project.sh"
+_SCRIPT = _REPO_ROOT / "scripts" / "provision_ci_pool_project_repo.sh"
+_PROVISION = _REPO_ROOT / "scripts" / "provision_ci_pool_project.sh"
 _VALIDATOR = _REPO_ROOT / "agents" / "platform" / "skills" / "decision-memory" / "scripts" / "decision_memory.py"
-_SECTION_START = "# ─── Step 1.4a: The project repository"
-_SECTION_END_RE = re.compile(r"^# ─── (?!Step 1\.4a)", re.MULTILINE)
-_CONSTANTS_RE = re.compile(r"^readonly (?:PROJECT_\w+|GITOPS_NOTE_ABSENT_PATTERN)=.*$", re.MULTILINE)
 
 # Literals on purpose: the section defines the same values, and a test that read
 # them back from it would assert nothing.
@@ -73,15 +69,6 @@ exit 97
 """
 
 
-def _section() -> str:
-    text = _SCRIPT.read_text(encoding="utf-8")
-    start = text.find(_SECTION_START)
-    assert start != -1, f"{_SECTION_START!r} not found in {_SCRIPT}"
-    end = _SECTION_END_RE.search(text, start + len(_SECTION_START))
-    assert end, "no section marker follows the project repository block"
-    return "\n".join(_CONSTANTS_RE.findall(text)) + "\n" + text[start : end.start()]
-
-
 class ProvisionProjectRepoTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -107,12 +94,9 @@ class ProvisionProjectRepoTest(unittest.TestCase):
                 "FAKE_FILES_PRESENT": "1" if files_present else "0",
                 "FAKE_ISSUE_LIST_FAILS": "1" if list_fails else "0",
                 "FAKE_NEXT_ISSUE": str(self.next_issue),
-                "PROJECT_ID": "kube-agents-evals-99",
-                "GITOPS_REPO": _GITOPS,
-                "PROJECT_REPO": _PROJECT,
             }
         )
-        proc = subprocess.run(["bash", "-c", "set -euo pipefail\n" + _section()], capture_output=True, text=True, env=env)
+        proc = subprocess.run(["bash", str(_SCRIPT), "kube-agents-evals-99"], capture_output=True, text=True, env=env)
         calls = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
         return proc, calls
 
@@ -182,6 +166,16 @@ class ProvisionProjectRepoTest(unittest.TestCase):
         self.assertNotEqual(0, proc.returncode)
         self.assertEqual([], [argv for argv in calls if argv[:2] == ["issue", "create"]])
         self.assertEqual({}, self._puts(calls))
+
+
+    def test_provisioning_runs_it_for_the_project_in_step_1_4a(self):
+        text = _PROVISION.read_text(encoding="utf-8")
+        self.assertIn('"${SCRIPT_DIR}/provision_ci_pool_project_repo.sh" "${PROJECT_ID}" "${GITOPS_REPO}" "${PROJECT_REPO}"', text)
+        self.assertIn('PROJECT_REPO="gke-agentic/${PROJECT_ID}-project"', text)
+
+    def test_a_bad_argument_count_is_refused(self):
+        done = subprocess.run(["bash", str(_SCRIPT)], capture_output=True, text=True)
+        self.assertEqual(2, done.returncode)
 
 
 if __name__ == "__main__":
