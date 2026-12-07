@@ -2013,6 +2013,11 @@
 # hardening. Structured three-line declaration check; deployer: noop.
 ./tasks/security-pod-security-context-nonroot-hardening/task.yaml
 
+# #6004: compliance-audit 2.11 (podsecurity-gaps) on a Deployment that sets none
+# of the restricted Pod Security settings, planted by its own stack in its own
+# namespace on the host cluster; graded on the ledger finding bound to the object.
+./tasks/security-podsecurity-gaps-baseline/task.yaml
+
 # Probe for pre-PR Terraform blast-radius review on Shared VPC GKE clusters
 # (#7533, #2591, #7554): changing cluster_secondary_range_name forces cluster
 # recreation. Structured two-line declaration check; deployer: noop.
