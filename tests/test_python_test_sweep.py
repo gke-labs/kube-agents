@@ -22,9 +22,11 @@ what the macro leaves in `$failed` matters only if the caller turns it into a
 non-zero exit.
 
 RunOrderTest at the end is about a different property of the same macro: the
-order it hands files to the workers. The long files go first, from a list the
-Makefile keeps by hand, and the cases there hold that list to files the globs
-still reach and the feed to a permutation of PYTHON_TEST_FILES.
+order it hands files to the workers. The long files go first, by the seconds
+recorded in scripts/python_test_durations.tsv, and the cases there hold the
+feed to a permutation of PYTHON_TEST_FILES. scripts/test_python_test_shards.py
+holds the script that reads the durations; these cases hold what make does
+with it.
 """
 
 import contextlib
@@ -159,7 +161,16 @@ sweep-probe:
 
 #: Markers for the run-order cases, in the same shape as the two above.
 ORDER_MARKER = "SWEEP-ORDER:"
-HEAVY_MARKER = "SWEEP-HEAVY:"
+#: Seconds for the durations fixtures: longer than the weight of a file with
+#: no entry, so a file given them runs before one that has none.
+LONG_SECONDS = 30
+LONGER_SECONDS = 60
+#: A path no glob reaches, for a durations entry whose file is gone.
+GONE_FILE = "tests/test_gone.py"
+#: The checked-in durations, and how one of its lines splits.
+DURATIONS_FILE = "scripts/python_test_durations.tsv"
+DURATIONS_SEPARATOR = "\t"
+DURATIONS_COMMENT = "#"
 
 #: Prints both lists as make expands them, for the derivation case.
 LISTS_MAKEFILE = f"""\
@@ -168,11 +179,11 @@ sweep-lists:
 \t@echo "{FILES_MARKER}$(PYTHON_TEST_FILES)"; echo "{DIRS_MARKER}$(PYTHON_TEST_DIRS)"
 """
 
-#: Prints the run order beside the two lists it is built from.
+#: Prints the run order beside the list it is built from.
 ORDER_MAKEFILE = f"""\
 include Makefile
 sweep-order:
-\t@echo "{FILES_MARKER}$(PYTHON_TEST_FILES)"; echo "{HEAVY_MARKER}$(PYTHON_TEST_HEAVY_FILES)"; echo "{ORDER_MARKER}$(PYTHON_TEST_RUN_ORDER)"
+\t@echo "{FILES_MARKER}$(PYTHON_TEST_FILES)"; echo "{ORDER_MARKER}$(PYTHON_TEST_SHARD_ORDER)"
 """
 
 #: The verdict probe with the sweep's own output kept, for the case that reads
@@ -260,72 +271,102 @@ def _marked(stdout, marker):
 
 
 def _order_lists(args=()):
-    """(PYTHON_TEST_FILES, PYTHON_TEST_HEAVY_FILES, PYTHON_TEST_RUN_ORDER) as make expands them."""
+    """(PYTHON_TEST_FILES, PYTHON_TEST_SHARD_ORDER of the whole sweep) as make expands them."""
     done = _with_wrapper(ORDER_MAKEFILE, "sweep-order", list(args))
-    return (
-        _marked(done.stdout, FILES_MARKER),
-        _marked(done.stdout, HEAVY_MARKER),
-        _marked(done.stdout, ORDER_MARKER),
-    )
+    return _marked(done.stdout, FILES_MARKER), _marked(done.stdout, ORDER_MARKER)
+
+
+@contextlib.contextmanager
+def durations(seconds_by_file):
+    """Write a durations file and yield the make argument that names it."""
+    with tempfile.TemporaryDirectory() as out:
+        path = pathlib.Path(out, "durations.tsv")
+        lines = (f"{seconds}{DURATIONS_SEPARATOR}{name}\n" for name, seconds in seconds_by_file.items())
+        path.write_text("".join(lines))
+        yield f"PYTHON_TEST_DURATIONS={path}"
 
 
 class RunOrderTest(unittest.TestCase):
-    """The workers take the long files first, and the list of them stays true.
+    """The workers take the long files first, by their recorded seconds.
 
     xargs hands files out in feed order, so a 180 s file that sorts late by
     path ran alone at the end while the other workers idled. The Makefile
-    names the heavy files and feeds them first. What can go wrong from here is
-    quiet: a heavy file that moves or is deleted leaves a name in the list that
-    matches nothing, and the sweep is back to path order for that file with
-    no message; or a change to the feed sends the workers a different list
-    than the one the output loop prints, and a file runs twice or not at all.
+    feeds the files longest first, from a durations file. What can go wrong
+    from here is quiet: a change to the feed sends the workers a different
+    list than the one the output loop prints, and a file runs twice or not at
+    all; or the durations stop reaching the order, and the sweep is back to
+    path order with no message.
     """
 
-    def test_every_heavy_file_is_a_file_the_sweep_reaches(self):
-        files, heavy, _ = _order_lists()
-        self.assertTrue(heavy, "PYTHON_TEST_HEAVY_FILES expanded to nothing")
-        strays = [path for path in heavy if path not in files]
-        self.assertEqual(
-            strays,
-            [],
-            "PYTHON_TEST_HEAVY_FILES names files no PYTHON_TEST_FILES glob reaches; "
-            "the test moved or was deleted, so fix the path or drop the entry:\n  " + "\n  ".join(strays),
-        )
-
-    def test_the_run_order_is_the_sweep_with_the_heavy_files_first(self):
-        files, heavy, order = _order_lists()
-        self.assertEqual(order[: len(heavy)], heavy, "the run order does not start with the heavy files")
+    def test_the_run_order_is_a_permutation_of_the_sweep(self):
+        files, order = _order_lists()
+        self.assertTrue(files)
         self.assertEqual(sorted(order), sorted(files), "the run order is not a permutation of PYTHON_TEST_FILES")
         self.assertEqual(len(order), len(set(order)), "a file appears twice in the run order")
 
+    def test_the_checked_in_durations_reach_the_run_order(self):
+        # The longest recorded file does not sort first by path, so a feed
+        # that ignored the durations file would fail here.
+        files, order = _order_lists()
+        recorded = {}
+        for line in (REPO_ROOT / DURATIONS_FILE).read_text().splitlines():
+            if line and not line.startswith(DURATIONS_COMMENT):
+                seconds, name = line.split(DURATIONS_SEPARATOR)
+                recorded[name] = float(seconds)
+        in_sweep = [name for name in recorded if name in files]
+        self.assertTrue(in_sweep, "no recorded duration names a file the sweep reaches")
+        longest = max(recorded[name] for name in in_sweep)
+        self.assertEqual(recorded.get(order[0]), longest)
+        self.assertNotEqual(order[0], files[0])
+
+    def test_a_longer_file_runs_before_a_shorter_one_and_both_before_a_file_with_no_entry(self):
+        with fixture_files() as (green, red):
+            listed = [ABSENT_FILE, green, red]
+            with durations({green: LONG_SECONDS, red: LONGER_SECONDS}) as recorded:
+                _, order = _order_lists([f"PYTHON_TEST_FILES={' '.join(listed)}", recorded])
+        self.assertEqual(order, [red, green, ABSENT_FILE])
+
     def test_a_narrowed_run_order_holds_only_the_files_named(self):
-        # A run narrowed on the command line must not grow back to the whole
-        # heavy list: the filter has to go both ways.
-        _, heavy, _ = _order_lists()
+        # A run narrowed on the command line must not grow back to the files
+        # the durations name.
+        _, whole = _order_lists()
         with fixture_files() as (green, _red):
-            _, _, order = _order_lists([f"PYTHON_TEST_FILES={green} {heavy[0]}"])
-        self.assertEqual(order, [heavy[0], green])
+            _, order = _order_lists([f"PYTHON_TEST_FILES={green} {whole[0]}"])
+        self.assertEqual(order, [whole[0], green])
+
+    def test_a_duration_for_a_file_not_in_the_sweep_is_not_run(self):
+        # A test that moved or was deleted leaves its entry behind until the
+        # durations are next recorded. The entry must not put the file back.
+        with fixture_files() as (green, _red):
+            with durations({GONE_FILE: LONGER_SECONDS}) as recorded:
+                _, order = _order_lists([f"PYTHON_TEST_FILES={green}", recorded])
+        self.assertEqual(order, [green])
 
     def test_a_percent_in_the_override_is_a_word_to_run_not_a_pattern_to_match(self):
         # make reads `%` in a $(filter) pattern as a wildcard. The caller's
-        # list must only ever be the text, or a typed `tests/%` would pull
-        # every heavy file under tests/ into the feed while the output loop,
-        # which walks PYTHON_TEST_FILES, printed none of their blocks.
-        _, _, order = _order_lists(["PYTHON_TEST_FILES=tests/%"])
+        # list must only ever be text, or a typed `tests/%` would pull every
+        # file under tests/ into the feed while the output loop, which walks
+        # PYTHON_TEST_FILES, printed none of their blocks.
+        _, order = _order_lists(["PYTHON_TEST_FILES=tests/%"])
         self.assertEqual(order, ["tests/%"])
 
     def test_the_workers_take_files_in_run_order_and_the_blocks_stay_in_list_order(self):
         # One worker, so the `ok` lines come out in feed order. The listed
-        # order puts the fixture first; the feed puts the heavy file first;
-        # the printed blocks follow the list, not the feed.
-        _, heavy, _ = _order_lists()
-        with fixture_files() as (green, _red):
-            done, failed = sweep([green, heavy[0]], jobs=1, makefile=ORDER_PROBE_MAKEFILE)
+        # order puts the green fixture first; the feed puts the red one first,
+        # the longer by its recorded seconds; the printed blocks follow the
+        # list, not the feed. The command is `true`, so both read ok.
+        with fixture_files() as (green, red):
+            with durations({red: LONG_SECONDS}) as recorded:
+                done = _with_wrapper(
+                    ORDER_PROBE_MAKEFILE,
+                    "sweep-probe",
+                    [f"PYTHON_TEST_FILES={green} {red}", "PYTHON_TEST_JOBS=1", recorded],
+                )
             finished = [ln.split()[-1] for ln in done.stdout.splitlines() if ln.strip().startswith("ok ")]
             headers = [ln[len("==> ") :] for ln in done.stdout.splitlines() if ln.startswith("==> ")]
-        self.assertEqual(failed, "")
-        self.assertEqual(finished, [heavy[0], green])
-        self.assertEqual(headers, [green, heavy[0]])
+        self.assertEqual(_failed(done.stdout), "")
+        self.assertEqual(finished, [red, green])
+        self.assertEqual(headers, [green, red])
 
 
 class SweepVerdictTest(unittest.TestCase):
@@ -560,20 +601,23 @@ SHARD_MARKER = "SWEEP-SHARD:"
 SHARD_MAKEFILE = f"""\
 include Makefile
 sweep-shard:
-\t@echo "{ORDER_MARKER}$(PYTHON_TEST_RUN_ORDER)"; echo "{SHARD_MARKER}$(PYTHON_TEST_SHARD_ORDER)"
+\t@echo "{ORDER_MARKER}$(call python_test_shard_files,1/1)"; echo "{SHARD_MARKER}$(PYTHON_TEST_SHARD_ORDER)"
 """
 #: The word a malformed PYTHON_TEST_SHARD expands to, which the worker refuses.
 SHARD_BAD = "invalid-PYTHON_TEST_SHARD"
+#: The shard counts the partition case splits the real sweep by: two, three,
+#: and five, the count of python-tests.yml's matrix when this was written.
+SHARD_COUNTS = (2, 3, 5)
 
 
 def _shard(value, args=()):
-    """(PYTHON_TEST_RUN_ORDER, PYTHON_TEST_SHARD_ORDER) for PYTHON_TEST_SHARD=value."""
+    """(the whole sweep's order, PYTHON_TEST_SHARD_ORDER) for PYTHON_TEST_SHARD=value."""
     done = _with_wrapper(SHARD_MAKEFILE, "sweep-shard", [f"PYTHON_TEST_SHARD={value}", *args])
     return _marked(done.stdout, ORDER_MARKER), _marked(done.stdout, SHARD_MARKER)
 
 
 class ShardTest(unittest.TestCase):
-    """CI runs the sweep as three shards; together they must be the sweep, once.
+    """CI runs the sweep as shards; together they must be the sweep, once.
 
     A file in no shard never runs and nothing says so; a file in two runs
     twice; a malformed shard that ran nothing would read green. Each of those
@@ -585,16 +629,20 @@ class ShardTest(unittest.TestCase):
         self.assertTrue(order)
         self.assertEqual(shard, order)
 
-    def test_three_shards_split_the_run_order_round_robin_once(self):
-        shards = []
-        for index in (1, 2, 3):
-            with self.subTest(shard=index):
-                order, shard = _shard(f"{index}/3")
-                self.assertEqual(shard, order[index - 1 :: 3])
+    def test_the_shards_hold_every_file_of_the_sweep_once(self):
+        for count in SHARD_COUNTS:
+            shards = []
+            for index in range(1, count + 1):
+                order, shard = _shard(f"{index}/{count}")
+                self.assertNotEqual(shard, [SHARD_BAD])
+                # A shard keeps the run order: its long files start first too.
+                members = set(shard)
+                self.assertEqual(shard, [path for path in order if path in members])
                 shards.append(shard)
-        joined = [path for shard in shards for path in shard]
-        self.assertEqual(sorted(joined), sorted(order), "the three shards are not a partition of the run order")
-        self.assertEqual(len(joined), len(set(joined)), "a file is in two shards")
+            joined = [path for shard in shards for path in shard]
+            with self.subTest(count=count):
+                self.assertEqual(sorted(joined), sorted(order), "the shards are not a partition of the run order")
+                self.assertEqual(len(joined), len(set(joined)), "a file is in two shards")
 
     def test_a_malformed_shard_is_a_word_the_worker_refuses(self):
         for value in ("0/3", "4/3", "1/0", "x", "1", "2/x", "1/3/9", "1 2/3"):
@@ -604,19 +652,22 @@ class ShardTest(unittest.TestCase):
 
     def test_a_shard_that_would_get_no_file_is_refused(self):
         # A valid value over a list too short to give this shard a file: the
-        # END rule, not the value check, has to refuse it.
+        # empty shard, not the value check, has to refuse it.
         with fixture_files() as (green, _red):
             _, shard = _shard("2/3", [f"PYTHON_TEST_FILES={green}"])
         self.assertEqual(shard, [SHARD_BAD])
 
     def test_a_shard_runs_and_reports_only_its_own_files(self):
+        # The recorded seconds put the red file alone in the second of three
+        # shards: the longest file goes to the first, the next to the second.
         with fixture_files() as (green, red):
             files = [green, red, MISSING_FILE]
-            done = _with_wrapper(
-                DISCOVER_MAKEFILE,
-                "sweep-probe",
-                [f"PYTHON_TEST_FILES={' '.join(files)}", "PYTHON_TEST_JOBS=2", "PYTHON_TEST_SHARD=2/3"],
-            )
+            with durations({green: LONGER_SECONDS, red: LONG_SECONDS}) as recorded:
+                done = _with_wrapper(
+                    DISCOVER_MAKEFILE,
+                    "sweep-probe",
+                    [f"PYTHON_TEST_FILES={' '.join(files)}", "PYTHON_TEST_JOBS=2", "PYTHON_TEST_SHARD=2/3", recorded],
+                )
         self.assertEqual(_failed(done.stdout), red)
         self.assertIn(f"==> {red}", done.stdout)
         self.assertNotIn(f"==> {green}", done.stdout)
@@ -837,6 +888,10 @@ class SlowTolerantTest(unittest.TestCase):
         time.sleep({SLOW_FIXTURE_SECONDS})
         subprocess.run(["gcloud", "{GCLOUD_FIXTURE_COMMAND}", "slow"])
 """
+#: Two paths, as (folder, file), that the worker's `tr "/" "_"` turns into one
+#: stem, so the two files share one stand-in folder. The sweep's order holds a
+#: file one time, so the same path given two times no longer starts two workers.
+SAME_STEM_PATHS = (("a", "b_slow.py"), ("a_b", "slow.py"))
 GCLOUD_FIXTURES = {
     UNSTUBBED_FILE: UNSTUBBED_SOURCE,
     TOLERANT_FILE: TOLERANT_SOURCE,
@@ -932,14 +987,22 @@ class GcloudStandInTest(unittest.TestCase):
                 self.assertIn("\nOK", blocks[SIBLING_FILE])
                 self.assertNotIn(files[SIBLING_FILE], failed)
 
-    def test_a_second_entry_of_a_file_does_not_remove_the_stand_in_of_the_first(self):
-        # The same file two times and two workers: one worker makes the folder,
+    def test_a_second_file_with_the_same_stem_does_not_remove_the_stand_in_of_the_first(self):
+        # Two files with one stem and two workers: one worker makes the folder,
         # the other cannot and stops at once. The first one's test runs gcloud
         # after that, and must still get the stand-in.
-        failed, files, blocks = self._sweep([SLOW_TOLERANT_FILE, SLOW_TOLERANT_FILE], jobs=2)
-        self.assertIn(files[SLOW_TOLERANT_FILE], failed)
-        self.assertIn(GCLOUD_RECORD_HEADER, blocks[SLOW_TOLERANT_FILE])
-        self.assertIn(f"gcloud {GCLOUD_FIXTURE_COMMAND} slow", blocks[SLOW_TOLERANT_FILE])
+        with tempfile.TemporaryDirectory() as out:
+            files = []
+            for folder, name in SAME_STEM_PATHS:
+                os.mkdir(os.path.join(out, folder))
+                files.append(os.path.join(out, folder, name))
+                pathlib.Path(files[-1]).write_text(SLOW_TOLERANT_SOURCE)
+            self.assertEqual(1, len({file.replace("/", "_") for file in files}))
+            done, failed = sweep(files, 2, DISCOVER_MAKEFILE)
+            self.assertEqual(sorted(files), sorted((failed or "").split()), done.stdout + done.stderr)
+            block = _block(done.stdout, files[0])
+            self.assertIn(GCLOUD_RECORD_HEADER, block)
+            self.assertIn(f"gcloud {GCLOUD_FIXTURE_COMMAND} slow", block)
 
 
 if __name__ == "__main__":
