@@ -1103,9 +1103,9 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # Slack: with KAGE_SLACK_UX on, a click on one of our choice buttons runs as the
 # clicker's own reply in the thread, the clicked message rewritten to name who
 # chose what; it passes the
-# same authorization as a typed message. Registered after the plugin action
-# handlers by gateway/slack_ux_clicks.py; with the flag off nothing is
-# registered. Also rides this COPY and RUN. See deploy/docker/patches/slack_ux_clicks.py.
+# same authorization as a typed message. gateway/slack_ux_clicks.py holds those
+# rules; Hermes' own Slack adapter is not patched, so nothing registers its
+# listeners. Also rides this COPY and RUN. See deploy/docker/patches/slack_ux_clicks.py.
 #
 # Slack: with KAGE_SLACK_UX on, a PR a card opened (or a GitLab merge request,
 # on gitlab.com or on the host of a GitLab entry in managed_repos) and a question
@@ -1162,7 +1162,6 @@ COPY deploy/docker/patches/apply_slack_code_emphasis.py \
      deploy/docker/patches/slack_ux_reactions.py \
      deploy/docker/patches/verify_slack_ux_status.py \
      deploy/docker/patches/slack_ux_status.py \
-     deploy/docker/patches/apply_slack_ux_clicks.py \
      deploy/docker/patches/verify_slack_ux_clicks.py \
      deploy/docker/patches/slack_ux_clicks.py \
      deploy/docker/patches/apply_slack_ux_moments.py \
@@ -1207,8 +1206,6 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_code_emphasis
     install -m 0644 /tmp/message-surface/slack_ux_reactions.py /opt/hermes/gateway/slack_ux_reactions.py && \
     install -m 0644 /tmp/message-surface/slack_ux_status.py /opt/hermes/gateway/slack_ux_status.py && \
     install -m 0644 /tmp/message-surface/slack_ux_clicks.py /opt/hermes/gateway/slack_ux_clicks.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_clicks.py /opt/hermes && \
-    grep -qF "_kage_slack_clicks.enabled()" /opt/hermes/plugins/platforms/slack/adapter.py && \
     install -m 0644 /tmp/message-surface/slack_ux_moments.py /opt/hermes/gateway/slack_ux_moments.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_moments.py /opt/hermes && \
     grep -qF "_kage_moments_wake_text(" /opt/hermes/gateway/kanban_watchers_notifier.py && \
