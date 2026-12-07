@@ -113,8 +113,11 @@ class TestTraceLoggerChartRender(unittest.TestCase):
         return config["litellm_settings"]["callbacks"]
 
     def test_default_unset_and_explicit_false_are_identical(self) -> None:
-        unset_cm, unset_deploy = self._documents()
-        false_cm, false_deploy = self._documents(["--set", "litellm.traceLogEnabled=false"])
+        # Request redaction off too: it is on by default (#8467) and mounts
+        # redactor.py itself.
+        redaction_off = ["--set", "litellm.redaction.enabled=false"]
+        unset_cm, unset_deploy = self._documents(redaction_off)
+        false_cm, false_deploy = self._documents(redaction_off + ["--set", "litellm.traceLogEnabled=false"])
 
         self.assertEqual(unset_cm, false_cm)
         self.assertEqual(self._checksum(unset_deploy), self._checksum(false_deploy))
@@ -594,6 +597,31 @@ class TestPassThroughTrajectoryLoggerUnit(unittest.TestCase):
 
         record = json.loads(pathlib.Path(self.log_path).read_text(encoding="utf-8").strip())
         self.assertEqual(record["messages"][0]["content"], "deploy to [REDACTED_CLUSTER_NAME]")
+
+    def test_its_own_rule_file_is_read_before_the_request_hooks(self):
+        # #8467: while litellm.redaction.ip.action is unset the hook's file
+        # leaves IP literals alone, and the chart hands the trace log a file of
+        # its own that still pseudonymises them.
+        hook_rules = pathlib.Path(self.temp_dir.name) / "redaction.yaml"
+        hook_rules.write_text('ip:\n  action: "off"\n  allowCidrs: []\nrules: []\n', encoding="utf-8")
+        trace_rules = pathlib.Path(self.temp_dir.name) / "trace-redaction.yaml"
+        trace_rules.write_text("ip:\n  action: pseudonym\n  allowCidrs: []\nrules: []\n", encoding="utf-8")
+        record_for = {}
+        for name, env in (("hook only", {"KUBE_AGENTS_REDACTION_CONFIG": hook_rules}),
+                          ("both", {"KUBE_AGENTS_REDACTION_CONFIG": hook_rules, "KUBE_AGENTS_TRACE_REDACTION_CONFIG": trace_rules})):
+            pathlib.Path(self.log_path).unlink(missing_ok=True)
+            for key in ("KUBE_AGENTS_REDACTION_CONFIG", "KUBE_AGENTS_TRACE_REDACTION_CONFIG"):
+                os.environ.pop(key, None)
+            for key, path in env.items():
+                os.environ[key] = str(path)
+            self.addCleanup(os.environ.pop, "KUBE_AGENTS_REDACTION_CONFIG", None)
+            self.addCleanup(os.environ.pop, "KUBE_AGENTS_TRACE_REDACTION_CONFIG", None)
+            mod = _load_logger_module()
+            kwargs = {"model": "model-default", "messages": [{"role": "user", "content": "curl 10.1.2.3"}]}
+            asyncio.run(mod.PassThroughTrajectoryLogger().async_log_success_event(kwargs, {}, None, None))
+            record_for[name] = json.loads(pathlib.Path(self.log_path).read_text(encoding="utf-8").strip())
+        self.assertEqual(record_for["hook only"]["messages"][0]["content"], "curl 10.1.2.3")
+        self.assertRegex(record_for["both"]["messages"][0]["content"], r"^curl \[ip:[0-9a-f]{12}\]$")
 
     def test_io_failure_logs_warning_once_and_never_raises(self):
         logger = self.mod.PassThroughTrajectoryLogger()

@@ -37,6 +37,7 @@ _CALLBACK = _CHART_FILES / "litellm_redaction_callback.py"
 _CALLBACK_INSTANCE = "litellm_redaction_callback.proxy_handler_instance"
 _CONFIG_ENV_VAR = "KUBE_AGENTS_REDACTION_CONFIG"
 _SALT_ENV_VAR = "SESSION_KV_SALT"
+_TRACE_CONFIG_ENV_VAR = "KUBE_AGENTS_TRACE_REDACTION_CONFIG"
 _CONFIGMAP_KEYS = ("redaction.yaml", "redactor.py", "litellm_redaction_callback.py")
 # What every render carries whether redaction is on or off: the config, the
 # thinking-replay hook (tests/test_litellm_thinking_replay.py) and the
@@ -1300,7 +1301,9 @@ class TestChartRender(unittest.TestCase):
         return by_kind["ConfigMap"], by_kind["Deployment"]
 
     def test_disabled_renders_none_of_it(self) -> None:
-        configmap, deployment = self._documents()
+        # Explicitly false: the default is on (#8467), and a hasKey check, not
+        # Sprig's `default`, keeps an explicit false off.
+        configmap, deployment = self._documents({"litellm": {"redaction": {"enabled": False}}})
         self.assertEqual(sorted(configmap["data"]), sorted(_ALWAYS_KEYS))
         self.assertNotIn(_CALLBACK_INSTANCE, configmap["data"]["config.yaml"])
         container = deployment["spec"]["template"]["spec"]["containers"][0]
@@ -1308,6 +1311,51 @@ class TestChartRender(unittest.TestCase):
         env_names = [e["name"] for e in container["env"]]
         self.assertNotIn(_CONFIG_ENV_VAR, env_names)
         self.assertNotIn(_SALT_ENV_VAR, env_names)
+
+    def test_on_by_default_with_ip_literals_left_alone(self) -> None:
+        # #8467: a default render carries the hook, and its rule file redacts
+        # credential patterns only: an unset ip.action renders as "off".
+        configmap, deployment = self._documents()
+        data = configmap["data"]
+        self.assertEqual(sorted(data), sorted(_ALWAYS_KEYS + _CONFIGMAP_KEYS))
+        self.assertEqual(yaml.safe_load(data["redaction.yaml"]), {"ip": {"action": "off", "allowCidrs": []}, "rules": []})
+        self.assertIn(_CALLBACK_INSTANCE, yaml.safe_load(data["config.yaml"])["litellm_settings"]["callbacks"])
+        env_names = [e["name"] for e in deployment["spec"]["template"]["spec"]["containers"][0]["env"]]
+        self.assertIn(_CONFIG_ENV_VAR, env_names)
+        self.assertNotIn(_TRACE_CONFIG_ENV_VAR, env_names, "no trace log, no trace rule file")
+
+    def test_an_unset_ip_action_keeps_the_trace_log_pseudonymising(self) -> None:
+        configmap, deployment = self._documents({"litellm": {"traceLogEnabled": True}})
+        data = configmap["data"]
+        self.assertEqual(yaml.safe_load(data["redaction.yaml"])["ip"]["action"], "off")
+        self.assertEqual(
+            yaml.safe_load(data["trace-redaction.yaml"]), {"ip": {"action": "pseudonym", "allowCidrs": []}, "rules": []}
+        )
+        container = deployment["spec"]["template"]["spec"]["containers"][0]
+        env = {e["name"]: e.get("value") for e in container["env"]}
+        self.assertEqual(env[_TRACE_CONFIG_ENV_VAR], "/app/trace-redaction.yaml")
+        self.assertEqual(_configmap_mounts(container)["trace-redaction.yaml"], "/app/trace-redaction.yaml")
+
+    def test_an_explicit_ip_action_applies_to_the_hook_and_the_trace_log_alike(self) -> None:
+        for action in ("pseudonym", "mask", "off"):
+            with self.subTest(action=action):
+                configmap, deployment = self._documents(
+                    {"litellm": {"traceLogEnabled": True, "redaction": {"ip": {"action": action}}}}
+                )
+                data = configmap["data"]
+                self.assertEqual(yaml.safe_load(data["redaction.yaml"])["ip"]["action"], action)
+                self.assertNotIn("trace-redaction.yaml", data)
+                container = deployment["spec"]["template"]["spec"]["containers"][0]
+                self.assertNotIn(_TRACE_CONFIG_ENV_VAR, [e["name"] for e in container["env"]])
+                self.assertNotIn("trace-redaction.yaml", _configmap_mounts(container))
+
+    def test_the_checksum_covers_the_trace_rule_file(self) -> None:
+        # Unset and an explicit "off" render the same redaction.yaml; only the
+        # trace log's own file tells them apart.
+        _, unset = self._documents({"litellm": {"traceLogEnabled": True}})
+        _, explicit = self._documents({"litellm": {"traceLogEnabled": True, "redaction": {"ip": {"action": "off"}}}})
+        checksum = lambda d: d["spec"]["template"]["metadata"]["annotations"]["checksum/config"]
+        self.assertNotEqual(checksum(unset), checksum(explicit))
 
     def test_enabled_renders_the_hook_its_module_and_its_rule_file_beside_the_config(self) -> None:
         configmap, deployment = self._documents(
