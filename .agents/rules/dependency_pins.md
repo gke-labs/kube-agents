@@ -45,6 +45,8 @@ Not a new pin:
 - A pin moved from one file to another at the same version, for example from an install command to
   a lockfile. Say that in the record.
 - A second use of a GitHub Action or image the tree already pins. Use the commit the tree uses.
+- An indirect version the resolver adds to a manifest that exists at the base, and a workflow or
+  action of this repository.
 
 ## What is current
 
@@ -60,10 +62,13 @@ release candidate do not count. Four exceptions:
   the test that holds the pin, or the `ignore` entry in `.github/dependabot.yml`. A hold that
   Dependabot would undo also needs that `ignore` entry.
 - **Versions a resolver selected.** In a manifest that exists at the base, leave the indirect
-  versions the resolver adds for your new requirement; the weekly grouped update moves them. Do not
-  copy a lockfile or a `go.sum` from elsewhere: resolve in this tree.
+  versions the resolver adds for your new requirement; the weekly grouped update moves them. The
+  module of a `tool` directive you add is your pin, although Go marks it `// indirect`. Do not copy
+  a lockfile or a `go.sum` from elsewhere: resolve in this tree.
 - **The `go` and `toolchain` lines of a new `go.mod`** match the other modules of the tree, not the
-  latest Go release. `make images-check` holds the builder images to them.
+  latest Go release. `make images-check` compares only the `go` line, and only with the Go builder
+  of a Dockerfile that has a `check_go_directive` call for that module in
+  `hack/check-image-inventory.sh`. No check reads the `toolchain` line.
 
 A new manifest has no base, so its whole graph is new. Upgrade it once before the first commit:
 
@@ -93,15 +98,30 @@ make new-pins LATEST=1
 ```
 
 `scripts/check_new_pins.py` reads the range from the merge base with `upstream/main` to the working
-tree. It lists each pin whose name the base did not have, and with `LATEST=1` it asks the registry
-for the latest stable release and applies the cooldown. A `behind` line is fixed, or the record
-names the exception beside it. An `ahead` or `not checked` line gets one sentence from you.
+tree; it uses `origin/main` when that ref is absent, and `BASE=<ref>` names another. It lists each
+pin whose name the base did not have, and with `LATEST=1` it asks the registry for the latest stable
+release and applies the cooldown. Each line has one status:
+
+- `current` and `cooldown` need no reason. `cooldown` says that the only newer release is younger
+  than the cooldown.
+- `behind` is fixed, or the record names the exception beside it.
+- `ahead` and `not checked` get one sentence from you.
 
 The report reads Go modules, pip requirements, `package.json` and GitHub Actions. It lists new
-images without a registry read. It does not read Terraform providers, Helm chart dependencies, or a
-version in a Dockerfile `ARG`, a Makefile, a script or an install command. For those, add a line by
-hand: the pin, the latest release, and the command or page that showed it. A newer major version of
-a Go module has another module path, so the report cannot show it; check the module's repository.
+images without a registry read. It does not read:
+
+- Terraform providers and Helm chart dependencies;
+- lockfiles (`package-lock.json`, `go.sum`);
+- `uses: docker://` and the `container.image` of a workflow;
+- a second tag of an image repository that `images.json` already has;
+- a version in a Dockerfile `ARG`, a Makefile, a script or an install command.
+
+For those, add a line by hand: the pin, the latest release, and the command or page that showed it.
+A newer major version of a Go module has another module path, so the report cannot show it; check
+the module's repository.
+
+The report compares one file with itself at the base. It lists the `FROM` line of a new Dockerfile
+and each pin of a renamed manifest, although the tree already has the pin. The record says so.
 
 ## Who checks it
 
@@ -114,8 +134,7 @@ It holds the pull request to what the tree and the body show:
 
 - the diff adds a pin and **Testing** has no record for it;
 - the record names another version than the diff pins;
-- the record shows `behind` and names no exception, or a pin below the latest has no reason beside
-  it;
+- the record shows `behind` and names no exception;
 - a new `go.mod` whose `go` or `toolchain` line differs from the other modules;
 - a new pin older than the version another manifest of the tree pins for the same dependency.
 

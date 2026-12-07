@@ -19,30 +19,38 @@ release and prints a status:
     behind       a newer stable release is older than the cooldown
     cooldown     a newer release exists, and it is younger than the cooldown
     ahead        the pin is newer than the release the registry calls latest
-    not checked  the lookup failed, or no registry is known for the pin
+    not checked  the lookup failed, no registry is known for the pin, or the
+                 pin names no version to compare
 
 It is a report and not a gate: the exit code is 0 whatever the statuses are,
-and a registry that does not answer gives "not checked" for that pin. The exit
-code is 2 only when git cannot read the range.
+and a registry that does not answer gives "not checked" for that pin. A
+manifest it cannot parse is one "not read" line. The exit code is 2 only when
+git cannot read the range: `--base` does not resolve, or it is not given and
+neither `upstream/main` nor `origin/main` is a ref here.
 
 What it reads:
 
     gomod    `require` lines of go.mod; proxy.golang.org. Indirect lines are
-             in the list only for a go.mod that is new in the range. A newer
-             major version has another module path, so the report cannot see it.
+             in the list only for a go.mod that is new in the range, and for
+             the module of a `tool` directive the range adds. A module that a
+             `replace` points at a directory is not a pin. A newer major
+             version has another module path, so the report cannot see it.
     pip      requirements*.txt / *.in lines and pyproject.toml dependencies
              with ==, >= or ~=; pypi.org.
     npm      dependencies of package.json (not the lockfile); registry.npmjs.org.
     actions  `uses: owner/repo@ref # vX` in workflows and action.yml; the
-             latest GitHub release of the repository (GITHUB_TOKEN raises the
-             request limit).
+             highest stable version among the GitHub releases of the
+             repository (GITHUB_TOKEN raises the request limit). A workflow or
+             action of this repository is not a pin.
     image    new `third-party` and `build-time` entries of images.json, and
              literal `FROM` lines of a Dockerfile. Listed only: the registry
              reads for images are in scripts/image_pin_report.py.
 
-What it does not read: Terraform providers, Helm chart dependencies, a version
-in a Dockerfile `ARG`, a Makefile or a script, and a version an install command
-names (`npm install x@1.2.3`, `go install x@v1`). Those are for the reviewer.
+What it does not read: Terraform providers, Helm chart dependencies, lockfiles
+(`package-lock.json`, `go.sum`), `uses: docker://` and a workflow's
+`container.image`, a version in a Dockerfile `ARG`, a Makefile or a script, and
+a version an install command names (`npm install x@1.2.3`, `go install x@v1`).
+Those are for the reviewer; `.agents/rules/dependency_pins.md` has the list.
 
 Run: python3 scripts/check_new_pins.py [--base REF] [--head REF] [--latest]
 """
@@ -52,22 +60,31 @@ from __future__ import annotations
 import argparse
 import datetime
 import fnmatch
+import http.client
 import json
 import os
 import re
 import subprocess
 import sys
 import tomllib
-import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 REPO = Path(__file__).resolve().parent.parent
 
-# The ref a pull request merges into; the range starts at its merge base.
-DEFAULT_BASE = "upstream/main"
+# The refs a pull request merges into, in the order they are tried when no
+# base is given: `upstream` is the remote of a fork's clone, `origin` of a
+# direct one. The range starts at the merge base with the first that resolves.
+DEFAULT_BASES = ("upstream/main", "origin/main")
+DEFAULT_BASES_TEXT = " or ".join(DEFAULT_BASES)
+NO_BASE_MESSAGE = f"this repository has no {DEFAULT_BASES_TEXT} ref; pass BASE=<ref> to make new-pins (--base <ref> to the script)"
+GIT_COMMIT_SUFFIX = "^{commit}"
+# The header of a range that starts at a merge base names the commit the pins
+# are compared with, and the ref it is the merge base of.
+SPAN_MERGE_BASE = "{commit} (the merge base with {base})..{end}"
+SPAN_EXACT = "{base}..{end}"
 # The days a release must be public before Dependabot proposes it:
 # `cooldown.default-days` in .github/dependabot.yml. A release younger than
 # this does not make a pin "behind". scripts/test_check_new_pins.py holds the
@@ -92,22 +109,41 @@ GOMOD_NAME = "go.mod"
 PYPROJECT_NAME = "pyproject.toml"
 PACKAGE_JSON_NAME = "package.json"
 IMAGES_INVENTORY = "images.json"
+IMAGES_KEY = "images"
 PIP_FILE_GLOBS = ("*requirements*.txt", "*requirements*.in", "*constraints*.txt")
 DOCKERFILE_GLOBS = ("Dockerfile", "Dockerfile.*", "*.Dockerfile")
 ACTION_FILE_GLOBS = (".github/workflows/*.yml", ".github/workflows/*.yaml", "*action.yml", "*action.yaml")
 # Where a `uses:` line can be at the base: the scope of "this action is new".
 ACTION_SEARCH_PATHS = (".github",)
 
-GOMOD_REQUIRE_RE = re.compile(r"^\s*(?:require\s+)?([^\s()]+)\s+(v[^\s/]+)\s*(//\s*indirect)?")
+GOMOD_REQUIRE_RE = re.compile(r"^([^\s()]+)\s+(v[^\s/]+)\s*(//\s*indirect)?")
 GOMOD_DIRECTIVE_RE = re.compile(r"^(go|toolchain)\s+(\S+)\s*$", re.MULTILINE)
 GOMOD_BLOCK_OPEN_RE = re.compile(r"^(\w+)\s*\($")
 GOMOD_REQUIRE_KEYWORD = "require"
+GOMOD_TOOL_KEYWORD = "tool"
+GOMOD_REPLACE_KEYWORD = "replace"
+# `replace old [version] => new [version]`: the module replaced and its target.
+GOMOD_REPLACE_RE = re.compile(r"^(\S+)(?:\s+\S+)?\s+=>\s+(\S+)")
+# A replace target that starts like this is a directory, not a module version.
+GOMOD_DIRECTORY_PREFIXES = ("./", "../", "/")
+GOMOD_COMMENT_RE = re.compile(r"\s*//.*$")
+GOMOD_COMMENT_PREFIX = "//"
+GO_PATH_SEPARATOR = "/"
 PIP_SPEC_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(==|>=|~=)\s*([0-9][^\s,;#\\]*)")
 PIP_NAME_SEPARATOR_RE = re.compile(r"[-_.]+")
 NPM_DEPENDENCY_KEYS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
 NPM_VERSION_RE = re.compile(r"^[~^=v]*(\d[^\s|<>]*)$")
 ACTION_USES_RE = re.compile(r"^\s*-?\s*uses:\s*['\"]?([\w.-]+/[\w.-]+(?:/[\w./-]+)?)@([\w.-]+)['\"]?\s*(?:#\s*(\S+))?")
 ACTION_REPO_SEGMENTS = 2
+# A workflow or action of this repository is this repository's code, not a pin.
+OWN_REPOSITORY = "gke-labs/kube-agents"
+ACTION_PATH_SEPARATOR = "/"
+# A comment after `uses:` is the version only when it looks like one:
+# `# v7.0.1`, not `# zizmor: ignore[...]` or `# pin: v2`.
+ACTION_COMMENT_VERSION_RE = re.compile(r"^v?\d[\w.+-]*$")
+ACTION_COMMIT_REF_RE = re.compile(r"^[0-9a-f]{40}$")
+# A release tag that is a version: `v4.2.1` or `4.2`, not `codeql-bundle-v2.20.0`.
+ACTION_VERSION_TAG_RE = re.compile(r"^v?\d+(?:\.\d+)*$")
 DOCKER_FROM_RE = re.compile(r"^FROM\s+(?:--\S+\s+)*([^\s$]+?)(?::([^\s@$]+))?(@sha256:[0-9a-f]+)?(?:\s+AS\s+\S+)?\s*$", re.IGNORECASE)
 DOCKER_SCRATCH = "scratch"
 DOCKER_STAGE_RE = re.compile(r"(?i)\sAS\s+(\S+)\s*$")
@@ -123,6 +159,16 @@ VERSION_NUMBER_RE = re.compile(r"\d+")
 VERSION_BUILD_SEPARATOR = "+"
 
 GO_PROXY_URL = "https://proxy.golang.org/{module}/@latest"
+# The tagged versions of a module, one per line of plain text, and the release
+# time of one of them.
+GO_PROXY_LIST_URL = "https://proxy.golang.org/{module}/@v/list"
+GO_PROXY_INFO_URL = "https://proxy.golang.org/{module}/@v/{version}.info"
+# In Go's semantic versions every pre-release has a hyphen after the numbers.
+GO_PRERELEASE_SEPARATOR = "-"
+# The most `.info` requests one pin costs while the report looks, newest first,
+# for a release older than the cooldown. A module with more releases than this
+# inside the cooldown reads "not checked".
+GO_INFO_REQUEST_LIMIT = 10
 PYPI_URL = "https://pypi.org/pypi/{name}/json"
 NPM_URL = "https://registry.npmjs.org/{name}"
 GITHUB_RELEASES_URL = "https://api.github.com/repos/{repo}/releases?per_page=30"
@@ -146,11 +192,30 @@ EXIT_GIT_ERROR = 2
 
 NOTE_INDIRECT = "indirect"
 NOTE_NEW_MANIFEST = "new manifest"
+NOTE_TOOL = "tool"
 NOTE_LISTED_ONLY = "see scripts/image_pin_report.py"
 NO_PINS_LINE = "New pins: none in {range}."
 REASON_NO_REGISTRY = "no registry lookup for this kind of pin"
 REASON_NO_RELEASE_DATE = "the registry gave no release date"
+REASON_NO_OLDER_RELEASES = "the releases before it could not be read"
+REASON_NO_VERSION_COMMENT = "pinned by commit with no version in a trailing comment"
+REASON_NO_VERSION_TAG = "no stable release with a version tag"
+REASON_NO_VERSION_LIST = "the version list of the module proxy is not text"
+REASON_TOO_MANY_IN_COOLDOWN = "more than {limit} releases newer than the pin are inside the cooldown"
+NOT_READ_LINE = "- {path}: not read, the file {side} is not a manifest this report can parse ({reason})"
+SIDE_BASE = "at the base"
+SIDE_HEAD = "at the head"
 
+# What a parser raises on a manifest of the wrong shape: a decode error is a
+# ValueError, and a list or a number where a table is expected is one of the
+# others.
+MANIFEST_FAILURES = (ValueError, TypeError, AttributeError, LookupError)
+# What a registry lookup raises: the network (OSError, with URLError and
+# timeouts), a body cut short or a URL http.client refuses (HTTPException),
+# and an answer of the wrong shape.
+LOOKUP_FAILURES = (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError, LookupError)
+
+# The body of a URL: the parsed JSON, or the text when the body is not JSON.
 Fetch = Callable[[str, dict], object]
 
 
@@ -181,6 +246,10 @@ class GitError(RuntimeError):
     """git could not answer; the range cannot be read."""
 
 
+class Unchecked(ValueError):
+    """A pin the report cannot compare; the message is the reason it prints."""
+
+
 def git(root: Path, *args: str, check: bool = True) -> str:
     done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False)
     if check and done.returncode != 0:
@@ -196,26 +265,61 @@ def matches(path: str, globs: tuple[str, ...]) -> bool:
 # --- parsers: text of one manifest -> {name: Pin} ---------------------------
 
 
-def parse_gomod(path: str, text: str) -> dict[str, Pin]:
-    pins: dict[str, Pin] = {}
+def gomod_statements(text: str) -> Iterator[tuple[str, str]]:
+    """(directive, rest of the line) for each line of a go.mod, in a block or alone."""
     block = ""
     for raw in text.splitlines():
         line = raw.strip()
         opened = GOMOD_BLOCK_OPEN_RE.match(line)
         if opened:
             block = opened.group(1)
-            continue
-        if line == GOMOD_BLOCK_CLOSE:
+        elif line == GOMOD_BLOCK_CLOSE:
             block = ""
+        elif line.startswith(GOMOD_COMMENT_PREFIX):
             continue
-        in_require = block == GOMOD_REQUIRE_KEYWORD or (not block and line.startswith(GOMOD_REQUIRE_KEYWORD + " "))
-        if not in_require:
+        elif block:
+            yield block, line
+        elif line:
+            keyword, _, rest = line.partition(" ")
+            yield keyword, rest.strip()
+
+
+def gomod_tools(text: str) -> set[str]:
+    """The package paths the `tool` directives of a go.mod name."""
+    return {
+        GOMOD_COMMENT_RE.sub("", rest).strip()
+        for keyword, rest in gomod_statements(text)
+        if keyword == GOMOD_TOOL_KEYWORD and GOMOD_COMMENT_RE.sub("", rest).strip()
+    }
+
+
+def gomod_tool_modules(tools: set[str], modules: set[str]) -> set[str]:
+    """The module of each tool package: the longest module path that is a prefix of it."""
+    owners: set[str] = set()
+    for tool in tools:
+        prefixes = [module for module in modules if tool == module or tool.startswith(module + GO_PATH_SEPARATOR)]
+        if prefixes:
+            owners.add(max(prefixes, key=len))
+    return owners
+
+
+def parse_gomod(path: str, text: str) -> dict[str, Pin]:
+    pins: dict[str, Pin] = {}
+    directories: set[str] = set()
+    for keyword, rest in gomod_statements(text):
+        if keyword == GOMOD_REPLACE_KEYWORD:
+            replaced = GOMOD_REPLACE_RE.match(rest)
+            if replaced and replaced.group(2).startswith(GOMOD_DIRECTORY_PREFIXES):
+                directories.add(replaced.group(1))
+        if keyword != GOMOD_REQUIRE_KEYWORD:
             continue
-        found = GOMOD_REQUIRE_RE.match(line)
+        found = GOMOD_REQUIRE_RE.match(rest)
         if found:
             note = NOTE_INDIRECT if found.group(3) else ""
             pins[found.group(1)] = Pin(ECOSYSTEM_GOMOD, path, found.group(1), found.group(2), note)
-    return pins
+    # A sibling module that a `replace` points at a directory builds from the
+    # tree: its `require` version is a placeholder, not a pin.
+    return {name: pin for name, pin in pins.items() if name not in directories}
 
 
 def gomod_directives(text: str) -> dict[str, str]:
@@ -242,10 +346,7 @@ def parse_requirements(path: str, text: str) -> dict[str, Pin]:
 
 
 def parse_pyproject(path: str, text: str) -> dict[str, Pin]:
-    try:
-        data = tomllib.loads(text)
-    except tomllib.TOMLDecodeError:
-        return {}
+    data = tomllib.loads(text)
     project = data.get("project", {})
     specs = list(project.get("dependencies", []))
     for group in (project.get("optional-dependencies", {}), data.get("dependency-groups", {})):
@@ -256,10 +357,7 @@ def parse_pyproject(path: str, text: str) -> dict[str, Pin]:
 
 
 def parse_package_json(path: str, text: str) -> dict[str, Pin]:
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        return {}
+    data = json.loads(text)
     pins: dict[str, Pin] = {}
     for key in NPM_DEPENDENCY_KEYS:
         for name, spec in (data.get(key) or {}).items():
@@ -270,21 +368,25 @@ def parse_package_json(path: str, text: str) -> dict[str, Pin]:
 
 
 def parse_actions(path: str, text: str) -> dict[str, Pin]:
-    """Actions by `owner/repo[/path]`; the version is the comment tag when there is one."""
+    """Actions by `owner/repo[/path]`; the version is the comment when it is one, else the ref."""
     pins: dict[str, Pin] = {}
     for line in text.splitlines():
         found = ACTION_USES_RE.match(line)
         if found:
-            name, ref, tag = found.groups()
-            pins[name] = Pin(ECOSYSTEM_ACTIONS, path, name, tag or ref)
+            name, ref, comment = found.groups()
+            if is_own_repository(name):
+                continue
+            version = comment if comment and ACTION_COMMENT_VERSION_RE.match(comment) else ref
+            pins[name] = Pin(ECOSYSTEM_ACTIONS, path, name, version)
     return pins
 
 
+def is_own_repository(action: str) -> bool:
+    return action == OWN_REPOSITORY or action.startswith(OWN_REPOSITORY + ACTION_PATH_SEPARATOR)
+
+
 def parse_images_json(path: str, text: str) -> dict[str, Pin]:
-    try:
-        entries = json.loads(text).get("images", [])
-    except (json.JSONDecodeError, AttributeError):
-        return {}
+    entries = json.loads(text).get(IMAGES_KEY, [])
     pins: dict[str, Pin] = {}
     for entry in entries:
         if not isinstance(entry, dict) or entry.get("origin") not in IMAGE_REPORTED_ORIGINS:
@@ -369,17 +471,38 @@ def base_action_names(root: Path, base: str) -> set[str]:
     return names
 
 
-def new_pins(root: Path, base: str, head: str | None) -> list[Pin]:
-    """The pins whose name the base did not have, per manifest the range changes."""
+def parse_side(parse: Callable[[str, str], dict[str, Pin]], path: str, text: str, side: str, unread: list[str]) -> dict[str, Pin] | None:
+    """The pins of one side of a manifest; None, and one line in `unread`, when it does not parse."""
+    try:
+        return parse(path, text)
+    except MANIFEST_FAILURES as failure:
+        unread.append(NOT_READ_LINE.format(path=path, side=side, reason=type(failure).__name__))
+        return None
+
+
+def new_pins(root: Path, base: str, head: str | None, unread: list[str] | None = None) -> list[Pin]:
+    """The pins whose name the base did not have, per manifest the range changes.
+
+    A manifest that does not parse, at the base or at the head, is skipped; `unread`
+    gets one line for it.
+    """
     found: list[Pin] = []
+    unread = [] if unread is None else unread
     known_actions: set[str] | None = None
     for path, status in sorted(changed_files(root, base, head).items()):
         parse = parser_for(path)
         if parse is None or status == GIT_DELETED_STATUS:
             continue
-        before = parse(path, read_at(root, base, path)) if status != GIT_ADDED_STATUS else {}
-        after = parse(path, read_at(root, head, path))
         new_manifest = status == GIT_ADDED_STATUS
+        before_text = "" if new_manifest else read_at(root, base, path)
+        after_text = read_at(root, head, path)
+        before = {} if new_manifest else parse_side(parse, path, before_text, SIDE_BASE, unread)
+        after = parse_side(parse, path, after_text, SIDE_HEAD, unread) if before is not None else None
+        if before is None or after is None:
+            continue
+        tool_modules: set[str] = set()
+        if parse is parse_gomod and not new_manifest:
+            tool_modules = gomod_tool_modules(gomod_tools(after_text) - gomod_tools(before_text), set(after))
         for name, pin in after.items():
             if name in before:
                 continue
@@ -389,9 +512,15 @@ def new_pins(root: Path, base: str, head: str | None) -> list[Pin]:
                 if name in known_actions:
                     continue
             if pin.note == NOTE_INDIRECT:
-                if not new_manifest:
+                # Go marks the requirement of a tool `// indirect`, so the module
+                # of a tool the range adds is the author's pin; any other indirect
+                # line of a module that exists at the base is the resolver's.
+                if new_manifest:
+                    pin = replace(pin, note=f"{NOTE_INDIRECT}, {NOTE_NEW_MANIFEST}")
+                elif name in tool_modules:
+                    pin = replace(pin, note=f"{NOTE_INDIRECT}, {NOTE_TOOL}")
+                else:
                     continue
-                pin = Pin(pin.ecosystem, pin.path, pin.name, pin.version, f"{NOTE_INDIRECT}, {NOTE_NEW_MANIFEST}")
             found.append(pin)
     return found
 
@@ -422,10 +551,15 @@ def go_directive_mismatches(root: Path, base: str, head: str | None) -> list[str
 # --- registries --------------------------------------------------------------
 
 
-def http_json(url: str, headers: dict) -> object:
+def http_get(url: str, headers: dict) -> object:
+    """The body of a URL: the parsed JSON, or the text when the body is not JSON."""
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **headers})
     with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:  # noqa: S310 - fixed https hosts
-        return json.loads(response.read().decode(UTF8))
+        body = response.read().decode(UTF8)
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError:
+        return body
 
 
 def parse_time(value: object) -> datetime.datetime | None:
@@ -443,12 +577,53 @@ def go_proxy_escape(module: str) -> str:
     return GO_PROXY_UPPER_RE.sub(lambda letter: "!" + letter.group(0).lower(), module)
 
 
-def latest_gomod(pin: Pin, fetch: Fetch) -> Latest:
-    data = fetch(GO_PROXY_URL.format(module=go_proxy_escape(pin.name)), {})
-    return Latest(str(data["Version"]), parse_time(data.get("Time")))
+def outside_cooldown(released: datetime.datetime, now: datetime.datetime, cooldown_days: int) -> bool:
+    """A release this old is one Dependabot proposes: it can make a pin behind."""
+    return (now - released).days >= cooldown_days
 
 
-def latest_pip(pin: Pin, fetch: Fetch) -> Latest:
+def latest_gomod(pin: Pin, fetch: Fetch, now: datetime.datetime, cooldown_days: int) -> Latest:
+    """`@latest`, and the releases under it when it is too young to hold the pin to.
+
+    The proxy dates one version per request, so the older releases are read
+    only when the latest is inside the cooldown and newer than the pin: from
+    the newest down, until one is outside the cooldown.
+    """
+    module = go_proxy_escape(pin.name)
+    data = fetch(GO_PROXY_URL.format(module=module), {})
+    version, released = str(data["Version"]), parse_time(data.get("Time"))
+    newer = version_key(version) > version_key(pin.version)
+    if released is None or outside_cooldown(released, now, cooldown_days) or not newer:
+        return Latest(version, released)
+    listing = fetch(GO_PROXY_LIST_URL.format(module=module), {})
+    if not isinstance(listing, str):
+        raise Unchecked(REASON_NO_VERSION_LIST)
+    between = sorted(
+        (
+            candidate
+            for candidate in listing.split()
+            if GO_PRERELEASE_SEPARATOR not in candidate
+            and version_key(pin.version) < version_key(candidate) < version_key(version)
+        ),
+        key=version_key,
+        reverse=True,
+    )
+    dated = [(version, released)]
+    for candidate in between[:GO_INFO_REQUEST_LIMIT]:
+        info = fetch(GO_PROXY_INFO_URL.format(module=module, version=go_proxy_escape(candidate)), {})
+        moment = parse_time(info["Time"])
+        if moment is None:
+            raise Unchecked(f"{candidate}: {REASON_NO_RELEASE_DATE}")
+        dated.append((candidate, moment))
+        if outside_cooldown(moment, now, cooldown_days):
+            break
+    else:
+        if len(between) > GO_INFO_REQUEST_LIMIT:
+            raise Unchecked(REASON_TOO_MANY_IN_COOLDOWN.format(limit=GO_INFO_REQUEST_LIMIT))
+    return Latest(version, released, others=tuple(dated))
+
+
+def latest_pip(pin: Pin, fetch: Fetch, now: datetime.datetime, cooldown_days: int) -> Latest:
     data = fetch(PYPI_URL.format(name=pin.name), {})
     version = str(data["info"]["version"])
     dated = []
@@ -459,7 +634,7 @@ def latest_pip(pin: Pin, fetch: Fetch) -> Latest:
     return Latest(version, dict(dated).get(version), others=tuple(dated))
 
 
-def latest_npm(pin: Pin, fetch: Fetch) -> Latest:
+def latest_npm(pin: Pin, fetch: Fetch, now: datetime.datetime, cooldown_days: int) -> Latest:
     data = fetch(NPM_URL.format(name=pin.name.replace(NPM_SCOPE_SEPARATOR, NPM_SCOPE_SEPARATOR_ESCAPED)), {})
     version = str(data["dist-tags"][NPM_LATEST_TAG])
     dated = []
@@ -470,7 +645,15 @@ def latest_npm(pin: Pin, fetch: Fetch) -> Latest:
     return Latest(version, dict(dated).get(version), others=tuple(dated))
 
 
-def latest_action(pin: Pin, fetch: Fetch) -> Latest:
+def latest_action(pin: Pin, fetch: Fetch, now: datetime.datetime, cooldown_days: int) -> Latest:
+    """The highest version among the stable releases whose tag is a version.
+
+    The order is by version, not by date: a patch of an older major published
+    last, or a tag such as `codeql-bundle-v2.20.0`, is not the latest release.
+    A draft has no `published_at`, so it is not in the list.
+    """
+    if ACTION_COMMIT_REF_RE.match(pin.version):
+        raise Unchecked(REASON_NO_VERSION_COMMENT)
     repo = "/".join(pin.name.split("/")[:ACTION_REPO_SEGMENTS])
     token = os.environ.get(GITHUB_TOKEN_ENV)
     headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -478,13 +661,17 @@ def latest_action(pin: Pin, fetch: Fetch) -> Latest:
     dated = []
     for release in data:
         moment = parse_time(release.get("published_at"))
-        if moment and not release.get("draft") and not release.get("prerelease"):
-            dated.append((str(release["tag_name"]), moment))
-    newest = max(dated, key=lambda item: item[1])
+        tag = str(release["tag_name"])
+        stable = not release.get("prerelease") and not PRERELEASE_RE.search(tag)
+        if moment and stable and ACTION_VERSION_TAG_RE.match(tag):
+            dated.append((tag, moment))
+    if not dated:
+        raise Unchecked(REASON_NO_VERSION_TAG)
+    newest = max(dated, key=lambda item: version_key(item[0]))
     return Latest(newest[0], newest[1], others=tuple(dated))
 
 
-LOOKUPS: dict[str, Callable[[Pin, Fetch], Latest]] = {
+LOOKUPS: dict[str, Callable[[Pin, Fetch, datetime.datetime, int], Latest]] = {
     ECOSYSTEM_GOMOD: latest_gomod,
     ECOSYSTEM_PIP: latest_pip,
     ECOSYSTEM_NPM: latest_npm,
@@ -492,14 +679,16 @@ LOOKUPS: dict[str, Callable[[Pin, Fetch], Latest]] = {
 }
 
 
-def lookup(pin: Pin, fetch: Fetch) -> Latest:
+def lookup(pin: Pin, fetch: Fetch, now: datetime.datetime, cooldown_days: int = COOLDOWN_DAYS) -> Latest:
     """The latest stable release of a pin; a failure is a reason, never an exception."""
     find = LOOKUPS.get(pin.ecosystem)
     if find is None:
         return Latest(error=REASON_NO_REGISTRY)
     try:
-        return find(pin, fetch)
-    except (OSError, urllib.error.URLError, KeyError, TypeError, ValueError, IndexError) as failure:
+        return find(pin, fetch, now, cooldown_days)
+    except Unchecked as reason:
+        return Latest(error=str(reason))
+    except LOOKUP_FAILURES as failure:
         return Latest(error=f"{type(failure).__name__}: {failure}"[:ERROR_TEXT_LIMIT])
 
 
@@ -520,7 +709,7 @@ def newest_outside_cooldown(pin: Pin, latest: Latest, now: datetime.datetime, co
     held = [
         (version, released)
         for version, released in latest.others
-        if (now - released).days >= cooldown_days
+        if outside_cooldown(released, now, cooldown_days)
         and not PRERELEASE_RE.search(version)
         and version_key(version) > version_key(pin.version)
     ]
@@ -543,22 +732,22 @@ def status_of(pin: Pin, latest: Latest, now: datetime.datetime, cooldown_days: i
         return STATUS_BEHIND, f"latest stable is {latest.version}; {REASON_NO_RELEASE_DATE}"
     age = (now - latest.released).days
     day = latest.released.date().isoformat()
-    if age < cooldown_days:
+    if not outside_cooldown(latest.released, now, cooldown_days):
         older = newest_outside_cooldown(pin, latest, now, cooldown_days)
         if older:
             return STATUS_BEHIND, f"latest stable outside the cooldown is {older[0]} ({older[1].date().isoformat()})"
         if latest.others:
             return STATUS_COOLDOWN, f"{latest.version} is {age} days old ({day}); nothing older is newer than the pin"
-        return STATUS_COOLDOWN, f"{latest.version} is {age} days old ({day}); an older release is not checked"
+        return STATUS_NOT_CHECKED, f"{latest.version} is {age} days old ({day}); {REASON_NO_OLDER_RELEASES}"
     return STATUS_BEHIND, f"latest stable is {latest.version} ({day})"
 
 
 # --- output ------------------------------------------------------------------
 
 
-def render(pins: list[Pin], directives: list[str], statuses: dict[Pin, tuple[str, str]] | None, span: str) -> str:
+def render(pins: list[Pin], directives: list[str], statuses: dict[Pin, tuple[str, str]] | None, span: str, unread: tuple[str, ...] = ()) -> str:
     """The report, in the form the pull request's Testing section carries."""
-    if not pins and not directives:
+    if not pins and not directives and not unread:
         return NO_PINS_LINE.format(range=span) + "\n"
     out = [f"New pins in {span}:"]
     for pin in pins:
@@ -571,7 +760,8 @@ def render(pins: list[Pin], directives: list[str], statuses: dict[Pin, tuple[str
         out.append(line)
     for directive in directives:
         out.append(f"- go directive {directive}")
-    if statuses is not None:
+    out.extend(unread)
+    if statuses:
         counts: dict[str, int] = {}
         for status, _ in statuses.values():
             counts[status] = counts.get(status, 0) + 1
@@ -579,19 +769,40 @@ def render(pins: list[Pin], directives: list[str], statuses: dict[Pin, tuple[str
     return "\n".join(out) + "\n"
 
 
-def main(argv: list[str] | None = None, fetch: Fetch = http_json, now: datetime.datetime | None = None) -> int:
+def resolves(root: Path, ref: str) -> bool:
+    return bool(git(root, "rev-parse", "--verify", "--quiet", ref + GIT_COMMIT_SUFFIX, check=False).strip())
+
+
+def default_base(root: Path) -> str:
+    """The first of DEFAULT_BASES that is a ref here."""
+    for ref in DEFAULT_BASES:
+        if resolves(root, ref):
+            return ref
+    raise GitError(NO_BASE_MESSAGE)
+
+
+def main(argv: list[str] | None = None, fetch: Fetch = http_get, now: datetime.datetime | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", type=Path, default=REPO, help="the repository to read")
-    parser.add_argument("--base", default=DEFAULT_BASE, help="the range starts at the merge base with this ref")
+    parser.add_argument("--base", default=None, help=f"the range starts at the merge base with this ref; {DEFAULT_BASES_TEXT}, the first that resolves, when not given")
     parser.add_argument("--head", default=None, help="the end of the range; the working tree when not given")
     parser.add_argument("--exact-base", action="store_true", help="start at --base itself, not at the merge base")
     parser.add_argument("--latest", action="store_true", help="ask each registry for the latest stable release")
     parser.add_argument("--cooldown-days", type=int, default=COOLDOWN_DAYS, help="a newer release younger than this is not behind")
     args = parser.parse_args(argv)
 
+    unread: list[str] = []
+    end = args.head or WORKING_TREE_LABEL
     try:
-        start = args.base if args.exact_base else git(args.root, "merge-base", args.base, args.head or GIT_HEAD).strip()
-        pins = new_pins(args.root, start, args.head)
+        base = args.base or default_base(args.root)
+        if args.exact_base:
+            start = base
+            span = SPAN_EXACT.format(base=base, end=end)
+        else:
+            start = git(args.root, "merge-base", base, args.head or GIT_HEAD).strip()
+            commit = git(args.root, "rev-parse", "--short", start).strip()
+            span = SPAN_MERGE_BASE.format(commit=commit, base=base, end=end)
+        pins = new_pins(args.root, start, args.head, unread)
         directives = go_directive_mismatches(args.root, start, args.head)
     except GitError as failure:
         print(f"check_new_pins: {failure}", file=sys.stderr)
@@ -600,9 +811,8 @@ def main(argv: list[str] | None = None, fetch: Fetch = http_json, now: datetime.
     statuses = None
     if args.latest:
         moment = now or datetime.datetime.now(datetime.timezone.utc)
-        statuses = {pin: status_of(pin, lookup(pin, fetch), moment, args.cooldown_days) for pin in pins}
-    span = f"{args.base}..{args.head or WORKING_TREE_LABEL}"
-    sys.stdout.write(render(pins, directives, statuses, span))
+        statuses = {pin: status_of(pin, lookup(pin, fetch, moment, args.cooldown_days), moment, args.cooldown_days) for pin in pins}
+    sys.stdout.write(render(pins, directives, statuses, span, tuple(unread)))
     return EXIT_OK
 
 

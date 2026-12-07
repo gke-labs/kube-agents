@@ -175,15 +175,11 @@ touched, which needed `packages: write`; nothing in the hunks said so.
 weigh blast radius: IAM and RBAC scope, credential handling and redaction, NetworkPolicy reach,
 what an agent is newly permitted to do, and whether a failure mode degrades or destroys. Check
 that third-party GitHub Actions are pinned to a full commit SHA with the version in a trailing
-comment. **A version the diff introduces is held to `.agents/rules/dependency_pins.md`**: a new
-dependency, tool, image or Action, and every line of a new `go.mod` or lockfile, but not the target
-of a bump. With a shell, run `make new-pins LATEST=1` on the range. Without one you cannot read a
-registry, so do not state a latest version from memory; raise only what the tree and the
-description show: a new pin with no record under **Testing**, a record that names another version
-than the diff pins, a `behind` line or a pin below the latest with no reason beside it, a new
-`go.mod` whose `go` or `toolchain` line differs from the other modules, a new pin older than the
-version another manifest of the tree pins for the same dependency. Each is MEDIUM (🟠 Medium in the
-bot's words): the next pull request pays for a stale pin.
+comment. **A version the diff introduces is held to `.agents/rules/dependency_pins.md`.** Read that
+file's "What is a new pin" and "Who checks it" before raising: the first says which added lines are
+not new pins, the second lists the conditions to raise. Never state a latest version from memory;
+with a shell, run `make new-pins LATEST=1` on the range. Each condition is MEDIUM (🟠 Medium in the
+bot's words).
 
 **Angle E — reuse.** The angles above hunt for bugs; this one and the next two hunt for cleanup in
 the changed code. Flag new code that re-implements something the codebase already has — grep

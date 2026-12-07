@@ -55,7 +55,7 @@ A new Python test directory only runs if a `PYTHON_TEST_DIRS` glob in the `Makef
 ## Agent Setup & Integration
 
 Follow [INSTALL.md](INSTALL.md) to set up and register the Platform Agent;
-[the site docs](docs/site/src/content/docs/) has the architecture, concepts and
+[the site docs](docs/site/src/content/docs/) have the architecture, concepts and
 operational guides.
 
 ## Before Starting a Task

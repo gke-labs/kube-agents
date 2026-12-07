@@ -121,11 +121,13 @@ mirror-images: ## Mirror the images in images.json into MIRROR_PREFIX (e.g. make
 images-check: ## Verify images.json still matches every pin it mirrors, that the Go builder pin matches k8s-operator/go.mod, that the chart renders nothing off a public registry when mirrored, and that cert_manager_version matches the cert-manager pins (CI runs this).
 	@./hack/check-image-inventory.sh
 
-# A report and not a check: it exits 0 whatever it finds, and CI does not run
-# it (.agents/rules/dependency_pins.md). BASE is the ref the change merges into.
-NEW_PINS_BASE_DEFAULT := upstream/main
-new-pins: ## List the version pins this change introduces (BASE=upstream/main); LATEST=1 also asks each registry for the latest stable release.
-	@python3 scripts/check_new_pins.py --base $(or $(BASE),$(NEW_PINS_BASE_DEFAULT)) $(if $(LATEST),--latest)
+# A report and not a check: it exits 0 whatever the pins are, 2 when git cannot
+# read the range, and CI does not run it (.agents/rules/dependency_pins.md).
+# BASE is the ref the change merges into; without it the script reads
+# upstream/main, then origin/main. Only LATEST=1 asks the registries.
+NEW_PINS_LATEST_ON := 1
+new-pins: ## List the version pins this change introduces (BASE=<ref>, default upstream/main); LATEST=1 also asks each registry for the latest stable release.
+	@python3 scripts/check_new_pins.py $(if $(BASE),--base $(BASE)) $(if $(filter $(NEW_PINS_LATEST_ON),$(LATEST)),--latest)
 
 # Prefer an installed `prettier` over `npx prettier`, falling back to npx where
 # there is none (CI installs a pinned version first). npx re-resolves the

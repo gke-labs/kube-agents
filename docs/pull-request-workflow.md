@@ -278,12 +278,6 @@ example fluent-bit tags in `INSTALL.md`, the commented example in
 `images.json`, run `make images-check` and `make docs-generate`, then grep the tree for the old
 version before opening the pull request.
 
-**New pins.** A change that introduces a version (a dependency, a tool, an image, a GitHub Action)
-runs `make new-pins LATEST=1` and pastes what it prints under **Testing**.
-[`dependency_pins.md`](../.agents/rules/dependency_pins.md) owns the rule, the exceptions and what
-the report cannot read. `BASE=<ref>` names another base than `upstream/main`, and
-`GITHUB_TOKEN="$(gh auth token)"` raises the request limit of the GitHub Actions lookups.
-
 **Refresh cadence.** The owners of the area "Container images and runtime assets" in
 [`ownership.md`](ownership.md) set the refresh cadence for the `third-party` and `build-time` pins
 of `images.json`, and they do the refresh, with the steps above. The cadence is 30 days as a first
@@ -312,6 +306,12 @@ run writes only while the repository variable `IMAGE_PIN_TRACKING` is `on`. A ru
 refuses a ref that is not `main`.
 [`scripts/image_pin_tracking.py`](../scripts/image_pin_tracking.py) holds the rules and the text of
 the issue.
+
+**New pins.** A change that introduces a version (a dependency, a tool, an image, a GitHub Action)
+runs `make new-pins LATEST=1` and pastes what it prints under **Testing**.
+[`dependency_pins.md`](../.agents/rules/dependency_pins.md) owns the rule, the exceptions and what
+the report cannot read. `BASE=<ref>` names another base than `upstream/main`, and
+`GITHUB_TOKEN="$(gh auth token)"` raises the request limit of the GitHub Actions lookups.
 
 **CodeQL alerts.** CodeQL runs here through
 [`codeql.yml`](../.github/workflows/codeql.yml): on every pull request that touches Python, Go,
