@@ -2027,10 +2027,11 @@ forget_kms() {
 # an "inconsistent result after apply", the diagnostic quotes the release's
 # old and new metadata as cty.StringVal JSON, hard-wrapped over many lines, a
 # secret possibly alone on one of them. So inside a diagnostic (the box Terraform
-# draws from a corner line to a closing corner line), from the first line naming
-# .metadata of a helm_release, or the first holding a quoted JSON cty.StringVal
-# for any resource, every line up to the closing corner is replaced by one line
-# saying it was hidden. The error itself, the resource it names, and the frame
+# draws from a bare corner line to a bare closing corner line, or, printed
+# unframed, everything from its "Error:" or "Warning:" line on), from the first
+# line of a helm_release diagnostic naming .metadata or carrying any cty value,
+# or the first line anywhere holding a quoted JSON cty.StringVal, every line up
+# to the closing corner is replaced by one line saying it was hidden. The error itself, the resource it names, and the frame
 # stay. Diagnostics go to stderr, so every caller filters stderr as well as
 # stdout (run_redacted).
 #
@@ -2083,21 +2084,31 @@ redact_helm_release_metadata() {
         next
       }
       if (diag_skipping) {
-        if (p ~ /^ *\342\225\265/) {
+        if (p ~ /^ *\342\225\265 *$/) {
           diag_skipping = 0
+          in_diag = 0
           print
           fflush()
         }
         next
       }
-      if (p ~ /^ *\342\225\267/ || p ~ /^ *\342\225\265/) {
+      # A diagnostic runs from a bare corner line to a bare closing corner, or,
+      # printed unframed, from its "Error:" or "Warning:" line on.
+      if (p ~ /^ *\342\225\267 *$/) {
+        in_diag = 1
+        helm_diag = 0
+      } else if (p ~ /^ *\342\225\265 *$/) {
+        in_diag = 0
+        helm_diag = 0
+      } else if (!in_diag && p ~ /^ *(\342\224\202 *)?(Error|Warning): /) {
+        in_diag = 1
         helm_diag = 0
       }
-      if (p ~ /helm_release[.]/) {
+      if (in_diag && p ~ /helm_release[.]/) {
         helm_diag = 1
       }
-      if ((helm_diag && p ~ /[.]metadata/) || p ~ /cty[.]StringVal[(]"[{[]/) {
-        frame = (p ~ /^ *\342\224\202/) ? substr(p, 1, index(p, "\342\224\202") + 2) " " : ""
+      if ((helm_diag && p ~ /[.]metadata|cty[.][A-Za-z]+Val[(]/) || p ~ /cty[.]StringVal[(]"[{[]/) {
+        frame = (p ~ /^ *\342\224\202/) ? "\342\224\202 " : ""
         print frame "(a helm_release value hidden by lifecycle.sh: it repeats every chart value, credentials included)"
         fflush()
         diag_skipping = 1

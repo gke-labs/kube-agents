@@ -9404,7 +9404,12 @@ main() {
         print_info "Previewing the resources a real run would create (terraform plan)..."
         (
           cd "$(tf_compose_dir "$repo_dir")"
-          terraform plan -input=false -lock=false
+          # lifecycle.sh's filter keeps helm_release's values (chart credentials
+          # included) out of the plan and its diagnostics, on stdout and stderr,
+          # as on every other plan; sourced for its functions alone.
+          # shellcheck source=/dev/null
+          KUBE_AGENTS_SOURCE_ONLY=true source ./lifecycle.sh
+          run_redacted terraform plan -input=false -lock=false
         )
       fi
     else

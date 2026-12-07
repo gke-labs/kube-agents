@@ -3491,6 +3491,66 @@ class RedactHelmReleaseMetadataTest(unittest.TestCase):
         self.assertNotIn("Plan: 0 to add", plain)
         self.assertIn("never closed", plain.splitlines()[-1])
 
+    def test_a_helm_diagnostic_s_non_json_value_is_hidden(self):
+        # Any cty value inside a helm_release diagnostic, not only a JSON one:
+        # values can be a YAML string, and other attributes repeat them too.
+        diag = "\n".join([
+            "\u2577",
+            "\u2502 Error: Provider produced inconsistent result after apply",
+            "\u2502 ",
+            "\u2502 When applying changes to helm_release.kube_agents[0], provider",
+            '\u2502 new value: .values[0]: was cty.StringVal("auth:\\n  token:',
+            f'\u2502 {_FAKE_KEY}\\n"), but now cty.StringVal("").',
+            "\u2575",
+            "after",
+        ]) + "\n"
+        plain = _plain(self._filter(diag))
+        self.assertNotIn(_FAKE_KEY, plain)
+        self.assertIn("after", plain.splitlines())
+
+    def test_a_plan_line_naming_metadata_after_a_helm_header_is_kept(self):
+        # Outside a diagnostic, a plan's own lines pass: a helm_release header
+        # followed by an unrelated line naming .metadata hides nothing.
+        plan = "\n".join([
+            "  # helm_release.kube_agents[0] will be updated in-place",
+            "Changes to Outputs:",
+            '  ~ ns = "kubernetes_namespace.agents.metadata[0].name"',
+            "Plan: 0 to add, 1 to change, 0 to destroy.",
+        ]) + "\n"
+        self.assertEqual(self._filter(plan), plan)
+
+    def test_a_wrapped_line_starting_with_a_corner_does_not_end_the_hide(self):
+        # Only a bare closing corner ends a diagnostic: a value wrapped so that
+        # a line opens with the corner character is still inside it.
+        wrapped = _INCONSISTENT_RESULT.replace(
+            f"\u2502 {_FAKE_PEM}", f"\u2575{_FAKE_PEM}\nsecond line {_FAKE_PEM}", 1)
+        plain = _plain(self._filter(wrapped))
+        self.assertNotIn(_FAKE_PEM, plain)
+
+    def test_an_unframed_helm_diagnostic_hides_the_rest_and_says_so(self):
+        # Printed without the box (-no-color does), a diagnostic has no closing
+        # corner, so from the values on everything is hidden.
+        unframed = "\n".join([
+            "Error: Provider produced inconsistent result after apply",
+            "",
+            "When applying changes to helm_release.kube_agents[0], provider",
+            "new value: .metadata.values: was",
+            f'cty.StringVal("{{\\"api_key\\":\\"{_FAKE_KEY}\\"}}")',
+            "upgrade.sh: the full apply failed",
+        ]) + "\n"
+        plain = _plain(self._filter(unframed))
+        self.assertNotIn(_FAKE_KEY, plain)
+        self.assertIn("Error: Provider produced inconsistent result after apply", plain)
+        self.assertIn("never closed", plain.splitlines()[-1])
+
+    def test_a_second_diagnostic_does_not_end_an_unclosed_one(self):
+        # A new corner line while hiding is not the closing corner: the values
+        # of the first could run on into it.
+        cut = _INCONSISTENT_RESULT.split("\u2575")[0]
+        tail = "\u2577\n\u2502 Error: something else\n" + f"\u2502 {_FAKE_KEY}\n" + "\u2575\n"
+        plain = _plain(self._filter(cut + tail))
+        self.assertNotIn(_FAKE_KEY, plain)
+
     def test_a_block_that_never_closes_hides_the_rest_and_says_so(self):
         # Fails closed: a missing closer must not let the values through.
         closer = "        } -> (known after apply)"
@@ -3592,12 +3652,13 @@ class RedactedErrorPathsTest(unittest.TestCase):
     through the filter, so a helm_release diagnostic's values stay hidden.
     """
 
-    def _run(self, call):
+    def _run(self, call, errors=_INCONSISTENT_RESULT):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             bin_dir = create_minimal_tools_bin(root)
+            errors_text = errors
             errors = root / "errors.txt"
-            errors.write_text(_INCONSISTENT_RESULT)
+            errors.write_text(errors_text)
             bash = shutil.which("bash")
             (bin_dir / "terraform").write_text(
                 f"#!{bash}\n"
@@ -3631,6 +3692,15 @@ class RedactedErrorPathsTest(unittest.TestCase):
 
     def test_clearing_deletion_protection_filters_apply_s_errors(self):
         self._assert_hidden(self._run("disable_deletion_protection || true"))
+
+    def test_a_failed_import_with_no_error_line_is_filtered_too(self):
+        # The fallback, when the output has no "Error" line to start from,
+        # prints the whole output: it goes through the filter as well.
+        no_error = _INCONSISTENT_RESULT.replace("Error: ", "Failure: ")
+        out = self._run("import_resource 'helm_release.kube_agents[0]' kubeagents-system/kube-agents || true",
+                        errors=no_error)
+        self.assertNotIn(_FAKE_KEY, out)
+        self.assertNotIn(_FAKE_PEM, out)
 
     def test_a_failed_import_s_warning_is_filtered(self):
         self._assert_hidden(self._run("import_resource 'helm_release.kube_agents[0]' kubeagents-system/kube-agents || true"))
