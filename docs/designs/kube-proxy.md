@@ -419,6 +419,9 @@ Every request is classified as either a **resource request** (`info.IsResourceRe
 | **Resource verbs**     | `get`, `list`, `watch`                                                                                                                     | `get`, `list`, `watch`, plus `create`, `update`, `patch` **only when** query parameter `dryRun=All` is present | `get`, `list`, `watch`, `create`, `update`, `patch`, `delete`, `deletecollection`                                                                                                               | `proxy`, `connect` (and mutations without `dryRun=All` in `read-only` / `read-only-dry-run`)                                                                                       |
 | **Subresources**       | Safe read subresources (`status`, `scale`, `log` via `get`, `list`, `watch`)                                                               | `status` and `scale` with `dryRun=All`                                                                         | `status`, `scale`, `log` (`get`, `list`, `watch`), `eviction` (`create`), plus `exec`/`attach`/`portforward`/`proxy` when `AllowUpgradeSubresources` (`-allow-upgrade-subresources`) is enabled | `exec`, `attach`, `portforward`, `proxy` (unless `ModeReadWrite` with `AllowUpgradeSubresources`), `ephemeralcontainers`, `binding`, `token` (`serviceaccounts/token`), `approval` |
 
+**Read method enforcement**:
+A resource request that `info.Verb` names `get`, `list`, or `watch` is admitted only with the HTTP method `GET` or `HEAD`, in every mode. Any other method is refused with the reason `verb_blocked`.
+
 **Dry-run query enforcement**:
 When `Mode == ModeReadOnlyWithDryRun` and `info.Verb` is `create`, `update`, or `patch`:
 

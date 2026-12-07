@@ -2433,20 +2433,13 @@ func (a *adapter) publishResult(text string, layout bool) error {
 		return errPanicked
 	}
 	a.seam(seamResult, a.taskID)
+	// The scrub and the layout are CPU only, so they run before the publish
+	// window opens, as the Hermes bridge folds its answer before its window
+	// (finalizeLocked): on an answer near the cap under load they would
+	// otherwise spend the time the chunks' publishes need.
+	shown, chat := a.resultParts(text, layout)
 	ctx, cancel := context.WithTimeout(context.Background(), terminalPublishTimeout)
 	defer cancel()
-	scrubbed := a.scrub(text)
-	shown := scrubbed
-	var chat []lib.Part
-	if layout {
-		if part, ok := chatanswer.ResultPart(scrubbed); ok {
-			chat = []lib.Part{part}
-		}
-		// The text a person reads carries no step line: the step is the chat
-		// message's button, and a backend that shows the text alone shows no
-		// bracketed line either (the Hermes bridge's rule, chatanswer.VisibleOr).
-		shown = chatanswer.VisibleOr(scrubbed)
-	}
 	chunks := chunkString(shown, resultChunkSize)
 	for i, chunk := range chunks {
 		last := i == len(chunks)-1
@@ -2467,6 +2460,23 @@ func (a *adapter) publishResult(text string, layout bool) error {
 		}
 	}
 	return nil
+}
+
+// resultParts is the result's text as a person reads it and, with layout,
+// its kube-agents.chat/v1 message: both read off the scrubbed answer. The
+// text carries no step line: the step is the chat message's button, and a
+// backend that shows the text alone shows no bracketed line either (the
+// Hermes bridge's rule, chatanswer.VisibleOr).
+func (a *adapter) resultParts(text string, layout bool) (string, []lib.Part) {
+	scrubbed := a.scrub(text)
+	if !layout {
+		return scrubbed, nil
+	}
+	var chat []lib.Part
+	if part, ok := chatanswer.ResultPart(scrubbed); ok {
+		chat = []lib.Part{part}
+	}
+	return chatanswer.VisibleOr(scrubbed), chat
 }
 
 // publishSteerRefusal answers one steer that arrived too late to absorb with
