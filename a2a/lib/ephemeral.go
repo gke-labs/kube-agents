@@ -54,7 +54,8 @@ var ErrEphemeralCreateTimedOut = errors.New("every attempt to create the consume
 // attempt its own bounded timeout and retrying a timed-out attempt with
 // jittered backoff, all within ctx's deadline.
 //
-// Why: on nats-server 2.10, the version the operator ships, an ephemeral
+// Why: on nats-server 2.10 (which a rollback from the operator's 2.11 can
+// still bring back) an ephemeral
 // consumer created with no replica count can be placed on a stream peer that
 // is offline. A create placed there gets no answer until that peer returns,
 // so a create bounded only by the caller's deadline hangs for all of it

@@ -17,6 +17,7 @@ rather than the object assertion being allowed to stand in for it.
 from __future__ import annotations
 
 import ast
+import io
 import json
 import re
 import shutil
@@ -500,6 +501,52 @@ class C1IsolationIsStructural(unittest.TestCase):
         proxy = h.credential_proxy
         for prefix in (h.watcher_policy.WATCHER_GCP_PREFIX, h.watcher_policy.WATCHER_K8S_PREFIX):
             self.assertEqual(proxy.required_roles(prefix + "x"), (proxy.CALLER_ROLE_WATCHER,), prefix)
+
+    def test_C1_a_relay_with_a_query_key_list_forwards_no_raw_semicolon(self) -> None:
+        # The watcher routes and the platform Pub/Sub relay hold a query to a
+        # list of keys, with `&` as its only separator. Each route answers a
+        # raw `;` with a 400 before any upstream step, and a percent-encoded
+        # `;` goes on as a part of a value.
+        proxy = h.credential_proxy
+        policy = h.watcher_policy
+        subscription = "projects/kagents-dev/subscriptions/platform-agent-drift-audit-sub"
+        cluster = "container.googleapis.com/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a"
+        pull = f"pubsub.googleapis.com/v1/{subscription}:pull"
+        events = "kagents-dev/us-east4/fleet-a/api/v1/events"
+        routes = (
+            ("_handle_watcher_gcp", proxy.CALLER_ROLE_WATCHER, "GET", policy.WATCHER_GCP_PREFIX + cluster, "alt=json"),
+            ("_handle_platform_pubsub", proxy.CALLER_ROLE_CHAT, "POST", policy.PLATFORM_PUBSUB_PREFIX + pull, "alt=json"),
+            ("_handle_watcher_k8s", proxy.CALLER_ROLE_WATCHER, "GET", policy.WATCHER_K8S_PREFIX + events, "limit=5"),
+        )
+
+        def answer(route: str, role: str, method: str, target: str) -> tuple[list, list]:
+            body = b'{"maxMessages":1}' if method == "POST" else b""
+            handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
+            handler.command, handler.path, handler.headers = method, target, {"Content-Length": str(len(body))}
+            handler.rfile, handler.max_request_bytes = io.BytesIO(body), len(body)
+            handler.principal = proxy.Principal(workload="system:serviceaccount:ns:caller", role=role)
+            handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+            handler.watcher_subscription = subscription
+            handler.platform_pubsub_subscriptions = frozenset({subscription})
+            handler.api_relay = object()
+            replies: list = []
+            upstream_steps: list = []
+            handler._json = lambda status, payload, headers=None: replies.append((int(status), payload.get("code")))
+            # The first step toward an upstream: the broker's credential, or the cluster's address.
+            handler._relay_authorization = lambda *args: upstream_steps.append(args)
+            handler._watcher_cluster_endpoint = lambda *args: upstream_steps.append(args)
+            getattr(handler, route)()
+            return replies, upstream_steps
+
+        for route, role, method, target, allowed in routes:
+            with self.subTest(route=route, query="a raw `;`"):
+                replies, upstream_steps = answer(route, role, method, f"{target}?{allowed};x=y")
+                self.assertEqual([(400, proxy.API_RELAY_BAD_QUERY)], replies)
+                self.assertEqual([], upstream_steps)
+            with self.subTest(route=route, query="an encoded `;`"):
+                replies, upstream_steps = answer(route, role, method, f"{target}?{allowed}%3Bx=y")
+                self.assertEqual([], replies)
+                self.assertEqual(1, len(upstream_steps))
 
     def test_C1_the_watcher_reads_by_name_only_the_reconciler_kinds_the_agent_can_read(self) -> None:
         """The drift join's custom-resource kinds are the agent's own grant.
@@ -3833,7 +3880,11 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         Deployment by name (the ownerReference UID); its own PlatformAgent by
         name (/feedback summary); the home-channel ConfigMap by name
         (get/patch); its own election Lease by name (get/update, created by
-        the operator); the resolved-scope ConfigMap by name (get). The Role is
+        the operator); the resolved-scope ConfigMap by name (get). A seventh,
+        AgentSchedules get/list/watch in the namespace, rides with the
+        schedule check the operator arms while AgentSchedules are on: it is
+        the one rule the set may hold besides, and only in exactly that
+        read-only shape. The Role is
         bound to exactly one subject, the ServiceAccount of the same name in
         the agent's namespace; the admission policy that holds the pod creates
         to the session shape is C5's `kube-agents-a2a-gateway-pod` tests.
@@ -3862,6 +3913,15 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
                 )
             )
             got = sorted(self._rule_shape(rule) for rule in role.get("rules") or [])
+            # The AgentSchedule read the schedule check makes (the operator
+            # renders it with the check, while AgentSchedules are on): a
+            # namespaced Role, so the install's schedules only, and read
+            # only. Any other shape of it, a write verb or another kind
+            # beside it, still falls off the audited set below.
+            schedule_read = self._rule_shape(
+                {"apiGroups": ["kubeagents.x-k8s.io"], "resources": ["agentschedules"], "verbs": ["get", "list", "watch"]})
+            if schedule_read in got:
+                expected = sorted(expected + [schedule_read])
             self.assertEqual(expected, got, f"{fixture}: the spawner Role's rules moved off the audited set")
             bindings = [
                 binding

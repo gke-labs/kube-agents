@@ -15,6 +15,29 @@
 source = ${COVERAGE_ROOT-.}
 branch = False
 parallel = True
+# sys.monitoring in place of the C trace function, which is still coverage.py's
+# default on Python 3.12 and 3.13. Measured on 2026-12-04 with CPython 3.12.13
+# and coverage 7.18.0 over 42 test files (the four heaviest and every 24th of
+# the rest), three interleaved runs of each, in CPU seconds of the whole
+# `make` process tree: 867 with no coverage, 1895 under the C tracer, 1138
+# under this core. The cost of measuring is in the test processes' own Python;
+# what they shell out to is not measured and costs the same under each.
+# scripts/test_task_registration.py, one of the two longest files of the
+# sweep, spent 256, 779 and 301 seconds of its own. The executed lines were the same but for
+# two in agents/platform/scripts/credential_proxy.py: one a subprocess race
+# decides under either core, and one the C tracer missed on every run and this
+# core recorded on every run.
+#
+# Where coverage.py cannot use this core it goes back to the C tracer and
+# warns `no-sysmon`, once per test file; the warning is off so that a sweep on
+# Python 3.11, which has no sys.monitoring, reads as before. The other case is
+# `branch = True` above on 3.12, where this core cannot measure branches:
+# the fallback is then silent too, and the cost above comes back with it.
+# tests/test_coverage_core.py fails when the core in use is not this one.
+# COVERAGE_CORE in the environment wins over this line: COVERAGE_CORE=ctrace
+# is the old behaviour for one run.
+core = sysmon
+disable_warnings = no-sysmon
 omit =
     */.venv/*
     */node_modules/*
@@ -35,7 +58,6 @@ omit =
     */deploy/docker/patches/verify_*.py
     */deploy/docker/patches/kanban*.py
     */deploy/docker/patches/cron*.py
-    */deploy/docker/patches/channel_directory_threads*.py
     */deploy/docker/patches/slack_code_emphasis*.py
     */examples/*
 

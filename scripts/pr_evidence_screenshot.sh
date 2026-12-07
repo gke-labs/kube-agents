@@ -20,9 +20,9 @@
 #   scripts/pr_evidence_screenshot.sh [--remote <name>] --file <path> <slug>
 #
 # The first form captures <url> with a headless Chromium: the first of
-# $PR_EVIDENCE_BROWSER, $AGENT_BROWSER_EXECUTABLE_PATH (the agent runtime
-# exports this for its bundled Playwright Chromium — deploy/shared/
-# docker-entrypoint.sh), or an installed Chrome/Chromium. Driving the binary
+# $PR_EVIDENCE_BROWSER, $AGENT_BROWSER_EXECUTABLE_PATH (set where an agent
+# image built with a browser runs — deploy/shared/docker-entrypoint.sh; the
+# stock agent image ships none), or an installed Chrome/Chromium. Driving the binary
 # directly avoids `npx playwright`, which needs a working npm and fails
 # behind authenticated mirrors (the same failure AGENTS.md documents for
 # `npx prettier`). The second form publishes an image you already have — a

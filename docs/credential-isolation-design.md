@@ -427,10 +427,10 @@ The wrapper sends no environment, with one exception. On a `gcloud` call it
 forwards `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` (or falls back to the worker's
 `CREDENTIAL_PROXY_ACTIVE_SKILL_FILE`) as the `gcloudAttribution` request field
 when the value matches `agent-skills/<ver> (skill:<name>)`. The proxy checks
-the same grammar, answers `400` to anything else, and sets `AI_AGENT=kube-agents`
-alongside the validated `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` on the `gcloud`
-child only, so a skill's usage tag reaches Google Cloud and no other variable
-does.
+the same grammar and logs and drops anything else so attribution never fails a
+command. It sets `AI_AGENT=kube-agents` and any validated
+`CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` on the `gcloud` child only, so usage
+attribution reaches Google Cloud and no other variable does.
 
 Only `gcloud` and `kubectl` are forwarded from the sandbox. The proxy also
 rejects known credential-disclosure, credential-replacement, and
@@ -512,6 +512,17 @@ normalisations, and all of them matter for predicting what a rule will match:
 
 A value that looks like a flag is never dropped: the free-text set is applied
 without knowing the subcommand, and a name on it is not always value-taking.
+
+The read-only policy (`command_policy.py`) reads the argument vector itself, not
+that rendering, and matches each flag by name. kubectl looks a long flag up with
+every `_` in its name read as `-`, so `--cache_dir=/x` is `--cache-dir=/x`. The
+policy therefore judges a kubectl argument vector twice: with each long flag's
+name in that spelling, and as written. A refusal of either reading refuses the
+command, so a refused flag is refused in both spellings, and an underscore
+spelling is allowed nowhere that it was refused before. Only the name before the
+first `=` is read this way; the value after the `=` and bare words are not. The command runs with
+the argument vector the caller sent. gcloud has no such alias and its flag names
+are read as written.
 
 This is an interim policy mechanism, not a general shell parser. If the policy grows
 beyond these narrowly defined commands, it should use tool-specific argument
@@ -1212,7 +1223,8 @@ a refusal is a 403 naming a `gcp.api.*` rule. Widening the table is a pull reque
 runtime's own identity. The code table in `agents/platform/scripts/mcp_policy.py` names each
 server and the exact tools it may call; each server in the table today is a Google API host. A
 proposal to add servers that are not Google's, with a credential that only this runtime mounts, is
-in [`designs/external-mcp-servers.md`](designs/external-mcp-servers.md); nothing of it is built.
+in [`designs/external-mcp-servers.md`](designs/external-mcp-servers.md). Of it, `mcp_policy.py` has the
+form of such an entry; the table holds none, and the relay serves none.
 
 ### Chat
 

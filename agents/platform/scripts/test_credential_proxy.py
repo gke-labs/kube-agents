@@ -3,6 +3,7 @@ import base64
 import contextlib
 import http.client
 import io
+import itertools
 import json
 import logging
 import math
@@ -25,6 +26,7 @@ import time
 import types
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12489,6 +12491,23 @@ class GracefulDrainTest(unittest.TestCase):
                 handler._leave_in_flight()  # what handle_one_request does once answered
                 self.assertEqual(0, in_flight.wait_idle(time.monotonic()))
 
+    def test_a_k8s_request_with_a_raw_semicolon_leaves_the_count_and_is_then_refused(self):
+        # A request that leaves the count as a long poll and has a raw `;` is
+        # refused before it reaches a cluster.
+        in_flight = CredentialProxyHandler.in_flight
+        k8s = credential_proxy.watcher_policy.WATCHER_K8S_PREFIX
+        handler, captured = self._handler(k8s + "kagents-dev/us-central1/prod/api/v1/events?watch=1&limit=5;x=y")
+        handler.command, handler.headers, handler.principal = "GET", {}, None
+        handler._watcher_cluster_endpoint = mock.Mock(return_value=None)
+        in_flight.enter()
+        handler._counted_in_flight = True
+        self.assertFalse(handler._refused_while_draining("GET"))
+        self.assertEqual(0, in_flight.wait_idle(time.monotonic()))
+        handler._handle_watcher_k8s()
+        handler._watcher_cluster_endpoint.assert_not_called()
+        self.assertEqual(HTTPStatus.BAD_REQUEST, captured["status"])
+        self.assertEqual(credential_proxy.API_RELAY_BAD_QUERY, captured["payload"]["code"])
+
     def test_a_request_is_in_flight_from_its_request_line_until_it_is_answered(self):
         # Counted once the request line has arrived (parse_request), not from
         # handle_one_request's entry, where a kept-open connection waits for
@@ -20612,7 +20631,7 @@ class ScopedServiceAccountOverTheSocketTest(unittest.TestCase):
     #
     # `gcloudAttribution` cannot name a cluster, a scope, a context or an
     # account: it is held to one fixed grammar, `agent-skills/<ver> (skill:<name>)`,
-    # with any malformed value answered 400, and it sets only
+    # with any malformed value logged and dropped, and it sets only
     # `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` in the `gcloud` child's environment.
     EXEC_BODY_KEYS = {
         "argv",
@@ -21693,6 +21712,23 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertIn(" host=monitoring.googleapis.com status=200 bytes=17 duration_ms=", forwarded[0])
         request_id = opened[0].split()[1]
         self.assertIn(request_id, forwarded[0], "the two lines share one request id")
+
+    def test_a_credential_key_in_another_form_does_not_reach_the_upstream(self):
+        # In another letter case, and after a `;`: the forms that the profile
+        # check reads (strip_credential_query_keys).
+        # Not from the environment of the machine that runs the test.
+        self.addCleanup(
+            self._restore, "universe_domain", "universe_domain" in CredentialProxyHandler.__dict__,
+            CredentialProxyHandler.__dict__.get("universe_domain"),
+        )
+        CredentialProxyHandler.universe_domain = credential_proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+        status, _, _ = self._request(
+            f"{self.ALLOWED}?pageSize=5;KEY=AIzaFAKE&Access_Token=x&filter=a;oauth_token=y;view=FULL&BEARER_TOKEN=z"
+        )
+        self.assertEqual(200, status)
+        self.assertEqual(1, len(self.upstream_requests))
+        path, _ = self.upstream_requests[0]
+        self.assertEqual("/v3/projects/kagents-dev/timeSeries?pageSize=5&filter=a;view=FULL", path)
 
     def test_the_upstream_status_and_body_come_back_unchanged(self):
         for status, content_type, body in (
@@ -23006,7 +23042,7 @@ class ApiRelayAuditSubcommandTest(unittest.TestCase):
 
 
 class ApiRelayQueryStrippingTest(unittest.TestCase):
-    """The credential keys go; every other pair is forwarded as written."""
+    """The credential keys go; what stays is forwarded as written."""
 
     def test_the_four_keys_are_removed_wherever_they_sit(self):
         strip = credential_proxy.strip_credential_query_keys
@@ -23027,6 +23063,88 @@ class ApiRelayQueryStrippingTest(unittest.TestCase):
             "keyed=1&my_access_token=2&oauth_token_x=3",
             credential_proxy.strip_credential_query_keys("keyed=1&my_access_token=2&oauth_token_x=3"),
         )
+
+    def test_a_key_is_removed_in_any_letter_case(self):
+        strip = credential_proxy.strip_credential_query_keys
+        for key in (
+            "KEY", "Key", "kEy", "ACCESS_TOKEN", "Access_Token", "OAUTH_TOKEN", "OAuth_Token", "BEARER_TOKEN",
+            "Bearer_Token", "K%45Y", "%4Bey",
+        ):
+            with self.subTest(key=key):
+                self.assertEqual("filter=x", strip(f"filter=x&{key}=a"))
+                self.assertEqual("filter=x", strip(f"{key}=a&filter=x"))
+                self.assertEqual("filter=x", strip(f"filter=x&{key}"))
+
+    def test_a_key_after_a_semicolon_is_removed(self):
+        # A front end that takes `;` as a separator must not see a key that the
+        # strip did not see. The pieces that stay keep their own separator.
+        strip = credential_proxy.strip_credential_query_keys
+        for key in ("key", "access_token", "oauth_token", "bearer_token", "KEY", "Access_Token", "k%65y"):
+            with self.subTest(key=key):
+                self.assertEqual("filter=x", strip(f"filter=x;{key}=a"))
+                self.assertEqual("filter=x", strip(f"filter=x;{key}"))
+                self.assertEqual("filter=x;pageSize=5", strip(f"filter=x;{key}=a;pageSize=5"))
+                self.assertEqual("filter=x&pageSize=5", strip(f"filter=x;{key}=a&pageSize=5"))
+                self.assertEqual("filter=x;", strip(f"filter=x;{key}=a;"))
+                self.assertEqual("pageSize=5", strip(f";{key}=a&pageSize=5"))
+                self.assertEqual("", strip(f";{key}=a"))
+
+    def test_only_a_piece_with_a_stripped_key_goes(self):
+        # Also when the stripped key is the first piece of its `&` pair: the
+        # pieces behind it stay, with their `;` between them.
+        strip = credential_proxy.strip_credential_query_keys
+        self.assertEqual("filter=x&pageSize=5", strip("key=a;filter=x&pageSize=5"))
+        self.assertEqual("filter=x;view=FULL&pageSize=5", strip("KEY;filter=x;view=FULL&pageSize=5"))
+        self.assertEqual(";filter=x", strip("key=a;;filter=x"))
+
+    def test_no_piece_of_the_result_has_a_stripped_key_and_no_piece_is_new(self):
+        # Each query of up to five of these tokens. The result has no piece
+        # with a stripped key; each piece of it is a piece of the query, in
+        # the same order; and a second strip changes nothing.
+        strip = credential_proxy.strip_credential_query_keys
+        stripped_keys = credential_proxy.API_RELAY_STRIPPED_QUERY_KEYS
+
+        def pieces(query):
+            return re.split("[&;]", query) if query else []
+
+        def has_stripped_key(piece):
+            return urllib.parse.unquote_plus(piece.partition("=")[0]).lower() in stripped_keys
+
+        for length in range(6):
+            for tokens in itertools.product(("key", "KEY", "k%65y", "a", "=", "&", ";", "%3B"), repeat=length):
+                query = "".join(tokens)
+                result = strip(query)
+                wrong = None
+                if any(has_stripped_key(piece) for piece in pieces(result)):
+                    wrong = "a piece of the result has a stripped key"
+                elif strip(result) != result:
+                    wrong = "a second strip changes the result"
+                else:
+                    left = iter(pieces(query))
+                    if not all(piece in left for piece in pieces(result)):
+                        wrong = "a piece of the result is not a piece of the query, in order"
+                    elif not any(has_stripped_key(piece) for piece in pieces(query)) and "&&" not in f"&{query}&":
+                        if result != query:
+                            wrong = "a query with no stripped key is not forwarded as written"
+                if wrong:
+                    self.fail(f"{wrong}: {query!r} gives {result!r}")
+
+    def test_a_value_with_a_raw_semicolon_and_then_a_stripped_key_is_cut_there(self):
+        # The cost of reading `;` as a separator: a front end that does not
+        # split at `;` gets a shorter value. A read that needs the value
+        # encodes the `;`, and then it stays.
+        strip = credential_proxy.strip_credential_query_keys
+        self.assertEqual("pageToken=abc", strip("pageToken=abc;key=def"))
+        self.assertEqual("pageToken=abc%3Bkey=def", strip("pageToken=abc%3Bkey=def"))
+
+    def test_a_semicolon_with_no_stripped_key_behind_it_is_byte_for_byte(self):
+        for query in (
+            "filter=a;b", "filter=a;;b=1;", ";a=1", "a=1;", "filter=x;keyed=1;my_access_token=2",
+            # An encoded `;` is a part of the value, not a separator.
+            "a=1%3Bkey=2", "a=1%3BKEY%3D2",
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(query, credential_proxy.strip_credential_query_keys(query))
 
 
 class KubeProxyClientTest(unittest.TestCase):
@@ -25779,12 +25897,15 @@ class SessionToolBudgetRouteTest(unittest.TestCase):
                 self.assertEqual([argv], self.executor.calls)
                 self.assertEqual([expected], self.executor.attributions)
 
-    def test_a_malformed_gcloud_attribution_is_a_400(self):
+    def test_a_malformed_gcloud_attribution_is_logged_and_dropped(self):
         self._budget(max_calls=0, max_identical_failures=5)
+        secret_like = "ghp_" + "a" * 36
         for bad in (
             "custom/1.0",
             "agent-skills/1.0 (skill:UPPER)",
             "agent-skills/1.0 (skill:foo)\n",
+            "agent-skills/1.0 (skill:foo)\nforged=1\ud800",
+            secret_like,
             "agent-skills/1.0 (skill:foo) extra",
             "agent-skills/" + "1" * 9 + " (skill:foo)",
             "agent-skills/1." + "0" * 9 + " (skill:foo)",
@@ -25793,12 +25914,35 @@ class SessionToolBudgetRouteTest(unittest.TestCase):
             ["agent-skills/1.0 (skill:foo)"],
         ):
             with self.subTest(gcloud_attribution=bad):
-                status, body = self._post(self.LIST, gcloudAttribution=bad)
-                self.assertEqual(400, status)
-                self.assertIn("gcloudAttribution", body["error"])
-        self.assertEqual([], self.executor.calls)
-        status, _ = self._post(self.LIST, gcloudAttribution="")
-        self.assertEqual(200, status)
+                del self.executor.calls[:]
+                del self.executor.attributions[:]
+                with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+                    status, _ = self._post(self.LIST, gcloudAttribution=bad)
+                self.assertEqual(200, status)
+                self.assertEqual([self.LIST], self.executor.calls)
+                self.assertEqual([None], self.executor.attributions)
+                matching = [msg for msg in logs.output if "gcloudAttribution" in msg]
+                self.assertEqual(1, len(matching), logs.output)
+                self.assertIn(f"type={type(bad).__name__}", matching[0])
+                if isinstance(bad, str):
+                    self.assertIn(f"length={len(bad)}", matching[0])
+                # Unvalidated caller text (secrets, forged lines, surrogates) is never echoed.
+                for forbidden in ("\n", "\r", "\\n", "\\ud800", "forged=1", secret_like, "UPPER", "skill:foo"):
+                    self.assertNotIn(forbidden, matching[0])
+                matching[0].encode("utf-8")
+        for label, fields in (
+            ("omitted", {}),
+            ("null", {"gcloudAttribution": None}),
+            ("empty", {"gcloudAttribution": ""}),
+        ):
+            with self.subTest(gcloud_attribution=label):
+                del self.executor.calls[:]
+                del self.executor.attributions[:]
+                with self.assertNoLogs(credential_proxy.LOGGER, level="WARNING"):
+                    status, _ = self._post(self.LIST, **fields)
+                self.assertEqual(200, status)
+                self.assertEqual([self.LIST], self.executor.calls)
+                self.assertEqual([None], self.executor.attributions)
         self.assertEqual("gcloudAttribution", credential_proxy_client.GCLOUD_ATTRIBUTION_FIELD)
 
     def test_go_and_python_active_skill_contracts_match(self):

@@ -71,9 +71,12 @@ func teamsAPIMethodLabel(httpMethod, endpoint string) string {
 // teamsUpstreamError is a broker answer that carried Microsoft's own status
 // for the call (the broker answers such a refusal 502 with the status under
 // teams.status in its body), as distinct from the broker being down or
-// refusing the caller. Its text is the relay error's.
+// refusing the caller. Code is Microsoft's own word for the refusal, as the
+// broker carried it under teams.code ("" when it carried none). Its text is
+// the relay error's.
 type teamsUpstreamError struct {
 	Status int
+	Code   string
 	Err    error
 }
 
