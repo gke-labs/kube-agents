@@ -15,8 +15,8 @@
 # #5076 fault on a card the gate does not read as a run request. A run that
 # took the audit route has the ledger URL and no note, and passes both. So
 # the case is red only when the worker misses the audit route, which the
-# installs it was run on did not show (the gate never fired in fifteen runs
-# on 2026-12-03): it is registered under the "didn't turn red on demand"
+# installs it was run on did not show (the gate never fired in the runs of
+# 2026-12-03): it is registered under the "didn't turn red on demand"
 # exemption of .agents/rules/eval_driven_development.md, and the nightly
 # keeps measuring it.
 #
