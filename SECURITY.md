@@ -31,7 +31,55 @@ the next scheduled one.
 [Release versioning](https://gke-labs.github.io/kube-agents/deploy/release-versioning/) explains
 the version numbers, the release lines and the emergency release.
 
-The project is at `0.y.z`. It commits to no response time and no fix time.
+The project is at `0.y.z`. It commits to no response time. The times in
+[Remediation targets](#remediation-targets) are targets, not guarantees.
+
+## Remediation targets
+
+These targets apply to a known vulnerability in an image that a release ships. A vulnerability is
+fixable when a fix is available upstream: in the base image, in Hermes, or in the dependency that
+has the vulnerability. The time starts when that fix is available. The time stops when a
+kube-agents release contains the fix.
+
+| Vulnerability                | Target                                              |
+| ---------------------------- | --------------------------------------------------- |
+| Critical severity, fixable   | A release contains the fix in 7 days.               |
+| High severity, fixable       | A release contains the fix in 30 days.              |
+| Under active exploitation    | An emergency release as soon as a fix is available. |
+| No fix is available upstream | An OpenVEX statement and the release notes show it. |
+
+When no fix is available upstream, the maintainers assess the vulnerability. The assessment says
+that the image is not affected, with the reason, or that the image is affected, with the action to
+take until a fix is available.
+[`openvex_statements.json`](https://github.com/gke-labs/kube-agents/blob/main/scripts/release/openvex_statements.json)
+holds these assessments.
+
+## Known issues and OpenVEX in a release
+
+The notes of each release have a section **Known Issues & Security**. The section has:
+
+- A summary of each OpenVEX statement that applies to the images of the release, or a sentence
+  that says that no statement applies. The section gives no scanner counts.
+- Links to the OpenVEX document, to the software bill of materials of each image, and to
+  `checksums.txt` and its Cosign signature.
+- A subsection **Known Issues**. The maintainers add a problem there when they find it after the
+  release.
+
+A release that has a statement attaches the [OpenVEX](https://openvex.dev/) document
+`kube-agents-<VERSION>.openvex.json`. The document identifies each image by its digest. A release
+that has no statement attaches no OpenVEX document, because an OpenVEX document must have a
+statement.
+
+To use the document:
+
+1. Download `checksums.txt`, `checksums.txt.bundle` and the OpenVEX document from the release.
+2. Verify the Cosign signature of `checksums.txt`, then verify the document against
+   `checksums.txt`.
+3. Give the document to the scanner. The scanner then omits the findings that a `not_affected`
+   statement covers.
+
+[Release versioning](https://gke-labs.github.io/kube-agents/deploy/release-versioning/#using-the-openvex-document)
+has the commands for each step.
 
 ## How the project is scanned
 
@@ -54,6 +102,8 @@ The project is at `0.y.z`. It commits to no response time and no fix time.
   scans the first-party and third-party images of `images.json` at the newest release for known
   vulnerabilities. Its Critical and High findings go to the code scanning of the repository.
 - Releases: each release signs its images and its Helm chart with Cosign and publishes a software
-  bill of materials for each image.
+  bill of materials for each image. A release with an assessed vulnerability publishes an OpenVEX
+  document
+  ([Known issues and OpenVEX in a release](#known-issues-and-openvex-in-a-release)).
   [Release versioning](https://gke-labs.github.io/kube-agents/deploy/release-versioning/#offline-distribution-bundles-and-sboms)
   has the steps to verify the release assets and to read the bills of materials.
