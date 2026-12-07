@@ -3889,16 +3889,27 @@ func buildA2ASessionNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsCluster
 // managed-Prometheus collector's namespace and the operator's own pod (the
 // bus-stream check), nothing else.
 //
-// 8222 (monitor) gets one peer, the operator's own pod, which reads
-// config_load_time there to confirm a config reload (planA2ABusReload). It's
-// the same peer 4222 admits, and nothing else on the pod network reaches the
-// port. The kubelet's readiness probe enters from the node, which
+// 8222 (monitor) gets one peer, the operator's own pod, which reads it for
+// more than reloads:
+//   - /varz by pod IP, for config_load_time to confirm a config reload
+//     (planA2ABusReload) and for each server's running version
+//     (readA2ABusRunningVersions);
+//   - /jsz by pod IP, for the meta-group checks (checkA2ABusMeta before the
+//     provision Job, pollBusMeta after it) and for each server's stream
+//     replicas (repairBusMeta);
+//   - /jsz?streams=true&config=true by the Service name, for the bus
+//     migration, a reshape and the session cap (a2aBusStreamState).
+//
+// The "Transport encryption" section of the deployment spec lists the same.
+// It's the same peer 4222 admits, and nothing else on the pod network reaches
+// the port. The kubelet's readiness probe enters from the node, which
 // NetworkPolicy does not govern (Dataplane V2 exempts host-local traffic),
 // and the exporter sidecar (a2aNATSExporterContainer) reads it over the
 // pod's loopback. A scrape reaches the exporter's port instead, which serves
 // the derived series and nothing of the monitor's own endpoints. With no
-// operator peer (a2aOperatorNATSPeers) there is no 8222 rule, a reload can't
-// be confirmed, and the operator restarts the bus pod instead.
+// operator peer (a2aOperatorNATSPeers) there is no 8222 rule and every one of
+// those reads fails; for a reload, that means the operator restarts the bus
+// pod instead of confirming it.
 //
 // 9222 (ws) gets one peer, the console server. The browser reaches the console
 // server through a port-forward and the server proxies the page's websocket to
@@ -4041,7 +4052,8 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 				// operator's own pod (below).
 				// The exporter reads 8222 over loopback, so this rule is
 				// what the scrape needs, and the collector gets nothing on
-				// 8222, whose one peer is the operator's (planA2ABusReload).
+				// 8222, whose one peer is the operator's
+				// (buildA2ANATSNetworkPolicy lists what it reads there).
 				// The operator's own pod is the other peer here: the
 				// bus-stream check reads the stream list on this port
 				// (BusStreamPoller).
