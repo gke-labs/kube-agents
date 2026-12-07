@@ -347,6 +347,7 @@ WATCHED_WORKFLOWS = (
     "GHES Proxy Tests",
     "Installer Cross-OS Validation Matrix",
     "Installer tests on bash 3.2",
+    "License Check",
     "Operator Tests",
     "Prettier Check",
     "Python Unit Tests",
@@ -587,7 +588,9 @@ def keys(failed_jobs):
     and so does a matrix leg that names no test beside one that does. When one
     attempt names more containers than MAX_CONTAINERS_PER_ATTEMPT the failure
     is the jobs', not the tests', and every job files under its name with the
-    ids it named.
+    ids it named -- except the join, which drops out beside its failed legs on
+    this side of the cap as on the other: sixty classes red in a shard fail the
+    join for the same reason one class does.
     """
 
     with_ids = [job for job in failed_jobs if job["test_ids"]]
@@ -595,18 +598,20 @@ def keys(failed_jobs):
     ids = all_test_ids(with_ids)
     containers = sorted({container(test_id) for test_id in ids})
     found = {}
+    failed_legs = {MATRIX_SUFFIX.sub("", job["name"]) for job in failed_jobs if MATRIX_SUFFIX.search(job["name"])}
+    # Before the cap is read, not under one side of it: past the cap every
+    # job files by name, and the join would be one of them.
+    joins = [
+        job for job in without if not MATRIX_SUFFIX.search(job["name"]) and job["name"] in failed_legs
+    ]
     if len(containers) > MAX_CONTAINERS_PER_ATTEMPT:
         without = failed_jobs
     else:
         for key in containers:
             found[key] = [test_id for test_id in ids if container(test_id) == key]
-        failed_legs = {
-            MATRIX_SUFFIX.sub("", job["name"]) for job in failed_jobs if MATRIX_SUFFIX.search(job["name"])
-        }
-        without = [
-            job for job in without if MATRIX_SUFFIX.search(job["name"]) or job["name"] not in failed_legs
-        ]
     for job in without:
+        if any(job is join for join in joins):
+            continue
         for key in job_keys(job):
             found[key] = sorted(set(found.get(key, [])) | set(job["test_ids"]))
     return found
