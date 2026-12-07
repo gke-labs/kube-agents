@@ -1482,8 +1482,9 @@ const (
 // (a2aNATSExporterContainer), where it serves the bus's JetStream stream and
 // storage series in Prometheus format. Its own port, so the managed-Prometheus
 // collector is admitted to the exporter and not to the server: the exporter
-// reads the monitor port over the pod's loopback, and the monitor port keeps
-// no pod-network peer. One constant for the container port, the exporter's
+// reads the monitor port over the pod's loopback, and the monitor port's one
+// pod-network peer is the operator's own pod (buildA2ANATSNetworkPolicy). One
+// constant for the container port, the exporter's
 // -port flag, and the collector's ingress rule in buildA2ANATSNetworkPolicy;
 // the chart's PodMonitoring scrapes it by number, held to this one by
 // tests/test_chart_platform_agent_monitoring.py. 7777 is the exporter's own
@@ -3895,21 +3896,22 @@ func buildA2ASessionNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsCluster
 //     (planA2ABusReload) and for each server's running version
 //     (readA2ABusRunningVersions);
 //   - /jsz by pod IP, for the meta-group checks (checkA2ABusMeta before the
-//     provision Job, pollBusMeta after it) and for each server's stream
-//     replicas (repairBusMeta);
+//     provision Job, pollBusMeta after it);
+//   - /jsz?streams=true by pod IP, for each server's stream replicas
+//     (repairBusMeta);
 //   - /jsz?streams=true&config=true by the Service name, for the bus
 //     migration, a reshape and the session cap (a2aBusStreamState).
 //
-// The "Transport encryption" section of the deployment spec lists the same.
+// The deployment spec covers the port in its "Transport encryption" section.
 // It's the same peer 4222 admits, and nothing else on the pod network reaches
 // the port. The kubelet's readiness probe enters from the node, which
 // NetworkPolicy does not govern (Dataplane V2 exempts host-local traffic),
 // and the exporter sidecar (a2aNATSExporterContainer) reads it over the
 // pod's loopback. A scrape reaches the exporter's port instead, which serves
 // the derived series and nothing of the monitor's own endpoints. With no
-// operator peer (a2aOperatorNATSPeers) there is no 8222 rule and every one of
-// those reads fails; for a reload, that means the operator restarts the bus
-// pod instead of confirming it.
+// operator peer (a2aOperatorNATSPeers) there is no 8222 rule, and none of
+// those reads can reach the port; for a reload, that means the operator
+// restarts the bus pod instead of confirming it.
 //
 // 9222 (ws) gets one peer, the console server. The browser reaches the console
 // server through a port-forward and the server proxies the page's websocket to
