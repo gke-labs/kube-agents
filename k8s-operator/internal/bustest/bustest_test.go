@@ -82,6 +82,64 @@ func TestStartFormsAClusterWithOneMetaLeader(t *testing.T) {
 	}
 }
 
+func TestARestartedServerKeepsItsAddressAndItsStreams(t *testing.T) {
+	o := Options{Name: "r", StoreDir: t.TempDir()}
+	first := Start(t, o)
+	nc, err := nats.Connect(first.ClientURL(), nats.MaxReconnects(-1), nats.ReconnectWait(100*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	js, _ := nc.JetStream()
+	if _, err := js.AddStream(&nats.StreamConfig{Name: "S", Subjects: []string{"s.>"}, Storage: nats.FileStorage}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if _, err := js.Publish("s.x", []byte(strconv.Itoa(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	firstPid := 0
+	if p, ok := first.(*Process); ok {
+		firstPid = p.Pid()
+	}
+	second := Restart(t, o, first)
+	if second.ClientURL() != first.ClientURL() {
+		t.Fatalf("restarted at %s, was %s", second.ClientURL(), first.ClientURL())
+	}
+	if p, ok := second.(*Process); ok {
+		if p.Pid() == firstPid {
+			t.Fatalf("the restarted server is the same process %d", firstPid)
+		}
+		select {
+		case <-first.(*Process).Exited():
+		default:
+			t.Fatal("the first process is still running after the restart")
+		}
+	}
+	// The same connection, reconnected: what a2a's clients do across a roll.
+	deadline := time.Now().Add(10 * time.Second)
+	for !nc.IsConnected() {
+		if time.Now().After(deadline) {
+			t.Fatal("the client did not reconnect to the restarted server within 10s")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	var info *nats.StreamInfo
+	for range 50 {
+		if info, err = js.StreamInfo("S"); err == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("stream S after the restart: %v", err)
+	}
+	if info.State.Msgs != 3 {
+		t.Fatalf("stream S holds %d messages after the restart, want 3", info.State.Msgs)
+	}
+}
+
 func TestTheEnvironmentIsSetTogetherOrNotAtAll(t *testing.T) {
 	if bin, err := resolveBinary("", ""); bin != "" || err != nil {
 		t.Errorf("nothing set: %q, %v; want embedded", bin, err)
