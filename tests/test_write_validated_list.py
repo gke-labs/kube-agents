@@ -94,9 +94,11 @@ class WriteValidatedListTest(unittest.TestCase):
         for minor in range(first, last + 1):
             self._git("tag", f"0.{minor}.0")
 
-    def build(self, job, build, release, cases):
+    def build(self, job, build, release, cases, finished=True):
         artifacts = self.bucket / job / str(build) / "artifacts"
         artifacts.mkdir(parents=True)
+        if finished:
+            (artifacts.parent / "finished.json").write_text("{}")
         (artifacts / "release-under-test.json").write_text(json.dumps({"release": release, "commit": _COMMIT}))
         for case, reps in cases.items():
             (artifacts / f"case-{case}.json").write_text(json.dumps({"case": case, "expected_fail": False, "reps": reps}))
@@ -164,6 +166,18 @@ class WriteValidatedListTest(unittest.TestCase):
                 self.assertIn("::warning::The validated list was not written", done.stderr)
                 self.assertIsNone(self.written())
                 self.assertEqual(self.gh(), [])
+
+    def test_a_build_still_running_writes_no_file(self):
+        # A release cut during a weekend build: its case files are written as each case ends.
+        self.tags(49, 52)
+        for job in _JOBS:
+            self.build(job, 100, "0.51.0", {"a": _reps(*["pass"] * 10)})
+        self.build(_JOBS[0], 101, "0.51.0", {"a": _reps(*["pass"] * 10)}, finished=False)
+        done = self.run_script("0.52.0", ci=True)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("::warning::", done.stderr)
+        self.assertIsNone(self.written())
+        self.assertEqual(self.gh(), [])
 
     def test_a_lane_with_no_build_writes_no_file(self):
         self.tags(49, 52)

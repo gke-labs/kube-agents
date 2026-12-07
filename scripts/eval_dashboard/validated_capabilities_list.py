@@ -29,7 +29,9 @@ reason. Nothing reads it yet (report-only).
 
     fetch --out-dir DIR     copy the lane's release and case files from its
                             bucket into DIR/<job>/<build>/artifacts/; with
-                            --last N only the newest N builds of each job
+                            --newest-release only the builds of the newest GA
+                            release the lane graded. It fails on any failed
+                            read and on a build that has not finished.
     write --lane-dir DIR    write the file for the newest release the lane
                             graded (or --release X) to --out PATH, or print it.
                             It writes nothing, and exits 1, when no lane build
@@ -253,8 +255,13 @@ def _names_under(url: str, runner) -> list[str]:
     return [line.strip().rstrip("/").rsplit("/", 1)[-1] for line in proc.stdout.splitlines() if line.strip()]
 
 
-def _copy_build(job: str, build: str, out_dir: pathlib.Path, logs_root: str, runner) -> str | None:
-    """Copy one lane build's release file and every case file; the build's release, or None for a build with no release file."""
+def _copy_build(job: str, build: str, out_dir: pathlib.Path, logs_root: str, runner) -> tuple[str, bool] | None:
+    """Copy one lane build's release file and every case file.
+
+    Returns (the build's release, whether Prow wrote its finished.json), or None for a build with no
+    release file. A case file is written only when its case's last repetition ends, so the copy of a
+    build that is still running holds some of its cases and not the rest.
+    """
     source = f"{logs_root}/{job}/{build}/{periodics.ARTIFACTS_DIR}"
     names = _names_under(f"{source}/", runner)
     # A build cut before its first lease has no release file: nothing to keep.
@@ -269,7 +276,13 @@ def _copy_build(job: str, build: str, out_dir: pathlib.Path, logs_root: str, run
     release = (_read_json(dest / RELEASE_FILE) or {}).get(KEY_RELEASE)
     if not release:
         raise FetchError(f"build {build} of {job} has an unreadable {RELEASE_FILE}")
-    return str(release)
+    finished = periodics.FINISHED in _names_under(f"{logs_root}/{job}/{build}/", runner)
+    return str(release), finished
+
+
+def _require_finished(job: str, build: str, finished: bool) -> None:
+    if not finished:
+        raise FetchError(f"build {build} of {job} has not finished, so its case files may be incomplete")
 
 
 def _builds_newest_first(job: str, logs_root: str, runner) -> list[str]:
@@ -310,8 +323,11 @@ def fetch(
         for job in jobs:
             for build in ids[job][:MAX_BUILDS_WALKED]:
                 walked[job] += 1
-                release = _copy_build(job, build, out_dir, logs_root, runner)
-                copied += release is not None
+                built = _copy_build(job, build, out_dir, logs_root, runner)
+                copied += built is not None
+                if built is not None:
+                    _require_finished(job, build, built[1])
+                release = built[0] if built is not None else None
                 # A build of a tag that is not a GA release is kept but does not name the target.
                 if release is not None and _is_ga(release):
                     newest[job] = release
@@ -326,10 +342,15 @@ def fetch(
             if newest_release_only and walked[job] >= MAX_BUILDS_WALKED:
                 raise FetchError(f"{MAX_BUILDS_WALKED} builds of {job} read without reaching a build of an older release than {target}")
             walked[job] += 1
-            release = _copy_build(job, build, out_dir, logs_root, runner)
-            copied += release is not None
-            if newest_release_only and release is not None and _is_ga(release) and target is not None and release_key(release) < release_key(target):
+            built = _copy_build(job, build, out_dir, logs_root, runner)
+            copied += built is not None
+            if built is None:
+                continue
+            release = built[0]
+            if newest_release_only and _is_ga(release) and target is not None and release_key(release) < release_key(target):
+                # The build the walk stops on belongs to an older release; it only proves the walk crossed.
                 break
+            _require_finished(job, build, built[1])
     return copied
 
 

@@ -452,13 +452,14 @@ docstring, and nothing reads the file yet.
 
 `release-publish.yml`'s `publish-validated-list` job runs `write_validated_list.sh` once
 `publish-release` has published, in its own job as the relabel job is. The job is bounded
-(`timeout-minutes: 10`; 33 s from a laptop on 2026-12-07) and `continue-on-error`, so a failure
+(`timeout-minutes: 10`; 41 s from a laptop on 2026-12-07) and `continue-on-error`, so a failure
 or a hang there leaves the release and the relabel pull request alone. It logs in as
 `github-actions@kube-agents-prow`, the lane bucket's reader.
 
-A read that fails in any way, a lane with no build, builds of one release that name two commits,
-or a graded release more than 14 GA releases behind (the lane has stopped) leave the release
-without the asset and show a warning annotation. A patch on an older line gets none. The asset
+A read that fails in any way, a lane build that has not finished (its case files are written as
+each case ends), a lane with no build, builds of one release that name two commits, more than 20
+lane builds to read for one job, or a graded release more than 14 GA releases behind (the lane has
+stopped) leave the release without the asset and show a warning annotation. A patch on an older line gets none. The asset
 is attached after the checksums are signed, so `checksums.txt` and its Cosign bundle do not
 cover it; that is acceptable while nothing reads it, and signing it is part of the step that
 makes something read it. A rerun of a release replaces the asset with the list of the day.

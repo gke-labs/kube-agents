@@ -93,6 +93,7 @@ Each GA release attaches the following distribution artifacts to the GitHub Rele
 - `kube-agents-mcp_<VERSION>_<os>_<arch>.tar.gz` for `darwin` and `linux` on `amd64` and `arm64` (Windows: not yet): the `kube-agents-mcp` MCP bridge built from the release commit, with its license and the repository README. Older releases, and a release whose bridge build failed, have none.
 - `checksums.txt`: SHA256 cryptographic checksums covering all distribution tarballs, zips, charts, binary archives, and SBOM JSON files.
 - `checksums.txt.bundle`: Keyless Cosign signature bundle attesting to the provenance and authenticity of `checksums.txt` signed via GitHub Actions OIDC.
+- `validated-capabilities.json`, on the newest GA release only: the ids of the suite cases validated on the newest GA release the validated-capabilities lane had graded when this release was cut, with that release, its commit and the lane builds read. It names the release the verdict comes from, not the release it is attached to, and `checksums.txt` and its bundle do not cover it. Nothing reads it yet.
 
 ### Provenance attribution and `.release-bundle` marker
 

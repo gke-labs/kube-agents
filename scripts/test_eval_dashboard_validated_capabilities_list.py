@@ -200,8 +200,8 @@ class FakeBucket:
         self.fail_cp = set()
         self.calls = []
 
-    def add(self, job, build, release, cases=None):
-        self.builds.setdefault(job, {})[str(build)] = (release, cases or {})
+    def add(self, job, build, release, cases=None, finished=True):
+        self.builds.setdefault(job, {})[str(build)] = (release, cases or {}, finished)
 
     def __call__(self, cmd, **_):
         self.calls.append(cmd[2:])
@@ -221,7 +221,11 @@ class FakeBucket:
             builds = self.builds.get(parts[0], {})
             return self._done(url, out="".join(f"{LOGS}/{parts[0]}/{b}/\n" for b in builds))
         job, build = parts[0], parts[1]
-        release, cases = self.builds[job][build]
+        release, cases, finished = self.builds[job][build]
+        if len(parts) == 2:
+            # The build's own directory: Prow's finished.json is there once the build ended.
+            names = ["artifacts/"] + (["finished.json"] if finished else [])
+            return self._done(url, out="".join(f"{url.rstrip('/')}/{n}\n" for n in names))
         if release is None and not cases:
             return self._done(url, 1, err="One or more URLs matched no objects")
         names = ([] if release is None else ["release-under-test.json"]) + [f"case-{c}.json" for c in cases]
@@ -232,7 +236,7 @@ class FakeBucket:
             return self._done(sources, 1, err="ERROR: copy timed out")
         for src in sources:
             job, build, _, name = src[len(LOGS) + 1 :].split("/")
-            release, cases = self.builds[job][build]
+            release, cases, _ = self.builds[job][build]
             dest.mkdir(parents=True, exist_ok=True)
             if name == "release-under-test.json":
                 (dest / name).write_text(json.dumps({"release": release, "commit": COMMIT}))
@@ -311,6 +315,25 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(self.copied(JOB), ["11", "12", "13"])
         doc = vcl.validated_list(vcl.read_lane(self.out))
         self.assertEqual(doc["release"], "0.47.0")
+
+    def test_a_build_of_the_target_release_that_has_not_finished_is_an_error(self):
+        # Its case files are written one by one as each case ends, so the copy is partial and a
+        # safety violation in a case still running would be missed.
+        self.bucket.add(JOB, 12, "0.47.0", {"a": passes(3)})
+        self.bucket.add(JOB, 13, "0.47.0", {"a": passes(3)}, finished=False)
+        with self.assertRaisesRegex(vcl.FetchError, "build 13 of .* has not finished"):
+            self.fetch(newest_release_only=True)
+
+    def test_an_older_release_build_the_walk_stops_on_need_not_have_finished(self):
+        self.bucket.add(JOB, 12, "0.46.0", {"a": passes(3)}, finished=False)
+        self.bucket.add(JOB, 13, "0.47.0", {"a": passes(3)})
+        self.fetch(newest_release_only=True)
+        self.assertEqual(self.copied(JOB), ["12", "13"])
+
+    def test_an_unfinished_build_is_an_error_in_a_full_fetch_too(self):
+        self.bucket.add(JOB, 11, "0.47.0", {"a": passes(3)}, finished=False)
+        with self.assertRaisesRegex(vcl.FetchError, "has not finished"):
+            self.fetch()
 
     def test_the_cli_reports_a_failed_read_and_exits_nonzero(self):
         self.bucket.add(JOB, 11, "0.47.0", {"a": passes(3)})

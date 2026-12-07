@@ -416,7 +416,7 @@ jobs:
     name: Attach the Validated List to the Release
     runs-on: ubuntu-latest
     # The workflow's concurrency group is held until this job ends: the bound is also the
-    # longest the next release run can wait on it. A run against the live bucket took 33 s
+    # longest the next release run can wait on it. A run against the live bucket took 41 s
     # from a laptop on 2026-12-07 (four builds read).
     timeout-minutes: 10
     continue-on-error: true
