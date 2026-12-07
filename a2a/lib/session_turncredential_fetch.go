@@ -131,10 +131,14 @@ type SessionTurnCredentialAsk struct {
 const SessionTurnCredentialAskMaxBytes = 1024
 
 // SessionTurnCredentialAnswer is the gateway's answer: the credential, or why
-// there is none. Exactly one is set.
+// there is none. Exactly one of Token and Refused is set. Retry marks a
+// refusal that left the turn due, such as a pod the API does not show
+// running yet: the worker asks again within its window. A refusal without it
+// is final.
 type SessionTurnCredentialAnswer struct {
 	Token   string `json:"token,omitempty"`
 	Refused string `json:"refused,omitempty"`
+	Retry   bool   `json:"retry,omitempty"`
 }
 
 // SessionTurnCredentialRefusedMaxBytes bounds a refusal's reason.
@@ -203,6 +207,8 @@ func validateSessionTurnCredentialAnswer(a SessionTurnCredentialAnswer) error {
 		return errors.New("session turn credential answer: both a token and a refusal")
 	case a.Token == "" && a.Refused == "":
 		return errors.New("session turn credential answer: neither a token nor a refusal")
+	case a.Retry && a.Refused == "":
+		return errors.New("session turn credential answer: a retry marks a refusal only")
 	case a.Token != "":
 		return validateSessionTurnCredential(SessionTurnCredential{Token: a.Token})
 	case len(a.Refused) > SessionTurnCredentialRefusedMaxBytes:

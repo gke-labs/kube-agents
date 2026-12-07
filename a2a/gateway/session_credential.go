@@ -29,7 +29,8 @@ import (
 // the pod the record already runs for the turn's addressee, a reused pod
 // (PodName) or the warm pod this turn claimed (warmClaim). "" is a turn whose
 // pod is spawned after its submission is on the bus (ensureSessionPod), which
-// has no UID yet to bind, so it gets none.
+// has no UID yet to bind: its submission carries the due marker instead, and
+// the pod asks for the credential once it runs (session_credential_fetch.go).
 func sessionTurnCredentialPod(rec *SessionRecord, addressee string) string {
 	switch {
 	case addressee == "":
@@ -101,7 +102,7 @@ func (g *Gateway) sessionTurnCredential(ctx context.Context, rec *SessionRecord,
 func (g *Gateway) sessionTurnCredentialFor(ctx context.Context, rec *SessionRecord, requester TaskRequester, taskID, addressee string, now, start time.Time) (lib.Part, SessionCredentialRef, bool) {
 	pod := sessionTurnCredentialPod(rec, addressee)
 	if pod == "" {
-		g.log.Info("no session turn credential: the turn's session pod is started after its submission, so there is no pod UID to bind",
+		g.log.Info("no session turn credential at submission: the turn's session pod is started after it, so the turn is marked due and its pod asks once it runs",
 			"taskId", taskID, "conversation", rec.Key)
 		return lib.Part{}, SessionCredentialRef{}, false
 	}

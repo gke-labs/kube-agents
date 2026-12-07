@@ -2,7 +2,9 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -144,16 +146,18 @@ func TestSessionCredentialAsk_RefusesEveryOtherCase(t *testing.T) {
 		key := "discord:g1/t-ask-other"
 		taskID, _ := c.coldTurn(t, key, "chat-otter-0121")
 		c.spawn.setUID("chat-otter-0999", credPodUID)
-		if ans := c.ask(t, "chat-otter-0999", taskID); ans.Token != "" || ans.Refused != "the pod does not run the task's conversation" {
-			t.Fatalf("answer %+v; want the other-pod refusal", ans)
+		if ans := c.ask(t, "chat-otter-0999", taskID); ans.Token != "" || ans.Refused != askNotThisPods || ans.Retry {
+			t.Fatalf("answer %+v; want the final not-this-pod's refusal", ans)
 		}
 		if ref := c.taskRef(t, key, taskID); ref.SessionCredential != nil || !ref.SessionCredentialDue {
 			t.Fatal("a refused ask changed the entry")
 		}
 	})
 	t.Run("an unknown task", func(t *testing.T) {
-		if ans := c.ask(t, "chat-otter-0121", "task-nobody-holds"); ans.Token != "" || ans.Refused == "" {
-			t.Fatalf("answer %+v; want a refusal", ans)
+		// The same reason as another conversation's task: which it was
+		// tells a pod nothing.
+		if ans := c.ask(t, "chat-otter-0121", "task-nobody-holds"); ans.Token != "" || ans.Refused != askNotThisPods || ans.Retry {
+			t.Fatalf("answer %+v; want the final not-this-pod's refusal", ans)
 		}
 	})
 	t.Run("a turn not due one", func(t *testing.T) {
@@ -202,6 +206,20 @@ func TestSessionCredentialAsk_RefusesEveryOtherCase(t *testing.T) {
 			t.Fatal("an ended turn got a credential")
 		}
 	})
+	t.Run("a turn a stop detached", func(t *testing.T) {
+		// stoptree detaches a stopped turn without always marking it
+		// canceled; detached is ended.
+		key, pod := "discord:g1/t-ask-detached", "chat-otter-0128"
+		taskID, _ := c.coldTurn(t, key, pod)
+		rec, _ := c.g.reg.Get(context.Background(), key)
+		rec.ActiveTask.Detached = true
+		if err := c.g.reg.Put(context.Background(), rec); err != nil {
+			t.Fatal(err)
+		}
+		if ans := c.ask(t, pod, taskID); ans.Token != "" || ans.Refused != "the turn has ended" {
+			t.Fatalf("answer %+v; want the ended-turn refusal", ans)
+		}
+	})
 	t.Run("an ask that is not well formed", func(t *testing.T) {
 		if ans := c.g.handleSessionCredentialAsk(context.Background(), "chat-otter-0121", []byte(`{"task":"a.b"}`)); ans.Token != "" {
 			t.Fatal("a malformed ask got a credential")
@@ -224,8 +242,10 @@ func TestSessionCredentialAsk_RefusesEveryOtherCase(t *testing.T) {
 		c.spawn.uidErr = context.DeadlineExceeded
 		c.spawn.mu.Unlock()
 		defer func() { c.spawn.mu.Lock(); c.spawn.uidErr = nil; c.spawn.mu.Unlock() }()
-		if ans := c.ask(t, pod, taskID); ans.Token != "" {
-			t.Fatal("a pod whose UID wasn't read got a credential")
+		// The pod not Running in the API yet reads the same way: the turn
+		// stays due, so the worker is told to ask again.
+		if ans := c.ask(t, pod, taskID); ans.Token != "" || !ans.Retry {
+			t.Fatalf("answer %+v; want a refusal to ask again", ans)
 		}
 		if ref := c.taskRef(t, key, taskID); ref.SessionCredential != nil || !ref.SessionCredentialDue {
 			t.Fatalf("a failed mint changed the entry: credential=%+v due=%v", ref.SessionCredential, ref.SessionCredentialDue)
@@ -401,4 +421,74 @@ func TestSessionCredentialAsks_BoundsAsksPerPodAndOverall(t *testing.T) {
 	if !s.take("pod-c") || !func() bool { s.release("pod-c"); return s.take("pod-a") }() {
 		t.Fatal("a released slot was not reusable")
 	}
+}
+
+// The credential is recorded before it is answered: a record that can't be
+// written is a refusal to ask again and never the token, and a write a newer
+// gateway term fenced answers nothing, since that term answers.
+func TestSessionCredentialAsk_AnUnrecordedCredentialIsNeverAnswered(t *testing.T) {
+	t.Parallel()
+	for name, putErr := range map[string]error{"a failed write": errors.New("kv unavailable"), "a fenced write": ErrFenced} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := startCredRig(t, nil)
+			key, pod := "discord:g1/t-ask-unrecorded", "chat-otter-0151"
+			taskID, _ := c.coldTurn(t, key, pod)
+			var puts atomic.Int32
+			c.g.reg.beforePut = func(*SessionRecord) error {
+				puts.Add(1)
+				return putErr
+			}
+			ans := c.ask(t, pod, taskID)
+			c.g.reg.beforePut = nil
+			if puts.Load() == 0 {
+				t.Fatal("the ask never tried to record the credential")
+			}
+			if ans.Token != "" {
+				t.Fatal("a credential no record holds was answered")
+			}
+			if errors.Is(putErr, ErrFenced) {
+				if ans != (lib.SessionTurnCredentialAnswer{}) {
+					t.Fatalf("answer %+v; want none from a fenced term", ans)
+				}
+			} else if ans.Refused == "" || !ans.Retry {
+				t.Fatalf("answer %+v; want a refusal to ask again", ans)
+			}
+			if ref := c.taskRef(t, key, taskID); ref.SessionCredential != nil || !ref.SessionCredentialDue {
+				t.Fatalf("entry credential=%+v due=%v; want it untouched and still due", ref.SessionCredential, ref.SessionCredentialDue)
+			}
+		})
+	}
+}
+
+// A credential minted on an ask is revoked at the turn's end, as one its
+// submission carried would be: its jti and expiry go out on the turn-end
+// subject.
+func TestSessionCredentialAsk_TheTurnsEndRevokesTheFetchedCredential(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, nil)
+	ends := watchTurnEnds(t, c.url)
+	key, pod := "discord:g1/t-ask-revoked", "chat-otter-0152"
+	taskID, _ := c.coldTurn(t, key, pod)
+	ans := c.ask(t, pod, taskID)
+	if ans.Token == "" {
+		t.Fatalf("the ask was refused: %q", ans.Refused)
+	}
+	minted := c.taskRef(t, key, taskID).SessionCredential
+	if minted == nil {
+		t.Fatal("the minted credential was not recorded")
+	}
+	exec := c.execFor(t, c.submission(t, pod, taskID), pod)
+	if err := exec.PublishStatus(context.Background(), lib.StateCompleted, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the turn's end to revoke the fetched credential", func() bool {
+		recs, _ := ends.all()
+		for _, r := range recs {
+			if r.JTI == minted.ID && r.Exp == minted.Expires {
+				return true
+			}
+		}
+		return false
+	})
 }

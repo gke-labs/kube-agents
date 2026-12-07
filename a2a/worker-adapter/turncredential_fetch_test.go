@@ -229,3 +229,56 @@ func TestTheBusFetcherAsksOnThePodsSubjectAndRetriesWithinItsWindow(t *testing.T
 		t.Fatalf("the wait took %v, past its window", took)
 	}
 }
+
+// A refusal marked retry leaves the turn due: the fetcher asks again within
+// its window and takes the token a later ask gets. A final refusal is not
+// asked again, and a window that ends on a retryable refusal reports it.
+func TestTheBusFetcherAsksAgainAfterARetryableRefusalOnly(t *testing.T) {
+	url := startServer(t)
+	nc, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	gw, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+
+	answer := func(pod string, reply func(n int32) lib.SessionTurnCredentialAnswer) *atomic.Int32 {
+		var n atomic.Int32
+		if _, err := gw.Subscribe(lib.SessionTurnCredentialAskSubject(pod), func(m *nats.Msg) {
+			data, _ := lib.MarshalSessionTurnCredentialAnswer(reply(n.Add(1)))
+			_ = m.Respond(data)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return &n
+	}
+	notYet := lib.SessionTurnCredentialAnswer{Refused: "not running yet", Retry: true}
+	later := answer("chat-otter-0004", func(n int32) lib.SessionTurnCredentialAnswer {
+		if n == 1 {
+			return notYet
+		}
+		return lib.SessionTurnCredentialAnswer{Token: turnTokenA}
+	})
+	final := answer("chat-otter-0005", func(int32) lib.SessionTurnCredentialAnswer {
+		return lib.SessionTurnCredentialAnswer{Refused: "not due"}
+	})
+	never := answer("chat-otter-0006", func(int32) lib.SessionTurnCredentialAnswer { return notYet })
+	_ = gw.Flush()
+
+	fetch := func(pod string, window time.Duration) (string, error) {
+		return natsTurnCredentialFetcher{nc: nc, pod: pod, window: window, attempt: 200 * time.Millisecond}.Fetch(context.Background(), "t-r")
+	}
+	if token, err := fetch("chat-otter-0004", 3*time.Second); err != nil || token != turnTokenA || later.Load() != 2 {
+		t.Fatalf("fetch = %q, %v after %d asks; want the token on the second ask", token, err, later.Load())
+	}
+	if token, err := fetch("chat-otter-0005", 2*time.Second); token != "" || !errors.Is(err, errTurnCredentialRefused) || final.Load() != 1 {
+		t.Fatalf("fetch = %q, %v after %d asks; want one ask and the refusal", token, err, final.Load())
+	}
+	if token, err := fetch("chat-otter-0006", 700*time.Millisecond); token != "" || !errors.Is(err, errTurnCredentialRefused) || never.Load() < 2 {
+		t.Fatalf("fetch = %q, %v after %d asks; want asks until the window ends, then the refusal", token, err, never.Load())
+	}
+}

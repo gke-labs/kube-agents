@@ -164,6 +164,18 @@ func refusedAsk(reason string) lib.SessionTurnCredentialAnswer {
 	return lib.SessionTurnCredentialAnswer{Refused: reason}
 }
 
+// refusedAskForNow is a refusal that leaves the turn due: the worker asks
+// again within its window. A pod the API does not show running yet is the
+// usual one; its kubelet's status write can trail the worker's first ask.
+func refusedAskForNow(reason string) lib.SessionTurnCredentialAnswer {
+	return lib.SessionTurnCredentialAnswer{Refused: reason, Retry: true}
+}
+
+// askNotThisPods is the one refusal for a task no conversation holds, a
+// conversation the pod does not run, and a task its conversation does not
+// hold: a pod learns nothing about another conversation from which it was.
+const askNotThisPods = "the turn is not this pod's"
+
 // handleSessionCredentialAsk answers pod's ask: the credential of the turn it
 // names, minted against pod, or a refusal, which the worker treats as no
 // credential. It mints only when every one of these holds:
@@ -174,7 +186,8 @@ func refusedAsk(reason string) lib.SessionTurnCredentialAnswer {
 //     own turn's credential, whatever task id it names;
 //   - the turn carried the due marker and has no credential yet: each turn
 //     is minted once, and never one its submission did not qualify;
-//   - the turn has not ended.
+//   - the turn has not ended: it is the conversation's active task, not
+//     detached by a stop, and neither terminal nor canceled.
 //
 // The credential is recorded on the turn (TaskRef.SessionCredential) before
 // it is answered, so the turn's end revokes it (publishSessionTurnEnd); a
@@ -191,7 +204,13 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 	defer cancel()
 	key, err := g.lookupTaskSession(ctx, ask.Task)
 	if err != nil || key == "" {
-		return refusedAsk("no conversation holds the task")
+		return refusedAsk(askNotThisPods)
+	}
+	// The pod is checked once before the session lock, on a plain read, so a
+	// pod naming another conversation's task never holds that conversation's
+	// lock; and again under it, on the record the mint is decided on.
+	if pre, err := g.reg.Get(ctx, key); err == nil && pre != nil && sessionTurnCredentialPod(pre, pod) != pod {
+		return refusedAsk(askNotThisPods)
 	}
 	l := g.lockSession(key)
 	l.Lock()
@@ -204,11 +223,11 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 		return e
 	}); err != nil || rec == nil {
 		g.log.Warn("session credential ask refused: the conversation could not be read", "taskId", ask.Task, "err", err)
-		return refusedAsk("the conversation could not be read")
+		return refusedAskForNow("the conversation could not be read")
 	}
 	if sessionTurnCredentialPod(rec, pod) != pod {
 		g.log.Warn("session credential ask refused: the pod does not run the task's conversation", "taskId", ask.Task, "pod", pod)
-		return refusedAsk("the pod does not run the task's conversation")
+		return refusedAsk(askNotThisPods)
 	}
 	i := -1
 	for j := range rec.Tasks {
@@ -219,12 +238,15 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 	}
 	switch {
 	case i < 0:
-		return refusedAsk("no conversation holds the task")
-	case rec.ActiveTask == nil || rec.ActiveTask.TaskID != ask.Task || rec.Tasks[i].TerminalObserved || rec.Tasks[i].Canceled:
+		return refusedAsk(askNotThisPods)
+	case rec.ActiveTask == nil || rec.ActiveTask.TaskID != ask.Task || rec.ActiveTask.Detached ||
+		rec.Tasks[i].TerminalObserved || rec.Tasks[i].Canceled:
 		// The worker asks before its turn runs, so a turn it may ask for is
 		// the conversation's active task: anything else has ended, or is
 		// not running here. Read under the lock the relay ends a turn under,
-		// not from the task index, which can resolve before the end.
+		// not from the task index, which can resolve before the end. A
+		// stopped turn can be detached without its Canceled mark (stoptree),
+		// so Detached counts as ended too, as the recovery paths read it.
 		return refusedAsk("the turn has ended")
 	case rec.Tasks[i].SessionCredential != nil:
 		return refusedAsk("the turn's credential was already minted")
@@ -242,7 +264,9 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 	}
 	part, cred, ok := g.sessionTurnCredentialFor(ctx, rec, *rec.Tasks[i].Requester, ask.Task, pod, time.Now(), start)
 	if !ok {
-		return refusedAsk("the credential could not be minted")
+		// Most often the pod is not Running in the API yet: the turn stays
+		// due, and the worker's next ask finds it running.
+		return refusedAskForNow("the credential could not be minted")
 	}
 	c, found, err := lib.SessionTurnCredentialOf([]lib.Part{part})
 	if err != nil || !found {
@@ -257,7 +281,7 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 			// refusal from here could reach the pod first.
 			return lib.SessionTurnCredentialAnswer{}
 		}
-		return refusedAsk("the credential could not be recorded")
+		return refusedAskForNow("the credential could not be recorded")
 	}
 	g.log.Info("session turn credential minted on the pod's ask", "taskId", ask.Task, "pod", pod, "expires", cred.Expires)
 	return lib.SessionTurnCredentialAnswer{Token: c.Token}

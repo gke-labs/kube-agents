@@ -75,34 +75,52 @@ func (f natsTurnCredentialFetcher) Fetch(ctx context.Context, task string) (stri
 	defer func() { _ = sub.Unsubscribe() }()
 	ctx, cancel := context.WithTimeout(ctx, window)
 	defer cancel()
+	var last error // the last retryable refusal, reported if the window ends on it
 	for {
-		if err := f.nc.PublishRequest(lib.SessionTurnCredentialAskSubject(f.pod), reply, data); err != nil {
-			return "", fmt.Errorf("sending the ask: %w", err)
-		}
 		wait := attempt
 		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < wait {
 			wait = time.Until(dl)
 		}
 		if wait <= 0 {
+			if last != nil {
+				return "", last
+			}
 			return "", context.DeadlineExceeded
+		}
+		if err := f.nc.PublishRequest(lib.SessionTurnCredentialAskSubject(f.pod), reply, data); err != nil {
+			return "", fmt.Errorf("sending the ask: %w", err)
 		}
 		actx, acancel := context.WithTimeout(ctx, wait)
 		m, err := sub.NextMsgWithContext(actx)
-		acancel()
 		switch {
 		case err == nil:
 			ans, perr := lib.ParseSessionTurnCredentialAnswer(m.Data)
 			if perr != nil {
+				acancel()
 				return "", perr
 			}
-			if ans.Token == "" {
-				return "", fmt.Errorf("%w: %s", errTurnCredentialRefused, ans.Refused)
+			if ans.Token != "" {
+				acancel()
+				return ans.Token, nil
 			}
-			return ans.Token, nil
+			last = fmt.Errorf("%w: %s", errTurnCredentialRefused, ans.Refused)
+			if !ans.Retry {
+				acancel()
+				return "", last
+			}
+			// A refusal that left the turn due (the pod not running in
+			// the API yet, say): wait out this attempt and ask again.
+			<-actx.Done()
 		case ctx.Err() != nil:
+			acancel()
+			if last != nil {
+				return "", last
+			}
 			return "", ctx.Err()
 		}
-		// No answer within the attempt: ask again until the window ends.
+		acancel()
+		// No answer, or one to retry, within the attempt: ask again until
+		// the window ends.
 	}
 }
 

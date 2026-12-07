@@ -108,7 +108,7 @@ func TestAnAskRoundTripsAndRefusesAnOddTask(t *testing.T) {
 }
 
 func TestAnAnswerIsATokenOrARefusalNeverBoth(t *testing.T) {
-	for _, good := range []SessionTurnCredentialAnswer{{Token: testCredentialToken}, {Refused: "no pod"}} {
+	for _, good := range []SessionTurnCredentialAnswer{{Token: testCredentialToken}, {Refused: "no pod"}, {Refused: "not running yet", Retry: true}} {
 		data, err := MarshalSessionTurnCredentialAnswer(good)
 		if err != nil {
 			t.Fatalf("%+v: %v", good, err)
@@ -124,6 +124,8 @@ func TestAnAnswerIsATokenOrARefusalNeverBoth(t *testing.T) {
 		"not a jwt":   `{"token":"not-a-jwt"}`,
 		"unknown":     `{"token":"aaa.bbb.ccc","x":1}`,
 		"trailing":    `{"refused":"x"}{}`,
+		"retry alone": `{"retry":true}`,
+		"retry token": `{"token":"aaa.bbb.ccc","retry":true}`,
 		"long reason": `{"refused":"` + strings.Repeat("r", SessionTurnCredentialRefusedMaxBytes+1) + `"}`,
 	} {
 		if _, err := ParseSessionTurnCredentialAnswer([]byte(bad)); err == nil {

@@ -24,7 +24,8 @@ const turnCredentialMode fs.FileMode = 0o400
 // whose part is refused, runs with no file. A turn whose submission carries a
 // sessionTurnCredential part gets its token written there, mode 0400, and
 // the path named in its harness's environment as
-// CREDENTIAL_PROXY_SESSION_TOKEN_FILE. A turn without it gets no such variable:
+// CREDENTIAL_PROXY_SESSION_TOKEN_FILE. A turn with neither the part nor a
+// fetched credential (below) gets no such variable:
 // the pod's own value is withheld, so the turn's harness environment is what
 // it was before the file existed. The name is its own, not the profile task
 // token's CREDENTIAL_PROXY_TASK_TOKEN_FILE, which the broker client takes to
