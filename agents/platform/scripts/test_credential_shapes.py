@@ -398,6 +398,27 @@ class CredentialShapesTest(unittest.TestCase):
 # wraps a long line. Not a real token.
 WRAPPED_HEAD = "xoxb-SYNTHETIC-WRAPPED-"
 WRAPPED_REST = "00-NOT-A-TOKEN"
+# Synthetic values, each wrapped before its shape's minimum length.
+SHORT_WRAPPED_TOKENS = (
+    ("AIzaSyNOTAKEY0123456789-", "abcdefghijklmnop"),
+    ("ya29.SYNTHETIC-", "NOTATOKEN0123456789"),
+    ("github_pat_SYNTHETIC_", "NOTATOKEN0123456789"),
+    ("xoxb-SYN-", "NOTATOKEN0"),
+    ("eyJhbGciOiJIUzI1.eyJzdWIiOiIx.SflKxw-", "NOTATOKEN0"),
+    ("sk-proj-SYNTHETICxNOTxA-", "KEYxABCDEFGHIJKLMNOP"),
+    ("sk-ant-SYNTHETIC_", "NOTxAxKEYxABCDEFGHIJKLMNOP"),
+)
+# Wrapped tokens glued by a joiner to an earlier prefix that starts a head
+# and fails its own shape, and what's left of each.
+GLUED_WRAPPED_TOKENS = (
+    ("eyJAAAA.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxw-", "RJSMeKKF2Q", "eyJAAAA."),
+    ("AIza-xoxb-SYN-", "NOTATOKEN0", "AIza-"),
+    # A prefix whose own alphabet stops inside the token (no `.` after AIza,
+    # sk- or xox).
+    ("AIza-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxw-", "RJSMeKKF2Q", "AIza-"),
+    ("sk-proj-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxw-", "RJSMeKKF2Q", "sk-proj-"),
+    ("xoxb-ya29.SYN-", "NOTATOKEN0123456789", "xoxb-"),
+)
 
 
 class WrappedTokenTest(unittest.TestCase):
@@ -460,18 +481,27 @@ class WrappedTokenTest(unittest.TestCase):
         self.assertEqual((f"{cs.REDACTED}\n{cs.REDACTED}\n", 2), cs.redact_tool_output_counted(text))
 
     def test_every_shape_whose_alphabet_holds_a_joiner_takes_part(self) -> None:
-        # Synthetic values, each wrapped before its shape's minimum length.
-        for head, rest in (
-            ("AIzaSyNOTAKEY0123456789-", "abcdefghijklmnop"),
-            ("ya29.SYNTHETIC-", "NOTATOKEN0123456789"),
-            ("github_pat_SYNTHETIC_", "NOTATOKEN0123456789"),
-            ("xoxb-SYN-", "NOTATOKEN0"),
-            ("eyJhbGciOiJIUzI1.eyJzdWIiOiIx.SflKxw-", "NOTATOKEN0"),
-            ("sk-proj-SYNTHETICxNOTxA-", "KEYxABCDEFGHIJKLMNOP"),
-            ("sk-ant-SYNTHETIC_", "NOTxAxKEYxABCDEFGHIJKLMNOP"),
-        ):
+        for head, rest in SHORT_WRAPPED_TOKENS:
             with self.subTest(head=head):
                 self.assertEqual((f"v: {cs.REDACTED}\n", 1), cs.redact_tool_output_counted(f"v: {head}\n{rest}\n"))
+
+    def test_a_token_glued_after_a_prefix_that_fails_its_shape_goes(self) -> None:
+        # The prefix starts the head and fails; the token inside the head is
+        # still read as wrapped, from where it starts.
+        for head, rest, kept in GLUED_WRAPPED_TOKENS:
+            with self.subTest(head=head):
+                self.assertEqual(
+                    (f"v: {kept}{cs.REDACTED}\n", 1), cs.redact_tool_output_counted(f"v: {head}\n{rest}\n")
+                )
+
+    def test_a_whole_token_before_a_glued_wrapped_one_goes_too(self) -> None:
+        # Another shape after the whole key, and the same shape again: the
+        # search goes on past a match that ends before the break.
+        key = "AIza" + "SyNOTAKEY" * 3 + "01234567"
+        for glued, rest in (("xoxb-SYN-", "NOTATOKEN0"), ("AIzaSyNOTAKEY0123456789-", "abcdefghijklmnop")):
+            with self.subTest(glued=glued):
+                out, count = cs.redact_tool_output_counted(f"v: {key}-{glued}\n{rest}\n")
+                self.assertEqual((f"v: {cs.REDACTED}-{cs.REDACTED}\n", 2), (out, count))
 
     def test_a_token_whole_on_its_line_keeps_the_next_line(self) -> None:
         key = "AIza" + "SyNOTAKEY" * 3 + "0123456-"
@@ -493,7 +523,14 @@ class WrappedTokenTest(unittest.TestCase):
         # Heads with no line break after them, one after another: a pattern
         # that required the break after the head backtracked through the rest
         # of the text from each one (several seconds at a tenth of this size).
-        for text in ("xoxb-" * 800_000, "xoxb-AAAAAAAAAAAA-\nB " * 200_000):
+        # And heads glued into one run that wraps at its end: every start in
+        # the run is searched, from where the last match ended.
+        for text in (
+            "xoxb-" * 800_000,
+            "xoxb-AAAAAAAAAAAA-\nB " * 200_000,
+            "eyJA." * 800_000 + "-\nNOTATOKEN0\n",
+            "AIza-" * 800_000 + "\nNOTATOKEN0\n",
+        ):
             with self.subTest(text=text[:24]):
                 started = time.monotonic()
                 cs.redact_wrapped_tokens(text)
@@ -517,6 +554,43 @@ class WrappedTokenTest(unittest.TestCase):
                 out, _ = credential_proxy.redact_tool_output(text[:cut], cut_at=cut)
                 self.assertNotIn("SYNTHETIC", out)
                 self.assertNotIn(text[start:cut], out.replace(cs.REDACTED, ""))
+
+    def test_a_cut_inside_a_short_heads_rest_leaves_no_fragment(self) -> None:
+        # Each head is short of its shape's minimum on its own line, so only
+        # the line after it makes it a token; a cut anywhere from the line
+        # break to the end of that line takes the head and what was kept.
+        import credential_proxy
+
+        for head, rest in SHORT_WRAPPED_TOKENS:
+            text = f"v: {head}\n{rest}"
+            brk = text.index("\n")
+            for cut in range(brk, len(text) + 1):
+                with self.subTest(head=head, cut=cut):
+                    out, _ = credential_proxy.redact_tool_output(text[:cut] + "\n[cut]", cut_at=cut)
+                    self.assertEqual(f"v: {cs.REDACTED}\n[cut]", out)
+
+    def test_a_cut_wrapped_head_needs_the_cut_body_minimum(self) -> None:
+        # As for a single-line cut: a lead with fewer than CUT_BODY_MIN_CHARS
+        # characters after it, here across the break, is not enough of a token.
+        # And a bare `\r` is no line break, as for the uncut pass.
+        for text in ("v: xoxb-\nab", "v: ya29.a\nb", "v: ya29.SYN-\rNOT"):
+            with self.subTest(text=text):
+                self.assertEqual((text, 0), cs.redact_cut_tail(text))
+        for text in ("v: xoxb-\nabcd", "v: xoxb-SYN-\r", "v: xoxb-SYN-\r\n  NOT"):
+            with self.subTest(text=text):
+                self.assertEqual((f"v: {cs.REDACTED}", 1), cs.redact_cut_tail(text))
+
+    def test_a_cut_wrapped_tail_goes_from_the_earliest_lead(self) -> None:
+        # Failing closed: a glued prefix the uncut pass keeps goes with a cut
+        # token, from the earliest lead whose alphabet runs to the break.
+        self.assertEqual((f"v: {cs.REDACTED}", 1), cs.redact_cut_tail("v: AIza-xoxb-SYN-\nNOT"))
+
+    def test_a_cut_wrapped_tail_is_read_in_linear_time(self) -> None:
+        for text in ("eyJ" * 1_000_000 + "-\nAB", "xoxb-" * 600_000 + "\nAB", "a" * 3_000_000 + "-\nAB"):
+            with self.subTest(text=text[:16]):
+                started = time.monotonic()
+                cs.redact_cut_tail(text)
+                self.assertLess(time.monotonic() - started, 4.0)
 
 
 def finishes_within(seconds, call, *args):

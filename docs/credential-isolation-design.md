@@ -1044,13 +1044,17 @@ Consequences:
   token, a fine-grained GitHub token, a prefixed provider key, a Slack token
   or a JWT whose first part ends in `-`, `_` or `.`, when the next line holds
   only the rest, up to its end or closing brackets that a `:` or `=` doesn't
-  follow, and the two parts joined are the token's shape. The output cap is applied while the command runs,
+  follow, and the two parts joined are the token's shape, from where the
+  token starts (a prefix glued to it by a joiner stays). The output cap is applied while the command runs,
   so the bytes past a cut are never held; the redaction is carried across the
   cut instead: the characters just before it also get the shapes' leading
   literals matched, with their leading boundary and at least four characters
   of a body (`redact_cut_tail`), so a token the cap left shorter than its
   shape's minimum length is replaced too, and a word ending in `ghs_` or
-  `ASIA` is not. A command killed mid-write, for a timeout or a stop (the
+  `ASIA` is not. A cut inside a wrapped token's next line takes the head, the
+  break and what was kept, from the earliest lead whose alphabet runs to
+  the break (a glued prefix goes with it, failing closed), with the same
+  four characters after the lead counted across the break. A command killed mid-write, for a timeout or a stop (the
   drain, a caller's ceiling), is cut the same way, on both streams. On stderr
   the cut is where the output ended, before any `[credential-proxy]` line the
   broker appends. The exit code,

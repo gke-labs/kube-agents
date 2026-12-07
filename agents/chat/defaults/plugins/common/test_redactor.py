@@ -686,6 +686,28 @@ class TestWrappedToken(unittest.TestCase):
             with self.subTest(head=head):
                 self.assertEqual(f"v {self.MARK}\n", AuditRedactor.redact_text(f"v {head}\n{rest}\n"))
 
+    def test_a_token_glued_after_a_prefix_that_fails_its_shape_goes(self):
+        # The prefix starts the head and fails; the token inside the head is
+        # still read as wrapped, from where it starts.
+        for head, rest, kept in (
+            ("eyJAAAA.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxw-", "RJSMeKKF2Q", "eyJAAAA."),
+            ("AIza-xoxb-SYN-", "NOTATOKEN0", "AIza-"),
+            ("keyJson.xoxb-SYN-", "NOTATOKEN0", "keyJson."),
+            ("AIza-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxw-", "RJSMeKKF2Q", "AIza-"),
+            ("sk-proj-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxw-", "RJSMeKKF2Q", "sk-proj-"),
+            ("xoxb-ya29.SYN-", "NOTATOKEN0123456789", "xoxb-"),
+        ):
+            with self.subTest(head=head):
+                self.assertEqual(f"v {kept}{self.MARK}\n", AuditRedactor.redact_text(f"v {head}\n{rest}\n"))
+
+    def test_a_whole_token_before_a_glued_wrapped_one_goes_too(self):
+        key = "AIza" + "SyNOTAKEY" * 3 + "01234567"
+        for glued, rest in (("xoxb-SYN-", "NOTATOKEN0"), ("AIzaSyNOTAKEY0123456789-", "abcdefghijklmnop")):
+            with self.subTest(glued=glued):
+                self.assertEqual(
+                    f"v {self.MARK}-{self.MARK}\n", AuditRedactor.redact_text(f"v {key}-{glued}\n{rest}\n")
+                )
+
     def test_a_token_whole_on_its_line_keeps_the_next_line(self):
         key = "AIza" + "SyNOTAKEY" * 3 + "0123456-"
         self.assertEqual(35, len(key) - len("AIza"))
@@ -703,7 +725,13 @@ class TestWrappedToken(unittest.TestCase):
         # Heads with no line break after them: a pattern that required the
         # break after the head backtracked through the rest of the text from
         # each one.
-        for text in ("sk-proj-AAAA " * 400_000, "xoxb-AAAAAAAAAAAA-\nB " * 200_000):
+        # And heads glued into one run that wraps at its end.
+        for text in (
+            "sk-proj-AAAA " * 400_000,
+            "xoxb-AAAAAAAAAAAA-\nB " * 200_000,
+            "eyJA." * 800_000 + "-\nNOTATOKEN0\n",
+            "AIza-" * 800_000 + "\nNOTATOKEN0\n",
+        ):
             with self.subTest(text=text[:24]):
                 started = time.monotonic()
                 AuditRedactor._redact_wrapped_tokens(text)
