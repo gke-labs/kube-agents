@@ -192,6 +192,48 @@ class SkillUsageReportTest(unittest.TestCase):
         report = sur.read(sur.record_files([self.root]))
         self.assertEqual(report.cases, {"case-z", "run_1"})
 
+    def test_a_record_copied_under_both_names_counts_once(self):
+        records = [_record("case-a", _view("fleet-audit"))]
+        self._write("artifacts/run_1/results.json", records)
+        self._write("artifacts/results_case-a_rep1.json", records)
+        summary = self._summary()
+        self.assertEqual((summary["files"], summary["duplicate_files"], summary["runs"]), (1, 1, 1))
+        self.assertEqual(summary["loaded"][0]["calls"], 1)
+
+    def test_identical_lane_copies_are_two_runs(self):
+        stand_in = [{"status": "not_run", "trajectory": []}]
+        self._write("b1/results_case-a_rep1.json", stand_in)
+        self._write("b2/results_case-a_rep1.json", stand_in)
+        summary = self._summary()
+        self.assertEqual((summary["runs"], summary["duplicate_files"]), (2, 0))
+
+    def test_clipped_wrapper_counts_its_recorded_skill_view_as_unreadable(self):
+        clipped = {
+            "name": "tool_call",
+            "args": {"raw": '{"calls": [{"name": "skill_view", "arguments": {"name": "fleet ...[clipped 3000 chars]'},
+            "wrapped": ["skill_view", "terminal"],
+            "agent": "platform",
+        }
+        self._write("r/results.json", [_record("case-a", clipped)])
+        summary = self._summary()
+        self.assertEqual((summary["skill_view_calls"], summary["unreadable_calls"]), (1, 1))
+
+    def test_single_object_calls_is_a_one_call_batch(self):
+        wrapper = {
+            "name": "tool_call",
+            "args": {"name": "skill_view", "calls": {"name": "skill_view", "arguments": {"name": "fleet-audit"}}},
+            "agent": "platform",
+        }
+        self._write("r/results.json", [_record("case-a", wrapper)])
+        summary = self._summary()
+        self.assertEqual(summary["skill_view_calls"], 1)
+        self.assertEqual([r["skill"] for r in summary["loaded"]], ["fleet-audit"])
+
+    def test_wrapped_skills_list_counts(self):
+        wrapper = {"name": "tool_call", "args": {"name": "skills_list", "arguments": {}}, "agent": "platform"}
+        self._write("r/results.json", [_record("case-a", wrapper)])
+        self.assertEqual(self._summary()["skills_list_runs"], 1)
+
     def test_bad_files_are_skipped_and_files_read_once(self):
         (self.root / "bad").mkdir()
         (self.root / "bad" / "results.json").write_text("{not json", encoding="utf-8")

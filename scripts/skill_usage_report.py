@@ -17,7 +17,10 @@ as never loaded. A call made through Hermes' ``tool_call`` wrapper counts as the
 
 Each DIR is searched for ``results.json`` (a local ``devops-bench`` run
 directory) and ``results_<case>_rep<N>.json`` (the copies the eval lanes upload
-beside their logs, ``hack/ci-eval-pr.sh``). The nightly lanes keep theirs under
+beside their logs, ``hack/ci-eval-pr.sh``). A ``results.json`` with the same
+content as a lane copy is skipped, so a lane's whole ``artifacts/``, which holds
+each record under both names, counts each run once. Two lane copies are never
+merged: the stand-in records for repetitions that did not run can be identical. The nightly lanes keep theirs under
 ``gs://kube-agents-evals-nightly-logs/logs/<job>/<build>/artifacts/``; copy a
 window of builds first::
 
@@ -41,6 +44,7 @@ or core-agent (``load_skill``) is not counted.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -68,6 +72,9 @@ WRAPPER_TOOL = "tool_call"
 WRAPPED_NAME_ARG = "name"
 WRAPPED_ARGS_ARG = "arguments"
 WRAPPED_CALLS_ARG = "calls"
+# The tool names the pod read from a wrapper before it clipped the arguments
+# (``bench/kube_agents_bench/worker_trajectory.py``, ``WRAPPED_NAMES_KEY``).
+WRAPPED_NAMES_KEY = "wrapped"
 # The trajectory entry's and the record's fields this reads.
 ENTRY_NAME = "name"
 ENTRY_ARGS = "args"
@@ -111,6 +118,7 @@ class SkillCount:
 class Report:
     files: int = 0
     skipped_files: int = 0
+    duplicate_files: int = 0
     runs: int = 0
     # Runs whose trajectory holds no call, and runs with no worker-tagged call:
     # neither can show a worker's skill load, so a skill missing from them is
@@ -158,22 +166,32 @@ def call_args(entry: dict) -> dict | None:
     return args if isinstance(args, dict) else None
 
 
-def skill_view_args(entry: dict) -> list[dict | None]:
-    """The arguments of each ``skill_view`` the entry made: one for a direct
-    call, one per wrapped ``skill_view`` for a ``tool_call``, none otherwise.
-    An entry is None where the arguments cannot be read."""
+def invoked(entry: dict) -> list[tuple[str, dict | None]]:
+    """Each call the entry made, as (tool name, arguments or None when unreadable).
+
+    A direct call is itself. A ``tool_call`` wrapper is the calls it wraps:
+    its ``calls`` batch (a list, or one object) or else its own ``name`` and
+    ``arguments``, as Hermes runs them. A wrapper whose arguments the pod
+    clipped past parsing is the names it recorded under ``wrapped``, each with
+    unreadable arguments; that list holds each name once, so a clipped batch
+    with two calls to one tool counts as one.
+    """
     name = entry.get(ENTRY_NAME)
-    if name == SKILL_VIEW_TOOL:
-        return [call_args(entry)]
     if name != WRAPPER_TOOL:
-        return []
-    args = call_args(entry) or {}
+        return [(name, call_args(entry))] if isinstance(name, str) else []
+    args = call_args(entry)
+    if args is None:
+        recorded = entry.get(WRAPPED_NAMES_KEY)
+        return [(str(tool), None) for tool in recorded if tool] if isinstance(recorded, list) else []
     calls = args.get(WRAPPED_CALLS_ARG)
-    wrapped = calls if isinstance(calls, list) else [args]
+    if calls is None:
+        batch = [args]
+    else:
+        batch = [calls] if isinstance(calls, dict) else calls if isinstance(calls, list) else []
     return [
-        call.get(WRAPPED_ARGS_ARG) if isinstance(call.get(WRAPPED_ARGS_ARG), dict) else None
-        for call in wrapped
-        if isinstance(call, dict) and call.get(WRAPPED_NAME_ARG) == SKILL_VIEW_TOOL
+        (call.get(WRAPPED_NAME_ARG), call.get(WRAPPED_ARGS_ARG) if isinstance(call.get(WRAPPED_ARGS_ARG), dict) else None)
+        for call in batch
+        if isinstance(call, dict) and isinstance(call.get(WRAPPED_NAME_ARG), str)
     ]
 
 
@@ -189,11 +207,23 @@ def case_of(record: dict, path: Path) -> str:
 
 def read(paths: list[Path]) -> Report:
     report = Report()
-    for path in paths:
+    lane_copies: set[str] = set()
+    for path in sorted(paths, key=lambda path: path.name == RESULTS_FILE):
         try:
-            records = json.loads(path.read_text(encoding="utf-8"))
+            text = path.read_bytes()
+            records = json.loads(text)
         except (OSError, ValueError):
             report.skipped_files += 1
+            continue
+        # A lane's artifacts hold each repetition's record twice: the run
+        # directory's results.json and its results_<case>_rep<N>.json copy
+        # (hack/ci-eval-pr.sh, hack/ci-env.sh collect_bench_results). Lane
+        # copies sort first, and a results.json matching one is skipped.
+        digest = hashlib.sha256(text).hexdigest()
+        if path.name != RESULTS_FILE:
+            lane_copies.add(digest)
+        elif digest in lane_copies:
+            report.duplicate_files += 1
             continue
         if not isinstance(records, list):
             report.skipped_files += 1
@@ -211,9 +241,9 @@ def read(paths: list[Path]) -> Report:
             report.empty_runs += not entries
             report.runs_without_worker_calls += not any(entry.get(ENTRY_AGENT) for entry in entries)
             for entry in entries:
-                if entry.get(ENTRY_NAME) == SKILLS_LIST_TOOL:
-                    listed = True
-                for args in skill_view_args(entry):
+                calls = invoked(entry)
+                listed = listed or any(tool == SKILLS_LIST_TOOL for tool, _ in calls)
+                for args in (args for tool, args in calls if tool == SKILL_VIEW_TOOL):
                     report.skill_view_calls += 1
                     skill = args.get(SKILL_NAME_ARG) if args else None
                     if not isinstance(skill, str) or SKILL_NAME_RE.fullmatch(skill) is None:
@@ -256,6 +286,7 @@ def summarize(report: Report, catalogue: dict[str, set[str]]) -> dict:
     return {
         "files": report.files,
         "skipped_files": report.skipped_files,
+        "duplicate_files": report.duplicate_files,
         "runs": report.runs,
         "cases": len(report.cases),
         "empty_runs": report.empty_runs,
@@ -273,7 +304,7 @@ def summarize(report: Report, catalogue: dict[str, set[str]]) -> dict:
 def render(summary: dict) -> str:
     lines = [
         f"{summary['runs']} runs of {summary['cases']} cases in {summary['files']} files"
-        f" ({summary['skipped_files']} unreadable files skipped)",
+        f" ({summary['skipped_files']} unreadable and {summary['duplicate_files']} duplicate files skipped)",
         f"runs with no recorded call: {summary['empty_runs']};"
         f" runs with no worker call: {summary['runs_without_worker_calls']}",
         f"skill_view calls: {summary['skill_view_calls']}"
