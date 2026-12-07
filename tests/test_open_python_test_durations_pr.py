@@ -5,7 +5,8 @@ needs no Makefile. The `make` stub prints a comparison written by the real
 scripts/python_test_shards.py, so the lines the script reads here have the form the target prints.
 
 The second half holds .github/workflows/python-test-durations-refresh.yml to what the script and
-the two make targets need from it: which job holds which token, and what passes between the jobs.
+the two make targets need from it: which job holds which token, what passes between the jobs and
+where it lands, and what a failed re-record leaves behind.
 
     python3 -m unittest tests.test_open_python_test_durations_pr
 """
@@ -31,9 +32,19 @@ from check_pr_template import sections as template_sections  # noqa: E402
 
 SCRIPT = "scripts/open_python_test_durations_pr.sh"
 DURATIONS = "scripts/python_test_durations.tsv"
+ARTIFACT_FILE = "python_test_durations.tsv"
 BRANCH = "python-test-durations/refresh"
 TITLE = "ci(python-tests): re-record the shard durations file"
-ISOLATED_ENV_VARS = ("GIT_USER_NAME", "GIT_USER_EMAIL", "STUB_OPEN_PR", "STUB_REPORT", "WORKFLOW_RUN_URL")
+OWNER = "gke-labs"
+ISOLATED_ENV_VARS = (
+    "GIT_USER_NAME",
+    "GIT_USER_EMAIL",
+    "STUB_OPEN_PRS",
+    "STUB_REPORT",
+    "STUB_LIST_STATUS",
+    "WORKFLOW_RUN_URL",
+    "GH_TOKEN",
+)
 TEMPLATE = ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
 WORKFLOW = ROOT / ".github" / "workflows" / "python-test-durations-refresh.yml"
 RELABEL_WORKFLOW = ROOT / ".github" / "workflows" / "release-publish.yml"
@@ -51,21 +62,36 @@ BODY_FLAG = " --body "
 STUBBED_CALL_PREFIXES = ("gh ", "make ")
 NOT_LIVE_TESTED_PREFIX = "Not live-tested: "
 LIVE_VALIDATION_HEADING = "### Live validation"
-# `make` prints $STUB_REPORT, the comparison; `gh pr list` prints $STUB_OPEN_PR.
+# `make` prints $STUB_REPORT, the comparison. `gh pr list` prints $STUB_OPEN_PRS, the open pull
+# requests as the script's --jq writes them, and exits $STUB_LIST_STATUS.
 STUB = """#!/bin/sh
 echo "$(basename "$0") $*" >> "{log}"
 if [ "$(basename "$0")" = make ]; then
   echo "make GH_TOKEN=${{GH_TOKEN:-unset}}" >> "{log}"
   printf '%s\\n' "$STUB_REPORT"
 fi
-if [ "$(basename "$0")" = gh ] && [ "$1 $2" = "pr list" ]; then printf '%s' "${{STUB_OPEN_PR:-}}"; fi
+if [ "$(basename "$0")" = gh ] && [ "$1 $2" = "pr list" ]; then
+  printf '%s' "${{STUB_OPEN_PRS:-}}"
+  exit "${{STUB_LIST_STATUS:-0}}"
+fi
 exit 0
 """
-CHECKED_IN = shards.DURATIONS_HEADER + "100\ttests/test_a.py\n90\ttests/test_b.py\n"
+ENTRIES = "100\ttests/test_a.py\n90\ttests/test_b.py\n"
+CHECKED_IN = shards.DURATIONS_HEADER + ENTRIES
 RE_RECORDED = CHECKED_IN + "100\ttests/test_c.py\n90\ttests/test_d.py\n"
 REPORT_PAST_MARGIN = shards.compare_report([101.0, 283.0], [192.0, 192.0], True)
 REPORT_WITHIN_MARGIN = shards.compare_report([195.0, 189.0], [192.0, 192.0], False)
 BOT = ["kube-agents-release-bot[bot]", "324943056+kube-agents-release-bot[bot]@users.noreply.github.com"]
+# The re-record step of the workflow, run here with a stub `make`.
+RECORD_STEP = "Re-record the durations file from main's shard logs"
+FAILING_MAKE = """#!/bin/sh
+echo "run 1: read 5 shard logs"
+echo "python_test_durations_refresh.py: 1 of the 5 runs asked for have one green job" >&2
+exit 1
+"""
+PASSING_MAKE = """#!/bin/sh
+echo "Wrote the file"
+"""
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -90,6 +116,8 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
         git(self.work, "add", ".")
         git(self.work, "commit", "-q", "-m", "start")
         git(self.work, "remote", "add", "origin", str(self.origin))
+        self.artifact = base / "artifact"
+        self.artifact.mkdir()
         self.bin = base / "bin"
         self.bin.mkdir()
         self.log = base / "calls.log"
@@ -99,21 +127,29 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
             stub.write_text(STUB.format(log=self.log), encoding="utf-8")
             stub.chmod(0o755)
 
-    def run_script(self, report: str = REPORT_PAST_MARGIN, **env: str) -> subprocess.CompletedProcess:
+    def run_script(self, report: str = REPORT_PAST_MARGIN, args=None, **env: str) -> subprocess.CompletedProcess:
         clean = {
             k: v
             for k, v in os.environ.items()
             if not k.startswith(("GITHUB_", "GIT_AUTHOR_", "GIT_COMMITTER_")) and k not in ISOLATED_ENV_VARS
         }
-        clean.pop("GH_TOKEN", None)
-        clean.update(PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}", STUB_REPORT=report, **env)
-        return subprocess.run(["bash", SCRIPT], cwd=self.work, capture_output=True, text=True, env=clean)
+        clean.update(
+            PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+            STUB_REPORT=report,
+            GITHUB_REPOSITORY_OWNER=OWNER,
+        )
+        clean.update(env)
+        argv = [str(self.artifact)] if args is None else list(args)
+        return subprocess.run(["bash", SCRIPT, *argv], cwd=self.work, capture_output=True, text=True, env=clean)
 
     def re_record(self, text: str = RE_RECORDED) -> None:
-        (self.work / DURATIONS).write_text(text)
+        (self.artifact / ARTIFACT_FILE).write_text(text)
 
     def calls(self) -> list[str]:
         return self.log.read_text(encoding="utf-8").splitlines()
+
+    def gh_calls(self, prefix: str = "gh ") -> list[str]:
+        return [call for call in self.calls() if call.startswith(prefix)]
 
     def origin_has_branch(self) -> bool:
         done = subprocess.run(
@@ -135,7 +171,16 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
 
     def assert_nothing_pushed_or_opened(self) -> None:
         self.assertFalse(self.origin_has_branch())
-        self.assertFalse([call for call in self.calls() if call.startswith("gh ")], self.calls())
+        self.assertFalse(self.gh_calls(), self.calls())
+
+    def assert_refused_before_anything_ran(self, result: subprocess.CompletedProcess, message: str) -> None:
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(message, result.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(self.origin_has_branch())
+        self.assertEqual((self.work / DURATIONS).read_text(), CHECKED_IN)
+
+    # --- the path to a pull request ---
 
     def test_a_refresh_past_the_margin_is_pushed_and_a_pull_request_opened(self):
         self.re_record()
@@ -145,7 +190,7 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
         self.assertEqual(self.origin_git("show", "--format=", "--name-only", BRANCH).split(), [DURATIONS])
         self.assertEqual(self.origin_git("log", "-1", "--format=%an%n%ae%n%cn%n%ce", BRANCH).splitlines(), BOT * 2)
         self.assertEqual(self.origin_git("log", "-1", "--format=%s", BRANCH).strip(), TITLE)
-        create = [call for call in self.calls() if call.startswith("gh pr create")]
+        create = self.gh_calls("gh pr create")
         self.assertEqual(len(create), 1, self.calls())
         self.assertIn("--base main", create[0])
         self.assertIn(f"--head {BRANCH}", create[0])
@@ -163,11 +208,14 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
         self.assert_nothing_pushed_or_opened()
 
     def test_an_unchanged_file_asks_nothing_and_opens_nothing(self):
+        self.re_record(CHECKED_IN)
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("nothing to open", result.stdout)
         self.assertEqual(self.calls(), [])
         self.assertFalse(self.origin_has_branch())
+
+    # --- what the script takes from the artifact ---
 
     def test_a_line_the_recorder_does_not_write_is_refused(self):
         for line in (
@@ -178,15 +226,66 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
             "12\t$(id).py\n",
             "\n",
             "[skip ci]\n",
+            "# a comment below the header\n",
         ):
             with self.subTest(line=line):
-                self.log.write_text("", encoding="utf-8")
                 self.re_record(RE_RECORDED + line)
-                result = self.run_script()
-                self.assertEqual(result.returncode, 1, result.stdout)
-                self.assertIn("a line the recorder does not write", result.stderr)
+                self.assert_refused_before_anything_ran(self.run_script(), "a line the recorder does not write")
+
+    def test_a_file_without_the_recorders_header_is_refused(self):
+        for text in (ENTRIES, "# Another header.\n" + ENTRIES, shards.DURATIONS_HEADER.splitlines(True)[0] + ENTRIES):
+            with self.subTest(text=text):
+                self.re_record(text)
+                self.assert_refused_before_anything_ran(self.run_script(), "does not start with the recorder's header")
+
+    def test_an_empty_file_and_a_file_with_no_entry_are_refused(self):
+        self.re_record("")
+        self.assert_refused_before_anything_ran(self.run_script(), "is empty")
+        self.re_record(shards.DURATIONS_HEADER)
+        self.assert_refused_before_anything_ran(self.run_script(), "holds no entry")
+
+    def test_a_missing_file_is_refused(self):
+        self.assert_refused_before_anything_ran(self.run_script(), "must hold one regular file")
+
+    def test_a_directory_in_the_files_place_is_refused(self):
+        (self.artifact / ARTIFACT_FILE).mkdir()
+        self.assert_refused_before_anything_ran(self.run_script(), "must hold one regular file")
+
+    def test_a_symlink_in_the_files_place_is_refused(self):
+        target = Path(self.tmp.name, "elsewhere.tsv")
+        target.write_text(RE_RECORDED)
+        (self.artifact / ARTIFACT_FILE).symlink_to(target)
+        self.assert_refused_before_anything_ran(self.run_script(), "must hold one regular file")
+
+    def test_anything_beside_the_file_is_refused_and_not_copied(self):
+        for extra in ("open_python_test_durations_pr.sh", "python_test_shards.py", ".hidden", "scripts/x.py"):
+            with self.subTest(extra=extra):
+                self.re_record()
+                path = self.artifact / extra
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("echo replaced\n")
+                self.assert_refused_before_anything_ran(self.run_script(), "must hold one regular file")
+                self.assertEqual((self.work / SCRIPT).read_bytes(), (ROOT / SCRIPT).read_bytes())
+                shutil.rmtree(self.artifact)
+                self.artifact.mkdir()
+
+    def test_an_artifact_directory_that_is_not_one_is_refused(self):
+        self.re_record()
+        link = Path(self.tmp.name, "link")
+        link.symlink_to(self.artifact)
+        for path in (link, self.artifact / ARTIFACT_FILE, Path(self.tmp.name, "absent")):
+            with self.subTest(path=path.name):
+                self.assert_refused_before_anything_ran(self.run_script(args=[str(path)]), "is not a directory")
+
+    def test_no_artifact_directory_is_a_usage_error(self):
+        for args in ([], [""], [str(self.artifact), "extra"]):
+            with self.subTest(args=args):
+                result = self.run_script(args=args)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("usage:", result.stderr)
                 self.assertEqual(self.calls(), [])
-                self.assertFalse(self.origin_has_branch())
+
+    # --- the comparison ---
 
     def test_a_comparison_of_another_form_is_refused(self):
         for report in (
@@ -201,6 +300,16 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
                 result = self.run_script(report)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assert_nothing_pushed_or_opened()
+
+    def test_the_comparison_never_sees_the_token(self):
+        self.re_record()
+        result = self.run_script(GH_TOKEN="a-test-token")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("make GH_TOKEN=unset", self.calls())
+        self.assertNotIn("a-test-token", self.log.read_text(encoding="utf-8"))
+        self.assertNotIn("a-test-token", result.stdout + result.stderr)
+
+    # --- the description ---
 
     def test_the_body_answers_every_section_of_the_pull_request_template(self):
         self.re_record()
@@ -226,6 +335,7 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
         self.assertIn("| slowest shard | 283 s | 192 s |", body)
         text = "\n".join(body)
         self.assertIn("no person and no AI agent did", text)
+        self.assertIn("runs each week and when a person starts it", text)
         self.assertIn(run_url, text)
         self.assertNotIn("refresh=", text)
         self.assertIn(UX_BOX_TICKED, body)
@@ -238,17 +348,54 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
         self.assertIsNone(CLOSING_KEYWORD_RE.search("\n".join(self.body_given_to("gh pr create"))))
         self.assertIsNone(CLOSING_KEYWORD_RE.search(TITLE))
 
+    # --- which open pull request is this repository's ---
+
+    def test_the_listing_asks_for_what_tells_a_forks_pull_request_apart(self):
+        self.re_record()
+        self.assertEqual(self.run_script().returncode, 0)
+        (listed,) = self.gh_calls("gh pr list")
+        self.assertIn(f"--head {BRANCH}", listed)
+        self.assertIn("--state open", listed)
+        self.assertIn("--json number,isCrossRepository,headRepositoryOwner", listed)
+        self.assertIn(r'--jq .[] | "\(.number) \(.isCrossRepository) \(.headRepositoryOwner.login)"', listed)
+
     def test_a_re_run_updates_the_open_pull_request_and_opens_no_other(self):
         self.re_record()
-        result = self.run_script(STUB_OPEN_PR="4242")
+        result = self.run_script(STUB_OPEN_PRS=f"4242 false {OWNER}\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("#4242", result.stdout)
         self.assertTrue(self.origin_has_branch())
-        edit = [call for call in self.calls() if call.startswith("gh pr edit")]
+        edit = self.gh_calls("gh pr edit")
         self.assertEqual(len(edit), 1, self.calls())
         self.assertIn("gh pr edit 4242 ", edit[0])
         self.assertIn("| slowest shard | 283 s | 192 s |", self.body_given_to("gh pr edit"))
-        self.assertFalse([call for call in self.calls() if call.startswith("gh pr create")])
+        self.assertFalse(self.gh_calls("gh pr create"))
+
+    def test_a_forks_pull_request_from_a_branch_of_the_same_name_is_passed_over(self):
+        self.re_record()
+        result = self.run_script(STUB_OPEN_PRS=f"99 true stranger\n4242 false {OWNER}\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (edit,) = self.gh_calls("gh pr edit")
+        self.assertIn("gh pr edit 4242 ", edit)
+        self.assertFalse(self.gh_calls("gh pr create"))
+
+    def test_with_only_a_forks_pull_request_open_it_opens_its_own_and_edits_none(self):
+        for listed in ("99 true stranger\n", f"99 true {OWNER}\n", "99 false stranger\n"):
+            with self.subTest(listed=listed):
+                self.log.write_text("", encoding="utf-8")
+                git(self.work, "switch", "-q", "main")
+                self.re_record()
+                result = self.run_script(STUB_OPEN_PRS=listed)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(self.gh_calls("gh pr edit"), self.calls())
+                self.assertEqual(len(self.gh_calls("gh pr create")), 1)
+
+    def test_a_listing_that_fails_opens_nothing(self):
+        self.re_record()
+        result = self.run_script(STUB_LIST_STATUS="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.gh_calls("gh pr create"))
+        self.assertFalse(self.gh_calls("gh pr edit"))
 
     def test_a_second_refresh_replaces_the_branch(self):
         self.re_record()
@@ -256,17 +403,9 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
         git(self.work, "switch", "-q", "main")
         later = RE_RECORDED + "50\ttests/test_e.py\n"
         self.re_record(later)
-        self.assertEqual(self.run_script(STUB_OPEN_PR="7").returncode, 0)
+        self.assertEqual(self.run_script(STUB_OPEN_PRS=f"7 false {OWNER}\n").returncode, 0)
         self.assertEqual(self.origin_git("show", f"{BRANCH}:{DURATIONS}"), later)
         self.assertEqual(self.origin_git("rev-list", "--count", BRANCH).strip(), "2")
-
-    def test_the_comparison_never_sees_the_token(self):
-        self.re_record()
-        result = self.run_script(GH_TOKEN="a-test-token")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("make GH_TOKEN=unset", self.calls())
-        self.assertNotIn("a-test-token", self.log.read_text(encoding="utf-8"))
-        self.assertNotIn("a-test-token", result.stdout + result.stderr)
 
     def test_commit_identity_ignores_caller_git_env_and_honours_git_user_overrides(self):
         self.re_record()
@@ -299,10 +438,6 @@ class WorkflowTest(unittest.TestCase):
     def token_steps(job: dict) -> list[dict]:
         return [s for s in job["steps"] if "create-github-app-token" in str(s.get("uses", ""))]
 
-    @staticmethod
-    def text(job: dict) -> str:
-        return yaml.safe_dump(job)
-
     def test_it_starts_each_week_and_by_hand_and_on_no_pull_request(self):
         self.assertEqual(set(self.triggers), {"schedule", "workflow_dispatch"})
         (entry,) = self.triggers["schedule"]
@@ -324,11 +459,11 @@ class WorkflowTest(unittest.TestCase):
 
     def test_the_job_that_reads_the_logs_holds_no_app_token(self):
         self.assertEqual(self.token_steps(self.record), [])
-        text = self.text(self.record)
+        text = yaml.safe_dump(self.record)
         self.assertNotIn("secrets.", text)
         self.assertNotIn("RELEASE_BOT", text)
         ran = [s.get("run", "") for s in self.record["steps"]]
-        self.assertIn("make python-test-durations-refresh", ran)
+        self.assertTrue(any("make python-test-durations-refresh" in run for run in ran))
         self.assertTrue(any("make --no-print-directory python-test-durations-compare" in run for run in ran))
 
     def test_the_pull_request_job_mints_the_relabel_jobs_token_and_runs_only_past_the_margin(self):
@@ -347,28 +482,73 @@ class WorkflowTest(unittest.TestCase):
         # Scoped to this repository: the action's default when no owner or repository is named.
         self.assertFalse({"owner", "repositories"} & set(step["with"]))
 
+    def test_a_failed_record_job_does_not_start_the_pull_request_job(self):
+        # With no status function in `if`, GitHub adds success(): a failed `needs` skips the job.
+        for function in ("always()", "failure()", "cancelled()"):
+            with self.subTest(function=function):
+                self.assertNotIn(function, self.open["if"])
+
     def test_the_token_reaches_the_script_alone(self):
         holders = [s for s in self.open["steps"] if "durations-token" in yaml.safe_dump(s.get("env", {}))]
-        self.assertEqual([s["run"] for s in holders], [f"./{SCRIPT}"])
-        for step in self.open["steps"]:
-            if "actions/checkout" in str(step.get("uses", "")):
-                self.assertIs(step["with"]["persist-credentials"], False)
-        for step in self.record["steps"]:
-            if "actions/checkout" in str(step.get("uses", "")):
-                self.assertIs(step["with"]["persist-credentials"], False)
+        self.assertEqual([s["run"] for s in holders], [f'./{SCRIPT} "$ARTIFACT_DIR"'])
+        for job in (self.open, self.record):
+            for step in job["steps"]:
+                if "actions/checkout" in str(step.get("uses", "")):
+                    self.assertIs(step["with"]["persist-credentials"], False)
 
-    def test_the_file_passes_between_the_jobs_to_the_path_the_script_reads(self):
+    def test_the_file_is_downloaded_outside_the_checkout_and_the_script_is_told_where(self):
         (upload,) = [s for s in self.record["steps"] if "upload-artifact" in str(s.get("uses", ""))]
         (download,) = [s for s in self.open["steps"] if "download-artifact" in str(s.get("uses", ""))]
         self.assertEqual(upload["with"]["path"], DURATIONS)
+        self.assertEqual(Path(upload["with"]["path"]).name, ARTIFACT_FILE)
         self.assertEqual(upload["with"]["name"], download["with"]["name"])
-        self.assertEqual(download["with"]["path"], str(Path(DURATIONS).parent))
         self.assertEqual(upload["if"], "steps.compare.outputs.refresh == 'true'")
+        where = download["with"]["path"]
+        self.assertTrue(where.startswith("${{ runner.temp }}/"), where)
+        (script_step,) = [s for s in self.open["steps"] if s.get("run", "").startswith(f"./{SCRIPT}")]
+        self.assertEqual(script_step["env"]["ARTIFACT_DIR"], where)
         names = [s.get("name") for s in self.open["steps"]]
-        self.assertLess(names.index(download["name"]), names.index("Open or update the pull request"))
+        self.assertLess(names.index(download["name"]), names.index(script_step["name"]))
 
     def test_the_script_is_executable(self):
         self.assertTrue(os.access(ROOT / SCRIPT, os.X_OK))
+
+    def run_record_step(self, make: str) -> tuple[subprocess.CompletedProcess, str]:
+        """Run the re-record step's script with a stub `make`; the result and the step summary."""
+        (step,) = [s for s in self.record["steps"] if s.get("name") == RECORD_STEP]
+        with tempfile.TemporaryDirectory() as tmp:
+            tools = Path(tmp, "bin")
+            tools.mkdir()
+            stub = tools / "make"
+            stub.write_text(make)
+            stub.chmod(0o755)
+            summary = Path(tmp, "summary.md")
+            summary.touch()
+            env = dict(
+                os.environ,
+                PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
+                GITHUB_STEP_SUMMARY=str(summary),
+                REFRESH_LOG=str(Path(tmp, "refresh.log")),
+            )
+            # As Actions runs a `run:` step: bash with -e and pipefail.
+            done = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", step["run"]], capture_output=True, text=True, env=env, cwd=tmp
+            )
+            return done, summary.read_text()
+
+    def test_a_re_record_that_fails_fails_the_step_and_the_summary_says_why(self):
+        done, summary = self.run_record_step(FAILING_MAKE)
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("was not re-recorded, and no pull request was opened", summary)
+        self.assertIn("1 of the 5 runs asked for", summary)
+        self.assertIn("::error::", done.stdout)
+        self.assertIn("1 of the 5 runs asked for", done.stdout)
+
+    def test_a_re_record_that_passes_writes_no_summary(self):
+        done, summary = self.run_record_step(PASSING_MAKE)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(summary, "")
+        self.assertIn("Wrote the file", done.stdout)
 
 
 if __name__ == "__main__":

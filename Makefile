@@ -523,7 +523,8 @@ e2e-tests: ## Run the live E2E promotion test suite against the target GKE clust
 # docstrings have the rules. PYTHON_TEST_CI_SHARDS is the number of shards
 # python-tests.yml runs: a run with another number is not read, and
 # tests/test_python_test_durations_refresh.py holds it to the workflow's
-# matrix.
+# matrix. python-test-durations-refresh.yml runs both targets each week, and
+# when a person starts it, and opens a pull request on `refresh=true`.
 PYTHON_TEST_CI_SHARDS ?= 5
 PYTHON_TEST_DURATIONS_RUNS ?= 5
 PYTHON_TEST_DURATIONS_REF ?= HEAD

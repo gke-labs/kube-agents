@@ -1,28 +1,46 @@
 #!/usr/bin/env bash
 # Opens the pull request that checks in a re-recorded Python test durations file.
 #
-#   GH_TOKEN=<release bot token> scripts/open_python_test_durations_pr.sh
+#   GH_TOKEN=<release bot token> scripts/open_python_test_durations_pr.sh <artifact directory>
 #
-# Run by python-test-durations-refresh.yml, from a clone of main whose working tree already holds
-# the re-recorded scripts/python_test_durations.tsv (`make python-test-durations-refresh` wrote it
-# in the workflow's first job, which has no write token). This script reads the file as data: it
-# refuses a line that `scripts/python_test_shards.py record` would not write, and it asks
-# `make python-test-durations-compare` whether the file moves the slowest shard past the margin.
-# Within the margin it changes nothing. Otherwise it pushes the file to one fixed branch and opens
-# a pull request against main, or updates the branch, title and description of the one already
-# open. The pull request still needs a reviewer: this writes no commit to main itself.
+# Run by python-test-durations-refresh.yml, from a clone of main. `<artifact directory>` holds the
+# re-recorded durations file and nothing else: `make python-test-durations-refresh` wrote the file
+# in the workflow's first job, which has no write token, and the workflow downloads it outside the
+# checkout, so nothing the first job hands on can replace a file this job runs. This script reads
+# the file as data. It takes one regular file of the expected name, and refuses a directory with
+# anything else in it. It refuses a file that does not start with the header main's file has, or
+# that holds a line `scripts/python_test_shards.py record` would not write. Then it copies the file
+# into the checkout and asks `make python-test-durations-compare` whether it moves the slowest
+# shard past the margin. Within the margin it changes nothing more. Otherwise it pushes the file to
+# one fixed branch and opens a pull request against main, or updates the branch, title and
+# description of the one this repository already has open from that branch. The pull request still
+# needs a reviewer: this writes no commit to main itself.
 set -euo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 readonly REPO_ROOT
 readonly DURATIONS_FILE="scripts/python_test_durations.tsv"
+readonly ARTIFACT_FILE_NAME="python_test_durations.tsv"
 readonly BASE_BRANCH="main"
 # One branch for every refresh: a refresh while an earlier one is still open finds that pull
 # request and updates it, and does not open a second for the same file.
 readonly REFRESH_BRANCH="python-test-durations/refresh"
 readonly COMPARE_TARGET="python-test-durations-compare"
-# What the durations file may hold: a comment, or `<seconds><TAB><path of a Python file>`.
-readonly DURATIONS_LINE_RE=$'^(#.*|[0-9]+\t[A-Za-z0-9_./-]+\\.py)$'
+# A line of the durations file below its header: `<seconds><TAB><path of a Python file>`.
+readonly DURATIONS_LINE_RE=$'^[0-9]+\t[A-Za-z0-9_./-]+\\.py$'
+# The header's lines start with this; main's file says how many there are and what they hold.
+readonly HEADER_LINE_RE='^#'
+# grep's exit status when no line is selected: here, no line of another form.
+readonly GREP_NO_LINE_SELECTED=1
+# The open pull requests from the branch, one to a line, as `<number> <cross-repository> <head owner>`.
+# A fork can open a pull request from a branch of the same name; only this repository's own is ours.
+readonly PR_LIST_FIELDS="number,isCrossRepository,headRepositoryOwner"
+readonly PR_LIST_JQ='.[] | "\(.number) \(.isCrossRepository) \(.headRepositoryOwner.login)"'
+readonly SAME_REPOSITORY="false"
+# The owner of this repository, as Actions gives it. Unset outside Actions: then only the
+# cross-repository field decides.
+readonly REPOSITORY_OWNER="${GITHUB_REPOSITORY_OWNER:-}"
+readonly USAGE="usage: open_python_test_durations_pr.sh <artifact directory>"
 # The lines the compare target prints: one for each shard, one for the slowest, then the answer.
 readonly SHARD_LINE_RE='^(shard [0-9]+/[0-9]+|slowest shard): ([0-9]+) s with the checked-in durations, ([0-9]+) s re-recorded( \(margin [0-9]+%\))?$'
 readonly REFRESH_WARRANTED="refresh=true"
@@ -34,17 +52,61 @@ readonly GIT_USER_EMAIL="${GIT_USER_EMAIL:-324943056+kube-agents-release-bot[bot
 # The workflow run that recorded the file, for the description. Optional.
 readonly WORKFLOW_RUN_URL="${WORKFLOW_RUN_URL:-}"
 
+if [ "$#" -ne 1 ] || [ -z "${1}" ]; then
+  echo "${USAGE}" >&2
+  exit 2
+fi
+if [ -L "${1}" ] || [ ! -d "${1}" ]; then
+  echo "❌ ERROR: the artifact directory is not a directory." >&2
+  exit 1
+fi
+artifact_dir="$(cd "${1}" && pwd)"
+readonly artifact_dir
+readonly artifact_file="${artifact_dir}/${ARTIFACT_FILE_NAME}"
+
 cd "${REPO_ROOT}"
 
+# One regular file of the expected name, and nothing beside it.
+entries="$(find "${artifact_dir}" -mindepth 1)"
+if [ "${entries}" != "${artifact_file}" ] || [ -L "${artifact_file}" ] || [ ! -f "${artifact_file}" ]; then
+  echo "❌ ERROR: the artifact must hold one regular file, ${ARTIFACT_FILE_NAME}, and nothing else." >&2
+  exit 1
+fi
+if [ ! -s "${artifact_file}" ]; then
+  echo "❌ ERROR: the re-recorded durations file is empty." >&2
+  exit 1
+fi
+
+# The header main's file has, line for line, then entries only.
+header="$(git show "HEAD:${DURATIONS_FILE}" | grep -E "${HEADER_LINE_RE}" || true)"
+if [ -z "${header}" ]; then
+  echo "❌ ERROR: ${DURATIONS_FILE} at HEAD has no header to hold the re-recorded file to." >&2
+  exit 1
+fi
+header_lines="$(printf '%s\n' "${header}" | wc -l | tr -d ' ')"
+if [ "$(head -n "${header_lines}" "${artifact_file}")" != "${header}" ]; then
+  echo "❌ ERROR: the re-recorded durations file does not start with the recorder's header." >&2
+  exit 1
+fi
+entries_from=$((header_lines + 1))
+if [ -z "$(tail -n "+${entries_from}" "${artifact_file}")" ]; then
+  echo "❌ ERROR: the re-recorded durations file holds no entry." >&2
+  exit 1
+fi
+# Fail closed: only grep's "no line selected" passes. A selected line is a bad line, and any
+# other status is a file grep could not read.
+grep_status=0
+bad_line="$(tail -n "+${entries_from}" "${artifact_file}" | grep -Evn "${DURATIONS_LINE_RE}")" || grep_status=$?
+if [ "${grep_status}" -ne "${GREP_NO_LINE_SELECTED}" ]; then
+  echo "❌ ERROR: the re-recorded durations file holds a line the recorder does not write:" >&2
+  printf '%s\n' "${bad_line}" | head -n 1 >&2
+  exit 1
+fi
+
+cp "${artifact_file}" "${DURATIONS_FILE}"
 if git diff --quiet -- "${DURATIONS_FILE}"; then
   echo "✅ The durations file is the one main holds; nothing to open."
   exit 0
-fi
-
-if bad_line="$(grep -Evn "${DURATIONS_LINE_RE}" "${DURATIONS_FILE}")"; then
-  echo "❌ ERROR: ${DURATIONS_FILE} holds a line the recorder does not write:" >&2
-  printf '%s\n' "${bad_line}" | head -n 1 >&2
-  exit 1
 fi
 
 # The comparison needs no token, so it gets none.
@@ -70,7 +132,7 @@ while IFS= read -r line; do
   table+=$'\n'"| ${BASH_REMATCH[1]} | ${BASH_REMATCH[2]} s | ${BASH_REMATCH[3]} s |"
 done < <(printf '%s\n' "${report}" | sed '$d')
 
-written_by="the weekly workflow \`python-test-durations-refresh.yml\`"
+written_by="the workflow \`python-test-durations-refresh.yml\`, which runs each week and when a person starts it"
 if [ -n "${WORKFLOW_RUN_URL}" ]; then
   written_by+=" (${WORKFLOW_RUN_URL})"
 fi
@@ -144,7 +206,19 @@ Not a roster admission.
 Low. A wrong duration changes the balance of the shards, not which files run: each test file is in one shard whatever the file says. Revert by reverting the commit.
 EOF
 
-existing="$(gh pr list --base "${BASE_BRANCH}" --head "${REFRESH_BRANCH}" --state open --json number --jq '.[0].number // empty')"
+# Captured first, so that a failed listing stops the run and is not read as "none open".
+open_pull_requests="$(gh pr list --base "${BASE_BRANCH}" --head "${REFRESH_BRANCH}" --state open --json "${PR_LIST_FIELDS}" --jq "${PR_LIST_JQ}")"
+existing=""
+while read -r number cross_repository head_owner; do
+  if [ "${cross_repository}" != "${SAME_REPOSITORY}" ]; then
+    continue
+  fi
+  if [ -n "${REPOSITORY_OWNER}" ] && [ "${head_owner}" != "${REPOSITORY_OWNER}" ]; then
+    continue
+  fi
+  existing="${number}"
+  break
+done <<<"${open_pull_requests}"
 if [ -n "${existing}" ]; then
   # The durations can differ from the run that opened it, so its title and description follow.
   gh pr edit "${existing}" --title "${PR_TITLE}" --body "${body}"

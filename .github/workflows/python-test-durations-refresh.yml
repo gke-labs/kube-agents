@@ -2,7 +2,8 @@ name: Refresh Python Test Durations
 
 # Re-records scripts/python_test_durations.tsv, the file python-tests.yml splits
 # the Python test sweep into shards by, and opens a pull request when the new
-# durations move the slowest shard past the margin. Without it a person
+# durations move the slowest shard past the margin. It runs each week and
+# when a person starts it. Without it a person
 # refreshes the file by hand, and nothing shows when the file is stale.
 #
 # Two jobs, so that the token that can push never sits beside the code that
@@ -17,7 +18,8 @@ name: Refresh Python Test Durations
 #                      as an artifact.
 #   open-pull-request  runs only on `refresh=true`. It mints the release bot's
 #                      token and runs scripts/open_python_test_durations_pr.sh,
-#                      which checks the file line by line, asks the same
+#                      which takes the one file from a directory outside
+#                      the checkout, checks it line by line, asks the same
 #                      question again, and pushes one fixed branch.
 #
 # The pull request goes through review and the merge queue like any other:
@@ -59,11 +61,31 @@ jobs:
           persist-credentials: false
 
       # The runner's own python3: both scripts use the standard library only.
+      #
+      # The target fails, and writes nothing, when fewer green runs with the
+      # workflow's number of shards exist than it takes the median of: the
+      # week after the shard count changes, for one. The job then fails, the
+      # pull request job does not start, and the summary carries the target's
+      # last lines, which say how many runs counted.
       - name: Re-record the durations file from main's shard logs
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: make python-test-durations-refresh
+          REFRESH_LOG: ${{ runner.temp }}/python-test-durations-refresh.log
+        run: |
+          status=0
+          make python-test-durations-refresh >"$REFRESH_LOG" 2>&1 || status=$?
+          cat "$REFRESH_LOG"
+          if [ "$status" -ne 0 ]; then
+            {
+              echo "The durations file was not re-recorded, and no pull request was opened:"
+              echo '```'
+              tail -n 5 "$REFRESH_LOG"
+              echo '```'
+            } >>"$GITHUB_STEP_SUMMARY"
+            echo "::error::make python-test-durations-refresh failed; the run's summary has its last lines."
+            exit "$status"
+          fi
 
       # No token: the comparison reads the checkout and the file alone.
       - name: Compare the split before and after
@@ -131,14 +153,18 @@ jobs:
           # before (the file check, the comparison) can read it from .git/config.
           persist-credentials: false
 
+      # Outside the checkout: an artifact unpacked into scripts/ could replace
+      # the script the next step runs, or a file it calls. The script takes
+      # one regular file of one name from this directory and nothing else.
       - name: Download the re-recorded file
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: python-test-durations
-          path: scripts
+          path: ${{ runner.temp }}/python-test-durations
 
       - name: Open or update the pull request
         env:
           GH_TOKEN: ${{ steps.durations-token.outputs.token }}
           WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: ./scripts/open_python_test_durations_pr.sh
+          ARTIFACT_DIR: ${{ runner.temp }}/python-test-durations
+        run: ./scripts/open_python_test_durations_pr.sh "$ARTIFACT_DIR"

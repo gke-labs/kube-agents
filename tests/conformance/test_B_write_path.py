@@ -850,10 +850,13 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
         the merge queue, and `lgtm` comes only from the OWNERS file's people,
         which lists no machine account. `python-test-durations-refresh.yml`'s
         `open-pull-request` job mints the same two scopes, Contents and Pull
-        requests write without Workflows, for the same kind of change: each
-        week it may push one branch that holds the re-recorded
-        `scripts/python_test_durations.tsv` and open the pull request for it
-        (#8244). The job that reads the downloaded logs holds no App token.
+        requests write without Workflows, for the same kind of change: on
+        its weekly schedule, or when a person starts it, it may push one
+        branch that holds the re-recorded `scripts/python_test_durations.tsv`
+        and open the pull request for it (#8244). The job that reads the
+        downloaded logs holds no App token; that is held by
+        `tests/test_open_python_test_durations_pr.py`
+        (`test_the_job_that_reads_the_logs_holds_no_app_token`), not here.
         A new grant is a red test and
         a conversation, as for the holder list above, and so is a minting step
         that names no scope, which gets every permission the App holds.
