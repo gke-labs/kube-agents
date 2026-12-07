@@ -364,7 +364,13 @@ report, and it stops no merge and no release: its job is not a required check, a
 workflow has no step for it. Its job also stays green when a registry, the scanner or code scanning
 fails: the job summary then says what was not scanned. It runs on a pull request only when the pull
 request changes the workflow or `scripts/image_scan.py`. A bump of a pin in `images.json` shows in the scan after the
-release that ships it. The header of the workflow says what a run reports and where.
+release that ships it. A scheduled run compares with the last scheduled or manual run on `main` that saved
+its result: a Critical or High finding is new when the earlier run had the image and not the finding. By
+the cache rules of GitHub, the first attempt of a run for a release reads that same result, and the runs
+on `main` do not read the result of a run for a release.
+[`image-scan-baseline.yml`](../.github/workflows/image-scan-baseline.yml) reads the saved result often, so
+that GitHub does not remove it from the Actions cache as unused. The header of `image-scan.yml` says what a
+run reports and where.
 
 **Terraform module tests.** If you change a module or composition under `terraform/`, run
 `make terraform-test`. It runs the `terraform test` suite of each directory under
@@ -998,7 +1004,7 @@ the run's page or with `gh run rerun <run-id> --failed`. Either re-run is also a
 of the checks it watches every fifteen minutes, and when a run's latest attempt passed on the same
 commit an earlier attempt failed on, it opens a `ci:flaky` issue per failing test class
 (or Go test, or pytest file) the failed attempts' logs name, falling back to one per failing job and
-step when they name none or name more than a handful, or adds a row to the issue that class already
+step when they name none or name more than a handful (a join job beside its failed shards gets none), or adds a row to the issue that class already
 has. The tree did not change
 between the attempts, so the code was not the cause; the issue is where the occurrences accumulate
 until someone
