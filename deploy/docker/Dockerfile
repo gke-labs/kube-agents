@@ -2448,8 +2448,10 @@ COPY deploy/docker/ssh_config.d/10-sandbox-profile-home.conf \
 # the browser toolset is disabled, and the TUI and WhatsApp setup are not used.
 # npm's bundled tar was the image's fixable High findings with no npm release
 # carrying a fixed tar (gke-labs#8423). The checks fail the layer if npm or npx
-# is still on PATH or an npm tree is left anywhere, and prove node still runs;
-# the `platform` stage checks again, since a later step could bring npm back.
+# is still on PATH, and prove node still runs. The search for an npm tree left
+# anywhere is in the `platform` stage's guard, which runs last: a `find /` here
+# would put `/` in a RUN that also runs `install -m`, which
+# test_script_root_ownership.py refuses.
 #
 # The loop is what step 2 above defers to. git is native up to the purge on the
 # line above and nothing by the other six names is ever installed here — they all
@@ -2473,7 +2475,6 @@ RUN apt-get purge -y git && apt-get autoremove -y && \
 	rm -rf /var/lib/apt/lists/* && \
 	rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx && \
 	! command -v npm >/dev/null 2>&1 && ! command -v npx >/dev/null 2>&1 && \
-	test -z "$(find / -xdev -path /proc -prune -o -type d -name npm -path '*/node_modules/npm' -print -quit)" && \
 	node --version >/dev/null && \
 	for binary in gcloud kubectl gh git helm k9s yq; do \
 		if command -v "${binary}" >/dev/null 2>&1; then \
