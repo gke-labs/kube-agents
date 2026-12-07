@@ -17,6 +17,7 @@ import skill_usage_report as sur  # noqa: E402
 CATALOGUE = {
     "platform": {"fleet-audit", "gke-upgrades", "submit-suggestion"},
     "cluster": {"gke-upgrades", "pod-crashloop-oom"},
+    "tse": {"support-escalation-bundle"},
 }
 
 
@@ -147,6 +148,49 @@ class SkillUsageReportTest(unittest.TestCase):
         self._write("r3/results.json", [_record("case-a", _view("fleet-audit"))])
         summary = self._summary()
         self.assertEqual((summary["empty_runs"], summary["runs_without_worker_calls"]), (1, 2))
+
+    def test_wrapped_skill_views_count(self):
+        self._write(
+            "r/results.json",
+            [
+                _record(
+                    "case-a",
+                    {
+                        "name": "tool_call",
+                        "args": {"name": "skill_view", "arguments": {"name": "fleet-audit"}},
+                        "agent": "platform",
+                    },
+                    {
+                        "name": "tool_call",
+                        "args": {
+                            "calls": [
+                                {"name": "skill_view", "arguments": {"name": "submit-suggestion"}},
+                                {"name": "terminal", "arguments": {"command": "true"}},
+                            ]
+                        },
+                        "agent": "platform",
+                    },
+                    {"name": "tool_call", "args": {"name": "terminal", "arguments": {}}, "agent": "platform"},
+                )
+            ],
+        )
+        summary = self._summary()
+        self.assertEqual(summary["skill_view_calls"], 2)
+        self.assertEqual(sorted(r["skill"] for r in summary["loaded"]), ["fleet-audit", "submit-suggestion"])
+
+    def test_tse_tag_counts_under_the_tse_tree(self):
+        self._write("r/results.json", [_record("case-a", _view("support-escalation-bundle", agent="tse"))])
+        summary = self._summary()
+        self.assertEqual([(r["tree"], r["skill"]) for r in summary["loaded"]], [("tse", "support-escalation-bundle")])
+        self.assertEqual(summary["never_loaded"]["tse"], [])
+
+    def test_a_record_without_folder_takes_the_case_from_the_lane_file_name(self):
+        self._write("12345/results_case-z_rep1.json", [{"status": "not_run", "trajectory": []}])
+        self._write("run_1/results.json", [{"trajectory": []}])
+        summary = sur.summarize(sur.read(sur.record_files([self.root])), CATALOGUE)
+        self.assertEqual(summary["cases"], 2)
+        report = sur.read(sur.record_files([self.root]))
+        self.assertEqual(report.cases, {"case-z", "run_1"})
 
     def test_bad_files_are_skipped_and_files_read_once(self):
         (self.root / "bad").mkdir()

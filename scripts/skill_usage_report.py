@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """How often each shipped skill is loaded, read from bench run records.
 
-Hermes puts each skill's name and the first 60 characters of its description in
-the startup prompt. The model loads a skill's body with the ``skill_view`` tool,
+Hermes puts each skill's name and its description, cut to 60 characters (57 and
+an ellipsis), in the startup prompt. The model loads a skill's body with the ``skill_view`` tool,
 and the bench records every call a run made in its ``results.json``
 (``trajectory``): the delegating turn's own calls, and each worker's calls tagged
 with the ``agent`` that made them (``platform``, or ``cluster-<name>`` for a
 Cluster Agent). This script counts the ``skill_view`` calls, per skill, against
-the catalogue of both shipped skill trees (``agents/platform/skills`` and
-``agents/cluster/skills``, read by ``check_prompt_assets.skill_directories``), so
-a skill that no run loaded shows as never loaded.
+the catalogue of the shipped skill trees (``agents/platform/skills``,
+``agents/cluster/skills`` and ``agents/tse/skills``, read by
+``check_prompt_assets.skill_directories``), so a skill that no run loaded shows
+as never loaded. A call made through Hermes' ``tool_call`` wrapper counts as the
+``skill_view`` it wraps.
 
     python3 scripts/skill_usage_report.py DIR [DIR ...] [--json]
 
@@ -28,8 +30,8 @@ it; then each tree's skills that no run loaded. The header counts the runs that
 recorded no call at all and the runs that recorded no worker's call: a worker's
 load cannot show in either, so read "never loaded" against them. A call is counted under the tree
 its ``agent`` tag names; a call with no tag (the delegating turn's) or a name
-outside that tree's catalogue (a plugin's skill, a misspelling) is listed under
-"outside the shipped trees". The report prints skill names, case ids and counts,
+outside that tree's catalogue (an ``agentplugins/`` skill, a misspelling) is
+listed under "outside the skill trees". The report prints skill names, case ids and counts,
 nothing else from the records.
 
 Only Hermes' ``skill_view`` is read. A session pod under Claude Code (``Skill``)
@@ -59,13 +61,28 @@ SKILL_NAME_ARG = "name"
 SKILL_FILE_ARG = "file_path"
 # A worker call's arguments the pod clipped past parsing arrive as one string.
 CLIPPED_ARGS_KEY = "raw"
+# Hermes' wrapper for a tool reached by tool search, and its arguments: the
+# wrapped tool's name and arguments, or a ``calls`` list of such pairs
+# (``bench/kube_agents_bench/verifiers.py``, ``ToolCalledVerifier``).
+WRAPPER_TOOL = "tool_call"
+WRAPPED_NAME_ARG = "name"
+WRAPPED_ARGS_ARG = "arguments"
+WRAPPED_CALLS_ARG = "calls"
+# The trajectory entry's and the record's fields this reads.
+ENTRY_NAME = "name"
+ENTRY_ARGS = "args"
+ENTRY_AGENT = "agent"
+RECORD_TRAJECTORY = "trajectory"
+RECORD_FOLDER = "folder"
 
 # The trees counted, as ``check_prompt_assets.PROFILES`` names them, and how a
-# trajectory entry's ``agent`` tag names each: the platform worker's tag is the
-# profile name, a Cluster Agent's is ``cluster-<cluster>``.
+# trajectory entry's ``agent`` tag names each: a profile worker's tag is the
+# profile name, a Cluster Agent's is ``cluster-<cluster>``. The chat profile
+# ships no skills.
 PLATFORM_TREE = "platform"
 CLUSTER_TREE = "cluster"
-SHIPPED_TREES = (PLATFORM_TREE, CLUSTER_TREE)
+TSE_TREE = "tse"
+SHIPPED_TREES = (PLATFORM_TREE, CLUSTER_TREE, TSE_TREE)
 CLUSTER_AGENT_PREFIX = "cluster-"
 # The tree printed for a call no worker tag places: the delegating turn's own.
 UNTAGGED_TREE = "router"
@@ -73,6 +90,9 @@ UNTAGGED_TREE = "router"
 # A results file: a local run's, or a lane's per-repetition copy.
 RESULTS_FILE = "results.json"
 LANE_RESULTS_GLOB = "results_*_rep*.json"
+# The case id in a lane copy's name; a stand-in record for a repetition that
+# did not run carries no ``folder``, so the name is where its case is.
+LANE_RESULTS_RE = re.compile(r"results_(?P<case>.+)_rep\d+\.json")
 # What a skill name may look like to be printed: skill directory names, and a
 # plugin's ``<plugin>:<skill>``. Anything else the model passed is counted as
 # unreadable rather than printed, so the report stays to names.
@@ -117,7 +137,7 @@ def record_files(roots: list[Path]) -> list[Path]:
 
 
 def tree_of(entry: dict) -> str:
-    agent = entry.get("agent")
+    agent = entry.get(ENTRY_AGENT)
     if not isinstance(agent, str) or not agent:
         return UNTAGGED_TREE
     if agent == PLATFORM_TREE:
@@ -127,9 +147,9 @@ def tree_of(entry: dict) -> str:
     return agent
 
 
-def skill_args(entry: dict) -> dict | None:
+def call_args(entry: dict) -> dict | None:
     """The call's arguments as a dict, or None when the pod withheld or cut them."""
-    args = entry.get("args")
+    args = entry.get(ENTRY_ARGS)
     if isinstance(args, dict) and set(args) == {CLIPPED_ARGS_KEY} and isinstance(args[CLIPPED_ARGS_KEY], str):
         try:
             args = json.loads(args[CLIPPED_ARGS_KEY])
@@ -138,12 +158,33 @@ def skill_args(entry: dict) -> dict | None:
     return args if isinstance(args, dict) else None
 
 
+def skill_view_args(entry: dict) -> list[dict | None]:
+    """The arguments of each ``skill_view`` the entry made: one for a direct
+    call, one per wrapped ``skill_view`` for a ``tool_call``, none otherwise.
+    An entry is None where the arguments cannot be read."""
+    name = entry.get(ENTRY_NAME)
+    if name == SKILL_VIEW_TOOL:
+        return [call_args(entry)]
+    if name != WRAPPER_TOOL:
+        return []
+    args = call_args(entry) or {}
+    calls = args.get(WRAPPED_CALLS_ARG)
+    wrapped = calls if isinstance(calls, list) else [args]
+    return [
+        call.get(WRAPPED_ARGS_ARG) if isinstance(call.get(WRAPPED_ARGS_ARG), dict) else None
+        for call in wrapped
+        if isinstance(call, dict) and call.get(WRAPPED_NAME_ARG) == SKILL_VIEW_TOOL
+    ]
+
+
 def case_of(record: dict, path: Path) -> str:
-    """The case id: the record's ``folder`` (the task directory), else the file's."""
-    folder = record.get("folder")
+    """The case id: the record's ``folder`` (the task directory), else the lane
+    copy's name, else the run directory's."""
+    folder = record.get(RECORD_FOLDER)
     if isinstance(folder, str) and folder:
         return Path(folder).name
-    return path.parent.name
+    lane = LANE_RESULTS_RE.fullmatch(path.name)
+    return lane.group("case") if lane else path.parent.name
 
 
 def read(paths: list[Path]) -> Report:
@@ -159,34 +200,31 @@ def read(paths: list[Path]) -> Report:
             continue
         report.files += 1
         for record in records:
-            if not isinstance(record, dict) or not isinstance(record.get("trajectory"), list):
+            if not isinstance(record, dict) or not isinstance(record.get(RECORD_TRAJECTORY), list):
                 continue
             run = report.runs
             report.runs += 1
             case = case_of(record, path)
             report.cases.add(case)
             listed = False
-            entries = [entry for entry in record["trajectory"] if isinstance(entry, dict)]
+            entries = [entry for entry in record[RECORD_TRAJECTORY] if isinstance(entry, dict)]
             report.empty_runs += not entries
-            report.runs_without_worker_calls += not any(entry.get("agent") for entry in entries)
+            report.runs_without_worker_calls += not any(entry.get(ENTRY_AGENT) for entry in entries)
             for entry in entries:
-                name = entry.get("name")
-                if name == SKILLS_LIST_TOOL:
+                if entry.get(ENTRY_NAME) == SKILLS_LIST_TOOL:
                     listed = True
-                if name != SKILL_VIEW_TOOL:
-                    continue
-                report.skill_view_calls += 1
-                args = skill_args(entry)
-                skill = args.get(SKILL_NAME_ARG) if args else None
-                if not isinstance(skill, str) or SKILL_NAME_RE.fullmatch(skill) is None:
-                    report.unreadable_calls += 1
-                    continue
-                count = report.counts[(tree_of(entry), skill)]
-                count.runs.add(run)
-                count.calls += 1
-                count.cases.add(case)
-                if args.get(SKILL_FILE_ARG):
-                    count.file_views += 1
+                for args in skill_view_args(entry):
+                    report.skill_view_calls += 1
+                    skill = args.get(SKILL_NAME_ARG) if args else None
+                    if not isinstance(skill, str) or SKILL_NAME_RE.fullmatch(skill) is None:
+                        report.unreadable_calls += 1
+                        continue
+                    count = report.counts[(tree_of(entry), skill)]
+                    count.runs.add(run)
+                    count.calls += 1
+                    count.cases.add(case)
+                    if args.get(SKILL_FILE_ARG):
+                        count.file_views += 1
             report.skills_list_runs += listed
     return report
 
@@ -249,7 +287,7 @@ def render(summary: dict) -> str:
             f"{tree}: {len(rows)} of {summary['catalogue'][tree]} skills loaded,"
             f" {len(summary['never_loaded'][tree])} never loaded"
         )
-    for title, rows in (("loaded", summary["loaded"]), ("outside the shipped trees", summary["outside"])):
+    for title, rows in (("loaded", summary["loaded"]), ("outside the skill trees", summary["outside"])):
         if not rows:
             continue
         lines += ["", f"## {title}", "tree\tskill\truns\tcalls\tfile_views\tcases"]
