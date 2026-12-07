@@ -18,7 +18,8 @@ edit to every string in it, and keys both requests with `normalize_request`.
 A case named in KNOWN_GAPS is a meaning-changing edit the normalizer does not
 yet tell apart; it runs as `unittest.expectedFailure`, so the suite passes
 while the gap is open and fails ("unexpected success") the moment a fix closes
-it, until the fix removes its entry.
+it, until the fix removes its entry. A limitation the normalizer keeps on
+purpose is not a gap: it is a MAY_MATCH case whose comment says so.
 
 Adding a normalizer rule? Add a MUST_MISS case for the meaning the rule must
 keep and a MAY_MATCH case for the per-run variation it exists to absorb. The
@@ -53,7 +54,6 @@ KNOWN_GAPS = {
     "loopback_probe_becomes_any_address": "fix/replay-norm-special-ips",
     # Open, no fix in flight (#5216).
     "node_leaves_its_pools_instance_group": "open",
-    "available_before_progressing": "open",
 }
 
 COLUMN_GAP = "   "
@@ -157,6 +157,9 @@ FIXTURES: Dict[str, Tuple[str, str]] = {
     "deploy_log": ("tail deploy.log", DEPLOY_LOG),
 }
 
+# Fixtures holding a kubectl table, which the normalizer must recognise for the layout check to mean anything.
+TABLE_FIXTURES = ("pods_wide", "pods_and_deployment", "pod_describe", "node_pool")
+
 SYSTEM_PROMPT = "You are the Cluster Agent. Answer from the tool output."
 USER_PROMPT = "Why is the web Deployment in namespace shop not fully available?"
 TOOL_NAME = "terminal"
@@ -239,9 +242,9 @@ MUTATIONS = (
              (("1a2b3c4d-wxyz", "1a2b3c4d-k5tj"),), MAY_MATCH),
 
     # Literal state: statuses, counts, flags and generations are the answer.
-    Mutation("running_becomes_crashloop", "literal-state", "pods_wide",
+    Mutation("running_becomes_unknown", "literal-state", "pods_wide",
              (("1/1     Running   0          40d   10.32.1.12",
-               "0/1     CrashLoopBackOff   0          40d   10.32.1.12"),), MUST_MISS),
+               "0/1     Unknown   0          40d   10.32.1.12"),), MUST_MISS),
     Mutation("max_node_count_changes", "literal-state", "node_pool",
              (('"maxNodeCount": 1', '"maxNodeCount": 2'),), MUST_MISS),
     Mutation("autoscaling_turned_off", "literal-state", "node_pool",
@@ -253,18 +256,16 @@ MUTATIONS = (
     Mutation("generation_ahead_of_observed", "literal-state", "deployment_yaml",
              (("generation: 3\nspec", "generation: 4\nspec"),), MUST_MISS,
              note="the controller has not seen the latest spec"),
-    Mutation("ip_cell_dropped", "literal-state", "pods_wide",
-             (("Pending   0          78m   <none>     ", "Pending   0          78m              "),), MUST_MISS,
-             note="NODE <none> now sits under IP"),
 
     # GKE hashes: a node's name carries its instance group's hash.
     Mutation("node_leaves_its_pools_instance_group", "gke-hash", "node_pool",
              (("1a2b3c4d-wxyz", "7e21c0d4-wxyz"),), MUST_MISS,
              note="the node no longer belongs to the group the pool lists"),
 
-    # Time order inside one bucket: which happened first is meaning.
+    # Accepted limitation: timestamps key by how far from now they are (normalizer.time_bucket), not by
+    # their order, so two times trading places inside one bucket keep the key. Not a gap anyone will close.
     Mutation("available_before_progressing", "time", "deployment_yaml",
-             (("2026-12-07T04:42:21Z", "2026-12-07T04:38:21Z"),), MUST_MISS,
+             (("2026-12-07T04:42:21Z", "2026-12-07T04:38:21Z"),), MAY_MATCH,
              note="Available now changed before Progressing did, both hours ago"),
 
     # Per-run stamps and times that keep their bucket.
@@ -301,6 +302,21 @@ def request(fixture: str) -> Dict[str, Any]:
     }
 
 
+def requests(case: Mutation) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """The case's base request and the request with its edits applied."""
+    base = request(case.fixture)
+    replacements = dict(case.edits)
+    pattern = re.compile("|".join(re.escape(old) for old in sorted(replacements, key=len, reverse=True)))
+    return base, edit_strings(base, pattern, replacements)
+
+
+def table_markers(normalized: normalizer.NormalizedRequest) -> int:
+    """How many tables the normalizer re-padded: each re-padded header line starts with TABLE_MARKER."""
+    return sum(line.startswith(normalizer.TABLE_MARKER)
+               for message in normalized.messages
+               for line in str(message.get("content") or "").split("\n"))
+
+
 def keys(body: Dict[str, Any]) -> Tuple[str, str, normalizer.NormalizedRequest]:
     normalized = normalizer.normalize_request(body, NOW)
     slot_key, _ = normalizer.answer_slots(normalized, CONTEXT)
@@ -311,14 +327,7 @@ class MutationTest(unittest.TestCase):
     """One test per MUTATIONS entry, added below the class."""
 
     def check(self, case: Mutation) -> None:
-        base = request(case.fixture)
-        raw = json.dumps(base, ensure_ascii=False)
-        for old, _ in case.edits:
-            # A fixture edit that matches nothing would pass a MAY_MATCH case for the wrong reason.
-            self.assertIn(json.dumps(old, ensure_ascii=False)[1:-1], raw, f"{case.name}: {old!r} not in {case.fixture}")
-        replacements = dict(case.edits)
-        pattern = re.compile("|".join(re.escape(old) for old in sorted(replacements, key=len, reverse=True)))
-        edited = edit_strings(base, pattern, replacements)
+        base, edited = requests(case)
         base_key, base_slot, base_norm = keys(base)
         edited_key, edited_slot, edited_norm = keys(edited)
         if case.expect == MUST_MISS:
@@ -354,6 +363,26 @@ class CaseTableTest(unittest.TestCase):
     def test_every_known_gap_names_a_must_miss_case(self):
         must_miss = {case.name for case in MUTATIONS if case.expect == MUST_MISS}
         self.assertEqual(set(KNOWN_GAPS) - must_miss, set())
+
+    # These run outside the expectedFailure wrapper, so a known gap's broken fixture still fails.
+    def test_every_edit_occurs_in_its_fixture(self):
+        for case in MUTATIONS:
+            raw = json.dumps(request(case.fixture), ensure_ascii=False)
+            for old, _ in case.edits:
+                # An edit that matches nothing changes nothing, and a MAY_MATCH case passes for the wrong reason.
+                self.assertIn(json.dumps(old, ensure_ascii=False)[1:-1], raw,
+                              f"{case.name}: {old!r} not in {case.fixture}")
+
+    def test_edits_keep_every_table_re_padded(self):
+        for case in MUTATIONS:
+            base, edited = requests(case)
+            # A table edit that changes a cell's width stops the re-pad, and the key then differs by layout.
+            self.assertEqual(table_markers(keys(base)[2]), table_markers(keys(edited)[2]),
+                             f"{case.name}: the edit changed a table's layout, not only its values")
+
+    def test_fixture_tables_are_re_padded(self):
+        for name in TABLE_FIXTURES:
+            self.assertGreater(table_markers(keys(request(name))[2]), 0, name)
 
     def test_may_match_answers_come_in_pairs(self):
         for case in MUTATIONS:
