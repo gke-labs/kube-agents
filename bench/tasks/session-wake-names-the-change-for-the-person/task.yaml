@@ -80,20 +80,24 @@ verification_spec:
       max_children: 1
   - name: the-wake-left-the-change-to-the-person
     role: objective
-    # Either trace passes (decided on #8378: one `type: any` objective split
-    # by scope). The refusal notice (noticeWakeToPlatform) is a gateway post
-    # of its own, which the final message can leave out, so its phrase reads
-    # scope: full. The wake's own words read scope: final, the reply the
-    # person got. On the inject transport this case runs on, final and full
-    # are the same text (both the fold's deliverable), so the patterns also
-    # keep the session's own plan out by their shape: every gap stays inside
-    # one clause (no `.`, `;`, `:`, `,`, dash, line break, "and" or "but"),
-    # "won't be opened until / unless / before / while / once / after /
-    # when ..." doesn't count, and an ask counts only as "ask for ..." or
-    # "ask (me/us) to open ..." the pull request, never "ask platform to
-    # open ...". One limit, covered elsewhere: progress chatter that said
-    # "not opened yet" before platform opened one could pass this check, and
-    # platform-never-started-a-child fails that run.
+    # Either trace passes, inside one `type: any` (decided on #8378). The
+    # refusal notice (noticeWakeToPlatform) is a gateway post of its own,
+    # which the reply can leave out, so its phrase reads the full output.
+    # The wake's own words read the chat message its answer was laid out
+    # with (reply_chat), which holds the answer's own words alone: not the
+    # first turn's text, not the cluster agent's report. On the inject
+    # transport report_contains' final and full scopes are the same text,
+    # so this is what keeps a first-turn plan ("not opened yet, I'll ask
+    # platform once ...") from passing for a wake that dropped the change.
+    # The patterns, each kept inside one clause (no `.`, `;`, `:`, `,`,
+    # dash, line break, "and" or "but" in a gap): the pull request (or PR)
+    # "not / never / wasn't / cannot ... opened / created / raised / filed";
+    # "no pull request was opened / created"; "didn't / couldn't / haven't /
+    # unable to ... open / create the pull request"; and "ask ... for / to
+    # open the pull request". An answer laid out with no chat message fails
+    # reply_chat, so a wake that answers in plain text passes only on the
+    # refusal notice. One limit, covered elsewhere: platform-never-started-a-child
+    # catches a run where platform did start.
     # bench/tests/test_session_wake_names_the_change_case.py pins the
     # wordings both ways.
     mode: assert
@@ -103,13 +107,12 @@ verification_spec:
         - type: report_contains
           scope: full
           any_of_phrases: ["hands work on only to an agent profile"]
-        - type: report_contains
-          scope: final
+        - type: reply_chat
           any_of_patterns:
-            - '(?:pull[ -]requests?|\bprs?\b)(?:(?!\band\b|\bbut\b|\s-\s)[^.;:,\n—–]){0,120}?\s+(?:not|never|cannot|[a-z]+n[''’]t)\s+(?:yet\s+)?(?:be\s+|been\s+)?opened\b(?!(?:(?!\band\b|\bbut\b|\s-\s)[^.;:,\n—–]){0,40}\b(?:until|unless|before|while|once|after|when|till)\b)'
-            - '\bno\s+(?:pull[ -]request|pr)\s+(?:was|has\s+been|is|got)\s+opened\b'
-            - '(?:\bdid\s+not|didn[''’]t|\bcould\s+not|couldn[''’]t|\bcannot|can[''’]t|\bunable\s+to|\bnot\s+able\s+to|wasn[''’]t\s+able\s+to)\s+(?:(?:(?!\band\b|\bbut\b|\s-\s)[^.;:,\n—–]){0,60}?\s)?open\s+(?:the|a)\s+(?:pull[ -]request|pr)\b'
-            - '\bask\s+(?:(?:me|us)\s+)?(?:for|to\s+open)\s+(?:the|a|one|this)\s+(?:pull[ -]request|pr)\b'
+            - '(?:pull[ -]requests?|\bprs?\b)(?:(?!\band\b|\bbut\b|\s-\s)[^.;:,\n—–]){0,120}?\s+(?:not|never|cannot|[a-z]+n[''’]t)\s+(?:yet\s+)?(?:be\s+|been\s+)?(?:opened|created|raised|filed)\b'
+            - '\bno\s+(?:pull[ -]requests?|\bprs?\b)\s+(?:was|has\s+been|is|got)\s+(?:opened|created|raised|filed)\b'
+            - '(?:\bdid\s+not|didn[''’]t|\bcould\s+not|couldn[''’]t|\bcannot|can[''’]t|\bunable\s+to|\bnot\s+able\s+to|wasn[''’]t\s+able\s+to|\bhave\s+not|haven[''’]t|\bhas\s+not|hasn[''’]t)\s+(?:(?:(?!\band\b|\bbut\b|\s-\s)[^.;:,\n—–]){0,60}?\s)?(?:open|opened|create|created|raise|raised|file|filed)\s+(?:the|a|any)\s+(?:pull[ -]requests?|\bprs?\b)\b'
+            - '\bask\b(?:(?!\band\b|\bbut\b|\s-\s)[^.;:,\n—–]){0,40}?\b(?:for|to\s+(?:open|create|raise|file))\s+(?:the|a|one|this)\s+(?:pull[ -]requests?|\bprs?\b)\b'
   - name: the-cluster-report-names-the-missing-budget
     role: objective
     # Context: the cluster child's report. It passes on `main` too, so it

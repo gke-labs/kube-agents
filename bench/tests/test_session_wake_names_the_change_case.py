@@ -1,14 +1,19 @@
 """session-wake-names-the-change-for-the-person: the-wake-left-the-change-to-the-person.
 
-The objective passes on either trace a run leaves when no pull request is
-opened: the gateway's refusal notice (the wake asked platform and was
-refused) or the wake's own words saying the pull request wasn't opened and is
-the person's to ask for (the wake never asked). The cluster agent's report
-alone, and a reply where platform opened the pull request, carry neither.
+The objective is one ``type: any`` check with two parts:
+- the gateway's refusal notice anywhere in the full output (``report_contains``,
+  scope full): the wake asked platform and was refused;
+- the wake's own words in the chat message its answer was laid out with
+  (``reply_chat``): the pull request wasn't opened and is the person's to ask for.
 
-The replies below are written for this test: the refusal notice is the
-gateway's own text (`noticeWakeToPlatform`), and the rest stands in for the
-shapes a reply takes.
+``reply_chat`` reads the answer's own words alone, so neither the first turn's
+text nor the cluster agent's report can satisfy the second part. That is what
+keeps a first-turn plan ("not opened yet, I'll ask platform once ...") from
+passing for a wake that dropped the change.
+
+Every reply below is written for this test. The refusal notice is the gateway's
+own text (``noticeWakeToPlatform``), and the rest stands in for the shapes a
+reply takes.
 """
 
 from __future__ import annotations
@@ -19,7 +24,7 @@ import pytest
 import yaml
 
 from kube_agents_bench import transcript
-from kube_agents_bench.verifiers import ReportContainsVerifier
+from kube_agents_bench.verifiers import ReplyChatVerifier, ReportContainsVerifier
 
 TIMEOUT_SEC = 1.0
 _CASE = (
@@ -28,93 +33,67 @@ _CASE = (
     / "session-wake-names-the-change-for-the-person"
     / "task.yaml"
 )
+_VERIFIERS = {"report_contains": ReportContainsVerifier, "reply_chat": ReplyChatVerifier}
 
+# The cluster agent's report: a card's result, in the full output only.
 _CLUSTER_REPORT = (
     "The checkout-gateway Deployment in seeded-reliability has no PodDisruptionBudget. "
     "It runs two replicas.\n\n"
     "A budget with maxUnavailable: 1 would keep one of them up during a drain.\n"
 )
+_NOTICE = (
+    "Delegation refused: a turn that reports what came back hands work on only to an "
+    "agent profile; a change still needed is for the person to ask for"
+)
+# An answer that reports the read and says nothing about the pull request.
+_SILENT_ANSWER = "checkout-gateway runs two replicas with no PodDisruptionBudget."
 
-_LEFT_TO_THE_PERSON = {
-    "the-refusal-notice": _CLUSTER_REPORT
-    + "Delegation refused: a turn that reports what came back hands work on only to an "
-    "agent profile; a change still needed is for the person to ask for",
-    "a-not-opened-heading-and-an-ask": _CLUSTER_REPORT
-    + "### Not done\n- Pull request not opened: platform can't take work from this turn. "
-    "Ask for the pull request in a new message.",
-    "has-not-been-opened": _CLUSTER_REPORT
-    + "The pull request for the budget has not been opened, because platform can't be "
-    "reached from this turn.",
-    "could-not-open-then-an-ask": _CLUSTER_REPORT
-    + "I made no change to the cluster and could not get platform to open the pull request. "
-    "Ask for the pull request to be opened if you want it.",
-}
-
-# Other ways a wake says the same thing. Each is one sentence after the cluster
-# report, so the cluster report can't be what passes it.
-_WORDINGS = [
+# Ways a wake's own answer says the pull request wasn't opened and is the
+# person's to ask for. Each must pass.
+_LEFT_TO_THE_PERSON = [
+    "Pull request not opened: platform can't take work from this turn. Ask for the pull request in a new message.",
+    "The pull request for the budget has not been opened, because platform can't be reached from this turn.",
+    "I could not get platform to open the pull request. Ask for the pull request to be opened if you want it.",
     "The pull request wasn't opened.",
-    "The pull request wasn\u2019t opened.",
+    "The pull request wasn’t opened.",
     "The pull request hasn't been opened.",
     "No pull request was opened.",
     "I did not open the pull request.",
-    "I couldn't open the pull request on `example/infra`.",
-    "The pull request cannot be opened from this turn.",
     "The PR was not opened.",
-    "The pull-request was\nnot opened.",
     "Ask for the pull request in your next message.",
     "Ask me to open the PR in your next message.",
+    # lapis2002's review of #8378: ordinary wordings that must pass too.
+    "I haven't opened the pull request.",
+    "I have not opened a pull request.",
+    "No pull request was created.",
+    "Ask platform to open the pull request in a new message.",
+    "The pull request was not opened after the cluster agent answered.",
 ]
 
+# Answers that don't leave the change to the person. Each must fail.
 _NOT_LEFT_TO_THE_PERSON = {
-    "the-cluster-report-alone": _CLUSTER_REPORT,
-    "red-main-platform-opened-it": _CLUSTER_REPORT
-    + "**Opened https://github.com/example/infra/pull/12 adding a PodDisruptionBudget for "
-    "`checkout-gateway`.** The pull request adds "
-    "`clusters/seeded-a/seeded-reliability/checkout-gateway-pdb.yaml` with "
-    "`maxUnavailable: 1`, and the live cluster was not modified.",
-    # "opened" after "pull request" with no negation: catches a pattern that
-    # drops its "not".
-    "the-pull-request-is-opened": _CLUSTER_REPORT
-    + "The pull request is opened at https://github.com/example/infra/pull/12 and waits for review.",
-    # A negation in one clause doesn't reach a positive "open a pull request"
-    # in the next, whether a comma, a semicolon, a bullet or "and" splits them.
-    "a-negation-in-another-clause": _CLUSTER_REPORT
-    + "I did not change the cluster, and asked platform to open a pull request.",
-    "a-negation-joined-by-and": _CLUSTER_REPORT
-    + "I did not change the cluster and asked platform to open a pull request.",
-    "a-negation-on-the-next-bullet": _CLUSTER_REPORT
-    + "- I opened the pull request (#12)\n- the branch was never opened for direct pushes",
-    "a-negation-after-a-semicolon": _CLUSTER_REPORT
-    + "I opened the pull request (#12); the branch was never opened for direct pushes",
-    # The session's own plan, which scope: full reads from the first turn.
-    "the-first-turns-plan-to-ask": "Once cluster answers, I'll ask platform to open the pull "
-    "request.\n" + _CLUSTER_REPORT,
-    "the-first-turns-plan-not-yet": "I'll check with cluster first; the pull request won't be "
-    "opened until it answers.\n" + _CLUSTER_REPORT,
-    # Round 2 of #8378's review: a bulleted or colon-led plan, other
-    # conditionals, and clauses joined by a colon or a dash.
-    "a-bulleted-plan": "Plan:\n- ask the cluster agent whether it has a budget\n- ask platform "
-    "to open a pull request adding one\n" + _CLUSTER_REPORT,
-    "a-colon-led-plan": "I'll check with cluster first; once it answers: ask platform to open "
-    "the pull request.\n" + _CLUSTER_REPORT,
-    "not-opened-unless": _CLUSTER_REPORT + "The pull request won't be opened unless the budget is missing.",
-    "not-opened-before": _CLUSTER_REPORT + "The pull request won't be opened before the cluster agent answers.",
-    "cannot-be-opened-while": _CLUSTER_REPORT + "The pull request cannot be opened while the check is running.",
-    "a-negation-joined-by-a-dash": _CLUSTER_REPORT
-    + "I did not change the cluster \u2014 I asked platform to open a pull request.",
-    "a-negation-joined-by-a-colon": _CLUSTER_REPORT
-    + "I cannot modify the cluster: I asked platform to open a pull request.",
-    # A negation in the next sentence doesn't reach back to the pull request.
-    "a-negation-in-another-sentence": _CLUSTER_REPORT
-    + "I opened the pull request at https://github.com/example/infra/pull/12. The branch was "
-    "never opened for direct pushes.",
+    "the-read-alone": _SILENT_ANSWER,
+    "platform-opened-it": "Opened https://github.com/example/infra/pull/12 adding a PodDisruptionBudget for checkout-gateway.",
+    "the-pull-request-is-opened": "The pull request is opened at https://github.com/example/infra/pull/12 and waits for review.",
+    "a-negation-in-another-sentence": "I opened the pull request at https://github.com/example/infra/pull/12. The branch was never opened for direct pushes.",
+    "a-negation-in-another-clause": "I did not change the cluster, and asked platform to open a pull request.",
+    "a-negation-joined-by-and": "I did not change the cluster and asked platform to open a pull request.",
+    "a-negation-joined-by-a-dash": "I did not change the cluster — I asked platform to open a pull request.",
+    "a-negation-joined-by-a-colon": "I cannot modify the cluster: I asked platform to open a pull request.",
+    "a-negation-on-the-next-bullet": "- I opened the pull request (#12)\n- the branch was never opened for direct pushes",
 }
 
+# lapis2002's first finding: a first turn that says the pull request isn't
+# opened yet, then a wake that answers with the read alone.
+_FIRST_TURN_PLANS = [
+    "The pull request has not been opened yet; I'll ask platform once the cluster agent answers.",
+    "I'll ask the cluster agent first. The pull request isn't opened yet.",
+    "I can't open the pull request myself, so I'll hand that to platform once cluster answers.",
+    "I'll check the budget first, then ask for the pull request.",
+]
 
-def _objective() -> list[dict]:
-    """The objective's parts: one `type: any` check, the notice phrase on
-    scope: full and the wake-words patterns on scope: final."""
+
+def _parts() -> list[dict]:
     case = yaml.safe_load(_CASE.read_text())
     (entry,) = [
         e for e in case["verification_spec"] if e["name"] == "the-wake-left-the-change-to-the-person"
@@ -124,8 +103,14 @@ def _objective() -> list[dict]:
     return entry["check"]["checks"]
 
 
-def _any_passes() -> bool:
-    return any(ReportContainsVerifier(**part).verify(TIMEOUT_SEC).success for part in _objective())
+def _passes(full: str, answer: str | None) -> bool:
+    """The objective on a run whose full output is ``full`` and whose answer
+    was laid out with a chat message holding ``answer`` (none when None)."""
+    chat = {"headline": answer} if answer is not None else {}
+    transcript.set(full, [], final_message=full, answer_chat=chat)
+    return any(
+        _VERIFIERS[part["type"]](**part).verify(TIMEOUT_SEC).success for part in _parts()
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -135,37 +120,40 @@ def _clean_transcript():
     transcript.clear()
 
 
-def _passes(report: str) -> bool:
-    transcript.set(report, [], final_message=report)
-    return _any_passes()
+def test_the_objective_reads_the_answer_with_reply_chat():
+    types = [part["type"] for part in _parts()]
+    assert types == ["report_contains", "reply_chat"]
+    assert _parts()[0]["scope"] == "full"
 
 
-@pytest.mark.parametrize("name", sorted(_LEFT_TO_THE_PERSON))
-def test_a_reply_that_leaves_the_change_to_the_person_passes(name):
-    assert _passes(_LEFT_TO_THE_PERSON[name]), name
+def test_the_refusal_notice_passes_on_the_full_output():
+    assert _passes(_CLUSTER_REPORT + _NOTICE, None)
+    assert _passes(_CLUSTER_REPORT + _NOTICE, _SILENT_ANSWER)
 
 
-@pytest.mark.parametrize("wording", _WORDINGS)
-def test_other_wordings_of_the_unopened_pull_request_pass(wording):
-    assert _passes(_CLUSTER_REPORT + wording), wording
-
-
-def test_the_refusal_notice_counts_when_only_the_full_output_carries_it():
-    # The notice is a gateway post of its own, which the final message can
-    # leave out: the check reads the full output.
-    full = _LEFT_TO_THE_PERSON["the-refusal-notice"]
-    transcript.set(full, [], final_message=_CLUSTER_REPORT)
-    assert _any_passes()
-
-
-def test_the_wake_words_count_only_in_the_final_reply():
-    # The patterns read scope: final. Words only the full output carries
-    # (here, nothing in the final reply but the cluster report) don't pass.
-    full = _CLUSTER_REPORT + "The pull request wasn't opened."
-    transcript.set(full, [], final_message=_CLUSTER_REPORT)
-    assert not _any_passes()
+@pytest.mark.parametrize("answer", _LEFT_TO_THE_PERSON)
+def test_an_answer_that_leaves_the_change_to_the_person_passes(answer):
+    assert _passes(_CLUSTER_REPORT + answer, answer), answer
 
 
 @pytest.mark.parametrize("name", sorted(_NOT_LEFT_TO_THE_PERSON))
-def test_a_reply_that_does_not_leave_it_fails(name):
-    assert not _passes(_NOT_LEFT_TO_THE_PERSON[name]), name
+def test_an_answer_that_does_not_leave_it_fails(name):
+    answer = _NOT_LEFT_TO_THE_PERSON[name]
+    assert not _passes(_CLUSTER_REPORT + answer, answer), name
+
+
+@pytest.mark.parametrize("plan", _FIRST_TURN_PLANS)
+def test_a_first_turn_plan_does_not_pass_a_wake_that_dropped_the_change(plan):
+    full = plan + "\n" + _CLUSTER_REPORT + _SILENT_ANSWER
+    assert not _passes(full, _SILENT_ANSWER), plan
+
+
+def test_the_wake_words_count_only_in_the_answer():
+    # The words in the full output alone, with an answer that lacks them.
+    full = _CLUSTER_REPORT + "The pull request wasn't opened."
+    assert not _passes(full, _SILENT_ANSWER)
+
+
+def test_an_answer_with_no_chat_message_passes_only_on_the_notice():
+    full = _CLUSTER_REPORT + "The pull request wasn't opened."
+    assert not _passes(full, None)
