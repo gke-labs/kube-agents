@@ -155,7 +155,7 @@ class DiffTest(unittest.TestCase):
             one.replace("--- /dev/null", "--- a/" + PATH),
             one.replace("+++ b/", "+++ b/x"),
             one.replace("+apiVersion", " apiVersion"),
-            one.replace("@@ -0,0 +1,9 @@", "@@ -0,0 +1,8 @@"),
+            one.replace(f"@@ -0,0 +1,{TEXT.count(chr(10))} @@", f"@@ -0,0 +1,{TEXT.count(chr(10)) - 1} @@"),
             one.replace(f"a/{PATH}", 'a/"odd name"'),
         ):
             with self.subTest(diff=diff):

@@ -35,6 +35,7 @@ The load-bearing properties, in rough order of what they cost if wrong:
 
 from __future__ import annotations
 
+import base64
 import http.client
 import io
 import importlib.util
@@ -6536,13 +6537,43 @@ def test_an_added_file_is_read_from_the_listing_alone(token, github):
     assert not any("/contents/" in url for url, _ in github.calls)
 
 
-def test_a_modified_file_under_a_glob_is_unevaluable_and_names_the_permission(token, github):
-    _content_pr(github, {f"{_CLUSTER_DIR}/cluster.yaml": _CLUSTER_YAML},
-                statuses={f"{_CLUSTER_DIR}/cluster.yaml": "modified"})
+def _modified_pr(github, path: str, text: str | None, *, contents_url: str | None = None, status: int = 200):
+    """A pull request that modifies `path`, whose head `/contents` answers `status` with `text`."""
+    _stash_pr_report()
+    github.routes[_pr_api()] = (200, _pr_payload())
+    _pr_head_routes(github, changed_files=1)
+    url = contents_url or f"https://api.github.com/repos/gke-agentic/{_PR_REPO}/contents/{path}?ref=abc123"
+    _pr_files_route(github, {"filename": path, "status": "modified", "contents_url": url})
+    body = {"encoding": "base64", "content": base64.b64encode(text.encode()).decode()} if text is not None else {}
+    github.routes[url] = (status, body)
+    return url
+
+
+def test_a_modified_file_is_read_whole_at_the_head(token, github):
+    """The patch of a modified file holds only the changed lines, so the file
+    is read through its `contents_url`: an edited Deployment's top-level
+    annotation is graded on the object, not on a hunk."""
+    url = _modified_pr(github, f"{_CLUSTER_DIR}/cluster.yaml", _CLUSTER_YAML)
+    res = _pr_check(content=[_beta_api_check()]).verify(5.0)
+    assert res.status == "pass", res.reason
+    assert any(called == url for called, _ in github.calls)
+
+
+def test_a_modified_file_the_token_cannot_read_is_unevaluable_and_names_the_permission(token, github):
+    _modified_pr(github, f"{_CLUSTER_DIR}/cluster.yaml", None, status=403)
     res = _pr_check(content=[_beta_api_check()]).verify(5.0)
     assert res.status == "error"
     assert "cluster.yaml (modified)" in res.reason and "contents: read" in res.reason
-    assert not any("/contents/" in url for url, _ in github.calls)
+
+
+def test_a_contents_url_outside_the_repository_is_never_fetched(token, github):
+    url = _modified_pr(
+        github, f"{_CLUSTER_DIR}/cluster.yaml", _CLUSTER_YAML,
+        contents_url="https://example.com/repos/gke-agentic/x/contents/cluster.yaml",
+    )
+    res = _pr_check(content=[_beta_api_check()]).verify(5.0)
+    assert res.status == "error"
+    assert not any(called == url for called, _ in github.calls)
 
 
 def test_an_added_file_without_a_patch_is_unevaluable(token, github):

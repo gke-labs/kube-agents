@@ -54,6 +54,7 @@ sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 
 import credential_shapes
 import gitops_workspace
+import manifest_attribution
 import vcs_client
 from github_token_refresh import log
 
@@ -77,6 +78,13 @@ DECISION_MEMORY_DIRS = vcs_client.DECISION_MEMORY_DIRS
 DECISION_MEMORY_SCRIPT_REL = vcs_client.DECISION_MEMORY_SCRIPT_REL
 DECISION_MEMORY_HEADING = vcs_client.DECISION_MEMORY_HEADING
 DECISION_MEMORY_VALID_EXIT_CODES = vcs_client.DECISION_MEMORY_VALID_EXIT_CODES
+# The message of the revision that records attribution keys alone, when the
+# caller had already committed every change of its own (manifest_attribution).
+ATTRIBUTION_COMMIT_MESSAGE = "chore: add kube-agents attribution metadata"
+# `git diff --name-status` statuses whose base-side file declared objects.
+BASE_SIDE_STATUSES = ("M", "D", "T")
+# Statuses whose working-copy file this run may stamp.
+HEAD_SIDE_STATUSES = ("A", "M", "T")
 
 
 def _short_branch(branch: str) -> str:
@@ -637,6 +645,62 @@ def _check_decision_memory(
     )
 
 
+def attribute_changes(session: dict, base: str) -> list[str]:
+    """Stamp attribution keys on the objects the change writes; the paths stamped.
+
+    Diffs the working copy against the merge target (the same revision the
+    Decision Memory check reads), so a revision the caller committed itself is
+    covered too. Each object is compared with the base of its own file; one
+    the base declared in another changed file and the change removed there is
+    a move, compared with its old text, not a creation.
+    Off when the install sets `KUBEAGENTS_GITOPS_ATTRIBUTION=false`.
+    """
+    if not manifest_attribution.enabled():
+        return []
+    tree = vcs_client.tree_of(session)
+    against = vcs_client._resolve_decision_memory_base(session, tree, base)
+    listed = vcs_client.local_git(tree, "diff", "--no-renames", "--name-status", "-z", against, "--", check=False)
+    if listed.returncode != 0:
+        log(f"Attribution keys not added: cannot diff against {against}: {listed.stderr.strip()}")
+        return []
+    fields = listed.stdout.split("\0")
+    changes = [(status[:1], path) for status, path in zip(fields[::2], fields[1::2]) if path]
+    manifests = [(status, path) for status, path in changes if manifest_attribution.is_manifest_path(path)]
+    bases: dict = {}
+    heads: dict = {}
+    for status, path in manifests:
+        try:
+            if status in BASE_SIDE_STATUSES:
+                before = vcs_client.local_git(tree, "show", f"{against}:{path}", check=False)
+                if before.returncode != 0:
+                    continue
+                bases[path] = manifest_attribution.objects_in(before.stdout)
+            target = tree / path
+            if status in HEAD_SIDE_STATUSES and target.is_file() and not target.is_symlink():
+                heads[path] = target.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as unreadable:
+            # A file this cannot read is left as it is; submit goes on.
+            log(f"Attribution keys not added to {path}: {unreadable}")
+            bases.pop(path, None)
+    # Objects that left the file the base declared them in, so one that
+    # reappears in another file is a move, not a creation. Only those: the
+    # same name under another cluster's directory is another object.
+    moved = {}
+    for path, objects in bases.items():
+        still = manifest_attribution.objects_in(heads.get(path))
+        moved.update({identity: doc for identity, doc in objects.items() if identity not in still})
+    stamped = []
+    for status, path in manifests:
+        if path not in heads or (status in BASE_SIDE_STATUSES and path not in bases):
+            continue
+        text = heads[path]
+        attributed = manifest_attribution.stamp(text, {**moved, **bases.get(path, {})})
+        if attributed != text:
+            (tree / path).write_text(attributed, encoding="utf-8")
+            stamped.append(path)
+    return stamped
+
+
 def handle_submit(args) -> int:
     body = _submit_body(args)
     if not args.keep_description and not (args.title and body):
@@ -806,8 +870,16 @@ def handle_submit(args) -> int:
     # refused at `prepare`, and again by the broker on publish.
     refuse_branch_on_its_own_base(branch, base, "submit")
 
+    already_pending = pending_changes(session)
+    stamped = attribute_changes(session, base)
+    if stamped:
+        log(f"Added kube-agents attribution keys to {len(stamped)} file(s): {', '.join(stamped)}")
     pending = pending_changes(session)
-    if pending:
+    if stamped and not already_pending:
+        # Every change of the caller's own is already a revision, so the keys
+        # get one of their own rather than a refusal for a missing --title.
+        vcs_client.commit(ATTRIBUTION_COMMIT_MESSAGE, paths=stamped, spec=repo, key=copy_key)
+    elif pending:
         if not args.title:
             raise ValueError(
                 f"{session['path']} has uncommitted changes and no --title to "

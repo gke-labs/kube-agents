@@ -2484,5 +2484,61 @@ spec:
         self.assertEqual(classify_changes([_add("clusters/dev/cta.yaml", cta)]).risk_level, RISK_CRITICAL)
 
 
+class AttributionMetadata(unittest.TestCase):
+    """The kube-agents attribution keys an agent pull request carries (manifest_attribution.py)."""
+
+    REPLICAS = BASE_DEPLOY.replace("replicas: 4", "replicas: 5")
+    ANNOTATION = "attribution.kubeagents.x-k8s.io/assisted-by"
+
+    def codes(self, result) -> set:
+        return {x.code for x in result.reasons}
+
+    def test_the_assisted_by_annotation_keeps_an_edit_at_its_own_risk(self):
+        plain = classify_changes([_mod("clusters/dev/web.yaml", BASE_DEPLOY, self.REPLICAS)])
+        attributed = self.REPLICAS.replace(
+            "    app: web\nspec:", f"    app: web\n  annotations:\n    {self.ANNOTATION}: kube-agents\nspec:", 1
+        )
+        result = classify_changes([_mod("clusters/dev/web.yaml", BASE_DEPLOY, attributed)])
+        self.assertEqual(plain.risk_level, RISK_LOW)
+        self.assertEqual(result.risk_level, RISK_LOW)
+        self.assertIn("ALLOWLISTED_METADATA_EDIT", self.codes(result))
+        self.assertNotIn("UNALLOWLISTED_METADATA_EDIT", self.codes(result))
+
+    def test_any_other_value_is_still_an_unallowlisted_edit(self):
+        attributed = self.REPLICAS.replace(
+            "    app: web\nspec:", f"    app: web\n  annotations:\n    {self.ANNOTATION}: someone-else\nspec:", 1
+        )
+        result = classify_changes([_mod("clusters/dev/web.yaml", BASE_DEPLOY, attributed)])
+        self.assertEqual(result.risk_level, RISK_MEDIUM)
+        self.assertIn("UNALLOWLISTED_METADATA_EDIT", self.codes(result))
+
+    def test_the_annotation_in_a_pod_template_is_still_flagged(self):
+        in_template = self.REPLICAS.replace(
+            "      labels:\n        app: web\n    spec:",
+            f"      labels:\n        app: web\n      annotations:\n        {self.ANNOTATION}: kube-agents\n    spec:",
+        )
+        result = classify_changes([_mod("clusters/dev/web.yaml", BASE_DEPLOY, in_template)])
+        self.assertEqual(result.risk_level, RISK_MEDIUM)
+        self.assertIn("UNALLOWLISTED_FIELD_CHANGE", self.codes(result))
+        self.assertNotIn("ALLOWLISTED_METADATA_EDIT", self.codes(result))
+
+    def test_the_created_by_label_on_a_new_object_raises_nothing(self):
+        cm = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n  namespace: shop\ndata:\n  a: b\n"
+        labelled = cm.replace("  namespace: shop\n", "  namespace: shop\n  labels:\n    app.kubernetes.io/created-by: kube-agents\n")
+        plain = classify_changes([_add("clusters/dev/c.yaml", cm)])
+        result = classify_changes([_add("clusters/dev/c.yaml", labelled)])
+        self.assertEqual(result.risk_level, plain.risk_level)
+        self.assertEqual(self.codes(result), self.codes(plain))
+
+    def test_the_requester_keys_stay_protected_outside_the_kubeagents_prefix(self):
+        cm = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n  namespace: shop\ndata:\n  a: b\n"
+        for key in ("attribution.kubeagents.x-k8s.io/requested-by", "attribution.kubeagents.x-k8s.io/request-id"):
+            with self.subTest(key=key):
+                text = cm.replace("  namespace: shop\n", f"  namespace: shop\n  annotations:\n    {key}: x\n")
+                result = classify_changes([_add("clusters/dev/c.yaml", text)])
+                self.assertEqual(result.risk_level, RISK_HIGH)
+                self.assertIn("PROTECTED_METADATA_MODIFIED", self.codes(result))
+
+
 if __name__ == "__main__":
     unittest.main()

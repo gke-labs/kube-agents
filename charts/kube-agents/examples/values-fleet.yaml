@@ -55,6 +55,7 @@ platformAgent:
   deployment:
     # The operator copies spec.deployment.env onto the agent container only for
     # names on its allowlist, forwards KUBEAGENTS_AUDIT_AUTO_PROMOTE (and
+    # KUBEAGENTS_GITOPS_ATTRIBUTION, left unset here, and
     # KUBEAGENTS_KUBECTL_COST_TIER, left unset here: set it to fleet only when
     # the clusters hold tens of thousands of Pods each) to the shell sandbox,
     # where the audits run, sends the tier to the credential broker (which runs

@@ -35,6 +35,15 @@ LABEL_SELECTOR_KEYS = frozenset({"matchLabels", "matchExpressions"})
 BUDGET_TARGET_KINDS = ("Deployment", "StatefulSet")
 FINDING_ID = re.compile(r"[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?")
 CLUSTER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*")
+# The kube-agents attribution label a new object carries
+# (docs/designs/audit-logging-user-attribution.md, "Object attribution keys"),
+# written as its own lines so `_BODY` reads it back exactly.
+ATTRIBUTION_LINES = "  labels:\n    app.kubernetes.io/created-by: kube-agents\n"
+# The candidate key that says whether the budget carries it: absent or true,
+# it does; false where the install turned attribution off
+# (`audit_report._pdb_manifest`). `read_inputs` sets it from the file, so the
+# broker regenerates the same bytes whatever its own environment says.
+ATTRIBUTED = "attributed"
 _HEADER = re.compile(
     r"# (?P<cluster>[^\n]*): no-pdb on (?P<object>[A-Za-z]+/[^\s()]+) \((?P<finding_id>[^\n()]*)\)\n"
 )
@@ -44,6 +53,7 @@ _BODY = re.compile(
     r"metadata:\n"
     r"  name: (?P<name>[^\n]+)\n"
     r"  namespace: (?P<namespace>[^\n]+)\n"
+    rf"(?P<labels>{re.escape(ATTRIBUTION_LINES)})?"
     r"spec:\n"
     r"  maxUnavailable: 1\n"
     r"  selector: (?P<selector>\{[^\n]*\})\n"
@@ -91,6 +101,7 @@ def generate(candidate: dict, finding_id: str) -> tuple[str, str] | None:
         "metadata:\n"
         f"  name: {name}\n"
         f"  namespace: {namespace}\n"
+        f"{ATTRIBUTION_LINES if candidate.get(ATTRIBUTED, True) else ''}"
         "spec:\n"
         "  maxUnavailable: 1\n"
         f"  selector: {json.dumps(selector, sort_keys=True)}\n"
@@ -130,6 +141,8 @@ def read_inputs(text: str) -> tuple[dict, str] | None:
         "namespace": body["namespace"],
         "pod_selector": selector,
     }
+    if body["labels"] is None:
+        candidate[ATTRIBUTED] = False
     return candidate, header["finding_id"]
 
 
