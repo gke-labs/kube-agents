@@ -5053,6 +5053,27 @@ class OrphanedServiceRuleFleetTest(unittest.TestCase):
         self.assertNotIn(na.SERVICE_RULE_CHECK_SLUG, p1.get("limitations", ""))
         self.assertNotIn("noted_objects", p1)
 
+    def test_an_unread_host_status_holds_a_rule_on_every_unread_project(self):
+        """When a project's own clusters read fails, 2.9 stops before its host
+        status is read; unknown is treated as a host, as `orphan_unknown`
+        does, so the hold names every unread project, not just this one."""
+        own = "projects/p1/global/networks/default"
+        rule = dict(svc_rule(tags=("gke-gone-cluster-0badf00d-node",)), network=own)
+        per_project = {
+            "p1": project_answers(**{"firewall-rules list": [rule], "clusters list": (1, "ERROR: PERMISSION_DENIED")}),
+            "p2": project_answers(**{"clusters list": (1, "ERROR: PERMISSION_DENIED")}),
+        }
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set("p1,p2", None)
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        p1 = {e["name"]: e for e in manifest["clusters"]}["project/p1"]
+        self.assertNotIn("xpn_status", networking_audit.FIREWALL_READS["p1"])
+        self.assertIn(na.SVC_UNDECIDED_UNLISTED_INCOMPLETE.format(
+            gap=na.SVC_CLUSTERS_UNREAD_GAP.format(projects=na.CLUSTER_NAME_SEPARATOR.join(["p1", "p2"]))),
+            p1["limitations"])
+
     def test_a_failed_clusters_read_holds_an_unlisted_rule(self):
         by_name = self.run_fleet("host", {
             "host": project_answers(**{"firewall-rules list": [svc_rule(tags=("gke-gone-deadbeef-node",))]}),

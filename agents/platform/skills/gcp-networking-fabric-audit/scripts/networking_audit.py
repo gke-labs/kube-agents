@@ -3174,7 +3174,7 @@ def apply_fleet_firewall_reads(
             entry.pop("limitations", None)
     gaps = {
         project: clusters_view_gap(
-            view, project, fleet_complete, reads.get("xpn_status", ""), project in network_hosts
+            view, project, fleet_complete, reads.get("xpn_status"), project in network_hosts
         )
         for project, reads in FIREWALL_READS.items()
     }
