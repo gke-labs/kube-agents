@@ -445,6 +445,7 @@ func TestTheDaemonReadsTheScheduleDestinationsTableAtTheOperatorsMount(t *testin
 	}
 }
 
+// The process applies the limit, not just the helper: realMain has to reach
 // applyMemoryLimit before anything that can fail. An empty NATS_URL stops the
 // run right after it with errUsage, and the runtime's limit and the startup
 // line show whether the call happened. memlimit's own tests cover the
