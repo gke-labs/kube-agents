@@ -53,8 +53,8 @@ readonly SHARD_LINE_RE='^(shard [0-9]+/[0-9]+|slowest shard): ([0-9]+) s wall on
 # The one form PYTHON_TEST_CI_JOBS, which make reads the number of workers from, may have here.
 # The workflow's first job hands the value on, and that job reads downloaded logs. make expands a
 # variable it takes from the environment, a `$(shell ...)` in it too, so any other form stops the
-# run before make starts.
-readonly WORKERS_RE='^[1-9][0-9]*$'
+# run before make starts. At most three digits: Python refuses to convert a number of thousands.
+readonly WORKERS_RE='^[1-9][0-9]{0,2}$'
 readonly REFRESH_WARRANTED="refresh=true"
 readonly REFRESH_WITHIN_MARGIN="refresh=false"
 readonly PR_TITLE="ci(python-tests): re-record the shard durations file"

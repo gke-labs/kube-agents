@@ -535,8 +535,8 @@ e2e-tests: ## Run the live E2E promotion test suite against the target GKE clust
 # runner, and hands that number to its pull request job. Two tests hold the
 # rest: tests/test_open_python_test_durations_pr.py that runner to the shard
 # job's, and tests/test_python_test_durations_refresh.py this default to that
-# runner's cores and python-tests.yml to not setting the variable. The prediction is of the sweep alone, and close
-# only in-sample: with four workers it was within 3 s under and 29 s over each
+# runner's cores and python-tests.yml to not setting the variable. The
+# prediction is of the sweep alone, and close only in-sample: with four workers it was within 3 s under and 29 s over each
 # shard job's sweep when the job was predicted from its own log's times; from
 # the recorded medians of several runs a job can sit tens of seconds off, and
 # the job's step also joins and reports the coverage, which the prediction

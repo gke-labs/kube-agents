@@ -412,7 +412,7 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
     def test_workers_that_are_not_a_count_stop_the_run_before_make(self):
         """The record job hands the value on, and make expands a variable from the environment."""
         self.re_record()
-        for bad in ("", "0", "04", "4 ", "four", "$(shell id)", "4\n5"):
+        for bad in ("", "0", "04", "4 ", "four", "1000", "$(shell id)", "4\n5"):
             with self.subTest(workers=bad):
                 result = self.run_script(PYTHON_TEST_CI_JOBS=bad)
                 self.assertEqual(result.returncode, 1, result.stdout)
