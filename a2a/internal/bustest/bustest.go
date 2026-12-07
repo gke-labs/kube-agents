@@ -266,6 +266,13 @@ func Restart(t testing.TB, o Options, s Server) Server {
 		t.Fatalf("%s: client URL %q has no port: %v", o.Name, s.ClientURL(), err)
 	}
 	s.Shutdown()
+	// Another listener can take the port while the server is down; say so
+	// here, rather than leave a failed bind to read as the server's fault.
+	l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatalf("%s: client port %d was taken while the server was down, so it can't restart there: %v", o.Name, port, err)
+	}
+	_ = l.Close()
 	o.Port = port
 	return Start(t, o)
 }

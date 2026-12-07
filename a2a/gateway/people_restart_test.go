@@ -14,7 +14,9 @@ import (
 const peopleRestartPutTimeout = 2 * time.Second
 
 // peopleRestartCatchUp bounds how long the desk's watch gets to deliver the
-// put made after the restart.
+// put made after the restart. It takes about 20s: nats.go's ordered consumer
+// finds its server-side consumer gone only on its heartbeat activity check.
+// Don't tighten it toward that.
 const peopleRestartCatchUp = 60 * time.Second
 
 // The people desk follows its bucket with a KV watch (kv.WatchAll). A server
