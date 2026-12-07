@@ -7205,6 +7205,11 @@
           desc: "Produces a pre-upgrade readiness brief covering deprecated APIs, PDBs and addon compatibility.",
         },
         {
+          name: "upgrade-preflight-check",
+          cat: "lifecycle",
+          desc: "Runs server-side GKE upgrade preflight checks via GKE OneMCP, verifies findings against live workloads, and hands off declarative fixes to submit-suggestion.",
+        },
+        {
           name: "decision-memory",
           cat: "gitops",
           desc: "Checks, records and recalls Git-backed operational decisions and incident lessons before opening pull requests.",

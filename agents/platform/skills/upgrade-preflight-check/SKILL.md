@@ -1,0 +1,59 @@
+---
+name: upgrade-preflight-check
+description: Run GKE upgrade preflight checks via the GKE OneMCP `run_preflight_check` tool for one or more clusters (or a specific node pool), verify returned findings against live cluster workloads, report actionable upgrade blockers and remediation steps, and hand off verified declarative fixes to `submit-suggestion` for GitOps PR review. Separate from `gke-upgrades` and `fleet-upgrade-verification`; never mutates live clusters or initiates upgrades.
+---
+
+# GKE Upgrade Preflight Check
+
+Run server-side GKE upgrade preflight checks (`run_preflight_check` on the `gke` MCP server) to surface known issues and upgrade compatibility risks for a cluster or node pool before an upgrade. Use this skill when a user asks to run preflight checks, check known upgrade issues for a cluster/node pool, or from the scheduled `upgrade-preflight-check` cron job.
+
+This skill is read-only and standalone: it does not replace `fleet-upgrade-verification` (version skew, PDBs, webhooks, API deprecations) or `gke-upgrades` (upgrade runbooks and planning). Never upgrade a cluster or apply live mutations from this skill.
+
+## Steps
+
+1. **Resolve target clusters and scope**
+   - If the user named a cluster (or node pool), confirm its project, location, and resource name.
+   - If running across the fleet (or no cluster was named), call the `platform_control` `fleet_scope` tool first to get the declared projects, `excluded_clusters`, and any `unread` projects. Then discover clusters in each readable project using the `gke` MCP `list_clusters` tool (`parent: projects/{PROJECT}/locations/-`), skipping any cluster in `excluded_clusters` and noting any `unread` projects in the report.
+   - Do not run preflight checks for downgrade targets or when the requested `targetGKEVersion` equals the cluster's current version; inform the user instead.
+
+2. **Invoke `run_preflight_check` on the `gke` MCP server**
+   - Call `run_preflight_check` for each target resource:
+     - `name`:
+       - Cluster: `projects/{PROJECT}/locations/{LOCATION}/clusters/{CLUSTER}`
+       - Single node pool: `projects/{PROJECT}/locations/{LOCATION}/clusters/{CLUSTER}/nodePools/{POOL}`
+     - `scope` (optional):
+       - `PREFLIGHT_SCOPE_CLUSTER` (default when `name` is a cluster)
+       - `PREFLIGHT_SCOPE_CONTROL_PLANE`
+       - `PREFLIGHT_SCOPE_ALL_NODE_POOLS`
+       - `PREFLIGHT_SCOPE_NODE_POOL` (use when `name` is a node pool)
+     - `targetGKEVersion` (optional): pass only when the user specified a target GKE version (for example, `1.32.2-gke.1000000`). Omit it to let GKE evaluate the cluster's next recommended upgrade target.
+   - If `run_preflight_check` is unavailable or returns an error (such as method not found, permission denied, or transient backend failure), report the exact error clearly and stop — never invent findings.
+
+3. **Verify findings against live cluster state (read-only)**
+   - For each issue returned in `issues`, inspect `severity`, `title`, `description`, `remediation`, `affectedResource`, `affectedComponents`, and (when populated) `agentPrompt`.
+   - When an issue references specific workload features, sidecars, CSI drivers, annotations, or Kubernetes resources (or when `agentPrompt` gives verification steps), verify against the live cluster using read-only `gke` MCP tools (`get_k8s_resource`, `describe_k8s_resource`). If falling back to `kubectl`, first fetch a per-target kubeconfig under `${HERMES_HOME:-/opt/data}/.kubeconfigs/` and pass `--kubeconfig` (never run bare `kubectl` against the default context) so you confirm which concrete workloads are affected and filter out false positives.
+   - Deduplicate repeated findings across node pools when they point to the same underlying issue and remediation.
+
+4. **Propose a GitOps remediation PR when applicable**
+   - For any **verified** finding that has a clear declarative manifest or configuration fix in a managed GitOps repository (and is not already tracked by an open remediation PR), hand off to `submit-suggestion` to open a pull request for human review when either:
+     - the user asked to fix or open a PR for preflight findings, or
+     - this is an opted-in scheduled `upgrade-preflight-check` cron run.
+   - Check existing open PRs before calling `submit-suggestion` so repeated scheduled runs never open duplicate PRs for the same finding, and never edit files outside the managed GitOps repository (if the manifest lives in an external/context repo, cite the repo/file/diff in the report without opening a PR).
+   - If the user only asked to check or diagnose (without asking for a PR), or if the finding has no declarative manifest fix or no managed GitOps repo is configured, skip PR creation and report the remediation steps directly.
+
+5. **Present the report**
+   - Group findings by cluster and severity (`SEVERITY_CRITICAL`, `SEVERITY_WARNING`, `SEVERITY_INFO`).
+   - For each finding, include:
+     - Target resource and evaluated target version.
+     - Severity and short summary of the issue.
+     - Verification result (which live workloads/resources matched, or note if verification could not be run).
+     - Concrete remediation steps from `remediation` (and `agentPrompt` if present), plus the remediation PR link if one was opened or already exists.
+   - If `issues` is empty for every checked cluster:
+     - On an interactive request, state clearly that `run_preflight_check` returned no preflight issues for the evaluated cluster(s) and target version(s).
+     - On a scheduled cron run, emit `[SILENT]` so clean scheduled runs do not post noise to chat.
+
+## Red Lines
+
+- Never mutate live cluster state or trigger a GKE upgrade directly; all declarative remediations go through `submit-suggestion` as pull requests for human review.
+- Never open duplicate PRs for a finding that already has an open remediation PR.
+- Never fabricate known issues, versions, or workarounds when `run_preflight_check` returns an error or empty results.

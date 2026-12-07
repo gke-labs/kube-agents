@@ -332,6 +332,7 @@ SKILL_GROUPS: dict[str, list[str]] = {
         "gke-reliability",
         "gke-upgrades",
         "topology-drift",
+        "upgrade-preflight-check",
         "upgrade-readiness-brief",
     ],
     "Manifests and remediation": [
