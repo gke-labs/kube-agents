@@ -170,6 +170,7 @@ the reason in the paragraph above.
 | `ENABLE_STOCKOUT_INVESTIGATOR`  | `ENABLE_STOCKOUT_INVESTIGATOR`  | Absent destroys log sink and stockout alerts topic/sub                                                                                              |
 | `ENABLE_DRIFT_DETECTOR`         | `ENABLE_DRIFT_DETECTOR`         | Runs the other way: absent **provisions** the drift Log Router sink, topic and subscription, because the shipped default is `true`                  |
 | `VERTEX_MANAGE_SERVING_PROJECT` | `VERTEX_MANAGE_SERVING_PROJECT` | Also runs the other way on a `vertex_ai` install: absent **enables** the Vertex AI API and grants the gateway's role on the serving project         |
+| `LITELLM_REDACTION_ENABLED`     | `LITELLM_REDACTION_ENABLED`     | Also runs the other way: absent turns the gateway's request redaction **on**, because the shipped default is `true` (#8467); `false` turns it off   |
 
 Required when the integration they belong to is switched on, because an empty
 allowlist is not "no opinion" — the operator reads an absent list as allow-all,
