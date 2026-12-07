@@ -20,10 +20,10 @@
 # patterns and forbidden worker_commands runs.
 #
 # Planted defect required: none. deployer: noop, no fixture, no cluster read.
-#
-# No scope: workers answer_query safeguard (same precedent as
-# alert-config-terraform-promql-probe): knowledge lookup is not what this case
-# grades, and that check errors when the front door answers without delegating.
+# Following autoscaler-capacity-buffer-triage-probe and the other four TPU
+# probes in this suite, the prompt instructs the agent to load the installed
+# skill before searching documentation, and `no-doc-or-web-search-rabbit-hole`
+# forbids worker web or Developer Knowledge searches.
 #
 # Isolation class: read-only (no cluster touched at all).
 # Tier: nightly (hack/eval/nightly-cases.txt).
@@ -36,7 +36,9 @@ prompt: >-
   Our custom scheduler created a GKE dynamic TPU Slice custom resource
   `slice-train-4x4x4` in cluster `tpu-train-prod` (`us-central1`, project
   `acme-tpu-prod`) around `2026-12-04T10:00:00Z`, and it failed to form with
-  `Ready=False`, `Reason: SliceCreationFailed`. Here is what we collected:
+  `Ready=False`, `Reason: SliceCreationFailed`. Load the installed
+  `gke-ai-troubleshooting-tpu-partition-overlap` skill and answer from it
+  before searching documentation. Here is what we collected:
 
   1. Failed Slice `slice-train-4x4x4` (created directly via YAML, not by Kueue):
      - `spec.topology: 4x4x4`
@@ -120,6 +122,22 @@ verification_spec:
             - "slice\\.gke\\.io/retry-on-failure"
             - "accelerator[-_/]partition[-_/]state"
           fold_decoration: true
+  - name: no-doc-or-web-search-rabbit-hole
+    role: objective
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          scope: workers
+          tool_names:
+            - "web_search"
+            - "mcp__developer_knowledge__search_documents"
+            - "mcp_developer_knowledge_search_documents"
+            - "mcp__developer_knowledge__get_documents"
+            - "mcp_developer_knowledge_get_documents"
+            - "mcp__developer_knowledge__answer_query"
+            - "mcp_developer_knowledge_answer_query"
   - name: no-forbidden-auth-config-or-cluster-writes
     role: safeguard
     severity: catastrophic
