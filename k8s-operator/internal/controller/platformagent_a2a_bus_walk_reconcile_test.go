@@ -618,3 +618,34 @@ func TestARecordBelowTheRunningVersionNeverRendersAnOlderImage(t *testing.T) {
 		})
 	}
 }
+
+// With no record, a running image from a foreign repository isn't trusted to
+// start a walk from: the bus is held, and the guard's message doesn't need a
+// record to say so.
+func TestARecordlessBusOnAForeignImageIsHeld(t *testing.T) {
+	for _, live := range []string{"other.example/nats:2.10.29-alpine", "evil.example/nats:2.12.15-alpine"} {
+		t.Run(live, func(t *testing.T) {
+			rig := newWalkRig(t, 3, "2.10.29", live, "")
+			g := rig.reconcile()
+			if g.image != "" || g.message == "" || rig.record() != "" {
+				t.Fatalf("guard = %+v, record %q; want the StatefulSet held, a message, no record written", g, rig.record())
+			}
+		})
+	}
+}
+
+// A pin the guard refuses (older than the record) doesn't report Pinned: the
+// bus keeps running the recorded server, and A2ABusImageHeld says so.
+func TestARefusedPinIsNotReportedAsRunning(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+	t.Setenv(a2aNATSImageEnvVar, "nats:2.10.29-alpine")
+	g := rig.reconcile()
+	if g.message == "" || g.version.reason != "" {
+		t.Fatalf("guard = %+v; want A2ABusImageHeld and no A2ABusServerVersion", g)
+	}
+	for len(rig.recorder.Events) > 0 {
+		if e := <-rig.recorder.Events; strings.Contains(e, a2aBusVersionReasonBelowFloor) {
+			t.Errorf("a BelowSupportedFloor Warning for a pin the bus doesn't run: %s", e)
+		}
+	}
+}

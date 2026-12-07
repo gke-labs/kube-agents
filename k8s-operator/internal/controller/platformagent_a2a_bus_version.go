@@ -330,7 +330,10 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 		d = guardA2ABusImage(want, rec, recErr, live)
 	case pinned:
 		d = guardA2ABusImage(want, rec, recErr, live)
-		version = a2aBusPinnedState(want, wantV, wantVersioned)
+		if d.Refused == "" {
+			// A refused pin isn't what runs; A2ABusImageHeld reports it.
+			version = a2aBusPinnedState(want, wantV, wantVersioned)
+		}
 	default:
 		// The walk starts from the record, or with none from the version the
 		// bus runs, which is then written as the record (as the guard seeds
@@ -351,11 +354,17 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			seeded = &a2aBusVersionRecord{Version: liveV}
 		case rec != nil:
 			start = &rec.Version
+		case liveVersioned && liveV.Less(wantV) && !a2aBusImageIsOwn(live, liveV, want):
+			// No record, and an image that isn't the operator's runs an older
+			// server: its version can't be trusted to walk from.
+			start = nil
 		case liveVersioned:
 			start = &liveV
 			seeded = &a2aBusVersionRecord{Version: liveV}
 		}
-		if rec != nil && liveVersioned && rec.Version.Less(liveV) && start == nil {
+		untrusted := liveVersioned && !a2aBusImageIsOwn(live, liveV, want) &&
+			((rec != nil && rec.Version.Less(liveV)) || (rec == nil && liveV.Less(wantV)))
+		if untrusted && start == nil {
 			d = a2aBusImageDecision{Refused: a2aBusRecordAhead, Live: live}
 		} else if start != nil && (start.Less(wantV) || (*start == wantV && !r.a2aBusWalkDone(agent, wantV))) {
 			configRolls := confHash != "" && stsRead != nil && stsRead.Spec.Template.Annotations[a2aConfigHashAnnotation] != confHash
@@ -457,6 +466,10 @@ func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersi
 		kept = "The A2A bus StatefulSet isn't applied instead of " + want
 	case want:
 		kept = "The A2A bus keeps running " + want
+	}
+	if d.Refused == a2aBusRecordAhead && rec == nil {
+		return fmt.Sprintf("%s: the bus runs %s, which isn't this operator's image, and the %s annotation records no version, so the operator can't step the bus from it. Set the bus image back to this operator's, or record the version the bus has run in the annotation as {\"version\": \"<major.minor.patch>\"}.",
+			kept, d.Live, a2aBusVersionAnnotation)
 	}
 	if d.Refused == a2aBusRecordAhead {
 		runs := d.Live + ", whose tag doesn't say a NATS server version"

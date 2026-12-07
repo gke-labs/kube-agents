@@ -23,16 +23,15 @@ import (
 // current.
 type busWalkRig struct {
 	*busStreamsRig
-	version  map[string]string
-	streams  map[string]map[string]a2aBusStreamCluster
-	replicas int
+	version map[string]string
+	streams map[string]map[string]a2aBusStreamCluster
 }
 
 func newBusWalkRig(t *testing.T, replicas int, version string) *busWalkRig {
 	t.Helper()
 	agent := busStreamsAgent(replicas)
 	base := newBusStreamsRig(t, replicas, busStreamsJob(agent, busStreamsTestNow.Add(-30*time.Minute), batchv1.JobComplete))
-	rig := &busWalkRig{busStreamsRig: base, version: map[string]string{}, streams: map[string]map[string]a2aBusStreamCluster{}, replicas: replicas}
+	rig := &busWalkRig{busStreamsRig: base, version: map[string]string{}, streams: map[string]map[string]a2aBusStreamCluster{}}
 	var pods []string
 	for i := 0; i < replicas; i++ {
 		pod := &corev1.Pod{}
