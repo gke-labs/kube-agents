@@ -123,36 +123,41 @@ def shard_jobs(jobs: list[dict], shards: int) -> dict[int, int] | None:
 
 def download(runs: int, shards: int, repository: str) -> list[str]:
     """The text of each shard log of the last `runs` runs that count."""
-    logs: list[str] = []
-    counted = 0
+    if runs > RUN_SCAN_LIMIT:
+        raise RefreshError(f"{runs} runs asked for; the script reads at most {RUN_SCAN_LIMIT} green runs")
+    # The runs are chosen before a log is downloaded: a log is a few
+    # megabytes, and with too few runs that count none of them is used.
+    chosen: list[tuple[int, dict[int, int]]] = []
     for run in green_runs(repository):
-        if counted == runs:
+        if len(chosen) == runs:
             break
         jobs = json.loads(gh("run", "view", str(run), "--repo", repository, "--json", "jobs"))["jobs"]
         found = shard_jobs(jobs, shards)
         if found is None:
             print(f"run {run}: not one green job for each of {shards} shards; left out", file=sys.stderr)
-            if counted:
+            if chosen:
                 break
             continue
+        chosen.append((run, found))
+    if not chosen:
+        raise RefreshError(
+            f"no green {EVENT} run of {WORKFLOW} on {BRANCH} with {shards} shards in the last {RUN_SCAN_LIMIT}"
+        )
+    if len(chosen) < runs:
+        # A file from fewer runs than asked for carries more of one run's
+        # noise than the margin allows for, so it is not written.
+        raise RefreshError(
+            f"{len(chosen)} of the {runs} runs asked for have one green job for each of {shards} shards; "
+            f"ask for {len(chosen)} to record from what there is"
+        )
+    logs: list[str] = []
+    for run, found in chosen:
         for shard, job in sorted(found.items()):
             text = gh("run", "view", str(run), "--repo", repository, "--job", str(job), "--log")
             if not rules.read_log(text):
                 raise RefreshError(f"run {run}: the log of shard {shard} (job {job}) has no file's block")
             logs.append(text)
-        counted += 1
         print(f"run {run}: read {shards} shard logs", file=sys.stderr)
-    if not counted:
-        raise RefreshError(
-            f"no green {EVENT} run of {WORKFLOW} on {BRANCH} with {shards} shards in the last {RUN_SCAN_LIMIT}"
-        )
-    if counted < runs:
-        # A file from fewer runs than asked for carries more of one run's
-        # noise than the margin allows for, so it is not written.
-        raise RefreshError(
-            f"{counted} of the {runs} runs asked for have one green job for each of {shards} shards; "
-            f"ask for {counted} to record from what there is"
-        )
     return logs
 
 
@@ -163,6 +168,9 @@ def record(durations: Path, runs: int, shards: int, repository: str) -> None:
 
 def compare(ref: str, durations: Path, shards: int, files: list[str]) -> str:
     """The other script's `compare` report, for the file `ref` holds against `durations`."""
+    if not files:
+        # No file gives every shard no seconds, and that reads as no refresh.
+        raise RefreshError("no test file on stdin")
     if not durations.is_file():
         # `read_durations` takes a missing file as an empty record, which
         # here would be an answer about nothing.

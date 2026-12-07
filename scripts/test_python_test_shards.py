@@ -266,6 +266,17 @@ class CommandLineTest(unittest.TestCase):
                     self.assertIn(str(absent), done.stderr)
                     self.assertNotIn("refresh=", done.stdout)
 
+    def test_compare_refuses_an_empty_list_of_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            durations = Path(tmp, "durations.tsv")
+            durations.write_text("100\ttests/test_a.py\n")
+            for stdin in ("", "\n"):
+                with self.subTest(stdin=stdin):
+                    done = self.run_script("compare", str(durations), str(durations), "2", stdin=stdin)
+                    self.assertEqual(done.returncode, shards.EXIT_USAGE)
+                    self.assertIn("no test file", done.stderr)
+                    self.assertNotIn("refresh=", done.stdout)
+
     def test_anything_else_is_a_usage_error(self):
         for args in (
             (),

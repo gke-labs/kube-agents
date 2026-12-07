@@ -178,6 +178,20 @@ class RecordTest(unittest.TestCase):
             # The scan stops at the first run that does not count after one that did.
             viewed = [call.split()[2] for call in calls(fixtures) if call.startswith("run view ")]
             self.assertEqual(sorted(set(viewed)), ["2", "3", "4"])
+            # No log is downloaded for a record that is not written.
+            self.assertNotIn("--log", " ".join(calls(fixtures)))
+
+    def test_more_runs_than_the_scan_reads_fails_before_any_call(self):
+        with stand_ins() as (fixtures, env):
+            add_run(fixtures, 1, [job(11, 1), job(12, 2)], {11: log(*A_30), 12: log(*B_70)})
+            durations = fixtures / "durations.tsv"
+            durations.write_text("kept\n")
+            asked = str(refresh.RUN_SCAN_LIMIT + 1)
+            done = run_script(env, "record", str(durations), asked, str(SHARDS))
+            self.assertEqual(done.returncode, refresh.EXIT_FAILED, done.stderr)
+            self.assertIn(f"at most {refresh.RUN_SCAN_LIMIT}", done.stderr)
+            self.assertEqual(durations.read_text(), "kept\n")
+            self.assertEqual(calls(fixtures), [])
 
     def test_it_reads_green_push_runs_of_the_workflow_on_main(self):
         with stand_ins() as (fixtures, env):
@@ -286,6 +300,18 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(done.returncode, refresh.EXIT_FAILED)
         self.assertIn("no such ref", done.stderr)
         self.assertEqual(done.stdout, "")
+
+    def test_an_empty_list_of_files_fails(self):
+        with stand_ins() as (fixtures, env):
+            durations = fixtures / "durations.tsv"
+            durations.write_text("60\ttests/test_a.py\n")
+            for stdin in ("", "\n"):
+                with self.subTest(stdin=stdin):
+                    done = run_script(env, "compare", "HEAD", str(durations), str(SHARDS), stdin=stdin)
+                    self.assertEqual(done.returncode, refresh.EXIT_FAILED)
+                    self.assertIn("no test file", done.stderr)
+                    self.assertEqual(done.stdout, "")
+            self.assertEqual(calls(fixtures), [])
 
     def test_a_durations_file_that_is_not_there_fails(self):
         with stand_ins() as (fixtures, env):

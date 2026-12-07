@@ -233,6 +233,10 @@ def main(argv: list[str]) -> int:
         return 0
     if len(argv) == 4 and argv[0] == "compare" and COUNT_RE.fullmatch(argv[3]):
         files = sys.stdin.read().split()
+        if not files:
+            # No file gives every shard no seconds, and that reads as no refresh.
+            print("python_test_shards.py: no test file on stdin", file=sys.stderr)
+            return EXIT_USAGE
         # A missing file is an empty record to `assign`. Here it would be an
         # answer about nothing, so it is an error.
         missing = [path for path in argv[1:3] if not Path(path).is_file()]
