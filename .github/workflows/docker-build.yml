@@ -145,14 +145,14 @@ jobs:
       # all of this job's ~5.5 minutes is spent on it. Measured on a fork: 211s and
       # 236s uncached, 79s restoring, which takes the job from 5.4 to 3.6 minutes.
       # The export costs the writing run about 150s, which is why only main pays it.
-      # The two builds below that
-      # share its lineage reuse it without a cache of their own --
-      # entrypoint-gate-test is FROM platform and credential-proxy reaches
-      # agent-base through proxy-tools, so both hit buildkit's local state from this
-      # step. Separate scopes for them would export the same layers again for no
-      # extra hit. Build Replay Proxy is not in that set: it builds from its own
-      # context and shares no stage with this chain, so a cache would have to be its
-      # own, and at ~7s of the job it is not worth one.
+      # entrypoint-gate-test below is FROM platform, so it reuses buildkit's local
+      # state from this step without a cache of its own; a separate scope would
+      # export the same layers again for no extra hit. credential-proxy shares only
+      # the builder stages with this chain -- it is built on the python base -- and
+      # carries no cache either: its own stages are a CLI install and a pip install,
+      # about two minutes uncached on a workstation. Build Replay Proxy builds from
+      # its own context and shares no stage with this chain, so a cache would have
+      # to be its own, and at ~7s of the job it is not worth one.
       #
       # Read on the pull request and on a merge-queue run, build fresh and write on
       # the push to main. The two sides want opposite things and the split is the
@@ -282,8 +282,8 @@ jobs:
             --entrypoint /usr/local/bin/entrypoint-gate-check \
             entrypoint-gate-test:latest
 
-      # No load: true. This shares only agent-base with the build above, so it is
-      # the shorter chain of the two and not the one the budget is measured
+      # No load: true. This shares only the builder stages with the build above and
+      # is the shorter chain of the two, not the one the budget is measured
       # against; building it still proves the stage compiles.
       - name: Build Credential Sidecar
         id: build-credential-proxy

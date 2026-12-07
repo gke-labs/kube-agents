@@ -20,12 +20,12 @@ BAD_SKILLS := $(wildcard agents/*/defaults/skills/*)
 ifneq ($(filter environment%,$(origin GOLANG_VERSION)),)
 override GOLANG_VERSION :=
 endif
-BASE_IMAGE_VARS := HERMES_AGENT_IMAGE ENVOY_IMAGE GOLANG_IMAGE GOLANG_VERSION DEBIAN_SNAPSHOT_URL DEBIAN_SNAPSHOT
+BASE_IMAGE_VARS := HERMES_AGENT_IMAGE ENVOY_IMAGE GOLANG_IMAGE GOLANG_VERSION PYTHON_IMAGE DEBIAN_SNAPSHOT_URL DEBIAN_SNAPSHOT
 BASE_IMAGE_ARGS := $(foreach v,$(BASE_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
-# The sandbox image is built from a different Dockerfile and shares none of
-# those bases, so it takes its own list. Passing the union to both would make
-# every build warn about build args the Dockerfile never declares.
+# The sandbox image is built from a different Dockerfile and shares only the
+# python base with those, so it takes its own list. Passing the union to both
+# would make every build warn about build args the Dockerfile never declares.
 SANDBOX_IMAGE_VARS := PYTHON_IMAGE
 SANDBOX_IMAGE_ARGS := $(foreach v,$(SANDBOX_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
@@ -281,73 +281,33 @@ endif
 # runs in structural too, which is the other half of measuring the same suite.
 PYTHON_TEST_PATH := $(CURDIR):$(CURDIR)/agentplugins/lib:$(CURDIR)/agentplugins/pubsub-platform
 
-# The files the sweep hands out first. xargs feeds the workers in list order,
-# and the globs above sort by path, so a long file that sorts late started
-# late: on 2026-10-14 (run 38592675526) every other file had finished at
-# 16:01:24 and one 182 s file (since deleted), sorted
-# into the last tenth of the list, ran alone until 16:03:32 with three of four
-# workers idle.
-# Longest-first is the schedule that closes that gap, and the simulation over
-# that run's per-file times puts the sweep at its floor, the total divided by
-# the worker count, instead of two minutes above it. These are the files that
-# took over 30 s on 2026-11-02 (run 41513724822, the sweep on the agent
-# image's Python), longest first; the rest of the sweep is a long tail that
-# no order can move by much. A file named here that no glob reaches
-# fails tests/test_python_test_sweep.py, which is what keeps the list honest
-# when a test moves or is deleted. A file that grows heavy later costs the
-# tail again until someone adds it; the per-file blocks the sweep prints carry
-# the `Ran N tests in S s` line to find it by.
-PYTHON_TEST_HEAVY_FILES := \
-	agents/platform/scripts/test_credential_proxy.py \
-	tests/test_fleet_fixture_state.py \
-	scripts/test_eval_dashboard_pages.py \
-	scripts/test_ci_eval_nightly.py \
-	tests/test_python_test_sweep.py \
-	tests/integration/test_seam_injector_kv.py \
-	tests/test_bootstrap_discovery_plant.py \
-	agents/platform/skills/fleet-audit/scripts/test_audit_report.py \
-	tests/test_install_script.py \
-	scripts/test_eval_dashboard_nightly.py \
-	scripts/test_skill_overlay.py \
-	tests/test_gitops_fix_cycle_scripts.py \
-	scripts/test_eval_dashboard_fixture_state.py \
-	scripts/test_eval_dashboard_trend.py \
-	scripts/test_task_registration.py \
-	tests/test_installer_common.py \
-	tests/test_bootstrap_ranking_plant.py \
-	scripts/test_ci_pause_scheduled_audits.py \
-	agents/platform/scripts/test_credential_proxy_metrics.py \
-	scripts/test_ci_env_agent_pod_diagnostics.py \
-	scripts/test_ci_eval_lane_safeguards.py \
-	tests/test_ci_eval_revalidation.py \
-	scripts/test_eval_dashboard_publish.py \
-	agents/platform/scripts/test_cluster_preflight.py \
-	agents/platform/scripts/test_providers_github_enterprise.py \
-	agents/platform/scripts/test_session_kv_server.py
-
-# The order the workers take files in: the heavy files above that are in
-# PYTHON_TEST_FILES, in that order, then every other file in PYTHON_TEST_FILES
-# order. Filtered both ways so it is a permutation of PYTHON_TEST_FILES and
-# nothing more -- a run narrowed with PYTHON_TEST_FILES="..." runs the files
-# it names, not those plus the heavy list. The heavy names are the patterns in
-# both filters and PYTHON_TEST_FILES is only ever the text, because make reads
-# `%` in a pattern word as a wildcard: with the caller's list as the pattern, a
-# typed PYTHON_TEST_FILES='tests/%' pulled every heavy file under tests/ into
-# the feed, where the output loop below, which walks PYTHON_TEST_FILES, would
-# print none of their blocks and read none of their verdicts. This way that
-# word reaches the worker as the literal it is and fails its regular-file
-# check, the same as on any other path that is not a file. Only the feed to
-# xargs reads this; the captured output is still printed in PYTHON_TEST_FILES
-# order, so the blocks read in path order whatever order the files ran in.
-PYTHON_TEST_RUN_ORDER = $(foreach heavy,$(PYTHON_TEST_HEAVY_FILES),$(filter $(heavy),$(PYTHON_TEST_FILES))) $(filter-out $(PYTHON_TEST_HEAVY_FILES),$(PYTHON_TEST_FILES))
+# The seconds each long test file takes in CI, and the script that orders the
+# sweep and splits it into shards from them. xargs feeds the workers in list
+# order, and the globs above sort by path, so a long file that sorts late
+# started late: on 2026-10-14 (run 38592675526) every other file had finished
+# at 16:01:24 and one 182 s file, sorted into the last tenth of the list, ran
+# alone until 16:03:32 with three of four workers idle. Longest first closes
+# that gap. The order came from a list of heavy files kept here by hand, which
+# was a month old on 2026-12-04: the longest file but one sat fifteenth in it,
+# and a 120 s file was absent. The durations file is written from the shard
+# jobs' logs instead (the script's docstring has the two commands). A file
+# with no entry gets a default weight, and an entry for a file the sweep does
+# not hold is not read, so a new, moved or deleted test needs no edit there.
+# Both are named from this Makefile's own directory, not $(CURDIR): a wrapper
+# makefile can include this one from another working directory (`make -I`),
+# and the sweep then takes files relative to that directory.
+PYTHON_TEST_MAKEFILE_DIR := $(dir $(lastword $(filter %Makefile,$(MAKEFILE_LIST))))
+PYTHON_TEST_DURATIONS ?= $(PYTHON_TEST_MAKEFILE_DIR)scripts/python_test_durations.tsv
+PYTHON_TEST_SHARDS_SCRIPT := $(PYTHON_TEST_MAKEFILE_DIR)scripts/python_test_shards.py
 
 # Which part of the sweep this run takes, as `<k>/<n>`: the k-th of n shards.
-# CI runs the required job as three shards on three runners and joins their
-# coverage after (python-tests.yml), because one runner spent about 18 minutes
-# on a suite whose single longest file takes five. A shard takes every n-th
-# file of PYTHON_TEST_RUN_ORDER starting at the k-th, so the heavy files at the
-# front spread one to a shard and shard 1 holds the heaviest of each n. The
-# default, 1/1, is the whole sweep, unchanged.
+# CI runs the required job as five shards on five runners and joins their
+# coverage after (python-tests.yml). The script packs the files into n shards,
+# longest first, each into the shard with the least time so far, so the shards
+# take about the same time and each file is in exactly one. Five is where the
+# longest single file (about 370 s) becomes the slowest shard's whole sweep; a
+# sixth shard gains nothing until that file is shorter. The default, 1/1, is
+# the whole sweep.
 PYTHON_TEST_SHARD ?= 1/1
 # Kept out of the environment of the tests the sweep runs, or a test that
 # drives the Makefile itself (tests/test_python_test_sweep.py) would shard its
@@ -355,14 +315,22 @@ PYTHON_TEST_SHARD ?= 1/1
 # make's command line it would also travel in MAKEFLAGS, which `unexport`
 # does not cover and tests/_run_make.py drops.
 unexport PYTHON_TEST_SHARD
-PYTHON_TEST_SHARD_INDEX = $(word 1,$(subst /, ,$(PYTHON_TEST_SHARD)))
-PYTHON_TEST_SHARD_COUNT = $(word 2,$(subst /, ,$(PYTHON_TEST_SHARD)))
-# The files this shard runs, in run order. A malformed PYTHON_TEST_SHARD, or a
-# shard that would get no file, expands to the word below, which the worker
-# refuses as a path that is not a file, so the shard fails rather than reading
-# green having run nothing.
+# The word a malformed PYTHON_TEST_SHARD, or a shard that would get no file,
+# expands to: BAD_SHARD_WORD of the script. The worker refuses it as a path
+# that is not a file, so the shard fails rather than reading green having run
+# nothing. A script that cannot run prints it too.
 PYTHON_TEST_SHARD_BAD := invalid-PYTHON_TEST_SHARD
-PYTHON_TEST_SHARD_ORDER = $(shell printf '%s\n' $(PYTHON_TEST_RUN_ORDER) | awk -v s='$(PYTHON_TEST_SHARD)' -v k='$(PYTHON_TEST_SHARD_INDEX)' -v n='$(PYTHON_TEST_SHARD_COUNT)' -v bad='$(PYTHON_TEST_SHARD_BAD)' 'BEGIN { if (s !~ /^[1-9][0-9]*\/[1-9][0-9]*$$/ || k + 0 > n + 0) { print bad; done = 1; exit } } (NR - 1) % n == k - 1 { print; c++ } END { if (!c && !done) print bad }')
+# $(1) is `<k>/<n>`. PYTHON_TEST_FILES reaches the script as words on its
+# stdin and never as a make pattern, so a typed PYTHON_TEST_FILES='tests/%' is
+# the literal word, which fails the worker's regular-file check. The script
+# prints the files it was given and no others, so a run narrowed with
+# PYTHON_TEST_FILES="..." runs the files it names.
+python_test_shard_files = $(shell printf '%s\n' $(PYTHON_TEST_FILES) | python3 $(PYTHON_TEST_SHARDS_SCRIPT) assign $(PYTHON_TEST_DURATIONS) '$(1)' || echo $(PYTHON_TEST_SHARD_BAD))
+# The files this shard runs, in the order the workers take them: longest
+# first. Only the feed to xargs reads the order; the captured output is still
+# printed in PYTHON_TEST_FILES order, so the blocks read in path order
+# whatever order the files ran in.
+PYTHON_TEST_SHARD_ORDER = $(call python_test_shard_files,$(PYTHON_TEST_SHARD))
 
 # How many of those files `test-python` and `coverage` run at once. They are
 # separate `python3` processes that share nothing -- each cd's into its own
@@ -372,7 +340,7 @@ PYTHON_TEST_SHARD_ORDER = $(shell printf '%s\n' $(PYTHON_TEST_RUN_ORDER) | awk -
 # tests/ alone took ten of the job's twelve minutes while the other three sat
 # idle. Per file, the files spread across the workers and the sweep costs
 # about the total divided by this number, down to the slowest single file,
-# provided the long files start first (PYTHON_TEST_RUN_ORDER above).
+# provided the long files start first (PYTHON_TEST_SHARD_ORDER above).
 #
 # Set it to 1 to serialise. That is for reproducing a failure you suspect is
 # concurrency's doing, or for a machine you need the cores back on -- not for
@@ -403,7 +371,7 @@ PYTHON_TEST_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 # a variable assigned in a subprocess cannot come back to the parent. And each
 # file's output still arrives as a labelled block, because it is captured to
 # its own file and printed afterwards in PYTHON_TEST_FILES order, whatever
-# order PYTHON_TEST_RUN_ORDER ran them in -- concurrent
+# order PYTHON_TEST_SHARD_ORDER ran them in -- concurrent
 # writers to one stream interleave mid-line and the "==> file" headers stop
 # meaning anything. What that costs is progress, and a run killed mid-sweep (a
 # CI cancellation, a step timeout) loses the captured output entirely, so each
@@ -1026,7 +994,7 @@ docs-check-prose: ## Fail when a published site page's prose is out of step with
 docs-check-context-budget:
 	@python3 scripts/check_context_budget.py
 
-docs-check-upgrade-releases: ## Fail when an upgrade-table row names a tagged release that does not contain the commit that added it (or the one scripts/upgrade_table_traces.txt names), or says pending after a release contains it, or sits out of newest-first order (needs the full history and the release tags).
+docs-check-upgrade-releases: ## Fail when an upgrade-table row names a tagged release that does not contain the commit that added it (or the one docs/upgrade-table-traces.txt names), or says pending after a release contains it, or sits out of newest-first order (needs the full history and the release tags).
 	@python3 scripts/check_upgrade_table_releases.py
 
 docs-check-pr-template: ## Fail when a section of .github/PULL_REQUEST_TEMPLATE.md tells the author to delete it, opens with a condition and names no one-line answer for the rest, or holds a comment the description readers split on (why: .agents/rules/pre_pr_review.md).

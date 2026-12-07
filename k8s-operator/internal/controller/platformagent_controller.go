@@ -792,8 +792,10 @@ type PlatformAgentReconciler struct {
 	// busConfigLoadTime stands in for reading a bus server's config_load_time
 	// from its /varz (a2aBusReadVarz), in tests. Nil reads it.
 	busConfigLoadTime func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (string, error)
-	// busVarz stands in for reading a bus server's /varz (a2aBusVarz), in
-	// tests; it wins over busConfigLoadTime, which answers a fixed start.
+	// busVarz stands in for reading a bus server's /varz, in tests: for a
+	// reload (a2aBusVarz), where it wins over busConfigLoadTime, which
+	// answers a fixed start, and for the version read
+	// (a2aBusRunningVersionOf), which busConfigLoadTime doesn't serve.
 	busVarz func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error)
 	// busConfigWrittenAt stands in for reading when the live bus config
 	// Secret was written (a2aBusConfigWrittenAt), in tests: the fake client
@@ -809,6 +811,9 @@ type PlatformAgentReconciler struct {
 	// busServerViews stands in for reading each bus server's /jsz
 	// (readA2ABusServerViews) in tests.
 	busServerViews func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet) ([]a2aBusServerView, error)
+	// busServerStreams stands in for reading one bus server's streams and
+	// their replica groups (readA2ABusServerStreams), for tests.
+	busServerStreams func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod string) (map[string]a2aBusStreamCluster, error)
 	// busTopicsStateConn opens the bus connection used to append missing
 	// rendered subjects to TOPICS-STATE when the provision Job reports them
 	// missing (appendTopicsStateSubjects). Nil defaults to
@@ -1287,6 +1292,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(busCredentialsReadyCondition, r.syncBusCredentialsReady(ctx, instance, true, busCredsMapVersion))
 		exitWrite(dispatcherCeilingCondition, r.syncDispatcherCeiling(ctx, instance, dispatcherCeiling))
 		exitWrite(sessionHarnessCondition, r.syncSessionHarness(ctx, instance))
+		exitWrite(runClaimsCondition, r.syncRunClaims(ctx, instance))
 		exitWrite(a2aConsoleCondition, r.syncA2AConsole(ctx, instance))
 		exitWrite(inferenceKeysServedCondition, r.syncInferenceKeysServed(ctx, instance, inferenceKeysServed))
 		// Last, so it outlives every status writer of its pass

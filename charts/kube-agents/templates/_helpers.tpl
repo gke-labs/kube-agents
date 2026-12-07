@@ -173,7 +173,7 @@ values.yaml.
 {{- define "kube-agents.a2aBusImageDefaults" -}}
 nats:
   repository: docker.io/library/nats
-  tag: "2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"
+  tag: "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
 natsBox:
   repository: docker.io/natsio/nats-box
   tag: "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
@@ -199,6 +199,47 @@ prometheusExporter)}.
 {{- $images := (.root.Values.a2aBus | default dict).images | default dict -}}
 {{- $image := index $images .key | default dict -}}
 {{- include "kube-agents.thirdPartyImage" (dict "repository" ($image.repository | default $defaults.repository) "tag" ($image.tag | default $defaults.tag) "root" .root) -}}
+{{- end }}
+
+{{/*
+The NATS server versions a bus upgrade steps through, the same as values.yaml's
+a2aBus.hopImages: what kube-agents.a2aBusHopImages falls back to when the release's
+values carry none (a `helm upgrade --reuse-values` from before the key). Keep it in step
+with values.yaml and images.json; hack/check-image-inventory.sh holds this copy to
+images.json through a render without a2aBus.
+*/}}
+{{- define "kube-agents.a2aBusHopImageDefaults" -}}
+- version: "2.11.17"
+  name: nats-hop-2-11-17
+  repository: docker.io/library/nats
+  tag: "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
+- version: "2.12.15"
+  name: nats-hop-2-12-15
+  repository: docker.io/library/nats
+  tag: "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"
+- version: "2.14.10"
+  name: nats-hop-2-14-10
+  repository: docker.io/library/nats
+  tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
+{{- end }}
+
+{{/*
+A2A_NATS_HOP_IMAGES: comma-separated version=image pairs, one per a2aBus.hopImages entry
+(kube-agents.a2aBusHopImageDefaults where the values carry none), each image rendered
+through kube-agents.thirdPartyImage with the entry's images.json name, so a mirrored
+install pulls <prefix>/<name>:<tag>, the copy `make mirror-images` writes, and an
+unmirrored one the full pin.
+*/}}
+{{- define "kube-agents.a2aBusHopImages" -}}
+{{- $hops := (.Values.a2aBus | default dict).hopImages -}}
+{{- if not $hops -}}
+{{- $hops = include "kube-agents.a2aBusHopImageDefaults" . | fromYamlArray -}}
+{{- end -}}
+{{- $pairs := list -}}
+{{- range $hops -}}
+{{- $pairs = append $pairs (printf "%s=%s" .version (include "kube-agents.thirdPartyImage" (dict "repository" .repository "tag" .tag "name" .name "root" $))) -}}
+{{- end -}}
+{{- join "," $pairs -}}
 {{- end }}
 
 {{/*

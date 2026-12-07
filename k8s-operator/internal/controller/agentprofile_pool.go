@@ -501,6 +501,11 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 		{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}},
 		{Name: "A2A_PROFILE_EXECUTOR", Value: "true"},
 		{Name: "A2A_PROFILE_WORKER", Value: "true"},
+		// A profile task takes its project from the task and has no
+		// fleet_scope tool, so a fleet collector run here without scope flags
+		// refuses rather than falling back to its own project discovery
+		// (fleet_scope_args.SCOPE_DECLARED_PROFILE_TASK).
+		{Name: envScopeDeclared, Value: profileWorkerScopeDeclared},
 		{Name: "A2A_PROFILE_TIER", Value: tier},
 		{Name: "A2A_WORKDIR", Value: profileWorkerScratchPath},
 		{Name: "HOME", Value: profileWorkerHomePath},
