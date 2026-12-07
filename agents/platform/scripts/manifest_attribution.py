@@ -9,7 +9,8 @@ is in docs/designs/audit-logging-user-attribution.md, "Object attribution keys":
   a Config Connector object (whose labels can reach a Google Cloud resource,
   where a key cannot hold `.` or `/`), gets the annotation
   `attribution.kubeagents.x-k8s.io/assisted-by: kube-agents` instead;
-- an existing object the change edits gets the annotation.
+- an existing object the change edits gets the annotation, unless its
+  created-by label already says `kube-agents`.
 
 Only top-level `metadata` is written, never a selector, a pod template or a
 `volumeClaimTemplates` entry. The edits go through `fix_recipes/yaml_edit`, so
@@ -82,8 +83,8 @@ def _identity(text: str, index: int) -> tuple[str, str, str, str] | None:
     return group, kind, namespace if isinstance(namespace, str) else "", name
 
 
-def _documents(text: str) -> list[tuple[tuple[str, str, str, str] | None, str]]:
-    """`(identity, document text)` for each document, or [] for a file yaml_edit refuses."""
+def _documents(text: str) -> list[tuple[tuple[str, str, str, str] | None, str]] | None:
+    """`(identity, document text)` for each document, or None for a file yaml_edit refuses."""
     lines = text.split("\n")
     try:
         spans = yaml_edit.document_spans(text)
@@ -92,7 +93,7 @@ def _documents(text: str) -> list[tuple[tuple[str, str, str, str] | None, str]]:
             # when yaml_edit understands all of it.
             yaml_edit._parse_target(lines, 0)
     except yaml_edit.RefusedEdit:
-        return []
+        return None
     # Trailing blank lines are the file's, not the object's: an object moved to
     # the end of another file is the same object.
     return [(_identity(text, i), "\n".join(lines[start:end]).rstrip()) for i, (start, end) in enumerate(spans)]
@@ -140,14 +141,15 @@ def stamp(text: str, existing: dict[tuple[str, str, str, str], str]) -> str:
     is edited; absent, it is new. A document whose key cannot be added exactly
     is left as it was.
     """
-    for index, (identity, document) in enumerate(_documents(text)):
+    for index, (identity, document) in enumerate(_documents(text) or []):
         if identity is None or existing.get(identity) == document:
             continue
         new = identity not in existing
         if _has_key(text, index, "annotations", ASSISTED_BY_ANNOTATION):
             continue
         has_created_by = _has_key(text, index, "labels", CREATED_BY_LABEL)
-        if new and has_created_by and _scalar(text, index, ["metadata", "labels", CREATED_BY_LABEL]) == ATTRIBUTION_VALUE:
+        # An object kube-agents created is attributed already, edited or not.
+        if has_created_by and _scalar(text, index, ["metadata", "labels", CREATED_BY_LABEL]) == ATTRIBUTION_VALUE:
             continue
         if new and not has_created_by and not identity[0].endswith(CONFIG_CONNECTOR_GROUP_SUFFIX):
             field, key = "labels", CREATED_BY_LABEL
@@ -160,8 +162,13 @@ def stamp(text: str, existing: dict[tuple[str, str, str, str], str]) -> str:
     return text
 
 
+def refuses(text: str) -> bool:
+    """Whether yaml_edit refuses `text`, so its objects are unknown rather than absent."""
+    return _documents(text) is None
+
+
 def objects_in(text: str | None) -> dict[tuple[str, str, str, str], str]:
-    """Identity to document text for every object `text` declares."""
+    """Identity to document text for every object `text` declares; {} for a file yaml_edit refuses."""
     if not text:
         return {}
-    return {identity: document for identity, document in _documents(text) if identity is not None}
+    return {identity: document for identity, document in _documents(text) or [] if identity is not None}

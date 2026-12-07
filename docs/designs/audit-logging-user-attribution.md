@@ -115,6 +115,10 @@ writes them and the model does not. The step writes them only in top-level `meta
 never writes them in `spec.selector`, in a pod template, or in a `volumeClaimTemplates` entry,
 because a change there either fails against an immutable field or starts a rollout. It keeps an
 `app.kubernetes.io/created-by` label that another tool already set, and adds the annotation instead.
+An object whose label already says `kube-agents` gets no annotation when a later change edits it.
+A follow-up round of an open pull request diffs against the previous round's head, because the copy
+holds the proposal's branch alone, so without that rule an object the first round created would carry
+both keys.
 Config Connector copies an object's `metadata.labels` to the Google Cloud resource it manages. A
 Cloud label key cannot hold `.` or `/`, and some Config Connector controllers send the key without
 removing it, so the Cloud API rejects the change

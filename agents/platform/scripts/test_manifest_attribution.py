@@ -171,6 +171,17 @@ class EditedObjects(unittest.TestCase):
         edited = text.replace("image: db:1", "image: db:2")
         self.assertEqual(m.stamp(edited, m.objects_in(text)), edited)
 
+    def test_an_object_kube_agents_created_gets_no_annotation_when_edited_again(self):
+        """A follow-up round diffs against the previous round's head, where the
+        object it created already carries the label."""
+        round_one = m.stamp(PDB, {})
+        edited = round_one.replace("maxUnavailable: 1", "maxUnavailable: 2")
+        self.assertEqual(m.stamp(edited, m.objects_in(round_one)), edited)
+
+    def test_a_crlf_file_is_left_alone(self):
+        edited = DEPLOYMENT.replace("replicas: 2", "replicas: 3").replace("\n", "\r\n")
+        self.assertEqual(m.stamp(edited, m.objects_in(DEPLOYMENT)), edited)
+
     def test_only_the_changed_document_of_a_file_is_stamped(self):
         before = DEPLOYMENT + "---\n" + PDB
         after = DEPLOYMENT.replace("replicas: 2", "replicas: 3") + "---\n" + PDB
@@ -191,6 +202,11 @@ class LeftAlone(unittest.TestCase):
         }.items():
             with self.subTest(name):
                 self.assertEqual(m.stamp(text, {}), text)
+
+    def test_a_refused_file_is_unknown_rather_than_empty(self):
+        self.assertTrue(m.refuses(PDB.replace("namespace: shop", "namespace: &ns shop\n  x: *ns")))
+        self.assertFalse(m.refuses(PDB))
+        self.assertFalse(m.refuses("# only a comment\n"))
 
     def test_kustomization_files_and_non_yaml_paths_are_not_manifests(self):
         self.assertTrue(m.is_manifest_path("clusters/a/pdb.yaml"))
