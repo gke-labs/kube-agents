@@ -1878,7 +1878,9 @@ An existing entry counts as present when it names the same repository on `github
 
 **The three lists.** `managed_repos` is read-write. `context_repos` names repositories the agent reads and never writes to. An audit consults them for declared intent before it reports a posture as a finding. A diagnosis reads them to find the file that defines a value when the fix is not in a managed repository ([Write scope shapes a diagnosis](/kube-agents/concepts/declarative-workflow/#write-scope-shapes-a-diagnosis)). An administrator may also add entries to it by hand.
 
-`project_repos` names repositories of project records. The credential broker serves them read-only to the profile [`spec.projectPlanner`](#specprojectplanner) names, which may clone and snapshot them, and to the memory curator's snapshot, and only while a planner is named. It refuses every write, and answers any other caller as it would for a repository the install never registered. The token minter gives each a read-only policy, as for a `context` repository; a repository also in `managed_repos` still gets the read-only policy alone, since the broker never treats it as managed. Profile workers' copy of the ConfigMap leaves the key out, and any entry of the other two lists that names a project repository. The memory curator never indexes a repository it lists into shared memory, whatever role a request names.
+`project_repos` names repositories of project records. The credential broker serves them read-only to the profile [`spec.projectPlanner`](#specprojectplanner) names, which may clone and snapshot them, and to the memory curator's snapshot, and only while a planner is named. It refuses every write, and answers any other caller as it would for a repository the install never registered.
+
+The token minter gives each a read-only policy, as for a `context` repository; a repository also in `managed_repos` still gets the read-only policy alone, since the broker never treats it as managed. Profile workers' copy of the ConfigMap leaves the key out, and any entry of the other two lists that names a project repository. The memory curator never indexes a repository it lists into shared memory, whatever role a request names.
 
 An entry may add `"ref": "<branch>"` to read a branch other than the remote's default. A `ref` is kept when it is made of letters, digits, `.`, `_`, `/`, `-` and, after the first character, `@`, and passes git's branch-name rules (no `..`, `@{`, `//` or `.lock` component, no leading `-`).
 
@@ -1934,7 +1936,7 @@ On a bare Helm install, set the block in your values file. If a file of your own
 
 Every repository in the list must be in one GitHub organization, the one where the GitHub App is installed: see [Single-organization scoping boundary](/kube-agents/deploy/token-minter/#single-organization-scoping-boundary). The operator skips a repository in another organization when it writes the token minter policies, so the agent gets no token for it.
 
-The operator only adds list entries to the `<agent>-gitops-state` ConfigMap: to remove a repository, remove it from the list, apply that change, and only then remove its entry from the `managed_repos`, `context_repos` or `project_repos` key, or the operator adds it again. Moving a repository to another role leaves its old entry the same way, so remove that too; a repository in `project_repos` stays read-only and hidden from profiles until then.
+The operator only adds list entries to the `<agent>-gitops-state` ConfigMap: to remove a repository, remove it from the list, apply that change, and only then remove its entry from the ConfigMap's list, or the operator adds it again. Moving a repository to another role leaves its old entry the same way, so remove that too; a repository in `project_repos` stays read-only and hidden from profiles until then.
 
 ### `spec.integration.repositories[].baseBranch`
 
