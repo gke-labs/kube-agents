@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
@@ -88,7 +90,8 @@ func (g *Gateway) mintsSessionTurnCredential(ts taskStart, ownSession bool) bool
 // gateway between turns. The token is never logged: the mint is logged by
 // its jti, read back with the key's public half before it is used.
 func (g *Gateway) sessionTurnCredential(ctx context.Context, rec *SessionRecord, ts taskStart, taskID, addressee string, now time.Time) (lib.Part, SessionCredentialRef, bool) {
-	return g.sessionTurnCredentialFor(ctx, rec, ts.Requester, taskID, addressee, now, now)
+	part, ref, ok, _ := g.sessionTurnCredentialFor(ctx, rec, ts.Requester, taskID, addressee, now, now)
+	return part, ref, ok
 }
 
 // sessionTurnCredentialFor is sessionTurnCredential given the turn's
@@ -98,32 +101,34 @@ func (g *Gateway) sessionTurnCredential(ctx context.Context, rec *SessionRecord,
 //
 // The expiry runs from start, the turn's start; now is the time the minted
 // token is read back at. They are one instant at submission, and differ when
-// a pod asks after it started.
-func (g *Gateway) sessionTurnCredentialFor(ctx context.Context, rec *SessionRecord, requester TaskRequester, taskID, addressee string, now, start time.Time) (lib.Part, SessionCredentialRef, bool) {
+// a pod asks after it started. It returns the part, its record, whether it
+// minted, and whether a failure is one the next ask may not meet (retry): the pod's UID read failed in a way that passes (sessionPodUIDTransient).
+// Every other failure is final.
+func (g *Gateway) sessionTurnCredentialFor(ctx context.Context, rec *SessionRecord, requester TaskRequester, taskID, addressee string, now, start time.Time) (lib.Part, SessionCredentialRef, bool, bool) {
 	pod := sessionTurnCredentialPod(rec, addressee)
 	if pod == "" {
 		g.log.Info("no session turn credential at submission: the turn's session pod is started after it, so the turn is marked due and its pod asks once it runs",
 			"taskId", taskID, "conversation", rec.Key)
-		return lib.Part{}, SessionCredentialRef{}, false
+		return lib.Part{}, SessionCredentialRef{}, false, false
 	}
 	if g.cfg.TaskCredentialMaxLifetimeInvalid != nil {
 		g.log.Error("no session turn credential: the credential lifetime ceiling is unusable",
 			"taskId", taskID, "err", g.cfg.TaskCredentialMaxLifetimeInvalid)
-		return lib.Part{}, SessionCredentialRef{}, false
+		return lib.Part{}, SessionCredentialRef{}, false, false
 	}
 	tier := g.tierOf(requester)
 	if !capability.IsInteractiveProfileTier(tier) {
 		g.log.Warn("no session turn credential: the requester's tier is not one a person holds", "taskId", taskID, "tier", tier)
-		return lib.Part{}, SessionCredentialRef{}, false
+		return lib.Part{}, SessionCredentialRef{}, false, false
 	}
 	if g.spawner == nil {
 		g.log.Warn("no session turn credential: no spawner to read the session pod's UID", "taskId", taskID, "pod", pod)
-		return lib.Part{}, SessionCredentialRef{}, false
+		return lib.Part{}, SessionCredentialRef{}, false, false
 	}
 	uid, err := g.spawner.SessionPodUID(ctx, pod)
 	if err != nil {
 		g.log.Warn("no session turn credential: the session pod's UID could not be read", "taskId", taskID, "pod", pod, "err", err)
-		return lib.Part{}, SessionCredentialRef{}, false
+		return lib.Part{}, SessionCredentialRef{}, false, sessionPodUIDTransient(err)
 	}
 	maxLifetime := g.cfg.TaskCredentialMaxLifetime
 	if maxLifetime <= 0 {
@@ -145,26 +150,26 @@ func (g *Gateway) sessionTurnCredentialFor(ctx context.Context, rec *SessionReco
 	})
 	if err != nil {
 		g.log.Error("no session turn credential: the mint failed", "taskId", taskID, "pod", pod, "err", err)
-		return lib.Part{}, SessionCredentialRef{}, false
+		return lib.Part{}, SessionCredentialRef{}, false, false
 	}
 	keys, err := taskcred.ParseSessionKeys(pub)
 	if err != nil {
 		g.log.Error("no session turn credential: the session-signing public key", "taskId", taskID, "err", err)
-		return lib.Part{}, SessionCredentialRef{}, false
+		return lib.Part{}, SessionCredentialRef{}, false, false
 	}
 	back, err := taskcred.VerifySession(token, keys, now, maxLifetime, taskcred.Skew)
 	if err != nil {
 		g.log.Error("no session turn credential: it does not read back", "taskId", taskID, "pod", pod, "err", err)
-		return lib.Part{}, SessionCredentialRef{}, false
+		return lib.Part{}, SessionCredentialRef{}, false, false
 	}
 	part, err := lib.SessionTurnCredentialPart(lib.SessionTurnCredential{Token: token})
 	if err != nil {
 		g.log.Error("no session turn credential: the part could not be built", "taskId", taskID, "err", err)
-		return lib.Part{}, SessionCredentialRef{}, false
+		return lib.Part{}, SessionCredentialRef{}, false, false
 	}
 	g.log.Info("session turn credential minted", "taskId", taskID, "pod", pod, "podUid", uid,
 		"tier", tier, "jti", back.ID, "expires", back.Expires)
-	return part, SessionCredentialRef{ID: back.ID, Expires: back.Expires.Unix()}, true
+	return part, SessionCredentialRef{ID: back.ID, Expires: back.Expires.Unix()}, true, false
 }
 
 // mintSessionTurnCredential reads the session-signing seed at path, signs c
@@ -195,15 +200,15 @@ func mintSessionTurnCredential(path string, c taskcred.Claims) (token, public st
 }
 
 // SessionCredentialRef is the jti and the expiry (Unix seconds) of the
-// session turn credential a turn's submission carried, kept on the turn's
+// session turn credential a turn's submission carried or its pod fetched, kept on the turn's
 // entry so its end can be published (publishSessionTurnEnd).
 type SessionCredentialRef struct {
 	ID      string `json:"jti"`
 	Expires int64  `json:"exp"`
 }
 
-// publishSessionTurnEnd publishes the end of taskID's turn, when its
-// submission carried a session turn credential, so the broker refuses that
+// publishSessionTurnEnd publishes the end of taskID's turn, when it has a
+// session turn credential (carried on its submission or fetched by its pod), so the broker refuses that
 // credential from now on though it has not expired (lib.SessionTurnEnd). It
 // runs from logTaskTerminal, the one place every terminal path a task's own
 // end takes is logged, so a turn ending any way publishes. The mark is
@@ -389,4 +394,14 @@ func (g *Gateway) sessionTurnEndHeartbeatLoop(ctx context.Context) {
 		case <-t.C:
 		}
 	}
+}
+
+// sessionPodUIDTransient reports whether a failed UID read may pass: a pod
+// still Pending or not yet given a UID (errSessionPodNotYet), or an API call
+// that timed out, was throttled or failed on the server. A pod that is gone,
+// being deleted, finished or not a session pod is final.
+func sessionPodUIDTransient(err error) bool {
+	return errors.Is(err, errSessionPodNotYet) || errors.Is(err, context.DeadlineExceeded) ||
+		apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsTooManyRequests(err) ||
+		apierrors.IsServiceUnavailable(err) || apierrors.IsInternalError(err)
 }

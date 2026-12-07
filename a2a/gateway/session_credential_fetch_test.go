@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
@@ -204,6 +207,20 @@ func TestSessionCredentialAsk_RefusesEveryOtherCase(t *testing.T) {
 		}
 		if ans := c.ask(t, pod, taskID); ans.Token != "" {
 			t.Fatal("an ended turn got a credential")
+		}
+	})
+	t.Run("a pod UID read that fails for good", func(t *testing.T) {
+		// A pod being deleted, finished or not a session pod won't run
+		// later: the refusal is final, so the turn doesn't wait out the
+		// window.
+		key, pod := "discord:g1/t-ask-gone", "chat-otter-0129"
+		taskID, _ := c.coldTurn(t, key, pod)
+		c.spawn.mu.Lock()
+		c.spawn.uidErr = errors.New("pod " + pod + " is being deleted")
+		c.spawn.mu.Unlock()
+		defer func() { c.spawn.mu.Lock(); c.spawn.uidErr = nil; c.spawn.mu.Unlock() }()
+		if ans := c.ask(t, pod, taskID); ans.Token != "" || ans.Refused == "" || ans.Retry {
+			t.Fatalf("answer %+v; want a final refusal", ans)
 		}
 	})
 	t.Run("a turn a stop detached", func(t *testing.T) {
@@ -491,4 +508,107 @@ func TestSessionCredentialAsk_TheTurnsEndRevokesTheFetchedCredential(t *testing.
 		}
 		return false
 	})
+}
+
+// A read that fails, of the task index or of the conversation, says nothing
+// about whose the turn is: the worker is told to ask again, and the turn
+// stays due.
+func TestSessionCredentialAsk_AFailedReadIsAskedAgain(t *testing.T) {
+	t.Parallel()
+	for _, what := range []string{"task", "get"} {
+		t.Run(what, func(t *testing.T) {
+			t.Parallel()
+			c := startCredRig(t, nil)
+			key, pod := "discord:g1/t-ask-read-"+what, "chat-otter-0153"
+			taskID, _ := c.coldTurn(t, key, pod)
+			if what == "task" {
+				// The in-memory index a new gateway term starts without.
+				c.g.mu.Lock()
+				delete(c.g.taskSessions, taskID)
+				c.g.mu.Unlock()
+			}
+			var reads atomic.Int32
+			c.g.reg.beforeRead = func(w string) error {
+				if w != what {
+					return nil
+				}
+				reads.Add(1)
+				return errors.New("kv unavailable")
+			}
+			ans := c.ask(t, pod, taskID)
+			c.g.reg.beforeRead = nil
+			if reads.Load() == 0 {
+				t.Fatalf("the ask never read the %s", what)
+			}
+			if ans.Token != "" || ans.Refused == "" || !ans.Retry {
+				t.Fatalf("answer %+v; want a refusal to ask again", ans)
+			}
+			if ref := c.taskRef(t, key, taskID); ref.SessionCredential != nil || !ref.SessionCredentialDue {
+				t.Fatal("a failed read changed the entry")
+			}
+			if again := c.ask(t, pod, taskID); again.Token == "" {
+				t.Fatalf("the next ask, with the reads back, was refused: %+v", again)
+			}
+		})
+	}
+}
+
+// A pod still Pending, or not yet given a UID, may run: its UID read is
+// transient. A finished or deleted pod is not.
+func TestSessionPodUID_APendingPodIsNotRunningYet(t *testing.T) {
+	pod := func(phase corev1.PodPhase, uid string, deleting bool) *corev1.Pod {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "chat-otter-0154", UID: types.UID(uid), Labels: map[string]string{labelRole: sessionRole}},
+			Status: corev1.PodStatus{Phase: phase}}
+		if deleting {
+			now := metav1.Now()
+			p.DeletionTimestamp = &now
+		}
+		return p
+	}
+	for name, tc := range map[string]struct {
+		pod       *corev1.Pod
+		transient bool
+	}{
+		"pending":       {pod(corev1.PodPending, "u1", false), true},
+		"no phase yet":  {pod("", "u1", false), true},
+		"no uid yet":    {pod(corev1.PodRunning, "", false), true},
+		"succeeded":     {pod(corev1.PodSucceeded, "u1", false), false},
+		"failed":        {pod(corev1.PodFailed, "u1", false), false},
+		"being deleted": {pod(corev1.PodPending, "u1", true), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := sessionPodUID(tc.pod)
+			if err == nil || sessionPodUIDTransient(err) != tc.transient {
+				t.Fatalf("err %v, transient %v; want transient %v", err, sessionPodUIDTransient(err), tc.transient)
+			}
+		})
+	}
+}
+
+// The pod check under the lock is the one the mint is decided on: with the
+// plain read before it failing, another pod's ask is still refused.
+func TestSessionCredentialAsk_TheLockedPodCheckRefusesAnotherPodAlone(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, nil)
+	key, pod := "discord:g1/t-ask-locked", "chat-otter-0155"
+	taskID, _ := c.coldTurn(t, key, pod)
+	c.spawn.setUID("chat-otter-0998", credPodUID)
+	var gets atomic.Int32
+	c.g.reg.beforeRead = func(w string) error {
+		if w == "get" && gets.Add(1) == 1 {
+			return errors.New("kv unavailable") // the plain read before the lock
+		}
+		return nil
+	}
+	ans := c.ask(t, "chat-otter-0998", taskID)
+	c.g.reg.beforeRead = nil
+	if gets.Load() < 2 {
+		t.Fatalf("%d record reads; want the plain read and the locked one", gets.Load())
+	}
+	if ans.Token != "" || ans.Refused != askNotThisPods || ans.Retry {
+		t.Fatalf("answer %+v; want the final not-this-pod's refusal", ans)
+	}
+	if ref := c.taskRef(t, key, taskID); ref.SessionCredential != nil || !ref.SessionCredentialDue {
+		t.Fatal("a refused ask changed the entry")
+	}
 }

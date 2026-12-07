@@ -91,36 +91,46 @@ func (f natsTurnCredentialFetcher) Fetch(ctx context.Context, task string) (stri
 			return "", fmt.Errorf("sending the ask: %w", err)
 		}
 		actx, acancel := context.WithTimeout(ctx, wait)
-		m, err := sub.NextMsgWithContext(actx)
+		token, err := readTurnCredentialAnswers(actx, sub, &last)
+		acancel()
 		switch {
-		case err == nil:
-			ans, perr := lib.ParseSessionTurnCredentialAnswer(m.Data)
-			if perr != nil {
-				acancel()
-				return "", perr
-			}
-			if ans.Token != "" {
-				acancel()
-				return ans.Token, nil
-			}
-			last = fmt.Errorf("%w: %s", errTurnCredentialRefused, ans.Refused)
-			if !ans.Retry {
-				acancel()
-				return "", last
-			}
-			// A refusal that left the turn due (the pod not running in
-			// the API yet, say): wait out this attempt and ask again.
-			<-actx.Done()
+		case token != "":
+			return token, nil
+		case err != nil:
+			return "", err
 		case ctx.Err() != nil:
-			acancel()
 			if last != nil {
 				return "", last
 			}
 			return "", ctx.Err()
 		}
-		acancel()
-		// No answer, or one to retry, within the attempt: ask again until
-		// the window ends.
+		// No answer, or only refusals to retry, within the attempt: ask
+		// again until the window ends.
+	}
+}
+
+// readTurnCredentialAnswers reads answers until actx ends: the token, or a
+// final refusal or an answer that can't be read as the error. A refusal
+// marked retry is kept in *last and reading goes on, so a token answering an
+// earlier ask that arrives in the same attempt is still taken. ("", nil) is
+// an attempt that ended without either.
+func readTurnCredentialAnswers(actx context.Context, sub *nats.Subscription, last *error) (string, error) {
+	for {
+		m, err := sub.NextMsgWithContext(actx)
+		if err != nil {
+			return "", nil
+		}
+		ans, err := lib.ParseSessionTurnCredentialAnswer(m.Data)
+		if err != nil {
+			return "", err
+		}
+		if ans.Token != "" {
+			return ans.Token, nil
+		}
+		*last = fmt.Errorf("%w: %s", errTurnCredentialRefused, ans.Refused)
+		if !ans.Retry {
+			return "", *last
+		}
 	}
 }
 

@@ -203,12 +203,18 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 	ctx, cancel := context.WithTimeout(ctx, sessionCredentialAskTimeout)
 	defer cancel()
 	key, err := g.lookupTaskSession(ctx, ask.Task)
-	if err != nil || key == "" {
+	if err != nil {
+		// A task index that can't be read says nothing about whose the
+		// task is, so the worker asks again.
+		return refusedAskForNow("the task's conversation could not be looked up")
+	}
+	if key == "" {
 		return refusedAsk(askNotThisPods)
 	}
 	// The pod is checked once before the session lock, on a plain read, so a
-	// pod naming another conversation's task never holds that conversation's
-	// lock; and again under it, on the record the mint is decided on.
+	// pod naming another conversation's task doesn't take that
+	// conversation's lock when the read succeeds; and again under the lock,
+	// on the record the mint is decided on, which is the check that decides.
 	if pre, err := g.reg.Get(ctx, key); err == nil && pre != nil && sessionTurnCredentialPod(pre, pod) != pod {
 		return refusedAsk(askNotThisPods)
 	}
@@ -262,11 +268,15 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 	if start.IsZero() || start.After(time.Now()) {
 		start = time.Now()
 	}
-	part, cred, ok := g.sessionTurnCredentialFor(ctx, rec, *rec.Tasks[i].Requester, ask.Task, pod, time.Now(), start)
-	if !ok {
-		// Most often the pod is not Running in the API yet: the turn stays
-		// due, and the worker's next ask finds it running.
-		return refusedAskForNow("the credential could not be minted")
+	part, cred, ok, retry := g.sessionTurnCredentialFor(ctx, rec, *rec.Tasks[i].Requester, ask.Task, pod, time.Now(), start)
+	switch {
+	case !ok && retry:
+		// The pod is not Running in the API yet, or the read of it failed
+		// in a way that passes: the turn stays due, and the next ask may
+		// find it running.
+		return refusedAskForNow("the session pod is not running yet")
+	case !ok:
+		return refusedAsk("the credential could not be minted")
 	}
 	c, found, err := lib.SessionTurnCredentialOf([]lib.Part{part})
 	if err != nil || !found {

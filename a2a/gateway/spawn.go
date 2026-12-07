@@ -929,6 +929,11 @@ func (s *podSpawner) SessionPodUID(ctx context.Context, podName string) (string,
 	return sessionPodUID(p)
 }
 
+// errSessionPodNotYet marks a session pod that may yet run: Pending, or not
+// given its UID. A pod asking for its turn's credential can be ahead of the
+// kubelet's status write.
+var errSessionPodNotYet = errors.New("the session pod is not running yet")
+
 // sessionPodUID is SessionPodUID's judgement on a pod already read: the UID
 // of a session pod (the role label spawn.go stamps) that is running and not
 // being deleted, else an error.
@@ -938,10 +943,12 @@ func sessionPodUID(p *corev1.Pod) (string, error) {
 		return "", fmt.Errorf("pod %s is not a session pod", p.Name)
 	case p.DeletionTimestamp != nil:
 		return "", fmt.Errorf("pod %s is being deleted", p.Name)
+	case p.Status.Phase == corev1.PodPending || p.Status.Phase == "":
+		return "", fmt.Errorf("pod %s is not running yet (%q): %w", p.Name, p.Status.Phase, errSessionPodNotYet)
 	case p.Status.Phase != corev1.PodRunning:
 		return "", fmt.Errorf("pod %s is not running (%s)", p.Name, p.Status.Phase)
 	case p.UID == "":
-		return "", fmt.Errorf("pod %s has no UID", p.Name)
+		return "", fmt.Errorf("pod %s has no UID: %w", p.Name, errSessionPodNotYet)
 	}
 	return string(p.UID), nil
 }
