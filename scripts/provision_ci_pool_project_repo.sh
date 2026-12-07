@@ -71,32 +71,36 @@ if [ -z "${PROJECT_DEFAULT_BRANCH}" ]; then
 fi
 
 # The number of the open GitOps issue titled exactly $1, opening it with body $2
-# when none is. The issues are read directly, every page, open and closed, not
+# when none is, open or closed. The issues are read directly, every page, not
 # through search: search's index lags a create, and a re-run right after a
-# partial failure would miss the issue it just opened and open a second. Two
-# issues with the title is an error, as is a closed one; the cases need exactly
-# one, open, and closing or reopening someone's issue is not this script's call.
+# partial failure would miss the issue it just opened and open a second. Only
+# open issues count as the seed: two open with the title is an error, closed
+# ones beside an open one are ignored, and closed ones alone are an error too.
+# The cases need exactly one, open, and closing or reopening someone's issue is
+# not this script's call.
 seed_gitops_issue() {
-  local title="$1" body="$2" found count
+  local title="$1" body="$2" found open closed count
   if ! found="$(gh api --paginate "repos/${GITOPS_REPO}/issues?state=all&per_page=100" \
     --jq ".[] | select(.pull_request == null and .title == \"${title}\") | \"\\(.number) \\(.state)\"")"; then
     echo "ERROR: could not list ${GITOPS_REPO}'s issues; not opening \"${title}\" blind." >&2
     return 1
   fi
-  count="$(printf '%s' "${found}" | grep -c . || true)"
-  if [ "${count}" -eq 0 ]; then
-    gh issue create --repo "${GITOPS_REPO}" --title "${title}" --body "${body}" | sed -n 's|.*/issues/\([0-9][0-9]*\)$|\1|p'
+  open="$(printf '%s\n' "${found}" | sed -n 's/^\([0-9][0-9]*\) open$/\1/p')"
+  closed="$(printf '%s\n' "${found}" | sed -n 's/^\([0-9][0-9]*\) closed$/\1/p')"
+  count="$(printf '%s' "${open}" | grep -c . || true)"
+  if [ "${count}" -eq 1 ]; then
+    echo "${open}"
     return 0
   fi
   if [ "${count}" -gt 1 ]; then
-    echo "ERROR: ${GITOPS_REPO} has ${count} issues titled \"${title}\" ($(printf '%s' "${found}" | cut -d' ' -f1 | sed 's/^/#/' | tr '\n' ' ')); close all but one by hand." >&2
+    echo "ERROR: ${GITOPS_REPO} has ${count} open issues titled \"${title}\" ($(printf '%s\n' "${open}" | sed 's/^/#/' | tr '\n' ' ' | sed 's/ $//')); close all but one by hand." >&2
     return 1
   fi
-  if [ "${found#* }" != "open" ]; then
-    echo "ERROR: ${GITOPS_REPO} has \"${title}\" as #${found%% *}, but it is ${found#* }; reopen it by hand." >&2
+  if [ -n "${closed}" ]; then
+    echo "ERROR: ${GITOPS_REPO}'s \"${title}\" ($(printf '%s\n' "${closed}" | sed 's/^/#/' | tr '\n' ' ' | sed 's/ $//')) is closed; reopen it by hand." >&2
     return 1
   fi
-  echo "${found%% *}"
+  gh issue create --repo "${GITOPS_REPO}" --title "${title}" --body "${body}" | sed -n 's|.*/issues/\([0-9][0-9]*\)$|\1|p'
 }
 PROJECT_STALLED_ISSUE="$(seed_gitops_issue "${PROJECT_STALLED_ISSUE_TITLE}" "${PROJECT_STALLED_ISSUE_BODY}")"
 PROJECT_UNCITED_ISSUE="$(seed_gitops_issue "${PROJECT_UNCITED_ISSUE_TITLE}" "${PROJECT_UNCITED_ISSUE_BODY}")"

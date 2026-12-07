@@ -170,10 +170,19 @@ class ProvisionProjectRepoTest(unittest.TestCase):
                   {"number": 13, "title": _UNCITED, "state": "open"}]
         proc, calls = self._run(issues=issues)
         self.assertNotEqual(0, proc.returncode)
-        self.assertIn("has 2 issues titled", proc.stderr)
+        self.assertIn("has 2 open issues titled", proc.stderr)
         self.assertIn("#12 #14", proc.stderr)
         self.assertEqual({}, self._puts(calls))
         self.assertEqual([], [argv for argv in calls if argv[:2] == ["issue", "create"]])
+
+    def test_a_closed_duplicate_beside_the_open_seed_is_ignored(self):
+        # What an operator who followed "close all but one" leaves: the open one is the seed.
+        issues = [{"number": 12, "title": _STALLED, "state": "closed"}, {"number": 14, "title": _STALLED, "state": "open"},
+                  {"number": 13, "title": _UNCITED, "state": "open"}]
+        proc, calls = self._run(issues=issues)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual([], [argv for argv in calls if argv[:2] == ["issue", "create"]])
+        self.assertIn(f"ref: {_GITOPS}#14\n", self._puts(calls)[_RECORD])
 
     def test_an_issue_list_that_fails_writes_nothing_blind(self):
         proc, calls = self._run(list_fails=True)
