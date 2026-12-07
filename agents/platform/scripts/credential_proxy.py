@@ -20436,6 +20436,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 if metadata_count:
                     result = replace(result, stdout=metadata_stdout, stdout_cut_at=None)
                     LOGGER.info("command metadata values redacted request_id=%s values=%d", request_id, metadata_count)
+                # Its stderr too: gcloud prints an answer it could not decode
+                # whole there (instance_metadata.redact_stderr).
+                metadata_stderr, withheld_stderr = instance_metadata.redact_stderr(exec_argv, result.stderr)
+                if withheld_stderr:
+                    result = replace(result, stderr=metadata_stderr, stderr_cut_at=None)
+                    LOGGER.info("command metadata stderr withheld request_id=%s", request_id)
                 # A profile or session caller's output loses its credential
                 # shapes here (REDACTED_OUTPUT_ROLES); the log carries the
                 # count, never what was replaced.

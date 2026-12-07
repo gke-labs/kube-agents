@@ -5017,6 +5017,24 @@ class ExecInstanceMetadataTest(unittest.TestCase):
         self.assertEqual(instance_metadata.RULE_METADATA_LOG_READ, body["rule"])
         self.assertFalse(ran.exists())
 
+    def test_a_metadata_reads_stderr_never_carries_a_value(self):
+        answer = json.dumps({"name": "n", "metadata": {"items": [{"key": "k", "value": self.VALUE}]}})
+        self.gcloud_that(f"printf 'ERROR: gcloud crashed (InvalidDataFromServerError): Error decoding response %s\\n' '{answer}' >&2; exit 1")
+        for role in (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION):
+            with self.subTest(role=role):
+                status, body = self.exec_as(role, ["gcloud", "compute", "instances", "describe", "n", "--zone=z"])
+                self.assertEqual(200, status, body)
+                self.assertNotIn(self.VALUE, body["stderr"])
+                self.assertEqual(instance_metadata.WITHHELD_STDERR, body["stderr"])
+                self.assertEqual(1, body["exitCode"])
+
+    def test_a_metadata_reads_ordinary_error_comes_back(self):
+        error = "ERROR: (gcloud.compute.instances.describe) Could not fetch resource:\n - The resource was not found\n"
+        self.gcloud_that(f"printf '%s' '{error}' >&2; exit 1")
+        status, body = self.exec_as(credential_proxy.CALLER_ROLE_SHELL, ["gcloud", "compute", "instances", "describe", "n", "--zone=z"])
+        self.assertEqual(200, status, body)
+        self.assertEqual(error, body["stderr"])
+
     def test_a_logging_read_with_a_forbidden_flag_gets_that_flags_rule(self):
         ran = Path(self.temp_dir.name) / "gcloud-ran"
         self.gcloud_that(f"touch '{ran}'")

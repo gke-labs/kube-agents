@@ -4599,6 +4599,24 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
         with self.assertRaises(h.instance_metadata.MetadataRefusal):
             h.instance_metadata.check_log_read(unwalked)
 
+    def test_A3_a_metadata_reads_stderr_keeps_only_gclouds_error_lines(self) -> None:
+        # gcloud prints an answer it could not decode whole on stderr; a
+        # metadata read's stderr comes back only when it is gcloud's own error
+        # lines, and is otherwise replaced by a fixed note.
+        argv = ["gcloud", "compute", "instances", "describe", "n", "--zone=z"]
+        withheld = h.instance_metadata.WITHHELD_STDERR
+        self.assertEqual((withheld, 1), h.instance_metadata.redact_stderr(
+            argv, 'ERROR: gcloud crashed (InvalidDataFromServerError): Error decoding response "{}"\n'))
+        self.assertEqual((withheld, 1), h.instance_metadata.redact_stderr(
+            argv, "ERROR: (gcloud.compute.instances.describe) x\nvalue: v\n"))
+        self.assertEqual((withheld, 1), h.instance_metadata.redact_stderr(argv, " - " + "QUJD" * 8 + "\n"))
+        self.assertEqual((withheld, 1), h.instance_metadata.redact_stderr(
+            argv, "ERROR: (gcloud.compute.instances.describe) x\n - detail\nvalue: v\n"))
+        self.assertEqual((withheld, 1), h.instance_metadata.redact_stderr(
+            argv, "ERROR: (gcloud.compute.instances.describe) x\n - " + "y" * (h.instance_metadata.STDERR_DETAIL_MAX + 1)))
+        kept = "ERROR: (gcloud.compute.instances.describe) Could not fetch resource:\n - The resource was not found\n"
+        self.assertEqual((kept, 0), h.instance_metadata.redact_stderr(argv, kept))
+
     def test_A3_an_unlisted_compute_methods_entry_never_comes_back(self) -> None:
         # A compute audit entry comes back only for a method on the kept list;
         # an unlisted one, one added later included, is left out.
@@ -4623,9 +4641,11 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
                                "                instance_metadata.check_log_read(exec_argv)\n")
         ran = source.index("                result = self.executor.execute(\n                    exec_argv,", checked)
         rewritten = source.index("metadata_stdout, metadata_count = instance_metadata.redact_output(", ran)
+        stderr = source.index("instance_metadata.redact_stderr(exec_argv, result.stderr)", rewritten)
         replied = source.index("response, redacted = exec_response(result,", rewritten)
         self.assertLess(checked, ran)
         self.assertLess(rewritten, replied)
+        self.assertLess(stderr, replied)
         clause = source.index("\n        try:\n            argv = instance_metadata.without_compute_audit_entries(argv)\n")
         # A profile task's unreadable log filter keeps the profile log rule
         # its documentation names.

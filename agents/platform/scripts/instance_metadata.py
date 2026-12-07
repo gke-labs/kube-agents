@@ -44,6 +44,7 @@ with RULE_METADATA_LOG_READ. Every other command is unchanged.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 import cluster_metadata_scope
@@ -97,17 +98,22 @@ PINNED_FILTERS = frozenset({
     "status=RUNNING AND labels.goog-k8s-cluster-name:* AND "
     "metadata.items.key['serial-port-logging-enable']['value']='true'",
 })
-# The GCE audit's own formats (compute_fleet_audit INSTANCES_FORMAT,
-# GKE_NODES_FORMAT, SERIAL_LOGGING_FORMAT and MIGS_FORMAT), kept as whole strings, never
+# The shipped skills' own instance formats, kept as whole strings, never
 # parsed: JSON projections of fields other than metadata, and metadata keys.
-# A whole-resource JSON list of a project's nodes can pass the output cap, so
-# the audit keeps its narrow reads.
+# The GCE audit's (compute_fleet_audit INSTANCES_FORMAT, GKE_NODES_FORMAT,
+# SERIAL_LOGGING_FORMAT and MIGS_FORMAT), the fleet upgrade report's
+# (fleet_upgrade_report INSTANCES_FORMAT_FLAG) and the networking audit's
+# (networking_audit FIREWALL_INSTANCES_FORMAT). The broker's projection of a
+# large project's instances can pass the output cap, so these readers keep
+# their narrow reads; any other format gets the broker's projection.
 PINNED_FORMATS = frozenset({
     "json(name,status,zone,metadata.items[].key)",
     "json(name,status,zone,labels.goog-k8s-cluster-name,labels.goog-k8s-cluster-location,"
     "labels.goog-k8s-node-pool-name)",
     "json(name,zone)",
     "json(name,size,targetSize,status,currentActions,zone,region)",
+    "json(name,zone,status)",
+    "json(name,selfLink,zone,status,networkInterfaces,tags,serviceAccounts)",
 })
 # How forced_json walks the caller's argv: a flag and its value are one token
 # (`--zone=z`) or two (`--zone z`).
@@ -135,6 +141,19 @@ WITHHELD_OUTPUT = (
     "[the broker withheld this output: it returns Compute Engine metadata, whose values are left out,"
     " and the broker could not parse it to take them out ({why}); narrow the read]\n"
 )
+WITHHELD_STDERR = (
+    "[the broker withheld this command's stderr: it returns Compute Engine metadata, whose values are"
+    " left out, and this stderr may carry the API's answer; exit code and stdout are as gcloud gave them]\n"
+)
+# The stderr a metadata read keeps: gcloud's own error head
+# (`ERROR: (gcloud.<command>) ...`) first, then more heads or its ` - ` detail
+# lines of at most STDERR_DETAIL_MAX characters each, none with a `{`, the
+# whole under STDERR_KEPT_MAX characters. Any other stderr, a response gcloud
+# could not decode printed whole included, is replaced by WITHHELD_STDERR.
+STDERR_ERROR_HEAD = re.compile(r"ERROR: \(gcloud[.\w-]*\) [^{\n]*")
+STDERR_DETAIL_MAX = 200
+STDERR_DETAIL = re.compile(r" - [^{\n]{1,%d}" % STDERR_DETAIL_MAX)
+STDERR_KEPT_MAX = 1024
 WHY_CUT = "the output cap or a timeout cut it"
 WHY_UNPARSED = "it is not the JSON the broker asked for"
 
@@ -286,6 +305,20 @@ def _redact_resource(value: Any) -> tuple[Any, int]:
             count += item_count
         return out_list, count
     return value, 0
+
+
+def redact_stderr(argv: list[str], stderr: str) -> tuple[str, int]:
+    """argv's stderr, or WITHHELD_STDERR in its place (counted as one) when
+    argv is a metadata read and the stderr isn't gcloud's error head and
+    detail lines (STDERR_ERROR_HEAD, STDERR_DETAIL) under STDERR_KEPT_MAX. Unchanged for another command or an empty stderr."""
+    if not stderr or output_format(argv) is None:
+        return stderr, 0
+    head, *rest = stderr.removesuffix("\n").split("\n")
+    if len(stderr) <= STDERR_KEPT_MAX and STDERR_ERROR_HEAD.fullmatch(head) and all(
+        STDERR_ERROR_HEAD.fullmatch(line) or STDERR_DETAIL.fullmatch(line) for line in rest
+    ):
+        return stderr, 0
+    return WITHHELD_STDERR, 1
 
 
 def redact_output(argv: list[str], stdout: str, cut: bool) -> tuple[str, int]:

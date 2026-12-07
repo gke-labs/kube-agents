@@ -104,19 +104,30 @@ class ForcedJsonTest(unittest.TestCase):
                 self.assertEqual(want, got)
                 self.assertEqual([F], [token for token in got if token.startswith("--format")])
 
-    def test_the_gce_audits_pinned_formats_are_kept_whole(self):
+    def test_the_shipped_skills_pinned_formats_are_kept_whole(self):
         import importlib.util
+        import sys
         from pathlib import Path
 
-        path = Path(__file__).resolve().parent.parent / "skills/gce-compute-fleet-audit/scripts/compute_fleet_audit.py"
-        spec = importlib.util.spec_from_file_location("compute_fleet_audit_formats", path)
-        audit = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(audit)
-        self.assertEqual(
-            {fmt.removeprefix("--format=") for fmt in (audit.INSTANCES_FORMAT, audit.GKE_NODES_FORMAT,
-                                                      audit.SERIAL_LOGGING_FORMAT, audit.MIGS_FORMAT)},
-            set(instance_metadata.PINNED_FORMATS),
-        )
+        skills = Path(__file__).resolve().parent.parent / "skills"
+        wanted = {
+            "gce-compute-fleet-audit/scripts/compute_fleet_audit.py":
+                ("INSTANCES_FORMAT", "GKE_NODES_FORMAT", "SERIAL_LOGGING_FORMAT", "MIGS_FORMAT"),
+            "fleet-upgrade-verification/scripts/fleet_upgrade_report.py": ("INSTANCES_FORMAT_FLAG",),
+            "gcp-networking-fabric-audit/scripts/networking_audit.py": ("FIREWALL_INSTANCES_FORMAT",),
+        }
+        shipped = set()
+        for relative, names in wanted.items():
+            path = skills / relative
+            sys.path.insert(0, str(path.parent))
+            try:
+                spec = importlib.util.spec_from_file_location(f"pinned_formats_{path.stem}", path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+            finally:
+                sys.path.remove(str(path.parent))
+            shipped |= {getattr(module, name).removeprefix("--format=") for name in names}
+        self.assertEqual(shipped, set(instance_metadata.PINNED_FORMATS))
         for pinned in instance_metadata.PINNED_FORMATS:
             with self.subTest(pinned=pinned):
                 got = instance_metadata.forced_json(["gcloud", "compute", "instances", "list", f"--format={pinned}"])
@@ -301,6 +312,36 @@ class ComputeAuditClauseTest(unittest.TestCase):
 
     def test_an_empty_list_leaves_out_every_compute_entry(self):
         self.assertEqual(f"NOT {instance_metadata.COMPUTE_SERVICE_TERM}", instance_metadata._compute_audit_clause(()))
+
+    def test_a_metadata_reads_stderr_carrying_the_answer_is_withheld(self):
+        argv = ["gcloud", "compute", "instances", "describe", "n", "--zone=z"]
+        for stderr in (
+            'ERROR: gcloud crashed (InvalidDataFromServerError): Error decoding response "{\"metadata\": {}}"\n',
+            "ERROR: gcloud crashed: <Items key: 'k' value: 'v'>\n",
+            "ERROR: (gcloud.compute.instances.describe) bad\nkey: k\nvalue: v\n",
+            "ERROR: (gcloud.compute.instances.describe) " + "x" * instance_metadata.STDERR_KEPT_MAX + "\n",
+            "WARNING: something\n",
+            "ERROR: (gcloud.compute.instances.describe) answer {\n",
+            " - " + "c2NyaXB0LXZhbHVl" * 4 + "\n",
+            "ERROR: (gcloud.compute.instances.describe) x\n - detail\nvalue: v\n",
+            "ERROR: (gcloud.compute.instances.describe) x\n - " + "y" * (instance_metadata.STDERR_DETAIL_MAX + 1) + "\n",
+        ):
+            with self.subTest(stderr=stderr):
+                self.assertEqual((instance_metadata.WITHHELD_STDERR, 1), instance_metadata.redact_stderr(argv, stderr))
+
+    def test_other_stderr_is_unchanged(self):
+        describe = ["gcloud", "compute", "instances", "describe", "n", "--zone=z"]
+        not_found = "ERROR: (gcloud.compute.instances.describe) Could not fetch resource:\n - The resource was not found\n"
+        denied = "ERROR: (gcloud.compute.instances.list) Some requests did not succeed:\n - Required 'compute.instances.list' permission\n"
+        for argv, stderr in (
+            (describe, not_found),
+            (["gcloud", "compute", "instances", "list"], denied),
+            (describe, ""),
+            (["gcloud", "container", "clusters", "list"], '{"value": 1}'),
+            (["kubectl", "get", "pods"], '{"value": 1}'),
+        ):
+            with self.subTest(argv=argv, stderr=stderr):
+                self.assertEqual((stderr, 0), instance_metadata.redact_stderr(argv, stderr))
 
     def test_a_logging_read_it_cant_hold_is_refused(self):
         for argv in (
