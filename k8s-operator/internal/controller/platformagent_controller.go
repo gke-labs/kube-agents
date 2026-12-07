@@ -790,8 +790,10 @@ type PlatformAgentReconciler struct {
 	// busConfigLoadTime stands in for reading a bus server's config_load_time
 	// from its /varz (a2aBusReadVarz), in tests. Nil reads it.
 	busConfigLoadTime func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (string, error)
-	// busVarz stands in for reading a bus server's /varz (a2aBusVarz), in
-	// tests; it wins over busConfigLoadTime, which answers a fixed start.
+	// busVarz stands in for reading a bus server's /varz, in tests: for a
+	// reload (a2aBusVarz), where it wins over busConfigLoadTime, which
+	// answers a fixed start, and for the version read
+	// (a2aBusRunningVersionOf), which busConfigLoadTime doesn't serve.
 	busVarz func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error)
 	// busConfigWrittenAt stands in for reading when the live bus config
 	// Secret was written (a2aBusConfigWrittenAt), in tests: the fake client
@@ -807,6 +809,9 @@ type PlatformAgentReconciler struct {
 	// busServerViews stands in for reading each bus server's /jsz
 	// (readA2ABusServerViews) in tests.
 	busServerViews func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet) ([]a2aBusServerView, error)
+	// busServerStreams stands in for reading one bus server's streams and
+	// their replica groups (readA2ABusServerStreams), for tests.
+	busServerStreams func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod string) (map[string]a2aBusStreamCluster, error)
 	// busTopicsStateConn opens the bus connection used to append missing
 	// rendered subjects to TOPICS-STATE when the provision Job reports them
 	// missing (appendTopicsStateSubjects). Nil defaults to
@@ -1200,6 +1205,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		r.recordIntegrationWarnings(instance)
 	}
+	r.recordRetiredBridgeExecutor(instance)
 
 	// 1. Intercept Deletion
 	if !instance.ObjectMeta.DeletionTimestamp.IsZero() {
@@ -1284,6 +1290,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(busCredentialsReadyCondition, r.syncBusCredentialsReady(ctx, instance, true, busCredsMapVersion))
 		exitWrite(dispatcherCeilingCondition, r.syncDispatcherCeiling(ctx, instance, dispatcherCeiling))
 		exitWrite(sessionHarnessCondition, r.syncSessionHarness(ctx, instance))
+		exitWrite(runClaimsCondition, r.syncRunClaims(ctx, instance))
 		exitWrite(a2aConsoleCondition, r.syncA2AConsole(ctx, instance))
 		exitWrite(inferenceKeysServedCondition, r.syncInferenceKeysServed(ctx, instance, inferenceKeysServed))
 		// Last, so it outlives every status writer of its pass
@@ -2029,10 +2036,10 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		// It is cluster-scoped, so it carries no owner reference — the garbage
 		// collector treats a cluster-scoped object owned by a namespaced one as
 		// an orphan and deletes it immediately, which is worse than leaking it.
-		// cleanupAgentRBAC's two label sweeps do not reach it either: the first
+		// cleanupAgentRBAC's label sweeps do not reach it either: the first
 		// selects agent-name/agent-namespace labels that commonLabels does not
-		// set, the second selects part-of=kube-agents which a2aLabels overrides
-		// to a2a-next, and both then require a kubeagents-prefixed name.
+		// set, and the instance-label sweeps select part-of=kube-agents, which
+		// a2aLabels overrides to a2a-next.
 		//
 		// Left behind, it is a standing grant of tokenreviews/create and
 		// subjectaccessreviews/create to a ServiceAccount name in a namespace,
@@ -4547,6 +4554,17 @@ func (r *PlatformAgentReconciler) reconcileNetworkPolicyWithFQDN(ctx context.Con
 	return nil
 }
 
+// agentClusterRBACName reports whether name is one of agent's cluster-scoped
+// RBAC objects: every name the operator has given one, current or legacy, is
+// kubeagents:<role>:<namespace>:<name> (minimal, tokenreview, viewer,
+// explorer). The legacy sweeps select candidates by the instance label, which
+// cannot tell agents apart on its own: it is namespace + "-" + name, cut at 63
+// characters, so namespace team with agent a-x and namespace team-a with agent
+// x share one. A namespace or a name cannot hold a colon, so the suffix can.
+func agentClusterRBACName(name string, agent *agentv1alpha1.PlatformAgent) bool {
+	return strings.HasPrefix(name, "kubeagents:") && strings.HasSuffix(name, ":"+agent.Namespace+":"+agent.Name)
+}
+
 // cleanupAgentRBAC dynamically purges un-wanted or all RBAC resources for a PlatformAgent.
 // When deleteAll is true (called during finalization), all RBAC resources are deleted.
 // When deleteAll is false (called during reconcile), active canonical bindings (minimal, local, leader) are preserved.
@@ -4586,6 +4604,8 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 		}
 	}
 
+	// The instance label is not unique to an agent (agentClusterRBACName), so
+	// what these two sweeps select by it is deleted only under this agent's name.
 	instLabel := instanceLabel(agent.Namespace, agent.Name)
 	var legacyLabeledCRBs rbacv1.ClusterRoleBindingList
 	if err := r.List(ctx, &legacyLabeledCRBs, client.MatchingLabels{
@@ -4599,7 +4619,7 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 		if !deleteAll && (crb.Name == minimalBindingName || crb.Name == tokenReviewName) {
 			continue
 		}
-		if (strings.HasPrefix(crb.Name, "kubeagents:") || strings.HasPrefix(crb.Name, "kubeagents-")) && crb.DeletionTimestamp.IsZero() {
+		if agentClusterRBACName(crb.Name, agent) && crb.DeletionTimestamp.IsZero() {
 			if err := client.IgnoreNotFound(r.Delete(ctx, crb)); err != nil {
 				return fmt.Errorf("failed to clean up legacy ClusterRoleBinding %s: %w", crb.Name, err)
 			}
@@ -4619,7 +4639,7 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 		if !deleteAll && (cr.Name == fmt.Sprintf("kubeagents:minimal:%s:%s", agent.Namespace, agent.Name) || cr.Name == tokenReviewName) {
 			continue
 		}
-		if (strings.HasPrefix(cr.Name, "kubeagents:") || strings.HasPrefix(cr.Name, "kubeagents-")) && cr.DeletionTimestamp.IsZero() {
+		if agentClusterRBACName(cr.Name, agent) && cr.DeletionTimestamp.IsZero() {
 			if err := client.IgnoreNotFound(r.Delete(ctx, cr)); err != nil {
 				return fmt.Errorf("failed to delete legacy ClusterRole %s: %w", cr.Name, err)
 			}
@@ -5186,6 +5206,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 		retiredConversionRefusedAbsent(agent) &&
 		busMigratingConditionCurrent(agent) && busMigrationStatusCurrent(agent, a2a) &&
 		a2aCalloutStalledConditionCurrent(agent, a2a.calloutStalled) &&
+		a2aBusImageHeldConditionCurrent(agent, a2a.busImageHeld) &&
 		a2aProvisionRetryingConditionCurrent(agent, a2a.provisionRetrying) &&
 		a2aBusMetaConditionCurrent(agent, a2a.busMeta) &&
 		a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap) &&
@@ -5206,6 +5227,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 			retiredConversionRefusedAbsent(live) &&
 			reflect.DeepEqual(live.Status.BusMigration, agent.Status.BusMigration) && busMigratingConditionCurrent(live) &&
 			a2aCalloutStalledConditionCurrent(live, a2a.calloutStalled) &&
+			a2aBusImageHeldConditionCurrent(live, a2a.busImageHeld) &&
 			a2aProvisionRetryingConditionCurrent(live, a2a.provisionRetrying) &&
 			a2aBusMetaConditionCurrent(live, a2a.busMeta) &&
 			a2aIdentityMapAppliedConditionCurrent(live, a2a.calloutMap) &&
@@ -5228,6 +5250,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	meta.RemoveStatusCondition(&agent.Status.Conditions, a2aBusConversionRefusedConditionType)
 	setBusMigratingCondition(agent, now)
 	setA2ACalloutStalledCondition(agent, a2a.calloutStalled, now)
+	setA2ABusImageHeldCondition(agent, a2a.busImageHeld, now)
 	retryingRose := setA2AProvisionRetryingCondition(agent, a2a.provisionRetrying, now)
 	setA2ABusMetaCondition(agent, a2a.busMeta, now)
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)
@@ -5745,6 +5768,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	a2aVerifierUnchanged := a2aVerifierConditionCurrent(agent, verifierNotReady, verifierKnown)
 	a2aMCPServerUnchanged := a2aMCPIdentityConditionCurrent(agent, a2a.mcpNotRendered)
 	a2aCalloutStalledUnchanged := a2aCalloutStalledConditionCurrent(agent, a2a.calloutStalled)
+	a2aBusImageHeldUnchanged := a2aBusImageHeldConditionCurrent(agent, a2a.busImageHeld)
 	a2aProvisionRetryingUnchanged := a2aProvisionRetryingConditionCurrent(agent, a2a.provisionRetrying)
 	a2aBusMetaUnchanged := a2aBusMetaConditionCurrent(agent, a2a.busMeta)
 	identityMapAppliedUnchanged := a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap)
@@ -5837,7 +5861,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		a2aGatewayUnchanged &&
 		busProvisionedUnchanged && profileSupervisorFormUnchanged &&
 		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) &&
-		a2aVerifierUnchanged && a2aMCPServerUnchanged && a2aCalloutStalledUnchanged && a2aProvisionRetryingUnchanged && a2aBusMetaUnchanged && identityMapAppliedUnchanged && scopeResolvedUnchanged && builtinSchedulesUnchanged &&
+		a2aVerifierUnchanged && a2aMCPServerUnchanged && a2aCalloutStalledUnchanged && a2aBusImageHeldUnchanged && a2aProvisionRetryingUnchanged && a2aBusMetaUnchanged && identityMapAppliedUnchanged && scopeResolvedUnchanged && builtinSchedulesUnchanged &&
 		gatewayElectedUnchanged &&
 		dataVolumeExpansionUnchanged &&
 		existingCond != nil && existingCond.Status == condStatus && existingCond.Reason == condReason && existingCond.Message == condMsg &&
@@ -5928,6 +5952,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setA2AVerifierCondition(agent, verifierNotReady, verifierKnown, now)
 	setA2AMCPIdentityCondition(agent, a2a.mcpNotRendered, now)
 	setA2ACalloutStalledCondition(agent, a2a.calloutStalled, now)
+	setA2ABusImageHeldCondition(agent, a2a.busImageHeld, now)
 	retryingRose := setA2AProvisionRetryingCondition(agent, a2a.provisionRetrying, now)
 	setA2ABusMetaCondition(agent, a2a.busMeta, now)
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)

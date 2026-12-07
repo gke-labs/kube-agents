@@ -314,6 +314,10 @@ func TestLoadFileConfig(t *testing.T) {
 	if cfg == nil || cfg.Live != live || cfg.ProfileAudience != testAudience || cfg.Identities != nil {
 		t.Fatalf("cfg = %+v, want the gate on with live and no env map", cfg)
 	}
+	// The log read rule needs the platform namespace in file mode too.
+	if cfg, err := LoadFileConfig(envOf(map[string]string{ProfileAudienceEnv: testAudience, PlatformNamespaceEnv: testPlatformNamespace}), live); err != nil || cfg.PlatformNamespace != testPlatformNamespace {
+		t.Errorf("with %s set: cfg %+v err %v, want the platform namespace %q", PlatformNamespaceEnv, cfg, err, testPlatformNamespace)
+	}
 	// A file with no audience admits no worker: ErrNoProfileAudience, for the binary to report.
 	if cfg, err := LoadFileConfig(envOf(map[string]string{IdentitiesEnv: testIdentityMap}), live); cfg != nil || !errors.Is(err, ErrNoProfileAudience) || !strings.Contains(err.Error(), IdentitiesFileEnv) {
 		t.Errorf("no audience: cfg %+v err %v, want ErrNoProfileAudience naming %s", cfg, err, IdentitiesFileEnv)

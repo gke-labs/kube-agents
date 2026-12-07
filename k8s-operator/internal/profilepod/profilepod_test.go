@@ -140,7 +140,7 @@ func TestWithoutImageVolumesEachImageIsStagedIntoAnEmptyDir(t *testing.T) {
 func runStage(t *testing.T, c corev1.Container, mountPath string, payload map[string]string) (string, error) {
 	t.Helper()
 	root := t.TempDir()
-	// A sibling of files/ the way a busybox base ships one: it must never
+	// A sibling of files/ the way the base image ships one: it must never
 	// reach the mount.
 	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
 		t.Fatal(err)
@@ -200,7 +200,7 @@ func TestStagingCopiesOnlyTheFilesPayload(t *testing.T) {
 	}
 	// The mount holds exactly the payload: every file under files/, dotfiles
 	// included, and nothing else (runStage plants a bin/sh beside files/, the
-	// way a busybox base does, so a second copy source would show here).
+	// way the base image does, so a second copy source would show here).
 	var got []string
 	_ = filepath.Walk(dst, func(p string, info os.FileInfo, err error) error {
 		if err == nil && !info.IsDir() {

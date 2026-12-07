@@ -63,6 +63,8 @@ func TestTheOperatorsProfilesMapParses(t *testing.T) {
 		"dispatcher": NarrowingDispatcher,
 		// The gateway's token entry (#5301), beside its static user.
 		"gateway": "",
+		// The credential broker's revocation process.
+		"session-revocations": "",
 	}
 	for _, id := range m.Identities {
 		narrowing, ok := want[id.User]
@@ -242,5 +244,8 @@ func TestTheOperatorsCardCarriesTheRoutingFieldsLibReads(t *testing.T) {
 	}
 	if !card.Delegates {
 		t.Error("delegates didn't decode: the operator's JSON name and lib's differ")
+	}
+	if len(card.Scripts) != 1 || card.Scripts[0] != "stall-scan" {
+		t.Errorf("scripts = %v, want [stall-scan]: the operator's JSON name and lib's differ", card.Scripts)
 	}
 }

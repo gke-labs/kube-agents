@@ -640,11 +640,12 @@ type TeamsSpec struct {
 	AllowedUsers []string `json:"allowedUsers,omitempty"`
 
 	// AllowAllUsers allows every sender in a conversation of the tenant to interact with the bot.
-	// Where the A2A gateway serves Teams and tenantId is set, a sender of another organization in a
-	// channel or a group chat is refused. A guest account of the install's tenant is served, and an
-	// Entra object ID listed in allowedUsers admits one outside person.
-	// On the hermes backend the check is on the conversation's tenant, not each sender's, so there
-	// a member of another organization is admitted too.
+	// Where tenantId is set, on either backend, each sender's member record is read in a channel
+	// or a group chat, and a sender whose record names another tenant is refused.
+	// A sender whose record cannot be read, or names no tenant, gets no answer. In a channel or a
+	// group chat, with an older credential broker, every sender whose Entra object ID is not in
+	// allowedUsers gets no answer. A guest account of the install's tenant is served, and an Entra
+	// object ID listed in allowedUsers admits one outside person.
 	// When false (default), users not listed in allowedUsers are rejected.
 	// +kubebuilder:default=false
 	// +optional

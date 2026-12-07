@@ -264,6 +264,16 @@ type Config struct {
 	// rendered without the mount: the adapter then touches no file.
 	TurnCredentialFile string
 
+	// ActiveSkillFile is the per-task (profile worker) or per-session (session
+	// pod) file where core-agent-harness synchronously records the most
+	// recently loaded persona skill so mcp-relay and credential_proxy_client
+	// can attach standard agent-skills attribution (activeskill.go). Sits
+	// beside TaskTokenFile or TurnCredentialFile on the task-token tmpfs off
+	// /scratch (same-UID tool children can read/write it, which is harmless
+	// because attribution is metrics-only); empty disables active-skill
+	// propagation.
+	ActiveSkillFile string
+
 	// TaskDeadline bounds the harness wall clock below the pod's own
 	// activeDeadlineSeconds so the failure is ours to report, not the
 	// enforcer's.
@@ -674,6 +684,8 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	// A file an earlier process of this pod left goes before anything waits
 	// or runs.
 	removeTurnCredential(cfg.TurnCredentialFile, cfg.Logger)
+	ClearActiveSkill(cfg.ActiveSkillFile)
+	defer ClearActiveSkill(cfg.ActiveSkillFile)
 	if cfg.Warm {
 		return runWarm(ctx, cfg, b)
 	}
@@ -836,10 +848,6 @@ type turnPlan struct {
 	// result line prices its own turn rather than the whole session.
 	costSeen  float64
 	costKnown bool
-	// setupErr is a pod-side setup failure from before the run (the
-	// dispatched worker's persona config). The run publishes a failed
-	// terminal for it and runs nothing.
-	setupErr error
 	// script is the helper script a script-run task runs in place of the
 	// harness, cleared by prepareScript (#5622). scriptRefusal, set
 	// instead, is why it can't run: the task is rejected and nothing runs.
@@ -938,12 +946,6 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		if err := exec.PublishStatus(ctx, lib.StateSubmitted, false); err != nil {
 			return done(Result{}, fmt.Errorf("publish submitted: %w", err))
 		}
-	}
-
-	if plan.setupErr != nil {
-		state := lib.StateFailed
-		ferr := a.finalize(state, "reason: harness-config-failed - "+plan.setupErr.Error(), "")
-		return broken(Result{State: state}, ferr)
 	}
 
 	// Authorization comes before content. The capability the gateway minted
@@ -1111,6 +1113,14 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 			}
 			env = append(slices.Clone(base), EnvWriteRefusalFile+"="+path, EnvWriteRefusalTask+"="+a.taskID)
 		}
+	}
+
+	if cfg.ActiveSkillFile != "" {
+		base := env
+		if base == nil {
+			base = os.Environ()
+		}
+		env = append(slices.Clone(base), EnvActiveSkillFile+"="+cfg.ActiveSkillFile)
 	}
 
 	// The listener is up before the harness starts, so the tool can never

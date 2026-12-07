@@ -12,6 +12,11 @@
 // broker admits it to commands that reach no cluster. Every request at the kube-proxy
 // reaches a cluster.
 //
+// An admitted worker's request is then held to the log read rule (logrule.go): a read of
+// the log subresource of pods is refused in the profile namespace and in the platform
+// namespace, which a fifth variable names, as the broker refuses a worker's `kubectl logs`
+// there.
+//
 // The gate is off unless the identity map is set. A caller the map does not name is never
 // asked for a credential and passes untouched.
 //
@@ -182,6 +187,9 @@ type Config struct {
 	// GroupMaxLongRunning). A zero field is no limit. The hook does not read it, and its
 	// Key and Group are not read at all: CallerLimits sets those.
 	WorkerLimits k8sapiproxy.CallerLimits
+	// PlatformNamespace is the platform namespace, for the log read rule (checkLogRead).
+	// With none, every worker log read is refused.
+	PlatformNamespace string
 }
 
 // CallerLimits is the k8sapiproxy.Config.CallerLimits of a proxy with this gate. A caller
@@ -293,7 +301,7 @@ func LoadConfig(getenv func(string) string) (*Config, error) {
 }
 
 // loadGateSettings reads what the gate needs besides its workers and its audience: the
-// signing keys, the lifetime ceiling and the worker limits.
+// signing keys, the lifetime ceiling, the worker limits and the platform namespace.
 func loadGateSettings(getenv func(string) string) (*Config, error) {
 	keys, err := ParseSigningKeys(getenv(SigningKeysEnv))
 	if err != nil {
@@ -322,6 +330,9 @@ func loadGateSettings(getenv func(string) string) (*Config, error) {
 		SigningKeys:  keys,
 		MaxLifetime:  lifetime,
 		WorkerLimits: limits,
+		// Unset or malformed, it is not a startup error: the rule refuses each worker
+		// log read then, and no other request is refused for it.
+		PlatformNamespace: ParsePlatformNamespace(getenv(PlatformNamespaceEnv)),
 	}, nil
 }
 
@@ -390,13 +401,17 @@ func FromEnv(getenv func(string) string, logger *slog.Logger) (func(k8sapiproxy.
 }
 
 // FromConfig is the Authorize hook of a binary that starts with cfg, as LoadConfig returned
-// it: New on the wall clock, after the one warning a configuration with no signing key gets.
+// it: New on the wall clock, after one warning for a configuration with no signing key and
+// one for a configuration with no platform namespace.
 func FromConfig(cfg Config, logger *slog.Logger) func(k8sapiproxy.AuthorizeAttributes) error {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	if len(cfg.SigningKeys) == 0 {
 		logger.Warn(noKeysWarning, logKeyEnv, SigningKeysEnv)
+	}
+	if cfg.PlatformNamespace == "" {
+		logger.Warn(noPlatformNamespaceWarning, logKeyEnv, PlatformNamespaceEnv)
 	}
 	return New(cfg, logger, time.Now)
 }
@@ -496,8 +511,8 @@ func (g *gate) authorize(attrs k8sapiproxy.AuthorizeAttributes) error {
 		return refuseCredential("%v (jti %s)", err, claims.ID)
 	}
 	if claims.Target == nil {
-		// A report credential and a claims-only one (#5624) name no cluster,
-		// so neither reaches one.
+		// A report credential, a claims-only one (#5624) and a
+		// repository-read one (#8290) name no cluster, so none reaches one.
 		return refuseCredential("a task credential that names no cluster reaches none (jti %s)", claims.ID)
 	}
 	target, ok := targetClusterID(*claims.Target)
@@ -506,6 +521,9 @@ func (g *gate) authorize(attrs k8sapiproxy.AuthorizeAttributes) error {
 	}
 	if target != attrs.ClusterID {
 		return refuseTarget("the task credential confines task %s to %s; the request addresses %q (jti %s)", claims.Task, target, attrs.ClusterID, claims.ID)
+	}
+	if err := checkLogRead(attrs, g.cfg.PlatformNamespace); err != nil {
+		return err
 	}
 
 	g.logger.Info(admittedMessage,

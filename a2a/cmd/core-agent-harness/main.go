@@ -136,6 +136,16 @@ func turn(ctx context.Context, o options, env coreagentwire.Envelope, emit func(
 	if err != nil {
 		return fmt.Errorf("tool policy: %w", err)
 	}
+	if env.MaxTurns < 0 {
+		return fmt.Errorf("max_turns %d is negative", env.MaxTurns)
+	}
+	if env.MaxTurns > 0 {
+		capPlugin, err := turnCapPlugin(env.MaxTurns)
+		if err != nil {
+			return fmt.Errorf("turn cap: %w", err)
+		}
+		plugins = append(plugins, capPlugin)
+	}
 	gate := permissions.New(permOpts)
 	reg, err := tools.Build(&config.Config{}, gate, "", builtins)
 	if err != nil {
@@ -225,17 +235,10 @@ func seedSession(ctx context.Context, env coreagentwire.Envelope) (session.Servi
 	if err != nil {
 		return nil, "", 0, err
 	}
-	seeded := 0
 	// The adapter keeps a compacted conversation from its summary on, so
-	// such a history starts with the summary. core-agent frames a summary
-	// for the model only when an event comes before it; a content-less one,
-	// which no request carries, goes first.
-	if len(env.History) > 0 && coreagentwire.IsHistoryBoundary(env.History[0]) {
-		if err := svc.AppendEvent(ctx, created.Session, session.NewEvent(ctx, "history-start")); err != nil {
-			return nil, "", 0, fmt.Errorf("history start: %w", err)
-		}
-		seeded++
-	}
+	// such a history starts with the summary; core-agent frames a summary at
+	// the start of a session for the model (go-steer/core-agent#1601).
+	seeded := 0
 	for i, raw := range env.History {
 		var ev session.Event
 		if err := json.Unmarshal(raw, &ev); err != nil {

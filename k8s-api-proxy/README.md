@@ -198,7 +198,8 @@ writes each event as one `slog` record, and the reverse proxy's own errors go to
 
 The policy has three modes. `read-only` permits `get`, `list` and `watch` and the discovery
 paths. `read-only-dry-run`, the default and the mode kube-agents runs, also permits `create`,
-`update` and `patch` carrying `dryRun=All`. `read-write` permits writes. Every mode refuses
+`update` and `patch` carrying `dryRun=All`. `read-write` permits writes. A `get`, `list` or
+`watch` request must use `GET` or `HEAD` in every mode. Every mode refuses
 stream upgrades (`exec`, `attach`, `portforward`, `proxy`; `read-write` can opt in),
 credential minting, assigning pods to nodes, and the token and access review APIs. With Secret
 redaction on, Secret subresources and Secret `update` and `patch` are refused in every mode,
@@ -457,12 +458,10 @@ Two container images hold the proxy, and they are not the same binary:
 
 - `ghcr.io/gke-labs/kube-agents/k8s-api-proxy` runs `cmd/k8s-api-proxy`, the binary this README
   describes, with no kube-agents code in it. Use it to run the proxy for another platform; the
-  [examples](examples/) do. Each publish run that completes on `main` pushes it under that commit's
-  SHA and `latest`, signed with Cosign; not every commit gets a run. A kube-agents release that
-  ships it tags it `X.Y.Z` and attaches its SBOM, `k8s-api-proxy-<X.Y.Z>.spdx.json`: look for that
-  asset on the release. A release without it has no image of this name, which covers releases cut
-  before the image joined the release and later patches on those lines. Until a release ships it,
-  pin a commit SHA tag.
+  [examples](examples/) do. A kube-agents release that ships it tags it `X.Y.Z`, signed with
+  Cosign, and attaches its SBOM, `k8s-api-proxy-<X.Y.Z>.spdx.json`: look for that asset on the
+  release; `latest` is the newest release. A release without it has no image of this name, which
+  covers releases cut before the image joined the release and later patches on those lines.
 - `ghcr.io/gke-labs/kube-agents/kube-proxy` is the image a kube-agents install runs. It runs
   [`kube-proxy/cmd/kube-proxy`](../kube-proxy/README.md), the same server with the kube-agents task
   credential gate linked in, and is not meant for use outside an install.
