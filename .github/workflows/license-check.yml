@@ -1,0 +1,85 @@
+name: License Check
+
+# The license of every Go dependency in this repository's modules is on
+# hack/licenses/allowed-licenses.txt. It runs hack/licenses/notices.sh check,
+# the same script and the same pinned go-licenses (hack/licenses/go.mod) the
+# image builds run to collect the notices they ship, so the gate and the
+# images can't disagree about what is allowed. A dependency outside the list
+# is added to it in a reviewed change, or replaced.
+#
+# Each Go module is found with git (any tracked go.mod but the tool pin's), so
+# a new module is checked without an edit here. Not a required check: the
+# `paths:` filters decide whether it runs, and a go.mod or go.sum change is
+# what brings in a new dependency.
+on:
+  pull_request:
+    branches: [main, "release/**"]
+    paths:
+      - "**/go.mod"
+      - "**/go.sum"
+      - "hack/licenses/**"
+      - ".github/workflows/license-check.yml"
+  push:
+    branches: [main]
+    paths:
+      - "**/go.mod"
+      - "**/go.sum"
+      - "hack/licenses/**"
+      - ".github/workflows/license-check.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # Cap @actions/cache's wait on one cache segment so a restore the service
+  # refuses costs a step about a minute, not the default ten. The rule, the
+  # trade-off and the test that holds it: .agents/rules/github_actions.md,
+  # "Cap the Actions cache segment download wait".
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
+
+jobs:
+  check:
+    name: Go dependency licenses
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "a2a/go.mod"
+          # Off: with every go.sum as its key this job's cache would be the
+          # same entry CodeQL's Go build restores, and the first writer wins.
+          cache: false
+
+      - name: Build the pinned go-licenses
+        run: go -C hack/licenses build -o "$RUNNER_TEMP/go-licenses" github.com/google/go-licenses/v2
+
+      - name: Check each Go module
+        env:
+          GO_LICENSES_BIN: ${{ runner.temp }}/go-licenses
+        run: |
+          # Every tracked go.mod but the tool pin's and test fixtures'.
+          modules=$(git ls-files -- ':(glob)**/go.mod' | grep -v -e '^hack/licenses/' -e '/testdata/' | xargs -r -n1 dirname)
+          if [ -z "$modules" ]; then
+            echo "::error::no Go module found to check"
+            exit 1
+          fi
+          status=0
+          for mod in $modules; do
+            echo "::group::$mod"
+            if ! hack/licenses/notices.sh check "$mod" ./...; then
+              echo "::error::$mod: the license check failed; the log above names each dependency whose license is not on hack/licenses/allowed-licenses.txt, or the error that stopped the check"
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit $status

@@ -48,6 +48,9 @@ jobs:
           filters: |
             docs:
               - "docs/site/**"
+              - "docs/upgrade-pending/**"
+              - "scripts/render_upgrade_pending.py"
+              - "scripts/check_upgrade_table_releases.py"
               - ".github/workflows/docs-build.yml"
 
       - name: Setup Node.js
