@@ -25,7 +25,8 @@ What is published: numbers only (the limit, the used and remaining counts, the
 reset, when it was read), written to --publish (a gs:// object, through
 gcloud) after every read, and to $ARTIFACTS for the job's record. With
 --duration it reads every --interval seconds until the duration has passed, so
-a periodic every five minutes keeps the document about a minute fresh.
+a periodic every five minutes with --duration 270 keeps the document about
+a minute fresh.
 
 Exit 0 when at least one read was published, 1 otherwise.
 """
@@ -131,12 +132,15 @@ def publish(document, target, runner=subprocess.run):
         path = os.path.join(scratch, ARTIFACT_FILE)
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(document, handle, sort_keys=True)
-        copied = runner(
-            ["gcloud", "storage", "cp", "--cache-control=%s" % CACHE_CONTROL, path, target],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=GCLOUD_TIMEOUT_SECONDS,
-        )
+        try:
+            copied = runner(
+                ["gcloud", "storage", "cp", "--cache-control=%s" % CACHE_CONTROL, path, target],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=GCLOUD_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            raise BudgetError("gcloud did not finish writing %s in %ds" % (target, GCLOUD_TIMEOUT_SECONDS))
     if copied.returncode != 0:
         raise BudgetError("gcloud could not write %s: %s" % (target, copied.stderr.decode()[: sweep.GCLOUD_ERROR_CHARS]))
 

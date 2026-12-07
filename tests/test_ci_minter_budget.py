@@ -14,6 +14,7 @@ reading, caps its wait, never fails the unit, and sits before the unit's locks.
 
 import io
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -174,6 +175,36 @@ class PublisherTest(unittest.TestCase):
         self.assertIn("reading not published", err)
         self.assertIn(("DELETE", "/installation/token"), [(m, p) for m, p, _, _ in fake.calls])
 
+    def test_a_publish_that_hangs_is_no_reading_and_the_token_is_revoked(self):
+        fake = FakeGitHub()
+
+        def runner(argv, **kwargs):
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+
+        args = mock.Mock(app_id="4675512", publish="gs://b/o.json", duration=0, interval=60)
+        err = io.StringIO()
+        with mock.patch.object(budget.sweep, "api", fake.api), mock.patch.object(
+            budget.sweep, "app_jwt", lambda app_id, project, runner: _JWT
+        ), mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", err):
+            published = budget.run(args, runner=runner, sleep=lambda s: None, now=lambda: 0.0, mapping=self.MAPPING)
+        self.assertEqual(0, published)
+        self.assertIn("did not finish writing", err.getvalue())
+        self.assertEqual(("DELETE", "/installation/token"), fake.calls[-1][:2])
+
+    def test_error_paths_print_no_credential(self):
+        class Failing(FakeGitHub):
+            def api(self, method, path, authorization, body=None, limit_as_error=False):
+                if path == "/rate_limit":
+                    raise budget.sweep.SweepError("GitHub answered GET /rate_limit with a body that is not JSON")
+                if path == "/installation/token":
+                    raise OSError("reset")
+                return super().api(method, path, authorization, body)
+
+        _, out, err, _ = self._run(Failing())
+        for secret in (_TOKEN, _JWT):
+            self.assertNotIn(secret, out + err)
+        self.assertIn("could not revoke", err)
+
     def test_no_key_signs(self):
         fake = FakeGitHub()
 
@@ -188,7 +219,7 @@ class PauseTest(unittest.TestCase):
     """minter_budget_pause, lifted out of hack/ci-eval-pr.sh with gcloud and
     sleep stubbed."""
 
-    def _pause(self, doc=None, gcloud_ok=True, forge_kind="github", app_id="4675512", percent=None):
+    def _pause(self, doc=None, gcloud_ok=True, forge_kind="github", app_id="4675512", percent=None, waited=0, twice=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         doc_file = pathlib.Path(tmp.name, "doc.json")
@@ -201,20 +232,32 @@ class PauseTest(unittest.TestCase):
                 _lift(r"^readonly EVAL_MINTER_BUDGET_STALE_SECONDS=.*$", "EVAL_MINTER_BUDGET_STALE_SECONDS"),
                 _lift(r"^readonly EVAL_MINTER_BUDGET_JITTER_SECONDS=.*$", "EVAL_MINTER_BUDGET_JITTER_SECONDS"),
                 _lift(r"^readonly EVAL_MINTER_BUDGET_MAX_WAIT_SECONDS=.*$", "EVAL_MINTER_BUDGET_MAX_WAIT_SECONDS"),
-                f'gcloud() {{ {"cat " + str(doc_file) if gcloud_ok else "return 1"}; }}',
+                _lift(r"^readonly EVAL_MINTER_BUDGET_RUN_MAX_WAIT_SECONDS=.*$", "EVAL_MINTER_BUDGET_RUN_MAX_WAIT_SECONDS"),
+                _lift(r"^readonly EVAL_MINTER_BUDGET_READ_TIMEOUT_SECONDS=.*$", "EVAL_MINTER_BUDGET_READ_TIMEOUT_SECONDS"),
+                _lift(r"^readonly EVAL_MINTER_BUDGET_DEFAULT_PERCENT=.*$", "EVAL_MINTER_BUDGET_DEFAULT_PERCENT"),
+                _lift(r"^MINTER_BUDGET_WAITED=.*$", "MINTER_BUDGET_WAITED"),
+                f"MINTER_BUDGET_WAITED={waited}",
                 'sleep() { echo "slept $1"; }',
                 _lift(r"^minter_budget_pause\(\) \{.*?^\}", "minter_budget_pause", re.DOTALL | re.MULTILINE),
                 'minter_budget_pause "case-a rep 1"',
+                *(['minter_budget_pause "case-a rep 2"'] if twice else []),
+                'echo "waited=${MINTER_BUDGET_WAITED}"',
                 'echo "survived"',
             ]
         )
-        overrides = {"EVAL_FORGE_KIND": forge_kind, "EVAL_GITHUB_APP_ID": app_id}
+        # An executable, not a shell function: the read runs under timeout(1).
+        bin_dir = pathlib.Path(tmp.name, "bin")
+        bin_dir.mkdir()
+        gcloud = bin_dir / "gcloud"
+        gcloud.write_text("#!/bin/sh\n" + (f"cat {doc_file}\n" if gcloud_ok else "exit 1\n"))
+        gcloud.chmod(0o755)
+        overrides = {"EVAL_FORGE_KIND": forge_kind, "EVAL_GITHUB_APP_ID": app_id, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
         if percent is not None:
             overrides["EVAL_MINTER_BUDGET_MIN_PERCENT"] = percent
         proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=get_isolated_test_env(overrides=overrides), check=False)
         self.assertEqual(0, proc.returncode, proc.stderr)
-        self.assertIn("survived", proc.stdout, "the pause never fails the unit")
-        return proc.stdout
+        self.assertIn("survived", proc.stdout, "the pause never fails the run")
+        return proc.stdout + proc.stderr
 
     @staticmethod
     def _doc(remaining, limit=15000, reset_in=600, age=30):
@@ -224,6 +267,9 @@ class PauseTest(unittest.TestCase):
     def _slept(self, out):
         match = re.search(r"^slept (\d+)$", out, re.MULTILINE)
         return int(match.group(1)) if match else None
+
+    def _all_slept(self, out):
+        return [int(m) for m in re.findall(r"^slept (\d+)$", out, re.MULTILINE)]
 
     def test_plenty_left_logs_and_goes_on(self):
         out = self._pause(self._doc(remaining=9000))
@@ -248,6 +294,26 @@ class PauseTest(unittest.TestCase):
         out = self._pause(self._doc(remaining=10, reset_in=7200))
         self.assertEqual(3600, self._slept(out))
 
+    def test_run_waits_are_capped_together(self):
+        out = self._pause(self._doc(remaining=10, reset_in=2000), waited=3000)
+        self.assertEqual(600, self._slept(out))
+        out = self._pause(self._doc(remaining=10, reset_in=2000), twice=True)
+        self.assertEqual(2, len(self._all_slept(out)))
+        self.assertLessEqual(sum(self._all_slept(out)), 3600)
+        self.assertIn("waited=3600", out)
+
+    def test_cap_used_up_does_not_wait(self):
+        out = self._pause(self._doc(remaining=10), waited=3600)
+        self.assertIn("its cap; not pausing", out)
+        self.assertIsNone(self._slept(out))
+
+    def test_a_threshold_that_is_not_a_whole_percentage_falls_back(self):
+        for bad in ("12.5", "20%", "abc", "101"):
+            out = self._pause(self._doc(remaining=2999), percent=bad)
+            self.assertIn("is not a whole percentage", out)
+            self.assertIn("below 20% (3000)", out)
+            self.assertIsNotNone(self._slept(out))
+
     def test_stale_reading_does_not_wait(self):
         out = self._pause(self._doc(remaining=10, age=301))
         self.assertIn("older than 300s; not pausing", out)
@@ -270,11 +336,21 @@ class PauseTest(unittest.TestCase):
 
 
 class PlacementTest(unittest.TestCase):
-    def test_pause_comes_before_the_units_first_lock_and_its_start(self):
-        body = _lift(r"^run_one_unit\(\) \{.*?^\}", "run_one_unit", re.DOTALL | re.MULTILINE)
-        pause = body.index('minter_budget_pause "${name} rep ${rep}"')
-        self.assertLess(pause, body.index("lock_acquire"))
-        self.assertLess(pause, body.index('start="$(_now_ms)"'))
+    def test_pause_is_in_the_launcher_before_the_fence_the_settle_and_the_unit(self):
+        launcher = _lift(r"^launch_units\(\) \{.*?^\}", "launch_units", re.DOTALL | re.MULTILINE)
+        pause = launcher.index('minter_budget_pause "${TASK_NAMES[IDX]} rep ${REP}"')
+        self.assertLess(pause, launcher.index("fence_live_cards"))
+        self.assertLess(pause, launcher.index('sleep "${pause}"'))
+        self.assertLess(pause, launcher.index("run_one_unit "))
+        # Inside the drifted-fixture guard: a unit that runs nothing reads nothing.
+        self.assertLess(launcher.index("FIXTURE_DRIFT_DIR"), pause)
+        unit = _lift(r"^run_one_unit\(\) \{.*?^\}", "run_one_unit", re.DOTALL | re.MULTILINE)
+        self.assertNotIn("minter_budget_pause", unit, "a pause inside the unit would hold its locks")
+
+    def test_the_sleep_is_waited_on_by_pid(self):
+        reader = _lift(r"^minter_budget_pause\(\) \{.*?^\}", "minter_budget_pause", re.DOTALL | re.MULTILINE)
+        self.assertIn('sleep "${wait}" &', reader)
+        self.assertIn('wait "${pid}"', reader)
 
 
 if __name__ == "__main__":
