@@ -581,6 +581,26 @@ MUTATIONS: list[Mutation] = [
         "its records indexed into the shared bank",
     ),
     Mutation(
+        "A3-configured-project-indexed",
+        "a2a/memory/curator.go",
+        ("\t\tif configuredRole == RoleProject {\n",
+         "\t\tif false {\n"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "leave a configured project repository to the role match and the "
+        "broker's label -- the curator then asks the broker for a snapshot of "
+        "a repository it must never index, on a caller's assertion alone",
+    ),
+    Mutation(
+        "A3-project-list-in-worker-copy",
+        "k8s-operator/internal/controller/agentprofile_pool.go",
+        ("var profileGitopsStateKeys = []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, ",
+         "var profileGitopsStateKeys = []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, gitopsStateProjectReposKey, "),
+        "test_A3_a_profile_worker_never_holds_the_project_repository_list",
+        "copy every repository list to the worker, as the managed and context "
+        "ones are -- every profile then reads which project repositories the "
+        "broker answers it as unregistered",
+    ),
+    Mutation(
         "A3-report-read-any-role",
         "agents/platform/scripts/credential_proxy.py",
         ("        return report_a2a_reports_read_permitted(route, key)\n    return RULE_REPORT_ROLE\n",
