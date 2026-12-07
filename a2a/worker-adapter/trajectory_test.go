@@ -328,7 +328,6 @@ func TestTheAdapterCapturesEachActivity(t *testing.T) {
 	harness := stub(t, `
 echo '{"type":"init","session":"stub-cap","model":"m"}'
 read first || exit 1
-echo '{"type":"init","session":"s-stub","model":"m"}'
 echo '{"type":"tool_call","tool":"bash","input":{"command":"gcloud container clusters list","token":"tok-should-not-survive"}}'
 echo '{"type":"tool_call","tool":"read_file","input":{"file_path":"/scratch/notes.md"}}'
 echo '{"type":"result","text":"two clusters"}'

@@ -47,12 +47,6 @@ func (*toyDriver) WithResume(argv []string, id string) []string {
 	return append(append([]string(nil), argv...), "--again", id)
 }
 
-func (*toyDriver) WithDelegateServerEnv(argv []string, _, _ string) ([]string, bool) {
-	return argv, false
-}
-
-func (*toyDriver) ConfiguresMCP([]string) bool { return false }
-
 func (*toyDriver) ConfigDirEnv(dir string) string { return "TOY_HOME=" + dir }
 
 func (d *toyDriver) PrepareTurn(_ context.Context, dirs TurnDirs) error {

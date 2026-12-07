@@ -16,12 +16,11 @@ import (
 
 // Driver is everything the adapter knows about one harness's headless
 // contract: how a user message goes onto its stdin, how its stdout lines map
-// onto the adapter's events, how a session is resumed, how its MCP
-// configuration names the delegate server, and which environment entry
-// points it at a per-task config directory. Removing a reused pod's user
-// settings file (Config.HarnessUserSettings) is still the adapter's. The supervision around it (the process group, the
-// stdout ceiling, steering, cancel, the deadline, the terminal) is the
-// adapter's and is the same for every harness.
+// onto the adapter's events, how a session is resumed, which environment
+// entry points it at a config directory, what it prepares before a turn,
+// and whether it holds a steer until the turn ends. The supervision around
+// it (the process group, the stdout ceiling, steering, cancel, the deadline,
+// the terminal) is the adapter's and is the same for every harness.
 //
 // Drivers live in this package: the events they produce carry the adapter's
 // own telemetry type: core-agent's (coreAgentDriver) and agy's (agyDriver).
@@ -77,7 +76,7 @@ type EventKind int
 
 const (
 	// EventInit names the harness session (Event.Session) and its model
-	// (Event.Model, Event.ModelDropped).
+	// (Event.Model).
 	EventInit EventKind = iota + 1
 	// EventThinking is a piece of the model's thinking (Event.Text).
 	EventThinking
@@ -117,9 +116,8 @@ type Event struct {
 	// loop the scanner itself waits, and a line is then read late.
 	At time.Time
 
-	Session      string
-	Model        string
-	ModelDropped bool
+	Session string
+	Model   string
 
 	Text string
 	// Delta marks an EventProgress whose Text is a piece of a text block

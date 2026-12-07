@@ -825,7 +825,6 @@ func TestLifecycle_HarnessErrorResult(t *testing.T) {
 	harness := stub(t, `
 echo '{"type":"init","session":"stub-err","model":"m"}'
 read first || exit 1
-echo '{"type":"init","session":"s-stub","model":"m"}'
 echo '{"type":"result","failed":true,"reason":"max_turns","error":"ran out of turns"}'
 `)
 	out := waitOutcome(t, runAdapter(context.Background(), adapterConfig(url, taskID, session, harness)), 30*time.Second)

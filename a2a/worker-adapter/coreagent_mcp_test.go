@@ -39,8 +39,7 @@ func TestACoreAgentTurnCarriesThePersonaServersThenTheDelegate(t *testing.T) {
 }
 
 // Each turn's driver carries the persona's servers, rebuilt from source: a
-// turn without a delegate doesn't keep one an earlier turn had. The Claude
-// Code driver, which takes its servers as flags, is left alone.
+// turn without a delegate doesn't keep one an earlier turn had.
 func TestEachTurnsEnvelopeCarriesItsOwnServers(t *testing.T) {
 	delegate := persona.MCPServer{Name: "a2a", Command: "/worker-adapter", Tools: []string{"delegate"}}
 	pod := Driver(newCoreAgentDriver())

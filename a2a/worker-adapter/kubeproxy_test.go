@@ -1343,6 +1343,7 @@ func TestATasksConnectionsEndBeforeItsOutcomeIsReported(t *testing.T) {
 	}
 	harness := stub(t, `
 read first || exit 1
+printf '{"type":"init","session":"s-stub","model":"m"}\n'
 printf '{"type":"result","text":"done"}\n'
 `)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1363,4 +1364,7 @@ printf '{"type":"result","text":"done"}\n'
 	if _, final := drainLeases(d, task, testWait); !final {
 		t.Fatal("no final renewal after the task ended")
 	}
+	// The ordering is the completed task's: a stub whose result the decoder
+	// dropped would end the task failed and still pass the checks above.
+	waitState(t, testClient(t, url), pwProfile, task, lib.StateCompleted)
 }

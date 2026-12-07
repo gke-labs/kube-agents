@@ -1565,9 +1565,6 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						a.harnessSession = ev.Session
 						a.harnessModel = ev.Model
 						log.Info("harness session started", "harnessSession", ev.Session, "model", a.harnessModel)
-						if ev.ModelDropped {
-							log.Warn("the init line's model is not a string; the usage parts carry no model", "task", a.taskID)
-						}
 					case EventThinking:
 						// Scrubbed as the answer is before it's published: the
 						// debug and audit views read it from TASKS.

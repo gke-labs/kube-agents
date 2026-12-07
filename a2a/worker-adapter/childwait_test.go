@@ -48,11 +48,12 @@ func runDispatched(ctx context.Context, cfg Config) <-chan runOutcome {
 	return done
 }
 
-// parentStub is a harness for a profile parent. It arms, reads its prompt,
-// writes pre.jsonl (lines before the delegation, a tool result say), waits
-// for the test to touch "delegated", ends its turn, then reads one line (the
-// delivery) into delivery.json, writes final.jsonl (the answer), and copies
-// whatever else reaches its stdin into rest.txt until stdin closes.
+// parentStub is a harness for a profile parent, one turn per process. Each
+// run arms and reads its envelope. The first writes pre.jsonl (lines before
+// the delegation, a tool result say), waits for the test to touch
+// "delegated" and ends its turn; the second is the delivery, whose envelope
+// it records in delivery.json before writing final.jsonl (the answer); any
+// later run appends its envelope to rest.txt.
 type parentStub struct {
 	dir  string
 	argv []string

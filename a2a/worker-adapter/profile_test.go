@@ -485,6 +485,7 @@ func TestAConfirmsCredentialsReachTheTaskAndOnlyWhileItRuns(t *testing.T) {
 	readFile := filepath.Join(t.TempDir(), "read-token")
 	harness := stub(t, fmt.Sprintf(`
 read first || exit 1
+echo '{"type":"init","session":"s-stub","model":"m"}'
 sleep 1.5
 cat %s > %s
 echo '{"type":"result","text":"read"}'
@@ -544,6 +545,9 @@ echo '{"type":"result","text":"read"}'
 	if _, err := os.Stat(tokenFile); !os.IsNotExist(err) {
 		t.Errorf("the proxy token file outlived its task: %v", err)
 	}
+	// The task completes: a result the decoder dropped would end it failed
+	// with the checks above still met.
+	waitState(t, testClient(t, url), pwProfile, task, lib.StateCompleted)
 }
 
 // A task connection that can't be opened fails closed: nothing runs on the

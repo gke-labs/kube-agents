@@ -234,7 +234,6 @@ func TestPanic_ResultPublishPublishesNoResult(t *testing.T) {
 	harness := stub(t, `
 echo '{"type":"init","session":"stub-pr","model":"m"}'
 read first || exit 1
-echo '{"type":"init","session":"s-stub","model":"m"}'
 echo '{"type":"result","text":"the secret answer"}'
 `)
 	cfg := adapterConfig(url, taskID, session, harness)
@@ -259,7 +258,6 @@ func TestPanic_InsideFinalizeAfterTheClaimWritesTheFallbackOnce(t *testing.T) {
 	harness := stub(t, `
 echo '{"type":"init","session":"stub-pf","model":"m"}'
 read first || exit 1
-echo '{"type":"init","session":"s-stub","model":"m"}'
 echo '{"type":"result","failed":true,"reason":"max_turns","error":"the turn used its model calls (20)","text":"secret partial output"}'
 `)
 	cfg := adapterConfig(url, taskID, session, harness)

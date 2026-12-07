@@ -103,8 +103,7 @@ echo '{"type":"result","text":"ok"}'
 // tool call's activity entry carries the harness's call id as callId beside
 // the tool and its scrubbed title, so it joins a refused-call record; the
 // call's arguments are not published (no input key, and the title stops at
-// the subcommand). So does a Claude Code tool call's, whose id the driver
-// reads from the tool_use block. A call with no id, or with an id outside
+// the subcommand). A call with no id, or with an id outside
 // activityCallID's alphabet or length bound, gets no callId key at all.
 func TestACoreAgentToolCallsActivityCarriesItsCallID(t *testing.T) {
 	maxLenID := strings.Repeat("a", 128)

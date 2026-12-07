@@ -75,7 +75,6 @@ trap '' TERM
 touch `+armed+`
 echo '{"type":"init","session":"stub-1","model":"m"}'
 read first || exit 1
-echo '{"type":"init","session":"s-stub","model":"m"}'
 echo '{"type":"text","text":"I will ask the platform agent."}'
 read -t 30 line || true
 echo '{"type":"result","text":"late result nobody should see"}'
