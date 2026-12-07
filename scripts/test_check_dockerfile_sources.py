@@ -5,19 +5,22 @@ Run: cd scripts && python3 -m unittest test_check_dockerfile_sources
 
 Nothing reaches the network and nothing builds an image: each rule gets the
 text of a small Dockerfile and an inventory in a temporary folder. The list of
-tracked files comes from a command runner that answers from a string. The two
-tests of the real tree list its Dockerfiles with `git ls-files`, the same seam
-that the script uses.
+files comes from a command runner that answers from a string. The tests of the
+real tree list its Dockerfiles with `git ls-files`, the same seam that the
+script uses.
 """
 
 import contextlib
 import io
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
@@ -98,6 +101,25 @@ class FromTest(RootCase):
             "`1.26-alpine` is not the pin of `golang`",
             "`1.27-alpine`",
         )
+
+    def test_an_arg_default_that_names_an_arg_above_it_resolves(self):
+        self.assert_passes("ARG GOLANG_VERSION=1.27-alpine\nARG BASE=golang:${GOLANG_VERSION}\nFROM ${BASE}\n")
+        self.assert_passes("ARG TAG=1.27-alpine\nARG REFERENCE=golang:$TAG\nARG BASE=${REFERENCE}\nFROM ${BASE}\n")
+        self.assert_one_fault("ARG TAG=1.26\nARG BASE=golang:${TAG}\nFROM ${BASE}\n", 3, "`1.26` is not the pin")
+
+    def test_an_arg_default_takes_the_values_at_its_own_line(self):
+        # As Docker does: a later ARG line does not change a default above it.
+        text = "ARG TAG=1.26\nARG BASE=golang:${TAG}\nARG TAG=1.27-alpine\nFROM ${BASE}\n"
+        self.assert_one_fault(text, 4, "`1.26` is not the pin")
+
+    def test_the_library_spelling_of_a_docker_hub_repository_passes(self):
+        self.assert_passes("FROM library/golang:1.27-alpine\n")
+        self.assert_one_fault("FROM library/alpine:3.24\n", 1, "`library/alpine`")
+
+    def test_a_lone_continuation_mark_is_no_instruction(self):
+        self.assert_passes(BUILD_STAGE + "\\\n")
+        self.assert_passes("\\")
+        self.assert_one_fault("FROM alpine:3.24\n\\", 1, "`alpine`")
 
     def test_each_spelling_of_a_docker_hub_repository_passes(self):
         self.assert_passes("FROM docker.io/library/golang:1.27-alpine\n")
@@ -200,6 +222,18 @@ class AddTest(RootCase):
     def test_add_of_a_url_from_an_arg_fails(self):
         self.assert_one_fault("FROM scratch\nARG TOOL_URL=https://example.com/tool\nADD ${TOOL_URL} /tool\n", 3, "URL")
 
+    def test_add_of_a_url_with_a_sha256_checksum_option_passes(self):
+        self.assert_passes(f"FROM scratch\nADD --checksum={DIGEST} https://example.com/tool /tool\n")
+        self.assert_passes(f"FROM scratch\nADD --chmod=0755 --checksum={DIGEST} https://example.com/tool /tool\n")
+        text = f"FROM scratch\nARG TOOL_SUM={DIGEST}\nADD --checksum=${{TOOL_SUM}} https://example.com/tool /tool\n"
+        self.assert_passes(text)
+
+    def test_add_of_a_url_with_another_checksum_option_fails(self):
+        self.assert_one_fault("FROM scratch\nADD --checksum=sha256:abc https://example.com/tool /tool\n", 2, "URL")
+        self.assert_one_fault("FROM scratch\nARG TOOL_SUM\nADD --checksum=${TOOL_SUM} https://example.com/t /t\n", 3, "URL")
+        # The option is read only before the source: here it is a file name.
+        self.assert_one_fault(f"FROM scratch\nADD https://example.com/tool --checksum={DIGEST} /tool\n", 2, "URL")
+
     def test_add_of_a_local_file_passes(self):
         self.assert_passes("FROM scratch\nADD files.tar.gz /files/\n")
 
@@ -208,6 +242,54 @@ class DownloadTest(RootCase):
     def test_curl_with_a_checksum_line_for_its_file_passes(self):
         text = f"{BUILD_STAGE}RUN {KUBECTL_DOWNLOAD} && \\\n    {KUBECTL_CHECKSUM} && \\\n    chmod 0755 {KUBECTL}\n"
         self.assert_passes(text)
+
+    def test_the_fault_of_a_download_says_how_a_checked_file_gets_through(self):
+        reason = self.faults(f"{BUILD_STAGE}RUN {KUBECTL_DOWNLOAD}\n")[0][1]
+        self.assertIn("If another check covers that file, add a line to EXCEPTIONS in this script", reason)
+
+    def test_an_output_name_that_is_a_positional_parameter_is_not_followed(self):
+        # The form of a shell function: the caller gives the name, and each file gets its checksum line.
+        text = (
+            BUILD_STAGE
+            + "RUN set -eu; \\\n"
+            + '    fetch() { curl -sSLf --retry 8 --retry-all-errors -o "$1" "$2"; }; \\\n'
+            + '    fetch cosign "https://example.com/cosign-linux-${TARGETARCH}"; \\\n'
+            + '    echo "${cosign_sha}  cosign" | sha256sum -c -; \\\n'
+            + "    chmod 0755 cosign\n"
+        )
+        self.assert_passes(text)
+        for name in ("${1}", "$9", "$@", "${@}", "$*"):
+            with self.subTest(name=name):
+                self.assert_passes(f'{BUILD_STAGE}RUN fetch() {{ wget -qO "{name}" "$2"; }}; fetch /tmp/t url\n')
+        # A name that only holds a parameter, and a parameter after `$9`, are names of a file.
+        self.assert_one_fault(f'{BUILD_STAGE}RUN fetch() {{ curl -o "/tmp/$1" "$2"; }}\n', 2, "writes `/tmp/$1`")
+        self.assert_one_fault(f'{BUILD_STAGE}RUN curl -o "$TOOL" https://example.com/t\n', 2, "writes `$TOOL`")
+
+    def test_the_binary_mark_of_a_checksum_line_is_not_a_part_of_the_name(self):
+        download = "curl -fsSLo go.tgz https://example.com/go.tgz"
+        self.assert_passes(f'{BUILD_STAGE}RUN {download} && echo "${{SHA}} *go.tgz" | sha256sum -c -\n')
+        self.assert_one_fault(f'{BUILD_STAGE}RUN {download} && echo "${{SHA}} **go.tgz" | sha256sum -c -\n', 2, "go.tgz")
+
+    def test_a_relative_and_an_absolute_name_of_one_file_agree(self):
+        check_line = 'echo "${SHA}  /tmp/x.tgz" | sha256sum -c -'
+        self.assert_passes(f"{BUILD_STAGE}RUN cd /tmp && curl -fsSLo x.tgz https://example.com/x && {check_line}\n")
+        self.assert_passes(f"{BUILD_STAGE}RUN curl -fsSLo /tmp/x.tgz https://example.com/x && cd /tmp && {check_line}\n")
+        self.assert_one_fault(f"{BUILD_STAGE}RUN curl -fsSLo /tmp/y.tgz https://example.com/y && {check_line}\n", 2, "y.tgz")
+        # A name that ends with `/` has no base name, so it agrees with no word.
+        self.assert_one_fault(f"{BUILD_STAGE}RUN curl -o /tmp/ https://example.com/x && ls /opt/ | sha256sum -c\n", 2)
+
+    def test_the_check_option_in_a_group_of_short_options_counts(self):
+        for option in ("-cs", "-sc", "-c", "--check"):
+            with self.subTest(option=option):
+                self.assert_passes(f'{BUILD_STAGE}RUN {KUBECTL_DOWNLOAD} && echo "x  {KUBECTL}" | sha256sum {option} -\n')
+        for option in ("-b", "--tag", "--status"):
+            with self.subTest(option=option):
+                text = f'{BUILD_STAGE}RUN {KUBECTL_DOWNLOAD} && echo "x  {KUBECTL}" | sha256sum {option} -\n'
+                self.assert_one_fault(text, 2, f"`{KUBECTL}`")
+
+    def test_an_output_to_the_null_device_is_not_a_file(self):
+        self.assert_passes(f"{BUILD_STAGE}RUN curl -fsS -o /dev/null https://example.com/healthz\n")
+        self.assert_passes(f"{BUILD_STAGE}RUN wget -q --output-document=/dev/null https://example.com/healthz\n")
 
     def test_curl_with_no_checksum_line_fails(self):
         text = f"{BUILD_STAGE}RUN {KUBECTL_DOWNLOAD} && chmod 0755 {KUBECTL}\n"
@@ -307,43 +389,76 @@ class DownloadTest(RootCase):
         self.assert_one_fault(text, 2, "the heredoc `EOF` has no end line")
 
 
-class TrackedDockerfilesTest(unittest.TestCase):
-    def test_the_dockerfiles_of_the_git_list_are_kept(self):
-        names = (
-            "Dockerfile",
-            "a2a/Dockerfile.gateway",
-            "a2a/Dockerfile.persona-tse",
-            "a2a/Dockerfile.persona-tse.dockerignore",
-            "deploy/docker/Dockerfile",
-            "deploy/docker/Dockerfile-old",
-            "docs/my-Dockerfile",
-            "scripts/check_dockerfile_sources.py",
-        )
-        calls = []
+class TreeCase(RootCase):
+    """A test with files in the temporary root, and no exception and no file out of the read but its own."""
 
-        def run(command, **options):
-            calls.append((command, options))
-            return types.SimpleNamespace(stdout="".join(f"{name}\0" for name in reversed(names)))
-
-        self.assertEqual(
-            check.tracked_dockerfiles(Path("/repo"), run),
-            ["Dockerfile", "a2a/Dockerfile.gateway", "a2a/Dockerfile.persona-tse", "deploy/docker/Dockerfile"],
-        )
-        # `check` makes a git fault raise, so a list that git could not give is never an empty list.
-        options = {"capture_output": True, "text": True, "check": True}
-        self.assertEqual(calls, [(["git", "-C", "/repo", "ls-files", "-z"], options)])
-
-
-class ExceptionTest(RootCase):
     def write(self, name, text):
         (self.root / name).parent.mkdir(parents=True, exist_ok=True)
         (self.root / name).write_text(text, encoding="utf-8")
 
+    def check(self, dockerfiles, exceptions=(), not_read=()):
+        return check.check(self.root, dockerfiles, exceptions=exceptions, not_read=not_read)
+
+
+class ListDockerfilesTest(TreeCase):
+    def list_with(self, names):
+        calls = []
+
+        def run(command, **options):
+            calls.append((command, options))
+            return types.SimpleNamespace(stdout="".join(f"{name}\0" for name in names))
+
+        return check.list_dockerfiles(self.root, run), calls
+
+    def test_the_dockerfiles_of_the_git_list_are_kept(self):
+        dockerfiles = (
+            "Containerfile",
+            "Dockerfile",
+            "a2a/Dockerfile.gateway",
+            "a2a/Dockerfile.persona-tse",
+            "build/tools.Dockerfile",
+            "deploy/docker/Dockerfile",
+        )
+        others = (
+            "a2a/Dockerfile.persona-tse.dockerignore",
+            "build/tools.Dockerfile.dockerignore",
+            "deploy/docker/Dockerfile-old",
+            "deploy/docker/Containerfile.old",
+            "docs/my-Dockerfile",
+            "scripts/check_dockerfile_sources.py",
+        )
+        for name in dockerfiles + others:
+            self.write(name, "FROM scratch\n")
+        listed, calls = self.list_with(reversed(dockerfiles + others))
+        self.assertEqual(listed, list(dockerfiles))
+        # The tracked files and the new files that git does not ignore. `check` makes a git
+        # fault raise, so a list that git could not give is never an empty list.
+        command = ["git", "-C", str(self.root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+        self.assertEqual(calls, [(command, {"capture_output": True, "text": True, "check": True})])
+
+    def test_a_name_with_no_file_is_dropped_and_a_name_is_listed_one_time(self):
+        self.write("a/Dockerfile", "FROM scratch\n")
+        listed, _ = self.list_with(["a/Dockerfile", "a/Dockerfile", "deleted/Dockerfile"])
+        self.assertEqual(listed, ["a/Dockerfile"])
+
+    def test_a_new_dockerfile_is_listed_before_git_add(self):
+        # No GIT_* variable: a GIT_DIR of the host (a hook) would send git to the host's repository.
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        init = ["git", "-C", str(self.root), "init", "-q", "-b", "main"]
+        subprocess.run(init, check=True, capture_output=True, env=environment)
+        self.write(".gitignore", "ignored/\n")
+        self.write("new/Dockerfile", "FROM scratch\n")
+        self.write("ignored/Dockerfile", "FROM scratch\n")
+        with mock.patch.dict(os.environ, environment, clear=True):
+            self.assertEqual(check.list_dockerfiles(self.root), ["new/Dockerfile"])
+
+
+class ExceptionTest(TreeCase):
     def test_an_exception_excuses_the_line_that_holds_its_text(self):
         self.write("fixture/Dockerfile", "# a fixture\nFROM alpine:3.25\n")
         exception = check.LineException("fixture/Dockerfile", "FROM alpine:", "a fixture")
-        self.assertEqual(check.check(self.root, ["fixture/Dockerfile"], exceptions=(exception,)), [])
-        faults = check.check(self.root, ["fixture/Dockerfile"], exceptions=())
+        self.assertEqual(self.check(["fixture/Dockerfile"], exceptions=(exception,)), [])
+        faults = self.check(["fixture/Dockerfile"])
         self.assertEqual(len(faults), 1)
         self.assertTrue(faults[0].startswith("fixture/Dockerfile:2: the image `alpine:3.25` is not approved"), faults)
 
@@ -351,15 +466,41 @@ class ExceptionTest(RootCase):
         self.write("fixture/Dockerfile", "FROM alpine:3.25\nFROM busybox:1.36\n")
         self.write("other/Dockerfile", "FROM alpine:3.25\n")
         exception = check.LineException("fixture/Dockerfile", "FROM alpine:", "a fixture")
-        faults = check.check(self.root, ["fixture/Dockerfile", "other/Dockerfile"], exceptions=(exception,))
+        faults = self.check(["fixture/Dockerfile", "other/Dockerfile"], exceptions=(exception,))
         self.assertEqual([fault.split(" ")[0] for fault in faults], ["fixture/Dockerfile:2:", "other/Dockerfile:1:"])
 
     def test_a_dead_exception_fails(self):
         self.write("fixture/Dockerfile", "FROM golang:1.27-alpine\n")
         exception = check.LineException("fixture/Dockerfile", "FROM golang:", "no fault is here")
-        faults = check.check(self.root, ["fixture/Dockerfile"], exceptions=(exception,))
+        faults = self.check(["fixture/Dockerfile"], exceptions=(exception,))
         self.assertEqual(len(faults), 1)
         self.assertIn("fixture/Dockerfile: the exception for a line with `FROM golang:` excuses no line", faults[0])
+
+
+class NotReadTest(TreeCase):
+    def test_a_file_of_the_list_is_not_read(self):
+        self.write("sample/Dockerfile", "FROM alpine:3.25\nADD https://example.com/x /x\n")
+        self.write("built/Dockerfile", "FROM alpine:3.25\n")
+        not_read = (check.NotReadFile("sample/Dockerfile", "a sample"),)
+        self.assertEqual(len(self.check(["sample/Dockerfile"])), 2)
+        self.assertEqual(self.check(["sample/Dockerfile"], not_read=not_read), [])
+        faults = self.check(["built/Dockerfile", "sample/Dockerfile"], not_read=not_read)
+        self.assertEqual([fault.split(" ")[0] for fault in faults], ["built/Dockerfile:1:"])
+
+    def test_a_path_of_the_list_that_is_not_a_dockerfile_of_the_tree_fails(self):
+        self.write("built/Dockerfile", "FROM golang:1.27-alpine\n")
+        not_read = (check.NotReadFile("gone/Dockerfile", "a sample"),)
+        faults = self.check(["built/Dockerfile"], not_read=not_read)
+        self.assertEqual(len(faults), 1)
+        self.assertIn("gone/Dockerfile: NOT_READ names this file, and it is not a Dockerfile of the tree", faults[0])
+
+    def test_an_exception_for_a_line_of_a_file_that_is_not_read_is_dead(self):
+        self.write("sample/Dockerfile", "FROM alpine:3.25\n")
+        not_read = (check.NotReadFile("sample/Dockerfile", "a sample"),)
+        exception = check.LineException("sample/Dockerfile", "FROM alpine:", "a sample")
+        faults = self.check(["sample/Dockerfile"], exceptions=(exception,), not_read=not_read)
+        self.assertEqual(len(faults), 1)
+        self.assertIn("excuses no line", faults[0])
 
 
 class MainTest(RootCase):
@@ -379,8 +520,9 @@ class MainTest(RootCase):
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
         lines = err.splitlines()
-        # The two faults of the file, and the exceptions of the real tree, which excuse no line here.
-        self.assertEqual(len(lines), 2 + len(check.EXCEPTIONS))
+        # The two faults of the file. The exceptions and the files out of the read of the real
+        # tree are not in this root, so each one is a fault too.
+        self.assertEqual(len(lines), 2 + len(check.EXCEPTIONS) + len(check.NOT_READ))
         self.assertTrue(lines[0].startswith("Dockerfile:1: the image `alpine:3.24` is not approved"), lines)
         self.assertTrue(lines[1].startswith("Dockerfile:2: ADD takes a file from a URL"), lines)
 
@@ -389,7 +531,7 @@ class RealTreeTest(unittest.TestCase):
     """The check on the Dockerfiles of this repository."""
 
     def setUp(self):
-        self.dockerfiles = check.tracked_dockerfiles(REPO_ROOT)
+        self.dockerfiles = check.list_dockerfiles(REPO_ROOT)
 
     def test_the_tree_has_no_fault(self):
         self.assertTrue(self.dockerfiles)
@@ -403,11 +545,20 @@ class RealTreeTest(unittest.TestCase):
                 self.assertEqual(len([fault for fault in faults if fault.startswith(f"{exception.path}:")]), 1, faults)
                 self.assertTrue(exception.reason)
 
+    def test_each_file_that_is_not_read_is_a_dockerfile_of_the_tree_with_a_reason(self):
+        for entry in check.NOT_READ:
+            with self.subTest(path=entry.path):
+                self.assertIn(entry.path, self.dockerfiles)
+                self.assertTrue(entry.reason)
+        # No line exception is in a file that the check does not read.
+        self.assertFalse({entry.path for entry in check.NOT_READ} & {entry.path for entry in check.EXCEPTIONS})
+
     def test_the_main_run_passes(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(check.main([]), 0)
-        self.assertIn(f"{len(self.dockerfiles)} Dockerfiles", out.getvalue())
+        counts = f"{len(self.dockerfiles)} Dockerfiles, {len(check.NOT_READ)} not read, {len(check.EXCEPTIONS)} lines"
+        self.assertIn(counts, out.getvalue())
 
 
 if __name__ == "__main__":

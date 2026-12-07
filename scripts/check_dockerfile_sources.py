@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
-"""Check that each tracked Dockerfile takes its images and its downloads from a checked source.
+"""Check that each Dockerfile takes its images and its downloads from a checked source.
 
-The check reads each Dockerfile that git tracks (a file named `Dockerfile` or
-`Dockerfile.<name>`; a `.dockerignore` file is not one) and fails on:
+The check reads each Dockerfile of the tree that git does not ignore: a file
+named `Dockerfile`, `Dockerfile.<name>`, `<name>.Dockerfile` or `Containerfile`
+(a `.dockerignore` file is not one). It fails on:
 
 1. a `FROM` whose image is not approved. Approved is: `scratch`, a stage that
    an earlier `FROM ... AS <name>` of the same file defines, or the repository
    and the pin of a `build-time` entry of images.json. `${NAME}` and `$NAME`
-   resolve from the `ARG NAME=default` lines above the first `FROM`. A tag
-   variable with no default passes on the repository alone when it is the
-   `tagFrom` key of that entry (the build gives that tag from the `tagFrom`
-   file);
+   resolve from the `ARG NAME=default` lines above the first `FROM`; a default
+   can name an `ARG` above it. A tag variable with no default passes on the
+   repository alone when it is the `tagFrom` key of that entry (the build
+   gives that tag from the `tagFrom` file);
 2. a `COPY --from=<x>` or a `RUN --mount=...,from=<x>` where `<x>` is not a
    stage of the file, not a stage index and not an approved image;
-3. an `ADD` with an `http://` or `https://` source;
+3. an `ADD` with an `http://` or `https://` source and no
+   `--checksum=sha256:<digest>` option;
 4. a `curl -o <file>` (`--output`) or a `wget -O <file>` (`--output-document`)
-   in a `RUN`, when no `sha256sum -c` (`--check`) line after it in the same
-   `RUN` names that file.
+   in a `RUN`, when no `sha256sum -c` line after it in the same `RUN` names
+   that file. The check option is `--check` or a short option group with `c`.
+   Two names agree when their base names are equal.
 
 images.json is the list of approved base images: to approve a new one, add a
-`build-time` entry there. EXCEPTIONS holds the lines of today that the check
-lets pass, each with its reason. An exception that excuses no line is a fault.
+`build-time` entry there. EXCEPTIONS holds the lines that the check lets pass,
+and NOT_READ holds the Dockerfiles that it does not read, each with its
+reason. An exception that excuses no line is a fault. A path of NOT_READ that
+is not a Dockerfile of the tree is a fault too.
 
 The limits of the check:
 
@@ -29,8 +34,13 @@ The limits of the check:
 - It does not cover a package install (apt, pip, npm) or a `git clone`.
 - It sees a download only in the forms of point 4. It does not see a download
   that goes to a pipe or a redirect, `curl -O`, or `wget` with no `-O`.
-- It does not read an `ONBUILD` instruction, a `RUN` in the JSON form, or a
-  `# syntax=` line.
+- It does not follow an output name that is a positional parameter of the
+  shell (`$1`, `${1}`, `$@`, `$*`): it does not see what a shell function
+  downloads. An output to `-` or to `/dev/null` is no file.
+- It does not test that a failed `sha256sum -c` stops the `RUN` (a `;` with no
+  `set -e`, or `|| true`).
+- It does not read an `ONBUILD` instruction or a `# syntax=` line. It reads a
+  `RUN` in the JSON form as shell text.
 - It keeps the set of base images from growing. It does not judge a base image
   of today.
 
@@ -49,17 +59,29 @@ import typing
 from pathlib import Path
 
 INVENTORY = "images.json"
+UTF8_ENCODING = "utf-8"
 # The entries of the inventory that are base images of a build.
 APPROVED_ORIGIN = "build-time"
 # A Dockerfile is a file with this base name, or with this name and a `.<name>` end.
 DOCKERFILE_NAME = "Dockerfile"
+# A file `<name>.Dockerfile` is a Dockerfile too, and so is a file with the name that podman reads.
+DOCKERFILE_SUFFIX = ".Dockerfile"
+CONTAINERFILE_NAME = "Containerfile"
 # The end of the name of a `.dockerignore` file of a Dockerfile: not a Dockerfile.
 IGNORE_FILE_SUFFIX = ".dockerignore"
+# The command that lists the files of the tree that git does not ignore: each
+# tracked file, and each new file that no ignore rule names, so that a local
+# run reads a new Dockerfile before `git add`. scripts/skill_overlay.py lists
+# files with the same options. GIT_ROOT_OPTION comes before the root folder.
+GIT = "git"
+GIT_ROOT_OPTION = "-C"
+GIT_LIST_ARGUMENTS = ("ls-files", "-z", "--cached", "--others", "--exclude-standard")
 # What ends each name in the output of `git ls-files -z`.
 GIT_NAME_END = "\0"
-# A Docker Hub repository has these spellings; hack/check-image-inventory.sh
-# removes the same prefixes before it compares (its `normalise`).
-DOCKER_HUB_PREFIXES = ("docker.io/library/", "docker.io/")
+# A Docker Hub repository has these spellings. hack/check-image-inventory.sh
+# removes the first two before it compares (its `normalise`); `library/golang`
+# is a third spelling of `golang`. The longest prefix is first.
+DOCKER_HUB_PREFIXES = ("docker.io/library/", "docker.io/", "library/")
 # The image name that is no image: an empty stage.
 SCRATCH = "scratch"
 # The instructions that the check reads.
@@ -84,6 +106,8 @@ MOUNT_OPTION = "--mount="
 # The key of the image or stage in the comma list of a `--mount` option.
 MOUNT_FROM_KEY = "from"
 URL_RE = re.compile(r"https?://", re.IGNORECASE)
+# The option of an `ADD` that makes BuildKit check the file of a URL.
+ADD_CHECKSUM_RE = re.compile(r"--checksum=sha256:[0-9a-f]{64}")
 # The parts of a shell text: `&&`, `||`, `;`, `|`, a bracket, a backtick, a line
 # end, or a word. A quote counts as a space, so a command in `sh -c "..."` is
 # read too and a file name has no quotes.
@@ -97,10 +121,19 @@ OUTPUT_OPTIONS = {
     "curl": (re.compile(r"-(?!-)[^o]*o(?P<file>.*)"), "--output"),
     "wget": (re.compile(r"-(?!-)[^O]*O(?P<file>.*)"), "--output-document"),
 }
-# The output name that is the standard output and no file.
-STDOUT = "-"
+# The output names that are no file: the standard output, and the null device
+# (`curl -o /dev/null` reads a URL and keeps nothing).
+NOT_FILES = ("-", "/dev/null")
+# An output name that is a positional parameter of the shell: the name comes
+# from the caller of a shell function, and the check does not follow it.
+POSITIONAL_PARAMETER_RE = re.compile(r"\$(?:[1-9@*]|\{[1-9@*]\})")
 CHECKSUM_TOOL = "sha256sum"
-CHECKSUM_OPTIONS = ("-c", "--check")
+# The check option as the fault text shows it, and each form of it: the long
+# option, or a group of short options that holds `c` (`-c`, `-cs`, `-sc`).
+CHECKSUM_OPTION = "-c"
+CHECKSUM_OPTION_RE = re.compile(r"--check|-(?!-)[a-z]*c[a-z]*")
+# The mark of the binary mode before a file name in a checksum line (`<sum> *<file>`).
+BINARY_MARK = "*"
 
 
 class LineException(typing.NamedTuple):
@@ -108,6 +141,13 @@ class LineException(typing.NamedTuple):
 
     path: str  # the Dockerfile, from the root of the repository
     line_text: str  # a text that the line holds: it finds the line by content, not by number
+    reason: str
+
+
+class NotReadFile(typing.NamedTuple):
+    """One Dockerfile that the check does not read."""
+
+    path: str  # the Dockerfile, from the root of the repository
     reason: str
 
 
@@ -120,15 +160,23 @@ EXCEPTIONS = (
         "An e2e fixture. The `docker` entry of .github/dependabot.yml owns its pin.",
     ),
     LineException(
-        "third_party/google-skills/gke-app-onboarding/assets/Dockerfile",
-        "FROM node:",
-        "The upstream copy of a skill. This repository does not edit it and does not build it.",
-    ),
-    LineException(
         "deploy/docker/Dockerfile",
         "-o /usr/share/keyrings/cloud.google.asc",
         "The apt signing key of the Google Cloud package repository: a key and not a binary. "
         "apt checks the packages against it.",
+    ),
+)
+
+# The Dockerfiles of the tree that the check does not read: files that this
+# repository does not build.
+NOT_READ = (
+    NotReadFile(
+        "third_party/google-skills/gke-app-onboarding/assets/Dockerfile",
+        "The upstream copy of a skill asset: a sample for the app of a user. This repository does not edit it.",
+    ),
+    NotReadFile(
+        "agents/platform/skills/gke-app-onboarding/assets/Dockerfile",
+        "Generated from the upstream copy and an overlay patch: a sample for the app of a user.",
     ),
 )
 
@@ -161,12 +209,12 @@ def load_approved(root):
     """The approved base images: for each normalised repository of a `build-time` entry,
     a list of (pin, `tagFrom` key or None)."""
     approved = {}
-    for image in json.loads((root / INVENTORY).read_text(encoding="utf-8"))["images"]:
+    for image in json.loads((root / INVENTORY).read_text(encoding=UTF8_ENCODING))["images"]:
         if image["origin"] != APPROVED_ORIGIN:
             continue
         if "tagFrom" in image:
             key = image["tagFrom"]["key"]
-            lines = (root / image["tagFrom"]["file"]).read_text(encoding="utf-8").splitlines()
+            lines = (root / image["tagFrom"]["file"]).read_text(encoding=UTF8_ENCODING).splitlines()
             pin = next((line.split("=", 1)[1] for line in lines if line.startswith(f"{key}=")), "")
         else:
             key, pin = None, image["tag"]
@@ -174,15 +222,28 @@ def load_approved(root):
     return approved
 
 
+def base_name(name):
+    return name.rpartition("/")[2]
+
+
 def is_dockerfile(name):
-    base = name.rpartition("/")[2]
-    return (base == DOCKERFILE_NAME or base.startswith(f"{DOCKERFILE_NAME}.")) and not base.endswith(IGNORE_FILE_SUFFIX)
+    base = base_name(name)
+    named = (
+        base in (DOCKERFILE_NAME, CONTAINERFILE_NAME)
+        or base.startswith(f"{DOCKERFILE_NAME}.")
+        or base.endswith(DOCKERFILE_SUFFIX)
+    )
+    return named and not base.endswith(IGNORE_FILE_SUFFIX)
 
 
-def tracked_dockerfiles(root, run=subprocess.run):
-    """The Dockerfiles that git tracks under `root`, sorted. `run` is the test seam."""
-    result = run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, text=True, check=True)
-    return sorted(name for name in result.stdout.split(GIT_NAME_END) if is_dockerfile(name))
+def list_dockerfiles(root, run=subprocess.run):
+    """The Dockerfiles under `root` that git does not ignore, sorted. `run` is the test seam."""
+    command = [GIT, GIT_ROOT_OPTION, str(root), *GIT_LIST_ARGUMENTS]
+    result = run(command, capture_output=True, text=True, check=True)
+    # git names a tracked file that the work tree does not have, and names a file
+    # with a merge conflict more than one time.
+    names = set(result.stdout.split(GIT_NAME_END))
+    return sorted(name for name in names if is_dockerfile(name) and (root / name).is_file())
 
 
 def read_instructions(text):
@@ -206,6 +267,9 @@ def read_instructions(text):
                 joined += line
                 break
             joined += line[: -len(CONTINUATION)] + " "
+        if not joined.strip():
+            # A lone `\` with nothing after it: no instruction.
+            continue
         keyword = joined.split(None, 1)[0].upper()
         # `finditer` reads the instruction line only: `joined` gets a new value for each body line.
         for marker in HEREDOC_RE.finditer(joined) if keyword in HEREDOC_KEYWORDS else ():
@@ -239,10 +303,15 @@ def split_reference(reference):
     return head + slash + last_name, tag + at + digest
 
 
+def resolve(text, args):
+    """The text with each `${NAME}` and `$NAME` that `args` holds. Another variable stays as it is."""
+    return VARIABLE_RE.sub(lambda match: args.get(match[1] or match[2], match[0]), text)
+
+
 def image_fault(image, args, stages, approved):
     """Why `image` is not approved, or None when it is: `scratch`, one of `stages`, or the
     repository and the pin of an approved entry. `args` are the ARG defaults that resolve its variables."""
-    resolved = VARIABLE_RE.sub(lambda match: args.get(match[1] or match[2], match[0]), image)
+    resolved = resolve(image, args)
     if resolved == SCRATCH or resolved.lower() in stages:
         return None
     repository, pin = split_reference(resolved)
@@ -294,7 +363,8 @@ def command_arguments(statement, index):
 
 
 def written_files(tool, arguments):
-    """The files that a `curl` or `wget` call writes through its output option."""
+    """The files that a `curl` or `wget` call writes through its output option. A name of
+    NOT_FILES is no file, and a positional parameter of the shell is not followed."""
     short_option, long_option = OUTPUT_OPTIONS[tool]
     files = []
     for index, argument in enumerate(arguments):
@@ -305,34 +375,37 @@ def written_files(tool, arguments):
             files.append(short["file"])
         elif short or argument == long_option:
             files += arguments[index + 1 : index + 2]
-    return [name for name in files if name != STDOUT]
+    return [name for name in files if name not in NOT_FILES and not POSITIONAL_PARAMETER_RE.fullmatch(name)]
 
 
 def download_faults(text):
     """(offset, reason) for each `curl` or `wget` call of a `RUN` text that writes a file,
     when no `sha256sum -c` statement after the call names that file."""
     statements = shell_statements(text)
-    # (offset, words of the statement) for each statement with a `sha256sum -c` command.
+    # (offset, base names of the words of the statement) for each statement with a
+    # `sha256sum -c` command. A word can have the mark of the binary mode before the name.
     checksum_lines = [
-        (offset, {other for _, other in statement})
+        (offset, {base_name(other.removeprefix(BINARY_MARK)) for _, other in statement} - {""})
         for statement in statements
         for index, (offset, word) in enumerate(statement)
-        if word.rpartition("/")[2] == CHECKSUM_TOOL
-        and set(CHECKSUM_OPTIONS) & set(command_arguments(statement, index))
+        if base_name(word) == CHECKSUM_TOOL
+        and any(CHECKSUM_OPTION_RE.fullmatch(argument) for argument in command_arguments(statement, index))
     ]
     faults = []
     for statement in statements:
         for index, (offset, word) in enumerate(statement):
-            tool = word.rpartition("/")[2]
+            tool = base_name(word)
             if tool not in OUTPUT_OPTIONS:
                 continue
             for name in written_files(tool, command_arguments(statement, index)):
-                if not any(start > offset and name in words for start, words in checksum_lines):
+                # `/tmp/x.tgz` and `x.tgz` after a `cd /tmp` are one file: the base names decide.
+                if not any(start > offset and base_name(name) in names for start, names in checksum_lines):
                     faults.append(
                         (
                             offset,
-                            f"`{tool}` writes `{name}`, and no `{CHECKSUM_TOOL} {CHECKSUM_OPTIONS[0]}` line after it "
-                            f"in the same {RUN} names that file.",
+                            f"`{tool}` writes `{name}`, and no `{CHECKSUM_TOOL} {CHECKSUM_OPTION}` line after it "
+                            f"in the same {RUN} names that file. If another check covers that file, add a line "
+                            "to EXCEPTIONS in this script with the reason.",
                         )
                     )
     return faults
@@ -365,7 +438,8 @@ def check_file(text, approved):
             for word in words:
                 name, has_default, default = word.partition("=")
                 if has_default:
-                    args[name] = default.strip(QUOTES)
+                    # As Docker does: a default takes the values of the ARG lines above it, at this line.
+                    args[name] = resolve(default.strip(QUOTES), args)
                 elif name in global_args:
                     args[name] = global_args[name]
         elif instruction.keyword == FROM:
@@ -383,13 +457,14 @@ def check_file(text, approved):
             for offset, reason in download_faults(instruction.text):
                 faults.append((instruction.line_at(offset), reason))
         elif instruction.keyword == ADD:
-            resolved = VARIABLE_RE.sub(lambda match: args.get(match[1] or match[2], match[0]), instruction.text)
-            if URL_RE.search(resolved):
+            checked = any(ADD_CHECKSUM_RE.fullmatch(resolve(option, args)) for option in options)
+            if URL_RE.search(resolve(instruction.text, args)) and not checked:
                 faults.append(
                     (
                         instruction.line,
-                        f"{ADD} takes a file from a URL, and nothing checks that file. Download it in a {RUN} "
-                        f"with a `{CHECKSUM_TOOL} {CHECKSUM_OPTIONS[0]}` line.",
+                        f"{ADD} takes a file from a URL, and nothing checks that file. Give the {ADD} a "
+                        f"`--checksum=sha256:<digest>` option, or download the file in a {RUN} with a "
+                        f"`{CHECKSUM_TOOL} {CHECKSUM_OPTION}` line.",
                     )
                 )
         for source in sources:
@@ -400,14 +475,19 @@ def check_file(text, approved):
     return faults
 
 
-def check(root, dockerfiles, exceptions=EXCEPTIONS):
+def check(root, dockerfiles, exceptions=EXCEPTIONS, not_read=NOT_READ):
     """One line `path:line: reason` for each fault of the Dockerfiles that no exception
-    excuses, and one line for each exception that excuses no line."""
+    excuses, one line for each exception that excuses no line, and one line for each
+    path of `not_read` that is not one of the Dockerfiles."""
     approved = load_approved(root)
+    script = f"scripts/{Path(__file__).name}"
+    not_read_paths = {entry.path for entry in not_read}
     used = set()
     faults = []
     for name in dockerfiles:
-        text = (root / name).read_text(encoding="utf-8")
+        if name in not_read_paths:
+            continue
+        text = (root / name).read_text(encoding=UTF8_ENCODING)
         lines = text.splitlines()
         for line, reason in check_file(text, approved):
             excused_by = [e for e in exceptions if e.path == name and e.line_text in lines[line - 1]]
@@ -418,8 +498,13 @@ def check(root, dockerfiles, exceptions=EXCEPTIONS):
         if exception not in used:
             faults.append(
                 f"{exception.path}: the exception for a line with `{exception.line_text}` excuses no line of "
-                f"this file. Remove it from EXCEPTIONS in scripts/{Path(__file__).name}."
+                f"this file. Remove it from EXCEPTIONS in {script}."
             )
+    for path in sorted(not_read_paths.difference(dockerfiles)):
+        faults.append(
+            f"{path}: NOT_READ names this file, and it is not a Dockerfile of the tree. Remove it from "
+            f"NOT_READ in {script}."
+        )
     return faults
 
 
@@ -427,12 +512,15 @@ def main(argv=None, run=subprocess.run):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     args = parser.parse_args(argv)
-    dockerfiles = tracked_dockerfiles(args.root, run)
+    dockerfiles = list_dockerfiles(args.root, run)
     faults = check(args.root, dockerfiles)
     if faults:
         print("\n".join(faults), file=sys.stderr)
         return 1
-    print(f"Dockerfile source check passed: {len(dockerfiles)} Dockerfiles, {len(EXCEPTIONS)} lines with an exception.")
+    print(
+        f"Dockerfile source check passed: {len(dockerfiles)} Dockerfiles, {len(NOT_READ)} not read, "
+        f"{len(EXCEPTIONS)} lines with an exception."
+    )
     return 0
 
 
