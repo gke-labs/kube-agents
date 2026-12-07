@@ -215,9 +215,10 @@ func TestSessionCredentialAsk_RefusesEveryOtherCase(t *testing.T) {
 		}
 	})
 	t.Run("a pod UID read that fails for good", func(t *testing.T) {
-		// A pod being deleted, finished or not a session pod won't run
-		// later: the refusal is final, so the turn doesn't wait out the
-		// window.
+		// A pod the API says is gone won't run later: the refusal is
+		// final, so the turn doesn't wait out the window. (The pods a
+		// read finds not live are classified in
+		// TestSessionPodUIDTransient_OnlyAPodThatWillNeverRunIsFinal.)
 		key, pod := "discord:g1/t-ask-gone", "chat-otter-0129"
 		taskID, _ := c.coldTurn(t, key, pod)
 		c.spawn.mu.Lock()

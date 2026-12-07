@@ -232,9 +232,14 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 		var e error
 		rec, e = g.reg.Get(ctx, key)
 		return e
-	}); err != nil || rec == nil {
+	}); err != nil {
 		g.log.Warn("session credential ask refused: the conversation could not be read", "taskId", ask.Task, "err", err)
 		return refusedAskForNow(askReadFailed)
+	}
+	if rec == nil {
+		// Indexed, but the conversation is gone: its turn has ended, and
+		// the answer is the one a task no conversation holds gets.
+		return refusedAsk(askNotThisPods)
 	}
 	if sessionTurnCredentialPod(rec, pod) != pod {
 		g.log.Warn("session credential ask refused: the pod does not run the task's conversation", "taskId", ask.Task, "pod", pod)
@@ -279,7 +284,7 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 		// The pod is not Running in the API yet, or the read of it failed
 		// in a way that passes: the turn stays due, and the next ask may
 		// find it running.
-		return refusedAskForNow("the session pod is not running yet")
+		return refusedAskForNow("the session pod could not be read as running yet")
 	case !ok:
 		return refusedAsk("the credential could not be minted")
 	}
