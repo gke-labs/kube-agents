@@ -1,0 +1,120 @@
+---
+# Claude Code loads this rule only beside files matching `paths`; Antigravity uses `trigger` and `description`.
+paths:
+  - "**/go.mod"
+  - "**/*requirements*.txt"
+  - "**/*requirements*.in"
+  - "**/pyproject.toml"
+  - "**/package.json"
+  - "images.json"
+  - "**/Dockerfile*"
+  - ".github/workflows/**"
+  - ".github/dependabot.yml"
+  - "**/versions.tf"
+  - "**/Chart.yaml"
+trigger: model_decision
+description: "New version pins are current. A dependency, tool, image or GitHub Action that a pull request introduces is the latest stable release, with named exceptions, and the pull request records how that was checked."
+---
+
+# A pin you add is current
+
+[`AGENTS.md`](../../AGENTS.md) states the rule under Engineering Rules. This file holds what counts
+as a new pin, what "current" means, the exceptions, and what the pull request records.
+
+A pin copied from memory, from another repository, or from an old lockfile is months old on the day
+it merges. Dependabot then opens the bump, and a second pull request pays for review, CI and a merge
+queue slot that the first one could have saved. Three shapes this has taken here:
+
+- A new tool module whose one direct requirement was the latest release, and whose indirect
+  requirements were sixteen months old. Go selects the minimum version each requirement asks for, so
+  a tool that last released a year ago brings a year-old graph. A security alert on one of those
+  versions opened one minute after the merge.
+- A direct `require` two patch releases behind, with three published advisories.
+- A GitHub Action pinned to the commit of a release that had a successor for six months.
+
+## What is a new pin
+
+A version this pull request introduces: a dependency, a tool, a container image, a GitHub Action,
+a Terraform provider or a Helm chart dependency whose name the manifest did not have at the base.
+The rule binds the lines you add.
+
+Not a new pin:
+
+- A pin the pull request sits beside and does not add.
+- The target of a bump. A pull request that moves an existing pin states its target in its title.
+- A pin moved from one file to another at the same version, for example from an install command to
+  a lockfile. Say that in the record.
+- A second use of a GitHub Action or image the tree already pins. Use the commit the tree uses.
+
+## What is current
+
+The latest stable release on the day the pull request opens. Releases marked alpha, beta or
+release candidate do not count. Four exceptions:
+
+- **Cooldown.** Dependabot waits `cooldown.default-days` (`.github/dependabot.yml`) before it
+  proposes a release. A release younger than that is permitted and not required: the newest release
+  older than the cooldown is current.
+- **Compatibility.** A pin held below the latest for a reason carries the reason in a comment beside
+  the pin: what breaks above it, and what lifts the hold. Where the manifest takes no comment
+  (`package.json`, `images.json`), the reason goes in the nearest file that does: the Dockerfile,
+  the test that holds the pin, or the `ignore` entry in `.github/dependabot.yml`. A hold that
+  Dependabot would undo also needs that `ignore` entry.
+- **Versions a resolver selected.** In a manifest that exists at the base, leave the indirect
+  versions the resolver adds for your new requirement; the weekly grouped update moves them. Do not
+  copy a lockfile or a `go.sum` from elsewhere: resolve in this tree.
+- **The `go` and `toolchain` lines of a new `go.mod`** match the other modules of the tree, not the
+  latest Go release. `make images-check` holds the builder images to them.
+
+A new manifest has no base, so its whole graph is new. Upgrade it once before the first commit:
+
+```bash
+# A new Go module. `tool` selects the tool requirements; use ./... for a library or a binary.
+go get -u tool
+go mod tidy
+
+# A new package.json: install by name, without a version, and commit the lockfile it writes.
+npm install <package>
+
+# A new hashed requirements file: the compile command in the header of its .in file, with --upgrade.
+```
+
+A pin by commit or digest (a GitHub Action, an image) is the commit or digest of that latest
+release, with the release in the comment
+([`github_actions.md`](github_actions.md#pin-github-actions-to-a-full-commit-sha)). A new image also
+follows the `images.json` steps in
+[`docs/pull-request-workflow.md`](../../docs/pull-request-workflow.md#local-validation-before-committing).
+
+## What the pull request records
+
+Under **Testing**, the output of the report, or "New pins: none":
+
+```bash
+make new-pins LATEST=1
+```
+
+`scripts/check_new_pins.py` reads the range from the merge base with `upstream/main` to the working
+tree. It lists each pin whose name the base did not have, and with `LATEST=1` it asks the registry
+for the latest stable release and applies the cooldown. A `behind` line is fixed, or the record
+names the exception beside it. An `ahead` or `not checked` line gets one sentence from you.
+
+The report reads Go modules, pip requirements, `package.json` and GitHub Actions. It lists new
+images without a registry read. It does not read Terraform providers, Helm chart dependencies, or a
+version in a Dockerfile `ARG`, a Makefile, a script or an install command. For those, add a line by
+hand: the pin, the latest release, and the command or page that showed it. A newer major version of
+a Go module has another module path, so the report cannot show it; check the module's repository.
+
+## Who checks it
+
+The report is not a CI check. A registry that does not answer must not turn a pull request red.
+
+A reviewer reads the record against the diff: each added pin has a line, and each line shows the
+version the diff pins. A reviewer with a shell runs the report again. A reviewer without one, the
+automated review included, cannot read a registry and does not state a latest version from memory.
+It holds the pull request to what the tree and the body show:
+
+- the diff adds a pin and **Testing** has no record for it;
+- the record names another version than the diff pins;
+- the record shows `behind` and names no exception, or a pin below the latest has no reason beside
+  it;
+- a new `go.mod` whose `go` or `toolchain` line differs from the other modules;
+- a new pin older than the version another manifest of the tree pins for the same dependency.
