@@ -246,7 +246,7 @@ ensure compilation succeeds.
 **A2A module code.** If you modify `a2a/`, run `make gosec` from the repository root (it scans every
 module; the CI step scans `a2a/` alone, with the same binary built from `k8s-operator/go.mod`'s
 pin), then `go vet ./...` and `go test -race -timeout 20m ./...` inside that directory — what the
-`A2A Module Tests` CI job runs for this module (the gateway package alone takes close to go test's
+`A2A Module Tests` CI job runs for this module (the dispatch package alone takes close to go test's
 default 10 minutes under `-race`). The conformance suite starts an embedded
 JetStream server, so no cluster or credentials are needed. The CI job additionally installs the
 envtest binaries and the `nats` CLI; without them the auth callout's API-server and CLI cases skip
@@ -277,6 +277,35 @@ example fluent-bit tags in `INSTALL.md`, the commented example in
 `scripts/mirror_images.sh` are prose. So: bump the pin in
 `images.json`, run `make images-check` and `make docs-generate`, then grep the tree for the old
 version before opening the pull request.
+
+**Refresh cadence.** The owners of the area "Container images and runtime assets" in
+[`ownership.md`](ownership.md) set the refresh cadence for the `third-party` and `build-time` pins
+of `images.json`, and they do the refresh, with the steps above. The cadence is 30 days as a first
+value, and the owners change it to the number that fits their work. A refresh looks at each such
+pin: it moves a pin that has a newer release upstream, moves a pin by digest whose tag has a new
+digest, and leaves a pin that is current.
+[`image-pin-report.yml`](../.github/workflows/image-pin-report.yml) runs each Monday and lists in
+its job summary the age of each pin, a newer patch release or release line where the registry has
+one, and a tag that has a new digest. Above the table, one line names the pins that are due: older
+than the cadence, with something newer upstream. A NATS hop entry (override `A2A_NATS_HOP_IMAGES`)
+holds its release line, since it pins a version the bus upgrade steps through, so the report reads
+only its patch releases and digest. The report changes no pin and opens no pull
+request. It does not read the release date of a tag, so it also shows a release that is only some
+days old.
+
+The same run can keep one tracking issue current with the pins that are due, so that the owners do
+not have to open the run. The issue has the label `images:pin-refresh`. The run opens the issue when
+a pin is due, with the primary owner of the area as its assignee. While the issue is open, each run
+replaces its text and adds a comment when another pin becomes due. The run closes the issue when no
+pin is due; if a person closes it while a pin is due, the next run opens it again. The report cannot
+say whether some pins are due: a pin that is older than the cadence and whose registry read failed,
+and a pin whose age git did not give. Such a pin is listed as not checked: it opens no issue, and it
+keeps an open issue open. Nothing writes until a maintainer starts it: a run by hand is a dry run
+that prints the action and sends only reads, a run by hand with `dry_run` off writes, and the weekly
+run writes only while the repository variable `IMAGE_PIN_TRACKING` is `on`. A run that writes
+refuses a ref that is not `main`.
+[`scripts/image_pin_tracking.py`](../scripts/image_pin_tracking.py) holds the rules and the text of
+the issue.
 
 **CodeQL alerts.** CodeQL runs here through
 [`codeql.yml`](../.github/workflows/codeql.yml): on every pull request that touches Python, Go,
@@ -328,6 +357,20 @@ above. The before run has to reproduce the alert at `main`'s line, and the SARIF
 names the source the flagged line was reached from; the after run reports none. Quote both under
 **Testing**. The pack `--download` resolves can differ from the one the hosted analysis ran, so the
 code-scanning tab on the merged head is still the final check.
+
+**Image vulnerability scan.** [`image-scan.yml`](../.github/workflows/image-scan.yml) scans the
+images that an install pulls for known vulnerabilities, at the pins of the newest release. It is a
+report, and it stops no merge and no release: its job is not a required check, and the release
+workflow has no step for it. Its job also stays green when a registry, the scanner or code scanning
+fails: the job summary then says what was not scanned. It runs on a pull request only when the pull
+request changes the workflow or `scripts/image_scan.py`. A bump of a pin in `images.json` shows in the scan after the
+release that ships it. A scheduled run compares with the last scheduled or manual run on `main` that saved
+its result: a Critical or High finding is new when the earlier run had the image and not the finding. By
+the cache rules of GitHub, the first attempt of a run for a release reads that same result, and the runs
+on `main` do not read the result of a run for a release.
+[`image-scan-baseline.yml`](../.github/workflows/image-scan-baseline.yml) reads the saved result often, so
+that GitHub does not remove it from the Actions cache as unused. The header of `image-scan.yml` says what a
+run reports and where.
 
 **Terraform module tests.** If you change a module or composition under `terraform/`, run
 `make terraform-test`. It runs the `terraform test` suite of each directory under
@@ -716,7 +759,10 @@ The two labels are the two people:
   the inject lane's exclusions and safeguards under `hack/eval/`, and `hack/replay-proxy/`, with [`OWNERS_ALIASES`](../OWNERS_ALIASES) expanding `eval-crew`. The last names only
   `eval-crew` and sets `no_parent_owners`, so a root approver's `/approve` does not clear a change
   to what the presubmit runs, what blocks, or what replay serves ([`eval-gate-roster.md`](eval-gate-roster.md)); the nightly file and the case directories under
-  `bench/tasks/` fall through to the root approvers (#1546). An approver's
+  `bench/tasks/` fall through to the root approvers (#1546). What the fleet reconcile's requirements backfill grants every pool project
+  is fenced the same way, to `eval-crew` alone with `no_parent_owners`: the requirement lists in `scripts/pool_requirements.py`
+  ([`scripts/OWNERS`](../scripts/OWNERS)) and `hack/fleet_reconcile.py`, which applies them (`hack/OWNERS`;
+  [`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). The rest of `scripts/`, the pool verifier included, falls through to the root approvers. An approver's
   "Approve" review sets both labels at once, which is why most pull requests here need exactly one
   review from one person (#1070). An approver's own pull request counts as self-approved, so a
   change from someone in `OWNERS` starts with the `approved` half already satisfied and waits only
@@ -958,7 +1004,7 @@ the run's page or with `gh run rerun <run-id> --failed`. Either re-run is also a
 of the checks it watches every fifteen minutes, and when a run's latest attempt passed on the same
 commit an earlier attempt failed on, it opens a `ci:flaky` issue per failing test class
 (or Go test, or pytest file) the failed attempts' logs name, falling back to one per failing job and
-step when they name none or name more than a handful, or adds a row to the issue that class already
+step when they name none or name more than a handful (a join job beside its failed shards gets none), or adds a row to the issue that class already
 has. The tree did not change
 between the attempts, so the code was not the cause; the issue is where the occurrences accumulate
 until someone

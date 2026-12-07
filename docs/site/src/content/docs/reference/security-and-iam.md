@@ -484,9 +484,10 @@ the dial. The broker keeps the last level it was given for as long as its Pod li
 which every operator roll makes, reads Explain until it is given one.
 
 The level is set through the broker's `POST /v1/dial` route, which only the agent Pod's chat role may call, so no command the agent
-runs in the sandbox can move it. Below Auto-merge proven fixes the broker also refuses any write that
-adds the `kube-agents:auto-merge` label, with the code `DIAL_AUTOMERGE_OFF`. Nothing calls the route
-yet, so turning `KUBEAGENTS_DIAL` on today makes the install explain-only.
+runs in the sandbox can move it. Per-kind, per-repository clean-merge track-record summaries are reported to `POST /v1/track-record`
+under the same chat-role-only guard, and the broker deterministically stamps (or strips spoofed) track-record lines directly on fix pull
+request bodies on the forge. Below Auto-merge proven fixes the broker also withholds the `kube-agents/auto-merge` commit status and refuses any write that
+adds the `kube-agents:auto-merge` label, with the code `DIAL_AUTOMERGE_OFF`. `session-kv` reports the stored level (defaulting to Propose fixes) on startup and every minute while `KUBEAGENTS_DIAL` is `on`, and the Slack Home tab raises or lowers it.
 
 ## Change control & safety
 

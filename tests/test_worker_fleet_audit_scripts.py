@@ -40,6 +40,7 @@ SOURCES = (
     "agents/platform/scripts/fleet_scope_args.py",
     "agents/platform/scripts/collector_run.py",
     "agents/platform/scripts/broker_admission.py",
+    "agents/platform/scripts/declared_intent_search.py",
 )
 
 # The readiness modules collect.py's webhook check imports, copied to the path

@@ -407,7 +407,8 @@ type fakeTeamsRelay struct {
 	membersHook func(endpoint string)
 	// member, when set, answers a read of one member of a conversation
 	// (teams_tenant.go) by its endpoint: the status, 0 for 200, and the
-	// response. Unset, such a read is answered as a post is.
+	// response, which is the whole body of an answer with a status, as the
+	// broker's refusal is. Unset, such a read is answered as a post is.
 	member func(endpoint string) (int, map[string]any)
 	// memberStall, when set, holds every such read until it is closed.
 	memberStall chan struct{}
@@ -470,6 +471,8 @@ func newFakeTeamsRelay(t *testing.T, event map[string]any) *fakeTeamsRelay {
 					status, response := f.member(endpoint)
 					if status != 0 {
 						w.WriteHeader(status)
+						_ = json.NewEncoder(w).Encode(response)
+						return
 					}
 					_ = json.NewEncoder(w).Encode(map[string]any{"response": response})
 					return
@@ -854,6 +857,53 @@ func TestTeamsRosterOfAChannelThreadReadsTheChannel(t *testing.T) {
 	}
 	if call["serviceUrl"] != testTeamsServiceCA {
 		t.Fatalf("members call went to %v", call["serviceUrl"])
+	}
+}
+
+// A thread suffix in Microsoft's other spelling (";messageId=") is cut like
+// Bot Framework's: the members read goes to the channel's id.
+func TestTeamsRosterCutsAThreadSuffixInAnySpelling(t *testing.T) {
+	relay := newFakeTeamsRelay(t, nil)
+	relay.members = map[string]any{"members": []map[string]any{{"id": "29:1abc", "aadObjectId": testTeamsUser}}, "more": false}
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
+	ids, complete, err := a.Roster(teamsConversationID(testTeamsChannelID + ";messageId=1794603936403"))
+	if err != nil || !complete || !slices.Equal(ids, []string{testTeamsUser}) {
+		t.Fatalf("roster: %v complete=%v err=%v", ids, complete, err)
+	}
+	relay.mu.Lock()
+	defer relay.mu.Unlock()
+	if len(relay.apiCall) != 1 || relay.apiCall[0]["endpoint"] != "v3/conversations/"+testTeamsChannelID+"/pagedmembers" {
+		t.Fatalf("members calls %v, want one on the channel", relay.apiCall)
+	}
+}
+
+// teamsThreadTokenIndex answers where the first thread suffix starts, in any
+// spelling, as an index into the id itself: "İ" (U+0130) is two bytes and
+// its lower case is one, so an index into a lowered copy cuts one byte short.
+func TestTeamsThreadTokenIndex(t *testing.T) {
+	for _, tc := range []struct {
+		name, id string
+		want     int
+		head     string
+	}{
+		{name: "no marker", id: "19:abc@thread.tacv2", want: -1},
+		{name: "empty id", id: "", want: -1},
+		{name: "lower-case marker", id: "19:abc@thread.tacv2;messageid=17", want: 19, head: "19:abc@thread.tacv2"},
+		{name: "mixed-case marker", id: "19:abc@thread.tacv2;MessageId=17", want: 19, head: "19:abc@thread.tacv2"},
+		{name: "two markers", id: "19:a;messageId=1;messageid=2", want: 4, head: "19:a"},
+		{name: "marker at the very end", id: "19:abc;messageid=", want: 6, head: "19:abc"},
+		{name: "marker only", id: ";messageid=", want: 0, head: ""},
+		{name: "a rune before the marker whose lower case is shorter", id: "19:İ@thread.tacv2;messageId=17", want: 18, head: "19:İ@thread.tacv2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			at := teamsThreadTokenIndex(tc.id)
+			if at != tc.want {
+				t.Fatalf("teamsThreadTokenIndex(%q) = %d, want %d", tc.id, at, tc.want)
+			}
+			if at >= 0 && tc.id[:at] != tc.head {
+				t.Fatalf("%q cut at %d is %q, want %q", tc.id, at, tc.id[:at], tc.head)
+			}
+		})
 	}
 }
 

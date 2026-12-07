@@ -38,14 +38,13 @@ a server reached around the broker would be outside both.
 
 A persona declares no hook. `persona.yaml` has no `hooks` key, and `Load`
 refuses an unknown top-level key there. A key below `harness.<name>` loads,
-but it makes no hook: the Claude Code adapter ignores it with a warning. A
-skill's frontmatter that carries `hooks` is refused, and the profile worker
-writes each task's `settings.json` itself, as an empty object. The reason is
+but it makes no hook: no adapter reads it as one. A skill's frontmatter that
+carries `hooks` is refused. The reason is
 the rule of this format: a persona is written once for every harness, so
 nothing in it can depend on a feature of one harness. A hook is a feature of
-Claude Code. This package renders a persona for `claude-code` and for
-`core-agent`. An AgentProfile's `spec.harness.type` defaults to `core-agent`,
-and workers refuse `claude-code`, which the worker image no longer carries, so
+Claude Code. This package renders a persona for `core-agent`. An
+AgentProfile's `spec.harness.type` defaults to `core-agent`, and workers
+refuse `claude-code`, which the worker image no longer carries, so
 a hook would serve no harness the image runs. Rows 1 and 15
 of [the hooks design](../../../docs/designs/profile-worker-hooks.md) record
 the decision: no hook mechanism is built now, and a later design can open
@@ -60,7 +59,7 @@ one.
 - a symlink anywhere, and any top-level file the format does not define
   (a skill directory may hold any regular files);
 - a `SKILL.md` frontmatter key other than `name`, `description`, `license`
-  and `metadata`, because Claude Code reads keys such as `allowed-tools`
+  and `metadata`, because a harness can read keys such as `allowed-tools`
   and `hooks` from it;
 - a `SKILL.md` whose frontmatter isn't exactly one YAML document between
   lines that are exactly `---`: it opens on the first line and closes at
@@ -127,40 +126,21 @@ one until every worker it can run under accepts the name.
 
 An adapter maps a loaded persona to a harness and reads nothing else: no
 network, no credentials, no environment. Whatever the pod knows, such as
-the relay's address, the worker passes in as a `Target`. For Claude Code,
-what the harness cannot express comes back as a warning; the `core-agent`
-adapter refuses it instead (below).
+the relay's address, the worker passes in as a `Target`. The `core-agent`
+adapter refuses what the harness cannot express (below).
 `render.For(harness)` picks the adapter by the harness the worker is started
 with: `A2A_HARNESS`, which the operator sets from the AgentProfile's
 `spec.harness.type` (and the gateway sets on session pods from the
 PlatformAgent's `spec.harness.sessionWorker.type`), or on a profile worker
-`PROFILE_HARNESS` when that is unset (`claude-code`, `antigravity` or
-`core-agent`). A session pod refuses `antigravity` unless
+`PROFILE_HARNESS` when that is unset (`antigravity` or `core-agent`;
+`claude-code` is refused). A session pod refuses `antigravity` unless
 `A2A_HARNESS_UNISOLATED=allow` and `A2A_HARNESS_PATH` are set, until #6710
 lands. `core-agent` needs no waiver: it runs one turn per process behind the
 worker's isolation checks. A profile worker refuses `antigravity`, which has no
 persona adapter yet.
 
-- **`claude-code`** (`claudecode`): the built-ins map to Claude Code's
-  tools as `read_file` → `Read`, `Glob`, `Grep`, `LS`, `NotebookRead`;
-  `shell` → `Bash`, `BashOutput`, `KillShell`; `web_search` → `WebSearch`.
-  It renders `CLAUDE.md` and `skills/` for the
-  worker to write into a per-task `CLAUDE_CONFIG_DIR`, and the flags to
-  pass:
-  - `--allowedTools` for what the persona grants, plus `Skill` when it has
-    skills, since headless Claude Code refuses the Skill tool off the
-    allowlist;
-  - `--disallowedTools` for every Claude Code built-in it does not grant,
-    on every argv. The worker unions its own hard-deny list with this one,
-    and a deny wins over an allow. `Output.Allowed` and `Output.Disallowed`
-    carry the same two lists, so the worker need not parse the flags;
-  - `--mcp-config`, each server a stdio proxy to the relay the worker
-    names. With no relay, every broker server is dropped with a warning;
-  - `--strict-mcp-config` and `--setting-sources user`, on every argv.
-
-  Without the `shell` tool a skill ships only its markdown. A server that
-  no `tools` entry grants is dropped.
-
+- **`claude-code`**: no adapter; `render.For` refuses it by name, as the
+  worker refuses the harness.
 - **`antigravity`**: not written yet; `render.For` refuses it by name.
 - **`core-agent`** (`coreagent`): renders `instructions.md` and `skills/`,
   each skill in the Agent Skills layout (`<name>/SKILL.md` and its files),
@@ -179,8 +159,7 @@ persona adapter yet.
   integrity manifest, refusing any other top-level name, a symlink or a
   special file, so a later change on disk doesn't reach the harness.
   - Each `mcp.yaml` server the manifest grants runs as the worker's relay to
-    the credential broker, the same command and environment as for Claude
-    Code, with its granted tools listed (`Output.MCPServers`); a whole-server
+    the credential broker, with its granted tools listed (`Output.MCPServers`); a whole-server
     grant takes the server's `include` list. The worker sends them in each
     turn's stdin envelope.
   - Tools pass through as the manifest names them, for the harness's tool
@@ -246,8 +225,7 @@ mcpServers, model, warnings}` as JSON on stdout; the warnings also go to
 stderr. A `core-agent` rendering carries its grants in `allowed` and its
 servers in `mcpServers`, and refuses what it can't take rather than warn. `--relay-command` is
 space-separated, and `{url}` becomes each server's relay URL; a relay with no `{url}` in its args is an error. Without the
-relay flags, `core-agent` refuses a persona with a broker server (`claude-code`
-drops each one); the two go together, and either
+relay flags, `core-agent` refuses a persona with a broker server; the two go together, and either
 one alone is a usage error.
 
 A dispatched profile worker renders with its own relay, not `mcp-remote`:

@@ -669,7 +669,7 @@ SESSIONS_SINCE_PRESENT = "__KANBAN_SESSIONS_SINCE__"
 # the creating session in ``session_id`` (the originating HERMES_SESSION_ID,
 # hermes_cli/kanban_db.py) and ``created_at`` in epoch seconds; a board that
 # names it ``creator_session_id`` is read too, by the same rule the bridge's
-# card wait uses (a2a/hermes-bridge/kanban.go). Positional arguments: the data
+# card wait uses (agents/platform/scripts/kanban_session_cards.py). Positional arguments: the data
 # root, the board file, the sentinel, the epoch seconds, the prefix.
 _SESSIONS_SINCE_SCRIPT = r"""
 import json, sqlite3, sys

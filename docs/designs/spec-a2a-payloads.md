@@ -264,14 +264,16 @@ verifier's permit runs the task without them (#5624, Track 7). So does a block w
 verifier allows it on everything else, without `runClaimsChecked` (#7733), rather than refuse
 every claimed run on an install that skipped or rolled back past the release that forwards them.
 A block naming some claims that differ from the grant's is still refused, and so is a block naming none against a grant binding a scheduled run, since that claim restricts rather than grants. The gateway is the one writer, and
-only once `A2A_MINT_RUN_CLAIMS=true` arms it (off in code, and nothing renders it yet): on a
+only once `A2A_MINT_RUN_CLAIMS=true` arms it (off by default; the operator renders it only for
+`spec.harness.tuning.runClaims: true`, and only while the gateway and broker images pass its version guard): on a
 profile task a verified human's turn starts, through a chat backend or the eval-only inject door,
 it writes `requester` (the turn's backend and the sender's membership pseudonym: the id normalized
 per backend, lowercased on Google Chat and Teams, then install-salted, the key tier membership and
 the allow lists use. It is not the block's own `requester.subject`, the audit pseudonym of the raw
 id that the audit join keys on, and nothing compares the two), and `interactive: true` on that turn's own root task alone, never
 on a child (a delegation from a session, a wake or a profile task). A trigger's run, and every task
-below one, carries none, and so does a turn through the A2A doors (their callers reach the door
+below one, carries none (a user schedule's run, which binds no trigger, and every task below it carry the creator as
+`requester` and the schedule as `scheduledRun`, never `interactive`, #5624), and so does a turn through the A2A doors (their callers reach the door
 through a program and are admitted under a rule of their own, so they mint nothing until a decision
 admits them) or the console (its users share one author). The task's grant binds the same values, from the one place the gateway works
 them out, so the verifier's comparison holds. Unarmed, the block has no `runClaims` key.
@@ -369,6 +371,7 @@ starting it.
 | `a2a.cap.verify.{caller}`                     | Added 9/9 with the capability envelope. An executor's request to resolve a capability reference, executor to the verifier. `{caller}` is the asking principal's name and the verifier reads its identity off that token rather than off the payload, which is sound only because each principal's grant is exactly one subject: a `a2a.cap.verify.*` grant would turn the identity check into a self-assertion. The `cap` KV bucket behind it is readable by the verifier alone.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `a2a.cap.reply.{caller}.{inbox}`              | Added 9/9. The verifier's answer, verifier to the one executor that asked. Scoped under `{caller}` so a principal's reply grant cannot reach another's - a subscribe permission on a reply space is interception and not observation, because any subscriber may join a queue group on it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `a2a.trigger.{source}.submit`                 | Added 11/14 (#5617). An unattended trigger's request for one task (`lib.TriggerSubmit`), core request/reply, the trigger to the elected gateway. `{source}` is the trigger's source (`schedule` today), bound to its ServiceAccount by the callout, so the gateway reads the source off the token, not the payload. The gateway mints the task's unattended grant with the trigger bound and answers on the reply subject below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `a2a.trigger.{source}.status`                 | The trigger's question about one task the gateway started for it (`lib.TriggerStatus`), core request/reply, the trigger to the elected gateway, answered on the reply subject below with `lib.TriggerStatusReply`: the task's state, the bare token of its end reason, `delivery` (how the run's report was delivered), and `deliveryReason`, sent only beside a `delivery` of `post_failed` or `post_unknown`: one of the fixed `lib.ScheduleReport*` reason tokens, never the chat platform's error text.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `a2a.trigger.reply.{source}.{id}`             | Added 11/14 (#5617). The gateway's answer (`lib.TriggerSubmitReply`: a task ID or a refusal), gateway to the one source that asked. A namespace of its own, not the caller's `_INBOX`, for the reason `a2a.cap.reply` is: a grant to publish into callers' inboxes would reach where they read their JetStream replies. A submission naming any other reply subject is dropped unanswered.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `a2a.agents.{profile}`                        | `agent-card` when a profile is created, `agent-closed` tombstone on delete - published by the profile's owner (the operator once profiles are CRs), not by workers. Chat sessions are not discoverable services and publish no card.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `agents.hb.{agentType}.{owner}.{session}`     | Core-NATS heartbeat every 15 s, Synadia-compatible shape, outside the stream. `owner` is the owning scope/account name - a single fixed value until the multi-scope split is exercised.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -826,7 +829,9 @@ The same object may carry `"changeRequested": true`: the requester asked for a c
 request) rather than an answer. Only the gateway may set it (it alone can publish a submission),
 and only for a turn that arrived as a structured confirm action, never from free text or a
 delegation's arguments. A child task or a wake carries its parent's value from the gateway's own
-record and cannot raise it. No steer reaches a running task that holds it, from any door: a typed
+record and cannot raise it, except a wake's children, which start without it
+([spec-profiles-dispatch.md](spec-profiles-dispatch.md) has the depth rule). No steer reaches a
+running task that holds it, from any door: a typed
 message there is refused with a notice to stop the task and confirm again, since the gateway can't
 tell which client on a door sent it and a change-permitted task's instructions must not change
 mid-run (a confirm is already refused while a task runs). When it is true the gateway attaches the part even with no parameters.
@@ -987,8 +992,9 @@ mode never switches on for a session task. That variable is withheld from every 
 Every task removes any file already there before it starts, and the worker removes the task's file
 when the task ends, however it ends. A warm or restarted worker removes a file left there before
 it waits. A task without the part runs with no file, and its harness isn't told the variable, so
-it runs exactly as before. Today's broker client doesn't send a credential with no target outside
-the audit-report routes, so it sends none of these yet; the route that reads one will make it.
+it runs exactly as before. Today's broker client sends a credential with no target only on the
+audit-report routes, or on the version-control read verbs when it claims `repo_read`. So it sends
+none of these yet; the route that reads one will make it.
 
 - The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
   ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that
@@ -1117,7 +1123,7 @@ ride the carriers above. The plan is on #2149
 ([the 10/8 comment](https://github.com/gke-labs/kube-agents/issues/2149#issuecomment-6065582878)).
 
 On the chat platforms the gateway holds (`slack` and `gchat`), the Planning Agent often answers "on it", hands the work to kanban cards, and
-its task ends (whereas on console, MCP and A2A door origins only, `waitsForCardsInTurn`, the `api` executor holds the turn open while polling `kanban.db`, emits `subtask` steps as cards settle, and synthesizes multi-card results into the task's `result` artifact; see `a2a/docs/hermes-bridge.md`). Where the task ends at the acknowledgement, the cards keep going outside that A2A task, so none of the carriers above
+its task ends (whereas on console, MCP and A2A door origins only, `waitsForCardsInTurn`, the `api` executor holds the turn open while polling the agent container's session-kv server for the session's cards (`POST /v1/kanban/session-cards`), emits `subtask` steps as cards settle, and synthesizes multi-card results into the task's `result` artifact; see `a2a/docs/hermes-bridge.md`). Where the task ends at the acknowledgement, the cards keep going outside that A2A task, so none of the carriers above
 reach them. Their updates reach the conversation on the chat.notify route instead,
 addressed to the asking conversation and checked against the gateway's session record
 (spec-chatops-gateway, the conversation-addressed notify of #2679). A notify request may
@@ -1165,7 +1171,12 @@ option's label and first sentence (when every option has one) and the question a
 by the rule `slack_moments.answer_choices` applied on the Hermes Slack platform; an answer that instead
 declares its one next step on a last line of its own, `[next: <label>]`, carries that
 step as its only choice, `next` and not `primary`, and leaves the line out of `headline`, `detail`
-and `fold`, by `slack_moments.next_step`'s rule; the line is plumbing, so the text fallback
+and `fold`, by `slack_moments.next_step`'s rule; a step that rule refuses for its length or a
+bracket (`slack_moments.refused_step`, a scrubbed `[redacted]` in it, say), or that the gateway
+would read as a command, is no choice; one refused for its length or a bracket closes the
+layout's rest (the `detail`, or the `fold` past its cap) in words as `Next step: <label>`, unless
+it holds a link or a mention or the answer offers options, and a command word is never said, so
+the text invites no command its button was refused to prevent; the line is plumbing, so the text fallback
 leaves it out too (`slack_moments.visible_text`, `chatanswer.VisibleText`), and a renderer
 without buttons shows the answer alone),
 the prompt's `mark.ask` on each `progress` heartbeat (the gateway draws the same kind on the ask
@@ -1260,7 +1271,7 @@ and only when the operator renders `A2A_CARD_STOP=true` (spec-chatops-gateway, S
 
 - **The text fallback is the answer.** It stands alone, because a consumer that is not a
   chat renderer (another agent, the eval's answer checks, an older gateway) reads only it; the
-  eval's `reply_chat` check reads the chat message the inject door records, for its layout alone. The chat
+  eval's `reply_chat` check reads the chat message the inject door records, for its layout and its words. The chat
   message lays out the same content and adds no fact the text lacks, except an answer's
   next step (`next`), an optional follow-up the text's own offer, if any, already makes. A
   chat message with no text fallback is invalid, except the terminal mark-only one above.

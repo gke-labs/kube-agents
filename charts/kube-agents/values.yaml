@@ -1051,7 +1051,7 @@ a2aBus:
   images:
     nats:
       repository: docker.io/library/nats
-      tag: "2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"
+      tag: "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
     natsBox:
       repository: docker.io/natsio/nats-box
       tag: "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
@@ -1061,6 +1061,28 @@ a2aBus:
     prometheusExporter:
       repository: docker.io/natsio/prometheus-nats-exporter
       tag: "0.20.3@sha256:4b8ddc1c86fec360b5cd3d5e1fbc6fb52bdafd5805bba3901cc52926538af255"
+  # The NATS server versions a bus upgrade steps through on its way to
+  # images.nats, passed to the operator as A2A_NATS_HOP_IMAGES: comma-separated
+  # version=image pairs, each image rendered like images.nats (under
+  # global.thirdPartyImageRegistry as <prefix>/<name>:<tag>, the digest dropped).
+  # name is the images.json entry, which is what `make mirror-images` names the
+  # copy. Same pins as images.json and templates/_helpers.tpl's
+  # kube-agents.a2aBusHopImageDefaults; hack/check-image-inventory.sh holds the
+  # three in step. An unset or empty list takes the template's pins. Nothing
+  # reads the variable yet (#8031).
+  hopImages:
+    - version: "2.11.17"
+      name: nats-hop-2-11-17
+      repository: docker.io/library/nats
+      tag: "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
+    - version: "2.12.15"
+      name: nats-hop-2-12-15
+      repository: docker.io/library/nats
+      tag: "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"
+    - version: "2.14.10"
+      name: nats-hop-2-14-10
+      repository: docker.io/library/nats
+      tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
 
 # The shell sandbox StatefulSet the operator renders beside every agent pod.
 # Same shape as fluentBit above and for the same reason: the chart never renders
@@ -1456,6 +1478,15 @@ platformAgent:
       # sessionIdleMinutes. A value above sessionIdleMinutes has no effect
       # beyond it.
       # dmSessionIdleMinutes: 5
+      # runClaims turns on the gateway's run claims and session turn
+      # credentials (spec.harness.tuning.runClaims; default off). The operator
+      # renders it only when the gateway and broker images are the ones it
+      # derives from its own image (OPERATOR_IMAGE, which must match the image
+      # the operator runs), or the PlatformAgent carries the
+      # kubeagents.x-k8s.io/run-claims-images-verified annotation naming them;
+      # the RunClaims condition says which. Set it after an upgrade has
+      # finished rolling out, and use pinned image tags.
+      # runClaims: true
       # sessionResources are the session pods' CPU and memory requests and
       # limits; only cpu and memory are read. Each key you set to a positive
       # value replaces its default (requests 150m / 320Mi, limits 2 / 2Gi) and
@@ -1844,7 +1875,7 @@ platformAgent:
     # images.json like every other third-party image.
     image:
       repository: docker.io/alpine/k8s
-      tag: "1.36.6"
+      tag: "1.36.7"
     # How long to wait for AgentProfile finalizers to clear before deleting
     # the PlatformAgent CR.
     agentProfileTimeout: 30s
@@ -2291,11 +2322,12 @@ platformAgent:
       # When empty and allowAllUsers is false, interactions are rejected.
       allowedUsers: []
       # Set to true to allow every sender in a conversation of the tenant to interact with the bot.
-      # Where the A2A gateway serves Teams and tenantId is set, a sender of another organization in a
-      # channel or a group chat is refused. A guest account of the install's tenant is served, and an
-      # Entra object ID listed in allowedUsers admits one outside person.
-      # On the hermes backend the check is on the conversation's tenant, not each sender's: there
-      # a member of another organization is admitted too.
+      # Where tenantId is set, on either backend, each sender's member record is read in a channel
+      # or a group chat, and a sender whose record names another tenant is refused.
+      # A sender whose record cannot be read, or names no tenant, gets no answer. In a channel or a
+      # group chat, with an older credential broker, every sender whose Entra object ID is not in
+      # allowedUsers gets no answer. A guest account of the install's tenant is served, and an Entra
+      # object ID listed in allowedUsers admits one outside person.
       allowAllUsers: false
       # Default conversation ID / channel for asynchronous alerts and reports.
       homeChannel: ""
@@ -2536,8 +2568,9 @@ profiles:
   # The fleet-audit profile (#5623, #5620): the parent of the install's
   # fleet-wide scheduled audits and of onboarding's first inventory
   # (`agents/fleet-audit/persona`). It reads no cluster itself: each cluster's
-  # checks run as a delegated `cluster` task. Off until the onboarding PR runs
-  # a schedule on it.
+  # checks run as a delegated `cluster` task, so the cluster profile must list
+  # `unattended` for a scheduled run's children. Off by default; while on, the
+  # operator runs the compliance-audit-canary built-in (a shadow run) on it.
   fleetAudit:
     enabled: false
     description: >-
@@ -2561,6 +2594,11 @@ profiles:
     # only says it can't and stops.
     allowedTiers:
       - unattended
+    # The profile's tasks delegate each cluster's checks to the cluster
+    # profile (spec.delegates, #6789): its worker offers them the delegate
+    # tool. A child is still held to the gateway's delegation checks (tier,
+    # scope, chain), whatever this says.
+    delegates: true
     lifecycle:
       activeDeadlineSeconds: 3600
       ttlSecondsAfterFinished: 600
