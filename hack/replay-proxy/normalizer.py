@@ -581,8 +581,11 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     # Cloud Monitoring alert policy and condition ids, created afresh by
     # bench/tf/prebuilt/monitoring-alert-policy on every run:
     # alertPolicies/<id>[/conditions/<id>]. The condition is matched after the
-    # policy, so its policy id may already be a placeholder.
+    # policy, so its policy id may already be a placeholder. An answer links the
+    # same policy in the Cloud Console (`…/monitoring/alerting/policies/<id>?project=…`),
+    # where a whole-token swap does not reach an id that follows `/`.
     ("ALERTPOLICY", re.compile(r"\balertPolicies/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
+    ("ALERTPOLICY", re.compile(r"/monitoring/alerting/policies/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
     ("ALERTCOND", re.compile(r"\balertPolicies/(?:" + ALERT_ID_DIGITS + r"|" + re.escape(OPEN) + r"[A-Za-z0-9_]+"
                              + re.escape(CLOSE) + r")/conditions/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
     (NAP_CLASS, NAP_POOL_RE, 1),
