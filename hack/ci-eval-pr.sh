@@ -6270,6 +6270,14 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   if [ -n "${dir}" ] && [ -f "${eval_run}" ]; then
     cp "${eval_run}" "${dir}/${EVAL_RUN_TAG_FILE}" 2>/dev/null || true
   fi
+  # The broker's own record of a forge rate-limit refusal in this
+  # repetition's window, beside its results (hack/ci-env.sh, #8277). Read
+  # now, while the window is in the broker's current log and outside the
+  # grading lock; one read that timed out skips the job's later ones.
+  if [ -n "${dir}" ]; then
+    CREDENTIAL_PROXY_RATE_LIMIT_SKIP_FILE="${STATE_DIR}/credential-proxy-unreachable" \
+      extract_rep_forge_rate_limits "${dir}" "${start}" "${end}" 2>&1 | _ts_lines >> "${log}" || true
+  fi
   # A gated judged score the judge failed to return is asked for once more
   # from the saved answer (kube_agents_bench/rejudge.py), before the .dir
   # state file below hands this record to the grading pass. Best effort: a

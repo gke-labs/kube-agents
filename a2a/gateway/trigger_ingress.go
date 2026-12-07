@@ -316,6 +316,17 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 			return lib.TriggerSubmitReply{TaskID: task}
 		}
 	}
+	// A schedule's run, new or pending, is held to the AgentSchedule it
+	// names (schedule_check.go): it exists, its origin is the submission's,
+	// it says everything the operator builds the submission from (profile,
+	// script, prompt, skills, parameters, delivery, deadline, turn cap and
+	// a user schedule's creator), and a slot isn't the suspended schedule's. A run already published is
+	// answered above, so a schedule deleted since still gets its task back.
+	if !event && g.cfg.ScheduleCheck {
+		if reason, detail := scheduleCheck(g.schedules, s, time.Now()); reason != "" {
+			return g.triggerRefused(s.Trigger.Name, reason, detail)
+		}
+	}
 	// The tier the run goes at: unattended for a built-in schedule or an
 	// event, and for a user schedule (#5624) its creator's, resolved now by
 	// the lookup that person's own turn takes (tierFor), never unattended.
@@ -356,7 +367,15 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	// install's namespace scope, or a target the scope file admits; the
 	// parameters the persona declares; a pin's tiers on its cluster. A
 	// target that routes the task to another profile isn't this schedule's.
-	route, err := g.profileRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop)
+	// A scriptsOnly profile takes a run that names a script alone. A pending
+	// run is published with the trigger its grant was minted with
+	// (publishTriggerRun), not the retry's, so its script is the one held to
+	// the card.
+	script := s.Trigger.Script
+	if run := rec.triggerRun(s.IdempotencyKey); run != nil && run.Trigger != nil {
+		script = run.Trigger.Script
+	}
+	route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script)
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, err.Error())
 	}
@@ -540,7 +559,7 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 		ID: taskID, Addressee: route.Profile, CorrelationID: run.CorrelationID, Capability: run.Capability,
 		Requester: &requester, Attribution: authority.Attribution(), StartedAt: now.UTC(),
 		RootTaskID: taskID, Tier: string(tier), Request: capAsk(s.Prompt), ScheduledRun: run.ScheduledRun,
-		Delivery: &delivery,
+		Delivery: &delivery, TriggerStream: s.Trigger.Stream, TriggerOrigin: s.Trigger.Origin,
 		// Its scope, recorded as a profile task's is: the scope its
 		// children are held to when it fans out (#6744).
 		Scope: string(route.Scope),

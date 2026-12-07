@@ -128,6 +128,8 @@ type a2aAgentCard struct {
 	YieldToPinned bool `json:"yieldToPinned,omitempty"`
 	// Delegates is lib.AgentCard.Delegates, from spec.delegates.
 	Delegates bool `json:"delegates,omitempty"`
+	// ScriptsOnly is lib.AgentCard.ScriptsOnly, from spec.scriptsOnly.
+	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
 	// Scripts is lib.AgentCard.Scripts: the names of spec.scripts, in its
 	// order, and nothing else of an entry (no path, no timeout).
 	Scripts []string `json:"scripts,omitempty"`
@@ -154,7 +156,7 @@ func agentCardSubject(profile string) string {
 // desiredAgentCard is the card the profile's spec renders.
 func desiredAgentCard(p *agentv1alpha1.AgentProfile) a2aAgentCard {
 	card := a2aAgentCard{Name: p.Name, Description: p.Spec.Description, Tiers: liveTiersOf(p), YieldToPinned: p.Spec.YieldToPinned,
-		Delegates: p.Spec.Delegates}
+		Delegates: p.Spec.Delegates, ScriptsOnly: p.Spec.ScriptsOnly}
 	if ref := p.Spec.ClusterRef; ref != nil {
 		card.ClusterRef = &a2aCardClusterRef{ProjectID: ref.ProjectID, Location: ref.Location, Cluster: ref.Cluster}
 	}

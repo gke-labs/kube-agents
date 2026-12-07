@@ -12491,6 +12491,23 @@ class GracefulDrainTest(unittest.TestCase):
                 handler._leave_in_flight()  # what handle_one_request does once answered
                 self.assertEqual(0, in_flight.wait_idle(time.monotonic()))
 
+    def test_a_k8s_request_with_a_raw_semicolon_leaves_the_count_and_is_then_refused(self):
+        # A request that leaves the count as a long poll and has a raw `;` is
+        # refused before it reaches a cluster.
+        in_flight = CredentialProxyHandler.in_flight
+        k8s = credential_proxy.watcher_policy.WATCHER_K8S_PREFIX
+        handler, captured = self._handler(k8s + "kagents-dev/us-central1/prod/api/v1/events?watch=1&limit=5;x=y")
+        handler.command, handler.headers, handler.principal = "GET", {}, None
+        handler._watcher_cluster_endpoint = mock.Mock(return_value=None)
+        in_flight.enter()
+        handler._counted_in_flight = True
+        self.assertFalse(handler._refused_while_draining("GET"))
+        self.assertEqual(0, in_flight.wait_idle(time.monotonic()))
+        handler._handle_watcher_k8s()
+        handler._watcher_cluster_endpoint.assert_not_called()
+        self.assertEqual(HTTPStatus.BAD_REQUEST, captured["status"])
+        self.assertEqual(credential_proxy.API_RELAY_BAD_QUERY, captured["payload"]["code"])
+
     def test_a_request_is_in_flight_from_its_request_line_until_it_is_answered(self):
         # Counted once the request line has arrived (parse_request), not from
         # handle_one_request's entry, where a kept-open connection waits for
@@ -20614,7 +20631,7 @@ class ScopedServiceAccountOverTheSocketTest(unittest.TestCase):
     #
     # `gcloudAttribution` cannot name a cluster, a scope, a context or an
     # account: it is held to one fixed grammar, `agent-skills/<ver> (skill:<name>)`,
-    # with any malformed value answered 400, and it sets only
+    # with any malformed value logged and dropped, and it sets only
     # `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` in the `gcloud` child's environment.
     EXEC_BODY_KEYS = {
         "argv",
@@ -21378,8 +21395,14 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
 
     CALLER = "system:serviceaccount:kubeagents-system:kubeagents-platform-agent-shell"
     ALLOWED = "/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries"
+    # The audit records' broker_pod is the host name, so a fixed one keeps the
+    # "project not in the record" checks off whatever host runs them (#8298).
+    BROKER_POD = "broker-test-0"
 
     def setUp(self):
+        broker_pod = mock.patch.object(credential_proxy, "_broker_pod", return_value=self.BROKER_POD)
+        broker_pod.start()
+        self.addCleanup(broker_pod.stop)
         owner = self
         self.upstream_requests = []
         self.upstream_bodies = []
@@ -22270,7 +22293,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
             "subcommand": "monitoring",
             "broker_tier": credential_proxy.BROKER_TIER_STATEFUL,
             "class": credential_proxy.CLASS_INTERACTIVE,
-            "broker_pod": credential_proxy._broker_pod(),
+            "broker_pod": self.BROKER_POD,
         }
         self.assertEqual({**shared, "status": "started"}, started)
         self.assertEqual(200, completed.pop("upstream_status"))
@@ -25880,12 +25903,15 @@ class SessionToolBudgetRouteTest(unittest.TestCase):
                 self.assertEqual([argv], self.executor.calls)
                 self.assertEqual([expected], self.executor.attributions)
 
-    def test_a_malformed_gcloud_attribution_is_a_400(self):
+    def test_a_malformed_gcloud_attribution_is_logged_and_dropped(self):
         self._budget(max_calls=0, max_identical_failures=5)
+        secret_like = "ghp_" + "a" * 36
         for bad in (
             "custom/1.0",
             "agent-skills/1.0 (skill:UPPER)",
             "agent-skills/1.0 (skill:foo)\n",
+            "agent-skills/1.0 (skill:foo)\nforged=1\ud800",
+            secret_like,
             "agent-skills/1.0 (skill:foo) extra",
             "agent-skills/" + "1" * 9 + " (skill:foo)",
             "agent-skills/1." + "0" * 9 + " (skill:foo)",
@@ -25894,12 +25920,35 @@ class SessionToolBudgetRouteTest(unittest.TestCase):
             ["agent-skills/1.0 (skill:foo)"],
         ):
             with self.subTest(gcloud_attribution=bad):
-                status, body = self._post(self.LIST, gcloudAttribution=bad)
-                self.assertEqual(400, status)
-                self.assertIn("gcloudAttribution", body["error"])
-        self.assertEqual([], self.executor.calls)
-        status, _ = self._post(self.LIST, gcloudAttribution="")
-        self.assertEqual(200, status)
+                del self.executor.calls[:]
+                del self.executor.attributions[:]
+                with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+                    status, _ = self._post(self.LIST, gcloudAttribution=bad)
+                self.assertEqual(200, status)
+                self.assertEqual([self.LIST], self.executor.calls)
+                self.assertEqual([None], self.executor.attributions)
+                matching = [msg for msg in logs.output if "gcloudAttribution" in msg]
+                self.assertEqual(1, len(matching), logs.output)
+                self.assertIn(f"type={type(bad).__name__}", matching[0])
+                if isinstance(bad, str):
+                    self.assertIn(f"length={len(bad)}", matching[0])
+                # Unvalidated caller text (secrets, forged lines, surrogates) is never echoed.
+                for forbidden in ("\n", "\r", "\\n", "\\ud800", "forged=1", secret_like, "UPPER", "skill:foo"):
+                    self.assertNotIn(forbidden, matching[0])
+                matching[0].encode("utf-8")
+        for label, fields in (
+            ("omitted", {}),
+            ("null", {"gcloudAttribution": None}),
+            ("empty", {"gcloudAttribution": ""}),
+        ):
+            with self.subTest(gcloud_attribution=label):
+                del self.executor.calls[:]
+                del self.executor.attributions[:]
+                with self.assertNoLogs(credential_proxy.LOGGER, level="WARNING"):
+                    status, _ = self._post(self.LIST, **fields)
+                self.assertEqual(200, status)
+                self.assertEqual([self.LIST], self.executor.calls)
+                self.assertEqual([None], self.executor.attributions)
         self.assertEqual("gcloudAttribution", credential_proxy_client.GCLOUD_ATTRIBUTION_FIELD)
 
     def test_go_and_python_active_skill_contracts_match(self):
