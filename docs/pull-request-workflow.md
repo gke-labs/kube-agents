@@ -287,7 +287,9 @@ digest, and leaves a pin that is current.
 [`image-pin-report.yml`](../.github/workflows/image-pin-report.yml) runs each Monday and lists in
 its job summary the age of each pin, a newer patch release or release line where the registry has
 one, and a tag that has a new digest. Above the table, one line names the pins that are due: older
-than the cadence, with something newer upstream. The report changes no pin and opens no pull
+than the cadence, with something newer upstream. A NATS hop entry (override `A2A_NATS_HOP_IMAGES`)
+holds its release line, since it pins a version the bus upgrade steps through, so the report reads
+only its patch releases and digest. The report changes no pin and opens no pull
 request. It does not read the release date of a tag, so it also shows a release that is only some
 days old.
 
