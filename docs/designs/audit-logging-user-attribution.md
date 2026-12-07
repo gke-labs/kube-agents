@@ -77,7 +77,7 @@ identity and correlation fields at each boundary.
 | **Agent traces**            | `hermes.sender.id=<email>`, `user.id=<platform>:<user>`, and `session.id=<Hermes session>` span attrs | Implemented       |
 | **Kubernetes actions**      | API audit record naming the agent ServiceAccount                                                      | Implemented       |
 | **LLM calls**               | OpenAI `user` and `metadata.requested_by`                                                             | Runtime follow-up |
-| **Created cluster objects** | `kubeagents.x-k8s.io/requested-by` and optional `request-id` annotations                              | Runtime follow-up |
+| **Created cluster objects** | `attribution.kubeagents.x-k8s.io/requested-by` and optional `request-id` annotations                  | Runtime follow-up |
 
 The operator also adds process-level resource identity:
 
@@ -93,6 +93,52 @@ Object identity must use an annotation rather than a label. The current requeste
 an email address, and `@` is not valid in a Kubernetes label value. An annotation accepts the
 identity without lossy encoding and makes clear that this is correlation metadata, not a selector
 or authorization input.
+
+### Object attribution keys
+
+One scheme covers two questions about a Kubernetes object that an agent pull request or the agent
+runtime writes: did kube-agents write or change it, and which person asked for that. The table holds
+the keys of the scheme, and each annotation key in it uses the prefix
+`attribution.kubeagents.x-k8s.io/`. In the table, the submit step is
+`submit_suggestion.py submit`, the deterministic code that records and publishes the change of an
+agent pull request.
+
+| Key                                            | Carrier    | Value                      | Set on                                                                                                                                 | Set by              | State             |
+| ---------------------------------------------- | ---------- | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------- | ----------------- |
+| `app.kubernetes.io/created-by`                 | label      | `kube-agents`              | A new object in an agent pull request whose manifest has no `app.kubernetes.io/created-by` label                                       | The submit step     | Planned           |
+| `attribution.kubeagents.x-k8s.io/assisted-by`  | annotation | `kube-agents`              | An existing object that an agent pull request edits, and a new object that already names another creator or that cannot take the label | The submit step     | Planned           |
+| `attribution.kubeagents.x-k8s.io/requested-by` | annotation | The requester identity     | Objects created through trusted runtime paths                                                                                          | The trusted runtime | Runtime follow-up |
+| `attribution.kubeagents.x-k8s.io/request-id`   | annotation | The OpenTelemetry trace ID | Objects created through trusted runtime paths, when a trace exists                                                                     | The trusted runtime | Runtime follow-up |
+
+The two `kube-agents` keys record a fact about the change, not about a person, so the submit step
+will write them and the model does not. The step will write them only in top-level `metadata`. It
+never writes them in `spec.selector`, in a pod template, or in a `volumeClaimTemplates` entry,
+because a change there either fails against an immutable field or starts a rollout. It keeps an
+`app.kubernetes.io/created-by` label that another tool already set, and adds the annotation instead.
+Config Connector copies an object's `metadata.labels` to the Google Cloud resource it manages. A
+Cloud label key cannot hold `.` or `/`, and some Config Connector controllers send the key without
+removing it, so the Cloud API rejects the change
+([k8s-config-connector issue 15439](https://github.com/GoogleCloudPlatform/k8s-config-connector/issues/15439)).
+A Config Connector object (`*.cnrm.cloud.google.com`) therefore gets only the annotation. An
+install-wide setting will turn both keys off.
+
+The prefix is outside the protected metadata prefixes of the pull-request risk classifier
+(`kube-agents/` and `kubeagents.`). An edit to a protected key is a high-risk finding. The
+classifier's low-risk allowlist matches keys only today; the plan adds one entry that matches the
+`assisted-by` key and the value `kube-agents` together, in top-level `metadata` only, so an
+attributed edit keeps the risk level of the edit itself. The plan also adds `requested-by` and
+`request-id` to the classifier's protected exact keys, so a pull request that writes either of them
+stays a high-risk finding, as it was under the old `kubeagents.x-k8s.io/` prefix.
+
+`requested-by` and `request-id` stay reserved until the trusted runtime sets them. They identify a
+person, so the [trust model](#4-trust-and-security-model) applies: the model never writes them, and
+the submit step does not write them either, because nothing it receives authenticates the requester.
+
+The `kubeagents.x-k8s.io/created-by-backend` and `created-by-subject` annotations on a user
+AgentSchedule are a separate mechanism. They record who created the schedule through the schedule
+tool, in a pseudonymous form, and an admission policy lets only the operator write them. They
+stay under the protected prefix because that admission policy, not this scheme, is what makes them
+trustworthy.
 
 ### Correlation
 
@@ -135,6 +181,7 @@ concrete queries.
 | **Agent telemetry export**       | Set OTLP endpoint, protocol, service name, namespace, and agent resource attributes               | This change       |
 | **Server-side action ledger**    | Document GKE behavior and provide a reference audit policy for self-managed clusters              | This change       |
 | **LLM requester fields**         | Set `user` and `metadata.requested_by` deterministically on LiteLLM requests                      | Runtime follow-up |
+| **Agent attribution keys**       | Stamp `created-by` or `assisted-by` on objects in agent pull requests, at the submit step         | Planned           |
 | **Cluster object annotations**   | Stamp `requested-by` and `request-id` on objects created through trusted runtime paths            | Runtime follow-up |
 | **End-to-end correlation tests** | Verify a chat request, trace, LLM record, and Kubernetes mutation can be joined in a test cluster | Follow-up         |
 
