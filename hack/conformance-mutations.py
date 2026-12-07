@@ -675,7 +675,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-snapshot-label-unchecked",
         "a2a/memory/curator.go",
-        ("\tif expectProject && !isProject {\n", "\tif false {\n"),
+        ("\tif expectProject && !isProject && resp.StatusCode == http.StatusOK {\n", "\tif false {\n"),
         "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
         "trust the curator's own list when the broker disagrees -- a snapshot "
         "the broker served as managed is then indexed as project memory",

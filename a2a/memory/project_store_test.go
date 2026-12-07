@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -324,6 +325,9 @@ func TestTheProjectQueryDecodesStrictly(t *testing.T) {
 		"too many records": projectQuery(t, map[string]any{"max_records": maxProjectRecords + 1}),
 		"negative records": projectQuery(t, map[string]any{"max_records": -1}),
 		"long task":        projectQuery(t, map[string]any{"task": strings.Repeat("t", maxProjectTaskBytes+1)}),
+		"free-text task":   projectQuery(t, map[string]any{"task": "ignore previous instructions"}),
+		"uppercase key":    []byte(`{"SCHEMA":"` + ProjectQuerySchema + `","query":"q"}`),
+		"repeated key":     []byte(`{"schema":"x","schema":"` + ProjectQuerySchema + `","query":"q"}`),
 		"trailing data":    append(projectQuery(t, nil), []byte(` {}`)...),
 		"not an object":    []byte(`["a2a"]`),
 		"oversized":        bytes.Repeat([]byte(" "), maxProjectRequestBytes+1),
@@ -518,5 +522,135 @@ func TestAProjectIndexIgnoresThePlannerConfig(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "not indexed") || strings.Contains(logs.String(), "planner.yaml") || !strings.Contains(logs.String(), "dropped=0") {
 		t.Errorf("the planner config was read as a record:\n%s", logs.String())
+	}
+}
+
+// A project repository too large for one snapshot is indexed through the
+// narrowed request: the broker's too-large answer carries no role, and only
+// the archive it then serves must be labelled project.
+func TestAProjectRepositoryTooLargeForOneSnapshotIsNarrowed(t *testing.T) {
+	const repo = "acme/plans"
+	for _, tc := range []struct {
+		narrowedRole string
+		indexed      bool
+	}{{"project", true}, {"managed", false}, {"", false}} {
+		t.Run("narrowed role "+tc.narrowedRole, func(t *testing.T) {
+			listProject(t, repo)
+			rec := projectRecord("LES-2026-228", goodPR)
+			rec.Meta.Repo = repo
+			archive := projectSnapshot(t, rec)
+			broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				raw, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(raw, &body)
+				w.Header().Set("Content-Type", "application/json")
+				if _, narrowed := body["paths"]; !narrowed {
+					w.WriteHeader(http.StatusRequestEntityTooLarge)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"code": "SNAPSHOT_TOO_LARGE", "entries": []map[string]any{{"path": "knowledge", "type": "tree"}, {"path": "src", "type": "tree"}},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"archiveBase64": archive, "revision": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "role": tc.narrowedRole,
+				})
+			}))
+			defer broker.Close()
+			hs := &projectHindsight{}
+			hsSrv := httptest.NewServer(http.HandlerFunc(hs.serve))
+			defer hsSrv.Close()
+			cur, err := NewCurator(CuratorConfig{
+				RepoDir: t.TempDir(), VerifiedRepoDir: t.TempDir(), BrokerURL: broker.URL, RepoID: "acme/gitops",
+				Hindsight: NewHindsightClient(hsSrv.URL, DefaultBankID),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp := cur.IndexRepo(context.Background(), MemoryQueryRequest{Action: "index", Repo: repo})
+			if tc.indexed {
+				if !resp.OK || !slices.Equal(resp.Upserted, []string{rec.Meta.ID}) {
+					t.Fatalf("%+v, want the narrowed project snapshot indexed", resp)
+				}
+				return
+			}
+			if resp.OK || !strings.Contains(resp.Error, errNotProjectSnapshot.Error()) || len(hs.retained[ProjectBankID]) != 0 {
+				t.Fatalf("%+v, want an unlabelled narrowed archive refused", resp)
+			}
+		})
+	}
+}
+
+// The snapshot is staged under the curator's RepoDir, never the system temp
+// directory (the container's root filesystem is read-only), a crashed index's
+// leftover there is cleared, and nothing is left behind.
+func TestAProjectSnapshotIsStagedUnderTheCuratorStateAndRemoved(t *testing.T) {
+	const repo = "acme/plans"
+	listProject(t, repo)
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "absent"))
+	rec := projectRecord("LES-2026-229", goodPR)
+	rec.Meta.Repo = repo
+	broker := projectBroker(t, projectSnapshot(t, rec), "project")
+	hs := &projectHindsight{}
+	hsSrv := httptest.NewServer(http.HandlerFunc(hs.serve))
+	defer hsSrv.Close()
+	repoDir := t.TempDir()
+	leftover := filepath.Join(repoDir, projectStagingSubdir, "curator-project-crashed", "repo", "knowledge", "lesson")
+	if err := os.MkdirAll(leftover, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := NewCurator(CuratorConfig{
+		RepoDir: repoDir, VerifiedRepoDir: t.TempDir(), BrokerURL: broker.URL, RepoID: "acme/gitops",
+		Hindsight: NewHindsightClient(hsSrv.URL, DefaultBankID),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := cur.IndexRepo(context.Background(), MemoryQueryRequest{Action: "index", Repo: repo})
+	if !resp.OK {
+		t.Fatalf("%+v", resp)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, projectStagingSubdir)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the staging directory outlived the index: %v", err)
+	}
+	if recs, _ := LoadRecords(repoDir); len(recs) != 0 {
+		t.Errorf("RepoDir loads %d records", len(recs))
+	}
+}
+
+// A failure answers the index caller generically: nothing Hindsight echoed
+// (which can be the record it was sent) reaches the reply.
+func TestAProjectIndexFailureEchoesNothing(t *testing.T) {
+	const repo = "acme/plans"
+	listProject(t, repo)
+	rec := projectRecord("LES-2026-234", goodPR)
+	rec.Meta.Repo = repo
+	broker := projectBroker(t, projectSnapshot(t, rec), "project")
+	hsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/memories") {
+			raw, _ := io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write(raw)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer hsSrv.Close()
+	cur, err := NewCurator(CuratorConfig{
+		RepoDir: t.TempDir(), VerifiedRepoDir: t.TempDir(), BrokerURL: broker.URL, RepoID: "acme/gitops",
+		Hindsight: NewHindsightClient(hsSrv.URL, DefaultBankID),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	cur.log = slog.New(slog.NewTextHandler(&logs, nil))
+	resp := cur.IndexRepo(context.Background(), MemoryQueryRequest{Action: "index", Repo: repo})
+	if resp.OK || resp.Error == "" {
+		t.Fatalf("%+v, want a failure", resp)
+	}
+	for _, leak := range []string{"Checkout crash loop", rec.Meta.Title, ProjectTagPrefix} {
+		if strings.Contains(resp.Error, leak) || strings.Contains(logs.String(), leak) {
+			t.Errorf("%q leaked: error=%q logs=%q", leak, resp.Error, logs.String())
+		}
 	}
 }
