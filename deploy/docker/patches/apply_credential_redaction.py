@@ -83,6 +83,22 @@ except Exception:  # noqa: BLE001 - a failed registration must not break import
 # must stop the process at import, as it stops the gateway, rather than let
 # it run with the rules silently off. Nothing changes while no rule file is
 # projected or named. See agent/credential_redaction.py.
+# kube-agents patch: a token a tool wrapped past a line break goes whole
+# (#8484), ahead of the masking above, which would rewrite its head and keep
+# its rest. Rebound before the operator's rules wrap it, so they compose over
+# this, and whether or not a rule file is projected. A shared redactor module
+# that can't be loaded is logged by name and leaves the masking above as it
+# was. See agent/credential_redaction.py.
+try:
+    from agent.credential_redaction import (
+        install_wrapped_token_pass as _kube_agents_install_wrapped_token_pass,
+    )
+except Exception:  # noqa: BLE001 - the module ships in the image; a missing one is logged
+    logger.warning("kube-agents: wrapped-token redaction unavailable", exc_info=True)
+    _kube_agents_install_wrapped_token_pass = None
+if _kube_agents_install_wrapped_token_pass is not None:
+    redact_sensitive_text = _kube_agents_install_wrapped_token_pass(redact_sensitive_text, _redact_enabled)
+
 try:
     from agent.credential_redaction import (
         install_operator_rules as _kube_agents_install_operator_rules,
@@ -94,6 +110,7 @@ if _kube_agents_install_operator_rules is not None:
     redact_sensitive_text = _kube_agents_install_operator_rules(redact_sensitive_text)
 '''
 RULES_MARKER = "_kube_agents_install_operator_rules"
+WRAPPED_TOKENS_MARKER = "_kube_agents_install_wrapped_token_pass"
 
 DISPLAY_ANCHOR = (
     '    if tool_name == "browser_type" and isinstance(args.get("text"), str):\n'
@@ -189,7 +206,7 @@ def _prologue(site, lines) -> str:
 
 def _apply_redact(root: Path) -> None:
     patch = patchlib.Patch(root, REDACT_RELATIVE, prefix=PREFIX)
-    patch.refuse_if_patched(REDACT_MARKER, RULES_MARKER)
+    patch.refuse_if_patched(REDACT_MARKER, RULES_MARKER, WRAPPED_TOKENS_MARKER)
     patch.find_def(REGISTRY_FUNCTION, label="pattern registry")
     patch.append(REDACT_TRAILER)
     patch.commit("kube-agents pattern registration trailer")

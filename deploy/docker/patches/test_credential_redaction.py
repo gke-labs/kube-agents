@@ -416,6 +416,116 @@ class OperatorRulesTest(unittest.TestCase):
         self.assertIn("other-name", out)
 
 
+FIXTURE = REPO_ROOT / "tests" / "conformance" / "fixtures" / "credential-shapes.json"
+# Upstream's prefix masking as it reads a wrapped token: the head on its own
+# line, rewritten to 6 head and 4 tail characters, and the rest on the next
+# line untouched (#8484).
+UPSTREAM_HEAD_RE = re.compile(r"(?:xoxb-|AIza|ya29\.|github_pat_|eyJ|sk-(?:ant|proj)-)[A-Za-z0-9_.\-]+")
+
+
+def head_masking_redact(text: str, *, force: bool = False, enabled: bool = True, **_kwargs) -> str:
+    """A stand-in for upstream that masks a token's head the way it does, when forced or enabled."""
+    if not (force or enabled):
+        return text
+    return UPSTREAM_HEAD_RE.sub(lambda m: m.group(0)[:6] + "..." + m.group(0)[-4:], text)
+
+
+def wrapped_fixture_cases() -> list:
+    cases = json.loads(FIXTURE.read_text())["cases"]
+    return [
+        case for case in cases
+        if "wrapped" in case["id"] and case["expect"] == "redact" and "tool-output" in case["scope"]
+    ]
+
+
+class WrappedTokenPassTest(unittest.TestCase):
+    """#8484: the shared wrapped-token pass runs before upstream, whenever upstream masks."""
+
+    def setUp(self):
+        cr.reset_operator_rules()
+        self.addCleanup(cr.reset_operator_rules)
+        patcher = mock.patch.dict(os.environ, {cr.REDACTOR_MODULE_ENV: str(GATEWAY_REDACTOR)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def install(self, enabled: bool = True):
+        return cr.install_wrapped_token_pass(head_masking_redact, lambda: enabled)
+
+    def assert_no_fragment(self, secret: str, out: str) -> None:
+        for start in range(len(secret) - 7):
+            self.assertNotIn(secret[start:start + 8], out)
+
+    def test_the_premise_upstream_alone_keeps_the_wrapped_rest(self):
+        for case in wrapped_fixture_cases():
+            with self.subTest(case=case["id"]):
+                rest = case["text"].split("\n")[2]
+                self.assertIn(rest, head_masking_redact(case["text"]))
+
+    def test_every_wrapped_fixture_case_goes_whole(self):
+        cases = wrapped_fixture_cases()
+        self.assertGreaterEqual(len(cases), 2)
+        redact = self.install()
+        for case in cases:
+            with self.subTest(case=case["id"]):
+                self.assert_no_fragment(case["secret"], redact(case["text"]))
+
+    def test_the_pass_runs_before_upstream_rewrites_the_head(self):
+        # Run after upstream, the pass meets `xoxb-S...PED-` and can't read it
+        # as a token's head, so the rest stays.
+        wrapped = cr._redactor_module().AuditRedactor._redact_wrapped_tokens
+        case = wrapped_fixture_cases()[0]
+        self.assertIn(case["text"].split("\n")[2], wrapped(head_masking_redact(case["text"])))
+        self.assertNotIn(case["text"].split("\n")[2], self.install()(case["text"]))
+
+    def test_the_opt_out_holds_unless_the_call_is_forced(self):
+        text = wrapped_fixture_cases()[0]["text"]
+        rest = text.split("\n")[2]
+
+        def opted_out(value, *, force=False, **kwargs):
+            return head_masking_redact(value, force=force, enabled=False, **kwargs)
+
+        redact = cr.install_wrapped_token_pass(opted_out, lambda: False)
+        self.assertEqual(text, redact(text))
+        self.assertNotIn(rest, redact(text, force=True))
+
+    def test_text_without_a_wrapped_token_is_upstreams_alone(self):
+        redact = self.install()
+        for text in ("kubectl get pods -A", f"token {TOKEN}", "xoxb-\nprefix\n", "no newline xoxb-SYNTHETIC-"):
+            with self.subTest(text=text):
+                self.assertEqual(head_masking_redact(text), redact(text))
+
+    def test_it_runs_without_an_operator_rule_file(self):
+        env = {k: v for k, v in os.environ.items() if k != cr.RULE_FILE_ENV}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(cr, "DEFAULT_RULE_FILE", "/nonexistent"):
+            self.assertFalse(cr.disk_redaction_enabled())
+            case = wrapped_fixture_cases()[0]
+            self.assert_no_fragment(case["secret"], self.install()(case["text"]))
+
+    def test_a_missing_shared_module_is_named_and_upstream_still_runs(self):
+        cr.reset_operator_rules()
+        with mock.patch.dict(os.environ, {cr.REDACTOR_MODULE_ENV: "/nonexistent/redactor.py"}):
+            with self.assertLogs(cr.__name__, "WARNING") as logs:
+                redact = cr.install_wrapped_token_pass(head_masking_redact, lambda: True)
+        self.assertIs(redact, head_masking_redact)
+        self.assertIn("/nonexistent/redactor.py", "\n".join(logs.output))
+        self.assertIn(cr.DEFAULT_REDACTOR_MODULE, "\n".join(logs.output))
+        self.assertEqual(f"x {TOKEN[:6]}...{TOKEN[-4:]}", redact(f"x {TOKEN}"))
+
+    def test_a_second_install_is_a_no_op(self):
+        once = self.install()
+        self.assertIs(once, cr.install_wrapped_token_pass(once, lambda: True))
+
+    def test_the_operator_rules_compose_over_it(self):
+        rule_file = Path(tempfile.mkdtemp()) / "redaction.yaml"
+        rule_file.write_text(RULES_YAML)
+        with mock.patch.dict(os.environ, {cr.RULE_FILE_ENV: str(rule_file)}):
+            redact = cr.install_operator_rules(self.install())
+            case = wrapped_fixture_cases()[0]
+            out = redact("prod-eu-1 " + case["text"])
+        self.assertIn("[REDACTED_CLUSTER_NAME]", out)
+        self.assert_no_fragment(case["secret"], out)
+
+
 class StoreRedactionTest(unittest.TestCase):
     """What the session store and the kanban board receive when the switch is on."""
 
@@ -852,6 +962,30 @@ class ApplierTest(unittest.TestCase):
             for node in ast.walk(tree)
             if isinstance(node, ast.Try)
             and "_kube_agents_install_operator_rules(" in ast.unparse(node)
+        ]
+        self.assertEqual(guarded, [])
+
+    def test_the_wrapped_token_trailer_wraps_the_redactor_before_the_operator_rules(self):
+        root = self.write_tree()
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            apply_credential_redaction.apply(root)
+        patched = self.read(root, apply_credential_redaction.REDACT_RELATIVE)
+        install = (
+            "redact_sensitive_text = _kube_agents_install_wrapped_token_pass(redact_sensitive_text, _redact_enabled)"
+        )
+        self.assertEqual(patched.count(install), 1)
+        # Before the rules wrap it, so they compose over the pass; and not
+        # inside any try block, nor behind the rule-file switch.
+        self.assertLess(
+            patched.index(install),
+            patched.index("redact_sensitive_text = _kube_agents_install_operator_rules(redact_sensitive_text)"),
+        )
+        tree = ast.parse(patched)
+        guarded = [
+            node for node in ast.walk(tree)
+            if isinstance(node, (ast.Try, ast.If))
+            and "_kube_agents_install_wrapped_token_pass(redact_sensitive_text" in ast.unparse(node)
+            and "is not None" not in ast.unparse(getattr(node, "test", ast.Constant(None)))
         ]
         self.assertEqual(guarded, [])
 

@@ -10,6 +10,8 @@ this proves the behaviour the issue asked for, against the patched tree:
   ``get_cute_tool_message`` renders for a ``terminal`` call;
 * every shape the issue named as the floor masks too, rather than being
   assumed to (they are upstream's, but the gate is what says so);
+* a token a tool wrapped past a line break goes whole, head and rest, where
+  upstream alone keeps the rest (#8484);
 * a real child process with ``HERMES_KANBAN_TASK`` set and stdout on a file
   -- the dispatcher's arrangement -- leaves no token in that file, whichever
   of the worker's print paths carried it, including prompt_toolkit's;
@@ -66,6 +68,13 @@ FLOOR_SHAPES = {
     "Slack bot token (xoxb-)": "xoxb-1234567890-" + "abcdefghij" * 2,
 }
 
+#: A synthetic token wrapped past a line break, as a tool wraps a long line
+#: (the shared fixture's value), and the same rest after other heads.
+WRAPPED_REST = "00-NOT-A-TOKEN"
+WRAPPED_SAMPLES = {
+    "Slack token": f"slack-bot-token = xoxb-SYNTHETIC-WRAPPED-\n{WRAPPED_REST}\nchannel = #alerts\n",
+    "after a glued prefix": f"slack-bot-token = AIza-xoxb-SYNTHETIC-\n{WRAPPED_REST}\nchannel = #alerts\n",
+}
 #: The worker's own command line, and the transcript line it produces.
 CURL_COMMAND = f"curl -sS -H 'Authorization: Bearer {TOKEN}' https://example.invalid/v1/x"
 WORKER_TASK_ID = "t_verify"
@@ -223,6 +232,21 @@ check("the upstream browser_type branch still masks", not leaked(typed["text"]))
 for label, sample in FLOOR_SHAPES.items():
     out = R.redact_sensitive_text(sample)
     check(f"floor shape masks: {label}", out != sample, out)
+
+# A token wrapped past a line break goes whole (#8484): upstream alone masks
+# the head and keeps the rest. The value is the shared fixture's
+# (tests/conformance/fixtures/credential-shapes.json), synthetic.
+check(
+    "the wrapped-token pass is installed on redact_sensitive_text",
+    getattr(R.redact_sensitive_text, C.WRAPPED_TOKENS_INSTALLED_MARKER, False),
+)
+for label, text in WRAPPED_SAMPLES.items():
+    out = R.redact_sensitive_text(text)
+    check(f"a wrapped token goes whole: {label}", WRAPPED_REST not in out, out[:DETAIL_CHARS])
+check(
+    "a wrapped token goes whole in terminal output",
+    WRAPPED_REST not in R.redact_terminal_output(WRAPPED_SAMPLES["Slack token"], "kubectl get configmap -o yaml"),
+)
 
 # --- 3. A real worker-shaped child -------------------------------------------
 print("worker transcript:")

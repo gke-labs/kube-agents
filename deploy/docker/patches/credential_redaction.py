@@ -71,6 +71,7 @@ from __future__ import annotations
 import functools
 import importlib.util
 import json
+import logging
 import os
 import sys
 import threading
@@ -516,6 +517,52 @@ def apply_operator_rules(text: str) -> str:
         return text
     redacted, _counts = _redactor_module().AuditRedactor.apply_rules(text, rules)
     return redacted
+
+
+#: Marks the redactor ``install_wrapped_token_pass`` composed, so a second
+#: install is a no-op.
+WRAPPED_TOKENS_INSTALLED_MARKER = "_kube_agents_wrapped_tokens_installed"
+
+
+def install_wrapped_token_pass(upstream: Callable[..., str], enabled: Callable[[], bool]) -> Callable[..., str]:
+    """Return ``upstream`` with the shared module's wrapped-token pass run first (#8484).
+
+    Upstream's redactor masks a token's head and keeps the rest of a token a
+    tool wrapped past a line break (``xoxb-S...PED-`` then the rest in the
+    clear). ``AuditRedactor._redact_wrapped_tokens`` takes such a value whole,
+    under the rule the gateway and the credential broker follow (#8296). It has
+    to run before upstream: once upstream has rewritten the head, the pass
+    can't find it. It runs exactly when upstream masks, ``force=True`` or the
+    profile's ``security.redact_secrets`` on (``enabled``, upstream's own
+    switch), so the opt-out means what it meant.
+
+    Called by the trailer on ``agent/redact.py`` before ``install_operator_rules``,
+    and unconditionally: the wrapped rest of a token is redacted like its head,
+    whether or not an operator rule file is projected. When the shared module
+    can't be loaded, the warning names it and ``upstream`` comes back as it was.
+    """
+    if getattr(upstream, WRAPPED_TOKENS_INSTALLED_MARKER, False):
+        return upstream
+    try:
+        wrapped = _redactor_module().AuditRedactor._redact_wrapped_tokens
+    except Exception as error:  # noqa: BLE001 - a missing module must not stop the import
+        logging.getLogger(__name__).warning(
+            "kube-agents: wrapped-token redaction is off: cannot load the shared redactor module "
+            "(%s, or %s): %s",
+            DEFAULT_REDACTOR_MODULE,
+            REDACTOR_MODULE_ENV,
+            error,
+        )
+        return upstream
+
+    @functools.wraps(upstream)
+    def redact(text: str, *args, **kwargs) -> str:
+        if isinstance(text, str) and "\n" in text and (kwargs.get("force") or enabled()):
+            text = wrapped(text)
+        return upstream(text, *args, **kwargs)
+
+    setattr(redact, WRAPPED_TOKENS_INSTALLED_MARKER, True)
+    return redact
 
 
 def install_operator_rules(upstream: Callable[..., str]) -> Callable[..., str]:
