@@ -817,23 +817,75 @@ func TestABuiltinWhoseProfileIsNotInstalledIsNotRendered(t *testing.T) {
 	}
 }
 
-// The shipped table holds one row, the compliance-audit canary: a shadow run on the fleet-audit
-// profile, local delivery and dry_run=true forced, at the Hermes job's time.
-func TestTheShippedTableIsTheComplianceAuditCanary(t *testing.T) {
+// The shipped table holds two rows, both canaries: the compliance-audit canary, a shadow run on
+// the fleet-audit profile at the Hermes job's time, and the project review's, on the
+// project-planner profile weekly. Both render local delivery and dry_run=true.
+func TestTheShippedTableIsTheTwoCanaries(t *testing.T) {
 	rows := builtinSchedules(builtinTestAgent())
-	if len(rows) != 1 {
-		t.Fatalf("shipped rows %d, want 1", len(rows))
+	want := []struct{ name, profile, schedule string }{
+		{"compliance-audit-canary", "fleet-audit", "20 6 * * *"},
+		{"project-review-canary", "project-planner", "0 7 * * 1"},
 	}
-	row := rows[0]
-	if row.Name != "compliance-audit-canary" || !row.Canary || row.RunNowOnly {
-		t.Errorf("row %+v, want the compliance-audit canary, not run-now-only", row)
+	if len(rows) != len(want) {
+		t.Fatalf("shipped rows %d, want %d", len(rows), len(want))
 	}
-	if row.Spec.ProfileRef.Name != "fleet-audit" || row.Spec.Schedule != "20 6 * * *" {
-		t.Errorf("row runs %q at %q, want fleet-audit at the Hermes job's 20 6 * * *", row.Spec.ProfileRef.Name, row.Spec.Schedule)
+	for i, w := range want {
+		row := rows[i]
+		if row.Name != w.name || !row.Canary || row.RunNowOnly {
+			t.Errorf("row %d %+v, want the %s canary, not run-now-only", i, row, w.name)
+		}
+		if row.Spec.ProfileRef.Name != w.profile || row.Spec.Schedule != w.schedule {
+			t.Errorf("row %s runs %q at %q, want %q at %q", row.Name, row.Spec.ProfileRef.Name, row.Spec.Schedule, w.profile, w.schedule)
+		}
+		spec, _ := desiredBuiltinSpec(builtinTestAgent(), row, nil)
+		if spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || spec.Parameters["dry_run"] != "true" {
+			t.Errorf("row %s rendered delivery %q and dry_run %q, want local and true", row.Name, spec.Delivery.Mode, spec.Parameters["dry_run"])
+		}
 	}
-	spec, _ := desiredBuiltinSpec(builtinTestAgent(), row, nil)
-	if spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || spec.Parameters["dry_run"] != "true" {
-		t.Errorf("rendered delivery %q and dry_run %q, want local and true", spec.Delivery.Mode, spec.Parameters["dry_run"])
+}
+
+// The project review's canary renders nothing on an install without the project-planner
+// profile, which the chart leaves off by default, even with the fleet-audit profile installed;
+// with the planner installed it renders as a local, dry-run canary.
+func TestTheProjectReviewCanaryRendersOnlyWhereThePlannerIsInstalled(t *testing.T) {
+	agent := builtinTestAgent()
+	fleetAudit := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: fleetAuditProfileName, Namespace: agent.Namespace}}
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, fleetAudit).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	var sched agentv1alpha1.AgentSchedule
+	key := client.ObjectKey{Namespace: agent.Namespace, Name: projectReviewCanaryName}
+	if err := c.Get(context.Background(), key, &sched); !apierrors.IsNotFound(err) {
+		t.Fatalf("with no project-planner profile, %s reads %v, want not found", projectReviewCanaryName, err)
+	}
+	planner := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: projectPlannerProfileName, Namespace: agent.Namespace}}
+	if err := c.Create(context.Background(), planner); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), key, &sched); err != nil {
+		t.Fatalf("with the planner installed, %s wasn't rendered: %v", projectReviewCanaryName, err)
+	}
+	if sched.Spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || sched.Spec.Parameters[builtinDryRunParameter] != "true" {
+		t.Errorf("%s spec = %+v, want local delivery and dry_run=true", projectReviewCanaryName, sched.Spec)
+	}
+}
+
+// With the schedule reconciler off (A2A_AGENT_SCHEDULES unset, the default), the shipped table
+// renders nothing, the project review's canary included.
+func TestTheShippedTableRendersNothingWithSchedulesOff(t *testing.T) {
+	t.Setenv(AgentSchedulesEnvVar, "")
+	r := &PlatformAgentReconciler{}
+	if rows := r.builtinScheduleRows(builtinTestAgent()); len(rows) != 0 {
+		t.Errorf("with schedules off, rows %v", builtinScheduleNames(rows))
+	}
+	t.Setenv(AgentSchedulesEnvVar, "true")
+	if names := builtinScheduleNames(r.builtinScheduleRows(builtinTestAgent())); !slices.Contains(names, projectReviewCanaryName) {
+		t.Errorf("with schedules on, rows %v, want %s among them", names, projectReviewCanaryName)
 	}
 }
 
