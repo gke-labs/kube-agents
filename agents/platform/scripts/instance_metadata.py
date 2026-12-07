@@ -20,16 +20,25 @@ doesn't come back at all; if gcloud returns it anyway, its values go too. For th
     filters and sorts on the real values, so either answers a value row by
     row without printing it.
   - drops the caller's `--format` and runs the read with its own JSON
-    projection, fields other than metadata and the metadata keys
-    (forced_json, FORCED_FORMAT): no projection, transform or format of the
-    caller's ever reaches gcloud, so the broker never has to read one, and the
+    projection, the fields on FORCED_FIELDS and the metadata keys, and no
+    other field (forced_json, FORCED_FORMAT). No projection, transform or
+    format of the caller's reaches gcloud, except one of the GCE audit's
+    PINNED_FORMATS, passed whole; so the broker never has to read one, and the
     values never leave gcloud.
-  - still parses that JSON and replaces every value under `metadata` and
-    `commonInstanceMetadata` except an item's `key`, its `kind` and its
-    `fingerprint` (redact_output). Output it can't parse, or that the output
-    cap or a timeout cut, is withheld whole.
+  - still parses that JSON and replaces every value under a `metadata` or
+    `commonInstanceMetadata` field, at any depth (redact_output). An
+    item-list block keeps its `kind`, its `fingerprint` and each item's `key`;
+    any other block keeps only its dict keys. None and booleans stay. Output
+    it can't parse, or that the output cap or a timeout cut, is withheld whole.
 
-A `--help` query reads nothing and passes. Every other command is unchanged.
+A `--help` query reads nothing and passes.
+
+Every caller's `logging read`, and every Logging read through the broker's
+relay, also gets COMPUTE_AUDIT_CLAUSE: Compute Engine audit entries come back
+only for KEPT_COMPUTE_METHODS, whose requests carry no metadata
+(without_compute_audit_entries, filter_without_compute_audit_entries,
+with_compute_audit_clause). A filter the clause can't go on safely is refused
+with RULE_METADATA_LOG_READ. Every other command is unchanged.
 """
 
 from __future__ import annotations
@@ -56,8 +65,9 @@ FLATTEN_FLAG = "--flatten"
 FILTER_FLAG = "--filter"
 SORT_BY_FLAG = "--sort-by"
 FORMAT_JSON = "json"
-# The fields a metadata read returns: an Instance's and a project's fields
-# other than metadata, and the metadata keys. The broker's own projection, so
+# The fields a metadata read returns: this allowlist of an Instance's, a
+# project's and a group's fields, and the metadata keys; any other field is
+# left out. The broker's own projection, so
 # the values never leave gcloud and a node list stays well under the output
 # cap; gcloud leaves out a field the resource doesn't have. redact_output
 # still runs on the answer, in case gcloud returns more than was asked.
@@ -172,8 +182,9 @@ def check_argv(argv: list[str]) -> None:
 
 def forced_json(argv: list[str]) -> list[str]:
     """A metadata read's argv with every --format of the caller's dropped and
-    --format=json put right after the executable (the caller's own format when
-    it is one of PINNED_FORMATS, whole); argv itself for another command.
+    FORCED_FORMAT (`--format=json(<FORCED_FIELDS>)`) put right after the
+    executable (the caller's own format when it is one of PINNED_FORMATS,
+    whole); argv itself for another command.
     Walks the flags with the policy gate's arity, as _metadata_read does, so a
     value is never read as a flag."""
     read = _metadata_read(argv)
@@ -380,7 +391,8 @@ def filter_without_compute_audit_entries(text: str) -> str:
 def with_compute_audit_clause(checked: str) -> str:
     """A Logging filter the broker already built and checked, with
     COMPUTE_AUDIT_CLAUSE ANDed on last (the Cloud API relay's `entries:list`
-    body for a profile caller, after cluster_metadata_scope's clauses). The
+    body for a profile caller, or for any caller whose filter took the
+    exclusion clause, after cluster_metadata_scope's clauses). The
     input ends in the broker's own clause, so nothing in it can reach this one."""
     return f"{checked}{cluster_metadata_scope.LOG_CLAUSE_AND}{COMPUTE_AUDIT_CLAUSE}"
 

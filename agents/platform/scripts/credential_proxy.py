@@ -20338,8 +20338,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             except instance_metadata.MetadataRefusal as exc:
                 self._refuse_instance_metadata(exc, request_id, audit, count)
                 return
-            # It already carries the broker's --format (forced_json, above
-            # confinement), so redact_output always reads JSON.
+            # It already carries the broker's --format, or a pinned GCE audit
+            # format (forced_json, above confinement), so redact_output always
+            # reads JSON.
 
             # A cluster-wide kubectl read's child cost from the cost table
             # (KubectlCostGate), in place of the flat reserve; None for every
@@ -23205,8 +23206,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self, exc: "instance_metadata.MetadataRefusal", request_id: str, audit: Callable, count: Callable,
     ) -> None:
         """Answer a compute read that returns metadata in a form whose values the
-        broker can't take out (instance_metadata.check_argv). The message is
-        the module's own text; it never echoes the caller's format."""
+        broker can't take out (instance_metadata.check_argv), or a logging read
+        whose filter can't take the compute audit clause
+        (without_compute_audit_entries). The message is the module's own text;
+        it never echoes the caller's format."""
         LOGGER.warning(
             "metadata refusal request_id=%s rule=%s", request_id, exc.rule,
             extra=audit(AUDIT_STATUS_BLOCKED, rule=exc.rule),
