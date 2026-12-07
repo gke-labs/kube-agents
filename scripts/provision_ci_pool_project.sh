@@ -606,6 +606,10 @@ done
 # post_merge_sync_projects (bench/tf/fleet/config-sync.tf), which needs
 # gkehub.memberships.* and gkehub.features.*; editor, not admin, which adds
 # setIamPolicy.
+# iam.roleAdmin and serviceusage.serviceUsageAdmin: for the reconcile's
+# requirements backfill, not the stack (hack/fleet_reconcile.py creates the
+# platform GSA's calendar-mode advice role and enables a required API on a
+# project registered before either was required).
 echo "Granting the seeded-fleet reconciler access to ${PROJECT_ID}..."
 for role in \
   roles/compute.instanceAdmin.v1 \
@@ -616,9 +620,11 @@ for role in \
   roles/compute.viewer \
   roles/container.admin \
   roles/gkehub.editor \
+  roles/iam.roleAdmin \
   roles/iam.serviceAccountAdmin \
   roles/iam.serviceAccountUser \
   roles/resourcemanager.projectIamAdmin \
+  roles/serviceusage.serviceUsageAdmin \
   roles/serviceusage.serviceUsageConsumer; do
   gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
     --member="${FLEET_RECONCILER_SA}" \

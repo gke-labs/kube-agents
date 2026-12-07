@@ -900,7 +900,7 @@ func (w *profileWorker) makeWriteRefusalFile(cfg *Config) func() {
 }
 
 // makeActiveSkillFile binds the per-task active-skill file beside
-// TaskTokenFile (outside the model's writable workdir) so core-agent-harness
+// TaskTokenFile (on the task-token tmpfs off /scratch) so core-agent-harness
 // can record loaded skills for mcp-relay and credential_proxy_client. Any
 // leftover file from an earlier task is removed first and again on task exit.
 func (w *profileWorker) makeActiveSkillFile(cfg *Config) func() {

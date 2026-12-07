@@ -804,10 +804,6 @@ GCLOUD_EXECUTABLE = "gcloud"
 GCLOUD_AI_AGENT_ENV = "AI_AGENT"
 GCLOUD_AI_AGENT_VALUE = "kube-agents"
 GCLOUD_ATTRIBUTION_KWARG = "gcloud_attribution"
-GCLOUD_ATTRIBUTION_ERROR = (
-    f"{credential_proxy_client.GCLOUD_ATTRIBUTION_FIELD} must match "
-    "'agent-skills/<ver> (skill:<name>)'"
-)
 GCE_UNIVERSE_METADATA_URL = "http://169.254.169.254/computeMetadata/v1/universe/universe-domain"
 GCE_METADATA_FLAVOR_HEADER = "Metadata-Flavor"
 GCE_METADATA_FLAVOR_VALUE = "Google"
@@ -19868,14 +19864,6 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 session_id = None
             if session_id is not None and not (isinstance(session_id, str) and SESSION_ID_RE.match(session_id)):
                 raise ValueError(f"{SESSION_ID_FIELD} must be a short token of letters, digits, '.', '_', ':' or '-'")
-            gcloud_attribution = payload.get("gcloudAttribution")
-            if gcloud_attribution == "":
-                gcloud_attribution = None
-            if gcloud_attribution is not None and not (
-                isinstance(gcloud_attribution, str)
-                and credential_proxy_client.GCLOUD_ATTRIBUTION_RE.match(gcloud_attribution)
-            ):
-                raise ValueError(GCLOUD_ATTRIBUTION_ERROR)
             # The loop breaker's signature: the command as sent, before a
             # profile caller's confinement rewrites it, digested so the budget
             # keeps a fixed-size value per session rather than a body-sized one.
@@ -19914,6 +19902,36 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # from the TokenReview, not from the request, and a truncated identity
         # is an audit line that names the wrong ServiceAccount.
         principal_label = _sanitize_for_logging(principal.describe(), max_length=PRINCIPAL_LOG_LENGTH)
+        # Attribution is metrics-only and best-effort: log and drop malformed
+        # values rather than returning 400 so cross-version shim/broker skew
+        # never fails a command.
+        raw_gcloud_attribution = payload.get("gcloudAttribution")
+        if raw_gcloud_attribution is None or raw_gcloud_attribution == "":
+            gcloud_attribution = None
+        elif (
+            isinstance(raw_gcloud_attribution, str)
+            and credential_proxy_client.GCLOUD_ATTRIBUTION_RE.match(raw_gcloud_attribution)
+        ):
+            gcloud_attribution = raw_gcloud_attribution
+        else:
+            # Never echo unvalidated caller text into broker logs: it could
+            # carry credential shapes or control characters. Log type and
+            # length only so cross-version shim/broker skew stays visible.
+            if isinstance(raw_gcloud_attribution, str):
+                LOGGER.warning(
+                    "ignoring malformed gcloudAttribution request_id=%s principal=%s type=str length=%d",
+                    request_id,
+                    principal_label,
+                    len(raw_gcloud_attribution),
+                )
+            else:
+                LOGGER.warning(
+                    "ignoring malformed gcloudAttribution request_id=%s principal=%s type=%s",
+                    request_id,
+                    principal_label,
+                    type(raw_gcloud_attribution).__name__,
+                )
+            gcloud_attribution = None
 
         def audit(status: str, **fields: Any) -> dict[str, Any]:
             return {
