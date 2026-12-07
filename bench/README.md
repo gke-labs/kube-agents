@@ -111,6 +111,12 @@ The forge checks (`ledger_issue_contains`, `forge_issue_state`, `pull_request_op
 
 Without a GCP project, `hack/kind-up.sh` (see [`INSTALL.md`](../INSTALL.md), Method 3) installs the agent in a local kind cluster and prints the exports for this command. `tasks/chat-routing-own-cluster-namespaces` is a simple eval that should work on kind.
 
+### The minter's hourly budget
+
+Every pool project mints the eval agent's GitHub tokens from one GitHub App installation, so every concurrent CI run spends the same hourly REST budget, and a run that starts a repetition on an empty budget loses it to a refused credential refresh (#8457). Before each unit takes a lock or records its start, `hack/ci-eval-pr.sh` (`minter_budget_pause`) reads the installation's budget and waits for the reset, plus up to 90 seconds of jitter so waiting runs do not restart together, when fewer than `EVAL_MINTER_BUDGET_MIN_PERCENT` of the limit is left. A wait is capped at an hour. The reading comes from `gs://kube-agents-dashboards/evals/minter-budget.json`, which a main-only periodic publishes about once a minute (`hack/ci_minter_budget.py`; [`docs/ci-pool-projects.md`](../docs/ci-pool-projects.md) 5.5 says who runs it and why the presubmit cannot read the budget itself). A reading older than five minutes, or none, is logged and nothing waits, so an outage of the periodic never holds a run. A GitLab run, or one with the minter off (`EVAL_GITHUB_APP_ID` unset), skips the read.
+
+The threshold starts at 20% of the limit, a conservative default chosen before the installation's limit had been read. Every unit logs its reading in the job log as `Minter budget (<case> rep <n>): <remaining> of <limit> left, <used> used, resets <time>`, and each repetition's `credential-proxy-rate-limits.json` records the refusals the budget still let through. Retune from those: refusals with no pause before them mean the threshold is too low, and pauses on runs that saw no refusals mean it is higher than it needs to be. The same readings give the per-hour spend that slot pacing can be set from. Run the job with `EVAL_MINTER_BUDGET_MIN_PERCENT` set to try another value.
+
 ## Transports
 
 The harness reaches the agent through one of three doors, selected by `AGENT_TRANSPORT`. Everything else about a run is the same: the same `KubeAgentsHarness`, the same `AgentResult`, the same transcript stash the verifiers read.
