@@ -7,9 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
+
+	"github.com/nats-io/nats.go"
 )
 
 // The project memory query (slice 2 of the project planner). The gateway asks
@@ -31,6 +35,12 @@ const (
 	maxProjectResultTextBytes = 4 << 10
 	maxProjectRecords         = 10
 	defaultProjectRecords     = 5
+
+	// ProjectQueryEnvVar, "true", is the operator's switch for the curator to
+	// answer SubjectProjectQuery (projectQueryEnabled).
+	ProjectQueryEnvVar = "CURATOR_PROJECT_QUERY"
+
+	projectQueryTimeout = 10 * time.Second
 
 	// projectSourcesMetadataKey holds a project document's sources, as JSON,
 	// in its Hindsight metadata (RetainProjectRecord).
@@ -215,4 +225,30 @@ func capUTF8(s string, n int) string {
 		cut--
 	}
 	return s[:cut]
+}
+
+// projectQueryEnabled reports whether the operator rendered the switch that
+// lets the curator answer the project query. The operator sets it only with
+// the curator's response permission, so the curator never takes requests it
+// has no grant to answer.
+func projectQueryEnabled() bool {
+	return os.Getenv(ProjectQueryEnvVar) == "true"
+}
+
+// handleProjectQueryMsg answers one request on SubjectProjectQuery. A message
+// on any other subject, or with nowhere to reply, is dropped.
+func (c *Curator) handleProjectQueryMsg(ctx context.Context, msg *nats.Msg) {
+	if msg == nil || msg.Subject != SubjectProjectQuery || msg.Reply == "" {
+		return
+	}
+	qCtx, cancel := context.WithTimeout(ctx, projectQueryTimeout)
+	defer cancel()
+	raw, err := json.Marshal(c.HandleProjectQuery(qCtx, msg.Data))
+	if err != nil {
+		c.log.Warn("curator: project reply not encoded", "err", err)
+		return
+	}
+	if err := msg.Respond(raw); err != nil {
+		c.log.Warn("curator: project reply not sent", "err", err)
+	}
 }

@@ -343,6 +343,15 @@ const (
 	a2aMemoryReplyAgentSubjects = "a2a.memory.reply.agent.>"
 	a2aCuratorOutcomesSubject   = "a2a.topics.agent.platform.curator-outcomes"
 
+	// a2aMemoryProjectSubject is the project memory query (slice 2 of the
+	// project planner): the gateway, in TRUSTED, asks it; the curator, in
+	// APP, answers from the project bank alone. APP exports it to TRUSTED as
+	// a service (a2aMemoryProjectExportLines), so the server mints each
+	// request's reply subject in APP and the curator answers only with a
+	// response permission (authcallout Grants.AllowResponses), never a
+	// publish grant on a subject it could reach unasked.
+	a2aMemoryProjectSubject = "a2a.memory.project"
+
 	// a2aConsoleConfirmSubject is the console confirmation subject: console
 	// alone may publish it and gateway alone may subscribe to it. Its
 	// publisher and subscriber land with #4457.
@@ -1208,6 +1217,7 @@ func curatorIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			"a2a.topics.shared.blueprint",
 			a2aCuratorOutcomesSubject,
 			a2aMemoryQuerySubject,
+			a2aMemoryProjectSubject,
 			"_INBOX." + a2aCuratorUser + ".>",
 		},
 	}
