@@ -10127,6 +10127,7 @@ class TestUnboundSaAutomount(unittest.TestCase):
             [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["*"]}],
             self.MEMBERSHIP_READ_RULE + [{"nonResourceURLs": ["/metrics"], "verbs": ["get"]}],
             [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "nonResourceURLs": ["/metrics"], "verbs": ["get"]}],
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": []}],
             [],
         ]
         for rules in wider:

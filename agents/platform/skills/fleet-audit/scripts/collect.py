@@ -1168,7 +1168,7 @@ _IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ = (
     "This workload mounts a live API-server credential into every container, "
     "and no RoleBinding or ClusterRoleBinding grants the ServiceAccount it "
     "belongs to anything other than the read of its cluster's fleet "
-    "membership (`get` on `memberships.hub.gke.io`) that every ServiceAccount "
+    "membership (a read of `memberships.hub.gke.io`) that every ServiceAccount "
     "here has by group. An attacker reaching the filesystem -- through a "
     "path-traversal read, an SSRF the container proxies, a leaked log of the "
     "token, or code execution -- gets an authenticated identity on the API "
