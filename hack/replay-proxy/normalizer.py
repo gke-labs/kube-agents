@@ -465,6 +465,10 @@ SHA_FIELD_RE = re.compile(r'(?<!\w)\\*"(?:' + "|".join(SHA_KEYS) + r')\\*"\s*:\s
 # Runs of hex shas_with_related_hex compares: bounded by hex only, so a run
 # after an escape (`\n<12 hex>` in a JSON-encoded string) still counts.
 RELATED_HEX_RUN_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{" + str(COMMIT_MIN_HEX) + r",}(?![0-9a-f])")
+# A JSON escape at any nesting depth. One ending in hex (`\u2014`, `\f`, `\b`)
+# glued to a short id would extend the run and hide the id, so
+# shas_with_related_hex also reads the text with each escape blanked.
+JSON_ESCAPE_RE = re.compile(r"\\+(?:u[0-9a-fA-F]{4}|[bfnrt])")
 # A run of hex an answer may hold a bound commit as, anywhere, or abbreviate one to
 # (Mapping.apply_to_answer, Mapping.identifier_left_literal).
 HEX_RUN_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{" + str(COMMIT_MIN_HEX) + r",}(?![0-9A-Za-z])")
@@ -2247,7 +2251,10 @@ def normalize_request(body: Dict[str, Any], now: float) -> NormalizedRequest:
     decision (any CIDR anywhere in the request keeps every IP literal) and
     their timestamps fall in the same how-far-from-now buckets. The
     closest-earlier-request search uses diagnosis.py's hashes, which freeze
-    each message at first sighting, for that reason.
+    each message at first sighting, for that reason. The commit decision is
+    made the same way (shas_with_related_hex): a later message holding a
+    shorter or longer form of an earlier message's commit keeps that commit
+    literal, so the earlier message's hash depends on the later one.
     """
     kept = {k: v for k, v in body.items() if k not in KEY_DROP_FIELDS}
     raw = json.dumps(kept, ensure_ascii=False)
@@ -2276,13 +2283,16 @@ def shas_with_related_hex(text: str) -> FrozenSet[str]:
     """The runs of hex in `text` that another, distinct run in it starts, or that start one (SHA_FIELD_RE, COMMIT_CLASS).
 
     A run related to another this way is a commit and its abbreviation, so
-    both stay literal: each run's prefixes of COMMIT_MIN_HEX or more digits
-    are looked up, which finds every such pair from its longer side.
+    both stay literal: each run's prefixes of COMMIT_MIN_HEX to COMMIT_MAX_HEX
+    digits are looked up, which finds every such pair from its longer side
+    (only a run of at most COMMIT_MAX_HEX can be the shorter one), in time
+    linear in the text however long a run is. Runs are read from the text as
+    written and with its JSON escapes blanked (JSON_ESCAPE_RE).
     """
-    runs = set(RELATED_HEX_RUN_RE.findall(text))
+    runs = set(RELATED_HEX_RUN_RE.findall(text)) | set(RELATED_HEX_RUN_RE.findall(JSON_ESCAPE_RE.sub(" ", text)))
     related: Set[str] = set()
     for run in runs:
-        for length in range(COMMIT_MIN_HEX, len(run)):
+        for length in range(COMMIT_MIN_HEX, min(len(run), COMMIT_MAX_HEX + 1)):
             if run[:length] in runs:
                 related.update((run, run[:length]))
     return frozenset(related)

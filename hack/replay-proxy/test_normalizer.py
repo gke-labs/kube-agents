@@ -2,6 +2,7 @@
 
 import calendar
 import json
+import time
 import unittest
 from datetime import datetime, timezone
 from unittest import mock
@@ -1852,6 +1853,28 @@ class CommitPrefixTest(unittest.TestCase):
         request_body = request("x\n\n## Recent work by @platform\n- t_deadbeef — pushed 1234567 to acme/app@12345678: done")
         mapping = normalizer.normalize_request(request_body, NOW).mapping
         self.assertTrue(mapping.has_identifier("git checkout 12345678"))
+
+    def test_a_short_form_glued_to_a_json_escape_still_counts(self):
+        # Escaped, `—` is `\u2014` and its hex digits would run into the id; nested once more, the backslashes double.
+        for log in ("pushed \u2014c4d5e6f", "pushed \fc4d5e6f", "pushed \bc4d5e6f"):
+            for inner in (json.dumps({"log": log}), json.dumps(json.dumps({"log": log}))):
+                with self.subTest(inner=inner):
+                    self.assertKeysApart(request(inner, f"branch acme/app@{SAME_COMMIT}"),
+                                         request(inner, f"branch acme/app@{OTHER_COMMIT}"))
+
+    def test_a_long_run_of_hex_is_read_in_linear_time(self):
+        # Only a run of COMMIT_MAX_HEX or fewer digits can be the shorter form; longer prefixes are never sliced.
+        long_run = "a" * 300_000
+        started = time.monotonic()
+        related = normalizer.shas_with_related_hex(f"{long_run} {long_run[:12]}")
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(related, {long_run, long_run[:12]})
+
+    def test_a_copied_mapping_keeps_the_commits_kept_literal(self):
+        normalized = normalizer.normalize_request(request(deploy_line(SHORT_COMMIT, SAME_COMMIT)), NOW)
+        for mapping in (normalized.mapping.copy(), normalized.history_mapping):
+            with self.subTest(mapping=mapping is normalized.history_mapping):
+                self.assertTrue(mapping.identifier_left_literal(f"git checkout {SHORT_COMMIT}"))
 
     def test_unrelated_commits_still_bind_and_restore(self):
         recorded = request(deploy_line(SHORT_COMMIT, OTHER_COMMIT))
