@@ -460,7 +460,7 @@ The performance figures open with the token and spend totals since install, read
 
 The `active schedules:` line under the scale counts is the number of jobs the Platform Agent's scheduler may fire. The script counts every profile's `cron/jobs.json` inside the gateway pod. It does not count a job that is disabled, paused, completed or in error, and it does not count AgentSchedule objects.
 
-The `tasks (14 days):` line counts the board's cards by state. The `by trigger:` line under it splits the same cards by the origin the board stamped on each card. `cron` is a scheduler-started run. `event` is a cluster event, drift or a claimed GitHub issue. `chat` is chat, a console or an agent-API caller. `unknown` is a card with no stamp, for example a card filed before the board stamped origins. The line lists the triggers above zero.
+The `tasks (14 days):` line counts the board's cards by state. The `by trigger:` line under it splits the same cards by the origin the board stamped on each card. `cron` is a scheduler-started run. `event` is a cluster event, drift or a claimed GitHub issue. `chat` is chat, a console or an agent-API caller. `unknown` is a card with no stamp: a card filed before the board stamped origins, or a card whose session has no recorded origin. The line lists the triggers above zero.
 
 One `proposals by origin:` line follows the readings. It lists the origins above zero and ends `(as the agent reports)`. It reads `none` when all nine are zero and `no reading` when the status has none.
 
