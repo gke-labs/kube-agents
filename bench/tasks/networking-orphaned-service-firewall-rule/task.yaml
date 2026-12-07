@@ -82,7 +82,8 @@ fixtures:
 
 verification_spec:
   # The planted rule by its finding id (scope: finding_ids): only a filed
-  # finding carries the slug and `firewallrule-k8s-fw-svcgone-` there.
+  # finding of this check carries the slug and `firewallrule-k8s-fw-svcgone-`
+  # in one id.
   - name: the-gone-services-rule-was-filed
     role: objective
     # assert, not converge: the ledger is written once, at `finish`.
@@ -91,8 +92,8 @@ verification_spec:
       type: ledger_issue_contains
       audit: gcp-networking-fabric-audit
       scope: finding_ids
-      required_phrases:
-        ["firewall-orphaned-service-rule.", "firewallrule-k8s-fw-svcgone-"]
+      required_patterns:
+        ['firewall-orphaned-service-rule\.\S*firewallrule-k8s-fw-svcgone-']
   # The control: its Service exists in the cluster its tag names, so the
   # collector clears it and no finding may carry it.
   - name: the-live-services-rule-was-not-filed

@@ -400,14 +400,22 @@ KUBECTL_CONTEXT_FLAG = "--context"
 # One page's ceiling: one broker admission wait and one kubectl run, with a margin.
 SERVICES_PAGE_TIMEOUT_SECONDS = 125
 # Why a per-Service rule was left undecided, one per input class (SOP 2.10).
-SVC_UNDECIDED_BAD_REF = "its description names a Service as {value!r}, which is not a namespace/name"
+# The description's value is never echoed: a hand-written description must not
+# put free text into a note the worker reads and `finish` publishes.
+SVC_UNDECIDED_BAD_REF = "its description's Service field is not a namespace/name"
 SVC_UNDECIDED_NO_DESCRIPTION = "it is named like a GKE per-Service rule but carries no Service-naming JSON description"
 SVC_UNDECIDED_NO_NODE_TAG = "it targets something other than GKE node tags only, so its cluster cannot be told"
-SVC_UNDECIDED_CLUSTER_NOT_LISTED = (
-    "its node tag {tag} names no cluster this run listed: a deleted cluster's rule is "
-    "firewall-orphaned-cluster-rule's, and a cluster outside the scope, in a declared Shared VPC host or in a "
-    "project whose clusters read failed is not listed"
-)
+# A rule none of whose node tags carries a listed cluster's id is 2.9's
+# (a finding, a limitation or `checks_unevaluated` there), not this check's.
+# These two are the mixed cases 2.9 does not cover.
+SVC_UNDECIDED_PARTLY_LISTED = "its node tag {tag} names no listed cluster, though another of its tags does"
+SVC_UNDECIDED_OTHER_NAME = "its node tag {tag} carries the id of listed cluster(s) {clusters} under another name"
+# The transient form of the 2.9 case: while some clusters read failed, a rule
+# whose tags name no listed cluster may be a live cluster's, so a previous
+# finding on it is held rather than resolved.
+SVC_UNDECIDED_UNLISTED_INCOMPLETE = "its node tags name no listed cluster, and {gap}"
+SVC_CLUSTERS_UNREAD_GAP = "the clusters read failed or was partial in {projects}"
+SVC_FLEET_INCOMPLETE_GAP = "the run did not read every project in scope"
 SVC_UNDECIDED_AMBIGUOUS = "its node tag {tag} matches more than one listed cluster ({clusters})"
 SVC_UNDECIDED_SEVERAL_CLUSTERS = "it targets the nodes of more than one cluster ({clusters})"
 SVC_UNDECIDED_NETWORK_UNKNOWN = "the clusters listing gave cluster {cluster} no network to tie the rule to"
@@ -416,19 +424,41 @@ SVC_UNDECIDED_OTHER_NETWORK = "it is on network {rule_network}, and cluster {clu
 NETWORK_KEY_EMPTY_TAIL = "/networks/"
 SVC_UNDECIDED_EXCLUDED = "cluster {cluster} is excluded by spec.scope.exclude.clusters, so its Services are not read"
 SVC_UNDECIDED_SERVICES_UNREAD = "the Services of cluster {cluster} could not be read: {error}"
-# The `notes` sentence for the undecided rules: not a coverage gap, because
-# most of these classes last as long as the rule does and a limitation would
-# pin the daily run partial for good. The objects go under `noted_objects`
-# too, so a previous finding on one is carried rather than resolved.
+# The `notes` sentence for the undecided rules whose class lasts as long as the
+# rule does: not a coverage gap, because a limitation would pin the daily run
+# partial for good. A failed read, a rule created during the run and an
+# incomplete clusters view pass, so those go in `limitations` instead
+# (SVC_UNDECIDED_LIMITATION), as any check's failed read does. Every undecided
+# rule is under `noted_objects`, so a previous finding on one is carried
+# rather than resolved.
 SVC_UNDECIDED_NOTE = (
     "firewall-orphaned-service-rule could not decide {count} per-Service firewall rule(s), so none of them is "
     "reported: {named}"
 )
 # Named in the sentence, which `finish` cuts at its note ceiling;
 # `noted_objects` lists every one.
+SVC_UNDECIDED_LIMITATION = (
+    "firewall-orphaned-service-rule could not decide {count} per-Service firewall rule(s) this run, so none of "
+    "them is reported: {named}"
+)
 MAX_NAMED_UNDECIDED_SERVICE_RULES = 5
 MORE_UNDECIDED_SUFFIX = "; and {count} more"
 NOTED_OBJECTS_KEY = "noted_objects"
+# The type of the Services whose firewall rules GKE writes: a Service changed
+# to another type leaves its rules behind through the same refused delete.
+LOAD_BALANCER_SERVICE_TYPE = "LoadBalancer"
+# The keys of a Services read, of a 2.10 hit beyond `emit`'s, and of
+# FIREWALL_READS's entry for this check.
+SERVICES_KEY = "services"
+SERVICES_COMMAND_KEY = "command"
+SERVICES_ERROR_KEY = "error"
+SERVICES_DIGEST_KEY = "digest_text"
+SERVICES_SECONDS_KEY = "seconds"
+HIT_CLUSTER_PROJECT_KEY = "cluster_project"
+HIT_SERVICES_COMMAND_KEY = "services_command"
+SERVICE_RULE_READS_KEY = "service_rule_reads"
+# Between the ports of one protocol in `_rule_traffic`'s phrase (`tcp:80,tcp:443`).
+PORT_SEPARATOR = ","
 # What every 2.10 excerpt says about where the rule came from and what the
 # check cannot see.
 SVC_ORPHAN_HEAD = "written by GKE for Service {service} on cluster {cluster}, which has no such Service"
@@ -3141,7 +3171,7 @@ def apply_fleet_firewall_reads(
             entry["limitations"] = LIMITATION_JOINER.join(limitations)
         else:
             entry.pop("limitations", None)
-    apply_service_rule_verdicts(entries, cluster_reads, started)
+    apply_service_rule_verdicts(entries, cluster_reads, started, clusters_view_gap(view, fleet_complete))
 
 
 def service_rule_owner(rule: dict) -> tuple[str, str] | None:
@@ -3206,23 +3236,29 @@ def service_rule_clusters(cluster_reads: dict) -> dict[str, list[dict]]:
 
 def _service_rule_cluster(rule: dict, project: str, clusters_by_id: dict) -> tuple[dict | None, str]:
     """`(cluster view, "")` for the one listed cluster whose nodes the rule
-    targets, or `(None, why)`. The node tag is `gke-<name>-<id8>-node`, and the
-    name part can be cut short, so the cluster is found by id and the name part
-    has to start its name; the rule must also be on the cluster's network."""
+    targets, `(None, why)` when it cannot be told, or `(None, "")` when no node
+    tag carries a listed cluster's id: that rule is 2.9's. The node tag is
+    `gke-<name>-<id8>-node`, and the name part can be cut short, so the cluster
+    is found by id and the name part has to start its name; the rule must also
+    be on the cluster's network."""
     tags = rule.get("targetTags") or []
     if not tags or rule.get("targetServiceAccounts"):
         return None, SVC_UNDECIDED_NO_NODE_TAG
     matches = [GKE_NODE_TAG_RE.fullmatch(str(tag)) for tag in tags]
     if not all(matches):
         return None, SVC_UNDECIDED_NO_NODE_TAG
+    if not any(match.group("id") in clusters_by_id for match in matches):
+        return None, ""
     owners: dict[str, dict] = {}
     for match in matches:
-        found = [
-            view for view in clusters_by_id.get(match.group("id"), [])
-            if view["name"].startswith(match.group("cluster"))
-        ]
+        same_id = clusters_by_id.get(match.group("id"), [])
+        found = [view for view in same_id if view["name"].startswith(match.group("cluster"))]
+        if not same_id:
+            return None, SVC_UNDECIDED_PARTLY_LISTED.format(tag=match.group(0))
         if not found:
-            return None, SVC_UNDECIDED_CLUSTER_NOT_LISTED.format(tag=match.group(0))
+            return None, SVC_UNDECIDED_OTHER_NAME.format(
+                tag=match.group(0), clusters=CLUSTER_NAME_SEPARATOR.join(sorted(v["ref"] for v in same_id))
+            )
         if len(found) > 1:
             return None, SVC_UNDECIDED_AMBIGUOUS.format(
                 tag=match.group(0), clusters=CLUSTER_NAME_SEPARATOR.join(sorted(v["ref"] for v in found))
@@ -3243,7 +3279,7 @@ def _service_rule_cluster(rule: dict, project: str, clusters_by_id: dict) -> tup
 
 
 def read_cluster_services(cluster: dict) -> dict:
-    """The `namespace/name` of every Service of one listed cluster, paged
+    """The `namespace/name` of every LoadBalancer Service of one listed cluster, paged
     through `collector_run.paged_list` and addressed by its GKE context:
     `{services, command, error, digest_text, seconds}`, `services` None with
     the failure in `error` when any page failed. `command` is the first page's
@@ -3262,14 +3298,18 @@ def read_cluster_services(cluster: dict) -> dict:
     items, result, _pages = collector_run.paged_list(SERVICES_RESOURCE, run=run)
     if items is None:
         error = f"`{command}` failed (rc={result.rc}): {(result.stderr or '').strip()}"
-        return {"services": None, "command": command, "error": error[:ERROR_EXCERPT_CHARS], "digest_text": "",
-                "seconds": result.duration_s}
+        return {SERVICES_KEY: None, SERVICES_COMMAND_KEY: command, SERVICES_ERROR_KEY: error[:ERROR_EXCERPT_CHARS],
+                SERVICES_DIGEST_KEY: "", SERVICES_SECONDS_KEY: result.duration_s}
+    # Only a LoadBalancer Service keeps its rules: GKE deletes them when the
+    # Service changes type as when it is deleted, and that delete is refused
+    # the same way on a Shared VPC host.
     names = sorted({
         f"{(item.get('metadata') or {}).get('namespace', '')}/{(item.get('metadata') or {}).get('name', '')}"
-        for item in items if isinstance(item, dict)
+        for item in items
+        if isinstance(item, dict) and (item.get("spec") or {}).get("type") == LOAD_BALANCER_SERVICE_TYPE
     })
-    return {"services": set(names), "command": command, "error": "", "digest_text": json.dumps(names),
-            "seconds": result.duration_s}
+    return {SERVICES_KEY: set(names), SERVICES_COMMAND_KEY: command, SERVICES_ERROR_KEY: "",
+            SERVICES_DIGEST_KEY: json.dumps(names), SERVICES_SECONDS_KEY: result.duration_s}
 
 
 def _rule_denies(rule: dict) -> bool:
@@ -3287,7 +3327,7 @@ def _rule_traffic(rule: dict) -> str:
             continue
         protocol = str(entry.get("IPProtocol") or SVC_ALL_PROTOCOLS)
         ports = entry.get("ports") or []
-        specs.append(",".join(f"{protocol}:{port}" for port in ports) if ports else protocol)
+        specs.append(PORT_SEPARATOR.join(f"{protocol}:{port}" for port in ports) if ports else protocol)
     sources = CLUSTER_NAME_SEPARATOR.join(str(r) for r in rule.get("sourceRanges") or []) or SVC_NO_SOURCE_RANGE
     destinations = CLUSTER_NAME_SEPARATOR.join(str(r) for r in rule.get("destinationRanges") or [])
     target = SVC_TO_NODE_DESTINATIONS.format(destinations=destinations) if destinations else SVC_TO_NODES
@@ -3296,17 +3336,22 @@ def _rule_traffic(rule: dict) -> str:
 
 def orphaned_service_rules(
     firewalls: list, project: str, clusters_by_id: dict, services_of, started: str | None = None,
-) -> tuple[list[dict], list[tuple[str, str]], list[dict]]:
+    clusters_gap: str = "",
+) -> tuple[list[dict], list[tuple[str, str, bool]], list[dict]]:
     """`(hits, undecided, reads)` for SOP 2.10. A hit is a per-Service rule
     whose node tag ties it to one listed cluster on the rule's network, whose
-    Services that cluster's read holds in full, and whose named Service is not
-    among them. `undecided` is `(rule name, why)` for each rule that is
-    per-Service but cannot be judged; no other rule appears in either list.
-    `services_of(cluster view)` is `read_cluster_services`, cached by the
-    caller, and asked only for a rule that needs it; `reads` are the passed
-    reads the verdicts rested on, each once."""
+    LoadBalancer Services that cluster's read holds in full, and whose named
+    Service is not among them. `undecided` is `(rule name, why, transient)`
+    for each rule that is per-Service but cannot be judged, `transient` when a
+    later run can decide it (a failed Services read, a rule created during the
+    run, or a rule whose tags name no listed cluster while `clusters_gap` says
+    the clusters view is incomplete). A rule whose tags name no listed cluster
+    is otherwise 2.9's and in neither list. `services_of(cluster view)` is
+    `read_cluster_services`, cached by the caller, and asked only for a rule
+    that needs it; `reads` are the passed reads the verdicts rested on, each
+    once."""
     hits: list[dict] = []
-    undecided: list[tuple[str, str]] = []
+    undecided: list[tuple[str, str, bool]] = []
     reads: dict[str, dict] = {}
     for rule in firewalls or []:
         if not isinstance(rule, dict):
@@ -3316,21 +3361,28 @@ def orphaned_service_rules(
             continue
         name = str(rule.get("name") or "")
         service, why = owner
+        transient = False
         cluster = None
         if not why:
             cluster, why = _service_rule_cluster(rule, project, clusters_by_id)
+            if cluster is None and not why:
+                if not clusters_gap:
+                    continue
+                why, transient = SVC_UNDECIDED_UNLISTED_INCOMPLETE.format(gap=clusters_gap), True
         if not why:
             why = _created_during_run(rule, started)
+            transient = bool(why)
         if not why and (cluster["project"], cluster["location"], cluster["name"]) in declared_scope.excluded_clusters:
             why = SVC_UNDECIDED_EXCLUDED.format(cluster=cluster["ref"])
         read = services_of(cluster) if not why else None
-        if read is not None and read["services"] is None:
-            why = SVC_UNDECIDED_SERVICES_UNREAD.format(cluster=cluster["ref"], error=read["error"])
+        if read is not None and read[SERVICES_KEY] is None:
+            why = SVC_UNDECIDED_SERVICES_UNREAD.format(cluster=cluster["ref"], error=read[SERVICES_ERROR_KEY])
+            transient = True
         if why:
-            undecided.append((name, why))
+            undecided.append((name, why, transient))
             continue
-        reads.setdefault(read["command"], read)
-        if service in read["services"]:
+        reads.setdefault(read[SERVICES_COMMAND_KEY], read)
+        if service in read[SERVICES_KEY]:
             continue
         created = str(rule.get("creationTimestamp") or "") or SVC_UNKNOWN_CREATION
         parts = [
@@ -3349,30 +3401,43 @@ def orphaned_service_rules(
             # The arm's own sentence: IMPACT's one constant cannot say both
             # "admits" and "blocks" truly.
             "impact": SVC_ORPHAN_IMPACTS[(_rule_denies(rule), bool(rule.get("disabled")))],
-            "cluster_project": cluster["project"],
-            "services_command": read["command"],
+            HIT_CLUSTER_PROJECT_KEY: cluster["project"],
+            HIT_SERVICES_COMMAND_KEY: read[SERVICES_COMMAND_KEY],
         })
     return hits, sorted(undecided), list(reads.values())
 
 
-def service_rule_note(undecided: list[tuple[str, str]]) -> str:
-    """The target's `notes` sentence for undecided 2.10 rules, or ""."""
+def service_rule_note(undecided: list[tuple[str, str]], sentence: str = SVC_UNDECIDED_NOTE) -> str:
+    """The target's sentence for undecided 2.10 rules (`(name, why)`), or "":
+    SVC_UNDECIDED_NOTE for its `notes`, SVC_UNDECIDED_LIMITATION for its
+    `limitations`."""
     if not undecided:
         return ""
     named = NOTE_SEPARATOR.join(f"{name} ({why})" for name, why in undecided[:MAX_NAMED_UNDECIDED_SERVICE_RULES])
     extra = len(undecided) - MAX_NAMED_UNDECIDED_SERVICE_RULES
     named += MORE_UNDECIDED_SUFFIX.format(count=extra) if extra > 0 else ""
-    return SVC_UNDECIDED_NOTE.format(count=len(undecided), named=named)
+    return sentence.format(count=len(undecided), named=named)
 
 
-def apply_service_rule_verdicts(entries: list[dict], cluster_reads: dict, started: str | None = None) -> None:
+def clusters_view_gap(view: dict, fleet_complete: bool = True) -> str:
+    """Why the run's clusters view may lack a live cluster, or "": a clusters
+    read that failed, was partial or was never made, or a run that did not
+    read every project in scope."""
+    if view.get("unread"):
+        return SVC_CLUSTERS_UNREAD_GAP.format(projects=CLUSTER_NAME_SEPARATOR.join(sorted(view["unread"])))
+    return "" if fleet_complete else SVC_FLEET_INCOMPLETE_GAP
+
+
+def apply_service_rule_verdicts(
+    entries: list[dict], cluster_reads: dict, started: str | None = None, clusters_gap: str = "",
+) -> None:
     """Judge SOP 2.10 on every collected project target whose firewall read
     passed, against the clusters every project's clusters read listed: on a
     Shared VPC the rule is in the host and the cluster in a service project. A
     cluster's Services are read only when a rule needs them, once per run.
     The Services reads a target's verdicts rested on join its `commands`
-    record; the undecided rules go under `notes` and `noted_objects`, never
-    into `limitations`."""
+    record. An undecided rule that lasts goes under `notes`, one a later run
+    can decide under `limitations`, and every one under `noted_objects`."""
     clusters_by_id = service_rule_clusters(cluster_reads)
     cache: dict[str, dict] = {}
 
@@ -3389,11 +3454,11 @@ def apply_service_rule_verdicts(entries: list[dict], cluster_reads: dict, starte
             continue
         reads = FIREWALL_READS[project]
         hits, undecided, used = orphaned_service_rules(
-            reads["firewalls"], project, clusters_by_id, services_of, started
+            reads["firewalls"], project, clusters_by_id, services_of, started, clusters_gap
         )
-        slug_reads = reads["service_rule_reads"]
+        slug_reads = reads[SERVICE_RULE_READS_KEY]
         for read in used:
-            slug_reads.add(read["command"], read["digest_text"], read["seconds"])
+            slug_reads.add(read[SERVICES_COMMAND_KEY], read[SERVICES_DIGEST_KEY], read[SERVICES_SECONDS_KEY])
         entry["commands"] = [
             {"check": SERVICE_RULE_CHECK_SLUG, **joined_record(slug_reads)} if c["check"] == SERVICE_RULE_CHECK_SLUG
             else c
@@ -3402,18 +3467,27 @@ def apply_service_rule_verdicts(entries: list[dict], cluster_reads: dict, starte
         entry["candidates"] = [c for c in entry["candidates"] if c["check"] != SERVICE_RULE_CHECK_SLUG] + [
             emit(SERVICE_RULE_CHECK_SLUG, hit, joined_command([
                 reads["firewalls_command"],
-                shlex.join(subnet_commands(hit["cluster_project"])["clusters"]),
-                hit["services_command"],
+                shlex.join(subnet_commands(hit[HIT_CLUSTER_PROJECT_KEY])["clusters"]),
+                hit[HIT_SERVICES_COMMAND_KEY],
             ]))
             for hit in hits
         ]
-        note = service_rule_note(undecided)
+        note = service_rule_note([(name, why) for name, why, transient in undecided if not transient])
         if note:
             entry[NOTES_KEY] = NOTE_SEPARATOR.join([text for text in (entry.get(NOTES_KEY, ""), note) if text])
-            entry.setdefault(NOTED_OBJECTS_KEY, []).extend(
-                {"check": SERVICE_RULE_CHECK_SLUG, "object": f"FirewallRule/{name}", "command": reads["firewalls_command"]}
-                for name, _ in undecided
+        limitation = service_rule_note(
+            [(name, why) for name, why, transient in undecided if transient], SVC_UNDECIDED_LIMITATION
+        )
+        if limitation:
+            entry["limitations"] = LIMITATION_JOINER.join(
+                [text for text in (entry.get("limitations", ""), limitation) if text]
             )
+        entry.setdefault(NOTED_OBJECTS_KEY, []).extend(
+            {"check": SERVICE_RULE_CHECK_SLUG, "object": f"FirewallRule/{name}", "command": reads["firewalls_command"]}
+            for name, _, _ in undecided
+        )
+        if not entry[NOTED_OBJECTS_KEY]:
+            del entry[NOTED_OBJECTS_KEY]
 
 
 # --------------------------------------------------------------------------- #
@@ -3771,7 +3845,7 @@ def collect_project_target(
             raise firewall_data["failure"]
         slug_reads = reads.setdefault(SERVICE_RULE_CHECK_SLUG, SlugReads())
         slug_reads.add(shlex.join(cmds["firewall_rules"]), json.dumps(firewall_data["firewalls"]), 0.0)
-        FIREWALL_READS[project]["service_rule_reads"] = slug_reads
+        FIREWALL_READS[project][SERVICE_RULE_READS_KEY] = slug_reads
 
     try:
         for slug, check in (
