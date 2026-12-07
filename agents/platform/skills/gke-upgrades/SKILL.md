@@ -5,23 +5,20 @@ metadata:
   category: Containers
 description: >-
   GKE upgrades, release channels, managed Service Mesh skew, and maintenance
-  operations for both Standard and Autopilot clusters. Produces upgrade plans,
-  pre/post-upgrade checklists, maintenance runbooks with gcloud commands,
-  release channel strategy (including managed Cloud Service Mesh / Istio
-  channel-change / version-skew pre-flight and Envoy xDS NACK / istio-proxy
-  OOMKilled triage), and troubleshooting guides. Handles node pool upgrade
-  strategies (surge, blue-green), version compatibility, PDB management, and
-  workload-specific concerns (stateful, GPU, operators). Use this skill
-  whenever the user mentions GKE upgrades, Kubernetes version bumps, node pool
-  maintenance, GKE patching, cluster version management, release channel
-  selection or changes, managed Cloud Service Mesh / Istio sidecar skew or
-  Envoy NACK loops, maintenance windows, surge upgrades, stuck upgrades, or any
-  GKE
-  lifecycle management task — even casual mentions like "we need to upgrade our
-  clusters" or "plan our next GKE maintenance" or "our upgrade is stuck." Don't
-  use for GKE cluster creation, application onboarding, general networking/routing
-  setup, or security policy configurations (use gke-basics or relevant GKE skills
-  instead).
+  operations for Standard and Autopilot clusters. Produces upgrade plans,
+  pre/post-upgrade checklists, gcloud runbooks, release channel strategy
+  (including the managed Cloud Service Mesh / Istio channel-change
+  pre-flight), and troubleshooting guides. Covers node pool upgrade strategies
+  (surge, blue-green), version compatibility, PDB management, and stateful,
+  GPU and operator workloads. Use when the user mentions GKE upgrades,
+  Kubernetes version bumps, node pool maintenance, GKE patching, cluster
+  version management, release channel selection or changes, managed Cloud
+  Service Mesh / Istio sidecar skew, Envoy xDS NACK loops or istio-proxy
+  OOMKilled, maintenance windows, surge upgrades, stuck upgrades, or any GKE
+  lifecycle task, even in passing ("our upgrade is stuck"). Don't use for GKE
+  cluster creation, application onboarding, general networking/routing setup,
+  or security policy configurations (use gke-basics or the relevant GKE
+  skill).
 ---
 
 # GKE Upgrades & Maintenance

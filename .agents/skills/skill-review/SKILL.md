@@ -16,7 +16,7 @@ Review agent skill definitions (`SKILL.md` files) to enforce strict YAML loadabi
 ## 1. Frontmatter
 
 - **Discovery**: A harness loads `name` and `description` at session start and the body only once the description matches the request. Require `description` to open with the action and target, include positive `Use when...` triggers, and name `Don't use for...` negative boundaries pointing to the right sibling skill wherever domains overlap.
-- **Length**: Keep `description` at or under 1,024 UTF-8 bytes (enforced on every shipped skill tree and `.agents/skills/` by `scripts/check_prompt_assets.py` with a monotonic ratchet for pre-existing exceptions, matching `maxDescription` in `a2a/lib/persona/load.go`); prefer 40–70 words so multi-skill profiles stay within a lean session-start prompt budget.
+- **Length**: Keep `description` at or under 1,024 UTF-8 bytes (enforced on every shipped skill tree and `.agents/skills/` by `scripts/check_prompt_assets.py`, matching `maxDescription` in `a2a/lib/persona/load.go`); prefer 40–70 words so multi-skill profiles stay within a lean session-start prompt budget.
 - **Loadability**: Require valid YAML accepted by `yaml.safe_load` (checked across all shipped skill trees by `tests/test_shipped_skill_frontmatter.py` and on `.agents/skills/` by `tests/test_skill_discovery.py`) and `sigs.k8s.io/yaml` (`a2a/lib/persona/load.go`). Use a folded `>-` block scalar for multi-sentence descriptions. Flag duplicate top-level keys (rejected on every shipped skill tree and `.agents/skills/` by `scripts/check_prompt_assets.py`), unquoted `: ` in plain scalars, and unquoted values opening with `{`, `[`, `*`, or `&`.
 
 ## 2. Structure & Progressive Disclosure
