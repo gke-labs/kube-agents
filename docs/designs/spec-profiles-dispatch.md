@@ -258,10 +258,10 @@ Gaps on main that the build closes (#3659):
 2. A client names a profile and, for cluster work, a target cluster.
 3. The gateway resolves the address:
    1. for cluster work, a task addressed to a profile that sets `yieldToPinned` (the generic
-      cluster agent) goes to a pinned profile whose `clusterRef` matches the target, otherwise
-      to the addressed profile; a task addressed to a profile that takes a target and doesn't
-      set it (a specialist) stays with that profile; a pinned profile addressed for any other
-      cluster is refused;
+      cluster agent) goes to a pinned profile whose `clusterRef` matches the target and that
+      doesn't set `scriptsOnly`, otherwise to the addressed profile; a task addressed to a
+      profile that takes a target and doesn't set it (a specialist) stays with that profile;
+      a pinned profile addressed for any other cluster is refused;
    2. it checks that the target is in scope (`spec.scope`, including `exclude.clusters`);
    3. it mints the task's grant against the **resolved** profile, with the requester's tier
       and the target cluster in the grant's scope;
