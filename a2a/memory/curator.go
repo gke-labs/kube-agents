@@ -1564,6 +1564,7 @@ func (c *Curator) ProcessOutcome(ctx context.Context, ev OutcomeEvent, correlati
 						existing.Meta.Evidence.FindingID = firstNonEmpty(existing.Meta.Evidence.FindingID, ev.FindingID)
 						existing.Meta.Evidence.Outcome = firstNonEmpty(strings.TrimSpace(ev.Outcome), existing.Meta.Evidence.Outcome)
 						existing.Meta.Evidence.SoakWindow = firstNonEmpty(existing.Meta.Evidence.SoakWindow, ev.SoakWindow)
+						existing.Meta.Sources = firstSources(ev.Sources, existing.Meta.Sources)
 						targetRec = existing
 						break
 					}
@@ -1738,6 +1739,7 @@ func (c *Curator) buildProposedRecord(ctx context.Context, ev OutcomeEvent, byID
 		existing.Meta.Evidence.FindingID = firstNonEmpty(ev.FindingID, existing.Meta.Evidence.FindingID)
 		existing.Meta.Evidence.Outcome = firstNonEmpty(strings.TrimSpace(ev.Outcome), existing.Meta.Evidence.Outcome)
 		existing.Meta.Evidence.SoakWindow = firstNonEmpty(ev.SoakWindow, existing.Meta.Evidence.SoakWindow)
+		existing.Meta.Sources = firstSources(ev.Sources, existing.Meta.Sources)
 		return existing
 	}
 
@@ -4486,12 +4488,34 @@ func SyncRecordsToHindsight(ctx context.Context, hs *HindsightClient, repoID, re
 	if err != nil {
 		return upserted, deleted, err
 	}
+	// A project record naming another repository is never retained either,
+	// and an earlier shared copy under that repository's prefix is deleted.
+	staleProject := map[string]bool{}
 	for _, r := range secondary {
 		secRepo := strings.TrimSpace(r.Meta.Repo)
+		if r.IsProject() {
+			staleProject[r.DocumentID(secRepo)] = true
+			continue
+		}
 		if err := hs.RetainRecord(ctx, secRepo, r); err != nil {
 			return upserted, deleted, err
 		}
 		upserted = append(upserted, r.Meta.ID)
+	}
+	if len(staleProject) > 0 {
+		docs, err := hs.ListDocuments(ctx)
+		if err != nil {
+			return upserted, deleted, err
+		}
+		for _, doc := range docs {
+			if !staleProject[doc.ID] {
+				continue
+			}
+			if err := hs.DeleteDocument(ctx, doc.ID); err != nil {
+				return upserted, deleted, err
+			}
+			deleted = append(deleted, doc.ID)
+		}
 	}
 	return upserted, deleted, nil
 }
@@ -5573,7 +5597,7 @@ func (c *Curator) RunDream(ctx context.Context) (DreamReport, error) {
 		report.Deleted = deleted
 	} else {
 		for _, r := range records {
-			if len(ValidateRecord(r)) == 0 {
+			if len(ValidateRecord(r)) == 0 && !r.IsProject() {
 				report.Upserted = append(report.Upserted, r.Meta.ID)
 			}
 		}
