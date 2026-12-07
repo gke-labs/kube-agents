@@ -6,9 +6,9 @@ fastapi>=0.165.0,<1
 # raises TypeError on its first request. fastapi does not bound it, so the bound
 # is here until a fastapi release handles 1.46.
 opentelemetry-api<1.46
-httpx>=0.28.1,<1
+httpx>=0.29.0,<1
 pydantic>=2.14.4,<3
-uvicorn>=0.54.0,<1
+uvicorn>=0.55.0,<1
 # The upper bound was Streamlit's: 1.62.0 required websockets<17, so raising
 # this pin made the file unresolvable rather than merely untested. The 1.65.0
 # floor above allows websockets<18, so the cap is now ours and lifting it is
