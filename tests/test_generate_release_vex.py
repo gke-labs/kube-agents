@@ -1,0 +1,208 @@
+"""Unit tests for scripts/release/generate_release_vex.sh.
+
+Tests argument validation, the release with no statement (no document, no
+registry read), digest resolution in each release registry, the CI and local
+handling of an image whose digest cannot be read, and a malformed source.
+"""
+
+import json
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+from tests.testing.common import (
+    INVALID_GA_RELEASE_TAGS,
+    MOCK_DEFAULT_REGISTRY_PREFIX,
+    create_mock_git_repo,
+    get_isolated_test_env,
+)
+from tests.testing.release import (
+    MOCK_ADDITIONAL_RELEASE_REGISTRY_PREFIX,
+    MOCK_CANDIDATE_RELEASE_IMAGES,
+    MOCK_RELEASE_BUNDLE_VERSION,
+    commit_required_release_images,
+    create_mock_docker_binary,
+)
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+_VEX_SCRIPT = _REPO_ROOT / "scripts" / "release" / "generate_release_vex.sh"
+
+VERSION = MOCK_RELEASE_BUNDLE_VERSION
+VEX_ASSET = f"kube-agents-{VERSION}.openvex.json"
+DIGEST = "sha256:" + "c" * 64
+OTHER_DIGEST = "sha256:" + "d" * 64
+BUILD_DATE = "2026-12-07T10:00:00Z"
+STATEMENT = {
+    "vulnerability": "CVE-2026-11111",
+    "images": ["platform-agent"],
+    "status": "not_affected",
+    "justification": "vulnerable_code_not_in_execute_path",
+    "impact_statement": "The image never starts the affected daemon.",
+    "assessed": "2026-12-01",
+}
+
+
+class GenerateReleaseVexTest(unittest.TestCase):
+    def setUp(self):
+        # A repository of its own: the script reads the release's image list at
+        # the tag's commit, and this checkout carries real tags by these names.
+        self.repo_temp_dir, self.repo_dir, self.git = create_mock_git_repo()
+        self.addCleanup(self.repo_temp_dir.cleanup)
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.temp = pathlib.Path(temp_dir.name)
+        self.bin_dir = self.temp / "bin"
+        self.dist_dir = self.temp / "dist"
+        self.statements = self.temp / "statements.json"
+        self.output = self.dist_dir / VEX_ASSET
+
+    def _write(self, *entries):
+        self.statements.write_text(json.dumps({"statements": list(entries)}))
+
+    def _docker(self, images):
+        _, log_path = create_mock_docker_binary(self.bin_dir, image_digests=images)
+        return log_path
+
+    def _run_script(self, args=None, env=None):
+        full_env = get_isolated_test_env(
+            overrides={
+                "DIST_DIR": str(self.dist_dir),
+                "VEX_STATEMENTS_FILE": str(self.statements),
+                "REGISTRY_PREFIX": MOCK_DEFAULT_REGISTRY_PREFIX,
+                "CI": "true",
+                **(env or {}),
+            },
+            bin_dir=self.bin_dir,
+            absent=("BUILD_DATE", "ADDITIONAL_RELEASE_REGISTRY_PREFIX", "GH_ORG", "GH_REPO"),
+        )
+        return subprocess.run(
+            ["bash", str(_VEX_SCRIPT)] + (args if args is not None else [VERSION]),
+            capture_output=True,
+            text=True,
+            env=full_env,
+            cwd=self.repo_dir,
+        )
+
+    def test_missing_tag_fails(self):
+        proc = self._run_script([])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("TAG_NAME must be specified", proc.stderr)
+
+    def test_invalid_semver_fails(self):
+        for bad_tag in INVALID_GA_RELEASE_TAGS:
+            with self.subTest(bad_tag=bad_tag):
+                proc = self._run_script([bad_tag])
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("not a valid pure numeric SemVer", proc.stderr)
+
+    def test_no_statement_writes_no_document_and_reads_no_registry(self):
+        self._write()
+        docker_log = self._docker({})
+        proc = self._run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("no OpenVEX document written", proc.stdout)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(docker_log.exists())
+
+    def test_statement_names_the_image_by_its_digest(self):
+        self._write(STATEMENT)
+        self._docker({f"{MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent:{VERSION}": DIGEST})
+        proc = self._run_script(env={"BUILD_DATE": BUILD_DATE})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        document = json.loads(self.output.read_text())
+        self.assertEqual(document["@context"], "https://openvex.dev/ns/v0.2.0")
+        self.assertEqual(document["timestamp"], BUILD_DATE)
+        self.assertEqual(
+            document["@id"],
+            f"https://github.com/gke-labs/kube-agents/releases/download/{VERSION}/{VEX_ASSET}",
+        )
+        (statement,) = document["statements"]
+        self.assertEqual(
+            [product["@id"] for product in statement["products"]],
+            [
+                "pkg:oci/platform-agent@sha256%3A"
+                + "c" * 64
+                + f"?repository_url={MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent"
+            ],
+        )
+
+    def test_each_release_registry_is_a_product(self):
+        self._write(STATEMENT)
+        self._docker(
+            {
+                f"{MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent:{VERSION}": DIGEST,
+                f"{MOCK_ADDITIONAL_RELEASE_REGISTRY_PREFIX}/platform-agent:{VERSION}": OTHER_DIGEST,
+            }
+        )
+        proc = self._run_script(env={"ADDITIONAL_RELEASE_REGISTRY_PREFIX": MOCK_ADDITIONAL_RELEASE_REGISTRY_PREFIX})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        (statement,) = json.loads(self.output.read_text())["statements"]
+        self.assertEqual(
+            [product["@id"] for product in statement["products"]],
+            [
+                "pkg:oci/platform-agent@sha256%3A"
+                + "c" * 64
+                + f"?repository_url={MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent",
+                "pkg:oci/platform-agent@sha256%3A"
+                + "d" * 64
+                + f"?repository_url={MOCK_ADDITIONAL_RELEASE_REGISTRY_PREFIX}/platform-agent",
+            ],
+        )
+
+    def test_document_time_is_the_release_commit_date_and_a_rerun_is_identical(self):
+        self._write(STATEMENT)
+        self._docker({f"{MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent:{VERSION}": DIGEST})
+        self.git("tag", VERSION)
+        committed = self.git("log", "-1", "--format=%ct", VERSION).stdout.strip()
+        proc = self._run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        first = self.output.read_bytes()
+        expected = subprocess.run(
+            ["date", "-u", "-d", f"@{committed}", "+%Y-%m-%dT%H:%M:%SZ"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        self.assertEqual(json.loads(first)["timestamp"], expected)
+        self.assertEqual(self._run_script().returncode, 0)
+        self.assertEqual(self.output.read_bytes(), first)
+
+    def test_unresolved_digest_fails_in_ci(self):
+        self._write(STATEMENT)
+        self._docker({})
+        proc = self._run_script()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn(f"Cannot resolve the digest of {MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent:{VERSION}", proc.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_unresolved_digest_off_ci_warns_and_writes_nothing(self):
+        self._write(STATEMENT)
+        self._docker({})
+        proc = self._run_script(env={"CI": ""})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Skipping local OpenVEX generation", proc.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_malformed_source_fails(self):
+        self._write(dict(STATEMENT, status="fixed"))
+        docker_log = self._docker({})
+        proc = self._run_script()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("'status' must be one of", proc.stderr)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(docker_log.exists())
+
+    def test_statement_for_an_image_the_release_does_not_ship_is_left_out(self):
+        # The release's own list, read at its tag: a line cut before an image
+        # existed gets no statement about it.
+        commit_required_release_images(self.repo_dir, self.git, MOCK_CANDIDATE_RELEASE_IMAGES)
+        self.git("tag", VERSION)
+        self._write(dict(STATEMENT, images=["web-console"]))
+        docker_log = self._docker({})
+        proc = self._run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("no OpenVEX document written", proc.stdout)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(docker_log.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

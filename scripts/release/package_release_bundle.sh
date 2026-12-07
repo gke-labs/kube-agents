@@ -2,8 +2,8 @@
 # ==============================================================================
 # 📦 Kubernetes Agentic Harness (kube-agents) Release Bundle Packaging Engine
 # ==============================================================================
-# Packages Helm charts, web-distribution bundles (.tar.gz, .zip), generates SBOMs,
-# builds the standalone binaries (build_release_binaries.sh),
+# Packages Helm charts, web-distribution bundles (.tar.gz, .zip), generates SBOMs
+# and the OpenVEX document, builds the standalone binaries (build_release_binaries.sh),
 # and computes sha256 checksums atomically into DIST_DIR (default: build/dist).
 #
 # Usage:
@@ -229,6 +229,13 @@ generate_sboms() {
   fi
 }
 
+# The OpenVEX document goes into the same staging directory as the SBOMs, so
+# the checksums and their Cosign signature cover it the same way.
+generate_vex() {
+  echo "🛡️ Invoking OpenVEX generation for the release container images..."
+  DIST_DIR="${TMP_DIST_DIR}" bash "${SCRIPT_DIR}/generate_release_vex.sh" "${TAG_NAME}"
+}
+
 # The standalone binaries go into the same staging directory, so the checksums,
 # their signature and the GitHub Release cover them like the bundle.
 build_binaries() {
@@ -288,6 +295,7 @@ main() {
   package_helm_charts
   create_archives
   generate_sboms
+  generate_vex
   build_binaries
   compute_checksums
   promote_artifacts

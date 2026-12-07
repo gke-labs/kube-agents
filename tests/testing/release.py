@@ -3,6 +3,7 @@
 import pathlib
 import re
 import shutil
+import tempfile
 
 from tests.testing.common import (
     INVALID_GA_RELEASE_TAGS,
@@ -420,8 +421,35 @@ exit {exit_code}
     return cosign_path, log_path
 
 
-def create_mock_gh_binary(bin_dir, log_file=None, existing_releases=()):
-    """Creates a mock gh CLI supporting release view and create commands."""
+def empty_vex_statements_file(test):
+    """A statements source with no entry, removed when `test` ends.
+
+    The release scripts read scripts/release/openvex_statements.json unless
+    VEX_STATEMENTS_FILE names another file. A test of anything else names this
+    one, so an assessment a maintainer adds to the real file does not send
+    that test to a registry for a digest.
+    """
+    temp_dir = tempfile.TemporaryDirectory()
+    test.addCleanup(temp_dir.cleanup)
+    path = pathlib.Path(temp_dir.name) / "openvex_statements.json"
+    path.write_text('{"statements": []}\n')
+    return str(path)
+
+
+def link_python3(bin_dir):
+    """Adds python3 to a minimal tools directory: the OpenVEX steps of the release scripts run it."""
+    link = pathlib.Path(bin_dir) / "python3"
+    if not link.exists():
+        link.symlink_to(shutil.which("python3"))
+    return bin_dir
+
+
+def create_mock_gh_binary(bin_dir, log_file=None, existing_releases=(), notes_copy=None):
+    """Creates a mock gh CLI supporting release view and create commands.
+
+    `notes_copy` is a path `release create` copies its --notes-file to: the
+    file is the caller's temporary one and is gone when the script returns.
+    """
     bin_path = pathlib.Path(bin_dir)
     bin_path.mkdir(parents=True, exist_ok=True)
     gh_path = bin_path / "gh"
@@ -437,6 +465,13 @@ if [ "$1" = "release" ] && [ "$2" = "view" ]; then
   exit 1
 fi
 if [ "$1" = "release" ] && [ "$2" = "create" ]; then
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--notes-file" ] && [ -n "{notes_copy or ''}" ]; then
+      cp "$arg" "{notes_copy or ''}"
+    fi
+    prev="$arg"
+  done
   exit 0
 fi
 if [ "$1" = "release" ] && [ "$2" = "upload" ]; then
