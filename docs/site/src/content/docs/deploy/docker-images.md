@@ -78,7 +78,7 @@ Several images keep a second copy of their pin elsewhere in the tree: a chart va
 
 ### Built and published by this repo
 
-Tagged with the release version; `:latest` on every push to `main`.
+Tagged with the release version; `:latest` is the newest release.
 
 | Image | Upstream reference | Pin | Override | Pulled by |
 | ----- | ------------------ | --- | -------- | --------- |
@@ -112,6 +112,9 @@ Pinned here so `make mirror-images` and the install ask for the same version.
 | `litellm` | `ghcr.io/berriai/litellm` | `v1.108.18` | `LITELLM_IMAGE` | The LiteLLM gateway, from either the chart or the kustomize integration. |
 | `fluent-bit` | `docker.io/fluent/fluent-bit` | `5.2.1` | `FLUENT_BIT_IMAGE` | The logging sidecar the operator injects into every agent pod. |
 | `nats` | `docker.io/library/nats` | `2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00` | `A2A_NATS_IMAGE` | The NATS StatefulSet the operator renders. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, with the digest after it (`&lt;repository&gt;:&lt;version&gt;-alpine@sha256:...`): once the bus has run a versioned image, the operator refuses one it can't read a version from (`A2ABusImageHeld`). A digest alone is read only when it is this table's pin. |
+| `nats-hop-2-11-17` | `docker.io/library/nats` | `2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00` | `A2A_NATS_HOP_IMAGES` | The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it. |
+| `nats-hop-2-12-15` | `docker.io/library/nats` | `2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6` | `A2A_NATS_HOP_IMAGES` | The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it. |
+| `nats-hop-2-14-10` | `docker.io/library/nats` | `2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e` | `A2A_NATS_HOP_IMAGES` | The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it. |
 | `nats-box` | `docker.io/natsio/nats-box` | `0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375` | `A2A_PROVISION_IMAGE` | The provision Job the operator runs against that NATS. |
 | `nats-server-config-reloader` | `docker.io/natsio/nats-server-config-reloader` | `0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c` | `A2A_NATS_RELOADER_IMAGE` | A sidecar in the NATS pod the operator renders. |
 | `prometheus-nats-exporter` | `docker.io/natsio/prometheus-nats-exporter` | `0.20.3@sha256:4b8ddc1c86fec360b5cd3d5e1fbc6fb52bdafd5805bba3901cc52926538af255` | `A2A_NATS_EXPORTER_IMAGE` | The metrics sidecar in each pod of that NATS StatefulSet. |
@@ -144,7 +147,7 @@ Needed only to rebuild the images above from source, not to run an install. Each
 
 ## Published images
 
-Every image below is published to `ghcr.io/gke-labs/kube-agents/<image>` on each push to `main`, and when a merge lands on a `release/<X.Y>` branch whose commit has no images yet, tagged with the pushed commit's SHA; `:latest` follows `main` alone. A push to `main` also publishes `platform-agent`, `credential-proxy`, `kube-proxy`, `replay-proxy`, `agent-sandbox`, `pubsub-platform` and `gke-stockout-investigator` to a Google Artifact Registry repository through [`docker-publish-gcp.yml`](https://github.com/gke-labs/kube-agents/blob/main/.github/workflows/docker-publish-gcp.yml), built there by Cloud Build. `k8s-operator` and the A2A `next`-stack images are not built by that workflow (the [image inventory](#built-and-published-by-this-repo) above lists every first-party image an install pulls; [`k8s-api-proxy`](#k8s-api-proxy) is published to GHCR as well and is in neither the inventory nor that workflow). Production SemVer release tags (`X.Y.Z`) are promoted from the GHCR commit images without rebuilding — see [Release versioning](/kube-agents/deploy/release-versioning/).
+Every image below is published to `ghcr.io/gke-labs/kube-agents/<image>` by each release, tagged with the release version; `:latest` is the newest release. The [image inventory](#built-and-published-by-this-repo) above lists every first-party image an install pulls; [`k8s-api-proxy`](#k8s-api-proxy) is published as well, from the first release that ships it, and is not in the inventory. A release retags the images built for its commit without rebuilding — see [Release versioning](/kube-agents/deploy/release-versioning/).
 
 ### `platform-agent`
 
@@ -158,7 +161,7 @@ There is no cluster or forge tooling in this image, in any form, and a build gua
 
 Its `git` holds no credential and reaches no forge, and there is no `gh`: repositories are fetched and changed through the version-control skill's verbs, which the broker serves. Agent-pod code that needs one of them reaches the sandbox over SSH through `agents/platform/scripts/sandbox_exec.py`, and the sandbox reaches the broker at the `<name>-credential-proxy` Service and the Kubernetes API proxy at `<name>-kube-proxy`.
 
-What is installed is the debugging set the agent's own processes use: `curl`, `jq`, `dnsutils`, `iputils-ping`, `patch`, `wget`, `nano`, `vim`.
+What is installed is the debugging set the agent's own processes use: `curl`, `jq`, `iputils-ping`, `patch`, `wget`, `nano`, `vim`. It has no `dig`, `nslookup` or `host`; `getent ahosts <name>` lists the addresses a name resolves to there.
 
 It also builds two Go binaries in a builder stage and copies them into the image: the `k8s-event-watcher` from `k8s-operator/cmd/k8s-event-watcher/` and the `drift-detector` from `k8s-operator/cmd/drift-detector/`. Both land in the shared `agent-base` stage, so the `credential-proxy` image below carries them too — which is the image that actually runs them, in the gateway pod's `agent-api-auth` sidecar.
 

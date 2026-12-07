@@ -436,6 +436,8 @@ A task that fails posts `❌ failed — <why>`, in plain words, or `❌ failed: 
 
 On Google Chat, the agent's answer is one formatted text message. Its first sentence is bold, the rest is detail or an open "why" section with any table as a monospace block, and a next step or its options are buttons under it. The final answer to each ask, and each alert or report the agent posts on its own, ends with 👍 and 👎 buttons after any others ([Answer feedback](#answer-feedback)).
 
+Where the gateway lays out the agent's answer (Slack, Google Chat and Microsoft Teams), a next step that can't be a button is written out instead. A step too long for a button, or one that carries a redacted value, ends the answer's detail as `Next step: <the step>`, under **why** when the answer is long. A step that is a word the gateway reads itself, such as `stop`, or that holds a link or a mention, is not shown at all, and neither is one when the answer offers options.
+
 A card's progress draws one plan message edited in place. A card's report, the needs-you question, the pull-request message, the fleet-audit card, the first-run report, the findings nudge and the stuck-task report lay out the same way as on Slack. The stuck-task report's [Retry and Drop](#stuck-task-report-buttons) are numbered. Google Chat draws no reactions on your message, since the app's credential cannot add one.
 
 A first sentence longer than 150 characters is cut at a clause, as on Slack, or at a word when no clause fits. The bold line then ends in "…" and the detail opens on one, so no word of it is lost. The same cut holds on Slack.

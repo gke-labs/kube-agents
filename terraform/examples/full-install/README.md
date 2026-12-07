@@ -603,6 +603,8 @@ It exists because the chart is installed from this checkout, and a checkout's `C
 carries an `appVersion` placeholder that never matches a published image tag — so the
 chart's usual tag defaulting cannot work here (see the [chart README](../../../charts/kube-agents/README.md)).
 For production, always pin a validated numeric SemVer release tag or full commit SHA.
+`latest` is the newest release, not the tip of `main`: from a `main` checkout, set `image_tag` to
+a commit whose images your registry holds.
 
 ### Installing the charts from a separate pipeline (`install_helm_releases`)
 
