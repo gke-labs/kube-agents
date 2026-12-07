@@ -104,6 +104,10 @@ def main(root: Path = Path("/opt/hermes")) -> None:
             raise _fail(f"flag on, --agent-view subscribes {STOP_EVENT}")
         _check_scopes(agent, "flag-on agent-view")
 
+    with _flag(None):
+        if _manifest(manifest_module, agent_view=True, name=APP_NAME) != agent:
+            raise _fail("flag unset, the --agent-view manifest differs from flag on's")
+
     print(
         "slack_agent_view verify: flag off is upstream's; flag on changes only --agent-view's description"
     )

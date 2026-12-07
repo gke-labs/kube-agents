@@ -4,8 +4,8 @@ Installed into the image at ``/opt/hermes/gateway/slack_ux_clicks.py``.
 :func:`register` adds this module's listeners to a Slack adapter's Bolt app.
 No patch wires it into Hermes' own Slack adapter, which an operator install
 does not run, so nothing in the image calls it: the A2A gateway answers the
-clicks. Other gateway modules and the incident-context plugin read this
-module's rules.
+clicks. Other gateway modules read this module's rules, and the
+incident-context plugin has a copy of them.
 
 Upstream, and why it changes
 ----------------------------

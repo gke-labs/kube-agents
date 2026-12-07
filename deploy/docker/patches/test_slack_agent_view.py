@@ -181,6 +181,11 @@ class FlagOnTest(unittest.TestCase):
         self.assertNotIn(STOP_EVENT, events)
         self.assertIn("app_home_opened", events)
 
+    def test_flag_unset_is_on(self):
+        with flag(None):
+            got = manifest(load(self.root, MANIFEST), agent_view=True, name="kube-agents")
+        self.assertEqual(got["features"]["agent_view"]["agent_description"], "Chat with kube-agents in Slack Messages.")
+
 
 class FlagValuesTest(unittest.TestCase):
     def test_manifest_check_accepts_what_the_presenter_accepts(self):
