@@ -230,6 +230,41 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         self.run_script()
         self.assertIn("- `` the `spec.mode` field moves `` → 1.0.0", self.log.read_text(encoding="utf-8"))
 
+    def test_a_shipped_fragment_is_moved_into_the_table_in_the_pushed_commit(self):
+        """The relabel stages the page, the trace entry and the fragment's deletion, and the script commits
+        all three (#8356)."""
+        fragment = self.repo.root / "docs" / "upgrade-pending" / "a-fragment.yaml"
+        fragment.parent.mkdir(parents=True)
+        fragment.write_text('change: "a fragment change"\nmeets: "what it meets"\n', encoding="utf-8")
+        added = self.repo.commit("feat: a fragment")
+        self.repo.tag("1.0.0")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        changed = subprocess.run(["git", "--git-dir", str(self.origin), "show", "--name-status", "--format=",
+                                  f"refs/heads/{BRANCH}"], check=True, capture_output=True, text=True).stdout
+        self.assertIn("D\tdocs/upgrade-pending/a-fragment.yaml", changed)
+        self.assertIn(f"M\t{PAGE}", changed)
+        self.assertIn("A\tdocs/upgrade-table-traces.txt", changed)
+        traces = subprocess.run(["git", "--git-dir", str(self.origin), "show",
+                                 f"{BRANCH}:docs/upgrade-table-traces.txt"],
+                                check=True, capture_output=True, text=True).stdout
+        self.assertEqual(traces, f"{added} a fragment change\n")
+        self.assertIn("`a fragment change` → 1.0.0", self.log.read_text(encoding="utf-8"))
+
+    def test_a_staged_file_outside_the_relabels_own_stops_the_commit(self):
+        """The commit takes the whole index, so a file staged by anything but the relabel stops the run
+        instead of riding into the bot's pull request."""
+        self.repo.commit("feat: shipped", row=row("pending", "a shipped change"))
+        self.repo.tag("1.0.0")
+        stray = self.repo.root / "stray.txt"
+        stray.write_text("not the relabel's\n", encoding="utf-8")
+        subprocess.run(["git", "add", "stray.txt"], cwd=self.repo.root, check=True)
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("stray.txt", result.stderr)
+        self.assertFalse(self.origin_has(f"refs/heads/{BRANCH}"))
+        self.assertEqual([c for c in self.calls() if c.startswith("gh ")], [])
+
     def test_a_version_that_is_not_a_release_number_is_refused(self):
         result = self.run_script(version="v1.0")
         self.assertEqual(result.returncode, 1)

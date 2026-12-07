@@ -1,0 +1,8 @@
+[
+  {
+    "expected": 0,
+    "carrier": "result",
+    "text": "*The payments-db key leaked into the job log.*\n\nAnyone with log access could read it until the log rotates at 18:00.\n\nNext step: rotate [redacted]",
+    "widgets": null
+  }
+]

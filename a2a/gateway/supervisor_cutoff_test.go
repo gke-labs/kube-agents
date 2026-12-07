@@ -428,7 +428,7 @@ func TestEveryGatewayReadTakesTheCutoffForAProfileTask(t *testing.T) {
 			return !empty, true
 		}},
 		{name: "chainUsage", read: func(rec *SessionRecord, taskID string) (bool, bool) {
-			r.g.chainUsage(ctx, rec, taskID, "", nil)
+			r.g.chainUsage(ctx, rec, taskID, "", nil, "")
 			return false, false
 		}},
 		{name: "rehydration primer", shape: func(rec *SessionRecord, taskID string) *SessionRecord {
