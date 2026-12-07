@@ -548,6 +548,12 @@ type DispatchProfile struct {
 	// broker admits to the version-control read verbs alone. False, they are
 	// minted none, as before.
 	RepositoryReads bool `json:"repositoryReads,omitempty"`
+	// ScriptsOnly, set, makes the profile take script-run tasks alone
+	// (spec.scriptsOnly, #5622): the dispatcher refuses a submission whose
+	// trigger names no script. The gateway refuses the same first, from the
+	// card; this holds one an older gateway sent. An older dispatcher
+	// ignores the field and admits it, as it does today.
+	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
 	// JobTemplateRef says which rendering of the profile's own
 	// DispatchJobTemplates in the profile namespace holds its Job template.
 	// The operator writes those objects, the admission policy's params,
