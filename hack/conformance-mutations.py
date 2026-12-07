@@ -675,7 +675,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-snapshot-label-unchecked",
         "a2a/memory/curator.go",
-        ("\tif expectProject && !isProject && resp.StatusCode == http.StatusOK {\n", "\tif false {\n"),
+        ('\tif expectProject && !isProject && (resp.StatusCode == http.StatusOK || strings.TrimSpace(parsed.Role) != "") {\n', "\tif false {\n"),
         "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
         "trust the curator's own list when the broker disagrees -- a snapshot "
         "the broker served as managed is then indexed as project memory",
@@ -715,6 +715,23 @@ MUTATIONS: list[Mutation] = [
         "test_A3_project_memory_lives_in_its_own_bank",
         "unpack the project snapshot where the other snapshots go -- shared "
         "readers of the verified tree then load project records",
+    ),
+    Mutation(
+        "A3-project-staged-in-repodir",
+        "a2a/memory/curator.go",
+        ("\treturn filepath.Join(filepath.Dir(clean), filepath.Base(clean)+projectStagingSuffix)\n",
+         "\treturn filepath.Join(clean, projectStagingSuffix)\n"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "stage the project snapshot inside RepoDir, a tidy place for it -- "
+        "the guard and file walkers over RepoDir then read project records",
+    ),
+    Mutation(
+        "A3-project-empty-answer-syncs",
+        "a2a/memory/curator.go",
+        ("\t\tif len(tarBytes) == 0 {\n\t\t\treturn \"\", errNotProjectSnapshot", "\t\tif false {\n\t\t\treturn \"\", errNotProjectSnapshot"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "treat a too-large or path-not-found answer as an empty repository -- "
+        "an unlabelled answer then empties the planner's bank",
     ),
     Mutation(
         "A3-project-retain-any-record",

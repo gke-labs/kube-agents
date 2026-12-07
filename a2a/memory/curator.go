@@ -1236,7 +1236,7 @@ func (c *Curator) postBrokerSnapshotRequest(ctx context.Context, httpClient *htt
 		// path (indexProjectRepoLocked) accepts this label.
 		return resp.StatusCode, nil, brokerSnapshotResponse{}, errProjectSnapshot
 	}
-	if expectProject && !isProject && resp.StatusCode == http.StatusOK {
+	if expectProject && !isProject && (resp.StatusCode == http.StatusOK || strings.TrimSpace(parsed.Role) != "") {
 		// The curator's project_repos lists this repository but the broker
 		// served it unlabelled: the two lists disagree, so nothing is indexed
 		// as project. Only an archive-carrying answer is labelled; a
@@ -4016,16 +4016,18 @@ func parseRepoStateEntries(raw []byte) (entries []string, nonEmpty bool) {
 	return entries, hasActiveLine
 }
 
-// projectStagingSubdir, under the curator's RepoDir, is where a project
-// snapshot is unpacked while it is indexed. No knowledge root is under it, so
-// LoadRecords on RepoDir never reads it.
-const projectStagingSubdir = ".project-staging"
+// projectStagingSuffix names where a project snapshot is unpacked while it
+// is indexed: a sibling of the curator's RepoDir (<RepoDir>.project-staging),
+// never inside it, since several readers walk the whole of RepoDir.
+const projectStagingSuffix = ".project-staging"
 
 func (c *Curator) projectStagingDir() string {
-	if strings.TrimSpace(c.cfg.RepoDir) == "" {
+	repoDir := strings.TrimSpace(c.cfg.RepoDir)
+	if repoDir == "" {
 		return ""
 	}
-	return filepath.Join(c.cfg.RepoDir, projectStagingSubdir)
+	clean := filepath.Clean(repoDir)
+	return filepath.Join(filepath.Dir(clean), filepath.Base(clean)+projectStagingSuffix)
 }
 
 // indexProjectRepo indexes a repository the install's project_repos lists
@@ -4085,6 +4087,13 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 		return refuse(fmt.Sprintf("repo %q has no canonical owner/name", repoID))
 	}
 	rev, err := c.fetchBrokerSnapshotLocked(ctx, strings.TrimSpace(listEntry), true, func(rev string, tarBytes []byte) (string, error) {
+		// An answer with no archive (too large with no record root, or no
+		// such path) carries no label, so nothing vouches that it is the
+		// project repository's: the sync below would empty the bank on it.
+		// It indexes nothing and the bank keeps what it has.
+		if len(tarBytes) == 0 {
+			return "", errNotProjectSnapshot
+		}
 		if err := unpackVerifiedSnapshotArchive(tmp, vDir, cleanRepo, tarBytes, false); err != nil {
 			return "", err
 		}

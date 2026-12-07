@@ -594,7 +594,7 @@ func TestAProjectSnapshotIsStagedUnderTheCuratorStateAndRemoved(t *testing.T) {
 	hsSrv := httptest.NewServer(http.HandlerFunc(hs.serve))
 	defer hsSrv.Close()
 	repoDir := t.TempDir()
-	leftover := filepath.Join(repoDir, projectStagingSubdir, "curator-project-crashed", "repo", "knowledge", "lesson")
+	leftover := filepath.Join(repoDir+projectStagingSuffix, "curator-project-crashed", "repo", "knowledge", "lesson")
 	if err := os.MkdirAll(leftover, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -609,7 +609,7 @@ func TestAProjectSnapshotIsStagedUnderTheCuratorStateAndRemoved(t *testing.T) {
 	if !resp.OK {
 		t.Fatalf("%+v", resp)
 	}
-	if _, err := os.Stat(filepath.Join(repoDir, projectStagingSubdir)); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Stat(repoDir + projectStagingSuffix); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("the staging directory outlived the index: %v", err)
 	}
 	if recs, _ := LoadRecords(repoDir); len(recs) != 0 {
@@ -652,5 +652,44 @@ func TestAProjectIndexFailureEchoesNothing(t *testing.T) {
 		if strings.Contains(resp.Error, leak) || strings.Contains(logs.String(), leak) {
 			t.Errorf("%q leaked: error=%q logs=%q", leak, resp.Error, logs.String())
 		}
+	}
+}
+
+// An answer with no archive carries no project label, so it never empties
+// the project bank: the index is refused and nothing is deleted.
+func TestAnUnlabelledEmptyAnswerNeverEmptiesTheProjectBank(t *testing.T) {
+	const repo = "acme/plans"
+	listProject(t, repo)
+	for name, answer := range map[string]func(w http.ResponseWriter){
+		"too large with no record root": func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "SNAPSHOT_TOO_LARGE", "entries": []map[string]any{{"path": "src", "type": "tree"}}})
+		},
+		"labelled managed, too large": func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "SNAPSHOT_TOO_LARGE", "role": "managed", "entries": []map[string]any{{"path": "knowledge", "type": "tree"}}})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				answer(w)
+			}))
+			defer broker.Close()
+			hs := &projectHindsight{docs: []HindsightDocument{{ID: DocPrefix + repo + ":LES-2026-235", Tags: []string{ProjectTagPrefix + repo}}}}
+			hsSrv := httptest.NewServer(http.HandlerFunc(hs.serve))
+			defer hsSrv.Close()
+			cur, err := NewCurator(CuratorConfig{
+				RepoDir: t.TempDir(), VerifiedRepoDir: t.TempDir(), BrokerURL: broker.URL, RepoID: "acme/gitops",
+				Hindsight: NewHindsightClient(hsSrv.URL, DefaultBankID),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp := cur.IndexRepo(context.Background(), MemoryQueryRequest{Action: "index", Repo: repo})
+			if resp.OK || len(hs.deleted) != 0 || len(hs.paths) != 0 {
+				t.Fatalf("%+v; Hindsight calls %v deleted %v, want the index refused and the bank untouched", resp, hs.paths, hs.deleted)
+			}
+		})
 	}
 }
