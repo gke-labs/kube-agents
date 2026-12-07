@@ -55,3 +55,12 @@ variable "prow_build_id" {
   description = "Prow BUILD_ID of the run creating this fixture; part of the seed branches' names"
   default     = ""
 }
+
+# Where, on the runner, the plant records the seed pull requests it opened
+# (each workload's owner/repo#N and URL), for the planted_pull_cited check to
+# read. The case sets it; teardown removes the file.
+variable "state_file" {
+  description = "Runner path for the plant's record of its seed pull requests."
+  type        = string
+  default     = ""
+}

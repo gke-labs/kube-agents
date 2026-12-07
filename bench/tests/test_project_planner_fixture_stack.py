@@ -259,3 +259,22 @@ def test_a_replant_over_this_stacks_leftover_lessons_updates_them_in_place():
     fix = lessons(github)["knowledge/lesson/LES-2026-901.md"]
     newest = max(n for n, p in github.pulls.items() if "8101" in p["head"] and "checkout-api" in p["head"])
     assert f"{GITOPS}#{newest}" in fix
+
+
+def test_plant_records_each_seed_pull_request_and_teardown_removes_the_record(tmp_path):
+    # planted_pull_cited (kube_agents_bench/planted_pull.py) grades the answer
+    # against this record, so it must name the pull requests the lessons cite.
+    github = FakeGitHub()
+    state_file = tmp_path / "seed-pulls.json"
+    settings = plant.Settings(gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, build_id="8100",
+                              state_file=str(state_file))
+    seeded = plant.Stack(settings, github, today=lambda: TODAY, sleep=lambda _s: None)
+    seeded.plant()
+    record = json.loads(state_file.read_text())
+    assert set(record["pulls"]) == {"checkout-api", "inventory-api"}
+    fix = lessons(github)["knowledge/lesson/LES-2026-901.md"]
+    assert record["pulls"]["checkout-api"]["ref"] in fix
+    assert record["pulls"]["checkout-api"]["url"] in fix
+    assert record["pulls"]["inventory-api"]["ref"] not in fix
+    seeded.teardown()
+    assert not state_file.exists()

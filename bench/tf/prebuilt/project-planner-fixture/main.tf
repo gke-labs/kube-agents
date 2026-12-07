@@ -41,6 +41,7 @@ locals {
     PLANNER_EVAL_GITOPS_TOKEN_FILE = var.bench_gitops_write_token_file
     PLANNER_EVAL_HOST_CLUSTER      = var.host_cluster_name
     PLANNER_EVAL_BUILD_ID          = var.prow_build_id
+    PLANNER_EVAL_STATE_FILE        = var.state_file
   }
 }
 
@@ -67,6 +68,7 @@ resource "null_resource" "fixture" {
       PLANNER_EVAL_GITOPS_TOKEN_FILE = self.triggers.PLANNER_EVAL_GITOPS_TOKEN_FILE
       PLANNER_EVAL_HOST_CLUSTER      = self.triggers.PLANNER_EVAL_HOST_CLUSTER
       PLANNER_EVAL_BUILD_ID          = self.triggers.PLANNER_EVAL_BUILD_ID
+      PLANNER_EVAL_STATE_FILE        = self.triggers.PLANNER_EVAL_STATE_FILE
     }
     command = <<-EOT
       set -euo pipefail

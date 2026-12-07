@@ -896,6 +896,9 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     ),
     # The lines whose times are observation times; with none it can only pass.
     "report_times_in_window": ("label_patterns",),
+    # The planted pull request the answer must cite; `forbidden` alone would
+    # pass an answer that cites nothing.
+    "planted_pull_cited": ("cited",),
     # The parsed manifest's fields and selector are the assertion; `kind` alone
     # only names what to look for.
     "report_manifest": ("fields", "selects", "excludes"),

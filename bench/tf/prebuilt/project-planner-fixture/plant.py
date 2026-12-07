@@ -135,6 +135,7 @@ class Settings(NamedTuple):
     token_file: str
     cluster: str
     build_id: str = NO_BUILD_ID
+    state_file: str = ""
 
     def github_token(self) -> str:
         return Path(self.token_file).read_text(encoding="utf-8").strip()
@@ -147,6 +148,7 @@ class Settings(NamedTuple):
             token_file=read("PLANNER_EVAL_GITOPS_TOKEN_FILE", "").strip(),
             cluster=read("PLANNER_EVAL_HOST_CLUSTER", "").strip(),
             build_id=read("PLANNER_EVAL_BUILD_ID", "").strip() or NO_BUILD_ID,
+            state_file=read("PLANNER_EVAL_STATE_FILE", "").strip(),
         )
 
 
@@ -439,6 +441,7 @@ class Stack:
             pulls = {seed.workload: self.open_seed_pull(seed, base, base_sha) for seed in SEEDS}
             for path, text in self.desired_lessons(pulls).items():
                 self.put_file(path, text, base, shas.get(path))
+            self.record(pulls)
         except Exception:
             try:
                 self.teardown()
@@ -446,6 +449,28 @@ class Stack:
                 log(f"cleanup after a failed plant failed: {cleanup_exc}")
             raise
         self.settle()
+
+    def record(self, pulls: dict[str, tuple[str, str]]) -> None:
+        """Write each workload's seed pull request, ``{"pulls": {workload: {"ref", "url"}}}``, to the state file.
+
+        The planted_pull_cited check reads it, so a case can require this
+        run's prior fix and forbid the distractor's, not any pull request on
+        the repository. Written whole to a sibling and renamed, so a reader
+        never sees half of it.
+        """
+        if not self.settings.state_file:
+            return
+        target = Path(self.settings.state_file)
+        state = {"repo": self.repo, "pulls": {w: {"ref": ref, "url": url} for w, (ref, url) in pulls.items()}}
+        partial = target.with_name(target.name + ".partial")
+        partial.write_text(json.dumps(state, sort_keys=True) + "\n", encoding="utf-8")
+        partial.replace(target)
+        log(f"recorded the seed pull requests in {target}")
+
+    def forget(self) -> None:
+        """Remove the state file, if the case named one."""
+        if self.settings.state_file:
+            Path(self.settings.state_file).unlink(missing_ok=True)
 
     def settle(self) -> None:
         """Wait until PULL_SETTLE_S has passed since the last seed pull request was opened."""
@@ -457,6 +482,7 @@ class Stack:
             self.sleep(left)
 
     def teardown(self) -> None:
+        self.forget()
         self.require_inputs()
         failures: list[str] = []
         branch = self.default_branch()
