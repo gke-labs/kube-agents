@@ -437,8 +437,9 @@ func isAllDigits(s string) bool {
 // of it names a credential outright (keyClearlyNamesSecret, a password,
 // passphrase, token or api key noun) or the rule's own shape is a
 // credential's (a token prefix, a URL's password, a password flag, an
-// Authorization header pair; a wrapped token, as its head and as the token
-// joined without its line break), so the seen-values set can track what a
+// Authorization header pair; a wrapped token, as its head, as the token
+// joined without its line breaks, and as each of its lines that is a whole
+// token by its own shape), so the seen-values set can track what a
 // tool's result held; nil drops them. The other rules hand it nothing: a
 // value caught after an auth scheme word, a pgpass line, a YAML data block
 // or a weak or ambiguous key may be an ordinary word, which the set would
@@ -671,6 +672,10 @@ func scrubWrappedTokens(s string, sink secretSink) string {
 		var joined strings.Builder
 		joined.WriteString(s[m[2]:m[3]])
 		joined.WriteString(s[m[4]:m[5]])
+		// A line that is a whole token by its own shape is tracked on its own
+		// too, not only inside the joined value: the first continuation line
+		// here, each later one in the loop below.
+		emitWholeTokenLine(sink, s[m[4]:m[5]])
 		end := m[1]
 		// A value wrapped more than once: each further line that is one run
 		// alone on its line, after a rest ending in a joiner, is more of it.
@@ -682,11 +687,7 @@ func scrubWrappedTokens(s string, sink secretSink) string {
 				break
 			}
 			joined.WriteString(s[start:stop])
-			// A line that is a whole token by its own shape is tracked on its
-			// own too, not only inside the joined value.
-			if run := s[start:stop]; inlineTokenValuePattern.FindString(run) == run {
-				sink.emit(run)
-			}
+			emitWholeTokenLine(sink, s[start:stop])
 			end = stop
 		}
 		sink.emit(s[m[2]:m[3]])
@@ -698,6 +699,14 @@ func scrubWrappedTokens(s string, sink secretSink) string {
 	}
 	sb.WriteString(s[last:])
 	return sb.String()
+}
+
+// emitWholeTokenLine tracks one line of a wrapped value on its own when the
+// line is a whole token by its own shape (#8321).
+func emitWholeTokenLine(sink secretSink, run string) {
+	if inlineTokenValuePattern.FindString(run) == run {
+		sink.emit(run)
+	}
 }
 
 // ScrubInline is the defence in depth on the text an executor

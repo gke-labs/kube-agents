@@ -147,12 +147,21 @@ func TestScrubSwallowsLoneJoinerWordsAfterAWrappedValue(t *testing.T) {
 }
 
 // A line in the chain that is a whole token by its own shape is tracked on
-// its own as well as inside the joined value.
+// its own as well as inside the joined value: the first continuation line as
+// well as a later one, and the second line of a two-line wrap.
 func TestCollectToolResultTracksATokenLineInsideAChain(t *testing.T) {
-	var w Seen
-	w.CollectToolResult(terminalResult(t, "xoxb-SYNTHETIC-WRAP-\n00-NOT-\nghp_SYNTHETIC0000000000000000\n"))
-	if !w.Has("ghp_SYNTHETIC0000000000000000") {
-		t.Fatalf("the token on the chain's last line was not tracked on its own; seen holds %q", w.Values())
+	for _, tc := range []struct{ name, in, token string }{
+		{"a later line", "xoxb-SYNTHETIC-WRAP-\n00-NOT-\nghp_SYNTHETIC0000000000000000\n", "ghp_SYNTHETIC0000000000000000"},
+		{"the first continuation line", "xoxb-SYNTHETIC-WRAP-\nghp_SYNTHETIC0000000000000000_\n00-NOT\n", "ghp_SYNTHETIC0000000000000000_"},
+		{"the second line of two", "xoxb-SYNTHETIC-WRAP-\nghp_SYNTHETIC0000000000000000\n", "ghp_SYNTHETIC0000000000000000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var w Seen
+			w.CollectToolResult(terminalResult(t, tc.in))
+			if !w.Has(tc.token) {
+				t.Fatalf("the token on a line of the chain was not tracked on its own; seen holds %q", w.Values())
+			}
+		})
 	}
 }
 
