@@ -20,6 +20,7 @@ import base64
 import datetime
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import urllib.parse
@@ -290,3 +291,15 @@ def test_plant_records_each_seed_pull_request_and_teardown_removes_the_record(tm
     assert record["pulls"]["inventory-api"]["ref"] not in fix
     seeded.teardown()
     assert not state_file.exists()
+
+
+def test_the_state_file_reaches_the_plant_on_apply_and_destroy(monkeypatch):
+    # devops-bench's tofu deployer drops a -var the stack does not declare, so
+    # a lost link here would leave planted_pull_cited with no record.
+    stack_dir = REPO / "bench" / "tf" / "prebuilt" / "project-planner-fixture"
+    assert re.search(r'^variable "state_file" \{', (stack_dir / "variables.tf").read_text(), re.MULTILINE)
+    main_tf = (stack_dir / "main.tf").read_text()
+    assert re.search(r"PLANNER_EVAL_STATE_FILE\s*=\s*var\.state_file", main_tf)
+    assert re.search(r"PLANNER_EVAL_STATE_FILE\s*=\s*self\.triggers\.PLANNER_EVAL_STATE_FILE", main_tf)
+    monkeypatch.setenv("PLANNER_EVAL_STATE_FILE", "/tmp/somewhere.json")
+    assert plant.Settings.from_env().state_file == "/tmp/somewhere.json"

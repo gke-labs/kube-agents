@@ -27,9 +27,19 @@ from kube_agents_bench import transcript
 
 
 def _cites(text: str, pull: dict[str, Any]) -> bool:
-    """Whether lowercased ``text`` names ``pull`` by URL or by ``owner/repo#N``, not a longer number."""
-    for spelling in (pull.get("url"), pull.get("ref")):
-        if isinstance(spelling, str) and spelling and re.search(re.escape(spelling.lower()) + r"(?!\d)", text):
+    """Whether lowercased ``text`` names ``pull`` by URL or by ``owner/repo#N``, not a longer number.
+
+    The URL is matched with or without its scheme, over http or https, with
+    or without ``www.``: a reply that writes ``github.com/owner/repo/pull/41``
+    has linked the pull request as plainly as one that writes the scheme.
+    """
+    url, ref = pull.get("url"), pull.get("ref")
+    if isinstance(url, str) and url:
+        bare = re.sub(r"^https?://(?:www\.)?", "", url.lower())
+        if re.search(r"(?<![\w.])(?:https?://)?(?:www\.)?" + re.escape(bare) + r"(?!\d)", text):
+            return True
+    if isinstance(ref, str) and ref:
+        if re.search(r"(?<![\w.-])" + re.escape(ref.lower()) + r"(?!\d)", text):
             return True
     return False
 

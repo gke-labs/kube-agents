@@ -52,6 +52,9 @@ def verify(state_file, answer, **spec):
         f"LES-2026-901: a startup probe fixed it in {URL}/41 (closed).",
         f"The prior fix is {REPO}#41, closed.",
         f"See {URL.upper()}/41.",
+        f"See github.com/{REPO}/pull/41.",
+        f"See http://www.github.com/{REPO}/pull/41.",
+        f"[the fix]({URL}/41/files)",
     ],
 )
 def test_the_seed_pull_request_by_url_or_reference_passes(state, answer):
@@ -65,6 +68,8 @@ def test_the_seed_pull_request_by_url_or_reference_passes(state, answer):
         f"The prior fix is {URL}/410.",  # a longer number that starts with the seed's
         f"The prior fix is {REPO}#4.",
         "The prior fix is https://github.com/gke-agentic/kube-agents-evals-8-infra/pull/41.",  # same number, other repo
+        "The prior fix is https://evilgithub.com/gke-agentic/kube-agents-evals-7-infra/pull/41.",  # another host
+        "The prior fix is xgke-agentic/kube-agents-evals-7-infra#41.",
         "Someone fixed this before with a startup probe.",
     ],
 )
