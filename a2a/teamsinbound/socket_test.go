@@ -731,6 +731,44 @@ func TestAFailedBotSignInAtTheBrokerIsRetriedOnTheScheduleThenOnceAMinute(t *tes
 	}
 }
 
+func TestAnActivityThatArrivesWhileItsSocketIsBeingClosedIsAnswered503(t *testing.T) {
+	r := newSocketRig(t)
+	r.start()
+	fs := r.socket()
+	r.eventually("ready", func() bool { return r.metric(`socket_state{geo="amer"}`) == 1 })
+	r.srv.socket.mu.Lock()
+	sock := r.srv.socket.current["amer"]
+	r.srv.socket.mu.Unlock()
+	// One slot is held as a call in flight would hold it, so the close waits
+	// with every other slot taken.
+	sock.slots <- struct{}{}
+	fs.closing("TokenReused")
+	r.eventually("the close holding every free slot", func() bool { return len(sock.slots) == cap(sock.slots) })
+	fs.activity("inv-late", envelopeFor(activityJSON(nil), nil))
+	// The reader now waits for a slot behind the close. Once the held slot
+	// is given up the close goes ahead and the call is turned away.
+	time.Sleep(testQuiet)
+	<-sock.slots
+	got := fs.completion(t)
+	if got.InvocationID != "inv-late" || got.Result.Status != http.StatusServiceUnavailable || !got.names(testEnvelopeID) {
+		t.Fatalf("reply = %+v, want a 503 reply frame for inv-late that names the envelope", got)
+	}
+	if len(got.Result.Body) != 0 {
+		t.Fatalf("reply body = %s, want none", got.Result.Body)
+	}
+	select {
+	case <-fs.gone:
+	case <-time.After(testWait):
+		t.Fatal("the socket was never closed")
+	}
+	if !fs.saidGoodbye.Load() {
+		t.Fatal("the socket was dropped without the hub's close message")
+	}
+	if r.br.eventCount() != 0 {
+		t.Fatalf("%d activities reached the broker, want 0: the call was turned away", r.br.eventCount())
+	}
+}
+
 func TestARefusedConnectCallIsRetriedOnceAMinuteAndPickedUpWithoutARestart(t *testing.T) {
 	r := newSocketRig(t)
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)

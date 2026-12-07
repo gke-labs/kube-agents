@@ -753,6 +753,10 @@ type socket struct {
 	// stop is closed when this side closes the socket, so a read waiting
 	// for a slot gives up.
 	stop chan struct{}
+	// turnAway is held by the reader from the arrival of an Activity call
+	// until the call has a slot or its refusal is written, so retire closes
+	// the connection only after a call it turned away is answered.
+	turnAway sync.Mutex
 
 	readyOnce  sync.Once
 	retireOnce sync.Once
@@ -824,7 +828,10 @@ func (k *socket) retire(linger time.Duration) {
 			}
 		}
 		close(k.stop)
+		// A call the reader was holding for a slot is answered first.
+		k.turnAway.Lock()
 		k.conn.close()
+		k.turnAway.Unlock()
 	})
 }
 
@@ -913,11 +920,14 @@ func (s *Server) dispatch(sock *socket, msg hubMessage) {
 		s.acknowledge(sock, msg)
 	case targetActivity:
 		// At the bound this waits, and the socket is not read meanwhile.
+		sock.turnAway.Lock()
 		select {
 		case sock.slots <- struct{}{}:
 			go s.serveCall(sock, msg)
 		case <-sock.stop:
+			s.turnAway(sock, msg)
 		}
+		sock.turnAway.Unlock()
 	case targetSocketClosing:
 		code := socketClosingCode(msg.Arguments)
 		sock.mu.Lock()
@@ -943,6 +953,18 @@ func (s *Server) acknowledge(sock *socket, msg hubMessage) {
 	if msg.InvocationID != "" {
 		_ = sock.conn.write(completionFrame(msg.InvocationID, nil))
 	}
+}
+
+// turnAway answers an Activity call that arrived while this side was closing
+// its socket: a 503 reply frame, so Microsoft has an answer for the call. The
+// activity is not read past its envelope's id and reaches no check.
+func (s *Server) turnAway(sock *socket, msg hubMessage) {
+	s.log.Warn("teams inbound: an activity arrived on a socket this receiver was closing; answered 503", "geo", sock.geo)
+	if msg.InvocationID == "" {
+		return
+	}
+	env, _ := decodeEnvelope(msg.Arguments)
+	_ = sock.conn.write(completionFrame(msg.InvocationID, replyFrame(env.id, http.StatusServiceUnavailable, "")))
 }
 
 // serveCall handles one Activity call and returns its reply frame on the
