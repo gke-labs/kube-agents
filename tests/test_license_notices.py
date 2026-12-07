@@ -31,8 +31,8 @@ def _package(target: str) -> str:
 #: The package a `go build` line compiles, and the packages go-licenses checks
 #: and saves, so the three lists can be compared.
 _BUILT = re.compile(r"go build\b[^\n]*?\s(\.?/?cmd/[^\s;]+)")
-_CHECKED = re.compile(r"go-licenses check((?:\s+\./cmd/\S+)+)")
-_SAVED = re.compile(r"go-licenses save((?:\s+\./cmd/\S+)+)")
+_CHECKED = re.compile(r"go-licenses check((?:\s+\./cmd(?:/\S+)?)+)")
+_SAVED = re.compile(r"go-licenses save((?:\s+\./cmd(?:/\S+)?)+)")
 _LICENSES_COPY = re.compile(r"COPY --from=\w+ /out/licenses/ /usr/share/licenses/kube-agents/")
 #: A Go build stage, with or without FROM's flags (`--platform=$BUILDPLATFORM`).
 _GO_BUILDER = re.compile(r"^FROM\s+(?:--\S+\s+)*\$\{GOLANG_IMAGE\}", re.MULTILINE)
