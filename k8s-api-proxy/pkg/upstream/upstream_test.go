@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -1977,5 +1978,206 @@ func TestTransportUserAgentValidationAndDiscoveryHeader(t *testing.T) {
 	_ = resp.Body.Close()
 	if got, _ := sawDiscoveryUA.Load().(string); got != wantUA {
 		t.Errorf("Container API discovery User-Agent = %q, want %q", got, wantUA)
+	}
+}
+
+// errInjectedDial is what failingDial fails with.
+var errInjectedDial = errors.New("dial tcp 192.0.2.1:443: connect: connection refused")
+
+func failingDial(context.Context, string, string) (net.Conn, error) {
+	return nil, errInjectedDial
+}
+
+// dialUntilCanceled returns a dial that closes dialing once it has begun and then waits
+// for its context or for the test to end.
+func dialUntilCanceled(t *testing.T) (dial func(context.Context, string, string) (net.Conn, error), dialing <-chan struct{}) {
+	t.Helper()
+	began, stop := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	var once sync.Once
+	return func(ctx context.Context, _, _ string) (net.Conn, error) {
+		once.Do(func() { close(began) })
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-stop:
+			return nil, errInjectedDial
+		}
+	}, began
+}
+
+func isConnectFailure(err error) bool {
+	var connectErr *k8sapiproxy.UpstreamConnectError
+	return errors.As(err, &connectErr)
+}
+
+// roundTripMarked sends a request the way a handler with Config.ConnectFailureTTL set does:
+// on a context that asks for connect failures. upgrade makes it an exec's upgrade.
+func roundTripMarked(t *testing.T, tr k8sapiproxy.UpstreamTransport, clusterID string, upgrade bool) (*http.Response, error) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/api", nil)
+	req.RequestURI = ""
+	req.URL.Scheme, req.URL.Host, req.Host = "", "", ""
+	if upgrade {
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "SPDY/3.1")
+	}
+	resp, err := tr.RoundTripCluster(k8sapiproxy.WithConnectFailures(context.Background()), clusterID, req)
+	if err == nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	return resp, err
+}
+
+// roundTripCanceledOnce sends such a request and cancels it when dialing closes.
+func roundTripCanceledOnce(t *testing.T, tr k8sapiproxy.UpstreamTransport, dialing <-chan struct{}) error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(k8sapiproxy.WithConnectFailures(context.Background()))
+	defer cancel()
+	go func() {
+		<-dialing
+		cancel()
+	}()
+	req := httptest.NewRequest(http.MethodGet, "/api", nil)
+	req.RequestURI = ""
+	req.URL.Scheme, req.URL.Host, req.Host = "", "", ""
+	resp, err := tr.RoundTripCluster(ctx, k8sapiproxy.InClusterID, req)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	return err
+}
+
+// The handler counts each *k8sapiproxy.UpstreamConnectError towards answering a cluster's
+// requests without the transport, so only a connection that could not be established may
+// be one: never a response, a failed resolution, an upgrade's own dial, or a request its
+// caller gave up on; and none at all for a request that did not ask. The failures are
+// injected through the dialer, not met on a port that was just closed.
+func TestRoundTripMarksOnlyConnectFailures(t *testing.T) {
+	t.Run("failed dial", func(t *testing.T) {
+		inCluster := newFakeAPIServer(t, nil)
+		api := newFakeContainerAPI(t, http.StatusOK, nil)
+		tr := newTestTransport(t, inCluster, nil, api, func(c *Config) { c.InCluster.Dial = failingDial })
+		if _, err := roundTripMarked(t, tr, k8sapiproxy.InClusterID, false); !isConnectFailure(err) {
+			t.Errorf("RoundTripCluster through a failing dialer = %v, want a connect failure", err)
+		}
+		// Two in a row, as the handler would need: an upgrade dials for itself every time,
+		// so its failures say nothing about the connections reads are pooled on.
+		for range 2 {
+			if _, err := roundTripMarked(t, tr, k8sapiproxy.InClusterID, true); err == nil || isConnectFailure(err) {
+				t.Errorf("an upgrade through a failing dialer = %v, want an error that is not a connect failure", err)
+			}
+		}
+		if _, err := roundTrip(t, tr, k8sapiproxy.InClusterID, "/api"); err == nil || isConnectFailure(err) {
+			t.Errorf("RoundTripCluster on a context that did not ask = %v, want the plain dial error", err)
+		}
+	})
+	t.Run("failed TLS handshake", func(t *testing.T) {
+		inCluster := newFakeAPIServer(t, nil)
+		gke := newFakeAPIServer(t, nil)
+		api := newFakeContainerAPI(t, http.StatusOK, func() clusterDescription {
+			d := ipEndpoint(gke)()
+			d.MasterAuth.ClusterCACertificate = base64.StdEncoding.EncodeToString(selfSignedCAPEM(t))
+			return d
+		})
+		tr := newTestTransport(t, inCluster, nil, api, nil)
+		if _, err := roundTripMarked(t, tr, testClusterID, false); !isConnectFailure(err) {
+			t.Errorf("RoundTripCluster against an untrusted certificate = %v, want a connect failure", err)
+		}
+	})
+	t.Run("caller gone during the dial", func(t *testing.T) {
+		inCluster := newFakeAPIServer(t, nil)
+		api := newFakeContainerAPI(t, http.StatusOK, nil)
+		dial, dialing := dialUntilCanceled(t)
+		tr := newTestTransport(t, inCluster, nil, api, func(c *Config) { c.InCluster.Dial = dial })
+		if err := roundTripCanceledOnce(t, tr, dialing); err == nil || isConnectFailure(err) {
+			t.Errorf("RoundTripCluster canceled while dialling = %v, want an error that is not a connect failure", err)
+		}
+	})
+	t.Run("response from the API server", func(t *testing.T) {
+		inCluster := newFakeAPIServer(t, nil)
+		var status atomic.Int32
+		gke := newFakeAPIServer(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(int(status.Load())) })
+		api := newFakeContainerAPI(t, http.StatusOK, ipEndpoint(gke))
+		tr := newTestTransport(t, inCluster, nil, api, nil)
+		for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusInternalServerError, http.StatusServiceUnavailable} {
+			status.Store(int32(code))
+			if resp, err := roundTripMarked(t, tr, testClusterID, false); err != nil || resp.StatusCode != code {
+				t.Errorf("RoundTripCluster = %v, %v; want the API server's %d and no error", resp, err, code)
+			}
+		}
+	})
+	t.Run("failed resolution", func(t *testing.T) {
+		inCluster := newFakeAPIServer(t, nil)
+		api := newFakeContainerAPI(t, http.StatusForbidden, nil)
+		tr := newTestTransport(t, inCluster, nil, api, nil)
+		if _, err := roundTripMarked(t, tr, testClusterID, false); err == nil || isConnectFailure(err) {
+			t.Errorf("RoundTripCluster with a failing Container API = %v, want an error that is not a connect failure", err)
+		}
+	})
+	t.Run("Container API that cannot be dialled", func(t *testing.T) {
+		inCluster := newFakeAPIServer(t, nil)
+		api := newFakeContainerAPI(t, http.StatusOK, nil)
+		tr := newTestTransport(t, inCluster, nil, api, nil)
+		tr.discovery.Transport.(*oauth2.Transport).Base = &http.Transport{DialContext: failingDial}
+		if _, err := roundTripMarked(t, tr, testClusterID, false); err == nil || isConnectFailure(err) {
+			t.Errorf("RoundTripCluster with an unreachable Container API = %v, want an error that is not a connect failure: the cluster was never dialled", err)
+		}
+	})
+}
+
+// Seeing a failed connection changes no transport: a cluster verified against its own CA
+// and the in-cluster API server keep client-go's 10-second TLS handshake timeout, a DNS
+// endpoint on the system roots stays on http.DefaultTransport, a static upstream keeps
+// what it cloned from it, and none has a response-header timeout, which would cut off a
+// slow list.
+func TestTransportsKeepTheirConnectTimeouts(t *testing.T) {
+	const wantTLSHandshakeTimeout = 10 * time.Second
+	check := func(name string, base *http.Transport) {
+		t.Helper()
+		if base.TLSHandshakeTimeout != wantTLSHandshakeTimeout {
+			t.Errorf("%s: TLSHandshakeTimeout = %v, want %v", name, base.TLSHandshakeTimeout, wantTLSHandshakeTimeout)
+		}
+		if base.ResponseHeaderTimeout != 0 {
+			t.Errorf("%s: ResponseHeaderTimeout = %v, want none", name, base.ResponseHeaderTimeout)
+		}
+	}
+
+	inCluster := newFakeAPIServer(t, nil)
+	gke := newFakeAPIServer(t, nil)
+	api := newFakeContainerAPI(t, http.StatusOK, ipEndpoint(gke))
+	tr := newTestTransport(t, inCluster, nil, api, nil)
+	entry, err := tr.cluster(context.Background(), testClusterID)
+	if err != nil {
+		t.Fatalf("cluster: %v", err)
+	}
+	check("IP endpoint requests", baseTransport(t, entry.rt.rt))
+	check("IP endpoint upgrades", baseTransport(t, entry.rt.upgrade))
+	check("in-cluster requests", baseTransport(t, tr.inClusterRT.rt))
+	check("in-cluster upgrades", baseTransport(t, tr.inClusterRT.upgrade))
+
+	yes := true
+	dnsAPI := newFakeContainerAPI(t, http.StatusOK, func() clusterDescription {
+		var d clusterDescription
+		d.ControlPlaneEndpointsConfig.DNSEndpointConfig.Endpoint = strings.TrimPrefix(gke.URL, "https://")
+		d.ControlPlaneEndpointsConfig.DNSEndpointConfig.AllowExternalTraffic = &yes
+		return d
+	})
+	dnsEntry, err := newTestTransport(t, inCluster, nil, dnsAPI, nil).cluster(context.Background(), testClusterID)
+	if err != nil {
+		t.Fatalf("DNS endpoint cluster: %v", err)
+	}
+	if base := baseTransport(t, dnsEntry.rt.rt); http.RoundTripper(base) != http.DefaultTransport {
+		t.Errorf("DNS endpoint requests go through %p, want http.DefaultTransport", base)
+	}
+
+	for _, url := range []string{"http://127.0.0.1:8080", "https://127.0.0.1:8443"} {
+		st, err := NewStatic(StaticConfig{URL: url})
+		if err != nil {
+			t.Fatalf("NewStatic(%s): %v", url, err)
+		}
+		check(url+" requests", st.rt.(*http.Transport))
+		check(url+" upgrades", st.upgrade.(*http.Transport))
 	}
 }
