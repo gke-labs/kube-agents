@@ -604,6 +604,7 @@ On Slack, start the message with the bot's mention, `@bot /feedback`, as for `/s
 - the reasoning effort configured on that model, from the same status (`unset` when the config states none, `unavailable` with the model);
 - the `status.usage` counters and readings;
 - one `proposals by origin:` line, the origins whose count is above zero, as the agent reports them (`none` when all are zero, `no reading` when the status has none);
+- an optional `stockoutProposals:` line when Stockout Investigator proposal counts are present on `status.usage`;
 - the credential broker's top five `tool/subcommand` pairs since its pod started, from `status.usage.topTools` (`unavailable` while the status holds no list);
 - the install's token and spend totals since install, from `status.usage`, which the operator keeps across LiteLLM restarts;
 - a roll-up of the tasks the gateway's own records still hold (ended, cancelled, active);

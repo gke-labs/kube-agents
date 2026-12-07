@@ -11,11 +11,11 @@ module assembles that block from five sources and nothing else:
   task feed on its loopback port, rolled up to counts (by state and by trigger) and
   durations, and the inference gateway's Prometheus text for token, spend and latency figures;
 * the credential broker pod's Prometheus text on loopback port 8766 (through
-  ``kubectl exec``; optional), rolled up to the top five ``tool/subcommand`` pairs;
-  when that cannot be read (``--no-exec`` included) the resource's
-  ``status.usage.topTools``, the operator's reading of the same five pairs,
-  stands in, rendered the same way the chat gateway's ``/feedback summary``
-  renders it;
+  ``kubectl exec``; optional), rolled up to the top five ``tool/subcommand`` pairs
+  and stockout-investigator proposal outcomes; when that cannot be read
+  (``--no-exec`` included) the resource's ``status.usage.topTools`` and
+  ``status.usage.stockoutProposals*`` readings stand in, rendered the same way
+  the chat gateway's ``/feedback summary`` renders them;
 * the Platform Agent's cron store, through one more ``kubectl exec`` into the gateway
   pod (optional), counted there to the number of jobs the scheduler may fire;
 * ``kubectl version`` and cluster object counts for the Kubernetes version and the
@@ -68,6 +68,7 @@ DEFAULT_NAMESPACE = "kubeagents-system"
 DEFAULT_AGENT_NAME = "platform-agent"
 GATEWAY_POD_INFIX = "-gateway-"
 BROKER_POD_INFIX = "-credential-proxy-"
+BROKER_EXEC_TIER_INFIX = "-credential-proxy-exec-tier-"
 BROKER_CONTAINER = "envoy-credential-proxy"
 BROKER_METRICS_PORT = 8766
 BROKER_METRICS_URL = f"http://127.0.0.1:{BROKER_METRICS_PORT}/metrics"
@@ -203,12 +204,28 @@ STOCKOUT_PROPOSALS_STATE_LABEL = "state"
 STOCKOUT_PROPOSALS_STATE_OPEN = "open"
 STOCKOUT_PROPOSALS_STATE_MERGED = "merged"
 STOCKOUT_PROPOSALS_STATE_CLOSED = "closed"
+STOCKOUT_PROPOSALS_AUTHORED_KEY = "authored"
 STOCKOUT_PROPOSALS_STATES: Tuple[str, ...] = (
     STOCKOUT_PROPOSALS_STATE_OPEN,
     STOCKOUT_PROPOSALS_STATE_MERGED,
     STOCKOUT_PROPOSALS_STATE_CLOSED,
 )
 STOCKOUT_PROPOSALS_LINE_PREFIX = "  stockoutProposals: "
+#: The four ``status.usage`` stockout-investigator proposal readings, the
+#: fallback for an unread broker (``--no-exec`` included); the gateway's
+#: usageSummaryStockoutFields verbatim.
+USAGE_STOCKOUT_FIELDS: Tuple[str, ...] = (
+    "stockoutProposalsAuthored",
+    "stockoutProposalsOpen",
+    "stockoutProposalsMerged",
+    "stockoutProposalsClosed",
+)
+(
+    STOCKOUT_STATUS_AUTHORED_FIELD,
+    STOCKOUT_STATUS_OPEN_FIELD,
+    STOCKOUT_STATUS_MERGED_FIELD,
+    STOCKOUT_STATUS_CLOSED_FIELD,
+) = USAGE_STOCKOUT_FIELDS
 #: ``status.usage.topTools``: the operator's reading of the top five pairs, the
 #: fallback for an unread broker, and its row fields; the gateway's
 #: usageTopTools* names verbatim.
@@ -979,14 +996,33 @@ def summarise_stockout_proposals(samples: Iterable[Sample]) -> Optional[Dict[str
     return counts if present else None
 
 
+def summarise_status_stockout_proposals(usage: Mapping[str, Any]) -> Optional[Dict[str, int]]:
+    """Stockout-investigator proposal counts from ``status.usage``, or None when absent."""
+    raw = {field: usage.get(field) for field in USAGE_STOCKOUT_FIELDS}
+    if all(value is None for value in raw.values()):
+        return None
+    open_count = _count(raw[STOCKOUT_STATUS_OPEN_FIELD])
+    merged_count = _count(raw[STOCKOUT_STATUS_MERGED_FIELD])
+    closed_count = _count(raw[STOCKOUT_STATUS_CLOSED_FIELD])
+    authored_raw = raw[STOCKOUT_STATUS_AUTHORED_FIELD]
+    authored = _count(authored_raw) if authored_raw is not None else open_count + merged_count + closed_count
+    return {
+        STOCKOUT_PROPOSALS_AUTHORED_KEY: authored,
+        STOCKOUT_PROPOSALS_STATE_OPEN: open_count,
+        STOCKOUT_PROPOSALS_STATE_MERGED: merged_count,
+        STOCKOUT_PROPOSALS_STATE_CLOSED: closed_count,
+    }
+
+
 def _stockout_proposals_line(counts: Mapping[str, int]) -> str:
     open_count = int(counts.get(STOCKOUT_PROPOSALS_STATE_OPEN, 0))
     merged_count = int(counts.get(STOCKOUT_PROPOSALS_STATE_MERGED, 0))
     closed_count = int(counts.get(STOCKOUT_PROPOSALS_STATE_CLOSED, 0))
-    total = open_count + merged_count + closed_count
+    authored = counts.get(STOCKOUT_PROPOSALS_AUTHORED_KEY)
+    total = int(authored) if authored is not None else open_count + merged_count + closed_count
     return (
-        f"{STOCKOUT_PROPOSALS_LINE_PREFIX}{total} authored "
-        f"({open_count} open, {merged_count} merged, {closed_count} closed)"
+        f"{STOCKOUT_PROPOSALS_LINE_PREFIX}{total} {STOCKOUT_PROPOSALS_AUTHORED_KEY} "
+        f"({open_count} {STOCKOUT_PROPOSALS_STATE_OPEN}, {merged_count} {STOCKOUT_PROPOSALS_STATE_MERGED}, {closed_count} {STOCKOUT_PROPOSALS_STATE_CLOSED})"
         f"{USAGE_FORGE_READING_SUFFIX}"
     )
 
@@ -1088,10 +1124,15 @@ def render(snapshot: Snapshot) -> str:
             lines.append(f"  {counter}: {int(value or 0)}")
     broker_samples = parse_prometheus(snapshot.broker_metrics) if snapshot.broker_metrics is not None else None
     lines.append(_origin_line(usage))
-    if broker_samples is not None:
-        stockout_counts = summarise_stockout_proposals(broker_samples)
-        if stockout_counts is not None:
-            lines.append(_stockout_proposals_line(stockout_counts))
+    # The broker's own text first; the operator's reading of it in the status
+    # when the broker could not be read (--no-exec included); omitted when neither is there.
+    stockout_counts: Optional[Mapping[str, int]] = (
+        summarise_stockout_proposals(broker_samples)
+        if broker_samples is not None
+        else summarise_status_stockout_proposals(usage)
+    )
+    if stockout_counts is not None:
+        lines.append(_stockout_proposals_line(stockout_counts))
     lines.append(f"  lastActive: {usage.get('lastActiveTime') or NEVER}")
     lines.append(f"  lastHumanActive: {usage.get('lastHumanActiveTime') or NEVER}")
     # The broker's own text first; the operator's reading of it in the status
@@ -1179,7 +1220,11 @@ def _running_pods(options: Options) -> Tuple[Optional[str], Optional[str]]:
             continue
         if gateway is None and name.startswith(options.name + GATEWAY_POD_INFIX):
             gateway = name
-        elif broker is None and name.startswith(options.name + BROKER_POD_INFIX):
+        elif (
+            broker is None
+            and name.startswith(options.name + BROKER_POD_INFIX)
+            and not name.startswith(options.name + BROKER_EXEC_TIER_INFIX)
+        ):
             broker = name
     return gateway, broker
 

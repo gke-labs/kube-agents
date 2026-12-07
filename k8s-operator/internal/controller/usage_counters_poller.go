@@ -55,6 +55,10 @@ const (
 	// usageNewerFieldOrigins names the nine origin readings' shared pruning
 	// record: they arrived in one release and a CRD serves all nine or none.
 	usageNewerFieldOrigins = "the nine origin readings"
+	// usageNewerFieldStockoutProposals names the four stockout proposal
+	// readings' shared pruning record: they arrived in one release and a CRD
+	// serves all four or none.
+	usageNewerFieldStockoutProposals = "the four stockout proposal readings"
 	// usageNewerFieldLastHumanActive is lastHumanActiveTime's pruning record
 	// key, the status field's name.
 	usageNewerFieldLastHumanActive = "lastHumanActiveTime"
@@ -148,8 +152,10 @@ const (
 // inputTokensTotal, outputTokensTotal, spendMicrosUSDTotal, lastActiveTime and
 // lastHumanActiveTime on every PlatformAgent, the two cluster gauges, the six
 // proposal readings, the two people readings (peopleSeen7d, peopleSeen30d),
-// the broker's top tools (topTools) and the nine origin readings
-// (proposalsFromChat to proposalsFromOther), from the broker's, the
+// the broker's top tools (topTools), the nine origin readings
+// (proposalsFromChat to proposalsFromOther) and the four stockout proposal
+// readings (stockoutProposalsAuthored to stockoutProposalsClosed), from the
+// broker's, the
 // watcher's, the chat plugin's, the A2A gateway's and LiteLLM's metrics
 // listeners, as a manager Runnable on the leader, off the reconcile path.
 // docs/designs/usage-counters-producer.md is the design; the rules the
@@ -895,20 +901,30 @@ func usageReadingStatusField(u *agentv1alpha1.AgentUsageStatus, field string) **
 		return &u.ProposalsFromIssue
 	case usageExportProposalsFromOther:
 		return &u.ProposalsFromOther
+	case usageExportStockoutProposalsAuthored:
+		return &u.StockoutProposalsAuthored
+	case usageExportStockoutProposalsOpen:
+		return &u.StockoutProposalsOpen
+	case usageExportStockoutProposalsMerged:
+		return &u.StockoutProposalsMerged
+	case usageExportStockoutProposalsClosed:
+		return &u.StockoutProposalsClosed
 	}
 	return nil
 }
 
 // usageReadingRecord is the newer-fields record a reading's fields share: the
 // people readings arrived at a later release than the six proposal readings,
-// and the origin readings later again, so a served CRD can carry the six and
-// prune the pair, or carry both and prune the nine.
+// the origin readings later again, and the stockout proposal readings later
+// again, so a served CRD can carry earlier readings and prune newer ones.
 func usageReadingRecord(kind usageReadingKind) string {
 	switch kind {
 	case usageReadingPeople:
 		return usageNewerFieldPeople
 	case usageReadingOrigins:
 		return usageNewerFieldOrigins
+	case usageReadingStockoutProposals:
+		return usageNewerFieldStockoutProposals
 	}
 	return usageNewerFieldReadings
 }
@@ -1008,7 +1024,7 @@ func (p *UsageCounterPoller) targets(ctx context.Context, agent *agentv1alpha1.P
 		// ingress there, and the people reading. The selector matches no pod
 		// elsewhere.
 		{a2aGatewayPodSelector(agent), usageA2AChatCounters, []usageReadingKind{usageReadingPeople}, a2aGatewayContainerName, a2aGatewayMetricsPortName, true, everyPod, 0, usageMetricsPath},
-		{credentialProxySelector(agent), usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails, usageReadingTopTools}, credentialProxyContainerName, credentialProxyMetricsPortName, true, everyPod, 0, usageMetricsPath},
+		{credentialProxySelector(agent), usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals, usageReadingTopTools}, credentialProxyContainerName, credentialProxyMetricsPortName, true, everyPod, 0, usageMetricsPath},
 		// The exec tier's pods, which run the commands the callers send there.
 		// Its selector matches no pod while the tier is off. An exec pod serves
 		// the tool counter, so its pairs join topTools, but none of the
@@ -1491,8 +1507,8 @@ func (p *UsageCounterPoller) writeDocument(ctx context.Context, agent *agentv1al
 // gauge or a later counter, is likewise skipped while the newer-fields record
 // is fresh, the served CRD at a previous schema, so the first counters that
 // CRD serves keep landing every poll. The proposal readings, the people
-// readings and the origin readings, each under its own record, follow the
-// gauges' rule, per reading: a field of a reading readingsKnown names is
+// readings, the origin readings and the stockout proposal readings, each under
+// its own record, follow the gauges' rule, per reading: a field of a reading readingsKnown names is
 // written as readings holds it, nil included, and differs in either
 // direction; a reading readingsKnown does not name leaves its fields as they
 // are. topTools follows the same rule under its own record: written as
@@ -1522,15 +1538,16 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	// the gauges, the chat counter, the blocked counter, the failures
 	// counter, the errored counter, the background-tasks counter, the four
 	// feedback counters, the chat sessions, the proposal readings, the people
-	// readings and the origin readings arrived later, each at its own
-	// release, and a CRD at a previous schema prunes some or all of them, so
+	// readings, the origin readings and the stockout proposal readings arrived
+	// later, each at its own release, and a CRD at a previous schema prunes some or all of them, so
 	// a difference in one of them alone waits while that field's record is
 	// fresh rather than re-patching every poll, and the others keep landing.
 	gaugesPruned := p.newerFieldPruned(agent, usageNewerFieldGauges)
 	readingRecordPruned := map[string]bool{
-		usageNewerFieldReadings: p.newerFieldPruned(agent, usageNewerFieldReadings),
-		usageNewerFieldPeople:   p.newerFieldPruned(agent, usageNewerFieldPeople),
-		usageNewerFieldOrigins:  p.newerFieldPruned(agent, usageNewerFieldOrigins),
+		usageNewerFieldReadings:          p.newerFieldPruned(agent, usageNewerFieldReadings),
+		usageNewerFieldPeople:            p.newerFieldPruned(agent, usageNewerFieldPeople),
+		usageNewerFieldOrigins:           p.newerFieldPruned(agent, usageNewerFieldOrigins),
+		usageNewerFieldStockoutProposals: p.newerFieldPruned(agent, usageNewerFieldStockoutProposals),
 	}
 	chatPruned := p.newerFieldPruned(agent, usageCounterChatMessagesInbound)
 	blockedPruned := p.newerFieldPruned(agent, usageCounterToolExecutionsBlocked)
@@ -1612,16 +1629,17 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 		usage.TopTools = topTools
 	}
 	// The readings written as values, by record, the ones whose echo says
-	// whether the served CRD carries them.
+	// whether the served CRD carries them. Written only while unpruned so a
+	// patch for another field does not carry them and refresh a fresh record.
 	written := map[string]map[string]int64{}
 	for _, spec := range usageReadingSpecs {
 		field := usageReadingStatusField(usage, spec.field)
-		if field == nil || !readingsKnown[spec.reading] {
+		record := usageReadingRecord(spec.reading)
+		if field == nil || !readingsKnown[spec.reading] || readingRecordPruned[record] {
 			continue
 		}
 		*field = readings[spec.field]
 		if *field != nil {
-			record := usageReadingRecord(spec.reading)
 			if written[record] == nil {
 				written[record] = map[string]int64{}
 			}
@@ -1645,7 +1663,7 @@ func (p *UsageCounterPoller) projectStatus(ctx context.Context, agent *agentv1al
 	if gauges != nil {
 		p.noteNewerFieldEcho(ctx, agent, usageNewerFieldGauges, usageGaugeEqual(agent.Status.Usage.ClustersRegistered, wantRegistered) && usageGaugeEqual(agent.Status.Usage.ClustersMonitored, wantMonitored))
 	}
-	for _, record := range []string{usageNewerFieldReadings, usageNewerFieldPeople, usageNewerFieldOrigins} {
+	for _, record := range []string{usageNewerFieldReadings, usageNewerFieldPeople, usageNewerFieldOrigins, usageNewerFieldStockoutProposals} {
 		if len(written[record]) == 0 {
 			continue
 		}

@@ -530,3 +530,76 @@ func TestUsageSummaryWithoutFixedLinesDropsTheReasoningEffortLine(t *testing.T) 
 		t.Fatalf("the rest of the block must stay audited, got %v", leaked)
 	}
 }
+
+func TestRenderUsageSummaryStockoutProposalsLineFromStatus(t *testing.T) {
+	// Absent by default on fixtures without stockoutProposals* fields.
+	base := Render(summaryNow, summaryCR(), "v1.33.4-gke.1234000", DefaultWindow, summaryTasks, true)
+	if strings.Contains(base, usageSummaryStockoutLinePrefix) {
+		t.Fatalf("absent stockout fields should omit the line:\n%s", base)
+	}
+
+	// Present with five topTools rows stays within usageSummaryMaxLines and renders verbatim.
+	rows, _ := topToolsFixture(t)
+	cr := summaryCR()
+	usage := cr["status"].(map[string]any)["usage"].(map[string]any)
+	usage["topTools"] = rows
+	usage["stockoutProposalsAuthored"] = int64(5)
+	usage["stockoutProposalsOpen"] = int64(1)
+	usage["stockoutProposalsMerged"] = int64(3)
+	usage["stockoutProposalsClosed"] = int64(1)
+	text := Render(summaryNow, cr, "v1.33.4-gke.1234000", DefaultWindow, summaryTasks, true)
+	want := "  proposals by origin: chat 3, drift 1 (as the agent reports)\n  stockoutProposals: 5 authored (1 open, 3 merged, 1 closed) (as the forge reports)\n"
+	if !strings.Contains(text, want) {
+		t.Fatalf("block lacks %q:\n%s", want, text)
+	}
+	if n := len(strings.Split(text, "\n")); n > usageSummaryMaxLines {
+		t.Fatalf("block is %d lines with five topTools rows and stockout line, cap %d", n, usageSummaryMaxLines)
+	}
+	if leaked := auditUsageSummary(usageSummaryWithoutFixedLines(text), usageIdentifiers(cr)); len(leaked) != 0 {
+		t.Errorf("audit reported %v", leaked)
+	}
+
+	// All-zero readings render explicitly.
+	usage["stockoutProposalsAuthored"] = int64(0)
+	usage["stockoutProposalsOpen"] = int64(0)
+	usage["stockoutProposalsMerged"] = int64(0)
+	usage["stockoutProposalsClosed"] = int64(0)
+	textZero := Render(summaryNow, cr, "v1.33.4-gke.1234000", DefaultWindow, summaryTasks, true)
+	if wantZero := "\n  stockoutProposals: 0 authored (0 open, 0 merged, 0 closed) (as the forge reports)\n"; !strings.Contains(textZero, wantZero) {
+		t.Fatalf("all-zero block lacks %q:\n%s", wantZero, textZero)
+	}
+
+	// Partial status without stockoutProposalsAuthored sums open + merged + closed.
+	delete(usage, "stockoutProposalsAuthored")
+	usage["stockoutProposalsOpen"] = int64(2)
+	usage["stockoutProposalsMerged"] = int64(1)
+	usage["stockoutProposalsClosed"] = int64(0)
+	textPartial := Render(summaryNow, cr, "v1.33.4-gke.1234000", DefaultWindow, summaryTasks, true)
+	if wantPartial := "\n  stockoutProposals: 3 authored (2 open, 1 merged, 0 closed) (as the forge reports)\n"; !strings.Contains(textPartial, wantPartial) {
+		t.Fatalf("partial block lacks %q:\n%s", wantPartial, textPartial)
+	}
+
+	// Explicit stockoutProposalsAuthored takes precedence over open + merged + closed,
+	// including when it is the only stockout field present.
+	usage["stockoutProposalsAuthored"] = int64(9)
+	usage["stockoutProposalsOpen"] = int64(1)
+	usage["stockoutProposalsMerged"] = int64(2)
+	usage["stockoutProposalsClosed"] = int64(0)
+	textExplicit := Render(summaryNow, cr, "v1.33.4-gke.1234000", DefaultWindow, summaryTasks, true)
+	if wantExplicit := "\n  stockoutProposals: 9 authored (1 open, 2 merged, 0 closed) (as the forge reports)\n"; !strings.Contains(textExplicit, wantExplicit) {
+		t.Fatalf("explicit authored block lacks %q:\n%s", wantExplicit, textExplicit)
+	}
+	delete(usage, "stockoutProposalsOpen")
+	delete(usage, "stockoutProposalsMerged")
+	delete(usage, "stockoutProposalsClosed")
+	usage["stockoutProposalsAuthored"] = int64(4)
+	textAuthoredOnly := Render(summaryNow, cr, "v1.33.4-gke.1234000", DefaultWindow, summaryTasks, true)
+	if wantAuthoredOnly := "\n  stockoutProposals: 4 authored (0 open, 0 merged, 0 closed) (as the forge reports)\n"; !strings.Contains(textAuthoredOnly, wantAuthoredOnly) {
+		t.Fatalf("authored-only block lacks %q:\n%s", wantAuthoredOnly, textAuthoredOnly)
+	}
+
+	// Fixed vocabulary of the stockoutProposals line is never refused by the identifier audit.
+	if leaked := auditUsageSummary(usageSummaryWithoutFixedLines(text), []string{"open", "merged", "closed", "authored", "stockoutProposals"}); len(leaked) != 0 {
+		t.Errorf("stockout template words triggered audit leak: %v", leaked)
+	}
+}

@@ -1013,6 +1013,26 @@ func (in *AgentUsageStatus) DeepCopyInto(out *AgentUsageStatus) {
 		*out = new(int64)
 		**out = **in
 	}
+	if in.StockoutProposalsAuthored != nil {
+		in, out := &in.StockoutProposalsAuthored, &out.StockoutProposalsAuthored
+		*out = new(int64)
+		**out = **in
+	}
+	if in.StockoutProposalsOpen != nil {
+		in, out := &in.StockoutProposalsOpen, &out.StockoutProposalsOpen
+		*out = new(int64)
+		**out = **in
+	}
+	if in.StockoutProposalsMerged != nil {
+		in, out := &in.StockoutProposalsMerged, &out.StockoutProposalsMerged
+		*out = new(int64)
+		**out = **in
+	}
+	if in.StockoutProposalsClosed != nil {
+		in, out := &in.StockoutProposalsClosed, &out.StockoutProposalsClosed
+		*out = new(int64)
+		**out = **in
+	}
 	if in.ClustersRegistered != nil {
 		in, out := &in.ClustersRegistered, &out.ClustersRegistered
 		*out = new(int64)

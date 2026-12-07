@@ -34,7 +34,7 @@ const (
 	//: The block's line cap. The script's SUMMARY_MAX_LINES differs because each cap
 	//: matches its own block's shape (the script adds the live LiteLLM figures and
 	//: task rows this block does not carry); nothing holds the two in step, by design.
-	usageSummaryMaxLines = 57
+	usageSummaryMaxLines = 58
 	hoursPerDay          = 24
 	//: The task roll-up's window, as the script's; the gateway clamps it to
 	//: SessionTTL, past which idle records (and their tasks) are deleted.
@@ -103,6 +103,18 @@ const (
 	//: words and digits, and the audit runs over the block without it. The
 	//: script's TRIGGER_LINE_PREFIX.
 	usageSummaryTriggerLinePrefix = "  by trigger: "
+	//: status.usage's four stockout-investigator proposal readings and the
+	//: closed vocabulary of the stockoutProposals line.
+	usageSummaryStockoutLinePrefix    = "  stockoutProposals: "
+	usageSummaryStockoutFieldPrefix   = "stockoutProposals"
+	usageSummaryStockoutAuthoredWord  = "authored"
+	usageSummaryStockoutOpenWord      = "open"
+	usageSummaryStockoutMergedWord    = "merged"
+	usageSummaryStockoutClosedWord    = "closed"
+	usageSummaryStockoutAuthoredField = "stockoutProposalsAuthored"
+	usageSummaryStockoutOpenField     = "stockoutProposalsOpen"
+	usageSummaryStockoutMergedField   = "stockoutProposalsMerged"
+	usageSummaryStockoutClosedField   = "stockoutProposalsClosed"
 	//: status.inference, the operator's reading of the install's default model and
 	//: of the reasoning effort configured on it.
 	inferenceStatusKey            = "inference"
@@ -220,6 +232,20 @@ var usageSummaryOriginFields = []string{
 	"proposalsFromAudit", "proposalsFromScheduled", "proposalsFromIssue", "proposalsFromOther",
 }
 
+// : The four status.usage stockout-investigator proposal readings; the block
+// : prints them as one line when present and omits the line when absent. The
+// : script's USAGE_STOCKOUT_FIELDS verbatim.
+var usageSummaryStockoutFields = []string{
+	"stockoutProposalsAuthored", "stockoutProposalsOpen", "stockoutProposalsMerged", "stockoutProposalsClosed",
+}
+
+// : The fixed vocabulary of the optional stockoutProposals line, so an install
+// : whose spec spells one of these words is not refused when the line appears.
+var usageSummaryStockoutTokens = []string{
+	usageSummaryStockoutFieldPrefix, usageSummaryStockoutAuthoredWord,
+	usageSummaryStockoutOpenWord, usageSummaryStockoutMergedWord, usageSummaryStockoutClosedWord,
+}
+
 // : The lines printed by design, each removed (its first occurrence) before the audit.
 var usageSummaryFixedLinePrefixes = []string{usageSummaryModelLinePrefix, usageSummaryReasoningEffortLinePrefix, usageSummaryOriginLinePrefix, usageSummaryTriggerLinePrefix}
 
@@ -281,6 +307,9 @@ var usageSummaryTemplateTokens = func() map[string]bool {
 		}
 	}
 	for _, tok := range usageSummaryToolTokens {
+		tokens[tok] = true
+	}
+	for _, tok := range usageSummaryStockoutTokens {
 		tokens[tok] = true
 	}
 	return tokens
@@ -426,6 +455,39 @@ func usageSummaryOriginLine(usage map[string]any) string {
 	return usageSummaryOriginLinePrefix + shown + usageAgentReadingSuffix
 }
 
+// usageSummaryStockoutLine formats the four stockout-investigator proposal
+// readings into one summary line, matching the workstation script verbatim.
+// Returns ("", false) when none of the four fields are present so installs on
+// an older broker, operator or CRD keep identical output.
+func usageSummaryStockoutLine(usage map[string]any) (string, bool) {
+	present := false
+	for _, field := range usageSummaryStockoutFields {
+		if value, ok := usage[field]; ok && value != nil {
+			present = true
+			break
+		}
+	}
+	if !present {
+		return "", false
+	}
+	openCount := asInt(usage[usageSummaryStockoutOpenField])
+	mergedCount := asInt(usage[usageSummaryStockoutMergedField])
+	closedCount := asInt(usage[usageSummaryStockoutClosedField])
+	authored := openCount + mergedCount + closedCount
+	if value, ok := usage[usageSummaryStockoutAuthoredField]; ok && value != nil {
+		authored = asInt(value)
+	}
+	return fmt.Sprintf(
+		"%s%d %s (%d %s, %d %s, %d %s)%s",
+		usageSummaryStockoutLinePrefix,
+		authored, usageSummaryStockoutAuthoredWord,
+		openCount, usageSummaryStockoutOpenWord,
+		mergedCount, usageSummaryStockoutMergedWord,
+		closedCount, usageSummaryStockoutClosedWord,
+		usageForgeReadingSuffix,
+	), true
+}
+
 // UsageLines is the block's usage, tools and performance lines from
 // status.usage, less the latency note that points at the workstation script:
 // what Render prints between its environment lines and that note, and what the
@@ -446,6 +508,9 @@ func UsageLines(usage map[string]any) []string {
 		lines = append(lines, fmt.Sprintf("  %s: %s%s", counter, shown, suffix))
 	}
 	lines = append(lines, usageSummaryOriginLine(usage))
+	if stockoutLine, ok := usageSummaryStockoutLine(usage); ok {
+		lines = append(lines, stockoutLine)
+	}
 	last := asString(usage["lastActiveTime"])
 	if last == "" {
 		last = usageSummaryNever

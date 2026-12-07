@@ -414,17 +414,24 @@ Fields, in `AgentUsageStatus`:
 | `proposalsAuthored`               | `kubeagents_vcs_proposals` summed over `state`                          | new; the denominator of the merge rate, the install's own closes included                   |
 | `proposalHumanTouches`            | `kubeagents_vcs_proposal_touches{actor="human"}` summed over `kind`     | new                                                                                         |
 | `proposalsMergedUntouched`        | `kubeagents_vcs_proposal_touches_per_proposal{outcome="merged",le="0"}` | new                                                                                         |
+| `stockoutProposalsAuthored`       | `kubeagents_vcs_stockout_proposals` summed over `state`                 | new; Stockout Investigator (`platform-agent/remediate-stockout-*`) authored count           |
+| `stockoutProposalsOpen`           | `kubeagents_vcs_stockout_proposals{state="open"}`                       | new                                                                                         |
+| `stockoutProposalsMerged`         | `kubeagents_vcs_stockout_proposals{state="merged"}`                     | new                                                                                         |
+| `stockoutProposalsClosed`         | `kubeagents_vcs_stockout_proposals{state="closed"}`                     | new; every closer included so authored equals open plus merged plus closed                  |
 
 The two kept fields change type from `int64` to `*int64`. Their CRD schema (an integer) does not
-change; the operator's gauge export (`usage_gauges.go`) gets a `pointer: true` row for each of the
-six, and `TestUsageGauges_CoverEveryNumericAndTimeFieldOfTheStatus` holds the list complete.
+change; the operator's gauge export (`usage_gauges.go`) gets a `pointer: true` row for each reading,
+and `TestUsageGauges_CoverEveryNumericAndTimeFieldOfTheStatus` holds the list complete.
 `remediationsMergedTotal`, `remediationsOpen` and `proposalsAuthored` belong to the outcomes
 reading; `remediationsClosedUnmergedTotal`, `proposalHumanTouches` and `proposalsMergedUntouched`
-to the details reading.
+to the details reading; and the four `stockoutProposals*` fields belong to their own
+`stockoutProposals` reading kind gated on the `details` age series and their own pruning record
+(`usageNewerFieldStockoutProposals`), so an older broker or served CRD leaves the original six
+fields unaffected.
 
 Field names are this document's call: the two kept names carry `Total` for a reading because
 renaming them breaks the chart's health rules and the feedback summary for nothing a reader
-gains; the four new ones do not say `Total`, because they are not.
+gains; the new fields do not say `Total`, because they are not.
 
 **Health rules.** Before this design `charts/kube-agents/templates/platform-agent-health-rules.yaml` computed
 `proposals_rejected_ratio_14d` and `proposals_merge_rate_14d` with `increase()` over the operator's
@@ -482,7 +489,11 @@ summary`. Both print `remediationsMergedTotal` and keep doing so; both add `prop
 `remediationsOpen`, `remediationsClosedUnmergedTotal`, `proposalHumanTouches` and `proposalsMergedUntouched` so the one block
 answers the three questions. The wording in the block says "as the forge reports" for those lines, and a field with
 no reading prints as "no reading", never as 0, which changes the "a missing one prints 0" contract
-of both copies; their vocabulary audits are computed from a render and follow.
+of both copies; their vocabulary audits are computed from a render and follow. The four stockout
+proposal fields live in separate lists (`USAGE_STOCKOUT_FIELDS`, `usageSummaryStockoutFields`, and
+`usageStockoutFields` in `a2a/cmd/web-console/usage.go`), render on one combined `stockoutProposals:` line omitted when absent, and
+fall back from live broker metrics to `status.usage` in the script when the broker cannot be read
+(`--no-exec` included).
 
 ## 7. Security and privacy
 
@@ -602,7 +613,7 @@ construction in `providers/github/forge.py`; the two feedback-summary copies and
   proposals; a GitHub or GitLab repository past the bound still publishes exact state counts, a
   Gitea one withholds the install's outcomes reading, and a truncated repository's detail series
   cover the thousand most recently updated proposals plus whatever the process has cached.
-- The two kept `status.usage` names carry `Total` though they are readings; the four new fields
+- The two kept `status.usage` names carry `Total` though they are readings; the new fields
   do not.
 - The health rules move to readings on both sides of each ratio and keep their window; the
   two-week distortion after an upgrade or a registration is accepted, and a fall of
