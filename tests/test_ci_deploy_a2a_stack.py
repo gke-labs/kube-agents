@@ -1983,7 +1983,7 @@ class BridgeImageBuildTest(unittest.TestCase):
         expected.append(f"docker push {uri}")
         # The helpers-cluster persona, the same way (#5622).
         uri = f"{_AR_REPO}/persona-helpers-cluster:{_TAG}"
-        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-helpers-cluster --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node agents/helpers-cluster/persona")
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-helpers-cluster --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/helpers-cluster/persona")
         expected.append(f"docker push {uri}")
         self.assertEqual(result.stdout.splitlines(), expected)
 
