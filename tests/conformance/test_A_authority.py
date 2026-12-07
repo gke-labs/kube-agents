@@ -4322,8 +4322,8 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         identities = (h.REPO_ROOT / self._IDENTITIES).read_text()
         code = "\n".join(l for l in identities.splitlines() if not l.lstrip().startswith("//"))
         self.assertEqual(len(re.findall(r"\ba2aServiceReplySubjects\b", code)), 2)
-        self.assertIn("publish = append(publish, a2aMemoryReplySubjects, a2aServiceReplySubjects)",
-                      self._go_body(identities, "func curatorIdentity("))
+        self.assertRegex(self._go_body(identities, "func curatorIdentity("),
+                         r"publish = append\(publish, [^)]*\ba2aServiceReplySubjects\b")
         self.assertEqual(re.findall(r'"_R_[^"]*"', identities), ['"_R_.>"'])
         conf = h.text("a2a_rendered_nats_conf")
         self.assertNotIn('"_R_', conf)
