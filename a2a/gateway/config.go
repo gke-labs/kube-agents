@@ -1012,6 +1012,13 @@ type Config struct {
 	// reaches. Empty leaves such a target unconfirmed.
 	ResolvedScopeConfigMap string
 
+	// ScheduleCheck arms the schedule check (A2A_SCHEDULE_CHECK, which the
+	// operator sets with the Role's AgentSchedules read): the trigger
+	// ingress holds each schedule submission to the AgentSchedule it names,
+	// from a watch of the install's namespace (schedule_check.go). Off, as
+	// from an operator that predates it, a submission is checked as before.
+	ScheduleCheck bool
+
 	// BusyNoticeAt is how many tasks have to be ahead of a new fixed-route
 	// turn before the gateway marks the turn's status line queued
 	// (A2A_BUSY_NOTICE_AT). The count is the fixed addressee's outstanding
@@ -1193,6 +1200,7 @@ func FromEnv() (*Config, error) {
 		ScopeFile:              envOr("A2A_SCOPE_FILE", defaultScopeFile),
 		ManagementProject:      os.Getenv("A2A_MANAGEMENT_PROJECT"),
 		ResolvedScopeConfigMap: os.Getenv("A2A_RESOLVED_SCOPE_CONFIGMAP"),
+		ScheduleCheck:          strings.EqualFold(strings.TrimSpace(os.Getenv("A2A_SCHEDULE_CHECK")), "true"),
 	}
 	cfg.GchatRelayURL = os.Getenv("A2A_GCHAT_RELAY_URL")
 	cfg.GchatTokenPath = envOr("A2A_GCHAT_TOKEN_PATH", defaultGchatTokenPath)
