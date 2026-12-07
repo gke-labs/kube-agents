@@ -190,6 +190,7 @@ class VerifierTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             verifier.check_adapter(self.root.dir)
 
+
 class DisplayTest(unittest.TestCase):
     """What an ask shows: its kind until it is answered, ⏸️ while it waits on you, ❌ if it failed."""
 
