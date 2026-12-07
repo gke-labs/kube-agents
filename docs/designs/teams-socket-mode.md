@@ -82,10 +82,22 @@ What passed:
 
 What did not:
 
-- A message action's click over the socket was queued and the install answered it, but the dialog showed "Unable to reach app. Please try again." The receiver's reply frame carried `status` and `body` alone. Microsoft's page requires `protocolVersion` and the envelope's `envelopeId` in every reply frame and takes the delivery as failed without them. The receiver now sends both. The corrected frame has not been run against Microsoft.
-- After the receiver's pod was deleted, the new pod's three ticket requests were refused with a 401 and no detail within 60 milliseconds of its start. The receiver waited its one-minute refusal delay and connected on the first retry, about 88 seconds after the old pod went. The run did not record whether the broker or Microsoft answered the 401 (section 14).
+- A message action's click over the socket was queued and the install answered it, but the dialog showed "Unable to reach app. Please try again." The receiver's reply frame carried `status` and `body` alone. Microsoft's page requires `protocolVersion` and the envelope's `envelopeId` in every reply frame and takes the delivery as failed without them. The receiver now sends both.
+- After the receiver's pod was deleted, the new pod's three ticket requests were refused with a 401 and no detail within 60 milliseconds of its start. The receiver waited its one-minute refusal delay and connected on the first retry, about 88 seconds after the old pod went. The run did not record whether the broker or Microsoft answered the 401.
 - Messages sent while no socket was connected were not delivered after the receiver reconnected. This is one run.
 - The messages meant to arrive while the broker was down arrived after its new pod was up, so the run shows nothing about a 502 reply frame.
+
+On 2026-12-07 the corrected build ran on the same install for about 80 minutes, 35 of them in socket mode (same run directory).
+
+- With `delivery: socket` set, the pod was Ready after 4 seconds and the three geos were ready within 10 seconds.
+- A message action's click opened the dialog with the receiver's text, and the install answered. The reply frame with `protocolVersion` and `envelopeId` is what Microsoft accepts.
+- A personal message and a channel mention were answered.
+- After the receiver's pod was deleted, the new pod's three ticket requests were refused once, by the broker, with a 401 and the detail "caller could not be authenticated". The receiver retried after about one second and the three geos were ready about 5 seconds after the old pod went. The 401 in the first run was therefore the broker's.
+- The broker's pod was deleted while a message was sent every few seconds. The sockets stayed up, no reconnect was counted, every message was accepted and none failed at the relay. The next ticket replacement went through the new broker pod. No message met the broker while it was down, so again no activity got a 502 reply frame.
+- Three rounds of ticket replacement ran with no reconnect.
+- After the switch back at Microsoft, the sockets were closed within seconds with WebSocket close code 1000, and each geo was then refused once a minute.
+
+The group chat and the card press were not run in either run.
 
 ## 5. Decisions
 
@@ -223,7 +235,7 @@ The reply frame goes back on the same call. It carries `protocolVersion` 1, the 
 
 Microsoft sends the next activity without waiting for the previous reply, so the receiver handles calls concurrently, with a bound on calls in flight per socket.
 
-Two points are unverified and belong to the live tests: that Microsoft shows the dialog for a message action's click answered with this frame, and what Microsoft does with an activity whose reply is 502 or 503.
+The live test showed the dialog for a message action's click answered with this frame. What Microsoft does with an activity whose reply is 502 or 503 is unverified.
 
 ### What replaces the signature check
 
@@ -355,14 +367,14 @@ The live plan covers what the spike did not, except two clients at once and load
 The live test of 2026-12-06 (section 4) ran part of the plan.
 
 - Item 1: the channel mention and the personal chat passed. The group chat was not run.
-- Item 2: the message action's click ran and failed at the dialog. The card press was not run.
+- Item 2: the message action's click ran and failed at the dialog. On the corrected build, on 2026-12-07, the dialog opened and the install answered. The card press was not run.
 - Item 3 passed: six messages across a replacement, all answered.
-- Item 4 ran once: about 88 seconds without a socket, 60 of them the refusal delay after the 401 at start, and the messages sent in the gap were not delivered afterwards.
-- Item 5: the sockets stayed open through the broker's restart. The messages sent for it arrived after the new broker pod was up, so no activity got a 502 reply frame and that part is inconclusive.
+- Item 4 ran twice. The first run had about 88 seconds without a socket, 60 of them the refusal delay after the 401 at start, and the messages sent in the gap were not delivered afterwards. On the corrected build the gap was about 5 seconds, with the broker's 401 retried after one second.
+- Item 5: the sockets stayed open through the broker's restart in both runs. In the second, messages sent every few seconds across the restart were all accepted and none failed at the relay, and the next replacement went through the new broker pod. No activity got a 502 reply frame in either run.
 - Item 6 was not run. The install has no setting that keeps one geo from connecting, and a NetworkPolicy cannot match a host name.
 - Item 7 ran: from `delivery: socket` to three ready geos took 11 seconds, and Microsoft closed the sockets within about a minute of the switch back.
 
-The day-long run and the recordings from Microsoft's SDK have not been made. The message action's click, the receiver restart and the broker restart need another run on the corrected build.
+The day-long run and the recordings from Microsoft's SDK have not been made. The group chat and the card press have not been run in socket mode.
 
 ## 13. Order of the work
 
@@ -375,9 +387,9 @@ The second is one pull request so that it is live-tested as a whole before it op
 
 ## 14. Open questions
 
-1. Does Microsoft hold or drop activities while no socket is connected? In the one live run, activities sent while no socket was connected were not delivered afterwards. If a second run agrees, one replica with `Recreate` loses what is sent during a restart, and the setup page has to say so.
-2. Does Microsoft show the dialog for a message action's click over the socket, and what does it do with an activity whose reply is 502 or 503? In the live run the click was served and the dialog failed, on a reply frame without `protocolVersion` and `envelopeId`. Microsoft's page requires both and the receiver now sends them, with the `body` as a JSON object. A second run has to show the dialog. No activity got a 502 or 503 in the live run.
+1. Does Microsoft hold or drop activities while no socket is connected? In the first live run, activities sent during about 88 seconds with no socket were not delivered afterwards. The second run's gap was about 5 seconds and did not answer the question. Until a run shows otherwise, one replica with `Recreate` loses what is sent during a restart, and the setup page has to say so.
+2. What does Microsoft do with an activity whose reply is 502 or 503? No activity got either in the live runs. The dialog for a message action's click is settled: it failed on a reply frame without `protocolVersion` and `envelopeId`, and opened in the second run once the receiver sent both, with the `body` as a JSON object.
 3. What is Microsoft's socket limit per region, and does an activity go to one open socket or to all of them? The live plan does not cover this. A second replica needs the answer first.
 4. Microsoft's page says socket mode is "only available for newly created bots and agents", yet the test bot, created weeks earlier, was accepted. Whether an older bot is always accepted is unknown.
 5. Does Microsoft deliver a conversation's activities only to the socket of its home geo? Section 10 assumes so. Blocking each geo in turn in the live plan tests it.
-6. Who answered the 401 the receiver got at pod start in the live run, the broker or Microsoft? The run kept no broker log for that moment. The broker's own 401 covers a token it could not hold to the receiver's pod, which includes a pod the API server does not yet list an address for. The receiver's log now names which of the two refused.
+6. Why does the broker refuse a new receiver pod's first ticket requests? The second live run showed the 401 at pod start is the broker's, "caller could not be authenticated", and passes within about a second. The broker's 401 covers a token it could not hold to the receiver's pod, which includes a pod the API server does not yet list an address for. The run did not confirm that this is the cause.
