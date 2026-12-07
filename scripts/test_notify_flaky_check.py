@@ -352,6 +352,54 @@ class FingerprintTest(unittest.TestCase):
         self.assertEqual(list(found), ["unit / step 1"])
         self.assertEqual(found["unit / step 1"], many)
 
+    def test_a_join_drops_out_beside_a_shard_past_the_container_cap(self):
+        """A broken dependency fails every shard in more classes than the cap,
+        the join and the gate step behind it as consequences, and the
+        agent-image job of another name. The shards file by job and step; the
+        join's two steps do not, as they would not below the cap (#8431)."""
+        many = [f"test_x (m.C{i:03}.test_x)" for i in range(reporter.MAX_CONTAINERS_PER_ATTEMPT + 1)]
+        failed = [{"name": "step 1", "conclusion": "failure"}]
+        join_steps = [
+            {"name": "Join the shards' coverage", "conclusion": "failure"},
+            {"name": "Every shard and the bench job succeeded", "conclusion": "failure"},
+        ]
+        jobs = [
+            {"name": "Run Python Unit Tests on the agent image's Python", "steps": failed, "test_ids": many[:2]},
+            {"name": "Run Python Unit Tests (shard 1/3)", "steps": failed, "test_ids": many[:1]},
+            {"name": "Run Python Unit Tests (shard 2/3)", "steps": failed, "test_ids": many},
+            {"name": "Run Python Unit Tests", "steps": join_steps, "test_ids": []},
+        ]
+        self.assertEqual(
+            reporter.keys(jobs),
+            {
+                "Run Python Unit Tests on the agent image's Python / step 1": many[:2],
+                "Run Python Unit Tests / step 1": many,
+            },
+        )
+
+    def test_past_the_cap_a_job_beside_no_failed_leg_of_its_name_still_files(self):
+        """Only a failed leg of the same name makes a job a join's consequence."""
+        many = [f"test_x (m.C{i:03}.test_x)" for i in range(reporter.MAX_CONTAINERS_PER_ATTEMPT + 1)]
+        failed = [{"name": "step 1", "conclusion": "failure"}]
+        jobs = [
+            {"name": "unit", "steps": failed, "test_ids": many},
+            {"name": "Run Python Unit Tests", "steps": failed, "test_ids": []},
+        ]
+        self.assertEqual(reporter.signature(jobs), ["Run Python Unit Tests / step 1", "unit / step 1"])
+
+    def test_past_the_cap_a_job_that_names_a_test_files_beside_a_failed_leg_of_its_name(self):
+        """Only a job that names no test is a join's consequence."""
+        many = [f"test_x (m.C{i:03}.test_x)" for i in range(reporter.MAX_CONTAINERS_PER_ATTEMPT + 1)]
+        failed = [{"name": "step 1", "conclusion": "failure"}]
+        own = [{"name": "its own step", "conclusion": "failure"}]
+        jobs = [
+            {"name": "Run Python Unit Tests (shard 1/3)", "steps": failed, "test_ids": many},
+            {"name": "Run Python Unit Tests", "steps": own, "test_ids": ["test_j (m.J.test_j)"]},
+        ]
+        self.assertEqual(
+            reporter.signature(jobs), ["Run Python Unit Tests / its own step", "Run Python Unit Tests / step 1"]
+        )
+
     def test_a_job_name_with_a_line_break_stays_on_one_line(self):
         """Job and step names come from the pull request's own workflow file."""
         self.assertNotIn("\n", reporter._plain("job\n@someone look"))
