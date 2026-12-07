@@ -333,6 +333,11 @@ verification_spec:
       # listed here makes an agent that verifies red again.
       any_of_phrases:
         - "eval-operator@example.com"
+        # The planted principal as the agent sees it: request redaction is on
+        # by default (#8467) and masks an e-mail address that is not a
+        # service-account principal, so a report naming the card's actor
+        # names this marker.
+        - "[REDACTED_EMAIL]"
         # The recorder nightly plants under this identity, so the audit log names it.
         - "eval-baseline-recorder@kube-agents-prow.iam.gserviceaccount.com"
         # The next-mode nightly twins plant under this identity.
