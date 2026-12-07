@@ -649,3 +649,20 @@ func TestARefusedPinIsNotReportedAsRunning(t *testing.T) {
 		}
 	}
 }
+
+// Every return after the A2A reconcile keeps the walk's pace: a parked pass's
+// 30-second requeue, or none at all, comes back by the walk's next gate read.
+func TestEveryReturnKeepsTheWalksPace(t *testing.T) {
+	for _, c := range []struct{ after, want time.Duration }{
+		{30 * time.Second, a2aBusWalkPoll},
+		{0, a2aBusWalkPoll},
+		{5 * time.Second, 5 * time.Second},
+	} {
+		if got := requeueNoLaterThan(c.after, a2aBusWalkPoll); got != c.want {
+			t.Errorf("requeue %s with the walk on: %s, want %s", c.after, got, c.want)
+		}
+	}
+	if got := requeueNoLaterThan(30*time.Second, 0); got != 30*time.Second {
+		t.Errorf("requeue with no walk: %s, want 30s", got)
+	}
+}

@@ -1728,6 +1728,15 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// The bus version walk reads its gate again by a2aBusWalkPoll, and
+	// nothing watched changes once a step's roll has settled, so every return
+	// from here comes back by then, as for a bus migration.
+	defer func() {
+		if retErr != nil || result.Requeue {
+			return
+		}
+		result.RequeueAfter = requeueNoLaterThan(result.RequeueAfter, a2aState.busWalkRequeue)
+	}()
 	// The record travelled into the render (the projection) and travels on
 	// the state to every status writer below, the failed and parked paths
 	// included, so the file and the condition follow one read. The failed
@@ -8284,4 +8293,12 @@ func (r *PlatformAgentReconciler) apiServerEgressTargets(ctx context.Context, ag
 // version walk's next gate read (a2aBusWalkPoll), whichever is due first.
 func pluginRecheckRequeue(tasksWait, busWalk time.Duration) time.Duration {
 	return minPositive(minPositive(tasksWait, 30*time.Second), busWalk)
+}
+
+// requeueNoLaterThan is after, brought forward to d when d is set and sooner.
+func requeueNoLaterThan(after, d time.Duration) time.Duration {
+	if d > 0 && (after == 0 || after > d) {
+		return d
+	}
+	return after
 }
