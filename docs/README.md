@@ -233,7 +233,7 @@ CI enforcement: `make docs-check` runs the same checks as
   while that release is under 48 hours old, a push to `main` or a local run
   with no base prints the row as a warning, and fails it after. For a
   reworded shipped row or a row added after its release was tagged,
-  `scripts/upgrade_table_traces.txt` names the commit that shipped the change,
+  `docs/upgrade-table-traces.txt` names the commit that shipped the change,
   and the tag must contain that commit instead. A pull request or merge group
   that removes the text of a `pending` row a release already contains fails: a
   reword needs the new row labelled with that release and a trace entry, and a
