@@ -25,8 +25,7 @@ import (
 // This file is that client and knows nothing of Teams; socket.go is the
 // supervisor that uses it. Every value below is the SignalR protocol's own,
 // taken from its published transport and hub protocol specifications, not
-// from Microsoft's socket-mode pages: none has been run against Microsoft's
-// service yet.
+// from Microsoft's socket-mode pages.
 const (
 	// recordSeparator ends every JSON hub protocol message.
 	recordSeparator byte = 0x1e
