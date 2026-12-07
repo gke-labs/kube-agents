@@ -66,7 +66,7 @@ func TestEachTurnsEnvelopeCarriesItsOwnServers(t *testing.T) {
 			t.Errorf("turn %d servers = %v, want %v", i+1, names, tc.want)
 		}
 	}
-	if _, ok := turnDriver(claudeDriver{}, []persona.MCPServer{relayServer}, nil).(claudeDriver); !ok {
-		t.Error("the Claude Code driver was changed")
+	if _, ok := turnDriver(agyDriver{}, []persona.MCPServer{relayServer}, nil).(agyDriver); !ok {
+		t.Error("a driver that takes no MCP servers in-process was changed")
 	}
 }

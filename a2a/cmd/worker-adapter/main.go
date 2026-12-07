@@ -276,8 +276,7 @@ func run() int {
 			TaskTokenFile: os.Getenv("CREDENTIAL_PROXY_TASK_TOKEN_FILE"),
 			// The persona's MCP servers through the broker's relay (#5495).
 			Relay: workeradapter.ProfileRelay(selfPath(), os.Getenv),
-			// The delegate tool, for a profile that delegates: none when
-			// profileModeConfig cleared the socket.
+			// The emptyDirs reset after each task.
 			ResetPaths: resetPaths(os.Getenv(lib.EnvProfileResetPaths)),
 			// What a script-run task's credential is verified against
 			// (#5622): rendered into Job templates only.
@@ -376,11 +375,9 @@ func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	// server a session's does (sessionDelegateMCP): the adapter adds it, with
 	// the turn's socket, targets and grant, on a turn the task lets delegate
 	// (delegateOffForTask), as for a session. sessionDelegateMCP returns nil
-	// for any other harness, whose delegate tool, if any, comes from its
-	// persona render (ProfileDelegate); claude-code can't reach here anyway,
-	// since selectHarness refuses it. So no profile gets two. The
-	// session's delegate prompt is worded for a conversation, so a profile
-	// turn gets none, as on Claude Code: the tool's own description carries it.
+	// for any other harness, which gets no delegate tool. The session's
+	// delegate prompt is worded for a conversation, so a profile turn gets
+	// none: the tool's own description carries it.
 	cfg.DelegateMCP, cfg.DelegateInstructions = nil, nil
 	if cfg.DelegateSocket != "" {
 		cfg.DelegateMCP = sessionDelegateMCP(cfg.Driver, cfg.DelegateSocket)
@@ -821,7 +818,7 @@ func harnessEnv() []string {
 		}
 		env = append(env, kv)
 	}
-	return activeHarness.env(env, func(key string) bool { return os.Getenv(key) != "" })
+	return activeHarness.env(env)
 }
 
 // originSeq reads the submission's stream sequence from the pod env, and
@@ -879,14 +876,6 @@ func readPrimer(log *slog.Logger) string {
 // envOrDefaultFrom is getenv(key), or def when that is empty.
 func envOrDefaultFrom(getenv func(string) string, key, def string) string {
 	if v := getenv(key); v != "" {
-		return v
-	}
-	return def
-}
-
-// envOrDefault is the variable's value, or def when it's unset.
-func envOrDefault(key, def string) string {
-	if v := os.Getenv(key); v != "" {
 		return v
 	}
 	return def

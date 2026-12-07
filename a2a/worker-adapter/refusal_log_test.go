@@ -70,9 +70,10 @@ func TestARefusedCallTheHarnessReportsReachesTheWorkerLog(t *testing.T) {
 	submit(t, c, session, taskID, "try it")
 	harness := stub(t, `
 read first || exit 1
+echo '{"type":"init","session":"s1","model":"m"}'
 echo 'chatter with a secret' >&2
 echo 'tool refused: "bash" (no allow rule matches)' >&2
-echo '{"type":"result","subtype":"success","result":"ok"}'
+echo '{"type":"result","text":"ok"}'
 `)
 	cfg := adapterConfig(url, taskID, session, harness)
 	var logs syncBuffer
@@ -120,30 +121,35 @@ echo '{"type":"tool_call","id":"adk-42","tool":"bash","input":{"command":"kubect
 echo '{"type":"tool_result","id":"adk-42","tool":"bash","text":"ok"}'
 echo '{"type":"result","text":"done"}'
 `, NewCoreAgentDriver(coreagentwire.Policy{}, nil), "adk-42"},
-		{"claude-code", `
+		{"default-driver", `
 read first || exit 1
-echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}]}}'
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"init","session":"s1","model":"m"}'
+echo '{"type":"tool_call","id":"toolu_1","tool":"bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}'
+echo '{"type":"result","text":"done"}'
 `, nil, "toolu_1"},
 		{"no-id", `
 read first || exit 1
-echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}]}}'
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"init","session":"s1","model":"m"}'
+echo '{"type":"tool_call","tool":"bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}'
+echo '{"type":"result","text":"done"}'
 `, nil, ""},
 		{"off-shape-id", `
 read first || exit 1
-echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu 1/../x","name":"Bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}]}}'
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"init","session":"s1","model":"m"}'
+echo '{"type":"tool_call","id":"toolu 1/../x","tool":"bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}'
+echo '{"type":"result","text":"done"}'
 `, nil, ""},
 		{"max-len-id", `
 read first || exit 1
-echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"` + maxLenID + `","name":"Bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}]}}'
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"init","session":"s1","model":"m"}'
+echo '{"type":"tool_call","id":"` + maxLenID + `","tool":"bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}'
+echo '{"type":"result","text":"done"}'
 `, nil, maxLenID},
 		{"over-len-id", `
 read first || exit 1
-echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"` + overLenID + `","name":"Bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}]}}'
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"init","session":"s1","model":"m"}'
+echo '{"type":"tool_call","id":"` + overLenID + `","tool":"bash","input":{"command":"kubectl get pods --token=ARG-SECRET-MARKER"}}'
+echo '{"type":"result","text":"done"}'
 `, nil, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {

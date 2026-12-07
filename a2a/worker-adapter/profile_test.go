@@ -35,7 +35,7 @@ const (
 	// as busy is re-offered after the pause until the bound runs out.
 	reofferPause = 50 * time.Millisecond
 	reofferBound = 5 * time.Second
-	// busyWindowHold is how long TestEachTaskGetsItsOwnConfigAndAFreshHarness
+	// busyWindowHold is how long TestEachTaskStartsAFreshHarness
 	// holds the first after-task reset, so the second offer is declined as
 	// busy and re-offered on every run.
 	busyWindowHold = 500 * time.Millisecond
@@ -250,10 +250,10 @@ func TestAProfileWorkerRunsADispatchedTask(t *testing.T) {
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"pw-1"}'
+echo '{"type":"init","session":"pw-1","model":"m"}'
 read first || exit 1
 sleep 1.5
-printf '{"type":"result","subtype":"success","result":"cluster=%s"}\n' "$PROFILE_TASK_CLUSTER"
+printf '{"type":"result","text":"cluster=%s"}\n' "$PROFILE_TASK_CLUSTER"
 `)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -331,7 +331,7 @@ func TestAnAbandonedTaskPublishesNoTerminal(t *testing.T) {
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"pw-2"}'
+echo '{"type":"init","session":"pw-2","model":"m"}'
 read first || exit 1
 sleep 30
 `)
@@ -369,9 +369,9 @@ func TestAnAbandonedTaskPublishesNothingWhileItDrains(t *testing.T) {
 	mark := detachedChildMark(t)
 	d := newFakeDispatcher(t, url)
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"pw-drain"}'
+echo '{"type":"init","session":"pw-drain","model":"m"}'
 read first || exit 1
-perl -e '$|=1; setpgrp(0,0); open(my $m, ">", $ENV{PGRP_MARK}) and close($m); sleep 1; print qq({"type":"assistant","message":{"content":[{"type":"text","text":"late-text"}]}}\n); sleep 4' &
+perl -e '$|=1; setpgrp(0,0); open(my $m, ">", $ENV{PGRP_MARK}) and close($m); sleep 1; print qq({"type":"text","text":"late-text"}\n); sleep 4' &
 sleep 30
 `)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -414,7 +414,8 @@ func TestAOneShotWorkerEndsAfterItsTask(t *testing.T) {
 	d := newFakeDispatcher(t, url)
 	harness := stub(t, `
 read first || exit 1
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"init","session":"s-stub","model":"m"}'
+echo '{"type":"result","text":"done"}'
 `)
 	done := startProfileWorker(t, context.Background(), profileWorkerConfig(t, url, harness), true)
 
@@ -486,7 +487,7 @@ func TestAConfirmsCredentialsReachTheTaskAndOnlyWhileItRuns(t *testing.T) {
 read first || exit 1
 sleep 1.5
 cat %s > %s
-echo '{"type":"result","subtype":"success","result":"read"}'
+echo '{"type":"result","text":"read"}'
 `, tokenFile, readFile))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -553,7 +554,7 @@ func TestARefusedTaskConnectionRunsNothing(t *testing.T) {
 	d := newFakeDispatcher(t, url)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cfg := profileWorkerConfig(t, url, stub(t, `read first; echo '{"type":"result","subtype":"success","result":"ran"}'`))
+	cfg := profileWorkerConfig(t, url, stub(t, `read first; echo '{"type":"init","session":"s-stub","model":"m"}'; echo '{"type":"result","text":"ran"}'`))
 	startProfileWorker(t, ctx, cfg, false)
 	// The pod connection is up; the task connection, which reads the
 	// token afresh, now can't.
@@ -600,7 +601,7 @@ func TestEachTaskStartsAFreshHarness(t *testing.T) {
 	d := newFakeDispatcher(t, url)
 	root := t.TempDir()
 	harness := stub(t, fmt.Sprintf(`
-read first || exit 1
+read -r first || exit 1
 printf '%%s\n' "$first" >> %s/runs
 echo '{"type":"init","session":"s-reused","model":"m"}'
 echo '{"type":"event","event":{"n":1}}'
@@ -670,7 +671,7 @@ func TestALateConfirmRunsNothing(t *testing.T) {
 	d := newFakeDispatcher(t, url)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startProfileWorker(t, ctx, profileWorkerConfig(t, url, stub(t, `read first; echo '{"type":"result","subtype":"success","result":"ran"}'`)), false)
+	startProfileWorker(t, ctx, profileWorkerConfig(t, url, stub(t, `read first; echo '{"type":"init","session":"s-stub","model":"m"}'; echo '{"type":"result","text":"ran"}'`)), false)
 
 	const task = "task-late"
 	raw, _ := json.Marshal(profileSubmission(t, task, "too late", nil))
@@ -699,7 +700,7 @@ func TestAnInterruptedTaskSaysItCanBeResubmitted(t *testing.T) {
 	d := newFakeDispatcher(t, url)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := startProfileWorker(t, ctx, profileWorkerConfig(t, url, stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"pw-evict"}'
+echo '{"type":"init","session":"pw-evict","model":"m"}'
 read first || exit 1
 sleep 30
 `)), false)
@@ -747,12 +748,12 @@ func TestTheSecondTaskOnAWarmWorkerSeesNothingOfTheFirst(t *testing.T) {
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"pw-two"}'
+echo '{"type":"init","session":"pw-two","model":"m"}'
 read first || exit 1
 all="$first"
 while read -t 2 line; do all="$all $line"; done
 saw=$(printf '%s' "$all" | grep -oE 'ALPHAWORD|BETAWORD|STALEWORD' | tr '\n' ' ')
-printf '{"type":"result","subtype":"success","result":"saw: %s"}\n' "$saw"
+printf '{"type":"result","text":"saw: %s"}\n' "$saw"
 `)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -810,14 +811,15 @@ func TestATaskAfterAnAbandonStartsCleanly(t *testing.T) {
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"pw-after-abandon"}'
+echo '{"type":"init","session":"pw-after-abandon","model":"m"}'
 read first || exit 1
+echo '{"type":"init","session":"s-stub","model":"m"}'
 case "$first" in
   *HANGWORD*) sleep 30 ;;
   *NEXTWORD*) sleep 3 ;;
 esac
 saw=$(printf '%s' "$first" | grep -oE 'HANGWORD|NEXTWORD' | tr '\n' ' ')
-printf '{"type":"result","subtype":"success","result":"saw: %s"}\n' "$saw"
+printf '{"type":"result","text":"saw: %s"}\n' "$saw"
 `)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -898,7 +900,8 @@ func TestAnAbandonDuringSetupPublishesNothing(t *testing.T) {
 	url := startServer(t)
 	harness := stub(t, `
 read first || exit 1
-echo '{"type":"result","subtype":"success","result":"should never run"}'
+echo '{"type":"init","session":"s-stub","model":"m"}'
+echo '{"type":"result","text":"should never run"}'
 `)
 	cfg := profileWorkerConfig(t, url, harness)
 	const task = "task-abandon-setup"
@@ -943,7 +946,7 @@ func TestAnAbandonBesideASigtermPublishesNoTerminal(t *testing.T) {
 			mark := detachedChildMark(t)
 			d := newFakeDispatcher(t, url)
 			harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"pw-both"}'
+echo '{"type":"init","session":"pw-both","model":"m"}'
 read first || exit 1
 perl -e 'setpgrp(0,0); open(my $m, ">", $ENV{PGRP_MARK}) and close($m); sleep 4' &
 sleep 30
@@ -1118,16 +1121,17 @@ func TestATasksFilesAreGoneBeforeTheNextTask(t *testing.T) {
 	work, home := t.TempDir(), t.TempDir()
 	harness := stub(t, fmt.Sprintf(`
 read first || exit 1
+echo '{"type":"init","session":"s-stub","model":"m"}'
 case "$first" in
   *WRITEWORD*)
     mkdir -p %[1]s/sub && echo left > %[1]s/sub/notes.md
     echo left > %[2]s/.cache-file
     chmod 0500 %[1]s/sub
     mkdir -m 0700 %[1]s/.kubeconfigs && (umask 077 && echo kc > %[1]s/.kubeconfigs/kubeconfig_p_c_l.yaml)
-    echo '{"type":"result","subtype":"success","result":"wrote"}' ;;
+    echo '{"type":"result","text":"wrote"}' ;;
   *)
     found=$(find %[1]s %[2]s -mindepth 1 | tr '\n' ' ')
-    printf '{"type":"result","subtype":"success","result":"found: %%s"}\n' "$found" ;;
+    printf '{"type":"result","text":"found: %%s"}\n' "$found" ;;
 esac
 `, work, home))
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1168,8 +1172,9 @@ esac
 func TestAFailedResetEndsTheWorker(t *testing.T) {
 	harness := stub(t, `
 read first || exit 1
+echo '{"type":"init","session":"s-stub","model":"m"}'
 case "$first" in *RMWORD*) rm -rf "$RESETDIR" ;; esac
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"result","text":"done"}'
 `)
 	waitEnd := func(t *testing.T, done <-chan error, want string) {
 		t.Helper()
@@ -1231,8 +1236,9 @@ func TestTheStartupResetClearsWhatALastProcessLeft(t *testing.T) {
 	}
 	harness := stub(t, fmt.Sprintf(`
 read first || exit 1
+echo '{"type":"init","session":"s-stub","model":"m"}'
 found=$(find %s -mindepth 1 | tr '\n' ' ')
-printf '{"type":"result","subtype":"success","result":"found: %%s"}\n' "$found"
+printf '{"type":"result","text":"found: %%s"}\n' "$found"
 `, dir))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1287,7 +1293,8 @@ func TestAnOfferDuringTheAfterTaskResetIsAnsweredAtOnce(t *testing.T) {
 	d := newFakeDispatcher(t, url)
 	harness := stub(t, `
 read first || exit 1
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"init","session":"s-stub","model":"m"}'
+echo '{"type":"result","text":"done"}'
 `)
 	started, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -1369,12 +1376,13 @@ func TestAnOfferDuringAnAbandonedDrainIsAnsweredAtOnce(t *testing.T) {
 	mark := detachedChildMark(t)
 	d := newFakeDispatcher(t, url)
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"pw-drain-offer"}'
+echo '{"type":"init","session":"pw-drain-offer","model":"m"}'
 read first || exit 1
+echo '{"type":"init","session":"s-stub","model":"m"}'
 case "$first" in
   *SLOWDRAIN*) perl -e 'setpgrp(0,0); open(my $m, ">", $ENV{PGRP_MARK}) and close($m); sleep 4' & sleep 30 ;;
 esac
-echo '{"type":"result","subtype":"success","result":"done"}'
+echo '{"type":"result","text":"done"}'
 `)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

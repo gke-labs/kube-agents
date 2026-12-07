@@ -1343,7 +1343,7 @@ func TestATasksConnectionsEndBeforeItsOutcomeIsReported(t *testing.T) {
 	}
 	harness := stub(t, `
 read first || exit 1
-printf '{"type":"result","subtype":"success","result":"done"}\n'
+printf '{"type":"result","text":"done"}\n'
 `)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

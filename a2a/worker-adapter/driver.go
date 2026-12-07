@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
@@ -23,8 +24,8 @@ import (
 // adapter's and is the same for every harness.
 //
 // Drivers live in this package: the events they produce carry the adapter's
-// own telemetry type. Claude Code is the first (claudeDriver); a nil
-// Config.Driver means Claude Code.
+// own telemetry type: core-agent's (coreAgentDriver) and agy's (agyDriver).
+// A nil Config.Driver means core-agent (applyDefaults).
 type Driver interface {
 	// Harness names the harness. It is also the AgentType on every message
 	// the adapter publishes.
@@ -40,14 +41,6 @@ type Driver interface {
 	// for "". It must not modify argv in place: argv is the pod's shared
 	// Config value.
 	WithResume(argv []string, id string) []string
-	// WithDelegateServerEnv sets key to value in the delegate MCP server's
-	// environment as argv configures it, and reports whether argv configured
-	// that server at all. argv is not modified.
-	WithDelegateServerEnv(argv []string, key, value string) ([]string, bool)
-	// ConfiguresMCP reports whether argv hands the harness an MCP
-	// configuration, which is when a missing delegate server entry is worth
-	// a warning.
-	ConfiguresMCP(argv []string) bool
 	// ConfigDirEnv is the environment entry pointing the harness at a
 	// per-task configuration directory.
 	ConfigDirEnv(dir string) string
@@ -141,8 +134,7 @@ type Event struct {
 	// on the call (EventActivity), where the activity entry carries it and a
 	// refused-call log record names it, and the same value on the call's
 	// result (EventToolResult), which is how the per-tool log line joins the
-	// two (toollog.go). The Claude Code driver and the core-agent driver read
-	// it on both events.
+	// two (toollog.go). The core-agent driver reads it on both events.
 	CallID string
 	// SkillCall marks a call of the harness's skill tool, and Skill is the
 	// name its input asks for, or "" when the input names none the driver
@@ -166,12 +158,14 @@ type Event struct {
 	Telemetry resultTelemetry
 }
 
-// driver is cfg's harness driver: Config.Driver, or Claude Code when unset.
+// driver is cfg's harness driver: Config.Driver, which applyDefaults sets to
+// core-agent, the image's harness, when it is unset. A Config that skipped
+// applyDefaults gets a fresh core-agent driver, with no history.
 func (cfg Config) driver() Driver {
 	if cfg.Driver != nil {
 		return cfg.Driver
 	}
-	return claudeDriver{}
+	return newCoreAgentDriver()
 }
 
 // prepareFailedToken is the reason token of a task whose driver could not
@@ -249,4 +243,14 @@ func restartsPerTurn(d Driver) bool {
 // left on the task rather than the whole of it.
 type turnBudgeter interface {
 	WithTurnBudget(argv []string, left time.Duration) []string
+}
+
+// resultTelemetry is one result line's figures for the usage artifact, read
+// field by field so one off-shape field costs that field alone: the
+// per-turn usage (model from the init line, the token counts; zero where the
+// line had nothing), and the names of the fields that were present but did
+// not decode, for the one warning the adapter logs per line.
+type resultTelemetry struct {
+	usage   lib.Usage
+	dropped []string
 }
