@@ -289,6 +289,11 @@ type Config struct {
 	// disables the listener, and the harness has no way to delegate.
 	DelegateSocket string
 
+	// DelegationResultDir is where a dispatched task's delegated results
+	// are also written as files when its wait settles (#8359): one per
+	// child, named in the delivery turn. Empty writes none.
+	DelegationResultDir string
+
 	// TaskStem names the consumers of a profile worker's task connection
 	// (lib.TaskConsumerStem), which the callout grants instead of the pod's.
 	// Empty for every other run.
@@ -1508,6 +1513,9 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		left := 0
 		if why != "deadline-reserve" {
 			left = roundsLeft()
+		}
+		for _, err := range wait.saveResults(a.cfg.DelegationResultDir, a.scrub) {
+			log.Warn("a delegated result's file not written; its report goes without a path", "task", a.taskID, "err", err)
 		}
 		return wait.childDelivery(a.scrub, left)
 	}
