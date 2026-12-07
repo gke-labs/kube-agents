@@ -100,8 +100,10 @@ func ValidateScheduleDelivery(d ScheduleDelivery) error {
 	return nil
 }
 
-// ScheduleRef names the AgentSchedule a submission is for, for the record
-// and the audit log: the gateway does not read it back from Kubernetes.
+// ScheduleRef names the AgentSchedule a submission is for: the record and the
+// audit log carry it, and with the schedule check on (A2A_SCHEDULE_CHECK) the
+// gateway holds the submission to the AgentSchedule of that name, read from
+// its own watch of the install's namespace.
 type ScheduleRef struct {
 	Namespace string `json:"namespace"`
 	Name      string `json:"name"`
@@ -551,6 +553,9 @@ const (
 	// ScheduleReportOutcomeLost: a post started and its outcome was never
 	// recorded, as when the gateway stopped mid-post (post_unknown).
 	ScheduleReportOutcomeLost = "outcome_lost"
+	// ScheduleReportNoTime: the batch the run's terminal came in had no time
+	// left to post, and the try could not go back for another (post_failed).
+	ScheduleReportNoTime = "no_time"
 	// ScheduleReportRecordUnavailable: the gateway could not read or write
 	// the report's record, so it posted nothing more.
 	ScheduleReportRecordUnavailable = "record_unavailable"
@@ -564,6 +569,6 @@ func ScheduleReportReasons() []string {
 	return []string{
 		ScheduleReportChannelRefused, ScheduleReportCredentialRefused, ScheduleReportRateLimited, ScheduleReportPlatformUnavailable,
 		ScheduleReportRouteUnavailable, ScheduleReportNoAnswer, ScheduleReportOutcomeLost,
-		ScheduleReportRecordUnavailable, ScheduleReportOther,
+		ScheduleReportNoTime, ScheduleReportRecordUnavailable, ScheduleReportOther,
 	}
 }
