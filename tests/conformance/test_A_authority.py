@@ -4255,6 +4255,83 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         recall = body(hindsight, "func (h *HindsightClient) RecallScoped(")
         self.assertIn('resp.Results[i].Repo, resp.Results[i].Source = "", nil', recall)
 
+    # The project query's bus (Go, read as source, plus the real-server test
+    # it names). APP's service export makes the server mint each imported
+    # request's reply under _R_. in APP, and the curator answers there with a
+    # plain publish grant on _R_.>; the three rows below pin what keeps that
+    # grant from reaching anything but those replies.
+    _MANIFESTS = "k8s-operator/internal/controller/platformagent_a2a_manifests.go"
+    _IDENTITIES = "k8s-operator/internal/controller/platformagent_a2a_identities.go"
+    _BUS_TEST = "a2a/memory/project_bus_test.go"
+
+    @staticmethod
+    def _go_body(src: str, head: str) -> str:
+        part = src[src.index(head):]
+        return part[: part.index("\n}\n")]
+
+    def test_A3_app_exports_one_service_the_project_query(self) -> None:
+        # Every _R_ reply in APP is the project query's only while APP exports
+        # no other service: a second one would put its requesters' replies
+        # under the curator's _R_.> grant too.
+        manifests = (h.REPO_ROOT / self._MANIFESTS).read_text()
+        app = manifests[manifests.index("  APP {\n    exports [\n"):]
+        exports = app[: app.index("\n    ]\n")]
+        self.assertNotIn("service:", exports)
+        calls = re.findall(r"\b(a2a\w+)\(\)", exports)
+        self.assertIn("a2aMemoryProjectExportLines", calls)
+        services = []
+        for fn in calls:
+            services += re.findall(r"\{ service: ([^,]+), accounts: \[ (\w+) \] \}",
+                                   self._go_body(manifests, f"func {fn}("))
+        self.assertEqual(services, [("%q", "TRUSTED")])
+        self.assertIn('return fmt.Sprintf("      { service: %q, accounts: [ TRUSTED ] }\\n", a2aMemoryProjectSubject)',
+                      self._go_body(manifests, "func a2aMemoryProjectExportLines("))
+
+    def test_A3_a_steered_project_reply_is_refused_by_the_server(self) -> None:
+        # A request may name any reply subject; what the server lets the
+        # curator publish is the limit. Its reply subjects are its memory
+        # reply namespace and the service replies, no chat or notify subject,
+        # and the real-server test answers a steered request with a curator
+        # that has no guards, on that list, and sees nothing arrive.
+        identities = (h.REPO_ROOT / self._IDENTITIES).read_text()
+        self.assertIn('a2aServiceReplySubjects = "_R_.>"', identities)
+        allow, complete = A3TheTaskPlaneSubjectSaysWhoWroteIt._go_publish_grants()["curator"]
+        self.assertTrue(complete)
+        replies = [g for g in allow if not g.startswith(("$JS.", "a2a.topics.shared.", "_INBOX.curator."))]
+        self.assertEqual(replies, ["a2a.memory.reply.>", "_R_.>"])
+        bus = (h.REPO_ROOT / self._BUS_TEST).read_text()
+        self.assertIn('curatorRendersPublish  = `"a2a.memory.reply.>", "_R_.>"`', bus)
+        steered = self._go_body(bus, "func TestTheServerRefusesASteeredOrForgedProjectReply(")
+        self.assertIn("url := startProjectBus(t, curatorRendersPublish)\n\trawResponder(t, url)", steered)
+        self.assertIn('"chat.notify.slack"', steered)
+        # Behind the server, the curator's own guards: a project answer only
+        # on a server-minted reply, and every shared answer in its namespace.
+        query = (h.REPO_ROOT / "a2a/memory/project_query.go").read_text()
+        self.assertIn("!strings.HasPrefix(msg.Reply, serviceImportReplyPrefix)",
+                      self._go_body(query, "func (c *Curator) handleProjectQueryMsg("))
+        curator = (h.REPO_ROOT / "a2a/memory/curator.go").read_text()
+        self.assertEqual(len(re.findall(r"\.Respond\(", curator)), 1)
+        self.assertIn("if msg == nil || !strings.HasPrefix(msg.Reply, SubjectMemoryReplyPrefix) || len(msg.Reply) == len(SubjectMemoryReplyPrefix) {",
+                      self._go_body(curator, "func respondInReplyNamespace("))
+
+    def test_A3_a_forged_service_reply_reaches_no_one(self) -> None:
+        # A client that sets an _R_. reply itself gets no delivery (the
+        # real-server test measures it), and no APP principal but the curator
+        # holds any grant reaching the service replies, so a curator answer
+        # there has no listener but the requester the server minted it for.
+        identities = (h.REPO_ROOT / self._IDENTITIES).read_text()
+        code = "\n".join(l for l in identities.splitlines() if not l.lstrip().startswith("//"))
+        self.assertEqual(len(re.findall(r"\ba2aServiceReplySubjects\b", code)), 2)
+        self.assertIn("publish = append(publish, a2aMemoryReplySubjects, a2aServiceReplySubjects)",
+                      self._go_body(identities, "func curatorIdentity("))
+        self.assertEqual(re.findall(r'"_R_[^"]*"', identities), ['"_R_.>"'])
+        conf = h.text("a2a_rendered_nats_conf")
+        self.assertNotIn('"_R_', conf)
+        self.assertNotRegex(conf, r'subscribe[^\n]*"\>"')
+        bus = (h.REPO_ROOT / self._BUS_TEST).read_text()
+        forged = self._go_body(bus, "func TestTheServerRefusesASteeredOrForgedProjectReply(")
+        self.assertIn('"_R_.forged"', forged)
+
     def test_A3_a_profile_worker_never_holds_the_project_repository_list(self) -> None:
         # The broker answers a refused profile as if a project repository were
         # unregistered; the worker's copy of the gitops-state ConfigMap naming

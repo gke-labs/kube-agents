@@ -17,8 +17,9 @@ import (
 // projectBusConf is the shape the operator renders, cut down to the users
 // this path involves: the gateway in TRUSTED, which imports the project query
 // as a service; the curator in APP, which exports it, subscribes to it and to
-// the shared query, and publishes only its reply namespace; and an APP agent
-// that may ask the shared query (and, here only, the project subject too).
+// the shared query, and publishes the list each test gives (the operator's is
+// curatorRendersPublish); and an APP agent that may ask the shared query (and,
+// here only, the project subject too).
 const projectBusConf = `
 listen: "127.0.0.1:-1"
 accounts {
@@ -29,7 +30,7 @@ accounts {
   APP {
     users [
       { user: curator, password: c, permissions: {
-          publish: ["a2a.memory.reply.>"], subscribe: ["a2a.memory.project", "a2a.memory.query"]%s } }
+          publish: [%s], subscribe: ["a2a.memory.project", "a2a.memory.query"] } }
       { user: agent, password: a, permissions: { publish: ["a2a.memory.query", "a2a.memory.project"], subscribe: [">"] } }
     ]
     exports [ { service: "a2a.memory.project", accounts: [ TRUSTED ] } ]
@@ -37,14 +38,20 @@ accounts {
 }
 `
 
-func startProjectBus(t *testing.T, allowResponses bool) string {
+// The curator's publish lists these tests run: the operator's render (its
+// reply namespace and the server-minted service replies), the same without
+// the service replies, and a publish-anything curator whose only limit is its
+// own code.
+const (
+	curatorRendersPublish  = `"a2a.memory.reply.>", "_R_.>"`
+	curatorNoReplyPublish  = `"a2a.memory.reply.>"`
+	curatorPublishAnything = `">"`
+)
+
+func startProjectBus(t *testing.T, curatorPublish string) string {
 	t.Helper()
-	resp := ""
-	if allowResponses {
-		resp = `, allow_responses: { max: 1, expires: "30s" }`
-	}
 	path := filepath.Join(t.TempDir(), "nats.conf")
-	if err := os.WriteFile(path, []byte(strings.Replace(projectBusConf, "%s", resp, 1)), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(strings.Replace(projectBusConf, "%s", curatorPublish, 1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	opts, err := server.ProcessConfigFile(path)
@@ -97,20 +104,20 @@ func serveCurator(t *testing.T, url string) {
 }
 
 // The gateway's request crosses from TRUSTED to the curator in APP, and the
-// answer comes back only because the curator holds a response permission:
-// without it, the reply subject the server minted is one the curator may not
-// publish to, and the gateway hears nothing.
-func TestTheProjectQueryCrossesAccountsOnlyWithAResponsePermission(t *testing.T) {
+// answer comes back only because the curator may publish the server-minted
+// service replies (_R_.>): without that, the reply subject the server minted
+// is one the curator may not publish to, and the gateway hears nothing.
+func TestTheProjectQueryCrossesAccountsOnlyWithTheServiceReplyPublish(t *testing.T) {
 	req := projectQuery(t, nil)
 	for _, allow := range []bool{true, false} {
 		t.Run(map[bool]string{true: "with", false: "without"}[allow], func(t *testing.T) {
-			url := startProjectBus(t, allow)
+			url := startProjectBus(t, map[bool]string{true: curatorRendersPublish, false: curatorNoReplyPublish}[allow])
 			serveCurator(t, url)
 			gw := connectAs(t, url, "gateway", "g")
 			msg, err := gw.Request(SubjectProjectQuery, req, 2*time.Second)
 			if !allow {
 				if !errors.Is(err, nats.ErrTimeout) {
-					t.Fatalf("err = %v, want no answer without a response permission", err)
+					t.Fatalf("err = %v, want no answer without the service reply publish", err)
 				}
 				return
 			}
@@ -128,12 +135,11 @@ func TestTheProjectQueryCrossesAccountsOnlyWithAResponsePermission(t *testing.T)
 	}
 }
 
-// With a response permission the server lets the curator answer any request
-// it receives once, wherever its reply subject points. The curator itself
-// refuses to: a shared query is answered only in the memory reply namespace,
-// and the project query only on a server-minted import reply.
+// Behind the server's limit, the curator's own: given a publish-anything
+// grant, it still answers a shared query only in the memory reply namespace,
+// and the project query only on a server-minted service reply.
 func TestTheCuratorAimsNoReplyOutsideItsNamespaces(t *testing.T) {
-	url := startProjectBus(t, true)
+	url := startProjectBus(t, curatorPublishAnything)
 	serveCurator(t, url)
 	agent := connectAs(t, url, "agent", "a")
 	shared, _ := json.Marshal(MemoryQueryRequest{Action: "recall", Query: "checkout"})
@@ -171,5 +177,51 @@ func TestTheCuratorAimsNoReplyOutsideItsNamespaces(t *testing.T) {
 	}
 	if _, err := inNS.NextMsg(2 * time.Second); err != nil {
 		t.Fatalf("control: no answer in the reply namespace: %v", err)
+	}
+}
+
+// rawResponder subscribes, as the curator user, a responder with none of the
+// curator's guards: it answers every request onto whatever reply it names. It
+// measures what the server alone enforces on the rendered publish list.
+func rawResponder(t *testing.T, url string) {
+	t.Helper()
+	nc := connectAs(t, url, "curator", "c")
+	if _, err := nc.Subscribe(SubjectProjectQuery, func(m *nats.Msg) { _ = m.Respond([]byte(`{"steered":true}`)) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// With the operator's publish list and no help from the curator's code, a
+// request that steers the answer onto a chat subject gets none there: the
+// server refuses the curator that publish. A request whose client set a reply
+// under the service-reply prefix itself is never delivered, so nothing
+// answers it either. The gateway's own request still gets its answer.
+func TestTheServerRefusesASteeredOrForgedProjectReply(t *testing.T) {
+	url := startProjectBus(t, curatorRendersPublish)
+	rawResponder(t, url)
+	agent := connectAs(t, url, "agent", "a")
+	for _, reply := range []string{"chat.notify.slack", "_R_.forged", "_R_.AbCdEf.gHiJkL"} {
+		t.Run(reply, func(t *testing.T) {
+			got, err := agent.SubscribeSync(reply)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := agent.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			if err := agent.PublishMsg(&nats.Msg{Subject: SubjectProjectQuery, Reply: reply, Data: projectQuery(t, nil)}); err != nil {
+				t.Fatal(err)
+			}
+			if msg, err := got.NextMsg(time.Second); err == nil {
+				t.Fatalf("an answer reached %s: %s", reply, msg.Data)
+			}
+		})
+	}
+	// Control: the server-minted reply is answered.
+	if _, err := connectAs(t, url, "gateway", "g").Request(SubjectProjectQuery, projectQuery(t, nil), 2*time.Second); err != nil {
+		t.Fatalf("control: the gateway's request went unanswered: %v", err)
 	}
 }

@@ -278,8 +278,8 @@ func capUTF8(s string, n int) string {
 
 // projectQueryEnabled reports whether the operator rendered the switch that
 // lets the curator answer the project query. The operator sets it only with
-// the curator's response permission, so the curator never takes requests it
-// has no grant to answer.
+// the curator's publish on the service replies (_R_.>), so the curator never
+// takes requests it has no grant to answer.
 func projectQueryEnabled() bool {
 	return os.Getenv(ProjectQueryEnvVar) == "true"
 }
@@ -289,7 +289,9 @@ func projectQueryEnabled() bool {
 func (c *Curator) handleProjectQueryMsg(ctx context.Context, msg *nats.Msg) {
 	// The reply subject must be one the server minted for an imported
 	// request (_R_.): the gateway's request crosses from TRUSTED, and the
-	// curator's response permission is for exactly those replies.
+	// curator's publish on _R_.> is for exactly those replies. The server
+	// holds the curator to _R_.> and its memory reply namespace; this keeps
+	// a project answer out of the reply namespace too.
 	if msg == nil || msg.Subject != SubjectProjectQuery || !strings.HasPrefix(msg.Reply, serviceImportReplyPrefix) {
 		return
 	}

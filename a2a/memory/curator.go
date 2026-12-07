@@ -483,10 +483,10 @@ func (c *Curator) Start(ctx context.Context) error {
 
 	// The project memory query (SubjectProjectQuery), only once the
 	// operator says the curator may answer it (projectQueryEnabled): the
-	// answer goes to a reply subject the server mints in APP, which needs the
-	// response permission the operator renders in the same release as the
-	// switch. Without it the subscription would take requests it can't
-	// answer.
+	// answer goes to a reply subject the server mints in APP (_R_.), which
+	// the curator may publish only once the operator renders that grant,
+	// with the switch. Without it the subscription would take requests it
+	// can't answer.
 	if projectQueryEnabled() {
 		pSub, pErr := c.cfg.Client.SubscribeCore(SubjectProjectQuery, func(msg *nats.Msg) {
 			c.handleProjectQueryMsg(context.Background(), msg)

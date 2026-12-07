@@ -347,10 +347,18 @@ const (
 	// project planner): the gateway, in TRUSTED, asks it; the curator, in
 	// APP, answers from the project bank alone. APP exports it to TRUSTED as
 	// a service (a2aMemoryProjectExportLines), so the server mints each
-	// request's reply subject in APP and the curator answers only with a
-	// response permission (authcallout Grants.AllowResponses), never a
-	// publish grant on a subject it could reach unasked.
+	// request's reply subject in APP under a2aServiceReplySubjects, and the
+	// curator answers there.
 	a2aMemoryProjectSubject = "a2a.memory.project"
+	// a2aServiceReplySubjects is where the server mints the reply subject of
+	// a request imported into APP as a service. The curator may publish here
+	// to answer the project query; APP exports one service (the project
+	// query), so no other request's reply lands under it, and no APP
+	// principal subscribes here. The server holds the curator's answers to
+	// this and its reply namespace, so a request whose reply names a chat
+	// subject goes unanswered, and a request whose client set an _R_. reply
+	// is never delivered (memory/project_bus_test.go measures both).
+	a2aServiceReplySubjects = "_R_.>"
 
 	// a2aConsoleConfirmSubject is the console confirmation subject: console
 	// alone may publish it and gateway alone may subscribe to it. Its
@@ -1195,20 +1203,21 @@ func agentIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
 // curatorIdentity returns the NATS auth-callout entry for the curator pod,
 // rendered when A2A_CURATOR=true. It holds no task-plane grants, no JetStream
 // consumer-create verbs, and no publish grant on _INBOX.agent.>; replies to
-// a2a.memory.query ride a2a.memory.reply.>.
+// a2a.memory.query ride a2a.memory.reply.>, and replies to the project query
+// ride the server-minted a2aServiceReplySubjects.
 func curatorIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
 	publish := []string{
 		"a2a.topics.shared.annotations",
 		"a2a.topics.shared.blueprint",
 	}
 	publish = append(publish, a2aAgentJetStreamGrants()...)
-	publish = append(publish, a2aMemoryReplySubjects)
+	publish = append(publish, a2aMemoryReplySubjects, a2aServiceReplySubjects)
 	publish = append(publish, "_INBOX."+a2aCuratorUser+".>")
 
 	return a2aIdentity{
 		user:           a2aCuratorUser,
 		account:        a2aAccountApp,
-		comment:        "the OKF memory curator: indexes learning outcomes into Hindsight, publishes blueprint digests, and answers memory queries on a2a.memory.reply.> with no cluster or forge credentials",
+		comment:        "the OKF memory curator: indexes learning outcomes into Hindsight, publishes blueprint digests, and answers memory queries on a2a.memory.reply.> and the project query on its server-minted reply, with no cluster or forge credentials",
 		auth:           a2aAuthCallout,
 		serviceAccount: a2aServiceAccountName(ns, a2aCuratorName(agent)),
 		publish:        publish,

@@ -805,11 +805,6 @@ func permissionsFor(grants Grants) *jwt.Permissions {
 	// The entry's own denies, on top of its allows (Grants.DenyPublish).
 	p.Pub.Deny.Add(grants.DenyPublish...)
 	p.Sub.Deny.Add(grants.DenySubscribe...)
-	// A response permission as the map wrote it, which validate held to
-	// one reply and a short expiry (Grants.AllowResponses).
-	if r := grants.AllowResponses; r != nil {
-		p.Resp = &jwt.ResponsePermission{MaxMsgs: r.MaxMsgs, Expires: time.Duration(r.ExpiresSeconds) * time.Second}
-	}
 	if len(p.Pub.Allow) == 0 {
 		p.Pub.Deny.Add(">")
 	}

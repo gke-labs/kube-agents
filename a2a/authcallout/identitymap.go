@@ -75,32 +75,11 @@ type Grants struct {
 	// entry whose grants are derived (a narrowed one) carries none.
 	DenyPublish   []string `json:"denyPublish,omitempty"`
 	DenySubscribe []string `json:"denySubscribe,omitempty"`
-	// AllowResponses lets the user answer requests it received: the server
-	// lets it publish to each request's reply subject, at most MaxMsgs
-	// times and within ExpiresSeconds, and nowhere else it isn't granted.
-	// That is how a service in APP answers a request imported from another
-	// account, whose reply subject the server mints (_R_.<random>) and no
-	// publish allow can name in advance. Only an un-narrowed entry in APP
-	// may carry it, with MaxMsgs exactly 1 and a short expiry (validate).
-	AllowResponses *ResponseGrant `json:"allowResponses,omitempty"`
 }
 
-// ResponseGrant is an entry's allow-responses permission (Grants.AllowResponses).
-type ResponseGrant struct {
-	MaxMsgs        int `json:"maxMsgs"`
-	ExpiresSeconds int `json:"expiresSeconds"`
-}
-
-// MaxResponseExpirySeconds caps ResponseGrant.ExpiresSeconds: a reply
-// permission that outlives the request it answers is a publish grant on a
-// subject the requester may have moved on from.
-const MaxResponseExpirySeconds = 60
-
-// hasAny reports whether g names any subject, allow or deny, or a response
-// permission.
+// hasAny reports whether g names any subject, allow or deny.
 func (g Grants) hasAny() bool {
-	return len(g.Publish) > 0 || len(g.Subscribe) > 0 || len(g.DenyPublish) > 0 || len(g.DenySubscribe) > 0 ||
-		g.AllowResponses != nil
+	return len(g.Publish) > 0 || len(g.Subscribe) > 0 || len(g.DenyPublish) > 0 || len(g.DenySubscribe) > 0
 }
 
 // Identity is one entry in the map: a Kubernetes ServiceAccount, the NATS user
@@ -365,24 +344,6 @@ func (id Identity) validate() error {
 	}
 	if id.NotAfter != nil && id.Narrowing != "" {
 		return fmt.Errorf("user %q carries notAfter but narrows on %q; only an entry that names its grants expires that way", id.User, id.Narrowing)
-	}
-	// A response permission is for a named service, as written: never on a
-	// narrowed entry (whose grants the map must not carry at all, refused
-	// below as a grant), only in APP, where the services an export answers
-	// live, for exactly one reply, and briefly.
-	if r := id.Grants.AllowResponses; r != nil {
-		if id.Narrowing != "" {
-			return fmt.Errorf("user %q narrows on %q and may not carry allowResponses", id.User, id.Narrowing)
-		}
-		if id.Account != AccountApp {
-			return fmt.Errorf("user %q carries allowResponses in account %q; only an entry in %q may answer imported requests", id.User, id.Account, AccountApp)
-		}
-		if r.MaxMsgs != 1 {
-			return fmt.Errorf("user %q allows %d responses per request; exactly 1 is allowed", id.User, r.MaxMsgs)
-		}
-		if r.ExpiresSeconds < 1 || r.ExpiresSeconds > MaxResponseExpirySeconds {
-			return fmt.Errorf("user %q allows responses for %d seconds; between 1 and %d is allowed", id.User, r.ExpiresSeconds, MaxResponseExpirySeconds)
-		}
 	}
 	switch id.Narrowing {
 	case "":

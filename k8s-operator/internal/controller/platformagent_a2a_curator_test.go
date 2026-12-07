@@ -318,3 +318,53 @@ func TestHindsightAPINetworkPolicySelectsOnlyTrustedMemoryClients(t *testing.T) 
 		}
 	}
 }
+
+// The project memory query renders whole with the curator and not at all
+// without it: APP's one service export and TRUSTED's import of it, the
+// curator's publish on the server-minted service replies, and the switch that
+// lets the curator subscribe. One piece without the others would be a
+// curator taking requests it can't answer, or a grant nothing uses.
+func TestTheProjectQueryRendersWholeWithTheCurator(t *testing.T) {
+	agent := a2aTestAgent()
+	export := `{ service: "` + a2aMemoryProjectSubject + `", accounts: [ TRUSTED ] }`
+	imp := `{ service: { account: APP, subject: "` + a2aMemoryProjectSubject + `" } }`
+	for _, on := range []bool{false, true} {
+		t.Run(map[bool]string{false: "off", true: "on"}[on], func(t *testing.T) {
+			t.Setenv(a2aCuratorEnvVar, map[bool]string{false: "", true: "true"}[on])
+			conf := renderA2ANATSConf(agent, func(string) string { return "pw" }, a2aTestCalloutKeys(t), nil)
+			if got := strings.Count(conf, export); got != map[bool]int{false: 0, true: 1}[on] {
+				t.Errorf("APP's project query export appears %d times", got)
+			}
+			if got := strings.Count(conf, imp); got != map[bool]int{false: 0, true: 1}[on] {
+				t.Errorf("TRUSTED's project query import appears %d times", got)
+			}
+			if !on {
+				return
+			}
+			doc, err := renderA2AAuthMap(agent, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range doc.Identities {
+				has := slices.Contains(id.Grants.Publish, a2aServiceReplySubjects)
+				if has != (id.User == a2aCuratorUser) {
+					t.Errorf("%s publish on %s = %v, want the curator alone", id.User, a2aServiceReplySubjects, has)
+				}
+				for _, g := range append(append([]string{}, id.Grants.Subscribe...), id.Grants.Publish...) {
+					if id.User != a2aCuratorUser && (g == ">" || strings.HasPrefix(g, "_R_")) {
+						t.Errorf("%s holds %q: an APP principal reaching the service replies", id.User, g)
+					}
+				}
+			}
+			var env []corev1.EnvVar
+			for _, c := range buildA2ACuratorDeployment(agent).Spec.Template.Spec.Containers {
+				if c.Name == a2aCuratorContainer {
+					env = c.Env
+				}
+			}
+			if !slices.Contains(env, corev1.EnvVar{Name: a2aCuratorProjectQueryEnvVar, Value: "true"}) {
+				t.Errorf("the curator's env lacks %s=true", a2aCuratorProjectQueryEnvVar)
+			}
+		})
+	}
+}

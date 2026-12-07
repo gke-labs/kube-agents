@@ -1746,10 +1746,11 @@ func a2aInjectNotifyImportLines() string {
 // TRUSTED as a service, and a2aMemoryProjectImportLines is TRUSTED's import
 // of it, both under A2A_CURATOR alone (no curator, nobody answers), ""
 // otherwise. A service, not a stream: the requester's reply subject is
-// minted per request by the server, so nothing in APP holds a standing
-// publish grant into TRUSTED for it. Inert until a TRUSTED user may publish
-// the subject (the gateway's grant ships separately) and the curator may
-// answer (its response permission ships a release after this pair).
+// minted per request by the server in APP (a2aServiceReplySubjects), so
+// nothing in APP holds a grant on a TRUSTED subject. It is APP's only service
+// export, which is what keeps every _R_ reply in APP the project query's.
+// Inert until a TRUSTED user may publish the subject (the gateway's grant
+// ships separately).
 func a2aMemoryProjectExportLines() string {
 	if !a2aCuratorEnabled() {
 		return ""
