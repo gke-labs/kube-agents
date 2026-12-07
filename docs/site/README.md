@@ -57,8 +57,8 @@ both exit 0. Nothing mechanical flags that conflict, so revisit this entry on ev
 
 Two GitHub Actions workflows:
 
-- **[`.github/workflows/docs-build.yml`](../../.github/workflows/docs-build.yml)** — starts on every PR and builds the site when `docs/site/**` or the workflow itself changed, to catch Astro build errors and bad frontmatter (link and route validation runs in `make docs-check` / `.github/workflows/docs-check.yml`). Doesn't publish.
-- **[`.github/workflows/docs-deploy.yml`](../../.github/workflows/docs-deploy.yml)** — publishes to GitHub Pages on push to `main` touching `docs/site/**` or `.github/workflows/docs-deploy.yml`, and via `workflow_dispatch` (including automatic post-release dispatch from `.github/workflows/release-publish.yml`; see [`scripts/release/README.md`](../../scripts/release/README.md)). During the build, it stages `install.sh`, `uninstall.sh`, and `upgrade.sh` from the numerically highest published `X.Y.Z` GA GitHub Release (falling back to upstream releases on forks that publish none of their own) and verifies `BAKED_RELEASE_VERSION="<X.Y.Z>"` in `dist/`. See below.
+- **[`.github/workflows/docs-build.yml`](../../.github/workflows/docs-build.yml)** — starts on every PR and builds the site when `docs/site/**`, the upgrade-table fragments (`docs/upgrade-pending/**`, rendered by `scripts/render_upgrade_pending.py` with `scripts/check_upgrade_table_releases.py`) or the workflow itself changed, to catch Astro build errors and bad frontmatter (link and route validation runs in `make docs-check` / `.github/workflows/docs-check.yml`). Doesn't publish.
+- **[`.github/workflows/docs-deploy.yml`](../../.github/workflows/docs-deploy.yml)** — publishes to GitHub Pages on push to `main` touching `docs/site/**`, `docs/upgrade-pending/**`, `scripts/render_upgrade_pending.py`, `scripts/check_upgrade_table_releases.py` or `.github/workflows/docs-deploy.yml`, and via `workflow_dispatch` (including automatic post-release dispatch from `.github/workflows/release-publish.yml`; see [`scripts/release/README.md`](../../scripts/release/README.md)). During the build, it stages `install.sh`, `uninstall.sh`, and `upgrade.sh` from the numerically highest published `X.Y.Z` GA GitHub Release (falling back to upstream releases on forks that publish none of their own) and verifies `BAKED_RELEASE_VERSION="<X.Y.Z>"` in `dist/`. See below.
 
 ## Publish from your fork
 
@@ -73,8 +73,9 @@ The `astro.config.mjs` sets `base: '/kube-agents'`, matching the default Pages U
 ## Published site
 
 The upstream site is live at **<https://gke-labs.github.io/kube-agents/>**, published by
-`docs-deploy.yml` on pushes to `main` touching `docs/site/**` or `.github/workflows/docs-deploy.yml`,
-and on manual or post-release `workflow_dispatch`.
+`docs-deploy.yml` on pushes to `main` touching `docs/site/**`, `docs/upgrade-pending/**`,
+`scripts/render_upgrade_pending.py`, `scripts/check_upgrade_table_releases.py` or
+`.github/workflows/docs-deploy.yml`, and on manual or post-release `workflow_dispatch`.
 
 ## Prettier
 

@@ -409,6 +409,35 @@ class SelectionTest(unittest.TestCase):
                 self.assertEqual(rr.reviewers_by_changed_files(CONFIG, [path], "author"), EVAL_CREW)
                 self.assertIn(self.select([path])[0], EVAL_CREW)
 
+    def test_what_the_reconcile_grants_the_pool_needs_eval_crew_and_nothing_beside_it_does(self):
+        # scripts/pool_requirements.py holds the lists the fleet reconcile
+        # applies to every pool project and hack/fleet_reconcile.py applies
+        # them, so only eval-crew can /approve either (scripts/OWNERS and
+        # hack/OWNERS, no_parent_owners). The verifier that reads the lists,
+        # its tests and the rest of both directories stay with the root
+        # approvers: an unanchored filter would take them too. Read from the
+        # tree as it stands.
+        crew = {login.lower() for login in rr.load_owners_aliases(REPO_ROOT)["eval-crew"]}
+        root = set(rr.approvers_by_file(["README.md"], root=REPO_ROOT)["README.md"])
+        self.assertNotEqual(crew, root)
+        gated = ["scripts/pool_requirements.py", "scripts/pool_requirements/__init__.py", "hack/fleet_reconcile.py"]
+        beside = [
+            "scripts/verify_ci_pool_project.py",
+            "scripts/test_verify_ci_pool_project.py",
+            "scripts/test_pool_requirements.py",
+            "scripts/provision_ci_pool_project.sh",
+            "tests/test_fleet_reconcile.py",
+            "hack/fleet_reconcile.py.bak",
+            "hack/boskos_pool.py",
+        ]
+        by_file = rr.approvers_by_file(gated + beside, root=REPO_ROOT)
+        for path in gated:
+            with self.subTest(path=path):
+                self.assertEqual(set(by_file[path]), crew)
+        for path in beside:
+            with self.subTest(path=path):
+                self.assertEqual(set(by_file[path]), root)
+
     def test_the_nightly_file_a_case_and_the_deploy_script_stay_with_root(self):
         # Decision A (#1546, 2026-09-15): the nightly file, a new case directory
         # and hack/'s subprocess helpers fall through to the root OWNERS, so they

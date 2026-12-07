@@ -172,7 +172,7 @@ The A2A stack, per pod:
 | MCP server | 1 | 100m | 128Mi | 500m | 256Mi | 64Mi / 64Mi | Standing, unless `operator.mcpServer.enabled` is `false`, when the quota check still counts it |
 | Bus provisioning Job | 1 | 50m | 64Mi | 200m | 256Mi | 128Mi / 128Mi | At install, again whenever its spec changes, and about daily |
 | Session-state compact Job | 1 | 50m | 128Mi | 200m | 768Mi | 128Mi / 128Mi | Hourly, for at most five minutes, once the bus is provisioned |
-| `hermes-bridge` container | in the agent pod | 250m | 512Mi | 1 | 1Gi | — | Under the default `api` executor; `A2A_BRIDGE_EXECUTOR=cli` raises it to 1 CPU and 4Gi memory (limits 3 and 8Gi), and `A2A_BRIDGE_RESOURCES` overrides either |
+| `hermes-bridge` container | in the agent pod | 250m | 512Mi | 1 | 1Gi | — | `A2A_BRIDGE_RESOURCES` overrides it |
 | OKF memory curator | 1 | 50m | 64Mi | 500m | 256Mi | 128Mi / 128Mi | With the operator's `A2A_CURATOR=true` |
 | Scope publisher Job | 1 | 50m | 192Mi | 500m | 512Mi | — | One pod at a time, every 15 minutes, wherever the gateway pod admission policy is on |
 | `a2a-worker` session pod | up to `maxSessions` | 150m | 320Mi | 2 | 2Gi | 1088Mi / 1088Mi | One per `delegate:` from chat and per conversation moved to `/session` |

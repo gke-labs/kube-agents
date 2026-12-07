@@ -1,0 +1,19 @@
+# scripts/pool_requirements.py holds the lists the fleet reconcile's
+# requirements backfill applies to every registered pool project
+# (hack/fleet_reconcile.py, docs/ci-pool-projects.md section 6.2):
+# REQUIRED_APIS, the platform GSA's PLATFORM_GSA_ROLES and the calendar-mode
+# advice role. A merge that grows one is an API enabled or a role bound to the
+# agent under test on the whole pool by the next pass, with no hand pass in
+# between, so a change to that file needs an eval-crew approver and a root
+# approver does not count (no_parent_owners). The filter takes a
+# pool_requirements/ package too, which Python would import in the file's
+# place. hack/OWNERS does the same for the reconcile script that applies the
+# lists. Everything else under scripts/, the
+# pool verifier that reads the lists included, matches no filter and falls
+# through to the root OWNERS.
+filters:
+  '^pool_requirements(\.py$|/)':
+    approvers:
+    - eval-crew
+options:
+  no_parent_owners: true

@@ -790,8 +790,10 @@ type PlatformAgentReconciler struct {
 	// busConfigLoadTime stands in for reading a bus server's config_load_time
 	// from its /varz (a2aBusReadVarz), in tests. Nil reads it.
 	busConfigLoadTime func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (string, error)
-	// busVarz stands in for reading a bus server's /varz (a2aBusVarz), in
-	// tests; it wins over busConfigLoadTime, which answers a fixed start.
+	// busVarz stands in for reading a bus server's /varz, in tests: for a
+	// reload (a2aBusVarz), where it wins over busConfigLoadTime, which
+	// answers a fixed start, and for the version read
+	// (a2aBusRunningVersionOf), which busConfigLoadTime doesn't serve.
 	busVarz func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error)
 	// busConfigWrittenAt stands in for reading when the live bus config
 	// Secret was written (a2aBusConfigWrittenAt), in tests: the fake client
@@ -807,6 +809,9 @@ type PlatformAgentReconciler struct {
 	// busServerViews stands in for reading each bus server's /jsz
 	// (readA2ABusServerViews) in tests.
 	busServerViews func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet) ([]a2aBusServerView, error)
+	// busServerStreams stands in for reading one bus server's streams and
+	// their replica groups (readA2ABusServerStreams), for tests.
+	busServerStreams func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod string) (map[string]a2aBusStreamCluster, error)
 	// busTopicsStateConn opens the bus connection used to append missing
 	// rendered subjects to TOPICS-STATE when the provision Job reports them
 	// missing (appendTopicsStateSubjects). Nil defaults to
@@ -1200,6 +1205,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		r.recordIntegrationWarnings(instance)
 	}
+	r.recordRetiredBridgeExecutor(instance)
 
 	// 1. Intercept Deletion
 	if !instance.ObjectMeta.DeletionTimestamp.IsZero() {
@@ -1284,6 +1290,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(busCredentialsReadyCondition, r.syncBusCredentialsReady(ctx, instance, true, busCredsMapVersion))
 		exitWrite(dispatcherCeilingCondition, r.syncDispatcherCeiling(ctx, instance, dispatcherCeiling))
 		exitWrite(sessionHarnessCondition, r.syncSessionHarness(ctx, instance))
+		exitWrite(runClaimsCondition, r.syncRunClaims(ctx, instance))
 		exitWrite(a2aConsoleCondition, r.syncA2AConsole(ctx, instance))
 		exitWrite(inferenceKeysServedCondition, r.syncInferenceKeysServed(ctx, instance, inferenceKeysServed))
 		// Last, so it outlives every status writer of its pass
@@ -4547,14 +4554,16 @@ func (r *PlatformAgentReconciler) reconcileNetworkPolicyWithFQDN(ctx context.Con
 	return nil
 }
 
-// agentClusterRBACName reports whether name is one of agent's cluster-scoped
-// RBAC objects: every name the operator has given one, current or legacy, is
-// kubeagents:<role>:<namespace>:<name> (minimal, tokenreview, viewer,
-// explorer). The legacy sweeps select candidates by the instance label, which
-// cannot tell agents apart on its own: it is namespace + "-" + name, cut at 63
-// characters, so namespace team with agent a-x and namespace team-a with agent
-// x share one. A namespace or a name cannot hold a colon, so the suffix can.
-func agentClusterRBACName(name string, agent *agentv1alpha1.PlatformAgent) bool {
+// agentRBACName reports whether name is one of agent's kubeagents-named RBAC
+// objects: every such name the operator has given one, current or legacy, is
+// kubeagents:<role>:<namespace>:<name> (cluster-scoped minimal, tokenreview,
+// viewer, explorer; namespaced local and leader). The sweeps select candidates
+// by something several agents can share: the instance label is namespace + "-"
+// + name, cut at 63 characters, so namespace team with agent a-x and namespace
+// team-a with agent x share one; and two agents in one namespace can bind the
+// same ServiceAccount. A namespace or a name cannot hold a colon, so the
+// suffix can tell them apart.
+func agentRBACName(name string, agent *agentv1alpha1.PlatformAgent) bool {
 	return strings.HasPrefix(name, "kubeagents:") && strings.HasSuffix(name, ":"+agent.Namespace+":"+agent.Name)
 }
 
@@ -4597,7 +4606,7 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 		}
 	}
 
-	// The instance label is not unique to an agent (agentClusterRBACName), so
+	// The instance label is not unique to an agent (agentRBACName), so
 	// what these two sweeps select by it is deleted only under this agent's name.
 	instLabel := instanceLabel(agent.Namespace, agent.Name)
 	var legacyLabeledCRBs rbacv1.ClusterRoleBindingList
@@ -4612,7 +4621,7 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 		if !deleteAll && (crb.Name == minimalBindingName || crb.Name == tokenReviewName) {
 			continue
 		}
-		if agentClusterRBACName(crb.Name, agent) && crb.DeletionTimestamp.IsZero() {
+		if agentRBACName(crb.Name, agent) && crb.DeletionTimestamp.IsZero() {
 			if err := client.IgnoreNotFound(r.Delete(ctx, crb)); err != nil {
 				return fmt.Errorf("failed to clean up legacy ClusterRoleBinding %s: %w", crb.Name, err)
 			}
@@ -4632,25 +4641,28 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 		if !deleteAll && (cr.Name == fmt.Sprintf("kubeagents:minimal:%s:%s", agent.Namespace, agent.Name) || cr.Name == tokenReviewName) {
 			continue
 		}
-		if agentClusterRBACName(cr.Name, agent) && cr.DeletionTimestamp.IsZero() {
+		if agentRBACName(cr.Name, agent) && cr.DeletionTimestamp.IsZero() {
 			if err := client.IgnoreNotFound(r.Delete(ctx, cr)); err != nil {
 				return fmt.Errorf("failed to delete legacy ClusterRole %s: %w", cr.Name, err)
 			}
 		}
 	}
 
-	// 4. Dynamically clean up RoleBindings in the agent's namespace (with SA swap protection)
+	// 4. Dynamically clean up RoleBindings in the agent's namespace (with SA swap protection).
+	// The subject alone does not name one agent: two agents in a namespace can bind
+	// the same ServiceAccount (spec.security.serviceAccountName), so a binding is
+	// this agent's only under its name as well (agentRBACName).
 	var existingRoleBindings rbacv1.RoleBindingList
 	if err := r.List(ctx, &existingRoleBindings, client.InNamespace(agent.Namespace)); err != nil {
 		return fmt.Errorf("failed to list RoleBindings in namespace %s: %w", agent.Namespace, err)
 	}
 	for i := range existingRoleBindings.Items {
 		rb := &existingRoleBindings.Items[i]
-		// Preserve local and leader bindings during reconciliation.
-		// The broker's and kube-proxy's pod-read bindings are bound to saName too,
-		// and an agent named with the kubeagents prefix would give them the prefix
-		// this sweep reaps; reconcileCredentialBrokerPodReadRBAC and
-		// reconcileKubeProxy apply them every pass.
+		// Preserve local and leader bindings during reconciliation. The
+		// broker's and kube-proxy's pod-read bindings are bound to saName too;
+		// their <name>-...-pod-read names never pass agentRBACName, so sparing
+		// them by name is a second guard. reconcileCredentialBrokerPodReadRBAC
+		// and reconcileKubeProxy apply them every pass.
 		if !deleteAll && (rb.Name == localBindingName || rb.Name == leaderBindingName || rb.Name == credentialBrokerPodReadName(agent) || rb.Name == kubeProxyPodReadName(agent)) {
 			continue
 		}
@@ -4663,7 +4675,7 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 				break
 			}
 		}
-		if isTargetSA && (strings.HasPrefix(rb.Name, "kubeagents:") || strings.HasPrefix(rb.Name, "kubeagents-")) && rb.DeletionTimestamp.IsZero() {
+		if isTargetSA && agentRBACName(rb.Name, agent) && rb.DeletionTimestamp.IsZero() {
 			if err := client.IgnoreNotFound(r.Delete(ctx, rb)); err != nil {
 				return fmt.Errorf("failed to clean up legacy RoleBinding %s: %w", rb.Name, err)
 			}
