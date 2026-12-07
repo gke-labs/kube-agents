@@ -133,7 +133,7 @@ const (
 	// brokerTokenFailedError is the "error" text of the broker's 502 when the
 	// bot's sign-in at Microsoft's identity provider failed
 	// (TEAMS_SOCKET_ERROR_TOKEN_FAILED), as when the app password is wrong.
-	brokerTokenFailedError = "Teams bot token request failed"
+	brokerTokenFailedError = "Teams bot token request failed" // #nosec G101 -- an error text, not a credential
 	// ticketLogWord is all a ticket ever logs as.
 	ticketLogWord = "[ticket]"
 	// jsonNull is the JSON null literal.
