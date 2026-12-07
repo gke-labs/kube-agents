@@ -4433,6 +4433,37 @@ Mutation(
         "site instead of referencing lib.ArtifactDelegate",
     ),
     Mutation(
+        "C-delegation-gateway-skips-checks-for-a-script-parent",
+        "a2a/gateway/delegation.go",
+        (
+            "	if profileParent {\n		if !g.profileDelegates(parent.Addressee) {",
+            "	if profileParent && !rec.scriptRun(parent.ID) {\n		if !g.profileDelegates(parent.Addressee) {",
+        ),
+        "test_C_the_gateways_delegation_checks_read_no_script",
+        "skip the spec.delegates opt-in for a script parent: a script run of "
+        "a profile that never opted in could fan out, where a prompt run of "
+        "it is refused (#8282)",
+    ),
+    Mutation(
+        "C-delegation-parent-scope-holds-every-child",
+        "a2a/gateway/delegation_chain.go",
+        ("	return parent.Contains(child)\n}", "	return true\n}"),
+        "test_C_every_profile_parents_child_meets_the_parent_scope_rule",
+        "parentScopeHolds holds every child: a cluster-scoped parent could "
+        "delegate a child on another cluster, wider than its own target",
+    ),
+    Mutation(
+        "C-delegation-entry-check-skips-the-parent-scope-rule",
+        "a2a/gateway/delegation.go",
+        (
+            "		if profileParent {\n			if rule, notice := g.profileChildRefusal(rec, parent, route); rule != \"\" {",
+            "		if false {\n			if rule, notice := g.profileChildRefusal(rec, parent, route); rule != \"\" {",
+        ),
+        "test_C_every_profile_parents_child_meets_the_parent_scope_rule",
+        "delegateEntryCheck stops running profileChildRefusal: no profile "
+        "parent's child is held to its parent's scope",
+    ),
+    Mutation(
         "C1-delegate-gateway-skips-the-shared-validator",
         "a2a/gateway/delegation.go",
         (

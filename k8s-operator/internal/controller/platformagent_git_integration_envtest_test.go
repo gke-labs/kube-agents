@@ -218,14 +218,16 @@ func TestIntegrationSchemaRulesEnvtest(t *testing.T) {
 			message     string
 		}{agentv1alpha1.IntegrationSpec{Forges: gh, Repositories: gitops(tc.base)}, tc.message}
 	}
-	// A context repository is never written: its branch pin is the ref in the
-	// gitops-state ConfigMap, so a base on it is refused.
-	refused["base-context"] = struct {
-		integration agentv1alpha1.IntegrationSpec
-		message     string
-	}{agentv1alpha1.IntegrationSpec{Forges: gh, Repositories: []agentv1alpha1.RepositorySpec{
-		{Forge: "github", Repository: "kubernetes/kubernetes", Role: "context", BaseBranch: "main"}}},
-		"baseBranch may not be set on a context repository"}
+	// A context or project repository is never written: its branch pin is
+	// the ref in the gitops-state ConfigMap, so a base on it is refused.
+	for _, role := range []string{"context", "project"} {
+		refused["base-"+role] = struct {
+			integration agentv1alpha1.IntegrationSpec
+			message     string
+		}{agentv1alpha1.IntegrationSpec{Forges: gh, Repositories: []agentv1alpha1.RepositorySpec{
+			{Forge: "github", Repository: "kubernetes/kubernetes", Role: role, BaseBranch: "main"}}},
+			"baseBranch may not be set on a context or project repository"}
+	}
 	for name, tc := range refused {
 		err := cl.Create(ctx, newAgent(name, tc.integration))
 		if !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), tc.message) {
