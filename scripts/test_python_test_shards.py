@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO_ROOT))
@@ -149,20 +150,89 @@ class RecordTest(unittest.TestCase):
         self.assertEqual(shards.read_durations(Path("/nonexistent/durations.tsv")), {})
 
 
+class ShardWallSecondsTest(unittest.TestCase):
+    """A shard's predicted time is its wall time on its workers, as xargs hands the files out."""
+
+    def wall(self, seconds: list[int], workers: int) -> float:
+        names = [f"tests/test_{index}.py" for index in range(len(seconds))]
+        durations = {name: value - shards.PER_FILE_OVERHEAD_SECONDS for name, value in zip(names, seconds)}
+        (wall,) = shards.shard_wall_seconds([names], durations, workers)
+        return wall
+
+    def test_one_worker_takes_the_sum(self):
+        self.assertEqual(self.wall([100, 50, 50, 50], 1), 250)
+
+    def test_each_file_goes_to_the_worker_that_is_free_first(self):
+        # 100 to the first worker; the three 50s to the second, the first, the second.
+        self.assertEqual(self.wall([100, 50, 50, 50], 2), 150)
+        self.assertEqual(self.wall([100, 50, 50, 50], 4), 100)
+
+    def test_a_shard_takes_at_least_its_longest_file(self):
+        self.assertEqual(self.wall([300] + [10] * 10, 4), 300)
+        self.assertEqual(self.wall([300] + [10] * 10, 64), 300)
+
+    def test_with_no_long_file_a_shard_takes_about_its_sum_over_the_workers(self):
+        self.assertEqual(self.wall([10] * 40, 4), 100)
+
+    def test_the_files_run_in_the_order_the_shard_gives_them(self):
+        self.assertEqual(self.wall([300, 10, 10], 2), 300)
+        self.assertEqual(self.wall([10, 10, 300], 2), 310)
+
+    def test_a_shard_with_no_file_takes_no_time(self):
+        self.assertEqual(shards.shard_wall_seconds([[]], {}, 4), [0])
+
+    def test_each_shard_is_predicted_on_its_own_workers(self):
+        names = ["tests/test_a.py", "tests/test_b.py"]
+        durations = {"tests/test_a.py": 99, "tests/test_b.py": 49}
+        self.assertEqual(shards.shard_wall_seconds([[names[0]], [names[1]]], durations, 4), [100, 50])
+
+
 class CompareTest(unittest.TestCase):
-    """`compare` weighs both splits by the re-recorded durations."""
+    """`compare` predicts both splits by the re-recorded durations.
+
+    Most cases give a shard one worker, where its wall time is the sum of its
+    files, so the arithmetic of the split shows in the numbers.
+    """
 
     FILES = ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py", "tests/test_d.py"]
     CHECKED_IN = {"tests/test_a.py": 100, "tests/test_b.py": 90}
 
+    def test_a_split_that_differs_only_under_the_longest_file_is_not_a_refresh(self):
+        """One 360 s file and thirty of 40 s, two shards of four workers. The checked-in file
+        knows the long file alone, so its split puts the thirty together: by the sum of seconds
+        that shard is far behind the re-recorded split's, and by wall time neither split ends
+        before the long file does."""
+        long_file = "tests/test_long.py"
+        others = [f"tests/test_{index:02}.py" for index in range(30)]
+        files = [long_file, *others]
+        checked_in = {long_file: 359}
+        refreshed = {long_file: 359, **{name: 40 for name in others}}
+        summed_now, summed_then, by_sum = shards.compare(files, checked_in, refreshed, 2, 1)
+        self.assertEqual((max(summed_now), max(summed_then)), (30 * 41, 360 + 11 * 41))
+        self.assertTrue(by_sum)
+        now, then, warranted = shards.compare(files, checked_in, refreshed, 2, 4)
+        self.assertEqual((max(now), max(then)), (360, 360))
+        self.assertFalse(warranted)
+
+    def test_a_split_that_puts_a_shard_past_the_longest_file_is_a_refresh(self):
+        # Sixty of 40 s beside the long file: the checked-in split's second shard takes 615 s
+        # on four workers, and the re-recorded split's two shards about 380 s each.
+        long_file = "tests/test_long.py"
+        others = [f"tests/test_{index:02}.py" for index in range(60)]
+        refreshed = {long_file: 359, **{name: 40 for name in others}}
+        now, then, warranted = shards.compare([long_file, *others], {long_file: 359}, refreshed, 2, 4)
+        self.assertEqual(max(now), 15 * 41)
+        self.assertLess(max(then), 400)
+        self.assertTrue(warranted)
+
     def test_the_same_durations_change_nothing(self):
-        now, then, warranted = shards.compare(self.FILES, self.CHECKED_IN, dict(self.CHECKED_IN), 2)
+        now, then, warranted = shards.compare(self.FILES, self.CHECKED_IN, dict(self.CHECKED_IN), 2, 1)
         self.assertEqual(now, then)
         self.assertFalse(warranted)
 
     def test_each_split_is_weighed_by_the_re_recorded_durations(self):
         refreshed = {**self.CHECKED_IN, "tests/test_c.py": 100, "tests/test_d.py": 90}
-        now, then, warranted = shards.compare(self.FILES, self.CHECKED_IN, refreshed, 2)
+        now, then, warranted = shards.compare(self.FILES, self.CHECKED_IN, refreshed, 2, 1)
         # Checked in: a alone, b with c and d. Re-recorded: a with b, c with d.
         self.assertEqual(now, [101, 91 + 101 + 91])
         self.assertEqual(then, [101 + 91, 101 + 91])
@@ -172,7 +242,7 @@ class CompareTest(unittest.TestCase):
         # Every file a third faster: the totals move, the split does not.
         checked_in = {name: 90 for name in self.FILES}
         refreshed = {name: 60 for name in self.FILES}
-        now, then, warranted = shards.compare(self.FILES, checked_in, refreshed, 2)
+        now, then, warranted = shards.compare(self.FILES, checked_in, refreshed, 2, 1)
         self.assertEqual(now, then)
         self.assertFalse(warranted)
 
@@ -192,16 +262,70 @@ class CompareTest(unittest.TestCase):
                 "tests/test_d.py": 50 - extra - overhead,
             }
             with self.subTest(extra=extra):
-                now, then, warranted = shards.compare(self.FILES, checked_in, refreshed, 2)
+                now, then, warranted = shards.compare(self.FILES, checked_in, refreshed, 2, 1)
                 self.assertEqual((max(now), max(then)), (100 + extra, 100))
                 self.assertEqual(warranted, expected)
 
     def test_the_report_ends_with_the_answer(self):
         for warranted, word in ((True, "refresh=true"), (False, "refresh=false")):
-            lines = shards.compare_report([10.0, 30.4], [20.0, 20.4], warranted).splitlines()
-            self.assertEqual(lines[0], "shard 1/2: 10 s with the checked-in durations, 20 s re-recorded")
-            self.assertIn("slowest shard: 30 s with the checked-in durations, 20 s re-recorded", lines[2])
+            lines = shards.compare_report([10.0, 30.4], [20.0, 20.4], warranted, 4).splitlines()
+            self.assertEqual(lines[0], "shard 1/2: 10 s wall on 4 workers with the checked-in durations, 20 s re-recorded")
+            self.assertIn("slowest shard: 30 s wall on 4 workers with the checked-in durations, 20 s re-recorded", lines[2])
             self.assertEqual(lines[-1], word)
+
+    def test_every_line_of_the_report_but_the_answer_names_the_unit(self):
+        for workers, unit in ((4, "s wall on 4 workers"), (1, "s wall on 1 worker ")):
+            lines = shards.compare_report([10.0, 30.0], [20.0, 20.0], False, workers).splitlines()
+            for line in lines[:-1]:
+                with self.subTest(workers=workers, line=line):
+                    self.assertIn(unit, line)
+
+
+class WriteDurationsTest(unittest.TestCase):
+    """The durations file changes whole or not at all."""
+
+    BEFORE = shards.DURATIONS_HEADER + "40\ttests/test_gone_long_ago.py\n"
+    LOG = log("==> tests/test_a.py", "Ran 1 test in 20.000s")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name, "durations.tsv")
+        self.path.write_text(self.BEFORE)
+
+    def left_behind(self) -> list[str]:
+        return sorted(entry.name for entry in Path(self.tmp.name).iterdir())
+
+    def test_it_writes_the_file_and_leaves_nothing_beside_it(self):
+        shards.write_durations(self.path, [self.LOG])
+        self.assertEqual(shards.read_durations(self.path), {"tests/test_a.py": 20.0})
+        self.assertEqual(self.left_behind(), ["durations.tsv"])
+
+    def test_a_write_that_fails_part_way_leaves_the_file_as_it_was(self):
+        def half_written(self_path, text, *args, **kwargs):
+            # As a full disk does: some of the text is on disk when the write raises.
+            with open(self_path, "w") as partial:
+                partial.write(text[: len(text) // 2])
+            raise OSError("no space left on device")
+
+        with mock.patch.object(Path, "write_text", half_written), self.assertRaises(OSError):
+            shards.write_durations(self.path, [self.LOG])
+        self.assertEqual(self.path.read_text(), self.BEFORE)
+        self.assertEqual(self.left_behind(), ["durations.tsv"])
+
+    def test_a_rename_that_fails_leaves_the_file_as_it_was(self):
+        with mock.patch.object(shards.os, "replace", side_effect=OSError("cross-device link")), self.assertRaises(OSError):
+            shards.write_durations(self.path, [self.LOG])
+        self.assertEqual(self.path.read_text(), self.BEFORE)
+        self.assertEqual(self.left_behind(), ["durations.tsv"])
+
+    def test_the_new_text_goes_to_another_file_and_is_renamed_over_this_one(self):
+        with mock.patch.object(shards.os, "replace", wraps=shards.os.replace) as replace:
+            shards.write_durations(self.path, [self.LOG])
+        ((source, target), _) = replace.call_args
+        self.assertEqual(Path(target), self.path)
+        self.assertNotEqual(Path(source), self.path)
+        self.assertEqual(Path(source).parent, self.path.parent)
 
 
 class CommandLineTest(unittest.TestCase):
@@ -248,10 +372,15 @@ class CommandLineTest(unittest.TestCase):
             checked_in.write_text("100\ttests/test_a.py\n90\ttests/test_b.py\n")
             refreshed.write_text(checked_in.read_text() + "100\ttests/test_c.py\n90\ttests/test_d.py\n")
             files = "tests/test_a.py\ntests/test_b.py\ntests/test_c.py\ntests/test_d.py\n"
-            done = self.run_script("compare", str(checked_in), str(refreshed), "2", stdin=files)
-            same = self.run_script("compare", str(refreshed), str(refreshed), "2", stdin=files)
+            done = self.run_script("compare", str(checked_in), str(refreshed), "2", "1", stdin=files)
+            same = self.run_script("compare", str(refreshed), str(refreshed), "2", "1", stdin=files)
+            wide = self.run_script("compare", str(checked_in), str(refreshed), "2", "4", stdin=files)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.splitlines()[-1], "refresh=true")
+        self.assertIn("283 s wall on 1 worker with the checked-in durations, 192 s re-recorded", done.stdout)
+        # On four workers each file has a worker of its own: both splits take the longest file.
+        self.assertIn("101 s wall on 4 workers with the checked-in durations, 101 s re-recorded", wide.stdout)
+        self.assertEqual(wide.stdout.splitlines()[-1], "refresh=false")
         self.assertEqual(same.returncode, 0, same.stderr)
         self.assertEqual(same.stdout.splitlines()[-1], "refresh=false")
 
@@ -261,10 +390,25 @@ class CommandLineTest(unittest.TestCase):
             present.write_text("100\ttests/test_a.py\n")
             for first, second in ((present, absent), (absent, present)):
                 with self.subTest(missing=(first == absent and "first") or "second"):
-                    done = self.run_script("compare", str(first), str(second), "2", stdin="tests/test_a.py\n")
+                    done = self.run_script("compare", str(first), str(second), "2", "4", stdin="tests/test_a.py\n")
                     self.assertEqual(done.returncode, shards.EXIT_USAGE)
                     self.assertIn(str(absent), done.stderr)
                     self.assertNotIn("refresh=", done.stdout)
+
+    def test_compare_refuses_a_durations_file_with_no_entry(self):
+        """Zero bytes, or the header alone: every test file would weigh the same, and the
+        answer would be `refresh=false` about nothing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            present, hollow = Path(tmp, "present.tsv"), Path(tmp, "hollow.tsv")
+            present.write_text("100\ttests/test_a.py\n")
+            for text in ("", shards.DURATIONS_HEADER, "\n\n"):
+                hollow.write_text(text)
+                for first, second in ((present, hollow), (hollow, present), (hollow, hollow)):
+                    with self.subTest(text=text, first=first.name, second=second.name):
+                        done = self.run_script("compare", str(first), str(second), "2", "4", stdin="tests/test_a.py\n")
+                        self.assertEqual(done.returncode, shards.EXIT_USAGE)
+                        self.assertIn(f"no entry in the durations file at {hollow}", done.stderr)
+                        self.assertEqual(done.stdout, "")
 
     def test_compare_refuses_an_empty_list_of_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -272,7 +416,7 @@ class CommandLineTest(unittest.TestCase):
             durations.write_text("100\ttests/test_a.py\n")
             for stdin in ("", "\n"):
                 with self.subTest(stdin=stdin):
-                    done = self.run_script("compare", str(durations), str(durations), "2", stdin=stdin)
+                    done = self.run_script("compare", str(durations), str(durations), "2", "4", stdin=stdin)
                     self.assertEqual(done.returncode, shards.EXIT_USAGE)
                     self.assertIn("no test file", done.stderr)
                     self.assertNotIn("refresh=", done.stdout)
@@ -285,8 +429,12 @@ class CommandLineTest(unittest.TestCase):
             ("record", "x"),
             ("split", "a", "b"),
             ("compare", "a", "b"),
-            ("compare", "a", "b", "0"),
-            ("compare", "a", "b", "2/5"),
+            ("compare", "a", "b", "2"),
+            ("compare", "a", "b", "0", "4"),
+            ("compare", "a", "b", "2/5", "4"),
+            ("compare", "a", "b", "2", "0"),
+            ("compare", "a", "b", "2", "four"),
+            ("compare", "a", "b", "2", "4", "extra"),
         ):
             with self.subTest(args=args):
                 done = self.run_script(*args)

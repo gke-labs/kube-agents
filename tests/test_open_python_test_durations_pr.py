@@ -81,8 +81,10 @@ exit 0
 ENTRIES = "100\ttests/test_a.py\n90\ttests/test_b.py\n"
 CHECKED_IN = shards.DURATIONS_HEADER + ENTRIES
 RE_RECORDED = CHECKED_IN + "100\ttests/test_c.py\n90\ttests/test_d.py\n"
-REPORT_PAST_MARGIN = shards.compare_report([101.0, 283.0], [192.0, 192.0], True)
-REPORT_WITHIN_MARGIN = shards.compare_report([195.0, 189.0], [192.0, 192.0], False)
+#: The workers the stand-in's comparison names.
+WORKERS = 4
+REPORT_PAST_MARGIN = shards.compare_report([101.0, 283.0], [192.0, 192.0], True, WORKERS)
+REPORT_WITHIN_MARGIN = shards.compare_report([195.0, 189.0], [192.0, 192.0], False, WORKERS)
 BOT = ["kube-agents-release-bot[bot]", "324943056+kube-agents-release-bot[bot]@users.noreply.github.com"]
 # The re-record step of the workflow, run here with a stub `make`.
 RECORD_STEP = "Re-record the durations file from main's shard logs"
@@ -355,9 +357,18 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
 
     def test_a_comparison_of_another_form_is_refused(self):
         for report in (
-            "shard 1/2: 1 s with the checked-in durations, 2 s re-recorded",
+            "shard 1/2: 1 s wall on 4 workers with the checked-in durations, 2 s re-recorded",
             "something else\nrefresh=true",
-            "shard 1/2: 1 s with the checked-in durations, 2 s re-recorded <b>\nrefresh=true",
+            "shard 1/2: 1 s wall on 4 workers with the checked-in durations, 2 s re-recorded <b>\nrefresh=true",
+            # The sum of seconds, as the comparison once printed it: another unit, not a row.
+            "shard 1/2: 1 s with the checked-in durations, 2 s re-recorded\nrefresh=true",
+            "shard 1/2: 1 s wall with the checked-in durations, 2 s re-recorded\nrefresh=true",
+            # Two numbers of workers in one comparison.
+            "shard 1/2: 1 s wall on 4 workers with the checked-in durations, 2 s re-recorded\n"
+            "slowest shard: 1 s wall on 2 workers with the checked-in durations, 2 s re-recorded (margin 10%)\n"
+            "refresh=true",
+            # The answer with no shard above it.
+            "refresh=true",
             "",
         ):
             with self.subTest(report=report):
@@ -399,6 +410,7 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
         self.assertIn("| shard 1/2 | 101 s | 192 s |", body)
         self.assertIn("| shard 2/2 | 283 s | 192 s |", body)
         self.assertIn("| slowest shard | 283 s | 192 s |", body)
+        self.assertIn("| Shard | Split from main's file | Split from the re-recorded file |", body)
         text = "\n".join(body)
         self.assertIn("no person and no AI agent did", text)
         self.assertIn("runs each week and when a person starts it", text)
@@ -407,6 +419,21 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
         self.assertIn(UX_BOX_TICKED, body)
         after_live = [line for line in body[body.index(LIVE_VALIDATION_HEADING) + 1 :] if line.strip()]
         self.assertTrue(after_live[0].startswith(NOT_LIVE_TESTED_PREFIX), after_live[0])
+
+    def test_the_body_names_the_unit_of_the_table(self):
+        self.re_record()
+        self.assertEqual(self.run_script().returncode, 0)
+        text = "\n".join(self.body_given_to("gh pr create"))
+        self.assertIn(f"predicted wall seconds of each shard, with {WORKERS} worker(s) to a shard", text)
+        self.assertIn("not the sum of its files' seconds", text)
+
+    def test_a_comparison_for_one_worker_is_read_too(self):
+        self.re_record()
+        report = shards.compare_report([101.0, 283.0], [192.0, 192.0], True, 1)
+        self.assertEqual(self.run_script(report).returncode, 0)
+        body = self.body_given_to("gh pr create")
+        self.assertIn("| shard 2/2 | 283 s | 192 s |", body)
+        self.assertIn("with 1 worker(s) to a shard", "\n".join(body))
 
     def test_the_body_and_the_title_hold_no_closing_keyword(self):
         self.re_record()

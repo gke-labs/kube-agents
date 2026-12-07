@@ -512,20 +512,30 @@ e2e-tests: ## Run the live E2E promotion test suite against the target GKE clust
 # PYTHON_TEST_DURATIONS_RUNS green push runs of python-tests.yml on main, with
 # gh, and writes the file from them; a file's entry is the median of those
 # runs. Five, not one: the durations of two single runs of one tree put the
-# slowest shard up to 13 percent apart (REFRESH_MARGIN_PERCENT has the
-# measure). The second says whether the result is worth a pull request: it prints
-# each shard's predicted seconds for the split the file at
-# PYTHON_TEST_DURATIONS_REF gives and for the split the working tree's file
-# gives, and `refresh=true` when the slowest shard of the first is more than
-# REFRESH_MARGIN_PERCENT of scripts/python_test_shards.py longer than the
-# slowest shard of the second. The first target fails, and writes nothing,
+# slowest shard's predicted wall time up to 12 percent apart, and the medians
+# of two or three runs under 2 (REFRESH_MARGIN_PERCENT has the measure and the
+# figures). The second says whether the result is worth a pull request: it
+# prints each shard's predicted wall seconds, on PYTHON_TEST_CI_JOBS workers,
+# for the split the file at PYTHON_TEST_DURATIONS_REF gives and for the split
+# the working tree's file gives, and `refresh=true` when the slowest shard of
+# the first is more than REFRESH_MARGIN_PERCENT of
+# scripts/python_test_shards.py longer than the slowest shard of the second.
+# Wall seconds, not the sum of the files' seconds: a shard runs its files on
+# that many workers and cannot end before its longest file does. The first target fails, and writes nothing,
 # when fewer runs than asked for have one green job for each shard. The two scripts'
 # docstrings have the rules. PYTHON_TEST_CI_SHARDS is the number of shards
 # python-tests.yml runs: a run with another number is not read, and
 # tests/test_python_test_durations_refresh.py holds it to the workflow's
 # matrix. python-test-durations-refresh.yml runs both targets each week, and
 # when a person starts it, and opens a pull request on `refresh=true`.
+# PYTHON_TEST_CI_JOBS is what PYTHON_TEST_JOBS comes to in a shard job: the
+# workflow does not set it, so it is `nproc` on the job's runner, which has
+# four cores. tests/test_python_test_durations_refresh.py holds the workflow
+# to that runner and to not setting the variable; the prediction with four
+# workers matched the shard jobs' own times (`shard_wall_seconds` in the
+# script has the figures).
 PYTHON_TEST_CI_SHARDS ?= 5
+PYTHON_TEST_CI_JOBS ?= 4
 PYTHON_TEST_DURATIONS_RUNS ?= 5
 PYTHON_TEST_DURATIONS_REF ?= HEAD
 PYTHON_TEST_DURATIONS_REFRESH_SCRIPT := $(PYTHON_TEST_MAKEFILE_DIR)scripts/python_test_durations_refresh.py
@@ -534,8 +544,8 @@ python-test-durations-refresh: ## Re-record the Python test durations file from 
 	@python3 $(PYTHON_TEST_DURATIONS_REFRESH_SCRIPT) record $(PYTHON_TEST_DURATIONS) '$(PYTHON_TEST_DURATIONS_RUNS)' '$(PYTHON_TEST_CI_SHARDS)'
 	@echo "Wrote $(PYTHON_TEST_DURATIONS); 'make python-test-durations-compare' prints what it changes."
 
-python-test-durations-compare: ## Print each shard's predicted time before and after a re-record of the durations file, and whether the change is past the margin.
-	@printf '%s\n' $(PYTHON_TEST_FILES) | python3 $(PYTHON_TEST_DURATIONS_REFRESH_SCRIPT) compare '$(PYTHON_TEST_DURATIONS_REF)' $(PYTHON_TEST_DURATIONS) '$(PYTHON_TEST_CI_SHARDS)'
+python-test-durations-compare: ## Print each shard's predicted wall time before and after a re-record of the durations file, and whether the change is past the margin.
+	@printf '%s\n' $(PYTHON_TEST_FILES) | python3 $(PYTHON_TEST_DURATIONS_REFRESH_SCRIPT) compare '$(PYTHON_TEST_DURATIONS_REF)' $(PYTHON_TEST_DURATIONS) '$(PYTHON_TEST_CI_SHARDS)' '$(PYTHON_TEST_CI_JOBS)'
 
 test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 	@python3 -m pip install -r tests/e2e/requirements.txt

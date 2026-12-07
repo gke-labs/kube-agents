@@ -49,7 +49,7 @@ readonly REPOSITORY="${GITHUB_REPOSITORY:-}"
 readonly REPOSITORY_OWNER="${GITHUB_REPOSITORY_OWNER:-${REPOSITORY%%/*}}"
 readonly USAGE="usage: GITHUB_REPOSITORY=<owner>/<name> open_python_test_durations_pr.sh <artifact directory>"
 # The lines the compare target prints: one for each shard, one for the slowest, then the answer.
-readonly SHARD_LINE_RE='^(shard [0-9]+/[0-9]+|slowest shard): ([0-9]+) s with the checked-in durations, ([0-9]+) s re-recorded( \(margin [0-9]+%\))?$'
+readonly SHARD_LINE_RE='^(shard [0-9]+/[0-9]+|slowest shard): ([0-9]+) s wall on ([0-9]+) workers? with the checked-in durations, ([0-9]+) s re-recorded( \(margin [0-9]+%\))?$'
 readonly REFRESH_WARRANTED="refresh=true"
 readonly REFRESH_WITHIN_MARGIN="refresh=false"
 readonly PR_TITLE="ci(python-tests): re-record the shard durations file"
@@ -150,14 +150,25 @@ fi
 
 # The description's table, from the lines above the answer. A line of another form stops the run:
 # the description is public text, and only the two numbers of a line this script knows go into it.
-table="| Shard | Checked-in durations | Re-recorded durations |"$'\n'"| --- | --- | --- |"
+table="| Shard | Split from main's file | Split from the re-recorded file |"$'\n'"| --- | --- | --- |"
+workers=""
 while IFS= read -r line; do
   if [[ ! "${line}" =~ ${SHARD_LINE_RE} ]]; then
     echo "❌ ERROR: make ${COMPARE_TARGET} printed a line of a form this script does not know." >&2
     exit 1
   fi
-  table+=$'\n'"| ${BASH_REMATCH[1]} | ${BASH_REMATCH[2]} s | ${BASH_REMATCH[3]} s |"
+  # Every line names the same number of workers; a report that does not is not one this script knows.
+  if [ -n "${workers}" ] && [ "${workers}" != "${BASH_REMATCH[3]}" ]; then
+    echo "❌ ERROR: make ${COMPARE_TARGET} printed lines for two numbers of workers." >&2
+    exit 1
+  fi
+  workers="${BASH_REMATCH[3]}"
+  table+=$'\n'"| ${BASH_REMATCH[1]} | ${BASH_REMATCH[2]} s | ${BASH_REMATCH[4]} s |"
 done < <(printf '%s\n' "${report}" | sed '$d')
+if [ -z "${workers}" ]; then
+  echo "❌ ERROR: make ${COMPARE_TARGET} printed no shard." >&2
+  exit 1
+fi
 
 written_by="the workflow \`python-test-durations-refresh.yml\`, which runs each week and when a person starts it"
 if [ -n "${WORKFLOW_RUN_URL}" ]; then
@@ -196,7 +207,7 @@ The file on main no longer matches the time the test files take. With the re-rec
 
 \`${DURATIONS_FILE}\` only. \`make python-test-durations-refresh\` wrote it from the logs of the shard jobs of the last green \`push\` runs of \`python-tests.yml\` on main. Each entry is the median of those runs.
 
-The table gives the predicted seconds of each shard, as \`make ${COMPARE_TARGET}\` printed them. The two columns are the split from main's file and the split from the re-recorded file. Both columns use the re-recorded durations.
+The table gives the predicted wall seconds of each shard, with ${workers} worker(s) to a shard, as \`make ${COMPARE_TARGET}\` printed them. The two columns are the split from main's file and the split from the re-recorded file. Both columns use the re-recorded durations. A shard's wall time is not the sum of its files' seconds: the workers share the files, and the shard cannot end before its longest file does.
 
 ${table}
 

@@ -35,18 +35,28 @@ downloads the logs (scripts/python_test_durations_refresh.py) and runs ``record`
 with the sweep's files on stdin:
 
     printf '%s\\n' tests/test_a.py tests/test_b.py \\
-        | python3 scripts/python_test_shards.py compare <checked-in file> <re-recorded file> 5
+        | python3 scripts/python_test_shards.py compare <checked-in file> <re-recorded file> 5 4
 
-It weighs two splits by the re-recorded durations, the newer measure of what
-each file takes: the split the checked-in file gives and the split the
-re-recorded file gives. It prints each shard's seconds under both and, last,
+The last two words are the number of shards and the number of workers a shard
+runs its files on. It predicts two splits by the re-recorded durations, the
+newer measure of what each file takes: the split the checked-in file gives and
+the split the re-recorded file gives. The prediction is a shard's wall time,
+not the sum of its files' seconds: the workers take the shard's files in the
+order the split gives them, each worker the next file when it is free, as the
+sweep's xargs does, and the shard ends when the last worker does. So a shard
+takes at least its longest file, and about its sum over the workers when no
+file is that long. It prints each shard's wall seconds under both and, last,
 ``refresh=true`` when the slowest shard of the checked-in split is more than
 REFRESH_MARGIN_PERCENT longer than the slowest shard of the re-recorded one,
-else ``refresh=false``. It exits 0 for both answers.
+else ``refresh=false``. It exits 0 for both answers. A durations file that is
+missing, or that holds no entry, is an error: the answer would be about
+nothing.
 """
 
 from __future__ import annotations
 
+import heapq
+import os
 import re
 import statistics
 import sys
@@ -65,14 +75,20 @@ PER_FILE_OVERHEAD_SECONDS = 1
 MIN_RECORDED_SECONDS = 5
 #: `compare` answers `refresh=true` when the slowest shard of the checked-in
 #: split takes more than this many percent longer than the slowest shard of
-#: the re-recorded split, both in predicted seconds under the re-recorded
-#: durations. The slowest shard sets the time of the required check, so this
-#: is the part of that time a refresh takes off. The value sits above what
-#: two recordings differ by with nothing changed: on 2026-12-07, over four
-#: runs on main within 40 minutes, the split of one pair's medians was 3 to 6
-#: percent behind the other pair's own, and the split of one run 2 to 13
-#: percent behind another run's. A lower margin would open pull requests for
-#: that difference.
+#: the re-recorded split, both in predicted wall seconds under the re-recorded
+#: durations (`shard_wall_seconds`). The slowest shard sets the time of the
+#: required check, so this is the part of that time a refresh takes off. The
+#: value sits above what two recordings differ by with nothing changed. On
+#: 2026-12-07, by this measure, with five shards of four workers: over six
+#: runs of five shards on main, the split of one run was 0 to 3.4 percent
+#: behind another run's own, and the split of the medians of two or three
+#: runs 0 to 0.8 percent behind that of two or three others; over four
+#: earlier runs of three shards, one run was up to 11.9 percent behind
+#: another, and one pair's medians up to 1.7 percent behind the other pair's.
+#: So the refresh records from five runs, and one run's difference stays
+#: under the margin in all but one pair of 42. The longest file holds the
+#: slowest shard at about 360 s whatever the split, so a margin under that
+#: figure's noise would open pull requests that change no check's time.
 REFRESH_MARGIN_PERCENT = 10
 #: The last line `compare` prints, for a caller to read.
 REFRESH_ANSWER = "refresh={}"
@@ -97,8 +113,11 @@ FIELD_SEPARATOR = "\t"
 USAGE = (
     "usage: python_test_shards.py assign <durations-file> <k>/<n>   (files on stdin)\n"
     "       python_test_shards.py record <durations-file> <shard-log>...\n"
-    "       python_test_shards.py compare <checked-in-durations> <new-durations> <n>   (files on stdin)"
+    "       python_test_shards.py compare <checked-in-durations> <new-durations> <n> <workers>   (files on stdin)"
 )
+#: What a durations file being written is called until it is whole: beside
+#: the file, so that the rename is within one filesystem.
+PARTIAL_SUFFIX = ".partial"
 EXIT_USAGE = 2
 #: The sweep's paths are relative to this: the repository root.
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -149,31 +168,50 @@ def assign(files: list[str], durations: dict[str, float], shard: str) -> list[st
     return split(files, durations, count)[index - 1] or [BAD_SHARD_WORD]
 
 
-def shard_seconds(shards: list[list[str]], durations: dict[str, float]) -> list[float]:
-    """The predicted seconds of each shard under `durations`."""
-    return [sum(weight(name, durations) for name in shard) for shard in shards]
+def shard_wall_seconds(shards: list[list[str]], durations: dict[str, float], workers: int) -> list[float]:
+    """The predicted wall seconds of each shard under `durations`, on `workers` workers.
+
+    The sweep hands a shard's files to `xargs -P <workers>` in the shard's
+    order, and xargs starts the next file when a worker is free. So each file
+    here goes to the worker that is free first, and the shard takes as long as
+    its last worker. On 2026-12-07 this was 3 s under to 29 s over the sweep's
+    own time in each of the 30 shard jobs of six runs on main, which took 188
+    to 422 s.
+    """
+    walls = []
+    for shard in shards:
+        free = [0.0] * workers
+        for name in shard:
+            heapq.heappush(free, heapq.heappop(free) + weight(name, durations))
+        walls.append(max(free))
+    return walls
 
 
 def compare(
-    files: list[str], current: dict[str, float], refreshed: dict[str, float], count: int
+    files: list[str], current: dict[str, float], refreshed: dict[str, float], count: int, workers: int
 ) -> tuple[list[float], list[float], bool]:
-    """Each shard's seconds for the split `current` gives and the split
+    """Each shard's wall seconds for the split `current` gives and the split
     `refreshed` gives, both under `refreshed`, and whether the refresh is worth checking in.
     """
-    now = shard_seconds(split(files, current, count), refreshed)
-    then = shard_seconds(split(files, refreshed, count), refreshed)
+    now = shard_wall_seconds(split(files, current, count), refreshed, workers)
+    then = shard_wall_seconds(split(files, refreshed, count), refreshed, workers)
     warranted = max(now) * PERCENT > max(then) * (PERCENT + REFRESH_MARGIN_PERCENT)
     return now, then, warranted
 
 
-def compare_report(now: list[float], then: list[float], warranted: bool) -> str:
-    """What `compare` prints: one line a shard, the slowest of each split, the answer."""
+def compare_report(now: list[float], then: list[float], warranted: bool, workers: int) -> str:
+    """What `compare` prints: one line a shard, the slowest of each split, the answer.
+
+    Each line names its unit: predicted wall seconds on `workers` workers.
+    scripts/open_python_test_durations_pr.sh reads these lines for its table.
+    """
+    unit = f"s wall on {workers} worker{'' if workers == 1 else 's'}"
     lines = [
-        f"shard {index}/{len(now)}: {round(a)} s with the checked-in durations, {round(b)} s re-recorded"
+        f"shard {index}/{len(now)}: {round(a)} {unit} with the checked-in durations, {round(b)} s re-recorded"
         for index, (a, b) in enumerate(zip(now, then), start=1)
     ]
     lines.append(
-        f"slowest shard: {round(max(now))} s with the checked-in durations, {round(max(then))} s re-recorded"
+        f"slowest shard: {round(max(now))} {unit} with the checked-in durations, {round(max(then))} s re-recorded"
         f" (margin {REFRESH_MARGIN_PERCENT}%)"
     )
     lines.append(REFRESH_ANSWER.format(REFRESH_YES if warranted else REFRESH_NO))
@@ -220,7 +258,13 @@ def write_durations(path: Path, logs: list[str]) -> None:
     entries no log covers of the files that still exist."""
     recorded = read_durations(path)
     previous = {name: seconds for name, seconds in recorded.items() if (REPO_ROOT / name).is_file()}
-    path.write_text(record(logs, previous))
+    # Whole or not at all: a run that stops part-way leaves the file as it was.
+    partial = path.with_name(path.name + PARTIAL_SUFFIX)
+    try:
+        partial.write_text(record(logs, previous))
+        os.replace(partial, path)
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def main(argv: list[str]) -> int:
@@ -231,7 +275,7 @@ def main(argv: list[str]) -> int:
     if len(argv) >= 3 and argv[0] == "record":
         write_durations(Path(argv[1]), [Path(log).read_text(errors="replace") for log in argv[2:]])
         return 0
-    if len(argv) == 4 and argv[0] == "compare" and COUNT_RE.fullmatch(argv[3]):
+    if len(argv) == 5 and argv[0] == "compare" and all(COUNT_RE.fullmatch(word) for word in argv[3:5]):
         files = sys.stdin.read().split()
         if not files:
             # No file gives every shard no seconds, and that reads as no refresh.
@@ -244,7 +288,13 @@ def main(argv: list[str]) -> int:
             print(f"python_test_shards.py: no durations file at {', '.join(missing)}", file=sys.stderr)
             return EXIT_USAGE
         current, refreshed = read_durations(Path(argv[1])), read_durations(Path(argv[2]))
-        print(compare_report(*compare(files, current, refreshed, int(argv[3]))))
+        # A file with no entry weighs every test file alike, and the answer is `refresh=false`.
+        empty = [path for path, durations in zip(argv[1:3], (current, refreshed)) if not durations]
+        if empty:
+            print(f"python_test_shards.py: no entry in the durations file at {', '.join(empty)}", file=sys.stderr)
+            return EXIT_USAGE
+        workers = int(argv[4])
+        print(compare_report(*compare(files, current, refreshed, int(argv[3]), workers), workers))
         return 0
     print(USAGE, file=sys.stderr)
     return EXIT_USAGE
