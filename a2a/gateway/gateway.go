@@ -264,6 +264,10 @@ type Gateway struct {
 	// landed in, for a reply there to be answered with it
 	// (schedule_threads.go); nil keeps nothing.
 	reportIncidents reportIncidentWriter
+	// reportStore reads a builtin audit run's report from the report store
+	// through the broker (report_store.go); nil reads nothing, and every
+	// report is the run's result.
+	reportStore reportStoreReader
 	// reports keeps the notify route's posts into conversations for the
 	// replies under them (reports.go).
 	reports pushedReports
@@ -275,6 +279,10 @@ type Gateway struct {
 	// resolvedScope reads the scope publisher's ConfigMap (SetResolvedScope);
 	// nil when none is configured.
 	resolvedScope resolvedScopeSource
+	// schedules is the AgentSchedule watch the schedule check reads
+	// (SetScheduleSource, Config.ScheduleCheck); nil until armed, which
+	// answers every schedule submission unavailable while the check is on.
+	schedules scheduleSource
 	// relayInFlight counts the relay batches rendering (relayBatch), which a
 	// stop waits for.
 	relayInFlight inFlight
@@ -821,6 +829,14 @@ func New(o Options) (*Gateway, error) {
 			return g.slackRosterPrincipal(member) != "", g.slackAllowAll && !g.slackAllowed[member]
 		}, busBoardReader(o.Client))
 	}
+	// A posted scheduled report, kept against its thread by the bridge over
+	// the incident route (report_incident.go).
+	if o.Client != nil {
+		g.reportIncidents = busIncidentWriter{client: o.Client}
+	}
+	// A builtin audit run's report, read through the broker's a2a-reports
+	// role when the operator renders it (report_store.go).
+	g.reportStore = newBrokerReportStore(o.Config.ReportStoreURL, o.Config.ReportStoreTokenFile)
 	// The board-health card's Retry and Drop, over the same route
 	// (slack_board.go); the adapter admits the presser by the Home tab's rule.
 	if sink, ok := o.Adapter.(BoardActSink); ok {

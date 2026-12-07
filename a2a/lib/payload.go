@@ -1385,6 +1385,13 @@ type AgentCard struct {
 	// predates the field doesn't say so, and the dispatcher's own refusal
 	// (DispatchProfile.ScriptsOnly) is the second check.
 	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
+	// Scripts are the names of the profile's AgentProfile spec.scripts
+	// entries (#5622), names only: never a path or any other part of an
+	// entry. It is where the gateway learns which scripts a profile declares,
+	// so that it can hold a request for a script run on the profile to the
+	// profile's own list. A card from an operator that predates the field
+	// names none, so such a check refuses every script.
+	Scripts []string `json:"scripts,omitempty"`
 }
 
 // ClusterRef names one GKE cluster.

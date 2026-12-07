@@ -23,6 +23,12 @@
 #   2. An update that changes the spec, other than spec.suspend, leaves none of those annotations: a
 #      change to what a run does needs a new creator, so it clears the old one in the same write
 #      or is refused. Pausing and resuming (spec.suspend) keep the creator, as the design says.
+#   3. On a schedule that names a creator (any of those annotations, before or after the write),
+#      kubeagents.x-k8s.io/run-now isn't added or changed (removing it is fine), except by a
+#      member of system:masters (an admin; on GKE, IAM-authenticated users usually aren't one). A run-now fires the same authority as the spec, at the creator's tier, so it is
+#      held the same way; the schedule tool's writer, once it ships, gets its own exception here
+#      with a tool-side check that the requester is the creator. A built-in or creatorless
+#      schedule's run-now is untouched.
 #
 # Anything else passes: a person may still write, annotate (run-now) or pause a schedule that
 # names no creator. The schedule tool's own writer is not exempt yet. The tool isn't shipped, and
@@ -106,6 +112,14 @@ spec:
     - expression: >-
         !variables.specChanged || variables.creatorKeys.all(k, !(k in variables.newAnnotations))
       message: "a change to an AgentSchedule's spec (spec.suspend excepted) must remove its kubeagents.x-k8s.io/created-by-backend, created-by-subject and created-under-policy annotations: a run's tier is its creator's, and the creator is whoever last defined what it does"
+      reason: Forbidden
+    - expression: >-
+        'system:masters' in request.userInfo.groups ||
+        !variables.creatorKeys.exists(k, k in variables.newAnnotations || k in variables.oldAnnotations) ||
+        !('kubeagents.x-k8s.io/run-now' in variables.newAnnotations) ||
+        ('kubeagents.x-k8s.io/run-now' in variables.oldAnnotations &&
+          variables.newAnnotations['kubeagents.x-k8s.io/run-now'] == variables.oldAnnotations['kubeagents.x-k8s.io/run-now'])
+      message: "only the operator or an admin may add or change kubeagents.x-k8s.io/run-now on an AgentSchedule that names a creator: a run-now fires the schedule at its creator's tier"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

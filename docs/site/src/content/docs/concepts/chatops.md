@@ -436,6 +436,8 @@ A task that fails posts `❌ failed — <why>`, in plain words, or `❌ failed: 
 
 On Google Chat, the agent's answer is one formatted text message. Its first sentence is bold, the rest is detail or an open "why" section with any table as a monospace block, and a next step or its options are buttons under it. The final answer to each ask, and each alert or report the agent posts on its own, ends with 👍 and 👎 buttons after any others ([Answer feedback](#answer-feedback)).
 
+Where the gateway lays out the agent's answer (Slack, Google Chat and Microsoft Teams), a next step that can't be a button is written out instead. A step too long for a button, or one that carries a redacted value, ends the answer's detail as `Next step: <the step>`, under **why** when the answer is long. A step that is a word the gateway reads itself, such as `stop`, or that holds a link or a mention, is not shown at all, and neither is one when the answer offers options.
+
 A card's progress draws one plan message edited in place. A card's report, the needs-you question, the pull-request message, the fleet-audit card, the first-run report, the findings nudge and the stuck-task report lay out the same way as on Slack. The stuck-task report's [Retry and Drop](#stuck-task-report-buttons) are numbered. Google Chat draws no reactions on your message, since the app's credential cannot add one.
 
 A first sentence longer than 150 characters is cut at a clause, as on Slack, or at a word when no clause fits. The bold line then ends in "…" and the detail opens on one, so no word of it is lost. The same cut holds on Slack.
@@ -458,7 +460,7 @@ One the agent cannot take is answered `⚠️ not taken: <why>. Send it again af
 - it was already finishing;
 - the message had no text;
 - the task's capability check did not pass;
-- the agent's executor cannot continue a session (the bridge's `cli` executor; the default `api` executor can).
+- the agent's executor cannot continue a session.
 
 When the task ends, follow-ups that never ran are counted in `⚠️ N queued follow-up(s) did not run before the task ended; send them again if they still matter`, and follow-ups that arrived as it finished in `⚠️ N follow-up(s) arrived as the task finished and were not taken; send them again`.
 
@@ -673,7 +675,7 @@ The commands below assume the default resource names (`platform-agent`) and the 
    kubectl logs deployment/platform-agent-gateway -n kubeagents-system -c hermes-bridge | grep -E 'hermes bridge consuming|task accepted'
    ```
 
-   The startup line should carry `"executor":"api"`. Its `"profile":"platform"` is the bus address the bridge takes tasks from, not the Hermes profile that runs the turn. With `"executor":"cli"` (the operator setting `A2A_BRIDGE_EXECUTOR=cli`, or a bridge with no API server key), each message runs as a one-off `hermes -p platform` command instead. The Platform Agent answers it directly, with no Planning Agent and no memory of the thread, and a card it files does not report back to the thread.
+   The startup line should carry `"executor":"api"`. Its `"profile":"platform"` is the bus address the bridge takes tasks from, not the Hermes profile that runs the turn. `api` is the only executor. The operator ignores `A2A_BRIDGE_EXECUTOR=cli` and logs that once. A bridge sidecar that a `PlatformAgent` declares with `BRIDGE_EXECUTOR=cli`, or with no API server key, exits at start and logs the variable to change.
 
 3. **The Planning Agent files a card and acknowledges.** It routes the request: to the Cluster Agent for a named cluster's live runtime state (or the host cluster's agent for "this cluster") when one is on the roster, otherwise to `platform`. It files a kanban card for that specialist, then replies with one short line naming what is being checked, such as `checking prod-east.` The gateway posts that line as a message (on Google Chat, the status line becomes that line). The turn has ended; the work has not. The gateway logs the end of the turn:
 
@@ -683,7 +685,7 @@ The commands below assume the default resource names (`platform-agent`) and the 
 
    A failed turn's line carries `reason`, the executor's reason token. When the executor's failure is a model API error the gateway recognises, the line also carries `cause`, such as `api-error-529-overloaded_error` or `api-error-503`. A core-agent turn's failure is classified by kind too: `context-length`, `max-tokens`, `empty-response`, `compaction`, `panic`, `blocked`, `timeout`, `transport` or `incomplete-stream`. A turn that failed with reason `error_during_execution` and an error the gateway doesn't recognise carries `cause: unknown`. Neither field copies the executor's own text.
 
-   A message sent while a turn is still running is queued as the next turn in the same session (`✏️ got it, I'll take that next`); the `cli` executor refuses it instead. One sent after the acknowledgement starts a new turn.
+   A message sent while a turn is still running is queued as the next turn in the same session (`✏️ got it, I'll take that next`). One sent after the acknowledgement starts a new turn.
 
 4. **The specialist works the card.** The kanban dispatcher in the agent pod starts the specialist against its own profile, with its own identity, permissions and cluster access ([Security and IAM](/kube-agents/reference/security-and-iam/) is canonical). No setting is needed to let it read a cluster. To inspect the cards and read one:
 
@@ -710,7 +712,7 @@ An experimental Microsoft Teams Bot Framework relay (`spec.integration.teams`) c
 
 The broker also relays `GET v3/conversations/<id>/pagedmembers`, which reads one conversation's members. It returns member ids and whether there are more, never names or emails.
 
-A shared channel or a group chat can hold members of other organizations. Where the A2A gateway serves Teams with `allowAllUsers` on and `tenantId` set, it reads each sender's member record there. The broker relays `GET v3/conversations/<id>/members/<member>` for the read and returns the member's ids and, when the record names a tenant, whether it is the install's, never the tenant id. A sender whose record names another tenant gets no answer and is told once. One whose record cannot be read, or names no tenant, gets no answer. A sender whose Entra object id is in `allowedUsers` is served without the read. The gateway reuses each answer for five minutes. With `allowAllUsers` off, no such read is made.
+A shared channel or a group chat can hold members of other organizations. With `allowAllUsers` on and `tenantId` set, the gateway that serves Teams, on either path, reads each sender's member record there. The broker relays `GET v3/conversations/<id>/members/<member>` for the read and returns the member's ids and, when the record names a tenant, whether it is the install's, never the tenant id. A sender whose record names another tenant gets no answer and is told once. One whose record cannot be read, or names no tenant, gets no answer. A sender whose Entra object id is in `allowedUsers` is served without the read. Each answer is reused for five minutes. With `allowAllUsers` off, no such read is made.
 
 Where the gateway makes this read, it needs the bot in the conversation. A person who uses the message action in a chat the bot is not in gets no answer there: the bot tells them so in their personal chat, quoting the message's words when it has any.
 

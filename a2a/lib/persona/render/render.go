@@ -9,25 +9,24 @@ import (
 	"path/filepath"
 
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
-	"github.com/gke-labs/kube-agents/a2a/lib/persona/claudecode"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona/coreagent"
 )
 
 // For returns the adapter for h, the harness value the worker is started
 // with.
-// Antigravity is a known harness without an adapter yet (its agent file
-// format is being settled), and refusing it by name is clearer than
-// treating it as unknown.
+// Claude Code is a known harness the worker no longer runs, and Antigravity
+// one without an adapter yet (its agent file format is being settled):
+// refusing either by name is clearer than treating it as unknown.
 func For(h persona.Harness) (persona.Adapter, error) {
 	switch h {
 	case persona.ClaudeCode:
-		return claudecode.Adapter{}, nil
+		return nil, fmt.Errorf("harness %q has no persona adapter; render for %q", h, persona.CoreAgent)
 	case persona.Antigravity:
 		return nil, fmt.Errorf("harness %q has no persona adapter yet", h)
 	case persona.CoreAgent:
 		return coreagent.Adapter{}, nil
 	}
-	return nil, fmt.Errorf("unknown harness %q (want %q, %q or %q)", h, persona.ClaudeCode, persona.Antigravity, persona.CoreAgent)
+	return nil, fmt.Errorf("unknown harness %q (want %q)", h, persona.CoreAgent)
 }
 
 // CheckOutput refuses an Output with a file path that is absolute, unclean

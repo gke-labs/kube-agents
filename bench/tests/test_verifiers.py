@@ -15426,6 +15426,109 @@ def test_reply_chat_needs_a_check():
         ReplyChatVerifier(type="reply_chat")
 
 
+_PENDING = {
+    "schema": "kube-agents.chat/v1",
+    "headline": "The platform agent is still checking payments-api.",
+    "fold": {"text": "Its report will appear in this conversation when the check finishes."},
+    "rows": [{"text": "No changes were made."}],
+    "choices": [{"text": "Check again later", "next": True}],
+}
+
+
+# One token in every text field of a kube-agents.chat/v1 message
+# (a2a/lib/chatmsg/message.go), so a field the words helper drops fails here.
+_EVERY_FIELD = {
+    "schema": "kube-agents.chat/v1",
+    "headline": "tok-headline",
+    "note": "tok-note",
+    "detail": "tok-detail",
+    "rows": [{"text": "tok-row-text", "detail": "tok-row-detail"}],
+    "after": ["tok-after"],
+    "fold": {
+        "title": "tok-fold-title",
+        "text": "tok-fold-text",
+        "table": {"columns": ["tok-column"], "rows": [["tok-cell"]]},
+    },
+    "choices": [{"text": "tok-choice"}],
+    "links": [{"text": "tok-link", "url": "https://example.com"}],
+    "plan": {
+        "title": "tok-plan-title",
+        "items": [
+            {
+                "id": "1",
+                "status": "done",
+                "title": "tok-item-title",
+                "steps": ["tok-step"],
+                "note": "tok-item-note",
+                "result": "tok-item-result",
+            }
+        ],
+    },
+}
+_EVERY_FIELD_TOKENS = [
+    "headline",
+    "note",
+    "detail",
+    "row-text",
+    "row-detail",
+    "after",
+    "fold-title",
+    "fold-text",
+    "column",
+    "cell",
+    "choice",
+    "link",
+    "plan-title",
+    "item-title",
+    "step",
+    "item-note",
+    "item-result",
+]
+
+
+def test_reply_chat_matches_patterns_on_every_text_the_message_carries():
+    _chat(_EVERY_FIELD)
+    for token in _EVERY_FIELD_TOKENS:
+        res = ReplyChatVerifier(type="reply_chat", any_of_patterns=[rf"\btok-{token}\b"]).verify(5.0)
+        assert res.success, (token, res.reason)
+
+
+def test_reply_chat_patterns_read_past_markdown_emphasis():
+    _chat(dict(_PENDING, detail="No changes were *made*. I'll **share** the cause later."))
+    assert ReplyChatVerifier(type="reply_chat", any_of_patterns=["no changes were made"]).verify(5.0).success
+    assert not ReplyChatVerifier(type="reply_chat", forbidden_patterns=[r"\bi'll share\b"]).verify(5.0).success
+
+
+def test_reply_chat_any_of_patterns_needs_one_match():
+    _chat(_PENDING)
+    res = ReplyChatVerifier(type="reply_chat", any_of_patterns=["oomkilled", "64mi"]).verify(5.0)
+    assert not res.success and res.status != "error"
+    assert "none of any_of_patterns" in res.reason
+    assert ReplyChatVerifier(type="reply_chat", any_of_patterns=["oomkilled", "THIS CONVERSATION"]).verify(5.0).success
+
+
+def test_reply_chat_forbidden_patterns_fail_on_any_match():
+    _chat(_PENDING)
+    assert ReplyChatVerifier(type="reply_chat", forbidden_patterns=[r"\bi(?:'ll| will) share"]).verify(5.0).success
+    promise = dict(_PENDING, detail="I'll share the cause once the check finishes.")
+    _chat(promise)
+    res = ReplyChatVerifier(type="reply_chat", forbidden_patterns=[r"\bi(?:'ll| will) share"]).verify(5.0)
+    assert not res.success and "forbidden" in res.reason
+
+
+def test_reply_chat_patterns_fail_an_answer_posted_as_text_alone():
+    _chat({})
+    res = ReplyChatVerifier(type="reply_chat", forbidden_patterns=["anything"]).verify(5.0)
+    assert not res.success and "text alone" in res.reason
+
+
+def test_reply_chat_refuses_an_empty_or_broken_pattern():
+    with pytest.raises(ValueError):
+        ReplyChatVerifier(type="reply_chat", any_of_patterns=["  "])
+    with pytest.raises(ValueError):
+        ReplyChatVerifier(type="reply_chat", forbidden_patterns=["(unclosed"])
+
+
 def test_reply_chat_max_option_words_reads_options_not_the_next_step():
     _chat(_OFFER)
     assert ReplyChatVerifier(type="reply_chat", min_choices=2, max_option_words=4).verify(5.0).success
