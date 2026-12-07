@@ -4341,8 +4341,9 @@ infra_lock_exempt() { # <task-name>
     # on the host cluster, through a kubeconfig of its own. In the install it
     # writes one daemon session, with the ledger row and card that its event
     # produces, which no other stack rewrites, so it needs no state lock.
-    # fleet-audit-scheduled-run-files-the-finding waits out one full scheduled
-    # audit inside its stack's apply, for up to its run_wait, which is past
+    # fleet-audit-scheduled-run-files-the-finding and
+    # fleet-audit-scheduled-drift-run-files-the-finding each wait out one full
+    # scheduled audit inside its stack's apply, for up to its run_wait, past
     # INFRA_LOCK_LONGEST_HOLD_SECONDS. In the install its stack moves one
     # stream's stored report and digest record aside and puts them back, which
     # its stream lock (audit_streams) keeps to one unit at a time, and it
@@ -4350,8 +4351,11 @@ infra_lock_exempt() { # <task-name>
     # oobe-first-run-audits' and unchanged-manifest-digest's stacks write
     # that roster too: the nightly's main part runs their cases in other
     # shards, on other installs (scripts/test_ci_eval_nightly.py holds that),
-    # and a run of every case on one install has no lock between them.
-    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding) return 0 ;;
+    # and a run of every case on one install has no lock between them. The two
+    # audit-chat-report cases also share that stack's state file
+    # (.bench-audit-chat-report.json), which each apply cleans first: they too
+    # run in different shards, and on one install nothing keeps them apart.
+    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding) return 0 ;;
   esac
   return 1
 }
@@ -5098,6 +5102,10 @@ unit_cost_hint() {
     # case above, over compliance-rbac-overgrant's requested run, so it
     # launches early.
     fleet-audit-scheduled-run-files-the-finding) echo 1200 ;;
+    # The same stack firing the weekly drift job instead, over the same full
+    # audit; the scheduled drift run is unmeasured on the lane (the requested
+    # one is consistency-drift-outlier's), priced as the case above.
+    fleet-audit-scheduled-drift-run-files-the-finding) echo 1200 ;;
     # The stack of fleet-audit-unchanged-finding-keeps-wording and the same
     # full drift audit, with another plant state. Unmeasured on the lane.
     fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 900 ;;
