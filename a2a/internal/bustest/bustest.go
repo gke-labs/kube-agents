@@ -80,6 +80,12 @@ type Server interface {
 	JetStreamIsLeader() bool
 	// Shutdown stops the server and waits for it. It is safe to call twice.
 	Shutdown()
+	// Kill stops the server abruptly, as a crash or a lost node does, and
+	// waits for it: a child process gets SIGKILL with no graceful stop, so its
+	// peers learn of it only by missing it. An embedded server can't be
+	// killed apart from the test, so Kill shuts it down. Safe to call twice,
+	// and after Shutdown.
+	Kill()
 }
 
 // Binary returns the nats-server binary the tests run, or "" for embedded
@@ -296,6 +302,9 @@ func (e Embedded) ClusterPort() int {
 
 // Routez is the embedded server's Routez with no options.
 func (e Embedded) Routez() (*server.Routez, error) { return e.Server.Routez(nil) }
+
+// Kill is Shutdown for an embedded server.
+func (e Embedded) Kill() { e.Shutdown() }
 
 // Shutdown stops the server and waits for it.
 func (e Embedded) Shutdown() {
@@ -528,6 +537,21 @@ func (p *Process) Shutdown() {
 			_ = signalGroup(pgid, syscall.SIGKILL)
 			<-p.exited
 		}
+	})
+}
+
+// Kill sends the process group SIGKILL, with no graceful stop, and waits for
+// the server to exit. As with Shutdown, a server that has already exited is
+// never signalled.
+func (p *Process) Kill() {
+	p.stopOnce.Do(func() {
+		select {
+		case <-p.exited:
+			return
+		default:
+		}
+		_ = signalGroup(-p.cmd.Process.Pid, syscall.SIGKILL)
+		<-p.exited
 	})
 }
 

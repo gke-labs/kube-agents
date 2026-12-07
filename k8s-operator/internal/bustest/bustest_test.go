@@ -240,6 +240,32 @@ func countKills(t *testing.T) *int {
 	return &kills
 }
 
+// Kill is one SIGKILL to the group and no SIGINT: the abrupt stop a crashed
+// or drained node gives its peers. A second Kill, or a Shutdown after it,
+// signals nothing more.
+func TestKillSendsOneSIGKILLAndNoGracefulStop(t *testing.T) {
+	var sigs []syscall.Signal
+	signalGroup = func(pgid int, sig syscall.Signal) error {
+		sigs = append(sigs, sig)
+		return syscall.Kill(pgid, sig)
+	}
+	t.Cleanup(func() { signalGroup = syscall.Kill })
+	bin := fakeServer(t, "2.10.29", listen(monitorNamed(t, "fake-0"), "", false))
+	p, err := StartProcess(t, bin, writeConf(t, "server_name: x\n"), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Kill()
+	if alive(p.Pid()) {
+		t.Error("the server outlived Kill")
+	}
+	p.Kill()
+	p.Shutdown()
+	if len(sigs) != 1 || sigs[0] != syscall.SIGKILL {
+		t.Errorf("signals sent: %v, want one SIGKILL", sigs)
+	}
+}
+
 // A server that stops on SIGINT is sent no kill: once it is reaped its group
 // id may belong to an unrelated process.
 func TestAGracefulStopSendsNoKill(t *testing.T) {
