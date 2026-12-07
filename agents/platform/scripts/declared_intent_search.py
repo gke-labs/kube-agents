@@ -1424,7 +1424,21 @@ def extract_archive(archive: bytes, into: Path) -> None:
                 raise UnsafeArchive(f"archive member {member.name!r} is not a file, directory or link")
 
 
-def broker_record(tree: Path, *, repo: str, revision: str, audit_id: str, run_id: str) -> dict:
+def unsearched_record(*, repo: str, run_id: str) -> dict:
+    """A record that credits no search: `searched` and `declarations` empty."""
+    return {
+        RECORD_RUN_ID_KEY: run_id,
+        RECORD_REPO_KEY: repo,
+        RECORD_SEARCHED_KEY: [],
+        RECORD_DECLARATIONS_KEY: [],
+        RECORD_PATHS_KEY: [],
+        RECORD_COMPUTED_BY_KEY: RECORD_COMPUTED_BY_BROKER,
+    }
+
+
+def broker_record(
+    tree: Path, *, repo: str, revision: str, audit_id: str, run_id: str, prefixes: list[str] | None = None
+) -> dict:
     """The declared-intent record for `run_id`, from the copy of `repo` at `revision` in `tree`.
 
     The same search `start` runs on a checkout (`search_tree`), on the same
@@ -1434,21 +1448,14 @@ def broker_record(tree: Path, *, repo: str, revision: str, audit_id: str, run_id
     withholds every declarable posture for the run, as it does when its own
     search fails.
     """
-    record = {
-        RECORD_RUN_ID_KEY: run_id,
-        RECORD_REPO_KEY: repo,
-        RECORD_SEARCHED_KEY: [],
-        RECORD_DECLARATIONS_KEY: [],
-        RECORD_PATHS_KEY: [],
-        RECORD_COMPUTED_BY_KEY: RECORD_COMPUTED_BY_BROKER,
-    }
+    record = unsearched_record(repo=repo, run_id=run_id)
     declarable = declarable_checks(audit_id)
     if not declarable:
         return record
     if not _REVISION_RE.fullmatch(revision or ""):
         log(f"WARNING: {repo}: no commit id for the copy; not searched.")
         return record
-    found, prefixes, unread = search_tree(tree, repo=repo, declarable=declarable)
+    found, prefixes, unread = search_tree(tree, repo=repo, declarable=declarable, prefixes=prefixes)
     if unread:
         log(
             f"WARNING: {repo}: {len(unread)} path(s) under the searched paths could not be read "

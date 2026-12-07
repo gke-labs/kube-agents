@@ -5584,6 +5584,55 @@ class DeclaredIntentRecordTest(unittest.TestCase):
         self.assertEqual([".kube-agents/notes/pin.md"], [d["path"] for d in record["declarations"]])
         self.assertEqual([], list(self.scratch.iterdir()))
 
+    def test_a_bound_snapshot_will_not_take_reads_the_whole_tree_under_it(self):
+        # One path past snapshot's per-path byte limit: its own admission test
+        # refuses the bounded read, and the whole tree is searched under the
+        # bound, not refused.
+        long_path = "/".join(["knowledge"] + ["d" * 200] * 21)
+        self.bound(f"paths:\n  - knowledge/\n  - {long_path}/\n")
+        broker = self.managed_broker()
+        seen = self.snapshot_paths(broker)
+        record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual([[".kube-agents"], None], seen)
+        self.assertEqual(1, len(record["searched"]))
+        self.assertEqual(["knowledge/checkout.md"], [d["path"] for d in record["declarations"]])
+
+    def test_a_stream_with_no_declarable_checks_reads_nothing(self):
+        broker = self.managed_broker()
+        seen = self.snapshot_paths(broker)
+        record = broker.declared_intent_record(self.REPOSITORY, "fleet-consistency-drift", "task-1")
+        self.assertEqual([], seen)
+        self.assertEqual(([], [], "broker"), (record["searched"], record["declarations"], record["computed_by"]))
+
+    def test_an_unmanaged_repository_is_refused_before_any_clone(self):
+        for role in ("context", "unregistered"):
+            with self.subTest(role=role):
+                self.calls.clear()
+                with self.assertRaises(WorkspaceError) as caught:
+                    self.managed_broker(role).declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+                self.assertEqual(403, caught.exception.status)
+                self.assertEqual([], [argv for argv, _ in self.calls if "clone" in argv])
+
+    def test_lists_that_cannot_be_read_refuse_before_any_clone(self):
+        def broken(forge, repo):
+            raise OSError("no lists")
+
+        broker = self.make_broker(repository_role=broken)
+        with self.assertRaises(WorkspaceError) as caught:
+            broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual(403, caught.exception.status)
+        self.assertEqual([], [argv for argv, _ in self.calls if "clone" in argv])
+
+    def test_the_resolved_bound_is_read_once(self):
+        self.bound()
+        import declared_intent_search
+
+        broker = self.managed_broker()
+        with mock.patch.object(declared_intent_search, "read_intent_paths", wraps=declared_intent_search.read_intent_paths) as reads:
+            record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual(1, reads.call_count)
+        self.assertEqual(["knowledge"], record["paths"])
+
     def test_a_repository_that_moves_between_its_reads_is_not_searched(self):
         self.bound()
         broker = self.managed_broker()
