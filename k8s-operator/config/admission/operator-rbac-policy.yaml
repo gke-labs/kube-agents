@@ -32,7 +32,8 @@
 #   5. A created or updated ClusterRole has no aggregationRule, and no label but the ones the
 #      operator sets, each with the value it sets: `app.kubernetes.io/name` as `platform-agent`,
 #      `app.kubernetes.io/part-of` as `kube-agents`, `managed-by` (check 1 pins it), and `instance`
-#      as the `<namespace>-<name>` its own `kubeagents:<role>:<namespace>:<name>` name carries. An aggregating role
+#      as the `<namespace>-<name>` its own `kubeagents:<role>:<namespace>:<name>` name carries,
+#      cut as instanceLabel cuts it past 63 characters (trailing `-`, `_` and `.` dropped). An aggregating role
 #      selects its sources by label (`rbac.authorization.k8s.io/aggregate-to-*` for `view`, `edit`
 #      and `admin`, or any label a custom aggregating role names), so another label could merge the
 #      operator's rules into a role it does not manage, and an aggregationRule could pull another
@@ -122,8 +123,10 @@ spec:
               (k == 'app.kubernetes.io/name' && object.metadata.labels[k] == 'platform-agent') ||
               (k == 'app.kubernetes.io/part-of' && object.metadata.labels[k] == 'kube-agents') ||
               (k == 'app.kubernetes.io/instance' && size(object.metadata.name.split(':')) == 4 &&
-                object.metadata.labels[k] ==
-                  object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3]))))
+                (size((object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3])) <= 63 ? object.metadata.labels[k] == (object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3]) :
+                  ((object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3]).substring(0, 63).startsWith(object.metadata.labels[k]) &&
+                    (object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3]).substring(0, 63).substring(size(object.metadata.labels[k])).matches('^[-_.]*$') &&
+                    !object.metadata.labels[k].matches('[-_.]$')))))))
       message: "a ClusterRole the operator writes may not aggregate, or carry a label another role could aggregate it by"
       reason: Forbidden
     - expression: >-

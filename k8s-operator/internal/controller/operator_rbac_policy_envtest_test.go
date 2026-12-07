@@ -186,6 +186,25 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 		}
 	}
 
+	// An agent whose namespace and name join past a label value's 63
+	// characters: instanceLabel truncates its instance label, and its
+	// ClusterRoles are still its own.
+	{
+		long := agent.DeepCopy()
+		long.Name = "an-agent-whose-name-runs-well-past-the-label-value-limit"
+		if got := instanceLabel(long.Namespace, long.Name); got == long.Namespace+"-"+long.Name {
+			t.Fatalf("the long agent's instance label %q is not truncated; lengthen its name", got)
+		}
+		for _, obj := range []client.Object{buildMinimalPlatformRole(long), buildCredentialBrokerTokenReviewRole(long)} {
+			if err := r.applyManaged(ctx, long, obj); err != nil {
+				t.Errorf("apply %T %s for a long agent name: refused, want admitted: %v", obj, obj.GetName(), err)
+			}
+			if err := operator.Delete(ctx, obj); err != nil {
+				t.Errorf("delete %T %s for a long agent name: %v", obj, obj.GetName(), err)
+			}
+		}
+	}
+
 	// What the operator does not manage, refused.
 	labelled := func(obj client.Object) client.Object {
 		withCommonLabels(obj, agent)
@@ -293,6 +312,15 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 			role := buildCredentialBrokerTokenReviewRole(agent)
 			role.Labels = map[string]string{"app.kubernetes.io/instance": "someone-else"}
 			return r.applyManaged(ctx, agent, role)
+		},
+		// A prefix of the name's own value is another agent's label: agent
+		// "<ns>/<name>x" carrying "<ns>-<name>" would pass for agent <name>.
+		"a ClusterRole whose instance label is a shorter agent's": func() error {
+			other := agent.DeepCopy()
+			other.Name = agent.Name + "x"
+			// The longer agent's ClusterRole with this agent's labels, its
+			// instance among them.
+			return operator.Create(ctx, labelled(buildCredentialBrokerTokenReviewRole(other)))
 		},
 		"a binding naming a Group": func() error {
 			b := buildA2AGatewayRoleBinding(agent)
