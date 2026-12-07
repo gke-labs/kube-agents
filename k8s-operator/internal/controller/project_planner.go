@@ -29,7 +29,7 @@ const (
 	// serves a project repository's reads to
 	// (credential_proxy.PLANNER_PROFILE_ENV). Unset, nobody reads one, the
 	// curator included.
-	credentialProxyPlannerProfileEnv = "CREDENTIAL_PROXY_PLANNER_PROFILE"
+	credentialProxyPlannerProfileEnv = "CREDENTIAL_PROXY_PLANNER_PROFILE" // #nosec G101 -- Env var name, not a credential
 )
 
 // projectPlannerProfile is spec.projectPlanner.profile, trimmed, or "".
