@@ -1599,6 +1599,18 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         self.assertIn("app.kubernetes.io/created-by: kube-agents", published)
         self.assertNotIn("assisted-by", published)
 
+    def test_a_file_whose_base_is_refused_gets_no_keys(self):
+        """The base's objects are unknown, so none of the head's is new."""
+        (self.origin / "web.yaml").write_text(ATTRIBUTION_DEPLOYMENT.replace("namespace: shop", "namespace: &ns shop"))
+        git(self.origin, "add", "web.yaml")
+        git(self.origin, "commit", "--quiet", "-m", "web")
+        prepared = self.prepare()
+        (Path(prepared["workspace"]) / "web.yaml").write_text(ATTRIBUTION_DEPLOYMENT.replace("replicas: 2", "replicas: 3"))
+        self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        published = self.published("web.yaml")
+        self.assertNotIn("created-by", published)
+        self.assertNotIn("assisted-by", published)
+
     def test_submit_adds_no_keys_on_an_install_that_turned_them_off(self):
         self.seed_deployment()
         prepared = self.prepare()

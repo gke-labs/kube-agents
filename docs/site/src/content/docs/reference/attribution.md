@@ -38,7 +38,7 @@ When the agent opens or updates a pull request, the submit step adds one key to 
 
 The step writes only in the object's top-level `metadata`. It never changes `spec.selector`, a pod template, or a `volumeClaimTemplates` entry, so an attributed edit starts no rollout of its own. It never removes or rewrites a key that is already there. A Config Connector object gets no label because Config Connector copies labels to the Google Cloud resource, and a Cloud label key cannot hold `.` or `/`. The fleet audit's PodDisruptionBudget fix carries the label too.
 
-Some files get no key: Helm templates, `values.yaml`, kustomization files, YAML that uses anchors, aliases, tags or flow-style `metadata`, files that hold no Kubernetes object, and `List` objects. Reverts and the other pull requests the agent opens without the submit step get no key either.
+Some files get no key: Helm templates, `values.yaml`, kustomization files, YAML that uses anchors, aliases, tags or flow-style `metadata` (in the change or in the version it replaces), files that hold no Kubernetes object, and `List` objects. Reverts and the other pull requests the agent opens without the submit step get no key either.
 
 To find the objects after the pull requests merge and sync:
 

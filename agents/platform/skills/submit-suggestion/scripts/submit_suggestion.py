@@ -679,7 +679,12 @@ def attribute_changes(session: dict, base: str) -> list[str]:
                 before = vcs_client.local_git(tree, "show", f"{against}:{path}", check=False, text=False)
                 if before.returncode != 0:
                     continue
-                bases[path] = manifest_attribution.objects_in(before.stdout.decode("utf-8"))
+                before_text = before.stdout.decode("utf-8")
+                # A base yaml_edit refuses has unknown objects, not none, so
+                # the file is left without keys.
+                if manifest_attribution.refuses(before_text):
+                    continue
+                bases[path] = manifest_attribution.objects_in(before_text)
             target = tree / path
             if status in HEAD_SIDE_STATUSES and target.is_file() and not target.is_symlink():
                 heads[path] = target.read_bytes().decode("utf-8")
