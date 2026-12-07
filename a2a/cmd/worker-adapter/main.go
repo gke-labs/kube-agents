@@ -258,6 +258,10 @@ func run() int {
 		// The harness configFromEnv selected: its driver names it.
 		harness := cfg.Driver.Harness()
 		cfg = profileModeConfig(cfg)
+		// A dispatched task's delegated results, also as files the
+		// collectors read (#8359), on the scratch mount the worker empties
+		// after every task.
+		cfg.DelegationResultDir = envOrDefault(workeradapter.EnvDelegationResultDir, workeradapter.DefaultDelegationResultDir)
 		requireIntegrity, err := workeradapter.ParsePersonaIntegrity(os.Getenv(lib.EnvPersonaIntegrity))
 		if err != nil {
 			log.Error("profile worker failed", "err", err)
@@ -876,6 +880,14 @@ func readPrimer(log *slog.Logger) string {
 // envOrDefaultFrom is getenv(key), or def when that is empty.
 func envOrDefaultFrom(getenv func(string) string, key, def string) string {
 	if v := getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+// envOrDefault is the variable's value, or def when it's unset.
+func envOrDefault(key, def string) string {
+	if v := os.Getenv(key); v != "" {
 		return v
 	}
 	return def

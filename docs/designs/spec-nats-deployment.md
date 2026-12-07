@@ -1012,9 +1012,10 @@ Layout:
   route's shape: the gateway user gains publish on `chat.incident` and subscribe on
   `chat.incident.reply.gateway.>`, the bridge user the matching grants, and no other principal
   holds either, so the gateway gains no session-kv credential. The bridge stores a report only
-  in a thread of a channel this install's chat backend serves (its home channel); it cannot
-  tell whether the gateway posted in that thread, so within the home channel the gateway's word
-  is taken. Core NATS.
+  in a thread of a channel this install's chat backend serves (its home channel, or a channel
+  the operator's schedule destinations table names for the platform); it cannot tell whether
+  the gateway posted in that thread, so within a served channel the gateway's word is taken.
+  Core NATS.
 
 - **Bucket access is subject access.** KV and the Object Store ride internal subjects -
   `$KV.{bucket}.>`, `$O.{bucket}.C.>` / `$O.{bucket}.M.>`, plus the `$JS.API` surface for
@@ -1414,8 +1415,12 @@ Every connection to the client listener on 4222 is TLS. nats.conf carries a top-
 clear; a client that dials `nats://` is told to upgrade, and one that cannot verify the
 certificate is refused. Every client the operator renders is handed `tls://` on the NATS
 Service name and trusts the bus CA. The monitoring port, 8222, stays plain HTTP: it carries
-health and stats, not payloads or tokens. The operator reads it by pod IP: `/varz` for a
-server's `start`, `config_load_time` and running `version`, and `/jsz` for the meta group.
+health and stats, not payloads or tokens. The operator reads it by pod IP where it needs one
+particular server: `/varz` for a server's `start`, `config_load_time` and running `version`;
+`/jsz` for the meta group; and `/jsz?streams=true` for the streams each server hosts when the
+meta-group repair judges quorum. The stream and config listing,
+`/jsz?streams=true&config=true`, which the bus migration, a reshape and the session cap read,
+goes by the NATS Service name: every server holds a copy of each stream and its config.
 
 **Reloading permissions without a restart.** The bus pod runs nats-io's
 `nats-server-config-reloader` beside nats-server, in one PID namespace. When the kubelet
