@@ -217,9 +217,10 @@ class HelperTest(unittest.TestCase):
             handle.write("BBDC-token\n")
         self.addCleanup(os.unlink, handle.name)
 
-        # Named for the helper's stdin, not `request`: the scanner's
-        # subprocess-injection rule takes any parameter of that name for a web
-        # request, and this one is a constant that reaches only `input=`.
+        # Named for the helper's stdin, not `request`: the Wiz SAST rule
+        # "Command Injection in Subprocess Calls" (WS-I013-PYTHON-00058) takes
+        # any parameter of that name for a web request, and this one is a
+        # constant that reaches only `input=`.
         def ask(stdin):
             return subprocess.run(
                 [HELPER, handle.name, git_credential_token_file.BEARER_USERNAME, "get"],
