@@ -23,12 +23,12 @@ PYTHON="${PYTHON:-python3}"
 # shellcheck source=scripts/release/common.sh
 source "${SCRIPT_DIR}/common.sh"
 
-READER="${REPO_ROOT}/scripts/eval_dashboard/validated_capabilities_list.py"
-LIST_FILE="validated-capabilities.json"
+readonly READER="${REPO_ROOT}/scripts/eval_dashboard/validated_capabilities_list.py"
+readonly LIST_FILE="validated-capabilities.json"
 # The newest graded release may be at most this many GA releases behind the one being published.
 # The lane grades weekly and a GA release is cut daily, so two weeks is about 14 releases; a
 # longer gap means the lane has stopped, and an old verdict on a new release misleads.
-MAX_RELEASES_BEHIND=14
+readonly MAX_RELEASES_BEHIND=14
 
 RELEASE_VERSION="${1:-${RELEASE_VERSION:-}}"
 if [ -z "${RELEASE_VERSION}" ]; then

@@ -88,7 +88,9 @@ class WriteValidatedListTest(unittest.TestCase):
             (self.bucket / job).mkdir(parents=True)
 
     def _git(self, *args):
-        subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True, env=get_isolated_test_env())
+        # A runner has no git identity or signing setup; a developer's machine often has both.
+        identity = ["-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", *identity, *args], cwd=self.repo, check=True, capture_output=True, env=get_isolated_test_env())
 
     def tags(self, first, last):
         for minor in range(first, last + 1):

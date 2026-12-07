@@ -86,6 +86,7 @@ RELEASE_STAGE_COMPENSATION_JOBS = (
     "Step 3b - Roll Back to the Previous GA and Forward Again",
     "Step 5b - Withdraw an Unsettled Nomination",
     "Step 7 - Tear Down Nightly Environment",
+    "Attach the Validated List to the Release",
 )
 # What marks a job as one that runs regardless of, or without failing, the
 # run: job-level `continue-on-error`, or an `if:` that runs it after a

@@ -178,7 +178,7 @@ def read_build(build_dir: pathlib.Path) -> Build | None:
 
 def _build_key(build: Build) -> tuple:
     # Prow build ids are numbers that grow with time.
-    return (int(build.build) if build.build.isdigit() else 0, build.build)
+    return (int(build.build) if build.build.isdecimal() else 0, build.build)
 
 
 def read_lane(lane_dir: pathlib.Path) -> list[Build]:
@@ -288,7 +288,8 @@ def _require_finished(job: str, build: str, finished: bool) -> None:
 def _builds_newest_first(job: str, logs_root: str, runner) -> list[str]:
     """The job's build ids, newest first: Prow build ids grow with time."""
     names = _names_under(f"{logs_root}/{job}/", runner)
-    return sorted((n for n in names if n.isdigit()), key=int, reverse=True)
+    # isdecimal, not isdigit: the latter admits characters (superscripts) that int() rejects.
+    return sorted((n for n in names if n.isdecimal()), key=int, reverse=True)
 
 
 def _is_ga(release: str) -> bool:
@@ -300,16 +301,18 @@ def fetch(
     jobs=None,
     logs_root: str | None = None,
     runner=subprocess.run,
-    log=print,
     newest_release_only: bool = False,
 ) -> int:
     """Copy each lane build's release and case files under out_dir; returns the builds copied.
 
     Any failed read raises FetchError: a build or a case file missing from the copy could hold
-    a safety violation, so a partial copy is never a result. With `newest_release_only`, each
-    job's builds are walked newest first and the walk stops at the first build of an older GA
-    release than the newest the jobs graded, so every build of that release is copied and no
-    older one is read. MAX_BUILDS_WALKED bounds the walk.
+    a safety violation, so a partial copy is never a result. A build that has not finished also
+    raises, since its case files are written one by one as each case ends. With
+    `newest_release_only`, each job's builds are walked newest first and the walk stops at the
+    first build of an older GA release than the newest the jobs graded, so every build of that
+    release is copied and no older one is read; only the builds of that release have to have
+    finished (a pre-release tag or an older release's build never reaches the list).
+    MAX_BUILDS_WALKED bounds the walk.
     """
     jobs = LANE_JOBS if jobs is None else jobs
     logs_root = LOGS_ROOT if logs_root is None else logs_root
@@ -318,39 +321,50 @@ def fetch(
     walked: dict[str, int] = {job: 0 for job in jobs}
     newest: dict[str, str] = {}
     target: str | None = None
+    # (job, build, release, finished) of the builds read before the target is known.
+    first_pass: list[tuple[str, str, str, bool]] = []
     if newest_release_only:
-        # The newest build of each job names the release to collect.
+        # The newest GA build of each job names the release to collect; a build of a tag that is
+        # not a GA release is kept but does not name it.
         for job in jobs:
             for build in ids[job][:MAX_BUILDS_WALKED]:
                 walked[job] += 1
                 built = _copy_build(job, build, out_dir, logs_root, runner)
-                copied += built is not None
-                if built is not None:
-                    _require_finished(job, build, built[1])
-                release = built[0] if built is not None else None
-                # A build of a tag that is not a GA release is kept but does not name the target.
-                if release is not None and _is_ga(release):
+                if built is None:
+                    continue
+                copied += 1
+                release, finished = built
+                first_pass.append((job, build, release, finished))
+                if _is_ga(release):
                     newest[job] = release
                     if target is None or release_key(release) > release_key(target):
                         target = release
                     break
+        if target is None:
+            return copied
+        for job, build, release, finished in first_pass:
+            if release == target:
+                _require_finished(job, build, finished)
     for job in jobs:
-        # A job whose newest build is of an older release did not grade the target.
-        if newest_release_only and job in newest and _is_ga(newest[job]) and target is not None and release_key(newest[job]) < release_key(target):
+        # A job whose newest GA build is of an older release did not grade the target.
+        if newest_release_only and job in newest and release_key(newest[job]) < release_key(target):
             continue
         for build in ids[job][walked[job] :]:
             if newest_release_only and walked[job] >= MAX_BUILDS_WALKED:
                 raise FetchError(f"{MAX_BUILDS_WALKED} builds of {job} read without reaching a build of an older release than {target}")
             walked[job] += 1
             built = _copy_build(job, build, out_dir, logs_root, runner)
-            copied += built is not None
             if built is None:
                 continue
-            release = built[0]
-            if newest_release_only and _is_ga(release) and target is not None and release_key(release) < release_key(target):
-                # The build the walk stops on belongs to an older release; it only proves the walk crossed.
-                break
-            _require_finished(job, build, built[1])
+            copied += 1
+            release, finished = built
+            if not newest_release_only:
+                _require_finished(job, build, finished)
+            elif _is_ga(release):
+                if release_key(release) < release_key(target):
+                    # The build the walk stops on belongs to an older release; it only proves the walk crossed.
+                    break
+                _require_finished(job, build, finished)
     return copied
 
 

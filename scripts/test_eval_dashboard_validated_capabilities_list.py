@@ -151,6 +151,11 @@ class FileTest(unittest.TestCase):
         self.assertEqual(vcl.validated_list(vcl.read_lane(self.lane.root))["release"], "0.44.0")
         self.assertEqual(vcl.validated_list(vcl.read_lane(self.lane.root), "0.45.0-rc.1")["cases"], ["b"])
 
+    def test_a_lane_directory_named_with_a_non_decimal_digit_sorts_without_a_crash(self):
+        self.lane.build("\u00b2", cases={"a": passes(10)})
+        self.lane.build(2, cases={"a": passes(10)})
+        self.assertEqual([b.build for b in vcl.read_lane(self.lane.root)], ["\u00b2", "2"])
+
     def test_builds_of_one_release_that_name_two_commits_are_refused(self):
         self.lane.build(1, commit="one", cases={"a": passes(5)})
         self.lane.build(2, commit="two", cases={"a": passes(5)})
@@ -254,7 +259,7 @@ class FetchTest(unittest.TestCase):
         self.out = pathlib.Path(self._tmp.name)
 
     def fetch(self, **kw):
-        return vcl.fetch(self.out, jobs=(JOB, OTHER_JOB), logs_root=LOGS, runner=self.bucket, log=lambda _: None, **kw)
+        return vcl.fetch(self.out, jobs=(JOB, OTHER_JOB), logs_root=LOGS, runner=self.bucket, **kw)
 
     def copied(self, job):
         return sorted(p.name for p in (self.out / job).glob("*")) if (self.out / job).exists() else []
@@ -329,6 +334,39 @@ class FetchTest(unittest.TestCase):
         self.bucket.add(JOB, 13, "0.47.0", {"a": passes(3)})
         self.fetch(newest_release_only=True)
         self.assertEqual(self.copied(JOB), ["12", "13"])
+
+    def test_an_unfinished_pre_release_build_at_the_head_of_a_job_is_not_an_error(self):
+        # It can never be the target and never reaches the list, so its case files do not matter.
+        self.bucket.add(JOB, 11, "0.47.0", {"a": passes(3)})
+        self.bucket.add(JOB, 12, "0.48.0-rc.1", {"a": passes(3)}, finished=False)
+        self.fetch(newest_release_only=True)
+        self.assertEqual(vcl.validated_list(vcl.read_lane(self.out))["release"], "0.47.0")
+
+    def test_a_job_still_on_the_older_release_may_have_an_unfinished_build(self):
+        # One slice job graded 0.47.0; the other's newest build is an unfinished build of 0.46.0.
+        self.bucket.add(JOB, 13, "0.47.0", {"a": passes(3)})
+        self.bucket.add(OTHER_JOB, 21, "0.46.0", {"b": passes(3)}, finished=False)
+        self.fetch(newest_release_only=True)
+        self.assertEqual(self.copied(JOB), ["13"])
+        self.assertEqual(vcl.validated_list(vcl.read_lane(self.out))["release"], "0.47.0")
+
+    def test_an_unfinished_second_build_of_the_target_release_is_an_error(self):
+        self.bucket.add(JOB, 11, "0.47.0", {"a": passes(3)}, finished=False)
+        self.bucket.add(JOB, 12, "0.47.0", {"a": passes(3)})
+        with self.assertRaises(vcl.FetchError):
+            self.fetch(newest_release_only=True)
+
+    def test_a_lane_with_no_ga_build_copies_what_it_read_and_names_no_release(self):
+        self.bucket.add(JOB, 12, "0.48.0-rc.1", {"a": passes(3)})
+        self.fetch(newest_release_only=True)
+        self.assertEqual(vcl.validated_list(vcl.read_lane(self.out))["builds"], [])
+
+    def test_a_name_that_int_rejects_is_skipped_not_a_crash(self):
+        # str.isdigit() is true for a superscript two, and int() rejects it.
+        self.bucket.add(JOB, 11, "0.47.0", {"a": passes(3)})
+        self.bucket.add(JOB, "\u00b2", "0.47.0", {"a": passes(3)})
+        self.fetch()
+        self.assertEqual(self.copied(JOB), ["11"])
 
     def test_an_unfinished_build_is_an_error_in_a_full_fetch_too(self):
         self.bucket.add(JOB, 11, "0.47.0", {"a": passes(3)}, finished=False)
