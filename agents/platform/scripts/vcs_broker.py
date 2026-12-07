@@ -386,9 +386,6 @@ def max_bundle_bytes() -> int:
 
 # How `VcsBroker._scratch` names a directory, and the one grammar that reads
 # it back: the kind is a word, then this process's pid, then its counter.
-# The directory `.kube-agents/intent.yaml` lives in (declared_intent_search.INTENT_FILE),
-# read first by declared_intent_record.
-DECLARED_INTENT_DIR = ".kube-agents"
 SCRATCH_NAME_FORMAT = "{kind}-{pid}-{sequence}"
 SCRATCH_NAME_RE = re.compile(r"^(?P<kind>[a-z]+)-(?P<pid>\d+)-(?P<sequence>\d+)$")
 # The bundle a clone writes or a publish reads lives inside the verb's scratch
@@ -1018,10 +1015,6 @@ class Binding:
     def stamp(self, result: dict[str, Any]) -> dict[str, Any]:
         result.update({"forge": self.forge.name, "repo": self.repo})
         return result
-
-
-def _whole_tree_note(repository: str) -> None:
-    LOGGER.info("declared-intent read repo=%s: a bound path holds nothing in the copy; reading the whole tree", repository)
 
 
 class VcsBroker:
@@ -1667,27 +1660,21 @@ class VcsBroker:
         """A run's declared-intent record (#7950), computed here from the install's GitOps repository.
 
         The broker's own read, for the report store's declared route
-        (credential_proxy), in the order the harness's own copy takes
-        (audit_report._clone_for_search): `.kube-agents/` first, through
-        `snapshot`, then only the paths its `intent.yaml` bounds the search to,
-        so a repository that vendors charts or renders manifests is not
-        refused for files the search never opens. Each read is a bare clone
-        one revision deep, never checked out, held to the clone and tar
-        ceilings `snapshot` holds every caller to; the HTTP layer runs this
-        inside the caller's request slot. The bounded read is taken only when
-        `snapshot`'s own admission test (`_snapshot_paths`) accepts its paths.
-        With no bound, a bound it refuses, or a bound path that names nothing
-        at this commit or holds nothing in the copy (a link), the whole tree
-        is read instead. The bound resolved here is passed to the search, so
-        the intent file is read once. A stream with no declared-intent step
-        reads nothing, and an unmanaged repository is refused before any
-        clone. Both reads must be of one commit: a repository
-        that moved between them raises. Only a managed repository is read.
+        (credential_proxy): one revision of the whole of `repository`,
+        through `snapshot`, so the clone is bare, one revision deep, never
+        checked out, and held to the clone and tar ceilings `snapshot` holds
+        every caller to; the HTTP layer runs this inside the caller's request
+        slot. One read, so the intent file the search applies and the notes it
+        walks are always of the one commit the record names. A repository
+        whose tree is over the tar ceiling is refused (413), and its run has no
+        record. A stream with no declared-intent step reads nothing, and an
+        unmanaged repository is refused before any clone.
 
-        The tars are written into one scratch directory of this broker's
+        The tar is written into a scratch directory of this broker's
         (`declared_intent_search.extract_archive`) and searched by the code
-        `start` runs on a checkout. Raises on any failure, and nothing is
-        recorded: a run with no record has its declarable postures withheld.
+        `start` runs on a checkout, which reads the bound from that copy.
+        Raises on any failure, and nothing is recorded: a run with no record
+        has its declarable postures withheld.
         """
         import declared_intent_search
 
@@ -1698,77 +1685,28 @@ class VcsBroker:
         # The role before any read: a repository the install does not manage
         # is refused here, not after a clone of it.
         self._require_managed(repository)
+        answer = self.snapshot({"repository": repository})
+        # Asked again of the answer: the role `snapshot` chose its credential by.
+        if answer.get("role") != ROLE_MANAGED:
+            raise WorkspaceError(
+                f"{repository} is not a repository this install manages; its declared intent is not read",
+                status=403,
+                code="DECLARED_INTENT_NOT_MANAGED",
+            )
         root = self._scratch("declared")
         try:
-            # Each read is extracted into a directory of its own, so no
-            # archive is ever written over another one.
-            intent_tree = root / "intent"
-            intent_tree.mkdir()
-            intent = self._declared_snapshot(repository, [DECLARED_INTENT_DIR])
-            revision = str(intent.get("revision") or "") if intent is not None else ""
-            prefixes: list[str] = []
-            if intent is not None:
-                declared_intent_search.extract_archive(base64.b64decode(intent["archiveBase64"], validate=True), intent_tree)
-                prefixes = declared_intent_search.read_intent_paths(intent_tree, repository)
-            # The bound the search applies: the one read here, or none once the
-            # copy showed a prefix naming nothing, as the harness's copy step
-            # has it. Passed to the search, so the intent file is read once.
-            bound: list[str] | None = []
-            tree, copy = None, None
-            bounded = [DECLARED_INTENT_DIR, *prefixes]
-            if prefixes and self._snapshot_admits(bounded):
-                # The bound and the intent file in one read.
-                copy = self._declared_snapshot(repository, bounded)
-                if copy is not None:
-                    tree = root / "bounded"
-                    tree.mkdir()
-                    declared_intent_search.extract_archive(base64.b64decode(copy["archiveBase64"], validate=True), tree)
-                    # A prefix the copy holds nothing behind (one that names a
-                    # link, say) leaves the search walking a partial tree it
-                    # would credit as whole, as the harness's copy step guards
-                    # against: the whole tree is read instead.
-                    if declared_intent_search._unmatched_prefixes(tree, prefixes):
-                        _whole_tree_note(repository)
-                        tree, copy = None, None
-                    else:
-                        bound = prefixes
-            elif prefixes:
-                # A bound one snapshot will not take (too many paths, or too
-                # long): the whole tree, and the search resolves the bound
-                # from that copy itself, a path naming nothing included.
-                bound = None
-            if copy is None:
-                copy = self._declared_snapshot(repository, None)
-                if copy is None:
-                    raise WorkspaceError(f"{repository} has no tree to search", status=502, code="GIT_FAILED")
-                tree = root / "whole"
-                tree.mkdir()
-                declared_intent_search.extract_archive(base64.b64decode(copy["archiveBase64"], validate=True), tree)
-            if revision and str(copy.get("revision") or "") != revision:
-                raise WorkspaceError(
-                    f"{repository} moved between its copies; its declared intent is not read",
-                    status=409,
-                    code="DECLARED_INTENT_MOVED",
-                )
+            tree = root / "tree"
+            tree.mkdir()
+            declared_intent_search.extract_archive(base64.b64decode(answer["archiveBase64"], validate=True), tree)
             return declared_intent_search.broker_record(
                 tree,
                 repo=repository,
-                revision=str(copy.get("revision") or ""),
+                revision=str(answer.get("revision") or ""),
                 audit_id=audit_id,
                 run_id=run_id,
-                prefixes=bound,
             )
         finally:
             self._discard_scratch(root)
-
-    @staticmethod
-    def _snapshot_admits(paths: list[str]) -> bool:
-        """Whether `snapshot` takes `paths`: its own admission test (`_snapshot_paths`), so the two cannot drift."""
-        try:
-            _snapshot_paths(paths)
-        except WorkspaceError:
-            return False
-        return True
 
     def _require_managed(self, repository: str) -> None:
         """Refuse a repository this install does not manage, before anything is cloned (403)."""
@@ -1787,26 +1725,6 @@ class VcsBroker:
             raise refused from None
         if role != ROLE_MANAGED:
             raise refused
-
-    def _declared_snapshot(self, repository: str, paths: list[str] | None) -> dict[str, Any] | None:
-        """`snapshot` of `paths` (None: the whole tree) of a managed repository, or None when a path names nothing."""
-        payload: dict[str, Any] = {"repository": repository}
-        if paths:
-            payload["paths"] = paths
-        try:
-            answer = self.snapshot(payload)
-        except WorkspaceError as exc:
-            if paths and exc.fields.get("code") == "PATH_NOT_FOUND":
-                return None
-            raise
-        # Asked again of the answer: the role `snapshot` chose its credential by.
-        if answer.get("role") != ROLE_MANAGED:
-            raise WorkspaceError(
-                f"{repository} is not a repository this install manages; its declared intent is not read",
-                status=403,
-                code="DECLARED_INTENT_NOT_MANAGED",
-            )
-        return answer
 
     def _snapshot_too_large(
         self,

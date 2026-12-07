@@ -5518,22 +5518,6 @@ class DeclaredIntentRecordTest(unittest.TestCase):
         broker.snapshot = recording
         return seen
 
-    def test_a_bound_repository_reads_its_bound_alone_under_a_tree_over_the_tar_ceiling(self):
-        # A repository that vendors far more than the search opens: the tar
-        # ceiling refuses the whole tree, and the bound keeps the read small.
-        (self.seed / "vendor").mkdir()
-        self.commit_in(self.seed, "vendor/big.yaml", "x" * 40000, "vendored")
-        tip = self.bound()
-        broker = self.managed_broker()
-        broker.max_snapshot_bytes = 20000
-        seen = self.snapshot_paths(broker)
-        record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
-        self.assertEqual([[".kube-agents"], [".kube-agents", "knowledge"]], seen)
-        self.assertEqual([f"{self.REPOSITORY}@{tip}"], record["searched"])
-        self.assertEqual(["knowledge"], record["paths"])
-        self.assertEqual(1, len(record["declarations"]))
-        self.assertEqual([], list(self.scratch.iterdir()))
-
     def test_no_bound_or_a_bound_naming_nothing_reads_the_whole_tree(self):
         for intent in (None, "paths:\n  - nothing-here/\n"):
             with self.subTest(intent=intent):
@@ -5545,6 +5529,39 @@ class DeclaredIntentRecordTest(unittest.TestCase):
                 self.assertEqual(None, seen[-1])
                 self.assertEqual(1, len(record["searched"]))
                 self.assertEqual(1, len(record["declarations"]))
+
+    def test_one_read_of_the_whole_tree_and_the_copys_own_bound(self):
+        # One snapshot, no paths: the bound the search applies is the copy's
+        # own intent file, so it is always of the commit the record names.
+        (self.seed / "elsewhere").mkdir()
+        self.commit_in(
+            self.seed, "elsewhere/outside.md",
+            "---\ntype: decision\ndeclares:\n  - check: netpol-missing\n"
+            "    namespace: payments\n    object: Deployment/outside\n---\nWhy.\n",
+            "outside the bound",
+        )
+        tip = self.bound()
+        broker = self.managed_broker()
+        seen = self.snapshot_paths(broker)
+        record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual([None], seen)
+        self.assertEqual([f"{self.REPOSITORY}@{tip}"], record["searched"])
+        self.assertEqual(["knowledge"], record["paths"])
+        self.assertEqual(["knowledge/checkout.md"], [d["path"] for d in record["declarations"]])
+
+    def test_a_tree_over_the_tar_ceiling_records_nothing(self):
+        # The known limit of reading the whole tree: a repository whose tree is
+        # over the snapshot's tar ceiling is refused, and its run has no record
+        # (its declarable postures are withheld), whatever its bound.
+        (self.seed / "vendor").mkdir()
+        self.commit_in(self.seed, "vendor/big.yaml", "x" * 40000, "vendored")
+        self.bound()
+        broker = self.managed_broker()
+        broker.max_snapshot_bytes = 20000
+        with self.assertRaises(WorkspaceError) as caught:
+            broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual(413, caught.exception.status)
+        self.assertEqual([], list(self.scratch.iterdir()))
 
     def test_a_bound_naming_a_link_reads_the_whole_tree(self):
         # The bounded copy holds the link and nothing behind it: the whole
@@ -5564,7 +5581,7 @@ class DeclaredIntentRecordTest(unittest.TestCase):
         broker = self.managed_broker()
         seen = self.snapshot_paths(broker)
         record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
-        self.assertEqual([[".kube-agents"], [".kube-agents", "linked"], None], seen)
+        self.assertEqual([None], seen)
         self.assertEqual([], record["paths"])
         self.assertEqual(
             {"knowledge/checkout.md", "elsewhere/outside.md"}, {d["path"] for d in record["declarations"]}
@@ -5583,19 +5600,6 @@ class DeclaredIntentRecordTest(unittest.TestCase):
         self.assertEqual([".kube-agents/notes"], record["paths"])
         self.assertEqual([".kube-agents/notes/pin.md"], [d["path"] for d in record["declarations"]])
         self.assertEqual([], list(self.scratch.iterdir()))
-
-    def test_a_bound_snapshot_will_not_take_reads_the_whole_tree_under_it(self):
-        # One path past snapshot's per-path byte limit: its own admission test
-        # refuses the bounded read, and the whole tree is searched under the
-        # bound, not refused.
-        long_path = "/".join(["knowledge"] + ["d" * 200] * 21)
-        self.bound(f"paths:\n  - knowledge/\n  - {long_path}/\n")
-        broker = self.managed_broker()
-        seen = self.snapshot_paths(broker)
-        record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
-        self.assertEqual([[".kube-agents"], None], seen)
-        self.assertEqual(1, len(record["searched"]))
-        self.assertEqual(["knowledge/checkout.md"], [d["path"] for d in record["declarations"]])
 
     def test_a_stream_with_no_declarable_checks_reads_nothing(self):
         broker = self.managed_broker()
@@ -5632,24 +5636,6 @@ class DeclaredIntentRecordTest(unittest.TestCase):
             record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
         self.assertEqual(1, reads.call_count)
         self.assertEqual(["knowledge"], record["paths"])
-
-    def test_a_repository_that_moves_between_its_reads_is_not_searched(self):
-        self.bound()
-        broker = self.managed_broker()
-        original = broker.snapshot
-
-        def moving(payload):
-            answer = original(payload)
-            if payload.get("paths") == [".kube-agents"]:
-                self.commit_in(self.seed, "knowledge/later.md", "later\n", "moved")
-                git(self.seed, "push", "--quiet", "origin", "main")
-            return answer
-
-        broker.snapshot = moving
-        with self.assertRaises(WorkspaceError) as caught:
-            broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
-        self.assertEqual((409, "DECLARED_INTENT_MOVED"), (caught.exception.status, caught.exception.fields.get("code")))
-        self.assertEqual([], list(self.scratch.iterdir()))
 
     def test_a_repository_the_install_does_not_manage_is_not_read(self):
         for role in ("context", "unregistered"):

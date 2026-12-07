@@ -1488,9 +1488,7 @@ def unsearched_record(*, repo: str, run_id: str) -> dict:
     }
 
 
-def broker_record(
-    tree: Path, *, repo: str, revision: str, audit_id: str, run_id: str, prefixes: list[str] | None = None
-) -> dict:
+def broker_record(tree: Path, *, repo: str, revision: str, audit_id: str, run_id: str) -> dict:
     """The declared-intent record for `run_id`, from the copy of `repo` at `revision` in `tree`.
 
     The same search `start` runs on a checkout (`search_tree`), on the same
@@ -1507,7 +1505,7 @@ def broker_record(
     if not _REVISION_RE.fullmatch(revision or ""):
         log(f"WARNING: {repo}: no commit id for the copy; not searched.")
         return record
-    found, prefixes, unread = search_tree(tree, repo=repo, declarable=declarable, prefixes=prefixes)
+    found, prefixes, unread = search_tree(tree, repo=repo, declarable=declarable)
     if unread:
         log(
             f"WARNING: {repo}: {len(unread)} path(s) under the searched paths could not be read "
