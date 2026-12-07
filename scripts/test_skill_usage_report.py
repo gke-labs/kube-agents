@@ -260,6 +260,7 @@ class SkillUsageReportTest(unittest.TestCase):
         self.assertGreater(summary["catalogue"]["platform"], 0)
         self.assertGreater(summary["catalogue"]["cluster"], 0)
         self.assertEqual([r["skill"] for r in summary["loaded"]], ["fleet-audit"])
+        self.assertIn("a2a-topics", summary["never_loaded"]["platform"])
         out = io.StringIO()
         with redirect_stdout(out):
             sur.main([str(self.root)])

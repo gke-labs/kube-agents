@@ -9,7 +9,8 @@ with the ``agent`` that made them (``platform``, or ``cluster-<name>`` for a
 Cluster Agent). This script counts the ``skill_view`` calls, per skill, against
 the catalogue of the shipped skill trees (``agents/platform/skills``,
 ``agents/cluster/skills`` and ``agents/tse/skills``, read by
-``check_prompt_assets.skill_directories``), so a skill that no run loaded shows
+``check_prompt_assets.skill_directories``, plus ``a2a/persona/platform/skills``,
+which the image overlays onto the platform profile), so a skill that no run loaded shows
 as never loaded. A call made through Hermes' ``tool_call`` wrapper counts as the
 ``skill_view`` it wraps.
 
@@ -93,6 +94,9 @@ SHIPPED_TREES = (PLATFORM_TREE, CLUSTER_TREE, TSE_TREE)
 CLUSTER_AGENT_PREFIX = "cluster-"
 # The tree printed for a call no worker tag places: the delegating turn's own.
 UNTAGGED_TREE = "router"
+# The bus persona's skills, which the image overlays onto the platform profile
+# (``/opt/a2a-template/skills`` in ``deploy/docker/Dockerfile``).
+A2A_PLATFORM_SKILLS = check_prompt_assets.REPO / "a2a" / "persona" / PLATFORM_TREE / "skills"
 
 # A results file: a local run's, or a lane's per-repetition copy.
 RESULTS_FILE = "results.json"
@@ -332,7 +336,10 @@ def render(summary: dict) -> str:
 
 
 def catalogue_of(skills: dict[str, dict[str, Path]]) -> dict[str, set[str]]:
-    return {tree: set(skills.get(tree, {})) for tree in SHIPPED_TREES}
+    catalogue = {tree: set(skills.get(tree, {})) for tree in SHIPPED_TREES}
+    if A2A_PLATFORM_SKILLS.is_dir():
+        catalogue[PLATFORM_TREE] |= {child.name for child in A2A_PLATFORM_SKILLS.iterdir() if child.is_dir()}
+    return catalogue
 
 
 def main(argv: list[str] | None = None) -> int:
