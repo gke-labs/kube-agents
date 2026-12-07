@@ -396,12 +396,13 @@ func (g *Gateway) sessionTurnEndHeartbeatLoop(ctx context.Context) {
 	}
 }
 
-// sessionPodUIDTransient reports whether a failed UID read may pass: a pod
-// still Pending or not yet given a UID (errSessionPodNotYet), or an API call
-// that timed out, was throttled or failed on the server. A pod that is gone,
-// being deleted, finished or not a session pod is final.
+// sessionPodUIDTransient reports whether a failed UID read may pass. Only a
+// pod that will never run is final: one the API says is gone or forbidden,
+// or one sessionPodUID judged not a live session pod (errSessionPodGone).
+// Everything else may pass and is asked again: a pod not running yet, and
+// any failed call (a timeout, a throttle, a server error, a refused or reset
+// connection while the API server restarts).
 func sessionPodUIDTransient(err error) bool {
-	return errors.Is(err, errSessionPodNotYet) || errors.Is(err, context.DeadlineExceeded) ||
-		apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsTooManyRequests(err) ||
-		apierrors.IsServiceUnavailable(err) || apierrors.IsInternalError(err)
+	return err != nil && !errors.Is(err, errSessionPodGone) &&
+		!apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) && !apierrors.IsGone(err)
 }

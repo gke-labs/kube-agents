@@ -3,14 +3,19 @@ package gateway
 import (
 	"context"
 	"errors"
+	"net"
+	"net/url"
 	"os"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/nats-io/nats.go"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -216,7 +221,7 @@ func TestSessionCredentialAsk_RefusesEveryOtherCase(t *testing.T) {
 		key, pod := "discord:g1/t-ask-gone", "chat-otter-0129"
 		taskID, _ := c.coldTurn(t, key, pod)
 		c.spawn.mu.Lock()
-		c.spawn.uidErr = errors.New("pod " + pod + " is being deleted")
+		c.spawn.uidErr = apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, pod)
 		c.spawn.mu.Unlock()
 		defer func() { c.spawn.mu.Lock(); c.spawn.uidErr = nil; c.spawn.mu.Unlock() }()
 		if ans := c.ask(t, pod, taskID); ans.Token != "" || ans.Refused == "" || ans.Retry {
@@ -611,4 +616,48 @@ func TestSessionCredentialAsk_TheLockedPodCheckRefusesAnotherPodAlone(t *testing
 	if ref := c.taskRef(t, key, taskID); ref.SessionCredential != nil || !ref.SessionCredentialDue {
 		t.Fatal("a refused ask changed the entry")
 	}
+}
+
+// A failed pod read is asked again unless the pod will never run: the API
+// says it is gone or forbidden, or it is not a live session pod. A refused
+// or reset connection while the API server restarts, a throttle or a server
+// error may pass.
+func TestSessionPodUIDTransient_OnlyAPodThatWillNeverRunIsFinal(t *testing.T) {
+	pods := schema.GroupResource{Resource: "pods"}
+	refused := &url.Error{Op: "Get", URL: "https://10.0.0.1/api/v1/pods/x", Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}}
+	for name, tc := range map[string]struct {
+		err       error
+		transient bool
+	}{
+		"not running yet":    {errSessionPodNotYet, true},
+		"connection refused": {refused, true},
+		"deadline":           {context.DeadlineExceeded, true},
+		"throttled":          {apierrors.NewTooManyRequests("slow down", 1), true},
+		"unavailable":        {apierrors.NewServiceUnavailable("restarting"), true},
+		"server error":       {apierrors.NewInternalError(errors.New("etcd")), true},
+		"server timeout":     {apierrors.NewTimeoutError("busy", 1), true},
+		"not found":          {apierrors.NewNotFound(pods, "x"), false},
+		"forbidden":          {apierrors.NewForbidden(pods, "x", errors.New("rbac")), false},
+		"not a session pod":  {sessionPodUIDErr(t, func(p *corev1.Pod) { p.Labels = nil }), false},
+		"finished":           {sessionPodUIDErr(t, func(p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded }), false},
+		"being deleted":      {sessionPodUIDErr(t, func(p *corev1.Pod) { now := metav1.Now(); p.DeletionTimestamp = &now }), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := sessionPodUIDTransient(tc.err); got != tc.transient {
+				t.Fatalf("sessionPodUIDTransient(%v) = %v, want %v", tc.err, got, tc.transient)
+			}
+		})
+	}
+}
+
+func sessionPodUIDErr(t *testing.T, change func(*corev1.Pod)) error {
+	t.Helper()
+	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "chat-otter-0156", UID: "u1", Labels: map[string]string{labelRole: sessionRole}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+	change(p)
+	_, err := sessionPodUID(p)
+	if err == nil {
+		t.Fatal("the pod was judged live")
+	}
+	return err
 }

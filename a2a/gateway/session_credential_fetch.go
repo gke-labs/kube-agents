@@ -176,6 +176,11 @@ func refusedAskForNow(reason string) lib.SessionTurnCredentialAnswer {
 // hold: a pod learns nothing about another conversation from which it was.
 const askNotThisPods = "the turn is not this pod's"
 
+// askReadFailed is the one refusal for a task index or conversation read that
+// failed: the worker asks again, and which read failed says nothing about
+// whether another conversation holds the task.
+const askReadFailed = "the turn could not be read"
+
 // handleSessionCredentialAsk answers pod's ask: the credential of the turn it
 // names, minted against pod, or a refusal, which the worker treats as no
 // credential. It mints only when every one of these holds:
@@ -206,7 +211,7 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 	if err != nil {
 		// A task index that can't be read says nothing about whose the
 		// task is, so the worker asks again.
-		return refusedAskForNow("the task's conversation could not be looked up")
+		return refusedAskForNow(askReadFailed)
 	}
 	if key == "" {
 		return refusedAsk(askNotThisPods)
@@ -229,7 +234,7 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 		return e
 	}); err != nil || rec == nil {
 		g.log.Warn("session credential ask refused: the conversation could not be read", "taskId", ask.Task, "err", err)
-		return refusedAskForNow("the conversation could not be read")
+		return refusedAskForNow(askReadFailed)
 	}
 	if sessionTurnCredentialPod(rec, pod) != pod {
 		g.log.Warn("session credential ask refused: the pod does not run the task's conversation", "taskId", ask.Task, "pod", pod)

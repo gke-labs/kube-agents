@@ -282,3 +282,43 @@ func TestTheBusFetcherAsksAgainAfterARetryableRefusalOnly(t *testing.T) {
 		t.Fatalf("fetch = %q, %v after %d asks; want asks until the window ends, then the refusal", token, err, never.Load())
 	}
 }
+
+// A token that follows a retryable refusal within the same attempt is taken
+// at once, on the one ask: the fetcher keeps reading while it waits.
+func TestTheBusFetcherTakesATokenBehindARetryableRefusal(t *testing.T) {
+	url := startServer(t)
+	nc, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	gw, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	var asks atomic.Int32
+	if _, err := gw.Subscribe(lib.SessionTurnCredentialAskSubject("chat-otter-0007"), func(m *nats.Msg) {
+		asks.Add(1)
+		notYet, _ := lib.MarshalSessionTurnCredentialAnswer(lib.SessionTurnCredentialAnswer{Refused: "not running yet", Retry: true})
+		token, _ := lib.MarshalSessionTurnCredentialAnswer(lib.SessionTurnCredentialAnswer{Token: turnTokenA})
+		_ = gw.Publish(m.Reply, notYet)
+		_ = gw.Publish(m.Reply, token)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = gw.Flush()
+	start := time.Now()
+	token, err := natsTurnCredentialFetcher{nc: nc, pod: "chat-otter-0007", window: 5 * time.Second, attempt: 2 * time.Second}.Fetch(context.Background(), "t-b")
+	if err != nil || token != turnTokenA {
+		t.Fatalf("fetch = %q, %v; want the token", token, err)
+	}
+	took := time.Since(start)
+	// A second ask, had there been one, is in flight: let it land.
+	_ = nc.Flush()
+	_ = gw.Flush()
+	time.Sleep(300 * time.Millisecond)
+	if asks.Load() != 1 || took > time.Second {
+		t.Fatalf("%d asks in %v; want the token from the first ask, without waiting out the attempt", asks.Load(), took)
+	}
+}
