@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -44,8 +43,11 @@ import (
 func TestRunExitsNonZeroWhenTheBusConnectionEndsForGood(t *testing.T) {
 	const goodToken = "the-token-the-verifier-holds"
 
+	// A reserved port (reservePort), so nothing else can take it while the
+	// server is down between the shutdown and the restart below.
+	port := reservePort(t)
 	opts := &natsserver.Options{
-		Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true,
+		Host: "127.0.0.1", Port: port, NoLog: true, NoSigs: true,
 		JetStream: true, StoreDir: t.TempDir(),
 		Authorization: goodToken,
 	}
@@ -86,7 +88,6 @@ func TestRunExitsNonZeroWhenTheBusConnectionEndsForGood(t *testing.T) {
 	// its reconnect presents the old token and is refused, twice, which is
 	// what aborts nats.go's reconnect loop and fires ClosedHandler for good.
 	// The new server needs no JetStream: the client never gets past CONNECT.
-	port := srv.Addr().(*net.TCPAddr).Port
 	srv.Shutdown()
 	startVerifierTestServer(t, &natsserver.Options{
 		Host: "127.0.0.1", Port: port, NoLog: true, NoSigs: true,
@@ -117,18 +118,18 @@ func waitFor(t *testing.T, limit time.Duration, done func() bool) {
 }
 
 // startVerifierTestServer starts an embedded server and stops it when t ends.
-// A fixed port can still be held for a moment by the server just shut down on
-// it, so the start is retried until the listener binds.
+// The start is retried until the listener binds, in case something else
+// briefly holds the port.
 func startVerifierTestServer(t *testing.T, opts *natsserver.Options) *natsserver.Server {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for {
 		srv, err := natsserver.NewServer(opts)
 		if err != nil {
 			t.Fatalf("nats server: %v", err)
 		}
 		go srv.Start()
-		if srv.ReadyForConnections(2 * time.Second) {
+		if srv.ReadyForConnections(5 * time.Second) {
 			t.Cleanup(srv.Shutdown)
 			return srv
 		}
