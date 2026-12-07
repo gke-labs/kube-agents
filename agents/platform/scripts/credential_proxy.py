@@ -975,6 +975,10 @@ MCP_RELAY_USER_PROJECT = "X-Goog-User-Project"
 # shares the Cloud API relay's credential, timeouts and cap. The query keys the
 # Go API clients add to every call, and nothing else, are forwarded.
 WATCHER_GCP_QUERY_KEYS = frozenset({"alt", "prettyPrint"})
+# A raw `;` in a query is refused on the routes that hold a query to a list of
+# keys (both watcher halves and the platform Pub/Sub relay): `&` is the only
+# separator of a query there. A percent-encoded `;` is a part of a value.
+KEY_LISTED_QUERY_REFUSED_SEPARATOR = ";"
 # The Kubernetes half. The broker finds each cluster's control plane with the
 # GKE API and remembers it this long, so a watch reconnect does not cost a
 # describe call. A connect or TLS failure forgets it, so an address or CA that
@@ -4024,6 +4028,40 @@ REPORT_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("PUT", re.compile(f"{_REPORT_STREAM}/latest")),
     ("DELETE", re.compile(f"{_REPORT_STREAM}/latest")),
 )
+
+
+# The version-control read verbs a repository-read credential (#8290,
+# task_credential's ``repo_read_only``) reaches, and nothing else: identity,
+# clone, issue list and view, proposal list and view, and branch view. Read
+# verbs only: no write verb, and no read verb beyond these (proposal-commits
+# among them), is here, and the credential carries no permit, so
+# profile_vcs_refusal would refuse a write anyway. The client sends the
+# credential on these routes alone (credential_proxy_client.REPO_READ_VCS_VERBS,
+# held equal by a test).
+REPO_READ_VCS_VERBS = frozenset({
+    "identity",
+    "clone",
+    "issue-list",
+    "issue-view",
+    "proposal-list",
+    "proposal-view",
+    "branch-view",
+})
+
+# Every (method, path) a repository-read credential reaches, and nothing else:
+# a default-deny allowlist, as REPORT_CREDENTIAL_ROUTES is for a report
+# credential. It names no target, so it is refused on every route not listed
+# here, by ``repo_read_credential_permits``, before any route runs. Matched
+# whole against the raw request path, in the hyphenated spelling the client
+# sends: no query string, no trailing slash, no underscore spelling.
+REPO_READ_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    ("POST", re.compile(re.escape(VCS_ROUTE_PREFIX + verb))) for verb in sorted(REPO_READ_VCS_VERBS)
+)
+
+
+def repo_read_credential_permits(method: str, path: str) -> bool:
+    """Whether a repository-read credential may make this request (REPO_READ_CREDENTIAL_ROUTES)."""
+    return any(method == allowed and pattern.fullmatch(path) for allowed, pattern in REPO_READ_CREDENTIAL_ROUTES)
 
 
 def _report_store_key_is_plain(key: str) -> bool:
@@ -7839,6 +7877,8 @@ TASK_CREDENTIAL_MAX_LIFETIME_ENV = "A2A_TASK_CREDENTIAL_MAX_LIFETIME"
 RULE_TASK_CREDENTIAL = "caller.task-credential"
 # A report credential on a route outside REPORT_CREDENTIAL_ROUTES.
 RULE_REPORT_CREDENTIAL_ROUTE = "caller.report-credential-route"
+# A repository-read credential on a route outside REPO_READ_CREDENTIAL_ROUTES.
+RULE_REPO_READ_CREDENTIAL_ROUTE = "caller.repo-read-credential-route"
 
 
 class TaskCredentialRefused(Exception):
@@ -7900,7 +7940,10 @@ class ProfileTaskGate:
         fails: one that doesn't verify, is bound to another pod, UID, profile
         or tier, or names a target that isn't a GKE cluster. A report
         credential (no target, ``report_only``) is admitted with no
-        ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES.
+        ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES. A
+        repository-read credential (no target, ``repo_read_only``, #8290) is
+        admitted the same way, and the handler holds it to
+        REPO_READ_CREDENTIAL_ROUTES.
 
         A claims-only credential (no target, ``claims_only``, #5624) is bound
         like any other, so one minted for another pod, UID, profile or tier is
@@ -7937,6 +7980,8 @@ class ProfileTaskGate:
         if claims.claims_only:
             return principal
         if claims.report_only:
+            return replace(principal, caller=f"task {claims.task} jti {claims.jti}", task=claims, task_target=None)
+        if getattr(claims, "repo_read_only", False):
             return replace(principal, caller=f"task {claims.task} jti {claims.jti}", task=claims, task_target=None)
         if claims.target is None:
             # The verifier admits no other targetless shape; refused here too
@@ -18718,8 +18763,9 @@ def mcp_relay_decision(
     if principal is None or principal.role != CALLER_ROLE_PROFILE:
         return mcp_policy.evaluate(server_name, message), None
     offered = mcp_policy.PROFILE_SERVER_TOOLS.get(server_name, frozenset())
-    # A report credential confines nothing, so it is no task here (#5619).
-    if principal.task is None or getattr(principal.task, "report_only", False):
+    # A report credential confines nothing, so it is no task here (#5619), and
+    # nor is a repository-read one (#8290).
+    if principal.task is None or getattr(principal.task, "report_only", False) or getattr(principal.task, "repo_read_only", False):
         return (
             command_policy.Decision(
                 allowed=False,
@@ -18984,6 +19030,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         The token is never logged; a bound one is, by jti, in ``caller``. A
         report credential is admitted and then held to REPORT_CREDENTIAL_ROUTES:
         anything else is answered 403 with ``caller.report-credential-route``.
+        A repository-read credential likewise to REPO_READ_CREDENTIAL_ROUTES,
+        with ``caller.repo-read-credential-route``.
         """
         values = self.headers.get_all(TASK_CREDENTIAL_HEADER) or []
         try:
@@ -19031,6 +19079,25 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     "code": "SECURITY_POLICY_BLOCKED",
                     "rule": RULE_REPORT_CREDENTIAL_ROUTE,
                     "message": "A report credential names no cluster and reaches only the audit-report routes.",
+                },
+            )
+            return False
+        if task is not None and getattr(task, "repo_read_only", False) and not repo_read_credential_permits(self.command, self.path):
+            # Default deny (REPO_READ_CREDENTIAL_ROUTES): a repository-read
+            # credential reaches the version-control read verbs and nothing else.
+            LOGGER.warning(
+                "refused a repository-read credential outside the version-control read routes method=%s path=%s principal=%s",
+                _sanitize_for_logging(self.command),
+                _sanitize_for_logging(self.path),
+                _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_REPO_READ_CREDENTIAL_ROUTE,
+                    "message": "A repository-read credential names no cluster and reaches only the version-control read routes.",
                 },
             )
             return False
@@ -21247,6 +21314,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
         if problem is None and not set(query) <= WATCHER_GCP_QUERY_KEYS:
             problem = (API_RELAY_BAD_QUERY, f"the {family} forwards no query keys but alt and prettyPrint")
+        if problem is None and KEY_LISTED_QUERY_REFUSED_SEPARATOR in parts.query:
+            problem = (API_RELAY_BAD_QUERY, f"the {family} forwards no query with a raw `;`; percent-encode it")
         if problem is not None:
             code, reason = problem
             LOGGER.warning("%s rejected request_id=%s code=%s", label, request_id, code)
@@ -21420,9 +21489,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         parts = urllib.parse.urlsplit(self.path)
         rest = parts.path[len(watcher_policy.WATCHER_K8S_PREFIX) :]
         self._log_watcher_request("watcher k8s", request_id, rest)
-        if len(parts.query) > API_RELAY_MAX_QUERY_BYTES or not API_RELAY_QUERY_SHAPE.match(parts.query):
+        if (
+            len(parts.query) > API_RELAY_MAX_QUERY_BYTES
+            or not API_RELAY_QUERY_SHAPE.match(parts.query)
+            or KEY_LISTED_QUERY_REFUSED_SEPARATOR in parts.query
+        ):
             # The same bound the Cloud API relay puts on a query it forwards:
             # bytes http.client will put on a request line, and not too many.
+            # And no raw `;`: `&` is the only separator of a query here.
             LOGGER.warning("watcher k8s rejected request_id=%s code=%s", request_id, API_RELAY_BAD_QUERY)
             self._json(
                 HTTPStatus.BAD_REQUEST,

@@ -808,9 +808,14 @@ type Config struct {
 	SessionClusterView     bool
 	CredentialProxyURL     string
 	CredentialProxyExecURL string
-	KubeProxyURL           string
-	KubeProxyCAConfigMap   string
-	KubeProxyHostContext   string
+	// ReportStoreURL and ReportStoreTokenFile are the credential broker and
+	// the projected a2a-reports token the relay reads a scheduled audit's
+	// report with (report_store.go); either empty reads none.
+	ReportStoreURL       string
+	ReportStoreTokenFile string
+	KubeProxyURL         string
+	KubeProxyCAConfigMap string
+	KubeProxyHostContext string
 	// KubeProxyMode is the policy mode the operator gives kube-proxy
 	// (A2A_KUBE_PROXY_MODE). Session pods get it as KUBE_PROXY_MODE, and
 	// their kubectl wrapper records a failed write attempt only under a
@@ -875,9 +880,10 @@ type Config struct {
 	// verified human's turn starts (runClaimsFor): the requester on every one
 	// of them, and interactive on the turn's own root alone, the same values
 	// on the grant and on the submission's authority block. Off, the
-	// default, neither carries any, as before the claims. Nothing renders it
-	// yet: it is flipped only once every dispatcher and verifier an install
-	// can roll back to reads the claims, so an older reader never meets them.
+	// default, neither carries any, as before the claims. The operator renders
+	// it only for spec.harness.tuning.runClaims, and only while the gateway and
+	// broker images are its own release or are vouched for (the RunClaims
+	// condition).
 	// Should one meet them anyway, the task runs without them: a dispatcher
 	// that forwards none is allowed unchecked by the verifier's downgrade
 	// (capability.PermitsProfile), so it mints none, and is not refused.
@@ -1179,6 +1185,8 @@ func FromEnv() (*Config, error) {
 		SessionClusterView:     os.Getenv("A2A_SESSION_CLUSTER_VIEW") == "true",
 		CredentialProxyURL:     os.Getenv("A2A_CREDENTIAL_PROXY_URL"),
 		CredentialProxyExecURL: os.Getenv("A2A_CREDENTIAL_PROXY_EXEC_URL"),
+		ReportStoreURL:         os.Getenv("A2A_REPORT_STORE_URL"),
+		ReportStoreTokenFile:   os.Getenv("A2A_REPORT_STORE_TOKEN_FILE"),
 		KubeProxyURL:           os.Getenv("A2A_KUBE_PROXY_URL"),
 		KubeProxyCAConfigMap:   os.Getenv("A2A_KUBE_PROXY_CA_CONFIGMAP"),
 		KubeProxyHostContext:   os.Getenv("A2A_KUBE_PROXY_HOST_CONTEXT"),

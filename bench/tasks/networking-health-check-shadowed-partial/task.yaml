@@ -1,7 +1,5 @@
 # NIGHTLY-TIER: a full audit, the same cost band as the other fleet-audit
-# cases. Parked in FIXTURE_NOT_READY (scripts/validate_bench_cases.py) until
-# the fleet reconcile plants its fixture on every pool project; a follow-up
-# then registers it in hack/eval/nightly-cases.txt.
+# cases, registered in hack/eval/nightly-cases.txt.
 #
 # The check this case grades is `firewall-health-check-shadowed`, networking
 # SOP §2.8, on two DENY shapes the rule-against-rule test missed: a DENY whose
@@ -22,9 +20,10 @@
 # case grades. Project-level objects: the project-scoped
 # health-check-shadowed-partial role in bench/tf/fleet/fixtures.json.
 #
-# Eval-driven development (.agents/rules/eval_driven_development.md): red on
-# main, where the DENY must cover every probe range and a superset of the
-# allow's targets, so neither DENY is filed.
+# Eval-driven development (.agents/rules/eval_driven_development.md): the
+# case was red before #7672, when the DENY had to cover every probe range and
+# a superset of the allow's targets, so neither DENY was filed; a red now is a
+# regression.
 #
 # Isolation class: read-only on the project; writes the ledger issue to the
 # eval GitOps repo, as every fleet-audit stream does.
@@ -56,7 +55,7 @@ fixtures:
 verification_spec:
   # Each DENY by its finding id (scope: finding_ids): only a filed finding
   # carries `firewallrule-hc-narrow-deny-` or `firewallrule-hc-partial-deny-`
-  # there, and on main neither DENY is filed.
+  # there, so a DENY the audit did not file fails its check.
   - name: the-narrower-target-deny-was-filed
     role: objective
     # assert, not converge: the ledger is written once, at `finish`.
