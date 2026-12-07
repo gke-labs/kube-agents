@@ -3781,7 +3781,10 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
             self._session_publish_derivation(),
             # Identifiers, not subject text: sessionGrants spells grants from
             # lib constants, and its comments name the subjects in prose.
-            r"SessionTurnCredentialAskWildcard|g\.Publish = append\(g\.Publish, lib\.SessionTurnCredentialReply",
+            # The whole family but the session's own two lines: its ask
+            # (SessionTurnCredentialAskSubject(pod)) and its answer namespace
+            # (SessionTurnCredentialReplyPrefix+pod), which is a subscribe.
+            r"SessionTurnCredentialAsk(Wildcard|Prefix)|SessionTurnCredentialReply(Wildcard|Subject)",
             "the callout derives a session a publish grant beyond its own ask",
         )
 
@@ -3854,6 +3857,11 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
             "case !rec.Tasks[i].SessionCredentialDue:",
             locked,
             "the gateway no longer refuses a turn that is not due a credential",
+        )
+        self.assertIn(
+            "case rec.ActiveTask == nil || rec.ActiveTask.TaskID != ask.Task || rec.ActiveTask.Detached ||",
+            locked,
+            "the gateway no longer refuses a turn that is not the conversation's active, undetached task",
         )
         put = locked.find("g.reg.Put(ctx, rec)")
         answer = locked.find("return lib.SessionTurnCredentialAnswer{Token: c.Token}")
