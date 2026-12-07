@@ -16,7 +16,7 @@ This document proposes two changes, in this order.
 
 The HTTPS endpoint stays the default. Socket mode is a public preview at Microsoft, and this design ships it labelled as a preview.
 
-Out of scope: any change to how replies are sent, the gateway's Teams adapter, and the Planning Agent's adapter. Both consumers read the same broker queue, so either one works with either delivery method. National clouds are also out of scope: socket mode's geo names are for Microsoft's public cloud, and national clouds are a separate line on the epic.
+Out of scope: any change to how replies are sent and the gateway's Teams adapter. The Planning Agent's adapter changes in one place: it gains the gateway's check for a repeated activity id (section 7). Both consumers read the same broker queue, so either one works with either delivery method. National clouds are also out of scope: socket mode's geo names are for Microsoft's public cloud, and national clouds are a separate line on the epic.
 
 ## 2. What exists today
 
