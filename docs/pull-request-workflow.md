@@ -1155,11 +1155,14 @@ leave the draw. A change that needs only `lgtm`, with everyone it routes to away
 default reviewers who are here. Where nobody here on the roster can approve a file, or nobody on it
 is here at all, the script asks the person back soonest, at random among those back the same day,
 in place of nobody; a file someone here can approve still gets that person. A request already
-made stays with its reviewer. A maintainer sets the list, and each set replaces all of it. Keep the
-value on one line: GitHub masks a secret in the log one line at a time.
+made stays with its reviewer. Time away starts at 17:00 Toronto time on the last weekday before
+`from`: someone out on a Monday is not asked on the Friday evening or over the weekend. The script
+knows no public holidays. When the weekday before the first day away is a holiday, give that
+holiday as `from`. A maintainer sets the list, and each set replaces all of it. Keep the value on
+one line: GitHub masks a secret in the log one line at a time.
 
 ```bash
-# `back` is the first day the person reviews again; `from` is optional. Dates are UTC.
+# `back` is the first day the person reviews again; `from` is optional. Dates are Toronto time.
 gh secret set REVIEWERS_AWAY --repo gke-labs/kube-agents \
   --body '[{"login":"<login>","from":"2026-12-21","back":"2027-01-05"}]'
 # Nobody away: delete it. A list that is empty or does not parse also reads as nobody away.
