@@ -1992,6 +1992,16 @@ class DiscoveryTests(unittest.TestCase):
             ],
         )
 
+    def test_carried_exclusions_apply_when_declared_scope_is_none(self) -> None:
+        # #3265: when boundary: false leaves declared_scope() returning None,
+        # carried snapshot exclusions still apply.
+        with mock.patch.object(watch, "declared_scope", return_value=None), mock.patch.object(
+            watch.fleet_scope_targets,
+            "carried_excluded_clusters",
+            return_value=(("p-scoped", "us-central1", "c-excluded"),),
+        ):
+            self.assertEqual(watch.excluded_clusters(), {"p-scoped/us-central1/c-excluded"})
+
     def test_declared_scope_drops_excluded_clusters_from_explicit_clusters_flag(self) -> None:
         fake_scope = mock.Mock(
             projects=("p1",),

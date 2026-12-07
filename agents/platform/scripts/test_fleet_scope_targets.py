@@ -446,6 +446,33 @@ class DeclaredScopeTargetsTest(unittest.TestCase):
         self._write(_snapshot(self.EXCLUDE_ROWS, present=True))
         self.assertNotIn("--scope-exclude-clusters", fst.declared_scope_targets(self.home).collector_args())
 
+    def test_carried_excluded_clusters_reads_snapshot_exclusions_when_boundary_is_false(self):
+        # #3265: when spec.scope is removed on a readable render, the reconcile
+        # writes boundary: false while keeping declared.exclude.clusters.
+        # declared_scope_targets still returns None (no project boundary), and
+        # carried_excluded_clusters surfaces the carried cluster exclusions.
+        self._write(_snapshot(self.EXCLUDE_ROWS, declared=dict(DECLARED, exclude=self.EXCLUDE_CLUSTERS), present=False, boundary=False))
+        self.assertIsNone(fst.declared_scope_targets(self.home))
+        carried = fst.carried_excluded_clusters(self.home)
+        self.assertEqual(carried, (("ops-mgmt", "us-east1-b", "kyber-test"), ("payments-prod", "us-central1", "lane-b")))
+        self.assertEqual(fst.effective_excluded_clusters(None, self.home), carried)
+        self.assertEqual(
+            fst.effective_excluded_clusters(fst.ScopeTargets(projects=("ops-mgmt",), unread=(), resolved_at=None, path="x", excluded_clusters=()), self.home),
+            (),
+        )
+        self.assertEqual(
+            fst.exclude_clusters_argv(carried),
+            ("--scope-exclude-clusters", "ops-mgmt/us-east1-b/kyber-test,payments-prod/us-central1/lane-b"),
+        )
+        self.assertEqual(fst.exclude_clusters_argv(()), ())
+        # Missing, unparseable, or non-snapshot files carry nothing.
+        (self.home / fst.SNAPSHOT_FILE).write_text("<not json>", encoding="utf-8")
+        self.assertEqual(fst.carried_excluded_clusters(self.home), ())
+        (self.home / fst.SNAPSHOT_FILE).write_text(json.dumps({"declared": {"exclude": self.EXCLUDE_CLUSTERS}}), encoding="utf-8")
+        self.assertEqual(fst.carried_excluded_clusters(self.home), ())
+        (self.home / fst.SNAPSHOT_FILE).unlink()
+        self.assertEqual(fst.carried_excluded_clusters(self.home), ())
+
     def test_management_project_id_reads_the_management_row_regardless_of_boundary(self):
         self.assertIsNone(fst.management_project_id(self.home))
         (self.home / fst.SNAPSHOT_FILE).write_text("<not json>", encoding="utf-8")

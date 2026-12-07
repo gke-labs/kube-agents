@@ -4932,7 +4932,7 @@ def recheck_reads_needed(cluster_guards: list[dict], refresh: bool) -> set[str]:
     return needed
 
 
-def recheck_operation_guards(guards: list[dict], operations: list[dict], listed: set[str], unread: set[str], seen_at: str, scope: set[str] | None = None, pools: dict[str, set[str]] | None = None) -> dict:
+def recheck_operation_guards(guards: list[dict], operations: list[dict], listed: set[str], unread: set[str], seen_at: str, scope: set[str] | None = None, pools: dict[str, set[str]] | None = None, excluded: set[str] | None = None) -> dict:
     """The operation guards against this run's listing, which every run
     makes for each project. A guard not seen this run is refreshed while
     the listing returns its operation DONE with an error and no later
@@ -4943,11 +4943,13 @@ def recheck_operation_guards(guards: list[dict], operations: list[dict], listed:
     longer names the target pool. A listing that answered without the
     operation holds it (`unlisted`): GKE retains operation records for a
     limited time, and a record that aged out is not a retry. A failed
-    listing holds it (`held`); a project not listed this run, or a cluster
-    outside a scoped run, is left alone."""
+    listing holds it (`held`); a project not listed this run, an excluded
+    cluster, or a cluster outside a scoped run, is left alone."""
     result: dict[str, list] = {"refreshed": [], "cleared": [], "held": [], "unlisted": []}
     for guard in guards:
         if guard.get("kind", GUARD_KIND_FAILURE) != GUARD_KIND_FAILURE or guard.get("entry") != ENTRY_OPERATION or guard.get("last_seen") == seen_at:
+            continue
+        if excluded and guard.get("cluster") in excluded:
             continue
         if scope is not None and guard.get("cluster") not in scope:
             continue
@@ -6796,9 +6798,15 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
     operations_unread: set[str] = set()
     from collect import AUDITABLE_STATUSES  # noqa: PLC0415 -- the siblings' statuses a cluster can be read in
 
+    # Clusters excluded by `--scope-exclude-clusters`: never reviewed, re-checked,
+    # reported as failed reads or stale warnings, and kept in the ledger when the
+    # project's listing still returns them (`declared_scope.dropped`).
+    excluded_keys = {cluster_key(p, loc, name) for p, loc, name in declared_scope.excluded_clusters}
     not_running: dict[str, str] = {}
     for project in projects:
+        declared_scope.dropped.pop(project, None)
         found, list_error = enumerate_clusters(project, run=run)
+        dropped_keys = {cluster_key(project, loc, name) for name, loc in declared_scope.dropped.get(project, ())}
         error = list_error
         if error:
             failed_reads.append(f"{project}: {error}")
@@ -6813,7 +6821,7 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
         known = [parse_ts((ledger.get("clusters") or {}).get(cluster_key(project, c["location"], c["name"]), {}).get("last_run")) for c in found]
         # The listing reaches every operation guard of the project, so a
         # failed operation older than the window is still re-checked.
-        guarded = [parse_ts(g.get(OPERATION_GUARD_START_KEY)) for g in guards.get("guards") or [] if g.get("entry") == ENTRY_OPERATION and str(g.get("cluster") or "").split(CLUSTER_KEY_SEPARATOR)[0] == project]
+        guarded = [parse_ts(g.get(OPERATION_GUARD_START_KEY)) for g in guards.get("guards") or [] if g.get("entry") == ENTRY_OPERATION and str(g.get("cluster") or "").split(CLUSTER_KEY_SEPARATOR)[0] == project and g.get("cluster") not in excluded_keys]
         earliest = min([since] + [k for k in known if k] + [g for g in guarded if g])
         ops, error = list_operations(project, earliest, run=run)
         if error:
@@ -6825,7 +6833,7 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
             op["project"] = project
         operations.extend(ops)
         if not list_error:
-            listed_projects[project] = {cluster_key(project, c["location"], c["name"]) for c in found}
+            listed_projects[project] = {cluster_key(project, c["location"], c["name"]) for c in found} | dropped_keys
     # What the listings returned, a partial one's clusters included: those
     # are reviewed, and never also held as their project's unlisted ones.
     enumerated_keys = {cluster_key(c["project"], c["location"], c["name"]) for c in clusters}
@@ -6939,8 +6947,8 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
     scoped = bool(scope_reasons)
     route = ROUTE_AFTER_UPGRADE if after_upgrade else (ROUTE_SCOPED if scoped else ROUTE_FULL)
     unlisted = {project for project in projects if project not in listed_projects}
-    unlisted_clusters = {key for key in (ledger.get("clusters") or {}) if key.split(CLUSTER_KEY_SEPARATOR)[0] in unlisted and key not in enumerated_keys}
-    unread_clusters = {key: key.split(CLUSTER_KEY_SEPARATOR)[0] for key in (ledger.get("clusters") or {}) if key.split(CLUSTER_KEY_SEPARATOR)[0] in unread_outcomes}
+    unlisted_clusters = {key for key in (ledger.get("clusters") or {}) if key.split(CLUSTER_KEY_SEPARATOR)[0] in unlisted and key not in enumerated_keys and key not in excluded_keys}
+    unread_clusters = {key: key.split(CLUSTER_KEY_SEPARATOR)[0] for key in (ledger.get("clusters") or {}) if key.split(CLUSTER_KEY_SEPARATOR)[0] in unread_outcomes and key not in excluded_keys}
     for key, project in sorted(unread_clusters.items()):
         failed_reads.append(UNREAD_PROJECT_TEXT.format(cluster=key, project=project, outcome=unread_outcomes[project]))
     # Ledger clusters of a project outside the handed or listed set on a full
@@ -6969,7 +6977,7 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
             removed = set()
             for key in sorted(ledger.get("clusters") or {}):
                 project = key.split(CLUSTER_KEY_SEPARATOR)[0]
-                if project in handed:
+                if project in handed or key in excluded_keys:
                     continue
                 if unresolved_outcome is not None:
                     line = SCOPE_UNRESOLVED_HOLD_TEXT.format(cluster=key, project=project, row=fleet_scope_args.UNRESOLVED_SCOPE_ROW, outcome=unresolved_outcome)
@@ -7088,7 +7096,7 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
     # for their project: no read, and a reviewed cluster's review does not
     # decide them, since its window may no longer reach the operation.
     cluster_pools = {cluster_key(c["project"], c["location"], c["name"]): {p.get("name", "") for p in c.get("nodePools") or []} for c in clusters}
-    operation_guards = recheck_operation_guards(new_guards["guards"], operations, set(operations_commands), operations_unread, seen_at, scope={cluster_key(c["project"], c["location"], c["name"]) for c in clusters} if scoped else None, pools=cluster_pools)
+    operation_guards = recheck_operation_guards(new_guards["guards"], operations, set(operations_commands), operations_unread, seen_at, scope={cluster_key(c["project"], c["location"], c["name"]) for c in clusters} if scoped else None, pools=cluster_pools, excluded=excluded_keys)
     cleared_operation_ids = {item["id"] for item in operation_guards["cleared"]}
     unlisted_operation_ids = {item["id"] for item in operation_guards["unlisted"]}
     new_guards["guards"] = [g for g in new_guards["guards"] if g["id"] not in cleared_operation_ids]
@@ -7197,7 +7205,7 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
         "scope_reason": "; ".join(scope_reasons),
         "fleet": sorted(new_fleet),
         "outside_fleet": sorted(outside),
-        "sections": triage(reviews, unchanged, failed_reads, new_guards["guards"], seen_at, sorted(removed), rechecks, upgrading, in_scope={cluster_key(c["project"], c["location"], c["name"]) for c in clusters} if scoped else None, scope_reason="; ".join(scope_reasons), unlisted=unlisted_clusters | set(unread_clusters) | set(held_clusters) | set(not_running) | set(deferred), operation_guards=operation_guards, listing_unread=operations_unread, families=families, gates_reread=gates_reread),
+        "sections": triage(reviews, unchanged, failed_reads, new_guards["guards"], seen_at, sorted(removed), rechecks, upgrading, in_scope={cluster_key(c["project"], c["location"], c["name"]) for c in clusters} if scoped else None, scope_reason="; ".join(scope_reasons), unlisted=unlisted_clusters | set(unread_clusters) | set(held_clusters) | set(not_running) | set(deferred) | excluded_keys, operation_guards=operation_guards, listing_unread=operations_unread, families=families, gates_reread=gates_reread),
         "families": families,
         "gates_reread": gates_reread,
         "operation_guards": operation_guards,

@@ -2377,6 +2377,29 @@ class FleetScopeToolTest(unittest.TestCase):
         self.assertEqual(self._call(undeclared)["collector_args"], "")
         self.assertFalse(self._call(None)["declared"])
 
+    def test_removed_scope_block_still_carries_excluded_clusters_and_collector_args(self):
+        # #3265: when spec.scope is removed on a readable render, the reconcile
+        # writes boundary: false while carrying declared.exclude.clusters.
+        declared = dict(self.SNAPSHOT["declared"], exclude={"projects": [], "clusters": [
+            {"projectId": "payments-prod", "location": "us-central1", "clusterName": "lane-b"}]})
+        removed_snapshot = dict(self.SNAPSHOT, declared=declared, present=False, boundary=False)
+        render = Path(self.tmp.name) / "scope.json"
+        render.write_text(json.dumps({"present": False, "projects": [], "exclude": {"projects": [], "clusters": []}}), encoding="utf-8")
+        (Path(self.tmp.name) / "fleet_scope.json").write_text(json.dumps(removed_snapshot), encoding="utf-8")
+        with patch.dict(os.environ, {"PLATFORM_AGENT_HOME": self.tmp.name, "KUBEAGENTS_SCOPE_FILE": str(render)}):
+            out = json.loads(platform_mcp_server.fleet_scope())
+        self.assertFalse(out["declared"])
+        self.assertEqual(out["excluded_clusters"], [{"project": "payments-prod", "location": "us-central1", "cluster": "lane-b"}])
+        self.assertEqual(out["collector_args"], "--scope-exclude-clusters payments-prod/us-central1/lane-b")
+        self.assertIn("excluded_clusters carried", out["note"])
+        # Once a new present scope block arrives without exclusions, the render wins immediately.
+        render.write_text(json.dumps({"present": True, "projects": [], "exclude": {"projects": [], "clusters": []}}), encoding="utf-8")
+        with patch.dict(os.environ, {"PLATFORM_AGENT_HOME": self.tmp.name, "KUBEAGENTS_SCOPE_FILE": str(render), "GCP_PROJECT_ID": "ops-mgmt"}):
+            restored = json.loads(platform_mcp_server.fleet_scope())
+        self.assertTrue(restored["declared"])
+        self.assertEqual(restored["excluded_clusters"], [])
+        self.assertNotIn("--scope-exclude-clusters", restored["collector_args"])
+
 
 if __name__ == '__main__':
     unittest.main()

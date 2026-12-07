@@ -274,7 +274,8 @@ class DeclaredScope:
         `args_missing` set, so the run reports rather than lists. `projects`
         is None only when nothing declares a scope. `--scope-exclude-clusters`
         names clusters to drop and does not by itself declare a scope: the
-        tool passes it beside the other two, never alone. Neither does
+        tool passes it beside the other two under a declared scope, or alone
+        when a snapshot with `boundary: false` still carries exclusions. Neither does
         `--scope-network-hosts`, whose hosts are kept only under a declared
         scope and never repeat a swept project."""
         flagged = scope_projects is not None or scope_unread is not None

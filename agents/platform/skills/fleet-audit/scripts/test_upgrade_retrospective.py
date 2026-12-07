@@ -4369,6 +4369,124 @@ class LedgerAndGuardsTest(unittest.TestCase):
         self.assertEqual([c["name"] for c in clusters], ["ka-today"])
         self.assertIsNone(error)
 
+    def test_an_excluded_cluster_keeps_its_ledger_and_guards_until_deleted(self):
+        # #3265: excluding a previously reviewed cluster keeps its ledger entry
+        # and guards instead of marking it removed or surfacing stale warnings,
+        # while a cluster that genuinely leaves the GKE listing is still pruned.
+        first, _ = self.collect()
+        self.addCleanup(ur.declared_scope.set, None, None)
+        ledger_before = ur.load_json(self.home / ur.LEDGER_FILENAME, {})
+        self.assertIn(SEEDED, ledger_before["clusters"])
+        seeded_entry = dict(ledger_before["clusters"][SEEDED])
+        # Seed both a failure guard and an operation guard on SEEDED so we
+        # prove neither is dropped, refreshed, cleared, or emitted as a warning.
+        guards_doc = ur.load_json(self.home / ur.GUARDS_FILENAME, {"version": ur.GUARDS_VERSION, "guards": []})
+        op_guard = {
+            "id": "op-guard-seeded",
+            "cluster": SEEDED,
+            "kind": ur.GUARD_KIND_FAILURE,
+            "entry": ur.ENTRY_OPERATION,
+            "title": ur.OPERATION_GUARD_TITLE,
+            "object": f"{ur.OPERATION_OBJECT_KIND}/op-seeded-fail",
+            "confidence": ur.HIGH,
+            "evidence": "UPGRADE_NODES failed",
+            "first_seen": first["generated_at"],
+            "last_seen": first["generated_at"],
+            "reviews": 1,
+            "reads": [],
+            "check": ur.CHECK_OPERATION_FAILED,
+            # Earlier than `since` so an unexcluded guard would widen operations list's start bound.
+            ur.OPERATION_GUARD_START_KEY: "2026-09-01T00:00:00Z",
+            ur.OPERATION_GUARD_TYPE_KEY: ur.OP_UPGRADE_NODES,
+            ur.OPERATION_GUARD_TARGET_KEY: "default-pool",
+        }
+        failure_guard = {
+            "id": "fail-guard-seeded",
+            "cluster": SEEDED,
+            "kind": ur.GUARD_KIND_FAILURE,
+            "entry": ur.ENTRY_BUDGET,
+            "title": "budget",
+            "object": "PodDisruptionBudget/default/app",
+            "confidence": ur.HIGH,
+            "evidence": "pdb at zero",
+            "first_seen": first["generated_at"],
+            "last_seen": first["generated_at"],
+            "reviews": 1,
+            "reads": list(ur.FAILURE_GUARD_READS),
+            "check": ur.CHECK_BROKE_WORKLOAD,
+        }
+        guards_doc["guards"].extend([op_guard, failure_guard])
+        ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, guards_doc)
+
+        later = NOW + timedelta(days=1)
+        with mock.patch("sys.stderr"):
+            excluded_run, excluded_fleet = self.collect(scope_exclude_clusters=SEEDED, now=later)
+        self.assertNotIn(SEEDED, excluded_run["removed_clusters"])
+        self.assertNotIn(SEEDED, [r["cluster"] for r in excluded_run["reviews"]])
+        self.assertNotIn(SEEDED, [u["cluster"] for u in excluded_run["unchanged"]])
+        self.assertNotIn(SEEDED, [w["cluster"] for w in excluded_run["sections"]["warnings"]])
+        self.assertNotIn(f"{SEEDED}: no longer listed", excluded_run["report"])
+        op_calls = [" ".join(c) for c in excluded_fleet.calls if "operations list" in " ".join(c)]
+        self.assertTrue(op_calls)
+        self.assertFalse(any("2026-09-01T00:00:00Z" in c for c in op_calls), op_calls)
+        ledger_after_excl = ur.load_json(self.home / ur.LEDGER_FILENAME, {})
+        self.assertEqual(ledger_after_excl["clusters"][SEEDED], seeded_entry)
+        guards_by_id = {g["id"]: g for g in ur.load_json(self.home / ur.GUARDS_FILENAME, {})["guards"]}
+        self.assertEqual(guards_by_id["op-guard-seeded"]["last_seen"], first["generated_at"])
+        self.assertEqual(guards_by_id["fail-guard-seeded"]["last_seen"], first["generated_at"])
+        self.assertEqual(excluded_run["operation_guards"], {"refreshed": [], "cleared": [], "held": [], "unlisted": []})
+
+        # If the project's listing fails while SEEDED is excluded, SEEDED is not
+        # reported under Reads that failed either.
+        failing_fleet = FakeFleet(list_rc=1)
+        with mock.patch("sys.stderr"):
+            failed_run, _ = self.collect(fleet=failing_fleet, scope_exclude_clusters=SEEDED, now=later + timedelta(hours=1))
+        self.assertFalse(any(line.startswith(f"{SEEDED}:") for line in failed_run["failed_reads"]), failed_run["failed_reads"])
+
+        # An excluded ledger cluster in an unread project or unhanded project
+        # (held_clusters under declared-scope=unresolved) is also omitted from
+        # failed_reads and unreachable manifest entries.
+        other_excluded = "other-project/us-central1/c-excl"
+        ledger_with_other = ur.load_json(self.home / ur.LEDGER_FILENAME, {})
+        ledger_with_other["clusters"][other_excluded] = dict(seeded_entry)
+        ur.write_json_atomically(self.home / ur.LEDGER_FILENAME, ledger_with_other)
+        with mock.patch("sys.stderr"):
+            unread_run, _ = self.collect(
+                scope_projects=PROJECT,
+                scope_unread="other-project=denied",
+                scope_exclude_clusters=f"{SEEDED},{other_excluded}",
+                manifest_file=str(self.home / "manifest-unread.json"),
+                now=later + timedelta(hours=1, minutes=15),
+            )
+        self.assertNotIn(other_excluded, unread_run["unread_clusters"])
+        self.assertFalse(any(line.startswith(f"{other_excluded}:") for line in unread_run["failed_reads"]), unread_run["failed_reads"])
+        unread_manifest = json.loads(Path(unread_run["manifest_path"]).read_text())
+        self.assertNotIn(other_excluded, [c["name"] for c in unread_manifest["clusters"]])
+
+        with mock.patch("sys.stderr"):
+            held_run, _ = self.collect(
+                scope_projects=PROJECT,
+                scope_unread="declared-scope=unresolved",
+                scope_exclude_clusters=f"{SEEDED},{other_excluded}",
+                manifest_file=str(self.home / "manifest-held.json"),
+                now=later + timedelta(hours=1, minutes=30),
+            )
+        self.assertNotIn(other_excluded, held_run["held_clusters"])
+        self.assertFalse(any(line.startswith(f"{other_excluded}:") for line in held_run["failed_reads"]), held_run["failed_reads"])
+        held_manifest = json.loads(Path(held_run["manifest_path"]).read_text())
+        self.assertNotIn(other_excluded, [c["name"] for c in held_manifest["clusters"]])
+
+        # Once SEEDED is genuinely deleted from the GKE listing, it is pruned
+        # even if it still appears in --scope-exclude-clusters.
+        gone_fleet = FakeFleet(clusters=[cluster_doc("gemma-gpu-upgraded")])
+        with mock.patch("sys.stderr"):
+            pruned_run, _ = self.collect(fleet=gone_fleet, scope_exclude_clusters=SEEDED, now=later + timedelta(hours=2))
+        self.assertIn(SEEDED, pruned_run["removed_clusters"])
+        self.assertNotIn(SEEDED, ur.load_json(self.home / ur.LEDGER_FILENAME, {})["clusters"])
+        remaining_ids = {g["id"] for g in ur.load_json(self.home / ur.GUARDS_FILENAME, {})["guards"]}
+        self.assertNotIn("op-guard-seeded", remaining_ids)
+        self.assertNotIn("fail-guard-seeded", remaining_ids)
+
     def test_a_forced_cluster_the_scope_excludes_is_refused_not_reported_unlisted(self):
         # #3081: not "named by --cluster but not listed in its project", which
         # would be untrue: the listing returned it and the run dropped it.

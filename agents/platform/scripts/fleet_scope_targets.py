@@ -260,7 +260,7 @@ class ScopeTargets:
         if unread:
             argv += [SCOPE_UNREAD_FLAG, ",".join(f"{project}={outcome}" for project, outcome in unread)]
         if self.excluded_clusters:
-            argv += [SCOPE_EXCLUDE_CLUSTERS_FLAG, ",".join(fleet_scope_args.format_cluster_ref(*ref) for ref in self.excluded_clusters)]
+            argv += exclude_clusters_argv(self.excluded_clusters)
         # Only beside a sweep: with nothing readable the run reports and
         # publishes nothing, so a host alone must not make it publish.
         if self.network_hosts and self.projects:
@@ -271,6 +271,13 @@ class ScopeTargets:
         """`collector_argv` as the one line the `fleet_scope` tool hands the
         agent to paste after a collector command."""
         return " ".join(self.collector_argv())
+
+
+def exclude_clusters_argv(excluded_clusters: tuple[tuple[str, str, str], ...]) -> tuple[str, ...]:
+    """The `--scope-exclude-clusters` argv pair for `excluded_clusters`, or empty."""
+    if not excluded_clusters:
+        return ()
+    return (SCOPE_EXCLUDE_CLUSTERS_FLAG, ",".join(fleet_scope_args.format_cluster_ref(*ref) for ref in excluded_clusters))
 
 
 def _excluded_clusters(block: object) -> tuple[tuple[str, str, str], ...]:
@@ -492,6 +499,38 @@ def declared_scope_targets(agent_home: str | os.PathLike | None = None) -> Scope
         retiring=tuple(retiring),
         network_hosts=_network_hosts(declared, seen, exclude_patterns, dropped),
     )
+
+
+def carried_excluded_clusters(agent_home: str | os.PathLike | None = None) -> tuple[tuple[str, str, str], ...]:
+    """The `declared.exclude.clusters` triples carried in `fleet_scope.json`,
+    whatever its `boundary` flag says.
+
+    When a PlatformAgent's `spec.scope` block is removed on a readable render,
+    `cluster_agent_reconcile.py` writes `boundary: false` while keeping the last
+    declaration's exclusions on purpose ("removing the whole block retires
+    nothing"). `declared_scope_targets()` returns None so audits do not shrink
+    to the host project, and callers that need cluster exclusions consult this
+    helper when it returns None so fleet reads keep matching what the reconcile
+    excludes.
+    """
+    path = snapshot_path(agent_home)
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("projects"), list):
+        return ()
+    return _excluded_clusters(parsed.get("declared"))
+
+
+def effective_excluded_clusters(
+    targets: ScopeTargets | None, agent_home: str | os.PathLike | None = None,
+) -> tuple[tuple[str, str, str], ...]:
+    """The cluster exclusions in force: `targets.excluded_clusters` when a
+    scope boundary answered, else `carried_excluded_clusters(agent_home)`."""
+    if targets is not None:
+        return targets.excluded_clusters
+    return carried_excluded_clusters(agent_home)
 
 
 # --- cluster lists (#5621) ---------------------------------------------------

@@ -46,9 +46,23 @@ class InstallScopeTest(unittest.TestCase):
         self.assertEqual(scope.projects, ["p1", "p2"])
         self.assertIn(("p1", "us-central1", "skip"), scope.excluded_clusters)
         fake.declared_scope_targets = lambda: None
+        fake.effective_excluded_clusters = lambda t: () if t is None else t.excluded_clusters
+        fake.exclude_clusters_argv = lambda refs: (
+            (fleet_scope_args.SCOPE_EXCLUDE_CLUSTERS_FLAG, ",".join(fleet_scope_args.format_cluster_ref(*r) for r in refs))
+            if refs else ()
+        )
         with mock.patch.dict(sys.modules, {"fleet_scope_targets": fake}), \
                 mock.patch.object(fleet_scope_args, "sandbox_declares_scope", lambda: False):
-            self.assertFalse(post_merge_scope.install_scope().declared)
+            undeclared = post_merge_scope.install_scope()
+        self.assertFalse(undeclared.declared)
+        self.assertEqual(undeclared.excluded_clusters, frozenset())
+        # #3265: carried excluded clusters from a boundary: false snapshot still apply.
+        fake.effective_excluded_clusters = lambda t: (("p1", "us-central1", "skip"),) if t is None else t.excluded_clusters
+        with mock.patch.dict(sys.modules, {"fleet_scope_targets": fake}), \
+                mock.patch.object(fleet_scope_args, "sandbox_declares_scope", lambda: False):
+            carried = post_merge_scope.install_scope()
+        self.assertFalse(carried.declared)
+        self.assertEqual(carried.excluded_clusters, frozenset({("p1", "us-central1", "skip")}))
 
 
 class ScopeRefusalTest(unittest.TestCase):

@@ -333,11 +333,14 @@ only the reads that guard needs run, and a guard whose symptom or shape is gone 
 whose only source was events adds the events read, and a guard whose read failed is held, not
 cleared, and emits no candidate (§3.5). A
 cluster a successful listing no longer names leaves the ledger and loses its guards, and the report
-says so, but only on a _full_ run. The fleet is the install's declared scope, read the way every
+says so, but only on a _full_ run; a cluster the listing returned and `--scope-exclude-clusters`
+dropped (`declared_scope.dropped`) is counted as listed-but-excluded, so its ledger entry and
+guards stay untouched without being reviewed, re-checked, or surfaced as stale warnings, and are
+still pruned once the cluster genuinely disappears from the GKE listing. The fleet is the install's declared scope, read the way every
 fleet-audit stream reads it: the SOP calls the platform_control `fleet_scope` tool first on every
-route and passes its `collector_args` to the collector verbatim, `--scope-projects` with the
-resolved project set and `--scope-unread` with the declared projects the install could not read,
-each with its outcome. The collector imports the shared `fleet_scope_args` module as `collect.py`,
+route and passes its `collector_args` to the collector verbatim (`--scope-projects` with the
+resolved project set, `--scope-unread` with the declared projects the install could not read, each
+with its outcome, and `--scope-exclude-clusters` when clusters are excluded). The collector imports the shared `fleet_scope_args` module as `collect.py`,
 `patch_readiness.py` and `fleet_drift.py` do, so the resolution is theirs: `--project` names one
 project and is a hand run's override, free on an install that declares no scope and otherwise
 admitted only beside the scope flags and for a project inside the readable set, and `--cluster`
@@ -362,7 +365,7 @@ project id, or one on an undeclared install whose `gcloud projects list` failed,
 the active project, or had no active project to check it against (an incomplete listing, as
 `collect.py` reads it; an empty one with no active project is the failed case), is handed a set
 that is not
-the fleet: it prunes no project, holds every ledger entry and guard of a project outside the
+the fleet: it prunes no project, holds every non-excluded ledger entry and guard of a project outside the
 handed set the way it holds an unread project's below, lists those clusters under "Reads that
 failed" with the row's note, or the listing's, as `unreachable` manifest entries,
 and records the fleet as the ledger's set plus the projects it read, so a first run with the row
@@ -376,7 +379,7 @@ records the ones it reviewed, so the project's clusters without an operation are
 and the next full run reviews them in full. A declared project the install could not read
 (`--scope-unread`), and a project in scope whose `clusters list` failed inside the run (a deleted
 project, a removed binding), do not demote the run: their ledger
-entries and guards are held unchanged, their clusters are listed under "Reads that failed", the
+entries and guards are held unchanged, their non-excluded clusters are listed under "Reads that failed", the
 manifest carries the unread note as its `limitations` and, as the sibling collectors record a
 scope they could not enumerate in full, as a `gate-failed` `project/UNENUMERATED_PROJECTS` target
 the document lists under `scope.skipped`, so `coverage_gaps` makes the run partial whether or not
@@ -724,8 +727,9 @@ automatic and both reversible:
   with it, §3.3), first and last seen, and
   the number of reviews that have seen it; the last three are what its re-emitted candidate
   carries (§3.3). An operation's guard is re-checked through the operations listing every run
-  already makes for its project, so it costs no read. The listing's earliest bound reaches the
-  start of every operation a guard records, so the selection window (§3.2) never hides a guarded
+  already makes for its project, so it costs no read (excluded clusters' guards are skipped and do
+  not widen the listing's earliest bound). The listing's earliest bound reaches the
+  start of every non-excluded operation a guard records, so the selection window (§3.2) never hides a guarded
   operation from its re-check. The guard stands while the listing returns the operation `DONE`
   with `error` and no later operation of the same type on the same target that reached `DONE`
   without `error`. Three things clear it: that later operation, the retry that succeeded; the

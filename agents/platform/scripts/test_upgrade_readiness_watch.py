@@ -2611,6 +2611,13 @@ class DeclaredScope(Base):
         self.assertEqual(watch.report_argv(["123456789012"], readiness=False, scope=scope), ["--project", "123456789012", *handed])
         self.assertEqual(watch.report_argv(["p1"], readiness=False, scope=scope), ["--project", "p1", *handed])
         self.assertEqual(watch.report_argv(["p1"], readiness=False, scope=None), ["--project", "p1"])
+        # #3265: readiness runs still pass carried excluded clusters when boundary: false leaves scope=None.
+        with mock.patch.object(fleet_scope_targets, "carried_excluded_clusters", return_value=(("p1", "us-central1", "c-excluded"),)):
+            self.assertEqual(
+                watch.report_argv(["p1"], readiness=True, scope=None),
+                ["--project", "p1", watch.READINESS_FLAG, watch.KUBECONFIG_DIR_FLAG, watch.SANDBOX_KUBECONFIG_DIR,
+                 watch.READINESS_EXCLUDED_FLAG, "p1/us-central1/c-excluded"],
+            )
         # Nothing readable this tick: the unread flag goes alone and the report refuses, fail closed.
         self.assertEqual(watch.report_argv(["p1"], readiness=False, scope=scope_targets()), ["--project", "p1", "--scope-unread", "declared-scope=unresolved"])
 
