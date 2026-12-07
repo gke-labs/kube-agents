@@ -755,8 +755,8 @@ def parse_record(text: str, path: str) -> Record:
     meta = yaml.safe_load(m.group(1)) or {}
     if not isinstance(meta, dict):
         raise ValueError(f"{path}: frontmatter is not a mapping")
-    # A `role: project` line wins over a repeated role key, which YAML here
-    # reads as its last value and Go refuses (then reads as project).
+    # A `role: project` line wins over a repeated role key, which YAML reads
+    # as its last value; Go's ParseRecord does the same.
     if _declares_project_role(text):
         meta["role"] = ROLE_PROJECT
     _normalize_declares_into_meta(meta)

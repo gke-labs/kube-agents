@@ -996,6 +996,12 @@ func ParseRecord(text, relPath string) (Record, error) {
 	if meta.Status == "" {
 		meta.Status = StatusActive
 	}
+	// A `role: project` line in the frontmatter wins over a repeated role
+	// key, which YAML reads as its last value: erring toward project, as
+	// decision_memory.py's parse_record does.
+	if DeclaresProjectRole(text) {
+		meta.Role = RoleProject
+	}
 	normalizeDeclaresIntoMeta(&meta)
 	return Record{
 		Path: relPath,
@@ -1988,6 +1994,10 @@ func loadExternalDocRecordsFromRoots(repoDir string, roots []externalDocRoot) ([
 		for _, r := range existing {
 			seenIDs[r.Meta.ID] = true
 		}
+	}
+	// An unreadable project file holds its id too: a doc may not take it.
+	for _, r := range LoadUnreadableProjectRecords(repoDir) {
+		seenIDs[r.Meta.ID] = true
 	}
 	var out []Record
 	seenFiles := map[string]bool{}

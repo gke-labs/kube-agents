@@ -3965,6 +3965,11 @@ func (c *Curator) collectQueryRecordsLocked() []repoScopedRecord {
 			add(c.cfg.RepoID, r)
 		}
 	}
+	// Unreadable project files too, so recall drops their earlier shared
+	// copy before the next sync deletes it.
+	for _, r := range LoadUnreadableProjectRecords(c.cfg.RepoDir) {
+		add(c.cfg.RepoID, r)
+	}
 	if extRecs, err := LoadExternalDocRecords(c.cfg.RepoDir); err == nil {
 		for _, r := range extRecs {
 			add(c.cfg.RepoID, r)

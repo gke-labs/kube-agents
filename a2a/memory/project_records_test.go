@@ -1217,3 +1217,57 @@ func TestAnOpeningFenceWithTrailingSpaceStillOpensFrontmatter(t *testing.T) {
 		t.Fatalf("role %q, want project", rec.Meta.Role)
 	}
 }
+
+// A `role: project` line wins over a repeated role key in Go as in Python,
+// for a knowledge record and an explicit-id external doc.
+func TestARoleProjectLineWinsOverARepeatedRoleKey(t *testing.T) {
+	text := "---\nid: LES-2026-240\ntype: lesson\nstatus: proposed\nrole: project\nrole: shared\ntitle: Checkout\ndate: \"2026-12-01\"\nscope:\n  paths: [\"apps/**\"]\nsources:\n  - {type: pr, ref: acme/gitops#297}\n---\nBody.\n"
+	rec, err := ParseRecord(text, "knowledge/lessons/LES-2026-240.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rec.IsProject() {
+		t.Errorf("ParseRecord role %q, want project", rec.Meta.Role)
+	}
+	if doc, _ := parseExternalDocRecord(text, "docs/decisions/0240.md"); !doc.IsProject() {
+		t.Errorf("external doc role %q, want project", doc.Meta.Role)
+	}
+}
+
+// An unreadable project file's id is held against external docs too: a
+// shared doc naming the same id is not loaded under it, and recall sees the
+// stub so it drops the earlier shared copy before the next sync.
+func TestAnUnreadableProjectFilesIDIsHeldAgainstDocsAndRecall(t *testing.T) {
+	dir := t.TempDir()
+	for rel, body := range map[string]string{
+		"knowledge/decisions/DEC-2026-005-x.md": "---\nid: DEC-2026-005\ntype: decision\nrole: project\ntitle: X\nscope: \"**\"\n---\nBody.\n",
+		"docs/decisions/DEC-2026-005-public.md": "---\nid: DEC-2026-005\ntitle: Public\n---\nShared body.\n",
+	} {
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	docs, err := LoadSingleRepoExternalDocRecords(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range docs {
+		if d.Meta.ID == "DEC-2026-005" && !d.IsProject() {
+			t.Errorf("a shared doc took the unreadable project file's id (%s)", d.Path)
+		}
+	}
+	cur, err := NewCurator(CuratorConfig{RepoDir: dir, RepoID: "acme/gitops"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur.mu.Lock()
+	recs := cur.collectQueryRecordsLocked()
+	cur.mu.Unlock()
+	if !slices.ContainsFunc(recs, func(r repoScopedRecord) bool { return r.rec.Meta.ID == "DEC-2026-005" && r.rec.IsProject() }) {
+		t.Error("recall's records don't hold the unreadable project file, so its shared copy would come back")
+	}
+}
