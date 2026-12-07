@@ -68,7 +68,8 @@ spec:
       - apiGroups: ["rbac.authorization.k8s.io"]
         apiVersions: ["*"]
         operations: ["CREATE", "UPDATE", "DELETE"]
-        resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+        resources:
+          ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
   matchConditions:
     - name: is-the-operator
       expression: >-
