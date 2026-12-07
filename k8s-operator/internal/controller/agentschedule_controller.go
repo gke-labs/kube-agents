@@ -56,6 +56,11 @@ import (
 // nothing fires.
 const AgentSchedulesEnvVar = "A2A_AGENT_SCHEDULES"
 
+// a2aScheduleCheckEnvVar arms the gateway's schedule check
+// (a2a/gateway Config.ScheduleCheck): set on the gateway, with its Role's
+// AgentSchedules read, whenever AgentSchedulesEnabled.
+const a2aScheduleCheckEnvVar = "A2A_SCHEDULE_CHECK"
+
 // AgentSchedulesEnabled reports whether the operator runs schedules.
 func AgentSchedulesEnabled() bool {
 	return strings.EqualFold(strings.TrimSpace(os.Getenv(AgentSchedulesEnvVar)), "true")
@@ -124,6 +129,11 @@ const (
 	// agentScheduleLostGrace is how long past its active deadline a run may
 	// go without a terminal before it is recorded Lost (design section 2).
 	agentScheduleLostGrace = 5 * time.Minute
+	// agentScheduleJobStart mirrors the dispatcher's default jobStartSeconds
+	// (a2a/dispatch/job.go defaultJobStart), which the operator doesn't
+	// override: how long a Job-mode task's pod may take to be Ready before
+	// its deadline starts.
+	agentScheduleJobStart = 5 * time.Minute
 	// agentScheduleActivePoll is how often a run in flight is checked for
 	// its terminal while no event says it ended.
 	agentScheduleActivePoll = 30 * time.Second
@@ -252,7 +262,10 @@ func init() {
 // out only once the status write that records them succeeds (a conflict's
 // retry would count them again), and the run deadline its profile sets.
 type schedulePass struct {
-	metrics        []prometheus.Counter
+	metrics []prometheus.Counter
+	// activeDeadline is how long after submission a run may still be
+	// legitimately running: the profile's queue timeout, the Job's start
+	// and the profile's capped deadline.
 	activeDeadline time.Duration
 	// origin is the schedule's origin (agentScheduleOrigin), once accept()
 	// has read it; "" when accept() stopped before that.
@@ -567,11 +580,42 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	default:
 		cond.Status, cond.Reason = metav1.ConditionTrue, agentScheduleReasonValid
 		cond.Message = "the schedule parses and its profile allows the unattended tier"
-		pass.activeDeadline = durationOr(sched.Spec.ActiveDeadlineSeconds,
-			durationOr(&profile.Spec.Lifecycle.ActiveDeadlineSeconds, agentScheduleDefaultActiveDeadline))
+		// The run is bounded by the profile's deadline, capped as the
+		// dispatcher's copy is: the dispatcher sizes the Job and the task's
+		// deadline from it and never sees the schedule's own (#8276). A
+		// script run's spec.scripts[].timeoutSeconds ends the script sooner,
+		// but the task still has the profile's deadline. That clock starts
+		// at the offer, after the queue and the Job's start, so a run is
+		// recorded Lost only past all three.
+		applied := agentScheduleDefaultActiveDeadline
+		if d, _ := cappedTaskDeadline(agent, &profile); d > 0 {
+			applied = time.Duration(d) * time.Second
+		}
+		pass.activeDeadline = time.Duration(profile.QueueTimeout())*time.Second + agentScheduleJobStart + applied
+		cond.Message += unappliedRunLimits(sched, applied)
 	}
 	meta.SetStatusCondition(&sched.Status.Conditions, cond)
 	return cronSched, agent, cond.Status == metav1.ConditionTrue, nil
+}
+
+// unappliedRunLimits is the note an accepted schedule's condition carries for
+// a run limit it sets that its runs don't get: spec.activeDeadlineSeconds
+// other than the profile's applied deadline, and spec.maxTurns. The gateway
+// validates both and passes neither to the run (#8276), so the run has the
+// profile's. Said, not refused: refusing would stop a schedule that runs
+// today, and the run is the same either way.
+func unappliedRunLimits(sched *agentv1alpha1.AgentSchedule, applied time.Duration) string {
+	var notes []string
+	if d := sched.Spec.ActiveDeadlineSeconds; d != nil && time.Duration(*d)*time.Second != applied {
+		notes = append(notes, fmt.Sprintf("spec.activeDeadlineSeconds %d is not applied: runs have the profile's %d", *d, int64(applied/time.Second)))
+	}
+	if t := sched.Spec.MaxTurns; t != nil {
+		notes = append(notes, fmt.Sprintf("spec.maxTurns %d is not applied: runs have the profile's turn limit or the worker's default", *t))
+	}
+	if len(notes) == 0 {
+		return ""
+	}
+	return "; " + strings.Join(notes, "; ")
 }
 
 // ignoreUserRunNow marks a not-admitted user schedule's unhandled run-now
@@ -743,7 +787,11 @@ func (r *AgentScheduleReconciler) trackActive(ctx context.Context, sched *agentv
 	}
 	deadline := pass.activeDeadline
 	if deadline <= 0 {
-		deadline = durationOr(sched.Spec.ActiveDeadlineSeconds, agentScheduleDefaultActiveDeadline)
+		// accept sets the profile's deadline on every schedule it accepts,
+		// and only an accepted schedule's run is tracked, so this is a
+		// floor, not a path: the default, never the schedule's own, which
+		// the run doesn't get (#8276).
+		deadline = agentScheduleDefaultActiveDeadline
 	}
 	switch {
 	case state.Found && state.Terminal:
