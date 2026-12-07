@@ -264,9 +264,9 @@ class EveryRunGoesThroughTheDoorTest(unittest.TestCase):
             self.assertIn(block, script)
 
     def test_the_a2a_doors_token_is_exported_for_the_card_wait_stopped_ask(self) -> None:
-        """Only the card-wait stopped ask goes through the A2A door (#5407). Its
-        token is the third Secret the section reads, exported for the harness
-        and never printed."""
+        """The card-wait stopped ask (#5407) and door asks (#2478) go through the
+        A2A door. Its token is the third Secret the section reads, exported for
+        the harness and never printed."""
         result = run_section(None)
         self.assertEqual(result.returncode, 0, result.stderr)
         out = exported(result)

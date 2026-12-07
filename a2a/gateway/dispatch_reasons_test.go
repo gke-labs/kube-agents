@@ -44,6 +44,8 @@ func TestEveryDispatchRefusalReadsAsOnePlainLine(t *testing.T) {
 		dispatch.ReasonParentUnchecked,
 		dispatch.ReasonParentCycle,
 		dispatch.ReasonOutsideParentScope,
+		// A model turn to a scriptsOnly profile (#5622).
+		dispatch.ReasonScriptsOnly,
 		// A tier-ended cancel says why in its own sentence (#5850).
 		dispatch.ReasonTierEnded,
 		// A task settled with no terminal on a latched install (#5301).

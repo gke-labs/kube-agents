@@ -218,7 +218,8 @@ The rules that keep this safe:
   key needs it. Thinking blocks are kept, since a client that sends them back keys on them.
 - **An answer that repeats a number we swapped isn't saved.** Some values are swapped in the
   request but can't safely be put back in an answer: bare numbers like a `pid`, a row `id`, a
-  kanban `comment_id`, `resourceVersion` or `generation`, and epoch timestamps, which become an unnumbered
+  kanban `comment_id`, `resourceVersion` or `generation`, the `build-id` label most bench fixtures
+  put on what they plant (the Prow build id), and epoch timestamps, which become an unnumbered
   how-far-from-now time token. If the model's answer repeats one of those values (say it answers
   `kill 4821` after reading `pid 4821`), a later run would get the old number back. So the proxy checks each answer before
   saving it, and if it repeats any of those values, it doesn't save it. That request just goes to
@@ -312,8 +313,9 @@ The rules that keep this safe:
   `inspect-repository`, decision memory and the API deprecation scan print) or `revision` key (the
   version-control verbs' clone head, published commit and remote branch tip), since each pool
   project's repository has its own history; the fleet audit's clone directory, `declared-intent-`
-  and eight random characters; and a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
-  and status stay literal. An uppercase or shorter value under either key stays literal, and so does a
+  and eight random characters; a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
+  and status stay literal; and a Cloud Monitoring alert policy or condition id
+  (`alertPolicies/<id>/conditions/<id>`, or a Cloud Console link's `/monitoring/alerting/policies/<id>`, which binds to the same placeholder), which the monitoring fixture creates afresh every run. An uppercase or shorter value under either key stays literal, and so does a
   full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
   placeholders would lose that one abbreviates the other. A node pool's instance group and its nodes
   share a hash but get separate placeholders on purpose: nothing infers a node's group or zone from
@@ -347,6 +349,7 @@ The rules that keep this safe:
   output, put its `WARNING:` line before the JSON in one run and after it in the next, and that one
   difference cost the obtainability case the rest of its conversation in the replay lane. When a text is one JSON document with `WARNING: ` lines before or after it (each with any indented lines that continue it), the key puts the warnings after the JSON. Any other text keeps its order, because there the order can mean something: `WARNING: disk pressure` then `Pod evicted` is not the same story told backwards. gcloud's `Fetching server config for <location>` progress line moves the same way, after the JSON documents of a chained command, when nothing else is in the text. The text the agent sees isn't touched.
 - **A skill's file listing doesn't change the key by its order.** Hermes' `skill_view` result lists the skill's `linked_files` (and, for a missing file, `available_files`) in directory order, which differs from pod to pod, so in a tool message answering a `skill_view` call the key sorts each of those lists, also when Hermes has appended a notice after the result, and leaves every other field, and every other tool's output, in its order. A result too large to send whole, which Hermes cuts to a preview, keeps its order.
+- **A file search's listing doesn't change the key by its walk order.** Hermes' `search_files` with `target="files"` (or its alias `"find"`) lists paths in ripgrep's traversal order unless asked for `order="modified"`, and that order differs from install to install, so in a tool message answering such a call left in the default order the key sorts `files`, also when Hermes has appended a notice after the result, but only when the result is `total_count` and exactly that many `files`: a truncated, timed-out or later-page result is a walk-order subset and keeps its order, as does a newest-first listing.
 - **The sandbox's kernel version in the system prompt doesn't change the key.** Hermes ends its
   system prompt with a runtime environment block whose `OS: Linux 6.12.105+` line is the kernel of
   the node the sandbox landed on. Nodes of one pool can run different patch versions: on the Nov 18
@@ -368,7 +371,8 @@ from the Nov 7 shadow data, and the kanban `comment_id` (a row id counting every
 install's board) from the Nov 10 replay-lane trial, and the spent proposal's number and revision in
 `submit_suggestion`'s notice from the Nov 12 nightlies, the hashes in GKE instance group, pod range
 and Autopilot node and auto-provisioned pool names (the cluster and pool kept) from the December replay
-lane, and the compact UTC stamp from the Dec 3 replay lane. Epoch seconds
+lane, and the compact UTC stamp, the Cloud Monitoring alert policy and condition ids and the
+`build-id` label from the Dec 3 replay lane. Epoch seconds
 become an unnumbered how-far-from-now time token rather than a numbered placeholder, because two
 events in one second would otherwise shift every later number. The measurements found two gaps,
 `ls -l` dates (`Nov  2 04:13`) and Hermes' terminal-output cache file suffixes (`…-89b0.log`); the
@@ -648,7 +652,8 @@ request would pass without anything being written to the cache. So:
 Shadow mode (rollout step 1) doesn't follow the first rule yet: CI builds its proxy from the commit
 under test. That's acceptable while it serves nothing, since a pull request that changed the proxy
 could only change what gets logged about its own run, never a verdict. Replay can't start until the
-proxy is built from the base branch.
+proxy is built from the base branch. `EVAL_REPLAY_PROXY_FROM_BASE=true` builds it that way; it is
+off by default and changes no mode. No job sets it yet, and the cache fetch and collector still run from the pull request's checkout, so both need the same pinning before replay can start.
 
 Like the scorer's pin, this still relies on review of changes to the deploy scripts that do the
 pinning, since those run from the pull request's code: a root approver's approval (self-approval on
