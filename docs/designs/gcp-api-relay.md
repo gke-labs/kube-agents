@@ -298,7 +298,7 @@ ApiRoute("monitoring.googleapis.com", API_READ_METHOD,
 holds the Monitoring `timeSeries` and `metricDescriptors` lists, the Managed Prometheus
 `query`, `query_range`, `series` and `labels` reads, the Cloud Trace `traces` list and
 `traces/<id>` get (the id held to 32 lower-case hex characters), the Cloud Billing Catalog
-`services` and `services/<id>/skus` public SKU list-price reads (`cloud_billing_pricing.py`, which resolves service IDs from `v1/services` and SKU rates from `v1/services/<id>/skus`), the Hypercompute Cluster (`hypercomputecluster.googleapis.com/v1alpha`) ML Diagnostics `machineLearningRuns`, `profileSessions`, `monitoredEvents`, and `monitoredEvents:listMonitoredEvent` read routes (used by the TPU performance degradation and MXLA hang troubleshooting skills), and the GKE
+`services` and `services/<id>/skus` public SKU list-price reads (`cloud_billing_pricing.py`, which resolves service IDs from `v1/services` and SKU rates from `v1/services/<id>/skus`), the Hypercompute Cluster (`hypercomputecluster.googleapis.com/v1alpha`) ML Diagnostics `machineLearningRuns`, `monitoredEvents`, `profilerTargets`, and `profilerSessions` reads (list and get each; used by the TPU performance degradation and MXLA hang troubleshooting skills), and the GKE
 `projects.locations.clusters` list and get the Cluster Agent reconcile reads (#3703; stall_watch reads the list too, #5598; the get is
 also the shim's check that a cluster exists before it answers a `get-credentials`, #5447, sent with
 the `X-Kube-Agents-Get-Credentials-Check` header, on which the broker refuses the get for a cluster
@@ -544,10 +544,10 @@ the broker's MCP relay (`mcp_policy.py`), on the broker's credential.
   `v1/billingAccounts`, `v1/projects/<p>/billingInfo`, child SKU paths, and custom `:export`
   actions are refused with `gcp.api.path`.
 - On `hypercomputecluster.googleapis.com` (`HypercomputeClusterMlDiagnosticsRoutesTest`): the
-  eight `v1alpha` ML Diagnostics `GET` routes (`machineLearningRuns`, `profileSessions`,
-  `monitoredEvents`, and `monitoredEvents:listMonitoredEvent`) are allowed with
+  eight `v1alpha` ML Diagnostics `GET` routes (`machineLearningRuns`, `monitoredEvents`,
+  `profilerTargets`, and `profilerSessions`, list and get each) are allowed with
   `gcp.api.hypercomputecluster.*`; write methods are refused with `gcp.api.method`; and
-  cluster/reservation/node-pool or custom write paths are refused with `gcp.api.path`.
+  cluster/reservation/node-pool or custom `:method` paths are refused with `gcp.api.path`.
 - The table validator: a host with a scheme, port or upper-case letter, a refused host, a
   regex not anchored at both ends, a leading slash, a string path, a write method, an empty
   and a duplicate `rule_id` each raise.
