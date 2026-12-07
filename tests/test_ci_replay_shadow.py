@@ -945,9 +945,16 @@ class PrepareLaneCacheTest(_LifecycleBase):
             sys.exit(int(os.environ.get("FAKE_SEED_RC", "0")))
         """))
         self.fetch = self.tmp / "fetch.py"
+        # --print-commit is the report-only anchor check: it prints FAKE_ANCESTOR
+        # and exits FAKE_PRINT_RC.
         self.fetch.write_text(textwrap.dedent(f"""\
             import os, sys
-            open({str(self.calls)!r}, "a").write("fetch " + " ".join(sys.argv[1:]) + "\\n")
+            argv = sys.argv[1:]
+            kind = "print" if "--print-commit" in argv else "fetch"
+            open({str(self.calls)!r}, "a").write(kind + " " + " ".join(argv) + "\\n")
+            if kind == "print":
+                print(os.environ.get("FAKE_ANCESTOR", ""))
+                sys.exit(int(os.environ.get("FAKE_PRINT_RC", "0")))
             sys.exit(int(os.environ.get("FAKE_FETCH_RC", "0")))
         """))
 
@@ -956,6 +963,7 @@ class PrepareLaneCacheTest(_LifecycleBase):
         text = _CI_ENV.read_text()
         script += lift_function("prepare_replay_lane_cache", text, _CI_ENV)
         script += lift_function("seed_replay_lane_cache", text, _CI_ENV)
+        script += lift_function("_replay_lane_check_ancestor_anchor", text, _CI_ENV)
         script += f"REPLAY_CACHE_FETCH_SCRIPT={str(self.fetch)!r}\n"
         script += 'rc=0\nprepare_replay_lane_cache || rc=$?\necho "rc=${rc}"\n'
         script += 'echo "newest-night=${REPLAY_LANE_NEWEST_NIGHT:-}"\n'
@@ -1020,6 +1028,41 @@ class PrepareLaneCacheTest(_LifecycleBase):
                                             **overrides)
                 self.assertIn("rc=1", proc.stdout)
                 self.assertEqual([c.split()[0] for c in calls], expected)
+
+    def test_the_ancestor_anchor_check_reports_and_never_changes_the_outcome(self):
+        head = subprocess.run(["git", "-C", str(_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+        lane = dict(seed=True, EVAL_REPLAY_LANE="true", FAKE_DEPLOYED="replay", EVAL_FORGE="gitlab",
+                    REPLAY_CHECKOUT_DIR=str(_ROOT), REPLAY_LANE_COMMIT_SOURCE="recording")
+        for name, overrides, agrees in (
+                ("agrees with the checkout", {"FAKE_ANCESTOR": head}, True),
+                ("names another commit", {"FAKE_ANCESTOR": "b" * 40}, False),
+                ("prints nothing", {"FAKE_PRINT_RC": "1"}, False),
+                ("fails", {"FAKE_ANCESTOR": head, "FAKE_PRINT_RC": "2"}, False)):
+            with self.subTest(name):
+                self.calls.unlink(missing_ok=True)
+                proc, calls = self._prepare(**{**lane, **overrides})
+                self.assertIn("seed rc=0", proc.stdout, proc.stderr)
+                self.assertEqual([c.split()[0] for c in calls], ["fetch", "print", "seed"])
+                fetch, check = calls[0].split()[1:], calls[1].split()[1:]
+                pairs = lambda argv: dict(zip(argv, argv[1:]))
+                for flag in ("--bucket", "--max-age-hours", "--forge"):
+                    self.assertEqual(pairs(check).get(flag), pairs(fetch)[flag], f"{flag}: the records the fetch read")
+                self.assertEqual((pairs(check).get("--ancestor-of"), pairs(check).get("--repo")), ("HEAD", str(_ROOT)))
+                self.assertNotIn("--dest", check, "report-only: it downloads no cache")
+                self.assertEqual(f"agrees with the checkout: {head}" in proc.stdout, agrees, proc.stdout)
+                self.assertEqual("WARNING: the ancestor anchor" in proc.stderr, not agrees, proc.stderr)
+
+    def test_off_a_recording_commit_the_anchor_check_says_it_does_not_apply(self):
+        for source in ("main", None):
+            with self.subTest(source=source):
+                self.calls.unlink(missing_ok=True)
+                proc, calls = self._prepare(seed=True, EVAL_REPLAY_LANE="true", FAKE_DEPLOYED="replay",
+                                            REPLAY_CHECKOUT_DIR=str(_ROOT), REPLAY_LANE_COMMIT_SOURCE=source)
+                self.assertIn("seed rc=0", proc.stdout, proc.stderr)
+                self.assertEqual([c.split()[0] for c in calls], ["fetch", "seed"])
+                self.assertIn("the ancestor anchor check does not apply", proc.stdout)
+                self.assertNotIn("WARNING: the ancestor anchor", proc.stderr)
 
 
 class EvalWiringTest(unittest.TestCase):

@@ -67,6 +67,10 @@ CANARY = "compliance-audit-canary"
 # The install's own store key, the one a profile may write under.
 INSTALL_KEY = ("acme", "fleet-gitops")
 STATE_FILE = "/opt/data/.bench-builtin-schedule-run-now.json"
+#: The least the local stand-in for the agent's shell may take. Most budgets
+#: the tests here give the verifier are a second, less than a `python3` takes
+#: to start on loaded cores, and no test here waits for the shell to time out.
+LOCAL_SHELL_TIMEOUT_SEC = 60.0
 STARTED = datetime(2026, 11, 23, 18, 0, tzinfo=timezone.utc)
 FIRED = STARTED - timedelta(hours=1)
 BINDING_ID = "cluster-admin-binding.seeded-a._.clusterrolebinding-debug-binding"
@@ -126,7 +130,8 @@ if args.command == "finding":
 
 
 def _local_shell(script: str, timeout: float) -> str:
-    proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=timeout, check=False)
+    budget = max(timeout, LOCAL_SHELL_TIMEOUT_SEC)
+    proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=budget, check=False)
     return proc.stdout if proc.returncode == 0 else ""
 
 

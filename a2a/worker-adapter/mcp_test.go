@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 	"io"
 	"log/slog"
 	"net"
@@ -15,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )

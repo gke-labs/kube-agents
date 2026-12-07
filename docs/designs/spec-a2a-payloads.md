@@ -833,7 +833,9 @@ The same object may carry `"changeRequested": true`: the requester asked for a c
 request) rather than an answer. Only the gateway may set it (it alone can publish a submission),
 and only for a turn that arrived as a structured confirm action, never from free text or a
 delegation's arguments. A child task or a wake carries its parent's value from the gateway's own
-record and cannot raise it. No steer reaches a running task that holds it, from any door: a typed
+record and cannot raise it, except a wake's children, which start without it
+([spec-profiles-dispatch.md](spec-profiles-dispatch.md) has the depth rule). No steer reaches a
+running task that holds it, from any door: a typed
 message there is refused with a notice to stop the task and confirm again, since the gateway can't
 tell which client on a door sent it and a change-permitted task's instructions must not change
 mid-run (a confirm is already refused while a task runs). When it is true the gateway attaches the part even with no parameters.
@@ -1175,7 +1177,12 @@ option's label and first sentence (when every option has one) and the question a
 by the rule `slack_moments.answer_choices` applied on the Hermes Slack platform; an answer that instead
 declares its one next step on a last line of its own, `[next: <label>]`, carries that
 step as its only choice, `next` and not `primary`, and leaves the line out of `headline`, `detail`
-and `fold`, by `slack_moments.next_step`'s rule; the line is plumbing, so the text fallback
+and `fold`, by `slack_moments.next_step`'s rule; a step that rule refuses for its length or a
+bracket (`slack_moments.refused_step`, a scrubbed `[redacted]` in it, say), or that the gateway
+would read as a command, is no choice; one refused for its length or a bracket closes the
+layout's rest (the `detail`, or the `fold` past its cap) in words as `Next step: <label>`, unless
+it holds a link or a mention or the answer offers options, and a command word is never said, so
+the text invites no command its button was refused to prevent; the line is plumbing, so the text fallback
 leaves it out too (`slack_moments.visible_text`, `chatanswer.VisibleText`), and a renderer
 without buttons shows the answer alone),
 the prompt's `mark.ask` on each `progress` heartbeat (the gateway draws the same kind on the ask

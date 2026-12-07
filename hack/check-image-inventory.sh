@@ -69,6 +69,10 @@ readonly VALUE_FIELD_RE='^[[:space:]]*value:[[:space:]]*'
 # The four of those names that are the A2A bus's, which check 3d reads out of
 # the reused-values render: the rest of that render is the default render's,
 # which checks 3a-3c already hold.
+# The NATS hop images (check 3e): one env var of comma-separated version=image
+# pairs, which IMAGE_ENV_NAME_RE's *_IMAGE does not match.
+readonly HOP_OVERRIDE=A2A_NATS_HOP_IMAGES
+readonly HOP_ENV_NAME_RE='^[[:space:]]*-[[:space:]]+name:[[:space:]]*A2A_NATS_HOP_IMAGES[[:space:]]*$'
 readonly BUS_IMAGE_ENV_NAME_RE='^[[:space:]]*-[[:space:]]+name:[[:space:]]*A2A_[A-Z0-9_]*_IMAGE[[:space:]]*$'
 
 # The *_IMAGE env vars the chart's default render must carry on the operator,
@@ -133,8 +137,10 @@ pin_of() {
 # The pin for a repository, or empty when the inventory carries no fixed tag
 # for it — first-party images are tagPolicy "release" and take the tag of
 # whatever release is being installed, so there is nothing to compare against.
+# The NATS hop images share the bus image's repository at other tags; they are
+# held by check 3e, not here, so the bus image keeps its one pin.
 pin_of_repo() {
-  jq -r --arg r "$1" '.images[] | select(.repository == $r) | .tag // empty' "$INVENTORY"
+  jq -r --arg r "$1" --arg hop "$HOP_OVERRIDE" '.images[] | select(.repository == $r and .override != $hop) | .tag // empty' "$INVENTORY"
 }
 
 repo_of() {
@@ -556,11 +562,12 @@ bus_image_env_refs() {
 # Four env vars reach that branch: A2A_NATS_IMAGE, A2A_PROVISION_IMAGE,
 # A2A_NATS_RELOADER_IMAGE and A2A_NATS_EXPORTER_IMAGE, which the default render
 # carries with their digests (the mirrored render drops them, since `make
-# mirror-images` pushes by tag). images.json pins four more entries as
-# tag@digest — hindsight-api, hindsight-postgresql, debian and, through
-# tags.env, the Hermes base. debian and the Hermes base are build-time; the
-# Hindsight pair reaches that branch through the hindsight toggle's default
-# render, digests included.
+# mirror-images` pushes by tag). images.json pins six more entries as
+# tag@digest — hindsight-api, hindsight-postgresql, debian, the two NATS hops
+# and, through tags.env, the Hermes base. debian and the Hermes base are
+# build-time; the Hindsight pair reaches that branch through the hindsight
+# toggle's default render, digests included; the hops reach
+# A2A_NATS_HOP_IMAGES, which check 3e holds to their pins.
 split_ref() {
   local ref=${1%%@*} digest=""
   case "$1" in
@@ -759,6 +766,56 @@ check_chart_image_env_rendered "$LABEL_REUSED" "$reused_render"
 check_inventory_pins "$LABEL_REUSED" "$reused_bus_images"
 check_mirror_prefix "$LABEL_REUSED_MIRRORED" "$(bus_image_env_refs <<<"$mirrored_reused_render")"
 check_mirror_names "$LABEL_REUSED_MIRRORED" "$(bus_image_env_refs <<<"$mirrored_reused_render")"
+
+# 3e. The NATS hop images: A2A_NATS_HOP_IMAGES, comma-separated version=image
+#     pairs from a2aBus.hopImages (kube-agents.a2aBusHopImageDefaults in the
+#     reused-values render). The inventory's hop entries (override
+#     A2A_NATS_HOP_IMAGES) and the render must name the same hops, each at its
+#     pin, its version the pin's leading semver, and, mirrored, under the
+#     prefix at the entry's name, the copy 'make mirror-images' writes.
+hop_pairs() {
+  image_env_refs "$HOP_ENV_NAME_RE" | tr ',' '\n' | sed '/^$/d'
+}
+
+check_hop_images() {
+  local label=$1 render=$2 mirrored=$3 pairs name repo tag version want pair rendered_version expected='' dup
+  pairs="$(hop_pairs <<<"$render")"
+  [ -n "$pairs" ] || {
+    fail "$label: the chart renders no $HOP_OVERRIDE, so a mirrored install has no reference to the hop images a bus upgrade steps through."
+    return
+  }
+  while IFS=$'\t' read -r name repo tag; do
+    [ -n "$name" ] || continue
+    version="${tag%%-*}"
+    version="${version%%@*}"
+    if [ "$mirrored" = 1 ]; then
+      want="$MIRROR/$name:${tag%%@*}"
+    else
+      want="$repo:$tag"
+    fi
+    expected+="$version=$want"$'\n'
+    grep -qxF "$version=$want" <<<"$pairs" ||
+      fail "$label: $INVENTORY lists hop image '$name' ($repo:$tag), but $HOP_OVERRIDE does not carry '$version=$want' — the operator would not know the copy 'make mirror-images' writes."
+  done < <(jq -r --arg hop "$HOP_OVERRIDE" '.images[] | select(.override == $hop) | "\(.name)\t\(.repository)\t\(.tag)"' "$INVENTORY")
+  while read -r pair; do
+    rendered_version="${pair%%=*}"
+    [ "$pair" != "$rendered_version" ] && [[ "$rendered_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+      fail "$label: $HOP_OVERRIDE carries '$pair', which is not a version=image pair."
+      continue
+    }
+    # The whole pair, not just its version: an extra pair reusing a pinned
+    # version with another image would otherwise pass.
+    grep -qxF "$pair" <<<"$expected" ||
+      fail "$label: $HOP_OVERRIDE carries '$pair', which is not a hop $INVENTORY pins (override $HOP_OVERRIDE) at that version and image — 'make mirror-images' would not copy it."
+  done <<<"$pairs"
+  dup="$(cut -d= -f1 <<<"$pairs" | sort | uniq -d | paste -sd, -)"
+  [ -z "$dup" ] ||
+    fail "$label: $HOP_OVERRIDE lists hop $dup more than once; each version must appear once, at its pin."
+}
+check_hop_images "$LABEL_DEFAULT" "$default_render" 0
+check_hop_images "$LABEL_MIRRORED" "$mirrored_render" 1
+check_hop_images "$LABEL_REUSED" "$reused_render" 0
+check_hop_images "$LABEL_REUSED_MIRRORED" "$mirrored_reused_render" 1
 
 # ---------------------------------------------------------------------------
 # 4. The example manifests. They are applied by hand rather than rendered by

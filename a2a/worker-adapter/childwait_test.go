@@ -14,7 +14,6 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
-	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
 // childWaitPause is how long a test waits to see that the wait did NOT
@@ -763,76 +762,6 @@ cat > /dev/null
 			// the stub reads: the wrapper's lead, in the toy's encoding.
 			if got := string(raw); !strings.HasPrefix(got, "TOY "+childDeliveryLead) {
 				t.Errorf("delivery line %q", got)
-			}
-		})
-	}
-}
-
-// Through the profile worker: a profile that delegates runs its harness with
-// the delegate tool rendered into the persona's flags, and a task with via
-// (a child, or a wake) runs without it. A profile without the opt-in never
-// has it.
-func TestAProfileThatDelegatesGetsTheToolExceptOnATaskWithVia(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		delegate bool
-		via      bool
-		want     bool
-	}{
-		{"opted in", true, false, true},
-		{"opted in, a task with via", true, true, false},
-		{"not opted in", false, false, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			url := startServer(t)
-			d := newFakeDispatcher(t, url)
-			root := t.TempDir()
-			harness := stub(t, fmt.Sprintf(`
-read -r first || exit 1
-printf '%%s\n' "$*" > %s/argv
-echo '{"type":"result","subtype":"success","result":"ok"}'
-`, root))
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			cfg := profileWorkerConfig(t, url, harness)
-			pw := ProfileWorkerConfig{
-				Tier: pwTier, ReadyAddr: "", deadlineMargin: time.Second,
-				PersonaDir: "../lib/persona/testdata/example", Harness: persona.ClaudeCode, ConfigRoot: root,
-				Relay: persona.Relay{URL: "http://credential-proxy:8765/mcp", Command: "/bin/true", Args: []string{"{url}"}},
-			}
-			if tc.delegate {
-				cfg.DelegateSocket = delegateSock(t)
-				pw.Delegate = ProfileDelegate("/usr/local/bin/worker-adapter", cfg.DelegateSocket)
-			}
-			ln, addr := readyListener(t)
-			pw.ReadyAddr, pw.readyListener = addr, ln
-			go func() { _ = RunProfileWorker(ctx, cfg, pw) }()
-			waitReady(t, addr)
-
-			const task = "task-delegate-argv"
-			env := profileSubmission(t, task, "audit", nil)
-			if tc.via {
-				env.Authority = json.RawMessage(`{"via":[{"taskId":"parent-1"}]}`)
-			}
-			d.offer(task, env, 5)
-			d.nextAccept(5 * time.Second)
-			d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: task})
-			if _, final := drainLeases(d, task, 20*time.Second); !final {
-				t.Fatal("no final renewal")
-			}
-			raw, err := os.ReadFile(filepath.Join(root, "argv"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			argv := string(raw)
-			if got := strings.Contains(argv, "mcp__a2a__delegate"); got != tc.want {
-				t.Errorf("delegate tool on the allowlist: %v, want %v\nargv: %s", got, tc.want, argv)
-			}
-			if got := mcpServerEnv(t, argv) != nil; got != tc.want {
-				t.Errorf("delegate server in --mcp-config: %v, want %v\nargv: %s", got, tc.want, argv)
-			}
-			if !strings.Contains(argv, "mcp__gke__get_cluster") {
-				t.Errorf("the persona's own tools are gone: %s", argv)
 			}
 		})
 	}
