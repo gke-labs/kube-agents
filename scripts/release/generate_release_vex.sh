@@ -7,6 +7,9 @@ set -euo pipefail
 readonly VEX_STATEMENTS_FILENAME="openvex_statements.json"
 readonly VEX_RENDERER_FILENAME="release_vex.py"
 readonly VEX_TIMESTAMP_FORMAT="%Y-%m-%dT%H:%M:%SZ"
+# The registry's own digest of the manifest a tag names, and its shape.
+readonly MANIFEST_DIGEST_FORMAT='{{.Manifest.Digest}}'
+readonly MANIFEST_DIGEST_REGEX='^sha256:[0-9a-f]{64}$'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -42,6 +45,19 @@ release_vex() {
   python3 "${SCRIPT_DIR}/${VEX_RENDERER_FILENAME}" "$@"
 }
 
+# The digest the registry reports for an image reference, or a failure. Unlike
+# get_image_manifest_digest in common.sh, this has no fallback that hashes the
+# manifest text locally: such a hash can name no image, and the digest here is
+# published in a signed statement.
+# Arguments: $1 = image reference
+published_manifest_digest() {
+  local img="${1:-}" digest=""
+  command -v docker >/dev/null 2>&1 || return 1
+  digest="$(docker buildx imagetools inspect --format "${MANIFEST_DIGEST_FORMAT}" "${img}" 2>/dev/null)" || return 1
+  [[ "${digest}" =~ ${MANIFEST_DIGEST_REGEX} ]] || return 1
+  echo "${digest}"
+}
+
 echo "======================================================================"
 echo "🛡️ GENERATING RELEASE OPENVEX DOCUMENT"
 echo "Tag Name:     ${TAG_NAME}"
@@ -49,17 +65,26 @@ echo "Statements:   ${VEX_STATEMENTS_FILE}"
 echo "Destination:  ${DIST_DIR}"
 echo "======================================================================"
 
-release_vex validate --statements "${VEX_STATEMENTS_FILE}"
-
 release_image_args=()
-while IFS= read -r img; do release_image_args+=("--release-image" "${img}"); done < <(required_release_images_for_release "${TAG_NAME}")
+known_image_args=()
+while IFS= read -r img; do
+  release_image_args+=("--release-image" "${img}")
+  known_image_args+=("--known-image" "${img}")
+done < <(required_release_images_for_release "${TAG_NAME}")
 if [ "${#release_image_args[@]}" -eq 0 ]; then
   echo "❌ ERROR: no required release images resolved for release ${TAG_NAME}; no OpenVEX document generated." >&2
   exit 1
 fi
 
+# A statement may name any image this checkout or the release itself lists: an
+# older line ships fewer images than main, and a statement for a newer image
+# is left out of that line's document, not refused. Any other name is a
+# mistake, and fails here instead of being skipped.
+for img in "${REQUIRED_RELEASE_IMAGES[@]}"; do known_image_args+=("--known-image" "${img}"); done
+release_vex validate --statements "${VEX_STATEMENTS_FILE}" "${known_image_args[@]}"
+
 # The images the statements name are the only ones whose digests are needed.
-affected_lines="$(release_vex images --statements "${VEX_STATEMENTS_FILE}" "${release_image_args[@]}")"
+affected_lines="$(release_vex images --statements "${VEX_STATEMENTS_FILE}" --version "${TAG_NAME}" "${release_image_args[@]}")"
 affected_images=()
 while IFS= read -r img; do
   [ -n "${img}" ] && affected_images+=("${img}")
@@ -73,7 +98,7 @@ if [ "${#affected_images[@]}" -gt 0 ]; then
   while IFS= read -r release_registry; do
     for img in "${affected_images[@]}"; do
       img_ref="${release_registry}/${img}:${TAG_NAME}"
-      if ! digest="$(get_image_manifest_digest "${img_ref}")"; then
+      if ! digest="$(published_manifest_digest "${img_ref}")"; then
         if is_ci_pipeline; then
           echo "❌ ERROR: Cannot resolve the digest of ${img_ref}; no OpenVEX document generated." >&2
           exit 1

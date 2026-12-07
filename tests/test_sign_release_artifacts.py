@@ -256,6 +256,27 @@ class SignReleaseArtifactsScriptTest(unittest.TestCase):
             self.assertTrue((dist_dir / "checksums.txt.bundle").exists())
             self.assertFalse(pathlib.Path(f"{document}.bundle").exists())
 
+    def test_the_documents_name_comes_from_the_renderer(self):
+        """One source for the name: a second spelling here could drift and leave the document unsigned."""
+        script = _SIGN_RELEASE_ARTIFACTS_SH.read_text()
+        self.assertIn("asset-name", script)
+        self.assertNotIn("openvex.json", script)
+
+    def test_missing_python3_in_ci_fails_after_the_checksums_are_signed(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = pathlib.Path(temp_dir)
+            dist_dir, document = self._dist_with_openvex(temp_path)
+            bin_dir = create_minimal_tools_bin(temp_dir)
+            create_mock_cosign_binary(bin_dir)
+
+            proc = self._run_script(
+                [MOCK_TARGET_RELEASE_TAG],
+                env={"CI": "true", "PATH": str(bin_dir), "DIST_DIR": str(dist_dir)},
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("'python3' is mandatory in CI", proc.stderr)
+            self.assertFalse(pathlib.Path(f"{document}.bundle").exists())
+
     def test_openvex_document_is_not_signed_locally(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = pathlib.Path(temp_dir)

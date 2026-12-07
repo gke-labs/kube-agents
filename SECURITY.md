@@ -43,7 +43,7 @@ release contains the fix.
 
 The fix ships in the latest release
 ([Which releases get security fixes](#which-releases-get-security-fixes)). An older release gets
-no backport.
+no backport by default.
 
 Dependabot waits 7 days before it proposes a new version of a dependency. A fix for a Critical or
 High vulnerability does not wait for that time: a maintainer opens the pull request for the update.
@@ -59,7 +59,8 @@ When no fix is available upstream, the maintainers assess the vulnerability. The
 that the image is not affected, with the reason, or that the image is affected, with the action to
 take until a fix is available.
 [`openvex_statements.json`](https://github.com/gke-labs/kube-agents/blob/main/scripts/release/openvex_statements.json)
-holds these assessments.
+holds these assessments. Each assessment names the first release that it applies to. An earlier
+release, such as a patch of an older release line, does not get the statement.
 
 ## Known issues and OpenVEX in a release
 

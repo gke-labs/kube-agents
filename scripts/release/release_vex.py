@@ -9,8 +9,9 @@ From it this script renders, for one release:
 - the `## Known Issues & Security` section of the release notes (`notes`),
   which reads the document `document` wrote, so the two cannot disagree.
 
-`validate` checks the source alone, and `images` prints the release images the
-source names, which is the set whose digests the caller has to resolve.
+`validate` checks the source alone, `images` prints the release images the
+source names, which is the set whose digests the caller has to resolve, and
+`asset-name` prints the document's file name, which only this script holds.
 
 Standard library only: the release job runs it on the runner's own Python.
 """
@@ -41,6 +42,11 @@ KEY_ACTION_STATEMENT = "action_statement"
 KEY_STATUS_NOTES = "status_notes"
 KEY_SUBCOMPONENTS = "subcomponents"
 KEY_ASSESSED = "assessed"
+# The first release the statement is true for, inclusive. The source is read
+# from the checkout the release runs from, so without it an assessment made
+# against main would be signed into a patch of an older line that still ships
+# the code the assessment says is gone.
+KEY_APPLIES_FROM = "applies_from"
 
 # The two statuses a release discloses: an image the vulnerability cannot
 # reach, and an image that is affected while no upstream fix exists.
@@ -56,7 +62,7 @@ JUSTIFICATIONS = (
 )
 # Per status: the keys an entry must carry beside the common ones, and the
 # optional ones. Any other key is refused, so a misspelt key is not ignored.
-COMMON_REQUIRED_KEYS = (KEY_VULNERABILITY, KEY_IMAGES, KEY_STATUS, KEY_ASSESSED)
+COMMON_REQUIRED_KEYS = (KEY_VULNERABILITY, KEY_IMAGES, KEY_STATUS, KEY_ASSESSED, KEY_APPLIES_FROM)
 COMMON_OPTIONAL_KEYS = (KEY_STATUS_NOTES, KEY_SUBCOMPONENTS)
 STATUS_REQUIRED_KEYS = {
     STATUS_NOT_AFFECTED: (KEY_JUSTIFICATION, KEY_IMPACT_STATEMENT),
@@ -75,6 +81,9 @@ PURL_PREFIX = "pkg:"
 # One line of release notes holds a statement's text, so the text is one line
 # of bounded length.
 MAX_TEXT_LENGTH = 500
+# The notes put each text in a Markdown code span, which this character ends.
+CODE_SPAN_DELIMITER = "`"
+VERSION_SEPARATOR = "."
 # The time of day an assessment date becomes in a statement's timestamp.
 ASSESSED_TIME_SUFFIX = "T00:00:00Z"
 
@@ -120,6 +129,8 @@ def _check_text(where, key, value, problems):
         problems.append(f"{where}: '{key}' must be one line with no leading or trailing space")
     elif len(value) > MAX_TEXT_LENGTH:
         problems.append(f"{where}: '{key}' is longer than {MAX_TEXT_LENGTH} characters")
+    elif CODE_SPAN_DELIMITER in value:
+        problems.append(f"{where}: '{key}' must not contain a backtick")
 
 
 def _check_unique_strings(where, key, value, pattern, shape, problems):
@@ -145,7 +156,8 @@ def _check_entry(where, entry, known_images, problems):
         return False
 
     status = entry.get(KEY_STATUS)
-    if status not in STATUS_REQUIRED_KEYS:
+    # A list or an object here is unhashable, so the type is checked before the lookup.
+    if not isinstance(status, str) or status not in STATUS_REQUIRED_KEYS:
         problems.append(f"{where}: '{KEY_STATUS}' must be one of {', '.join(sorted(STATUS_REQUIRED_KEYS))}")
         required = COMMON_REQUIRED_KEYS
         allowed = set(COMMON_REQUIRED_KEYS + COMMON_OPTIONAL_KEYS)
@@ -158,17 +170,17 @@ def _check_entry(where, entry, known_images, problems):
         if key not in entry:
             problems.append(f"{where}: missing '{key}'")
     for key in sorted(set(entry) - allowed):
-        problems.append(f"{where}: '{key}' is not a key a '{status}' statement takes")
+        problems.append(f"{where}: '{key}' is not a key a {status!r} statement takes")
 
     vulnerability = entry.get(KEY_VULNERABILITY)
-    vulnerability_ok = isinstance(vulnerability, str) and bool(VULNERABILITY_ID_RE.match(vulnerability))
+    vulnerability_ok = isinstance(vulnerability, str) and bool(VULNERABILITY_ID_RE.fullmatch(vulnerability))
     if KEY_VULNERABILITY in entry and not vulnerability_ok:
         problems.append(f"{where}: '{KEY_VULNERABILITY}' {vulnerability!r} is not a CVE or GHSA identifier")
 
     images_ok = False
     if KEY_IMAGES in entry:
         images_ok = _check_unique_strings(
-            where, KEY_IMAGES, entry[KEY_IMAGES], IMAGE_NAME_RE.match, "a release image name", problems
+            where, KEY_IMAGES, entry[KEY_IMAGES], IMAGE_NAME_RE.fullmatch, "a release image name", problems
         )
         if images_ok and known_images is not None:
             for image in entry[KEY_IMAGES]:
@@ -191,7 +203,7 @@ def _check_entry(where, entry, known_images, problems):
         )
     if KEY_ASSESSED in entry:
         assessed = entry[KEY_ASSESSED]
-        valid = isinstance(assessed, str) and bool(ASSESSED_DATE_RE.match(assessed))
+        valid = isinstance(assessed, str) and bool(ASSESSED_DATE_RE.fullmatch(assessed))
         if valid:
             try:
                 datetime.date.fromisoformat(assessed)
@@ -199,6 +211,10 @@ def _check_entry(where, entry, known_images, problems):
                 valid = False
         if not valid:
             problems.append(f"{where}: '{KEY_ASSESSED}' must be a date as YYYY-MM-DD")
+    if KEY_APPLIES_FROM in entry:
+        applies_from = entry[KEY_APPLIES_FROM]
+        if not isinstance(applies_from, str) or not RELEASE_VERSION_RE.fullmatch(applies_from):
+            problems.append(f"{where}: '{KEY_APPLIES_FROM}' must be a release version as X.Y.Z")
     return vulnerability_ok and images_ok
 
 
@@ -242,16 +258,26 @@ def load_source(path, known_images=None):
     return validate_source(source, known_images)
 
 
-def select_for_release(entries, release_images):
-    """The entries that name at least one of the release's images, cut to those images.
+def version_key(version):
+    """A release version as a tuple of numbers, so 0.10.0 sorts above 0.9.0."""
+    return tuple(int(part) for part in version.split(VERSION_SEPARATOR))
 
-    A release line cut before an image existed ships no such image, so an entry
-    for it says nothing about that release. Sorted, so the document does not
-    depend on the order of the source file.
+
+def select_for_release(entries, release_images, version):
+    """The entries that apply to release `version`, cut to the images it ships.
+
+    An entry applies from its `applies_from` release on: a patch cut from an
+    older line is below it and gets no statement. A release line cut before an
+    image existed ships no such image, so an entry for it says nothing about
+    that release. Sorted, so the document does not depend on the order of the
+    source file.
     """
     release_images = set(release_images)
+    release = version_key(version)
     selected = []
     for entry in entries:
+        if release < version_key(entry[KEY_APPLIES_FROM]):
+            continue
         images = sorted(image for image in entry[KEY_IMAGES] if image in release_images)
         if images:
             selected.append({**entry, KEY_IMAGES: images})
@@ -268,8 +294,8 @@ def parse_image_refs(pairs):
     purls = {}
     for pair in pairs:
         name, sep, ref = pair.partition("=")
-        match = IMAGE_REF_RE.match(ref)
-        if not sep or not IMAGE_NAME_RE.match(name) or not match:
+        match = IMAGE_REF_RE.fullmatch(ref)
+        if not sep or not IMAGE_NAME_RE.fullmatch(name) or not match:
             problems.append(f"image reference {pair!r} is not <image>=<repository>@sha256:<64 hex digits>")
             continue
         purl = OCI_PURL_TEMPLATE.format(name=name, hex=match["hex"], repository=match["repository"])
@@ -337,6 +363,26 @@ def _link(repo, version, asset):
     return f"[`{asset}`]({ASSET_URL_TEMPLATE.format(repo=repo, version=version, asset=asset)})"
 
 
+def _code(text):
+    """`text` as a Markdown code span, so nothing in it is read as Markdown.
+
+    A statement's text is free text: left bare, an `@name` mentions a user, a
+    `#12` links an issue and `<!--` hides the rest of the release body.
+    """
+    text = " ".join(str(text).split())
+    longest = run = 0
+    for ch in text:
+        run = run + 1 if ch == CODE_SPAN_DELIMITER else 0
+        longest = max(longest, run)
+    fence = CODE_SPAN_DELIMITER * (longest + 1)
+    pad = " " if text.startswith(CODE_SPAN_DELIMITER) or text.endswith(CODE_SPAN_DELIMITER) else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
+def _count(number, noun):
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
+
+
 def _statement_line(statement):
     """One release-notes line for one statement of the document."""
     images = []
@@ -348,10 +394,11 @@ def _statement_line(statement):
     status = statement["status"]
     label = NOTES_STATUS_LABELS.get(status, status)
     if KEY_JUSTIFICATION in statement:
-        label += f" (`{statement[KEY_JUSTIFICATION]}`)"
-    text = statement.get(KEY_ACTION_STATEMENT) or statement.get(KEY_IMPACT_STATEMENT) or ""
-    names = ", ".join(f"`{image}`" for image in images)
-    return f"- `{statement['vulnerability']['name']}` in {names}: {label}. {text}".rstrip()
+        label += f" ({_code(statement[KEY_JUSTIFICATION])})"
+    text = statement.get(KEY_ACTION_STATEMENT) or statement.get(KEY_IMPACT_STATEMENT)
+    names = ", ".join(_code(image) for image in images)
+    line = f"- {_code(statement['vulnerability']['name'])} in {names}: {label}."
+    return f"{line} {_code(text)}" if text else line
 
 
 def render_notes(version, repo, document, asset_names):
@@ -372,7 +419,7 @@ def render_notes(version, repo, document, asset_names):
         ]
     else:
         statements = document["statements"]
-        count = f"{len(statements)} statement" + ("" if len(statements) == 1 else "s")
+        count = _count(len(statements), "statement")
         vex_asset = VEX_ASSET_TEMPLATE.format(version=version)
         vex_bundle = vex_asset + COSIGN_BUNDLE_SUFFIX
         signature = f" {_link(repo, version, vex_bundle)} is its Cosign signature." if vex_bundle in assets else ""
@@ -393,7 +440,7 @@ def render_notes(version, repo, document, asset_names):
     if sboms:
         lines += [
             "<details>",
-            f"<summary>Software bills of materials (Syft): {len(sboms)} files</summary>",
+            f"<summary>Software bills of materials (Syft): {_count(len(sboms), 'file')}</summary>",
             "",
         ]
         lines += [f"- {_link(repo, version, name)}" for name in sboms]
@@ -403,8 +450,8 @@ def render_notes(version, repo, document, asset_names):
 
     if CHECKSUMS_ASSET in assets and CHECKSUMS_BUNDLE_ASSET in assets:
         lines += [
-            f"{_link(repo, version, CHECKSUMS_ASSET)} holds the SHA-256 of each file above, and "
-            f"{_link(repo, version, CHECKSUMS_BUNDLE_ASSET)} is its Cosign signature.",
+            f"{_link(repo, version, CHECKSUMS_ASSET)} holds the SHA-256 of each file of the release that is "
+            f"not a Cosign signature, and {_link(repo, version, CHECKSUMS_BUNDLE_ASSET)} is its Cosign signature.",
             "",
         ]
 
@@ -433,7 +480,7 @@ def load_document(path):
 
 
 def _require(pattern, value, what):
-    if not pattern.match(value):
+    if not pattern.fullmatch(value):
         raise VexError([f"{what} {value!r} is not valid"])
 
 
@@ -442,8 +489,14 @@ def _cmd_validate(args):
     print(f"{args.statements}: {len(entries)} statement(s), valid.")
 
 
+def _cmd_asset_name(args):
+    _require(RELEASE_VERSION_RE, args.version, "release version")
+    print(VEX_ASSET_TEMPLATE.format(version=args.version))
+
+
 def _cmd_images(args):
-    entries = select_for_release(load_source(args.statements), args.release_image)
+    _require(RELEASE_VERSION_RE, args.version, "release version")
+    entries = select_for_release(load_source(args.statements), args.release_image, args.version)
     for image in affected_images(entries):
         print(image)
 
@@ -451,7 +504,7 @@ def _cmd_images(args):
 def _cmd_document(args):
     _require(RELEASE_VERSION_RE, args.version, "release version")
     _require(TIMESTAMP_RE, args.timestamp, "timestamp")
-    entries = select_for_release(load_source(args.statements), args.release_image)
+    entries = select_for_release(load_source(args.statements), args.release_image, args.version)
     document = build_document(entries, args.version, args.repo, args.timestamp, parse_image_refs(args.image_ref))
     output = pathlib.Path(args.dist_dir) / VEX_ASSET_TEMPLATE.format(version=args.version)
     if document is None:
@@ -468,9 +521,13 @@ def _cmd_notes(args):
     dist_dir = pathlib.Path(args.dist_dir)
     asset_names = sorted(path.name for path in dist_dir.iterdir() if path.is_file()) if dist_dir.is_dir() else []
     document_path = dist_dir / VEX_ASSET_TEMPLATE.format(version=args.version)
-    entries = select_for_release(load_source(args.statements), args.release_image)
+    entries = select_for_release(load_source(args.statements), args.release_image, args.version)
     if document_path.is_file():
         document = load_document(document_path)
+        bundle_name = document_path.name + COSIGN_BUNDLE_SUFFIX
+        if args.require_signature and bundle_name not in asset_names:
+            # The notes would otherwise publish beside a document nobody signed.
+            raise VexError([f"{document_path} exists but its Cosign signature {bundle_name} does not"])
     elif entries:
         # Saying "no statement applies" here would be false: the source has
         # statements for this release and the document that carries them is missing.
@@ -498,7 +555,13 @@ def build_parser():
     validate = add("validate", _cmd_validate, "check the statements source")
     validate.add_argument("--known-image", action="append", default=[], help="an image a statement may name")
 
-    add_release(add("images", _cmd_images, "print the release images the statements name"))
+    asset_name = commands.add_parser("asset-name", help="print the file name of a release's OpenVEX document")
+    asset_name.add_argument("--version", required=True)
+    asset_name.set_defaults(handler=_cmd_asset_name)
+
+    images = add("images", _cmd_images, "print the release images the statements name")
+    add_release(images)
+    images.add_argument("--version", required=True)
 
     document = add("document", _cmd_document, "write the release's OpenVEX document")
     add_release(document)
@@ -513,6 +576,11 @@ def build_parser():
     notes.add_argument("--version", required=True)
     notes.add_argument("--repo", required=True, help="owner/name of the releasing repository")
     notes.add_argument("--dist-dir", required=True, help="the directory of the release's assets")
+    notes.add_argument(
+        "--require-signature",
+        action="store_true",
+        help="fail when the OpenVEX document is in the directory and its Cosign bundle is not",
+    )
     return parser
 
 

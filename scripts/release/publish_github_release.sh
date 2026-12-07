@@ -130,7 +130,8 @@ fi
 
 # The "Known Issues & Security" section, rendered from the OpenVEX document in
 # DIST_DIR and the statements it was generated from (release_vex.py), so the
-# notes and the attached document cannot disagree. gh puts --notes-file above
+# notes and the attached document cannot disagree. --require-signature fails
+# the step when the document is there and its Cosign bundle is not. gh puts --notes-file above
 # the notes GitHub generates. Only a new release gets it: the re-run path above
 # leaves the body alone, since maintainers add known issues to it after the
 # release.
@@ -151,6 +152,7 @@ python3 "${SCRIPT_DIR}/${VEX_RENDERER_FILENAME}" notes \
   --version "${RELEASE_VERSION}" \
   --repo "${TARGET_REPO}" \
   --dist-dir "${DIST_DIR}" \
+  --require-signature \
   "${release_image_args[@]}" > "${SECURITY_NOTES_FILE}"
 
 gh release create "${RELEASE_VERSION}" ${dist_files[@]+"${dist_files[@]}"} \

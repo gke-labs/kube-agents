@@ -135,6 +135,7 @@ class PackageReleaseBundleTest(unittest.TestCase):
                                 "status": "affected",
                                 "action_statement": "No upstream fix exists.",
                                 "assessed": "2026-12-01",
+                                "applies_from": "0.1.0",
                             }
                         ]
                     }

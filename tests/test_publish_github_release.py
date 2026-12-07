@@ -35,6 +35,7 @@ MOCK_VEX_STATEMENT = {
     "status": "affected",
     "action_statement": "No upstream fix exists.",
     "assessed": "2026-12-01",
+    "applies_from": "0.1.0",
 }
 
 
@@ -591,7 +592,7 @@ class PublishGithubReleaseScriptTest(unittest.TestCase):
                 notes,
             )
             self.assertIn(
-                "- `CVE-2026-22222` in `platform-agent`: affected, no upstream fix. No upstream fix exists.", notes
+                "- `CVE-2026-22222` in `platform-agent`: affected, no upstream fix. `No upstream fix exists.`", notes
             )
             self.assertNotIn("No OpenVEX statement applies", notes)
         finally:
@@ -604,6 +605,30 @@ class PublishGithubReleaseScriptTest(unittest.TestCase):
             proc, gh_log, _ = self._publish_with_statements(temp_dir, repo_dir, git, [MOCK_VEX_STATEMENT])
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("1 statement(s) apply to release", proc.stderr)
+            self.assertNotIn("release create", gh_log.read_text())
+        finally:
+            temp_dir.cleanup()
+
+    def test_publish_fails_when_the_openvex_document_has_no_signature(self):
+        """A document whose .bundle is missing was not signed; the release must not publish it."""
+        temp_dir, repo_dir, git = create_mock_git_repo()
+        try:
+            asset = f"kube-agents-{MOCK_TARGET_RELEASE_TAG}.openvex.json"
+            document = {
+                "statements": [
+                    {
+                        "vulnerability": {"name": MOCK_VEX_STATEMENT["vulnerability"]},
+                        "products": [{"@id": "pkg:oci/platform-agent@sha256%3A" + "a" * 64}],
+                        "status": "affected",
+                        "action_statement": MOCK_VEX_STATEMENT["action_statement"],
+                    }
+                ]
+            }
+            proc, gh_log, _ = self._publish_with_statements(
+                temp_dir, repo_dir, git, [MOCK_VEX_STATEMENT], dist_files={asset: json.dumps(document)}
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(f"its Cosign signature {asset}.bundle does not", proc.stderr)
             self.assertNotIn("release create", gh_log.read_text())
         finally:
             temp_dir.cleanup()

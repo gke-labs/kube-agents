@@ -44,6 +44,7 @@ NOT_AFFECTED = {
     "justification": "vulnerable_code_not_in_execute_path",
     "impact_statement": "The image never starts the affected daemon.",
     "assessed": "2026-12-01",
+    "applies_from": "0.3.0",
 }
 AFFECTED = {
     "vulnerability": "GHSA-2c3f-4g5h-6j7m",
@@ -51,6 +52,7 @@ AFFECTED = {
     "status": "affected",
     "action_statement": "No upstream fix exists. Keep the console behind the cluster's ingress policy.",
     "assessed": "2026-12-02",
+    "applies_from": "0.1.0",
 }
 
 
@@ -121,6 +123,17 @@ class ValidateSourceTest(unittest.TestCase):
             "misspelt key": _one(AFFECTED, impact="High."),
             "subcomponent not a package URL": _one(AFFECTED, subcomponents=["libfoo"]),
             "subcomponents empty": _one(AFFECTED, subcomponents=[]),
+            "missing applies_from": _one(AFFECTED, applies_from=None),
+            "applies_from with a prefix": _one(AFFECTED, applies_from="v0.3.0"),
+            "applies_from as a line": _one(AFFECTED, applies_from="0.3"),
+            "applies_from as a number": _one(AFFECTED, applies_from=0.3),
+            "applies_from with a newline": _one(AFFECTED, applies_from="0.3.0\n"),
+            "vulnerability with a newline": _one(NOT_AFFECTED, vulnerability="CVE-2026-11111\n"),
+            "image with a newline": _one(NOT_AFFECTED, images=["platform-agent\n"]),
+            "date with a newline": _one(AFFECTED, assessed="2026-12-02\n"),
+            "text with a backtick": _one(AFFECTED, action_statement="Run `upgrade.sh`."),
+            "status as a list": _one(AFFECTED, status=["affected"]),
+            "status as an object": _one(AFFECTED, status={"is": "affected"}),
         }
         for name, source in cases.items():
             with self.subTest(case=name):
@@ -165,18 +178,41 @@ class CheckedInStatementsTest(unittest.TestCase):
 
 class SelectForReleaseTest(unittest.TestCase):
     def test_entries_are_cut_to_the_release_images_and_sorted(self):
-        selected = release_vex.select_for_release([NOT_AFFECTED, AFFECTED], ["k8s-operator", "platform-agent"])
+        selected = release_vex.select_for_release([NOT_AFFECTED, AFFECTED], ["k8s-operator", "platform-agent"], VERSION)
         self.assertEqual([entry["vulnerability"] for entry in selected], ["CVE-2026-11111", "GHSA-2c3f-4g5h-6j7m"])
         self.assertEqual(selected[1]["images"], ["k8s-operator"])
         self.assertEqual(release_vex.affected_images(selected), ["k8s-operator", "platform-agent"])
 
     def test_entry_for_an_image_the_release_does_not_ship_is_dropped(self):
-        self.assertEqual(release_vex.select_for_release([NOT_AFFECTED], ["k8s-operator"]), [])
+        self.assertEqual(release_vex.select_for_release([NOT_AFFECTED], ["k8s-operator"], VERSION), [])
+
+
+class AppliesFromTest(unittest.TestCase):
+    """A statement is true from one release on; the source is read from main for every line."""
+
+    def _selected(self, version, applies_from):
+        entry = dict(NOT_AFFECTED, applies_from=applies_from)
+        return release_vex.select_for_release([entry], RELEASE_IMAGES, version)
+
+    def test_a_line_patch_below_the_bound_gets_no_statement(self):
+        self.assertEqual(self._selected("0.2.7", "0.3.0"), [])
+        self.assertEqual(self._selected("0.2.99", "0.3.0"), [])
+
+    def test_a_release_at_or_above_the_bound_gets_the_statement(self):
+        for version in ("0.3.0", "0.3.1", "0.4.0", "1.0.0"):
+            with self.subTest(version=version):
+                self.assertEqual(len(self._selected(version, "0.3.0")), 1)
+
+    def test_versions_compare_by_number_not_as_text(self):
+        # As text "0.10.0" sorts below "0.9.0", and "0.9.0" above "0.10.0".
+        self.assertEqual(len(self._selected("0.10.0", "0.9.0")), 1)
+        self.assertEqual(self._selected("0.9.0", "0.10.0"), [])
+        self.assertEqual(len(self._selected("0.3.10", "0.3.9")), 1)
 
 
 class BuildDocumentTest(unittest.TestCase):
     def _document(self, entries, refs):
-        selected = release_vex.select_for_release(entries, RELEASE_IMAGES)
+        selected = release_vex.select_for_release(entries, RELEASE_IMAGES, VERSION)
         return release_vex.build_document(selected, VERSION, REPO, TIMESTAMP, release_vex.parse_image_refs(refs))
 
     def test_no_entry_gives_no_document(self):
@@ -284,6 +320,11 @@ class BuildDocumentTest(unittest.TestCase):
 
 
 class RenderNotesTest(unittest.TestCase):
+    ALL_REFS = _refs(
+        ("k8s-operator", REGISTRY, DIGEST_A),
+        ("web-console", REGISTRY, DIGEST_B),
+        ("platform-agent", REGISTRY, DIGEST_A),
+    )
     ASSETS = [
         "checksums.txt",
         "checksums.txt.bundle",
@@ -294,7 +335,7 @@ class RenderNotesTest(unittest.TestCase):
     ]
 
     def _notes(self, entries, refs, assets=None):
-        selected = release_vex.select_for_release(entries, RELEASE_IMAGES)
+        selected = release_vex.select_for_release(entries, RELEASE_IMAGES, VERSION)
         document = release_vex.build_document(selected, VERSION, REPO, TIMESTAMP, release_vex.parse_image_refs(refs))
         assets = list(self.ASSETS if assets is None else assets)
         if document is not None:
@@ -313,7 +354,7 @@ class RenderNotesTest(unittest.TestCase):
     def test_sboms_and_signature_are_linked(self):
         notes = self._notes([], [])
         base = "https://github.com/gke-labs/kube-agents/releases/download/0.3.0/"
-        self.assertIn("Software bills of materials (Syft): 3 files", notes)
+        self.assertIn("Software bills of materials (Syft): 3 files<", notes)
         for asset in ("k8s-operator-0.3.0.spdx.json", "kube-agents-0.3.0.cdx.json", "checksums.txt.bundle"):
             self.assertIn(f"[`{asset}`]({base}{asset})", notes)
         self.assertNotIn("kube-agents-0.3.0.tar.gz", notes)
@@ -334,7 +375,7 @@ class RenderNotesTest(unittest.TestCase):
         self.assertIn("The document has 1 statement about", notes)
         self.assertIn(
             "- `CVE-2026-11111` in `platform-agent`: not affected (`vulnerable_code_not_in_execute_path`). "
-            "The image never starts the affected daemon.",
+            "`The image never starts the affected daemon.`",
             notes,
         )
         self.assertNotIn("No OpenVEX statement applies", notes)
@@ -345,6 +386,42 @@ class RenderNotesTest(unittest.TestCase):
         link = f"[`{bundle}`](https://github.com/gke-labs/kube-agents/releases/download/0.3.0/{bundle}) is its Cosign signature."
         self.assertIn(link, self._notes([NOT_AFFECTED], refs, assets=self.ASSETS + [bundle]))
         self.assertNotIn(bundle, self._notes([NOT_AFFECTED], refs))
+
+    def test_statement_text_is_not_read_as_markdown(self):
+        text = "Upgrade @babel/traverse, see #12 <!-- and the rest"
+        notes = self._notes([dict(AFFECTED, action_statement=text)], self.ALL_REFS)
+        self.assertIn(f"affected, no upstream fix. `{text}`\n", notes)
+        # Outside a code span the text appears nowhere.
+        self.assertEqual(notes.count("@babel/traverse"), 1)
+        self.assertEqual(notes.count("<!--"), 1)
+        self.assertIn("### Known Issues", notes.split("<!--")[1])
+
+    def test_text_from_a_document_with_a_backtick_stays_inside_its_code_span(self):
+        # The validator refuses a backtick, but the notes are rendered from the
+        # document, and a document is whatever is in the dist directory.
+        document = {
+            "statements": [
+                {
+                    "vulnerability": {"name": "CVE-2026-11111"},
+                    "products": [{"@id": "pkg:oci/platform-agent@sha256%3A" + DIGEST_A}],
+                    "status": "affected",
+                    "action_statement": "close ` then @someone and\na second line",
+                }
+            ]
+        }
+        notes = release_vex.render_notes(VERSION, REPO, document, [])
+        self.assertIn("fix. ``close ` then @someone and a second line``\n", notes)
+        ends = dict(document["statements"][0], action_statement="ends with `")
+        self.assertIn("fix. `` ends with ` ``\n", release_vex.render_notes(VERSION, REPO, {"statements": [ends]}, []))
+
+    def test_one_file_is_singular(self):
+        notes = self._notes([], [], assets=["k8s-operator-0.3.0.spdx.json"])
+        self.assertIn("Software bills of materials (Syft): 1 file<", notes)
+
+    def test_checksums_sentence_does_not_claim_the_signature_files(self):
+        notes = self._notes([], [])
+        self.assertIn("holds the SHA-256 of each file of the release that is not a Cosign signature", notes)
+        self.assertNotIn("each file above", notes)
 
     def test_affected_statement_names_each_image_once(self):
         refs = _refs(
@@ -357,7 +434,7 @@ class RenderNotesTest(unittest.TestCase):
         self.assertIn("The document has 2 statements about", notes)
         self.assertIn(
             "- `GHSA-2c3f-4g5h-6j7m` in `k8s-operator`, `web-console`: affected, no upstream fix. "
-            "No upstream fix exists. Keep the console behind the cluster's ingress policy.",
+            "`No upstream fix exists. Keep the console behind the cluster's ingress policy.`",
             notes,
         )
 
@@ -394,8 +471,60 @@ class CommandLineTest(unittest.TestCase):
         args = ["--version", VERSION, "--repo", REPO, "--timestamp", TIMESTAMP, "--dist-dir", str(self.dist)]
         return args + self._release_args() + [arg for ref in refs for arg in ("--image-ref", ref)]
 
-    def _notes_args(self):
-        return ["--version", VERSION, "--repo", REPO, "--dist-dir", str(self.dist)] + self._release_args()
+    def _notes_args(self, version=VERSION):
+        return ["--version", version, "--repo", REPO, "--dist-dir", str(self.dist)] + self._release_args()
+
+    def test_a_failure_is_an_error_line_not_a_traceback(self):
+        self._write(dict(AFFECTED, status=["affected"]))
+        code, _, stderr = self._run("validate")
+        self.assertEqual(code, 1)
+        self.assertIn("ERROR: statements[0]: 'status' must be one of", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_validate_refuses_a_trailing_newline(self):
+        self._write(dict(NOT_AFFECTED, images=["platform-agent\n"]))
+        code, _, stderr = self._run("validate")
+        self.assertEqual(code, 1)
+        self.assertIn("is not a release image name", stderr)
+
+    def test_asset_name_is_the_name_document_writes(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertEqual(release_vex.main(["asset-name", "--version", VERSION]), 0)
+        self.assertEqual(stdout.getvalue(), self.output.name + "\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(release_vex.main(["asset-name", "--version", "0.3.0\n"]), 1)
+
+    def test_every_command_leaves_out_a_statement_above_the_release(self):
+        # A patch of an older line: main's statement starts at 0.3.0.
+        self._write(NOT_AFFECTED)
+        old = "0.2.9"
+        code, stdout, _ = self._run("images", "--version", old, *self._release_args())
+        self.assertEqual((code, stdout), (0, ""))
+        args = self._document_args()
+        args[args.index("--version") + 1] = old
+        code, stdout, _ = self._run("document", *args)
+        self.assertEqual(code, 0)
+        self.assertIn("no OpenVEX document written", stdout)
+        self.assertEqual(list(self.dist.iterdir()), [])
+        code, stdout, _ = self._run("notes", *self._notes_args(old))
+        self.assertEqual(code, 0)
+        self.assertIn("No OpenVEX statement applies", stdout)
+
+    def test_notes_require_the_documents_signature_when_asked(self):
+        self._write(NOT_AFFECTED)
+        self._run("document", *self._document_args(*_refs(("platform-agent", REGISTRY, DIGEST_A))))
+        code, stdout, stderr = self._run("notes", "--require-signature", *self._notes_args())
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn("its Cosign signature kube-agents-0.3.0.openvex.json.bundle does not", stderr)
+        (self.dist / "kube-agents-0.3.0.openvex.json.bundle").write_text("x")
+        code, stdout, _ = self._run("notes", "--require-signature", *self._notes_args())
+        self.assertEqual(code, 0)
+        self.assertIn("is its Cosign signature", stdout)
+
+    def test_notes_with_no_document_need_no_signature(self):
+        self._write()
+        self.assertEqual(self._run("notes", "--require-signature", *self._notes_args())[0], 0)
 
     def test_validate_reports_each_problem_and_fails(self):
         self._write(dict(NOT_AFFECTED, justification="nope"), dict(AFFECTED, images=[]))
@@ -411,7 +540,7 @@ class CommandLineTest(unittest.TestCase):
 
     def test_images_prints_only_release_images_the_statements_name(self):
         self._write(NOT_AFFECTED, dict(AFFECTED, images=["web-console", "retired-image"]))
-        code, stdout, _ = self._run("images", *self._release_args())
+        code, stdout, _ = self._run("images", "--version", VERSION, *self._release_args())
         self.assertEqual(code, 0)
         self.assertEqual(stdout, "platform-agent\nweb-console\n")
 

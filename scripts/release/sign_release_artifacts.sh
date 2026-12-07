@@ -6,8 +6,7 @@ set -euo pipefail
 
 # The release's OpenVEX document (generate_release_vex.sh), which gets a
 # signature of its own, and what a Cosign bundle adds to the signed file's name.
-readonly VEX_ASSET_PREFIX="kube-agents-"
-readonly VEX_ASSET_SUFFIX=".openvex.json"
+readonly VEX_RENDERER_FILENAME="release_vex.py"
 readonly COSIGN_BUNDLE_SUFFIX=".bundle"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -75,7 +74,14 @@ echo "✅ Successfully signed release checksums to ${BUNDLE_FILE}."
 # without the checksums. A release no statement applies to has no document and
 # gets no second signature; a bundle an earlier run left is removed, so it is
 # not attached beside a document that is not there.
-VEX_FILE="${DIST_DIR}/${VEX_ASSET_PREFIX}${RELEASE_VERSION}${VEX_ASSET_SUFFIX}"
+# The document's file name comes from the script that writes it, so the two
+# cannot name different files and leave the document unsigned.
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "❌ ERROR: 'python3' is mandatory in CI for naming the OpenVEX document but was not found in PATH." >&2
+  exit 1
+fi
+VEX_ASSET_NAME="$(python3 "${SCRIPT_DIR}/${VEX_RENDERER_FILENAME}" asset-name --version "${RELEASE_VERSION}")"
+VEX_FILE="${DIST_DIR}/${VEX_ASSET_NAME}"
 VEX_BUNDLE_FILE="${VEX_FILE}${COSIGN_BUNDLE_SUFFIX}"
 if [ ! -f "${VEX_FILE}" ]; then
   rm -f "${VEX_BUNDLE_FILE}"

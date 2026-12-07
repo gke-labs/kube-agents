@@ -40,6 +40,7 @@ STATEMENT = {
     "justification": "vulnerable_code_not_in_execute_path",
     "impact_statement": "The image never starts the affected daemon.",
     "assessed": "2026-12-01",
+    "applies_from": "0.1.0",
 }
 
 
@@ -189,6 +190,52 @@ class GenerateReleaseVexTest(unittest.TestCase):
         self.assertIn("'status' must be one of", proc.stderr)
         self.assertFalse(self.output.exists())
         self.assertFalse(docker_log.exists())
+
+    def test_unknown_image_name_fails_at_release_time(self):
+        # A name neither this checkout nor the release lists is a mistake, not an image to skip.
+        self._write(dict(STATEMENT, images=["platfrom-agent"]))
+        docker_log = self._docker({})
+        proc = self._run_script()
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("'platfrom-agent' is not a release image", proc.stderr)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(docker_log.exists())
+
+    def test_statement_that_starts_at_a_later_release_is_left_out(self):
+        # A patch of an older line: the statement on main is true from a later release on.
+        self._write(dict(STATEMENT, applies_from="0.10.0"))
+        docker_log = self._docker({f"{MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent:{VERSION}": DIGEST})
+        proc = self._run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("no OpenVEX document written", proc.stdout)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(docker_log.exists())
+
+    def test_statement_applies_at_its_first_release(self):
+        self._write(dict(STATEMENT, applies_from=VERSION))
+        self._docker({f"{MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent:{VERSION}": DIGEST})
+        proc = self._run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(self.output.exists())
+
+    def test_a_digest_the_registry_did_not_report_is_refused(self):
+        # get_image_manifest_digest would hash this raw manifest text into a
+        # digest of its own; a signed statement takes the registry's or none.
+        for reported in ("", "<no value>", "sha256:abc"):
+            with self.subTest(reported=reported):
+                self._write(STATEMENT)
+                self._docker(
+                    {
+                        f"{MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent:{VERSION}": {
+                            "format": reported,
+                            "raw": '{"mediaType":"application/vnd.oci.image.index.v1+json"}',
+                        }
+                    }
+                )
+                proc = self._run_script()
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("Cannot resolve the digest of", proc.stderr)
+                self.assertFalse(self.output.exists())
 
     def test_statement_for_an_image_the_release_does_not_ship_is_left_out(self):
         # The release's own list, read at its tag: a line cut before an image
