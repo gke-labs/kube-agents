@@ -130,6 +130,9 @@ type a2aAgentCard struct {
 	Delegates bool `json:"delegates,omitempty"`
 	// ScriptsOnly is lib.AgentCard.ScriptsOnly, from spec.scriptsOnly.
 	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
+	// Scripts is lib.AgentCard.Scripts: the names of spec.scripts, in its
+	// order, and nothing else of an entry (no path, no timeout).
+	Scripts []string `json:"scripts,omitempty"`
 }
 
 // a2aCardClusterRef is lib.ClusterRef.
@@ -159,6 +162,9 @@ func desiredAgentCard(p *agentv1alpha1.AgentProfile) a2aAgentCard {
 	}
 	for _, param := range p.Spec.Parameters {
 		card.Parameters = append(card.Parameters, a2aCardParameter{Name: param.Name, Required: param.Required})
+	}
+	for _, s := range p.Spec.Scripts {
+		card.Scripts = append(card.Scripts, s.Name)
 	}
 	return card
 }

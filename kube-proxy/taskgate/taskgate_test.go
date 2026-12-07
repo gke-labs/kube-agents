@@ -332,6 +332,17 @@ func TestWorkerRefusals(t *testing.T) {
 			detail: "names no cluster",
 		},
 		{
+			// A repository-read credential (#8290): verified and bound, and
+			// still refused, since it names no cluster.
+			name: "a repository-read credential",
+			credentials: []string{with(func(c *taskcred.Claims) {
+				c.Target = nil
+				c.RepoRead = true
+			})},
+			reason: ReasonTaskCredential,
+			detail: "names no cluster",
+		},
+		{
 			name:        "a target that is not a GKE cluster name",
 			credentials: []string{with(func(c *taskcred.Claims) { c.Target.Cluster = "cluster_a" })},
 			reason:      ReasonTaskCredential,

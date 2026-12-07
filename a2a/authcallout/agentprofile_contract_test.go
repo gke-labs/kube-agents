@@ -248,4 +248,7 @@ func TestTheOperatorsCardCarriesTheRoutingFieldsLibReads(t *testing.T) {
 	if !card.Delegates {
 		t.Error("delegates didn't decode: the operator's JSON name and lib's differ")
 	}
+	if len(card.Scripts) != 1 || card.Scripts[0] != "stall-scan" {
+		t.Errorf("scripts = %v, want [stall-scan]: the operator's JSON name and lib's differ", card.Scripts)
+	}
 }

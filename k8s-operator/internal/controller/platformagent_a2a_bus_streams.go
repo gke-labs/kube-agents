@@ -453,6 +453,15 @@ type busStreamStreak struct {
 	// (pollBusMeta, #7907). In memory: an operator restart starts the clock
 	// again, which only delays the report.
 	metaOutside map[string]time.Time
+	// metaLag is each outside server's meta lag at the last poll, for the
+	// repair's "not catching up" guard (repairBusMeta).
+	metaLag map[string]uint64
+	// metaUnlistedPrev records the outside servers the leader didn't list
+	// at all at the last poll (repairBusMeta's "not catching up" guard).
+	metaUnlistedPrev map[string]bool
+	// metaRepairHeld is the guard last reported as holding the repair back,
+	// so its Event goes once per change rather than every poll.
+	metaRepairHeld string
 }
 
 // BusStreamPoller runs the check on the leader, off the reconcile path.
@@ -591,7 +600,7 @@ func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.Pl
 		// is not outside, and a stream not yet back is not a loss. The runs
 		// start again afterwards.
 		streak.missing, streak.misses, streak.unknown, streak.tasksMisses = nil, 0, 0, 0
-		streak.metaOutside = nil
+		streak.metaOutside, streak.metaLag, streak.metaUnlistedPrev, streak.metaRepairHeld = nil, nil, nil, ""
 		return nil
 	}
 	// The meta check needs only a settled bus, not the provision Job: a roll

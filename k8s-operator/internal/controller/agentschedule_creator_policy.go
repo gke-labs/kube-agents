@@ -53,13 +53,20 @@ const agentScheduleCreatorPolicyName = "kube-agents-agentschedule-creator"
 // on the kustomize path or Kubernetes 1.29, no user schedule is admitted.
 const AgentScheduleCreatorPolicyEnvVar = "A2A_AGENTSCHEDULE_CREATOR_POLICY"
 
-// agentScheduleCreatorPolicyValidations are the policy's two rules, as the
+// agentScheduleCreatorPolicyValidations are the policy's three rules, as the
 // source file spells them (agentschedule_creator_policy_test.go holds the
-// two equal). A policy whose rules differ in any way is not in place: a
+// two copies equal). A policy whose rules differ in any way is not in place: a
 // loosened rule could let anyone name a creator.
 var agentScheduleCreatorPolicyValidations = []string{
 	"variables.creatorKeys.all(k, !(k in variables.newAnnotations) ||\n  (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k]))",
 	"!variables.specChanged || variables.creatorKeys.all(k, !(k in variables.newAnnotations))",
+	// A user schedule's run-now is held to the operator and admins (#5624):
+	// it fires the schedule at its creator's tier.
+	"'system:masters' in request.userInfo.groups ||\n" +
+		"!variables.creatorKeys.exists(k, k in variables.newAnnotations || k in variables.oldAnnotations) ||\n" +
+		"!('" + agentv1alpha1.AgentScheduleRunNowAnnotation + "' in variables.newAnnotations) ||\n" +
+		"('" + agentv1alpha1.AgentScheduleRunNowAnnotation + "' in variables.oldAnnotations &&\n" +
+		"  variables.newAnnotations['" + agentv1alpha1.AgentScheduleRunNowAnnotation + "'] == variables.oldAnnotations['" + agentv1alpha1.AgentScheduleRunNowAnnotation + "'])",
 }
 
 // agentScheduleCreatorPolicyVariables are the policy's variables, name and
