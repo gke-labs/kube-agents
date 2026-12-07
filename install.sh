@@ -860,12 +860,13 @@ Flags for AI Agents & Automation:
                                 (default: DEFAULT_MODEL_MAX_TOKENS, currently 0:
                                 no max_tokens is rendered)
   --litellm-redaction[=BOOL]    Redact every request body the gateway forwards to the
-                                provider: credentials, IP literals and the rules in
-                                LITELLM_REDACTION_RULES (install.env only)
-                                (default: DEFAULT_LITELLM_REDACTION_ENABLED, currently false)
+                                provider: credentials, IP literals if an IP action is
+                                set, and the rules in LITELLM_REDACTION_RULES
+                                (install.env only)
+                                (default: DEFAULT_LITELLM_REDACTION_ENABLED, currently true)
   --litellm-redaction-ip-action=ACTION
                                 What redaction does with IP literals: pseudonym | mask | off
-                                (default: DEFAULT_LITELLM_REDACTION_IP_ACTION, currently pseudonym)
+                                (default: unset, which leaves them alone)
   --litellm-redaction-ip-allow-cidrs=LIST
                                 Comma- or space-separated networks, in CIDR form, whose
                                 addresses the model still sees
@@ -5124,7 +5125,8 @@ validate_model_max_tokens() {
 # installer_common.sh sourced.
 validate_litellm_redaction_ip_action() {
   local value="${PARAM_LITELLM_REDACTION_IP_ACTION:-$DEFAULT_LITELLM_REDACTION_IP_ACTION}"
-  if ! is_valid_redaction_ip_action "$value"; then
+  # Empty is unset, the chart's default: IP literals left alone (#8467).
+  if [ -n "$value" ] && ! is_valid_redaction_ip_action "$value"; then
     print_error "--litellm-redaction-ip-action must be one of pseudonym, mask, off, got '${value}'."
     return 1
   fi

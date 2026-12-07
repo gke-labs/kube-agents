@@ -576,10 +576,10 @@ variable "openai_compatible_ca_secret_name" {
 }
 
 variable "litellm_redaction" {
-  description = "Redaction of every request body the LiteLLM gateway forwards to a provider: the chart's litellm.redaction values, rendered only while enabled is true, so an install that leaves it off keeps the gateway config it had. ip_action is pseudonym, mask or off for IPv4 and IPv6 literals; allow_cidrs lists the networks the model must still see; each rule has a name, exactly one of pattern (a Python regular expression) or literal, and an action of mask (the chart's default when unset) or pseudonym. A litellm.redaction key set in extra_helm_values still wins. What is and is not redacted: the site's inference-gateway page, \"Redaction at the gateway\"."
+  description = "Redaction of every request body the LiteLLM gateway forwards to a provider: the chart's litellm.redaction values, on by default as in the chart, and false turns it off. ip_action is pseudonym, mask or off for IPv4 and IPv6 literals, and unset (null) leaves them alone at the gateway while the trace log still pseudonymises them; allow_cidrs lists the networks the model must still see; each rule has a name, exactly one of pattern (a Python regular expression) or literal, and an action of mask (the chart's default when unset) or pseudonym. A litellm.redaction key set in extra_helm_values still wins. What is and is not redacted: the site's inference-gateway page, \"Redaction at the gateway\"."
   type = object({
-    enabled     = optional(bool, false)
-    ip_action   = optional(string, "pseudonym")
+    enabled     = optional(bool, true)
+    ip_action   = optional(string)
     allow_cidrs = optional(list(string), [])
     rules = optional(list(object({
       name    = string
@@ -596,7 +596,7 @@ variable "litellm_redaction" {
   # reads none of these when redaction is off, and a leftover value must not
   # stop an upgrade or a destroy.
   validation {
-    condition     = !var.litellm_redaction.enabled || contains(["mask", "pseudonym", "off"], var.litellm_redaction.ip_action)
+    condition     = !var.litellm_redaction.enabled || contains(["mask", "pseudonym", "off"], var.litellm_redaction.ip_action == null ? "off" : var.litellm_redaction.ip_action)
     error_message = "litellm_redaction.ip_action must be one of mask, pseudonym, off."
   }
 

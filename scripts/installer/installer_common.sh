@@ -5943,7 +5943,8 @@ write_tfvars_from_state() {
   local redaction_ip_action="" redaction_rules="[]"
   if is_truthy "$redaction_enabled"; then
     redaction_ip_action="${LITELLM_REDACTION_IP_ACTION:-$DEFAULT_LITELLM_REDACTION_IP_ACTION}"
-    if ! is_valid_redaction_ip_action "$redaction_ip_action"; then
+    # Empty is unset, the chart's default ("off" at the gateway).
+    if [ -n "$redaction_ip_action" ] && ! is_valid_redaction_ip_action "$redaction_ip_action"; then
       print_error "LITELLM_REDACTION_IP_ACTION='${redaction_ip_action}' is not one of mask, pseudonym, off. Fix it in install.env."
       return 1
     fi
@@ -6119,12 +6120,14 @@ write_tfvars_from_state() {
     echo "# (PLATFORM_AGENT_SIZING_PROFILE in install.env, default auto)."
     echo "platform_agent_sizing_profile = $(hcl_str "$platform_agent_sizing_profile")"
     echo ""
-    echo "# Gateway redaction (LITELLM_REDACTION_* in install.env). The composition"
-    echo "# renders nothing into the chart while enabled is false."
+    echo "# Gateway redaction (LITELLM_REDACTION_* in install.env), on by default."
+    echo "# An unset ip_action leaves IP literals alone at the gateway."
     if is_truthy "$redaction_enabled"; then
       echo "litellm_redaction = {"
       echo "  enabled     = true"
-      echo "  ip_action   = $(hcl_str "$redaction_ip_action")"
+      if [ -n "$redaction_ip_action" ]; then
+        echo "  ip_action   = $(hcl_str "$redaction_ip_action")"
+      fi
       echo "  allow_cidrs = $(hcl_csv_list "${LITELLM_REDACTION_IP_ALLOW_CIDRS:-}")"
       echo "  rules       = ${redaction_rules}"
       echo "}"

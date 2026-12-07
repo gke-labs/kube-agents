@@ -7432,8 +7432,9 @@ class LitellmRedactionPersistsThroughInstallEnvTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             dest = self._bootstrap_with_export(tmp, ":")
             text = dest.read_text()
-            self.assertIn("LITELLM_REDACTION_ENABLED=false\n", text)
-            self.assertIn("LITELLM_REDACTION_IP_ACTION=pseudonym\n", text)
+            self.assertIn("LITELLM_REDACTION_ENABLED=true\n", text)
+            # Unset, recorded empty: the chart's default leaves IP literals alone (#8467).
+            self.assertIn("LITELLM_REDACTION_IP_ACTION=''\n", text)
             self.assertIn("LITELLM_REDACTION_IP_ALLOW_CIDRS=''\n", text)
             self.assertIn("LITELLM_REDACTION_RULES=''\n", text)
 

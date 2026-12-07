@@ -1467,7 +1467,8 @@ class TestCompositionWiring(unittest.TestCase):
 
     def test_the_variable_accepts_what_the_chart_accepts(self) -> None:
         for chart_literal, variable_literal in (
-            ('(list "mask" "pseudonym" "off")', 'contains(["mask", "pseudonym", "off"], var.litellm_redaction.ip_action)'),
+            # Unset (null) is the chart's default, "off".
+            ('(list "mask" "pseudonym" "off")', 'contains(["mask", "pseudonym", "off"], var.litellm_redaction.ip_action == null ? "off" : var.litellm_redaction.ip_action)'),
             ('(list "mask" "pseudonym")', 'contains(["mask", "pseudonym"], r.action == null ? "mask" : r.action)'),
             ("`^[A-Za-z0-9][A-Za-z0-9_.\\-]*$`", 'regex("^[A-Za-z0-9][A-Za-z0-9_.-]*$", r.name)'),
         ):
@@ -1484,16 +1485,18 @@ class TestCompositionWiring(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertIn("condition     = !var.litellm_redaction.enabled || ", line)
 
-    def test_redaction_reaches_the_chart_only_while_enabled_without_null_rule_keys(self) -> None:
-        # Off, the litellm values must not change, or every existing install's
-        # gateway rolls on upgrade; a null rule key fails the chart's checks.
-        self.assertIn("var.litellm_redaction.enabled ? {\n        redaction = {", self.main_tf)
+    def test_redaction_reaches_the_chart_on_or_off_without_null_keys(self) -> None:
+        # The chart turns redaction on by default (#8467), so off has to be
+        # rendered as enabled = false; a null rule key or ip action fails the
+        # chart's checks, so an unset one is dropped.
+        self.assertIn("redaction = var.litellm_redaction.enabled ? {", self.main_tf)
+        self.assertIn("} : { enabled = false }", self.main_tf)
         # The chart value names, which the chart reads with defaults: a
         # misspelt key would drop the setting without an error.
         for line in (
             "enabled = true",
-            "action     = var.litellm_redaction.ip_action",
-            "allowCidrs = var.litellm_redaction.allow_cidrs",
+            "{ allowCidrs = var.litellm_redaction.allow_cidrs },",
+            "var.litellm_redaction.ip_action == null ? {} : { action = var.litellm_redaction.ip_action },",
         ):
             self.assertIn(line, self.main_tf)
         self.assertIn('(dict "ip" (dict "action" $ipAction "allowCidrs" ($ip.allowCidrs', self.chart)

@@ -1451,13 +1451,13 @@ class InstallerCommonTest(unittest.TestCase):
     }
 
     def test_tfvars_carry_litellm_redaction(self):
-        # Off writes the toggle alone: the other keys are inert, so a leftover
-        # value is neither read nor checked. The composition renders nothing
-        # into the chart while enabled is false.
+        # On by default (#8467), with an unset IP action left out so the
+        # chart's own default applies. Off writes the toggle alone: the other
+        # keys are inert, so a leftover value is neither read nor checked.
         with tempfile.TemporaryDirectory() as out_dir:
             dest = pathlib.Path(out_dir) / "terraform.tfvars"
             for env, expected in (
-                ({}, "litellm_redaction = { enabled = false }\n"),
+                ({}, "litellm_redaction = {\n  enabled     = true\n  allow_cidrs = []\n  rules       = []\n}\n"),
                 (
                     {
                         "LITELLM_REDACTION_ENABLED": "off",
