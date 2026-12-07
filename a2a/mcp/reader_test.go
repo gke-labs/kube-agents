@@ -222,6 +222,22 @@ func TestTheServerCapsEveryPull(t *testing.T) {
 	if err != nil || read != n {
 		t.Fatalf("read %d with err %v; want all %d", read, err, n)
 	}
+	// The observer subscriptions are on nc, a separate connection from the
+	// drain's, so their callbacks run asynchronously in background dispatchers.
+	// Under load the drain can read all n messages and return before nc has
+	// processed the 409 trailer ending the first pull and the second pull request.
+	// Wait for nc to receive both before asserting the server applied the cap.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_ = nc.Flush()
+		mu.Lock()
+		done := capped > 0 && len(pulls) >= 2
+		mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if len(pulls) == 0 {
