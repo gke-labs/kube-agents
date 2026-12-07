@@ -2,7 +2,7 @@ Subject: Fit the gke-upgrades description under the 1,024-byte ceiling
 
 Why: `scripts/check_prompt_assets.py` caps a skill description at 1,024 UTF-8 bytes, as `a2a/lib/persona/load.go` does; Hermes `skills_list` truncates past 1,024 characters, which on 1,218 bytes cut the whole "Don't use for" boundary. The trim keeps the first 60 characters (the startup prompt shows 57 plus an ellipsis) and every routing category. It stays apart from 0007 because the reason differs; 0007 is `Retire-When: never`, so this patch does not lose its base.
 Local-Issue: #8427
-Eval-Case: none (the startup prompt is byte-identical; skills_list now returns the full description, including the "Don't use for" boundary it truncated before)
+Eval-Case: upgrades-service-mesh-channel-downgrade-probe
 Retire-When: never; the 1,024-byte ceiling and the mesh wording of patch 0007 are this repository's
 
 diff --git a/SKILL.md b/SKILL.md
