@@ -4163,7 +4163,7 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # on the shared path, whatever role the caller asked to index it
         # under; the project path takes only a snapshot so labelled.
         self.assertIn("if isProject && !expectProject {", curator)
-        self.assertIn("if expectProject && !isProject {", curator)
+        self.assertIn('if expectProject && !isProject && (resp.StatusCode == http.StatusOK || strings.TrimSpace(parsed.Role) != "") {', curator)
         # And a repository the install lists in project_repos never reaches
         # the shared path, whatever role the caller asserts, managed
         # included: the project list is asked ahead of the asserted role, and
@@ -4206,7 +4206,14 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn('if strings.TrimSpace(req.Role) != "" {', project)
         self.assertIn("if len(req.Records) > 0 || req.FromLocal || req.BatchTotal != 0 || req.BatchIndex != 0 || "
                       'strings.TrimSpace(req.BatchID) != "" {', project)
-        self.assertIn('tmp, err := os.MkdirTemp("", "curator-project-")', project)
+        self.assertIn("stagingParent := c.projectStagingDir()", project)
+        self.assertIn('tmp, err := os.MkdirTemp(stagingParent, "curator-project-")', project)
+        self.assertIn("defer func() { _ = os.RemoveAll(stagingParent) }()", project)
+        # Staged beside RepoDir, never in it (readers walk all of RepoDir),
+        # and an answer with no archive (so no label) never syncs the bank.
+        self.assertIn("return filepath.Join(filepath.Dir(clean), filepath.Base(clean)+projectStagingSuffix)",
+                      body(curator, "func (c *Curator) projectStagingDir("))
+        self.assertIn('if len(tarBytes) == 0 {\n\t\t\treturn "", errNotProjectSnapshot', project)
         self.assertIn('vDir := filepath.Join(tmp, "repo")', project)
         self.assertNotIn("verifiedRepoDirFor(", project)
         self.assertIn("c.fetchBrokerSnapshotLocked(ctx, strings.TrimSpace(listEntry), true, ", project)
@@ -4214,10 +4221,17 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
                         project.index("SyncProjectRecordsToHindsight("))
         self.assertNotIn("indexedRepoRecords", project)
         self.assertNotIn("contextRepoRecords", project)
-        # Only that path asks the broker for a project snapshot.
+        # Only that path asks the broker for a project snapshot: every other
+        # fetch passes false, and every request passes false or the fetch's
+        # own expectProject through.
+        fetches = re.findall(r"\bc\.fetchBrokerSnapshotLocked\(ctx, [^,]+, (\w+), ", curator)
+        self.assertEqual(sorted(fetches), ["false", "true"])
         self.assertEqual(1, curator.count("c.fetchBrokerSnapshotLocked(ctx, strings.TrimSpace(listEntry), true, "))
-        self.assertNotRegex(curator.replace("c.fetchBrokerSnapshotLocked(ctx, strings.TrimSpace(listEntry), true, ", ""),
-                            r"(?:fetchBrokerSnapshotLocked\([^)]*|postBrokerSnapshotRequest\(.*), true\)")
+        requests = re.findall(r"\bc\.postBrokerSnapshotRequest\((.*?)\n\t*\}, (\w+)\)", curator, re.S)
+        self.assertTrue(requests)
+        self.assertEqual(len(requests), curator.count("c.postBrokerSnapshotRequest("))
+        for _, flag in requests:
+            self.assertIn(flag, ("false", "expectProject"))
         # The project bank's writer takes project records only, and the
         # shared sync never names the project bank.
         retain = body(hindsight, "func (h *HindsightClient) RetainProjectRecord(")

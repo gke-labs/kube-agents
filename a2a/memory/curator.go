@@ -1253,9 +1253,12 @@ func (c *Curator) postBrokerSnapshotRequest(ctx context.Context, httpClient *htt
 		// path (indexProjectRepoLocked) accepts this label.
 		return resp.StatusCode, nil, brokerSnapshotResponse{}, errProjectSnapshot
 	}
-	if expectProject && !isProject {
+	if expectProject && !isProject && (resp.StatusCode == http.StatusOK || strings.TrimSpace(parsed.Role) != "") {
 		// The curator's project_repos lists this repository but the broker
-		// doesn't: the two lists disagree, so nothing is indexed as project.
+		// served it unlabelled: the two lists disagree, so nothing is indexed
+		// as project. Only an archive-carrying answer is labelled; a
+		// too-large or path-not-found answer carries no role, and the
+		// narrowed request that follows it is checked here in turn.
 		return resp.StatusCode, nil, brokerSnapshotResponse{}, errNotProjectSnapshot
 	}
 	return resp.StatusCode, rawResp, parsed, nil
@@ -4030,6 +4033,20 @@ func parseRepoStateEntries(raw []byte) (entries []string, nonEmpty bool) {
 	return entries, hasActiveLine
 }
 
+// projectStagingSuffix names where a project snapshot is unpacked while it
+// is indexed: a sibling of the curator's RepoDir (<RepoDir>.project-staging),
+// never inside it, since several readers walk the whole of RepoDir.
+const projectStagingSuffix = ".project-staging"
+
+func (c *Curator) projectStagingDir() string {
+	repoDir := strings.TrimSpace(c.cfg.RepoDir)
+	if repoDir == "" {
+		return ""
+	}
+	clean := filepath.Clean(repoDir)
+	return filepath.Join(filepath.Dir(clean), filepath.Base(clean)+projectStagingSuffix)
+}
+
 // indexProjectRepo indexes a repository the install's project_repos lists
 // into ProjectBankID. Its records come only from the broker's snapshot, which
 // must carry the project label (the broker admits the curator only while a
@@ -4058,13 +4075,25 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 	c.indexMu.Lock()
 	defer c.indexMu.Unlock()
 
-	// The snapshot is unpacked outside the verified tree, which shared
-	// readers load, and removed when indexing ends.
-	tmp, err := os.MkdirTemp("", "curator-project-")
-	if err != nil {
-		return refuse(err.Error())
+	// The snapshot is unpacked under the curator's own state (the container's
+	// root filesystem is read-only), outside the verified tree and the
+	// knowledge roots shared readers load, and removed when indexing ends.
+	// indexMu makes this the only project index running, so whatever is
+	// there already is a crashed index's leftover, cleared first.
+	stagingParent := c.projectStagingDir()
+	if stagingParent == "" {
+		return refuse("the curator has no state directory to stage a project snapshot in")
 	}
-	defer func() { _ = os.RemoveAll(tmp) }()
+	_ = os.RemoveAll(stagingParent)
+	if err := os.MkdirAll(stagingParent, recordDirPerm); err != nil {
+		c.log.Warn("curator: project staging unavailable", "repo", CanonicalRepoID(listEntry))
+		return refuse("the project snapshot could not be staged")
+	}
+	defer func() { _ = os.RemoveAll(stagingParent) }()
+	tmp, err := os.MkdirTemp(stagingParent, "curator-project-")
+	if err != nil {
+		return refuse("the project snapshot could not be staged")
+	}
 	vDir := filepath.Join(tmp, "repo")
 	// One key per repository whatever spelling the caller or the list uses:
 	// the tags, document ids and the stale-document sweep all use it, so the
@@ -4075,19 +4104,32 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 		return refuse(fmt.Sprintf("repo %q has no canonical owner/name", repoID))
 	}
 	rev, err := c.fetchBrokerSnapshotLocked(ctx, strings.TrimSpace(listEntry), true, func(rev string, tarBytes []byte) (string, error) {
+		// An answer with no archive (too large with no record root, or no
+		// such path) carries no label, so nothing vouches that it is the
+		// project repository's: the sync below would empty the bank on it.
+		// It indexes nothing and the bank keeps what it has.
+		if len(tarBytes) == 0 {
+			return "", errNotProjectSnapshot
+		}
 		if err := unpackVerifiedSnapshotArchive(tmp, vDir, cleanRepo, tarBytes, false); err != nil {
 			return "", err
 		}
 		return strings.TrimSpace(rev), nil
 	})
 	if err != nil {
-		return refuse(err.Error())
+		// The broker's refusals are the curator's own sentinels; anything
+		// else is answered generically, since an error can carry a body.
+		if errors.Is(err, errNotProjectSnapshot) {
+			return refuse(errNotProjectSnapshot.Error())
+		}
+		c.log.Warn("curator: project snapshot failed", "repo", cleanRepo)
+		return refuse("the project snapshot could not be fetched")
 	}
 	var loaded []Record
 	if st, sErr := os.Stat(vDir); sErr == nil && st.IsDir() {
 		loaded, err = loadSingleDirRecordsForIndex(vDir)
 		if err != nil {
-			resp := refuse(err.Error())
+			resp := refuse("the project snapshot could not be read")
 			resp.Revision = rev
 			return resp
 		}
@@ -4102,7 +4144,8 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 	}
 	upserted, deleted, err := SyncProjectRecordsToHindsight(ctx, c.cfg.Hindsight, cleanRepo, kept)
 	if err != nil {
-		resp := refuse(err.Error())
+		c.log.Warn("curator: project bank sync failed", "repo", cleanRepo, "upserted", len(upserted))
+		resp := refuse("the project bank could not be updated")
 		resp.Revision = rev
 		return resp
 	}

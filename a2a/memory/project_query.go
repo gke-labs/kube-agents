@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -54,7 +55,8 @@ type ProjectQueryRequest struct {
 	Schema     string `json:"schema"`
 	Query      string `json:"query"`
 	MaxRecords int    `json:"max_records,omitempty"`
-	// Task is the asking task's id, for the curator's log line only.
+	// Task is the asking task's id, for the curator's log line only, so it
+	// must look like one (reProjectTaskID): free text never reaches a log.
 	Task string `json:"task,omitempty"`
 }
 
@@ -64,6 +66,12 @@ func decodeProjectQuery(raw []byte) (ProjectQueryRequest, error) {
 	var req ProjectQueryRequest
 	if len(raw) > maxProjectRequestBytes {
 		return req, fmt.Errorf("request exceeds %d bytes", maxProjectRequestBytes)
+	}
+	// encoding/json matches keys case-insensitively and keeps the last of a
+	// repeated key, which DisallowUnknownFields lets through; strict here
+	// means each key exactly as the schema spells it, once.
+	if err := checkProjectQueryKeys(raw); err != nil {
+		return req, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -86,11 +94,48 @@ func decodeProjectQuery(raw []byte) (ProjectQueryRequest, error) {
 		return ProjectQueryRequest{}, fmt.Errorf("max_records must be between 0 and %d", maxProjectRecords)
 	case len(req.Task) > maxProjectTaskBytes:
 		return ProjectQueryRequest{}, fmt.Errorf("task exceeds %d bytes", maxProjectTaskBytes)
+	case req.Task != "" && !reProjectTaskID.MatchString(req.Task):
+		return ProjectQueryRequest{}, errors.New("task is not a task id")
 	}
 	if req.MaxRecords == 0 {
 		req.MaxRecords = defaultProjectRecords
 	}
 	return req, nil
+}
+
+// reProjectTaskID is the shape of a task id the project query logs.
+var reProjectTaskID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]*$`)
+
+// projectQueryKeys are the request's keys, spelled exactly.
+var projectQueryKeys = map[string]bool{"schema": true, "query": true, "max_records": true, "task": true}
+
+// checkProjectQueryKeys refuses a request whose top-level object has a key
+// not spelled exactly as the schema names it, or any key twice.
+func checkProjectQueryKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return errors.New("invalid request: not a JSON object")
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("invalid request: %w", err)
+		}
+		key, _ := tok.(string)
+		if !projectQueryKeys[key] {
+			return fmt.Errorf("invalid request: unknown field %q", key)
+		}
+		if seen[key] {
+			return fmt.Errorf("invalid request: field %q repeated", key)
+		}
+		seen[key] = true
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return fmt.Errorf("invalid request: %w", err)
+		}
+	}
+	return nil
 }
 
 // configuredProjectRepoKeys is the canonical key of every repository the
@@ -149,7 +194,7 @@ func (c *Curator) HandleProjectQuery(ctx context.Context, raw []byte) MemoryQuer
 		if err != nil {
 			resp.Results = []HindsightRecallResult{}
 			resp.Error = "project recall failed"
-			c.log.Warn("curator: project recall failed", "task", req.Task, "err", err)
+			c.log.Warn("curator: project recall failed", "task", req.Task, "reason", "recall")
 			return resp
 		}
 		if len(hits) == 0 {
@@ -159,7 +204,7 @@ func (c *Curator) HandleProjectQuery(ctx context.Context, raw []byte) MemoryQuer
 		if err != nil {
 			resp.Results = []HindsightRecallResult{}
 			resp.Error = "project recall failed"
-			c.log.Warn("curator: project document list failed", "task", req.Task, "err", err)
+			c.log.Warn("curator: project recall failed", "task", req.Task, "reason", "document list")
 			return resp
 		}
 		prefix := DocPrefix + repo + ":"
