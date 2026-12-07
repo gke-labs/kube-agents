@@ -452,7 +452,7 @@ type PlatformAgentIntegrationSpec struct {
 	// MCPServers turns on external MCP servers behind the credential broker.
 	// An item in the list is the switch for one server that the broker's code
 	// names: it gives the site and the Secret key with the credential. Empty,
-	// the default, turns on none. An item has an effect only on a broker
+	// the default, turns on none. An item turns a server on only on a broker
 	// image that serves the server it names.
 	// +listType=map
 	// +listMapKey=name

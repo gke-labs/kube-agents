@@ -88,11 +88,22 @@ func TestNoExternalMCPServerRendersNothing(t *testing.T) {
 	busSecret.Spec.Integration.MCPServers[0].CredentialsRef.Name = agentv1alpha1.A2ACredsSecretName(busSecret.Name)
 	inferenceKey := datadogAgent()
 	inferenceKey.Spec.Integration.MCPServers[0].CredentialsRef.Name = agentv1alpha1.InferenceCallerKeysSecretName
+	kubeProxyKey := datadogAgent()
+	kubeProxyKey.Spec.Integration.MCPServers[0].CredentialsRef.Name = kubeProxyTLSSecretName(kubeProxyKey)
+	// A credentialsRef that names the Secret of a forge's credentialsRef, for
+	// a forge of a provider that takes no credentialsRef too.
+	forgeSecret := datadogAgent()
+	forgeSecret.Spec.Integration.Forges = []agentv1alpha1.ForgeSpec{{
+		Name: "ghes", Provider: agentv1alpha1.GitProviderGitHub, Host: "ghes.example.com",
+		CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: testDatadogSecret},
+	}}
 	for name, agent := range map[string]*agentv1alpha1.PlatformAgent{
 		"no item":                        brokerPodAgent(),
 		"a site outside the closed list": refused,
 		"a bus credential Secret":        busSecret,
 		"the inference caller key map":   inferenceKey,
+		"the kube-proxy's serving key":   kubeProxyKey,
+		"a forge's credentialsRef":       forgeSecret,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, found := buildCredentialProxyPolicyConfigMap(agent).Data[externalMCPServersKey]; found {

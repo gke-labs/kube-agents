@@ -18,6 +18,7 @@ package webhook
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -134,10 +135,10 @@ func TestWebhookRejectsExternalMCPCredentialVolumeAndEnvOverrides(t *testing.T) 
 	}
 }
 
-// An external MCP server may not take a Secret with the name of one of the
-// operator's own as its credential, so that only the named server's credential
-// reaches the broker's pod. The name is read by its form, for an agent of any name. A
-// Secret of the CR's author with another name is admitted.
+// An external MCP server may not take a Secret with a name form of the
+// operator's credential Secrets as its credential, and not the Secret of a
+// forge's credentialsRef. The name is read by its form, for an agent of any
+// name. A Secret of the CR's author with another name is admitted.
 func TestWebhookRejectsAnExternalMCPCredentialsRefToAnOperatorSecret(t *testing.T) {
 	ctx := context.Background()
 	val := &PlatformAgentCustomValidator{}
@@ -163,13 +164,46 @@ func TestWebhookRejectsAnExternalMCPCredentialsRefToAnOperatorSecret(t *testing.
 
 	own := append(agentv1alpha1.A2ACredentialSecretNames(agentName),
 		agentName+"-inference-key-platform", agentv1alpha1.InferenceCallerKeysSecretName,
-		agentv1alpha1.A2ACredsSecretName("another"), "another-inference-key-platform")
+		agentv1alpha1.A2ACredsSecretName("another"), "another-inference-key-platform",
+		agentName+"-a2a-mcp-token", agentName+"-a2a-inject", agentName+"-a2a-door",
+		agentName+"-kube-proxy-tls", agentName+"-credential-proxy-control", "another-kube-proxy-tls",
+		agentName+"-bus-run-20261207t0101")
 	for _, secret := range own {
 		t.Run(secret, func(t *testing.T) {
 			_, err := val.ValidateCreate(ctx, agentWith(secret))
 			assertFieldError(t, err, "spec.integration.mcpServers[0].credentialsRef.name")
 		})
 	}
+
+	t.Run("the Secret of a forge's credentialsRef", func(t *testing.T) {
+		agent := agentWith("gitea-token")
+		agent.Spec.Integration.Forges = []agentv1alpha1.ForgeSpec{{
+			Name: "gitea", Provider: agentv1alpha1.GitProviderGitea, Host: "gitea.example.com",
+			CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "gitea-token"},
+		}}
+		_, err := val.ValidateCreate(ctx, agent)
+		assertFieldError(t, err, "spec.integration.mcpServers[0].credentialsRef.name")
+		if err == nil || !strings.Contains(err.Error(), "the Secret of a forge's credentialsRef") {
+			t.Errorf("the refusal does not say that a forge names the Secret: %v", err)
+		}
+	})
+
+	// A Secret that a forge names and that has a reserved name form gets one
+	// refusal, the one of the name form.
+	t.Run("a forge's credentialsRef with a reserved name form", func(t *testing.T) {
+		secret := agentName + "-kube-proxy-tls"
+		agent := agentWith(secret)
+		agent.Spec.Integration.Forges = []agentv1alpha1.ForgeSpec{{
+			Name: "gitea", Provider: agentv1alpha1.GitProviderGitea, Host: "gitea.example.com",
+			CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: secret},
+		}}
+		_, err := val.ValidateCreate(ctx, agent)
+		assertFieldError(t, err, "spec.integration.mcpServers[0].credentialsRef.name")
+		if err == nil || !strings.Contains(err.Error(), "one of the forms that the field credentialsRef lists") ||
+			strings.Contains(err.Error(), "the Secret of a forge's credentialsRef") {
+			t.Errorf("expected the refusal of the name form alone: %v", err)
+		}
+	})
 
 	t.Run("the error names the item", func(t *testing.T) {
 		_, err := val.ValidateCreate(ctx, agentWith("datadog-mcp", agentv1alpha1.InferenceCallerKeysSecretName))

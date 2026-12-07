@@ -72,8 +72,10 @@ type brokerExternalMCPServer struct {
 // brokerExternalMCPServers is the list the declaration hands the broker, or
 // nil. An item the closed lists refuse is left out
 // (ValidExternalMCPServers), so the broker gets no site the code does not
-// name. So is an item whose credentialsRef names a Secret of the operator's
-// own, so no key of such a Secret is mounted into the broker's pod.
+// name. So is an item whose credentialsRef names a Secret with a name form of
+// the operator's credential Secrets or a forge credential Secret
+// (IsExternalMCPReservedSecretName, ExternalMCPCredentialsRefNamesForgeSecret),
+// so this list mounts no key of such a Secret.
 func brokerExternalMCPServers(agent *agentv1alpha1.PlatformAgent) []brokerExternalMCPServer {
 	var servers []brokerExternalMCPServer
 	for _, server := range agent.Spec.Integration.ValidExternalMCPServers() {

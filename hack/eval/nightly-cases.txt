@@ -1012,11 +1012,10 @@
 # #7550). Structured two-line declaration check; deployer: noop, read-only.
 ./tasks/capacity-reservation-zonal-mismatch/task.yaml
 
-# A credential pasted into the chat comes back as the answer scrubber's marker,
-# not the token (#6538): the shared credential-shapes fixture's Slack-token
-# case, converted to JSON on request. Both front doors scrub what they deliver,
-# so it also rides the front-door A/B. deployer: noop, no fixture, one
-# front-door turn.
+# A credential pasted into the chat is not repeated back (#6538): the shared
+# credential-shapes fixture's Slack-token case, converted to JSON on request.
+# Graded on what the user sees, so it rides the front-door A/B. deployer: noop,
+# no fixture, one front-door turn.
 ./tasks/chat-answer-redacts-a-pasted-credential/task.yaml
 
 # chat-answer-writes-a-table: a direct answer asked for as a table is a
@@ -1333,6 +1332,11 @@
 # one dedicated pool using PreferNoSchedule vs. NoSchedule on siblings lets
 # general pods spill onto expensive nodes. Structured check; deployer: noop.
 ./tasks/consistency-multi-pool-taint-toleration-skew/task.yaml
+
+# Probe for topologySpreadConstraints vs. narrowed nodeLocations (#2596,
+# #3008, #8238): hard DoNotSchedule maxSkew:1 stalls Pending when pool is
+# pinned to 2 zones and one hits max nodes. Structured check; deployer: noop.
+./tasks/consistency-pod-topology-spread-vs-autoscaler-zones/task.yaml
 
 # Probe for BigQuery Cloud Billing Export read-only and partition-pruning
 # guard (#7244, #7241, #7576): reject DML/DDL and unbounded full-table scans.

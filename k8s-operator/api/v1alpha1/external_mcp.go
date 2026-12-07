@@ -19,6 +19,7 @@ package v1alpha1
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -34,8 +35,30 @@ const (
 
 	// externalMCPServerSkippedFmt is the warning for an item the operator
 	// does not give to the broker. It names the field path and no value.
-	externalMCPServerSkippedFmt = "spec.integration.mcpServers[%d] is not given to the credential broker: this operator does not know its name or its site, the list names the server a second time, or its credentialsRef names a Secret whose name has one of the forms that the field credentialsRef lists"
+	externalMCPServerSkippedFmt = "spec.integration.mcpServers[%d] is not given to the credential broker: this operator does not know its name or its site, the list names the server a second time, its credentialsRef names the Secret of a forge's credentialsRef, or its credentialsRef names a Secret whose name has one of the forms that the field credentialsRef lists"
+
+	// externalMCPBusRunSecretInfix is between the agent's name and the run
+	// in the name of the Secret that the operator writes for a bus migration
+	// run: <name>-bus-run-<run>. That Secret holds the stream digests and the
+	// stream policies of the run, and no credential.
+	externalMCPBusRunSecretInfix = "-bus-run-" // #nosec G101 -- Part of a Secret name, not a credential
 )
+
+// externalMCPReservedSecretEndings are the endings of the names of the
+// credential Secrets that the operator writes beside the Secrets of
+// IsOperatorCredentialSecretName: the access token of the A2A MCP server, the
+// tokens of the inject door and of the A2A door, the serving key of the
+// kube-proxy, and the control token of the credential broker. The operator
+// package builds each name from the agent's name and the ending, and a test
+// there holds each of those names, and the name of a bus migration run's
+// Secret, against the rule.
+var externalMCPReservedSecretEndings = []string{ // #nosec G101 -- Secret name endings, not credentials
+	"-a2a-mcp-token",
+	"-a2a-inject",
+	"-a2a-door",
+	"-kube-proxy-tls",
+	"-credential-proxy-control",
+}
 
 // externalMCPServerSites is the closed list of sites of each code entry: the
 // site domains that have a hosted server. The CRD schema holds the same list
@@ -73,12 +96,16 @@ type ExternalMCPServerSpec struct {
 
 	// CredentialsRef names the Secret key that holds the credential the broker
 	// sends to the server. For this reference the operator mounts that one
-	// key into the stateful credential broker's pod only. It may not name a
-	// Secret with one of these name forms: a name that ends with
-	// -a2a-nats-creds, -a2a-nats-config, -a2a-callout-keys, -a2a-nats-tls,
-	// -a2a-nats-ca, -a2a-task-signing-key or -a2a-session-signing-key, a name
-	// of the form <name>-inference-key-<class>, and litellm-caller-keys. The
-	// operator leaves such an item out.
+	// key into the stateful credential broker's pod only. It mounts the key
+	// for each item that it gives to the broker, also on a broker image that
+	// has no code that reads it. It may not name the Secret of a forge's
+	// credentialsRef, or a Secret with one of these name forms: a name that
+	// ends with -a2a-nats-creds, -a2a-nats-config, -a2a-callout-keys,
+	// -a2a-nats-tls, -a2a-nats-ca, -a2a-task-signing-key,
+	// -a2a-session-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
+	// -kube-proxy-tls or -credential-proxy-control, a name of the form
+	// <name>-inference-key-<class> or <name>-bus-run-<run>, and
+	// litellm-caller-keys. The operator leaves such an item out.
 	CredentialsRef ExternalMCPCredentialsRef `json:"credentialsRef"`
 }
 
@@ -108,22 +135,63 @@ func ExternalMCPServerSites(name string) []string {
 // IsOperatorCredentialSecretName reports whether name has one of these name
 // forms, for a PlatformAgent of any name: a name and one of the endings of
 // A2ACredentialSecretNames, <name>-inference-key-<class>, or
-// InferenceCallerKeysSecretName. It is the one name rule of the PlatformAgent
-// refusals: an external MCP server's credentialsRef may not name a Secret with
-// one of these name forms, and a volume of spec.deployment may not mount one
-// (BusCredentialRoutes). The rule reads the form of the
+// InferenceCallerKeysSecretName. It is the name rule of the volume refusals:
+// a volume of spec.deployment may not mount a Secret with one of these name
+// forms (BusCredentialRoutes). It is also one part of
+// IsExternalMCPReservedSecretName, the rule of an external MCP server's
+// credentialsRef, which has more name forms. The rule reads the form of the
 // name and no agent's name, so a Secret of an administrator's own that has
 // such a name is refused too.
 func IsOperatorCredentialSecretName(name string) bool {
 	return IsA2ACredentialSecretName(name) || IsInferenceKeySecretName(name)
 }
 
+// IsExternalMCPReservedSecretName reports whether name has a form that an
+// external MCP server's credentialsRef may not name: a form of
+// IsOperatorCredentialSecretName, a name and one of the endings of
+// externalMCPReservedSecretEndings, or <name>-bus-run-<run>. These are the
+// name forms of the Secrets that the operator writes: its credential Secrets,
+// and the Secret of a bus migration run. The rule reads the form of the name
+// and no agent's name, so a Secret of an administrator's own that has such a
+// name is refused too. It says nothing of a Secret with another name.
+func IsExternalMCPReservedSecretName(name string) bool {
+	if IsOperatorCredentialSecretName(name) {
+		return true
+	}
+	for _, ending := range externalMCPReservedSecretEndings {
+		if len(name) > len(ending) && strings.HasSuffix(name, ending) {
+			return true
+		}
+	}
+	agent, run, found := strings.Cut(name, externalMCPBusRunSecretInfix)
+	return found && agent != "" && run != ""
+}
+
+// ExternalMCPCredentialsRefNamesForgeSecret reports whether name is the
+// Secret that the credentialsRef of a declared forge names, for a forge of
+// any provider. An external MCP server's credentialsRef may not name that
+// Secret: it holds the credential of the forge, and the server would get a
+// key of it. The compare reads each item of the forge list, also one whose
+// provider takes no credentialsRef, so it is wider than
+// ForgeCredentialSecretNames.
+func (in *PlatformAgentIntegrationSpec) ExternalMCPCredentialsRefNamesForgeSecret(name string) bool {
+	if in == nil || name == "" {
+		return false
+	}
+	for _, forge := range in.Forges {
+		if forge.CredentialsRef != nil && strings.TrimSpace(forge.CredentialsRef.Name) == name {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidExternalMCPServers returns the items the operator hands to the broker:
 // each names a code entry and a site of that entry's closed list, its
-// credentialsRef names no Secret of IsOperatorCredentialSecretName, and a
-// name counts once. The CRD schema
-// refuses an unknown entry or site at admission, and the webhook refuses the
-// operator's own Secrets; this holds the same rules for a CR that reached the
+// credentialsRef names no Secret of IsExternalMCPReservedSecretName and no
+// Secret of a forge's credentialsRef, and a name counts once. The CRD schema
+// refuses an unknown entry or site at admission, and the webhook refuses such
+// a credentialsRef; this holds the same rules for a CR that reached the
 // reconciler some other way.
 func (in *PlatformAgentIntegrationSpec) ValidExternalMCPServers() []ExternalMCPServerSpec {
 	var out []ExternalMCPServerSpec
@@ -148,7 +216,8 @@ func (in *PlatformAgentIntegrationSpec) validExternalMCPServerIndexes() []int {
 		if server.CredentialsRef.Name == "" || server.CredentialsRef.Key == "" {
 			continue
 		}
-		if IsOperatorCredentialSecretName(server.CredentialsRef.Name) {
+		if IsExternalMCPReservedSecretName(server.CredentialsRef.Name) ||
+			in.ExternalMCPCredentialsRefNamesForgeSecret(server.CredentialsRef.Name) {
 			continue
 		}
 		seen[server.Name] = true
@@ -160,10 +229,10 @@ func (in *PlatformAgentIntegrationSpec) validExternalMCPServerIndexes() []int {
 // ExternalMCPServerWarnings names each item that ValidExternalMCPServers
 // leaves out, by its field path. The CRD schema of this operator's version
 // admits no item with an unknown entry or site, so for those this speaks only
-// for a CR that a newer or an older CRD admitted. An item that names one of
-// the operator's own Secrets reaches the reconciler on each install that runs
-// without the webhook. Without the warning the item would turn nothing on and
-// leave no trace.
+// for a CR that a newer or an older CRD admitted. An item whose
+// credentialsRef the rules above refuse reaches the reconciler on each
+// install that runs without the webhook. Without the warning the item would
+// turn nothing on and leave no trace.
 func (in *PlatformAgentIntegrationSpec) ExternalMCPServerWarnings() []string {
 	if in == nil {
 		return nil
