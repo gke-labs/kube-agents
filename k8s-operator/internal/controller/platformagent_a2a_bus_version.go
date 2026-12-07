@@ -337,13 +337,27 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 		// one).
 		var start *a2aBusServerVersion
 		var seeded *a2aBusVersionRecord
-		if rec != nil {
+		liveV, liveVersioned := a2aBusImageVersion(live)
+		switch {
+		case rec != nil && liveVersioned && rec.Version.Less(liveV) && !a2aBusImageIsOwn(live, liveV, want):
+			// The bus runs a newer server than the record says, from an image
+			// that isn't the operator's: neither can be trusted to step from.
+			start = nil
+		case rec != nil && liveVersioned && rec.Version.Less(liveV):
+			// The bus runs a newer server than the record says (a record
+			// edited or restored to an older value). The walk never renders
+			// below what runs: it starts from that, which becomes the record.
+			start = &liveV
+			seeded = &a2aBusVersionRecord{Version: liveV}
+		case rec != nil:
 			start = &rec.Version
-		} else if liveV, ok := a2aBusImageVersion(live); ok {
+		case liveVersioned:
 			start = &liveV
 			seeded = &a2aBusVersionRecord{Version: liveV}
 		}
-		if start != nil && (start.Less(wantV) || (*start == wantV && !r.a2aBusWalkDone(agent, wantV))) {
+		if rec != nil && liveVersioned && rec.Version.Less(liveV) && start == nil {
+			d = a2aBusImageDecision{Refused: a2aBusRecordAhead, Live: live}
+		} else if start != nil && (start.Less(wantV) || (*start == wantV && !r.a2aBusWalkDone(agent, wantV))) {
 			configRolls := confHash != "" && stsRead != nil && stsRead.Spec.Template.Annotations[a2aConfigHashAnnotation] != confHash
 			step := r.walkA2ABus(ctx, agent, stsRead, *start, seeded, wantV, want, live, configRolls)
 			d, version = step.decision, step.version
@@ -351,9 +365,16 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 				requeue = a2aBusWalkPoll
 			}
 		} else {
+			if seeded != nil && rec != nil {
+				// The record is raised to what runs before the guard reads it.
+				rec = seeded
+			}
 			d = guardA2ABusImage(want, rec, recErr, live)
 			if d.Refused == "" {
 				version = a2aBusCurrentState(wantV)
+			}
+			if seeded != nil && d.Record == nil {
+				d.Record = seeded
 			}
 		}
 	}
@@ -441,6 +462,10 @@ func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersi
 		runs := d.Live + ", whose tag doesn't say a NATS server version"
 		if liveV, ok := a2aBusImageVersion(d.Live); ok {
 			runs = "NATS server " + liveV.String()
+			if rec.Version.Less(liveV) {
+				return fmt.Sprintf("%s: the %s annotation says the bus has run NATS server %s, but the bus runs %s from %s, which isn't this operator's image, so neither can be stepped from. Set the bus image back to this operator's, or fix the annotation to the version the bus has run; removing it clears this guard, for a bus whose data you can lose.",
+					kept, a2aBusVersionAnnotation, rec.Version, runs, d.Live)
+			}
 		}
 		return fmt.Sprintf("%s: the %s annotation says the bus has run NATS server %s, but the bus runs %s and no image this operator knows is %s, so it can't take the next step from there. Fix the annotation to the version the bus has run, or remove it to clear this guard; remove it only for a bus whose data you can lose.",
 			kept, a2aBusVersionAnnotation, rec.Version, runs, rec.Version)
@@ -489,4 +514,19 @@ func setA2ABusImageHeldCondition(agent *agentv1alpha1.PlatformAgent, msg string,
 		ObservedGeneration: agent.Generation,
 		LastTransitionTime: now,
 	})
+}
+
+// a2aBusImageIsOwn reports whether image, running version v, comes from the
+// operator's own repository or the hop table's for v.
+func a2aBusImageIsOwn(image string, v a2aBusServerVersion, want string) bool {
+	repo := a2aBusImageRepository(image)
+	if repo == a2aBusImageRepository(want) {
+		return true
+	}
+	for _, h := range a2aBusHops() {
+		if h.Version == v && repo == a2aBusImageRepository(h.Image) {
+			return true
+		}
+	}
+	return false
 }

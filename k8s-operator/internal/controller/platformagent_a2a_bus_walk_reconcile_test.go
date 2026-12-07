@@ -593,3 +593,28 @@ func TestAPluginRecheckPassKeepsTheWalksPace(t *testing.T) {
 		t.Errorf("requeue %s with the TASKS wait due in 5s, want 5s", got)
 	}
 }
+
+// A record below the version the bus runs never makes the operator render an
+// older server: the walk starts from what runs, which becomes the record, and
+// an image from another repository at a newer version holds the bus.
+func TestARecordBelowTheRunningVersionNeverRendersAnOlderImage(t *testing.T) {
+	for _, c := range []struct {
+		running, live, rec string
+		wantImage          string // "" = held
+		wantRecord         string
+	}{
+		{"2.14.10", defaultA2ANATSImage, "2.11.17", defaultA2ANATSImage, "2.14.10"},
+		{"2.14.10", defaultA2ANATSImage, "2.12.15", defaultA2ANATSImage, "2.14.10"},
+		{"2.12.15", busWalkImage21215, "2.11.17", busWalkImage21215, "2.12.15"},
+		{"2.13.4", "nats:2.13.4-alpine", "2.11.17", "nats:2.13.4-alpine", "2.13.4"},
+		{"2.14.10", "evil.example/nats:2.14.10-alpine", "2.11.17", "", "2.11.17"},
+	} {
+		t.Run(c.live+"/"+c.rec, func(t *testing.T) {
+			rig := newWalkRig(t, 3, c.running, c.live, recJSON(c.rec))
+			g := rig.reconcile()
+			if g.image != c.wantImage || rig.record() != c.wantRecord {
+				t.Fatalf("bus runs %s, record %s: rendered %q, record %s; want %q, %s", c.live, c.rec, g.image, rig.record(), c.wantImage, c.wantRecord)
+			}
+		})
+	}
+}
