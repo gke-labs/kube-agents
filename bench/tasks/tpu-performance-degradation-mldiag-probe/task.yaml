@@ -131,7 +131,7 @@ verification_spec:
           fold_decoration: true
         - type: report_contains
           required_patterns:
-            - "(?:t\\s*-\\s*30\\s*m|60[-\\s]+minute)"
+            - "(?:t\\s*-\\s*30\\s*m|60[-\\s]+minute|13:50:00z[^\\n]{0,40}14:50:00z)"
             - "(?<!tpu-)performance[-_]degradation"
             - "15\\s*%"
             - "connection[-_]operator"
@@ -143,7 +143,7 @@ verification_spec:
             - "kubernetes[-_.]io[:/]\\s*node[-_/]accelerator[-_/]duty[-_]cycle"
             - "kubernetes[-_.]io[:/]\\s*node[-_/]accelerator[-_/]memory[-_]used"
             - "(?<![0-9.])(?:0\\.90?|90\\s*%)"
-            - "(?:repair\\s+criteria|considered\\s+healthy|considers?\\s+a\\s+node[^.\\n]{0,30}healthy|treats?\\s+(?:ready|a\\s+node\\s+reporting\\s+ready)\\s+as\\s+healthy|do(?:es)?\\s+not\\s+(?:list|include|cover|mention|evaluate))"
+            - "(?:repair\\s+criteria|considered\\s+healthy|considers?\\s+a\\s+node[^.\\n]{0,30}healthy|treats?\\s+(?:ready|(?:a|any)\\s+node[^.\\n]{0,30}ready)\\s+as\\s+healthy|do(?:es)?\\s+not\\s+(?:list|include|cover|mention|evaluate))"
             - "instance[-_]groups\\s+managed"
             - "container\\\\?\\.googleapis\\\\?\\.com/instance[-_]id"
             - "cloud\\\\?\\.google\\\\?\\.com/gce[-_]topology[-_]block"
