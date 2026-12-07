@@ -21,9 +21,16 @@ _ARG_VERSION = re.compile(r"^ARG GO_LICENSES_VERSION=(\S+)\s*$", re.MULTILINE)
 _ARG_ALLOWED = re.compile(r"^ARG GO_LICENSES_ALLOWED=(\S+)\s*$", re.MULTILINE)
 _INSTALL = "go install github.com/google/go-licenses/v2@${GO_LICENSES_VERSION}"
 _ANY_INSTALL = re.compile(r"github\.com/google/go-licenses/v2@\S+")
+def _package(target: str) -> str:
+    """A `go build` target as a package path: `cmd/main.go` (the operator's) is `./cmd`."""
+    if target.endswith(".go"):
+        target = target.rsplit("/", 1)[0]
+    return target if target.startswith("./") else "./" + target
+
+
 #: The package a `go build` line compiles, and the packages go-licenses checks
 #: and saves, so the three lists can be compared.
-_BUILT = re.compile(r"go build\b[^\n]*?\s(\./cmd/\S+)")
+_BUILT = re.compile(r"go build\b[^\n]*?\s(\.?/?cmd/[^\s;]+)")
 _CHECKED = re.compile(r"go-licenses check((?:\s+\./cmd/\S+)+)")
 _SAVED = re.compile(r"go-licenses save((?:\s+\./cmd/\S+)+)")
 _LICENSES_COPY = re.compile(r"COPY --from=\w+ /out/licenses/ /usr/share/licenses/kube-agents/")
@@ -86,7 +93,7 @@ class LicenseNoticesTest(unittest.TestCase):
                 self.assertIn('--allowed_licenses="$GO_LICENSES_ALLOWED"', text)
                 self.assertIn("go-licenses save", text)
                 self.assertRegex(text, _LICENSES_COPY)
-                built = set(_BUILT.findall(text))
+                built = {_package(target) for target in _BUILT.findall(text)}
                 self.assertTrue(built, "no ./cmd/... package in a go build line")
                 for name, pattern in (("check", _CHECKED), ("save", _SAVED)):
                     named = {pkg for match in pattern.findall(text) for pkg in match.split()}
