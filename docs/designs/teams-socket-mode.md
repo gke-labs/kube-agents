@@ -66,6 +66,27 @@ While the bot was in socket mode, the install's HTTPS receiver got nothing. Afte
 
 The spike did not cover channels and group chats, card presses, invokes, the token refresh, a reconnect after a drop, two clients at once, or any load. Section 12's live test plan covers these except two clients at once and load. The design runs one replica, so what two clients would show stays an open question (section 14), and load is not tested.
 
+### What the live test showed
+
+On 2026-12-06 the receiver built from the socket-mode branch ran on the dev install against the test tenant for about 75 minutes (run `2026-12-04-teams-socket-live`).
+
+What passed:
+
+- The HTTPS path on the test build took one message and served it before the switch.
+- With `delivery: socket` set, the pod was Ready after 8 seconds and the three geos were ready within 11 seconds. Each ticket had a lifetime of 10 minutes.
+- A personal message and a channel mention arrived over the socket and were accepted, with no refusal counted.
+- Six messages sent across a ticket replacement were all accepted.
+- Four rounds of ticket replacement ran in every geo, with no reconnect and no pod restart.
+- The broker's pod was deleted with sockets open. The sockets stayed up and no reconnect was counted.
+- After the bot was switched back to the HTTPS endpoint at Microsoft, Microsoft closed the three sockets within about a minute, and the receiver was then refused once a minute with "Socket mode is not enabled for this bot." Setting `delivery: https` brought the Service and the ingress rule back, and the HTTPS endpoint answered again.
+
+What did not:
+
+- A message action's click over the socket was queued and the install answered it, but the dialog showed "Unable to reach app. Please try again." The receiver's reply frame carried `status` and `body` alone. Microsoft's page requires `protocolVersion` and the envelope's `envelopeId` in every reply frame and takes the delivery as failed without them. The receiver now sends both. The corrected frame has not been run against Microsoft.
+- After the receiver's pod was deleted, the new pod's three ticket requests were refused with a 401 and no detail within 60 milliseconds of its start. The receiver waited its one-minute refusal delay and connected on the first retry, about 88 seconds after the old pod went. The run did not record whether the broker or Microsoft answered the 401 (section 14).
+- Messages sent while no socket was connected were not delivered after the receiver reconnected. This is one run.
+- The messages meant to arrive while the broker was down arrived after its new pod was up, so the run shows nothing about a 502 reply frame.
+
 ## 5. Decisions
 
 These were agreed before this document was written.
@@ -168,6 +189,8 @@ It runs one supervisor per geo. Each supervisor loops through the same steps.
 
 A ticket is good for one socket. The supervisor never reuses one.
 
+During a replacement two sockets are open in the geo. An activity that arrives on both is handled once: the gateway and the Planning Agent's adapter each drop a repeated activity id.
+
 Microsoft sends a `SocketClosing` notice before some closes. The supervisor acts on its code: `Replaced` needs nothing; `TokenReused` and `NoIdentity` mean a new ticket; `SocketModeDisabled` means the bot is no longer in socket mode.
 
 The numbers above are Microsoft's recommended client settings. They are named constants in the receiver.
@@ -178,7 +201,9 @@ Microsoft answers 403 when socket mode is not on for the bot. Its page says: "St
 
 The reason is the switch-over. The admin turns the setting on in the install and then at Microsoft, in either order, and the receiver has to pick up the second step without a restart. One call a minute per geo is the cost.
 
-A 401 means the broker's token was refused. It gets the same slow retry.
+The broker answers 401 or 403 in two cases, and the receiver tells them apart by the answer's body. A refusal the broker relays from Microsoft carries Microsoft's status under `teams`. A refusal of the broker's own carries none: the receiver's ServiceAccount token was not authenticated, the token could not be held to the receiver's pod, or the caller's role is not admitted on the route. The receiver logs the second kind in the broker's words and counts it under `ticket_failed`.
+
+Only Microsoft's 403 gets the slow retry from the first attempt. Any other refusal, Microsoft's 401 or one of the broker's own, can pass by itself, as the live test showed at pod start. The receiver retries it after 1, 2, 4, 8 and 15 seconds, and once a minute after that. A socket that comes up starts the count again.
 
 ### One activity
 
@@ -186,7 +211,7 @@ Microsoft's `Activity` call carries an envelope. Its `payload` is the activity e
 
 The receiver applies the checks that still apply, in the same order as today, with the `botKey` check in the place the signature check has: payload size, JSON object, the envelope's `botKey`, channel `msteams`, tenant. It then forwards the payload to the broker's `/v1/chat/teams/events` with the same bounds as today, 5 seconds, or 4 for a message action's click. From the broker on, nothing differs: the same queue, the same intake checks, the same pull by the gateway or the Planning Agent.
 
-The reply frame goes back on the same call.
+The reply frame goes back on the same call. It carries `protocolVersion` 1, the envelope's `envelopeId`, the `status` as a number, and for an invoke the `body` as the JSON object the HTTPS endpoint would return. Microsoft's page gives this shape and says a reply without the version or with another `envelopeId` counts as a failed delivery.
 
 | Outcome                          | Reply frame                                                       |
 | -------------------------------- | ----------------------------------------------------------------- |
@@ -198,7 +223,7 @@ The reply frame goes back on the same call.
 
 Microsoft sends the next activity without waiting for the previous reply, so the receiver handles calls concurrently, with a bound on calls in flight per socket.
 
-Two points are unverified and belong to the live tests: the exact shape Microsoft expects for an invoke's `body`, and what Microsoft does with an activity whose reply is 502 or 503.
+Two points are unverified and belong to the live tests: that Microsoft shows the dialog for a message action's click answered with this frame, and what Microsoft does with an activity whose reply is 502 or 503.
 
 ### What replaces the signature check
 
@@ -220,7 +245,7 @@ The Go SignalR library `github.com/philippseith/signalr` was considered and set 
 
 The receiver runs one replica with the `Recreate` strategy. On the HTTPS path a rollout is a short refusal that Microsoft's delivery tolerates. On a socket, a rollout is a period with no socket connected. Microsoft's page says it "won't deliver any activities to your agent until it establishes a socket connection". Whether those activities are held or lost is not stated.
 
-This design keeps one replica and `Recreate` for socket mode, and measures the gap live before deciding anything further. Two overlapping pods would need answers this design does not have yet: Microsoft's socket limit per region, and whether an activity goes to one open socket or to all of them. The gateway already drops a repeated activity id.
+This design keeps one replica and `Recreate` for socket mode, and measures the gap live before deciding anything further. Two overlapping pods would need answers this design does not have yet: Microsoft's socket limit per region, and whether an activity goes to one open socket or to all of them. The gateway and the Planning Agent's adapter already drop a repeated activity id.
 
 ## 8. Switching between the two methods
 
@@ -252,6 +277,10 @@ The receiver already sees every inbound activity, so the token gives its pod not
 
 The `teams-inbound` role grows from one path to two. It still cannot pull the queue, settle a receipt, or call the outbound API.
 
+The broker admits that role to `POST /v1/chat/teams/socket` whatever the delivery setting, and puts no rate bound on the route. Each call makes one connect request to Microsoft under the bot's token. A compromised receiver could spend the bot's quota at Microsoft that way. It gets a ticket only while the bot is in socket mode at Microsoft. The preview accepts this. The only bounds are the receiver's own retry schedule and Microsoft's rate limiting.
+
+A socket carries no signed token per activity, so on the socket path the receiver cannot run two checks the HTTPS path runs: the token's `serviceurl` claim matched against the activity's `serviceUrl`, and the signing key's endorsement for the activity's channel. Three receiver checks remain: the envelope's `botKey` against the app id, the channel and the tenant. The Bot Framework host allowlist on `serviceUrl` also remains. The broker applies it at intake, the gateway and the Planning Agent's adapter apply it to each activity they pull, and the broker applies it again to every outbound call. The bot's token therefore goes only to a Bot Framework host. Which allowed host an activity names is not bound. An activity's authenticity on the socket path rests on the TLS connection opened with Microsoft's one-socket ticket.
+
 Socket mode removes the install's one port open to the internet. With `delivery: socket` nothing accepts a connection from outside the cluster.
 
 The receiver's logging rule extends to the new values: no access token, no socket URL query, no activity body. A connection id may be logged; it identifies a socket and grants nothing.
@@ -260,15 +289,16 @@ The broker reaches one new host and the receiver one new family of hosts. Neithe
 
 ## 10. What a person sees when it breaks
 
-| Failure                                    | What happens                                                                                                                     | What tells the admin                                                                                                             |
-| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| The bot is not in socket mode at Microsoft | Every geo is refused once a minute. Teams is silent.                                                                             | The receiver logs Microsoft's own message, "Socket mode is not enabled for this bot." The connect counter grows under `refused`. |
-| One geo cannot connect                     | Conversations homed in that geo go unanswered and the others work. This is an assumption about Microsoft's routing (section 14). | The per-geo state gauge is 0 for that geo.                                                                                       |
-| The broker restarts                        | Open sockets keep working. Activities that arrive while it is down get a 502 reply frame. New tickets fail until it is back.     | The receiver's relay-failure counter, as today.                                                                                  |
-| The receiver restarts                      | No socket for a few seconds.                                                                                                     | The gap measured in section 12 goes on the setup page.                                                                           |
-| The proxy blocks WebSocket                 | Tickets succeed and sockets fail to open.                                                                                        | The connect counter grows under `socket_failed`, with the proxy's status in the log.                                             |
-| The broker's queue is full                 | The reply frame is 503.                                                                                                          | The receiver's `queue_full` outcome, as today.                                                                                   |
-| Microsoft changes the protocol version     | The receiver refuses a ticket or frame whose `protocolVersion` is not 1 and logs it.                                             | A distinct log line and counter label, so the cause is not mistaken for a network fault.                                         |
+| Failure                                    | What happens                                                                                                                                                                                                                                                   | What tells the admin                                                                                                                                                                         |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The bot is not in socket mode at Microsoft | Every geo is refused once a minute. Teams is silent. When the bot is switched away while sockets are open, Microsoft closes them within about a minute, with WebSocket close code 1000 and no `SocketClosing` notice in the live test, and the refusals start. | The receiver logs Microsoft's own message, "Socket mode is not enabled for this bot." The connect counter grows under `refused`, the state gauge is 0 in every geo, and the pod is NotReady. |
+| One geo cannot connect                     | Conversations homed in that geo go unanswered and the others work. This is an assumption about Microsoft's routing (section 14).                                                                                                                               | The per-geo state gauge is 0 for that geo.                                                                                                                                                   |
+| The broker restarts                        | Open sockets keep working. Activities that arrive while it is down get a 502 reply frame. New tickets fail until it is back.                                                                                                                                   | The receiver's relay-failure counter, as today.                                                                                                                                              |
+| The receiver restarts                      | No socket from the old pod's end until the new pod connects. In the live test the new pod started 25 seconds after the old one was deleted, and messages sent meanwhile were not delivered afterwards.                                                         | The gap measured in section 12 goes on the setup page.                                                                                                                                       |
+| A ticket request is refused at pod start   | In the live test the new pod's first requests got a 401 with no detail and the next attempt succeeded. The receiver retries after 1, 2, 4, 8 and 15 seconds, then once a minute.                                                                               | The log says whether Microsoft or the broker refused. The connect counter grows under `refused` for Microsoft and `ticket_failed` for the broker.                                            |
+| The proxy blocks WebSocket                 | Tickets succeed and sockets fail to open.                                                                                                                                                                                                                      | The connect counter grows under `socket_failed`, with the proxy's status in the log.                                                                                                         |
+| The broker's queue is full                 | The reply frame is 503.                                                                                                                                                                                                                                        | The receiver's `queue_full` outcome, as today.                                                                                                                                               |
+| Microsoft changes the protocol version     | The receiver refuses a ticket or frame whose `protocolVersion` is not 1 and logs it.                                                                                                                                                                           | A distinct log line and counter label, so the cause is not mistaken for a network fault.                                                                                                     |
 
 Metrics, in the receiver's existing namespace `kubeagents_teams_inbound`:
 
@@ -322,6 +352,18 @@ The live plan covers what the spike did not, except two clients at once and load
 6. Each geo blocked in turn.
 7. The switch from HTTPS and back, timed.
 
+The live test of 2026-12-06 (section 4) ran part of the plan.
+
+- Item 1: the channel mention and the personal chat passed. The group chat was not run.
+- Item 2: the message action's click ran and failed at the dialog. The card press was not run.
+- Item 3 passed: six messages across a replacement, all answered.
+- Item 4 ran once: about 88 seconds without a socket, 60 of them the refusal delay after the 401 at start, and the messages sent in the gap were not delivered afterwards.
+- Item 5: the sockets stayed open through the broker's restart. The messages sent for it arrived after the new broker pod was up, so no activity got a 502 reply frame and that part is inconclusive.
+- Item 6 was not run. The install has no setting that keeps one geo from connecting, and a NetworkPolicy cannot match a host name.
+- Item 7 ran: from `delivery: socket` to three ready geos took 11 seconds, and Microsoft closed the sockets within about a minute of the switch back.
+
+The day-long run and the recordings from Microsoft's SDK have not been made. The message action's click, the receiver restart and the broker restart need another run on the corrected build.
+
 ## 13. Order of the work
 
 Two pull requests, then a follow-up for the receiver's golden file. The two do not depend on each other and can be open at the same time.
@@ -333,8 +375,9 @@ The second is one pull request so that it is live-tested as a whole before it op
 
 ## 14. Open questions
 
-1. Does Microsoft hold or drop activities while no socket is connected? The live plan answers it, and the answer decides whether one replica with `Recreate` is enough.
-2. What shape does Microsoft expect for an invoke's `body` in the reply frame, and what does it do with an activity whose reply is 502 or 503? The live plan answers both.
+1. Does Microsoft hold or drop activities while no socket is connected? In the one live run, activities sent while no socket was connected were not delivered afterwards. If a second run agrees, one replica with `Recreate` loses what is sent during a restart, and the setup page has to say so.
+2. Does Microsoft show the dialog for a message action's click over the socket, and what does it do with an activity whose reply is 502 or 503? In the live run the click was served and the dialog failed, on a reply frame without `protocolVersion` and `envelopeId`. Microsoft's page requires both and the receiver now sends them, with the `body` as a JSON object. A second run has to show the dialog. No activity got a 502 or 503 in the live run.
 3. What is Microsoft's socket limit per region, and does an activity go to one open socket or to all of them? The live plan does not cover this. A second replica needs the answer first.
 4. Microsoft's page says socket mode is "only available for newly created bots and agents", yet the test bot, created weeks earlier, was accepted. Whether an older bot is always accepted is unknown.
 5. Does Microsoft deliver a conversation's activities only to the socket of its home geo? Section 10 assumes so. Blocking each geo in turn in the live plan tests it.
+6. Who answered the 401 the receiver got at pod start in the live run, the broker or Microsoft? The run kept no broker log for that moment. The broker's own 401 covers a token it could not hold to the receiver's pod, which includes a pod the API server does not yet list an address for. The receiver's log now names which of the two refused.
