@@ -647,7 +647,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-snapshot-unpacked",
         "a2a/memory/curator.go",
-        ("\tif strings.EqualFold(strings.TrimSpace(parsed.Role), RoleProject) {\n",
+        ("\tif isProject && !expectProject {\n",
          "\tif false {\n"),
         "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
         "unpack whatever the broker returns, since the broker admitted the "
