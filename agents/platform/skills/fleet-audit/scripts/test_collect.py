@@ -10020,6 +10020,48 @@ class TestUnboundSaAutomount(unittest.TestCase):
                 )
                 self.assertEqual(collect.check_unbound_sa_automount(ctx), [])
 
+    # GKE's fleet membership read grant: a ClusterRole `membership-reader`
+    # bound to an authenticated group. Read-only on memberships.hub.gke.io, it
+    # grants a ServiceAccount nothing the check is about, and counted it
+    # silenced the check on every fleet-registered cluster (#8413).
+    MEMBERSHIP_READ_RULE = [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["get", "list", "watch"]}]
+
+    def fleet_ctx(self, rules, group="system:authenticated", role_in_dump=True):
+        roles = [cluster_role("membership-reader", rules)] if role_in_dump else []
+        binding = role_binding("ClusterRole", "membership-reader", [subject("Group", group)])
+        return self.ctx(roles=roles, clusterrolebindings=[binding])
+
+    def test_the_fleet_membership_read_grant_does_not_silence_the_check(self):
+        for group in ("system:authenticated", "system:serviceaccounts"):
+            with self.subTest(group=group):
+                (hit,) = collect.check_unbound_sa_automount(self.fleet_ctx(self.MEMBERSHIP_READ_RULE, group=group))
+                self.assertEqual(hit["object"], "Deployment/api")
+
+    def test_a_membership_reader_role_with_any_wider_rule_still_counts_as_a_grant(self):
+        wider = [
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["get", "update"]}],
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships", "secrets"], "verbs": ["get"]}],
+            [{"apiGroups": ["", "hub.gke.io"], "resources": ["memberships"], "verbs": ["get"]}],
+            self.MEMBERSHIP_READ_RULE + [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}],
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["*"]}],
+            self.MEMBERSHIP_READ_RULE + [{"nonResourceURLs": ["/metrics"], "verbs": ["get"]}],
+            [],
+        ]
+        for rules in wider:
+            with self.subTest(rules=rules):
+                self.assertEqual(collect.check_unbound_sa_automount(self.fleet_ctx(rules)), [])
+
+    def test_a_membership_reader_binding_whose_role_the_dump_lacks_still_counts(self):
+        ctx = self.fleet_ctx(self.MEMBERSHIP_READ_RULE, role_in_dump=False)
+        self.assertEqual(collect.check_unbound_sa_automount(ctx), [])
+
+    def test_a_role_kind_named_membership_reader_is_not_the_fleet_grant(self):
+        ctx = self.ctx(
+            roles=[cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE, ns="shop")],
+            rolebindings=[role_binding("Role", "membership-reader", [subject("Group", "system:serviceaccounts:shop")], ns="shop")],
+        )
+        self.assertEqual(collect.check_unbound_sa_automount(ctx), [])
+
     def test_the_pod_level_override_suppresses_it(self):
         ctx = self.ctx(workloads=[self.wl(automountServiceAccountToken=False)])
         self.assertEqual(collect.check_unbound_sa_automount(ctx), [])

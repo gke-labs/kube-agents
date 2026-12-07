@@ -9755,6 +9755,19 @@ _BASELINE_AUTHENTICATED_ROLES = frozenset({
     "system:public-info-viewer",
     "system:service-account-issuer-discovery",
 })
+# A GKE fleet membership's read grant. The eval pool's fleet-registered
+# seeded-a carries `ClusterRoleBinding/membership-reader`, binding a role of
+# that name to an authenticated group (read on a pool cluster, 2026-12-04); a
+# GKE cluster not registered to a fleet carries no such binding (read on a
+# fresh Standard cluster, 2026-12-06). It is skipped by its rules, not its
+# name: only a
+# ClusterRole of this name whose every rule is read-only on
+# `memberships.hub.gke.io` counts as baseline, so a hand-written role of the
+# same name with any other grant still counts as a grant.
+_FLEET_MEMBERSHIP_READER_ROLE = "membership-reader"
+_FLEET_MEMBERSHIP_API_GROUP = "hub.gke.io"
+_FLEET_MEMBERSHIP_RESOURCE = "memberships"
+_READ_ONLY_VERBS = frozenset({"get", "list", "watch"})
 # The one role Kubernetes binds to `system:unauthenticated` out of the box.
 # The other three above are bound to authenticated callers or ServiceAccounts
 # only, so an anonymous binding of any of them was written by someone.
@@ -9770,6 +9783,40 @@ _IMPACT_UNBOUND_SA_AUTOMOUNT = (
     "defences are written against. No grant in this cluster stands behind the "
     "token, so the workload loses nothing here by turning the mount off."
 )
+
+
+def _is_fleet_membership_reader(role_ref: dict, context: dict) -> bool:
+    """Whether a binding's role is GKE's fleet membership read grant.
+
+    True only for a ClusterRole named `membership-reader` that the dump
+    carries and whose every rule reads `memberships.hub.gke.io` and nothing
+    else: no other API group, resource, non-resource URL or verb. A role the
+    dump does not carry, or one of that name with any wider rule, is not
+    this grant and keeps counting as one.
+    """
+    if role_ref.get("kind") != "ClusterRole" or role_ref.get("name") != _FLEET_MEMBERSHIP_READER_ROLE:
+        return False
+    roles = [
+        r for r in context.get("roles") or []
+        if r.get("kind") == "ClusterRole"
+        and (r.get("metadata") or {}).get("name") == _FLEET_MEMBERSHIP_READER_ROLE
+    ]
+    if len(roles) != 1:
+        return False
+    rules = roles[0].get("rules") or []
+    if not rules:
+        return False
+    for rule in rules:
+        if rule.get("nonResourceURLs"):
+            return False
+        if set(rule.get("apiGroups") or []) != {_FLEET_MEMBERSHIP_API_GROUP}:
+            return False
+        if set(rule.get("resources") or []) != {_FLEET_MEMBERSHIP_RESOURCE}:
+            return False
+        verbs = set(rule.get("verbs") or [])
+        if not verbs or not verbs <= _READ_ONLY_VERBS:
+            return False
+    return True
 
 
 def _sa_groups_granted(context: dict) -> tuple[bool, set[str]]:
@@ -9789,12 +9836,18 @@ def _sa_groups_granted(context: dict) -> tuple[bool, set[str]]:
     namespace's grant must not silence the check for the rest of the cluster.
 
     The four roles in `_BASELINE_AUTHENTICATED_ROLES` are excluded because
-    Kubernetes ships them bound this way on every cluster.
+    Kubernetes ships them bound this way on every cluster, and GKE's fleet
+    membership read grant because a fleet-registered cluster carries it
+    (`_is_fleet_membership_reader`): counted, it silenced the check on every
+    fleet member.
     """
     universal = False
     namespaces: set[str] = set()
     for binding in (context.get("clusterrolebindings") or []) + (context.get("rolebindings") or []):
-        if (binding.get("roleRef") or {}).get("name") in _BASELINE_AUTHENTICATED_ROLES:
+        role_ref = binding.get("roleRef") or {}
+        if role_ref.get("name") in _BASELINE_AUTHENTICATED_ROLES:
+            continue
+        if _is_fleet_membership_reader(role_ref, context):
             continue
         for subject in binding.get("subjects") or []:
             if subject.get("kind") != "Group":
