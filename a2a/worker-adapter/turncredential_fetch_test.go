@@ -322,3 +322,24 @@ func TestTheBusFetcherTakesATokenBehindARetryableRefusal(t *testing.T) {
 		t.Fatalf("%d asks in %v; want the token from the first ask, without waiting out the attempt", asks.Load(), took)
 	}
 }
+
+// The turn's own context ending (the turn cancelled before it ran) ends the
+// wait at once, whatever is left of the window.
+func TestTheBusFetcherStopsWhenTheTurnsContextEnds(t *testing.T) {
+	url := startServer(t)
+	nc, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	start := time.Now()
+	token, err := natsTurnCredentialFetcher{nc: nc, pod: "chat-otter-0008", window: 10 * time.Second, attempt: 2 * time.Second}.Fetch(ctx, "t-c")
+	if token != "" || err == nil {
+		t.Fatalf("fetch = %q, %v; want none", token, err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("the fetch took %v after its turn was cancelled", took)
+	}
+}

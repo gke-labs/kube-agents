@@ -144,6 +144,10 @@ type SessionTurnCredentialAnswer struct {
 // SessionTurnCredentialRefusedMaxBytes bounds a refusal's reason.
 const SessionTurnCredentialRefusedMaxBytes = 512
 
+// sessionTurnCredentialAnswerFraming is the room an answer's JSON keys,
+// quotes and retry flag take around the token or the reason.
+const sessionTurnCredentialAnswerFraming = 64
+
 // MarshalSessionTurnCredentialAsk encodes a, refusing an empty or odd task id.
 func MarshalSessionTurnCredentialAsk(a SessionTurnCredentialAsk) ([]byte, error) {
 	if !oneToken(a.Task) {
@@ -183,7 +187,7 @@ func MarshalSessionTurnCredentialAnswer(a SessionTurnCredentialAnswer) ([]byte, 
 
 // ParseSessionTurnCredentialAnswer decodes an answer strictly.
 func ParseSessionTurnCredentialAnswer(data []byte) (SessionTurnCredentialAnswer, error) {
-	if len(data) > SessionTurnCredentialMaxBytes+SessionTurnCredentialRefusedMaxBytes+64 {
+	if len(data) > SessionTurnCredentialMaxBytes+SessionTurnCredentialRefusedMaxBytes+sessionTurnCredentialAnswerFraming {
 		return SessionTurnCredentialAnswer{}, errors.New("session turn credential answer: too large")
 	}
 	var a SessionTurnCredentialAnswer
