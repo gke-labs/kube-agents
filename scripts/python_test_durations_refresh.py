@@ -60,7 +60,7 @@ RUN_SCAN_LIMIT = 30
 #: A shard job's name: `name:` of the `test-shard` job in python-tests.yml.
 SHARD_JOB_RE = re.compile(r"Run Python Unit Tests \(shard ([1-9][0-9]*)/([1-9][0-9]*)\)")
 #: `<runs>` and `<shards>`: a count without a leading zero.
-COUNT_RE = re.compile(r"[1-9][0-9]*")
+COUNT_RE = rules.COUNT_RE
 GH = "gh"
 GIT = "git"
 #: One gh or git call; a shard's log is a few megabytes.
@@ -146,6 +146,13 @@ def download(runs: int, shards: int, repository: str) -> list[str]:
         raise RefreshError(
             f"no green {EVENT} run of {WORKFLOW} on {BRANCH} with {shards} shards in the last {RUN_SCAN_LIMIT}"
         )
+    if counted < runs:
+        # A file from fewer runs than asked for carries more of one run's
+        # noise than the margin allows for, so it is not written.
+        raise RefreshError(
+            f"{counted} of the {runs} runs asked for have one green job for each of {shards} shards; "
+            f"ask for {counted} to record from what there is"
+        )
     return logs
 
 
@@ -156,6 +163,10 @@ def record(durations: Path, runs: int, shards: int, repository: str) -> None:
 
 def compare(ref: str, durations: Path, shards: int, files: list[str]) -> str:
     """The other script's `compare` report, for the file `ref` holds against `durations`."""
+    if not durations.is_file():
+        # `read_durations` takes a missing file as an empty record, which
+        # here would be an answer about nothing.
+        raise RefreshError(f"no durations file at {durations}")
     current = rules.parse_durations(call(GIT, "-C", str(rules.REPO_ROOT), "show", f"{ref}:{DURATIONS_REPO_PATH}"))
     return rules.compare_report(*rules.compare(files, current, rules.read_durations(durations), shards))
 

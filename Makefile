@@ -507,8 +507,10 @@ e2e-tests: ## Run the live E2E promotion test suite against the target GKE clust
 # measure). The second says whether the result is worth a pull request: it prints
 # each shard's predicted seconds for the split the file at
 # PYTHON_TEST_DURATIONS_REF gives and for the split the working tree's file
-# gives, and `refresh=true` when the slowest shard differs by more than
-# REFRESH_MARGIN_PERCENT of scripts/python_test_shards.py. The two scripts'
+# gives, and `refresh=true` when the slowest shard of the first is more than
+# REFRESH_MARGIN_PERCENT of scripts/python_test_shards.py longer than the
+# slowest shard of the second. The first target fails, and writes nothing,
+# when fewer runs than asked for have one green job for each shard. The two scripts'
 # docstrings have the rules. PYTHON_TEST_CI_SHARDS is the number of shards
 # python-tests.yml runs: a run with another number is not read, and
 # tests/test_python_test_durations_refresh.py holds it to the workflow's

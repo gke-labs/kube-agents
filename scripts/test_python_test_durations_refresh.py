@@ -144,7 +144,7 @@ class RecordTest(unittest.TestCase):
             add_run(fixtures, 2, [job(31, 1), job(32, 2)], {31: log(*A_10), 32: log(*B_50)})
             add_run(fixtures, 1, [job(11, 1), job(12, 2)], {11: log(*A_30), 12: log(*B_70)})
             durations = fixtures / "durations.tsv"
-            done = run_script(env, "record", str(durations), "5", str(SHARDS))
+            done = run_script(env, "record", str(durations), "2", str(SHARDS))
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual(shards.read_durations(durations), {"tests/test_a.py": 20.0, "tests/test_b.py": 60.0})
             self.assertIn("run 3:", done.stderr)
@@ -157,9 +157,25 @@ class RecordTest(unittest.TestCase):
             add_run(fixtures, 2, THREE_SHARD_JOBS, {})
             add_run(fixtures, 1, [job(11, 1), job(12, 2)], {11: log(*A_30), 12: log(*B_70)})
             durations = fixtures / "durations.tsv"
-            done = run_script(env, "record", str(durations), "5", str(SHARDS))
+            done = run_script(env, "record", str(durations), "1", str(SHARDS))
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual(shards.read_durations(durations), {"tests/test_a.py": 10.0, "tests/test_b.py": 50.0})
+            viewed = [call.split()[2] for call in calls(fixtures) if call.startswith("run view ")]
+            self.assertEqual(sorted(set(viewed)), ["3", "4"])
+
+    def test_fewer_runs_that_count_than_asked_for_fails_and_keeps_the_file(self):
+        with stand_ins() as (fixtures, env):
+            add_run(fixtures, 4, THREE_SHARD_JOBS, {})
+            add_run(fixtures, 3, [job(31, 1), job(32, 2)], {31: log(*A_10), 32: log(*B_50)})
+            add_run(fixtures, 2, THREE_SHARD_JOBS, {})
+            add_run(fixtures, 1, [job(11, 1), job(12, 2)], {11: log(*A_30), 12: log(*B_70)})
+            durations = fixtures / "durations.tsv"
+            durations.write_text("kept\n")
+            done = run_script(env, "record", str(durations), "5", str(SHARDS))
+            self.assertEqual(done.returncode, refresh.EXIT_FAILED, done.stderr)
+            self.assertIn("1 of the 5 runs asked for", done.stderr)
+            self.assertEqual(durations.read_text(), "kept\n")
+            # The scan stops at the first run that does not count after one that did.
             viewed = [call.split()[2] for call in calls(fixtures) if call.startswith("run view ")]
             self.assertEqual(sorted(set(viewed)), ["2", "3", "4"])
 
@@ -269,6 +285,14 @@ class CompareTest(unittest.TestCase):
             done = run_script(env, "compare", "no-such-ref", str(durations), str(SHARDS), stdin=self.FILES)
         self.assertEqual(done.returncode, refresh.EXIT_FAILED)
         self.assertIn("no such ref", done.stderr)
+        self.assertEqual(done.stdout, "")
+
+    def test_a_durations_file_that_is_not_there_fails(self):
+        with stand_ins() as (fixtures, env):
+            absent = fixtures / "absent.tsv"
+            done = run_script(env, "compare", "HEAD", str(absent), str(SHARDS), stdin=self.FILES)
+        self.assertEqual(done.returncode, refresh.EXIT_FAILED)
+        self.assertIn(str(absent), done.stderr)
         self.assertEqual(done.stdout, "")
 
 

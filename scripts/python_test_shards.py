@@ -29,12 +29,12 @@ It reads each file's ``==> <path>`` block and the block's last
 file in no log keeps its entry while the file exists, so the logs of some of
 the shards leave the other shards' entries as they were. Use the logs of green runs: a red file's block can hold
 output that looks like another block. `make python-test-durations-refresh`
-downloads the logs (scripts/python_test_shard_logs.py) and runs ``record``.
+downloads the logs (scripts/python_test_durations_refresh.py) and runs ``record``.
 
 ``compare`` says whether a re-recorded durations file is worth checking in,
 with the sweep's files on stdin:
 
-    printf '%s\n' tests/test_a.py tests/test_b.py \
+    printf '%s\\n' tests/test_a.py tests/test_b.py \\
         | python3 scripts/python_test_shards.py compare <checked-in file> <re-recorded file> 5
 
 It weighs two splits by the re-recorded durations, the newer measure of what
@@ -233,6 +233,12 @@ def main(argv: list[str]) -> int:
         return 0
     if len(argv) == 4 and argv[0] == "compare" and COUNT_RE.fullmatch(argv[3]):
         files = sys.stdin.read().split()
+        # A missing file is an empty record to `assign`. Here it would be an
+        # answer about nothing, so it is an error.
+        missing = [path for path in argv[1:3] if not Path(path).is_file()]
+        if missing:
+            print(f"python_test_shards.py: no durations file at {', '.join(missing)}", file=sys.stderr)
+            return EXIT_USAGE
         current, refreshed = read_durations(Path(argv[1])), read_durations(Path(argv[2]))
         print(compare_report(*compare(files, current, refreshed, int(argv[3]))))
         return 0

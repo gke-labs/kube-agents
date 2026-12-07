@@ -255,6 +255,17 @@ class CommandLineTest(unittest.TestCase):
         self.assertEqual(same.returncode, 0, same.stderr)
         self.assertEqual(same.stdout.splitlines()[-1], "refresh=false")
 
+    def test_compare_refuses_a_durations_file_that_is_not_there(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            present, absent = Path(tmp, "present.tsv"), Path(tmp, "absent.tsv")
+            present.write_text("100\ttests/test_a.py\n")
+            for first, second in ((present, absent), (absent, present)):
+                with self.subTest(missing=(first == absent and "first") or "second"):
+                    done = self.run_script("compare", str(first), str(second), "2", stdin="tests/test_a.py\n")
+                    self.assertEqual(done.returncode, shards.EXIT_USAGE)
+                    self.assertIn(str(absent), done.stderr)
+                    self.assertNotIn("refresh=", done.stdout)
+
     def test_anything_else_is_a_usage_error(self):
         for args in (
             (),
