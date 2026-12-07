@@ -63,7 +63,7 @@ Write every item you'd report as `{"ref": ..., "standing": ...}`, candidates inc
 python3 "$S" fingerprint --items items.json
 ```
 
-If it equals the last review's `digest_fingerprint`, nothing changed. Save the state with no digest (step 6), and answer exactly `[SILENT]`, with nothing else.
+If there are no items, or the fingerprint equals the last review's `digest_fingerprint`, nothing changed. Save the state with no digest (step 6), and answer exactly `[SILENT]`, with nothing else.
 
 ## 5. The digest
 
