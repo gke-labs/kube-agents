@@ -122,6 +122,9 @@ GOMOD_BLOCK_OPEN_RE = re.compile(r"^(\w+)\s*\($")
 GOMOD_REQUIRE_KEYWORD = "require"
 GOMOD_TOOL_KEYWORD = "tool"
 GOMOD_REPLACE_KEYWORD = "replace"
+# A byte that is not UTF-8 becomes a replacement character, so the parser gets text and the file
+# gets its "not read" line where the text is not a manifest.
+DECODE_ERRORS = "replace"
 # `replace old [version] => new [version]`: the module replaced and its target.
 GOMOD_REPLACE_RE = re.compile(r"^(\S+)(?:\s+\S+)?\s+=>\s+(\S+)")
 # A replace target that starts like this is a directory, not a module version.
@@ -251,7 +254,9 @@ class Unchecked(ValueError):
 
 
 def git(root: Path, *args: str, check: bool = True) -> str:
-    done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False)
+    done = subprocess.run(
+        ["git", "-C", str(root), *args], capture_output=True, text=True, errors=DECODE_ERRORS, check=False
+    )
     if check and done.returncode != 0:
         raise GitError(f"git {' '.join(args)}: {done.stderr.strip()}")
     return done.stdout if done.returncode == 0 else ""
@@ -454,7 +459,7 @@ def read_at(root: Path, ref: str | None, path: str) -> str:
     """The file at a ref, or in the working tree; "" when it is not there."""
     if ref is None:
         try:
-            return (root / path).read_text(encoding=UTF8, errors="replace")
+            return (root / path).read_text(encoding=UTF8, errors=DECODE_ERRORS)
         except OSError:
             return ""
     return git(root, "show", f"{ref}:{path}", check=False)

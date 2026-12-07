@@ -209,11 +209,17 @@ class NewPinsTest(RangeCase):
         self.assertEqual(self.pins(self.repo.commit("tool")), [("gomod", "github.com/x/kit/cmd/gen", "v0.3.0", "indirect, tool")])
 
     def test_a_tool_the_base_already_had_does_not_list_a_new_indirect_line(self):
-        with_tool = GOMOD_BASE.replace("require (", "tool github.com/old/indirect/cmd\n\nrequire (")
+        with_tool = GOMOD_BASE.replace("require (", "tool github.com/kit/tool/cmd\n\nrequire (")
         self.repo.write("a/go.mod", with_tool)
         self.base = self.repo.commit("the tool is at the base")
-        self.repo.write("a/go.mod", with_tool.replace(")\n", "\tgithub.com/old/indirect/v2 v2.0.0 // indirect\n)\n"))
+        self.repo.write("a/go.mod", with_tool.replace(")\n", "\tgithub.com/kit/tool v1.0.0 // indirect\n)\n"))
         self.assertEqual(self.pins(self.repo.commit("indirect")), [])
+
+    def test_a_manifest_that_is_not_utf8_at_a_commit_does_not_stop_the_report(self):
+        (self.repo.root / "requirements.txt").write_bytes("requests==2.0.0\n".encode("utf-16"))
+        self.repo.git("add", "-A")
+        head = self.repo.commit("utf-16")
+        self.pins(head)
 
     def test_a_sibling_module_replaced_by_a_directory_is_not_a_pin(self):
         self.repo.write(
