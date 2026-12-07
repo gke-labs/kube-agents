@@ -113,12 +113,13 @@ type Config struct {
 	// rather than trusting either, because a mismatch is silent: the
 	// connection succeeds and every reply goes to an inbox the grants do not
 	// cover. A profile pod (ProfileExecutor) has no Session; its pod name
-	// names its consumers and inbox, and its profile is the addressee.
+	// names its inbox, its pod name and its task name a task connection's
+	// consumers and inbox (TaskStem), and its profile is the addressee.
 	PodName string
 
 	// ProfileExecutor marks a pod the dispatcher spawned for an AgentProfile
 	// (lib.EnvProfileExecutor): it publishes as Profile, with Session empty,
-	// and names its consumers for PodName. Required under a bus token for
+	// and names its consumers for PodName and the task (TaskStem). Required under a bus token for
 	// that shape, because without it an empty Session is refused as the
 	// session pod that lost its name.
 	ProfileExecutor bool
@@ -348,9 +349,10 @@ func (c Config) Addressee() string {
 
 // consumerStem names this process's consumers on TASKS. A session pod's is its
 // session, which is also its pod name and its addressee. A profile pod's is
-// its pod name, not its profile: every pod of one AgentProfile shares the
-// addressee, and two of them running at once must not share consumer names
-// (the callout's profile narrowing grants exactly <pod>-<role>). Without a pod
+// its pod name and its task (TaskStem, lib.TaskConsumerStem), not its
+// profile: every pod of one AgentProfile shares the addressee, and two of
+// them running at once must not share consumer names (the callout's profile
+// narrowing grants exactly <pod>_<task>-<role>, on the task connection). Without a pod
 // name, which is the by-hand static-credential path, it is the addressee.
 func (c Config) consumerStem() string {
 	if c.TaskStem != "" {
@@ -2719,10 +2721,10 @@ func unstructuredReasoningReason(harnessSession string) string {
 // threshold has reaped it, is not an error.
 func (a *adapter) sessionConsumer(ctx context.Context, role, filter string, cfg jetstream.ConsumerConfig) (jetstream.Consumer, error) {
 	name := lib.SessionConsumerName(a.cfg.consumerStem(), role)
-	// A reused session and a warm profile worker run task after task under
-	// one stem (a profile worker's is the pod's until its confirms carry a
-	// task credential), so the previous task's consumer goes first rather
-	// than lending this one its delivery state.
+	// A reused session runs task after task under one stem, so the previous
+	// task's consumer goes first rather than lending this one its delivery
+	// state. A profile worker's stem is its task's (TaskStem): the delete
+	// removes whatever stands under that task's names.
 	if a.cfg.SessionReuse || a.cfg.ProfileExecutor {
 		_ = deleteConsumer(ctx, a.nc, a.js, name)
 	}

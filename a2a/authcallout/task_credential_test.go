@@ -279,15 +279,11 @@ func TestAValidTaskCredentialGrantsThatTaskOnly(t *testing.T) {
 	}
 }
 
-// TRANSITIONAL, flip with #3889's worker PR. Today the pod connection, with
-// no credential, keeps the profile-wide task reach it had before #3889:
-// .events on every task of its profile and its consumers filtered on <P>.*.
-// When the worker moves onto its task connection, that reach goes (the TODO on
-// profileWorkerGrants), and this test becomes "the pod connection holds no
-// a2a.tasks. grant and no consumer on TASKS", which it asserted before the
-// removal was staged. It must flip before any tier stronger than Read goes
-// live (#3659).
-func TestATokenlessWorkerKeepsProfileWideTaskReachUntilTheWorkerPR(t *testing.T) {
+// The pod connection, with no credential, holds no a2a.tasks. grant and no
+// consumer on TASKS, at an entry with a tier and at one with none: a task's
+// events and input are the task connection's (#3889). Both halves of its grant
+// set are still non-empty.
+func TestAPodConnectionHoldsNoTaskSubjectAndNoConsumerOnTasks(t *testing.T) {
 	_, pub := taskSigningKey(t)
 	svc := newTaskTestService(t, []string{pub}, 0)
 	for name, tc := range map[string]struct{ token, profile, pod string }{
@@ -301,28 +297,39 @@ func TestATokenlessWorkerKeepsProfileWideTaskReachUntilTheWorkerPR(t *testing.T)
 		if d.task != "" || !d.notAfter.IsZero() {
 			t.Errorf("%s: a pod connection carries task %q, notAfter %v", name, d.task, d.notAfter)
 		}
-		pubs := []string(d.perms.Pub.Allow)
+		pubs, subs := []string(d.perms.Pub.Allow), []string(d.perms.Sub.Allow)
+		if len(pubs) == 0 || len(subs) == 0 {
+			t.Fatalf("%s: the pod connection has %d publish and %d subscribe grants; an empty side mints as unrestricted", name, len(pubs), len(subs))
+		}
+		for _, g := range append(append([]string{}, pubs...), subs...) {
+			if strings.HasPrefix(g, "a2a.tasks.") || strings.Contains(g, "$JS.API.CONSUMER.") {
+				t.Errorf("%s: the pod connection holds %s", name, g)
+			}
+		}
 		for _, task := range []string{taskOne, taskTwo} {
-			for _, want := range []string{
+			for _, refused := range []string{
 				lib.TaskEventsSubject(tc.profile, task),
+				lib.TaskInSubject(tc.profile, task),
 				consumerSubject("CREATE", lib.SessionConsumerName(tc.pod, lib.SessionConsumerIn)) + "." + lib.TaskInSubject(tc.profile, "*"),
+				consumerSubject("CREATE", lib.SessionConsumerName(tc.pod, lib.SessionConsumerEvents)) + "." + lib.TaskEventsSubject(tc.profile, task),
 			} {
-				if !grantsCover(pubs, want) {
-					t.Errorf("%s: the pod connection lost %s before the worker PR moved it onto a task connection", name, want)
+				if grantsCover(pubs, refused) {
+					t.Errorf("%s: the pod connection may publish %s", name, refused)
+				}
+			}
+			for _, refused := range []string{lib.TaskEventsSubject(tc.profile, task), lib.TaskInSubject(tc.profile, task)} {
+				if grantsCover(subs, refused) {
+					t.Errorf("%s: the pod connection may subscribe to %s", name, refused)
 				}
 			}
 		}
 	}
 }
 
-// TRANSITIONAL, flip with #3889's worker PR. Today the task connection is
-// strictly narrower than the pod connection it sits beside: every task-plane
-// grant it holds, the pod connection covers too, and the pod connection
-// reaches a sibling task the task connection is refused. Both halves flip when
-// the worker PR removes the pod connection's task reach: the pod connection
-// then holds no task-plane grant at all, and neither connection reaches the
-// sibling. Flip with TestATokenlessWorkerKeepsProfileWideTaskReachUntilTheWorkerPR.
-func TestATaskConnectionIsNarrowerThanThePodConnection(t *testing.T) {
+// The pod connection and the task connection beside it share no task-plane
+// grant: the pod connection holds none, the task connection holds its own
+// task's, and neither reaches a sibling task.
+func TestThePodAndTheTaskConnectionShareNoTaskPlaneGrant(t *testing.T) {
 	kp, pub := taskSigningKey(t)
 	svc := newTaskTestService(t, []string{pub}, 0)
 	pod, err := svc.authorize(context.Background(), &jwt.AuthorizationRequestClaims{ConnectOptions: jwt.ConnectOptions{Token: tokenAuditorPod1}})
@@ -333,16 +340,18 @@ func TestATaskConnectionIsNarrowerThanThePodConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The task plane only: the consumer names and inbox are the task's own
-	// (taskcred.ConsumerStem), so they differ from the pod's by design.
 	for _, g := range task.perms.Pub.Allow {
-		if strings.HasPrefix(g, "a2a.tasks.") && !grantsCover(pod.perms.Pub.Allow, g) {
-			t.Errorf("the task connection holds %s, which the pod connection does not", g)
+		if strings.HasPrefix(g, "a2a.tasks.") && grantsCover(pod.perms.Pub.Allow, g) {
+			t.Errorf("the pod connection covers %s, a task-plane grant of the task connection", g)
 		}
 	}
+	own := lib.TaskEventsSubject(auditor, taskOne)
+	if !grantsCover(task.perms.Pub.Allow, own) || grantsCover(pod.perms.Pub.Allow, own) {
+		t.Errorf("want %s on the task-1 connection and not on the pod connection", own)
+	}
 	sibling := lib.TaskEventsSubject(auditor, taskTwo)
-	if !grantsCover(pod.perms.Pub.Allow, sibling) || grantsCover(task.perms.Pub.Allow, sibling) {
-		t.Errorf("want %s on the pod connection (transitional) and not on the task-1 connection", sibling)
+	if grantsCover(pod.perms.Pub.Allow, sibling) || grantsCover(task.perms.Pub.Allow, sibling) {
+		t.Errorf("want %s on neither the pod connection nor the task-1 connection", sibling)
 	}
 }
 
@@ -496,20 +505,29 @@ func TestATaskConnectionClosesWhenItsCredentialExpires(t *testing.T) {
 	}
 }
 
-// TRANSITIONAL, flip with #3889's worker PR: on a real server the pod
-// connection still reaches its profile's task plane, every task of it, while
-// the task connection beside it is refused the sibling task. After the worker
-// PR the pod connection's rows below become refusals.
-func TestOnARealServerThePodConnectionIsWiderThanTheTaskConnection(t *testing.T) {
+// On a real server the pod connection reaches no task subject of its profile:
+// it is refused a publish on a task's events and on a task's input, a consumer
+// on TASKS, and a subscription to either subject, and it keeps its hand-off.
+// The task connection beside it reaches its own task and is refused the
+// sibling task.
+func TestOnARealServerThePodConnectionReachesNoTaskSubject(t *testing.T) {
 	kp, pub := taskSigningKey(t)
 	h := startHarness(t, profileMap, profileTokens(), withTaskSigningKeys(pub))
 	pod, podViolations := h.connectAs(t, auditorPod1, tokenAuditorPod1)
 	checkPublish(t, pod, podViolations, map[string]bool{
-		lib.TaskEventsSubject(auditor, taskOne): false,
-		lib.TaskEventsSubject(auditor, taskTwo): false,
-		consumerSubject("CREATE", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerIn)) + "." + lib.TaskInSubject(auditor, "*"): false,
-		lib.DispatchAcceptSubject(auditor, "read", auditorPod1):                                                                        false,
+		lib.TaskEventsSubject(auditor, taskOne): true,
+		lib.TaskEventsSubject(auditor, taskTwo): true,
+		lib.TaskInSubject(auditor, taskOne):     true,
+		consumerSubject("CREATE", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerIn)) + "." + lib.TaskInSubject(auditor, "*"):             true,
+		consumerSubject("CREATE", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerIn)) + "." + lib.TaskInSubject(auditor, taskOne):         true,
+		consumerSubject("CREATE", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerEvents)) + "." + lib.TaskEventsSubject(auditor, taskOne): true,
+		lib.DispatchAcceptSubject(auditor, "read", auditorPod1):                                                                                    false,
 	})
+	for _, subject := range []string{lib.TaskEventsSubject(auditor, taskOne), lib.TaskInSubject(auditor, taskOne), lib.TaskEventsSubject(auditor, "*"), lib.TaskInSubject(auditor, "*")} {
+		if !subscribeRefused(t, pod, podViolations, subject) {
+			t.Errorf("subscribe %s was allowed on the pod connection; a task's subjects are the task connection's", subject)
+		}
+	}
 	task, taskViolations, err := h.connectForTask(t, stemOne, tokenAuditorPod1, taskToken(t, kp, nil))
 	if err != nil {
 		t.Fatal(err)
@@ -524,7 +542,8 @@ func TestOnARealServerThePodConnectionIsWiderThanTheTaskConnection(t *testing.T)
 // A consumer's INFO, MSG.NEXT and DELETE carry its name and no filter, so the
 // task connection's consumers are named for the task (taskcred.ConsumerStem).
 // On one warm pod, task B's connection is refused every operation on the
-// consumers task A's connection and the pod connection made.
+// consumers task A's connection made, and on a consumer under the pod's own
+// name, which the pod connection can no longer make.
 func TestATaskConnectionCannotReachAnotherTasksConsumers(t *testing.T) {
 	kp, pub := taskSigningKey(t)
 	h := startHarness(t, profileMap, profileTokens(), withTaskSigningKeys(pub))
@@ -550,9 +569,7 @@ func TestATaskConnectionCannotReachAnotherTasksConsumers(t *testing.T) {
 	}
 	aIn := lib.SessionConsumerName(stemOne, lib.SessionConsumerIn)
 	create(a, aIn, lib.TaskInSubject(auditor, taskOne))
-	pod, _ := h.connectAs(t, auditorPod1, tokenAuditorPod1)
 	podIn := lib.SessionConsumerName(auditorPod1, lib.SessionConsumerIn)
-	create(pod, podIn, lib.TaskInSubject(auditor, "*"))
 
 	b, bViolations, err := h.connectForTask(t, stemTwo, tokenAuditorPod1, taskToken(t, kp, func(c *taskcred.Claims) { c.Task = taskTwo }))
 	if err != nil {

@@ -5236,6 +5236,53 @@ Mutation(
         "requester",
     ),
     Mutation(
+        "A3-profile-pod-connection-derives-the-executor-grants",
+        "a2a/authcallout/profile_narrowing.go",
+        ('\tg := Grants{Subscribe: []string{"_INBOX." + pod + ".>"}}\n',
+         "\tg := executorGrants(profile, pod)\n"),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "derive an AgentProfile pod's own connection (profileWorkerGrants) "
+        "from the executor grants over every task of its profile, as it was "
+        "before the task connection carried them. The pod connection then "
+        "holds the profile's events publish and three consumers on TASKS "
+        "with no task credential",
+    ),
+    Mutation(
+        "A3-profile-pod-connection-subscribes-to-its-profiles-events-subject",
+        "a2a/authcallout/profile_narrowing.go",
+        ('\tg := Grants{Subscribe: []string{"_INBOX." + pod + ".>"}}\n',
+         '\tg := Grants{Subscribe: []string{"_INBOX." + pod + ".>", lib.TaskEventsSubject(profile, "*")}}\n'),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "give an AgentProfile pod's own connection (profileWorkerGrants) a "
+        "subscription to its profile's events subject. The pod connection then "
+        "reads the events of every task of the profile with no task credential",
+    ),
+    Mutation(
+        "A3-profile-pod-connection-gains-a-formatted-task-subject",
+        "a2a/authcallout/profile_narrowing.go",
+        ("\t\tlib.DispatchLeaseSubject(profile, tier, pod),\n\t)\n",
+         "\t\tlib.DispatchLeaseSubject(profile, tier, pod),\n\t)\n"
+         '\tg.Publish = append(g.Publish, fmt.Sprintf("a2a.%s.%s.*.events", "tasks", profile))\n'),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "append to an AgentProfile pod's own connection (profileWorkerGrants) "
+        "a publish on its profile's events subject that is built from a format "
+        "string, so that no task-subject helper and no `a2a.tasks.` literal is "
+        "in the source. The row holds the two functions to a closed list of "
+        "grant expressions, so it sees a grant in any spelling",
+    ),
+    Mutation(
+        "A3-profile-pod-connection-gains-a-grant-in-authorize",
+        "a2a/authcallout/service.go",
+        ("\t\t\t\tgrants, user = g, att.PodName\n\t\t\t\tbreak\n",
+         '\t\t\t\tg.Publish = append(g.Publish, lib.TaskEventsSubject(id.Profile, "*"))\n'
+         "\t\t\t\tgrants, user = g, att.PodName\n\t\t\t\tbreak\n"),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "add a publish on the profile's events subject to the pod connection "
+        "in Service.authorize, after profileGrants derived the grant set and "
+        "outside the two functions that derive it. The pod connection then "
+        "holds it with no task credential",
+    ),
+    Mutation(
         "A3-session-gains-publish-on-anothers-in-subject",
         "a2a/authcallout/session.go",
         ('\tg.Publish = append(g.Publish, inbox)\n\treturn g, nil\n}',

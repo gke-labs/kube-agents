@@ -401,9 +401,12 @@ are NATS token separators, and a dotted value silently changes the subject's tok
 count out from under every wildcard filter. (Topic tokens already carry this rule; it
 is the same rule.) Session names (`<profile>-<animal>`) and sanitized profile names
 comply by construction; the library enforces it anyway. Per-task (rather than
-per-executor) scoping is still parked: the authority work landed the capability
-envelope above, which answers "may this task do this" per task without narrowing the
-subject grants, and narrowing them remains a separate tightening nobody has needed yet.
+per-executor) scoping is built for AgentProfile workers (amended 12/7): a worker's task
+connection holds one task's subjects on a credential the dispatcher signs, and its pod
+connection holds no grant on a task subject
+([spec-subagent-profiles.md](spec-subagent-profiles.md), "Per-task credentials"). For a
+session pod and the bridge it is still parked: the capability envelope above answers "may
+this task do this" per task without narrowing their subject grants.
 
 (0.1's `.request` becomes `.in` because it now carries follow-up input and cancel, not just
 the one submission.)
