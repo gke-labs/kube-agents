@@ -48,8 +48,8 @@ on:
 # state and open the issue two times. GitHub holds one pending run for a group
 # and cancels an older pending run. That is safe: the last run of the group
 # reads the registries again. A dry run has a group of its own, so it cannot
-# replace a pending run that writes. A dispatch with `skip_cooldown` keeps
-# `dry_run` on, so it has a group of its own.
+# replace a pending run that writes. With `dry_run` left on, a dispatch for
+# `skip_cooldown` has a group of its own.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && github.run_id || 'write' }}
   cancel-in-progress: false

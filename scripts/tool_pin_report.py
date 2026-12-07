@@ -145,7 +145,7 @@ FAULT_CHARS = 300
 # The characters of a fault text that get a backslash in a table cell: Markdown
 # reads them as markup or as the end of the cell. The backslash is first,
 # because it is the escape itself.
-MARKDOWN_CHARS = "\\`[]!*_|"
+MARKDOWN_CHARS = "\\`[]!*_~|"
 SUMMARY_ENV = "GITHUB_STEP_SUMMARY"
 # The id of the workflow run, for the download line of the report.
 RUN_ID_ENV = "GITHUB_RUN_ID"
@@ -362,8 +362,9 @@ def patch_text(texts, rows):
 
 
 def _cell_text(text):
-    """A fault text as a table cell: no HTML, no Markdown, no cell end, one line. The text
-    can come from a host (a redirect address, a reason phrase)."""
+    """A fault text as a table cell: no HTML, no Markdown markup, no cell end, one line. The
+    text can come from a host (a redirect address, a reason phrase). A bare address in it
+    can still show as a link."""
     cell = html.escape(" ".join(text.split())[:FAULT_CHARS], quote=False)
     for char in MARKDOWN_CHARS:
         cell = cell.replace(char, "\\" + char)

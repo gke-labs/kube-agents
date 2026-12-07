@@ -661,12 +661,12 @@ class ReportTest(ReportCase):
     def test_the_markdown_of_a_fault_text_is_escaped(self):
         # A fault text can come from a host: a redirect address, a reason phrase.
         self.add_release("helm", "3.22.2")
-        fault = "[Apply](https://e.example/x) `curl e|sh` a\\|b ![i](u) *b* _i_ <b>"
+        fault = "[Apply](https://e.example/x) `curl e|sh` a\\|b ![i](u) *b* _i_ ~~s~~ <b>"
         self.fetch.table[release_files("helm", "3.22.2")["amd64"][1]] = OSError(fault)
         _, text = self.run_report()
         self.assertIn(
             "| 3.22.2: OSError: \\[Apply\\](https://e.example/x) \\`curl e\\|sh\\` a\\\\\\|b "
-            "\\!\\[i\\](u) \\*b\\* \\_i\\_ &lt;b&gt; |\n",
+            "\\!\\[i\\](u) \\*b\\* \\_i\\_ \\~\\~s\\~\\~ &lt;b&gt; |\n",
             text,
         )
 
