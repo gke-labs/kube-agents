@@ -881,6 +881,14 @@ a status message is the bridge's own text. There are two passes:
 
 2. **Shape rules.** `answerscrub.ScrubInline` runs over the answer (the classes are listed under
    "Activity" below).
+   A credential-shaped value that a line break splits is redacted whole when each break falls
+   after a joiner (`-`, `_` or `.`) at the end of the line, across any number of lines
+   (`scrubWrappedTokens`). Each further line must be one run alone on its line, and the last may
+   end at its line's end or a closing bracket. The limit: a value folded at a fixed width, such as
+   base64 wrapped at 64 or 76 characters, breaks wherever the width falls, usually not after a
+   joiner, so its lines after the first are not joined. And after a wrapped value (or a whole
+   token that happens to end in a joiner), lines that are each one word ending in a joiner, alone,
+   are read as more of the value, and so is the lone word after them.
 
 The bridge sees a tool's result only through the activity door. Hermes's `post_tool_call`
 delivery carries the tool's whole result (`extra.result`). Under `cli` that comes from the
@@ -898,7 +906,8 @@ What the set does not cover:
   front of it.
 - An exact match misses a transformed copy of a tracked value: JSON-escaped (a value holding a
   quote or a backslash, shown in a JSON block), HTML- or percent-encoded, base64 wrapped across
-  lines, or split across lines.
+  lines, or split across lines anywhere but after a joiner (a value split after a joiner at each
+  line end is tracked joined, as the shape rules read it).
 - The door reads a delivery before its publish lock, so a delivery that arrives after the answer
   was published scrubs nothing. Hermes sends the hook from a background queue, which normally
   drains well before the model's next answer, but nothing orders the two.
