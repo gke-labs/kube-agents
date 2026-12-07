@@ -405,6 +405,26 @@ K8S_SAFE = "bcdfghjklmnpqrstvwxz2456789"
 # Kubelet event and status text names a pod `<pod>_<namespace>(<uid>)`, as in
 # `pod=web-7d4b9c8f6d-x2k9p_shop(…)`: the POD class's right edge there.
 POD_KUBELET_NS_AFTER = r"(?=_[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\()"
+# A ReplicaSet's pod is `<workload>-<template hash>-<5 random>`, its ReplicaSet
+# `<workload>-<template hash>`, and the pod carries `pod-template-hash=<hash>`.
+# The hash and the 5 random characters get placeholders of their own
+# (TEMPLATE_HASH_CLASS, POD), and the hash is bound to the same placeholder
+# wherever this request names it as a ReplicaSet or label (template_hash_refs),
+# so pods of one rollout key alike across runs while a pod from another
+# ReplicaSet than the one the request names keys differently. A hash counts as
+# one only once a pod name or label in the same message or an earlier one has
+# shown it (note_template_hashes), so a message's key never depends on the
+# messages after it.
+TEMPLATE_HASH_CLASS = "PODHASH"
+POD_NAME_START = r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-"
+TEMPLATE_HASH = r"[" + K8S_SAFE + r"]{6,10}"
+POD_SUFFIX = r"[" + K8S_SAFE + r"]{5}"
+POD_NAME_END = r"(?:\b|" + POD_KUBELET_NS_AFTER + r")"
+TEMPLATE_HASH_RE = re.compile(POD_NAME_START + r"(" + TEMPLATE_HASH + r")(?=-" + POD_SUFFIX + POD_NAME_END + r")")
+# The label as `--show-labels` (`=`), YAML (`: `) or JSON (`": "`, its quotes
+# maybe backslash-escaped) writes it.
+TEMPLATE_HASH_LABEL_RE = re.compile(
+    r"\bpod-template-hash(?:=|\\*\"?\s*:\s*\\*\"?)(" + TEMPLATE_HASH + r")(?![A-Za-z0-9_-])")
 
 # The eval pool's GCP projects (docs/ci-pool-projects.md): `kube-agents-evals`,
 # then `kube-agents-evals-2` up. Every Prow build leases its own, and the name
@@ -611,10 +631,13 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     # (`gke-⟦EVALPROJECT_1⟧-default-pool-…`, `gk3-…-nap-⟦NAP_1⟧-…`).
     ("NODE", re.compile(GKE_NAME_START + r"-([0-9a-f]{8}-[a-z0-9]{4})\b"), 1),
     # Pod of a ReplicaSet: <workload>-<template hash>-<5>; the workload stays.
+    # The hash first, then the 5 characters after it or after its placeholder.
     # Kubelet text joins the namespace with `_` (POD_KUBELET_NS_AFTER), which
     # `\b` does not end at.
-    ("POD", re.compile(r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-([" + K8S_SAFE + r"]{6,10}-[" + K8S_SAFE + r"]{5})"
-                       r"(?:\b|" + POD_KUBELET_NS_AFTER + r")"), 1),
+    (TEMPLATE_HASH_CLASS, TEMPLATE_HASH_RE, 1),
+    (TEMPLATE_HASH_CLASS, TEMPLATE_HASH_LABEL_RE, 1),
+    ("POD", re.compile(POD_NAME_START + r"(?:" + TEMPLATE_HASH + r"|" + re.escape(OPEN) + TEMPLATE_HASH_CLASS
+                       + r"_\d+" + re.escape(CLOSE) + r")-(" + POD_SUFFIX + r")" + POD_NAME_END), 1),
 ]
 
 # The identifier classes, whose values a stored answer must never keep literal
@@ -754,11 +777,12 @@ ENCODING_ERRORS = "surrogatepass"
 # characters that may border a token are excluded on each side.
 TOKEN_BEFORE = r"(?<![A-Za-z0-9+/=_-])"
 TOKEN_AFTER = r"(?![A-Za-z0-9+/=_-])"
-# Classes whose value is the tail of a longer name (`web-` + the pod's hash
-# suffix, `gke-…-` + the node's): in an answer that tail follows a `-` or `_`,
-# so those may border it on the left.
-SUFFIX_CLASSES = ("POD", "NODE", "SCRATCH", "TERMOUT", "TMPNAME", "GKEOP", MIG_CLASS, POD_RANGE_CLASS, NAP_CLASS,
-                  STAMP_CLASS)
+# Classes whose value is the tail of a longer name (`web-` + a ReplicaSet's
+# template hash, `gke-…-` + the node's suffix): in an answer that tail follows a
+# `-` or `_`, so those may border it on the left. Not a pod's 5 characters: after
+# a dash they follow its hash, and the POD pattern reads the two together.
+SUFFIX_CLASSES = (TEMPLATE_HASH_CLASS, "NODE", "SCRATCH", "TERMOUT", "TMPNAME", "GKEOP", MIG_CLASS, POD_RANGE_CLASS,
+                  NAP_CLASS, STAMP_CLASS)
 SUFFIX_TOKEN_BEFORE = r"(?<![A-Za-z0-9+/=])"
 # A bare number is a token when no word character, `.` or `-` precedes it and
 # no word character or `.`+digit follows it: `1` in `1.31`, `node-pool-1` or
@@ -1542,6 +1566,10 @@ class Normalizer:
         self.kanban_create_calls: Set[str] = set()
         # The tool_call ids of the discovery-order file searches walked so far (walk_message).
         self.file_search_calls: Set[str] = set()
+        # The template hashes pod names and labels showed so far (note_template_hashes),
+        # and the pattern template_hash_refs finds them by.
+        self.template_hashes: Set[str] = set()
+        self.template_hash_re: Optional["re.Pattern[str]"] = None
 
     # -- structure ---------------------------------------------------------
     #
@@ -1580,6 +1608,7 @@ class Normalizer:
         (without_queue_fields).
         """
         outer = self.in_answer
+        self.note_template_hashes(message)
         self.in_answer = isinstance(message, dict) and message.get(ROLE_FIELD) == ASSISTANT_ROLE
         if self.in_answer:
             self.note_read_file_calls(message)
@@ -1689,7 +1718,30 @@ class Normalizer:
             # in another shape ("created 2026-12-03") is not saved (answer_repeats_date).
             when = datetime.strptime(value, STAMP_FORMAT).date()
             self.mapping.add_date(when, today=when == datetime.fromtimestamp(self.now, timezone.utc).date())
+        if cls == TEMPLATE_HASH_CLASS:
+            self.add_template_hashes({value})
         return self.mapping.placeholder(cls, value)
+
+    def note_template_hashes(self, message: Any) -> None:
+        """Note the template hashes a message's pod names and `pod-template-hash` labels hold (template_hash_refs)."""
+        raw = json.dumps(message, ensure_ascii=False)
+        self.add_template_hashes(set(TEMPLATE_HASH_RE.findall(raw)) | set(TEMPLATE_HASH_LABEL_RE.findall(raw)))
+
+    def add_template_hashes(self, found: Set[str]) -> None:
+        if not found <= self.template_hashes:
+            self.template_hashes |= found
+            hashes = sorted(map(re.escape, self.template_hashes), key=len, reverse=True)
+            self.template_hash_re = re.compile(SUFFIX_TOKEN_BEFORE + r"(" + "|".join(hashes) + r")" + TOKEN_AFTER)
+
+    def template_hash_refs(self, text: str) -> str:
+        """Bind a noted template hash where it is a whole token, as in a ReplicaSet's `<workload>-<hash>`.
+
+        The bounds are swap_whole_tokens' for a suffix class, so an answer naming
+        the ReplicaSet is swapped back the same way.
+        """
+        if self.template_hash_re is None:
+            return text
+        return self.template_hash_re.sub(lambda m: self.mapping.placeholder(TEMPLATE_HASH_CLASS, m.group(1)), text)
 
     def stamp_recent(self, value: str) -> bool:
         """Whether a STAMP_RE value is a UTC time from the hour before the request (STAMP_WINDOW_SECONDS)."""
@@ -1945,6 +1997,7 @@ class Normalizer:
             text = self.mapping.swap_whole_tokens(self.mapping.swap_bare_commits(text))
         for cls, pattern, group in ID_CLASSES:
             text = self.sub_group(pattern, group, lambda v, c=cls, p=pattern: self.id_placeholder(c, p, v), text)
+        text = self.template_hash_refs(text)
         text = ATTEMPT_HEADING_AGE_RE.sub(self.attempt_age, text)
         text = self.timestamps(text)
         text = self.sub_group(KEYED_NUMBER_TEXT_RE, 3, self.keyed_number, text)

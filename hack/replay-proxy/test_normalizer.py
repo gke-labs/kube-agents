@@ -44,21 +44,21 @@ class IdentifierTest(unittest.TestCase):
         )
 
     def test_replicaset_pod_keeps_workload_name(self):
-        self.assertEqual(norm("pod web-7d4b9c8f6d-x2k9p"), "pod web-⟦POD_1⟧")
+        self.assertEqual(norm("pod web-7d4b9c8f6d-x2k9p"), "pod web-⟦PODHASH_1⟧-⟦POD_1⟧")
 
     def test_kubelet_pod_namespace_form_keys_as_the_same_pod(self):
         # Kubelet writes `<pod>_<namespace>(<uid>)`; `_` would defeat `\b`.
         self.assertEqual(
             norm("pod/web-7d4b9c8f6d-x2k9p: back-off restarting failed container=api pod=web-7d4b9c8f6d-x2k9p_shop("
                  "0f8e2a4c-1b3d-4e5f-8a9b-0c1d2e3f4a5b)"),
-            "pod/web-⟦POD_1⟧: back-off restarting failed container=api pod=web-⟦POD_1⟧_shop(⟦UID_1⟧)",
+            "pod/web-⟦PODHASH_1⟧-⟦POD_1⟧: back-off restarting failed container=api pod=web-⟦PODHASH_1⟧-⟦POD_1⟧_shop(⟦UID_1⟧)",
         )
         self.assertEqual(
             fp(request("in pod web-7d4b9c8f6d-x2k9p_shop(0f8e2a4c-1b3d-4e5f-8a9b-0c1d2e3f4a5b)")),
             fp(request("in pod web-5c65f5fdf7-jz8qt_shop(1a2b3c4d-1b3d-4e5f-8a9b-0c1d2e3f4a5b)")),
         )
         self.assertEqual(norm("web-7d4b9c8f6d-x2k9p_shop( and web-5c65f5fdf7-jz8qt_shop("),
-                         "web-⟦POD_1⟧_shop( and web-⟦POD_2⟧_shop(")
+                         "web-⟦PODHASH_1⟧-⟦POD_1⟧_shop( and web-⟦PODHASH_2⟧-⟦POD_2⟧_shop(")
 
     def test_pod_shape_joined_by_underscore_without_the_kubelet_parenthesis_stays(self):
         for text in ("web-7d4b9c8f6d-x2k9p_shop", "web-7d4b9c8f6d-x2k9p_shop ()", "web-7d4b9c8f6d-x2k9p_Shop(",
@@ -179,6 +179,61 @@ class IdentifierTest(unittest.TestCase):
     def test_state_stays_literal(self):
         text = "restartCount: 4\nreplicas: 3\nversion 1.30.5-gke.1014001\nzone us-central1-a\nscore 0.82"
         self.assertEqual(norm(text), text)
+
+
+class TemplateHashTest(unittest.TestCase):
+    """A pod's template hash keys as its ReplicaSet's and label's, apart from its 5 random characters."""
+
+    DESCRIBE = ("Name: web-{pod}-x2k9p\nLabels: app=web\n        pod-template-hash={label}\n"
+                "Controlled By: ReplicaSet/web-{rs}\n")
+
+    def describe(self, pod, label=None, rs=None):
+        return self.DESCRIBE.format(pod=pod, label=label or pod, rs=rs or pod)
+
+    def test_a_pod_from_another_replicaset_than_its_label_and_controller_keys_apart(self):
+        self.assertNotEqual(fp(request(self.describe("7d4b9c8f6d"))),
+                            fp(request(self.describe("5c65f5fdf7", label="7d4b9c8f6d", rs="7d4b9c8f6d"))))
+
+    def test_replicas_from_one_replicaset_key_apart_from_replicas_from_two(self):
+        one = "web-7d4b9c8f6d-x2k9p   Running\nweb-7d4b9c8f6d-q8rtz   Running\n"
+        two = "web-7d4b9c8f6d-x2k9p   Running\nweb-5c65f5fdf7-q8rtz   Running\n"
+        self.assertNotEqual(fp(request(one)), fp(request(two)))
+        rollout = "NewReplicaSet: web-7d4b9c8f6d (2/2 replicas created)\n"
+        self.assertNotEqual(fp(request(rollout + one)), fp(request(rollout + two)))
+
+    def test_one_rollout_keys_alike_across_runs_whatever_its_hash(self):
+        self.assertEqual(fp(request(self.describe("7d4b9c8f6d"))), fp(request(self.describe("5c65f5fdf7"))))
+        labels = json.dumps({"metadata": {"labels": {"pod-template-hash": "7d4b9c8f6d"},
+                                          "ownerReferences": [{"kind": "ReplicaSet", "name": "web-7d4b9c8f6d"}]}})
+        self.assertEqual(normalizer.normalize_request(request(labels), NOW).messages[0]["content"],
+                         json.dumps({"metadata": {"labels": {"pod-template-hash": "⟦PODHASH_1⟧"}, "ownerReferences": [
+                             {"kind": "ReplicaSet", "name": "web-⟦PODHASH_1⟧"}]}}, ensure_ascii=False))
+        self.assertEqual(fp(request(labels)), fp(request(labels.replace("7d4b9c8f6d", "5c65f5fdf7"))))
+        self.assertEqual(norm("pod web-7d4b9c8f6d-x2k9p, then web-7d4b9c8f6d-q8rtz, of rs/web-7d4b9c8f6d"),
+                         "pod web-⟦PODHASH_1⟧-⟦POD_1⟧, then web-⟦PODHASH_1⟧-⟦POD_2⟧, of rs/web-⟦PODHASH_1⟧")
+
+    def test_restore_puts_back_this_runs_pod_and_replicaset(self):
+        recorded = normalizer.normalize_request(request(self.describe("7d4b9c8f6d")), NOW).mapping
+        stored = recorded.apply_to_answer("web-7d4b9c8f6d-x2k9p (ReplicaSet web-7d4b9c8f6d, pod-template-hash=7d4b9c8f6d)")
+        self.assertEqual(stored, "web-⟦PODHASH_1⟧-⟦POD_1⟧ (ReplicaSet web-⟦PODHASH_1⟧, pod-template-hash=⟦PODHASH_1⟧)")
+        self.assertFalse(recorded.identifier_left_literal(stored))
+        current = normalizer.normalize_request(request(self.describe("5c65f5fdf7").replace("x2k9p", "jz8qt")), NOW)
+        self.assertEqual(current.mapping.restore(stored),
+                         ("web-5c65f5fdf7-jz8qt (ReplicaSet web-5c65f5fdf7, pod-template-hash=5c65f5fdf7)", []))
+        # A hash the answer writes in no shape the swap reads is left literal, so the answer is not saved.
+        self.assertTrue(recorded.identifier_left_literal(recorded.apply_to_answer("hash 7d4b9c8f6dz or x7d4b9c8f6d")))
+
+    def test_a_replicaset_named_before_any_pod_of_it_stays_literal_in_that_message(self):
+        n = normalizer.normalize_request(request("ReplicaSet/web-7d4b9c8f6d is stalled", "pod web-7d4b9c8f6d-x2k9p"), NOW)
+        self.assertEqual([m["content"] for m in n.messages],
+                         ["ReplicaSet/web-7d4b9c8f6d is stalled", "pod web-⟦PODHASH_1⟧-⟦POD_1⟧"])
+
+    def test_near_misses_stay_literal(self):
+        self.assertEqual(norm("pod web-7d4b9c8f6d-x2k9p; x7d4b9c8f6d 7d4b9c8f6dz 7d4b9c8f6d-grp pod-template-hash=7d4b9c8f6dzz"),
+                         "pod web-⟦PODHASH_1⟧-⟦POD_1⟧; x7d4b9c8f6d 7d4b9c8f6dz 7d4b9c8f6d-grp pod-template-hash=7d4b9c8f6dzz")
+        self.assertEqual(norm("ReplicaSet/web-7d4b9c8f6d alone"), "ReplicaSet/web-7d4b9c8f6d alone")
+        mapping = normalizer.normalize_request(request("pod web-7d4b9c8f6d-x2k9p"), NOW).mapping
+        self.assertEqual(mapping.apply_to_answer("x7d4b9c8f6d-x2k9p and node-x2k9p"), "x7d4b9c8f6d-x2k9p and node-x2k9p")
 
 
 class AgeTest(unittest.TestCase):
@@ -796,7 +851,7 @@ class AnswerSlotTest(unittest.TestCase):
 
     def test_placeholders_outside_answers(self):
         n = self.convo("I'll look at web-7d4b9c8f6d-x2k9p", "ticket for web-5f6c7d8b9c-m8n7q")
-        self.assertEqual(normalizer.placeholders_outside_answers(n), {"⟦TASK_1⟧", "⟦POD_2⟧"})
+        self.assertEqual(normalizer.placeholders_outside_answers(n), {"⟦TASK_1⟧", "⟦PODHASH_2⟧", "⟦POD_2⟧"})
 
 
 class LongDateTest(unittest.TestCase):
@@ -1245,7 +1300,7 @@ class OpaqueTest(unittest.TestCase):
 
     def test_an_id_outside_tool_calls_is_not_opaque(self):
         out = normalizer.Normalizer(NOW, False).walk({"items": [{"id": "call web-7d4b9c8f6d-x2k9p"}]})
-        self.assertEqual(out, {"items": [{"id": "call web-⟦POD_1⟧"}]})
+        self.assertEqual(out, {"items": [{"id": "call web-⟦PODHASH_1⟧-⟦POD_1⟧"}]})
 
     def test_runs_differing_only_in_call_ids_match(self):
         self.assertEqual(fp(self.body("call_aaa__thought__x", "s1")), fp(self.body("call_bbb__thought__y", "s2")))
@@ -2241,7 +2296,7 @@ class NestedJsonTest(unittest.TestCase):
     def test_tool_result_json_is_normalized_inside(self):
         content = json.dumps({"output": "pod web-7d4b9c8f6d-x2k9p age: 5m", "exit_code": 0, "pid": 4821})
         self.assertEqual(
-            json.loads(norm(content)), {"exit_code": 0, "output": "pod web-⟦POD_1⟧ age: ⟦AGEm_1⟧", "pid": "⟦NUM_1⟧"}
+            json.loads(norm(content)), {"exit_code": 0, "output": "pod web-⟦PODHASH_1⟧-⟦POD_1⟧ age: ⟦AGEm_1⟧", "pid": "⟦NUM_1⟧"}
         )
 
 
@@ -2306,7 +2361,7 @@ class AnswerMappingTest(unittest.TestCase):
     def test_answer_swaps_a_pod_or_node_tail_after_its_dash(self):
         mapping = normalizer.normalize_request(
             request("pod web-7d4b9c8f6d-x2k9p on gke-seeded-a-default-pool-1a2b3c4d-wxyz"), NOW).mapping
-        self.assertEqual(mapping.apply_to_answer("describe web-7d4b9c8f6d-x2k9p"), "describe web-⟦POD_1⟧")
+        self.assertEqual(mapping.apply_to_answer("describe web-7d4b9c8f6d-x2k9p"), "describe web-⟦PODHASH_1⟧-⟦POD_1⟧")
         self.assertEqual(mapping.apply_to_answer("drain gke-seeded-a-default-pool-1a2b3c4d-wxyz"),
                          "drain gke-seeded-a-default-pool-⟦NODE_1⟧")
         self.assertEqual(mapping.apply_to_answer("x7d4b9c8f6d-x2k9p"), "x7d4b9c8f6d-x2k9p")
@@ -2336,7 +2391,7 @@ class AnswerMappingTest(unittest.TestCase):
     def test_answer_swaps_and_restores_a_kubelet_pod_namespace_form(self):
         recorded = normalizer.normalize_request(request("pod web-7d4b9c8f6d-x2k9p is crashlooping"), NOW).mapping
         stored = recorded.apply_to_answer("Back-off in pod web-7d4b9c8f6d-x2k9p_shop(x)")
-        self.assertEqual(stored, "Back-off in pod web-⟦POD_1⟧_shop(x)")
+        self.assertEqual(stored, "Back-off in pod web-⟦PODHASH_1⟧-⟦POD_1⟧_shop(x)")
         self.assertFalse(recorded.identifier_left_literal(stored))
         replay = normalizer.normalize_request(request("pod web-5c65f5fdf7-jz8qt is crashlooping"), NOW).mapping
         self.assertEqual(replay.restore(stored), ("Back-off in pod web-5c65f5fdf7-jz8qt_shop(x)", []))
@@ -2344,7 +2399,7 @@ class AnswerMappingTest(unittest.TestCase):
     def test_restore_puts_this_requests_values_back(self):
         mapping = normalizer.normalize_request(request("task t_11111111 pod web-7d4b9c8f6d-x2k9p age: 5m"), NOW).mapping
         self.assertEqual(mapping.to_value["⟦TASK_1⟧"], "t_11111111")
-        restored, missing = mapping.restore("kanban_show(⟦TASK_1⟧) on web-⟦POD_1⟧")
+        restored, missing = mapping.restore("kanban_show(⟦TASK_1⟧) on web-⟦PODHASH_1⟧-⟦POD_1⟧")
         self.assertEqual(restored, "kanban_show(t_11111111) on web-7d4b9c8f6d-x2k9p")
         self.assertEqual(missing, [])
         # An age is never put back: this run's would be another reading of the clock.
@@ -2482,10 +2537,10 @@ class HistorySwapTest(unittest.TestCase):
                  "name": "terminal", "arguments": json.dumps({"command": "kubectl get pod web-5f6c7d8b9c-m8n7q"})}}]},
         ]}, NOW)
         self.assertEqual(n.messages[2], {
-            "content": "web-⟦POD_1⟧ restarted ⟦AGEm_1⟧ ago, pid ⟦NUM_2⟧, see acme/app@⟦COMMIT_1⟧", "role": "assistant",
-            "tool_calls": [{"function": {"arguments": json.dumps({"command": "kubectl get pod web-⟦POD_2⟧"}, ensure_ascii=False),
+            "content": "web-⟦PODHASH_1⟧-⟦POD_1⟧ restarted ⟦AGEm_1⟧ ago, pid ⟦NUM_2⟧, see acme/app@⟦COMMIT_1⟧", "role": "assistant",
+            "tool_calls": [{"function": {"arguments": json.dumps({"command": "kubectl get pod web-⟦PODHASH_2⟧-⟦POD_2⟧"}, ensure_ascii=False),
                                          "name": "terminal"}, "id": "⟦OPAQUE_2⟧", "type": "function"}]})
-        self.assertEqual(n.mapping.counts, {"TASK": 1, "POD": 2, "COMMIT": 1, "NUM": 2, "OPAQUE": 2, "IP": 1, "AGEm": 1})
+        self.assertEqual(n.mapping.counts, {"TASK": 1, "PODHASH": 2, "POD": 2, "COMMIT": 1, "NUM": 2, "OPAQUE": 2, "IP": 1, "AGEm": 1})
 
 
 if __name__ == "__main__":
