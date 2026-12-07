@@ -269,9 +269,11 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # `credential-proxy` looks for the programs and the browser directory again,
 # since a later `apt-get install` in those stages could bring one back.
 #
-# Last, three bumps for fixes that Hermes' pins do not have yet. uv and npm
-# are tools the image keeps (the build below uses both, and a configured MCP
-# server may start through uvx or npx), so each moves to a pinned release: uv
+# Last, three bumps for fixes that Hermes' pins do not have yet. uv is a tool
+# the image keeps (the build below uses it, and a configured MCP server may
+# start through uvx). npm is build-only: agent-base builds mcp-remote with it
+# and then removes npm and npx where it purges git, so a configured MCP server
+# cannot start through npx. Each still moves to a pinned release for the build: uv
 # from its release archive, checked against the digest below, and npm to a
 # pinned 11.x release, which Hermes' package.json allows. Each pin is a floor:
 # a Hermes that already ships that release or a newer one keeps its own. The
@@ -2438,6 +2440,17 @@ COPY deploy/docker/ssh_config.d/10-sandbox-profile-home.conf \
 
 # Remove the build-only clone dependency after all plugin installation is done.
 #
+# npm and npx go in the same RUN, for the same reason: they are build-only.
+# mcp-remote was built above and runs under `node` (the `command:` of its
+# mcp_servers entries), which stays. No shipped profile starts an MCP server
+# through npx, and Hermes' other npm users are off here: LSP auto-install runs
+# only on a local terminal backend (the backend is pinned to the ssh sandbox),
+# the browser toolset is disabled, and the TUI and WhatsApp setup are not used.
+# npm's bundled tar was the image's fixable High findings with no npm release
+# carrying a fixed tar (gke-labs#8423). The checks fail the layer if npm or npx
+# is still on PATH or an npm tree is left anywhere, and prove node still runs;
+# the `platform` stage checks again, since a later step could bring npm back.
+#
 # The loop is what step 2 above defers to. git is native up to the purge on the
 # line above and nothing by the other six names is ever installed here — they all
 # left with #737 — so a hit is a step someone added rather than a leftover. This
@@ -2458,6 +2471,10 @@ COPY deploy/docker/ssh_config.d/10-sandbox-profile-home.conf \
 # caller's value; sections 4e and 4f of the sandbox smoke test do that.
 RUN apt-get purge -y git && apt-get autoremove -y && \
 	rm -rf /var/lib/apt/lists/* && \
+	rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx && \
+	! command -v npm >/dev/null 2>&1 && ! command -v npx >/dev/null 2>&1 && \
+	test -z "$(find / -xdev -path /proc -prune -o -type d -name npm -path '*/node_modules/npm' -print -quit)" && \
+	node --version >/dev/null && \
 	for binary in gcloud kubectl gh git helm k9s yq; do \
 		if command -v "${binary}" >/dev/null 2>&1; then \
 			echo "unexpected cluster CLI in the agent image: ${binary}" >&2; \
@@ -3061,6 +3078,10 @@ RUN set -eu; \
     done; \
     test ! -e /opt/hermes/.playwright; \
     test ! -e /root/.cache; test ! -e /root/.npm; \
+    for program in npm npx corepack; do \
+      if command -v "${program}" >/dev/null 2>&1; then echo "removed in agent-base and back in the image: ${program}" >&2; exit 1; fi; \
+    done; \
+    test -z "$(find / -xdev -path /proc -prune -o -type d -name npm -path '*/node_modules/npm' -print -quit)"; \
     test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)"; \
     /opt/hermes/.venv/bin/python3 -c "import importlib.util; assert importlib.util.find_spec('telegram') is None, 'python-telegram-bot is importable'"; \
     if [ -e /opt/credential-proxy ]; then \
