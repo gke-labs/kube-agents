@@ -6,7 +6,8 @@ For each `third-party` and `build-time` entry, the report shows:
 - the age of the pin: the days since the last commit that changed its line, and
   whether that is more than the refresh cadence (MAX_AGE_DAYS);
 - a newer patch release on the line of the pin (`v1.108.6` -> `v1.108.18`), and
-  a newer line (`v1.112.1`), each read from the tag list of the registry;
+  a newer line (`v1.112.1`), each read from the tag list of the registry; a
+  NATS hop (LINE_HELD_OVERRIDES) holds its line, so it gets no newer line;
 - for a pin by digest, whether the tag has another digest now.
 
 It is a report and not a gate. It changes no file of the repository, and an
@@ -47,6 +48,10 @@ INVENTORY = "images.json"
 # cadence"); scripts/test_image_pin_report.py holds the two in step.
 MAX_AGE_DAYS = 30
 REPORTED_ORIGINS = ("third-party", "build-time")
+# Entries whose line is held on purpose: a NATS hop pins the version a bus
+# upgrade steps through, so a refresh may take a newer patch or digest but
+# never a newer line. Their newer line is not read, so it never makes them due.
+LINE_HELD_OVERRIDES = ("A2A_NATS_HOP_IMAGES",)
 SUMMARY_ENV = "GITHUB_STEP_SUMMARY"
 # The name of the step output that holds the data for the tracking issue;
 # image-pin-report.yml gives it to scripts/image_pin_tracking.py.
@@ -135,6 +140,7 @@ def load_pins(root):
                 "digest": digest,
                 "source": source,
                 "line": line,
+                "line_held": image.get("override") in LINE_HELD_OVERRIDES,
             }
         )
     return pins
@@ -200,6 +206,8 @@ def assess(pin, age_days, registry, max_age_days):
     if VERSION_RE.match(pin["tag"]):
         try:
             row["newer_patch"], row["newer_line"] = newer_tags(pin["tag"], registry.tags(pin["repository"]))
+            if pin.get("line_held"):
+                row["newer_line"] = None
         except Exception as err:
             row["not_checked"].append(f"tags: {type(err).__name__}: {err}")
     if pin["digest"]:

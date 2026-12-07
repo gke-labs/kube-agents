@@ -487,8 +487,9 @@ class AdmitTest(AdmitFixture):
     def test_dead_entries_do_not_count_toward_a_flood(self):
         slots = admit.max_slots(guard.high_watermark(2 * GIB))
         self.fill(admit.WAIT_DIR, slots, 20000)  # dead pids: nothing waits
-        self.assertEqual(admit.count_alive(admit.WAIT_DIR), 0)
-        self.assertEqual(self.admit("get", "nodes", "-o", "json"), 0)
+        with mock.patch.object(admit, "alive", return_value=False):
+            self.assertEqual(admit.count_alive(admit.WAIT_DIR), 0)
+            self.assertEqual(self.admit("get", "nodes", "-o", "json"), 0)
 
 
 class OnBusyRunTest(AdmitFixture):

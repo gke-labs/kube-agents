@@ -75,6 +75,8 @@ The plugins that ship in the repository live under [`agentplugins/`](https://git
 
 `install.sh --enable-pubsub-platform --enable-stockout-investigator` (`enable_pubsub_platform` and `enable_stockout_investigator` in `terraform.tfvars` on the Terraform + Helm method) has the chart render both resources and Terraform create the Pub/Sub topic, subscription and logging sink. Each plugin's README covers its standalone developer install.
 
+To give the agent the tools of a remote MCP server that kube-agents does not ship, see [Custom MCP server with an AgentPlugin](/kube-agents/operator/agentplugin-custom-mcp/).
+
 ## Requirements & Compatibility Gating
 
 - **Kubernetes Version & Staging Fallback**: Native `ImageVolumeSource` support requires **Kubernetes 1.35+** (where the feature gate is enabled by default; it is beta but off by default in 1.33 and 1.34). On clusters where OCI image volumes are unsupported or restricted (such as GKE Autopilot where Warden blocks `ImageVolumeSource`, or GKE Standard < 1.35), the operator automatically falls back to init container staging. An `emptyDir` volume is mounted and a `stage-<plugin>` init container extracts the plugin files into it. The plugin status is updated to `Phase: Ready` with condition `Reason: Applied` and a message noting that the plugin was staged via init container.
