@@ -354,7 +354,9 @@ When modifying or deprecating RBAC roles or rolebindings in the operator:
    `buildMinimalPlatformRole`, etc.) to generate the new role definitions.
 2. **Dynamic legacy role cleanup:** never leave old roles or rolebindings orphaned on existing
    clusters. `reconcileRBAC()` audits every `RoleBinding` in the namespace attached to the agent's
-   ServiceAccount and deletes any non-canonical `kubeagents*` binding.
+   ServiceAccount and deletes any non-canonical binding named `kubeagents:<role>:<namespace>:<name>`
+   for this agent; cluster-scoped legacy objects are swept under the same name rule. Name a new
+   or retired object in that form, or the sweep won't remove it.
 3. **Sync controller RBAC annotations:** make sure the `// +kubebuilder:rbac` markers on the
    reconciler include every permission the operator itself needs to grant or clean up, then run
    `make manifests` to regenerate `config/rbac/role.yaml`. A marker that carries `namespace=`

@@ -164,7 +164,7 @@ upgrade that rolled a provisioned three-server bus left one server outside the m
 ten minutes, its meta lag rising, with `Ready` still `True`, until a person deleted its pod. The
 check above didn't see it: it runs only before a provision Job. So the bus-stream poller, every five
 minutes on a provisioned bus of more than one server that is settled (no roll or conversion, and no
-bus migration under way), also reads each server's `/jsz` and writes `A2ABusServersCurrent`. A
+bus migration under way: a migration removes the condition and its record for its run), also reads each server's `/jsz` and writes `A2ABusServersCurrent`. A
 provisioning Job held or running doesn't stop it: a roll that re-creates the Job holds it until the
 meta group forms, which is when a stuck server has to be named (reproduced on a live re-baseline,
 where only `A2ABusMetaGroup` said so before). The read
@@ -174,7 +174,7 @@ runs with or without the metrics exporter; without that identity the condition i
 A server the agreed leader hasn't listed as current, seen that way for at least 5 minutes, turns it
 `False` (`ServerOutsideMetaGroup`). The clock is the poller's memory, so an operator restart starts it
 again for a server not yet named; a server already named keeps its time across a restart, from the
-`kubeagents.x-k8s.io/a2a-bus-meta-outside` annotation. A poll that can't read a server pauses it, a server not running (usually one being restarted)
+`kubeagents.x-k8s.io/a2a-bus-meta-outside` annotation. A bus migration removes that record with the condition, so a server still outside after one is timed afresh. A poll that can't read a server pauses it, a server not running (usually one being restarted)
 restarts it, and a check allows a tenth of the poll interval so a poll landing a few seconds early in
 its tick doesn't hold the report a whole extra poll. For one stray the message names the server, the
 leader, since when, and what the operator did about it (its restart, or the guard that holds it back),
@@ -1414,8 +1414,12 @@ Every connection to the client listener on 4222 is TLS. nats.conf carries a top-
 clear; a client that dials `nats://` is told to upgrade, and one that cannot verify the
 certificate is refused. Every client the operator renders is handed `tls://` on the NATS
 Service name and trusts the bus CA. The monitoring port, 8222, stays plain HTTP: it carries
-health and stats, not payloads or tokens. The operator reads it by pod IP: `/varz` for a
-server's `start`, `config_load_time` and running `version`, and `/jsz` for the meta group.
+health and stats, not payloads or tokens. The operator reads it by pod IP where it needs one
+particular server: `/varz` for a server's `start`, `config_load_time` and running `version`;
+`/jsz` for the meta group; and `/jsz?streams=true` for the streams each server hosts when the
+meta-group repair judges quorum. The stream and config listing,
+`/jsz?streams=true&config=true`, which the bus migration, a reshape and the session cap read,
+goes by the NATS Service name: every server holds a copy of each stream and its config.
 
 **Reloading permissions without a restart.** The bus pod runs nats-io's
 `nats-server-config-reloader` beside nats-server, in one PID namespace. When the kubelet
