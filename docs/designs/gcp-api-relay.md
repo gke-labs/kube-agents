@@ -298,7 +298,7 @@ ApiRoute("monitoring.googleapis.com", API_READ_METHOD,
 holds the Monitoring `timeSeries` and `metricDescriptors` lists, the Managed Prometheus
 `query`, `query_range`, `series` and `labels` reads, the Cloud Trace `traces` list and
 `traces/<id>` get (the id held to 32 lower-case hex characters), the Cloud Billing Catalog
-`services` and `services/<id>/skus` public SKU list-price reads (`cloud_billing_pricing.py`, which resolves service IDs from `v1/services` and SKU rates from `v1/services/<id>/skus`), and the GKE
+`services` and `services/<id>/skus` public SKU list-price reads (`cloud_billing_pricing.py`, which resolves service IDs from `v1/services` and SKU rates from `v1/services/<id>/skus`), the Hypercompute Cluster (`hypercomputecluster.googleapis.com/v1alpha`) ML Diagnostics `machineLearningRuns`, `profileSessions`, `monitoredEvents`, and `monitoredEvents:listMonitoredEvent` read routes (used by the TPU performance degradation and MXLA hang troubleshooting skills), and the GKE
 `projects.locations.clusters` list and get the Cluster Agent reconcile reads (#3703; stall_watch reads the list too, #5598; the get is
 also the shim's check that a cluster exists before it answers a `get-credentials`, #5447, sent with
 the `X-Kube-Agents-Get-Credentials-Check` header, on which the broker refuses the get for a cluster
@@ -543,6 +543,11 @@ the broker's MCP relay (`mcp_policy.py`), on the broker's credential.
   `gcp.api.cloudbilling.skus-list`; write methods are refused with `gcp.api.method`; and
   `v1/billingAccounts`, `v1/projects/<p>/billingInfo`, child SKU paths, and custom `:export`
   actions are refused with `gcp.api.path`.
+- On `hypercomputecluster.googleapis.com` (`HypercomputeClusterMlDiagnosticsRoutesTest`): the
+  eight `v1alpha` ML Diagnostics `GET` routes (`machineLearningRuns`, `profileSessions`,
+  `monitoredEvents`, and `monitoredEvents:listMonitoredEvent`) are allowed with
+  `gcp.api.hypercomputecluster.*`; write methods are refused with `gcp.api.method`; and
+  cluster/reservation/node-pool or custom write paths are refused with `gcp.api.path`.
 - The table validator: a host with a scheme, port or upper-case letter, a refused host, a
   regex not anchored at both ends, a leading slash, a string path, a write method, an empty
   and a duplicate `rule_id` each raise.
@@ -598,7 +603,10 @@ standing in for `monitoring.googleapis.com` and the real `GoogleApiRelay.fetch` 
 - Each of those writes the audit lines the section above specifies, checked with
   `assertLogs` (including `test_cloudbilling_catalog_read_is_forwarded_with_cloudbilling_audit_subcommand`,
   which verifies `cloudbilling.googleapis.com` SKU reads emit `started` and `completed` records
-  under the `cloudbilling` subcommand); `ApiRelayAuditLineCannotBeForgedTest` drives a vertical tab and the path
+  under the `cloudbilling` subcommand, and
+  `test_hypercomputecluster_mldiagnostics_read_is_forwarded_with_hypercomputecluster_audit_subcommand`,
+  which verifies `hypercomputecluster.googleapis.com` ML Diagnostics reads emit `started` and
+  `completed` records under the `hypercomputecluster` subcommand); `ApiRelayAuditLineCannotBeForgedTest` drives a vertical tab and the path
   width through the handler directly.
 - `GoogleApiRelayCredentialTest`: `google.auth.default` is called once with the
   `cloud-platform` scope, refresh happens only when the credentials report invalid,
