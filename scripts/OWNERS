@@ -12,11 +12,19 @@
 # scripts/release/openvex_statements.json is the source of the OpenVEX
 # statements a release signs and publishes (scripts/release/README.md). Each
 # entry is a security claim about a release image, so a change to that file
-# needs a security-approvers approver and a root approver does not count. The
-# filter is anchored at both ends: it takes that one file, and not the scripts
-# that read it or a file of the same name elsewhere. Keep the rule in this
-# file: an OWNERS file in scripts/release/ would stop the approver walk for
-# its matches before it reaches this one.
+# needs a security-approvers approver, and the approval of an approver who is
+# not in the alias does not clear it. The filter is anchored at both ends: it
+# takes that one file, and not the scripts that read it or a file of the same
+# name elsewhere. The fence is on a change to that file and on nothing else:
+# this file, OWNERS_ALIASES and the scripts that read the statements match no
+# filter, so the rule, the alias's members and the readers change with a root
+# approver's approval, as they do for the pool_requirements filter.
+# scripts/test_request_reviewers.py holds the filter to the path the release
+# scripts read, so a move of the file without the rule fails there. Keep the
+# rule in this file: a plain OWNERS file in scripts/release/ would add its
+# approvers to the alias's for the statements file, and the walk, which stops
+# here once it holds any approver, would take the rest of scripts/release/
+# from the root approvers.
 # Everything else under scripts/, the pool verifier that reads the lists and
 # the rest of scripts/release/ included, matches no filter and falls through
 # to the root OWNERS.

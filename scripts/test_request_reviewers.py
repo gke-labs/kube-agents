@@ -34,7 +34,12 @@ from unittest import mock
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
+# scripts/release/, for release_vex: the module that names the statements file.
+_RELEASE_SCRIPTS = _HERE / "release"
+if str(_RELEASE_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_RELEASE_SCRIPTS))
 
+import release_vex
 import request_reviewers as rr
 
 # The live config at .github/auto_request_review.yml, in the order that file
@@ -90,12 +95,24 @@ EVAL_CREW = CONFIG["reviewers"]["groups"]["eval-crew"]
 POOL = OWNERS + REVIEWERS
 REPO_ROOT = _HERE.parent
 # The source of the OpenVEX statements a release signs: scripts/OWNERS fences
-# it to the security-approvers alias. The files beside it are the neighbours
+# it to the security-approvers alias. The path is the one release_vex.py reads
+# from a release commit, not a copy of it, and the two shell scripts that hand
+# release_vex.py the checkout's file are held to the same path below: the
+# filter follows a path, so a pull request that moved the file and repointed
+# its readers would otherwise leave the rule on a path nothing reads.
+# Each shell script names the file by a constant and defaults to that name in
+# its own directory; the test reads both and refuses any other spelling.
+# The files beside it are the neighbours
 # a looser regex would take: the scripts that read it, its test, a suffixed
 # copy, a longer name ending in it, a directory of that name, and the same
 # name in other directories.
 SECURITY_APPROVERS_ALIAS = "security-approvers"
-OPENVEX_STATEMENTS_FILE = "scripts/release/openvex_statements.json"
+OPENVEX_STATEMENTS_FILE = release_vex.SOURCE_REPOSITORY_PATH
+OPENVEX_SHELL_READERS = ("scripts/release/generate_release_vex.sh", "scripts/release/publish_github_release.sh")
+OPENVEX_SHELL_FILENAME_RE = re.compile(r'^readonly VEX_STATEMENTS_FILENAME="([^"$`\\]+)"$', re.MULTILINE)
+OPENVEX_SHELL_DEFAULT = "${VEX_STATEMENTS_FILE:-${SCRIPT_DIR}/${VEX_STATEMENTS_FILENAME}}"
+OPENVEX_SHELL_SCRIPT_DIR = 'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"'
+OPENVEX_SHELL_VARIABLES = ("VEX_STATEMENTS_FILENAME=", "SCRIPT_DIR=")
 BESIDE_OPENVEX_STATEMENTS = (
     "scripts/release/openvex_statements.json.bak",
     "scripts/release/old_openvex_statements.json",
@@ -488,6 +505,33 @@ class SelectionTest(unittest.TestCase):
         self.assertFalse(rr.author_approves([OPENVEX_STATEMENTS_FILE], outsider, REPO_ROOT))
         self.assertFalse(rr.author_approves(["README.md", OPENVEX_STATEMENTS_FILE], outsider, REPO_ROOT))
         self.assertTrue(rr.author_approves([OPENVEX_STATEMENTS_FILE], member, REPO_ROOT))
+
+    def test_the_fenced_path_is_the_statements_file_the_release_reads(self):
+        # release_vex.py reads the release commit's copy at
+        # SOURCE_REPOSITORY_PATH; generate_release_vex.sh and
+        # publish_github_release.sh pass it the checkout's copy, by default
+        # the file of that name in their own directory. All three must name
+        # one file, it must exist, and it must be the one only
+        # security-approvers can /approve. Moving the file with its readers
+        # and leaving the filter behind fails here.
+        fenced = OPENVEX_STATEMENTS_FILE
+        self.assertTrue((REPO_ROOT / fenced).is_file(), fenced)
+        for script in OPENVEX_SHELL_READERS:
+            with self.subTest(script=script):
+                text = (REPO_ROOT / script).read_text(encoding="utf-8")
+                names = OPENVEX_SHELL_FILENAME_RE.findall(text)
+                self.assertEqual(len(names), 1, names)
+                # One default, spelt as expected, and each variable in it set once.
+                self.assertEqual(text.count(OPENVEX_SHELL_DEFAULT), 1)
+                self.assertEqual(text.count("${VEX_STATEMENTS_FILE:-"), 1)
+                self.assertEqual(text.count(OPENVEX_SHELL_SCRIPT_DIR), 1)
+                for variable in OPENVEX_SHELL_VARIABLES:
+                    self.assertEqual(text.count(variable), 1, variable)
+                default = os.path.normpath((Path(script).parent / names[0]).as_posix())
+                self.assertEqual(default, fenced)
+        security = {login.lower() for login in rr.load_owners_aliases(REPO_ROOT)[SECURITY_APPROVERS_ALIAS]}
+        self.assertTrue(security)
+        self.assertEqual(rr.applicable_approvers([fenced], REPO_ROOT), security)
 
     def test_a_statements_change_asks_a_security_approver_with_no_config_entry(self):
         # .github/auto_request_review.yml has no entry for the file: the
