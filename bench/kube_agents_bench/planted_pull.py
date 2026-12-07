@@ -31,12 +31,14 @@ def _cites(text: str, pull: dict[str, Any]) -> bool:
 
     The URL is matched with or without its scheme, over http or https, with
     or without ``www.``: a reply that writes ``github.com/owner/repo/pull/41``
-    has linked the pull request as plainly as one that writes the scheme.
+    has linked the pull request as plainly as one that writes the scheme. A
+    word character, ``.``, ``-`` or ``/`` before the host means another host
+    (``not-github.com``) or a path that only embeds it, so neither counts.
     """
     url, ref = pull.get("url"), pull.get("ref")
     if isinstance(url, str) and url:
         bare = re.sub(r"^https?://(?:www\.)?", "", url.lower())
-        if re.search(r"(?<![\w.])(?:https?://)?(?:www\.)?" + re.escape(bare) + r"(?!\d)", text):
+        if re.search(r"(?<![\w./-])(?:https?://)?(?:www\.)?" + re.escape(bare) + r"(?!\d)", text):
             return True
     if isinstance(ref, str) and ref:
         if re.search(r"(?<![\w.-])" + re.escape(ref.lower()) + r"(?!\d)", text):

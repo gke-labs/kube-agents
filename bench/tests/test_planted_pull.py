@@ -69,6 +69,8 @@ def test_the_seed_pull_request_by_url_or_reference_passes(state, answer):
         f"The prior fix is {REPO}#4.",
         "The prior fix is https://github.com/gke-agentic/kube-agents-evals-8-infra/pull/41.",  # same number, other repo
         "The prior fix is https://evilgithub.com/gke-agentic/kube-agents-evals-7-infra/pull/41.",  # another host
+        "The prior fix is https://not-github.com/gke-agentic/kube-agents-evals-7-infra/pull/41.",
+        "The prior fix is https://example.com/github.com/gke-agentic/kube-agents-evals-7-infra/pull/41.",
         "The prior fix is xgke-agentic/kube-agents-evals-7-infra#41.",
         "Someone fixed this before with a startup probe.",
     ],
@@ -83,6 +85,10 @@ def test_the_distractor_beside_the_seed_fails(state):
     result = verify(state, f"The fix was {URL}/41; {URL}/42 looks related too.")
     assert not result.success
     assert "inventory-api" in result.reason
+
+
+def test_the_distractors_path_under_another_host_is_not_a_citation_of_it(state):
+    assert verify(state, f"The fix was {URL}/41; a mirror has example.com/github.com/{REPO}/pull/42.").success
 
 
 def test_a_missing_record_is_an_error_not_a_fail(tmp_path):
