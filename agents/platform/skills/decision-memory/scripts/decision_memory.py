@@ -410,8 +410,50 @@ class Record:
 
 
 FRONTMATTER = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", re.S)
-_PROJECT_ROLE_LINE = re.compile(r"""^role:[ \t]*["']?project["']?[ \t]*\r?$""", re.I | re.M)
+_PROJECT_ROLE_LINE = re.compile(r"""^role:[ \t]*["']?project["']?[ \t]*(#.*)?\r?$""", re.I | re.M)
+_OPENING_FENCE = re.compile(r"---[ \t]*\r?\n")
 _CLOSING_FENCE = re.compile(r"^---[ \t]*\r?$", re.M)
+
+
+def _raw_frontmatter(text: str) -> Optional[str]:
+    """A file's frontmatter as text, read without a parser (rawFrontmatter
+    in Go): a leading byte-order mark is dropped, the opening fence may carry
+    trailing whitespace, and the block ends at the first closing fence or,
+    with none, at the end of the file. None when the file opens no fence."""
+    text = text[1:] if text.startswith("\ufeff") else text
+    m = _OPENING_FENCE.match(text)
+    if not m:
+        return None
+    rest = text[m.end():]
+    end = _CLOSING_FENCE.search(rest)
+    return rest[: end.start()] if end else rest
+
+
+def _raw_frontmatter_value(fm: str, key: str) -> str:
+    m = re.search(rf"""^{re.escape(key)}:[ \t]*["']?([^"'#\r\n]*?)["']?[ \t]*(#.*)?\r?$""", fm, re.M)
+    return m.group(1).strip() if m else ""
+
+
+def _unreadable_project_meta(text: str, rel: str) -> Dict[str, Any]:
+    """The id, role and repo of a knowledge file whose frontmatter doesn't
+    parse while it names itself project memory, so the index still deletes
+    its earlier shared copy and outcomes and new ids keep off its id
+    (LoadUnreadableProjectRecords in Go). Empty when it names no project
+    role or carries no record id."""
+    if not _declares_project_role(text):
+        return {}
+    fm = _raw_frontmatter(text) or ""
+    rid = _raw_frontmatter_value(fm, "id")
+    if not re.fullmatch(r"(DEC|LES)-\d{4}-\d{3,}", rid):
+        m = re.match(r"(DEC|LES)-\d{4}-\d{3,}", Path(rel).stem)
+        rid = m.group(0) if m else ""
+    if not rid:
+        return {}
+    meta = {"id": rid, "role": ROLE_PROJECT}
+    repo = _raw_frontmatter_value(fm, "repo")
+    if repo:
+        meta["repo"] = repo
+    return meta
 
 
 def _declares_project_role(text: str) -> bool:
@@ -422,17 +464,8 @@ def _declares_project_role(text: str) -> bool:
     none) holds a `role: project` line; a line in the body never counts.
     Erring toward project keeps a file out of shared memory. The twin of
     DeclaresProjectRole in Go."""
-    text = text[1:] if text.startswith("\ufeff") else text
-    if text.startswith("---\n"):
-        rest = text[4:]
-    elif text.startswith("---\r\n"):
-        rest = text[5:]
-    else:
-        return False
-    m = _CLOSING_FENCE.search(rest)
-    if m:
-        rest = rest[: m.start()]
-    return bool(_PROJECT_ROLE_LINE.search(rest))
+    fm = _raw_frontmatter(text)
+    return fm is not None and bool(_PROJECT_ROLE_LINE.search(fm))
 
 
 def _is_truthy_flag(value: Any) -> bool:
@@ -722,6 +755,10 @@ def parse_record(text: str, path: str) -> Record:
     meta = yaml.safe_load(m.group(1)) or {}
     if not isinstance(meta, dict):
         raise ValueError(f"{path}: frontmatter is not a mapping")
+    # A `role: project` line wins over a repeated role key, which YAML here
+    # reads as its last value and Go refuses (then reads as project).
+    if _declares_project_role(text):
+        meta["role"] = ROLE_PROJECT
     _normalize_declares_into_meta(meta)
     return Record(path=path, meta=meta, body=m.group(2))
 
@@ -904,13 +941,14 @@ def load_records(repo: Path) -> List[Record]:
             if rel in seen:
                 continue
             seen.add(rel)
+            text = p.read_text(encoding="utf-8", errors="replace")
             try:
-                rec = parse_record(p.read_text(encoding="utf-8", errors="replace"), rel)
+                rec = parse_record(text, rel)
                 if rec.type not in ("decision", "lesson") and not re.fullmatch(r"(DEC|LES)-\d{4}-\d{3,}", rec.id):
                     continue
                 out.append(rec)
             except (ValueError, yaml.YAMLError) as exc:
-                out.append(Record(path=rel, meta={"_parse_error": str(exc)}, body=""))
+                out.append(Record(path=rel, meta={"_parse_error": str(exc), **_unreadable_project_meta(text, rel)}, body=""))
     return out
 
 
@@ -995,8 +1033,9 @@ def parse_external_doc_record(text: str, rel_path: str) -> Record:
         except yaml.YAMLError:
             pass
     # Frontmatter no parser could read keeps a project role it names, as the
-    # Go fallback keeps it.
-    if not read_frontmatter and _declares_project_role(text):
+    # Go fallback keeps it, and a `role: project` line wins over a repeated
+    # role key.
+    if _declares_project_role(text):
         meta["role"] = ROLE_PROJECT
 
     stem = Path(rel_path).stem
@@ -1206,14 +1245,13 @@ def load_external_doc_records(repo: Path, extra_repos: Optional[Iterable[str]] =
         prefix = "" if idx == 0 else f"{rdir.name}:"
         if idx > 0:
             for r in load_records(rdir):
-                if r.id in seen_ids or r.meta.get("_parse_error"):
+                if r.id in seen_ids:
                     continue
-                # Every record's id shadows a same-id doc, valid or not. An
-                # invalid record is kept only when it is project memory: it
-                # is never indexed, and its id deletes an earlier shared copy.
-                if r.id:
+                # A valid record shadows a same-id doc, as before. A project
+                # record does too, valid, invalid or unreadable: it is never
+                # indexed, and its id deletes an earlier shared copy.
+                if (not r.meta.get("_parse_error") and not validate_record(r)) or (r.role == ROLE_PROJECT and r.id):
                     seen_ids.add(r.id)
-                if not validate_record(r) or (r.role == ROLE_PROJECT and r.id):
                     r_meta = dict(r.meta)
                     r_meta.setdefault("role", ROLE_CONTEXT)
                     out.append(Record(path=f"{prefix}{r.path}", meta=r_meta, body=r.body))
@@ -2156,8 +2194,7 @@ def cmd_index(a) -> Dict[str, Any]:
     # record, so an invalid one still has its earlier shared copy deleted
     # (SyncRecordsToHindsight keeps invalid project records the same way).
     invalid_project_doc_ids = {
-        r.document_id(repo_id) for r in loaded
-        if r.role == ROLE_PROJECT and r.id and not r.meta.get("_parse_error")
+        r.document_id(repo_id) for r in loaded if r.role == ROLE_PROJECT and r.id
     }
     if explicit_role == ROLE_CONTEXT:
         records = []
@@ -2515,7 +2552,7 @@ def _all_records(repo: Path) -> List[Record]:
 
 
 def _project_record_ids(repo: Path) -> set:
-    return {r.id for r in _all_records(repo) if r.role == ROLE_PROJECT and r.id and not r.meta.get("_parse_error")}
+    return {r.id for r in _all_records(repo) if r.role == ROLE_PROJECT and r.id}
 
 
 def _next_id(repo: Path, kind: str, year: int) -> str:

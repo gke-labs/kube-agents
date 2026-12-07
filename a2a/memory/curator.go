@@ -1384,10 +1384,12 @@ func (c *Curator) syncVerifiedSnapshotWithRevisionLocked(ctx context.Context, re
 	}
 }
 
-// externalDocProjectIDs is the id of every external doc, in RepoDir and in
-// repoID's Git-verified snapshot, that names itself project memory. Those
-// docs are in neither LoadRecords nor gitByID.
-func (c *Curator) externalDocProjectIDs(repoID string) map[string]bool {
+// outsideProjectIDs is the id of every project record, in RepoDir and in
+// repoID's Git-verified snapshot, that neither LoadRecords nor gitByID
+// holds: external docs naming themselves project memory, and knowledge
+// files whose frontmatter doesn't parse (LoadUnreadableProjectRecords).
+// It takes indexMu, so a caller must not hold c.mu.
+func (c *Curator) outsideProjectIDs(repoID string) map[string]bool {
 	c.indexMu.Lock()
 	vDir := c.verifiedRepoDirFor(repoID)
 	c.indexMu.Unlock()
@@ -1396,11 +1398,8 @@ func (c *Curator) externalDocProjectIDs(repoID string) map[string]bool {
 		if dir == "" {
 			continue
 		}
-		recs, err := LoadSingleRepoExternalDocRecords(dir)
-		if err != nil {
-			continue
-		}
-		for _, r := range recs {
+		recs, _ := LoadSingleRepoExternalDocRecords(dir)
+		for _, r := range append(recs, LoadUnreadableProjectRecords(dir)...) {
 			if r.IsProject() && strings.TrimSpace(r.Meta.ID) != "" {
 				ids[r.Meta.ID] = true
 			}
@@ -1410,11 +1409,13 @@ func (c *Curator) externalDocProjectIDs(repoID string) map[string]bool {
 }
 
 // loadAllRecordsForDir is every record a directory holds, valid or not:
-// LoadRecords' knowledge records and the external docs. A check that must
+// LoadRecords' knowledge records, the unreadable project stubs and the
+// external docs. A check that must
 // see every id (the known-ids scan) reads this, so it can't miss one of the
 // two sources.
 func loadAllRecordsForDir(dir string) []Record {
 	recs, _ := LoadRecords(dir)
+	recs = append(recs, LoadUnreadableProjectRecords(dir)...)
 	if ext, err := LoadSingleRepoExternalDocRecords(dir); err == nil {
 		recs = append(recs, ext...)
 	}
@@ -1522,6 +1523,13 @@ func (c *Curator) ProcessOutcome(ctx context.Context, ev OutcomeEvent, correlati
 		strings.TrimSpace(ev.RecordID) != "" {
 		gitByID = c.loadGitVerifiedByID(ctx, repoID)
 	}
+	// Project records gitByID and LoadRecords don't hold (external docs, and
+	// knowledge files whose frontmatter doesn't parse), read before c.mu:
+	// the lock order is indexMu, then mu.
+	var outsideProjectIDs map[string]bool
+	if strings.TrimSpace(ev.RecordID) != "" {
+		outsideProjectIDs = c.outsideProjectIDs(repoID)
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1562,9 +1570,10 @@ func (c *Curator) ProcessOutcome(ctx context.Context, ev OutcomeEvent, correlati
 				return OutcomeProcessResult{}, fmt.Errorf("record %s is a project record; outcomes can't change it", id)
 			}
 		}
-		// And an external doc (docs/decisions and the like) naming itself
-		// project memory under an explicit id, in RepoDir or the snapshot.
-		if c.externalDocProjectIDs(repoID)[id] {
+		// And an external doc (docs/decisions and the like) or an unreadable
+		// knowledge file naming itself project memory, in RepoDir or the
+		// snapshot.
+		if outsideProjectIDs[id] {
 			return OutcomeProcessResult{}, fmt.Errorf("record %s is a project record; outcomes can't change it", id)
 		}
 	}
@@ -3873,6 +3882,7 @@ func loadSingleDirRecordsForIndex(dir string) ([]Record, error) {
 	if err != nil {
 		return nil, err
 	}
+	records = append(records, LoadUnreadableProjectRecords(dir)...)
 	var out []Record
 	for _, r := range records {
 		// An invalid project record is kept: it is never retained, and the
@@ -3887,9 +3897,20 @@ func loadSingleDirRecordsForIndex(dir string) ([]Record, error) {
 	return out, nil
 }
 
+// keptProjectRecord is a project record with an id: the index filters keep
+// it whether or not it validates, because it is never retained and its id
+// is what deletes an earlier shared copy.
+func keptProjectRecord(r Record) bool {
+	return r.IsProject() && strings.TrimSpace(r.Meta.ID) != ""
+}
+
 func filterValidManagedRecords(recs []Record) []Record {
 	out := make([]Record, 0, len(recs))
 	for _, r := range recs {
+		if keptProjectRecord(r) {
+			out = append(out, r)
+			continue
+		}
 		if strings.TrimSpace(r.Meta.ID) == "" || strings.TrimSpace(r.Meta.Title) == "" {
 			continue
 		}
@@ -3904,6 +3925,10 @@ func filterValidManagedRecords(recs []Record) []Record {
 func filterNonEmptyRecords(recs []Record) []Record {
 	out := make([]Record, 0, len(recs))
 	for _, r := range recs {
+		if keptProjectRecord(r) {
+			out = append(out, r)
+			continue
+		}
 		if strings.TrimSpace(r.Meta.ID) == "" || strings.TrimSpace(r.Meta.Title) == "" {
 			continue
 		}
@@ -4566,6 +4591,7 @@ func SyncRecordsToHindsight(ctx context.Context, hs *HindsightClient, repoID, re
 	if err != nil {
 		return nil, nil, err
 	}
+	records = append(records, LoadUnreadableProjectRecords(repoDir)...)
 	cleanPrimary := strings.TrimSpace(repoID)
 	var combined []Record
 	var secondary []Record

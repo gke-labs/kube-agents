@@ -743,8 +743,15 @@ func runIndex(args []string) error {
 	if err != nil {
 		return err
 	}
+	records = append(records, memory.LoadUnreadableProjectRecords(*repoDir)...)
 	var allRecords []memory.Record
 	for _, r := range records {
+		// A project record with an id goes on, valid or not: it is never
+		// retained, and its id deletes an earlier shared copy.
+		if r.IsProject() && strings.TrimSpace(r.Meta.ID) != "" {
+			allRecords = append(allRecords, r)
+			continue
+		}
 		if normRole == memory.RoleManaged {
 			if len(memory.ValidateRecord(r)) == 0 {
 				allRecords = append(allRecords, r)

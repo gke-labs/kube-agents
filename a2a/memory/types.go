@@ -1199,6 +1199,41 @@ func stripKnowledgeLeaf(root string) string {
 
 // LoadRecords reads all OKF decision and lesson records from knowledge/ (and any paths in .kube-agents/intent.yaml) under repoDir.
 func LoadRecords(repoDir string) ([]Record, error) {
+	return loadRecordsFrom(repoDir, nil)
+}
+
+// LoadUnreadableProjectRecords is the knowledge files LoadRecords skips
+// because their frontmatter doesn't parse (bad YAML, a field of the wrong
+// type) while DeclaresProjectRole reads them as project memory. Each comes
+// back as a stub, id and role and repo only, never to be saved or retained:
+// a sync deletes its earlier shared copy, an outcome naming it is refused,
+// and a new record never takes its id. A file with no record id is left out.
+func LoadUnreadableProjectRecords(repoDir string) []Record {
+	var out []Record
+	_, _ = loadRecordsFrom(repoDir, func(rel, raw string) {
+		if !DeclaresProjectRole(raw) {
+			return
+		}
+		fm, _ := rawFrontmatter(raw)
+		id := rawFrontmatterValue(fm, "id")
+		if !reRecordID.MatchString(id) {
+			stem := strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel))
+			if m := reRecordIDPrefix.FindString(stem); m != "" {
+				id = m
+			}
+		}
+		if !reRecordID.MatchString(id) {
+			return
+		}
+		out = append(out, Record{Path: rel, Meta: RecordMeta{ID: id, Role: RoleProject, Repo: rawFrontmatterValue(fm, "repo")}})
+	})
+	return out
+}
+
+// reRecordIDPrefix is a record id leading a file name (LES-2026-001-slug).
+var reRecordIDPrefix = regexp.MustCompile(`^(DEC|LES)-\d{4}-\d{3,}`)
+
+func loadRecordsFrom(repoDir string, unreadable func(rel, raw string)) ([]Record, error) {
 	repoRoot, err := os.OpenRoot(repoDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -1251,6 +1286,9 @@ func LoadRecords(repoDir string) ([]Record, error) {
 			}
 			rec, err := ParseRecord(string(raw), rel)
 			if err != nil {
+				if unreadable != nil {
+					unreadable(rel, string(raw))
+				}
 				continue
 			}
 			out = append(out, rec)
@@ -1494,7 +1532,7 @@ func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) 
 }
 
 // reProjectRoleLine is a frontmatter line naming the project role.
-var reProjectRoleLine = regexp.MustCompile(`(?im)^role:[ \t]*["']?project["']?[ \t]*\r?$`)
+var reProjectRoleLine = regexp.MustCompile(`(?im)^role:[ \t]*["']?project["']?[ \t]*(#.*)?\r?$`)
 
 // DeclaresProjectRole reads the role from a file's raw frontmatter, for when
 // no parser can read the frontmatter itself: a byte-order mark, no closing
@@ -1505,21 +1543,39 @@ var reProjectRoleLine = regexp.MustCompile(`(?im)^role:[ \t]*["']?project["']?[ 
 // file out of shared memory, never puts one in. decision_memory.py's
 // _declares_project_role is its twin.
 func DeclaresProjectRole(text string) bool {
-	text = strings.TrimPrefix(text, "\ufeff")
-	var rest string
-	switch {
-	case strings.HasPrefix(text, "---\n"):
-		rest = text[4:]
-	case strings.HasPrefix(text, "---\r\n"):
-		rest = text[5:]
-	default:
-		return false
-	}
-	if loc := reClosingFence.FindStringIndex(rest); loc != nil {
-		rest = rest[:loc[0]]
-	}
-	return reProjectRoleLine.MatchString(rest)
+	fm, ok := rawFrontmatter(text)
+	return ok && reProjectRoleLine.MatchString(fm)
 }
+
+// rawFrontmatter is a file's frontmatter as text, read without a parser: a
+// leading byte-order mark is dropped, the opening fence may carry trailing
+// whitespace (as Python's FRONTMATTER allows), and the block ends at the
+// first closing fence or, with none, at the end of the file.
+func rawFrontmatter(text string) (string, bool) {
+	text = strings.TrimPrefix(text, "\ufeff")
+	loc := reOpeningFence.FindStringIndex(text)
+	if loc == nil {
+		return "", false
+	}
+	rest := text[loc[1]:]
+	if end := reClosingFence.FindStringIndex(rest); end != nil {
+		rest = rest[:end[0]]
+	}
+	return rest, true
+}
+
+// rawFrontmatterValue is a top-level key's scalar value in raw frontmatter,
+// quotes and a trailing comment dropped; "" when absent.
+func rawFrontmatterValue(fm, key string) string {
+	re := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(key) + `:[ \t]*["']?([^"'#\r\n]*?)["']?[ \t]*(#.*)?\r?$`)
+	if m := re.FindStringSubmatch(fm); m != nil {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
+}
+
+// reOpeningFence is the line that opens a frontmatter block.
+var reOpeningFence = regexp.MustCompile(`\A---[ \t]*\r?\n`)
 
 // reClosingFence is the line that closes a frontmatter block.
 var reClosingFence = regexp.MustCompile(`(?m)^---[ \t]*\r?$`)

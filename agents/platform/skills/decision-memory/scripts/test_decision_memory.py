@@ -514,6 +514,42 @@ class NoPathTurnsAProjectRecordSharedTests(unittest.TestCase):
         self.assertEqual(len(same), 1, [r.path for r in same])
         self.assertEqual(same[0].role, dm.ROLE_PROJECT)
 
+    UNREADABLE = ("---\nid: LES-2026-030\ntype: lesson\nrole: project  # planner memory\n"
+                  "title: [unclosed\n---\nBody.\n")
+
+    def test_an_unreadable_project_knowledge_file_stays_project(self):
+        self.r.write("knowledge/lessons/LES-2026-030-checkout.md", self.UNREADABLE)
+        recs = [r for r in dm.load_records(self.r.path) if r.path.endswith("LES-2026-030-checkout.md")]
+        self.assertEqual(len(recs), 1)
+        self.assertTrue(recs[0].meta.get("_parse_error"))
+        self.assertEqual((recs[0].id, recs[0].role), ("LES-2026-030", dm.ROLE_PROJECT))
+        stale = "okf:acme/gitops:LES-2026-030"
+        deleted, retained = self._index_deletes(docs=[stale])
+        self.assertIn(stale, deleted)
+        self.assertNotIn("LES-2026-030", retained)
+        _, out = self._run_outcome("resolved-merged", "LES-2026-030")
+        self.assertFalse(out["written"], out)
+        self.assertNotEqual(dm._next_id(self.r.path, "lesson", 2026), "LES-2026-030")
+
+    def test_an_invalid_shared_extra_repo_record_does_not_hide_a_same_id_doc(self):
+        extra = self.r.path.parent / "extra-noshadow"
+        p = extra / "knowledge" / "decisions" / "DEC-2026-0003-bad.md"
+        p.parent.mkdir(parents=True)
+        p.write_text("---\nid: DEC-2026-0003\ntype: decision\ntitle: Bad\n---\nNo scope.\n")
+        d = extra / "docs" / "adr" / "0003-use-x.md"
+        d.parent.mkdir(parents=True)
+        d.write_text("---\nid: DEC-2026-0003\ntitle: Use X\n---\nBody.\n")
+        recs = [r for r in dm.load_external_doc_records(self.r.path, [str(extra)]) if r.id == "DEC-2026-0003"]
+        self.assertEqual([r.path for r in recs], ["extra-noshadow:docs/adr/0003-use-x.md"])
+
+    def test_a_role_project_line_wins_over_a_repeated_role_key(self):
+        text = PROJECT_LESSON.replace("role: project", "role: project\nrole: context").format(sources="")
+        self.assertEqual(dm.parse_record(text, "knowledge/lessons/x.md").role, dm.ROLE_PROJECT)
+        self.assertEqual(dm.parse_external_doc_record(text, "docs/adr/x.md").role, dm.ROLE_PROJECT)
+
+    def test_an_opening_fence_with_trailing_space_opens_frontmatter(self):
+        self.assertTrue(dm._declares_project_role("--- \nrole: project\ntitle: [x\n---\n"))
+
     def test_a_role_ending_in_a_python_space_is_project_in_both_checks(self):
         rec = dm.parse_record(PROJECT_LESSON.replace("role: project", 'role: "project\\x1f"').format(sources=""),
                               "knowledge/lessons/x.md")

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1448,7 +1449,7 @@ func TestRunDreamViaNATSAndNoRespondersAndLocalFallback(t *testing.T) {
 		var buf bytes.Buffer
 		tw := tar.NewWriter(&buf)
 		files := map[string]string{
-			"clusters/prod/app.yaml": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  replicas: 4\n",
+			"clusters/prod/app.yaml":             "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  replicas: 4\n",
 			"knowledge/decision/DEC-2026-071.md": "---\ntype: decision\nid: DEC-2026-071\ntitle: Daemon broker replica guard\nstatus: active\ndate: \"2026-11-26\"\nscope:\n  clusters:\n    - \"*\"\n  paths:\n    - clusters/**\nguard:\n  rule: Keep replicas >= 2\n  severity: block\n  expect:\n    file: clusters/**/*.yaml\n    path: spec.replicas\n    op: \">=\"\n    value: 2\n---\n\nBroker verified.\n",
 		}
 		for name, content := range files {
@@ -1522,5 +1523,79 @@ func TestRunDreamViaNATSAndNoRespondersAndLocalFallback(t *testing.T) {
 	}
 	if len(localRep.VerifiedActive) != 1 || localRep.VerifiedActive[0] != "DEC-2026-070" {
 		t.Fatalf("expected --local to audit localRepo (DEC-2026-070), got %+v", localRep)
+	}
+}
+
+// `curator index` keeps a project record that fails the record check, or
+// whose frontmatter doesn't parse, so the sync deletes its earlier shared
+// copy; neither is retained.
+func TestRunIndexDeletesTheSharedCopyOfAnInvalidProjectRecord(t *testing.T) {
+	t.Setenv("NATS_URL", "")
+	dir := t.TempDir()
+	files := map[string]string{
+		// No sources: the record check refuses a project record without one.
+		"knowledge/lessons/LES-2026-231-checkout.md": "---\nid: LES-2026-231\ntype: lesson\nstatus: proposed\nrole: project\ntitle: Checkout\ndate: \"2026-12-01\"\nscope:\n  paths: [\"apps/**\"]\n---\nBody.\n",
+		// A field of the wrong type: the frontmatter doesn't parse.
+		"knowledge/lessons/LES-2026-232-checkout.md": "---\nid: LES-2026-232\ntype: lesson\nrole: project\ntitle: Checkout\nscope: \"**\"\n---\nBody.\n",
+	}
+	for rel, body := range files {
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stale := []string{"okf:acme/gitops:LES-2026-231", "okf:acme/gitops:LES-2026-232"}
+	var mu sync.Mutex
+	var deleted []string
+	var writes int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/documents"):
+			var items []memory.HindsightDocument
+			for _, id := range stale {
+				items = append(items, memory.HindsightDocument{ID: id, Tags: []string{memory.SharedTag}, DocumentMetadata: map[string]string{"status": "proposed"}})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+		case r.Method == http.MethodDelete:
+			deleted = append(deleted, r.URL.Path)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			if strings.Contains(r.URL.Path, "/memories") {
+				writes++
+			}
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+	for _, role := range []string{"managed", "context"} {
+		mu.Lock()
+		deleted, writes = nil, 0
+		mu.Unlock()
+		if _, err := captureStdout(t, func() error {
+			return run([]string{"index", "--repo", dir, "--repo-id", "acme/gitops", "--role", role, "--hindsight-url", srv.URL})
+		}); err != nil {
+			t.Fatalf("%s: curator index: %v", role, err)
+		}
+		mu.Lock()
+		for _, id := range stale {
+			found := false
+			for _, p := range deleted {
+				if strings.Contains(p, url.PathEscape(id)) || strings.Contains(p, id) {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("%s: deleted %v, want the earlier shared copy %s deleted", role, deleted, id)
+			}
+		}
+		if writes != 0 {
+			t.Errorf("%s: %d writes, want neither project record retained", role, writes)
+		}
+		mu.Unlock()
 	}
 }

@@ -1148,3 +1148,72 @@ func TestADocWithAByteOrderMarkReadsItsFrontmatter(t *testing.T) {
 		t.Fatalf("id %q title %q, want the frontmatter's", rec.Meta.ID, rec.Meta.Title)
 	}
 }
+
+// A knowledge file whose frontmatter doesn't parse (here a field of the
+// wrong type) while it names itself project memory is still project memory
+// to every guard: a sync deletes its earlier shared copy, an outcome naming
+// it is refused, a new record never takes its id, and the index filters
+// keep it for the sync.
+func TestAnUnreadableProjectKnowledgeFileStaysProject(t *testing.T) {
+	year := time.Now().UTC().Year()
+	id := fmt.Sprintf("LES-%d-001", year)
+	text := fmt.Sprintf("---\nid: %s\ntype: lesson\nrole: project  # planner memory\ntitle: Checkout\nscope: \"**\"\n---\nBody.\n", id)
+	dir := t.TempDir()
+	p := filepath.Join(dir, "knowledge", "lessons", id+"-checkout.md")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if recs, _ := LoadRecords(dir); len(recs) != 0 {
+		t.Fatalf("fixture: LoadRecords read the file (%d records); it must fail to parse", len(recs))
+	}
+	stubs := LoadUnreadableProjectRecords(dir)
+	if len(stubs) != 1 || stubs[0].Meta.ID != id || !stubs[0].IsProject() {
+		t.Fatalf("stubs = %+v, want one project stub for %s", stubs, id)
+	}
+	if len(filterValidManagedRecords(stubs)) != 1 || len(filterNonEmptyRecords(stubs)) != 1 {
+		t.Error("an index filter dropped the project stub")
+	}
+	stale := "okf:acme/gitops:" + id
+	hs, deleted, writes := staleHindsight(t, stale)
+	if _, _, err := SyncRecordsToHindsight(context.Background(), hs, "acme/gitops", dir); err != nil {
+		t.Fatal(err)
+	}
+	if !deletedNames(*deleted, stale) || writes.Load() != 0 {
+		t.Errorf("deleted %v (%d writes), want the earlier shared copy deleted and nothing written", *deleted, writes.Load())
+	}
+	for _, where := range []string{"RepoDir", "verified snapshot"} {
+		cfg := CuratorConfig{RepoDir: dir, RepoID: "acme/gitops"}
+		if where != "RepoDir" {
+			cfg.RepoDir, cfg.VerifiedRepoDir = t.TempDir(), dir
+		}
+		cur, err := NewCurator(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur.mu.Lock()
+		got := cur.nextRecordIDLocked(context.Background(), RecordTypeLesson, year)
+		cur.mu.Unlock()
+		if got == id {
+			t.Errorf("%s: new record took %s, an unreadable project file's id", where, got)
+		}
+		_, err = cur.ProcessOutcome(context.Background(), OutcomeEvent{
+			Schema: OutcomeSchema, Kind: OutcomeResolvedMerged, RecordID: id, RecordType: RecordTypeLesson,
+			Repo: "acme/gitops", PRNumber: 302, Title: "Shared text", Rule: "Keep checkout memory >= 512Mi.",
+		}, "")
+		if err == nil || !strings.Contains(err.Error(), "project record") {
+			t.Errorf("%s: err = %v, want the project record refused", where, err)
+		}
+	}
+}
+
+// An opening fence with trailing whitespace opens frontmatter, as Python's
+// FRONTMATTER reads it, so the doc's project role is kept.
+func TestAnOpeningFenceWithTrailingSpaceStillOpensFrontmatter(t *testing.T) {
+	rec, _ := parseExternalDocRecord("--- \nid: DEC-2026-008\ntitle: Y\nrole: project\n---\n# Y\nBody.\n", "docs/decisions/0001-y.md")
+	if !rec.IsProject() {
+		t.Fatalf("role %q, want project", rec.Meta.Role)
+	}
+}
