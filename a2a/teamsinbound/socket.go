@@ -59,6 +59,15 @@ const (
 	replaceBefore = 60 * time.Second
 	retireLinger  = 5 * time.Second
 	retryCeiling  = 15 * time.Second
+	// stableUptime is how long a geo must have had a ready socket before its
+	// failure count starts again. Longer than retryCeiling, so a socket that
+	// reports ready and is closed soon after is retried on the schedule and
+	// not every second.
+	stableUptime = 30 * time.Second
+	// minReplaceInterval is the least time a socket serves before it is
+	// replaced, however short a lifetime its ticket names: replacements ask
+	// for a ticket no more often than retries at retryCeiling do.
+	minReplaceInterval = 15 * time.Second
 	// refusedRetry is the wait after Microsoft's 403 on the connect call,
 	// and after any other refusal once its quick tries are spent.
 	// Microsoft's page says to stop on a 401 or a 403; this receiver retries
@@ -178,6 +187,8 @@ type socketTiming struct {
 	replaceBefore time.Duration
 	retireLinger  time.Duration
 	refusedRetry  time.Duration
+	stableUptime  time.Duration
+	minReplace    time.Duration
 	handshake     time.Duration
 	keepAlive     time.Duration
 	serverTimeout time.Duration
@@ -210,6 +221,7 @@ type socketMode struct {
 func newSocketMode(reg *prometheus.Registry) *socketMode {
 	timing := &socketTiming{
 		readyWait: readyWait, replaceBefore: replaceBefore, retireLinger: retireLinger, refusedRetry: refusedRetry,
+		stableUptime: stableUptime, minReplace: minReplaceInterval,
 		handshake: hubHandshakeTimeout, keepAlive: keepAliveInterval, serverTimeout: serverTimeout,
 	}
 	m := &socketMode{
@@ -314,12 +326,13 @@ func retryDelay(attempt int) time.Duration {
 
 // replaceDelay is how long after it is ready a socket is replaced: before
 // short of its ticket's lifetime, or part-way through a lifetime that is no
-// longer than that.
-func replaceDelay(lifetime, before time.Duration) time.Duration {
+// longer than that, and never sooner than floor.
+func replaceDelay(lifetime, before, floor time.Duration) time.Duration {
+	delay := lifetime / shortLifetimeDivisor
 	if lifetime > before {
-		return lifetime - before
+		delay = lifetime - before
 	}
-	return lifetime / shortLifetimeDivisor
+	return max(delay, floor)
 }
 
 // ticket is the broker's answer to a connect call: where the socket is, the
@@ -1013,7 +1026,9 @@ func (s *Server) socketModeDisabled(geo string) time.Duration {
 
 // superviseGeo keeps one socket open in geo until ctx ends: it brings one
 // up, replaces it before its ticket expires, and starts again with a new
-// ticket after any close. Every attempt uses a ticket of its own.
+// ticket after any close. Every attempt uses a ticket of its own. The failure
+// count that sets the wait starts again only once the geo has had a ready
+// socket for stableUptime.
 func (s *Server) superviseGeo(ctx context.Context, geo string) {
 	m := s.socket
 	var current *socket
@@ -1022,6 +1037,9 @@ func (s *Server) superviseGeo(ctx context.Context, geo string) {
 	// had a socket (refusedHold).
 	quickUsed := 0
 	everReady := false
+	// upSince is when the geo last went from no socket to a ready one.
+	var upSince time.Time
+	stable := func() bool { return time.Since(upSince) >= m.timing.stableUptime }
 	for ctx.Err() == nil {
 		replaces := ""
 		if current != nil && !current.ended() {
@@ -1048,23 +1066,32 @@ func (s *Server) superviseGeo(ctx context.Context, geo string) {
 			}
 			continue
 		}
-		failures = 0
 		quickUsed = 0
+		replacing := current != nil && !current.ended()
 		switch {
-		case current != nil && !current.ended():
+		case replacing:
 			m.replacements.WithLabelValues(geo).Inc()
 			go current.retire(m.timing.retireLinger)
 		case everReady:
 			m.reconnects.WithLabelValues(geo).Inc()
 		}
+		if !replacing {
+			upSince = time.Now()
+		}
 		everReady = true
 		current = next
 		m.setCurrent(current)
-		due := time.NewTimer(replaceDelay(current.lifetime, m.timing.replaceBefore))
+		due := time.NewTimer(replaceDelay(current.lifetime, m.timing.replaceBefore, m.timing.minReplace))
 		select {
 		case <-ctx.Done():
 		case <-due.C:
+			if stable() {
+				failures = 0
+			}
 		case <-current.done:
+			if stable() {
+				failures = 0
+			}
 			hold := m.jitter(retryDelay(failures))
 			failures++
 			if current.closingCode() == closeSocketModeDisabled {

@@ -43,6 +43,9 @@ const (
 	// testQuiet is how long a test watches for something that must not
 	// happen.
 	testQuiet = 300 * time.Millisecond
+	// testStableUptime stands in for stableUptime where a test needs a
+	// socket to count as having stayed up.
+	testStableUptime = 50 * time.Millisecond
 	// testEnvelopeID is the envelopeId envelopeFor gives an envelope.
 	testEnvelopeID = "pod-59ceeb2a:e118ef0dde1f40ebb215369ec9cfda28"
 )
@@ -570,6 +573,9 @@ func newSocketRig(t *testing.T) *socketRig {
 	r.srv = NewServer(cfg, slog.New(slog.NewJSONHandler(r.logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	m := r.srv.socket
 	m.geos = []string{"amer"}
+	// The tests name ticket lifetimes of about a second; the floor on the
+	// replacement interval has a test of its own.
+	m.timing.minReplace = 0
 	dial := func(ctx context.Context, _, addr string) (net.Conn, error) {
 		r.dials.Add(1)
 		if r.failDial.Load() {

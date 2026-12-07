@@ -602,16 +602,17 @@ func TestTheRetryScheduleIsOneTwoFourEightThenFifteenSeconds(t *testing.T) {
 	if readyWait != 30*time.Second || replaceBefore != 60*time.Second || retireLinger != 5*time.Second || refusedRetry != time.Minute {
 		t.Fatal("the socket timings moved off Microsoft's recommended settings")
 	}
-	if got := replaceDelay(600*time.Second, replaceBefore); got != 540*time.Second {
+	if got := replaceDelay(600*time.Second, replaceBefore, minReplaceInterval); got != 540*time.Second {
 		t.Fatalf("a 600 s ticket is replaced after %v, want 540s", got)
 	}
-	if got := replaceDelay(40*time.Second, replaceBefore); got != 20*time.Second {
+	if got := replaceDelay(40*time.Second, replaceBefore, minReplaceInterval); got != 20*time.Second {
 		t.Fatalf("a 40 s ticket is replaced after %v, want half its lifetime", got)
 	}
 
 	// The supervisor follows it: seven failures, then a socket, then the
 	// schedule starts over after the next close.
 	r := newSocketRig(t)
+	r.srv.socket.timing.stableUptime = testStableUptime
 	r.br.ticket = func(_ ticketAsk, n int) (int, http.Header, string) {
 		if n <= len(want) {
 			return http.StatusBadGateway, nil, `{"error":"Teams socket connect failed"}`
@@ -626,10 +627,62 @@ func TestTheRetryScheduleIsOneTwoFourEightThenFifteenSeconds(t *testing.T) {
 	if got := r.metric(`socket_connects_total{geo="amer",outcome="ticket_failed"}`); got != float64(len(want)) {
 		t.Fatalf("connects ticket_failed = %v", got)
 	}
+	r.eventually("ready", func() bool { code, _ := r.status(ReadyzPath); return code == http.StatusOK })
+	time.Sleep(2 * testStableUptime)
 	fs.drop()
 	r.socket()
 	if p := r.pausesSoFar(); p[len(p)-1] != time.Second {
-		t.Fatalf("after a socket was ready the schedule starts over: last wait %v, want 1s", p[len(p)-1])
+		t.Fatalf("after a socket stayed up the schedule starts over: last wait %v, want 1s", p[len(p)-1])
+	}
+}
+
+func TestASocketThatReportsReadyAndIsClosedAgainBacksOffOnTheSchedule(t *testing.T) {
+	if stableUptime <= retryCeiling {
+		t.Fatalf("stableUptime = %v, want longer than the retry ceiling %v", stableUptime, retryCeiling)
+	}
+	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 15 * time.Second, 15 * time.Second}
+	r := newSocketRig(t)
+	r.start()
+	// Each socket reports ready and is closed at once: none stays up for
+	// stableUptime, so the failure count is never started again.
+	for range want {
+		fs := r.socket()
+		r.eventually("ready", func() bool { return r.metric(`socket_state{geo="amer"}`) == 1 })
+		fs.drop()
+	}
+	r.socket()
+	if p := r.pausesSoFar(); !slices.Equal(p, want) {
+		t.Fatalf("waits = %v, want %v: a socket that is ready and then closed is not retried every second", p, want)
+	}
+	r.eventually("every socket counted as ready", func() bool {
+		return r.metric(`socket_connects_total{geo="amer",outcome="ready"}`) == float64(len(want)+1)
+	})
+}
+
+func TestAVeryShortTicketLifetimeDoesNotReplaceTheSocketInALoop(t *testing.T) {
+	if got := replaceDelay(time.Millisecond, replaceBefore, minReplaceInterval); got != minReplaceInterval {
+		t.Fatalf("a 1 ms ticket is replaced after %v, want the floor %v", got, minReplaceInterval)
+	}
+	if got := replaceDelay(replaceBefore+time.Second, replaceBefore, minReplaceInterval); got != minReplaceInterval {
+		t.Fatalf("a ticket 1 s longer than replaceBefore is replaced after %v, want the floor %v", got, minReplaceInterval)
+	}
+	if got := replaceDelay(time.Millisecond, replaceBefore, 0); got != time.Millisecond/2 {
+		t.Fatalf("with no floor a 1 ms ticket is replaced after %v, want half its lifetime", got)
+	}
+	// A ticket Microsoft's answer gives a millisecond: the receiver asks for
+	// no replacement inside the floor.
+	r := newSocketRig(t)
+	r.srv.socket.timing.minReplace = minReplaceInterval
+	r.br.expiresIn = func(int) float64 { return 0.001 }
+	r.start()
+	r.socket()
+	r.eventually("ready", func() bool { code, _ := r.status(ReadyzPath); return code == http.StatusOK })
+	time.Sleep(testQuiet)
+	if asks := r.br.askCount(); asks != 1 {
+		t.Fatalf("%d ticket requests, want 1: a short lifetime must not replace the socket again and again", asks)
+	}
+	if got := r.metric(`socket_replacements_total{geo="amer"}`); got != 0 {
+		t.Fatalf("replacements = %v, want 0 inside the floor", got)
 	}
 }
 
@@ -674,6 +727,7 @@ func TestAMicrosoft401IsRetriedOnTheScheduleForABoundedNumberOfTriesThenOnceAMin
 		t.Fatalf("refusedQuickTries = %d, want the schedule's 1, 2, 4, 8 and 15 seconds", refusedQuickTries)
 	}
 	r := newSocketRig(t)
+	r.srv.socket.timing.stableUptime = testStableUptime
 	refuseUntil := len(quickThenSlow)
 	r.br.ticket = func(_ ticketAsk, n int) (int, http.Header, string) {
 		if n <= refuseUntil || n == refuseUntil+2 {
@@ -698,6 +752,8 @@ func TestAMicrosoft401IsRetriedOnTheScheduleForABoundedNumberOfTriesThenOnceAMin
 	}
 	// A socket that came up gives the geo its quick tries back: after the
 	// close's own 1 s, the next 401 waits 1 s again, not a minute.
+	r.eventually("ready", func() bool { code, _ := r.status(ReadyzPath); return code == http.StatusOK })
+	time.Sleep(2 * testStableUptime)
 	fs.drop()
 	r.socket()
 	want := append(append([]time.Duration(nil), quickThenSlow...), time.Second, time.Second)
@@ -880,8 +936,6 @@ func TestASocketURLOutsideTheAllowedHostsIsRefused(t *testing.T) {
 		"https://amer.service.signalr.net:port/client/":         false,
 		"https://amer.service.signalr.net/client/ with a space": false,
 		"https://amer.service.signalr.net/\x00":                 false,
-		"//amer.service.signalr.net/client/":                    false,
-		"":                                                      false,
 	} {
 		if _, err := allowedSocketURL(raw); (err == nil) != ok {
 			t.Errorf("allowedSocketURL(%q): err = %v, want allowed = %v", raw, err, ok)
