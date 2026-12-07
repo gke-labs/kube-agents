@@ -3837,8 +3837,9 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         """
         source = h.text("a2a_gateway_session_credential_ask")
         handler = h.go_function_body(source, "handleSessionCredentialAsk")
-        locked = handler[handler.find("l.Lock()") :]
-        self.assertNotEqual("", locked, "the ask handler no longer takes the session lock")
+        lock = handler.find("l.Lock()")
+        self.assertGreaterEqual(lock, 0, "the ask handler no longer takes the session lock")
+        locked = handler[lock:]
         self.assertIn(
             "if sessionTurnCredentialPod(rec, pod) != pod {",
             locked,

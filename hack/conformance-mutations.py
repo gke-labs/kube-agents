@@ -4464,9 +4464,10 @@ Mutation(
         ("\tif sessionTurnCredentialPod(rec, pod) != pod {",
          "\tif false && sessionTurnCredentialPod(rec, pod) != pod {"),
         "test_A3_the_gateway_mints_a_turn_credential_once_for_the_asking_pods_own_turn",
-        "drop the locked pod check, since the bus already binds the ask to the pod. "
-        "A pod naming another conversation's task id is then minted that turn's "
-        "credential",
+        "drop the locked pod check, since the bus binds the ask to the pod and a "
+        "plain read checks it first. Whenever that read fails or the record changes "
+        "before the lock, a pod naming another conversation's task id is then "
+        "minted that turn's credential",
     ),
     Mutation(
         "A3-gateway-mints-turn-credential-twice",
