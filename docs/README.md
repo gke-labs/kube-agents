@@ -233,7 +233,7 @@ CI enforcement: `make docs-check` runs the same checks as
   while that release is under 48 hours old, a push to `main` or a local run
   with no base prints the row as a warning, and fails it after. For a
   reworded shipped row or a row added after its release was tagged,
-  `scripts/upgrade_table_traces.txt` names the commit that shipped the change,
+  `docs/upgrade-table-traces.txt` names the commit that shipped the change,
   and the tag must contain that commit instead. A pull request or merge group
   that removes the text of a `pending` row a release already contains fails: a
   reword needs the new row labelled with that release and a trace entry, and a
@@ -362,7 +362,7 @@ identifier appears, add its source here.
 | Agent egress-allowlist policy: metadata addresses, the `-sandbox-metadata-deny` name, the `controlPlaneCIDRs` floors (`/16`, `/32`), and the `EgressAllowlistRefused` reason | `k8s-operator/internal/controller/platformagent_egress_policy.go` and `platformagent_controller.go` |
 | LiteLLM egress policy: `litellm-policy`, the `enable-litellm-network-policy`, `otlp-collector-namespace` and `litellm-upstream-egress` annotations, the external-endpoint port-443 check, and the `platformAgent.annotations` conflict rule | `k8s-operator/internal/controller/platformagent_litellm_policy.go`, `charts/kube-agents/templates/_helpers.tpl`, `charts/kube-agents/templates/platform-agent-cr.yaml` |
 | Scoped service-account pool: `CREDENTIAL_PROXY_SCOPED_SA_POOL{,_FILE}`, the pool file path and version, the per-project key, and the `ka-<project>-<hash8>` account ids | `agents/platform/scripts/scoped_sa_pool.py`, `k8s-operator/internal/controller/platformagent_manifests.go`, `terraform/modules/kube-agents-iam/scoped_pool.tf` |
-| Image inventory: every image an install pulls, and its upstream pin | `images.json`; the A2A bus's four pins have a second copy in `kube-agents.a2aBusImageDefaults` (`charts/kube-agents/templates/_helpers.tpl`), held to the inventory by `hack/check-image-inventory.sh` check 3d |
+| Image inventory: every image an install pulls, and its upstream pin | `images.json`; the A2A bus's four pins have a second copy in `kube-agents.a2aBusImageDefaults` (`charts/kube-agents/templates/_helpers.tpl`), held to the inventory by `hack/check-image-inventory.sh` check 3d, and the NATS hop images one in `kube-agents.a2aBusHopImageDefaults`, held by check 3e |
 | Registry prefix defaults (`REGISTRY_PREFIX`, `THIRD_PARTY_REGISTRY_PREFIX`) | `install.defaults.env` |
 | GKE host-discovery label | `scripts/installer/common.sh` |
 | GitOps clone layout (`/opt/data/gitops/...`) and leases | `agents/platform/scripts/gitops_workspace.py`; mirrored for read-only context-repo discovery by `contextRepoCloneDirs` in `a2a/memory/types.go` |
