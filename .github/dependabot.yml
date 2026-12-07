@@ -61,6 +61,8 @@ updates:
   # purpose: bench/pyproject.toml pins devops-bench to a git SHA that its own
   # comment says to bump deliberately. The replay proxy directory holds the
   # exact pins its image installs (examples/inference-replay/replay-proxy/Dockerfile).
+  # deploy/docker/python-security-overrides.txt is not here: a line there is
+  # raised by hand for a published fix and dropped when a Hermes bump reaches it.
   - package-ecosystem: "pip"
     directories:
       - "/"

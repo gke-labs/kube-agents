@@ -134,6 +134,9 @@ const (
 	// AgentScheduleReportReasonOutcomeLost: a post started and its outcome
 	// was never recorded, as when the gateway stopped mid-post.
 	AgentScheduleReportReasonOutcomeLost = "outcome_lost"
+	// AgentScheduleReportReasonNoTime: the gateway had no time left to post
+	// and could not try again later.
+	AgentScheduleReportReasonNoTime = "no_time"
 	// AgentScheduleReportReasonRecordUnavailable: the gateway could not read
 	// or write the report's record.
 	AgentScheduleReportReasonRecordUnavailable = "record_unavailable"
@@ -341,7 +344,8 @@ type AgentScheduleRun struct {
 	// answered with a server error. route_unavailable: the gateway's notify
 	// route did not take the post. no_answer: the post was started and no
 	// answer came back in time. outcome_lost: a post started and its outcome
-	// was never recorded. record_unavailable: the gateway could not read or
+	// was never recorded. no_time: the gateway had no time left to post and
+	// could not try again later. record_unavailable: the gateway could not read or
 	// write the report's record. other: none of these. Empty on any other
 	// Delivery, and when the gateway sends none.
 	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9_]{0,63}$`
@@ -410,8 +414,9 @@ type AgentScheduleStatus struct {
 	// SkipCounts counts slots that did not run.
 	// +optional
 	SkipCounts AgentScheduleSkipCounts `json:"skipCounts,omitempty"`
-	// PostFailed counts runs whose report the gateway couldn't post to chat
-	// after its redeliveries (Delivery post_failed).
+	// PostFailed counts runs whose report the gateway couldn't post to chat,
+	// after its redeliveries or with no time left to try (Delivery
+	// post_failed).
 	// +optional
 	PostFailed int64 `json:"postFailed,omitempty"`
 	// PostUnknown counts runs whose report post started or timed out with no
