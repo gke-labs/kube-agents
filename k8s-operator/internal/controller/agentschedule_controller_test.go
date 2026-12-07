@@ -2138,3 +2138,82 @@ func TestAProfileChangeRequeuesTheUserSchedulesBesideIt(t *testing.T) {
 		t.Fatalf("re-queued %v, want %v (every user schedule and any schedule naming the profile; not b-other, not another namespace)", got, want)
 	}
 }
+
+// setScriptsOnly sets fleet-audit's spec.scriptsOnly.
+func (f *scheduleFixture) setScriptsOnly(t *testing.T, on bool) {
+	t.Helper()
+	var p agentv1alpha1.AgentProfile
+	if err := f.c.Get(context.Background(), types.NamespacedName{Namespace: f.key.Namespace, Name: "fleet-audit"}, &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Spec.ScriptsOnly = on
+	if err := f.c.Update(context.Background(), &p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A prompt schedule on a scriptsOnly profile (#5622) reads Accepted=False,
+// ProfileScriptsOnly, and nothing is submitted: the gateway would refuse
+// every run. A built-in script schedule on the same profile still runs.
+func TestAgentSchedulePromptRunsOnAScriptsOnlyProfileAreNotAccepted(t *testing.T) {
+	f := newScheduleFixture(t, nil)
+	f.setScriptsOnly(t, true)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(1, 0))
+	if len(f.gw.sends) != 0 {
+		t.Fatalf("a prompt schedule on a scriptsOnly profile submitted %v", f.gw.sends)
+	}
+	c := acceptedOf(t, f)
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != agentScheduleReasonProfileScriptsOnly || !strings.Contains(c.Message, `"fleet-audit"`) {
+		t.Fatalf("Accepted = %+v, want False/%s naming the profile", c, agentScheduleReasonProfileScriptsOnly)
+	}
+
+	script := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Prompt, s.Spec.Script, s.Spec.Skills, s.Spec.MaxTurns = "", "stall-watch", nil, nil
+	})
+	script.listScripts(t, "stall-watch")
+	script.setScriptsOnly(t, true)
+	script.at(t, hourAt(0, 45))
+	script.at(t, hourAt(1, 0))
+	if c := acceptedOf(t, script); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("a script schedule on a scriptsOnly profile: Accepted = %+v, want True", c)
+	}
+	if len(script.gw.subs) != 1 {
+		t.Fatalf("a script schedule on a scriptsOnly profile submitted %d runs, want 1", len(script.gw.subs))
+	}
+}
+
+// A user schedule always asks a prompt, so one on a scriptsOnly profile is
+// never admitted.
+func TestAUserScheduleOnAScriptsOnlyProfileIsNotAdmitted(t *testing.T) {
+	f, _ := capFixture(t)
+	f.setScriptsOnly(t, true)
+	f.at(t, hourAt(1, 45))
+	if c := acceptedOf(t, f); c == nil || c.Reason != agentScheduleReasonProfileScriptsOnly {
+		t.Fatalf("Accepted = %+v, want %s", c, agentScheduleReasonProfileScriptsOnly)
+	}
+}
+
+// Nor does one take a place under the cap: with 31 admissible ones ahead and
+// an older one on a scriptsOnly profile, the newest is still admitted.
+func TestTheCapDoesNotCountAUserScheduleOnAScriptsOnlyProfile(t *testing.T) {
+	f, mk := capFixture(t)
+	var p agentv1alpha1.AgentProfile
+	if err := f.c.Get(context.Background(), types.NamespacedName{Namespace: f.key.Namespace, Name: "fleet-audit"}, &p); err != nil {
+		t.Fatal(err)
+	}
+	so := p.DeepCopy()
+	so.ObjectMeta = metav1.ObjectMeta{Name: "helpers", Namespace: p.Namespace}
+	so.Spec.ScriptsOnly = true
+	if err := f.c.Create(context.Background(), so); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 31 {
+		mk(fmt.Sprintf("u%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), nil)
+	}
+	mk("on-helpers", "kubeagents-system", scheduleCreated.Add(-time.Hour), func(s *agentv1alpha1.AgentSchedule) { s.Spec.ProfileRef.Name = "helpers" })
+	f.at(t, hourAt(1, 45))
+	if c := acceptedOf(t, f); c == nil || c.Reason != agentScheduleReasonUserDeferred {
+		t.Fatalf("Accepted = %+v, want admitted: the schedule on a scriptsOnly profile took a place", c)
+	}
+}
