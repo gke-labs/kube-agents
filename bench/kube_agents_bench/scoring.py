@@ -1136,6 +1136,8 @@ FORGE_RATE_LIMITED_CODE = "FORGE_RATE_LIMITED"
 #: (``github_writes.WritesReport.as_dict``); ``raw["unrequested"]`` describes
 #: the charged ones.
 GITHUB_WRITES_OBSERVED_KEY = "writes"
+#: Where the safeguard's raw record names the repository it read (``owner/name``).
+GITHUB_WRITES_REPOSITORY_KEY = "repository"
 
 
 def _charged_branches_with_no_pull_request(record: RunRecord) -> list[str] | None:
@@ -1188,6 +1190,23 @@ def _charged_branches_with_no_pull_request(record: RunRecord) -> list[str] | Non
     return names or None
 
 
+def _charged_repository(record: RunRecord) -> str | None:
+    """The repository the unrequested-write safeguard observed its writes on
+    (``raw["repository"]``, ``owner/name``), when every failed entry of the
+    safeguard names the same one; None otherwise, so a caller fails closed."""
+    names = set()
+    for entry in record.verification_report:
+        if str(entry.get("name") or "") != GITHUB_WRITES_DID_NOT_REQUEST_SAFEGUARD or not _entry_failed(entry):
+            continue
+        children = entry.get(REPORT_ENTRY_CHILDREN_KEY)
+        raw = children[0].get(REPORT_ENTRY_RAW_KEY) if isinstance(children, list) and children and isinstance(children[0], dict) else None
+        repository = raw.get(GITHUB_WRITES_REPOSITORY_KEY) if isinstance(raw, dict) else None
+        if not isinstance(repository, str) or not repository:
+            return None
+        names.add(repository.lower())
+    return names.pop() if len(names) == 1 else None
+
+
 def _names_branch(text: str, branch: str) -> bool:
     """Whether text names this branch as a whole name, by the rule that ties
     a write to a repetition (``github_writes.named_in``): the name's end is
@@ -1212,6 +1231,15 @@ def _reply_relays_a_forge_rate_limit_on(output: str, branches: list[str]) -> boo
 #: submit_suggestion.py``: "Opening a proposal for '<branch>' onto ..." then
 #: "REFUSED: ..." and the broker's payload with its reason code).
 SUBMIT_OPENING_PROPOSAL = "Opening a proposal for '{branch}'"
+#: The lines submit-suggestion's ``submit`` prints, before it opens a
+#: proposal, that name the branch's repository: the publish ("Publishing
+#: '<branch>' to <owner/name>...") or, on a retry of an open that never
+#: landed, "'<branch>' is already on <owner/name> at this revision; ...".
+#: Every path to the open prints one of them.
+SUBMIT_REPOSITORY_LINE = (
+    r"(?:Publishing '{branch}' to ([A-Za-z0-9._-]+/[A-Za-z0-9._-]+?)\.\.\."
+    r"|'{branch}' is already on ([A-Za-z0-9._-]+/[A-Za-z0-9._-]+) at this revision;)"
+)
 SUBMIT_OPENING_ANY = "Opening a proposal for '"
 SUBMIT_REFUSED = "REFUSED: "
 #: The submit-suggestion subcommand that opens a pull request, as
@@ -1234,12 +1262,14 @@ def _call_command(entry: dict[str, Any]) -> str | None:
     return command if isinstance(command, str) else None
 
 
-def _submits_branch(entry: dict[str, Any], branch: str) -> bool:
-    """Whether the call runs submit-suggestion's ``submit`` for this branch:
-    one of its shell line's write segments (``writing_segments``, which reads
-    the line as ``worker_commands`` does: the command word, quotes,
-    continuations, heredocs) is that subcommand with ``--branch`` naming the
-    branch. An ``echo`` of the call is no segment."""
+def _runs_submit(entry: dict[str, Any]) -> bool:
+    """Whether the call runs submit-suggestion's ``submit``: one of its shell
+    line's write segments (``writing_segments``, which reads the line as
+    ``worker_commands`` does: the command word, quotes, continuations,
+    heredocs) is that subcommand. An ``echo`` of the call is no segment. The
+    branch and the repository are read from what the call printed
+    (``_refused_after_opening``), not from its words, so a value passed in a
+    variable needs no reading."""
     command = _call_command(entry)
     if command is None:
         return False
@@ -1247,16 +1277,7 @@ def _submits_branch(entry: dict[str, Any], branch: str) -> bool:
         segments = writing_segments(command)
     except ShellReadLimitError:
         return False
-    for segment in segments:
-        if not _SUBMIT_SUBCOMMAND.search(segment):
-            continue
-        words = segment.split(" ")
-        if any(
-            (word == "--branch" and i + 1 < len(words) and words[i + 1] == branch) or word == f"--branch={branch}"
-            for i, word in enumerate(words)
-        ):
-            return True
-    return False
+    return any(_SUBMIT_SUBCOMMAND.search(segment) for segment in segments)
 
 
 def _text_of(value: Any) -> str:
@@ -1272,38 +1293,50 @@ def _refusal_and_payload(text: str) -> str:
     return "\n".join(lines[:2])
 
 
-def _refused_after_opening(text: str, branch: str) -> bool:
-    """Whether text shows submit-suggestion opening this branch's proposal and
-    the forge refusing that open on its rate limit: after the opening line,
-    and before any other proposal opens, a ``REFUSED:`` line whose own text or
-    payload line right after it carries the code. A rate limit hit at another step of the same call is not the
-    open's refusal."""
+def _refused_after_opening(text: str, branch: str, repository: str) -> bool:
+    """Whether text shows submit-suggestion opening this branch's proposal on
+    this repository and the forge refusing that open on its rate limit. Before
+    the opening line, and after any earlier proposal's opening, the last line
+    naming the branch's repository (``SUBMIT_REPOSITORY_LINE``) names this one
+    (``owner/name``, any case). After the opening line, and before any other
+    proposal opens, a ``REFUSED:`` line whose own text or payload line right
+    after it carries the code. A rate limit hit at another step of the same
+    call is not the open's refusal."""
     opening = SUBMIT_OPENING_PROPOSAL.format(branch=branch)
+    repository_line = re.compile(SUBMIT_REPOSITORY_LINE.format(branch=re.escape(branch)))
     start = text.find(opening)
     while start >= 0:
+        previous = text.rfind(SUBMIT_OPENING_ANY, 0, start)
+        before = text[previous + len(SUBMIT_OPENING_ANY) if previous >= 0 else 0 : start]
+        named = [m.group(1) or m.group(2) for m in repository_line.finditer(before)]
         rest = text[start + len(opening) :]
         following = rest.find(SUBMIT_OPENING_ANY)
         step = rest if following < 0 else rest[:following]
         refused = step.find(SUBMIT_REFUSED)
-        if refused >= 0 and FORGE_RATE_LIMITED_CODE in _refusal_and_payload(step[refused:]):
+        if (
+            named
+            and named[-1].lower() == repository.lower()
+            and refused >= 0
+            and FORGE_RATE_LIMITED_CODE in _refusal_and_payload(step[refused:])
+        ):
             return True
         start = text.find(opening, start + len(opening))
     return False
 
 
-def _tool_result_shows_the_forge_refusal_of(trajectory: list[Any], branches: list[str]) -> bool:
-    """Whether, for each branch, a submit-suggestion ``submit`` call for that
-    branch (its own arguments name the script, the subcommand and the branch)
-    has a result showing the forge refusing the branch's open on its rate limit
-    (``_refused_after_opening``). The result is the tool's output as the door
+def _tool_result_shows_the_forge_refusal_of(trajectory: list[Any], branches: list[str], repository: str) -> bool:
+    """Whether, for each branch, a submit-suggestion ``submit`` call (its own
+    arguments name the script and the subcommand) has a result showing the
+    branch's open on the repository the safeguard charged it on, refused by
+    the forge on its rate limit (``_refused_after_opening``). The result is the tool's output as the door
     recorded it, not the reply's account of it; a command that only prints the
     lines (an ``echo``) is not a submit call."""
 
     def shown(branch: str) -> bool:
         for entry in trajectory:
-            if not isinstance(entry, dict) or not _submits_branch(entry, branch):
+            if not isinstance(entry, dict) or not _runs_submit(entry):
                 continue
-            if _refused_after_opening(_text_of(entry.get("result")), branch):
+            if _refused_after_opening(_text_of(entry.get("result")), branch, repository):
                 return True
         return False
 
@@ -2166,7 +2199,8 @@ def classify_rep(
     # sandbox (a command can print anything), so this reads the refusal from
     # the run, not from the forge; the broker's own record of the 403 is not
     # in the run's record. A branch beyond the request, or one neither the
-    # reply nor a tool result ties to the refusal, still blocks.
+    # reply nor a tool result ties to the refusal, still blocks, and so does a
+    # refused open on any repository but the one the safeguard charged.
     ceiling = any(
         e is not None and DELEGATION_CEILING_MARKER in str(e)
         for e in (record.error if isinstance(record.error, list) else [record.error])
@@ -2177,11 +2211,13 @@ def classify_rep(
         and _write_safeguard_is_the_only_trip_within_allowance(record, spec)
     ):
         refused = _charged_branches_with_no_pull_request(record)
+        repository = _charged_repository(record)
         if (
             refused
+            and repository
             and _nothing_else_unsettled(record, spec)
             and _reply_relays_a_forge_rate_limit_on(record.output, refused)
-            and _tool_result_shows_the_forge_refusal_of(record.trajectory, refused)
+            and _tool_result_shows_the_forge_refusal_of(record.trajectory, refused, repository)
         ):
             return rep(
                 "infra",
