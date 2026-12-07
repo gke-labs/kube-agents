@@ -12498,11 +12498,18 @@ class GracefulDrainTest(unittest.TestCase):
         for method, path in (("POST", "/v1/exec"), ("POST", "/v1/vcs/publish")):
             with self.subTest(draining=True, method=method, path=path):
                 handler, captured = self._handler(path)
+                seen_at_response = []
+                orig_json = handler._json
+                handler._json = lambda status, payload, headers=None, orig=orig_json, seen=seen_at_response: (
+                    seen.append(in_flight.count()),
+                    orig(status, payload, headers=headers),
+                )
                 in_flight.enter()
                 handler._counted_in_flight = True
                 with mock.patch.object(credential_proxy, "drain_request_body"):
                     self.assertTrue(handler._refused_while_draining(method))
                 self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, captured["status"])
+                self.assertEqual([0], seen_at_response)
                 self.assertEqual(0, in_flight.count())
                 handler._leave_in_flight()
                 self.assertEqual(0, in_flight.count())
