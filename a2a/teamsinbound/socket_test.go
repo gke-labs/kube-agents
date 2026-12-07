@@ -144,6 +144,9 @@ func TestAnActivityOverTheSocketIsQueuedAndAnswered(t *testing.T) {
 	if got.InvocationID != "inv-1" || got.Result.Status != http.StatusOK || got.Result.Body != nil || got.Error != "" {
 		t.Fatalf("reply = %+v, want status 200 and no body on inv-1", got)
 	}
+	if !got.names(testEnvelopeID) {
+		t.Fatalf("reply = %+v, want protocolVersion 1 and the envelope's envelopeId", got.Result)
+	}
 	if r.br.eventCount() != 1 || r.br.event(0) != payload {
 		t.Fatalf("the broker got %d events; the payload must arrive unchanged", r.br.eventCount())
 	}
@@ -174,6 +177,11 @@ func TestAMessageActionsClickOverTheSocketIsAnsweredWithTheSameDialog(t *testing
 	got := fs.completion(t)
 	if got.Result.Status != http.StatusOK || !jsonEqual(got.Result.Body, fetchTaskBody) {
 		t.Fatalf("reply = %d %s, want 200 with the HTTPS path's dialog", got.Result.Status, got.Result.Body)
+	}
+	// The dialog is a JSON object in the frame, not a string holding one,
+	// and the frame names the version and the click's envelope.
+	if len(got.Result.Body) == 0 || got.Result.Body[0] != '{' || !got.names(testEnvelopeID) {
+		t.Fatalf("reply = %s %+v, want the body as an object, protocolVersion 1 and the envelope's envelopeId", got.Result.Body, got.Result)
 	}
 	if r.br.eventCount() != 1 {
 		t.Fatal("the click was not handed to the install")
@@ -220,6 +228,11 @@ func TestASocketActivityThatFailsACheckIsRefusedBeforeTheBroker(t *testing.T) {
 			if got.InvocationID != "inv-"+tc.name || got.Result.Status != http.StatusForbidden || got.Result.Body != nil {
 				t.Fatalf("reply = %+v, want status 403 and no body", got)
 			}
+			// A refusal's frame names its envelope too, where there was
+			// one to read.
+			if _, isEnvelope := tc.envelope.(map[string]any); isEnvelope != got.names(testEnvelopeID) {
+				t.Fatalf("reply = %+v: envelopeId named = %v, want %v", got.Result, got.names(testEnvelopeID), isEnvelope)
+			}
 			if r.br.eventCount() != 0 {
 				t.Fatal("the broker was reached")
 			}
@@ -253,6 +266,50 @@ func TestASocketActivityThatFailsACheckIsRefusedBeforeTheBroker(t *testing.T) {
 	fs.activity("inv-good", envelopeFor(good, nil))
 	if got := fs.completion(t); got.Result.Status != http.StatusOK {
 		t.Fatalf("after the refusals: reply = %+v", got)
+	}
+}
+
+func TestTheReplyFrameIsTheShapeMicrosoftDocuments(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		envelopeID string
+		status     int
+		body       string
+		want       string
+	}{
+		{"an acknowledgment", "pod-1:abc", http.StatusOK, "", `{"protocolVersion":1,"envelopeId":"pod-1:abc","status":200}`},
+		{"an invoke's body is embedded as JSON", "pod-1:abc", http.StatusOK, `{"task":{"type":"continue"}}`, `{"protocolVersion":1,"envelopeId":"pod-1:abc","status":200,"body":{"task":{"type":"continue"}}}`},
+		{"a failure", "pod-1:abc", http.StatusBadGateway, "", `{"protocolVersion":1,"envelopeId":"pod-1:abc","status":502}`},
+		{"an envelope with no id", "", http.StatusForbidden, "", `{"protocolVersion":1,"status":403}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := replyFrame(tc.envelopeID, tc.status, tc.body); !jsonEqual(got, tc.want) {
+				t.Fatalf("replyFrame = %s, want %s", got, tc.want)
+			}
+		})
+	}
+	// The envelopeId comes back whatever else the envelope holds, and only
+	// when it is a string.
+	payload := json.RawMessage(activityJSON(nil))
+	for _, tc := range []struct {
+		name string
+		env  map[string]any
+		want string
+	}{
+		{"a served envelope", map[string]any{"envelopeId": "e-1", "botKey": testAppID, "payload": payload}, "e-1"},
+		{"another protocol version", map[string]any{"envelopeId": "e-2", "protocolVersion": 2, "payload": payload}, "e-2"},
+		{"no payload", map[string]any{"envelopeId": "e-3"}, "e-3"},
+		{"headers not an object", map[string]any{"envelopeId": "e-4", "headers": 1, "payload": payload}, "e-4"},
+		{"botKey not a string", map[string]any{"envelopeId": "e-5", "botKey": 7, "payload": payload}, "e-5"},
+		{"an id that is not a string", map[string]any{"envelopeId": 7, "botKey": testAppID, "payload": payload}, ""},
+		{"no id", map[string]any{"botKey": testAppID, "payload": payload}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _ := decodeEnvelope([]json.RawMessage{mustJSON(tc.env)})
+			if env.id != tc.want {
+				t.Fatalf("envelope id = %q, want %q", env.id, tc.want)
+			}
+		})
 	}
 }
 

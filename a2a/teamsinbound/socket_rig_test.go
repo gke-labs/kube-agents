@@ -43,6 +43,8 @@ const (
 	// testQuiet is how long a test watches for something that must not
 	// happen.
 	testQuiet = 300 * time.Millisecond
+	// testEnvelopeID is the envelopeId envelopeFor gives an envelope.
+	testEnvelopeID = "pod-59ceeb2a:e118ef0dde1f40ebb215369ec9cfda28"
 )
 
 // lockedBuffer is a log sink the receiver's goroutines write to and the test
@@ -343,9 +345,17 @@ type reply struct {
 	InvocationID string `json:"invocationId"`
 	Error        string `json:"error"`
 	Result       struct {
-		Status int             `json:"status"`
-		Body   json.RawMessage `json:"body"`
+		ProtocolVersion json.RawMessage `json:"protocolVersion"`
+		EnvelopeID      *string         `json:"envelopeId"`
+		Status          int             `json:"status"`
+		Body            json.RawMessage `json:"body"`
 	} `json:"result"`
+}
+
+// names reports whether the reply frame carries protocol version 1 and the
+// given envelopeId, which Microsoft requires of every reply.
+func (r reply) names(envelopeID string) bool {
+	return string(r.Result.ProtocolVersion) == "1" && r.Result.EnvelopeID != nil && *r.Result.EnvelopeID == envelopeID
 }
 
 // completion is the next record the receiver sent, which must be a
@@ -670,9 +680,10 @@ func statusPage(srv *Server, path string) *httptest.ResponseRecorder {
 // envelopeFor wraps an activity as Microsoft's Activity call does.
 func envelopeFor(payload string, overrides map[string]any) map[string]any {
 	env := map[string]any{
-		"payload": json.RawMessage(payload),
-		"botKey":  testAppID,
-		"headers": map[string]any{"Content-Type": "application/json"},
+		"payload":    json.RawMessage(payload),
+		"botKey":     testAppID,
+		"headers":    map[string]any{"Content-Type": "application/json"},
+		"envelopeId": testEnvelopeID,
 	}
 	for k, v := range overrides {
 		if v == nil {

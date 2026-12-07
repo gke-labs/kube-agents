@@ -100,6 +100,9 @@ const (
 	envelopeKeyHeaders  = "headers"
 	envelopeKeyBotKey   = "botKey"
 	envelopeKeyVersion  = "protocolVersion"
+	envelopeKeyID       = "envelopeId"
+	replyKeyVersion     = "protocolVersion"
+	replyKeyEnvelopeID  = "envelopeId"
 	replyKeyStatus      = "status"
 	replyKeyBody        = "body"
 	readyKeyConnection  = "connectionId"
@@ -481,6 +484,8 @@ func printable(s string, limit int) string {
 type envelope struct {
 	payload []byte
 	botKey  string
+	// id is the envelope's envelopeId, which the reply frame returns.
+	id string
 }
 
 // decodeEnvelope reads the envelope of an Activity call: the call's one
@@ -488,7 +493,8 @@ type envelope struct {
 // as a string holding one. Its headers, where present, are an object the
 // receiver does not read. Keys this receiver does not know are passed over:
 // the design names payload, headers and botKey and does not say the set is
-// closed.
+// closed. An envelope refused here still comes back with its id where that
+// could be read, so the refusal's reply frame names it.
 func decodeEnvelope(args []json.RawMessage) (envelope, error) {
 	if len(args) != 1 {
 		return envelope{}, errEnvelope
@@ -497,24 +503,25 @@ func decodeEnvelope(args []json.RawMessage) (envelope, error) {
 	if err != nil {
 		return envelope{}, errEnvelope
 	}
+	id, _, _ := strictString(obj, envelopeKeyID)
 	if !protocolVersionAccepted(obj[envelopeKeyVersion]) {
-		return envelope{}, errEnvelopeVersion
+		return envelope{id: id}, errEnvelopeVersion
 	}
 	if raw, ok := obj[envelopeKeyHeaders]; ok && (len(raw) == 0 || raw[0] != '{') {
-		return envelope{}, errEnvelope
+		return envelope{id: id}, errEnvelope
 	}
-	var env envelope
+	env := envelope{id: id}
 	if env.botKey, _, err = strictString(obj, envelopeKeyBotKey); err != nil {
-		return envelope{}, errEnvelope
+		return envelope{id: id}, errEnvelope
 	}
 	raw, ok := obj[envelopeKeyPayload]
 	if !ok || len(raw) == 0 {
-		return envelope{}, errEnvelope
+		return envelope{id: id}, errEnvelope
 	}
 	if raw[0] == '"' {
 		var text string
 		if err := json.Unmarshal(raw, &text); err != nil {
-			return envelope{}, errEnvelope
+			return envelope{id: id}, errEnvelope
 		}
 		env.payload = []byte(text)
 		return env, nil
@@ -523,10 +530,18 @@ func decodeEnvelope(args []json.RawMessage) (envelope, error) {
 	return env, nil
 }
 
-// replyFrame is the return value of an Activity call: the status, and a body
-// where the activity is answered with one. The body is embedded as JSON.
-func replyFrame(status int, body string) json.RawMessage {
-	reply := map[string]any{replyKeyStatus: status}
+// replyFrame is the return value of an Activity call, in the shape
+// Microsoft's page gives: the protocol version, the envelope's envelopeId,
+// the status as a number, and for an invoke the body the HTTPS endpoint would
+// return, embedded as a JSON object. Microsoft takes the delivery as failed
+// when the version is not 1 or the envelopeId is not the envelope's, and the
+// user of an invoke then sees an error. An envelope that carried no readable
+// id gets a frame without one.
+func replyFrame(envelopeID string, status int, body string) json.RawMessage {
+	reply := map[string]any{replyKeyVersion: supportedProtocolVersion, replyKeyStatus: status}
+	if envelopeID != "" {
+		reply[replyKeyEnvelopeID] = envelopeID
+	}
 	if body != "" {
 		reply[replyKeyBody] = json.RawMessage(body)
 	}
@@ -585,9 +600,17 @@ func closeLabel(code string) string {
 // handleSocketActivity puts one Activity call through the checks the HTTPS
 // path applies, in the same order, with the envelope's botKey where the
 // signature check is: payload size, JSON object, botKey, channel, tenant,
-// and only then the broker. It returns the reply frame's status and body.
-func (s *Server) handleSocketActivity(ctx context.Context, args []json.RawMessage) (int, string) {
+// and only then the broker. It returns the envelope's id and the reply
+// frame's status and body.
+func (s *Server) handleSocketActivity(ctx context.Context, args []json.RawMessage) (string, int, string) {
 	env, err := decodeEnvelope(args)
+	status, body := s.serveEnvelope(ctx, env, err)
+	return env.id, status, body
+}
+
+// serveEnvelope is handleSocketActivity past the envelope's decoding: err is
+// what decodeEnvelope returned.
+func (s *Server) serveEnvelope(ctx context.Context, env envelope, err error) (int, string) {
 	switch {
 	case errors.Is(err, errEnvelopeVersion):
 		return s.refuseFrame(reasonProtocolVersion, "the envelope names a protocol version this receiver does not speak")
@@ -850,11 +873,11 @@ func (s *Server) acknowledge(sock *socket, msg hubMessage) {
 // when its socket is replaced is still answered.
 func (s *Server) serveCall(sock *socket, msg hubMessage) {
 	defer func() { <-sock.slots }()
-	status, body := s.handleSocketActivity(context.Background(), msg.Arguments)
+	envelopeID, status, body := s.handleSocketActivity(context.Background(), msg.Arguments)
 	if msg.InvocationID == "" {
 		return
 	}
-	if err := sock.conn.write(completionFrame(msg.InvocationID, replyFrame(status, body))); err != nil {
+	if err := sock.conn.write(completionFrame(msg.InvocationID, replyFrame(envelopeID, status, body))); err != nil {
 		s.log.Warn("teams inbound: an activity's reply frame could not be sent", "geo", sock.geo, "status", status, "cause", describeFailure(err))
 	}
 }
