@@ -7983,6 +7983,10 @@ class ProfileTaskGate:
             # The verifier admits no other targetless shape; refused here too
             # so a later one it learns is no task with a target of None.
             raise TaskCredentialRefused(f"the task credential names no target (jti {claims.jti})")
+        if not claims.target.is_cluster:
+            # A target that names a project alone (#6667) is confined by no
+            # rule here yet: refused, never read as a cluster.
+            raise TaskCredentialRefused(f"the task credential's target names no cluster (jti {claims.jti})")
         target = task_confinement.target_from_claims(
             claims.target.project, claims.target.location, claims.target.cluster
         )
