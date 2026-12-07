@@ -166,7 +166,10 @@ The rules that keep this safe:
   weekday ("findings for November 04"). In the dev-install trials that was 1 of 153 saved answers. Epoch seconds count only under a key that names a time (`created_at`, `ts`,
   `timestamp`); any other 10-digit number, like `memory: 1717986918`, isn't read as a time. IP
   addresses stay as they are whenever the request mentions a network range (like `10.0.0.0/16`),
-  because then which range an IP falls in can matter.
+  because then which range an IP falls in can matter. Special-purpose addresses always stay as they
+  are: loopback (`127.0.0.0/8`), `0.0.0.0`, link-local (`169.254.0.0/16`, which holds the metadata
+  server) and `255.255.255.255`. Each means the same thing in every run, so a placeholder would only
+  make `127.0.0.1` key like `0.0.0.0`.
 - **Opaque fields are never edited.** Fields named for signatures, `provider_specific_fields`,
   and the `id`/`tool_call_id` of tool calls: LiteLLM embeds Gemini's thought signature in
   tool-call ids (`call_…__thought__<base64>`), and rewriting a digit inside it corrupts the

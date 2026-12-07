@@ -301,6 +301,13 @@ class TablePaddingTest(unittest.TestCase):
     def test_ips_of_different_lengths_key_alike(self):
         self.assertEqual(norm(self.wide("10.4.4.17")), norm(self.wide("10.4.13.170")))
 
+    def test_a_special_ip_cell_stays_literal_and_the_table_re_pads(self):
+        table = "NAME    IP            BIND\nweb-1   {}   0.0.0.0\nweb-2   127.0.0.1     0.0.0.0\n"
+        self.assertEqual(
+            norm(table.format("10.4.13.170")),
+            "⟦⟧ NAME    IP          BIND\nweb-1   ⟦IP_1⟧      0.0.0.0\nweb-2   127.0.0.1   0.0.0.0\n",
+        )
+
     def test_columns_are_padded_to_the_normalized_cells(self):
         self.assertEqual(
             norm("NAME    IP            NODE\nweb-1   10.4.13.170   n1\n"),
@@ -1174,6 +1181,37 @@ class IpTest(unittest.TestCase):
 
     def test_version_string_is_not_an_ip(self):
         self.assertEqual(norm("1.2.3.4.5 and 999.1.1.1"), "1.2.3.4.5 and 999.1.1.1")
+
+    def test_special_purpose_ips_stay_literal_without_a_cidr(self):
+        self.assertEqual(
+            norm("probe 127.0.0.1 and 127.0.1.1, bind 0.0.0.0, metadata 169.254.169.254, "
+                 "dns 169.254.20.10, broadcast 255.255.255.255, pod 10.4.0.12"),
+            "probe 127.0.0.1 and 127.0.1.1, bind 0.0.0.0, metadata 169.254.169.254, "
+            "dns 169.254.20.10, broadcast 255.255.255.255, pod ⟦IP_1⟧",
+        )
+
+    def test_loopback_and_any_address_key_apart(self):
+        failed = "Startup probe failed: Failed to connect to {} port 8642"
+        self.assertNotEqual(fp(request(failed.format("127.0.0.1"))), fp(request(failed.format("0.0.0.0"))))
+
+    def test_metadata_server_and_a_pod_ip_key_apart(self):
+        egress = "NetworkPolicy allows egress to {}"
+        self.assertNotEqual(fp(request(egress.format("169.254.169.254"))), fp(request(egress.format("10.4.0.12"))))
+
+    def test_ordinary_ips_beside_a_special_one_key_alike_across_runs(self):
+        line = "pod {} on node {}, probe 127.0.0.1:8080"
+        self.assertEqual(fp(request(line.format("10.4.0.12", "10.128.0.5"))),
+                         fp(request(line.format("10.92.3.7", "10.128.0.81"))))
+
+    def test_a_leading_zero_ip_is_still_mapped(self):
+        self.assertEqual(norm("pod 010.4.0.12"), "pod ⟦IP_1⟧")
+
+    def test_a_served_answer_keeps_a_special_ip_and_restores_a_pod_ip(self):
+        body = request("pod 10.4.0.12 listens on 0.0.0.0:8080")
+        mapping = normalizer.normalize_request(body, NOW).mapping
+        stored = mapping.apply_to_answer("10.4.0.12 binds 0.0.0.0, not 127.0.0.1")
+        self.assertEqual(stored, "⟦IP_1⟧ binds 0.0.0.0, not 127.0.0.1")
+        self.assertFalse(mapping.identifier_left_literal(stored))
 
 
 class OpaqueTest(unittest.TestCase):
