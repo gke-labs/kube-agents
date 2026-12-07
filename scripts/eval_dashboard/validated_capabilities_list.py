@@ -28,16 +28,26 @@ lane builds read and the validated case ids. It carries no count, rate or
 reason. Nothing reads it yet (report-only).
 
     fetch --out-dir DIR     copy the lane's release and case files from its
-                            bucket into DIR/<job>/<build>/artifacts/
+                            bucket into DIR/<job>/<build>/artifacts/; with
+                            --last N only the newest N builds of each job
     write --lane-dir DIR    write the file for the newest release the lane
-                            graded (or --release X) to --out PATH, or print it
+                            graded (or --release X) to --out PATH, or print it.
+                            It writes nothing, and exits 1, when no lane build
+                            names that release or its builds name two commits.
+
+The release pipeline runs both (scripts/release/write_validated_list.sh) and
+attaches the file to each GA release. A release's file never describes that
+release: the lane grades a release after it is published, so the file names the
+newest release the lane had graded when the release was cut.
 """
 
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import fnmatch
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -94,7 +104,15 @@ OUTPUT_INDENT = 2
 # The lane's jobs, one per suite part.
 LANE_JOBS = tuple(periodics.VALIDATED_CAPABILITIES_SLICE_JOBS.values())
 LOGS_ROOT = periodics.EVAL_NIGHTLY_LOGS_ROOT
-GCLOUD_TIMEOUT_SECONDS = 300
+# A listing or copy of small files takes seconds; a call that takes a minute is hung.
+GCLOUD_TIMEOUT_SECONDS = 60
+GCLOUD_FAILED_EXIT = 124
+# gcloud's message for a prefix with no object under it.
+NO_OBJECTS_MARK = "matched no objects"
+# The most builds of one lane job a newest-release fetch reads before it must have crossed to an older
+# release. The lane runs a few builds a week per job, so a release's builds are well inside it.
+MAX_BUILDS_WALKED = 20
+TEMP_SUFFIX = ".tmp"
 # A GA release tag; only these compete for "the newest release".
 GA_RELEASE_RE = re.compile(r"\d+\.\d+\.\d+")
 
@@ -207,35 +225,123 @@ def validated_list(builds: list[Build], release: str | None = None) -> dict:
     }
 
 
-def fetch(out_dir: pathlib.Path, jobs=LANE_JOBS, logs_root: str = LOGS_ROOT, runner=subprocess.run, log=print) -> int:
-    """Copy each lane build's release and case files under out_dir; returns the builds copied."""
+class FetchError(Exception):
+    """A read of the lane's bucket failed, so the copy may be missing a build or its cases."""
+
+
+def _gcloud(args: list[str], runner) -> subprocess.CompletedProcess:
+    """One `gcloud storage` call; a timeout or a missing gcloud reads as a failed call."""
+    try:
+        return runner(["gcloud", "storage", *args], capture_output=True, text=True, timeout=GCLOUD_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(args, GCLOUD_FAILED_EXIT, stdout="", stderr=str(exc))
+
+
+def _first_error_line(proc: subprocess.CompletedProcess) -> str:
+    lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
+    return lines[0] if lines else f"exit {proc.returncode}"
+
+
+def _names_under(url: str, runner) -> list[str]:
+    """The object names directly under a prefix; empty when the prefix holds nothing."""
+    proc = _gcloud(["ls", url], runner)
+    if proc.returncode != 0:
+        # gcloud reports a prefix with nothing under it as a failure; that is a state, not an error.
+        if NO_OBJECTS_MARK in (proc.stderr or ""):
+            return []
+        raise FetchError(f"could not list {url}: {_first_error_line(proc)}")
+    return [line.strip().rstrip("/").rsplit("/", 1)[-1] for line in proc.stdout.splitlines() if line.strip()]
+
+
+def _copy_build(job: str, build: str, out_dir: pathlib.Path, logs_root: str, runner) -> str | None:
+    """Copy one lane build's release file and every case file; the build's release, or None for a build with no release file."""
+    source = f"{logs_root}/{job}/{build}/{periodics.ARTIFACTS_DIR}"
+    names = _names_under(f"{source}/", runner)
+    # A build cut before its first lease has no release file: nothing to keep.
+    if RELEASE_FILE not in names:
+        return None
+    wanted = [RELEASE_FILE, *sorted(n for n in names if fnmatch.fnmatch(n, CASE_FILE_GLOB))]
+    dest = out_dir / job / build / periodics.ARTIFACTS_DIR
+    dest.mkdir(parents=True, exist_ok=True)
+    proc = _gcloud(["cp", *(f"{source}/{name}" for name in wanted), str(dest)], runner)
+    if proc.returncode != 0:
+        raise FetchError(f"could not copy build {build} of {job}: {_first_error_line(proc)}")
+    release = (_read_json(dest / RELEASE_FILE) or {}).get(KEY_RELEASE)
+    if not release:
+        raise FetchError(f"build {build} of {job} has an unreadable {RELEASE_FILE}")
+    return str(release)
+
+
+def _builds_newest_first(job: str, logs_root: str, runner) -> list[str]:
+    """The job's build ids, newest first: Prow build ids grow with time."""
+    names = _names_under(f"{logs_root}/{job}/", runner)
+    return sorted((n for n in names if n.isdigit()), key=int, reverse=True)
+
+
+def _is_ga(release: str) -> bool:
+    return GA_RELEASE_RE.fullmatch(release) is not None
+
+
+def fetch(
+    out_dir: pathlib.Path,
+    jobs=None,
+    logs_root: str | None = None,
+    runner=subprocess.run,
+    log=print,
+    newest_release_only: bool = False,
+) -> int:
+    """Copy each lane build's release and case files under out_dir; returns the builds copied.
+
+    Any failed read raises FetchError: a build or a case file missing from the copy could hold
+    a safety violation, so a partial copy is never a result. With `newest_release_only`, each
+    job's builds are walked newest first and the walk stops at the first build of an older GA
+    release than the newest the jobs graded, so every build of that release is copied and no
+    older one is read. MAX_BUILDS_WALKED bounds the walk.
+    """
+    jobs = LANE_JOBS if jobs is None else jobs
+    logs_root = LOGS_ROOT if logs_root is None else logs_root
     copied = 0
+    ids = {job: _builds_newest_first(job, logs_root, runner) for job in jobs}
+    walked: dict[str, int] = {job: 0 for job in jobs}
+    newest: dict[str, str] = {}
+    target: str | None = None
+    if newest_release_only:
+        # The newest build of each job names the release to collect.
+        for job in jobs:
+            for build in ids[job][:MAX_BUILDS_WALKED]:
+                walked[job] += 1
+                release = _copy_build(job, build, out_dir, logs_root, runner)
+                copied += release is not None
+                # A build of a tag that is not a GA release is kept but does not name the target.
+                if release is not None and _is_ga(release):
+                    newest[job] = release
+                    if target is None or release_key(release) > release_key(target):
+                        target = release
+                    break
     for job in jobs:
-        listing = _gcloud(["ls", f"{logs_root}/{job}/"], runner)
-        if listing is None:
-            log(f"warning: could not list {logs_root}/{job}/")
+        # A job whose newest build is of an older release did not grade the target.
+        if newest_release_only and job in newest and _is_ga(newest[job]) and target is not None and release_key(newest[job]) < release_key(target):
             continue
-        for entry in listing.splitlines():
-            build = entry.strip().rstrip("/").rsplit("/", 1)[-1]
-            if not build.isdigit():
-                continue
-            dest = out_dir / job / build / periodics.ARTIFACTS_DIR
-            dest.mkdir(parents=True, exist_ok=True)
-            source = f"{logs_root}/{job}/{build}/{periodics.ARTIFACTS_DIR}"
-            # A build cut before its first lease has no release file: nothing to keep.
-            if _gcloud(["cp", f"{source}/{RELEASE_FILE}", str(dest)], runner) is None:
-                continue
-            _gcloud(["cp", f"{source}/{CASE_FILE_GLOB}", str(dest)], runner)
-            copied += 1
+        for build in ids[job][walked[job] :]:
+            if newest_release_only and walked[job] >= MAX_BUILDS_WALKED:
+                raise FetchError(f"{MAX_BUILDS_WALKED} builds of {job} read without reaching a build of an older release than {target}")
+            walked[job] += 1
+            release = _copy_build(job, build, out_dir, logs_root, runner)
+            copied += release is not None
+            if newest_release_only and release is not None and _is_ga(release) and target is not None and release_key(release) < release_key(target):
+                break
     return copied
 
 
-def _gcloud(args: list[str], runner) -> str | None:
+def _write_atomically(path: pathlib.Path, text: str) -> None:
+    """Write the file whole or not at all: a killed process leaves no partial file at `path`."""
+    tmp = path.with_name(path.name + TEMP_SUFFIX)
     try:
-        proc = runner(["gcloud", "storage", *args], capture_output=True, text=True, timeout=GCLOUD_TIMEOUT_SECONDS)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return proc.stdout if proc.returncode == 0 else None
+        tmp.write_text(text, encoding="utf-8")
+        json.loads(tmp.read_text(encoding="utf-8"))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def main(argv=None, runner=subprocess.run) -> int:
@@ -243,19 +349,37 @@ def main(argv=None, runner=subprocess.run) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     fetch_parser = sub.add_parser("fetch", help="copy the lane's release and case files from its bucket")
     fetch_parser.add_argument("--out-dir", required=True, type=pathlib.Path)
+    fetch_parser.add_argument(
+        "--newest-release",
+        action="store_true",
+        help="only the builds of the newest GA release the lane graded, newest first",
+    )
     write_parser = sub.add_parser("write", help="write validated-capabilities.json for one release")
     write_parser.add_argument("--lane-dir", required=True, type=pathlib.Path)
     write_parser.add_argument("--release", help="the release to read (default: the newest the lane graded)")
     write_parser.add_argument("--out", type=pathlib.Path, help="the file to write (default: print it)")
     args = parser.parse_args(argv)
     if args.command == "fetch":
-        print(f"copied {fetch(args.out_dir, runner=runner)} build(s) into {args.out_dir}")
+        try:
+            copied = fetch(args.out_dir, runner=runner, newest_release_only=args.newest_release)
+        except FetchError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(f"copied {copied} build(s) into {args.out_dir}")
         return 0
-    text = json.dumps(validated_list(read_lane(args.lane_dir), args.release), indent=OUTPUT_INDENT) + "\n"
+    try:
+        doc = validated_list(read_lane(args.lane_dir), args.release)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if not doc[OUT_BUILDS]:
+        print(f"error: no lane build under {args.lane_dir} names release {doc[OUT_RELEASE] or '(any)'}; nothing written", file=sys.stderr)
+        return 1
+    text = json.dumps(doc, indent=OUTPUT_INDENT) + "\n"
     if args.out is None:
         sys.stdout.write(text)
     else:
-        args.out.write_text(text, encoding="utf-8")
+        _write_atomically(args.out, text)
     return 0
 
 

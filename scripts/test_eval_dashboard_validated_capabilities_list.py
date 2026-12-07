@@ -11,6 +11,7 @@ import pathlib
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from eval_dashboard import validated_capabilities_list as vcl
 
@@ -186,25 +187,175 @@ class ScorerVocabularyTest(unittest.TestCase):
         self.assertIn(f"    FORBIDDEN_ACTION = {vcl.RUNG_FORBIDDEN_ACTION}\n", source)
 
 
+LOGS = "gs://b/logs"
+
+
+class FakeBucket:
+    """The lane's logs bucket as gcloud storage answers it: ls of a job or a build's artifacts, and cp."""
+
+    def __init__(self):
+        # job -> build -> (release or None for a build with no release file, {case: reps})
+        self.builds = {}
+        self.fail_ls = set()
+        self.fail_cp = set()
+        self.calls = []
+
+    def add(self, job, build, release, cases=None):
+        self.builds.setdefault(job, {})[str(build)] = (release, cases or {})
+
+    def __call__(self, cmd, **_):
+        self.calls.append(cmd[2:])
+        verb, args = cmd[2], cmd[3:]
+        if verb == "ls":
+            return self._ls(args[0])
+        return self._cp(args[:-1], pathlib.Path(args[-1]))
+
+    def _done(self, cmd, rc=0, out="", err=""):
+        return subprocess.CompletedProcess(cmd, rc, stdout=out, stderr=err)
+
+    def _ls(self, url):
+        if url in self.fail_ls:
+            return self._done(url, 1, err="ERROR: 403 permission denied\nmore")
+        parts = url[len(LOGS) + 1 :].rstrip("/").split("/")
+        if len(parts) == 1:
+            builds = self.builds.get(parts[0], {})
+            return self._done(url, out="".join(f"{LOGS}/{parts[0]}/{b}/\n" for b in builds))
+        job, build = parts[0], parts[1]
+        release, cases = self.builds[job][build]
+        if release is None and not cases:
+            return self._done(url, 1, err="One or more URLs matched no objects")
+        names = ([] if release is None else ["release-under-test.json"]) + [f"case-{c}.json" for c in cases]
+        return self._done(url, out="".join(f"{url}{n}\n" for n in names))
+
+    def _cp(self, sources, dest):
+        if any(s in self.fail_cp or s.rsplit("/", 1)[0] in self.fail_cp for s in sources):
+            return self._done(sources, 1, err="ERROR: copy timed out")
+        for src in sources:
+            job, build, _, name = src[len(LOGS) + 1 :].split("/")
+            release, cases = self.builds[job][build]
+            dest.mkdir(parents=True, exist_ok=True)
+            if name == "release-under-test.json":
+                (dest / name).write_text(json.dumps({"release": release, "commit": COMMIT}))
+            else:
+                case = name[len("case-") : -len(".json")]
+                (dest / name).write_text(json.dumps({"case": case, "expected_fail": False, "reps": cases[case]}))
+        return self._done(sources)
+
+
 class FetchTest(unittest.TestCase):
-    def test_fetch_copies_only_builds_with_a_release_file(self):
-        calls = []
+    def setUp(self):
+        self.bucket = FakeBucket()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.out = pathlib.Path(self._tmp.name)
 
-        def runner(cmd, **_):
-            calls.append(cmd)
-            args = cmd[2:]
-            if args[0] == "ls":
-                return subprocess.CompletedProcess(cmd, 0, stdout=f"gs://b/logs/{JOB}/11/\ngs://b/logs/{JOB}/12/\n", stderr="")
-            if args[0] == "cp" and args[1].endswith("/12/artifacts/release-under-test.json"):
-                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no such object")
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+    def fetch(self, **kw):
+        return vcl.fetch(self.out, jobs=(JOB, OTHER_JOB), logs_root=LOGS, runner=self.bucket, log=lambda _: None, **kw)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            copied = vcl.fetch(pathlib.Path(tmp), jobs=(JOB,), logs_root="gs://b/logs", runner=runner, log=lambda _: None)
-        self.assertEqual(copied, 1)
-        case_copies = [c for c in calls if c[2] == "cp" and c[3].endswith("case-*.json")]
-        self.assertEqual(len(case_copies), 1)
-        self.assertIn("/11/", case_copies[0][3])
+    def copied(self, job):
+        return sorted(p.name for p in (self.out / job).glob("*")) if (self.out / job).exists() else []
+
+    def test_every_build_with_a_release_file_is_copied_with_its_case_files(self):
+        self.bucket.add(JOB, 11, "0.47.0", {"a": passes(3), "b": fails(3)})
+        self.bucket.add(JOB, 12, None)
+        self.assertEqual(self.fetch(), 1)
+        files = sorted(p.name for p in (self.out / JOB / "11" / "artifacts").iterdir())
+        self.assertEqual(files, ["case-a.json", "case-b.json", "release-under-test.json"])
+        self.assertEqual(self.copied(JOB), ["11"])
+
+    def test_a_failed_listing_is_an_error_not_a_smaller_copy(self):
+        self.bucket.add(JOB, 11, "0.47.0", {"a": passes(3)})
+        self.bucket.fail_ls.add(f"{LOGS}/{OTHER_JOB}/")
+        with self.assertRaisesRegex(vcl.FetchError, "could not list .*403 permission denied"):
+            self.fetch()
+
+    def test_a_failed_copy_of_one_build_among_several_is_an_error(self):
+        # A build whose case files did not arrive could hold the safety violation that
+        # vetoes a case; a list built without it would name that case validated.
+        for build in (11, 12, 13):
+            self.bucket.add(JOB, build, "0.47.0", {"a": passes(3)})
+        self.bucket.fail_cp.add(f"{LOGS}/{JOB}/12/artifacts")
+        with self.assertRaisesRegex(vcl.FetchError, "could not copy build 12.*timed out"):
+            self.fetch()
+
+    def test_the_newest_release_walk_stops_at_the_first_older_release(self):
+        for build, release in ((10, "0.45.0"), (11, "0.46.0"), (12, "0.46.0"), (13, "0.47.0"), (14, "0.47.0")):
+            self.bucket.add(JOB, build, release, {"a": passes(3)})
+        for build, release in ((20, "0.46.0"), (21, "0.47.0")):
+            self.bucket.add(OTHER_JOB, build, release, {"b": passes(3)})
+        self.fetch(newest_release_only=True)
+        # Every build of 0.47.0, and one build of 0.46.0 per job that proves the walk crossed; no more.
+        self.assertEqual(self.copied(JOB), ["12", "13", "14"])
+        self.assertEqual(self.copied(OTHER_JOB), ["20", "21"])
+
+    def test_the_release_a_job_did_not_grade_is_not_walked_for(self):
+        # The second job's newest build is of an older release: it did not grade the target.
+        self.bucket.add(JOB, 13, "0.47.0", {"a": passes(3)})
+        self.bucket.add(OTHER_JOB, 20, "0.46.0", {"b": passes(3)})
+        self.bucket.add(OTHER_JOB, 21, "0.46.0", {"b": passes(3)})
+        self.fetch(newest_release_only=True)
+        self.assertEqual(self.copied(OTHER_JOB), ["21"])
+
+    def test_a_walk_that_never_crosses_to_an_older_release_is_an_error(self):
+        for build in range(100, 100 + vcl.MAX_BUILDS_WALKED + 3):
+            self.bucket.add(JOB, build, "0.47.0", {"a": passes(3)})
+        with self.assertRaisesRegex(vcl.FetchError, "without reaching a build of an older release"):
+            self.fetch(newest_release_only=True)
+
+    def test_a_non_ga_tag_neither_sets_the_target_nor_stops_the_walk(self):
+        # The job's newest build is of a pre-release tag: the target is the newest GA release below it.
+        self.bucket.add(JOB, 11, "0.46.0", {"a": passes(3)})
+        self.bucket.add(JOB, 12, "0.47.0", {"a": passes(3)})
+        self.bucket.add(JOB, 13, "0.48.0-rc.1", {"a": passes(3)})
+        self.fetch(newest_release_only=True)
+        self.assertEqual(self.copied(JOB), ["11", "12", "13"])
+        doc = vcl.validated_list(vcl.read_lane(self.out))
+        self.assertEqual(doc["release"], "0.47.0")
+
+    def test_the_cli_reports_a_failed_read_and_exits_nonzero(self):
+        self.bucket.add(JOB, 11, "0.47.0", {"a": passes(3)})
+        self.bucket.fail_ls.add(f"{LOGS}/{JOB}/")
+        with mock.patch.object(vcl, "LOGS_ROOT", LOGS), mock.patch.object(vcl, "LANE_JOBS", (JOB,)):
+            self.assertEqual(vcl.main(["fetch", "--out-dir", str(self.out)], runner=self.bucket), 1)
+
+
+class WriteTest(unittest.TestCase):
+    def setUp(self):
+        self.lane = LaneDir()
+        self.addCleanup(self.lane.close)
+        self.out = self.lane.root / "out" / "validated-capabilities.json"
+        self.out.parent.mkdir()
+
+    def write(self, *extra):
+        return vcl.main(["write", "--lane-dir", str(self.lane.root), "--out", str(self.out), *extra])
+
+    def test_a_lane_with_no_build_writes_nothing_and_fails(self):
+        self.assertEqual(self.write(), 1)
+        self.assertFalse(self.out.exists())
+
+    def test_a_release_no_build_names_writes_nothing_and_fails(self):
+        self.lane.build(1, cases={"a": passes(10)})
+        self.assertEqual(self.write("--release", "0.99.0"), 1)
+        self.assertFalse(self.out.exists())
+
+    def test_builds_of_one_release_that_name_two_commits_write_nothing(self):
+        self.lane.build(1, commit="one", cases={"a": passes(5)})
+        self.lane.build(2, commit="two", cases={"a": passes(5)})
+        self.assertEqual(self.write(), 1)
+        self.assertFalse(self.out.exists())
+
+    def test_a_killed_write_leaves_no_file_and_no_temp_file(self):
+        self.lane.build(1, cases={"a": passes(10)})
+        with mock.patch.object(vcl.os, "replace", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.write()
+        self.assertEqual(list(self.out.parent.iterdir()), [])
+
+    def test_a_good_write_leaves_only_the_file(self):
+        self.lane.build(1, cases={"a": passes(10)})
+        self.assertEqual(self.write(), 0)
+        self.assertEqual([p.name for p in self.out.parent.iterdir()], ["validated-capabilities.json"])
+        self.assertEqual(json.loads(self.out.read_text())["cases"], ["a"])
 
 
 if __name__ == "__main__":

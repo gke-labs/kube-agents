@@ -81,6 +81,7 @@ page under "Why there is no `gke-admin` set".
 - `package_release_bundle.sh`: Assembles self-contained offline distribution archives (`kube-agents-<version>.tar.gz` and `.zip`) for air-gapped environments. Extracts tracked files directly from the resolved release commit via `extract_commit_tree` to ensure dirty or untracked files are never packaged. Stamps `BAKED_RELEASE_VERSION` into root installer scripts, Helm `Chart.yaml`, and Terraform example defaults, writes the `.release-bundle` provenance marker, packages Helm charts, invokes `generate_release_sbom.sh` and `build_release_binaries.sh`, sanitizes sensitive files (tokens, credentials, keys, real tfvars while preserving `terraform.tfvars.example`), computes SHA256 checksums into `checksums.txt`, and promotes verified assets atomically into `DIST_DIR`.
 - `sign_release_artifacts.sh`: Signs `checksums.txt` in `DIST_DIR` using Keyless Cosign OIDC, producing `checksums.txt.bundle` to provide verifiable cryptographic supply-chain provenance for all offline distribution archives and SBOMs. The `cosign` CLI is mandatory in CI (exits 1 if missing or signing fails) and skipped with a dry-run warning locally.
 - `open_upgrade_relabel_pr.sh`: Run by `release-publish.yml`'s `relabel-upgrade-table` job once a release is published, from a full clone of `main` with the tags. `scripts/relabel_upgrade_table_pending.py` rewrites each `pending` row of the upgrade page's breaking-changes table that a release contains to that release, by the rule `make docs-check-upgrade-releases` checks (`pending_row_release` in `scripts/check_upgrade_table_releases.py`), and puts the table's rows back in newest-first order, so `main`'s Documentation Checks is not left failing until someone relabels the rows by hand. A change that has not shipped can also be a fragment under `docs/upgrade-pending/` (#8356): each fragment a release contains moves into the table as a released row, its file is deleted, and `docs/upgrade-table-traces.txt` gains the commit that shipped it, so the check traces the row to that commit rather than to the relabel's. The relabel stages what it changes and the script commits the whole index, after refusing to if anything outside the page, `docs/upgrade-pending/` and the traces file is staged. With nothing to relabel it does nothing; otherwise it pushes the relabel to one fixed branch, `relabel-upgrade-table/pending` (not under `release/`, which the release-line ruleset guards), and opens a pull request against `main`, or updates the branch of the one already open, so a re-run or a later release while it is unmerged doesn't open a second. Its title names the releases the rows are labelled with, which can include an earlier release whose relabel hadn't merged. Its description carries every heading of `.github/PULL_REQUEST_TEMPLATE.md` with an answer under it, which `tests/test_open_upgrade_relabel_pr.py` holds it to: the review bot opens a thread on a section left out, and an open thread keeps the pull request out of the merge queue. On the pull request already open, the title and description are rewritten to match the rows now relabelled. The release App opens it, with `pull-requests: write`, because a pull request opened with the workflow's `GITHUB_TOKEN` starts no workflow and its required checks would never run. It writes nothing to `main` itself: the pull request needs a reviewer and goes through the merge queue.
+- `write_validated_list.sh`: Run by `release-publish.yml`'s `publish-validated-list` job after a release is published (see "The validated list" under the daily GA release). It reads the validated-capabilities lane's builds, writes `validated-capabilities.json` and attaches it to the release with `gh release upload --clobber`. It writes nothing and exits 1 with a warning annotation when any read fails; it writes nothing and exits 0 for a release below the newest GA tag.
 - `publish_github_release.sh`: Publishes official GitHub Releases with notes GitHub generates (`gh release create --generate-notes`) from the pull requests merged since the release commit's own previous GA tag (`get_base_ga_tag_for_commit` below the release: `0.7.1`'s notes start at `0.7.0`, and `0.8.0`'s at `0.7.0` even when `0.7.2` exists on the line), grouped by the label categories in `.github/release.yml` and excluding Dependabot's and anything labelled `duplicate`, `invalid` or `wontfix`; discovers and attaches all distribution artifacts (`.tar.gz`, `.zip`, `.tgz`, `*.spdx.json`, `*.cdx.json`, `checksums.txt`, `checksums.txt.bundle`) from `DIST_DIR`; and handles idempotent re-runs via `gh release upload --clobber`. Those notes and the compare view, not a milestone, are where a release's contents are; no milestones are kept. The notes start from the previous GA tag, passed explicitly as `--notes-start-tag`: GA tags sit on stamped commits that never return to `main`, and left to pick the start tag itself GitHub started 0.4.0's notes from 0.2.0 and 0.5.0's from the first commit. The tag is `get_base_ga_tag_for_commit` from `common.sh` with the release as its ceiling, or `PREVIOUS_VERSION` from the environment for a hand run (`release-publish.yml` sets none). With no lower GA tag the flag is omitted and the script warns: that is the first release, or a checkout that did not fetch its tags, and the script cannot tell them apart locally, so the banner's `Notes Start Tag` line and the warning are the check. It does not call `release_fetch_tags`; like `resolve_release_commit`, it relies on the publish job's `fetch-depth: 0` checkout.
 
 ## Tag families
@@ -437,6 +438,30 @@ and reads a package it cannot see as an error or a missing image.
 `k8s-api-proxy` is in the list though no install pulls it: it is the standalone proxy binary,
 published for platforms other than kube-agents, and `kube-proxy` stays the image an install runs.
 It is therefore not in `images.json`, and `docker-publish-gcp.yml` does not build it.
+
+### The validated list
+
+Each GA release that is the newest GA tag gets a `validated-capabilities.json` asset: the suite
+cases the validated-capabilities lane validated on the newest GA release it had graded when this
+release was cut. The file's `release`, `commit` and `builds` name that release and the lane builds
+it was read from. The lane grades a release only after it is published, on Saturday and Sunday,
+so the file never describes the release it sits on: a release cut on a weekday carries the last
+weekend's list unchanged, and a release cut on a Saturday morning carries the weekend before.
+The reader is `scripts/eval_dashboard/validated_capabilities_list.py`, its bar is in its
+docstring, and nothing reads the file yet.
+
+`release-publish.yml`'s `publish-validated-list` job runs `write_validated_list.sh` once
+`publish-release` has published, in its own job as the relabel job is. The job is bounded
+(`timeout-minutes: 10`; 33 s from a laptop on 2026-12-07) and `continue-on-error`, so a failure
+or a hang there leaves the release and the relabel pull request alone. It logs in as
+`github-actions@kube-agents-prow`, the lane bucket's reader.
+
+A read that fails in any way, a lane with no build, builds of one release that name two commits,
+or a graded release more than 14 GA releases behind (the lane has stopped) leave the release
+without the asset and show a warning annotation. A patch on an older line gets none. The asset
+is attached after the checksums are signed, so `checksums.txt` and its Cosign bundle do not
+cover it; that is acceptable while nothing reads it, and signing it is part of the step that
+makes something read it. A rerun of a release replaces the asset with the list of the day.
 
 ### Read this before you dispatch a release
 
