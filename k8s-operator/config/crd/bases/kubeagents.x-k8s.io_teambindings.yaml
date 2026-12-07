@@ -1,0 +1,175 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: teambindings.kubeagents.x-k8s.io
+spec:
+  group: kubeagents.x-k8s.io
+  names:
+    kind: TeamBinding
+    listKind: TeamBindingList
+    plural: teambindings
+    singular: teambinding
+  scope: Namespaced
+  versions:
+    - additionalPrinterColumns:
+        - jsonPath: .metadata.creationTimestamp
+          name: Age
+          type: date
+      name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          description: |-
+            TeamBinding lists the people of one team, and the team's namespaces on its
+            clusters. It lives in the install's namespace. It has no status: the
+            operator writes nothing to a TeamBinding.
+          properties:
+            apiVersion:
+              description: |-
+                APIVersion defines the versioned schema of this representation of an object.
+                Servers should convert recognized schemas to the latest internal value, and
+                may reject unrecognized values.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+              type: string
+            kind:
+              description: |-
+                Kind is a string value representing the REST resource this object represents.
+                Servers may infer this from the endpoint the client submits requests to.
+                Cannot be updated.
+                In CamelCase.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+              type: string
+            metadata:
+              type: object
+            spec:
+              description: |-
+                TeamBindingSpec is the people of one team, and the team's namespaces on its
+                clusters (docs/designs/profile-namespace-bound.md, "The profile and the
+                binding"). Both fields are required.
+              properties:
+                clusters:
+                  description: |-
+                    Clusters lists the clusters of the team, each with the namespaces of
+                    the team on it.
+                  items:
+                    description: |-
+                      TeamBindingCluster is one cluster of a team and the team's namespaces on
+                      it.
+                    properties:
+                      cluster:
+                        description: Cluster identifies the GKE cluster.
+                        properties:
+                          clusterName:
+                            description: ClusterName is the GKE cluster's name.
+                            maxLength: 63
+                            pattern: ^[a-z0-9][a-z0-9-]*$
+                            type: string
+                          location:
+                            description: Location is the cluster's region or zone.
+                            maxLength: 63
+                            pattern: ^[a-z0-9][a-z0-9-]*$
+                            type: string
+                          projectId:
+                            description:
+                              ProjectID is the project the cluster lives
+                              in.
+                            maxLength: 63
+                            pattern: ^[a-z0-9][a-z0-9-]*$
+                            type: string
+                        required:
+                          - clusterName
+                          - location
+                          - projectId
+                        type: object
+                      name:
+                        description:
+                          Name is a name for the cluster in this binding,
+                          a DNS label.
+                        maxLength: 63
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                      namespaces:
+                        description:
+                          Namespaces lists the namespaces of the team on
+                          this cluster.
+                        items:
+                          description: |-
+                            TeamBindingNamespace is the name of one namespace of a team: a DNS label.
+                            The default namespace and the three kube- system namespaces are refused, as
+                            a guard against an error.
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                          x-kubernetes-validations:
+                            - message:
+                                a binding can't list the default, kube-system,
+                                kube-public or kube-node-lease namespace
+                              rule:
+                                "!(self in ['default', 'kube-system', 'kube-public',
+                                'kube-node-lease'])"
+                        maxItems: 32
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: atomic
+                    required:
+                      - cluster
+                      - name
+                      - namespaces
+                    type: object
+                  maxItems: 8
+                  minItems: 1
+                  type: array
+                  x-kubernetes-list-type: atomic
+                members:
+                  description: |-
+                    Members lists the people of the team, in the form of
+                    spec.tiers.membership of a PlatformAgent without the tier: a backend
+                    and the person's id on it. A person can be in more than one binding.
+                  items:
+                    description: TeamBindingMember is one person on one chat backend.
+                    properties:
+                      backend:
+                        description: |-
+                          Backend is the surface the person writes from: one whose requester is
+                          one verified person, as for a tier member.
+                        enum:
+                          - gchat
+                          - slack
+                          - discord
+                          - a2a-google
+                          - a2a-entra
+                        type: string
+                      user:
+                        description: |-
+                          User is the person's id on that backend, as for a tier member: their
+                          email on Google Chat and on a2a-google, their Entra object id on
+                          a2a-entra, their user id on Slack or Discord.
+                        maxLength: 128
+                        minLength: 1
+                        pattern: ^[^,=\s]+$
+                        type: string
+                    required:
+                      - backend
+                      - user
+                    type: object
+                  maxItems: 200
+                  minItems: 1
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - backend
+                    - user
+                  x-kubernetes-list-type: map
+              required:
+                - clusters
+                - members
+              type: object
+          required:
+            - spec
+          type: object
+      served: true
+      storage: true
+      subresources: {}

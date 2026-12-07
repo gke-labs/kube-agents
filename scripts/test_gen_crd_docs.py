@@ -40,6 +40,7 @@ CRD_FILES = {
     "AgentPlugin": CRD_DIR / "kubeagents.x-k8s.io_agentplugins.yaml",
     "Tier": CRD_DIR / "kubeagents.x-k8s.io_tiers.yaml",
     "AgentSchedule": CRD_DIR / "kubeagents.x-k8s.io_agentschedules.yaml",
+    "TeamBinding": CRD_DIR / "kubeagents.x-k8s.io_teambindings.yaml",
 }
 
 FIXTURE = textwrap.dedent(
@@ -562,7 +563,9 @@ class CRDSchemaParityTest(unittest.TestCase):
     def schema_tree(self, kind: str, tree: str) -> dict:
         crd = yaml.safe_load(CRD_FILES[kind].read_text(encoding="utf-8"))
         (version,) = crd["spec"]["versions"]
-        return version["schema"]["openAPIV3Schema"]["properties"][tree]
+        # A kind with no status (TeamBinding) has no status tree in its schema.
+        # The empty schema holds the model to no row for that tree.
+        return version["schema"]["openAPIV3Schema"]["properties"].get(tree, {})
 
     def test_every_kind_is_modelled(self):
         self.assertEqual(set(self.model), set(CRD_FILES))
