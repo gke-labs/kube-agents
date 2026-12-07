@@ -32,6 +32,7 @@ Exit 0 when at least one read was published, 1 otherwise.
 """
 
 import argparse
+import http.client
 import json
 import os
 import pathlib
@@ -77,6 +78,20 @@ class BudgetError(Exception):
     """No reading could be taken or published."""
 
 
+# What one call can fail with and the run survive: the sweep's own faults, a
+# GitHub refusal, an unreachable or broken connection (OSError, a response cut
+# short), and a gcloud call that timed out.
+CALL_FAULTS = (
+    BudgetError,
+    sweep.SweepError,
+    sweep.RateLimited,
+    urllib.error.HTTPError,
+    OSError,
+    http.client.HTTPException,
+    subprocess.SubprocessError,
+)
+
+
 def metadata_token(app_id, mapping, runner=subprocess.run):
     """(token, installation id) from the first pool project whose key signs.
 
@@ -97,7 +112,7 @@ def metadata_token(app_id, mapping, runner=subprocess.run):
                 {"repositories": [repo.split("/")[-1]], "permissions": dict(TOKEN_PERMISSIONS)},
             )
             return sweep._field(minted, "token", "the token mint", repo), installation
-        except (sweep.SweepError, sweep.RateLimited, urllib.error.HTTPError, OSError) as exc:
+        except CALL_FAULTS as exc:
             # The message names the project and GitHub's or gcloud's answer,
             # never a credential: the JWT and the token stay in locals.
             reason = "HTTP %d (%s)" % (exc.code, exc.reason) if isinstance(exc, urllib.error.HTTPError) else str(exc)
@@ -179,7 +194,7 @@ def run(args, runner=subprocess.run, sleep=time.sleep, now=time.time, mapping=No
                     publish(document, args.publish, runner)
                 last = document
                 published += 1
-            except (BudgetError, sweep.SweepError, sweep.RateLimited, urllib.error.HTTPError, OSError) as exc:
+            except CALL_FAULTS as exc:
                 reason = "HTTP %d (%s)" % (exc.code, exc.reason) if isinstance(exc, urllib.error.HTTPError) else str(exc)
                 print("minter budget: reading not published: %s" % reason, file=sys.stderr)
             if now() + args.interval > deadline:

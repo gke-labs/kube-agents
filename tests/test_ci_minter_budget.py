@@ -205,6 +205,36 @@ class PublisherTest(unittest.TestCase):
             self.assertNotIn(secret, out + err)
         self.assertIn("could not revoke", err)
 
+    def test_a_signing_timeout_moves_to_the_next_project(self):
+        fake = FakeGitHub()
+
+        def jwt(app_id, project, runner):
+            if project == "kube-agents-evals":
+                raise subprocess.TimeoutExpired(["gcloud", "kms", "asymmetric-sign"], 60)
+            return _JWT
+
+        published, _, err, _ = self._run(fake, jwt=jwt)
+        self.assertEqual(1, published)
+        self.assertIn("could not mint through kube-agents-evals", err)
+
+    def test_a_broken_response_on_a_later_read_costs_that_read_only(self):
+        import http.client
+
+        class Broken(FakeGitHub):
+            reads = 0
+
+            def api(self, method, path, authorization, body=None, limit_as_error=False):
+                if path == "/rate_limit":
+                    Broken.reads += 1
+                    if Broken.reads == 2:
+                        raise http.client.IncompleteRead(b"")
+                return super().api(method, path, authorization, body)
+
+        published, _, err, _ = self._run(Broken(), duration=120)
+        self.assertEqual(2, published)
+        self.assertIn("reading not published", err)
+        self.assertTrue(pathlib.Path(self.artifacts, budget.ARTIFACT_FILE).exists())
+
     def test_no_key_signs(self):
         fake = FakeGitHub()
 
@@ -223,6 +253,7 @@ class PauseTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         doc_file = pathlib.Path(tmp.name, "doc.json")
+        slept_file = pathlib.Path(tmp.name, "slept")
         doc_file.write_text(doc if isinstance(doc, str) else json.dumps(doc or {}))
         script = "\n".join(
             [
@@ -238,7 +269,8 @@ class PauseTest(unittest.TestCase):
                 _lift(r"^readonly EVAL_MINTER_BUDGET_CLOCK_SKEW_SECONDS=.*$", "EVAL_MINTER_BUDGET_CLOCK_SKEW_SECONDS"),
                 _lift(r"^MINTER_BUDGET_WAITED=.*$", "MINTER_BUDGET_WAITED"),
                 f"MINTER_BUDGET_WAITED={waited}",
-                'sleep() { echo "slept $1"; }',
+                # The pause's sleep runs off stdout, so the stub records to a file.
+                f'sleep() {{ echo "slept $1" >> {slept_file}; }}',
                 _lift(r"^minter_budget_pause\(\) \{.*?^\}", "minter_budget_pause", re.DOTALL | re.MULTILINE),
                 'minter_budget_pause "case-a rep 1"',
                 *(['minter_budget_pause "case-a rep 2"'] if twice else []),
@@ -258,7 +290,8 @@ class PauseTest(unittest.TestCase):
         proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=get_isolated_test_env(overrides=overrides), check=False)
         self.assertEqual(0, proc.returncode, proc.stderr)
         self.assertIn("survived", proc.stdout, "the pause never fails the run")
-        return proc.stdout + proc.stderr
+        slept = slept_file.read_text() if slept_file.exists() else ""
+        return proc.stdout + proc.stderr + slept
 
     @staticmethod
     def _doc(remaining, limit=15000, reset_in=600, age=30):
@@ -310,7 +343,7 @@ class PauseTest(unittest.TestCase):
         self.assertIsNone(self._slept(out))
 
     def test_a_threshold_that_is_not_a_whole_percentage_falls_back(self):
-        for bad in ("12.5", "20%", "abc", "101"):
+        for bad in ("12.5", "20%", "abc", "101", "08", "020"):
             out = self._pause(self._doc(remaining=2999), percent=bad)
             self.assertIn("is not a whole percentage", out)
             self.assertIn("below 20% (3000)", out)
@@ -364,8 +397,13 @@ class PlacementTest(unittest.TestCase):
 
     def test_the_sleep_is_waited_on_by_pid(self):
         reader = _lift(r"^minter_budget_pause\(\) \{.*?^\}", "minter_budget_pause", re.DOTALL | re.MULTILINE)
-        self.assertIn('sleep "${wait}" &', reader)
+        self.assertIn('sleep "${wait}" >/dev/null 2>&1 &', reader)
         self.assertIn('wait "${pid}"', reader)
+        self.assertIn('MINTER_BUDGET_SLEEP_PID="${pid}"', reader)
+
+    def test_the_exit_trap_kills_a_pause_left_sleeping(self):
+        on_exit = _lift(r"^profile_and_dump_on_exit\(\) \{.*?^\}", "profile_and_dump_on_exit", re.DOTALL | re.MULTILINE)
+        self.assertIn('kill "${MINTER_BUDGET_SLEEP_PID}"', on_exit)
 
 
 if __name__ == "__main__":

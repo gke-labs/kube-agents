@@ -192,8 +192,10 @@ readonly EVAL_MINTER_BUDGET_RUN_MAX_WAIT_SECONDS=3600
 readonly EVAL_MINTER_BUDGET_READ_TIMEOUT_SECONDS=30
 readonly EVAL_MINTER_BUDGET_DEFAULT_PERCENT=20
 readonly EVAL_MINTER_BUDGET_CLOCK_SKEW_SECONDS=60
-# Seconds this run has paused so far, against the run's cap.
+# Seconds this run has paused so far, against the run's cap, and the pid of
+# a pause's sleep while one runs (profile_and_dump_on_exit kills it).
 MINTER_BUDGET_WAITED=0
+MINTER_BUDGET_SLEEP_PID=""
 readonly EVAL_FIXTURE_DRIFT_DIR="fixture-drift"
 # Where a second-phase unit whose card fence could not reach the gateway is
 # noted (fence_live_cards), one file per unit, read by run_one_unit, which
@@ -1035,6 +1037,8 @@ profile_and_dump_on_exit() {
   # gone long before it; caller_alive stops it even if this kill is never
   # reached. Unset outside Prow.
   kill "${EVAL_HEARTBEAT_PID:-}" 2>/dev/null || true
+  # A minter budget pause's sleep, when a cancel landed during one.
+  [ -z "${MINTER_BUDGET_SLEEP_PID:-}" ] || kill "${MINTER_BUDGET_SLEEP_PID}" 2>/dev/null || true
 }
 trap profile_and_dump_on_exit EXIT
 # A Prow deadline delivers SIGTERM, which does not run the EXIT trap on its
@@ -5949,7 +5953,8 @@ minter_budget_pause() { # <label>
     return 0
   fi
   percent="${EVAL_MINTER_BUDGET_MIN_PERCENT}"
-  if ! [[ "${percent}" =~ ^[0-9]+$ ]] || [ "${percent}" -gt 100 ]; then
+  # No leading zeros: bash arithmetic would read 08 as a bad octal number.
+  if ! [[ "${percent}" =~ ^([0-9]|[1-9][0-9]|100)$ ]]; then
     echo "WARNING: Minter budget (${label}): EVAL_MINTER_BUDGET_MIN_PERCENT=${percent} is not a whole percentage from 0 to 100; using ${EVAL_MINTER_BUDGET_DEFAULT_PERCENT}" >&2
     percent="${EVAL_MINTER_BUDGET_DEFAULT_PERCENT}"
   fi
@@ -5999,9 +6004,13 @@ except Exception:
   [ "${wait}" -le "${left}" ] || wait="${left}"
   echo "Minter budget (${label}): below ${percent}% (${floor}); pausing ${wait}s for the reset"
   MINTER_BUDGET_WAITED=$(( MINTER_BUDGET_WAITED + wait ))
-  sleep "${wait}" &
+  # Off the job's stdout and stderr, and killed by the EXIT trap: a sleep left
+  # holding the log pipe would keep Prow's entrypoint waiting after a cancel.
+  sleep "${wait}" >/dev/null 2>&1 &
   pid=$!
+  MINTER_BUDGET_SLEEP_PID="${pid}"
   wait "${pid}" || true
+  MINTER_BUDGET_SLEEP_PID=""
 }
 
 run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:true|empty> <seq> <streams>
