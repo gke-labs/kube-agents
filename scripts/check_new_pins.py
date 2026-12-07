@@ -412,7 +412,7 @@ def parse_dockerfile(path: str, text: str) -> dict[str, Pin]:
         if found:
             image, tag, digest = found.groups()
             if image != DOCKER_SCRATCH and image not in stages:
-                pins[image] = Pin(ECOSYSTEM_IMAGE, path, image, tag or digest or "", NOTE_LISTED_ONLY)
+                pins[image] = Pin(ECOSYSTEM_IMAGE, path, image, f"{tag or ''}{digest or ''}", NOTE_LISTED_ONLY)
         if stage:
             stages.add(stage.group(1))
     return pins

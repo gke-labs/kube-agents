@@ -27,6 +27,9 @@ import check_new_pins
 
 NOW = datetime.datetime(2026, 12, 7, tzinfo=datetime.timezone.utc)
 GIT_IDENTITY = ("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false")
+# `make test-python` runs this file, and a person may have the target's own variables exported: none
+# of them is the inner run's.
+MAKE_VARIABLES_OF_THE_OUTER_RUN = ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "BASE", "LATEST")
 
 GOMOD_BASE = """module example.com/a
 
@@ -184,6 +187,15 @@ class NewPinsTest(RangeCase):
                 ("image", "docker.io/library/nats", "2.12.1", check_new_pins.NOTE_LISTED_ONLY),
                 ("image", "alpine", "3.22", check_new_pins.NOTE_LISTED_ONLY),
             ],
+        )
+
+
+    def test_a_dockerfile_image_keeps_its_tag_and_its_digest(self):
+        digest = "@sha256:" + "ab" * 32
+        self.repo.write("y/Dockerfile", f"FROM debian:trixie-slim{digest} AS base\nFROM busybox{digest}\nFROM nginx:1.29\n")
+        self.assertEqual(
+            [(name, version) for _, name, version, _ in self.pins(self.repo.commit("digests"))],
+            [("debian", f"trixie-slim{digest}"), ("busybox", digest), ("nginx", "1.29")],
         )
 
     def test_a_tool_added_to_an_existing_module_is_listed_though_go_marks_it_indirect(self):
@@ -684,7 +696,7 @@ class RepositoryAgreementTest(unittest.TestCase):
 
     def recipe(self, *variables: str) -> str:
         # `make test-python` runs this file: its flags and variables are not this run's.
-        env = {name: value for name, value in os.environ.items() if name not in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL")}
+        env = {name: value for name, value in os.environ.items() if name not in MAKE_VARIABLES_OF_THE_OUTER_RUN}
         done = subprocess.run(
             ["make", "-C", str(check_new_pins.REPO), "--no-print-directory", "-n", "new-pins", *variables],
             capture_output=True, text=True, check=True, env=env,
