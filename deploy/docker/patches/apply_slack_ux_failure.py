@@ -15,9 +15,9 @@ marks its thread before the wake is delivered.
 thread's mark; ``send_final_ledgered`` brackets its ``_send_with_retry`` with
 ``begin(event)`` and ``end(token)``, so the send of that turn's reply runs marked.
 
-Hermes' own Slack adapter is not patched: an operator install does not run it,
-and the kanban notifier's chat.notify stand-in asks ``chat_for`` for a marked
-reply's layout.
+This script does not patch Hermes' own Slack adapter: an operator install does
+not run it, and the kanban notifier's chat.notify stand-in asks ``chat_for``
+for a marked reply's layout.
 
 ``gateway/run_turn.py``: ``_run_agent_queued_followup`` calls
 ``drop(turn_ctx.source, pending_event)`` just before it runs the follow-up: the

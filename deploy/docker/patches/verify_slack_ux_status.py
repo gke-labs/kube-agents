@@ -7,7 +7,7 @@ with ``slack_presenter.py`` and ``slack_status.py`` staged beside this script
 
 Two things are checked:
 
-1. The adapter. The image does not patch Hermes' own Slack adapter. The
+1. The adapter. No patch wires the module into Hermes' own Slack adapter. The
    members the runtime calls on the adapter have the shape it calls them in:
    ``_set_thread_status`` takes its arguments in the order ``_session`` passes
    them, ``_get_client`` takes a ``team_id`` keyword, and

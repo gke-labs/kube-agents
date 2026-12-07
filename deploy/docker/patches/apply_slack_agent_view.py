@@ -17,9 +17,9 @@ What this changes, with the flag on
 The ``agent`` branch describes the app by its ``--name`` instead of upstream's
 fixed "Chat with Hermes in Slack Messages.".
 
-The file gains a five-line flag check, ``_kage_slack_ux_on()``. Hermes' own
-Slack adapter is not patched: an operator install does not run it, and the A2A
-gateway sets the suggested prompts (``a2a/gateway/slack_sessions.go``).
+The file gains a five-line flag check, ``_kage_slack_ux_on()``. This script
+does not patch Hermes' own Slack adapter: an operator install does not run it,
+and the A2A gateway sets the suggested prompts (``a2a/gateway/slack_sessions.go``).
 
 ``agent_session_stopped`` is not subscribed. That subscription is what makes
 Slack offer Stop, and no handler here acts on the event yet, so it would offer a

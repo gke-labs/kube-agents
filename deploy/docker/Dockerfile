@@ -1037,8 +1037,8 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 #
 # Slack agent view, behind KAGE_SLACK_UX (on unless set off; off leaves the file
 # behaving as upstream). With it on, --agent-view describes the app by its
-# --name. Hermes' own Slack adapter is not patched; the A2A gateway sets the
-# suggested prompts. The default
+# --name. This step does not patch Hermes' own Slack adapter; the A2A gateway
+# sets the suggested prompts. The default
 # stays assistant view: agent view is one-way in Slack. Runs after the
 # reactions-scope patch below because both edit slack_cli.py; the verifier
 # drives the real manifest command with the flag off and on.
@@ -1085,8 +1085,8 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # the user and x left on work that failed; nothing is left on work that
 # succeeded. A removal the credential proxy refuses leaves the reaction on and
 # is logged. gateway/slack_ux_reactions.py holds the rules and the kanban
-# notifier calls it; Hermes' own Slack adapter is not patched, since an operator
-# install does not run it. slack_presenter.py is staged here only so the
+# notifier calls it; no patch wires it into Hermes' own Slack adapter, since an
+# operator install does not run it. slack_presenter.py is staged here only so the
 # verifier can import it; the image ships it under /opt/defaults/scripts. Also
 # rides this COPY and RUN. See deploy/docker/patches/slack_ux_reactions.py.
 #
@@ -1095,8 +1095,8 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # which it refuses on every call; title a channel thread's session after its
 # first ask; and show a thread's delegated cards as one plan message with a row
 # per card, edited in place. kanban_progress_lines calls
-# gateway/slack_ux_status.py for a Slack card; Hermes' own Slack adapter is not
-# patched. slack_status.py is staged for the verifier as
+# gateway/slack_ux_status.py for a Slack card; no patch wires it into Hermes'
+# own Slack adapter. slack_status.py is staged for the verifier as
 # slack_presenter.py is. Also rides this COPY and RUN. See
 # deploy/docker/patches/slack_ux_status.py.
 #
@@ -1104,8 +1104,8 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # clicker's own reply in the thread, the clicked message rewritten to name who
 # chose what; it passes the
 # same authorization as a typed message. gateway/slack_ux_clicks.py holds those
-# rules; Hermes' own Slack adapter is not patched, so nothing registers its
-# listeners. Also rides this COPY and RUN. See deploy/docker/patches/slack_ux_clicks.py.
+# rules; no patch wires it into Hermes' own Slack adapter, so nothing registers
+# its listeners. Also rides this COPY and RUN. See deploy/docker/patches/slack_ux_clicks.py.
 #
 # Slack: with KAGE_SLACK_UX on, a PR a card opened (or a GitLab merge request,
 # on gitlab.com or on the host of a GitLab entry in managed_repos) and a question

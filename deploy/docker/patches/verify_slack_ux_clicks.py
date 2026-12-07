@@ -18,8 +18,8 @@ Two things are checked:
    ``_bot_user_id`` and ``_team_bot_user_ids`` in ``__init__``, plus ``_client_for`` for ``slack_ux_incident``;
    the adapter file still defines ``_slack_mention_detection_text(event)`` at module level and still reads the
    ``_hermes_force_process`` marker the click's message carries.
-   ``_register_bolt_handlers`` still wires listeners onto ``self._app``. The
-   image does not patch Hermes' own Slack adapter, so nothing in it calls
+   ``_register_bolt_handlers`` still wires listeners onto ``self._app``. No
+   patch wires the module into Hermes' own Slack adapter, so nothing in the image calls
    :func:`slack_ux_clicks.register`.
 2. The runtime module, loaded by path from ``gateway/`` and driven with a stub
    adapter: flag off it registers nothing; flag on, an authorized choice click

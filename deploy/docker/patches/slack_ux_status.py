@@ -5,7 +5,7 @@ Installed into the image at ``/opt/hermes/gateway/slack_ux_status.py``.
 :func:`deliver_row` and :func:`settle_row` for a Slack card, and
 ``gateway/slack_ux_reactions.py`` calls :func:`expect_cards` for the cards a
 turn opened. With the flag off none of those callers
-reaches anything here. The image does not patch Hermes' own Slack adapter,
+reaches anything here. No patch wires this module into Hermes' own Slack adapter,
 which an operator install does not run, so nothing in the image calls
 :func:`set_thread_status`, and :func:`note_ask` is reached only from
 ``gateway/slack_ux_clicks.py``. What the blocks look like is

@@ -7,7 +7,7 @@ is not populated yet at that point in the build).
 
 Three things are checked:
 
-1. The adapter. The image does not patch Hermes' own Slack adapter. The
+1. The adapter. No patch wires the module into Hermes' own Slack adapter. The
    members the runtime calls on the adapter are still there in the shape it
    calls them: ``_reacting_target(event)`` returning a 3-tuple,
    ``_react(channel, ts, emoji, team_id, *, remove)``, and
