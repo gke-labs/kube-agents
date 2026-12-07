@@ -686,6 +686,51 @@ func TestAVeryShortTicketLifetimeDoesNotReplaceTheSocketInALoop(t *testing.T) {
 	}
 }
 
+func TestAFailedBotSignInAtTheBrokerIsRetriedOnTheScheduleThenOnceAMinute(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{
+		{`{"error":"Teams bot token request failed","teams":{"status":401}}`, true},
+		{`{"error":"Teams bot token request failed"}`, true},
+		{`{"error":"Teams socket connect failed","teams":{"status":500}}`, false},
+		{`{"error":"Teams socket connect answer is malformed"}`, false},
+		{`{"error":{"message":"Teams bot token request failed"}}`, false},
+		{`Teams bot token request failed`, false},
+		{``, false},
+	} {
+		if got := tokenRequestFailed([]byte(tc.body)); got != tc.want {
+			t.Fatalf("tokenRequestFailed(%q) = %v, want %v", tc.body, got, tc.want)
+		}
+	}
+	r := newSocketRig(t)
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	r.srv.now = func() time.Time { return now }
+	failUntil := len(quickThenSlow)
+	r.br.ticket = func(_ ticketAsk, n int) (int, http.Header, string) {
+		if n <= failUntil {
+			// The broker's answer when the identity provider refuses the
+			// bot's sign-in.
+			return http.StatusBadGateway, nil, `{"error":"Teams bot token request failed","teams":{"status":401}}`
+		}
+		return 0, nil, ""
+	}
+	r.start()
+	r.socket()
+	if p := r.pausesSoFar(); !slices.Equal(p, quickThenSlow) {
+		t.Fatalf("waits = %v, want %v", p, quickThenSlow)
+	}
+	if got := r.metric(`socket_connects_total{geo="amer",outcome="ticket_failed"}`); got != float64(failUntil) {
+		t.Fatalf("connects ticket_failed = %v, want %d", got, failUntil)
+	}
+	if got := strings.Count(r.logs.String(), "the broker could not sign the bot in at Microsoft"); got != 1 {
+		t.Fatalf("the failed sign-in was logged %d times inside one interval, want 1\n%s", got, r.logs.String())
+	}
+	if r.dials.Load() != dialsPerSocket {
+		t.Fatalf("the SignalR service was dialled %d times; a failed sign-in opens nothing", r.dials.Load())
+	}
+}
+
 func TestARefusedConnectCallIsRetriedOnceAMinuteAndPickedUpWithoutARestart(t *testing.T) {
 	r := newSocketRig(t)
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)

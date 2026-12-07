@@ -69,7 +69,8 @@ const (
 	// for a ticket no more often than retries at retryCeiling do.
 	minReplaceInterval = 15 * time.Second
 	// refusedRetry is the wait after Microsoft's 403 on the connect call,
-	// and after any other refusal once its quick tries are spent.
+	// and after any other refusal, or a bot sign-in the broker reports
+	// failed, once its quick tries are spent.
 	// Microsoft's page says to stop on a 401 or a 403; this receiver retries
 	// once a minute so the admin's switch at Microsoft is picked up without
 	// a restart.
@@ -123,10 +124,16 @@ const (
 	readyKeyConnection  = "connectionId"
 	closingKeyCode      = "code"
 	closingCodeMaxChars = 64
-	// The refusal-log keys, per geo, of a connect call Microsoft refused and
-	// of a ticket request the broker itself did not admit.
+	// The refusal-log keys, per geo, of a connect call Microsoft refused, of
+	// a ticket request the broker itself did not admit, and of a bot sign-in
+	// the broker reports failed.
 	refusedLogKeyPrefix     = "socket_refused_"
 	notAdmittedLogKeyPrefix = "socket_not_admitted_"
+	tokenFailedLogKeyPrefix = "socket_token_failed_"
+	// brokerTokenFailedError is the "error" text of the broker's 502 when the
+	// bot's sign-in at Microsoft's identity provider failed
+	// (TEAMS_SOCKET_ERROR_TOKEN_FAILED), as when the app password is wrong.
+	brokerTokenFailedError = "Teams bot token request failed"
 	// ticketLogWord is all a ticket ever logs as.
 	ticketLogWord = "[ticket]"
 	// jsonNull is the JSON null literal.
@@ -360,7 +367,8 @@ func (t *ticket) take() (string, string, error) {
 // counted under, the broker's status, the refusal's message (Microsoft's
 // where the broker passed one on, the broker's own where notAdmitted), and
 // the wait a rate limit asked for. notAdmitted marks a 401 or 403 the broker
-// answered itself, before any call to Microsoft.
+// answered itself, before any call to Microsoft; tokenFailed marks the
+// broker's 502 for a bot sign-in that failed.
 type ticketError struct {
 	outcome     string
 	status      int
@@ -368,6 +376,7 @@ type ticketError struct {
 	retryAfter  time.Duration
 	cause       error
 	notAdmitted bool
+	tokenFailed bool
 }
 
 func (e *ticketError) Error() string {
@@ -471,6 +480,8 @@ func (s *Server) fetchTicket(ctx context.Context, geo, replaces string) (*ticket
 			wait = min(time.Duration(secs)*time.Second, rateLimitMaxWait)
 		}
 		return nil, &ticketError{outcome: connectRateLimited, status: resp.StatusCode, retryAfter: wait}
+	case http.StatusBadGateway:
+		return nil, &ticketError{outcome: connectTicketFailed, status: resp.StatusCode, tokenFailed: tokenRequestFailed(answer)}
 	default:
 		return nil, &ticketError{outcome: connectTicketFailed, status: resp.StatusCode}
 	}
@@ -500,12 +511,26 @@ func readRefusal(body []byte) (message string, fromMicrosoft bool) {
 	return printable(text, refusalMessageMaxChars), false
 }
 
+// tokenRequestFailed reports whether the body of the broker's 502 says the
+// bot's sign-in failed: its "error" is brokerTokenFailedError.
+func tokenRequestFailed(body []byte) bool {
+	var answer struct {
+		Error any `json:"error"`
+	}
+	if err := json.Unmarshal(body, &answer); err != nil {
+		return false
+	}
+	text, _ := answer.Error.(string)
+	return text == brokerTokenFailedError
+}
+
 // refusedHold is the wait after a refused ticket request, and whether it
 // used one of the geo's quick tries. Microsoft's 403 says socket mode is not
 // on for the bot, which only the admin changes: once a minute. Any other
-// refusal (Microsoft's 401, or the broker's own 401 or 403) may pass by
-// itself, as at pod start: the schedule for refusedQuickTries tries, of which
-// quickUsed are spent, then once a minute.
+// refusal (Microsoft's 401, the broker's own 401 or 403, or a bot sign-in
+// the broker reports failed) may pass by itself, as at pod start: the
+// schedule for refusedQuickTries tries, of which quickUsed are spent, then
+// once a minute.
 func (m *socketMode) refusedHold(te *ticketError, quickUsed int) (time.Duration, bool) {
 	notEnabled := !te.notAdmitted && te.status == http.StatusForbidden
 	if notEnabled || quickUsed >= refusedQuickTries {
@@ -953,6 +978,12 @@ func (s *Server) connectGeo(ctx context.Context, geo, replaces string, quickUsed
 			hold, quick := m.refusedHold(te, quickUsed)
 			if held, ok := s.refusalLogDue(notAdmittedLogKeyPrefix + geo); ok {
 				s.log.Warn("teams inbound: the broker did not admit this receiver's ticket request; trying again", "geo", geo, "status", te.status, "detail", te.message, "next", hold, "held_back", held)
+			}
+			return nil, connectTicketFailed, hold, quick
+		case te.tokenFailed:
+			hold, quick := m.refusedHold(te, quickUsed)
+			if held, ok := s.refusalLogDue(tokenFailedLogKeyPrefix + geo); ok {
+				s.log.Warn("teams inbound: the broker could not sign the bot in at Microsoft; trying again", "geo", geo, "status", te.status, "next", hold, "held_back", held)
 			}
 			return nil, connectTicketFailed, hold, quick
 		case te.outcome == connectRefused:
