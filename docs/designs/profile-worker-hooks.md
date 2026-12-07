@@ -5,8 +5,8 @@ profile worker gets in place of the platform agent's five Hermes plugins and its
 server. The decider answers each row of [Decisions](#decisions) with yes or no. Memory recall is
 not in this design; it belongs to the memory work (#2903).
 
-Related designs: [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) (the persona format and
-the per-task configuration directory), [`spec-subagent-profiles.md`](spec-subagent-profiles.md)
+Related designs: [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) (the persona
+format), [`spec-subagent-profiles.md`](spec-subagent-profiles.md)
 (the MCP relay rule and the activity artifact),
 [`platform-as-profile-inventory.md`](platform-as-profile-inventory.md) (blocker 11). Other work
 owns a part that this design only names: the task keys of the log line of a tool call and where
@@ -61,19 +61,21 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   that the persona names: the adapter's own proxy to the broker. No other MCP server starts. The
   adapter's delegate tool is a stdio server of a session pod only: the operator sets
   `A2A_DELEGATE_TOOL=off` on each profile worker.
-- The worker's configuration. Each task gets a new configuration directory. The worker writes
-  `settings.json` there as an empty object, read-only, and starts the harness with
-  `--model`, `--persona-dir` and `--persona-required`. The core-agent harness reads no
-  configuration directory, and no code of the worker writes a `hooks` key into `settings.json`.
+- The worker's configuration. The worker makes no configuration directory for a task, and it
+  writes no `settings.json`. It starts the harness with `--model`, `--persona-dir` and
+  `--persona-required`. The core-agent harness reads no configuration directory and gives
+  core-agent an empty configuration, so no file of the worker can give it a `hooks` key.
   (The hermes-bridge adds a `hooks.outbound` entry to the Hermes configuration of the
   platform agent; that path does not reach a profile worker.)
 - The worker's process. The harness and each child of it run as the adapter's user, with no
   sandbox between them. They can read the task credential file and the broker token.
-- Refusals. No platform code runs before a tool call. The harness refuses a tool that the
-  persona does not grant (the tool policy in the envelope of each turn), and the broker refuses a
-  brokered call. After a kubectl write that the broker's policy refused (`kubernetes.read-only` or
-  `caller.kubectl-flag`), the adapter stops the harness. A refused version-control write does
-  not stop it. A worker has no approval prompt: the harness runs headless.
+- Refusals. Before each tool call the core-agent harness runs its tool policy plugin
+  (`kube-agents-tool-policy`), which checks the call against the tools of the turn. The harness
+  refuses a tool that the persona does not grant (the tool policy in the envelope of each turn),
+  and the broker refuses a brokered call. After a kubectl write that the broker's policy refused
+  (`kubernetes.read-only` or `caller.kubectl-flag`), the adapter stops the harness. A refused
+  version-control write does not stop it. A worker has no approval prompt: the harness runs
+  headless.
 - The event stream. The adapter reads the harness's stream through a driver. For each tool call
   it publishes one `activity` entry on the bus (the tool's name and input, and the call's id
   where the driver reads one). The publish is best-effort. The event for a tool result of the
@@ -132,7 +134,7 @@ for an answer.
 
 | Id  | Decision                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Where                                                                                                   |
 | --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| 1   | No hook mechanism for profile workers. `settings.json` stays empty and the worker's own, and the persona format gets no `hooks` key. This follows the dispatch spec's rule that no persona depends on one harness's feature. Decided: yes.                                                                                                                                                                                                                                               | `a2a/lib/persona/README.md` says so; the tests stay                                                     |
+| 1   | No hook mechanism for profile workers. The worker gives the harness no settings file and no hook configuration, and the persona format gets no `hooks` key. This follows the dispatch spec's rule that no persona depends on one harness's feature. Decided: yes.                                                                                                                                                                                                                        | `a2a/lib/persona/README.md` says so; the tests stay                                                     |
 | 2   | The per-tool record. The worker adapter writes one structured log line when a tool call starts and one when its result is in: the task id, a call id, the tool's name, the status and the duration. It follows the approver's decision on the telemetry design (one line for a tool call, #7250) and the decision on row 3. See [The per-tool record](#the-per-tool-record).                                                                                                             | `a2a/worker-adapter` (the drivers and the adapter)                                                      |
 | 3   | The per-tool record holds no input and no result. It holds the skill's name as a field of its own when the tool is the harness's skill tool. Decided: yes. See [The per-tool record](#the-per-tool-record) for what the readers get.                                                                                                                                                                                                                                                     | the same                                                                                                |
 | 4   | The approval lines and the message line of `tool_call_audit` have no counterpart on a worker. A worker has no approval prompt. The message line records an inbound chat message at the Hermes gateway; a worker receives a task, not a chat message. A record of the chat message is a front-door row (#6538).                                                                                                                                                                           | none                                                                                                    |
@@ -307,8 +309,10 @@ Checked in the code on `main` at `be60d590d`: the list of enabled plugins; the h
 `audit.jsonl` line and the two readers that use the arguments and the result; the count of
 `platform_control` tools and what each group calls; the two sources of the `fleet_scope` read;
 the fields of the AgentPlugin CRD and the parts of the two shipped AgentPlugins; the strict
-decode of the manifest and the refusal of `hooks` in a skill; the empty `settings.json`; that
-the harness runs as the adapter's user; the headless start and the stop after a refused kubectl
+decode of the manifest and the refusal of `hooks` in a skill; that the worker writes no
+`settings.json` and makes no configuration directory for a task (both were removed after that
+commit; read at `2db99d205`); that the harness runs as the adapter's user; the headless start
+and the stop after a refused kubectl
 write; the `harness` hints map, and for the core-agent harness its start flags, that it reads
 no configuration directory and the tool policy of a turn (the harness came to `main` after that
 commit; read at `9a9a60931`); the one stdio MCP server that a
