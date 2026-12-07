@@ -118,3 +118,6 @@ It holds the pull request to what the tree and the body show:
   it;
 - a new `go.mod` whose `go` or `toolchain` line differs from the other modules;
 - a new pin older than the version another manifest of the tree pins for the same dependency.
+
+Each of these is a MEDIUM finding, 🟠 Medium in the automated review, so a first review does not go
+green on it: the next pull request pays for a stale pin.

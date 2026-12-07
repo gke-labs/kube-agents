@@ -182,7 +182,8 @@ registry, so do not state a latest version from memory; raise only what the tree
 description show: a new pin with no record under **Testing**, a record that names another version
 than the diff pins, a `behind` line or a pin below the latest with no reason beside it, a new
 `go.mod` whose `go` or `toolchain` line differs from the other modules, a new pin older than the
-version another manifest of the tree pins for the same dependency.
+version another manifest of the tree pins for the same dependency. Each is MEDIUM (🟠 Medium in the
+bot's words): the next pull request pays for a stale pin.
 
 **Angle E — reuse.** The angles above hunt for bugs; this one and the next two hunt for cleanup in
 the changed code. Flag new code that re-implements something the codebase already has — grep
