@@ -948,6 +948,24 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "hopImages": {
+          "type": "array",
+          "description": "NATS server versions a bus upgrade steps through, passed to the operator as A2A_NATS_HOP_IMAGES.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["version", "name", "repository", "tag"],
+            "properties": {
+              "version": {
+                "type": "string",
+                "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+              },
+              "name": { "type": "string", "pattern": "^[^,=]+$" },
+              "repository": { "type": "string", "pattern": "^[^,=]+$" },
+              "tag": { "type": "string", "pattern": "^[^,=]+$" }
+            }
+          }
+        },
         "images": {
           "type": "object",
           "additionalProperties": false,

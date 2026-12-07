@@ -122,8 +122,11 @@ after the upgrade.
 
 The `appVersion` in a checkout's `Chart.yaml` is a placeholder that never
 corresponds to a published image tag, so checkout installs must override
-**both** image tags with tags that exist (`latest` or a commit SHA — published
-on every push to `main`):
+**both** image tags with tags that exist. A `main` checkout's chart can be
+ahead of the newest release, so for a commit of `main` build its images, and
+set `global.imageRegistry` to the registry that holds them and both tags to the
+tag you pushed. GHCR carries releases: a release version, or `latest` for the
+newest release, as here:
 
 ```bash
 helm install kube-agents ./charts/kube-agents \
@@ -276,6 +279,15 @@ operator render the bus without its exporter sidecar, and the chart then
 renders no PodMonitoring or scrape alert for it. An `extraEnv` entry is the way to
 run the bus without the exporter: a null in `a2aBus.images.prometheusExporter` does
 not omit it, because the chart fills the field from its own pins.
+
+`a2aBus.hopImages` lists the NATS server versions a bus upgrade steps through
+on its way to `a2aBus.images.nats`, each with `version`, `name` (its
+`images.json` entry), `repository` and `tag`. The chart passes them to the
+operator as `A2A_NATS_HOP_IMAGES`, comma-separated `version=image` pairs, each
+image rendered like the four above but under the mirror as
+`<prefix>/<name>:<tag>`, the copy `make mirror-images` writes. An unset or empty
+list takes the chart's pins (`kube-agents.a2aBusHopImageDefaults`), which
+`make images-check` holds to `images.json`. Nothing reads the variable yet.
 
 ### LiteLLM gateway
 

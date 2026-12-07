@@ -493,6 +493,22 @@ func TestAWakesTargetsLeavePlatformOut(t *testing.T) {
 	}
 }
 
+// A scriptsOnly profile (#5622) is on no session's or wake's list: its
+// delegation, a model turn, would be refused.
+func TestAScriptsOnlyProfileIsOnNoSessionList(t *testing.T) {
+	d := newProfileDirectory()
+	d.put("cluster", &lib.AgentCard{Name: "cluster"})
+	d.put("helpers", &lib.AgentCard{Name: "helpers", ScriptsOnly: true})
+	r := TaskRequester{Backend: "discord", Subject: "u1"}
+	g := targetsGateway()
+	if got := targetNames(g.delegateTargetsFor(taskRoleWake, r, nil, false, d)); !slices.Equal(got, []string{"cluster"}) {
+		t.Errorf("a wake's targets = %v, want cluster alone", got)
+	}
+	if got := targetNames(g.delegateTargetsFor("", r, nil, false, d)); !slices.Equal(got, []string{targetPlatform, "cluster"}) {
+		t.Errorf("a human turn's targets = %v, want platform and cluster", got)
+	}
+}
+
 // TestAWakeAtTheCapGetsAFullListOfProfiles: platform is left out before the
 // cap, so a wake with more profiles than the cap sees the cap's worth of
 // them, not one fewer because platform took a slot.
