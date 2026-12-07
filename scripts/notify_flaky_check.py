@@ -578,7 +578,7 @@ def keys(failed_jobs):
     attempt as the others: a leg that died downloading is not the same flake as
     the leg that failed a test. One exception: a job with no matrix suffix that
     names no test drops out when a matrix leg of the same name failed. That is
-    a join over its legs, such as `Run Python Unit Tests` over its `(shard k/3)`
+    a join over its legs, such as `Run Python Unit Tests` over its `(shard k/n)`
     shards, failing because a shard did; its log names no test, and filing it
     would open an issue per failed join step on every shard failure. A failure
     of the join's own, such as a coverage download, beside a failed shard drops

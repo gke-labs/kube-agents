@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
@@ -74,15 +75,15 @@ func TestParsePersonaIntegrity(t *testing.T) {
 // A persona whose files don't match its build-time manifest stops the worker
 // before it takes a task, and the error names the file, whichever harness
 // the profile runs: the check comes before anything harness-specific, so it
-// holds on the Antigravity driver as on Claude Code (a cross-driver
-// conformance case for the harness flip). Each case runs its own driver as
+// holds on the Antigravity driver as on core-agent (a cross-driver
+// conformance case). Each case runs its own driver as
 // well as its own persona harness.
 func TestAPersonaThatDiffersFromItsManifestStopsTheWorker(t *testing.T) {
 	for _, tc := range []struct {
 		harness persona.Harness
 		driver  Driver
 	}{
-		{persona.ClaudeCode, claudeDriver{}},
+		{persona.CoreAgent, NewCoreAgentDriver(coreagentwire.Policy{}, nil)},
 		{persona.Antigravity, agyDriver{}},
 	} {
 		harness := tc.harness
@@ -100,7 +101,7 @@ func TestAPersonaThatDiffersFromItsManifestStopsTheWorker(t *testing.T) {
 			cfg := profileWorkerConfig(t, url, stub(t, "exit 0"))
 			cfg.Driver = tc.driver
 			err = RunProfileWorker(context.Background(), cfg, ProfileWorkerConfig{
-				Tier: pwTier, PersonaDir: dir, Harness: harness, ConfigRoot: t.TempDir(),
+				Tier: pwTier, PersonaDir: dir, Harness: harness,
 			})
 			if err == nil || !strings.Contains(err.Error(), "skills/triage/SKILL.md") || !strings.Contains(err.Error(), persona.IntegrityManifestFile) {
 				t.Errorf("a %s worker whose persona differs from its manifest = %v, want refused at start naming the file", harness, err)
@@ -114,7 +115,7 @@ func TestRequiredIntegrityRefusesAPersonaWithoutAManifest(t *testing.T) {
 	url := startServer(t)
 	cfg := profileWorkerConfig(t, url, stub(t, "exit 0"))
 	err := RunProfileWorker(context.Background(), cfg, ProfileWorkerConfig{
-		Tier: pwTier, PersonaDir: examplePersona, RequirePersonaIntegrity: true, Harness: persona.ClaudeCode, ConfigRoot: t.TempDir(),
+		Tier: pwTier, PersonaDir: examplePersona, RequirePersonaIntegrity: true, Harness: persona.CoreAgent,
 	})
 	if err == nil || !strings.Contains(err.Error(), persona.IntegrityManifestFile) {
 		t.Errorf("a required-integrity worker with no manifest = %v, want refused at start", err)
@@ -122,19 +123,25 @@ func TestRequiredIntegrityRefusesAPersonaWithoutAManifest(t *testing.T) {
 }
 
 // Which way the persona loaded is in the pod's log: verified at info with
-// the file count, unverified as a warning.
+// the file count, unverified as a warning. The fleet-audit persona ships its
+// manifest; a copy without it loads unverified.
 func TestPersonaIntegrityIsLogged(t *testing.T) {
+	unverified := t.TempDir()
+	copyTree(t, fleetAuditPersona, unverified)
+	if err := os.Remove(filepath.Join(unverified, persona.IntegrityManifestFile)); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		dir   string
 		level string
 		want  string
 	}{
-		{dir: personaWithManifest(t), level: "level=INFO", want: "match their build-time manifest"},
-		{dir: examplePersona, level: "level=WARN", want: "persona integrity unverified"},
+		{dir: fleetAuditPersona, level: "level=INFO", want: "match their build-time manifest"},
+		{dir: unverified, level: "level=WARN", want: "persona integrity unverified"},
 	} {
 		var buf bytes.Buffer
 		log := slog.New(slog.NewTextHandler(&buf, nil))
-		if _, _, err := renderPersona(ProfileWorkerConfig{PersonaDir: tc.dir, Harness: persona.ClaudeCode}, persona.Delegate{}, log); err != nil {
+		if _, _, err := renderPersona(ProfileWorkerConfig{PersonaDir: tc.dir, Harness: persona.CoreAgent}, log); err != nil {
 			t.Fatal(err)
 		}
 		if !strings.Contains(buf.String(), tc.want) || !strings.Contains(buf.String(), tc.level) {
