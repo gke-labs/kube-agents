@@ -3066,6 +3066,10 @@ RUN set -eu; \
 # with nothing but a log line. Each check runs in a scratch HERMES_HOME holding a
 # copy of the template's config.yaml, so Hermes writes nothing into the template.
 #
+# The RUN also fails the build if npm, npx or corepack is back on PATH or an npm
+# tree is back anywhere: agent-base removes them after building mcp-remote, and
+# a later install could bring them back.
+#
 # The same --build-check also reads the terminal tool's default call timeout out
 # of this Hermes (TERMINAL_TIMEOUT in tools/terminal_tool.py) and fails the build
 # when /opt/defaults/scripts/cluster_preflight.sh's mirror of it disagrees: the
