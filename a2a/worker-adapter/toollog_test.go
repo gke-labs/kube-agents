@@ -412,6 +412,27 @@ func TestALongCallIDAndToolNameAreCut(t *testing.T) {
 	}
 }
 
+// The cut of the tool's name holds on the result path too. A core-agent
+// result whose call is not on record takes the name from the result event,
+// so a long name there is cut and marked like the name of a start line: a
+// result whose id was never started, and a result with no id.
+func TestALongToolNameOnACoreAgentResultWithNoStartOnRecordIsCut(t *testing.T) {
+	h := newCoreAgentToolLogHarness(t)
+	long := strings.Repeat("x", 3*toolLineFieldMax)
+	h.feed(coreAgentAnswer("call-unknown", long, `{}`, false))
+	h.feed(coreAgentAnswer("", long, `{}`, false))
+	lines := h.lines()
+	if len(lines) != 2 {
+		t.Fatalf("%d lines, want 2", len(lines))
+	}
+	want := strings.Repeat("x", toolLineFieldMax) + "…"
+	for i, line := range lines {
+		if got, _ := line["tool"].(string); got != want {
+			t.Errorf("line %d: tool is %q (%d bytes), want the first %d bytes and the mark", i, got, len(got), toolLineFieldMax)
+		}
+	}
+}
+
 // A duration needs the read time of both events: with one missing the end
 // line has none, never a duration from a zero time.
 func TestAnEventWithNoReadTimeGivesNoDuration(t *testing.T) {

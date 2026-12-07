@@ -6,37 +6,71 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/bustest"
 )
 
-const testRoutes = "nats://127.0.0.1:16251,nats://127.0.0.1:16252,nats://127.0.0.1:16253"
+// The tests name a cluster server's route port by slot, 16251 to 16253, and
+// each test gets free ports of its own for the three slots: two runs of this
+// package at once (or any other servers on the host) used to meet on the
+// fixed ports and refuse to start, or route to each other.
+const firstSlot, slots = 16251, 3
 
-func startServer(t *testing.T, name, dir string, clusterPort int) *server.Server {
+var (
+	busPortsMu sync.Mutex
+	busPorts   = map[testing.TB][]int{}
+)
+
+// clusterOf returns this test's cluster name, its route port for slot and
+// the routes to all three slots. The name is the test's own (from its first
+// port), so a route that reaches another run's server, which took a port in
+// the moment between FreePorts and the bind, is refused for its cluster name
+// instead of merging the two clusters.
+func clusterOf(t *testing.T, slot int) (string, int, []string) {
 	t.Helper()
-	o := &server.Options{ServerName: name, Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: dir, NoSigs: true, NoLog: true}
-	if clusterPort != 0 {
-		o.Cluster = server.ClusterOpts{Name: "bus", Host: "127.0.0.1", Port: clusterPort}
-		o.Routes = server.RoutesFromStr(testRoutes)
+	if slot < firstSlot || slot >= firstSlot+slots {
+		t.Fatalf("cluster slot %d, want %d to %d", slot, firstSlot, firstSlot+slots-1)
 	}
-	s, err := server.NewServer(o)
-	if err != nil {
-		t.Fatal(err)
+	busPortsMu.Lock()
+	ports, ok := busPorts[t]
+	if !ok {
+		ports = bustest.FreePorts(t, slots)
+		busPorts[t] = ports
+		t.Cleanup(func() {
+			busPortsMu.Lock()
+			delete(busPorts, t)
+			busPortsMu.Unlock()
+		})
 	}
-	go s.Start()
-	if !s.ReadyForConnections(10 * time.Second) {
-		t.Fatalf("%s not ready", name)
+	busPortsMu.Unlock()
+	routes := make([]string, 0, slots)
+	for _, p := range ports {
+		routes = append(routes, "nats://127.0.0.1:"+strconv.Itoa(p))
 	}
-	return s
+	return "bus-" + strconv.Itoa(ports[0]), ports[slot-firstSlot], routes
 }
 
-func shutdown(ss ...*server.Server) {
+// startServer starts one bus server through bustest: embedded, or the binary
+// A2A_BUS_NATS_SERVER_BIN names (#8350). A non-zero clusterPort is a slot
+// (16251 to 16253) in the test's three-server cluster.
+func startServer(t *testing.T, name, dir string, clusterPort int) bustest.Server {
+	t.Helper()
+	o := bustest.Options{Name: name, StoreDir: dir}
+	if clusterPort != 0 {
+		o.ClusterName, o.ClusterPort, o.Routes = clusterOf(t, clusterPort)
+	}
+	return bustest.Start(t, o)
+}
+
+func shutdown(ss ...bustest.Server) {
 	for _, s := range ss {
 		s.Shutdown()
-		s.WaitForShutdown()
 	}
 }
 

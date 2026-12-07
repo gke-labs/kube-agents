@@ -1472,6 +1472,32 @@ class AlertPolicyIdTest(unittest.TestCase):
                          (f"gcloud monitoring policies describe projects/p/alertPolicies/{self.REPLAYED[0]}; "
                           f"policy {self.REPLAYED[0]} condition {self.REPLAYED[1]}", []))
 
+    def test_an_answer_linking_the_policy_in_the_console_is_saved_with_this_runs(self):
+        recorded = normalizer.normalize_request(request(alert_policy_list(*self.RECORDED)), NOW).mapping
+        replayed = normalizer.normalize_request(request(alert_policy_list(*self.REPLAYED)), NOW).mapping
+        url = "https://console.cloud.google.com/monitoring/alerting/policies/{}?project=p"
+        stored = recorded.apply_to_answer(f"[Cloud Monitoring]({url.format(self.RECORDED[0])})")
+        self.assertEqual(stored, f"[Cloud Monitoring]({url.format('⟦ALERTPOLICY_1⟧')})")
+        self.assertFalse(recorded.identifier_left_literal(stored))
+        self.assertEqual(replayed.restore(stored), (f"[Cloud Monitoring]({url.format(self.REPLAYED[0])})", []))
+
+    def test_the_console_url_and_the_resource_name_share_a_placeholder(self):
+        self.assertEqual(norm("alertPolicies/5333960352572112863 "
+                              "console.cloud.google.com/monitoring/alerting/policies/5333960352572112863?project=p"),
+                         "alertPolicies/⟦ALERTPOLICY_1⟧ "
+                         "console.cloud.google.com/monitoring/alerting/policies/⟦ALERTPOLICY_1⟧?project=p")
+
+    def test_console_urls_differing_only_in_the_policy_id_key_alike(self):
+        url = "see https://console.cloud.google.com/monitoring/alerting/policies/{}?project=p"
+        self.assertEqual(fp(request(url.format(self.RECORDED[0]))), fp(request(url.format(self.REPLAYED[0]))))
+
+    def test_other_policies_urls_stay_literal(self):
+        for text in ("https://console.cloud.google.com/iam-admin/orgpolicies/policies/5333960352572112863",
+                     "https://console.cloud.google.com/net-security/securitypolicies/policies/5333960352572112863",
+                     "organizations/123/policies/5333960352572112863",
+                     "https://console.cloud.google.com/monitoring/alerting/policies/123?project=p"):
+            self.assertEqual(norm(text), text)
+
     def test_an_answer_repeating_the_build_id_is_not_saved(self):
         recorded = normalizer.normalize_request(request(alert_policy_list(*self.RECORDED)), NOW).mapping
         self.assertTrue(recorded.answer_repeats_bare_number(f"label build-id={self.RECORDED[2]}"))
