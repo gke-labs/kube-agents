@@ -95,6 +95,8 @@ CONTINUATION = "\\"
 # `<<-WORD` or `<<"WORD"` as one shell word. The lines up to a line `WORD` are
 # the body of the instruction and not instructions of their own.
 HEREDOC_KEYWORDS = (RUN, COPY, ADD)
+# A backslash with the character that it quotes, in a heredoc word with no quotes.
+HEREDOC_ESCAPE_RE = re.compile(r"\\(.)")
 HEREDOC_RE = re.compile(r"(?<!\S)\d*<<(?P<dash>-?)(?P<quote>['\"]?)(?P<word>[^\s'\"<]+)(?P=quote)(?!\S)")
 # `${NAME}` or `$NAME`. A form with a default (`${NAME:-x}`) does not resolve.
 VARIABLE_RE = re.compile(r"\$\{(\w+)\}|\$(\w+)")
@@ -281,7 +283,9 @@ def read_instructions(text):
         keyword = joined.split(None, 1)[0].upper()
         # `finditer` reads the instruction line only: `joined` gets a new value for each body line.
         for marker in HEREDOC_RE.finditer(joined) if keyword in HEREDOC_KEYWORDS else ():
-            open_heredoc = marker["word"]
+            # A backslash in a word with no quotes only quotes the next character:
+            # `<<\EOF` ends at `EOF`, and `<<\\EOF` ends at `\EOF`.
+            open_heredoc = marker["word"] if marker["quote"] else HEREDOC_ESCAPE_RE.sub(r"\1", marker["word"])
             while open_heredoc and index < len(lines):
                 line = lines[index]
                 index += 1
@@ -290,6 +294,9 @@ def read_instructions(text):
                 else:
                     starts.append((len(joined) + 1, index))
                     joined += "\n" + line
+            if open_heredoc:
+                # The first heredoc with no end line took the rest of the file: it is the one to name.
+                break
         instructions.append(Instruction(keyword, joined, tuple(starts), open_heredoc))
     return instructions
 
@@ -377,11 +384,14 @@ def written_files(tool, arguments):
     files = []
     for index, argument in enumerate(arguments):
         short = short_option.fullmatch(argument)
-        if argument.startswith(f"{long_option}="):
-            files.append(argument.split("=", 1)[1])
+        # A quote counts as a space, so `--output-document="/tmp/t"` is two words: the
+        # option with nothing after the `=`, and the file as the next word.
+        long_file = argument.removeprefix(f"{long_option}=") if argument.startswith(f"{long_option}=") else ""
+        if long_file:
+            files.append(long_file)
         elif short and short["file"]:
             files.append(short["file"])
-        elif short or argument == long_option:
+        elif short or argument in (long_option, f"{long_option}="):
             files += arguments[index + 1 : index + 2]
     return [name for name in files if name not in NOT_FILES and not POSITIONAL_PARAMETER_RE.fullmatch(name)]
 

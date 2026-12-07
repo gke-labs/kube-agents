@@ -338,6 +338,9 @@ class DownloadTest(RootCase):
             "wget -qO /tmp/t https://example.com/t",
             "wget --output-document=/tmp/t https://example.com/t",
             "sh -c 'wget --output-document /tmp/t https://example.com/t'",
+            # A quoted value after the `=`: the file is the next word.
+            'wget --output-document="/tmp/t" https://example.com/t',
+            "curl --output='/tmp/t' https://example.com/t",
         ):
             with self.subTest(download=download):
                 self.assert_one_fault(f"{BUILD_STAGE}RUN {download}\n", 2, "writes `/tmp/t`")
@@ -425,6 +428,33 @@ class DownloadTest(RootCase):
     def test_a_heredoc_with_no_end_line_fails(self):
         text = BUILD_STAGE + "RUN <<EOF\necho one\nFROM alpine:3.24\n"
         self.assert_one_fault(text, 2, "the heredoc `EOF` has no end line")
+
+    def test_the_first_heredoc_with_no_end_line_is_the_one_that_the_fault_names(self):
+        text = BUILD_STAGE + "RUN <<EOF1 <<EOF2\necho one\nEOF2\necho two\n"
+        self.assert_one_fault(text, 2, "the heredoc `EOF1` has no end line")
+        # With the two end lines, the instruction is whole and the next line is read.
+        whole = BUILD_STAGE + "RUN <<EOF1 <<EOF2\necho one\nEOF1\necho two\nEOF2\nFROM alpine:3.24\n"
+        self.assert_one_fault(whole, 7, "alpine:3.24")
+
+    def test_a_backslash_in_a_heredoc_word_with_no_quotes_is_not_part_of_the_end_line(self):
+        for start in ("<<\\EOF", "<<E\\OF", "<<-\\EOF"):
+            with self.subTest(start=start):
+                text = f"{BUILD_STAGE}RUN {start}\necho one\nEOF\nFROM alpine:3.24\n"
+                # The heredoc ends at `EOF`, so the `FROM` line after it is read.
+                self.assert_one_fault(text, 5, "alpine:3.24")
+        # In a word with quotes, the backslash stays a character of the word.
+        quoted = f'{BUILD_STAGE}RUN <<"E\\OF"\necho one\nEOF\n'
+        self.assert_one_fault(quoted, 2, "the heredoc `E\\OF` has no end line")
+
+    def test_a_double_backslash_in_a_heredoc_word_is_one_backslash_of_the_end_line(self):
+        # `<<\\EOF` ends at the line `\EOF`, and a line `EOF` does not end it.
+        ended = f"{BUILD_STAGE}RUN <<\\\\EOF\necho one\n\\EOF\nFROM alpine:3.24\n"
+        self.assert_one_fault(ended, 5, "alpine:3.24")
+        not_ended = f"{BUILD_STAGE}RUN <<\\\\EOF\necho one\nEOF\nFROM alpine:3.24\n"
+        self.assert_one_fault(not_ended, 2, "the heredoc `\\EOF` has no end line")
+        # A backslash inside the word, and one before a backslash: `<<E\\\OF` ends at `E\OF`.
+        inside = f"{BUILD_STAGE}RUN <<E\\\\\\OF\necho one\nE\\OF\nFROM alpine:3.24\n"
+        self.assert_one_fault(inside, 5, "alpine:3.24")
 
 
 class TreeCase(RootCase):
