@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import cluster_metadata_scope
+import instance_metadata
 import codecs
 import collections
 import contextlib
@@ -20079,6 +20080,24 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             except scope_exclude.ExcludedCluster as exc:
                 self._refuse_excluded_cluster(exc, request_id, audit, count)
                 return
+        # Every caller's `logging read` leaves out Compute Engine audit
+        # entries other than the kept methods, whose requests carry no
+        # metadata (instance_metadata.without_compute_audit_entries).
+        try:
+            argv = instance_metadata.without_compute_audit_entries(argv)
+        except instance_metadata.MetadataRefusal as exc:
+            if principal.role == CALLER_ROLE_PROFILE:
+                # A profile task's log read the broker can't add a clause to
+                # keeps the profile log rule it always answered with
+                # (task_confinement.RULE_PROFILE_LOG_READ).
+                exc.rule = task_confinement.RULE_PROFILE_LOG_READ
+            self._refuse_instance_metadata(exc, request_id, audit, count)
+            return
+        # A compute read that returns metadata runs with the broker's JSON
+        # projection in place of any --format of the caller's, for every
+        # caller (instance_metadata.forced_json). It is applied here, before
+        # confinement, so a profile task's confined argv is the one that runs.
+        argv = instance_metadata.forced_json(argv)
         # A profile caller's argv is held to its task's target before any
         # policy reads it, so every check below judges the command that will
         # run: the injected --project, the target's context.
@@ -20311,6 +20330,16 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 except scope_exclude.ExcludedCluster as exc:
                     self._refuse_excluded_cluster(exc, request_id, audit, count)
                     return
+            # A compute read that returns metadata runs with no filter, sort
+            # or flatten the broker didn't pin, for every caller
+            # (instance_metadata) ...
+            try:
+                instance_metadata.check_argv(exec_argv)
+            except instance_metadata.MetadataRefusal as exc:
+                self._refuse_instance_metadata(exc, request_id, audit, count)
+                return
+            # It already carries the broker's --format (forced_json, above
+            # confinement), so redact_output always reads JSON.
 
             # A cluster-wide kubectl read's child cost from the cost table
             # (KubectlCostGate), in place of the flat reserve; None for every
@@ -20394,6 +20423,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         scope_file=os.getenv(scope_policy.SCOPE_FILE_ENV, ""),
                         window=self.scope_window,
                     )
+                # A compute read's metadata values go here, for every caller
+                # (instance_metadata); the log carries the count, never a value.
+                metadata_stdout, metadata_count = instance_metadata.redact_output(
+                    exec_argv, result.stdout, result.stdout_truncated or result.timed_out,
+                )
+                if metadata_count:
+                    result = replace(result, stdout=metadata_stdout, stdout_cut_at=None)
+                    LOGGER.info("command metadata values redacted request_id=%s values=%d", request_id, metadata_count)
                 # A profile or session caller's output loses its credential
                 # shapes here (REDACTED_OUTPUT_ROLES); the log carries the
                 # count, never what was replaced.
@@ -21014,10 +21051,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # logging read` does (withhold_own_logs), whether or not the install
             # excludes a cluster; a filter the clause can't go on is refused.
             try:
-                parsed[api_policy.LOGGING_FILTER] = cluster_metadata_scope.filter_without_namespace_logs(
-                    parsed.get(api_policy.LOGGING_FILTER, ""),
-                    exclusions,
-                    withheld_log_namespaces(principal.workload, os.environ),
+                # ... and Compute Engine audit entries other than the kept
+                # methods (instance_metadata), as its `gcloud logging read` does.
+                parsed[api_policy.LOGGING_FILTER] = instance_metadata.with_compute_audit_clause(
+                    cluster_metadata_scope.filter_without_namespace_logs(
+                        parsed.get(api_policy.LOGGING_FILTER, ""),
+                        exclusions,
+                        withheld_log_namespaces(principal.workload, os.environ),
+                    )
                 )
             except cluster_metadata_scope.WithheldLogs as exc:
                 LOGGER.warning(
@@ -21039,17 +21080,42 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     exc, request_id, audit, lambda _status: None,
                 )
                 return None
-        elif rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE and exclusions is not None:
-            # The same clause `gcloud logging read` gets (cluster_metadata_scope):
-            # an excluded cluster's entries never come back.
+        elif rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE:
+            # The same clauses `gcloud logging read` gets: an excluded
+            # cluster's entries never come back (cluster_metadata_scope), and
+            # neither do Compute Engine audit entries other than the kept
+            # methods (instance_metadata), for every caller.
+            caller_filter = parsed.get(api_policy.LOGGING_FILTER, "")
+            scoped_filter = caller_filter
+            if exclusions is not None:
+                try:
+                    scoped_filter = cluster_metadata_scope.filter_with_exclusion(caller_filter, exclusions)
+                except scope_exclude.ExcludedCluster as exc:
+                    self._refuse_excluded_cluster(
+                        exc, request_id, audit, lambda _status: None,
+                    )
+                    return None
             try:
-                caller_filter = parsed.get(api_policy.LOGGING_FILTER, "")
-                scoped_filter = cluster_metadata_scope.filter_with_exclusion(caller_filter, exclusions)
-                if scoped_filter != caller_filter:
-                    parsed[api_policy.LOGGING_FILTER] = scoped_filter
-            except scope_exclude.ExcludedCluster as exc:
-                self._refuse_excluded_cluster(
-                    exc, request_id, audit, lambda _status: None,
+                # A filter the exclusion clause went on ends in the broker's
+                # own clause, so the compute clause goes on last as for a
+                # profile caller; a caller's own filter is checked first.
+                parsed[api_policy.LOGGING_FILTER] = (
+                    instance_metadata.with_compute_audit_clause(scoped_filter) if scoped_filter != caller_filter
+                    else instance_metadata.filter_without_compute_audit_entries(caller_filter)
+                )
+            except instance_metadata.MetadataRefusal as exc:
+                LOGGER.warning(
+                    API_RELAY_BLOCKED_LOG, request_id, exc.rule,
+                    extra=audit(AUDIT_STATUS_BLOCKED, rule=exc.rule),
+                )
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": API_RELAY_REFUSED_STATUS,
+                        "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                        "rule": exc.rule,
+                        "message": str(exc),
+                    },
                 )
                 return None
         return json.dumps(parsed, separators=(",", ":")).encode(), api_policy.body_resource(rule_id, parsed)
@@ -23134,6 +23200,22 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 raise
             return True
         return False
+
+    def _refuse_instance_metadata(
+        self, exc: "instance_metadata.MetadataRefusal", request_id: str, audit: Callable, count: Callable,
+    ) -> None:
+        """Answer a compute read that returns metadata in a form whose values the
+        broker can't take out (instance_metadata.check_argv). The message is
+        the module's own text; it never echoes the caller's format."""
+        LOGGER.warning(
+            "metadata refusal request_id=%s rule=%s", request_id, exc.rule,
+            extra=audit(AUDIT_STATUS_BLOCKED, rule=exc.rule),
+        )
+        count(TOOL_STATUS_BLOCKED)
+        self._json(
+            HTTPStatus.FORBIDDEN,
+            {"status": "blocked", "code": "SECURITY_POLICY_BLOCKED", "rule": exc.rule, "message": str(exc)},
+        )
 
     def _refuse_excluded_cluster(
         self, exc: "scope_exclude.ExcludedCluster", request_id: str, audit: Callable, count: Callable,

@@ -37,6 +37,7 @@ import yaml
 
 import api_policy
 import credential_proxy
+import instance_metadata
 import credential_proxy_client
 import feedback_broker
 import gke_endpoint
@@ -4897,6 +4898,124 @@ class ExecOutputRedactionTest(unittest.TestCase):
         self.assertEqual(f"\ufffd\ufffd token {_REDACT_GITHUB_TOKEN}\n", shell["stdout"])
         self.assertEqual("\ufffd\ufffd token [REDACTED]\n", session["stdout"])
         self.assertEqual(0, session["exitCode"])
+
+
+class ExecInstanceMetadataTest(unittest.TestCase):
+    """A compute read's metadata values never come back, for any caller
+    (instance_metadata). A stub gcloud prints an instance with a value in its
+    metadata, as the real one would."""
+
+    setUp = ExecOutputRedactionTest.setUp
+
+    VALUE = "c2NyaXB0LXZhbHVl"
+
+    def gcloud_that(self, body):
+        stub_dir = Path(self.temp_dir.name) / "bin"
+        stub_dir.mkdir(exist_ok=True)
+        stub = stub_dir / "gcloud"
+        stub.write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
+        stub.chmod(0o755)
+        CredentialProxyHandler.executor.executables["gcloud"] = str(stub)
+
+    def exec_as(self, role, argv, principal=None):
+        principal = principal or credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent-a2a-session", uid="u", groups=(), role=role
+        )
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.server.server_port}/v1/exec",
+            data=json.dumps({"argv": argv}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with mock.patch.object(CredentialProxyHandler, "_authenticated", return_value=principal):
+            try:
+                with urllib.request.urlopen(request) as response:
+                    return response.status, json.loads(response.read())
+            except urllib.error.HTTPError as error:
+                return error.code, json.loads(error.read())
+
+    def test_every_callers_describe_comes_back_without_metadata_values(self):
+        instance = {"name": "n", "metadata": {"items": [{"key": "startup-script", "value": self.VALUE}]}}
+        self.gcloud_that(f"printf '%s' '{json.dumps(instance)}'")
+        for role in (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION):
+            with self.subTest(role=role):
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    status, body = self.exec_as(role, ["gcloud", "compute", "instances", "describe", "n", "--zone=z", "--format=json"])
+                self.assertEqual(200, status, body)
+                self.assertNotIn(self.VALUE, body["stdout"])
+                self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
+                self.assertFalse(any(self.VALUE in line for line in logs.output), logs.output)
+
+    def test_a_callers_format_never_reaches_gcloud(self):
+        # Whatever format the caller asks for, gcloud runs with --format=json
+        # and the answer is the redacted JSON.
+        instance = {"name": "n", "metadata": {"items": [{"key": "startup-script", "value": self.VALUE}]}}
+        args_file = Path(self.temp_dir.name) / "gcloud-args"
+        self.gcloud_that(f"printf '%s\\n' \"$@\" > '{args_file}'; printf '%s' '{json.dumps(instance)}'")
+        for role in (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION):
+            for extra in ([], ["--format=flattened"], ["--format", "value(metadata.items[].value)"],
+                          ["--format=json(name.format('{0}','metadata'))", "--format=yaml"]):
+                with self.subTest(role=role, extra=extra):
+                    status, body = self.exec_as(role, ["gcloud", "compute", "instances", "describe", "n", "--zone=z", *extra])
+                    self.assertEqual(200, status, body)
+                    self.assertNotIn(self.VALUE, body["stdout"])
+                    self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
+                    ran = args_file.read_text(encoding="utf-8").split("\n")
+                    self.assertEqual([instance_metadata.FORCED_FORMAT], [arg for arg in ran if arg.startswith("--format")])
+                    self.assertNotIn("value(metadata.items[].value)", ran)
+
+    def test_a_profile_tasks_describe_runs_confined_and_comes_back_without_values(self):
+        # The broker's format is set before confinement, so the confined argv
+        # is the one that runs: a profile task's metadata read is answered,
+        # not refused as a command confinement didn't produce.
+        instance = {"name": "n", "metadata": {"items": [{"key": "startup-script", "value": self.VALUE}]}}
+        args_file = Path(self.temp_dir.name) / "gcloud-args"
+        self.gcloud_that(f"printf '%s\\n' \"$@\" > '{args_file}'; printf '%s' '{json.dumps(instance)}'")
+        principal = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent-profile", uid="u", groups=(),
+            role=credential_proxy.CALLER_ROLE_PROFILE,
+            task_target=credential_proxy.ClusterTarget(project="proj-a", location="us-central1", cluster="c1"),
+        )
+        for extra in ([], ["--format=flattened"], ["--format", "value(metadata.items[].value)"]):
+            with self.subTest(extra=extra):
+                status, body = self.exec_as(
+                    credential_proxy.CALLER_ROLE_PROFILE,
+                    ["gcloud", "compute", "instances", "describe", "n", "--zone=us-central1", *extra],
+                    principal=principal,
+                )
+                self.assertEqual(200, status, body)
+                self.assertNotIn(self.VALUE, body["stdout"])
+                self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
+                ran = args_file.read_text(encoding="utf-8").split("\n")
+                self.assertEqual([instance_metadata.FORCED_FORMAT], [arg for arg in ran if arg.startswith("--format")])
+                self.assertIn("--project=proj-a", ran)
+
+    def test_a_filter_is_refused_before_it_runs(self):
+        ran = Path(self.temp_dir.name) / "gcloud-ran"
+        self.gcloud_that(f"touch '{ran}'")
+        for argv in (["gcloud", "compute", "instances", "list", "--filter=metadata.items.value~^K"],
+                     ["gcloud", "compute", "instances", "list", "--sort-by=name"]):
+            with self.subTest(argv=argv):
+                status, body = self.exec_as(credential_proxy.CALLER_ROLE_SHELL, argv)
+                self.assertEqual(403, status, body)
+                self.assertEqual(instance_metadata.RULE_METADATA_FORMAT, body["rule"])
+                self.assertFalse(ran.exists())
+
+    def test_every_callers_logging_read_leaves_out_insert_requests(self):
+        self.gcloud_that('printf "%s\\n" "$@"')
+        for role in (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION):
+            with self.subTest(role=role):
+                status, body = self.exec_as(role, ["gcloud", "logging", "read", "severity>=ERROR"])
+                self.assertEqual(200, status, body)
+                self.assertIn(instance_metadata.COMPUTE_AUDIT_CLAUSE, body["stdout"])
+
+    def test_a_shells_logging_read_the_clause_cant_go_on_is_refused(self):
+        ran = Path(self.temp_dir.name) / "gcloud-ran"
+        self.gcloud_that(f"touch '{ran}'")
+        status, body = self.exec_as(credential_proxy.CALLER_ROLE_SHELL, ["gcloud", "logging", "read", 'a="open'])
+        self.assertEqual(403, status, body)
+        self.assertEqual(instance_metadata.RULE_METADATA_LOG_READ, body["rule"])
+        self.assertFalse(ran.exists())
 
 
 class ExecResponseRedactionTest(unittest.TestCase):
@@ -22500,6 +22619,15 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         "pageSize": 1000,
     }
 
+    @staticmethod
+    def _sent_body(body):
+        """body as the broker sends it upstream: every caller's filter gets
+        the compute audit clause (instance_metadata), the clause alone when
+        there is none."""
+        sent = dict(body)
+        sent["filter"] = instance_metadata.filter_without_compute_audit_entries(body.get("filter", ""))
+        return sent
+
     def _entries_list(self, body, token="shell-token", path=None, headers=None):
         raw = body if isinstance(body, bytes) else json.dumps(body).encode()
         return self._json_request(
@@ -22517,10 +22645,11 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
             ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(scratch-)"'
             ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(scratch-)"'
         )
+        compute = instance_metadata.with_compute_audit_clause
         for caller_filter, sent_filter in (
-            (self.ENTRIES_BODY["filter"], f'(\n{self.ENTRIES_BODY["filter"]}\n) AND {clause}'),
-            ('resource.labels.cluster_name="scratch"', f'(\nresource.labels.cluster_name="scratch"\n) AND {clause}'),
-            (None, clause),
+            (self.ENTRIES_BODY["filter"], compute(f'(\n{self.ENTRIES_BODY["filter"]}\n) AND {clause}')),
+            ('resource.labels.cluster_name="scratch"', compute(f'(\nresource.labels.cluster_name="scratch"\n) AND {clause}')),
+            (None, compute(clause)),
         ):
             with self.subTest(filter=caller_filter):
                 self.upstream_bodies.clear()
@@ -22539,6 +22668,17 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         status, _, payload = self._entries_list({**self.ENTRIES_BODY, "filter": 'x="open'})
         self.assertEqual(403, status)
         self.assertEqual(scope_exclude.RULE_EXCLUDED_CLUSTER, payload["rule"])
+        self.assertEqual([], self.upstream_bodies)
+
+    def test_a_shells_entries_list_filter_the_clause_cant_go_on_is_refused(self):
+        # The compute audit clause goes on every caller's relay Logging read
+        # (instance_metadata); a filter that could swallow it is refused and
+        # nothing is sent.
+        body = dict(self.ENTRIES_BODY, filter='resource.type="gce_instance" AND a="open')
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
+            status, _, payload = self._entries_list(body)
+        self.assertEqual(403, status, payload)
+        self.assertEqual(instance_metadata.RULE_METADATA_LOG_READ, payload["rule"])
         self.assertEqual([], self.upstream_bodies)
 
     def test_an_entries_list_reaches_the_upstream_as_the_brokers_own_post(self):
@@ -22560,7 +22700,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual("Bearer broker-token", upstream_headers["Authorization"])
         self.assertEqual("application/json", upstream_headers["Content-Type"])
         [sent] = self.upstream_bodies
-        self.assertEqual(self.ENTRIES_BODY, json.loads(sent))
+        self.assertEqual(self._sent_body(self.ENTRIES_BODY), json.loads(sent))
         started, completed = self._audits(logs)
         self.assertEqual(("gcp-api", "logging", "started"), (started["tool"], started["subcommand"], started["status"]))
         self.assertEqual(("completed", 200), (completed["status"], completed["upstream_status"]))
@@ -22684,7 +22824,10 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
             status, _, _ = self._entries_list(raw)
         self.assertEqual(200, status)
         [sent] = self.upstream_bodies
-        self.assertEqual(b'{"resourceNames":["projects/kagents-dev"],"pageSize":5}', sent)
+        self.assertEqual(
+            json.dumps(self._sent_body({"resourceNames": ["projects/kagents-dev"], "pageSize": 5}), separators=(",", ":")).encode(),
+            sent,
+        )
 
     def test_the_collectors_helper_reads_through_the_client_and_this_handler(self):
         """`logging_reads.read_json` over `ApiSession.post`, this handler and the
@@ -22707,12 +22850,12 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(logged, json.loads(text))
         [sent] = self.upstream_bodies
         self.assertEqual(
-            {
+            self._sent_body({
                 "resourceNames": ["projects/kagents-dev"],
                 "filter": 'resource.type="k8s_cluster"',
                 "orderBy": "timestamp desc",
                 "pageSize": 1000,
-            },
+            }),
             json.loads(sent),
         )
 
@@ -22729,7 +22872,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
             )
         self.assertEqual(200, status)
         self.assertEqual([f"logging.{universe}"], self.relay.hosts)
-        self.assertEqual(self.ENTRIES_BODY, json.loads(self.upstream_bodies[0]))
+        self.assertEqual(self._sent_body(self.ENTRIES_BODY), json.loads(self.upstream_bodies[0]))
         # The commercial host is another universe's: refused, and nothing is sent.
         with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
             status, _, payload = self._entries_list(self.ENTRIES_BODY)

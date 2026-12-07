@@ -1,0 +1,338 @@
+"""Keep Compute Engine metadata values out of the broker's compute reads.
+
+An instance's metadata holds whatever its creator put there, and so can a
+project's common metadata or a group's instance properties. The reads below
+return those values, for every caller, unless the broker takes them out:
+
+  - `compute instances describe` and `compute instances list` (an Instance's
+    `metadata.items`);
+  - `compute project-info describe` (the project's `commonInstanceMetadata`);
+  - `compute instance-groups managed describe` and `list` (a group's
+    `allInstancesConfig.properties.metadata`).
+
+The keys stay, so a read can still tell which keys are set (the GCE audit reads
+names only). For these reads the broker:
+
+  - refuses a `--filter` other than the GCE audit's own pinned filters,
+    matched whole, and any `--sort-by` or `--flatten` (check_argv). gcloud
+    filters and sorts on the real values, so either answers a value row by
+    row without printing it.
+  - drops the caller's `--format` and runs the read with its own JSON
+    projection, fields other than metadata and the metadata keys
+    (forced_json, FORCED_FORMAT): no projection, transform or format of the
+    caller's ever reaches gcloud, so the broker never has to read one, and the
+    values never leave gcloud.
+  - still parses that JSON and replaces every value under `metadata` and
+    `commonInstanceMetadata` except an item's `key`, its `kind` and its
+    `fingerprint` (redact_output). Output it can't parse, or that the output
+    cap or a timeout cut, is withheld whole.
+
+A `--help` query reads nothing and passes. Every other command is unchanged.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import cluster_metadata_scope
+
+RULE_METADATA_FORMAT = "gcp.instance-metadata-format"
+
+# The reads whose answer carries metadata values (their surface words, after
+# any release track).
+INSTANCE_DESCRIBE = ("compute", "instances", "describe")
+INSTANCE_LIST = ("compute", "instances", "list")
+PROJECT_INFO_DESCRIBE = ("compute", "project-info", "describe")
+# A managed instance group's allInstancesConfig.properties.metadata.
+MIG_DESCRIBE = ("compute", "instance-groups", "managed", "describe")
+MIG_LIST = ("compute", "instance-groups", "managed", "list")
+METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST)
+
+FORMAT_FLAG = "--format"
+FLATTEN_FLAG = "--flatten"
+FILTER_FLAG = "--filter"
+SORT_BY_FLAG = "--sort-by"
+FORMAT_JSON = "json"
+# The fields a metadata read returns: an Instance's and a project's fields
+# other than metadata, and the metadata keys. The broker's own projection, so
+# the values never leave gcloud and a node list stays well under the output
+# cap; gcloud leaves out a field the resource doesn't have. redact_output
+# still runs on the answer, in case gcloud returns more than was asked.
+FORCED_FIELDS = (
+    # Instance.
+    "name", "id", "kind", "zone", "status", "statusMessage", "machineType", "labels",
+    "networkInterfaces", "creationTimestamp", "lastStartTimestamp", "lastStopTimestamp",
+    "selfLink", "description", "tags", "disks", "serviceAccounts", "scheduling", "cpuPlatform",
+    "minCpuPlatform", "deletionProtection", "guestAccelerators", "hostname", "metadata.items[].key",
+    # Project.
+    "quotas", "defaultServiceAccount", "defaultNetworkTier", "xpnProjectStatus",
+    "commonInstanceMetadata.items[].key",
+    # Managed instance group (not allInstancesConfig, which holds metadata).
+    "region", "baseInstanceName", "instanceTemplate", "instanceGroup", "targetSize",
+    "currentActions", "versions", "autoscaler", "updatePolicy", "namedPorts",
+)
+FORCED_PROJECTION = f"{FORMAT_JSON}({','.join(FORCED_FIELDS)})"
+FORCED_FORMAT = f"{FORMAT_FLAG}={FORCED_PROJECTION}"
+# The resource fields that hold metadata: an Instance's, and a project's
+# common metadata.
+METADATA_FIELDS = ("metadata", "commonInstanceMetadata")
+# The GCE audit's own filters (compute_fleet_audit GKE_NODES_FILTER and
+# SERIAL_LOGGING_FILTER), allowed as whole strings, never parsed. The second
+# tests one value, the serial port logging switch, a setting.
+PINNED_FILTERS = frozenset({
+    "status=RUNNING AND labels.goog-k8s-cluster-name:*",
+    "status=RUNNING AND labels.goog-k8s-cluster-name:* AND "
+    "metadata.items.key['serial-port-logging-enable']['value']='true'",
+})
+# The GCE audit's own formats (compute_fleet_audit INSTANCES_FORMAT,
+# GKE_NODES_FORMAT, SERIAL_LOGGING_FORMAT and MIGS_FORMAT), kept as whole strings, never
+# parsed: JSON projections of fields other than metadata, and metadata keys.
+# A whole-resource JSON list of a project's nodes can pass the output cap, so
+# the audit keeps its narrow reads.
+PINNED_FORMATS = frozenset({
+    "json(name,status,zone,metadata.items[].key)",
+    "json(name,status,zone,labels.goog-k8s-cluster-name,labels.goog-k8s-cluster-location,"
+    "labels.goog-k8s-node-pool-name)",
+    "json(name,zone)",
+    "json(name,size,targetSize,status,currentActions,zone,region)",
+})
+# The fields of a metadata item or block that are not a value.
+KEPT_FIELDS = frozenset({"key", "kind", "fingerprint"})
+REDACTED = "[REDACTED]"
+
+UNREADABLE_FILTER = (
+    "this read returns Compute Engine metadata, whose values the broker leaves out; gcloud filters"
+    " and sorts on the real values, so --filter, --sort-by and --flatten are refused on it."
+    " The broker always returns JSON for this command, whatever --format asked for:"
+    " run it without them and filter or sort the JSON yourself"
+)
+WITHHELD_OUTPUT = (
+    "[the broker withheld this output: it returns Compute Engine metadata, whose values are left out,"
+    " and the broker could not parse it to take them out ({why}); narrow the read]\n"
+)
+WHY_CUT = "the output cap or a timeout cut it"
+WHY_UNPARSED = "it is not the JSON the broker asked for"
+
+
+class MetadataRefusal(Exception):
+    """A metadata read with a filter, sort or flatten the broker refuses."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.rule = RULE_METADATA_FORMAT
+
+
+def _metadata_read(argv: list[str]) -> tuple[tuple[str, ...], dict[str, str]] | None:
+    """(the read's words, its flags) when argv is a metadata read to rewrite;
+    None for another command, a help query, or an argv whose flags can't be
+    walked (the policy gate refuses an unknown flag)."""
+    walked = cluster_metadata_scope._gcloud_walk(argv)
+    if walked is None or cluster_metadata_scope._is_help(argv):
+        return None
+    flags, _, words = walked
+    for read in METADATA_READS:
+        if words[:len(read)] == read:
+            return read, flags
+    return None
+
+
+def output_format(argv: list[str]) -> str | None:
+    """json for a metadata read, whose output forced_json made JSON; None for
+    every other command."""
+    return FORMAT_JSON if _metadata_read(argv) is not None else None
+
+
+def check_argv(argv: list[str]) -> None:
+    """Raise MetadataRefusal for a metadata read with a --filter other than a
+    pinned one, or any --sort-by or --flatten."""
+    read = _metadata_read(argv)
+    if read is None:
+        return
+    _, flags = read
+    if SORT_BY_FLAG in flags or FLATTEN_FLAG in flags:
+        raise MetadataRefusal(UNREADABLE_FILTER)
+    if FILTER_FLAG in flags and flags[FILTER_FLAG] not in PINNED_FILTERS:
+        raise MetadataRefusal(UNREADABLE_FILTER)
+
+
+def forced_json(argv: list[str]) -> list[str]:
+    """A metadata read's argv with every --format of the caller's dropped and
+    --format=json put right after the executable (the caller's own format when
+    it is one of PINNED_FORMATS, whole); argv itself for another command.
+    Walks the flags with the policy gate's arity, as _metadata_read does, so a
+    value is never read as a flag."""
+    read = _metadata_read(argv)
+    if read is None:
+        return argv
+    asked = read[1].get(FORMAT_FLAG)
+    forced = f"{FORMAT_FLAG}={asked}" if asked in PINNED_FORMATS else FORCED_FORMAT
+    kept, index = [argv[0], forced], 1
+    while index < len(argv):
+        token = argv[index]
+        name, separator, _ = token.partition("=")
+        canonical = cluster_metadata_scope.FLAG_ALIASES.get(name, name)
+        takes_value = token.startswith("-") and name in cluster_metadata_scope.command_policy._GCLOUD_FLAGS_WITH_VALUE
+        width = 2 if takes_value and not separator else 1
+        if canonical != FORMAT_FLAG:
+            kept.extend(argv[index:index + width])
+        index += width
+    return kept
+
+
+def _redact_block(value: Any) -> tuple[Any, int]:
+    """A metadata block with every value but KEPT_FIELDS replaced."""
+    if isinstance(value, dict):
+        out, count = {}, 0
+        for key, item in value.items():
+            if key in KEPT_FIELDS and not isinstance(item, (dict, list)):
+                out[key] = item
+                continue
+            out[key], item_count = _redact_block(item)
+            count += item_count
+        return out, count
+    if isinstance(value, list):
+        out_list, count = [], 0
+        for item in value:
+            redacted, item_count = _redact_block(item)
+            out_list.append(redacted)
+            count += item_count
+        return out_list, count
+    if value is None or isinstance(value, bool):
+        return value, 0
+    return REDACTED, 1
+
+
+def _redact_resource(value: Any) -> tuple[Any, int]:
+    """value with each metadata block in it redacted, at any depth."""
+    if isinstance(value, dict):
+        out, count = {}, 0
+        for key, item in value.items():
+            if key in METADATA_FIELDS:
+                out[key], item_count = _redact_block(item)
+            else:
+                out[key], item_count = _redact_resource(item)
+            count += item_count
+        return out, count
+    if isinstance(value, list):
+        out_list, count = [], 0
+        for item in value:
+            redacted, item_count = _redact_resource(item)
+            out_list.append(redacted)
+            count += item_count
+        return out_list, count
+    return value, 0
+
+
+def redact_output(argv: list[str], stdout: str, cut: bool) -> tuple[str, int]:
+    """argv's stdout with every metadata value replaced, and how many went.
+
+    Unchanged for a command output_format names no format for. Output the cap
+    or a timeout cut, or that doesn't parse as the format, is replaced whole by
+    a note, counted as one."""
+    fmt = output_format(argv)
+    if fmt is None or not stdout.strip():
+        return stdout, 0
+    if cut:
+        return WITHHELD_OUTPUT.format(why=WHY_CUT), 1
+    try:
+        parsed = json.loads(stdout)
+    except ValueError:
+        return WITHHELD_OUTPUT.format(why=WHY_UNPARSED), 1
+    redacted, count = _redact_resource(parsed)
+    return json.dumps(redacted, indent=2, sort_keys=True, ensure_ascii=False) + "\n", count
+
+
+# A `logging read` by a session or profile task keeps a Compute Engine audit
+# entry only when its method is on KEPT_COMPUTE_METHODS, a positive list of
+# methods whose request body carries no metadata. Every other compute.googleapis.com
+# entry is left out, an entry with no method name too; entries of other services
+# are untouched. Each method's request, from the Compute Engine REST reference
+# (v1): instances.start, .stop, .reset and .delete say "The request body must
+# be empty"; instances.setLabels takes only labels and labelFingerprint, and
+# instances.setTags only items and fingerprint. Matched on the
+# method's last two segments ([.] rather than an escape, which the filter
+# string would also read). An empty list leaves out every compute entry.
+RULE_METADATA_LOG_READ = "gcp.instance-metadata-log-read"
+KEPT_COMPUTE_METHODS = (
+    "instances.start",
+    "instances.stop",
+    "instances.reset",
+    "instances.delete",
+    "instances.setLabels",
+    "instances.setTags",
+)
+COMPUTE_SERVICE_TERM = 'protoPayload.serviceName="compute.googleapis.com"'
+
+
+def _compute_audit_clause(kept: tuple[str, ...]) -> str:
+    """The clause that leaves out every compute audit entry whose method isn't kept."""
+    if not kept:
+        return f"NOT {COMPUTE_SERVICE_TERM}"
+    methods = "|".join(method.replace(".", "[.]") for method in kept)
+    return f'NOT ({COMPUTE_SERVICE_TERM} AND NOT protoPayload.methodName=~"[.]({methods})$")'
+
+
+COMPUTE_AUDIT_CLAUSE = _compute_audit_clause(KEPT_COMPUTE_METHODS)
+UNREADABLE_LOG_COMMAND = (
+    "a logging read leaves out Compute Engine audit entries other than"
+    " a short list of methods whose request carries no metadata, and the broker can't read this command's flags to"
+    " add that clause"
+)
+UNREADABLE_LOG_FILTER = (
+    "a logging read leaves out Compute Engine audit entries other than"
+    " a short list of methods whose request carries no metadata, and the broker can't add that clause to this filter"
+    " safely (an open string, a single quote, a -- comment, unbalanced parentheses or a second filter);"
+    " fix the filter"
+)
+
+
+def without_compute_audit_entries(argv: list[str]) -> list[str]:
+    """argv with a `logging read` filter that leaves out every compute audit
+    entry whose method isn't kept (COMPUTE_AUDIT_CLAUSE); argv itself for
+    another command.
+
+    For every caller (credential_proxy), before confinement and
+    policy read the argv. A `logging read` it can't hold, one whose flags
+    can't be walked or whose filter can't take the clause, raises
+    MetadataRefusal with RULE_METADATA_LOG_READ. A help query gets the clause
+    as each other read does: it changes nothing there."""
+    if not argv or argv[0].rsplit("/", 1)[-1] != cluster_metadata_scope.GCLOUD:
+        return argv
+    walked = cluster_metadata_scope._gcloud_walk(argv)
+    if walked is None:
+        if frozenset(cluster_metadata_scope.LOGGING_READ) <= set(argv):
+            raise _log_refusal(UNREADABLE_LOG_COMMAND)
+        return argv
+    _, surface, words = walked
+    if words[:len(cluster_metadata_scope.LOGGING_READ)] != cluster_metadata_scope.LOGGING_READ:
+        return argv
+    try:
+        return cluster_metadata_scope._with_log_exclusion(argv, surface, COMPUTE_AUDIT_CLAUSE)
+    except cluster_metadata_scope.scope_exclude.ExcludedCluster as exc:
+        raise _log_refusal(UNREADABLE_LOG_FILTER) from exc
+
+
+def filter_without_compute_audit_entries(text: str) -> str:
+    """A caller's Logging filter (the Cloud API relay's `entries:list` body)
+    with COMPUTE_AUDIT_CLAUSE ANDed on, or the clause alone for an empty one.
+    A filter that could swallow the clause raises MetadataRefusal with
+    RULE_METADATA_LOG_READ."""
+    try:
+        return cluster_metadata_scope._combine(text, COMPUTE_AUDIT_CLAUSE)
+    except cluster_metadata_scope.scope_exclude.ExcludedCluster as exc:
+        raise _log_refusal(UNREADABLE_LOG_FILTER) from exc
+
+
+def with_compute_audit_clause(checked: str) -> str:
+    """A Logging filter the broker already built and checked, with
+    COMPUTE_AUDIT_CLAUSE ANDed on last (the Cloud API relay's `entries:list`
+    body for a profile caller, after cluster_metadata_scope's clauses). The
+    input ends in the broker's own clause, so nothing in it can reach this one."""
+    return f"{checked}{cluster_metadata_scope.LOG_CLAUSE_AND}{COMPUTE_AUDIT_CLAUSE}"
+
+
+def _log_refusal(message: str) -> MetadataRefusal:
+    refusal = MetadataRefusal(message)
+    refusal.rule = RULE_METADATA_LOG_READ
+    return refusal
