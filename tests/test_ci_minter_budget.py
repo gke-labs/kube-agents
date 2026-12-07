@@ -235,6 +235,7 @@ class PauseTest(unittest.TestCase):
                 _lift(r"^readonly EVAL_MINTER_BUDGET_RUN_MAX_WAIT_SECONDS=.*$", "EVAL_MINTER_BUDGET_RUN_MAX_WAIT_SECONDS"),
                 _lift(r"^readonly EVAL_MINTER_BUDGET_READ_TIMEOUT_SECONDS=.*$", "EVAL_MINTER_BUDGET_READ_TIMEOUT_SECONDS"),
                 _lift(r"^readonly EVAL_MINTER_BUDGET_DEFAULT_PERCENT=.*$", "EVAL_MINTER_BUDGET_DEFAULT_PERCENT"),
+                _lift(r"^readonly EVAL_MINTER_BUDGET_CLOCK_SKEW_SECONDS=.*$", "EVAL_MINTER_BUDGET_CLOCK_SKEW_SECONDS"),
                 _lift(r"^MINTER_BUDGET_WAITED=.*$", "MINTER_BUDGET_WAITED"),
                 f"MINTER_BUDGET_WAITED={waited}",
                 'sleep() { echo "slept $1"; }',
@@ -291,8 +292,9 @@ class PauseTest(unittest.TestCase):
         self.assertIsNotNone(self._slept(self._pause(self._doc(remaining=4000), percent="30")))
 
     def test_wait_is_capped(self):
-        out = self._pause(self._doc(remaining=10, reset_in=7200))
-        self.assertEqual(3600, self._slept(out))
+        # The reset 3590 s out plus up to 90 s of jitter passes the cap at most draws.
+        slept = [self._slept(self._pause(self._doc(remaining=10, reset_in=3590, age=0))) for _ in range(3)]
+        self.assertTrue(all(3588 <= s <= 3600 for s in slept), slept)
 
     def test_run_waits_are_capped_together(self):
         out = self._pause(self._doc(remaining=10, reset_in=2000), waited=3000)
@@ -323,6 +325,19 @@ class PauseTest(unittest.TestCase):
         for kwargs in ({"gcloud_ok": False}, {"doc": "not json"}, {"doc": {"limit": 5000}}):
             out = self._pause(**kwargs)
             self.assertIn("not read; not pausing", out)
+            self.assertIsNone(self._slept(out))
+
+    def test_another_schema_is_unreadable(self):
+        doc = self._doc(remaining=10)
+        doc["schema"] = 2
+        out = self._pause(doc)
+        self.assertIn("not read; not pausing", out)
+        self.assertIsNone(self._slept(out))
+
+    def test_a_reading_from_the_future_or_a_far_reset_does_not_wait(self):
+        for doc in (self._doc(remaining=10, age=-120), self._doc(remaining=10, reset_in=3700, age=0)):
+            out = self._pause(doc)
+            self.assertIn("from the future or a reset over an hour past it; not pausing", out)
             self.assertIsNone(self._slept(out))
 
     def test_past_reset_does_not_wait(self):

@@ -191,6 +191,7 @@ readonly EVAL_MINTER_BUDGET_MAX_WAIT_SECONDS=3600
 readonly EVAL_MINTER_BUDGET_RUN_MAX_WAIT_SECONDS=3600
 readonly EVAL_MINTER_BUDGET_READ_TIMEOUT_SECONDS=30
 readonly EVAL_MINTER_BUDGET_DEFAULT_PERCENT=20
+readonly EVAL_MINTER_BUDGET_CLOCK_SKEW_SECONDS=60
 # Seconds this run has paused so far, against the run's cap.
 MINTER_BUDGET_WAITED=0
 readonly EVAL_FIXTURE_DRIFT_DIR="fixture-drift"
@@ -5937,7 +5938,8 @@ skip_unit() { # <task-path> <task-name> <rep> <streams> <has-stack> <why, for th
 # capped. Reads the document hack/ci_minter_budget.py publishes, numbers only,
 # and logs the reading on every unit, so a run's log carries the
 # installation's limit. Never fails the run: a missing, unreadable or stale
-# document, or a threshold that is not a whole percentage, is logged and the
+# document (another schema, a reading from the future, a reset over an hour
+# past its reading), or a threshold that is not a whole percentage, is logged and the
 # launch goes on. The sleep is backgrounded and waited on by pid, so a
 # cancel's TERM trap runs at once rather than after the wait.
 minter_budget_pause() { # <label>
@@ -5958,7 +5960,8 @@ minter_budget_pause() { # <label>
 import json, sys
 try:
     d = json.load(sys.stdin)
-    print(" ".join(str(int(d[k])) for k in ("limit", "used", "remaining", "reset", "read_at")))
+    if d.get("schema") == 1:
+        print(" ".join(str(int(d[k])) for k in ("limit", "used", "remaining", "reset", "read_at")))
 except Exception:
     pass
 ' 2>/dev/null || true)"
@@ -5968,6 +5971,13 @@ except Exception:
   fi
   read -r limit used remaining reset read_at <<< "${reading}"
   now="$(date -u +%s)"
+  # GitHub's reset is never more than an hour past a reading, and a reading is
+  # never from the future; either means a clock or a publisher fault, so the
+  # document is treated as unreadable rather than trusted for an hour's wait.
+  if [ "${read_at}" -gt $(( now + EVAL_MINTER_BUDGET_CLOCK_SKEW_SECONDS )) ] || [ "${reset}" -gt $(( read_at + 3600 )) ]; then
+    echo "Minter budget (${label}): ${EVAL_MINTER_BUDGET_PUBLISHED} has a reading from the future or a reset over an hour past it; not pausing"
+    return 0
+  fi
   age=$(( now - read_at ))
   echo "Minter budget (${label}): ${remaining} of ${limit} left, ${used} used, resets $(date -u -d "@${reset}" +%H:%M:%SZ 2>/dev/null || echo "${reset}"), read ${age}s ago"
   if [ "${age}" -gt "${EVAL_MINTER_BUDGET_STALE_SECONDS}" ]; then
