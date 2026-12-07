@@ -141,6 +141,13 @@ class SkillUsageReportTest(unittest.TestCase):
         self._write("r2/results.json", [_record("case-a")])
         self.assertEqual(self._summary()["skills_list_runs"], 1)
 
+    def test_runs_that_cannot_show_a_worker_load_are_counted(self):
+        self._write("r1/results.json", [_record("case-a")])
+        self._write("r2/results.json", [_record("case-a", {"name": "kanban_create", "args": {}})])
+        self._write("r3/results.json", [_record("case-a", _view("fleet-audit"))])
+        summary = self._summary()
+        self.assertEqual((summary["empty_runs"], summary["runs_without_worker_calls"]), (1, 2))
+
     def test_bad_files_are_skipped_and_files_read_once(self):
         (self.root / "bad").mkdir()
         (self.root / "bad" / "results.json").write_text("{not json", encoding="utf-8")

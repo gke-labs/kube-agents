@@ -24,7 +24,9 @@ window of builds first::
 A run is one record in a results file. For each skill the report prints the runs
 that loaded it, its ``skill_view`` calls (a call with ``file_path`` reads one file
 inside the skill and is counted apart as a file view), and the cases that loaded
-it; then each tree's skills that no run loaded. A call is counted under the tree
+it; then each tree's skills that no run loaded. The header counts the runs that
+recorded no call at all and the runs that recorded no worker's call: a worker's
+load cannot show in either, so read "never loaded" against them. A call is counted under the tree
 its ``agent`` tag names; a call with no tag (the delegating turn's) or a name
 outside that tree's catalogue (a plugin's skill, a misspelling) is listed under
 "outside the shipped trees". The report prints skill names, case ids and counts,
@@ -90,6 +92,11 @@ class Report:
     files: int = 0
     skipped_files: int = 0
     runs: int = 0
+    # Runs whose trajectory holds no call, and runs with no worker-tagged call:
+    # neither can show a worker's skill load, so a skill missing from them is
+    # unobserved rather than unused.
+    empty_runs: int = 0
+    runs_without_worker_calls: int = 0
     cases: set[str] = field(default_factory=set)
     skill_view_calls: int = 0
     unreadable_calls: int = 0
@@ -159,9 +166,10 @@ def read(paths: list[Path]) -> Report:
             case = case_of(record, path)
             report.cases.add(case)
             listed = False
-            for entry in record["trajectory"]:
-                if not isinstance(entry, dict):
-                    continue
+            entries = [entry for entry in record["trajectory"] if isinstance(entry, dict)]
+            report.empty_runs += not entries
+            report.runs_without_worker_calls += not any(entry.get("agent") for entry in entries)
+            for entry in entries:
                 name = entry.get("name")
                 if name == SKILLS_LIST_TOOL:
                     listed = True
@@ -212,6 +220,8 @@ def summarize(report: Report, catalogue: dict[str, set[str]]) -> dict:
         "skipped_files": report.skipped_files,
         "runs": report.runs,
         "cases": len(report.cases),
+        "empty_runs": report.empty_runs,
+        "runs_without_worker_calls": report.runs_without_worker_calls,
         "skill_view_calls": report.skill_view_calls,
         "unreadable_calls": report.unreadable_calls,
         "skills_list_runs": report.skills_list_runs,
@@ -226,6 +236,8 @@ def render(summary: dict) -> str:
     lines = [
         f"{summary['runs']} runs of {summary['cases']} cases in {summary['files']} files"
         f" ({summary['skipped_files']} unreadable files skipped)",
+        f"runs with no recorded call: {summary['empty_runs']};"
+        f" runs with no worker call: {summary['runs_without_worker_calls']}",
         f"skill_view calls: {summary['skill_view_calls']}"
         f" ({summary['unreadable_calls']} with no readable skill name)",
         f"runs that called {SKILLS_LIST_TOOL}: {summary['skills_list_runs']}",
