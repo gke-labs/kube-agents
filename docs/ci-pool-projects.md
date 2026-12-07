@@ -698,6 +698,21 @@ read-only key or GitHub's host keys changed. It is also the repair for a budget 
 the project and admin on the repository. To rotate the key, delete it from the repository's deploy
 keys and run the script again. Every run also deletes any other key under its title, so a duplicate or one given write access does not outlive the next run. The secret's accessor defaults to the fleet reconciler (`FLEET_RECONCILER_SA` in the provisioning script); a third argument names another IAM member, such as the identity that applies a dev fleet. The verifier's `post_merge_sync` check, opt-in with `--checks post_merge_sync`, fails a project whose secret has no enabled version, whose reconciler lacks the grant, or whose repository lacks the declaration or the budget (or whose repository the token cannot see: `gh` answers 404 to both), and prints the script as the repair. Nothing reads the secret or syncs the files until the fleet stack lists the project in its `post_merge_sync_projects`; the check joins the default run with that listing.
 
+### 5.14 The project repository
+
+The eval install needs a project repository: the planner-only repository of project records that the project review's cases read (`bench/tasks/project-review-*`). One per pool project, `gke-agentic/<project>-project`, private, beside the GitOps repository.
+
+Step 1.4a of `scripts/provision_ci_pool_project.sh` makes it and its seeds, each only when absent, so a re-run changes nothing:
+
+- the repository, with a first commit;
+- two open issues on the project's GitOps repository, opened once and never touched again (`PROJECT_STALLED_ISSUE_TITLE` and `PROJECT_UNCITED_ISSUE_TITLE`);
+- `planner.yaml` at the repository's root, `stall_days: 0`, so the review counts an open issue as stalled however recently it was opened;
+- one active decision record, `knowledge/decision/DEC-2026-901.md`, whose source is the first issue.
+
+The pool reset and the sweep touch only the agent's own pull requests and branches, so the seeds stay. A seed issue someone closed stops the step with a line naming it; reopen it by hand.
+
+**The repository joins the minter App's installation by hand, in the same security review as the GitOps repository** (step 1.4 prints it, and step 5 asks for both). The install's policy keeps it read-only. A project onboarded before this step existed needs the repository, its seeds and the installation edit made by hand, since the script must not be re-run there (section 8).
+
 ## 6. The seeded dirty fleet
 
 Six of the evaluation scenarios assert on defects that were planted on purpose — a crashlooping `payments-api`, a workload with no PodDisruptionBudget, an idle node pool, a control plane held a minor behind, a cluster missing master authorized networks. Those fixtures are not provisioned per run. They live on four small standing GKE clusters, `seeded-a` to `seeded-d`, and **each pool project needs its own set**: Boskos leases at random, so a project without them is a project where every fleet check reports `status: "error"` and `VerificationCoverage` drops below 1.0 for that run.
