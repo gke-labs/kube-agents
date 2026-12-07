@@ -189,8 +189,8 @@ class AgeTest(unittest.TestCase):
             "api-7d4b9c8f6d-q8rtz   1/1     Running   0          5m\n"
         )
         out = norm(table)
-        self.assertIn("⟦AGEd_1⟧", out)
-        self.assertIn("⟦AGEm_1⟧", out)
+        self.assertIn("⟦AGEdh_1⟧", out)
+        self.assertIn("⟦AGEms_1⟧", out)
         self.assertNotIn("3d2h", out)
 
     def test_age_keeps_its_unit(self):
@@ -207,15 +207,41 @@ class AgeTest(unittest.TestCase):
             "  ----     ------   ----               ----     -------\n"
             "  Warning  BackOff  2m (x5 over 10m)   kubelet  Back-off\n"
         )
-        self.assertIn("⟦AGEm_1⟧ (x5 over ⟦AGEm_2⟧)", norm(table))
+        self.assertIn("⟦AGEms_1⟧ (x5 over ⟦AGEm_1⟧)", norm(table))
 
     def test_age_and_last_seen_fields(self):
-        self.assertEqual(norm('age: 5m, "lastSeen": "3h"'), 'age: ⟦AGEm_1⟧, "lastSeen": "⟦AGEh_1⟧"')
+        self.assertEqual(norm('age: 5m, "lastSeen": "3h"'), 'age: ⟦AGEms_1⟧, "lastSeen": "⟦AGEhm_1⟧"')
         out = normalizer.Normalizer(NOW, False).walk({"age": "2d", "lastSeen": "45s"})
-        self.assertEqual(out, {"age": "⟦AGEd_1⟧", "lastSeen": "⟦AGEs_1⟧"})
+        self.assertEqual(out, {"age": "⟦AGEdh_1⟧", "lastSeen": "⟦AGEs_1⟧"})
 
     def test_ago(self):
-        self.assertEqual(norm("restarted 3 (5m ago); done 2 hours ago"), "restarted 3 (⟦AGEm_1⟧ ago); done ⟦AGEh_1⟧ ago")
+        self.assertEqual(norm("restarted 3 (5m ago); done 2 hours ago"), "restarted 3 (⟦AGEms_1⟧ ago); done ⟦AGEm_1⟧ ago")
+
+    def test_crossing_one_of_kubectls_format_steps_keys_apart(self):
+        events = "  Type     Reason   Age   From     Message\n  Warning  BackOff  {}  kubelet  Back-off\n"
+        self.assertNotEqual(fp(request(events.format("4m50s"))), fp(request(events.format("52m"))))
+        pods = "NAME                   READY   STATUS    RESTARTS   AGE\nweb-7d4b9c8f6d-x2k9p   0/1     Pending   0          {}\n"
+        self.assertNotEqual(fp(request(pods.format("4m"))), fp(request(pods.format("78m"))))
+
+    def test_ages_inside_one_step_key_alike(self):
+        for ages in (("5m", "5m30s", "9m59s"), ("52m", "78m", "179m"), ("3h", "3h15m", "7h59m"), ("40d", "77d")):
+            with self.subTest(ages=ages):
+                self.assertEqual(len({fp(request(f"age: {age}")) for age in ages}), 1)
+
+    def test_each_step_edge(self):
+        # Under and at each edge of k8s.io/apimachinery HumanDuration's formats.
+        edges = (("119s", "2m"), ("9m59s", "10m"), ("179m", "3h"), ("7h59m", "8h"), ("47h", "2d"), ("7d23h", "8d"),
+                 ("729d", "2y"), ("7y364d", "8y"))
+        names = ["s", "ms", "m", "hm", "h", "dh", "d", "yd", "y"]
+        for i, (under, at) in enumerate(edges):
+            with self.subTest(under=under, at=at):
+                self.assertEqual(norm(f"age: {under}"), f"age: ⟦AGE{names[i]}_1⟧")
+                self.assertEqual(norm(f"age: {at}"), f"age: ⟦AGE{names[i + 1]}_1⟧")
+                self.assertNotEqual(fp(request(f"age: {under}")), fp(request(f"age: {at}")))
+
+    def test_an_age_another_tool_writes_lands_where_kubectls_would(self):
+        keys = {fp(request(f"restarted {age} ago")) for age in ("120m", "2h", "2 hours")}
+        self.assertEqual(len(keys), 1)
 
     def test_cpu_quantity_stays_literal(self):
         top = "NAME                   CPU(cores)   MEMORY(bytes)\nweb-7d4b9c8f6d-x2k9p   120m         64Mi\n"
@@ -284,7 +310,7 @@ class AgeColumnTest(unittest.TestCase):
         line = '{"name":"' + "x" * 28 + '","uid":"6f79db96-15b3-4308-83df-7c4f203b6015","phase":"Pending"}'
         out = norm("\n".join((header, row, line)))
         self.assertIn('"uid":"⟦UID_1⟧"', out)
-        self.assertRegex(out, r"⟦AGEm_\d+⟧")
+        self.assertRegex(out, r"⟦AGEms_\d+⟧")
 
 
 class TablePaddingTest(unittest.TestCase):
@@ -336,7 +362,7 @@ class TablePaddingTest(unittest.TestCase):
         table = (
             "  Type     Reason   Age   From     Message\n"
             "  ----     ------   ----  ----     -------\n"
-            "  Warning  BackOff  2m    kubelet  Back-off  restarting 10.4.13.170"
+            "  Warning  BackOff  12m   kubelet  Back-off  restarting 10.4.13.170"
         )
         self.assertEqual(
             norm(table),
@@ -2241,7 +2267,7 @@ class NestedJsonTest(unittest.TestCase):
     def test_tool_result_json_is_normalized_inside(self):
         content = json.dumps({"output": "pod web-7d4b9c8f6d-x2k9p age: 5m", "exit_code": 0, "pid": 4821})
         self.assertEqual(
-            json.loads(norm(content)), {"exit_code": 0, "output": "pod web-⟦POD_1⟧ age: ⟦AGEm_1⟧", "pid": "⟦NUM_1⟧"}
+            json.loads(norm(content)), {"exit_code": 0, "output": "pod web-⟦POD_1⟧ age: ⟦AGEms_1⟧", "pid": "⟦NUM_1⟧"}
         )
 
 
@@ -2482,10 +2508,10 @@ class HistorySwapTest(unittest.TestCase):
                  "name": "terminal", "arguments": json.dumps({"command": "kubectl get pod web-5f6c7d8b9c-m8n7q"})}}]},
         ]}, NOW)
         self.assertEqual(n.messages[2], {
-            "content": "web-⟦POD_1⟧ restarted ⟦AGEm_1⟧ ago, pid ⟦NUM_2⟧, see acme/app@⟦COMMIT_1⟧", "role": "assistant",
+            "content": "web-⟦POD_1⟧ restarted ⟦AGEms_1⟧ ago, pid ⟦NUM_2⟧, see acme/app@⟦COMMIT_1⟧", "role": "assistant",
             "tool_calls": [{"function": {"arguments": json.dumps({"command": "kubectl get pod web-⟦POD_2⟧"}, ensure_ascii=False),
                                          "name": "terminal"}, "id": "⟦OPAQUE_2⟧", "type": "function"}]})
-        self.assertEqual(n.mapping.counts, {"TASK": 1, "POD": 2, "COMMIT": 1, "NUM": 2, "OPAQUE": 2, "IP": 1, "AGEm": 1})
+        self.assertEqual(n.mapping.counts, {"TASK": 1, "POD": 2, "COMMIT": 1, "NUM": 2, "OPAQUE": 2, "IP": 1, "AGEms": 1})
 
 
 if __name__ == "__main__":
