@@ -62,6 +62,7 @@ take until a fix is available.
 holds these assessments. Each assessment names the first release that it applies to. An earlier
 release, such as a patch of an older release line, does not get the statement. A release gets a
 statement only when the commit of that release has the assessment in this file.
+A security approver of the project must approve each change to this file.
 
 ## Known issues and OpenVEX in a release
 

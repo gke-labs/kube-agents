@@ -89,6 +89,30 @@ EVAL_CREW = CONFIG["reviewers"]["groups"]["eval-crew"]
 # narrowed for an author whose own approval does not cover the change.
 POOL = OWNERS + REVIEWERS
 REPO_ROOT = _HERE.parent
+# The source of the OpenVEX statements a release signs: scripts/OWNERS fences
+# it to the security-approvers alias. The files beside it are the neighbours
+# a looser regex would take: the scripts that read it, its test, a suffixed
+# copy, a longer name ending in it, a directory of that name, and the same
+# name in other directories.
+SECURITY_APPROVERS_ALIAS = "security-approvers"
+OPENVEX_STATEMENTS_FILE = "scripts/release/openvex_statements.json"
+BESIDE_OPENVEX_STATEMENTS = (
+    "scripts/release/openvex_statements.json.bak",
+    "scripts/release/old_openvex_statements.json",
+    "scripts/release/openvex_statementsXjson",
+    "scripts/release/openvex_statements.json/part.json",
+    "scripts/release/release_vex.py",
+    "scripts/release/generate_release_vex.sh",
+    "scripts/release/README.md",
+    "scripts/release/sub/release/openvex_statements.json",
+    "scripts/openvex_statements.json",
+    "scripts/installer/release/openvex_statements.json",
+    "release/openvex_statements.json",
+    "hack/release/openvex_statements.json",
+    "tests/test_release_vex.py",
+)
+# How many seeded draws the selection test for that file makes.
+SELECTION_SEEDS = 40
 LIVE_CONFIG = REPO_ROOT / rr.DEFAULT_CONFIG_PATH
 
 # The OWNERS approvers the verdict check is handed in these tests, plus one
@@ -437,6 +461,50 @@ class SelectionTest(unittest.TestCase):
         for path in beside:
             with self.subTest(path=path):
                 self.assertEqual(set(by_file[path]), root)
+
+    def test_the_openvex_statements_need_a_security_approver_and_nothing_beside_them_does(self):
+        # scripts/release/openvex_statements.json is the source of the OpenVEX
+        # statements a release signs, so only security-approvers can /approve
+        # it (scripts/OWNERS, no_parent_owners). The scripts that read it, its
+        # tests and a file of the same name elsewhere stay with the root
+        # approvers: a filter anchored at one end only would take some of
+        # them. Read from the tree as it stands.
+        security = {login.lower() for login in rr.load_owners_aliases(REPO_ROOT)[SECURITY_APPROVERS_ALIAS]}
+        root = set(rr.approvers_by_file(["README.md"], root=REPO_ROOT)["README.md"])
+        self.assertTrue(security)
+        self.assertNotEqual(security, root)
+        by_file = rr.approvers_by_file([OPENVEX_STATEMENTS_FILE, *BESIDE_OPENVEX_STATEMENTS], root=REPO_ROOT)
+        self.assertEqual(set(by_file[OPENVEX_STATEMENTS_FILE]), security)
+        for path in BESIDE_OPENVEX_STATEMENTS:
+            with self.subTest(path=path):
+                self.assertEqual(set(by_file[path]), root)
+        # The pool filter in the same file still holds beside the new one.
+        crew = {login.lower() for login in rr.load_owners_aliases(REPO_ROOT)["eval-crew"]}
+        self.assertEqual(rr.applicable_approvers(["scripts/pool_requirements.py"], REPO_ROOT), crew)
+        # A root approver who is not a security approver does not self-approve
+        # the file, alone or in a mixed change; a security approver does.
+        outsider = sorted(root - security)[0]
+        member = sorted(security)[0]
+        self.assertFalse(rr.author_approves([OPENVEX_STATEMENTS_FILE], outsider, REPO_ROOT))
+        self.assertFalse(rr.author_approves(["README.md", OPENVEX_STATEMENTS_FILE], outsider, REPO_ROOT))
+        self.assertTrue(rr.author_approves([OPENVEX_STATEMENTS_FILE], member, REPO_ROOT))
+
+    def test_a_statements_change_asks_a_security_approver_with_no_config_entry(self):
+        # .github/auto_request_review.yml has no entry for the file: the
+        # catch-all pool holds every security approver, and draw_covering
+        # keeps drawing until each changed file has an approver asked. An
+        # alias member outside the pool would never be drawn, and an alias
+        # wholly outside it would leave the file with nobody asked.
+        config = rr.load_config(LIVE_CONFIG)
+        security = {login.lower() for login in rr.load_owners_aliases(REPO_ROOT)[SECURITY_APPROVERS_ALIAS]}
+        pool = {login.lower() for login in rr.reviewers_by_changed_files(config, [OPENVEX_STATEMENTS_FILE], "author")}
+        self.assertTrue(security <= pool, security - pool)
+        for changed in ([OPENVEX_STATEMENTS_FILE], ["README.md", OPENVEX_STATEMENTS_FILE]):
+            by_file = rr.approvers_by_file(changed, root=REPO_ROOT)
+            for seed in range(SELECTION_SEEDS):
+                with self.subTest(changed=changed, seed=seed):
+                    picked = rr.select_reviewers(config, changed, "author", rng=random.Random(seed), approvers_by_file=by_file)
+                    self.assertTrue({login.lower() for login in picked} & security, picked)
 
     def test_the_nightly_file_a_case_and_the_deploy_script_stay_with_root(self):
         # Decision A (#1546, 2026-09-15): the nightly file, a new case directory
