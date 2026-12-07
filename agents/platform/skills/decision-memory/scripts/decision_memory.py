@@ -770,9 +770,9 @@ def sources_refusal(sources: Any) -> str:
 
 def validate_record(rec: Record, require_sources: bool = False) -> List[str]:
     """A record's frontmatter problems. ``require_sources`` (validate
-    --project) holds every record to having sources, as a project record must;
-    a record that declares ``role: project`` is held to it anyway, and any
-    record's sources are checked wherever present."""
+    --project) holds every record to a project record's source rules; a
+    record that declares ``role: project`` is held to them anyway. A shared
+    record's sources are never checked."""
     if rec.meta.get("_parse_error"):
         return [str(rec.meta["_parse_error"])]
     errs = []

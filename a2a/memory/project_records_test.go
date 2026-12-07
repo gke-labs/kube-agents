@@ -826,3 +826,66 @@ func TestAnOutcomeSourceBlankToPythonIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// An outcome naming a project record that only the Git-verified snapshot
+// holds (a repository other than the primary one keeps its records there,
+// not in RepoDir) is refused like one in RepoDir, and writes nothing.
+func TestAnOutcomeNamingAGitVerifiedProjectRecordIsRefused(t *testing.T) {
+	for _, kind := range []OutcomeKind{OutcomeApproved, OutcomeModifiedMerged, OutcomeRefused, OutcomeRetired} {
+		t.Run(string(kind), func(t *testing.T) {
+			verified, repoDir := t.TempDir(), t.TempDir()
+			proj := projectRecord("LES-2026-199", goodPR)
+			proj.Meta.Status = StatusActive
+			if err := SaveRecord(verified, &proj); err != nil {
+				t.Fatal(err)
+			}
+			cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, VerifiedRepoDir: verified, RepoID: "acme/gitops"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = cur.ProcessOutcome(context.Background(), OutcomeEvent{
+				Schema: OutcomeSchema, Kind: kind, RecordID: "LES-2026-199", RecordType: RecordTypeLesson,
+				Repo: "acme/gitops", PRNumber: 299, Title: "Shared text under a project id", Rule: "Keep checkout memory >= 512Mi.",
+			}, "")
+			if err == nil || !strings.Contains(err.Error(), "project record") {
+				t.Fatalf("err = %v, want the project record refused", err)
+			}
+			recs, err := LoadRecords(repoDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(recs) != 0 {
+				t.Fatalf("RepoDir holds %d records after a refused outcome", len(recs))
+			}
+		})
+	}
+}
+
+// Without Hindsight, a dream or index report lists what a sync would have
+// upserted: never a project record.
+func TestANoHindsightReportNeverListsAProjectRecord(t *testing.T) {
+	shared := projectRecord("LES-2026-200", goodPR)
+	shared.Meta.Role, shared.Meta.Repo = "", ""
+	proj := projectRecord("LES-2026-201", goodPR)
+	proj.Meta.Repo = ""
+	if got := sharedUpsertIDs([]Record{shared, proj, {}}); !slices.Equal(got, []string{"LES-2026-200"}) {
+		t.Fatalf("sharedUpsertIDs = %v, want the shared record alone", got)
+	}
+	verified := t.TempDir()
+	for _, r := range []Record{shared, proj} {
+		if err := SaveRecord(verified, &r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), VerifiedRepoDir: verified, RepoID: "acme/gitops"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := cur.RunDreamForRepo(context.Background(), "acme/gitops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(report.Upserted, "LES-2026-201") || !slices.Contains(report.Upserted, "LES-2026-200") {
+		t.Fatalf("dream report upserted %v, want LES-2026-200 and not the project record", report.Upserted)
+	}
+}

@@ -1481,11 +1481,22 @@ func (c *Curator) ProcessOutcome(ctx context.Context, ev OutcomeEvent, correlati
 	// Project records are read-only to the curator: an outcome may not target,
 	// match, or supersede one, or the rebuilt record would lose its role and
 	// land in the shared bank.
+	// The Git-verified snapshot counts too: a repository other than the
+	// primary one has its records there and not in RepoDir.
 	if id := strings.TrimSpace(ev.RecordID); id != "" {
+		gitRec, inGit := gitByID[id]
+		if inGit && gitRec.IsProject() {
+			return OutcomeProcessResult{}, fmt.Errorf("record %s is a project record; outcomes can't change it", id)
+		}
 		for _, r := range records {
 			if r.Meta.ID == id && r.IsProject() {
 				return OutcomeProcessResult{}, fmt.Errorf("record %s is a project record; outcomes can't change it", id)
 			}
+		}
+	}
+	for id, r := range gitByID {
+		if r.IsProject() {
+			delete(gitByID, id)
 		}
 	}
 	shared := records[:0:0]
@@ -4208,10 +4219,7 @@ func (c *Curator) IndexRepo(ctx context.Context, req MemoryQueryRequest) MemoryQ
 			}
 			backend = "hindsight"
 		} else {
-			upserted = make([]string, 0, len(normalized))
-			for _, r := range normalized {
-				upserted = append(upserted, r.Meta.ID)
-			}
+			upserted = sharedUpsertIDs(normalized)
 			deleted = []string{}
 		}
 		c.mu.Lock()
@@ -4316,10 +4324,7 @@ func (c *Curator) IndexRepo(ctx context.Context, req MemoryQueryRequest) MemoryQ
 		}
 		backend = "hindsight"
 	} else {
-		upserted = make([]string, 0, len(normalized))
-		for _, r := range normalized {
-			upserted = append(upserted, r.Meta.ID)
-		}
+		upserted = sharedUpsertIDs(normalized)
 		deleted = []string{}
 	}
 
@@ -4417,7 +4422,7 @@ func SyncRecordListToHindsight(ctx context.Context, hs *HindsightClient, repoID 
 		if strings.TrimSpace(r.Meta.ID) == "" {
 			continue
 		}
-		if r.IsProject() {
+		if !syncsAsShared(r) {
 			projectDocIDs[r.DocumentID(repoID)] = true // never retained; an earlier shared copy is deleted below
 			continue
 		}
@@ -4453,6 +4458,24 @@ func SyncRecordListToHindsight(ctx context.Context, hs *HindsightClient, repoID 
 		deleted = append(deleted, doc.ID)
 	}
 	return upserted, deleted, nil
+}
+
+// syncsAsShared reports whether a sync retains r in the shared bank: it has
+// an id and isn't project memory. A report written without Hindsight lists
+// the same records a sync would (sharedUpsertIDs).
+func syncsAsShared(r Record) bool {
+	return strings.TrimSpace(r.Meta.ID) != "" && !r.IsProject()
+}
+
+// sharedUpsertIDs is the ids a sync of records would report upserted.
+func sharedUpsertIDs(records []Record) []string {
+	ids := make([]string, 0, len(records))
+	for _, r := range records {
+		if syncsAsShared(r) {
+			ids = append(ids, r.Meta.ID)
+		}
+	}
+	return ids
 }
 
 // SyncRecordsToHindsight upserts all valid local OKF records and external
@@ -5478,11 +5501,7 @@ func (c *Curator) RunDreamForRepo(ctx context.Context, repoID string) (DreamRepo
 		report.Upserted = upserted
 		report.Deleted = deleted
 	} else {
-		for _, r := range verifiedRecords {
-			if strings.TrimSpace(r.Meta.ID) != "" {
-				report.Upserted = append(report.Upserted, r.Meta.ID)
-			}
-		}
+		report.Upserted = append(report.Upserted, sharedUpsertIDs(verifiedRecords)...)
 	}
 
 	setDreamSilent(&report)
@@ -5596,11 +5615,13 @@ func (c *Curator) RunDream(ctx context.Context) (DreamReport, error) {
 		report.Upserted = upserted
 		report.Deleted = deleted
 	} else {
+		valid := make([]Record, 0, len(records))
 		for _, r := range records {
-			if len(ValidateRecord(r)) == 0 && !r.IsProject() {
-				report.Upserted = append(report.Upserted, r.Meta.ID)
+			if len(ValidateRecord(r)) == 0 {
+				valid = append(valid, r)
 			}
 		}
+		report.Upserted = append(report.Upserted, sharedUpsertIDs(valid)...)
 	}
 
 	setDreamSilent(&report)
