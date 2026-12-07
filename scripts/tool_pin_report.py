@@ -289,12 +289,17 @@ def verified_sums(tool, version, fetch):
     """The sha256 of the download of each arch, computed here from the download and found in
     the checksum file of the release. A download that fails or a sum that is not there raises."""
     sums = {}
+    # The text of each checksum file by its address: yq, tofu and gh publish one file for the
+    # two arches, and it is fetched one time.
+    published = {}
     for arch in ARCHES:
         file_name = tool["file"].format(version=version, arch=arch)
         checksums = tool["checksums"].format(version=version, file=file_name)
         computed = hashlib.sha256(fetch(tool["url"].format(repo=tool["repo"], version=version, file=file_name))).hexdigest()
-        published = fetch(tool["url"].format(repo=tool["repo"], version=version, file=checksums)).decode("utf-8")
-        if computed not in published_sums(published, file_name):
+        checksums_url = tool["url"].format(repo=tool["repo"], version=version, file=checksums)
+        if checksums_url not in published:
+            published[checksums_url] = fetch(checksums_url).decode("utf-8")
+        if computed not in published_sums(published[checksums_url], file_name):
             raise ValueError(f"the sha256 of {file_name} ({computed}) is not in the published {checksums}")
         sums[arch] = computed
     return sums

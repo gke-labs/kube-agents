@@ -335,6 +335,16 @@ class ChecksumTest(unittest.TestCase):
             # Each call went to an address that the test wrote out.
             self.assertEqual(set(fetch.calls), set(fetch.table), name)
 
+    def test_each_address_is_fetched_one_time(self):
+        # helm has a checksum file for each download (4 addresses); yq, tofu and gh have one
+        # checksum file for the two arches (3 addresses).
+        for name, addresses in (("helm", 4), ("yq", 3), ("tofu", 3), ("gh", 3)):
+            fetch = FakeFetch()
+            publish(fetch.table, name, self.VERSIONS[name])
+            report.verified_sums(tool(name), self.VERSIONS[name], fetch)
+            self.assertEqual(len(fetch.table), addresses, name)
+            self.assertEqual(sorted(fetch.calls), sorted(fetch.table), name)
+
     def test_a_published_sum_that_is_not_the_sum_of_the_download_raises(self):
         for name, version in self.VERSIONS.items():
             for arch in ("amd64", "arm64"):
