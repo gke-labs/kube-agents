@@ -1282,10 +1282,52 @@ echo "rc=$?"
             self.assertIn("keeps it off", real)
 
     def test_nothing_is_said_when_redaction_is_on_or_not_recorded(self):
-        for recorded in ("LITELLM_REDACTION_ENABLED=true\n", "PROJECT_ID=p\n", "LITELLM_REDACTION_ENABLED=\n"):
+        # A misspelling is not off: the tfvars generator refuses it.
+        for recorded in ("LITELLM_REDACTION_ENABLED=true\n", "PROJECT_ID=p\n", "LITELLM_REDACTION_ENABLED=\n", "LITELLM_REDACTION_ENABLED=maybe\n"):
             with self.subTest(recorded=recorded), tempfile.TemporaryDirectory() as tmp:
                 out, _ = self._run(tmp, recorded)
                 self.assertNotIn("keeps it off", out)
+
+
+class RetagKeepsRecordedRedactionOffTest(unittest.TestCase):
+    """The chart-only modes (operator, harness) retag the release over the new
+    chart, whose default turns request redaction on (#8467). A release
+    rendered before that carries no litellm.redaction key when it was off, so
+    an install.env that records it off has to keep it off there too."""
+
+    def _records_off(self, recorded):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = pathlib.Path(tmp) / "install.env"
+            env_file.write_text(recorded)
+            script = f"""
+KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"
+source "{_REPO_ROOT}/scripts/installer/installer_common.sh"
+trap 'echo "ABORT BANNER line $LINENO" >&2' ERR
+unset LITELLM_REDACTION_ENABLED
+load_install_env {shlex.quote(str(env_file))}
+if install_env_records_redaction_off {shlex.quote(str(env_file))}; then echo OFF; else echo NOT_OFF; fi
+"""
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=get_isolated_test_env())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("ABORT BANNER", proc.stderr)
+            return proc.stdout.strip().splitlines()[-1]
+
+    def test_off_spellings_read_as_off_and_nothing_else_does(self):
+        for value in ("false", "False", "no", "off", "0"):
+            with self.subTest(value=value):
+                self.assertEqual(self._records_off(f"LITELLM_REDACTION_ENABLED={value}\n"), "OFF")
+        for recorded in ("LITELLM_REDACTION_ENABLED=true\n", "LITELLM_REDACTION_ENABLED=\n", "PROJECT_ID=p\n", "LITELLM_REDACTION_ENABLED=maybe\n"):
+            with self.subTest(recorded=recorded):
+                self.assertEqual(self._records_off(recorded), "NOT_OFF")
+
+    def test_the_retag_sets_redaction_off_when_install_env_records_it_off(self):
+        text = _UPGRADE_SH.read_text()
+        start = text.index("  helm_retag() {")
+        retag = text[start : text.index("\n  }\n", start)]
+        self.assertIn(
+            'if install_env_records_redaction_off "${install_env_file:-}"; then\n      set_args+=(--set "litellm.redaction.enabled=false")',
+            retag,
+        )
 
 
 class RecordedPluginImageTagKeysTest(unittest.TestCase):

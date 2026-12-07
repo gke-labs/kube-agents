@@ -139,7 +139,7 @@ AgentProfiles; the `profile` role is the one that stays.
 cluster network. A NetworkPolicy matches addresses, not names. So the server table is the only
 thing that limits which host the broker calls for MCP.
 
-**Redaction.** The gateway redaction is on by default since #8467, for credential patterns only
+**Redaction.** The gateway redaction is on by default since #8467, for credential patterns and e-mail addresses
 (`litellm.redaction` in `charts/kube-agents/values.yaml`), covers only the request to the model, and stops the request on an
 error (`charts/kube-agents/files/litellm_redaction_callback.py`). The relay replaces the credential
 shapes of `credential_shapes.py` in a reply to a role of `REDACTED_OUTPUT_ROLES`
@@ -452,8 +452,8 @@ Residuals, stated:
 - One credential reads the whole account. A log read can also return lines that this install sent
   to that system. The admin limits both on the side of the server.
 - The arguments of each call leave the cluster as the model wrote them. Tool results go to the
-  model provider with credential patterns masked by default (#8467), and nothing more unless the
-  admin adds rules.
+  model provider with credential patterns and e-mail addresses masked by default (#8467), and nothing
+  more unless the admin adds rules.
 - The server records each call under the one service identity. Only the broker's log has the
   caller.
 - The agent can read each entry of the PlatformAgent, but not the Secret.

@@ -3063,8 +3063,17 @@ bootstrap_install_env_file() {
     # Gateway redaction: a flag sets it for this run, and the next upgrade.sh
     # or --menu apply regenerates from the file. On by default (#8467), so an
     # empty recorded value reads as on, as the generator reads it.
+    # Only for off: unrecorded or empty already renders on, so =true over it
+    # is not undone by the next run.
+    local redaction_flag_off=""
+    if [ -n "${PARAM_LITELLM_REDACTION_ENABLED:-}" ] && ! is_truthy "$PARAM_LITELLM_REDACTION_ENABLED"; then
+      redaction_flag_off="$PARAM_LITELLM_REDACTION_ENABLED"
+    elif [ -n "${PARAM_LITELLM_REDACTION_ENABLED:-}" ] && install_env_records_key "$destination" LITELLM_REDACTION_ENABLED \
+      && [ -n "$(recorded_install_env_value "$destination" LITELLM_REDACTION_ENABLED)" ]; then
+      redaction_flag_off="$PARAM_LITELLM_REDACTION_ENABLED"
+    fi
     warn_flag_beats_unrecorded_file_value "$destination" LITELLM_REDACTION_ENABLED --litellm-redaction \
-      "${PARAM_LITELLM_REDACTION_ENABLED:-}" \
+      "$redaction_flag_off" \
       "A later run without it renders gateway redaction from what the file records, on when it records none, so the next upgrade.sh or --menu apply can undo what this run set." \
       true \
       "every later install.sh run" \

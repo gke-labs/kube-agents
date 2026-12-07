@@ -7517,11 +7517,16 @@ class LitellmRedactionPersistsThroughInstallEnvTest(unittest.TestCase):
                 tmp, "PROJECT_ID=p\n",
                 'PARAM_LITELLM_REDACTION_ENABLED=true; PARAM_LITELLM_REDACTION_IP_ALLOW_CIDRS="10.0.0.0/8 fd00::/8"',
             )
-        self.assertIn("--litellm-redaction=true applies to this run only", out)
-        self.assertIn("records no LITELLM_REDACTION_ENABLED", out)
-        self.assertIn("on when it records none, so the next upgrade.sh or --menu apply can undo what this run set", out)
-        self.assertIn("Set LITELLM_REDACTION_ENABLED=true in", out)
+        # On over a file that records nothing: unrecorded already renders on
+        # (#8467), so the next run does not undo it and nothing is said.
+        self.assertNotIn("--litellm-redaction=true applies to this run only", out)
         self.assertIn("Set LITELLM_REDACTION_IP_ALLOW_CIDRS=10.0.0.0/8\\ fd00::/8 in", out)
+        with tempfile.TemporaryDirectory() as tmp:
+            off = self._bootstrap_over(tmp, "PROJECT_ID=p\n", "PARAM_LITELLM_REDACTION_ENABLED=false")
+        self.assertIn("--litellm-redaction=false applies to this run only", off)
+        self.assertIn("records no LITELLM_REDACTION_ENABLED", off)
+        self.assertIn("on when it records none, so the next upgrade.sh or --menu apply can undo what this run set", off)
+        self.assertIn("Set LITELLM_REDACTION_ENABLED=false in", off)
 
     def test_turning_redaction_off_over_an_empty_recorded_value_warns(self):
         # On by default (#8467): the generator reads an empty
