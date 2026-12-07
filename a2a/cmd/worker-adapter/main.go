@@ -631,8 +631,10 @@ func sessionTurnCredentialFile(session string, getenv func(string) string) strin
 }
 
 // sessionActiveSkillFile places a session pod's active-skill file beside
-// TurnCredentialFile (the pod's tmpfs task-token mount, outside /scratch so
-// the model's Write tool cannot modify it). Empty when the pod has no
+// TurnCredentialFile (on the pod's tmpfs task-token mount, off /scratch to
+// avoid workspace clutter; tool children share the pod UID and inherit
+// CREDENTIAL_PROXY_ACTIVE_SKILL_FILE, so spoofing is possible and harmless
+// because attribution is metrics-only). Empty when the pod has no
 // TurnCredentialFile (no cluster view or profile worker).
 func sessionActiveSkillFile(turnCredentialFile string) string {
 	return workeradapter.ActiveSkillPathForTokenFile(turnCredentialFile)
