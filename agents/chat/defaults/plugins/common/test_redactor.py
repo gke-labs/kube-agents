@@ -856,9 +856,13 @@ class TestLinearSecretKv(unittest.TestCase):
         for unit in ("ab.cd-ef_", "eyJ-", "a" * 64 + "token "):
             with self.subTest(unit=unit[:12]):
                 self.assertLess(best(fill(unit)), 5 * prose + 0.05, "worst-case input read far slower than prose")
-        # Text packed with real pairs costs one match each: still linear, and
-        # bounded so a regression to a rescan per match shows.
-        self.assertTrue(finishes_within(8.0, AuditRedactor._redact_kv_pairs, fill("a.token=v ")), "not linear")
+        # Text packed with real pairs costs one match each, and a pair whose
+        # name prefix runs past the cap is no match but must not have its value
+        # read again from each word inside it (that was quadratic): both
+        # bounded, so a regression to a rescan shows.
+        for unit in ("a.token=v ", "a" * 65 + "token="):
+            with self.subTest(unit=unit[:12]):
+                self.assertTrue(finishes_within(8.0, AuditRedactor._redact_kv_pairs, fill(unit)), "not linear")
 
 
 class TestMaskPrivateKeys(unittest.TestCase):
