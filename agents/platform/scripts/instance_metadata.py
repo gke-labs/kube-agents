@@ -10,8 +10,10 @@ return those values, for every caller, unless the broker takes them out:
   - `compute instance-groups managed describe` and `list` (a group's
     `allInstancesConfig.properties.metadata`).
 
-The keys stay, so a read can still tell which keys are set (the GCE audit reads
-names only). For these reads the broker:
+An instance's and a project's metadata keys stay, so a read can still tell
+which keys are set (the GCE audit reads names only). A group's
+`allInstancesConfig` is outside the broker's projection, so its metadata
+doesn't come back at all; if gcloud returns it anyway, its values go too. For these reads the broker:
 
   - refuses a `--filter` other than the GCE audit's own pinned filters,
     matched whole, and any `--sort-by` or `--flatten` (check_argv). gcloud
@@ -97,8 +99,20 @@ PINNED_FORMATS = frozenset({
     "json(name,zone)",
     "json(name,size,targetSize,status,currentActions,zone,region)",
 })
-# The fields of a metadata item or block that are not a value.
-KEPT_FIELDS = frozenset({"key", "kind", "fingerprint"})
+# How forced_json walks the caller's argv: a flag and its value are one token
+# (`--zone=z`) or two (`--zone z`).
+FLAG_PREFIX = "-"
+FLAG_VALUE_SEPARATOR = "="
+JOINED_FLAG_WIDTH = 1
+SEPARATE_FLAG_WIDTH = 2
+# The item-list shape of an Instance's or a project's metadata block:
+# {"kind": ..., "fingerprint": ..., "items": [{"key": ..., "value": ...}]}.
+# Only these schema positions keep their scalar: the block's kind and
+# fingerprint, and each item's key. Every other leaf is a value, a map-shaped
+# block's (a group's {"<key>": "<value>"}) included, whatever its key is named.
+METADATA_ITEMS = "items"
+BLOCK_KEPT_FIELDS = frozenset({"kind", "fingerprint"})
+ITEM_KEPT_FIELDS = frozenset({"key"})
 REDACTED = "[REDACTED]"
 
 UNREADABLE_FILTER = (
@@ -170,37 +184,76 @@ def forced_json(argv: list[str]) -> list[str]:
     kept, index = [argv[0], forced], 1
     while index < len(argv):
         token = argv[index]
-        name, separator, _ = token.partition("=")
+        name, separator, _ = token.partition(FLAG_VALUE_SEPARATOR)
         canonical = cluster_metadata_scope.FLAG_ALIASES.get(name, name)
-        takes_value = token.startswith("-") and name in cluster_metadata_scope.command_policy._GCLOUD_FLAGS_WITH_VALUE
-        width = 2 if takes_value and not separator else 1
+        takes_value = token.startswith(FLAG_PREFIX) and name in cluster_metadata_scope.command_policy._GCLOUD_FLAGS_WITH_VALUE
+        width = SEPARATE_FLAG_WIDTH if takes_value and not separator else JOINED_FLAG_WIDTH
         if canonical != FORMAT_FLAG:
             kept.extend(argv[index:index + width])
         index += width
     return kept
 
 
-def _redact_block(value: Any) -> tuple[Any, int]:
-    """A metadata block with every value but KEPT_FIELDS replaced."""
+def _redact_all(value: Any) -> tuple[Any, int]:
+    """value with every leaf replaced but None and booleans; dict keys and
+    the structure stay."""
     if isinstance(value, dict):
         out, count = {}, 0
         for key, item in value.items():
-            if key in KEPT_FIELDS and not isinstance(item, (dict, list)):
-                out[key] = item
-                continue
-            out[key], item_count = _redact_block(item)
+            out[key], item_count = _redact_all(item)
             count += item_count
         return out, count
     if isinstance(value, list):
         out_list, count = [], 0
         for item in value:
-            redacted, item_count = _redact_block(item)
+            redacted, item_count = _redact_all(item)
             out_list.append(redacted)
             count += item_count
         return out_list, count
     if value is None or isinstance(value, bool):
         return value, 0
     return REDACTED, 1
+
+
+def _kept_scalars(value: dict, kept: frozenset[str], descend: dict[str, Any]) -> tuple[dict, int]:
+    """value with each scalar field in kept left as it is, each field in
+    descend redacted by its function, and every other field redacted whole."""
+    out, count = {}, 0
+    for key, item in value.items():
+        if key in kept and not isinstance(item, (dict, list)):
+            out[key] = item
+            continue
+        out[key], item_count = descend.get(key, _redact_all)(item)
+        count += item_count
+    return out, count
+
+
+def _redact_item(item: Any) -> tuple[Any, int]:
+    """One entry of an item-list block: its key stays, the rest goes."""
+    if isinstance(item, dict):
+        return _kept_scalars(item, ITEM_KEPT_FIELDS, {})
+    return _redact_all(item)
+
+
+def _redact_items(items: Any) -> tuple[Any, int]:
+    if not isinstance(items, list):
+        return _redact_all(items)
+    out_list, count = [], 0
+    for item in items:
+        redacted, item_count = _redact_item(item)
+        out_list.append(redacted)
+        count += item_count
+    return out_list, count
+
+
+def _redact_block(value: Any) -> tuple[Any, int]:
+    """A metadata block with every value replaced. Only an item-list block
+    (one with an `items` list) keeps its kind, fingerprint and item keys;
+    any other shape, a map of key to value included, keeps its dict keys and
+    loses every leaf."""
+    if isinstance(value, dict) and isinstance(value.get(METADATA_ITEMS), list):
+        return _kept_scalars(value, BLOCK_KEPT_FIELDS, {METADATA_ITEMS: _redact_items})
+    return _redact_all(value)
 
 
 def _redact_resource(value: Any) -> tuple[Any, int]:

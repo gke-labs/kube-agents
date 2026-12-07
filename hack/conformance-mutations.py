@@ -1155,6 +1155,22 @@ MUTATIONS: list[Mutation] = [
         'rewrite output the cap cut, a possibly partial document, instead of withholding it',
     ),
     Mutation(
+        'A3-metadata-map-block-keeps-schema-names',
+        'agents/platform/scripts/instance_metadata.py',
+        ('    if isinstance(value, dict) and isinstance(value.get(METADATA_ITEMS), list):\n',
+         '    if isinstance(value, dict):\n'),
+        'test_A3_a_planted_value_never_comes_back_when_gcloud_ignores_the_projection',
+        "keep a map-shaped block's value whose key is named kind or fingerprint, as if it were the item-list block's own field",
+    ),
+    Mutation(
+        'A3-metadata-nested-item-value-keeps-key',
+        'agents/platform/scripts/instance_metadata.py',
+        ('        return _kept_scalars(item, ITEM_KEPT_FIELDS, {})\n',
+         '        return _kept_scalars(item, ITEM_KEPT_FIELDS, {"value": _redact_item})\n'),
+        'test_A3_a_planted_value_never_comes_back_when_gcloud_ignores_the_projection',
+        "keep a scalar named key nested under an item's value",
+    ),
+    Mutation(
         'A3-metadata-project-info-unredacted',
         'agents/platform/scripts/instance_metadata.py',
         ('METADATA_FIELDS = ("metadata", "commonInstanceMetadata")',

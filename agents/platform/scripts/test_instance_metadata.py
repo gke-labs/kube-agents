@@ -171,6 +171,30 @@ class ForcedJsonTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertFalse(command_policy.evaluate(argv).allowed)
 
+    def test_only_the_item_list_schema_positions_keep_their_scalar(self):
+        # A map-shaped block's keys are names its creator chose, so one named
+        # key, kind or fingerprint is a value like any other; so is anything
+        # nested under an item's value, and a top-level key in an item-list block.
+        argv = ["gcloud", "compute", "instance-groups", "managed", "list"]
+        for name in ("key", "kind", "fingerprint", "items"):
+            with self.subTest(map_key=name):
+                out = json.dumps([{"name": "g", "allInstancesConfig": {"properties": {"metadata": {name: "v-map"}}}}])
+                got, count = instance_metadata.redact_output(argv, out, False)
+                self.assertNotIn("v-map", got)
+                self.assertEqual(1, count)
+                self.assertIn(name, json.loads(got)[0]["allInstancesConfig"]["properties"]["metadata"])
+        block = {"kind": "compute#metadata", "fingerprint": "f-1", "key": "v-top",
+                 "items": [{"key": "startup-script", "value": {"key": "v-nested", "kind": "v-nested-2"}},
+                           {"key": "user-data", "value": "v-item", "fingerprint": "v-item-2"}]}
+        got, count = instance_metadata.redact_output(["gcloud", "compute", "instances", "describe", "n"],
+                                                     json.dumps({"name": "n", "metadata": block}), False)
+        metadata = json.loads(got)["metadata"]
+        for value in ("v-top", "v-nested", "v-nested-2", "v-item", "v-item-2"):
+            self.assertNotIn(value, got)
+        self.assertEqual(5, count)
+        self.assertEqual(("compute#metadata", "f-1"), (metadata["kind"], metadata["fingerprint"]))
+        self.assertEqual(["startup-script", "user-data"], [item["key"] for item in metadata["items"]])
+
     def test_nested_instance_properties_metadata_is_redacted(self):
         out = json.dumps([{"name": "g", "properties": {"metadata": {"items": [{"key": "k", "value": "v-1"}]}},
                            "sourceInstanceProperties": {"metadata": {"items": [{"key": "k", "value": "v-2"}]}}}])

@@ -4551,6 +4551,18 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
                 out, _ = im.redact_output(ran, json.dumps([full]), cut=False)
                 self.assertNotIn(self.VALUE, out)
                 self.assertIn("startup-script", out)
+        # Only an item-list block's own fields keep their scalar: a group's
+        # map-shaped metadata with a key named like one of them, and anything
+        # nested under an item's value, are values too.
+        for name in ("key", "kind", "fingerprint"):
+            with self.subTest(map_key=name):
+                group = {"name": "g", "allInstancesConfig": {"properties": {"metadata": {name: self.VALUE}}}}
+                out, _ = im.redact_output(["gcloud", "compute", "instance-groups", "managed", "list"],
+                                          json.dumps([group]), cut=False)
+                self.assertNotIn(self.VALUE, out)
+        nested = {"name": "n", "metadata": {"items": [{"key": "startup-script", "value": {"key": self.VALUE}}]}}
+        out, _ = im.redact_output(["gcloud", "compute", "instances", "describe", "n"], json.dumps(nested), cut=False)
+        self.assertNotIn(self.VALUE, out)
 
     def test_A3_a_filter_sort_or_flatten_on_a_compute_read_is_refused(self) -> None:
         # gcloud filters and sorts on the real values, so either answers one
