@@ -5,6 +5,7 @@ set -euo pipefail
 
 readonly VEX_STATEMENTS_FILENAME="openvex_statements.json"
 readonly VEX_RENDERER_FILENAME="release_vex.py"
+readonly COSIGN_BUNDLE_SUFFIX=".bundle"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
@@ -98,7 +99,19 @@ if gh release view "${RELEASE_VERSION}" --repo "${TARGET_REPO}" >/dev/null 2>&1;
     exit 0
   fi
   echo "ℹ️ GitHub Release '${RELEASE_VERSION}' already exists for repository ${TARGET_REPO}."
+  # The notes call below, which refuses an OpenVEX document with no Cosign
+  # bundle, runs for a new release only. The same refusal here, before any
+  # upload: --clobber would otherwise publish an unsigned document.
   if [ "${#dist_files[@]}" -gt 0 ]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+      echo "❌ ERROR: 'python3' is mandatory in CI for naming the OpenVEX document but was not found in PATH." >&2
+      exit 1
+    fi
+    vex_name="$(python3 "${SCRIPT_DIR}/${VEX_RENDERER_FILENAME}" asset-name --version "${RELEASE_VERSION}")"
+    if [ -f "${DIST_DIR}/${vex_name}" ] && [ ! -f "${DIST_DIR}/${vex_name}${COSIGN_BUNDLE_SUFFIX}" ]; then
+      echo "❌ ERROR: ${DIST_DIR}/${vex_name} exists but its Cosign signature ${vex_name}${COSIGN_BUNDLE_SUFFIX} does not; nothing uploaded." >&2
+      exit 1
+    fi
     echo "🚀 Uploading/updating release assets to existing release '${RELEASE_VERSION}'..."
     gh release upload "${RELEASE_VERSION}" ${dist_files[@]+"${dist_files[@]}"} \
       --repo "${TARGET_REPO}" \
@@ -150,6 +163,7 @@ trap 'rm -f "${SECURITY_NOTES_FILE}"' EXIT
 python3 "${SCRIPT_DIR}/${VEX_RENDERER_FILENAME}" notes \
   --statements "${VEX_STATEMENTS_FILE:-${SCRIPT_DIR}/${VEX_STATEMENTS_FILENAME}}" \
   --version "${RELEASE_VERSION}" \
+  --release-commit "${RELEASE_COMMIT}" \
   --repo "${TARGET_REPO}" \
   --dist-dir "${DIST_DIR}" \
   --require-signature \

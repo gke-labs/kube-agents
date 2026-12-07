@@ -11,11 +11,15 @@ import copy
 import importlib.util
 import io
 import json
+import os
 import pathlib
+import runpy
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
+from tests.testing.common import create_mock_git_repo
 from tests.testing.release import parse_required_release_images
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -58,6 +62,11 @@ AFFECTED = {
 
 def _refs(*pairs):
     return [f"{name}={registry}/{name}@sha256:{digest}" for name, registry, digest in pairs]
+
+
+def _pairs(*entries):
+    """What a release commit states when its copy of the source holds `entries`."""
+    return release_vex.statement_pairs({"statements": list(entries)})
 
 
 def _problems(source, known_images=None):
@@ -134,6 +143,13 @@ class ValidateSourceTest(unittest.TestCase):
             "text with a backtick": _one(AFFECTED, action_statement="Run `upgrade.sh`."),
             "status as a list": _one(AFFECTED, status=["affected"]),
             "status as an object": _one(AFFECTED, status={"is": "affected"}),
+            "empty impact": _one(NOT_AFFECTED, impact_statement=""),
+            "multi-line impact": _one(NOT_AFFECTED, impact_statement="one\ntwo"),
+            "padded impact": _one(NOT_AFFECTED, impact_statement=" The image is not affected. "),
+            "overlong impact": _one(NOT_AFFECTED, impact_statement="x" * (release_vex.MAX_TEXT_LENGTH + 1)),
+            "impact with a backtick": _one(NOT_AFFECTED, impact_statement="No `sshd` runs."),
+            "impact not a string": _one(NOT_AFFECTED, impact_statement=["The image is not affected."]),
+            "status notes with a backtick": _one(NOT_AFFECTED, status_notes="See `ps`."),
         }
         for name, source in cases.items():
             with self.subTest(case=name):
@@ -155,6 +171,22 @@ class ValidateSourceTest(unittest.TestCase):
         problems = _problems(_one(NOT_AFFECTED, images=["platfrom-agent"]), set(RELEASE_IMAGES))
         self.assertEqual(len(problems), 1)
         self.assertIn("'platfrom-agent' is not a release image", problems[0])
+
+    def test_a_key_that_occurs_twice_is_refused(self):
+        # json.loads keeps the last value: the first source would apply from 0.1.0,
+        # and the second would hold no statement at all.
+        entry = json.dumps(dict(AFFECTED, applies_from="0.60.0"))[:-1] + ', "applies_from": "0.1.0"}'
+        cases = {
+            "applies_from": '{"statements": [' + entry + "]}",
+            "statements": '{"statements": [' + json.dumps(AFFECTED) + '], "statements": []}',
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for key, text in cases.items():
+                path = pathlib.Path(temp_dir) / f"{key}.json"
+                path.write_text(text)
+                with self.subTest(key=key), self.assertRaises(release_vex.VexError) as raised:
+                    release_vex.load_source(path)
+                self.assertIn(f"the key '{key}' occurs twice", raised.exception.problems[0])
 
     def test_load_source_refuses_invalid_json(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -178,13 +210,15 @@ class CheckedInStatementsTest(unittest.TestCase):
 
 class SelectForReleaseTest(unittest.TestCase):
     def test_entries_are_cut_to_the_release_images_and_sorted(self):
-        selected = release_vex.select_for_release([NOT_AFFECTED, AFFECTED], ["k8s-operator", "platform-agent"], VERSION)
+        selected = release_vex.select_for_release(
+            [NOT_AFFECTED, AFFECTED], ["k8s-operator", "platform-agent"], VERSION, _pairs(NOT_AFFECTED, AFFECTED)
+        )
         self.assertEqual([entry["vulnerability"] for entry in selected], ["CVE-2026-11111", "GHSA-2c3f-4g5h-6j7m"])
         self.assertEqual(selected[1]["images"], ["k8s-operator"])
         self.assertEqual(release_vex.affected_images(selected), ["k8s-operator", "platform-agent"])
 
     def test_entry_for_an_image_the_release_does_not_ship_is_dropped(self):
-        self.assertEqual(release_vex.select_for_release([NOT_AFFECTED], ["k8s-operator"], VERSION), [])
+        self.assertEqual(release_vex.select_for_release([NOT_AFFECTED], ["k8s-operator"], VERSION, _pairs(NOT_AFFECTED)), [])
 
 
 class AppliesFromTest(unittest.TestCase):
@@ -192,7 +226,7 @@ class AppliesFromTest(unittest.TestCase):
 
     def _selected(self, version, applies_from):
         entry = dict(NOT_AFFECTED, applies_from=applies_from)
-        return release_vex.select_for_release([entry], RELEASE_IMAGES, version)
+        return release_vex.select_for_release([entry], RELEASE_IMAGES, version, _pairs(entry))
 
     def test_a_line_patch_below_the_bound_gets_no_statement(self):
         self.assertEqual(self._selected("0.2.7", "0.3.0"), [])
@@ -210,9 +244,106 @@ class AppliesFromTest(unittest.TestCase):
         self.assertEqual(len(self._selected("0.3.10", "0.3.9")), 1)
 
 
+class ReleaseCommitTest(unittest.TestCase):
+    """The checkout can be ahead of the commit the images were built from.
+
+    A statement applies only when the release commit's own copy of the source
+    states it too, so one that depends on a change is not made for a commit
+    that predates the change.
+    """
+
+    def _selected(self, checkout, committed, version=VERSION):
+        return release_vex.select_for_release(checkout, RELEASE_IMAGES, version, _pairs(*committed))
+
+    def test_candidate_older_than_the_statement_gets_none(self):
+        self.assertEqual(self._selected([NOT_AFFECTED], []), [])
+
+    def test_candidate_that_carries_the_statement_gets_it(self):
+        (entry,) = self._selected([NOT_AFFECTED], [NOT_AFFECTED])
+        self.assertEqual(entry["vulnerability"], NOT_AFFECTED["vulnerability"])
+
+    def test_removal_in_the_checkout_drops_the_statement(self):
+        self.assertEqual(self._selected([], [NOT_AFFECTED]), [])
+
+    def test_identity_is_the_vulnerability_and_the_image(self):
+        other_image = dict(NOT_AFFECTED, images=["k8s-operator"])
+        other_id = dict(NOT_AFFECTED, vulnerability="CVE-2026-99999")
+        self.assertEqual(self._selected([NOT_AFFECTED], [other_image]), [])
+        self.assertEqual(self._selected([NOT_AFFECTED], [other_id]), [])
+        # Only the images the commit states for the vulnerability are kept.
+        (entry,) = self._selected([AFFECTED], [dict(AFFECTED, images=["web-console"])])
+        self.assertEqual(entry["images"], ["web-console"])
+
+    def test_text_is_the_checkouts_when_the_two_copies_differ(self):
+        committed = dict(NOT_AFFECTED, impact_statement="An earlier wording.", assessed="2026-11-01")
+        (entry,) = self._selected([NOT_AFFECTED], [committed])
+        self.assertEqual(entry["impact_statement"], NOT_AFFECTED["impact_statement"])
+        self.assertEqual(entry["assessed"], NOT_AFFECTED["assessed"])
+
+    def test_backport_reaches_only_the_lines_that_carry_the_entry(self):
+        # The change is on main from 0.5.0 and backported to 0.3.5; 0.4.2 has no backport.
+        entry = dict(NOT_AFFECTED, applies_from="0.3.5")
+        self.assertEqual(self._selected([entry], [], "0.3.4"), [])
+        self.assertEqual(len(self._selected([entry], [entry], "0.3.5")), 1)
+        self.assertEqual(self._selected([entry], [], "0.4.2"), [])
+        self.assertEqual(len(self._selected([entry], [entry], "0.5.0")), 1)
+
+    def test_a_commit_copy_of_an_older_shape_still_states_its_entries(self):
+        old_shape = {"vulnerability": NOT_AFFECTED["vulnerability"], "images": ["platform-agent"], "state": "x"}
+        source = {"statements": [old_shape, "not an entry", {"vulnerability": 7, "images": ["a"]}, {"images": "a"}]}
+        self.assertEqual(release_vex.statement_pairs(source), {(NOT_AFFECTED["vulnerability"], "platform-agent")})
+        for not_a_source in ([], {}, {"statements": {}}, "text", None):
+            self.assertEqual(release_vex.statement_pairs(not_a_source), set())
+
+    def test_commit_without_a_readable_source_states_nothing(self):
+        text = json.dumps({"statements": [NOT_AFFECTED]})
+        cases = {
+            "no commit": ("", lambda commit, path: text),
+            "no file at the commit": ("abc", lambda commit, path: None),
+            "invalid JSON": ("abc", lambda commit, path: '{"statements": ['),
+            "a key twice": ("abc", lambda commit, path: '{"statements": [], "statements": ' + text[15:]),
+        }
+        for name, (commit, git_show) in cases.items():
+            with self.subTest(case=name), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(release_vex.release_commit_pairs(commit, git_show), set())
+                self.assertIn("NOTE:", stderr.getvalue())
+
+    def test_the_source_is_read_at_the_commit_from_its_path_in_the_tree(self):
+        asked = []
+
+        def git_show(commit, path):
+            asked.append((commit, path))
+            return json.dumps({"statements": [NOT_AFFECTED]})
+
+        self.assertEqual(release_vex.release_commit_pairs("abc123", git_show), _pairs(NOT_AFFECTED))
+        self.assertEqual(asked, [("abc123", "scripts/release/openvex_statements.json")])
+        self.assertTrue((_REPO_ROOT / asked[0][1]).is_file())
+
+    def test_git_show_reads_a_commit_not_the_working_tree(self):
+        temp_dir, repo_dir, git = create_mock_git_repo()
+        self.addCleanup(temp_dir.cleanup)
+        path = pathlib.Path(repo_dir) / release_vex.SOURCE_REPOSITORY_PATH
+        path.parent.mkdir(parents=True)
+        before = git("rev-parse", "HEAD").stdout.strip()
+        path.write_text(json.dumps({"statements": [NOT_AFFECTED]}))
+        git("add", release_vex.SOURCE_REPOSITORY_PATH)
+        git("commit", "-m", "add a statement")
+        after = git("rev-parse", "HEAD").stdout.strip()
+        path.write_text('{"statements": []}')
+        cwd = os.getcwd()
+        os.chdir(repo_dir)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(release_vex.release_commit_pairs(before), set())
+                self.assertEqual(release_vex.release_commit_pairs(after), _pairs(NOT_AFFECTED))
+                self.assertEqual(release_vex.release_commit_pairs("0" * 40), set())
+        finally:
+            os.chdir(cwd)
+
+
 class BuildDocumentTest(unittest.TestCase):
     def _document(self, entries, refs):
-        selected = release_vex.select_for_release(entries, RELEASE_IMAGES, VERSION)
+        selected = release_vex.select_for_release(entries, RELEASE_IMAGES, VERSION, _pairs(*entries))
         return release_vex.build_document(selected, VERSION, REPO, TIMESTAMP, release_vex.parse_image_refs(refs))
 
     def test_no_entry_gives_no_document(self):
@@ -335,7 +466,7 @@ class RenderNotesTest(unittest.TestCase):
     ]
 
     def _notes(self, entries, refs, assets=None):
-        selected = release_vex.select_for_release(entries, RELEASE_IMAGES, VERSION)
+        selected = release_vex.select_for_release(entries, RELEASE_IMAGES, VERSION, _pairs(*entries))
         document = release_vex.build_document(selected, VERSION, REPO, TIMESTAMP, release_vex.parse_image_refs(refs))
         assets = list(self.ASSETS if assets is None else assets)
         if document is not None:
@@ -454,18 +585,26 @@ class CommandLineTest(unittest.TestCase):
         self.dist.mkdir()
         self.statements = self.temp / "statements.json"
         self.output = self.dist / "kube-agents-0.3.0.openvex.json"
+        # What `git show <release commit>:<path>` answers: by default the
+        # release commit carries what the checkout does.
+        self.committed = None
+        patcher = mock.patch.object(release_vex, "_git_show", lambda commit, path: self.committed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-    def _write(self, *entries):
+    def _write(self, *entries, committed=None):
         self.statements.write_text(json.dumps({"statements": list(entries)}))
+        self.committed = json.dumps({"statements": list(entries if committed is None else committed)})
 
     def _run(self, *argv):
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = release_vex.main([argv[0], "--statements", str(self.statements), *argv[1:]])
+        stderr = io.StringIO("".join(line for line in stderr.getvalue().splitlines(True) if "NOTE:" not in line))
         return code, stdout.getvalue(), stderr.getvalue()
 
     def _release_args(self):
-        return [arg for image in RELEASE_IMAGES for arg in ("--release-image", image)]
+        return ["--release-commit", "abc123"] + [arg for image in RELEASE_IMAGES for arg in ("--release-image", image)]
 
     def _document_args(self, *refs):
         args = ["--version", VERSION, "--repo", REPO, "--timestamp", TIMESTAMP, "--dist-dir", str(self.dist)]
@@ -510,6 +649,58 @@ class CommandLineTest(unittest.TestCase):
         code, stdout, _ = self._run("notes", *self._notes_args(old))
         self.assertEqual(code, 0)
         self.assertIn("No OpenVEX statement applies", stdout)
+
+    def test_every_command_leaves_out_a_statement_the_release_commit_does_not_carry(self):
+        # The reviewer's run: one statement in the checkout, none at the release commit.
+        self._write(NOT_AFFECTED, committed=[])
+        code, stdout, _ = self._run("images", "--version", VERSION, *self._release_args())
+        self.assertEqual((code, stdout), (0, ""))
+        code, stdout, _ = self._run("document", *self._document_args())
+        self.assertEqual(code, 0)
+        self.assertIn("no OpenVEX document written", stdout)
+        self.assertEqual(list(self.dist.iterdir()), [])
+        code, stdout, _ = self._run("notes", *self._notes_args())
+        self.assertEqual(code, 0)
+        self.assertIn("No OpenVEX statement applies", stdout)
+
+    def test_release_commit_with_no_source_gets_no_statement(self):
+        self._write(NOT_AFFECTED)
+        self.committed = None
+        code, stdout, _ = self._run("document", *self._document_args())
+        self.assertEqual(code, 0)
+        self.assertIn("no OpenVEX document written", stdout)
+
+    def test_the_release_commit_is_a_required_argument(self):
+        self._write(NOT_AFFECTED)
+        args = [arg for arg in self._release_args() if arg not in ("--release-commit", "abc123")]
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            release_vex.main(["images", "--statements", str(self.statements), "--version", VERSION, *args])
+
+    def test_notes_refuse_a_document_an_earlier_run_left(self):
+        # Run one wrote the document; run two, for the same version, has no statement.
+        self._write(NOT_AFFECTED)
+        self._run("document", *self._document_args(*_refs(("platform-agent", REGISTRY, DIGEST_A))))
+        self.assertTrue(self.output.exists())
+        self._write()
+        code, stdout, stderr = self._run("notes", *self._notes_args())
+        self.assertEqual((code, stdout), (1, ""))
+        self.assertIn(f"no statement applies to release 0.3.0 but {self.output} exists", stderr)
+
+    def test_duplicate_key_is_an_error_line(self):
+        self.statements.write_text('{"statements": [], "statements": []}')
+        code, _, stderr = self._run("validate")
+        self.assertEqual(code, 1)
+        self.assertIn("ERROR:", stderr)
+        self.assertIn("the key 'statements' occurs twice", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_the_script_runs_as_a_program(self):
+        argv = [str(_SCRIPT), "asset-name", "--version", VERSION]
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            with self.assertRaises(SystemExit) as exited:
+                runpy.run_path(str(_SCRIPT), run_name="__main__")
+        self.assertEqual(exited.exception.code, 0)
+        self.assertEqual(stdout.getvalue(), "kube-agents-0.3.0.openvex.json\n")
 
     def test_notes_require_the_documents_signature_when_asked(self):
         self._write(NOT_AFFECTED)

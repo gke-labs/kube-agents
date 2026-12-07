@@ -13,6 +13,10 @@ From it this script renders, for one release:
 source names, which is the set whose digests the caller has to resolve, and
 `asset-name` prints the document's file name, which only this script holds.
 
+A statement applies to a release only when the release commit's own copy of
+the source carries it too (`--release-commit`): the checkout can be ahead of
+the commit the images were built from.
+
 Standard library only: the release job runs it on the runner's own Python.
 """
 
@@ -21,6 +25,7 @@ import datetime
 import json
 import pathlib
 import re
+import subprocess
 import sys
 
 # The OpenVEX version the document declares, and the revision of the document.
@@ -31,6 +36,10 @@ VEX_AUTHOR = "kube-agents maintainers"
 VEX_AUTHOR_ROLE = "Project maintainers"
 VEX_TOOLING = "scripts/release/release_vex.py"
 
+# Where the source lives in the tree: how the copy a release commit carries is
+# read (`git show <commit>:<path>`).
+SOURCE_REPOSITORY_PATH = "scripts/release/openvex_statements.json"
+GIT_SHOW_COMMAND = ("git", "show")
 # The only key of the source file, and the keys an entry may carry.
 SOURCE_STATEMENTS_KEY = "statements"
 KEY_VULNERABILITY = "vulnerability"
@@ -248,9 +257,23 @@ def validate_source(source, known_images=None):
     return entries
 
 
+def _object_without_duplicate_keys(pairs):
+    """`json.loads` keeps the last value of a key that occurs twice; this refuses the object."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"the key {key!r} occurs twice in one object")
+        result[key] = value
+    return result
+
+
+def parse_json(text):
+    return json.loads(text, object_pairs_hook=_object_without_duplicate_keys)
+
+
 def load_source(path, known_images=None):
     try:
-        source = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+        source = parse_json(pathlib.Path(path).read_text(encoding="utf-8"))
     except OSError as err:
         raise VexError([f"cannot read {path}: {err}"]) from err
     except ValueError as err:
@@ -263,14 +286,73 @@ def version_key(version):
     return tuple(int(part) for part in version.split(VERSION_SEPARATOR))
 
 
-def select_for_release(entries, release_images, version):
+def statement_pairs(source):
+    """The (vulnerability, image) pairs a parsed source states, read leniently.
+
+    This reads the copy of the source a release commit carries, which may be
+    of an older shape than this script validates. Only the identity of each
+    entry matters there, so anything that is not an entry with a vulnerability
+    and a list of images is passed over.
+    """
+    pairs = set()
+    entries = source.get(SOURCE_STATEMENTS_KEY) if isinstance(source, dict) else None
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        vulnerability, images = entry.get(KEY_VULNERABILITY), entry.get(KEY_IMAGES)
+        if isinstance(vulnerability, str) and isinstance(images, list):
+            pairs.update((vulnerability, image) for image in images if isinstance(image, str))
+    return pairs
+
+
+def release_commit_pairs(commit, git_show=None):
+    """The (vulnerability, image) pairs the source states at the release commit.
+
+    The images of a release are built from its own commit, and the checkout
+    this script runs from can be ahead of it. A statement the release commit
+    does not carry may depend on a change that commit does not have, so it is
+    not made for that release. A commit with no source, an unreadable one, or
+    no commit at all, states nothing: an older line gets no statement, and the
+    release does not fail.
+    """
+    if not commit:
+        print("NOTE: no release commit named; no statement is confirmed for this release.", file=sys.stderr)
+        return set()
+    if git_show is None:
+        git_show = _git_show
+    text = git_show(commit, SOURCE_REPOSITORY_PATH)
+    if text is None:
+        print(f"NOTE: {SOURCE_REPOSITORY_PATH} is not readable at {commit}; it states nothing.", file=sys.stderr)
+        return set()
+    try:
+        return statement_pairs(parse_json(text))
+    except ValueError as err:
+        print(f"NOTE: {SOURCE_REPOSITORY_PATH} at {commit} is not valid JSON ({err}); it states nothing.", file=sys.stderr)
+        return set()
+
+
+def _git_show(commit, path):
+    """The text of `path` at `commit` in the current repository, or None."""
+    try:
+        done = subprocess.run(
+            [*GIT_SHOW_COMMAND, f"{commit}:{path}"], capture_output=True, text=True, check=False
+        )
+    except OSError:
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def select_for_release(entries, release_images, version, release_pairs):
     """The entries that apply to release `version`, cut to the images it ships.
 
-    An entry applies from its `applies_from` release on: a patch cut from an
-    older line is below it and gets no statement. A release line cut before an
-    image existed ships no such image, so an entry for it says nothing about
-    that release. Sorted, so the document does not depend on the order of the
-    source file.
+    Three conditions, all required. The entry is in `entries`, the checkout's
+    source, so a removal there takes effect at once, and its text is the
+    checkout's. The release is at or above the entry's `applies_from`. And the
+    release commit's own source states the same vulnerability for the image
+    (`release_pairs`), so a statement is not made for a commit that predates
+    it. A release line cut before an image existed ships no such image, so an
+    entry for it says nothing about that release. Sorted, so the document does
+    not depend on the order of the source file.
     """
     release_images = set(release_images)
     release = version_key(version)
@@ -278,7 +360,11 @@ def select_for_release(entries, release_images, version):
     for entry in entries:
         if release < version_key(entry[KEY_APPLIES_FROM]):
             continue
-        images = sorted(image for image in entry[KEY_IMAGES] if image in release_images)
+        images = sorted(
+            image
+            for image in entry[KEY_IMAGES]
+            if image in release_images and (entry[KEY_VULNERABILITY], image) in release_pairs
+        )
         if images:
             selected.append({**entry, KEY_IMAGES: images})
     return sorted(selected, key=lambda entry: (entry[KEY_VULNERABILITY], entry[KEY_IMAGES]))
@@ -466,7 +552,7 @@ def render_notes(version, repo, document, asset_names):
 
 def load_document(path):
     try:
-        document = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+        document = parse_json(pathlib.Path(path).read_text(encoding="utf-8"))
         statements = document["statements"]
         for statement in statements:
             _ = statement["vulnerability"]["name"], statement["status"]
@@ -494,9 +580,15 @@ def _cmd_asset_name(args):
     print(VEX_ASSET_TEMPLATE.format(version=args.version))
 
 
+def _selected(args):
+    return select_for_release(
+        load_source(args.statements), args.release_image, args.version, release_commit_pairs(args.release_commit)
+    )
+
+
 def _cmd_images(args):
     _require(RELEASE_VERSION_RE, args.version, "release version")
-    entries = select_for_release(load_source(args.statements), args.release_image, args.version)
+    entries = _selected(args)
     for image in affected_images(entries):
         print(image)
 
@@ -504,7 +596,7 @@ def _cmd_images(args):
 def _cmd_document(args):
     _require(RELEASE_VERSION_RE, args.version, "release version")
     _require(TIMESTAMP_RE, args.timestamp, "timestamp")
-    entries = select_for_release(load_source(args.statements), args.release_image, args.version)
+    entries = _selected(args)
     document = build_document(entries, args.version, args.repo, args.timestamp, parse_image_refs(args.image_ref))
     output = pathlib.Path(args.dist_dir) / VEX_ASSET_TEMPLATE.format(version=args.version)
     if document is None:
@@ -521,8 +613,12 @@ def _cmd_notes(args):
     dist_dir = pathlib.Path(args.dist_dir)
     asset_names = sorted(path.name for path in dist_dir.iterdir() if path.is_file()) if dist_dir.is_dir() else []
     document_path = dist_dir / VEX_ASSET_TEMPLATE.format(version=args.version)
-    entries = select_for_release(load_source(args.statements), args.release_image, args.version)
+    entries = _selected(args)
     if document_path.is_file():
+        if not entries:
+            # A document an earlier run left in the directory: no statement
+            # applies to this release, so this file is not this release's.
+            raise VexError([f"no statement applies to release {args.version} but {document_path} exists"])
         document = load_document(document_path)
         bundle_name = document_path.name + COSIGN_BUNDLE_SUFFIX
         if args.require_signature and bundle_name not in asset_names:
@@ -551,6 +647,11 @@ def build_parser():
 
     def add_release(command):
         command.add_argument("--release-image", action="append", default=[], help="an image the release ships")
+        command.add_argument(
+            "--release-commit",
+            required=True,
+            help="the release's commit; only statements its own copy of the source carries apply (empty: none)",
+        )
 
     validate = add("validate", _cmd_validate, "check the statements source")
     validate.add_argument("--known-image", action="append", default=[], help="an image a statement may name")

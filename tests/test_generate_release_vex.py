@@ -6,6 +6,7 @@ handling of an image whose digest cannot be read, and a malformed source.
 """
 
 import json
+import os
 import pathlib
 import subprocess
 import tempfile
@@ -27,6 +28,10 @@ from tests.testing.release import (
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _VEX_SCRIPT = _REPO_ROOT / "scripts" / "release" / "generate_release_vex.sh"
+_COMMITTED_STATEMENTS = _REPO_ROOT / "scripts" / "release" / "openvex_statements.json"
+STATEMENTS_PATH = "scripts/release/openvex_statements.json"
+# A commit date well away from the day the tests run.
+OLD_COMMIT_DATE = "2021-03-04T05:06:07Z"
 
 VERSION = MOCK_RELEASE_BUNDLE_VERSION
 VEX_ASSET = f"kube-agents-{VERSION}.openvex.json"
@@ -58,24 +63,39 @@ class GenerateReleaseVexTest(unittest.TestCase):
         self.statements = self.temp / "statements.json"
         self.output = self.dist_dir / VEX_ASSET
 
-    def _write(self, *entries):
+    def _write(self, *entries, committed=None):
+        """Writes the checkout's statements and tags a release commit that carries `committed`.
+
+        By default the release commit carries the same entries. `committed=()`
+        is a release commit whose copy has no entry, and `committed=False` one
+        with no statements file at all.
+        """
         self.statements.write_text(json.dumps({"statements": list(entries)}))
+        if committed is not False:
+            path = pathlib.Path(self.repo_dir) / STATEMENTS_PATH
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"statements": list(entries if committed is None else committed)}))
+            self.git("add", STATEMENTS_PATH)
+            self.git("commit", "--allow-empty", "-m", "chore: statements at the release commit")
+        self.git("tag", "-f", VERSION)
 
     def _docker(self, images):
         _, log_path = create_mock_docker_binary(self.bin_dir, image_digests=images)
         return log_path
 
     def _run_script(self, args=None, env=None):
+        overrides = {
+            "DIST_DIR": str(self.dist_dir),
+            "VEX_STATEMENTS_FILE": str(self.statements),
+            "REGISTRY_PREFIX": MOCK_DEFAULT_REGISTRY_PREFIX,
+            "CI": "true",
+            **(env or {}),
+        }
+        unset = tuple(key for key, value in overrides.items() if value is None)
         full_env = get_isolated_test_env(
-            overrides={
-                "DIST_DIR": str(self.dist_dir),
-                "VEX_STATEMENTS_FILE": str(self.statements),
-                "REGISTRY_PREFIX": MOCK_DEFAULT_REGISTRY_PREFIX,
-                "CI": "true",
-                **(env or {}),
-            },
+            overrides={key: value for key, value in overrides.items() if value is not None},
             bin_dir=self.bin_dir,
-            absent=("BUILD_DATE", "ADDITIONAL_RELEASE_REGISTRY_PREFIX", "GH_ORG", "GH_REPO"),
+            absent=("BUILD_DATE", "ADDITIONAL_RELEASE_REGISTRY_PREFIX", "GH_ORG", "GH_REPO", "RELEASE_COMMIT") + unset,
         )
         return subprocess.run(
             ["bash", str(_VEX_SCRIPT)] + (args if args is not None else [VERSION]),
@@ -154,17 +174,85 @@ class GenerateReleaseVexTest(unittest.TestCase):
     def test_document_time_is_the_release_commit_date_and_a_rerun_is_identical(self):
         self._write(STATEMENT)
         self._docker({f"{MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent:{VERSION}": DIGEST})
-        self.git("tag", VERSION)
-        committed = self.git("log", "-1", "--format=%ct", VERSION).stdout.strip()
+        # A release commit dated years before this run, so the run's own clock
+        # cannot stand in for the commit's date.
+        subprocess.run(
+            ["git", "commit", "--allow-empty", "-m", "chore: the release commit"],
+            cwd=self.repo_dir,
+            check=True,
+            capture_output=True,
+            env={**os.environ, "GIT_COMMITTER_DATE": OLD_COMMIT_DATE, "GIT_AUTHOR_DATE": OLD_COMMIT_DATE},
+        )
+        self.git("tag", "-f", VERSION)
         proc = self._run_script()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         first = self.output.read_bytes()
-        expected = subprocess.run(
-            ["date", "-u", "-d", f"@{committed}", "+%Y-%m-%dT%H:%M:%SZ"], capture_output=True, text=True, check=True
-        ).stdout.strip()
-        self.assertEqual(json.loads(first)["timestamp"], expected)
+        self.assertEqual(json.loads(first)["timestamp"], OLD_COMMIT_DATE)
         self.assertEqual(self._run_script().returncode, 0)
         self.assertEqual(self.output.read_bytes(), first)
+
+    def test_candidate_older_than_the_statement_gets_no_document(self):
+        # The reviewer's run: the statement is in the checkout, the release
+        # commit's copy of the file is empty.
+        self._write(STATEMENT, committed=())
+        docker_log = self._docker({f"{MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent:{VERSION}": DIGEST})
+        proc = self._run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("no OpenVEX document written", proc.stdout)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(docker_log.exists())
+
+    def test_candidate_after_the_statement_gets_it(self):
+        self._write(STATEMENT)
+        # Two commits later the release commit still carries the entry.
+        self.git("commit", "--allow-empty", "-m", "feat: later work")
+        self.git("commit", "--allow-empty", "-m", "feat: more work")
+        self.git("tag", "-f", VERSION)
+        self._docker({f"{MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent:{VERSION}": DIGEST})
+        proc = self._run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(self.output.exists())
+
+    def test_statement_removed_from_the_checkout_is_dropped(self):
+        self._write(committed=(STATEMENT,))
+        docker_log = self._docker({f"{MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent:{VERSION}": DIGEST})
+        proc = self._run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(docker_log.exists())
+
+    def test_older_line_without_the_statements_file_gets_no_document(self):
+        self._write(STATEMENT, committed=False)
+        docker_log = self._docker({f"{MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent:{VERSION}": DIGEST})
+        proc = self._run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("is not readable at", proc.stderr)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(docker_log.exists())
+
+    def test_release_commit_named_by_the_caller_wins_over_the_tag(self):
+        # The bundle step names the commit it packages.
+        self._write(STATEMENT)
+        with_entry = self.git("rev-parse", "HEAD").stdout.strip()
+        (pathlib.Path(self.repo_dir) / STATEMENTS_PATH).write_text('{"statements": []}')
+        self.git("commit", "-am", "chore: drop the statement")
+        self.git("tag", "-f", VERSION)
+        self._docker({f"{MOCK_DEFAULT_REGISTRY_PREFIX}/platform-agent:{VERSION}": DIGEST})
+        self.assertEqual(self._run_script().returncode, 0)
+        self.assertFalse(self.output.exists())
+        proc = self._run_script(env={"RELEASE_COMMIT": with_entry})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(self.output.exists())
+
+    def test_default_statements_file_is_the_committed_one(self):
+        # A release sets no VEX_STATEMENTS_FILE; every other test here does.
+        self.git("tag", "-f", VERSION)
+        self._docker({})
+        proc = self._run_script(env={"VEX_STATEMENTS_FILE": None})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(f"Statements:   {_COMMITTED_STATEMENTS}\n", proc.stdout)
+        self.assertIn(f"{_COMMITTED_STATEMENTS}: ", proc.stdout)
+        self.assertIn("statement(s), valid.", proc.stdout)
 
     def test_unresolved_digest_fails_in_ci(self):
         self._write(STATEMENT)
@@ -241,7 +329,6 @@ class GenerateReleaseVexTest(unittest.TestCase):
         # The release's own list, read at its tag: a line cut before an image
         # existed gets no statement about it.
         commit_required_release_images(self.repo_dir, self.git, MOCK_CANDIDATE_RELEASE_IMAGES)
-        self.git("tag", VERSION)
         self._write(dict(STATEMENT, images=["web-console"]))
         docker_log = self._docker({})
         proc = self._run_script()

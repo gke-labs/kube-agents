@@ -19,9 +19,11 @@ source "${SCRIPT_DIR}/common.sh"
 
 TAG_NAME="${1:-${TAG_NAME:-${GITHUB_REF_NAME:-}}}"
 DIST_DIR="${DIST_DIR:-${REPO_ROOT}/build/dist}"
-# The statements are read from the checkout the release runs from, not from the
-# release commit: an assessment made after the candidate was cut still holds
-# for the images that candidate built.
+# The statements are read from the checkout the release runs from, so an entry
+# removed there is gone from the next release at once. The checkout can be
+# ahead of the commit the images were built from, and a statement can depend on
+# a change that commit does not have, so release_vex.py keeps only the entries
+# the release commit's own copy of the file carries too (--release-commit).
 VEX_STATEMENTS_FILE="${VEX_STATEMENTS_FILE:-${SCRIPT_DIR}/${VEX_STATEMENTS_FILENAME}}"
 
 if [ -z "${TAG_NAME}" ]; then
@@ -65,6 +67,14 @@ echo "Statements:   ${VEX_STATEMENTS_FILE}"
 echo "Destination:  ${DIST_DIR}"
 echo "======================================================================"
 
+# The release commit: RELEASE_COMMIT when the caller names it (the bundle step
+# passes the commit it packages), else the release tag's. Without one no
+# statement is confirmed for the release, and the document's time is the run's.
+release_commit="${RELEASE_COMMIT:-}"
+if [ -z "${release_commit}" ]; then
+  release_commit="$(resolve_release_commit "${TAG_NAME}" 2>/dev/null || true)"
+fi
+
 release_image_args=()
 known_image_args=()
 while IFS= read -r img; do
@@ -84,7 +94,7 @@ for img in "${REQUIRED_RELEASE_IMAGES[@]}"; do known_image_args+=("--known-image
 release_vex validate --statements "${VEX_STATEMENTS_FILE}" "${known_image_args[@]}"
 
 # The images the statements name are the only ones whose digests are needed.
-affected_lines="$(release_vex images --statements "${VEX_STATEMENTS_FILE}" --version "${TAG_NAME}" "${release_image_args[@]}")"
+affected_lines="$(release_vex images --statements "${VEX_STATEMENTS_FILE}" --version "${TAG_NAME}" --release-commit "${release_commit}" "${release_image_args[@]}")"
 affected_images=()
 while IFS= read -r img; do
   [ -n "${img}" ] && affected_images+=("${img}")
@@ -116,11 +126,8 @@ fi
 # The document's time: BUILD_DATE when the caller sets one, else the release
 # commit's own date, so a re-run for the same release writes the same bytes.
 vex_timestamp="${BUILD_DATE:-}"
-if [ -z "${vex_timestamp}" ]; then
-  release_commit="$(resolve_release_commit "${TAG_NAME}" 2>/dev/null || true)"
-  if [ -n "${release_commit}" ]; then
-    vex_timestamp="$(TZ=UTC git log -1 --format=%cd --date="format-local:${VEX_TIMESTAMP_FORMAT}" "${release_commit}" 2>/dev/null || true)"
-  fi
+if [ -z "${vex_timestamp}" ] && [ -n "${release_commit}" ]; then
+  vex_timestamp="$(TZ=UTC git log -1 --format=%cd --date="format-local:${VEX_TIMESTAMP_FORMAT}" "${release_commit}" 2>/dev/null || true)"
 fi
 if [ -z "${vex_timestamp}" ]; then
   vex_timestamp="$(date -u +"${VEX_TIMESTAMP_FORMAT}")"
@@ -130,6 +137,7 @@ mkdir -p "${DIST_DIR}"
 release_vex document \
   --statements "${VEX_STATEMENTS_FILE}" \
   --version "${TAG_NAME}" \
+  --release-commit "${release_commit}" \
   --repo "$(get_target_repo)" \
   --timestamp "${vex_timestamp}" \
   --dist-dir "${DIST_DIR}" \

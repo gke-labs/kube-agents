@@ -60,7 +60,8 @@ that the image is not affected, with the reason, or that the image is affected, 
 take until a fix is available.
 [`openvex_statements.json`](https://github.com/gke-labs/kube-agents/blob/main/scripts/release/openvex_statements.json)
 holds these assessments. Each assessment names the first release that it applies to. An earlier
-release, such as a patch of an older release line, does not get the statement.
+release, such as a patch of an older release line, does not get the statement. A release gets a
+statement only when the commit of that release has the assessment in this file.
 
 ## Known issues and OpenVEX in a release
 
