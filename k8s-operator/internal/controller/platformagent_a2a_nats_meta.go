@@ -39,8 +39,9 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// The JetStream meta group of a multi-server bus, and the one repair the
-// operator makes to it (#5708).
+// The JetStream meta group of a multi-server bus, and the repairs the
+// operator makes to it before the bus is provisioned (#5708, #6273). A
+// provisioned bus's is the bus poller's (platformagent_a2a_bus_meta_repair.go).
 //
 // A fresh three-server bus starts its servers in turn (OrderedReady), and a
 // member reports ready before a meta leader exists (a2aNATSReadinessPath), so
@@ -126,6 +127,9 @@ type a2aBusMetaPeer struct {
 	Name    string
 	Current bool
 	Offline bool
+	// Lag is how many meta-log entries the peer is behind, as the leader
+	// reports it.
+	Lag uint64
 }
 
 // a2aBusMetaVerdict is what the views say about the meta group. Down lists
@@ -154,48 +158,73 @@ type a2aBusMetaState struct {
 // readA2ABusServerViews reads each server's /jsz at its pod IP. The bus pods
 // have no per-pod DNS names (the StatefulSet's serviceName is the client
 // Service), and the client Service would answer from one server at random.
-// Pods come from the uncached reader, and only ones this StatefulSet controls
-// are read. An ordinal with no pod, a pod being deleted, or one not Running
-// is a view marked Down rather than left out: right after the one restart the
-// stray is terminating, and a verdict that dropped it would read as unknown
-// and let the provision Job through on a group still short.
+// An ordinal that is down (listA2ABusOrdinals) is a view marked Down rather
+// than left out: right after the one restart the stray is terminating, and a
+// verdict that dropped it would read as unknown and let the provision Job
+// through on a group still short.
 func (r *PlatformAgentReconciler) readA2ABusServerViews(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet) ([]a2aBusServerView, error) {
 	if r.busServerViews != nil {
 		return r.busServerViews(ctx, agent, sts)
 	}
+	ordinals, err := r.listA2ABusOrdinals(ctx, agent, sts)
+	if err != nil {
+		return nil, err
+	}
+	views := make([]a2aBusServerView, 0, len(ordinals))
+	for _, o := range ordinals {
+		if o.Pod == nil {
+			views = append(views, a2aBusServerView{Pod: o.Name, Down: true})
+			continue
+		}
+		views = append(views, readA2ABusServerView(ctx, o.Pod))
+	}
+	return views, nil
+}
+
+// a2aBusOrdinal is one ordinal of the bus StatefulSet. Pod is nil when the
+// ordinal is down: no pod, a pod being deleted, or one not Running, so there
+// is nothing to read.
+type a2aBusOrdinal struct {
+	Name string
+	Pod  *corev1.Pod
+}
+
+// listA2ABusOrdinals lists every ordinal of the bus StatefulSet, sorted by
+// name, with its pod when that pod is up. Pods come from the uncached reader,
+// and only ones this StatefulSet controls count: a pod that copies its labels
+// and owner reference adds nothing, and its ordinal stays down.
+func (r *PlatformAgentReconciler) listA2ABusOrdinals(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet) ([]a2aBusOrdinal, error) {
 	pods := &corev1.PodList{}
 	if err := r.podReader().List(ctx, pods, client.InNamespace(sts.Namespace), client.MatchingLabels{"app": a2aNATSName(agent)}); err != nil {
 		return nil, err
 	}
-	ordinals := map[string]bool{}
+	names := map[string]bool{}
 	if sts.Spec.Replicas != nil {
 		for i := int32(0); i < *sts.Spec.Replicas; i++ {
-			ordinals[sts.Name+"-"+strconv.Itoa(int(i))] = true
+			names[sts.Name+"-"+strconv.Itoa(int(i))] = true
 		}
 	}
 	seen := map[string]bool{}
-	var views []a2aBusServerView
+	var ordinals []a2aBusOrdinal
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		// Only the StatefulSet's own ordinal pods: a pod that copies its
-		// labels and owner reference adds no view.
-		if owner := metav1.GetControllerOf(pod); owner == nil || owner.UID != sts.UID || !ordinals[pod.Name] {
+		if owner := metav1.GetControllerOf(pod); owner == nil || owner.UID != sts.UID || !names[pod.Name] {
 			continue
 		}
 		seen[pod.Name] = true
 		if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
-			views = append(views, a2aBusServerView{Pod: pod.Name, Down: true})
+			ordinals = append(ordinals, a2aBusOrdinal{Name: pod.Name})
 			continue
 		}
-		views = append(views, readA2ABusServerView(ctx, pod))
+		ordinals = append(ordinals, a2aBusOrdinal{Name: pod.Name, Pod: pod})
 	}
-	for name := range ordinals {
+	for name := range names {
 		if !seen[name] {
-			views = append(views, a2aBusServerView{Pod: name, Down: true})
+			ordinals = append(ordinals, a2aBusOrdinal{Name: name})
 		}
 	}
-	slices.SortFunc(views, func(a, b a2aBusServerView) int { return strings.Compare(a.Pod, b.Pod) })
-	return views, nil
+	slices.SortFunc(ordinals, func(a, b a2aBusOrdinal) int { return strings.Compare(a.Name, b.Name) })
+	return ordinals, nil
 }
 
 func readA2ABusServerView(ctx context.Context, pod *corev1.Pod) a2aBusServerView {
@@ -237,6 +266,7 @@ func decodeA2ABusServerView(podName string, resp *http.Response) a2aBusServerVie
 				Name    string `json:"name"`
 				Current bool   `json:"current"`
 				Offline bool   `json:"offline"`
+				Lag     uint64 `json:"lag"`
 			} `json:"replicas"`
 		} `json:"meta_cluster"`
 	}
@@ -249,7 +279,7 @@ func decodeA2ABusServerView(podName string, resp *http.Response) a2aBusServerVie
 	if jsz.Meta != nil {
 		view.Leader, view.ClusterSize = jsz.Meta.Leader, jsz.Meta.ClusterSize
 		for _, p := range jsz.Meta.Replicas {
-			view.Replicas = append(view.Replicas, a2aBusMetaPeer{Name: p.Name, Current: p.Current, Offline: p.Offline})
+			view.Replicas = append(view.Replicas, a2aBusMetaPeer{Name: p.Name, Current: p.Current, Offline: p.Offline, Lag: p.Lag})
 		}
 	}
 	return view

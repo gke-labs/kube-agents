@@ -16,6 +16,7 @@ import http.client
 import io
 import json
 import ssl
+import subprocess
 import tempfile
 import unittest
 import urllib.error
@@ -743,3 +744,20 @@ class BrokerBuildsItTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class CliTransportRawReadTest(unittest.TestCase):
+    """A forge's raw-read arguments reach a raw read, and nothing else."""
+
+    def argv(self, raw, raw_read_args=()):
+        runner = mock.Mock(return_value=subprocess.CompletedProcess(["cli"], 0, "body" if raw else "{}", ""))
+        providers.CliTransport(runner, "cli", raw_read_args=raw_read_args).api("GET", "repos/a/b/pulls/1", raw=raw)
+        return runner.call_args[0][0]
+
+    def test_a_raw_read_carries_the_forge_s_arguments(self):
+        self.assertEqual("--flag", self.argv("text/x-diff", ("--flag",))[-1])
+
+    def test_a_json_read_and_a_forge_without_them_do_not(self):
+        self.assertNotIn("--flag", self.argv(None, ("--flag",)))
+        self.assertEqual(["-H", "Accept: text/x-diff"], self.argv("text/x-diff")[-2:])

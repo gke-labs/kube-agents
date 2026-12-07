@@ -415,6 +415,34 @@ func TestAdmissionRefusesAScriptTheProfileDoesNotAllowlist(t *testing.T) {
 	}
 }
 
+// A scriptsOnly profile (#5622) is refused any submission that names no
+// script, with no trigger or with a prompt run's, before the verifier is
+// asked: the gateway refuses these from the card, and this holds one an
+// older gateway sent. A script run it allowlists is admitted as before.
+func TestAdmissionRefusesAScriptsOnlyProfileAnythingButAScript(t *testing.T) {
+	for name, trigger := range map[string]string{"no trigger": "null", "a prompt run": scheduleTriggerJSON} {
+		d, v, snap, prof, hk := scriptAdmission(t)
+		prof.ScriptsOnly = true
+		del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", trigger, clusterParams)}
+		_, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+		if err != nil || ref == nil || ref.reason != ReasonScriptsOnly {
+			t.Errorf("%s: refusal %+v, err %v; want %s", name, ref, err, ReasonScriptsOnly)
+		}
+		if got := v.triggerList(); len(got) != 0 {
+			t.Errorf("%s: the verifier was asked (%d time(s)) about a submission a scriptsOnly profile refuses", name, len(got))
+		}
+	}
+
+	d, _, snap, prof, hk := scriptAdmission(t)
+	prof.ScriptsOnly = true
+	prof.Scripts = []lib.DispatchScript{{Name: "compliance-audit", Path: lib.ScriptRoot + "compliance_audit.py", TimeoutSeconds: 60}}
+	scripted := `{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit","script":"compliance-audit"}`
+	del := &envDelivery{env: triggeredEnv(t, "tse", "task-1", "cap-a", scripted, clusterParams)}
+	if adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now()); err != nil || ref != nil || adm.script == nil {
+		t.Fatalf("a listed script on a scriptsOnly profile: refusal %+v, err %v, script %+v", ref, err, adm.script)
+	}
+}
+
 // A script runs only in Job mode, where each task gets a pod of its own:
 // at a tier that isn't unattended, with no Job runner, or with no Job
 // template, a listed script is refused before the verifier is asked, even

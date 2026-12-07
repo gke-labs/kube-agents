@@ -34,6 +34,25 @@ routes Service on 6222, authenticated to each other by mutual TLS under the bus 
 a hostname topology spread keep one drain to one server, and a lame-duck `preStop` moves
 clients off a stopping server rather than dropping them.
 
+**Amended 12/03 (#8031):** the operator doesn't move the bus to an older NATS server than it has
+run. A newer server can change the stream store, and an older one isn't promised to read it.
+Before the operator applies a bus StatefulSet whose server image is newer than any it has
+rendered, it records that version in the `kubeagents.x-k8s.io/a2a-bus-server-version`
+annotation on the PlatformAgent; with no record, the version the StatefulSet runs counts as one.
+It never applies an older image than the record, nor one whose tag doesn't start with a full
+server version. It keeps the image the StatefulSet already runs when that is the operator's own
+image repository at or above the record, and otherwise doesn't apply the StatefulSet; either way
+it sets `A2ABusImageHeld`, with a Warning event. An unreadable annotation is treated the same,
+and doesn't stop the rest of the A2A reconcile. The record holds only a version, never an image:
+the annotation is anyone's to write who can edit the PlatformAgent, so it can hold the bus but
+not choose what runs in it.
+
+This makes an operator rollback to this release or a later one safe once the bus has moved: the
+older operator leaves the newer server running. A rollback to an earlier release doesn't read
+the record. The guard sees the bus only through its record and its StatefulSet: a store left on
+a retained volume after both are deleted isn't protected. A later operator that steps the bus
+through several versions keeps the same record. Removing the annotation clears the guard.
+
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
 server logs show the meta group's raft votes, terms and peer updates. It is never a CR field
@@ -69,8 +88,9 @@ another `busReplicas` change while one runs.
   and web logins drop, and the gateway and bridge cannot publish), the operator's pods
   snapshot every stream to a one-pod staging volume, a pod with no bus identity digests the
   snapshots, the operator deletes the single server's streams (the snapshot holds them), the bus renders three servers, and the operator's restore pod restores each
-  stream, checked against the operator's policy for it before and after, raises it to
-  three replicas, and waits (up to 5 minutes for all streams) until every replica is
+  stream, checked against the operator's policy for it before and after (a failed attempt is
+  retried only after the server's cleanup of it has had time to run, and every restored stream
+  is checked to be still there at the end), raises it to three replicas, and waits (up to 5 minutes for all streams) until every replica is
   current and every restored durable consumer answers from its leader. Each stream comes back
   at the rendered `max_bytes` and `max_age`, and its `max_consumers` is widened to the render's
   but never narrowed: JetStream fixes it when a stream is created, so the restore is the one
@@ -136,23 +156,29 @@ is restarted on that account. If a running server's view can't be read, or no se
 running at all, the verdict is unknown: nothing is held or restarted, and the condition names
 the unreadable server. The check also runs when the provision Job is re-created on a running bus (its 24 h TTL, or a
 digest change). There it can hold that re-run and set the condition, but it never restarts anything on a bus that
-has been provisioned. It doesn't repair a server that drops out of a running bus.
+has been provisioned. On a provisioned bus, a server outside the meta group is the bus poller's to report and
+repair (the 12/03 amendment below).
 
 **Amended 12/03 (#7907): a provisioned bus says when a server is outside its meta group.** Once, an
 upgrade that rolled a provisioned three-server bus left one server outside the meta group for over
 ten minutes, its meta lag rising, with `Ready` still `True`, until a person deleted its pod. The
 check above didn't see it: it runs only before a provision Job. So the bus-stream poller, every five
-minutes on a provisioned bus of more than one server that is settled (no roll, conversion or
-provisioning Job running), also reads each server's `/jsz` and writes `A2ABusServersCurrent`. The read
+minutes on a provisioned bus of more than one server that is settled (no roll or conversion, and no
+bus migration under way: a migration removes the condition and its record for its run), also reads each server's `/jsz` and writes `A2ABusServersCurrent`. A
+provisioning Job held or running doesn't stop it: a roll that re-creates the Job holds it until the
+meta group forms, which is when a stuck server has to be named (reproduced on a live re-baseline,
+where only `A2ABusMetaGroup` said so before). The read
 goes to each server's monitor port, which the bus fence admits by the operator's own identity, so it
 runs with or without the metrics exporter; without that identity the condition is removed.
 
 A server the agreed leader hasn't listed as current, seen that way for at least 5 minutes, turns it
 `False` (`ServerOutsideMetaGroup`). The clock is the poller's memory, so an operator restart starts it
-again. A poll that can't read a server pauses it, a server not running (usually one being restarted)
+again for a server not yet named; a server already named keeps its time across a restart, from the
+`kubeagents.x-k8s.io/a2a-bus-meta-outside` annotation. A bus migration removes that record with the condition, so a server still outside after one is timed afresh. A poll that can't read a server pauses it, a server not running (usually one being restarted)
 restarts it, and a check allows a tenth of the poll interval so a poll landing a few seconds early in
 its tick doesn't hold the report a whole extra poll. For one stray the message names the server, the
-leader, since when, and the `kubectl delete pod` that usually brings it back. With no leader agreed
+leader, since when, and what the operator did about it (its restart, or the guard that holds it back),
+not a delete command. With no leader agreed
 at all, it says the bus can't place or change streams and isn't one stray to restart. A `False` that
 named a server since back, while another left a moment ago, gives way to `True` (`NoneOutsideLong`).
 
@@ -162,6 +188,32 @@ the bus's replica count, so with one server out the others still hold each strea
 lost is the room for one more failure. Measured on a provisioned three-server bus across 27 restarts,
 with and without a `nats.conf` change, a restarted server was listed current within about a second of
 its pod turning Ready, so 5 minutes is two orders of magnitude above a healthy rejoin.
+
+The operator then restarts a named stray once, by deleting its pod, under every one of these guards
+(#7907, the maintainers' decision):
+
+- it is the only server outside, and the leader the others agree on lists them as current, so they are
+  a quorum without it;
+- every stream it hosts, and every stream it is a member of on another server's report, keeps a
+  majority of current replicas on the other servers, read from each server's `/jsz?streams=true` only
+  once a candidate exists and judged from each stream's own leader's report, counting only this
+  bus's servers. An R1 stream on it alone, a stream it leads, a member nats-server can't name, or a
+  server whose streams can't be read all refuse;
+- its meta lag at this poll is at least what it was at the last one (or the leader doesn't list it at
+  all, two polls running), so a server catching up is left to finish;
+- the bus isn't rolling (the StatefulSet's revisions agree and every replica is ready and updated),
+  no bus migration holds provisioning, and no config reload is pending, since the reload path can
+  restart a server itself;
+- the StatefulSet's `kubeagents.x-k8s.io/a2a-meta-repaired` annotation doesn't record a restart of it
+  for the current revision or in the last 24 hours.
+
+The record goes on the StatefulSet before the delete, with its own optimistically locked patch, so a
+roll that starts mid-poll leaves no record and no delete, and a failed delete or an operator restart
+never leads to a second one. A record that can't be read refuses, and a server still outside afterwards is left for a
+person. A restart is a Warning `A2ABusServerRestarted` Event naming each guard's reading. A guard that
+holds it back is named in the condition's message and, when it changes, in a Normal
+`A2ABusServerRepairHeld` Event. The repair needs no permission the operator didn't hold: it deletes
+bus pods for the fresh-bus repair already.
 
 **Amended 11/17 (#6147): a one-server bus says it is not highly available.** On `busReplicas: 1` the operator
 writes a Normal `A2ABusSingleServer` Event once per episode: each bus pod first seen Running under a new UID,
@@ -369,8 +421,9 @@ Eight KV buckets ride the same JetStream deployment:
   The bucket keeps one message per key and nothing ages out, and the gateway deletes keys
   as routine (a finished task, a door task, an ended session, a released warm pod), so
   every delete leaves a delete marker that stays until something purges it. With
-  `discard: new` a bucket full of markers refuses every write, and the bus's nats 2.10 has
-  no marker TTL. What keeps it bounded is an hourly Job the operator creates for itself
+  `discard: new` a bucket full of markers refuses every write. The bus's nats 2.11 has a
+  marker TTL, but turning it on can't be undone on a stream, so it stays off until no
+  release that might roll back runs 2.10 (#8031). What keeps it bounded is an hourly Job the operator creates for itself
   (no CronJob): the operator binary's `kv-compact` (on the operator image, as the bus
   migration's pods are) as its own callout principal, `kv-compact`. It lists each key's
   last message, headers only, and purges each marker older than 30 minutes up to the
@@ -954,6 +1007,15 @@ Layout:
   subjects and grants, and only the gateway may publish the request, so no other principal can
   ask the bridge to act; session-kv acts only on cards still `blocked`.
 
+- **The incident route.** A scheduled report the gateway posted, kept in the agent pod's incident
+  store against the thread it landed in (scheduling-on-profiles.md, section 4). The board
+  route's shape: the gateway user gains publish on `chat.incident` and subscribe on
+  `chat.incident.reply.gateway.>`, the bridge user the matching grants, and no other principal
+  holds either, so the gateway gains no session-kv credential. The bridge stores a report only
+  in a thread of a channel this install's chat backend serves (its home channel); it cannot
+  tell whether the gateway posted in that thread, so within the home channel the gateway's word
+  is taken. Core NATS.
+
 - **Bucket access is subject access.** KV and the Object Store ride internal subjects -
   `$KV.{bucket}.>`, `$O.{bucket}.C.>` / `$O.{bucket}.M.>`, plus the `$JS.API` surface for
   their streams - and the deny-by-default map grants them explicitly per role: the
@@ -1352,8 +1414,12 @@ Every connection to the client listener on 4222 is TLS. nats.conf carries a top-
 clear; a client that dials `nats://` is told to upgrade, and one that cannot verify the
 certificate is refused. Every client the operator renders is handed `tls://` on the NATS
 Service name and trusts the bus CA. The monitoring port, 8222, stays plain HTTP: it carries
-health and stats, not payloads or tokens. The operator reads it for one thing, `config_load_time` in
-`/varz`.
+health and stats, not payloads or tokens. The operator reads it by pod IP where it needs one
+particular server: `/varz` for a server's `start`, `config_load_time` and running `version`;
+`/jsz` for the meta group; and `/jsz?streams=true` for the streams each server hosts when the
+meta-group repair judges quorum. The stream and config listing,
+`/jsz?streams=true&config=true`, which the bus migration, a reshape and the session cap read,
+goes by the NATS Service name: every server holds a copy of each stream and its config.
 
 **Reloading permissions without a restart.** The bus pod runs nats-io's
 `nats-server-config-reloader` beside nats-server, in one PID namespace. When the kubelet
@@ -1374,7 +1440,8 @@ synced, which can be the old one, so it confirms only when a load time later tha
 arrives, or when it started more than the kubelet's sync window (90 seconds: the sync period
 plus the Secret cache's lag) after the write. A new pod confirms when the API server created
 it after the write, by the operator's own managedFields entry on the live Secret (another manager's later edit doesn't move it). A change to the bus's TLS Secret while a reload is pending (a renewed certificate, which the reloader also acts on) folds every server, so the move that follows re-arms the wait. A reload sent by hand can't be told apart, and is left to whoever sends it. nats-server 2.10 serves no
-config digest to compare instead. A server it can't read, or can't show holds the newest
+config digest to compare instead; 2.11 does, but a rollback can still bring 2.10 back, so the check
+stays on load times until no supported rollback reaches 2.10. A server it can't read, or can't show holds the newest
 write, hasn't loaded the config: the reload stays pending, and so does the profile hold
 below, until every server is confirmed. A pod at an ordinal past what the StatefulSet asks
 for (a scale-down under way), or under a server's name but not the StatefulSet's (a Warning

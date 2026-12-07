@@ -65,10 +65,125 @@ TF_VAR_extra_helm_values='{platformAgent={integration={teams={enabled=true,tenan
 
 With `inbound.enabled`, the install runs a small receiver behind a Service named `<agent>-teams-inbound` on port 8100, where `<agent>` is the PlatformAgent's name, `platform-agent` by default. It checks that each request is signed by Microsoft for your bot and comes from your tenant, and refuses anything else.
 
-1. Route your public host to that Service, for the path `/api/v1/teams/events`, with your own Ingress or Gateway and certificate. The guide has an example Ingress.
-2. In the Azure Bot resource, open **Configuration** and set **Messaging endpoint** to `https://<your host>/api/v1/teams/events`.
+1. Route your public host to that Service, for the path `/api/v1/teams/events`, with your own Ingress or Gateway and certificate. The guide has an example Ingress, and [the section below](#on-gke-a-gateway-with-a-google-managed-certificate) has a worked example for GKE.
+2. Check the address from your own machine, with [the check below](#check-the-address).
+3. In the Azure Bot resource, open **Configuration**, set **Messaging endpoint** to `https://<your host>/api/v1/teams/events` and select **Apply**.
 
 If your ingress can restrict sources, Microsoft publishes Bot Framework's address ranges under the `AzureBotService` service tag.
+
+### Check the address
+
+Run the check from a checkout of the kube-agents repository, on a machine outside the cluster. It needs `bash`, `curl` and `openssl`, reads no credential, and makes no call to Microsoft.
+
+```bash
+scripts/installer/check_teams_endpoint.sh teams.example.com
+```
+
+It prints one `PASS`, `FAIL` or `SKIP` line for each of these checks. Each `FAIL` says what to fix, and a check that cannot run because an earlier one failed prints `SKIP`.
+
+- The name resolves to a public address. With `dig` installed it asks a public resolver; without it, it asks your machine's resolver and says so. A name that resolves only to a private address fails, because Microsoft cannot reach it.
+- The certificate is valid for the name and chains to a root your machine trusts. A private or inspection CA in your machine's trust store also passes.
+- The certificate has more than 14 days left.
+- A request with no token to `/api/v1/teams/events` gets the receiver's own refusal: status 401 with the header `WWW-Authenticate: Bearer realm="teams-inbound"`.
+
+With a public DNS answer, the checks after it connect to its first public address, whatever your machine's own resolver says. The Certificate and Route lines name the address; with a proxy variable set and used, the proxy picks it.
+
+A 404, a 2xx, a redirect or another server's 401 on the last check means something other than the receiver answered. The `FAIL` line names the likely cause: the path is not routed, a default backend answered, or an authenticating proxy sits in front. The script exits non-zero when any check fails.
+
+### On GKE: a Gateway with a Google-managed certificate
+
+This example publishes the receiver through a GKE Gateway, with a reserved address and a Google-managed certificate. It works on Autopilot and Standard clusters. It assumes the host `teams.example.com`, the namespace `kubeagents-system` and the default agent name; put your own values in their place.
+
+Autopilot clusters have the Gateway API on. On a Standard cluster, turn it on first; the update can take up to 45 minutes.
+
+```bash
+gcloud container clusters update <CLUSTER_NAME> --location=<LOCATION> \
+  --gateway-api=standard --project=<PROJECT_ID>
+```
+
+Reserve a global address, read it back, and create the certificate for your host:
+
+```bash
+gcloud compute addresses create teams-inbound --global --ip-version=IPV4 --project=<PROJECT_ID>
+gcloud compute addresses describe teams-inbound --global --project=<PROJECT_ID>
+gcloud compute ssl-certificates create teams-inbound --domains=teams.example.com --global \
+  --project=<PROJECT_ID>
+```
+
+In your DNS zone, create an A record for `teams.example.com` with the address the second command printed. Google issues the certificate only once the name points at the load balancer.
+
+Apply the Gateway, the route and the health check:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: teams-inbound
+  namespace: kubeagents-system
+spec:
+  gatewayClassName: gke-l7-global-external-managed
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      tls:
+        mode: Terminate
+        options:
+          networking.gke.io/pre-shared-certs: teams-inbound
+  addresses:
+    - type: NamedAddress
+      value: teams-inbound
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: teams-inbound
+  namespace: kubeagents-system
+spec:
+  parentRefs:
+    - name: teams-inbound
+  hostnames:
+    - teams.example.com
+  rules:
+    - matches:
+        - path:
+            type: Exact
+            value: /api/v1/teams/events
+      backendRefs:
+        - name: platform-agent-teams-inbound
+          port: 8100
+---
+apiVersion: networking.gke.io/v1
+kind: HealthCheckPolicy
+metadata:
+  name: teams-inbound
+  namespace: kubeagents-system
+spec:
+  default:
+    config:
+      type: TCP
+      tcpHealthCheck:
+        port: 8100
+  targetRef:
+    group: ""
+    kind: Service
+    name: platform-agent-teams-inbound
+```
+
+The HealthCheckPolicy is required. A GKE Gateway checks a backend with an HTTP request for `/` unless a policy says otherwise, and takes only a 200 as healthy. The receiver serves nothing but the events route on port 8100, so that check fails and the load balancer sends it no traffic. Its probes listen on another port, which the install's NetworkPolicy keeps closed to the load balancer. The policy above checks that port 8100 accepts a TCP connection.
+
+On a cluster in a Shared VPC, GKE does not create the firewall rule for the Gateway's health checks. Create an ingress rule in the host project that lets `35.191.0.0/16` and `130.211.0.0/22` reach the cluster's nodes on TCP port 8100.
+
+Wait for the certificate. The first command prints the Gateway's address, which must be the one you reserved. The second prints the certificate's status, which turns from `PROVISIONING` to `ACTIVE`.
+
+```bash
+kubectl -n kubeagents-system get gateway teams-inbound \
+  -o=jsonpath="{.status.addresses[0].value}"
+gcloud compute ssl-certificates describe teams-inbound --global \
+  --format="get(name,managed.status, managed.domainStatus)" --project=<PROJECT_ID>
+```
+
+Issuing can take up to 60 minutes after the DNS record and the Gateway exist, and the load balancer can take up to 30 more to serve an active certificate. Run [the check](#check-the-address) after the certificate is active, then set the messaging endpoint.
 
 ## Install the app in Teams
 
@@ -76,17 +191,19 @@ If your ingress can restrict sources, Microsoft publishes Bot Framework's addres
 2. Rename it `manifest.json` and zip it with two icons, `color.png` (192x192) and `outline.png` (32x32).
 3. In Teams, open **Apps**, then **Manage your apps**, then **Upload an app**, and add the bot to the team or chat.
 
-The sample declares one message action, "Ask Kage about this message", which only the chat gateway serves. Where the Planning Agent serves Teams, remove the `composeExtensions` block before you upload: a click there shows the "sent" dialog and is never answered.
+The sample declares one message action, "Ask Kage about this message", which only the chat gateway serves. Where the Planning Agent serves Teams, remove the `composeExtensions` block before you upload: a click there shows the "received" dialog and is never answered.
 
 An app uploaded from an earlier sample has no such entry, and Teams no longer accepts that sample's manifest. Teams currently refuses an upload without the `supportsChannelFeatures` line, which its manifest schema marks optional. The refusal reads "Update your manifest to include `supportsChannelFeatures=tier1`": the earlier sample at version 1.16, and manifests at 1.24 and 1.30 without the line, were each refused that way. To add the action, copy the sample's `$schema`, `manifestVersion` and `supportsChannelFeatures` line, remove `packageName`, spell the scope `groupchat` as `groupChat` wherever it appears, and put the sample's `composeExtensions` block in your manifest. Then raise its `version` and upload the package again.
 
-The `supportsChannelFeatures` line also lets the app be added to shared and private channels, and a shared channel can hold members of other organizations. On the chat gateway, with `allowAllUsers` on and `tenantId` set, a sender from another organization in a channel or a group chat gets no answer and is told once. A guest account of your own tenant is still served. To admit one outside person, add their Entra object id to `allowedUsers`. Where the Planning Agent serves Teams, the tenant check is on the conversation, not on each sender, so with `allowAllUsers` on such a member can use the agent. There, keep `allowedUsers` to a list, or keep the app out of shared channels.
+The `supportsChannelFeatures` line also lets the app be added to shared and private channels, and a shared channel can hold members of other organizations. With `allowAllUsers` on and `tenantId` set, each sender's member record is read in a channel or a group chat, whether the chat gateway or the Planning Agent serves Teams. A sender whose record names another tenant gets no answer and is told once. A sender whose record cannot be read, or names no tenant, gets no answer. In a channel or a group chat, with an older credential broker, every sender whose Entra object id is not in `allowedUsers` gets no answer.
+
+A guest account of your own tenant is still served. To admit one outside person, add their Entra object id to `allowedUsers`.
 
 ## Talk to the bot
 
 - In a personal chat, every message reaches the bot.
 - In a channel or a group chat, Teams delivers only messages that mention the bot. Type `@` and pick the bot from the list so its name becomes a mention. A reply inside a thread needs its own mention.
-- On the chat gateway, **…** on any message, then **More actions**, then **Ask Kage about this message** asks the bot about that message ([what it does](/kube-agents/concepts/chatops/#which-messages-it-answers)).
+- On the chat gateway, **…** on any message, then **More actions**, then **Ask Kage about this message** asks the bot about that message ([what it does](/kube-agents/concepts/chatops/#which-messages-it-answers)). The menu item needs the bot in the chat, on every install. Where `allowAllUsers` is on and `tenantId` is set, a person who uses it in a chat the bot is not in is told so in their personal chat with the bot.
 
 ## Verify
 
@@ -98,7 +215,7 @@ If nothing comes back:
 - The receiver logs each kind of refusal with its reason, such as a request from another tenant or one not signed for your bot.
 - A person outside the allowlist does get a reply, a short refusal. On the chat gateway the refusal comes the first time they write and names their id, which is the value to add to `allowedUsers`. On the Planning Agent's adapter the id is in the agent's log instead, on the line that says it rejected an unauthorized user.
 - In a channel, check that the bot's name was a mention and not plain text.
-- With `allowAllUsers` on, a person in a channel or a group chat gets no reply when their member record could not be read or names no tenant. The gateway's log has a line for each.
+- With `allowAllUsers` on, a person in a channel or a group chat gets no reply when their member record could not be read or names no tenant. The log has a line for each: the chat gateway's, or the agent's on the Planning Agent's adapter. The one exception is a person who uses the message action in a chat the bot is not in: where `tenantId` is set, the bot tells them so in their personal chat.
 
 ## The chat gateway
 
