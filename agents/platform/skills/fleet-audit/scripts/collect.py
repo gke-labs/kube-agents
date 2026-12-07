@@ -1144,6 +1144,39 @@ import credential_proxy_client  # noqa: E402
 # the one resolver ($KUBE_AGENTS_KUBECONFIG_DIR when set, else
 # `$HERMES_HOME/.kubeconfigs`), read once at import.
 KUBECONFIG_DIR = credential_proxy_client.kubeconfig_dir()
+# A GKE fleet membership's read grant, observed on Standard clusters: one
+# registered with `gcloud container fleet memberships register` (read before
+# and after, 2026-12-07) and the eval pool's seeded-a, registered by Terraform
+# with managed Config Sync (read by a second person, 2026-12-04). Registering
+# creates `ClusterRoleBinding/membership-reader`, which grants a ClusterRole of
+# that name, one rule, `get` on `memberships.hub.gke.io`, to the
+# `system:serviceaccounts` group. No Autopilot cluster, no other fleet feature
+# and no GKE version was read. Treating that one read as no grant is a policy
+# choice, not a claim that nothing is granted, so a finding made under it says
+# so (_IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ). The skip goes by what the role
+# grants, not by its name alone: only a ClusterRole of this name whose every
+# rule is read-only on `memberships.hub.gke.io` counts, so a role of the same
+# name with any other grant still counts as a grant.
+_FLEET_MEMBERSHIP_READER_ROLE = "membership-reader"
+_FLEET_MEMBERSHIP_API_GROUP = "hub.gke.io"
+_FLEET_MEMBERSHIP_RESOURCE = "memberships"
+_READ_ONLY_VERBS = frozenset({"get", "list", "watch"})
+# The same finding on a cluster where a group binding grants every
+# ServiceAccount a read of its own fleet membership and the check treated that
+# read as no grant (`_is_fleet_membership_reader`). It says what it set aside.
+_IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ = (
+    "This workload mounts a live API-server credential into every container, "
+    "and no RoleBinding or ClusterRoleBinding grants the ServiceAccount it "
+    "belongs to anything other than the read of its cluster's fleet "
+    "membership (`get` on `memberships.hub.gke.io`) that every ServiceAccount "
+    "here has by group. An attacker reaching the filesystem -- through a "
+    "path-traversal read, an SSRF the container proxies, a leaked log of the "
+    "token, or code execution -- gets an authenticated identity on the API "
+    "server for free, and authenticated is the boundary most of a cluster's "
+    "defences are written against. No grant in this cluster stands behind the "
+    "token other than that read, so turning the mount off costs the workload "
+    "nothing but that read."
+)
 # The Config Connector read that the collectors share: this file's `gcp` read
 # gives the compliance stream's entries their `kcc_unready` keys through it.
 # It sits beside this file, which a caller can load by path with this
@@ -9755,23 +9788,6 @@ _BASELINE_AUTHENTICATED_ROLES = frozenset({
     "system:public-info-viewer",
     "system:service-account-issuer-discovery",
 })
-# A GKE fleet membership's read grant, observed on Standard clusters: one
-# registered with `gcloud container fleet memberships register` (read before
-# and after, 2026-12-07) and the eval pool's seeded-a, registered by Terraform
-# with managed Config Sync (read by a second person, 2026-12-04). Registering
-# creates `ClusterRoleBinding/membership-reader`, which grants a ClusterRole of
-# that name, one rule, `get` on `memberships.hub.gke.io`, to the
-# `system:serviceaccounts` group. No Autopilot cluster, no other fleet feature
-# and no GKE version was read. Treating that one read as no grant is a policy
-# choice, not a claim that nothing is granted, so a finding made under it says
-# so (_IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ). The skip goes by what the role
-# grants, not by its name alone: only a ClusterRole of this name whose every
-# rule is read-only on `memberships.hub.gke.io` counts, so a role of the same
-# name with any other grant still counts as a grant.
-_FLEET_MEMBERSHIP_READER_ROLE = "membership-reader"
-_FLEET_MEMBERSHIP_API_GROUP = "hub.gke.io"
-_FLEET_MEMBERSHIP_RESOURCE = "memberships"
-_READ_ONLY_VERBS = frozenset({"get", "list", "watch"})
 # The one role Kubernetes binds to `system:unauthenticated` out of the box.
 # The other three above are bound to authenticated callers or ServiceAccounts
 # only, so an anonymous binding of any of them was written by someone.
@@ -9786,22 +9802,6 @@ _IMPACT_UNBOUND_SA_AUTOMOUNT = (
     "server for free, and authenticated is the boundary most of a cluster's "
     "defences are written against. No grant in this cluster stands behind the "
     "token, so the workload loses nothing here by turning the mount off."
-)
-# The same finding on a cluster where a group binding grants every
-# ServiceAccount a read of its own fleet membership and the check treated that
-# read as no grant (`_is_fleet_membership_reader`). It says what it set aside.
-_IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ = (
-    "This workload mounts a live API-server credential into every container, "
-    "and no RoleBinding or ClusterRoleBinding grants the ServiceAccount it "
-    "belongs to anything other than the read of its cluster's fleet "
-    "membership (`get` on `memberships.hub.gke.io`) that every ServiceAccount "
-    "here has by group. An attacker reaching the filesystem -- through a "
-    "path-traversal read, an SSRF the container proxies, a leaked log of the "
-    "token, or code execution -- gets an authenticated identity on the API "
-    "server for free, and authenticated is the boundary most of a cluster's "
-    "defences are written against. No grant in this cluster stands behind the "
-    "token other than that read, so turning the mount off costs the workload "
-    "nothing but that read."
 )
 
 
@@ -9851,9 +9851,11 @@ def _sa_groups_granted(context: dict) -> tuple[bool, set[str], list[str]]:
     ServiceAccount; `namespaces` for each `system:serviceaccounts:<ns>` group
     granted anything, which covers only the ServiceAccounts in `<ns>` -- one
     namespace's grant must not silence the check for the rest of the cluster.
-    `fleet_reads` names each binding of GKE's fleet membership read grant that
-    covered such a group and was set aside (`_is_fleet_membership_reader`), so
-    a finding can say what the check did not count.
+    `fleet_reads` names each ClusterRoleBinding of GKE's fleet membership read
+    grant to one of the universal groups that was set aside
+    (`_is_fleet_membership_reader`), so a finding can say what the check did
+    not count. A RoleBinding of that role, or a binding of it to a
+    per-namespace group, is not set aside: it counts like any other grant.
 
     The four roles in `_BASELINE_AUTHENTICATED_ROLES` are excluded because
     Kubernetes ships them bound this way on every cluster, and GKE's fleet
@@ -9873,9 +9875,8 @@ def _sa_groups_granted(context: dict) -> tuple[bool, set[str], list[str]]:
             if subject.get("kind") != "Group":
                 continue
             name = subject.get("name") or ""
-            covers_service_accounts = name in _UNIVERSAL_SA_GROUPS or name.startswith(_SA_NAMESPACE_GROUP_PREFIX)
-            if covers_service_accounts and fleet_read:
-                fleet_reads.add(f"{binding.get('kind')}/{(binding.get('metadata') or {}).get('name')}")
+            if fleet_read and binding.get("kind") == "ClusterRoleBinding" and name in _UNIVERSAL_SA_GROUPS:
+                fleet_reads.add(f"ClusterRoleBinding/{(binding.get('metadata') or {}).get('name')}")
             elif name in _UNIVERSAL_SA_GROUPS:
                 universal = True
             elif name.startswith(_SA_NAMESPACE_GROUP_PREFIX):

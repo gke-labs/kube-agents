@@ -10078,9 +10078,27 @@ class TestUnboundSaAutomount(unittest.TestCase):
             with self.subTest(rule=rule):
                 self.assertEqual(len(collect.check_unbound_sa_automount(self.fleet_ctx([rule]))), 1)
 
-    def test_the_skip_covers_a_system_authenticated_binding_of_the_role(self):
-        ctx = self.fleet_ctx(self.MEMBERSHIP_READ_RULE, group="system:authenticated")
-        self.assertEqual(len(collect.check_unbound_sa_automount(ctx)), 1)
+    def test_only_a_clusterrolebinding_to_a_universal_group_is_set_aside(self):
+        """A RoleBinding of the role, or a binding of it to one namespace's
+        group, counts like any other grant: it is not what GKE writes, and its
+        reach is not "every ServiceAccount"."""
+        role = cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE)
+        for label, kwargs in (
+            ("a binding to one namespace's group covers that namespace",
+             {"clusterrolebindings": [role_binding("ClusterRole", "membership-reader", [subject("Group", "system:serviceaccounts:shop")])]}),
+            ("a RoleBinding of the ClusterRole",
+             {"rolebindings": [role_binding("ClusterRole", "membership-reader", [subject("Group", "system:serviceaccounts")], ns="shop")]}),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(collect.check_unbound_sa_automount(self.ctx(roles=[role], **kwargs)), [])
+
+    def test_another_namespaces_group_grant_does_not_put_fleet_text_on_a_finding_elsewhere(self):
+        role = cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE)
+        binding = role_binding("ClusterRole", "membership-reader", [subject("Group", "system:serviceaccounts:billing")])
+        (hit,) = collect.check_unbound_sa_automount(self.ctx(roles=[role], clusterrolebindings=[binding]))
+        self.assertEqual(hit["namespace"], "shop")
+        self.assertNotIn("impact", hit)
+        self.assertNotIn("fleet membership", hit["excerpt"])
 
     def test_the_skip_reads_the_effective_rules_of_an_aggregated_role(self):
         # The dump carries the rules the controller filled in, not the selector.
