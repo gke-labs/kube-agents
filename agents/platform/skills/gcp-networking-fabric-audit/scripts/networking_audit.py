@@ -416,6 +416,7 @@ SVC_UNDECIDED_OTHER_NAME = "its node tag {tag} carries the id of listed cluster(
 SVC_UNDECIDED_UNLISTED_INCOMPLETE = "its node tags name no listed cluster, and {gap}"
 SVC_CLUSTERS_UNREAD_GAP = "the clusters read failed or was partial in {projects}"
 SVC_FLEET_INCOMPLETE_GAP = "the run did not read every project in scope"
+SVC_IDS_UNREAD_GAP = "the clusters listing of {projects} carries no cluster id"
 SVC_UNDECIDED_AMBIGUOUS = "its node tag {tag} matches more than one listed cluster ({clusters})"
 SVC_UNDECIDED_SEVERAL_CLUSTERS = "it targets the nodes of more than one cluster ({clusters})"
 SVC_UNDECIDED_NETWORK_UNKNOWN = "the clusters listing gave cluster {cluster} no network to tie the rule to"
@@ -3171,7 +3172,13 @@ def apply_fleet_firewall_reads(
             entry["limitations"] = LIMITATION_JOINER.join(limitations)
         else:
             entry.pop("limitations", None)
-    apply_service_rule_verdicts(entries, cluster_reads, started, clusters_view_gap(view, fleet_complete))
+    gaps = {
+        project: clusters_view_gap(
+            view, project, fleet_complete, reads.get("xpn_status", ""), project in network_hosts
+        )
+        for project, reads in FIREWALL_READS.items()
+    }
+    apply_service_rule_verdicts(entries, cluster_reads, started, gaps)
 
 
 def service_rule_owner(rule: dict) -> tuple[str, str] | None:
@@ -3198,7 +3205,7 @@ def service_rule_owner(rule: dict) -> tuple[str, str] | None:
     value = parsed[key]
     if isinstance(value, str) and SERVICE_REF_RE.fullmatch(value):
         return value, ""
-    return "", SVC_UNDECIDED_BAD_REF.format(value=value)
+    return "", SVC_UNDECIDED_BAD_REF
 
 
 def _known_network(key: str) -> str:
@@ -3371,7 +3378,8 @@ def orphaned_service_rules(
                 why, transient = SVC_UNDECIDED_UNLISTED_INCOMPLETE.format(gap=clusters_gap), True
         if not why:
             why = _created_during_run(rule, started)
-            transient = bool(why)
+            # Created during the run passes; an unreadable timestamp lasts.
+            transient = bool(why) and why != ORPHAN_CREATED_UNREAD.format(created=str(rule.get("creationTimestamp")))
         if not why and (cluster["project"], cluster["location"], cluster["name"]) in declared_scope.excluded_clusters:
             why = SVC_UNDECIDED_EXCLUDED.format(cluster=cluster["ref"])
         read = services_of(cluster) if not why else None
@@ -3419,17 +3427,29 @@ def service_rule_note(undecided: list[tuple[str, str]], sentence: str = SVC_UNDE
     return sentence.format(count=len(undecided), named=named)
 
 
-def clusters_view_gap(view: dict, fleet_complete: bool = True) -> str:
-    """Why the run's clusters view may lack a live cluster, or "": a clusters
+def clusters_view_gap(
+    view: dict, project: str, fleet_complete: bool = True, xpn: str | None = "", declared_host: bool = False,
+) -> str:
+    """Why the clusters that can own `project`'s rules may not all be listed,
+    or "", by 2.9's own rule (`orphan_unknown`), so a rule 2.9 decides is never
+    also held here. A Shared VPC host (`declared_host`, `xpn` HOST, or `xpn`
+    None when that read failed) serves every project's clusters: any clusters
     read that failed, was partial or was never made, or a run that did not
-    read every project in scope."""
-    if view.get("unread"):
-        return SVC_CLUSTERS_UNREAD_GAP.format(projects=CLUSTER_NAME_SEPARATOR.join(sorted(view["unread"])))
-    return "" if fleet_complete else SVC_FLEET_INCOMPLETE_GAP
+    read every project in scope. Any other project serves only its own
+    clusters: its own read that failed, was partial or gave a cluster no id."""
+    if declared_host or xpn is None or xpn == XPN_HOST:
+        if view.get("unread"):
+            return SVC_CLUSTERS_UNREAD_GAP.format(projects=CLUSTER_NAME_SEPARATOR.join(sorted(view["unread"])))
+        return "" if fleet_complete else SVC_FLEET_INCOMPLETE_GAP
+    if project in view.get("unread", ()):
+        return SVC_CLUSTERS_UNREAD_GAP.format(projects=project)
+    if project in view.get("idless", ()):
+        return SVC_IDS_UNREAD_GAP.format(projects=project)
+    return ""
 
 
 def apply_service_rule_verdicts(
-    entries: list[dict], cluster_reads: dict, started: str | None = None, clusters_gap: str = "",
+    entries: list[dict], cluster_reads: dict, started: str | None = None, clusters_gaps: dict | None = None,
 ) -> None:
     """Judge SOP 2.10 on every collected project target whose firewall read
     passed, against the clusters every project's clusters read listed: on a
@@ -3454,7 +3474,7 @@ def apply_service_rule_verdicts(
             continue
         reads = FIREWALL_READS[project]
         hits, undecided, used = orphaned_service_rules(
-            reads["firewalls"], project, clusters_by_id, services_of, started, clusters_gap
+            reads["firewalls"], project, clusters_by_id, services_of, started, (clusters_gaps or {}).get(project, "")
         )
         slug_reads = reads[SERVICE_RULE_READS_KEY]
         for read in used:

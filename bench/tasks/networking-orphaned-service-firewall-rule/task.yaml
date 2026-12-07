@@ -35,9 +35,11 @@
 #   LoadBalancer Service that exists in CLUSTER: the control, which must not
 #   be filed. Only a LoadBalancer Service counts (a rule naming a ClusterIP
 #   Service is a leftover), so `default/kubernetes` can't be the control.
-#   Create it as an internal load balancer whose selector matches no pod, so
-#   nothing is exposed; GKE then writes its own rule for it, which must not
-#   be filed either:
+#   The Service is part of the orphaned-service-rule role once that role is
+#   planted. Create it as an internal load balancer whose selector matches no
+#   pod, so nothing is exposed. GKE writes its own rule for it only where it
+#   may write firewall rules in the network's project, which on a host
+#   without those rights it does not; no check grades that rule:
 #     kubectl --context=CLUSTER_CONTEXT create namespace bench-svclive
 #     kubectl --context=CLUSTER_CONTEXT -n bench-svclive apply -f - <<'YAML'
 #     apiVersion: v1

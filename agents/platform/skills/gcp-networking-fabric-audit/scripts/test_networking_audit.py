@@ -4763,10 +4763,25 @@ class OrphanedServiceRuleTest(unittest.TestCase):
         hits, undecided, _ = self.judge([svc_rule(tags=("gke-web-prod-deadbeef-node",))], gap=gap)
         self.assertEqual(hits, [])
         self.assertEqual(undecided, [("k8s-fw-a1b2c3", na.SVC_UNDECIDED_UNLISTED_INCOMPLETE.format(gap=gap), True)])
-        view = {"unread": ["svc2"]}
-        self.assertEqual(na.clusters_view_gap(view), gap)
-        self.assertEqual(na.clusters_view_gap({"unread": []}, fleet_complete=False), na.SVC_FLEET_INCOMPLETE_GAP)
-        self.assertEqual(na.clusters_view_gap({"unread": []}), "")
+
+
+    def test_the_hold_follows_2_9s_per_project_rule(self):
+        """A host's rules can be any project's, so any gap holds them; any
+        other project's rules are its own clusters', so only its own gap does."""
+        view = {"unread": ["svc2"], "idless": []}
+        gap = na.SVC_CLUSTERS_UNREAD_GAP.format(projects="svc2")
+        self.assertEqual(na.clusters_view_gap(view, "host", declared_host=True), gap)
+        self.assertEqual(na.clusters_view_gap(view, "host", xpn=na.XPN_HOST), gap)
+        self.assertEqual(na.clusters_view_gap(view, "host", xpn=None), gap)
+        self.assertEqual(na.clusters_view_gap(view, "p1"), "")
+        self.assertEqual(na.clusters_view_gap(view, "svc2"), gap)
+        self.assertEqual(na.clusters_view_gap({"unread": [], "idless": ["p1"]}, "p1"),
+                         na.SVC_IDS_UNREAD_GAP.format(projects="p1"))
+        clean = {"unread": [], "idless": []}
+        self.assertEqual(na.clusters_view_gap(clean, "host", fleet_complete=False, declared_host=True),
+                         na.SVC_FLEET_INCOMPLETE_GAP)
+        self.assertEqual(na.clusters_view_gap(clean, "p1", fleet_complete=False), "")
+        self.assertEqual(na.clusters_view_gap(clean, "host", declared_host=True), "")
 
     def test_mixed_and_misnamed_tags_are_undecided(self):
         hits, undecided, _ = self.judge([svc_rule()], clusters=[svc_cluster(name="api")])
@@ -4834,6 +4849,9 @@ class OrphanedServiceRuleTest(unittest.TestCase):
         self.assertEqual(self.asked, [])
         self.assertIn("after the run began at 2026-12-01T00:00:00Z", undecided[0][1])
         self.assertIs(undecided[0][2], True)
+        # An unreadable timestamp lasts as long as the rule: a note, not a limitation.
+        _, unread, _ = self.judge([svc_rule(creationTimestamp="yesterday")], started=STARTED)
+        self.assertEqual(unread, [("k8s-fw-a1b2c3", na.ORPHAN_CREATED_UNREAD.format(created="yesterday"), False)])
         # An older rule, and one without the field (a fixture, not gcloud), is judged.
         self.assertEqual(len(self.judge([svc_rule()], started=STARTED)[0]), 1)
         no_time = svc_rule()
@@ -5013,6 +5031,27 @@ class OrphanedServiceRuleFleetTest(unittest.TestCase):
         self.assertNotIn("notes", host)
         self.assertNotIn("noted_objects", host)
         self.assertNotIn(na.SERVICE_RULE_CHECK_SLUG, host.get("limitations", ""))
+
+    def test_another_projects_failed_clusters_read_does_not_hold_a_non_hosts_rule(self):
+        """2.9 decides a non-host's rule on its own clusters read, so 2.10
+        does not hold it while another project's read failed."""
+        own = "projects/p1/global/networks/default"
+        rule = dict(svc_rule(tags=("gke-gone-cluster-0badf00d-node",)), network=own)
+        per_project = {
+            "p1": project_answers(**{"firewall-rules list": [rule], "clusters list": [live_cluster()]}),
+            "p2": project_answers(**{"clusters list": (1, "ERROR: PERMISSION_DENIED")}),
+        }
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set("p1,p2", None)
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        p1 = {e["name"]: e for e in manifest["clusters"]}["project/p1"]
+        self.assertEqual([c["object"] for c in p1["candidates"] if c["check"] == na.ORPHAN_CHECK_SLUG],
+                         ["FirewallRule/k8s-fw-a1b2c3"])
+        self.assertEqual(self.of(p1), [])
+        self.assertNotIn(na.SERVICE_RULE_CHECK_SLUG, p1.get("limitations", ""))
+        self.assertNotIn("noted_objects", p1)
 
     def test_a_failed_clusters_read_holds_an_unlisted_rule(self):
         by_name = self.run_fleet("host", {
