@@ -24,7 +24,9 @@ const peopleRestartCatchUp = 60 * time.Second
 // consumer and direct-get handling, which moved between the shipped
 // versions, so this runs through bustest on the pin and each upgrade hop.
 func TestThePeopleMapFollowsTheBucketAcrossAServerRestart(t *testing.T) {
-	o := bustest.Options{Name: "people", StoreDir: t.TempDir()}
+	// A port below the ephemeral range, so no outgoing socket takes it
+	// while the server is down.
+	o := bustest.Options{Name: "people", StoreDir: t.TempDir(), Port: bustest.FreePorts(t, 1)[0]}
 	s := bustest.Start(t, o)
 	logs := &lockedBuffer{}
 	r := startRigOn(t, s.ClientURL(), withPeopleBucket(t, peopleTestTTL), slog.New(slog.NewTextHandler(logs, nil)))

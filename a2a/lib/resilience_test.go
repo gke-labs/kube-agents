@@ -74,7 +74,9 @@ func (l *logCapture) String() string {
 // transient path (NR-1): the same client object rides it out, nothing is
 // rebuilt. NR-3's log evidence is asserted on the way.
 func TestAssertion19_SurvivesServerRestart(t *testing.T) {
-	o := bustest.Options{Name: "r19", StoreDir: t.TempDir()}
+	// A port below the ephemeral range, so no outgoing socket takes it
+	// while the server is down.
+	o := bustest.Options{Name: "r19", StoreDir: t.TempDir(), Port: bustest.FreePorts(t, 1)[0]}
 	s1 := bustest.Start(t, o)
 	url := s1.ClientURL()
 	provisionTasksStream(t, url)
@@ -136,7 +138,9 @@ func TestAssertion19_SurvivesServerRestart(t *testing.T) {
 // the restarted server accepts it, racing the consumer's reconnect; whichever
 // side wins the race, the consumer must deliver it.
 func TestAssertion20_ReconnectNoGapDedupHolds(t *testing.T) {
-	o := bustest.Options{Name: "a20", StoreDir: t.TempDir()}
+	// A port below the ephemeral range, so no outgoing socket takes it
+	// while the server is down.
+	o := bustest.Options{Name: "a20", StoreDir: t.TempDir(), Port: bustest.FreePorts(t, 1)[0]}
 	s1 := bustest.Start(t, o)
 	url := s1.ClientURL()
 	provisionTasksStream(t, url)

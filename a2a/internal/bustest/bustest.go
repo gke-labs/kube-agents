@@ -4,9 +4,9 @@
 // operator ships and each upgrade hop (#8350).
 //
 // The operator and a2a modules each keep a copy, at internal/bustest, since
-// neither imports the other. The copies are the same file, package line included;
-// tests/test_bustest_copies_match.py fails when one changes without the other
-// (#8505).
+// neither imports the other. The copies hold the same files, which match line
+// for line apart from the package line; tests/test_bustest_copies_match.py
+// fails when one changes without the other (#8505).
 //
 // The binary is chosen by the environment:
 //
@@ -342,8 +342,8 @@ var ErrExited = errors.New("nats-server exited before it was ready")
 // killed when t ends, whatever the outcome, so a failed test leaves no
 // server behind. A test binary that is itself killed (a -timeout panic, a
 // Ctrl-C) runs no cleanups, and its servers keep running in their own groups
-// until killed by hand; CI's runner is discarded after the job. The log is kept in a file whose tail an error
-// carries.
+// until killed by hand; CI's runner is discarded after the job. The log is
+// kept in a file whose tail an error carries.
 func StartProcess(t testing.TB, bin, conf string, ready time.Duration) (*Process, error) {
 	t.Helper()
 	logOnce.Do(func() {
