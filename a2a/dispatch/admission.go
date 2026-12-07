@@ -216,9 +216,11 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 		return admitted{}, &refusal{ReasonVerifierRefused, "no verifier is configured"}, nil
 	}
 	// A scriptsOnly profile (spec.scriptsOnly, #5622) takes a script run
-	// alone. The gateway refuses any other submission from the card; this
-	// holds one an older gateway, or a card it hadn't read yet, let through.
-	if prof.ScriptsOnly && (trigger == nil || trigger.Script == "") {
+	// alone: a trigger's script, or a script child's claim (#8282), which
+	// still has to clear every child-script check below. The gateway refuses
+	// any other submission from the card; this holds one an older gateway,
+	// or a card it hadn't read yet, let through.
+	if prof.ScriptsOnly && (trigger == nil || trigger.Script == "") && childScript == "" {
 		return admitted{}, &refusal{ReasonScriptsOnly, fmt.Sprintf("profile %s accepts scripts only, and this submission names no script", prof.Name)}, nil
 	}
 	// A script-run task's script must be one the profile allowlists

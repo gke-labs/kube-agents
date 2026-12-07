@@ -651,7 +651,7 @@ leave open:
   `queue-timeout`, `script-not-allowed` (the trigger or the child script names a script its profile's `spec.scripts`
   doesn't list, or one where the profile has no Job mode for it: an unattended tier for a trigger's,
   #5622, or the `read` tier on a cluster target for a child script's, #8282), `scripts-only` (the submission names no
-  script and its profile sets `spec.scriptsOnly`, #5622; the gateway refuses the same from the card first), and for a child of an AgentProfile task
+  script, neither a trigger's nor a child script, and its profile sets `spec.scriptsOnly`, #5622; the gateway refuses the same from the card first), and for a child of an AgentProfile task
   `parent-unchecked`, `parent-cycle` and `outside-parent-scope` (the dispatcher's re-check of the
   gateway's chain and scope rules, from the parent's chain and scope in the child's `via`) at
   admission, and `lease-expired`

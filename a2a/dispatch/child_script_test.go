@@ -286,3 +286,33 @@ func TestNoChildScriptIsMintedForAPoolPod(t *testing.T) {
 		}
 	}
 }
+
+// A scriptsOnly profile (#5622) takes a script child (#8282), whose claim
+// is a script run, and still holds it to every child-script check; a child
+// with no claim is refused scripts-only as before.
+func TestAScriptsOnlyProfileTakesAScriptChildAndNothingElse(t *testing.T) {
+	d, _, snap, prof, hk := childScriptAdmission(t)
+	prof.ScriptsOnly = true
+	del := &envDelivery{env: childScriptEnv(t, "cap-a", `"stall-watch"`, clusterParams)}
+	adm, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now())
+	if err != nil || ref != nil || adm.childScript != "stall-watch" {
+		t.Fatalf("a script child of a scriptsOnly profile: refusal %+v, err %v, child script %q", ref, err, adm.childScript)
+	}
+
+	d, _, snap, prof, hk = childScriptAdmission(t)
+	prof.ScriptsOnly = true
+	del = &envDelivery{env: childScriptEnv(t, "cap-a", "", clusterParams)}
+	if _, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now()); err != nil || ref == nil || ref.reason != ReasonScriptsOnly {
+		t.Errorf("a child with no claim: refusal %+v, err %v; want %s", ref, err, ReasonScriptsOnly)
+	}
+
+	// The claim opens the scriptsOnly door and nothing more: a script the
+	// profile doesn't list is still refused by the child-script checks.
+	d, v, snap, prof, hk := childScriptAdmission(t)
+	prof.ScriptsOnly = true
+	v.grantScript["cap-a"] = "not-listed"
+	del = &envDelivery{env: childScriptEnv(t, "cap-a", `"not-listed"`, clusterParams)}
+	if _, ref, err := d.admit(context.Background(), del, snap, prof, hk, time.Now()); err != nil || ref == nil || ref.reason != ReasonScriptNotAllowed {
+		t.Errorf("an unlisted script child: refusal %+v, err %v; want %s", ref, err, ReasonScriptNotAllowed)
+	}
+}
