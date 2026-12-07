@@ -1788,7 +1788,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// still incomplete so both the failure and the later recovery reach plugin status.
 	if pluginStatusNeedsRecheck(agentPlugins, phase == "Ready") {
 		// The TASKS wait's threshold pass may be due sooner (below).
-		return ctrl.Result{RequeueAfter: earlyRequeue(minPositive(tasksWaitRequeue, 30*time.Second))}, nil
+		return ctrl.Result{RequeueAfter: earlyRequeue(pluginRecheckRequeue(tasksWaitRequeue, a2aState.busWalkRequeue))}, nil
 	}
 
 	// A2A provisioning still running — Jobs are not watched (see a2aReader),
@@ -8277,4 +8277,11 @@ func (r *PlatformAgentReconciler) apiServerEgressTargets(ctx context.Context, ag
 	}
 	appendCIDRs("KUBERNETES_API_SERVER_CIDR", r.APIServerCIDROverride)
 	return apiTargets
+}
+
+// pluginRecheckRequeue is when a pass that rechecks plugin status comes back:
+// within 30 seconds, sooner for the TASKS wait's threshold pass or the bus
+// version walk's next gate read (a2aBusWalkPoll), whichever is due first.
+func pluginRecheckRequeue(tasksWait, busWalk time.Duration) time.Duration {
+	return minPositive(minPositive(tasksWait, 30*time.Second), busWalk)
 }

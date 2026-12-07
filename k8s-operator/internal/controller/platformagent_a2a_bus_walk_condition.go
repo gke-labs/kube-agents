@@ -152,7 +152,7 @@ const a2aBusRecordAhead = "RecordNotRunning"
 // and never while a bus migration holds provisioning. The next step's
 // version is recorded before it is rendered, as the guard does. At target
 // the gate is read until it holds, and the walk is done.
-func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string) a2aBusWalkStep {
+func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string, configRolls bool) a2aBusWalkStep {
 	hops := a2aBusHops()
 	hop := start
 	keep := a2aBusHopImage(hop, live, want, hops)
@@ -160,11 +160,12 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 	progress := r.busWalkProgressOf(agent, hop)
 	now := a2aBusWalkNow()
 	if keep == "" {
-		if liveV, ok := a2aBusImageVersion(live); ok && liveV != hop {
+		if live != "" {
 			// The record names a version nothing renders, over a bus running
-			// another: stepping from the record could start a server two
-			// lines above the stores. The bus is held, as the guard holds it
-			// on a record it can't use.
+			// an image that isn't it (another version, or one whose tag says
+			// none): stepping from the record could start a server lines
+			// away from the stores. The bus is held, as the guard holds it on
+			// a record it can't use.
 			return a2aBusWalkStep{decision: a2aBusImageDecision{Refused: a2aBusRecordAhead, Live: live}}
 		}
 		// No bus runs (the StatefulSet is gone, the volumes kept): the stores
@@ -180,6 +181,14 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 	if busMigrationHoldsProvision(agent) {
 		progress.Passes = 0
 		stay.version = a2aBusSteppingState(hop, target, next.Version, "waits for the bus migration to finish before the next step")
+		return stay
+	}
+	if configRolls {
+		// The bus config changes on this reconcile, which rolls the bus: the
+		// roll goes alone, at the version the bus runs, and the step waits
+		// for the gate to hold again after it.
+		progress.Passes = 0
+		stay.version = a2aBusSteppingState(hop, target, next.Version, "rolls its new config at that version before the next step")
 		return stay
 	}
 	if progress.StepAt.IsZero() {

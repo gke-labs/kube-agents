@@ -303,7 +303,10 @@ type a2aBusGuard struct {
 // there before the roll that starts it. An unreadable record is a refusal
 // (a2aBusRecordUnreadable), never an error: the rest of the A2A reconcile
 // goes on and only the bus waits on it.
-func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (a2aBusGuard, error) {
+// confHash is the config hash the bus StatefulSet is about to be built with
+// ("" when unknown): a walk doesn't take a step on a reconcile that also
+// changes it, so a config roll goes alone, at the version the bus runs.
+func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent *agentv1alpha1.PlatformAgent, confHash string) (a2aBusGuard, error) {
 	rec, recErr := a2aBusVersionRecordOf(agent)
 	want := a2aNATSImage()
 	live := ""
@@ -341,7 +344,8 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			seeded = &a2aBusVersionRecord{Version: liveV}
 		}
 		if start != nil && (start.Less(wantV) || (*start == wantV && !r.a2aBusWalkDone(agent, wantV))) {
-			step := r.walkA2ABus(ctx, agent, stsRead, *start, seeded, wantV, want, live)
+			configRolls := confHash != "" && stsRead != nil && stsRead.Spec.Template.Annotations[a2aConfigHashAnnotation] != confHash
+			step := r.walkA2ABus(ctx, agent, stsRead, *start, seeded, wantV, want, live, configRolls)
 			d, version = step.decision, step.version
 			if !step.done {
 				requeue = a2aBusWalkPoll
@@ -434,9 +438,12 @@ func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersi
 		kept = "The A2A bus keeps running " + want
 	}
 	if d.Refused == a2aBusRecordAhead {
-		liveV, _ := a2aBusImageVersion(d.Live)
+		runs := d.Live + ", whose tag doesn't say a NATS server version"
+		if liveV, ok := a2aBusImageVersion(d.Live); ok {
+			runs = "NATS server " + liveV.String()
+		}
 		return fmt.Sprintf("%s: the %s annotation says the bus has run NATS server %s, but the bus runs %s and no image this operator knows is %s, so it can't take the next step from there. Fix the annotation to the version the bus has run, or remove it to clear this guard; remove it only for a bus whose data you can lose.",
-			kept, a2aBusVersionAnnotation, rec.Version, liveV, rec.Version)
+			kept, a2aBusVersionAnnotation, rec.Version, runs, rec.Version)
 	}
 	if d.Refused == a2aBusRecordUnreadable {
 		return fmt.Sprintf("%s: the %s annotation can't be read (%v), so the image can't be checked against the newest NATS server version the bus has run. Fix the annotation to {\"version\": \"<major.minor.patch>\"}, or remove it to clear this guard; remove it only for a bus whose data you can lose.",

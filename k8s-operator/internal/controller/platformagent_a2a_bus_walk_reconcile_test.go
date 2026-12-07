@@ -27,6 +27,9 @@ type walkRig struct {
 	*busWalkRig
 	clock time.Time
 	last  a2aBusGuard
+	// confHash is the bus config hash the reconcile renders; it is applied
+	// to the StatefulSet's pod template with the image.
+	confHash string
 }
 
 func newWalkRig(t *testing.T, replicas int, running, liveImage string, rec string) *walkRig {
@@ -55,6 +58,12 @@ func (rig *walkRig) setLiveImage(image string) {
 	rig.t.Helper()
 	sts := rig.sts()
 	sts.Spec.Template.Spec.Containers = []corev1.Container{{Name: a2aNATSServerContainer, Image: image}}
+	if rig.confHash != "" {
+		if sts.Spec.Template.Annotations == nil {
+			sts.Spec.Template.Annotations = map[string]string{}
+		}
+		sts.Spec.Template.Annotations[a2aConfigHashAnnotation] = rig.confHash
+	}
 	if err := rig.cl.Update(context.Background(), sts); err != nil {
 		rig.t.Fatal(err)
 	}
@@ -64,7 +73,7 @@ func (rig *walkRig) setLiveImage(image string) {
 // image to the StatefulSet; it then moves the clock 15s.
 func (rig *walkRig) reconcile() a2aBusGuard {
 	rig.t.Helper()
-	g, err := rig.poller.r.guardA2ABusVersion(context.Background(), rig.agent())
+	g, err := rig.poller.r.guardA2ABusVersion(context.Background(), rig.agent(), rig.confHash)
 	if err != nil {
 		rig.t.Fatal(err)
 	}
@@ -103,7 +112,7 @@ func TestAFreshInstallRendersThePinWithNoWalk(t *testing.T) {
 	if err := rig.cl.Delete(context.Background(), rig.sts()); err != nil {
 		t.Fatal(err)
 	}
-	g, err := rig.poller.r.guardA2ABusVersion(context.Background(), rig.agent())
+	g, err := rig.poller.r.guardA2ABusVersion(context.Background(), rig.agent(), rig.confHash)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +143,7 @@ func TestABusOn2_11StepsTo2_12AfterTheGateHoldsFourReads(t *testing.T) {
 func TestPassesCloserThanTheDwellIntervalDontCount(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
 	for i := 0; i < 6; i++ {
-		g, err := rig.poller.r.guardA2ABusVersion(context.Background(), rig.agent())
+		g, err := rig.poller.r.guardA2ABusVersion(context.Background(), rig.agent(), rig.confHash)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -495,5 +504,92 @@ func TestAStepWhoseRollNeverFinishesIsReportedStuck(t *testing.T) {
 	rig.clock = rig.clock.Add(2 * a2aBusWalkStuckAfter)
 	if g := rig.reconcile(); g.version.reason != a2aBusVersionReasonHopStuck || !strings.Contains(g.version.message, "rolling") {
 		t.Fatalf("a roll stuck for %s: %+v, want HopStuck naming the roll", 2*a2aBusWalkStuckAfter, g.version)
+	}
+}
+
+// A config change that would roll the bus (a hashed nats.conf change) rolls
+// alone, at the version the bus runs: a reconcile that renders a new config
+// hash doesn't take a step, even on the read that would have, and the dwell
+// starts again after the config roll.
+func TestAConfigChangeRollsAloneBeforeTheNextStep(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
+	rig.confHash = "config-1"
+	rig.setLiveImage(busWalkImage21117)
+	for i := 0; i < 3; i++ {
+		rig.reconcile()
+	}
+	rig.confHash = "config-2"
+	g := rig.reconcile()
+	if g.image != busWalkImage21117 || rig.record() != "2.11.17" {
+		t.Fatalf("a config change on the fourth read: image %s record %s, want 2.11.17 kept and recorded", g.image, rig.record())
+	}
+	if rig.sts().Spec.Template.Annotations[a2aConfigHashAnnotation] != "config-2" {
+		t.Fatal("the config change wasn't applied at 2.11.17")
+	}
+	for i := 1; i <= 3; i++ {
+		if g = rig.reconcile(); g.image != busWalkImage21117 {
+			t.Fatalf("read %d after the config roll: %s, want 2.11.17 until the dwell holds again", i, g.image)
+		}
+	}
+	if g = rig.reconcile(); g.image != busWalkImage21215 {
+		t.Fatalf("fourth read after the config roll: %s, want the 2.12.15 step", g.image)
+	}
+}
+
+// At the start of a walk, a config roll already in flight (an upgrade that
+// changes nats.conf and the bus version together) finishes before the first
+// step: the gate needs a settled bus.
+func TestAConfigRollInFlightDelaysTheFirstStep(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
+	rig.setReady(2)
+	for i := 0; i < 6; i++ {
+		if g := rig.reconcile(); g.image != busWalkImage21117 {
+			t.Fatalf("read %d with the config roll in flight: %s, want 2.11.17 kept", i, g.image)
+		}
+	}
+	rig.setReady(3)
+	var g a2aBusGuard
+	for i := 0; i < 4; i++ {
+		g = rig.reconcile()
+	}
+	if g.image != busWalkImage21215 {
+		t.Fatalf("after the roll settled and four reads: %s, want the 2.12.15 step", g.image)
+	}
+}
+
+// A record below the first hop over a bus running an image whose tag says no
+// version holds the bus: the running server's version is unknown, so a step
+// from the record could start an older server on its stores.
+func TestAnUnversionedLiveImageUnderAPreHopRecordHoldsTheBus(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.10.29", "nats:latest", recJSON("2.10.29"))
+	g := rig.reconcile()
+	if g.image != "" || rig.record() != "2.10.29" || !strings.Contains(g.message, "2.10.29") {
+		t.Fatalf("guard = %+v, record %s; want the StatefulSet held and the record kept", g, rig.record())
+	}
+}
+
+// A bus reshape asked for while the walk is under way is refused, as a
+// busReplicas change waits: the two don't run together.
+func TestABusReshapeIsRefusedDuringTheWalk(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.12.15", busWalkImage21215, recJSON("2.12.15"))
+	agent := rig.agent()
+	setBusProvisionedCondition(agent, true, "provision-job", metav1.Now())
+	refusal, _, answered := rig.poller.r.busReshapeRefusal(context.Background(), agent, "n1")
+	if answered || !strings.Contains(refusal, "NATS server") {
+		t.Fatalf("refusal %q answered %v, want a refusal naming the version walk", refusal, answered)
+	}
+}
+
+// A pass that rechecks plugin status comes back in time for the walk's next
+// gate read, not only within the plugin recheck's 30 seconds.
+func TestAPluginRecheckPassKeepsTheWalksPace(t *testing.T) {
+	if got := pluginRecheckRequeue(0, a2aBusWalkPoll); got != a2aBusWalkPoll {
+		t.Errorf("requeue %s while walking, want %s", got, a2aBusWalkPoll)
+	}
+	if got := pluginRecheckRequeue(0, 0); got != 30*time.Second {
+		t.Errorf("requeue %s with no walk, want 30s", got)
+	}
+	if got := pluginRecheckRequeue(5*time.Second, a2aBusWalkPoll); got != 5*time.Second {
+		t.Errorf("requeue %s with the TASKS wait due in 5s, want 5s", got)
 	}
 }

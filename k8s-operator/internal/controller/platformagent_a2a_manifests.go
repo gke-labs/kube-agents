@@ -8725,13 +8725,14 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	profileNames, _ := dispatcherGrantNames(agent, profiles, draining)
 	// The version guard: the bus never runs an older server than it has,
 	// and a newer one is recorded before the roll that starts it.
-	guard, err := r.guardA2ABusVersion(ctx, agent)
+	confHash := a2aConfigRolloutHash(agent, creds, calloutKeys, natsTLS.ServingFingerprint)
+	guard, err := r.guardA2ABusVersion(ctx, agent, confHash)
 	if err != nil {
 		return state, err
 	}
 	state.busImageHeld = guard.message
 	state.busVersion, state.busWalkRequeue = guard.version, guard.requeue
-	sts := buildA2ANATSStatefulSet(agent, a2aConfigRolloutHash(agent, creds, calloutKeys, natsTLS.ServingFingerprint))
+	sts := buildA2ANATSStatefulSet(agent, confHash)
 	setA2ABusServerImage(sts, guard.image)
 	busHeld, err := r.a2aBusWaitsForCallout(ctx, agent, sts, calloutGeneration)
 	if err != nil {

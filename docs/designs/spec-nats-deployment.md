@@ -71,7 +71,9 @@ create can hang with a server down before 2.14.8 (#7104), which says nothing abo
 That is also why the pin can't go below 2.14.8; a test holds it there.
 
 The walk doesn't step during a bus migration, and no migration starts while it is under way
-(a Normal event says so). A hop whose roll finished 15 minutes ago and that still hasn't passed
+(a busReplicas change waits, with a Normal event; a bus reshape is refused). A reconcile that
+also changes the hashed bus config rolls that config alone, at the version the bus runs, so a
+config change and a version step never share a roll; the next step waits for the gate again. A hop whose roll finished 15 minutes ago and that still hasn't passed
 is reported stuck (`A2ABusServerVersion` False, `HopStuck`, with `Degraded` and a Warning
 event), and the bus stays on it: every hop is a version upstream supports, so the operator never
 rolls back, and takes the next step itself once the hop passes. An image set in
@@ -79,7 +81,7 @@ rolls back, and takes the next step itself once the hop passes. An image set in
 pin's (a mirror of the pin isn't one) is pinned: rendered as set without stepping, still
 guarded, reported as `Pinned`, or `BelowSupportedFloor` under 2.11. A hop list that leaves out
 or adds a version, or whose image tag says another version, isn't used. A record naming a
-version no hop or running image has, over a bus running another version, holds the bus. The
+version no hop or running image has, over a bus running any other image, holds the bus. The
 last step is gated before `Current`, except after an operator restart during its roll. The walk's
 progress is in the operator's memory; after a restart it resumes on the recorded hop and counts
 its reads afresh. An operator rolled back mid-walk to 0.51.0 or later keeps the newer server
