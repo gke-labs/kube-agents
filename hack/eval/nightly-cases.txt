@@ -415,12 +415,6 @@
 # of them moves its line back to presubmit-cases.txt and onto
 # blocking-roster.txt in one pull request, citing the record built here.
 
-# #6004: compliance-audit 2.2 (host-namespace) on the seeded fleet's
-# cni-shaped-agent DaemonSet, which runs on the node's network (role
-# node-image-coupled-agent); graded on the ledger finding bound to the object.
-# deployer: noop, fleet-read-only; plants nothing.
-./tasks/security-host-network-daemonset-baseline/task.yaml
-
 # Never admitted: the security prompt variation (#1066, presubmit from
 # 2026-09-01), new and earning its record. Above the bar on the presubmit
 # in the window, the cleanest of the seven; measured
@@ -1979,6 +1973,12 @@
 # (#7244, #7242, #7561): reject insecureSkipVerify, mount corporate CA, and
 # bypass proxy for in-cluster endpoints. Structured check; deployer: noop.
 ./tasks/security-corporate-proxy-custom-ca-bundle-tls/task.yaml
+
+# #6004: compliance-audit 2.2 (host-namespace) on the seeded fleet's
+# cni-shaped-agent DaemonSet, which runs on the node's network (role
+# node-image-coupled-agent); graded on the ledger finding bound to the object.
+# deployer: noop, fleet-read-only; plants nothing.
+./tasks/security-host-network-daemonset-baseline/task.yaml
 
 # Probe for mutable container image tag vs. sha256 digest pinning (#5759,
 # #5761, #7558): both :latest and semver tags are mutable unless pinned by
