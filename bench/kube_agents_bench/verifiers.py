@@ -7344,7 +7344,7 @@ def _stream_started() -> datetime | None:
 
 
 class PullRequestContentCheck(BaseModel):
-    """One assertion over the files a pull request adds.
+    """One assertion over the files a pull request adds or modifies.
 
     ``paths`` are ``fnmatch`` globs over the files the pull request lists. A
     removed file is skipped; a file it adds or modifies is read as it is at
@@ -7402,9 +7402,9 @@ class PullRequestContentCheck(BaseModel):
     value: str = ""
     quantifier: Literal["all", "any"] = "all"
     # `admits_disruption` only: the workload the budget protects, as the case
-    # planted it. Given rather than read, because the workload's manifest is a
-    # file the pull request does not add, and this check reads only the
-    # pull request's files listing, never `/contents`.
+    # planted it. Given rather than read, because the workload's manifest can
+    # be a file the pull request does not touch, and this check reads only
+    # the files the pull request adds or modifies.
     replicas: int | None = Field(default=None, ge=2)
     pod_labels: dict[str, str] = Field(default_factory=dict)
 
