@@ -398,6 +398,13 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
         ('{ stream: "a2a.cap.reply.>", accounts: [ APP ] }',),
     ),
+    # The gateway's answer to a session pod's turn-credential ask (#7878):
+    # whose turn it mints for, how often, and that the record precedes the
+    # answer.
+    "a2a_gateway_session_credential_ask": Source(
+        "a2a/gateway/session_credential_fetch.go",
+        ("func (g *Gateway) handleSessionCredentialAsk", "func (g *Gateway) startSessionCredentialAsks"),
+    ),
     "a2a_session_fence": Source(
         "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
         ("func buildA2ASessionNetworkPolicy", "a2aSessionComponent", "a2aPartOf ="),

@@ -4459,6 +4459,43 @@ Mutation(
         "could then be granted the credential itself",
     ),
     Mutation(
+        "A3-gateway-mints-turn-credential-for-any-pod",
+        "a2a/gateway/session_credential_fetch.go",
+        ("\tif sessionTurnCredentialPod(rec, pod) != pod {",
+         "\tif false && sessionTurnCredentialPod(rec, pod) != pod {"),
+        "test_A3_the_gateway_mints_a_turn_credential_once_for_the_asking_pods_own_turn",
+        "drop the locked pod check, since the bus already binds the ask to the pod. "
+        "A pod naming another conversation's task id is then minted that turn's "
+        "credential",
+    ),
+    Mutation(
+        "A3-gateway-mints-turn-credential-twice",
+        "a2a/gateway/session_credential_fetch.go",
+        ("\tcase rec.Tasks[i].SessionCredential != nil:",
+         "\tcase false && rec.Tasks[i].SessionCredential != nil:"),
+        "test_A3_the_gateway_mints_a_turn_credential_once_for_the_asking_pods_own_turn",
+        "let a re-ask mint again, the shortcut for a worker that lost its file. Every "
+        "ask then mints a fresh credential, and only the last is recorded for "
+        "revocation",
+    ),
+    Mutation(
+        "A3-gateway-answers-turn-credential-anywhere",
+        "a2a/gateway/session_credential_fetch.go",
+        (" || !lib.ValidSessionTurnCredentialReplySubject(pod, m.Reply)", ""),
+        "test_A3_the_gateway_mints_a_turn_credential_once_for_the_asking_pods_own_turn",
+        "answer whatever reply subject the ask names, as a plain request/reply would. "
+        "A pod can then point the answer at a subject another principal reads",
+    ),
+    Mutation(
+        "A3-gateway-answers-unrecorded-turn-credential",
+        "a2a/gateway/session_credential_fetch.go",
+        ('\t\treturn refusedAskForNow("the credential could not be recorded")',
+         "\t\treturn lib.SessionTurnCredentialAnswer{Token: c.Token}"),
+        "test_A3_the_gateway_mints_a_turn_credential_once_for_the_asking_pods_own_turn",
+        "hand the pod its credential even when the record write fails, so a KV blip "
+        "doesn't cost the turn. No turn end then revokes it",
+    ),
+    Mutation(
         "A3-bridge-writes-stop-records",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         ('\t\t"a2a.tasks." + a2aBridgeAddressee + ".*.events",\n\t\t"$KV.runtime-state.>",',

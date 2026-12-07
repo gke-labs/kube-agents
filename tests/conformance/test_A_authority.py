@@ -3825,6 +3825,50 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
             exports = re.findall(r'\{ stream: "' + re.escape(subject) + r'", accounts: \[([^\]]*)\] \}', render)
             self.assertEqual([" " + accounts + " "], exports, f"the render's exports of {subject}")
 
+    def test_A3_the_gateway_mints_a_turn_credential_once_for_the_asking_pods_own_turn(self) -> None:
+        """The gateway's side of the turn-credential ask (#7878).
+
+        The bus lets a pod ask only in its own name, but the ask names a task,
+        and that is the pod's word. The gateway is what binds the two: it
+        mints only for a turn whose conversation the asking pod runs, only
+        once per turn, answers only on the asking pod's own reply namespace,
+        and records the credential before answering, so the turn's end can
+        revoke it. A record that can't be written answers no token.
+        """
+        source = h.text("a2a_gateway_session_credential_ask")
+        handler = h.go_function_body(source, "handleSessionCredentialAsk")
+        locked = handler[handler.find("l.Lock()") :]
+        self.assertNotEqual("", locked, "the ask handler no longer takes the session lock")
+        self.assertIn(
+            "if sessionTurnCredentialPod(rec, pod) != pod {",
+            locked,
+            "the gateway no longer checks, under the lock, that the asking pod runs the task's conversation",
+        )
+        self.assertIn(
+            "case rec.Tasks[i].SessionCredential != nil:",
+            locked,
+            "the gateway no longer refuses a second mint for a turn that has its credential",
+        )
+        self.assertIn(
+            "case !rec.Tasks[i].SessionCredentialDue:",
+            locked,
+            "the gateway no longer refuses a turn that is not due a credential",
+        )
+        put = locked.find("g.reg.Put(ctx, rec)")
+        answer = locked.find("return lib.SessionTurnCredentialAnswer{Token: c.Token}")
+        self.assertTrue(0 <= put < answer, "the credential is no longer recorded before it is answered")
+        self.assertEqual(
+            1,
+            handler.count("Token: c.Token"),
+            "the handler answers the token on a path other than the recorded one",
+        )
+        subscription = h.go_function_body(source, "startSessionCredentialAsks")
+        self.assertIn(
+            "!lib.ValidSessionTurnCredentialReplySubject(pod, m.Reply)",
+            subscription,
+            "the gateway no longer drops an ask whose reply subject is outside the asking pod's namespace",
+        )
+
     BOARD_PROBE = "chat.board"
     BOARD_REPLY_PROBE = "chat.board.reply.gateway.r1"
 
