@@ -4051,6 +4051,22 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # And a broker snapshot the broker labels project is never unpacked,
         # whatever role the caller asked to index it under.
         self.assertIn("if strings.EqualFold(strings.TrimSpace(parsed.Role), RoleProject) {", curator)
+        # And a repository the install lists in project_repos is refused
+        # before any snapshot, whatever role the caller asserts, managed
+        # included: the configured role is checked ahead of the asserted one.
+        index = curator[curator.index("func (c *Curator) IndexRepo("):]
+        index = index[: index.index("\n}\n")]
+        refusal = index.index("if configuredRole == RoleProject {")
+        self.assertLess(refusal, index.index("if reqRole != \"\" && reqRole != configuredRole {"))
+
+    def test_A3_a_profile_worker_never_holds_the_project_repository_list(self) -> None:
+        # The broker answers a refused profile as if a project repository were
+        # unregistered; the worker's copy of the gitops-state ConfigMap naming
+        # them would undo that. The copy is an allowlist of keys.
+        pool = (h.REPO_ROOT / "k8s-operator/internal/controller/agentprofile_pool.go").read_text()
+        line = next(l for l in pool.splitlines() if l.startswith("var profileGitopsStateKeys = "))
+        self.assertNotIn("Project", line)
+        self.assertNotIn("project_repos", line)
 
 
 class A4DelegationAttenuates(unittest.TestCase):

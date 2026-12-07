@@ -3938,19 +3938,22 @@ func (c *Curator) collectQueryRecordsLocked() []repoScopedRecord {
 	return out
 }
 
-func gitopsStateFilePaths() (managedPath, contextPath string) {
+func gitopsStateFilePaths() (managedPath, contextPath, projectPath string) {
 	if statePath := strings.TrimSpace(os.Getenv(gitopsStateEnv)); statePath != "" {
 		clean := filepath.Clean(statePath)
 		if root, err := os.OpenRoot(filepath.Dir(clean)); err == nil {
 			st, statErr := root.Stat(filepath.Base(clean))
 			_ = root.Close()
 			if statErr == nil && st.IsDir() {
-				return filepath.Join(clean, defaultManagedReposFile), filepath.Join(clean, defaultContextReposFile)
+				return filepath.Join(clean, defaultManagedReposFile), filepath.Join(clean, defaultContextReposFile),
+					filepath.Join(clean, defaultProjectReposFile)
 			}
 		}
-		return clean, filepath.Join(filepath.Dir(clean), defaultContextReposFile)
+		dir := filepath.Dir(clean)
+		return clean, filepath.Join(dir, defaultContextReposFile), filepath.Join(dir, defaultProjectReposFile)
 	}
-	return filepath.Join(defaultPodStateDir, defaultManagedReposFile), filepath.Join(defaultPodStateDir, defaultContextReposFile)
+	return filepath.Join(defaultPodStateDir, defaultManagedReposFile), filepath.Join(defaultPodStateDir, defaultContextReposFile),
+		filepath.Join(defaultPodStateDir, defaultProjectReposFile)
 }
 
 func parseRepoStateEntries(raw []byte) (entries []string, nonEmpty bool) {
@@ -3994,19 +3997,30 @@ func parseRepoStateEntries(raw []byte) (entries []string, nonEmpty bool) {
 	return entries, hasActiveLine
 }
 
-// resolveConfiguredRepoRole resolves repoID against /etc/gitops/managed_repos and /etc/gitops/context_repos.
+// resolveConfiguredRepoRole resolves repoID against /etc/gitops/project_repos,
+// managed_repos and context_repos, in that order: project wins, as it does in
+// the credential broker (repository_role), so a repository listed there is
+// never indexed as managed or context whatever else lists it.
 func resolveConfiguredRepoRole(repoID string) (role string, configured bool) {
-	managedPath, contextPath := gitopsStateFilePaths()
-	var managedEntries, contextEntries []string
-	var managedConfigured, contextConfigured bool
+	managedPath, contextPath, projectPath := gitopsStateFilePaths()
+	var managedEntries, contextEntries, projectEntries []string
+	var managedConfigured, contextConfigured, projectConfigured bool
 	if raw, err := readFileViaRoot(managedPath); err == nil {
 		managedEntries, managedConfigured = parseRepoStateEntries(raw)
 	}
 	if raw, err := readFileViaRoot(contextPath); err == nil {
 		contextEntries, contextConfigured = parseRepoStateEntries(raw)
 	}
-	if !managedConfigured && !contextConfigured {
+	if raw, err := readFileViaRoot(projectPath); err == nil {
+		projectEntries, projectConfigured = parseRepoStateEntries(raw)
+	}
+	if !managedConfigured && !contextConfigured && !projectConfigured {
 		return "", false
+	}
+	for _, entry := range projectEntries {
+		if SameRepoSlug(entry, repoID) {
+			return RoleProject, true
+		}
 	}
 	for _, entry := range managedEntries {
 		if SameRepoSlug(entry, repoID) {
@@ -4121,7 +4135,7 @@ func (c *Curator) IndexRepo(ctx context.Context, req MemoryQueryRequest) MemoryQ
 	}
 	reqRole := strings.ToLower(strings.TrimSpace(req.Role))
 	// A caller never names a repository project: that role comes only from
-	// the install's project_repos, which this curator does not read yet.
+	// the install's project_repos (resolveConfiguredRepoRole).
 	if reqRole != "" && reqRole != RoleManaged && reqRole != RoleContext {
 		return MemoryQueryResponse{
 			Schema: MemoryQueryReplySchema,
@@ -4137,6 +4151,15 @@ func (c *Curator) IndexRepo(ctx context.Context, req MemoryQueryRequest) MemoryQ
 				Schema: MemoryQueryReplySchema,
 				Repo:   repoID,
 				Error:  fmt.Sprintf("repo %q is not in managed_repos or context_repos", repoID),
+			}
+		}
+		// A project repository's records are never indexed into shared
+		// memory, and nothing else holds them yet.
+		if configuredRole == RoleProject {
+			return MemoryQueryResponse{
+				Schema: MemoryQueryReplySchema,
+				Repo:   repoID,
+				Error:  fmt.Sprintf("repo %q is a project repository; project records are not indexed into shared memory", repoID),
 			}
 		}
 		if reqRole != "" && reqRole != configuredRole {

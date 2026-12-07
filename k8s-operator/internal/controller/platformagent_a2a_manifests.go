@@ -8109,6 +8109,9 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	// cutoff and the profile names file's path, absent until then, so an
 	// unlatched gateway's template is unchanged.
 	env = append(env, a2aProfileSupervisorCutoffEnv(agent)...)
+	// The project planner's name, for the gateway's project recall; absent
+	// when no planner is named.
+	env = append(env, projectPlannerEnv(agent, a2aProjectPlannerProfileEnv)...)
 	env = append(env, a2aGatewayProxyEnv(agent)...)
 	// The proxy's CA bundle (spec.proxy.caBundleRef), beside the public roots.
 	env = append(env, outboundCAGoEnv(agent)...)

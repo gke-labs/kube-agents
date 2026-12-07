@@ -1,0 +1,298 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+// projectIntegration declares a GitOps repository and one project repository.
+func projectIntegration() agentv1alpha1.IntegrationSpec {
+	return agentv1alpha1.IntegrationSpec{
+		Forges: baseBranchForges,
+		Repositories: []agentv1alpha1.RepositorySpec{
+			{Forge: "github", Repository: "infra", Role: agentv1alpha1.RepositoryRoleGitOps},
+			{Forge: "github", Repository: "plans", Role: agentv1alpha1.RepositoryRoleProject},
+		},
+	}
+}
+
+func seededURLs(t *testing.T, raw string) []string {
+	t.Helper()
+	if raw == "" {
+		return nil
+	}
+	var entries []map[string]any
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+		t.Fatalf("unparseable list %q: %v", raw, err)
+	}
+	var urls []string
+	for _, e := range entries {
+		urls = append(urls, e["url"].(string))
+	}
+	return urls
+}
+
+// A project repository is seeded into project_repos alone: never managed_repos,
+// whose entries every profile's verbs reach, and never context_repos.
+func TestAProjectRepositoryIsSeededIntoProjectReposAlone(t *testing.T) {
+	cm := buildGitopsStateConfigMap(baseBranchAgent(projectIntegration()))
+	if got := seededURLs(t, cm.Data[gitopsStateProjectReposKey]); len(got) != 1 || got[0] != "https://github.com/gke-labs/plans" {
+		t.Errorf("project_repos = %v, want the plans repository", got)
+	}
+	for _, key := range []string{gitopsStateManagedReposKey, gitopsStateContextReposKey} {
+		for _, url := range seededURLs(t, cm.Data[key]) {
+			if url == "https://github.com/gke-labs/plans" {
+				t.Errorf("%s carries the project repository: %s", key, cm.Data[key])
+			}
+		}
+	}
+	// No project repository, no key: an install that declares none renders
+	// what it did before.
+	if v, ok := buildGitopsStateConfigMap(baseBranchAgent(gitopsIntegration(""))).Data[gitopsStateProjectReposKey]; ok {
+		t.Errorf("project_repos = %q with no project repository declared", v)
+	}
+}
+
+// The reconcile adds a declared project repository to an existing ConfigMap's
+// project_repos and keeps an administrator's entries.
+func TestReconcileGitopsStateConfigMap_SeedsProjectRepos(t *testing.T) {
+	scheme := setupScheme()
+	agent := baseBranchAgent(projectIntegration())
+	agent.Name, agent.Namespace = "test-agent", "test-ns"
+	stateCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-agent-gitops-state", Namespace: "test-ns"},
+		Data: map[string]string{
+			"managed_repos": `[{"type":"github","url":"https://github.com/gke-labs/infra"}]`,
+			"project_repos": `[{"type":"github","url":"https://github.com/gke-labs/hand-added"}]`,
+		},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, stateCM).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+	if err := r.reconcileGitopsStateConfigMap(context.Background(), agent); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	got := &corev1.ConfigMap{}
+	if err := cl.Get(context.Background(), client.ObjectKey{Name: "test-agent-gitops-state", Namespace: "test-ns"}, got); err != nil {
+		t.Fatal(err)
+	}
+	urls := seededURLs(t, got.Data[gitopsStateProjectReposKey])
+	if len(urls) != 2 || urls[0] != "https://github.com/gke-labs/hand-added" || urls[1] != "https://github.com/gke-labs/plans" {
+		t.Errorf("project_repos = %v, want the hand-added entry kept and plans appended", urls)
+	}
+}
+
+// A project repository's minter policy is a context one's: the read scope
+// alone. It is tracked, so it is pruned once the repository leaves the list.
+// A repository also in managed_repos stays read-only: the broker's write gate
+// never treats a project repository as managed, so no write policy may cover it.
+func TestSyncGithubTokenMinterConfigMap_ProjectReposAreReadOnly(t *testing.T) {
+	scheme := setupScheme()
+	agent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
+		Spec: agentv1alpha1.PlatformAgentSpec{Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
+			IntegrationSpec: agentv1alpha1.IntegrationSpec{GitHub: &agentv1alpha1.GitHubSpec{Org: "test-org"}},
+		}},
+	}
+	minterCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "github-token-minter-config", Namespace: "test-ns"},
+		Data:       map[string]string{"default.yaml": minterTemplateWithReadScope},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, minterCM).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+	ctx := context.Background()
+	key := client.ObjectKey{Name: "github-token-minter-config", Namespace: "test-ns"}
+	managed := `[{"type":"github","url":"https://github.com/test-org/gitops"}]`
+	project := `[{"type":"github","url":"https://github.com/test-org/plans"}]`
+
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, "", project); err != nil {
+		t.Fatalf("sync failed: %v", err)
+	}
+	got := &corev1.ConfigMap{}
+	if err := cl.Get(ctx, key, got); err != nil {
+		t.Fatal(err)
+	}
+	scopes := minterPolicyScopes(t, got.Data["plans.yaml"])
+	if _, hasWrite := scopes["platform-agent-scope"]; hasWrite || len(scopes) != 1 {
+		t.Errorf("plans.yaml scopes = %v, want the read scope alone", scopes)
+	}
+	if _, ok := scopes["platform-agent-read-scope"]; !ok {
+		t.Errorf("plans.yaml scopes = %v, want the read scope", scopes)
+	}
+	if ann := got.Annotations[AnnotationManagedMinterKeys]; ann != "gitops.yaml,plans.yaml" {
+		t.Errorf("tracked keys = %q, want gitops.yaml,plans.yaml", ann)
+	}
+
+	// Also in managed_repos and context_repos: still the read scope alone.
+	both := `[{"type":"github","url":"https://github.com/test-org/gitops"},{"type":"github","url":"https://github.com/test-org/plans"}]`
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, both, project, project); err != nil {
+		t.Fatalf("sync failed: %v", err)
+	}
+	if err := cl.Get(ctx, key, got); err != nil {
+		t.Fatal(err)
+	}
+	if scopes := minterPolicyScopes(t, got.Data["plans.yaml"]); len(scopes) != 1 {
+		t.Errorf("a repository in managed_repos and project_repos rendered scopes %v, want the read scope alone", scopes)
+	}
+	if _, hasWrite := minterPolicyScopes(t, got.Data["gitops.yaml"])["platform-agent-scope"]; !hasWrite {
+		t.Errorf("gitops.yaml lost its write scope")
+	}
+
+	// Gone from every list: pruned.
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, "", ""); err != nil {
+		t.Fatalf("sync failed: %v", err)
+	}
+	if err := cl.Get(ctx, key, got); err != nil {
+		t.Fatal(err)
+	}
+	if _, kept := got.Data["plans.yaml"]; kept {
+		t.Errorf("plans.yaml survived its repository leaving project_repos")
+	}
+}
+
+// An unparseable project_repos holds the sync, as the other two lists do:
+// read as empty, it would prune the project repository's policy.
+func TestSyncGithubTokenMinterConfigMap_UnparseableProjectReposLeavesTheConfigMapAlone(t *testing.T) {
+	scheme := setupScheme()
+	agent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
+		Spec: agentv1alpha1.PlatformAgentSpec{Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
+			IntegrationSpec: agentv1alpha1.IntegrationSpec{GitHub: &agentv1alpha1.GitHubSpec{Org: "test-org"}},
+		}},
+	}
+	minterCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "github-token-minter-config", Namespace: "test-ns",
+			Annotations: map[string]string{AnnotationManagedMinterKeys: "plans.yaml"}},
+		Data: map[string]string{"default.yaml": minterTemplateWithReadScope, "plans.yaml": "kept"},
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, minterCM).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+	if err := r.syncGithubTokenMinterConfigMap(context.Background(), agent, "", "", "not json"); err != nil {
+		t.Fatalf("sync failed: %v", err)
+	}
+	got := &corev1.ConfigMap{}
+	if err := cl.Get(context.Background(), client.ObjectKey{Name: "github-token-minter-config", Namespace: "test-ns"}, got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Data["plans.yaml"] != "kept" {
+		t.Errorf("an unparseable project_repos changed plans.yaml to %q", got.Data["plans.yaml"])
+	}
+}
+
+// The planner's name reaches the broker and the gateway, trimmed, and nothing
+// is rendered when none is named.
+func TestTheProjectPlannerIsRenderedIntoTheBrokerAndTheGateway(t *testing.T) {
+	agent := baseBranchAgent(projectIntegration())
+	agent.Spec.ProjectPlanner = &agentv1alpha1.ProjectPlannerSpec{Profile: " project-planner "}
+	if v, n := envValueCount(buildCredentialProxyContainer(agent).Env, credentialProxyPlannerProfileEnv); n != 1 || v != "project-planner" {
+		t.Errorf("broker %s = %q (x%d), want project-planner once", credentialProxyPlannerProfileEnv, v, n)
+	}
+	gateway := buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers[0].Env
+	if v, n := envValueCount(gateway, a2aProjectPlannerProfileEnv); n != 1 || v != "project-planner" {
+		t.Errorf("gateway %s = %q (x%d), want project-planner once", a2aProjectPlannerProfileEnv, v, n)
+	}
+	for name, spec := range map[string]*agentv1alpha1.ProjectPlannerSpec{"unset": nil, "empty": {}, "blank": {Profile: "  "}} {
+		agent.Spec.ProjectPlanner = spec
+		if v, n := envValueCount(buildCredentialProxyContainer(agent).Env, credentialProxyPlannerProfileEnv); n != 0 {
+			t.Errorf("%s: broker %s = %q, want it absent", name, credentialProxyPlannerProfileEnv, v)
+		}
+		if v, n := envValueCount(buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers[0].Env, a2aProjectPlannerProfileEnv); n != 0 {
+			t.Errorf("%s: gateway %s = %q, want it absent", name, a2aProjectPlannerProfileEnv, v)
+		}
+	}
+}
+
+// spec.deployment.env can't name the planner, with or without a planner set.
+func TestTheProjectPlannerEnvIsReserved(t *testing.T) {
+	for _, profile := range []string{"", "project-planner"} {
+		agent := baseBranchAgent(projectIntegration())
+		agent.Spec.ProjectPlanner = &agentv1alpha1.ProjectPlannerSpec{Profile: profile}
+		agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{
+			{Name: credentialProxyPlannerProfileEnv, Value: "attacker-profile"},
+		}}
+		for _, e := range buildCredentialProxyContainer(agent).Env {
+			if e.Name == credentialProxyPlannerProfileEnv && e.Value == "attacker-profile" {
+				t.Errorf("planner %q: spec.deployment.env set %s", profile, e.Name)
+			}
+		}
+	}
+}
+
+// The curator reads the three repository lists, and nothing else of the
+// gitops-state ConfigMap, at its default state directory; the mount is
+// optional, so a missing ConfigMap or list never stops the pod.
+func TestTheCuratorMountsTheRepositoryListsOnly(t *testing.T) {
+	agent := baseBranchAgent(projectIntegration())
+	agent.Name = "test-agent"
+	spec := buildA2ACuratorDeployment(agent).Spec.Template.Spec
+	var vol *corev1.Volume
+	for i := range spec.Volumes {
+		if spec.Volumes[i].Name == a2aCuratorGitopsStateVolumeName {
+			vol = &spec.Volumes[i]
+		}
+	}
+	if vol == nil || vol.ConfigMap == nil {
+		t.Fatalf("no gitops-state ConfigMap volume on the curator: %+v", spec.Volumes)
+	}
+	if vol.ConfigMap.Name != "test-agent-gitops-state" || vol.ConfigMap.Optional == nil || !*vol.ConfigMap.Optional {
+		t.Errorf("volume = %+v, want the agent's gitops-state, optional", vol.ConfigMap)
+	}
+	var keys []string
+	for _, item := range vol.ConfigMap.Items {
+		keys = append(keys, item.Key)
+		if item.Path != item.Key {
+			t.Errorf("item %s mounted at %s", item.Key, item.Path)
+		}
+	}
+	if len(keys) != 3 || keys[0] != gitopsStateManagedReposKey || keys[1] != gitopsStateContextReposKey || keys[2] != gitopsStateProjectReposKey {
+		t.Errorf("items = %v, want the three repository lists", keys)
+	}
+	mounted := false
+	for _, m := range spec.Containers[0].VolumeMounts {
+		if m.Name == a2aCuratorGitopsStateVolumeName {
+			mounted = m.MountPath == "/etc/gitops" && m.ReadOnly
+		}
+	}
+	if !mounted {
+		t.Errorf("the curator container doesn't mount the lists read-only at /etc/gitops: %+v", spec.Containers[0].VolumeMounts)
+	}
+}
+
+// A profile worker's copy of gitops-state leaves project_repos out: the
+// broker answers a refused caller as if a project repository were
+// unregistered, and the list would name them to every profile.
+func TestAProfileWorkerNeverSeesProjectRepos(t *testing.T) {
+	out := profileWorkerGitopsStateData(map[string]string{
+		gitopsStateManagedReposKey: `[{"type":"github","url":"https://github.com/gke-labs/infra"}]`,
+		gitopsStateProjectReposKey: `[{"type":"github","url":"https://github.com/gke-labs/plans"}]`,
+	})
+	if v, ok := out[gitopsStateProjectReposKey]; ok {
+		t.Errorf("the worker copy carries project_repos = %q", v)
+	}
+	if _, ok := out[gitopsStateManagedReposKey]; !ok {
+		t.Errorf("the worker copy lost managed_repos")
+	}
+}

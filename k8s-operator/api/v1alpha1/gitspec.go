@@ -757,7 +757,7 @@ func (ri *ResolvedIntegration) ScopeRefused(provider string) bool {
 	// can stand in for a refused declaration of the same repository.
 	accepted := map[string]bool{}
 	for _, r := range ri.Repositories {
-		if !rejected[r] && r.Role != RepositoryRoleContext {
+		if !rejected[r] && slices.Contains(writeRoles, r.Role) {
 			if ref, err := r.Resolve(); err == nil {
 				accepted[strings.ToLower(ref.URL())] = true
 			}
@@ -767,7 +767,7 @@ func (ri *ResolvedIntegration) ScopeRefused(provider string) bool {
 	// so it counts against every provider: it may be this one's GitOps
 	// repository under a mistyped forge name.
 	return slices.ContainsFunc(ri.Repositories, func(r *ResolvedRepository) bool {
-		return rejected[r] && r.Role != RepositoryRoleContext && (r.Forge == nil || r.Forge.Provider == provider) &&
+		return rejected[r] && slices.Contains(writeRoles, r.Role) && (r.Forge == nil || r.Forge.Provider == provider) &&
 			!r.restatesAccepted(accepted)
 	})
 }
@@ -993,9 +993,9 @@ func (ri *ResolvedIntegration) checkRepositories(shadowedBy map[*ResolvedForge]*
 				reject(r, ri.repositoryPath(r, gitRepoRoleField), r.Role,
 					fmt.Errorf("at most one repository may have role %s", RepositoryRoleGitOps))
 			}
-		} else if r.Role != RepositoryRoleManaged && r.Role != RepositoryRoleContext {
-			reject(r, ri.repositoryPath(r, gitRepoRoleField), r.Role, fmt.Errorf("unsupported role %q; must be one of %s, %s, %s",
-				r.Role, RepositoryRoleGitOps, RepositoryRoleManaged, RepositoryRoleContext))
+		} else if r.Role != RepositoryRoleManaged && r.Role != RepositoryRoleContext && r.Role != RepositoryRoleProject {
+			reject(r, ri.repositoryPath(r, gitRepoRoleField), r.Role, fmt.Errorf("unsupported role %q; must be one of %s, %s, %s, %s",
+				r.Role, RepositoryRoleGitOps, RepositoryRoleManaged, RepositoryRoleContext, RepositoryRoleProject))
 		}
 		if r.Forge == nil {
 			reject(r, ri.repositoryPath(r, gitRepoForgeField), r.ForgeName,
@@ -1045,8 +1045,8 @@ func (ri *ResolvedIntegration) checkRepositories(shadowedBy map[*ResolvedForge]*
 				fmt.Errorf("invalid %s repository %q: %w", provider.Name, r.Repository, err))
 			continue
 		}
-		// One repository in two roles would be seeded into managed_repos and
-		// context_repos both, and the minter would render it one scope or the
+		// One repository in two roles would be seeded into two of managed_repos,
+		// context_repos and project_repos, and the minter would render it one scope or the
 		// other depending on which list it read first.
 		key := strings.ToLower(ref.URL())
 		if first, dup := seen[key]; dup {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -760,5 +761,38 @@ func TestIndexRepoRefusesACallerAssertedProjectRole(t *testing.T) {
 	resp := cur.IndexRepo(context.Background(), MemoryQueryRequest{Action: "index", Repo: "acme/plans", Role: "project"})
 	if !strings.Contains(resp.Error, "invalid role") {
 		t.Fatalf("IndexRepo with role project: %+v, want the role refused", resp)
+	}
+}
+
+// A repository the install lists under project_repos resolves as project, ahead
+// of managed and context, and IndexRepo refuses to index it whatever role the
+// caller asserts, so its records never reach shared memory.
+func TestAConfiguredProjectRepositoryIsNeverIndexed(t *testing.T) {
+	stateDir := t.TempDir()
+	for name, body := range map[string]string{
+		"managed_repos": `[{"type":"github","url":"https://github.com/acme/gitops"},{"type":"github","url":"https://github.com/acme/plans"}]`,
+		"context_repos": `[{"type":"github","url":"https://github.com/acme/plans"}]`,
+		"project_repos": `[{"type":"github","url":"https://github.com/acme/plans"}]`,
+	} {
+		if err := os.WriteFile(filepath.Join(stateDir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("GITOPS_STATE_PATH", stateDir)
+	if role, configured := resolveConfiguredRepoRole("acme/plans"); !configured || role != RoleProject {
+		t.Fatalf("resolveConfiguredRepoRole = %q, %v; want project, configured", role, configured)
+	}
+	if role, _ := resolveConfiguredRepoRole("acme/gitops"); role != RoleManaged {
+		t.Fatalf("a managed repository resolved as %q", role)
+	}
+	cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, asserted := range []string{"", RoleManaged, RoleContext} {
+		resp := cur.IndexRepo(context.Background(), MemoryQueryRequest{Action: "index", Repo: "acme/plans", Role: asserted})
+		if !strings.Contains(resp.Error, "is a project repository") {
+			t.Errorf("IndexRepo asserting %q: %+v, want the project refusal", asserted, resp)
+		}
 	}
 }

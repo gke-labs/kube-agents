@@ -231,6 +231,7 @@ func buildA2ACuratorDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 								SizeLimit: ptr.To(resource.MustParse(a2aCuratorStateSizeLimit)),
 							}},
 						},
+						a2aCuratorGitopsStateVolume(agent),
 					},
 					Containers: []corev1.Container{{
 						Name:       a2aCuratorContainer,
@@ -255,6 +256,7 @@ func buildA2ACuratorDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 							a2aNATSCABundleMount(),
 							{Name: a2aCuratorBrokerTokenVolume, MountPath: a2aCuratorBrokerTokenMountDir, ReadOnly: true},
 							{Name: a2aCuratorStateVolume, MountPath: a2aCuratorStateMountPath},
+							{Name: a2aCuratorGitopsStateVolumeName, MountPath: a2aCuratorGitopsStateMountPath, ReadOnly: true},
 						},
 						StartupProbe:    probe(a2aCuratorHealthPath, a2aCuratorStartupPeriod, a2aCuratorStartupFailure),
 						ReadinessProbe:  probe(a2aCuratorReadyPath, a2aCuratorReadinessPeriod, a2aCuratorReadinessFailure),
@@ -415,5 +417,35 @@ func (r *PlatformAgentReconciler) a2aCuratorObjects(agent *agentv1alpha1.Platfor
 		{&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: a2aCuratorName(agent), Namespace: ns}}, r.Client},
 		{&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: a2aCuratorName(agent), Namespace: ns}}, r.Client},
 		{&networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: a2aCuratorNetpolName(agent), Namespace: ns}}, r.Client},
+	}
+}
+
+const (
+	// a2aCuratorGitopsStateVolumeName mounts the repository lists of the
+	// agent's gitops-state ConfigMap, where the curator resolves a repository's
+	// role (curator.go resolveConfiguredRepoRole) instead of taking the
+	// caller's word for it.
+	a2aCuratorGitopsStateVolumeName = "gitops-state"
+	// a2aCuratorGitopsStateMountPath is the curator's defaultPodStateDir.
+	a2aCuratorGitopsStateMountPath = "/etc/gitops"
+)
+
+// a2aCuratorGitopsStateVolume projects only the three repository lists: the
+// curator reads nothing else there. Optional, so an install whose ConfigMap
+// is missing, or lacks a list, starts the curator as before; a missing list
+// reads as empty.
+func a2aCuratorGitopsStateVolume(agent *agentv1alpha1.PlatformAgent) corev1.Volume {
+	items := make([]corev1.KeyToPath, 0, 3)
+	for _, key := range []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, gitopsStateProjectReposKey} {
+		items = append(items, corev1.KeyToPath{Key: key, Path: key})
+	}
+	return corev1.Volume{
+		Name: a2aCuratorGitopsStateVolumeName,
+		VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: agent.Name + gitopsStateConfigMapSuffix},
+			Items:                items,
+			DefaultMode:          ptr.To(int32(0444)),
+			Optional:             ptr.To(true),
+		}},
 	}
 }
