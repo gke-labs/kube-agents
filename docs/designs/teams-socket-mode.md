@@ -201,7 +201,7 @@ It runs one supervisor per geo. Each supervisor loops through the same steps.
 
 A ticket is good for one socket. The supervisor never reuses one.
 
-During a replacement two sockets are open in the geo. An activity that arrives on both is handled once: the gateway and the Planning Agent's adapter each drop a repeated activity id.
+During a replacement two sockets are open in the geo. An activity that arrives on both must be handled once. The gateway drops a repeated activity id today. The Planning Agent's adapter does not, so the socket-mode change adds the same check there, bounded to the most recent ids.
 
 Microsoft sends a `SocketClosing` notice before some closes. The supervisor acts on its code: `Replaced` needs nothing; `TokenReused` and `NoIdentity` mean a new ticket; `SocketModeDisabled` means the bot is no longer in socket mode.
 
@@ -257,7 +257,7 @@ The Go SignalR library `github.com/philippseith/signalr` was considered and set 
 
 The receiver runs one replica with the `Recreate` strategy. On the HTTPS path a rollout is a short refusal that Microsoft's delivery tolerates. On a socket, a rollout is a period with no socket connected. Microsoft's page says it "won't deliver any activities to your agent until it establishes a socket connection". Whether those activities are held or lost is not stated.
 
-This design keeps one replica and `Recreate` for socket mode, and measures the gap live before deciding anything further. Two overlapping pods would need answers this design does not have yet: Microsoft's socket limit per region, and whether an activity goes to one open socket or to all of them. The gateway and the Planning Agent's adapter already drop a repeated activity id.
+This design keeps one replica and `Recreate` for socket mode, and measures the gap live before deciding anything further. Two overlapping pods would need answers this design does not have yet: Microsoft's socket limit per region, and whether an activity goes to one open socket or to all of them. The gateway drops a repeated activity id, and the Planning Agent's adapter does once the socket-mode change adds the check.
 
 ## 8. Switching between the two methods
 
@@ -381,7 +381,7 @@ The day-long run and the recordings from Microsoft's SDK have not been made. The
 Two pull requests, then a follow-up for the receiver's golden file. The two do not depend on each other and can be open at the same time.
 
 1. The HTTPS path: the worked example on the setup page and the reachability check.
-2. Socket mode: the broker's connect route, the SignalR client and the socket supervisor in the receiver, the `delivery` field with the operator's rendering and the chart value, and the docs (the setup page's section "Without a public address (preview)", the spec's Teams section, the guide and the upgrade row).
+2. Socket mode: the broker's connect route, the SignalR client and the socket supervisor in the receiver, the `delivery` field with the operator's rendering and the chart value, the repeated-activity check in the Planning Agent's adapter, and the docs (the setup page's section "Without a public address (preview)", the spec's Teams section, the guide and the upgrade row).
 
 The second is one pull request so that it is live-tested as a whole before it opens. The broker's route and the receiver's socket do nothing until the field turns them on, and the live plan in section 12 needs all three.
 
