@@ -93,7 +93,7 @@ seed_gitops_issue() {
     return 0
   fi
   if [ "${count}" -gt 1 ]; then
-    echo "ERROR: ${GITOPS_REPO} has ${count} open issues titled \"${title}\" ($(printf '%s\n' "${open}" | sed 's/^/#/' | tr '\n' ' ' | sed 's/ $//')); close all but one by hand." >&2
+    echo "ERROR: ${GITOPS_REPO} has ${count} open issues titled \"${title}\" ($(printf '%s\n' "${open}" | sed 's/^/#/' | tr '\n' ' ' | sed 's/ $//')); close all but one by hand, keeping the one ${PROJECT_RECORD_PATH} in ${PROJECT_REPO} names if it is there." >&2
     return 1
   fi
   if [ -n "${closed}" ]; then
@@ -144,3 +144,15 @@ sources:
 
 The platform team keeps the follow-up to checkout-api's start-up probe change, tracked in ${GITOPS_REPO}#${PROJECT_STALLED_ISSUE}."
 seed_project_file "${PROJECT_RECORD_PATH}" "${PROJECT_RECORD_MESSAGE}" "${PROJECT_RECORD_CONTENT}"
+# The record is written once and never rewritten, so a record already there
+# must still name the open seed issue: an operator who closed the wrong
+# duplicate, or replaced the issue, leaves it naming a closed one.
+if ! PROJECT_RECORD_TEXT="$(gh api "repos/${PROJECT_REPO}/contents/${PROJECT_RECORD_PATH}" --jq .content | base64 -d)"; then
+  echo "ERROR: could not read back ${PROJECT_RECORD_PATH} in ${PROJECT_REPO}." >&2
+  exit 1
+fi
+if ! grep -qxF "    ref: ${GITOPS_REPO}#${PROJECT_STALLED_ISSUE}" <<<"${PROJECT_RECORD_TEXT}"; then
+  PROJECT_RECORD_NAMES="$(sed -n 's/^    ref: //p' <<<"${PROJECT_RECORD_TEXT}" | head -n 1)"
+  echo "ERROR: ${PROJECT_REPO}'s ${PROJECT_RECORD_PATH} names ${PROJECT_RECORD_NAMES:-no issue}, but the open seed issue is ${GITOPS_REPO}#${PROJECT_STALLED_ISSUE}. Reopen the issue it names and close the other, or change its ref by hand." >&2
+  exit 1
+fi

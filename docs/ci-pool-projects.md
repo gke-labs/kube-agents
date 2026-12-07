@@ -408,7 +408,7 @@ That provisions the minter GSA, its Workload Identity binding to `kubeagents-sys
 
 Two steps have no Terraform equivalent and must be done by a human with the corresponding rights:
 
-1. **Install the GitHub App on the repository** (org-admin on the infrastructure organisation, plus App-manager rights). Grant `contents: write`, `pull_requests: write`, and `issues: write`, on that one repository. **Done for every mapped project** — see the App below; each further project means adding its repository to the same installation, and that edit is the security review.
+1. **Install the GitHub App on the repository** (org-admin on the infrastructure organisation, plus App-manager rights). Grant `contents: write`, `pull_requests: write`, and `issues: write`, on the project's GitOps repository and its project repository (5.14), and no other. **Done for every mapped project's GitOps repository** — see the App below; each further project means adding its repositories to the same installation, and that edit is the security review.
 2. **Import the App's private key** into the project's KMS signing key with the Minty CLI. The PEM must never enter Terraform state, so the key is created import-only and empty; the command is in the [composition's README](../terraform/examples/ci-pool-minter/README.md). Confirm version 1 reaches `ENABLED`. This one is per project — the same PEM, imported into each project's own key.
 
 The pool's write half is served by a single App — its numeric ID is `APP_ID` in `scripts/provision_ci_pool_project.sh`, and `DEFAULT_GITHUB_APP_ID` in the verifier is the same value — installed on each project's GitOps repository and its project repository (5.14), and nothing else. (The read half is a second App; see 5.4.) The query below is the list, rather than a copy of it kept here to go stale:
@@ -711,7 +711,7 @@ The eval install needs a project repository: the planner-only repository of proj
 
 The pool reset and the sweep touch only the agent's own pull requests and branches, so the seeds stay. A seed issue someone closed stops the step with a line naming it; reopen it by hand.
 
-**The repository joins the minter App's installation by hand, in the same security review as the GitOps repository.** Step 1.4 names both, and step 5's prompt, when it asks, asks for both. The installation's grant on it is the GitOps repository's; the eval install only reads it. A project onboarded before this step existed gets them by running `scripts/provision_ci_pool_project_repo.sh <project>` on its own, which is safe where the provisioning script must not be re-run (section 8), and then the installation edit.
+**The repository joins the minter App's installation by hand, in the same security review as the GitOps repository.** Step 1.4 names both, and step 5's prompt, when it asks, asks for both. The installation's grant on it is the GitOps repository's, writes included. The eval install's policy only reads it, but as for the GitOps repository, the installation is all that bounds what a presubmit can have the minter mint for it (5.3). Nothing re-seeds it or checks it for drift, and the verifier doesn't read it: a run that rewrote `planner.yaml` or the record would change what later review cases read, until someone puts it back by hand. A project onboarded before this step existed gets them by running `scripts/provision_ci_pool_project_repo.sh <project>` on its own, which is safe where the provisioning script must not be re-run (section 8), and then the installation edit.
 
 ## 6. The seeded dirty fleet
 
@@ -834,7 +834,7 @@ export PROJECT_ID="<the unregistered project>"   # TEMPORARY PIN -- REVERT BEFOR
 
 Unconditional, and after the `PROJECT_ID="${PROJECT_ID:-...}"` line rather than in place of it. The Prow job exports the leased project into the environment before sourcing this file, so a pin written with `:-` is silently ignored and the run tests whatever Boskos handed out. Boskos still leases a project and leaves it idle; deploy, eval and teardown all follow `PROJECT_ID`, and the idle lease is released as usual. **The pin must not merge** — on `main` it sends every presubmit to one project and serialises the pool behind it.
 
-**Register the project last.** Everything above — the APIs, the cluster, the registry, the GitOps repository, the two App installations, the key import, the `gitops_repo_for_project()` row, the seeded fleet — is a prerequisite of the entry in this list, not a follow-up to it. A project that becomes leasable before it is onboarded takes a share of every presubmit and fails it, which is how `kube-agents-evals-3` broke the smoke test for every open pull request on 2026-08-21.
+**Register the project last.** Everything above — the APIs, the cluster, the registry, the GitOps repository, the project repository (5.14), the two App installations, the key import, the `gitops_repo_for_project()` row, the seeded fleet — is a prerequisite of the entry in this list, not a follow-up to it. A project that becomes leasable before it is onboarded takes a share of every presubmit and fails it, which is how `kube-agents-evals-3` broke the smoke test for every open pull request on 2026-08-21.
 
 Registration also enrols the project in the fleet reconcile (6.2): the next merge that changes the stack, and every day at 08:30 UTC.
 

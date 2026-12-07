@@ -62,9 +62,20 @@ case "$1 $2" in
     echo $(( n + 1 )) > "${FAKE_NEXT_ISSUE}"
     echo "https://github.com/gke-agentic/kube-agents-evals-99-infra/issues/${n}"
     exit 0 ;;
-  "api -X") echo '{}'; exit 0 ;;
+  "api -X")
+    # Keeps what a PUT wrote, so a read-back answers it.
+    for a in "$@"; do case "$a" in content=*) printf '%s' "${a#content=}" > "${FAKE_STORE}/$(basename "$4")" ;; esac; done
+    echo '{}'; exit 0 ;;
   "api repos/gke-agentic/kube-agents-evals-99-project/contents/planner.yaml"|"api repos/gke-agentic/kube-agents-evals-99-project/contents/knowledge/decision/DEC-2026-901.md")
-    [ "${FAKE_FILES_PRESENT:-0}" = "1" ] && { echo '{"sha":"abc"}'; exit 0; }
+    name="$(basename "$2")"
+    if [ "${3:-}" = "--jq" ]; then
+      # The read-back of the content, base64 as GitHub answers it.
+      if [ -f "${FAKE_STORE}/${name}" ]; then cat "${FAKE_STORE}/${name}"; echo; exit 0; fi
+      printf -- '---\nid: DEC-2026-901\nsources:\n  - type: issue\n    ref: gke-agentic/kube-agents-evals-99-infra#%s\n---\n' "${FAKE_RECORD_ISSUE:-12}" | base64 | tr -d '\n'; echo
+      exit 0
+    fi
+    [ "${FAKE_FILE_READ_FAILS:-0}" = "1" ] && { echo "gh: HTTP 502" >&2; exit 1; }
+    { [ "${FAKE_FILES_PRESENT:-0}" = "1" ] || [ -f "${FAKE_STORE}/${name}" ]; } && { echo '{"sha":"abc"}'; exit 0; }
     echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
 esac
 echo "fake gh: unexpected call: $*" >&2
@@ -86,7 +97,10 @@ class ProvisionProjectRepoTest(unittest.TestCase):
         self.next_issue = pathlib.Path(self.tmp.name) / "next"
         self.next_issue.write_text("41")
 
-    def _run(self, default_branch="main", repo_exists=True, issues=(), files_present=False, list_fails=False):
+    def _run(self, default_branch="main", repo_exists=True, issues=(), files_present=False, list_fails=False,
+             record_issue=12, file_read_fails=False):
+        store = pathlib.Path(self.tmp.name) / "store"
+        store.mkdir(exist_ok=True)
         env = get_isolated_test_env(
             overrides={
                 "PATH": f"{self.bindir}{os.pathsep}{os.environ.get('PATH', '')}",
@@ -97,6 +111,9 @@ class ProvisionProjectRepoTest(unittest.TestCase):
                 "FAKE_FILES_PRESENT": "1" if files_present else "0",
                 "FAKE_ISSUE_LIST_FAILS": "1" if list_fails else "0",
                 "FAKE_NEXT_ISSUE": str(self.next_issue),
+                "FAKE_STORE": str(store),
+                "FAKE_RECORD_ISSUE": str(record_issue),
+                "FAKE_FILE_READ_FAILS": "1" if file_read_fails else "0",
             }
         )
         proc = subprocess.run(["bash", str(_SCRIPT), "kube-agents-evals-99"], capture_output=True, text=True, env=env)
@@ -176,13 +193,29 @@ class ProvisionProjectRepoTest(unittest.TestCase):
         self.assertEqual([], [argv for argv in calls if argv[:2] == ["issue", "create"]])
 
     def test_a_closed_duplicate_beside_the_open_seed_is_ignored(self):
-        # What an operator who followed "close all but one" leaves: the open one is the seed.
+        # What an operator who followed "close all but one" and kept the issue the record names leaves.
         issues = [{"number": 12, "title": _STALLED, "state": "closed"}, {"number": 14, "title": _STALLED, "state": "open"},
                   {"number": 13, "title": _UNCITED, "state": "open"}]
-        proc, calls = self._run(issues=issues)
+        proc, calls = self._run(issues=issues, files_present=True, record_issue=14)
         self.assertEqual(0, proc.returncode, proc.stderr)
         self.assertEqual([], [argv for argv in calls if argv[:2] == ["issue", "create"]])
-        self.assertIn(f"ref: {_GITOPS}#14\n", self._puts(calls)[_RECORD])
+        self.assertEqual({}, self._puts(calls))
+
+    def test_a_record_naming_another_issue_than_the_open_seed_stops_the_step(self):
+        # The operator closed the issue the record names and kept the other.
+        issues = [{"number": 12, "title": _STALLED, "state": "closed"}, {"number": 14, "title": _STALLED, "state": "open"},
+                  {"number": 13, "title": _UNCITED, "state": "open"}]
+        proc, calls = self._run(issues=issues, files_present=True, record_issue=12)
+        self.assertNotEqual(0, proc.returncode)
+        self.assertIn(f"names {_GITOPS}#12, but the open seed issue is {_GITOPS}#14", proc.stderr)
+        self.assertEqual({}, self._puts(calls))
+
+    def test_a_file_read_that_fails_otherwise_than_absent_writes_nothing_blind(self):
+        issues = [{"number": 12, "title": _STALLED, "state": "open"}, {"number": 13, "title": _UNCITED, "state": "open"}]
+        proc, calls = self._run(issues=issues, file_read_fails=True)
+        self.assertNotEqual(0, proc.returncode)
+        self.assertIn("not seeding it blind", proc.stderr)
+        self.assertEqual({}, self._puts(calls))
 
     def test_an_issue_list_that_fails_writes_nothing_blind(self):
         proc, calls = self._run(list_fails=True)
