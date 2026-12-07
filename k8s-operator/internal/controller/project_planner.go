@@ -30,9 +30,6 @@ const (
 	// (credential_proxy.PLANNER_PROFILE_ENV). Unset, nobody reads one, the
 	// curator included.
 	credentialProxyPlannerProfileEnv = "CREDENTIAL_PROXY_PLANNER_PROFILE"
-	// a2aProjectPlannerProfileEnv is the same name on the A2A gateway, for its
-	// project recall on the profile-submit route.
-	a2aProjectPlannerProfileEnv = "A2A_PROJECT_PLANNER_PROFILE"
 )
 
 // projectPlannerProfile is spec.projectPlanner.profile, trimmed, or "".

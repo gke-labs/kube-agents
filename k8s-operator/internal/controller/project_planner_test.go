@@ -147,7 +147,7 @@ func TestSyncGithubTokenMinterConfigMap_ProjectReposAreReadOnly(t *testing.T) {
 	}
 
 	// Also in managed_repos and context_repos: still the read scope alone.
-	both := `[{"type":"github","url":"https://github.com/test-org/gitops"},{"type":"github","url":"https://github.com/test-org/plans"}]`
+	both := `[{"type":"github","url":"https://github.com/test-org/gitops"},{"type":"github","url":"https://github.com/test-org/plans"},{"type":"github","url":"https://github.com/test-org/Plans"}]`
 	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, both, project, project); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
@@ -156,6 +156,9 @@ func TestSyncGithubTokenMinterConfigMap_ProjectReposAreReadOnly(t *testing.T) {
 	}
 	if scopes := minterPolicyScopes(t, got.Data["plans.yaml"]); len(scopes) != 1 {
 		t.Errorf("a repository in managed_repos and project_repos rendered scopes %v, want the read scope alone", scopes)
+	}
+	if _, kept := got.Data["Plans.yaml"]; kept {
+		t.Errorf("Plans.yaml, another spelling of a project repository, got a write policy")
 	}
 	if _, hasWrite := minterPolicyScopes(t, got.Data["gitops.yaml"])["platform-agent-scope"]; !hasWrite {
 		t.Errorf("gitops.yaml lost its write scope")
@@ -202,25 +205,18 @@ func TestSyncGithubTokenMinterConfigMap_UnparseableProjectReposLeavesTheConfigMa
 	}
 }
 
-// The planner's name reaches the broker and the gateway, trimmed, and nothing
-// is rendered when none is named.
-func TestTheProjectPlannerIsRenderedIntoTheBrokerAndTheGateway(t *testing.T) {
+// The planner's name reaches the broker, trimmed, and nothing is rendered
+// when none is named.
+func TestTheProjectPlannerIsRenderedIntoTheBroker(t *testing.T) {
 	agent := baseBranchAgent(projectIntegration())
 	agent.Spec.ProjectPlanner = &agentv1alpha1.ProjectPlannerSpec{Profile: " project-planner "}
 	if v, n := envValueCount(buildCredentialProxyContainer(agent).Env, credentialProxyPlannerProfileEnv); n != 1 || v != "project-planner" {
 		t.Errorf("broker %s = %q (x%d), want project-planner once", credentialProxyPlannerProfileEnv, v, n)
 	}
-	gateway := buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers[0].Env
-	if v, n := envValueCount(gateway, a2aProjectPlannerProfileEnv); n != 1 || v != "project-planner" {
-		t.Errorf("gateway %s = %q (x%d), want project-planner once", a2aProjectPlannerProfileEnv, v, n)
-	}
 	for name, spec := range map[string]*agentv1alpha1.ProjectPlannerSpec{"unset": nil, "empty": {}, "blank": {Profile: "  "}} {
 		agent.Spec.ProjectPlanner = spec
 		if v, n := envValueCount(buildCredentialProxyContainer(agent).Env, credentialProxyPlannerProfileEnv); n != 0 {
 			t.Errorf("%s: broker %s = %q, want it absent", name, credentialProxyPlannerProfileEnv, v)
-		}
-		if v, n := envValueCount(buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers[0].Env, a2aProjectPlannerProfileEnv); n != 0 {
-			t.Errorf("%s: gateway %s = %q, want it absent", name, a2aProjectPlannerProfileEnv, v)
 		}
 	}
 }
@@ -241,10 +237,11 @@ func TestTheProjectPlannerEnvIsReserved(t *testing.T) {
 	}
 }
 
-// The curator reads the three repository lists, and nothing else of the
-// gitops-state ConfigMap, at its default state directory; the mount is
+// The curator reads project_repos, and nothing else of the gitops-state
+// ConfigMap, at its default state directory: the other two lists would turn
+// on its role checks on installs with no project repository. The mount is
 // optional, so a missing ConfigMap or list never stops the pod.
-func TestTheCuratorMountsTheRepositoryListsOnly(t *testing.T) {
+func TestTheCuratorMountsTheProjectListOnly(t *testing.T) {
 	agent := baseBranchAgent(projectIntegration())
 	agent.Name = "test-agent"
 	spec := buildA2ACuratorDeployment(agent).Spec.Template.Spec
@@ -267,8 +264,8 @@ func TestTheCuratorMountsTheRepositoryListsOnly(t *testing.T) {
 			t.Errorf("item %s mounted at %s", item.Key, item.Path)
 		}
 	}
-	if len(keys) != 3 || keys[0] != gitopsStateManagedReposKey || keys[1] != gitopsStateContextReposKey || keys[2] != gitopsStateProjectReposKey {
-		t.Errorf("items = %v, want the three repository lists", keys)
+	if len(keys) != 1 || keys[0] != gitopsStateProjectReposKey {
+		t.Errorf("items = %v, want project_repos alone", keys)
 	}
 	mounted := false
 	for _, m := range spec.Containers[0].VolumeMounts {
@@ -277,7 +274,7 @@ func TestTheCuratorMountsTheRepositoryListsOnly(t *testing.T) {
 		}
 	}
 	if !mounted {
-		t.Errorf("the curator container doesn't mount the lists read-only at /etc/gitops: %+v", spec.Containers[0].VolumeMounts)
+		t.Errorf("the curator container doesn't mount the list read-only at /etc/gitops: %+v", spec.Containers[0].VolumeMounts)
 	}
 }
 
@@ -294,5 +291,39 @@ func TestAProfileWorkerNeverSeesProjectRepos(t *testing.T) {
 	}
 	if _, ok := out[gitopsStateManagedReposKey]; !ok {
 		t.Errorf("the worker copy lost managed_repos")
+	}
+}
+
+// An entry of managed_repos or context_repos that names a project repository
+// (an administrator moved it to the project role; seeding only adds) is left
+// out of the worker copy too, in any spelling of case, slash or .git. A
+// project_repos that can't be read makes both lists unusable.
+func TestAProfileWorkerNeverSeesAProjectRepositoryUnderAnotherList(t *testing.T) {
+	out := profileWorkerGitopsStateData(map[string]string{
+		gitopsStateManagedReposKey: `[{"type":"github","url":"https://github.com/gke-labs/infra"},{"type":"github","url":"https://github.com/gke-labs/Plans.git"}]`,
+		gitopsStateContextReposKey: `[{"type":"github","url":"https://github.com/gke-labs/plans/"}]`,
+		gitopsStateProjectReposKey: `[{"type":"github","url":"https://github.com/gke-labs/plans"}]`,
+	})
+	if got := out[gitopsStateManagedReposKey]; got != `[{"type":"github","url":"https://github.com/gke-labs/infra"}]` {
+		t.Errorf("managed_repos copy = %s, want infra alone", got)
+	}
+	if got := out[gitopsStateContextReposKey]; got != `[]` {
+		t.Errorf("context_repos copy = %s, want an empty list", got)
+	}
+
+	out = profileWorkerGitopsStateData(map[string]string{
+		gitopsStateManagedReposKey: `[{"type":"github","url":"https://github.com/gke-labs/infra"}]`,
+		gitopsStateProjectReposKey: `not a list`,
+	})
+	if got := out[gitopsStateManagedReposKey]; got != profileWorkerUnusableRepos {
+		t.Errorf("managed_repos copy with an unreadable project_repos = %s, want it unusable", got)
+	}
+
+	// No project_repos: copied as before.
+	out = profileWorkerGitopsStateData(map[string]string{
+		gitopsStateManagedReposKey: `[{"type":"github","url":"https://github.com/gke-labs/infra"}]`,
+	})
+	if got := out[gitopsStateManagedReposKey]; got != `[{"type":"github","url":"https://github.com/gke-labs/infra"}]` {
+		t.Errorf("managed_repos copy with no project_repos = %s", got)
 	}
 }

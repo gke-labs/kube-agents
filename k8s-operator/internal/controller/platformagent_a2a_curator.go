@@ -421,24 +421,21 @@ func (r *PlatformAgentReconciler) a2aCuratorObjects(agent *agentv1alpha1.Platfor
 }
 
 const (
-	// a2aCuratorGitopsStateVolumeName mounts the repository lists of the
-	// agent's gitops-state ConfigMap, where the curator resolves a repository's
-	// role (curator.go resolveConfiguredRepoRole) instead of taking the
-	// caller's word for it.
+	// a2aCuratorGitopsStateVolumeName mounts the project_repos list of the
+	// agent's gitops-state ConfigMap, where the curator learns which
+	// repositories it must never index (curator.go repoIsConfiguredProject).
 	a2aCuratorGitopsStateVolumeName = "gitops-state"
 	// a2aCuratorGitopsStateMountPath is the curator's defaultPodStateDir.
 	a2aCuratorGitopsStateMountPath = "/etc/gitops"
 )
 
-// a2aCuratorGitopsStateVolume projects only the three repository lists: the
-// curator reads nothing else there. Optional, so an install whose ConfigMap
-// is missing, or lacks a list, starts the curator as before; a missing list
-// reads as empty.
+// a2aCuratorGitopsStateVolume projects project_repos alone. Mounting
+// managed_repos or context_repos too would turn on the curator's role checks
+// against them (resolveConfiguredRepoRole) on every install, refusing index
+// requests it serves today. Optional, so an install whose ConfigMap is
+// missing, or has no project_repos, starts the curator as before.
 func a2aCuratorGitopsStateVolume(agent *agentv1alpha1.PlatformAgent) corev1.Volume {
-	items := make([]corev1.KeyToPath, 0, 3)
-	for _, key := range []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, gitopsStateProjectReposKey} {
-		items = append(items, corev1.KeyToPath{Key: key, Path: key})
-	}
+	items := []corev1.KeyToPath{{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey}}
 	return corev1.Volume{
 		Name: a2aCuratorGitopsStateVolumeName,
 		VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{

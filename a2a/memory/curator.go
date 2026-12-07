@@ -3997,30 +3997,40 @@ func parseRepoStateEntries(raw []byte) (entries []string, nonEmpty bool) {
 	return entries, hasActiveLine
 }
 
-// resolveConfiguredRepoRole resolves repoID against /etc/gitops/project_repos,
-// managed_repos and context_repos, in that order: project wins, as it does in
-// the credential broker (repository_role), so a repository listed there is
-// never indexed as managed or context whatever else lists it.
+// repoIsConfiguredProject reports whether /etc/gitops/project_repos lists
+// repoID. It is asked before, and apart from, resolveConfiguredRepoRole: the
+// operator mounts this list alone into the curator, so an install with no
+// project repository resolves roles as it did before. A list that exists but
+// can't be read counts as listing every repository: a project repository is
+// never indexed on a read error.
+func repoIsConfiguredProject(repoID string) bool {
+	_, _, projectPath := gitopsStateFilePaths()
+	raw, err := readFileViaRoot(projectPath)
+	if err != nil {
+		return !errors.Is(err, fs.ErrNotExist)
+	}
+	entries, _ := parseRepoStateEntries(raw)
+	for _, entry := range entries {
+		if SameRepoSlug(entry, repoID) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveConfiguredRepoRole resolves repoID against /etc/gitops/managed_repos and /etc/gitops/context_repos.
 func resolveConfiguredRepoRole(repoID string) (role string, configured bool) {
-	managedPath, contextPath, projectPath := gitopsStateFilePaths()
-	var managedEntries, contextEntries, projectEntries []string
-	var managedConfigured, contextConfigured, projectConfigured bool
+	managedPath, contextPath, _ := gitopsStateFilePaths()
+	var managedEntries, contextEntries []string
+	var managedConfigured, contextConfigured bool
 	if raw, err := readFileViaRoot(managedPath); err == nil {
 		managedEntries, managedConfigured = parseRepoStateEntries(raw)
 	}
 	if raw, err := readFileViaRoot(contextPath); err == nil {
 		contextEntries, contextConfigured = parseRepoStateEntries(raw)
 	}
-	if raw, err := readFileViaRoot(projectPath); err == nil {
-		projectEntries, projectConfigured = parseRepoStateEntries(raw)
-	}
-	if !managedConfigured && !contextConfigured && !projectConfigured {
+	if !managedConfigured && !contextConfigured {
 		return "", false
-	}
-	for _, entry := range projectEntries {
-		if SameRepoSlug(entry, repoID) {
-			return RoleProject, true
-		}
 	}
 	for _, entry := range managedEntries {
 		if SameRepoSlug(entry, repoID) {
@@ -4135,12 +4145,23 @@ func (c *Curator) IndexRepo(ctx context.Context, req MemoryQueryRequest) MemoryQ
 	}
 	reqRole := strings.ToLower(strings.TrimSpace(req.Role))
 	// A caller never names a repository project: that role comes only from
-	// the install's project_repos (resolveConfiguredRepoRole).
+	// the install's project_repos (repoIsConfiguredProject).
 	if reqRole != "" && reqRole != RoleManaged && reqRole != RoleContext {
 		return MemoryQueryResponse{
 			Schema: MemoryQueryReplySchema,
 			Repo:   repoID,
 			Error:  fmt.Sprintf("invalid role %q: must be managed or context", req.Role),
+		}
+	}
+
+	// A project repository's records are never indexed into shared memory,
+	// and nothing else holds them yet. Asked first, whatever role the caller
+	// names, and whether or not the other lists are mounted.
+	if repoIsConfiguredProject(repoID) {
+		return MemoryQueryResponse{
+			Schema: MemoryQueryReplySchema,
+			Repo:   repoID,
+			Error:  fmt.Sprintf("repo %q is a project repository; project records are not indexed into shared memory", repoID),
 		}
 	}
 
@@ -4151,15 +4172,6 @@ func (c *Curator) IndexRepo(ctx context.Context, req MemoryQueryRequest) MemoryQ
 				Schema: MemoryQueryReplySchema,
 				Repo:   repoID,
 				Error:  fmt.Sprintf("repo %q is not in managed_repos or context_repos", repoID),
-			}
-		}
-		// A project repository's records are never indexed into shared
-		// memory, and nothing else holds them yet.
-		if configuredRole == RoleProject {
-			return MemoryQueryResponse{
-				Schema: MemoryQueryReplySchema,
-				Repo:   repoID,
-				Error:  fmt.Sprintf("repo %q is a project repository; project records are not indexed into shared memory", repoID),
 			}
 		}
 		if reqRole != "" && reqRole != configuredRole {

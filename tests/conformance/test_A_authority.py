@@ -4056,8 +4056,13 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # included: the configured role is checked ahead of the asserted one.
         index = curator[curator.index("func (c *Curator) IndexRepo("):]
         index = index[: index.index("\n}\n")]
-        refusal = index.index("if configuredRole == RoleProject {")
-        self.assertLess(refusal, index.index("if reqRole != \"\" && reqRole != configuredRole {"))
+        refusal = index.index("if repoIsConfiguredProject(repoID) {")
+        self.assertLess(refusal, index.index("resolveConfiguredRepoRole(repoID)"))
+        # The operator mounts that list alone, so the managed and context
+        # role checks stay as they were on an install with no project
+        # repository; the project list stays in the mount.
+        curator_go = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_curator.go").read_text()
+        self.assertIn("items := []corev1.KeyToPath{{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey}}", curator_go)
 
     def test_A3_a_profile_worker_never_holds_the_project_repository_list(self) -> None:
         # The broker answers a refused profile as if a project repository were
@@ -4067,6 +4072,11 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         line = next(l for l in pool.splitlines() if l.startswith("var profileGitopsStateKeys = "))
         self.assertNotIn("Project", line)
         self.assertNotIn("project_repos", line)
+        # Nor an entry of the copied lists that names a project repository
+        # (one moved to the project role keeps its old entry); an unreadable
+        # project list makes both lists unusable.
+        self.assertIn("clean, ok := profileWorkerRepoList(v, hidden)", pool)
+        self.assertIn("if !ok || !projectReadable {", pool)
 
 
 class A4DelegationAttenuates(unittest.TestCase):

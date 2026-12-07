@@ -3174,10 +3174,11 @@ func (r *PlatformAgentReconciler) syncGithubTokenMinterConfigMap(ctx context.Con
 		return nil
 	}
 	unreadable := slices.Concat(unreadableManaged, unreadableContext, unreadableProject)
-	// A project repository is never managed, whatever else lists it: the
-	// broker's write gate refuses it, so no write policy covers it either.
+	// A project repository is never managed, whatever else lists it, in any
+	// letter case (GitHub's names are case-insensitive): the broker's write
+	// gate refuses it, so no write policy covers it either.
 	allBareRepos = slices.DeleteFunc(allBareRepos, func(bareRepo string) bool {
-		return slices.Contains(projectCandidates, bareRepo)
+		return slices.ContainsFunc(projectCandidates, func(p string) bool { return strings.EqualFold(p, bareRepo) })
 	})
 	// Otherwise managed wins: a repository registered in managed_repos and
 	// context_repos is written to, so its policy is the write one, and it is

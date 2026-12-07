@@ -27,7 +27,7 @@ Each entry in [`spec.integration.repositories`](/kube-agents/operator/platformag
 
 The list holds up to 64 entries across the four roles.
 
-A `project` repository holds project records. Only the profile that [`spec.projectPlanner`](/kube-agents/operator/platformagent-crd/#specprojectplanner) names reads it, through the credential broker; every other profile is answered as if the repository were not registered, and nothing writes there.
+A `project` repository holds project records. Of the profiles, only the one that [`spec.projectPlanner`](/kube-agents/operator/platformagent-crd/#specprojectplanner) names reads it, through the credential broker; every other profile is answered as if the repository were not registered, and nothing writes there.
 
 The `gitops` and `managed` roles give the agent the same access. The `gitops` role also makes the repository a default target: the fleet audit goes there, and so does the issue of the [first-run report](/kube-agents/concepts/chatops/#first-run-onboarding) when the repository is on GitHub. If your team has several repositories that it calls GitOps repositories, give `role: gitops` to the one that gets the audit ledger and `role: managed` to the others. [Which repository gets the ledger](#which-repository-gets-the-ledger) has the details.
 
