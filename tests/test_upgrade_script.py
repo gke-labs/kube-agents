@@ -1239,6 +1239,55 @@ trap 'echo "ABORT BANNER line $LINENO" >&2' ERR
         )
 
 
+class RecordedRedactionOffNoticeTest(unittest.TestCase):
+    """notice_recorded_redaction_off (#8467): an install.env that records
+    LITELLM_REDACTION_ENABLED=false gets a notice once, and install.env is
+    never changed."""
+
+    def _run(self, tmp, recorded, dry_run="false"):
+        env_file = pathlib.Path(tmp) / "install.env"
+        if not env_file.exists():
+            env_file.write_text(recorded)
+        script = f"""
+KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"
+source "{_REPO_ROOT}/scripts/installer/installer_common.sh"
+trap 'echo "ABORT BANNER line $LINENO" >&2' ERR
+PARAM_DRY_RUN={dry_run}
+unset LITELLM_REDACTION_ENABLED
+load_install_env {shlex.quote(str(env_file))}
+notice_recorded_redaction_off {shlex.quote(str(env_file))}
+echo "rc=$?"
+"""
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=get_isolated_test_env())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("ABORT BANNER", proc.stderr)
+        return proc.stdout + proc.stderr, env_file
+
+    def test_a_recorded_false_is_noticed_once_and_install_env_is_unchanged(self):
+        recorded = "PROJECT_ID=p\nLITELLM_REDACTION_ENABLED=false\nLITELLM_REDACTION_IP_ACTION=pseudonym\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            first, env_file = self._run(tmp, recorded)
+            self.assertIn("records LITELLM_REDACTION_ENABLED=false, so this install keeps it off", first)
+            self.assertIn("set LITELLM_REDACTION_ENABLED=true and empty LITELLM_REDACTION_IP_ACTION", first)
+            second, _ = self._run(tmp, recorded)
+            self.assertNotIn("keeps it off", second)
+            self.assertEqual(env_file.read_text(), recorded, "install.env is never changed")
+
+    def test_a_preview_says_it_without_recording_it(self):
+        recorded = "LITELLM_REDACTION_ENABLED=false\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            preview, _ = self._run(tmp, recorded, dry_run="true")
+            self.assertIn("keeps it off", preview)
+            real, _ = self._run(tmp, recorded)
+            self.assertIn("keeps it off", real)
+
+    def test_nothing_is_said_when_redaction_is_on_or_not_recorded(self):
+        for recorded in ("LITELLM_REDACTION_ENABLED=true\n", "PROJECT_ID=p\n", "LITELLM_REDACTION_ENABLED=\n"):
+            with self.subTest(recorded=recorded), tempfile.TemporaryDirectory() as tmp:
+                out, _ = self._run(tmp, recorded)
+                self.assertNotIn("keeps it off", out)
+
+
 class RecordedPluginImageTagKeysTest(unittest.TestCase):
     """recorded_plugin_image_tag_keys on the values it is given, under the system bash."""
 

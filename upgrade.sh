@@ -1970,6 +1970,33 @@ acquire_upgrade_sources() {
   printf -v "$checkout_var" '%s' "$found_checkout"
 }
 
+# Gateway request redaction has been on by default since #8467, but every
+# install.sh first run before it recorded LITELLM_REDACTION_ENABLED=false in
+# install.env, and this script renders from that file, so those installs stay
+# off. Say so once, and how to turn it on; change nothing in install.env (the
+# maintainers' decision on #8467). "Once" is a line in a notices file beside
+# install.env, not a key in it: install.env is the install's configuration,
+# and this is a record of what was said, not a setting. A preview says it
+# without recording it, so the real run says it too.
+REDACTION_DEFAULT_NOTICE_ID="redaction-on-by-default-8467"
+INSTALL_NOTICES_FILE_NAME=".install-notices"
+notice_recorded_redaction_off() {
+  local file="$1"
+  grep -qE '^[[:space:]]*(export[[:space:]]+)?LITELLM_REDACTION_ENABLED=' "$file" 2>/dev/null || return 0
+  [ -n "${LITELLM_REDACTION_ENABLED:-}" ] || return 0
+  is_truthy "$LITELLM_REDACTION_ENABLED" && return 0
+  local notices
+  notices="$(dirname "$file")/${INSTALL_NOTICES_FILE_NAME}"
+  if [ -f "$notices" ] && grep -qxF "$REDACTION_DEFAULT_NOTICE_ID" "$notices"; then
+    return 0
+  fi
+  print_info "Gateway request redaction is now on by default, but ${file} records LITELLM_REDACTION_ENABLED=${LITELLM_REDACTION_ENABLED}, so this install keeps it off. Nothing is changed."
+  print_info "To turn it on, set LITELLM_REDACTION_ENABLED=true and empty LITELLM_REDACTION_IP_ACTION in ${file}, then run upgrade.sh again. This notice is shown once."
+  if [ "${PARAM_DRY_RUN:-false}" != "true" ] && [ "${PARAM_PLAN:-false}" != "true" ]; then
+    printf '%s\n' "$REDACTION_DEFAULT_NOTICE_ID" >>"$notices" 2>/dev/null || true
+  fi
+}
+
 main() {
   parse_args "$@"
   print_banner
@@ -2120,6 +2147,7 @@ main() {
   unset PROJECT_NUMBER
   if load_install_env "$install_env_file"; then
     print_success "Loaded install configuration from: ${install_env_file}"
+    notice_recorded_redaction_off "$install_env_file"
   else
     local searched="${repo_dir}"
     if [ -n "$install_checkout" ] && [ "$install_checkout" != "$repo_dir" ]; then
