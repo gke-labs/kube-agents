@@ -657,12 +657,104 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-configured-project-indexed",
         "a2a/memory/curator.go",
-        ("\tif repoIsConfiguredProject(repoID) {\n",
+        ("\tif projectEntry != \"\" {\n",
          "\tif false {\n"),
         "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
         "leave a configured project repository to the role match and the "
         "broker's label -- the curator then asks the broker for a snapshot of "
-        "a repository it must never index, on a caller's assertion alone",
+        "a repository it must never index as shared, on a caller's assertion alone",
+    ),
+    Mutation(
+        "A3-unreadable-project-list-indexes",
+        "a2a/memory/curator.go",
+        ("\tif projectErr != nil {\n", "\tif false {\n"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "treat a project list that can't be read as an empty one -- a project "
+        "repository is then indexed into shared memory on a read error",
+    ),
+    Mutation(
+        "A3-project-snapshot-label-unchecked",
+        "a2a/memory/curator.go",
+        ("\tif expectProject && !isProject {\n", "\tif false {\n"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "trust the curator's own list when the broker disagrees -- a snapshot "
+        "the broker served as managed is then indexed as project memory",
+    ),
+    Mutation(
+        "A3-project-index-takes-caller-records",
+        "a2a/memory/curator.go",
+        ("\tif len(req.Records) > 0 || req.FromLocal || req.BatchTotal != 0 || req.BatchIndex != 0 || "
+         "strings.TrimSpace(req.BatchID) != \"\" {\n",
+         "\tif false {\n"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "ignore records a caller sends for a project repository rather than "
+        "refuse them -- a later change that reads them would let a caller write "
+        "the planner's memory",
+    ),
+    Mutation(
+        "A3-project-index-caller-role",
+        "a2a/memory/curator.go",
+        ("\tif strings.TrimSpace(req.Role) != \"\" {\n\t\treturn refuse(", "\tif false {\n\t\treturn refuse("),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "let a caller name a role for a project repository, since the list "
+        "decides anyway -- the asserted role then reads as accepted",
+    ),
+    Mutation(
+        "A3-project-index-skips-source-check",
+        "a2a/memory/curator.go",
+        ("\t\tif why := SourcesRefusal(r.Meta.Sources); why != \"\" {\n",
+         "\t\tif why := \"\"; why != \"\" {\n"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "leave the source check to the gateway's answer-time pass -- an "
+        "unsourced record then sits in the project bank",
+    ),
+    Mutation(
+        "A3-project-snapshot-in-verified-tree",
+        "a2a/memory/curator.go",
+        ("\tvDir := filepath.Join(tmp, \"repo\")\n", "\tvDir := c.verifiedRepoDirFor(repoID)\n"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "unpack the project snapshot where the other snapshots go -- shared "
+        "readers of the verified tree then load project records",
+    ),
+    Mutation(
+        "A3-project-retain-any-record",
+        "a2a/memory/hindsight.go",
+        ("\tif !rec.IsProject() {\n\t\treturn fmt.Errorf(\"retain project record:", "\tif false {\n\t\treturn fmt.Errorf(\"retain project record:"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "let the project bank's writer take any record -- a shared record "
+        "then lands in the planner's bank",
+    ),
+    Mutation(
+        "A3-project-query-loose-decode",
+        "a2a/memory/project_query.go",
+        ("\tdec.DisallowUnknownFields()\n", "\n"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "decode the project query leniently -- a request naming tags, a bank or "
+        "a repository is then answered as if it hadn't",
+    ),
+    Mutation(
+        "A3-project-query-shared-bank",
+        "a2a/memory/project_query.go",
+        ("hs.RecallScoped(ctx, ProjectBankID, RecallQuery{", "hs.RecallScoped(ctx, DefaultBankID, RecallQuery{"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "answer the project query from the shared bank -- the planner's "
+        "recall then crosses into shared memory",
+    ),
+    Mutation(
+        "A3-project-query-any-status",
+        "a2a/memory/project_query.go",
+        ("Tags: []string{repoTag, \"status:\" + string(StatusActive)}", "Tags: []string{repoTag}"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "recall every record of the repository -- proposed and rejected "
+        "records then reach the planner as facts",
+    ),
+    Mutation(
+        "A3-shared-recall-keeps-project-fields",
+        "a2a/memory/hindsight.go",
+        ("\t\tresp.Results[i].Repo, resp.Results[i].Source = \"\", nil\n", "\n"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "trust Hindsight's answer not to carry source or repo keys -- a shared "
+        "hit then passes as a project one",
     ),
     Mutation(
         "A3-project-list-in-worker-copy",

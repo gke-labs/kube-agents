@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -475,5 +476,47 @@ func TestAProjectIndexKeysTheRepositoryCanonically(t *testing.T) {
 	}
 	if !slices.ContainsFunc(hs.paths, func(p string) bool { return strings.Contains(p, "/documents") }) {
 		t.Errorf("no stale-document sweep: %v", hs.paths)
+	}
+}
+
+// The project repository's own config (planner.yaml at its root, read by the
+// planner's state script) is not a record: the snapshot never unpacks it, so
+// indexing neither refuses nor logs it.
+func TestAProjectIndexIgnoresThePlannerConfig(t *testing.T) {
+	const repo = "acme/plans"
+	listProject(t, repo)
+	dir := t.TempDir()
+	rec := projectRecord("LES-2026-227", goodPR)
+	rec.Meta.Repo = repo
+	if err := SaveRecord(dir, &rec); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, rec.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := isAllowedVerifiedArchivePath("planner.yaml"); ok {
+		t.Fatal("planner.yaml at the root would be unpacked")
+	}
+	archive := makeSnapshotTarBase64(t, map[string]string{rec.Path: string(raw), "planner.yaml": "stall_days: 0\n"})
+	broker := projectBroker(t, archive, "project")
+	hs := &projectHindsight{}
+	hsSrv := httptest.NewServer(http.HandlerFunc(hs.serve))
+	defer hsSrv.Close()
+	var logs bytes.Buffer
+	cur, err := NewCurator(CuratorConfig{
+		RepoDir: t.TempDir(), VerifiedRepoDir: t.TempDir(), BrokerURL: broker.URL, RepoID: "acme/gitops",
+		Hindsight: NewHindsightClient(hsSrv.URL, DefaultBankID),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur.log = slog.New(slog.NewTextHandler(&logs, nil))
+	resp := cur.IndexRepo(context.Background(), MemoryQueryRequest{Action: "index", Repo: repo})
+	if !resp.OK || !slices.Equal(resp.Upserted, []string{rec.Meta.ID}) {
+		t.Fatalf("%+v", resp)
+	}
+	if strings.Contains(logs.String(), "not indexed") || strings.Contains(logs.String(), "planner.yaml") || !strings.Contains(logs.String(), "dropped=0") {
+		t.Errorf("the planner config was read as a record:\n%s", logs.String())
 	}
 }
