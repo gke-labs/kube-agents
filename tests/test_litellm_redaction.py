@@ -1324,6 +1324,16 @@ class TestChartRender(unittest.TestCase):
         self.assertIn(_CONFIG_ENV_VAR, env_names)
         self.assertNotIn(_TRACE_CONFIG_ENV_VAR, env_names, "no trace log, no trace rule file")
 
+    def test_the_default_config_masks_a_credential_before_the_provider_call(self) -> None:
+        # The rule file a default render carries, loaded the way LiteLLM loads
+        # the hook: a credential-shaped value reaches the provider request as
+        # the marker, and an IP literal as it came (#8467).
+        configmap, _ = self._documents()
+        module = _load_callback_module(yaml.safe_load(configmap["data"]["redaction.yaml"]))
+        data = {"model": "model-default", "messages": [{"role": "user", "content": f"token {_OAUTH_TOKEN} pod 10.0.0.5"}]}
+        result = asyncio.run(module.proxy_handler_instance.async_pre_call_hook({}, None, data, "completion"))
+        self.assertEqual(result["messages"][0]["content"], "token [REDACTED_SECRET] pod 10.0.0.5")
+
     def test_an_unset_ip_action_keeps_the_trace_log_pseudonymising(self) -> None:
         configmap, deployment = self._documents({"litellm": {"traceLogEnabled": True}})
         data = configmap["data"]

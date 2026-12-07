@@ -148,6 +148,8 @@ litellm:
                 "prometheus",
                 "litellm_thinking_replay_callback.proxy_handler_instance",
                 "litellm_cache_control_strip_callback.proxy_handler_instance",
+                # Request redaction, on by default (#8467).
+                "litellm_redaction_callback.proxy_handler_instance",
             ],
         )
         router = config["router_settings"]
