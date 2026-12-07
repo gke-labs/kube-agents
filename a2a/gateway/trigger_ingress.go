@@ -317,6 +317,17 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 			return lib.TriggerSubmitReply{TaskID: task}
 		}
 	}
+	// A schedule's run, new or pending, is held to the AgentSchedule it
+	// names (schedule_check.go): it exists, its origin is the submission's,
+	// it says everything the operator builds the submission from (profile,
+	// script, prompt, skills, parameters, delivery, deadline, turn cap and
+	// a user schedule's creator), and a slot isn't the suspended schedule's. A run already published is
+	// answered above, so a schedule deleted since still gets its task back.
+	if !event && g.cfg.ScheduleCheck {
+		if reason, detail := scheduleCheck(g.schedules, s, time.Now()); reason != "" {
+			return g.triggerRefused(s.Trigger.Name, reason, detail)
+		}
+	}
 	// The tier the run goes at: unattended for a built-in schedule or an
 	// event, and for a user schedule (#5624) its creator's, resolved now by
 	// the lookup that person's own turn takes (tierFor), never unattended.
@@ -541,7 +552,7 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 		ID: taskID, Addressee: route.Profile, CorrelationID: run.CorrelationID, Capability: run.Capability,
 		Requester: &requester, Attribution: authority.Attribution(), StartedAt: now.UTC(),
 		RootTaskID: taskID, Tier: string(tier), Request: capAsk(s.Prompt), ScheduledRun: run.ScheduledRun,
-		Delivery: &delivery,
+		Delivery: &delivery, TriggerStream: s.Trigger.Stream, TriggerOrigin: s.Trigger.Origin,
 		// Its scope, recorded as a profile task's is: the scope its
 		// children are held to when it fans out (#6744).
 		Scope: string(route.Scope),
@@ -679,10 +690,10 @@ func (g *Gateway) handleTriggerStatus(ctx context.Context, subject string, data 
 		// How the run's report was delivered, from its SCHEDULED_REPORTS
 		// record (scheduled_reports.go): omitted while there is none or it
 		// can't be read, so the reconciler asks again.
-		if delivery, err := g.scheduledRunStatus(ctx, rec, q.TaskID); err != nil {
+		if delivery, why, err := g.scheduledRunStatus(ctx, rec, q.TaskID); err != nil {
 			g.log.Warn("scheduled report status unreadable; the status reply omits it", "taskId", q.TaskID, "err", err)
 		} else {
-			reply.Delivery = delivery
+			reply.Delivery, reply.DeliveryReason = delivery, why
 		}
 	}
 	return reply

@@ -1604,10 +1604,10 @@ with `platformAgent.harness.tuning.busReplicas: 1`), the two auth callouts, the 
 verifiers, the console, the A2A gateway, the provisioning Job (counted although it runs to
 completion, because the operator runs it again whenever its spec changes and about daily once
 its TTL removes it, with the rest of the release standing), and the
-`hermes-bridge` container in each agent pod: at the `api` default, or, when `operator.extraEnv`
-sets `A2A_BRIDGE_EXECUTOR` or `A2A_BRIDGE_RESOURCES` in any form, at no less than the agent
-container's size (the operator's fallback under `cli`), raised per key by any readable figure
-in `A2A_BRIDGE_RESOURCES`. The chart bounds the operator's reading of those values from above
+`hermes-bridge` container in each agent pod: at the operator's default, or, when `operator.extraEnv`
+sets `A2A_BRIDGE_RESOURCES` in any form, at no less than the agent
+container's size (a stand-in for an override the chart cannot read), raised per key by any readable figure
+in `A2A_BRIDGE_RESOURCES`. `A2A_BRIDGE_EXECUTOR` does not change the count. The chart bounds the operator's reading of those values from above
 rather than re-implementing it, so it can over-count; it never fails the render on them.
 It also counts the standing pods the operator renders only behind an opt-in operator flag,
 listed with their sizes in `files/flagged-pods.yaml` (such as the OKF memory curator when

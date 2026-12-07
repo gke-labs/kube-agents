@@ -2301,6 +2301,379 @@ class FixtureRefreshTest(unittest.TestCase):
         self.assertNotIn(secret, str(caught.exception))
 
 
+PLATFORM_MEMBER = reconcile.pool_requirements.PLATFORM_GSA_MEMBER_TEMPLATE.format(project_id=P7)
+CALENDAR_ROLE = reconcile.pool_requirements.PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE.format(project_id=P7)
+CALENDAR_ROLE_ID = reconcile.pool_requirements.PLATFORM_GSA_CALENDAR_MODE_ROLE_ID
+SERVICES_LIST = ["gcloud", "services", "list", "--project=%s" % P7, "--enabled", "--format=value(config.name)"]
+POLICY_READ = ["gcloud", "projects", "get-iam-policy", P7, "--format=json"]
+
+
+def _bind(role):
+    return ["gcloud", "projects", "add-iam-policy-binding", P7, "--member=%s" % PLATFORM_MEMBER, "--role=%s" % role, "--condition=None", "--quiet", "--format=none"]
+
+
+def _policy(roles, conditional=()):
+    bindings = [{"role": role, "members": ["user:someone@example.com", PLATFORM_MEMBER]} for role in sorted(roles)]
+    bindings += [{"role": role, "members": [PLATFORM_MEMBER], "condition": {"title": "until"}} for role in conditional]
+    return json.dumps({"bindings": bindings or [{"role": "roles/owner", "members": ["user:someone@example.com"]}]})
+
+
+class _Project:
+    """gcloud as one pool project answers it: the two reads the backfill makes,
+    and every other call recorded as a write, failing where `fail` names a
+    word of its command line."""
+
+    def __init__(self, apis=None, roles=None, custom=True, conditional=(), fail=(), services_rc=0, policy_rc=0, services=None, policy=None):
+        checker = reconcile.pool_requirements
+        held = set(checker.PLATFORM_GSA_ROLES if roles is None else roles) | ({CALENDAR_ROLE} if custom else set())
+        self.services = "\n".join(sorted(checker.REQUIRED_APIS if apis is None else apis)) + "\n" if services is None else services
+        self.policy = _policy(held, conditional) if policy is None else policy
+        self.fail, self.services_rc, self.policy_rc = fail, services_rc, policy_rc
+        self.reads, self.writes = [], []
+
+    def __call__(self, argv, **kw):
+        argv = list(argv)
+        if argv == SERVICES_LIST:
+            self.reads.append(argv)
+            return subprocess.CompletedProcess(argv, self.services_rc, self.services, "ERROR: services denied" if self.services_rc else "")
+        if argv == POLICY_READ:
+            self.reads.append(argv)
+            return subprocess.CompletedProcess(argv, self.policy_rc, self.policy, "ERROR: policy denied" if self.policy_rc else "")
+        self.writes.append(argv)
+        if any(word in argv for word in self.fail):
+            return subprocess.CompletedProcess(argv, 1, "", "ERROR: refused %s" % argv[3])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+
+class RequirementsBackfillTest(unittest.TestCase):
+    """Under the lease, after the plan, the run adds what the project lacks of
+    the pool's requirement lists: required APIs, the platform GSA's roles, and the
+    calendar-mode advice role. It only adds, a failure is a warning, and a
+    read that answers nothing is not acted on."""
+
+    def _reconcile(self, gcloud, tofu=None, dry_run=False, backfill=True):
+        boskos = _Boskos(free=[P7])
+        run = reconcile.Run(commit="c", fleet_tree="t", backfill=backfill)
+        with mock.patch.object(reconcile, "gcloud_runner", gcloud), mock.patch.object(boskos_pool.urllib.request, "urlopen", boskos), mock.patch("sys.stdout", io.StringIO()):
+            outcomes = reconcile.reconcile_pool(BOSKOS, OWNER, runner=tofu or _Tofu({}, plan_exit={P7: reconcile.PLAN_NO_CHANGES}), known={P7}, dry_run=dry_run, run=run)
+        return outcomes, run
+
+    def test_a_project_holding_everything_is_read_and_not_written(self):
+        project = _Project()
+        outcomes, run = self._reconcile(project)
+        self.assertEqual(project.reads, [SERVICES_LIST, POLICY_READ])
+        self.assertEqual(project.writes, [])
+        self.assertEqual(run.extras[P7][reconcile.REPORT_KEY_BACKFILL], {"result": "none_missing"})
+        self.assertEqual(outcomes[P7], (reconcile.OUTCOME_UNCHANGED, "nothing to apply"))
+
+    def test_what_is_missing_is_added_and_nothing_else(self):
+        checker = reconcile.pool_requirements
+        project = _Project(
+            apis=checker.REQUIRED_APIS - {"recommender.googleapis.com", "dns.googleapis.com"},
+            roles=checker.PLATFORM_GSA_ROLES - {"roles/recommender.viewer"},
+            custom=False,
+        )
+        outcomes, run = self._reconcile(project)
+        scope = "--project=%s" % P7
+        self.assertEqual(project.writes, [
+            ["gcloud", "services", "enable", "dns.googleapis.com", "recommender.googleapis.com", scope],
+            _bind("roles/recommender.viewer"),
+            ["gcloud", "iam", "roles", "undelete", CALENDAR_ROLE_ID, scope],
+            ["gcloud", "iam", "roles", "create", CALENDAR_ROLE_ID, scope, "--title=Calendar Mode Advice (read-only)", "--permissions=compute.advice.calendarMode", "--stage=GA", "--quiet"],
+            ["gcloud", "iam", "roles", "update", CALENDAR_ROLE_ID, scope, "--stage=GA", "--permissions=compute.advice.calendarMode", "--quiet"],
+            _bind(CALENDAR_ROLE),
+        ])
+        added = ["api:dns.googleapis.com", "api:recommender.googleapis.com", "role:roles/recommender.viewer", "role:%s" % CALENDAR_ROLE]
+        self.assertEqual(run.extras[P7][reconcile.REPORT_KEY_BACKFILL], {"result": "added", "added": added})
+        self.assertEqual(outcomes[P7][0], reconcile.OUTCOME_UNCHANGED)
+        self.assertIn("requirements backfilled: %s" % ", ".join(added), outcomes[P7][1])
+        self.assertEqual(reconcile.report(outcomes), [])
+
+    def test_the_role_commands_match_the_verifiers_own_repair(self):
+        """The calendar-mode role's commands are the verifier's repair as argv:
+        every word of every command the backfill runs is in the repair text a
+        person would paste, so a changed title, stage or permission moves both."""
+        import verify_ci_pool_project as verifier  # on sys.path: the reconcile adds scripts/
+
+        checker = reconcile.pool_requirements
+        repair = verifier.REPAIR_CALENDAR_MODE_ROLE.format(
+            title=checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE, role_id=CALENDAR_ROLE_ID, project_id=P7,
+            permission=checker.PLATFORM_GSA_CALENDAR_MODE_PERMISSION, member=PLATFORM_MEMBER, role=CALENDAR_ROLE,
+        ).replace('"', "")
+        project = _Project(custom=False)
+        self._reconcile(project)
+        unattended = {"--quiet", "--condition=None", "--format=none"}
+        for argv in project.writes:
+            self.assertIn(" ".join(argv[:4]), repair)
+            for word in argv:
+                if word not in unattended:
+                    self.assertIn(word, repair, argv)
+        self.assertEqual(len(project.writes), repair.count("gcloud ") - 1, "the repair's describe guard is the one command not run")
+
+    def test_the_roles_soft_errors_do_not_stop_it_and_a_hard_one_does(self):
+        tolerated = _Project(custom=False, fail=("undelete", "create"))
+        outcomes, run = self._reconcile(tolerated)
+        self.assertEqual(run.extras[P7][reconcile.REPORT_KEY_BACKFILL], {"result": "added", "added": ["role:%s" % CALENDAR_ROLE]})
+        self.assertEqual([argv[3] for argv in tolerated.writes], ["undelete", "create", "update", "add-iam-policy-binding"][:3] + [P7])
+
+        stopped = _Project(custom=False, fail=("update",))
+        outcomes, run = self._reconcile(stopped)
+        field = run.extras[P7][reconcile.REPORT_KEY_BACKFILL]
+        self.assertEqual((field["result"], field["added"], field["missing"]), ("failed", [], ["role:%s" % CALENDAR_ROLE]))
+        self.assertNotIn(_bind(CALENDAR_ROLE), stopped.writes, "a role that could not be set is not bound")
+        self.assertIn("requirements not backfilled: gcloud iam roles update", outcomes[P7][1])
+
+        refused = _Project(custom=False, fail=("create", "update"))
+        outcomes, run = self._reconcile(refused)
+        detail = run.extras[P7][reconcile.REPORT_KEY_BACKFILL]["detail"]
+        self.assertIn("gcloud iam roles update", detail)
+        self.assertIn("(after gcloud iam roles create", detail, "the create's refusal is not hidden behind the update's")
+
+    def test_a_failed_write_is_a_warning_that_names_what_is_left(self):
+        checker = reconcile.pool_requirements
+        project = _Project(roles=checker.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer", "roles/recommender.viewer"}, fail=("--role=roles/recommender.viewer",))
+        outcomes, run = self._reconcile(project)
+        field = run.extras[P7][reconcile.REPORT_KEY_BACKFILL]
+        self.assertEqual(field["result"], "failed")
+        self.assertEqual(field["added"], ["role:roles/gkehub.viewer"])
+        self.assertEqual(field["missing"], ["role:roles/recommender.viewer"])
+        self.assertEqual(outcomes[P7][0], reconcile.OUTCOME_UNCHANGED)
+        self.assertIn("requirements not backfilled", outcomes[P7][1])
+        self.assertEqual(reconcile.report(outcomes), [], "the backfill does not red the job")
+
+    def test_one_requirement_that_fails_does_not_stop_the_others(self):
+        """A reconciler that may not enable an API still binds the roles: each
+        requirement is tried, and the report says which were added and which not."""
+        checker = reconcile.pool_requirements
+        project = _Project(apis=checker.REQUIRED_APIS - {"dns.googleapis.com"}, roles=checker.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"}, custom=False, fail=("enable",))
+        outcomes, run = self._reconcile(project)
+        field = run.extras[P7][reconcile.REPORT_KEY_BACKFILL]
+        self.assertEqual(field["result"], "failed")
+        self.assertEqual(field["added"], ["role:roles/gkehub.viewer", "role:%s" % CALENDAR_ROLE])
+        self.assertEqual(field["missing"], ["api:dns.googleapis.com"])
+        self.assertIn("gcloud services enable for api:dns.googleapis.com", field["detail"])
+        self.assertIn(_bind("roles/gkehub.viewer"), project.writes)
+        self.assertIn(_bind(CALENDAR_ROLE), project.writes)
+
+        both = _Project(roles=checker.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer", "roles/recommender.viewer"}, fail=("--role=roles/gkehub.viewer", "--role=roles/recommender.viewer"))
+        outcomes, run = self._reconcile(both)
+        detail = run.extras[P7][reconcile.REPORT_KEY_BACKFILL]["detail"]
+        self.assertIn("role:roles/gkehub.viewer", detail)
+        self.assertIn("role:roles/recommender.viewer", detail)
+
+    def test_every_gcloud_call_carries_the_ceiling(self):
+        """A hung gcloud must end inside the drain: every read and write of the
+        backfill is started with the per-command timeout."""
+        project = _Project(apis=reconcile.pool_requirements.REQUIRED_APIS - {"dns.googleapis.com"}, custom=False)
+        timeouts = []
+
+        def gcloud(argv, **kw):
+            timeouts.append(kw.get("timeout"))
+            return project(argv, **kw)
+
+        self._reconcile(gcloud)
+        self.assertEqual(len(timeouts), len(project.reads) + len(project.writes))
+        self.assertGreater(len(project.writes), 1)
+        self.assertEqual(set(timeouts), {reconcile.BACKFILL_COMMAND_TIMEOUT_SECONDS})
+
+    def test_a_read_that_fails_or_answers_nothing_writes_nothing(self):
+        for project, said in (
+            (_Project(services_rc=1), "enabled services not read: ERROR: services denied"),
+            (_Project(policy_rc=1), "project IAM policy not read: ERROR: policy denied"),
+            (_Project(services=""), "the enabled services read listed none"),
+            (_Project(policy="{}"), "the project IAM policy read held no binding"),
+            (_Project(policy="not json"), "project IAM policy not read"),
+        ):
+            with self.subTest(said):
+                outcomes, run = self._reconcile(project)
+                self.assertEqual(project.writes, [])
+                self.assertEqual(run.extras[P7][reconcile.REPORT_KEY_BACKFILL]["result"], "failed")
+                self.assertIn(said, run.extras[P7][reconcile.REPORT_KEY_BACKFILL]["detail"])
+                self.assertIn("requirements not backfilled", outcomes[P7][1])
+                self.assertEqual(reconcile.report(outcomes), [])
+
+    def test_a_role_another_member_holds_is_not_held(self):
+        """Only the platform GSA's own bindings count: the same role bound to a
+        runner or a person says nothing about the agent's account."""
+        checker = reconcile.pool_requirements
+        held = checker.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"}
+        policy = json.loads(_policy(held | {CALENDAR_ROLE}))
+        policy["bindings"].append({"role": "roles/gkehub.viewer", "members": ["user:someone@example.com"]})
+        project = _Project(policy=json.dumps(policy))
+        self._reconcile(project)
+        self.assertEqual(project.writes, [_bind("roles/gkehub.viewer")])
+
+    def test_the_reason_is_gclouds_error_sentence_not_its_trailer(self):
+        stderr = "ERROR: (gcloud.services.list) PERMISSION_DENIED: no serviceusage.services.list\n- '@type': type.googleapis.com/google.rpc.ErrorInfo\n  metadata:\n    error_info_id: %s\n" % ("x" * 900)
+
+        def gcloud(argv, **kw):
+            return subprocess.CompletedProcess(argv, 1, "", stderr)
+
+        outcomes, run = self._reconcile(gcloud)
+        detail = run.extras[P7][reconcile.REPORT_KEY_BACKFILL]["detail"]
+        self.assertIn("PERMISSION_DENIED: no serviceusage.services.list", detail)
+        self.assertNotIn("error_info_id", detail)
+
+    def test_a_termination_inside_the_roles_commands_stops_before_the_next(self):
+        project = _Project(custom=False)
+        state = {"terminating": False}
+
+        def gcloud(argv, **kw):
+            result = project(argv, **kw)
+            if list(argv)[:4] == ["gcloud", "iam", "roles", "create"]:
+                state["terminating"] = True
+            return result
+
+        with mock.patch.object(reconcile, "terminating", lambda: state["terminating"]), mock.patch.object(reconcile, "gcloud_runner", gcloud):
+            field, note, warning = reconcile.backfill_requirements(P7)
+        self.assertEqual([argv[3] for argv in project.writes], ["undelete", "create"])
+        self.assertEqual((field["result"], field["added"]), ("failed", []))
+
+    def test_a_conditional_binding_is_not_held(self):
+        checker = reconcile.pool_requirements
+        project = _Project(roles=checker.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"}, conditional=("roles/gkehub.viewer",))
+        self._reconcile(project)
+        self.assertEqual(project.writes, [_bind("roles/gkehub.viewer")])
+
+    def test_a_dry_run_names_what_is_missing_and_adds_nothing(self):
+        checker = reconcile.pool_requirements
+        project = _Project(apis=checker.REQUIRED_APIS - {"recommender.googleapis.com"}, custom=False)
+        outcomes, run = self._reconcile(project, tofu=_Tofu({P7: UPDATE_ONLY}), dry_run=True)
+        self.assertEqual(project.writes, [])
+        missing = ["api:recommender.googleapis.com", "role:%s" % CALENDAR_ROLE]
+        self.assertEqual(run.extras[P7][reconcile.REPORT_KEY_BACKFILL], {"result": "planned", "missing": missing})
+        self.assertEqual(outcomes[P7][0], reconcile.OUTCOME_PLANNED)
+        self.assertIn("requirements missing: %s" % ", ".join(missing), outcomes[P7][1])
+
+    def test_it_runs_whatever_the_plan_outcome(self):
+        project = _Project(roles=reconcile.pool_requirements.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"})
+        outcomes, run = self._reconcile(project, tofu=_Tofu({P7: DELETE}))
+        self.assertEqual(outcomes[P7][0], reconcile.OUTCOME_REFUSED)
+        self.assertEqual(project.writes, [_bind("roles/gkehub.viewer")])
+
+    def test_off_reads_nothing(self):
+        project = _Project(custom=False)
+        outcomes, run = self._reconcile(project, backfill=False)
+        self.assertEqual((project.reads, project.writes), ([], []))
+        self.assertNotIn(reconcile.REPORT_KEY_BACKFILL, run.extras.get(P7, {}))
+
+    def test_nothing_starts_once_a_termination_is_under_way(self):
+        project = _Project(custom=False)
+        with mock.patch.object(reconcile, "terminating", lambda: True), mock.patch.object(reconcile, "gcloud_runner", project):
+            field, note, warning = reconcile.backfill_requirements(P7)
+        self.assertEqual((project.reads, project.writes), ([], []))
+        self.assertEqual((field["result"], note), ("skipped", None))
+
+    def test_a_termination_during_the_first_read_stops_before_the_second(self):
+        project = _Project(custom=False)
+        state = {"terminating": False}
+
+        def gcloud(argv, **kw):
+            state["terminating"] = True
+            return project(argv, **kw)
+
+        with mock.patch.object(reconcile, "terminating", lambda: state["terminating"]), mock.patch.object(reconcile, "gcloud_runner", gcloud):
+            field, note, warning = reconcile.backfill_requirements(P7)
+        self.assertEqual((project.reads, project.writes), ([SERVICES_LIST], []))
+        self.assertEqual(field["result"], "failed")
+
+    def test_a_gcloud_that_hangs_or_cannot_start_is_a_warning(self):
+        for raised in (subprocess.TimeoutExpired(["gcloud"], 120), FileNotFoundError("gcloud")):
+            for when in ("read", "write"):
+                with self.subTest(type(raised).__name__ + " on a " + when):
+                    project = _Project(roles=reconcile.pool_requirements.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"})
+
+                    def gcloud(argv, raised=raised, when=when, project=project, **kw):
+                        if (when == "read") == (list(argv) in (SERVICES_LIST, POLICY_READ)):
+                            raise raised
+                        return project(argv, **kw)
+
+                    outcomes, run = self._reconcile(gcloud)
+                    self.assertEqual(run.extras[P7][reconcile.REPORT_KEY_BACKFILL]["result"], "failed")
+                    self.assertIn(type(raised).__name__, run.extras[P7][reconcile.REPORT_KEY_BACKFILL]["detail"])
+                    self.assertEqual(outcomes[P7][0], reconcile.OUTCOME_UNCHANGED)
+                    self.assertEqual(reconcile.report(outcomes), [])
+
+    def test_a_termination_between_commands_stops_before_the_next(self):
+        checker = reconcile.pool_requirements
+        project = _Project(roles=checker.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer", "roles/recommender.viewer"})
+        state = {"terminating": False}
+
+        def gcloud(argv, **kw):
+            result = project(argv, **kw)
+            if list(argv) == _bind("roles/gkehub.viewer"):
+                state["terminating"] = True
+            return result
+
+        with mock.patch.object(reconcile, "terminating", lambda: state["terminating"]), mock.patch.object(reconcile, "gcloud_runner", gcloud):
+            field, note, warning = reconcile.backfill_requirements(P7)
+        self.assertEqual(project.writes, [_bind("roles/gkehub.viewer")])
+        self.assertEqual((field["result"], field["added"], field["missing"]), ("failed", ["role:roles/gkehub.viewer"], ["role:roles/recommender.viewer"]))
+        self.assertTrue(warning)
+
+    def test_a_termination_during_a_command_keeps_the_project_on_the_record(self):
+        def gcloud(argv, **kw):
+            raise boskos_pool.Terminated("signal 15")
+
+        boskos = _Boskos(free=[P7])
+        run = reconcile.Run(commit="c", fleet_tree="t", backfill=True)
+        outcomes = {}
+        with mock.patch.object(reconcile, "gcloud_runner", gcloud), mock.patch.object(boskos_pool.urllib.request, "urlopen", boskos), mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(boskos_pool.Terminated):
+                reconcile.reconcile_pool(BOSKOS, OWNER, runner=_Tofu({P7: UPDATE_ONLY}), known={P7}, run=run, outcomes=outcomes)
+        self.assertEqual(outcomes[P7][0], reconcile.OUTCOME_APPLIED)
+        self.assertIn("terminated during the backfill", outcomes[P7][1])
+        self.assertEqual(boskos.released, [P7])
+
+    def test_a_command_in_flight_fits_inside_the_drain(self):
+        self.assertLessEqual(reconcile.BACKFILL_COMMAND_TIMEOUT_SECONDS + reconcile.WORKER_DRAIN_MARGIN_SECONDS, reconcile.WORKER_DRAIN_SECONDS)
+
+    def _main(self, argv, gcloud, free=(P7,)):
+        captured = []
+        real_run = reconcile.Run
+
+        def spy(*args, **kwargs):
+            run = real_run(*args, **kwargs)
+            captured.append(run)
+            return run
+
+        with mock.patch.object(reconcile, "Run", spy), mock.patch.object(reconcile, "gcloud_runner", gcloud), mock.patch.object(reconcile, "_provenance", lambda: ("c", "t")), mock.patch.object(
+            reconcile, "tofu_runner", _Tofu({}, plan_exit={P7: reconcile.PLAN_NO_CHANGES})
+        ), mock.patch.object(boskos_pool.urllib.request, "urlopen", _Boskos(free=list(free))), mock.patch.object(reconcile.signal, "signal"), mock.patch.object(
+            reconcile, "pool_projects", lambda *a, **k: {P7}
+        ), mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            reconcile.main(argv + ["--no-publish", "--no-fixture-refresh", "--boskos-server", BOSKOS, "--boskos-owner", OWNER])
+        return captured[-1]
+
+    def test_only_the_scheduled_pool_pass_backfills(self):
+        """--all backfills unless told not to. A hand run on one project (a dev
+        project, or a branch proved on a leased one) and a --drifted run never
+        do: the lists are the pool's, read from main."""
+        missing = reconcile.pool_requirements.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"}
+        scan = {"projects": {}}
+        for argv, expected in (
+            (["--all"], True),
+            (["--all", "--no-requirements-backfill"], False),
+            (["--project", P7], False),
+            (["--project", P7, "--no-lease"], False),
+            (["--drifted"], False),
+        ):
+            with self.subTest(" ".join(argv)):
+                project = _Project(roles=missing)
+                with mock.patch.object(reconcile, "load_fixture_state", lambda source, runner=None: scan):
+                    run = self._main(argv, project)
+                self.assertEqual(run.backfill, expected)
+                self.assertEqual(project.writes, [_bind("roles/gkehub.viewer")] if expected else [])
+
+    def test_the_report_carries_the_field(self):
+        project = _Project(roles=reconcile.pool_requirements.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "fleet-reconcile.json")
+            self._main(["--all", "--report", path], project)
+            doc = json.load(open(path))
+        self.assertEqual(doc["outcomes"][P7][reconcile.REPORT_KEY_BACKFILL], {"result": "added", "added": ["role:roles/gkehub.viewer"]})
+
+
 class WorkersTest(unittest.TestCase):
     """The pool pass: N projects at once, each under its own lease, the drain
     at the budget, the stray check, and a termination that still releases

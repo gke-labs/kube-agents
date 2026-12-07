@@ -275,7 +275,7 @@ spec:
       dropped (kube-agents.resourcesOverrideQuantities). */}}
     {{- include "kube-agents.sessionResourcesCheck" (dict "resources" $tuning.sessionResources "prefix" "platformAgent.harness.tuning.sessionResources") }}
     {{- $sessionQuantities := include "kube-agents.resourcesOverrideQuantities" $tuning.sessionResources | fromJson }}
-    {{- if or (hasKey $tuning "maxInProgress") (hasKey $tuning "maxSessions") $sessionQuantities (hasKey $tuning "busReplicas") $tuning.defaultRoute (hasKey $tuning "warmSessions") (hasKey $tuning "sessionIdleMinutes") (hasKey $tuning "dmSessionIdleMinutes") $tuning.platform $tuning.cluster $tuning.default $tuning.profiles $tuning.admission }}
+    {{- if or (hasKey $tuning "maxInProgress") (hasKey $tuning "maxSessions") $sessionQuantities (hasKey $tuning "busReplicas") $tuning.defaultRoute (hasKey $tuning "warmSessions") (hasKey $tuning "sessionIdleMinutes") (hasKey $tuning "dmSessionIdleMinutes") (hasKey $tuning "runClaims") $tuning.platform $tuning.cluster $tuning.default $tuning.profiles $tuning.admission }}
     tuning:
       {{- if hasKey $tuning "maxInProgress" }}
       maxInProgress: {{ $tuning.maxInProgress }}
@@ -387,6 +387,25 @@ spec:
       {{- end }}
       {{ $key }}: {{ index $tuning $key | int }}
       {{- end }}
+      {{- end }}
+      {{- /*
+        The run claims switch (spec.harness.tuning.runClaims). A CRD that
+        predates it prunes it on write, as for the idle times above.
+      */}}
+      {{- if hasKey $tuning "runClaims" }}
+      {{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "platformagents.kubeagents.x-k8s.io" }}
+      {{- if $crd }}
+      {{- $tuningProps := dict }}
+      {{- range $crd.spec.versions }}
+      {{- if .storage }}
+      {{- $tuningProps = dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "harness" "properties" "tuning" "properties" (dict) . }}
+      {{- end }}
+      {{- end }}
+      {{- if not (hasKey $tuningProps "runClaims") }}
+      {{- fail "platformAgent.harness.tuning.runClaims is set, but the installed PlatformAgent CRD predates spec.harness.tuning.runClaims and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the value silently while the release record keeps it" }}
+      {{- end }}
+      {{- end }}
+      runClaims: {{ $tuning.runClaims | toString | eq "true" }}
       {{- end }}
       {{- with $tuning.default }}
       default:

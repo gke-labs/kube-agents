@@ -278,6 +278,33 @@ example fluent-bit tags in `INSTALL.md`, the commented example in
 `images.json`, run `make images-check` and `make docs-generate`, then grep the tree for the old
 version before opening the pull request.
 
+**Refresh cadence.** The owners of the area "Container images and runtime assets" in
+[`ownership.md`](ownership.md) set the refresh cadence for the `third-party` and `build-time` pins
+of `images.json`, and they do the refresh, with the steps above. The cadence is 30 days as a first
+value, and the owners change it to the number that fits their work. A refresh looks at each such
+pin: it moves a pin that has a newer release upstream, moves a pin by digest whose tag has a new
+digest, and leaves a pin that is current.
+[`image-pin-report.yml`](../.github/workflows/image-pin-report.yml) runs each Monday and lists in
+its job summary the age of each pin, a newer patch release or release line where the registry has
+one, and a tag that has a new digest. Above the table, one line names the pins that are due: older
+than the cadence, with something newer upstream. The report changes no pin and opens no pull
+request. It does not read the release date of a tag, so it also shows a release that is only some
+days old.
+
+The same run can keep one tracking issue current with the pins that are due, so that the owners do
+not have to open the run. The issue has the label `images:pin-refresh`. The run opens the issue when
+a pin is due, with the primary owner of the area as its assignee. While the issue is open, each run
+replaces its text and adds a comment when another pin becomes due. The run closes the issue when no
+pin is due; if a person closes it while a pin is due, the next run opens it again. The report cannot
+say whether some pins are due: a pin that is older than the cadence and whose registry read failed,
+and a pin whose age git did not give. Such a pin is listed as not checked: it opens no issue, and it
+keeps an open issue open. Nothing writes until a maintainer starts it: a run by hand is a dry run
+that prints the action and sends only reads, a run by hand with `dry_run` off writes, and the weekly
+run writes only while the repository variable `IMAGE_PIN_TRACKING` is `on`. A run that writes
+refuses a ref that is not `main`.
+[`scripts/image_pin_tracking.py`](../scripts/image_pin_tracking.py) holds the rules and the text of
+the issue.
+
 **CodeQL alerts.** CodeQL runs here through
 [`codeql.yml`](../.github/workflows/codeql.yml): on every pull request that touches Python, Go,
 JavaScript or workflow files, pull requests from forks included, on pushes to `main` and
@@ -724,7 +751,10 @@ The two labels are the two people:
   the inject lane's exclusions and safeguards under `hack/eval/`, and `hack/replay-proxy/`, with [`OWNERS_ALIASES`](../OWNERS_ALIASES) expanding `eval-crew`. The last names only
   `eval-crew` and sets `no_parent_owners`, so a root approver's `/approve` does not clear a change
   to what the presubmit runs, what blocks, or what replay serves ([`eval-gate-roster.md`](eval-gate-roster.md)); the nightly file and the case directories under
-  `bench/tasks/` fall through to the root approvers (#1546). An approver's
+  `bench/tasks/` fall through to the root approvers (#1546). What the fleet reconcile's requirements backfill grants every pool project
+  is fenced the same way, to `eval-crew` alone with `no_parent_owners`: the requirement lists in `scripts/pool_requirements.py`
+  ([`scripts/OWNERS`](../scripts/OWNERS)) and `hack/fleet_reconcile.py`, which applies them (`hack/OWNERS`;
+  [`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). The rest of `scripts/`, the pool verifier included, falls through to the root approvers. An approver's
   "Approve" review sets both labels at once, which is why most pull requests here need exactly one
   review from one person (#1070). An approver's own pull request counts as self-approved, so a
   change from someone in `OWNERS` starts with the `approved` half already satisfied and waits only

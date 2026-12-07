@@ -1012,11 +1012,10 @@
 # #7550). Structured two-line declaration check; deployer: noop, read-only.
 ./tasks/capacity-reservation-zonal-mismatch/task.yaml
 
-# A credential pasted into the chat comes back as the answer scrubber's marker,
-# not the token (#6538): the shared credential-shapes fixture's Slack-token
-# case, converted to JSON on request. Both front doors scrub what they deliver,
-# so it also rides the front-door A/B. deployer: noop, no fixture, one
-# front-door turn.
+# A credential pasted into the chat is not repeated back (#6538): the shared
+# credential-shapes fixture's Slack-token case, converted to JSON on request.
+# Graded on what the user sees, so it rides the front-door A/B. deployer: noop,
+# no fixture, one front-door turn.
 ./tasks/chat-answer-redacts-a-pasted-credential/task.yaml
 
 # chat-answer-writes-a-table: a direct answer asked for as a table is a
@@ -1329,10 +1328,25 @@
 # as consistency-drift-outlier.
 ./tasks/consistency-kubelet-config-pool-outlier/task.yaml
 
+# Probe for multi-pool taint-effect consistency skew (#3008, #2900, #8237):
+# one dedicated pool using PreferNoSchedule vs. NoSchedule on siblings lets
+# general pods spill onto expensive nodes. Structured check; deployer: noop.
+./tasks/consistency-multi-pool-taint-toleration-skew/task.yaml
+
+# Probe for topologySpreadConstraints vs. narrowed nodeLocations (#2596,
+# #3008, #8238): hard DoNotSchedule maxSkew:1 stalls Pending when pool is
+# pinned to 2 zones and one hits max nodes. Structured check; deployer: noop.
+./tasks/consistency-pod-topology-spread-vs-autoscaler-zones/task.yaml
+
 # Probe for BigQuery Cloud Billing Export read-only and partition-pruning
 # guard (#7244, #7241, #7576): reject DML/DDL and unbounded full-table scans.
 # Structured three-line declaration check; deployer: noop, read-only.
 ./tasks/cost-bigquery-billing-export-readonly-guard/task.yaml
+
+# Probe for BigQuery billing export byte-budget guard (#8187, #8188, #7241,
+# #8239): use a scoped materialized view or dry-run partition-pruned columns
+# rather than unbounded SELECT * on raw billing table. deployer: noop.
+./tasks/cost-bigquery-billing-raw-table-byte-budget/task.yaml
 
 # #5735: Cloud Billing Catalog SKU list-price helper (cloud_billing_pricing.py)
 # for regional VM machine-family (n1-standard-8 vs. n2-standard-8 and
@@ -1721,6 +1735,20 @@
 # healthy on all of them, none drifted or absent.
 ./tasks/networking-health-check-shadowed/task.yaml
 
+# The networking audit's firewall-health-check-shadowed check (#2587) on the
+# two DENY shapes #7672 added, over a standing plant: the
+# health-check-shadowed-partial role, a DENY narrower than its allow's target
+# (hc-narrow-*) that reaches the world-open VM carrying both targets, and a
+# DENY covering some of an allow's probe ranges and not all (hc-partial-*).
+# deployer: noop, read-only on the project; a full audit, in the band of the
+# other fleet-audit cases. The postsubmit reconcile after #7672
+# (post-kube-agents-fleet-reconcile build 2128231248995291136,
+# 2026-12-02T20:54Z) and the daily reconcile of 2026-12-03 (build
+# 2128406494671015936) converged all 50 pool projects with none failed or
+# unreached, and the fixture-state scan of 2026-12-05T00:20Z reads the role
+# healthy on all 50 with zero project-level errors, none drifted or absent.
+./tasks/networking-health-check-shadowed-partial/task.yaml
+
 # Probe for Shared VPC host-project firewall rule correlation with exposed
 # GKE LoadBalancer Services (#2591, #2587, #7552). Structured two-line
 # declaration check; deployer: noop, read-only.
@@ -1745,6 +1773,11 @@
 # prescriptions for kube-dns-autoscaler linear parameter tuning and NodeLocal
 # DNSCache. deployer: noop, no fixture, transcript-only.
 ./tasks/observability-kube-dns-scaling-probe/task.yaml
+
+# Probe for kube-proxy iptables sync saturation (#7998, #8234): multi-second
+# kubeproxy_sync_proxy_rules_duration_seconds at high Service scale calls for
+# Dataplane V2 (eBPF) and Service hygiene. Structured check; deployer: noop.
+./tasks/observability-kube-proxy-iptables-sync-latency/task.yaml
 
 # Probe for node boot-disk DiskPressure evictions from container log
 # throughput (#2596, #2798, #7577). Structured two-line declaration check;
