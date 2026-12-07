@@ -68,6 +68,12 @@ run "service_form_renders_the_target_port" {
         egressCIDRs       = []
         targetPort        = 8000
       }
+      # On by default (#8467).
+      redaction = {
+        enabled = true
+        ip      = { allowCidrs = [] }
+        rules   = []
+      }
     })
     error_message = "litellm: ${jsonencode(yamldecode(nonsensitive(helm_release.kube_agents[0].values[0])).litellm)}"
   }

@@ -1193,20 +1193,23 @@ locals {
           }
         }
       } : {},
-      # Always rendered: the chart turns redaction on by default, so off has
-      # to be said (enabled = false). Unset rule keys are dropped, and so is an
-      # unset ip_action: yamlencode writes them as null, which the chart
-      # refuses, and an absent action is the chart's own default.
-      {
-        redaction = var.litellm_redaction.enabled ? {
+      # Rendered on or off: the chart turns redaction on by default, so off
+      # has to be said (enabled = false). Two conditionals, each against {},
+      # because the two shapes are different object types and one conditional
+      # cannot return both. Unset rule keys are dropped, and so is an unset
+      # ip_action: yamlencode writes them as null, which the chart refuses,
+      # and an absent action is the chart's own default.
+      var.litellm_redaction.enabled ? {
+        redaction = {
           enabled = true
           ip = merge(
             { allowCidrs = var.litellm_redaction.allow_cidrs },
             var.litellm_redaction.ip_action == null ? {} : { action = var.litellm_redaction.ip_action },
           )
           rules = [for r in var.litellm_redaction.rules : { for k, v in r : k => v if v != null }]
-        } : { enabled = false }
-      },
+        }
+      } : {},
+      var.litellm_redaction.enabled ? {} : { redaction = { enabled = false } },
       # Only above zero, for the same reason: an install without a spend
       # ceiling renders the gateway ConfigMap, and its checksum, as before.
       var.litellm_budget.usd > 0 ? {

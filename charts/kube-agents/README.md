@@ -367,7 +367,7 @@ a name, action or source the chart does not accept fails the render.
 `install.sh` sets it
 from the `LITELLM_REDACTION_*` keys in `install.env`, through the Terraform
 example's `litellm_redaction` variable; the kustomize dev base carries no
-redaction, so with it on the gateway diverges from that base. The site's
+redaction, so by default the gateway diverges from that base. The site's
 [inference gateway page](../../docs/site/src/content/docs/concepts/inference-gateway.md)
 owns what is redacted, what is not (responses, chat egress) and why a
 pseudonymised identifier is one the agent cannot act on; the site's
@@ -388,8 +388,8 @@ LLM provider, messages, tool definitions, assistant responses, reasoning content
 token usage, and latency) is redacted through `AuditRedactor` (credentials, Secret
 data blocks, sensitive keys, emails, and IP literals, plus operator rules when
 `litellm.redaction.enabled` is also set) before being appended as one JSONL line to
-the path. IP literals are pseudonymised by default; with `litellm.redaction.ip.action`
-set, they follow `litellm.redaction.ip` instead: `"off"` writes them verbatim,
+the path. IP literals are pseudonymised by default; with `litellm.redaction.enabled`
+on and `litellm.redaction.ip.action` set, they follow `litellm.redaction.ip` instead: `"off"` writes them verbatim,
 `mask` masks them, and addresses in `allowCidrs` pass through. The trace file
 rotates at `5 MiB` across `3` backups (`.1`–`.3`) under an `flock` on `<path>.lock`;
 a record over `1 MiB` keeps its metadata and drops `messages`, `tools` and

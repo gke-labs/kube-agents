@@ -9,8 +9,9 @@ Before a record reaches disk, `AuditRedactor` from the sibling `redactor.py`
 module strips credentials, Secret payloads, sensitive key/value pairs, email
 addresses, and IP literals (plus any operator rules in
 `KUBE_AGENTS_REDACTION_CONFIG` when `litellm.redaction.enabled` is also set).
-IP literals are pseudonymised by default. With `litellm.redaction.ip.action`
-set, they follow the rule file's `ip` block instead: `off` writes them
+IP literals are pseudonymised by default. With `litellm.redaction.enabled` on
+and `litellm.redaction.ip.action` set, they follow the rule file's `ip` block
+instead: `off` writes them
 verbatim, `mask` masks them, and addresses in `allowCidrs` pass through. While
 it is unset, the chart hands this logger a rule file of its own
 (`KUBE_AGENTS_TRACE_REDACTION_CONFIG`) that keeps pseudonymising them.

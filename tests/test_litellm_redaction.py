@@ -1498,9 +1498,11 @@ class TestCompositionWiring(unittest.TestCase):
     def test_redaction_reaches_the_chart_on_or_off_without_null_keys(self) -> None:
         # The chart turns redaction on by default (#8467), so off has to be
         # rendered as enabled = false; a null rule key or ip action fails the
-        # chart's checks, so an unset one is dropped.
-        self.assertIn("redaction = var.litellm_redaction.enabled ? {", self.main_tf)
-        self.assertIn("} : { enabled = false }", self.main_tf)
+        # chart's checks, so an unset one is dropped. What each plans to is
+        # held by tftests/litellm_redaction.tftest.hcl under `terraform test`;
+        # this reads the text only.
+        self.assertIn("var.litellm_redaction.enabled ? {\n        redaction = {", self.main_tf)
+        self.assertIn("var.litellm_redaction.enabled ? {} : { redaction = { enabled = false } },", self.main_tf)
         # The chart value names, which the chart reads with defaults: a
         # misspelt key would drop the setting without an error.
         for line in (

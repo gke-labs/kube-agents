@@ -3060,16 +3060,18 @@ bootstrap_install_env_file() {
       true \
       "every later install.sh run -- and upgrade.sh takes no such flag, regenerating tfvars from the file and from whatever the calling shell still exports, so the file is the only remedy that does not depend on which shell runs the upgrade" \
       true
-    # Gateway redaction: a flag turns it on for this run, and the next
-    # upgrade.sh or --menu apply regenerates from the file.
+    # Gateway redaction: a flag sets it for this run, and the next upgrade.sh
+    # or --menu apply regenerates from the file. On by default (#8467), so an
+    # empty recorded value reads as on, as the generator reads it.
     warn_flag_beats_unrecorded_file_value "$destination" LITELLM_REDACTION_ENABLED --litellm-redaction \
       "${PARAM_LITELLM_REDACTION_ENABLED:-}" \
-      "A later run without it renders gateway redaction from what the file records, so the next upgrade.sh or --menu apply turns off redaction this run turned on." \
+      "A later run without it renders gateway redaction from what the file records, on when it records none, so the next upgrade.sh or --menu apply can undo what this run set." \
       true \
-      "every later install.sh run"
+      "every later install.sh run" \
+      true
     warn_flag_beats_unrecorded_file_value "$destination" LITELLM_REDACTION_IP_ACTION --litellm-redaction-ip-action \
       "${PARAM_LITELLM_REDACTION_IP_ACTION:-}" \
-      "A later run without it takes the IP action the file records, or pseudonym when it records none." \
+      "A later run without it takes the IP action the file records, or leaves IP literals alone when it records none." \
       false \
       "every later install.sh run"
     warn_flag_beats_unrecorded_file_value "$destination" LITELLM_REDACTION_IP_ALLOW_CIDRS --litellm-redaction-ip-allow-cidrs \

@@ -7519,9 +7519,20 @@ class LitellmRedactionPersistsThroughInstallEnvTest(unittest.TestCase):
             )
         self.assertIn("--litellm-redaction=true applies to this run only", out)
         self.assertIn("records no LITELLM_REDACTION_ENABLED", out)
-        self.assertIn("turns off redaction this run turned on", out)
+        self.assertIn("on when it records none, so the next upgrade.sh or --menu apply can undo what this run set", out)
         self.assertIn("Set LITELLM_REDACTION_ENABLED=true in", out)
         self.assertIn("Set LITELLM_REDACTION_IP_ALLOW_CIDRS=10.0.0.0/8\\ fd00::/8 in", out)
+
+    def test_turning_redaction_off_over_an_empty_recorded_value_warns(self):
+        # On by default (#8467): the generator reads an empty
+        # LITELLM_REDACTION_ENABLED= as on, so --litellm-redaction=false over
+        # it holds for one run, and the warning must not read "" as a
+        # matching off.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self._bootstrap_over(tmp, "LITELLM_REDACTION_ENABLED=\n", "PARAM_LITELLM_REDACTION_ENABLED=false")
+        self.assertIn("--litellm-redaction=false applies to this run only", out)
+        self.assertIn("Set LITELLM_REDACTION_ENABLED=false in", out)
+        self.assertIn("or repeat --litellm-redaction=false on", out)
 
     def test_enable_web_console_over_a_file_that_does_not_record_it_warns(self):
         # bootstrap_install_env_file never rewrites an existing install.env, so

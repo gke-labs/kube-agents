@@ -20,6 +20,11 @@
   "maxTokens": 0
   "modelDefaultName": ""
   "modelProvider": "gemini"
+  "redaction":
+    "enabled": true
+    "ip":
+      "allowCidrs": []
+    "rules": []
 "operator":
   "image":
     "tag": "latest"
