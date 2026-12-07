@@ -331,13 +331,20 @@ class RenderNotesTest(unittest.TestCase):
             "(https://github.com/gke-labs/kube-agents/releases/download/0.3.0/kube-agents-0.3.0.openvex.json)",
             notes,
         )
-        self.assertIn("It has 1 statement about", notes)
+        self.assertIn("The document has 1 statement about", notes)
         self.assertIn(
             "- `CVE-2026-11111` in `platform-agent`: not affected (`vulnerable_code_not_in_execute_path`). "
             "The image never starts the affected daemon.",
             notes,
         )
         self.assertNotIn("No OpenVEX statement applies", notes)
+
+    def test_the_documents_own_signature_is_linked_only_when_attached(self):
+        refs = _refs(("platform-agent", REGISTRY, DIGEST_A))
+        bundle = "kube-agents-0.3.0.openvex.json.bundle"
+        link = f"[`{bundle}`](https://github.com/gke-labs/kube-agents/releases/download/0.3.0/{bundle}) is its Cosign signature."
+        self.assertIn(link, self._notes([NOT_AFFECTED], refs, assets=self.ASSETS + [bundle]))
+        self.assertNotIn(bundle, self._notes([NOT_AFFECTED], refs))
 
     def test_affected_statement_names_each_image_once(self):
         refs = _refs(
@@ -347,7 +354,7 @@ class RenderNotesTest(unittest.TestCase):
             ("web-console", OTHER_REGISTRY, DIGEST_B),
         )
         notes = self._notes([AFFECTED, NOT_AFFECTED], refs + _refs(("platform-agent", REGISTRY, DIGEST_A)))
-        self.assertIn("It has 2 statements about", notes)
+        self.assertIn("The document has 2 statements about", notes)
         self.assertIn(
             "- `GHSA-2c3f-4g5h-6j7m` in `k8s-operator`, `web-console`: affected, no upstream fix. "
             "No upstream fix exists. Keep the console behind the cluster's ingress policy.",

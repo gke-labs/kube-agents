@@ -60,21 +60,21 @@ The notes of each release have a section **Known Issues & Security**. The sectio
 
 - A summary of each OpenVEX statement that applies to the images of the release, or a sentence
   that says that no statement applies. The section gives no scanner counts.
-- Links to the OpenVEX document, to the software bill of materials of each image, and to
-  `checksums.txt` and its Cosign signature.
+- Links to the OpenVEX document and its Cosign signature, to the software bill of materials of
+  each image, and to `checksums.txt` and its Cosign signature.
 - A subsection **Known Issues**. The maintainers add a problem there when they find it after the
   release.
 
 A release that has a statement attaches the [OpenVEX](https://openvex.dev/) document
-`kube-agents-<VERSION>.openvex.json`. The document identifies each image by its digest. A release
-that has no statement attaches no OpenVEX document, because an OpenVEX document must have a
+`kube-agents-<VERSION>.openvex.json` and its Cosign signature
+`kube-agents-<VERSION>.openvex.json.bundle`. The document identifies each image by its digest. A
+release that has no statement attaches neither file, because an OpenVEX document must have a
 statement.
 
 To use the document:
 
-1. Download `checksums.txt`, `checksums.txt.bundle` and the OpenVEX document from the release.
-2. Verify the Cosign signature of `checksums.txt`, then verify the document against
-   `checksums.txt`.
+1. Download the document and its `.bundle` file from the release.
+2. Verify the Cosign signature of the document with `cosign verify-blob`.
 3. Give the document to the scanner. The scanner then omits the findings that a `not_affected`
    statement covers.
 

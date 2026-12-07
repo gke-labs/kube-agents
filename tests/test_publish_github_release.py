@@ -569,11 +569,23 @@ class PublishGithubReleaseScriptTest(unittest.TestCase):
                 ]
             }
             proc, gh_log, notes_copy = self._publish_with_statements(
-                temp_dir, repo_dir, git, [MOCK_VEX_STATEMENT], dist_files={asset: json.dumps(document)}
+                temp_dir,
+                repo_dir,
+                git,
+                [MOCK_VEX_STATEMENT],
+                dist_files={asset: json.dumps(document), f"{asset}.bundle": "signature"},
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn(asset, self._release_create_line(gh_log))
+            # Both are attached: the document, and the signature made after checksums.txt was written.
+            create_line = self._release_create_line(gh_log)
+            self.assertIn(f"/{asset} ", create_line)
+            self.assertIn(f"/{asset}.bundle ", create_line)
             notes = notes_copy.read_text()
+            self.assertIn(
+                f"[`{asset}.bundle`](https://github.com/gke-labs/kube-agents/releases/download/"
+                f"{MOCK_TARGET_RELEASE_TAG}/{asset}.bundle) is its Cosign signature.",
+                notes,
+            )
             self.assertIn(
                 f"[`{asset}`](https://github.com/gke-labs/kube-agents/releases/download/{MOCK_TARGET_RELEASE_TAG}/{asset})",
                 notes,

@@ -85,6 +85,8 @@ OCI_PURL_RE = re.compile(r"^pkg:oci/(?P<name>[^@]+)@")
 
 # Release asset names and the URLs the notes link.
 VEX_ASSET_TEMPLATE = "kube-agents-{version}.openvex.json"
+# What Cosign's bundle adds to the name of the file it signs.
+COSIGN_BUNDLE_SUFFIX = ".bundle"
 CHECKSUMS_ASSET = "checksums.txt"
 CHECKSUMS_BUNDLE_ASSET = "checksums.txt.bundle"
 SBOM_ASSET_SUFFIXES = (".spdx.json", ".cdx.json")
@@ -371,9 +373,12 @@ def render_notes(version, repo, document, asset_names):
     else:
         statements = document["statements"]
         count = f"{len(statements)} statement" + ("" if len(statements) == 1 else "s")
+        vex_asset = VEX_ASSET_TEMPLATE.format(version=version)
+        vex_bundle = vex_asset + COSIGN_BUNDLE_SUFFIX
+        signature = f" {_link(repo, version, vex_bundle)} is its Cosign signature." if vex_bundle in assets else ""
         lines += [
-            f"{_link(repo, version, VEX_ASSET_TEMPLATE.format(version=version))} is the OpenVEX document "
-            f"of this release. It has {count} about vulnerabilities that the maintainers assessed in the "
+            f"{_link(repo, version, vex_asset)} is the OpenVEX document of this release.{signature} "
+            f"The document has {count} about vulnerabilities that the maintainers assessed in the "
             "release images:",
             "",
         ]

@@ -111,7 +111,7 @@ class PackageReleaseBundleTest(unittest.TestCase):
             self.assertIn("Explicit TARGET_COMMIT 'not-a-valid-commit-hash' is not a valid commit", proc.stderr)
 
     def test_openvex_document_is_packaged_and_listed_in_the_checksums(self):
-        """The signature on checksums.txt is the document's only signature, so the document has to be listed there."""
+        """checksums.txt lists the document, so the checksum verification covers it beside its own signature."""
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = pathlib.Path(temp_dir)
             bin_dir = link_python3(create_minimal_tools_bin(temp_dir))

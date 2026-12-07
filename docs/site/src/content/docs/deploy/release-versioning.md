@@ -92,6 +92,7 @@ Each GA release attaches the following distribution artifacts to the GitHub Rele
 - `k8s-api-proxy_<VERSION>_<os>_<arch>.tar.gz` for `linux` and `darwin` on `amd64` and `arm64`: the standalone `k8s-api-proxy` binary built from the release commit (statically linked on Linux), with its license and README. Older releases have none.
 - `kube-agents-mcp_<VERSION>_<os>_<arch>.tar.gz` for `darwin` and `linux` on `amd64` and `arm64` (Windows: not yet): the `kube-agents-mcp` MCP bridge built from the release commit, with its license and the repository README. Older releases, and a release whose bridge build failed, have none.
 - `kube-agents-<VERSION>.openvex.json`: an [OpenVEX](https://openvex.dev/) v0.2.0 document with the maintainers' assessments of known vulnerabilities in the release's container images, each image named by its digest. Attached only when at least one assessment applies to the release; the release notes say so when none does.
+- `kube-agents-<VERSION>.openvex.json.bundle`: Keyless Cosign signature bundle of the OpenVEX document, signed via GitHub Actions OIDC. Attached with the document.
 - `checksums.txt`: SHA256 cryptographic checksums covering all distribution tarballs, zips, charts, binary archives, SBOM JSON files, and the OpenVEX document.
 - `checksums.txt.bundle`: Keyless Cosign signature bundle attesting to the provenance and authenticity of `checksums.txt` signed via GitHub Actions OIDC.
 
@@ -158,11 +159,17 @@ jq '.packages[] | {name: .name, version: .versionInfo}' k8s-operator-<VERSION>.s
 
 Each release's notes have a **Known Issues & Security** section that summarises the OpenVEX statements for that release and links the document, or says that no statement applies. A statement records that an image is `not_affected` by a vulnerability, with the justification, or `affected` with no upstream fix, with the action to take. The [security policy](https://github.com/gke-labs/kube-agents/blob/main/SECURITY.md#remediation-targets) has the remediation targets.
 
-The document has no signature file of its own: `checksums.txt` lists its SHA256, so verify `checksums.txt` as above, then the document against it:
+The document has a Cosign signature of its own, `kube-agents-<VERSION>.openvex.json.bundle`. Verify the document with it:
 
 ```bash
-sha256sum -c checksums.txt --ignore-missing
+cosign verify-blob \
+  --bundle kube-agents-<VERSION>.openvex.json.bundle \
+  --certificate-identity-regexp "^https://github\.com/gke-labs/kube-agents/" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  kube-agents-<VERSION>.openvex.json
 ```
+
+`checksums.txt` lists the document's SHA256 as well, so the checksum verification above covers it too.
 
 Pass the verified document to a scanner so it leaves out the findings a `not_affected` statement covers:
 

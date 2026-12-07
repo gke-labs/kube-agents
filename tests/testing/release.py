@@ -394,8 +394,12 @@ exit 0
     return curl_path, log_path, stdin_log_path
 
 
-def create_mock_cosign_binary(bin_dir, log_file=None, fail_sign=False):
-    """Creates a mock cosign CLI supporting sign commands."""
+def create_mock_cosign_binary(bin_dir, log_file=None, fail_sign=False, fail_sign_matching=""):
+    """Creates a mock cosign CLI supporting sign commands.
+
+    `fail_sign_matching` fails only a call whose last argument (the file or
+    image signed) contains it; every other call signs.
+    """
     bin_path = pathlib.Path(bin_dir)
     bin_path.mkdir(parents=True, exist_ok=True)
     cosign_path = bin_path / "cosign"
@@ -403,6 +407,10 @@ def create_mock_cosign_binary(bin_dir, log_file=None, fail_sign=False):
     exit_code = 1 if fail_sign else 0
     content = f"""#!/bin/sh
 echo "mock cosign: $@" >> "{log_path}"
+for last in "$@"; do :; done
+if [ -n "{fail_sign_matching}" ]; then
+  case "$last" in *"{fail_sign_matching}"*) exit 1 ;; esac
+fi
 if [ {exit_code} -eq 0 ]; then
   bundle_flag=0
   for arg in "$@"; do
