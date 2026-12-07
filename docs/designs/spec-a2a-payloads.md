@@ -967,26 +967,30 @@ thread. The gateway mints it behind `A2A_MINT_RUN_CLAIMS` (off by default): a cl
 credential (`requester` and `interactive`, no target, permit, trigger, scheduled run or report run) signed with
 the session-signing seed it alone mounts (`A2A_SESSION_SIGNING_SEED_FILE`, read afresh on every
 mint so a rotated key is used at the next turn). It names the turn's task, the `chat` profile, the
-requester's tier at turn start, and the session pod and the UID the API server gives it at that
+requester's tier when it is minted (at submission, or at the pod's ask below), and the session pod and the UID the API server gives it at that
 moment. It expires at the turn's deadline (`A2A_TASK_DEADLINE_SECONDS`) plus the verifiers' clock
 skew, capped at the credential lifetime ceiling (`A2A_TASK_CREDENTIAL_MAX_LIFETIME`, which the
 operator renders on the gateway beside the seed). It goes only on a person's own turn: no role
 (never a child or a wake), no `via`, not below a scheduled run, from a door a person speaks through
 (Discord, Slack, Google Chat, Teams, inject; never the console or the A2A doors) with a verified
-requester, on an install whose session pods have the cluster view, and only to a session pod that
-is running when the turn is submitted (a reused pod, or a warm pod the turn claimed; the gateway reads
-the pod and mints nothing for one that isn't in the Running phase or is being deleted). A
+requester, on an install whose session pods have the cluster view, and it is minted against a
+running session pod. At submission that is a reused pod, or a warm pod the turn claimed; the gateway
+reads the pod and mints nothing for one that isn't in the Running phase or is being deleted. A
 conversation's first turn on a pod spawned for it has no UID to bind when its submission goes on
 the bus, so it carries `{"sessionTurnCredentialDue": {}}` instead (#7878), and so does any turn
 when pod reuse is off. Once the pod runs, its worker asks for the turn's credential on
 `credential.session.turn.<pod>` and reads the answer on `credential.session.turnreply.<pod>.<id>`.
 The gateway mints it with the same code, against the pod that asked, once per turn: only for a
-turn its conversation runs on that pod, that carried the marker, has no credential yet and has not
-ended. It records the credential on the turn before it answers, so the turn's end revokes it. Both
+turn its conversation runs on that pod, that carried the marker and has no credential yet, and that
+is still the conversation's active turn (not detached by a stop, terminal or canceled). Its expiry
+counts from the turn's start, not the ask. It records the credential on the turn before it
+answers, so the turn's end revokes it; a record that can't be written answers no token. Both
 subjects are outside `a2a.*`, beyond every `a2a.>` grant. The callout grants each session pod its
 own ask and answer subjects alone, and only the gateway reads asks and writes answers. The worker
-waits at most ten seconds, asking again every two, and a refusal, no answer or an error runs the
-turn without a credential, as before. An older gateway sends no marker, so a newer worker never
+waits at most ten seconds, asking again every two. A refusal that leaves the turn due (the pod not
+yet Running in the API, a record that couldn't be read or written) says so, and the worker asks
+again within the window. Any other refusal, no answer or an error runs the turn without a
+credential, as before. An older gateway sends no marker, so a newer worker never
 asks; an older worker ignores it. A seed that can't be read, a pod UID that can't be fetched, or any
 other failure mints nothing and is logged; the turn runs without the part. The token is never
 logged or posted; the mint is logged by its `jti`. A turn that qualifies has its entry marked
@@ -1000,8 +1004,8 @@ mode never switches on for a session task. That variable is withheld from every 
 
 Every task removes any file already there before it starts, and the worker removes the task's file
 when the task ends, however it ends. A warm or restarted worker removes a file left there before
-it waits. A task without the part runs with no file, and its harness isn't told the variable, so
-it runs exactly as before. Today's broker client sends a credential with no target only on the
+it waits. A task with neither the part nor a fetched credential runs with no file, and its harness
+isn't told the variable, so it runs exactly as before. Today's broker client sends a credential with no target only on the
 audit-report routes, or on the version-control read verbs when it claims `repo_read`. So it sends
 none of these yet; the route that reads one will make it.
 
@@ -1013,7 +1017,8 @@ none of these yet; the route that reads one will make it.
   one without a credential.
 - The worker never reads the claims and never logs the token; the broker verifies whatever is sent.
 
-When a turn whose submission carried the part ends, however it ends, the gateway publishes
+When a turn that has a session turn credential ends, whether its submission carried it or it was
+fetched, and however it ends, the gateway publishes
 `{"jti", "exp"}` for its credential on `credential.session.turnend` (core NATS, outside `a2a.*`;
 the gateway is its one writer, `lib.SessionTurnEnd`). The credential broker's revocation process
 (`a2a session-revocations`, run in the broker container when it verifies session credentials) is
