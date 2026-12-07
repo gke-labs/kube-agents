@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import sys
+import multiprocessing
 import time
 import unittest
 from pathlib import Path
@@ -712,6 +713,59 @@ class TestWrappedToken(unittest.TestCase):
     def test_a_head_ending_in_a_letter_or_digit_keeps_the_next_line(self):
         text = f"xoxb-SYNTHETIC-WHOLE-VALUE0\n{self.HEAD}\n{self.REST}\n"
         self.assertEqual(f"{self.MARK}\n{self.MARK}\n", AuditRedactor.redact_text(text))
+
+
+
+def finishes_within(seconds, call, *args):
+    """Whether `call(*args)` returns within `seconds`, run in a child process killed at the deadline.
+
+    A child rather than a thread: one slow regex call holds the GIL, so a
+    thread's deadline can't fire until the call returns. A quadratic
+    regression then fails the test by name instead of running until the job's
+    own timeout. Where `fork` isn't available the call runs inline, unbounded.
+    """
+    try:
+        context = multiprocessing.get_context("fork")
+    except ValueError:
+        call(*args)
+        return True
+    child = context.Process(target=call, args=args, daemon=True)
+    child.start()
+    child.join(seconds)
+    if child.is_alive():
+        child.kill()
+        child.join()
+        return False
+    return child.exitcode == 0
+
+
+class TestLinearJwt(unittest.TestCase):
+    """#8322: JWTs are masked in time linear in the text, as `JWT_PATTERN.sub` masks them."""
+
+    MARK = "[REDACTED_SECRET]"
+    LAYOUTS = (
+        "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+        "eyJ-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+        "xeyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+        "eyJAAAA.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+        "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+        "\\neyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+        "eyJhbGciOiJIUzI1.eyJzdWIi.SflKxwRJSMeKKF2Q",
+        "eyJ-" * 50 + ".eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+    )
+    # Near the broker's 4 MiB output cap, which a tool result reaches here too.
+    RUNS = ("eyJ-" * (1024 * 1024), "eyJAAAAAAAAAA." * (300 * 1024), "eyJAAAAAAAAAAAA.eyJ-" * (200 * 1024))
+
+    def test_masks_what_the_plain_pattern_masks(self):
+        for text in self.LAYOUTS:
+            with self.subTest(text=text[:40]):
+                self.assertEqual(AuditRedactor.JWT_PATTERN.sub(self.MARK, text), AuditRedactor._mask_jwts(text))
+
+    def test_many_starts_are_read_in_linear_time(self):
+        for text in self.RUNS:
+            with self.subTest(text=text[:16]):
+                # Well under a second on a laptop; the plain pattern ran for minutes.
+                self.assertTrue(finishes_within(4.0, AuditRedactor._mask_jwts, text), "not linear")
 
 
 class TestMaskPrivateKeys(unittest.TestCase):

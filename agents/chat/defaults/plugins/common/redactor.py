@@ -334,6 +334,9 @@ class AuditRedactor:
         r"|(?<![\w-])sk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9_\-]*"
     )
     WRAPPED_TOKEN_REST_PATTERN = re.compile(r"\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.\-]*)")
+    # A JWT's first segment as JWT_PATTERN reads it, up to its first `.` or
+    # other character outside the segment's alphabet (`_mask_jwts`).
+    JWT_FIRST_SEGMENT_PATTERN = re.compile(r"eyJ[A-Za-z0-9_\-]*")
     # The key name may carry a prefix — `SESSION_KV_API_KEY` and
     # `ANTHROPIC_API_KEY` are the two this repository writes most often, and a
     # bare `\b` before `api_key` matches neither, because `_` is a word
@@ -998,6 +1001,34 @@ class AuditRedactor:
         return "".join(pieces)
 
     @classmethod
+    def _mask_jwts(cls, text: str) -> str:
+        """`text` with each JWT_PATTERN match masked, as `JWT_PATTERN.sub` masks it, in time linear in the text (#8322).
+
+        `sub` tries every `eyJ` in turn, and each try reads the rest of its
+        run before it fails, so a long run of `eyJ-eyJ-...` with no `.` took
+        quadratic time. Here a start that fails skips the rest of its first
+        segment: every later `eyJ` in that segment reaches the same `.` with a
+        shorter first segment and the same segments after it, so it fails
+        too. The matches are the ones `sub` makes.
+        """
+        pieces: List[str] = []
+        kept_from = 0
+        at = text.find("eyJ")
+        while at != -1:
+            match = cls.JWT_PATTERN.match(text, at)
+            if match is None:
+                at = text.find("eyJ", cls.JWT_FIRST_SEGMENT_PATTERN.match(text, at).end())
+                continue
+            pieces.append(text[kept_from : match.start()])
+            pieces.append(REDACTED_SECRET_MARKER)
+            kept_from = match.end()
+            at = text.find("eyJ", kept_from)
+        if not pieces:
+            return text
+        pieces.append(text[kept_from:])
+        return "".join(pieces)
+
+    @classmethod
     def _redact_credentials(cls, text: str) -> str:
         text = cls._redact_nested_json_strings(text)
         text = cls.mask_private_keys(text)
@@ -1013,7 +1044,7 @@ class AuditRedactor:
         text = cls.GITHUB_TOKEN_PATTERN.sub("[REDACTED_SECRET]", text)
         text = cls.GITHUB_PAT_PATTERN.sub("[REDACTED_SECRET]", text)
         text = cls.SLACK_TOKEN_PATTERN.sub("[REDACTED_SECRET]", text)
-        text = cls.JWT_PATTERN.sub("[REDACTED_SECRET]", text)
+        text = cls._mask_jwts(text)
         text = cls.PREFIXED_SK_TOKEN_PATTERN.sub(REDACTED_SECRET_MARKER, text)
         text = cls.OPENAI_TOKEN_PATTERN.sub("[REDACTED_SECRET]", text)
         text = cls.AWS_ACCESS_KEY_ID_PATTERN.sub(REDACTED_SECRET_MARKER, text)
