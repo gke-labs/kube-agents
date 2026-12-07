@@ -271,7 +271,11 @@ fallback, the NATS, NATS exporter and nats-box pins, the A2A `next`-stack image 
 worker repository; the example manifests; the kustomize integrations, which it requires to name a variable the file owns
 rather than a literal; and the `cert_manager_version` default in
 `terraform/examples/full-install/variables.tf`, with its commented copy in the tfvars example,
-against the cert-manager pins. Copies it does not reach, where a stale pin passes every check: the
+against the cert-manager pins. It also reads each tracked Dockerfile
+(`scripts/check_dockerfile_sources.py`): each base image must be the repository and the pin of a
+`build-time` entry of `images.json`, and each `curl` or `wget` call that writes a file must have a
+`sha256sum -c` line for that file in the same `RUN`. To approve a new base image, add a
+`build-time` entry to `images.json`. Copies it does not reach, where a stale pin passes every check: the
 example fluent-bit tags in `INSTALL.md`, the commented example in
 `k8s-operator/config/manager/manager.yaml`, and the cert-manager example in the header comment of
 `scripts/mirror_images.sh` are prose. So: bump the pin in

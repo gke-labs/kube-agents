@@ -118,8 +118,9 @@ dev-rebuild-agent: ## Fast local iteration: rebuild and redeploy an agent image 
 mirror-images: ## Mirror the images in images.json into MIRROR_PREFIX (e.g. make mirror-images MIRROR_PREFIX=registry.example.com/kube-agents).
 	@./scripts/mirror_images.sh $(ARGS)
 
-images-check: ## Verify images.json still matches every pin it mirrors, that the Go builder pin matches k8s-operator/go.mod, that the chart renders nothing off a public registry when mirrored, and that cert_manager_version matches the cert-manager pins (CI runs this).
+images-check: ## Verify images.json still matches every pin it mirrors, that the Go builder pin matches k8s-operator/go.mod, that the chart renders nothing off a public registry when mirrored, that cert_manager_version matches the cert-manager pins, and that each tracked Dockerfile takes its base images from images.json and checks each curl or wget file download with sha256sum (CI runs this).
 	@./hack/check-image-inventory.sh
+	@python3 scripts/check_dockerfile_sources.py
 
 # Prefer an installed `prettier` over `npx prettier`, falling back to npx where
 # there is none (CI installs a pinned version first). npx re-resolves the
