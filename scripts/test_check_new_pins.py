@@ -198,6 +198,35 @@ class NewPinsTest(RangeCase):
             [("debian", f"trixie-slim{digest}"), ("busybox", digest), ("nginx", "1.29")],
         )
 
+    def test_a_registry_port_is_not_the_tag_of_a_dockerfile_image(self):
+        digest = "@sha256:" + "ab" * 32
+        self.repo.write("z/Dockerfile", f"FROM localhost:5000/repo/image:1.2.3\nFROM registry.example:443/other:2.0{digest} AS build\n")
+        self.assertEqual(
+            [(name, version) for _, name, version, _ in self.pins(self.repo.commit("port"))],
+            [("localhost:5000/repo/image", "1.2.3"), ("registry.example:443/other", f"2.0{digest}")],
+        )
+
+    def test_a_dockerfile_comment_names_no_stage(self):
+        self.repo.write("z/Dockerfile", "FROM ${BASE}:${V} AS build\n# Same base image as debian\nFROM debian:trixie-slim\nFROM build\n")
+        self.assertEqual([(name, version) for _, name, version, _ in self.pins(self.repo.commit("comment"))], [("debian", "trixie-slim")])
+
+    def test_a_comment_after_a_go_mod_block_bracket_does_not_hide_the_block(self):
+        self.repo.write(
+            "a/go.mod",
+            "module example.com/a\n\ngo 1.27.0\n\ntool ( // generators\n\tgithub.com/x/kit/cmd/gen\n) // end of the tools\n\n"
+            "require ( // direct\n\tgithub.com/old/dep v1.0.0\n\tgithub.com/new/dep v1.3.0\n) // end\n\n"
+            "require github.com/after/close v1.0.0\n\nrequire (\n\tgithub.com/x/kit v1.4.0 // indirect\n"
+            "\tgithub.com/other/indirect v0.2.0 // indirect\n)\n",
+        )
+        self.assertEqual(
+            self.pins(self.repo.commit("comments")),
+            [
+                ("gomod", "github.com/new/dep", "v1.3.0", ""),
+                ("gomod", "github.com/after/close", "v1.0.0", ""),
+                ("gomod", "github.com/x/kit", "v1.4.0", "indirect, tool"),
+            ],
+        )
+
     def test_a_tool_added_to_an_existing_module_is_listed_though_go_marks_it_indirect(self):
         self.repo.write(
             "a/go.mod",
@@ -343,6 +372,11 @@ class GoDirectiveTest(RangeCase):
         head = self.repo.commit("tool")
         self.assertEqual(check_new_pins.go_directive_mismatches(self.repo.root, self.base, head), [])
 
+    def test_a_comment_after_the_toolchain_line_does_not_hide_it(self):
+        self.repo.write("hack/licenses/go.mod", TOOL_GOMOD.replace("go 1.27.0\n", "go 1.27.0 // floor\n").replace("go1.27.3", "go1.27.4 // note"))
+        head = self.repo.commit("tool")
+        self.assertEqual(check_new_pins.go_directive_mismatches(self.repo.root, self.base, head), [])
+
 
 def pin(ecosystem: str, name: str, version: str) -> check_new_pins.Pin:
     return check_new_pins.Pin(ecosystem, "manifest", name, version)
@@ -472,6 +506,29 @@ class StatusTest(unittest.TestCase):
         found = pin("gomod", "github.com/golang/groupcache", "v0.0.0-20210331224755-41bb18bfe9da")
         self.assertEqual(status(found, answer)[0], "behind")
 
+    def test_the_hash_of_a_pseudo_version_is_not_a_pre_release_mark(self):
+        answer = {"Version": "v0.0.0-20261001000000-0123456789ef", "Time": days_ago(60)}
+        self.assertEqual(status(pin("gomod", "m", "v0.0.0-20260928230214-8a89bd6388cc"), answer)[0], "behind")
+        tagged = {"Version": "v1.1.0", "Time": days_ago(60)}
+        self.assertEqual(status(pin("gomod", "m", "v1.0.3-0.20250322232337-35a7c28c31ee"), tagged)[0], "behind")
+        self.assertEqual(status(pin("gomod", "m", "v1.0.3-rc.1.0.20250322232337-0123456789ef"), tagged)[0], "ahead")
+        # A release whose build metadata or commit reads like a mark is still the release a pin is held to.
+        latest = check_new_pins.Latest(
+            "2.0.0", NOW - datetime.timedelta(days=1), others=(("1.5.0+build.1a2", NOW - datetime.timedelta(days=30)),)
+        )
+        self.assertEqual(check_new_pins.status_of(pin("npm", "x", "1.0.0"), latest, NOW, COOLDOWN)[0], "behind")
+
+    def test_a_pseudo_version_before_a_release_orders_below_it_and_above_the_release_under_it(self):
+        key = check_new_pins.version_key
+        before = "v1.0.3-0.20250322232337-35a7c28c31ee"
+        self.assertLess(key("v1.0.2"), key(before))
+        self.assertLess(key(before), key("v1.0.3"))
+        self.assertLess(key(before), key("v1.0.3-0.20250401000000-0123456789ef"))
+        self.assertEqual(status(pin("gomod", "m", before), {"Version": "v1.0.3", "Time": days_ago(60)})[0], "behind")
+        self.assertEqual(status(pin("gomod", "m", before), {"Version": "v1.0.2", "Time": days_ago(60)})[0], "ahead")
+        young = GoProxy({"v1.0.2": 90, "v1.0.3": 2})
+        self.assertEqual(status_from(pin("gomod", "m", before), young)[0], "cooldown")
+
     def test_a_pin_newer_than_the_registrys_latest_or_a_pre_release_is_ahead(self):
         answer = {"Version": "v1.4.0", "Time": days_ago(30)}
         self.assertEqual(status(pin("gomod", "m", "v1.5.0"), answer)[0], "ahead")
@@ -583,7 +640,7 @@ class StatusTest(unittest.TestCase):
 
 class MainTest(RangeCase):
     def run_main(self, *argv: str, fetch=None) -> tuple[int, str]:
-        code, out, self.err = self.run_all(*argv, fetch=fetch)
+        code, out, _ = self.run_all(*argv, fetch=fetch)
         return code, out
 
     def run_all(self, *argv: str, fetch=None) -> tuple[int, str, str]:

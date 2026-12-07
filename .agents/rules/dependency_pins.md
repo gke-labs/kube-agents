@@ -68,8 +68,9 @@ release candidate do not count. Four exceptions:
 - **The `go` and `toolchain` lines of a new `go.mod`** match the other modules of the tree, not the
   latest Go release. `make images-check` compares only the `go` line, and only with the Go builder
   of a Dockerfile that has a `check_go_directive` call for that module in
-  `hack/check-image-inventory.sh`. `tests/test_go_toolchain_floor.py` holds every module to one `go`
-  line and one `toolchain` line.
+  `hack/check-image-inventory.sh`. `tests/test_go_toolchain_floor.py` holds every module to the same
+  selected Go (its `toolchain` line, or its `go` line where it has none), at or above the floor that
+  test names, with no `toolchain` line older than its `go` line.
 
 A new manifest has no base, so its whole graph is new. Upgrade it once before the first commit:
 

@@ -117,7 +117,7 @@ ACTION_FILE_GLOBS = (".github/workflows/*.yml", ".github/workflows/*.yaml", "*ac
 ACTION_SEARCH_PATHS = (".github",)
 
 GOMOD_REQUIRE_RE = re.compile(r"^([^\s()]+)\s+(v[^\s/]+)\s*(//\s*indirect)?")
-GOMOD_DIRECTIVE_RE = re.compile(r"^(go|toolchain)\s+(\S+)\s*$", re.MULTILINE)
+GOMOD_DIRECTIVE_RE = re.compile(r"^(go|toolchain)\s+(\S+?)\s*(?://.*)?$", re.MULTILINE)
 GOMOD_BLOCK_OPEN_RE = re.compile(r"^(\w+)\s*\($")
 GOMOD_REQUIRE_KEYWORD = "require"
 GOMOD_TOOL_KEYWORD = "tool"
@@ -147,9 +147,10 @@ ACTION_COMMENT_VERSION_RE = re.compile(r"^v?\d[\w.+-]*$")
 ACTION_COMMIT_REF_RE = re.compile(r"^[0-9a-f]{40}$")
 # A release tag that is a version: `v4.2.1` or `4.2`, not `codeql-bundle-v2.20.0`.
 ACTION_VERSION_TAG_RE = re.compile(r"^v?\d+(?:\.\d+)*$")
-DOCKER_FROM_RE = re.compile(r"^FROM\s+(?:--\S+\s+)*([^\s$]+?)(?::([^\s@$]+))?(@sha256:[0-9a-f]+)?(?:\s+AS\s+\S+)?\s*$", re.IGNORECASE)
+DOCKER_FROM_RE = re.compile(r"^FROM\s+(?:--\S+\s+)*([^\s$]+?)(?::([^\s@$/:]+))?(@sha256:[0-9a-f]+)?(?:\s+AS\s+\S+)?\s*$", re.IGNORECASE)
 DOCKER_SCRATCH = "scratch"
-DOCKER_STAGE_RE = re.compile(r"(?i)\sAS\s+(\S+)\s*$")
+# A stage is named by a FROM line only: a comment that ends "as debian" names none.
+DOCKER_STAGE_RE = re.compile(r"(?i)^FROM\s.*\sAS\s+(\S+)\s*$")
 IMAGE_REPORTED_ORIGINS = ("third-party", "build-time")
 IMAGE_VERSION_KEYS = ("tag", "version", "digest")
 
@@ -160,6 +161,9 @@ PRERELEASE_RE = re.compile(r"(?i)(?:[-.](?:alpha|beta|rc|dev|pre|preview|canary|
 GO_PSEUDO_VERSION_RE = re.compile(r"[-.](\d{14})-[0-9a-f]{12}$")
 VERSION_NUMBER_RE = re.compile(r"\d+")
 VERSION_BUILD_SEPARATOR = "+"
+# What is left of `vX.Y.Z-0.<commit time>-<hash>` without its commit ends like
+# this: the commit is before `vX.Y.Z` and after the release under it.
+GO_PSEUDO_BEFORE_RELEASE_SUFFIX = "-0"
 
 GO_PROXY_URL = "https://proxy.golang.org/{module}/@latest"
 # The tagged versions of a module, one per line of plain text, and the release
@@ -275,10 +279,13 @@ def gomod_statements(text: str) -> Iterator[tuple[str, str]]:
     block = ""
     for raw in text.splitlines():
         line = raw.strip()
-        opened = GOMOD_BLOCK_OPEN_RE.match(line)
+        # A comment after `(` or `)` does not change what the line opens or closes; a
+        # requirement keeps its comment, which is where `// indirect` is.
+        bare = GOMOD_COMMENT_RE.sub("", line)
+        opened = GOMOD_BLOCK_OPEN_RE.match(bare)
         if opened:
             block = opened.group(1)
-        elif line == GOMOD_BLOCK_CLOSE:
+        elif bare == GOMOD_BLOCK_CLOSE:
             block = ""
         elif line.startswith(GOMOD_COMMENT_PREFIX):
             continue
@@ -408,7 +415,7 @@ def parse_dockerfile(path: str, text: str) -> dict[str, Pin]:
     stages: set[str] = set()
     for line in text.splitlines():
         found = DOCKER_FROM_RE.match(line.strip())
-        stage = DOCKER_STAGE_RE.search(line)
+        stage = DOCKER_STAGE_RE.match(line.strip())
         if found:
             image, tag, digest = found.groups()
             if image != DOCKER_SCRATCH and image not in stages:
@@ -700,13 +707,28 @@ def lookup(pin: Pin, fetch: Fetch, now: datetime.datetime, cooldown_days: int = 
 # --- comparing ---------------------------------------------------------------
 
 
-def version_key(version: str) -> tuple[int, ...]:
-    """The numbers of a version, without build metadata or a commit hash, for ordering."""
+def version_parts(version: str) -> tuple[str, str]:
+    """(the version without build metadata or the commit of a Go pseudo-version, the commit time or "")."""
     core = version.split(VERSION_BUILD_SEPARATOR, 1)[0]
     pseudo = GO_PSEUDO_VERSION_RE.search(core)
-    if pseudo:
-        core = core[: pseudo.start()] + "." + pseudo.group(1)
-    return tuple(int(number) for number in VERSION_NUMBER_RE.findall(core))
+    return (core[: pseudo.start()], pseudo.group(1)) if pseudo else (core, "")
+
+
+def is_prerelease(version: str) -> bool:
+    """A pre-release mark in the version itself: the hash of a pseudo-version is not one."""
+    return bool(PRERELEASE_RE.search(version_parts(version)[0]))
+
+
+def version_key(version: str) -> tuple[int, ...]:
+    """The numbers of a version, without build metadata or a commit hash, for ordering."""
+    core, commit_time = version_parts(version)
+    numbers = [int(number) for number in VERSION_NUMBER_RE.findall(core)]
+    if commit_time:
+        if core.endswith(GO_PSEUDO_BEFORE_RELEASE_SUFFIX) and numbers[-2:-1] > [0]:
+            # `vX.Y.Z-0.<time>` sorts as `vX.Y.(Z-1)` and then the time: above that release, below `vX.Y.Z`.
+            numbers[-2:] = [numbers[-2] - 1]
+        numbers.append(int(commit_time))
+    return tuple(numbers)
 
 
 def newest_outside_cooldown(pin: Pin, latest: Latest, now: datetime.datetime, cooldown_days: int) -> tuple[str, datetime.datetime] | None:
@@ -715,7 +737,7 @@ def newest_outside_cooldown(pin: Pin, latest: Latest, now: datetime.datetime, co
         (version, released)
         for version, released in latest.others
         if outside_cooldown(released, now, cooldown_days)
-        and not PRERELEASE_RE.search(version)
+        and not is_prerelease(version)
         and version_key(version) > version_key(pin.version)
     ]
     return max(held, key=lambda item: version_key(item[0])) if held else None
@@ -731,7 +753,7 @@ def status_of(pin: Pin, latest: Latest, now: datetime.datetime, cooldown_days: i
         return STATUS_NOT_CHECKED, latest.error
     if same_version(pin.version, latest.version):
         return STATUS_CURRENT, ""
-    if PRERELEASE_RE.search(pin.version) or version_key(pin.version) > version_key(latest.version):
+    if is_prerelease(pin.version) or version_key(pin.version) > version_key(latest.version):
         return STATUS_AHEAD, f"latest stable is {latest.version}"
     if latest.released is None:
         return STATUS_BEHIND, f"latest stable is {latest.version}; {REASON_NO_RELEASE_DATE}"
