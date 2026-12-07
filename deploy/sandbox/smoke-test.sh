@@ -487,11 +487,13 @@ check "pip is not in the image" "No module named pip" \
   "$("${SSH[@]}" 'python3 -m pip --version' 2>&1)"
 check "nor on PATH" "no pip" \
   "$("${SSH[@]}" 'command -v pip pip3 || echo no pip' 2>&1)"
-# dnsutils' three lookup tools, each by its version flag, which needs no
-# resolver: present and able to load their bind9 libraries.
-check "dig runs" "DiG " "$("${SSH[@]}" 'dig -v' 2>&1)"
-check "nslookup runs" "nslookup " "$("${SSH[@]}" 'nslookup -version' 2>&1)"
-check "host runs" "host " "$("${SSH[@]}" 'host -V' 2>&1)"
+# No dnsutils: the image build refuses dig, nslookup and host, and this holds
+# the login shell to the same. What resolves a name here is the resolver every
+# other program uses, asked through getent; localhost needs no network.
+check "dig, nslookup and host are not in the image" "no dns tools" \
+  "$("${SSH[@]}" 'for p in dig nslookup host; do command -v "$p" && exit 0; done; echo no dns tools' 2>&1)"
+check "getent ahosts resolves a name" "resolved" \
+  "$("${SSH[@]}" 'getent ahosts localhost >/dev/null && echo resolved' 2>&1)"
 # tar run as root keeps the owner an archive records unless told
 # --no-same-owner, and the helm and leeway archives both record uid 1001, which
 # is hermes here. -L tests what a link resolves to, so a tool put on PATH by a

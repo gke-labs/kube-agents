@@ -1,7 +1,7 @@
 // Package persona is the harness-neutral persona format of an AgentProfile
 // (#3656): what an agent is told, which skills it has and which tools and MCP
 // servers it may reach, written once and rendered for each harness by an
-// adapter (claudecode, and Antigravity to follow). A persona is a directory:
+// adapter (coreagent; Antigravity to follow). A persona is a directory:
 //
 //	persona.yaml     the manifest (Manifest)
 //	instructions.md  the agent's instructions, AGENTS.md-compatible

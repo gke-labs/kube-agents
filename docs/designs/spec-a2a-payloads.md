@@ -264,7 +264,8 @@ verifier's permit runs the task without them (#5624, Track 7). So does a block w
 verifier allows it on everything else, without `runClaimsChecked` (#7733), rather than refuse
 every claimed run on an install that skipped or rolled back past the release that forwards them.
 A block naming some claims that differ from the grant's is still refused, and so is a block naming none against a grant binding a scheduled run, since that claim restricts rather than grants. The gateway is the one writer, and
-only once `A2A_MINT_RUN_CLAIMS=true` arms it (off in code, and nothing renders it yet): on a
+only once `A2A_MINT_RUN_CLAIMS=true` arms it (off by default; the operator renders it only for
+`spec.harness.tuning.runClaims: true`, and only while the gateway and broker images pass its version guard): on a
 profile task a verified human's turn starts, through a chat backend or the eval-only inject door,
 it writes `requester` (the turn's backend and the sender's membership pseudonym: the id normalized
 per backend, lowercased on Google Chat and Teams, then install-salted, the key tier membership and
@@ -828,7 +829,9 @@ The same object may carry `"changeRequested": true`: the requester asked for a c
 request) rather than an answer. Only the gateway may set it (it alone can publish a submission),
 and only for a turn that arrived as a structured confirm action, never from free text or a
 delegation's arguments. A child task or a wake carries its parent's value from the gateway's own
-record and cannot raise it. No steer reaches a running task that holds it, from any door: a typed
+record and cannot raise it, except a wake's children, which start without it
+([spec-profiles-dispatch.md](spec-profiles-dispatch.md) has the depth rule). No steer reaches a
+running task that holds it, from any door: a typed
 message there is refused with a notice to stop the task and confirm again, since the gateway can't
 tell which client on a door sent it and a change-permitted task's instructions must not change
 mid-run (a confirm is already refused while a task runs). When it is true the gateway attaches the part even with no parameters.
@@ -989,8 +992,9 @@ mode never switches on for a session task. That variable is withheld from every 
 Every task removes any file already there before it starts, and the worker removes the task's file
 when the task ends, however it ends. A warm or restarted worker removes a file left there before
 it waits. A task without the part runs with no file, and its harness isn't told the variable, so
-it runs exactly as before. Today's broker client doesn't send a credential with no target outside
-the audit-report routes, so it sends none of these yet; the route that reads one will make it.
+it runs exactly as before. Today's broker client sends a credential with no target only on the
+audit-report routes, or on the version-control read verbs when it claims `repo_read`. So it sends
+none of these yet; the route that reads one will make it.
 
 - The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
   ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that
@@ -1167,7 +1171,12 @@ option's label and first sentence (when every option has one) and the question a
 by the rule `slack_moments.answer_choices` applied on the Hermes Slack platform; an answer that instead
 declares its one next step on a last line of its own, `[next: <label>]`, carries that
 step as its only choice, `next` and not `primary`, and leaves the line out of `headline`, `detail`
-and `fold`, by `slack_moments.next_step`'s rule; the line is plumbing, so the text fallback
+and `fold`, by `slack_moments.next_step`'s rule; a step that rule refuses for its length or a
+bracket (`slack_moments.refused_step`, a scrubbed `[redacted]` in it, say), or that the gateway
+would read as a command, is no choice; one refused for its length or a bracket closes the
+layout's rest (the `detail`, or the `fold` past its cap) in words as `Next step: <label>`, unless
+it holds a link or a mention or the answer offers options, and a command word is never said, so
+the text invites no command its button was refused to prevent; the line is plumbing, so the text fallback
 leaves it out too (`slack_moments.visible_text`, `chatanswer.VisibleText`), and a renderer
 without buttons shows the answer alone),
 the prompt's `mark.ask` on each `progress` heartbeat (the gateway draws the same kind on the ask
