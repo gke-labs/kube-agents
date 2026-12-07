@@ -1216,7 +1216,7 @@ if [ "${VERIFY_RC}" -eq 2 ] && [ -t 0 ]; then
   # would kill the run at the prompt, and an unanswered prompt has to land on
   # "unconfirmed" rather than fall through into asserting the opposite.
   REPO_CONFIRMED=""
-  read -r -p "Is it listed? [y/N] " REPO_CONFIRMED || REPO_CONFIRMED=""
+  read -r -p "Are both listed? [y/N] " REPO_CONFIRMED || REPO_CONFIRMED=""
   # "No" is a pause, not a dead end -- the operator is at the keyboard and the
   # fix is a browser tab away, so waiting beats ending the run and making them
   # go and find the verifier's re-run invocation. Ctrl-C here is safe: nothing
@@ -1228,7 +1228,7 @@ if [ "${VERIFY_RC}" -eq 2 ] && [ -t 0 ]; then
       # answered the question it was asking -- the operator confirmed nothing.
       echo "Add it now, then answer again (Ctrl-C to finish later)."
       REPO_CONFIRMED=""
-      read -r -p "Is ${GITOPS_REPO} listed? [y/N] " REPO_CONFIRMED || REPO_CONFIRMED=""
+      read -r -p "Are ${GITOPS_REPO} and ${PROJECT_REPO} listed? [y/N] " REPO_CONFIRMED || REPO_CONFIRMED=""
       case "${REPO_CONFIRMED}" in
         [yY] | [yY][eE][sS]) REPO_CONFIRMED="yes" ;;
         *) REPO_CONFIRMED="" ;;

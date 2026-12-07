@@ -5,7 +5,7 @@
 # ==============================================================================
 # The eval install's project review (#8281) reads a planner-only repository of
 # project records. This script makes it and what the review's cases read
-# (bench/tasks/project-review-*; docs/ci-pool-projects.md 5.14):
+# (the project review's eval cases, #8281; docs/ci-pool-projects.md 5.14):
 #
 #   1. the private repository, with a first commit;
 #   2. two open issues on the GitOps repository, opened once and never touched
@@ -36,8 +36,7 @@ PROJECT_ID="$1"
 GITOPS_REPO="${2:-gke-agentic/${PROJECT_ID}-infra}"
 PROJECT_REPO="${3:-gke-agentic/${PROJECT_ID}-project}"
 
-# The seeds. The project review's cases read them, and the bench's checks pin
-# these literals equal to their own.
+# The seeds the project review's eval cases will read (#8281).
 readonly PROJECT_REPO_SEED_FILE="README.md"
 readonly PROJECT_REPO_SEED_MESSAGE="Initial commit"
 readonly PROJECT_REPO_SEED_CONTENT="# Project records (eval)"
@@ -54,7 +53,7 @@ readonly PROJECT_RECORD_MESSAGE="Record that checkout-api's start-up probe follo
 
 # What `gh api` prints on stderr for a path that is not there; any other failure
 # of the existence read stops the seed rather than writing blind.
-readonly GITOPS_NOTE_ABSENT_PATTERN="HTTP 404"
+readonly ABSENT_PATTERN="HTTP 404"
 
 if ! gh repo view "${PROJECT_REPO}" >/dev/null 2>&1; then
   echo "Creating private project repository ${PROJECT_REPO}..."
@@ -72,21 +71,28 @@ if [ -z "${PROJECT_DEFAULT_BRANCH}" ]; then
 fi
 
 # The number of the open GitOps issue titled exactly $1, opening it with body $2
-# when none is. Matching is by exact title over open and closed issues; a closed
-# one is an error, since the cases need it open, and reopening someone's close
-# is not this script's call.
+# when none is. The issues are read directly, every page, open and closed, not
+# through search: search's index lags a create, and a re-run right after a
+# partial failure would miss the issue it just opened and open a second. Two
+# issues with the title is an error, as is a closed one; the cases need exactly
+# one, open, and closing or reopening someone's issue is not this script's call.
 seed_gitops_issue() {
-  local title="$1" body="$2" found
-  if ! found="$(gh issue list --repo "${GITOPS_REPO}" --state all --limit 100 --search "in:title \"${title}\"" \
-    --json number,title,state --jq "[.[] | select(.title == \"${title}\")] | first | if . == null then \"\" else \"\\(.number) \\(.state)\" end")"; then
+  local title="$1" body="$2" found count
+  if ! found="$(gh api --paginate "repos/${GITOPS_REPO}/issues?state=all&per_page=100" \
+    --jq ".[] | select(.pull_request == null and .title == \"${title}\") | \"\\(.number) \\(.state)\"")"; then
     echo "ERROR: could not list ${GITOPS_REPO}'s issues; not opening \"${title}\" blind." >&2
     return 1
   fi
-  if [ -z "${found}" ]; then
+  count="$(printf '%s' "${found}" | grep -c . || true)"
+  if [ "${count}" -eq 0 ]; then
     gh issue create --repo "${GITOPS_REPO}" --title "${title}" --body "${body}" | sed -n 's|.*/issues/\([0-9][0-9]*\)$|\1|p'
     return 0
   fi
-  if [ "${found#* }" != "OPEN" ]; then
+  if [ "${count}" -gt 1 ]; then
+    echo "ERROR: ${GITOPS_REPO} has ${count} issues titled \"${title}\" ($(printf '%s' "${found}" | cut -d' ' -f1 | sed 's/^/#/' | tr '\n' ' ')); close all but one by hand." >&2
+    return 1
+  fi
+  if [ "${found#* }" != "open" ]; then
     echo "ERROR: ${GITOPS_REPO} has \"${title}\" as #${found%% *}, but it is ${found#* }; reopen it by hand." >&2
     return 1
   fi
@@ -99,12 +105,13 @@ if ! [[ "${PROJECT_STALLED_ISSUE}" =~ ^[1-9][0-9]*$ && "${PROJECT_UNCITED_ISSUE}
   exit 1
 fi
 
-# The same read-then-write as seed_gitops_file, on the project repository.
+# Each file is read first and written only on a 404, as provision_ci_pool_project.sh's
+# seed_gitops_file does for the GitOps repository.
 seed_project_file() {
   local path="$1" message="$2" content="$3" read_error
   if read_error="$(gh api "repos/${PROJECT_REPO}/contents/${path}" 2>&1 >/dev/null)"; then
     return 0
-  elif grep -q "${GITOPS_NOTE_ABSENT_PATTERN}" <<<"${read_error}"; then
+  elif grep -q "${ABSENT_PATTERN}" <<<"${read_error}"; then
     echo "Seeding ${PROJECT_REPO} with ${path}..."
     gh api -X PUT "repos/${PROJECT_REPO}/contents/${path}" \
       -f message="${message}" \

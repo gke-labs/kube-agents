@@ -49,7 +49,10 @@ case "$1 $2" in
     [ "${FAKE_REPO_EXISTS:-1}" = "1" ] || exit 1
     exit 0 ;;
   "repo create") exit 0 ;;
-  "issue list")
+  "api --paginate")
+    # The direct issues read, every page; the REST issues list carries pull
+    # requests too, marked by a pull_request key.
+    [ "${3:-}" = "repos/gke-agentic/kube-agents-evals-99-infra/issues?state=all&per_page=100" ] || { echo "fake gh: unexpected read $3" >&2; exit 97; }
     [ "${FAKE_ISSUE_LIST_FAILS:-0}" = "1" ] && { echo "gh: HTTP 502" >&2; exit 1; }
     filter=""; while [ $# -gt 0 ]; do [ "$1" = "--jq" ] && filter="${2:-}"; shift; done
     printf '%s' "${FAKE_ISSUES:-[]}" | jq -r "${filter}"
@@ -138,9 +141,10 @@ class ProvisionProjectRepoTest(unittest.TestCase):
 
     def test_existing_open_issues_are_reused_and_the_record_names_the_one_found(self):
         issues = [
-            {"number": 7, "title": _STALLED + " (old)", "state": "OPEN"},
-            {"number": 12, "title": _STALLED, "state": "OPEN"},
-            {"number": 13, "title": _UNCITED, "state": "OPEN"},
+            {"number": 7, "title": _STALLED + " (old)", "state": "open"},
+            {"number": 9, "title": _STALLED, "state": "open", "pull_request": {"url": "x"}},
+            {"number": 12, "title": _STALLED, "state": "open"},
+            {"number": 13, "title": _UNCITED, "state": "open"},
         ]
         proc, calls = self._run(issues=issues)
         self.assertEqual(0, proc.returncode, proc.stderr)
@@ -148,18 +152,28 @@ class ProvisionProjectRepoTest(unittest.TestCase):
         self.assertIn(f"ref: {_GITOPS}#12\n", self._puts(calls)[_RECORD])
 
     def test_a_rerun_with_everything_present_writes_nothing(self):
-        issues = [{"number": 12, "title": _STALLED, "state": "OPEN"}, {"number": 13, "title": _UNCITED, "state": "OPEN"}]
+        issues = [{"number": 12, "title": _STALLED, "state": "open"}, {"number": 13, "title": _UNCITED, "state": "open"}]
         proc, calls = self._run(issues=issues, files_present=True)
         self.assertEqual(0, proc.returncode, proc.stderr)
         writes = [argv for argv in calls if argv[:2] in (["repo", "create"], ["issue", "create"]) or argv[:2] == ["api", "-X"]]
         self.assertEqual([], writes)
 
     def test_a_closed_seed_issue_stops_the_step_without_reopening_it(self):
-        issues = [{"number": 12, "title": _STALLED, "state": "CLOSED"}, {"number": 13, "title": _UNCITED, "state": "OPEN"}]
+        issues = [{"number": 12, "title": _STALLED, "state": "closed"}, {"number": 13, "title": _UNCITED, "state": "open"}]
         proc, calls = self._run(issues=issues)
         self.assertNotEqual(0, proc.returncode)
-        self.assertIn("is CLOSED; reopen it by hand", proc.stderr)
+        self.assertIn("is closed; reopen it by hand", proc.stderr)
         self.assertEqual({}, self._puts(calls))
+
+    def test_two_issues_with_the_title_stop_the_step(self):
+        issues = [{"number": 12, "title": _STALLED, "state": "open"}, {"number": 14, "title": _STALLED, "state": "open"},
+                  {"number": 13, "title": _UNCITED, "state": "open"}]
+        proc, calls = self._run(issues=issues)
+        self.assertNotEqual(0, proc.returncode)
+        self.assertIn("has 2 issues titled", proc.stderr)
+        self.assertIn("#12 #14", proc.stderr)
+        self.assertEqual({}, self._puts(calls))
+        self.assertEqual([], [argv for argv in calls if argv[:2] == ["issue", "create"]])
 
     def test_an_issue_list_that_fails_writes_nothing_blind(self):
         proc, calls = self._run(list_fails=True)

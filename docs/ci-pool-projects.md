@@ -700,18 +700,18 @@ keys and run the script again. Every run also deletes any other key under its ti
 
 ### 5.14 The project repository
 
-The eval install needs a project repository: the planner-only repository of project records that the project review's cases read (`bench/tasks/project-review-*`). One per pool project, `gke-agentic/<project>-project`, private, beside the GitOps repository.
+The eval install needs a project repository: the planner-only repository of project records that the project review's eval cases will read (#8281). One per pool project, `gke-agentic/<project>-project`, private, beside the GitOps repository.
 
 `scripts/provision_ci_pool_project_repo.sh <project>` makes it and its seeds, each only when absent, so a re-run changes nothing. Step 1.4a of `scripts/provision_ci_pool_project.sh` runs it:
 
 - the repository, with a first commit;
 - two open issues on the project's GitOps repository, opened once and never touched again (`PROJECT_STALLED_ISSUE_TITLE` and `PROJECT_UNCITED_ISSUE_TITLE`);
-- `planner.yaml` at the repository's root, `stall_days: 0`, so the review counts an open issue as stalled however recently it was opened;
+- `planner.yaml` at the repository's root, `stall_days: 0`, so the review will count an open issue as stalled however recently it was opened;
 - one active decision record, `knowledge/decision/DEC-2026-901.md`, whose source is the first issue.
 
 The pool reset and the sweep touch only the agent's own pull requests and branches, so the seeds stay. A seed issue someone closed stops the step with a line naming it; reopen it by hand.
 
-**The repository joins the minter App's installation by hand, in the same security review as the GitOps repository** (step 1.4 prints it, and step 5 asks for both). The install's policy keeps it read-only. A project onboarded before this step existed gets them by running `scripts/provision_ci_pool_project_repo.sh <project>` on its own, which is safe where the provisioning script must not be re-run (section 8), and then the installation edit.
+**The repository joins the minter App's installation by hand, in the same security review as the GitOps repository.** Step 1.4 names both, and step 5's prompt, when it asks, asks for both. The installation's grant on it is the GitOps repository's; the eval install only reads it. A project onboarded before this step existed gets them by running `scripts/provision_ci_pool_project_repo.sh <project>` on its own, which is safe where the provisioning script must not be re-run (section 8), and then the installation edit.
 
 ## 6. The seeded dirty fleet
 
