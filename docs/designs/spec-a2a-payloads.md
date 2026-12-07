@@ -988,8 +988,9 @@ answers, so the turn's end revokes it; a record that can't be written answers no
 subjects are outside `a2a.*`, beyond every `a2a.>` grant. The callout grants each session pod its
 own ask and answer subjects alone, and only the gateway reads asks and writes answers. The worker
 waits at most ten seconds, asking again every two. A refusal that leaves the turn due says so (`retry`), and the
-worker asks again within the window: the pod not yet Running in the API, a read of the pod, the
-task index or the conversation that failed in a way that passes, or a record write that failed.
+worker asks again within the window: any failed read of the task index or the conversation, a
+record write that failed, and any failed read of the pod but one saying it will never run (gone,
+forbidden, being deleted, finished or not a session pod), including a pod not yet Running.
 Any other refusal, no answer or an error runs the turn without a credential, as before. An older gateway sends no marker, so a newer worker never
 asks; an older worker ignores it. At submission, a seed that can't be read, a pod UID that can't be fetched,
 or any other failure mints nothing and is logged; the turn runs without the part. The token is never
