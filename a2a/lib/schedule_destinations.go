@@ -38,10 +38,6 @@ const (
 	// slackMinChannelIDLen is the shortest id SlackIsHomeChannelID takes:
 	// the prefix letter and at least two characters after it.
 	slackMinChannelIDLen = 3
-	// slackPublicChannelPrefix and slackPrivateChannelPrefix start a public
-	// and a private channel's id; a direct message's starts with "D".
-	slackPublicChannelPrefix  = 'C'
-	slackPrivateChannelPrefix = 'G'
 	// gchatSpacesPrefix starts a Google Chat space's resource name.
 	gchatSpacesPrefix = "spaces/"
 	// gchatNameSep separates the parts of a Google Chat resource name.
@@ -82,7 +78,7 @@ func ReadScheduleDestinations(path string) (ScheduleDestinations, error) {
 // channel id: a prefix letter and upper-case letters or digits after it. A
 // DM ("D...") is not a home channel.
 func SlackIsHomeChannelID(id string) bool {
-	if len(id) < slackMinChannelIDLen || (id[0] != slackPublicChannelPrefix && id[0] != slackPrivateChannelPrefix) {
+	if len(id) < slackMinChannelIDLen || (id[0] != 'C' && id[0] != 'G') {
 		return false
 	}
 	for _, r := range id[1:] {
