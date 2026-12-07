@@ -130,12 +130,23 @@ class StartupProbeTest(unittest.TestCase):
 
     def test_liveness_and_readiness_still_exist(self):
         # The startupProbe suspends them; it does not replace them. A wedged
-        # API that has once served /health must still be restarted.
-        for name in ("livenessProbe", "readinessProbe"):
-            with self.subTest(probe=name):
-                get = self.container[name]["httpGet"]
-                self.assertEqual(get["path"], "/health")
-                self.assertEqual(get["port"], 8888)
+        # API that has stopped accepting connections must still be restarted,
+        # and one whose /health fails must still leave rotation.
+        self.assertEqual(self.container["livenessProbe"]["tcpSocket"]["port"], 8888)
+        get = self.container["readinessProbe"]["httpGet"]
+        self.assertEqual(get["path"], "/health")
+        self.assertEqual(get["port"], 8888)
+
+    def test_liveness_does_not_depend_on_the_database(self):
+        # /health fails while hindsight-postgresql is unavailable, so a liveness
+        # probe on it turned every database move into an API restart: 25 in 45
+        # hours on an Autopilot install, where the autoscaler moves the one
+        # postgres pod during scale-down (#8439). Liveness checks the process
+        # alone; readiness keeps /health, so an outage leaves rotation instead.
+        live = self.container["livenessProbe"]
+        self.assertNotIn("httpGet", live, "liveness reads an HTTP path, which on this image depends on the database")
+        self.assertNotIn("exec", live)
+        self.assertIn("tcpSocket", live)
 
     def test_liveness_and_readiness_carry_no_initial_delay(self):
         # Dead configuration with a startupProbe present, and misleading: it
@@ -197,3 +208,39 @@ class RolloutBudgetTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+_CHART_TEMPLATE = _ROOT / "charts" / "kube-agents" / "templates" / "hindsight.yaml"
+
+
+def _probe_block(text, name):
+    """The probe's YAML block as written, from its key to the next sibling key."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == f"{name}:":
+            indent = len(line) - len(line.lstrip())
+            block = [line.strip()]
+            for nxt in lines[i + 1:]:
+                stripped = nxt.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if len(nxt) - len(nxt.lstrip()) <= indent:
+                    break
+                block.append(stripped)
+            return block
+    raise AssertionError(f"no {name} in the file")
+
+
+class ChartMatchesKustomizeTest(unittest.TestCase):
+    """The API's probes in the chart and in the operator's kustomize copy.
+
+    Both are hand-maintained, and an install takes one or the other: a probe
+    fixed in one and not the other leaves half the installs restarting.
+    """
+
+    def test_the_two_copies_carry_the_same_probes(self):
+        chart = _CHART_TEMPLATE.read_text()
+        kustomize = _API_YAML.read_text()
+        for name in ("startupProbe", "livenessProbe", "readinessProbe"):
+            with self.subTest(probe=name):
+                self.assertEqual(_probe_block(chart, name), _probe_block(kustomize, name))
