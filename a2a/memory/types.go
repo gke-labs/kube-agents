@@ -998,8 +998,9 @@ func ParseRecord(text, relPath string) (Record, error) {
 	}
 	// A `role: project` line in the frontmatter wins over a repeated role
 	// key, which YAML reads as its last value: erring toward project, as
-	// decision_memory.py's parse_record does.
-	if DeclaresProjectRole(text) {
+	// decision_memory.py's parse_record does. Only the frontmatter this
+	// parser read counts, never a line past its closing fence.
+	if reProjectRoleLine.MatchString(fmRaw) {
 		meta.Role = RoleProject
 	}
 	normalizeDeclaresIntoMeta(&meta)

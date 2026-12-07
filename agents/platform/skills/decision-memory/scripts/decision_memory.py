@@ -756,8 +756,9 @@ def parse_record(text: str, path: str) -> Record:
     if not isinstance(meta, dict):
         raise ValueError(f"{path}: frontmatter is not a mapping")
     # A `role: project` line wins over a repeated role key, which YAML reads
-    # as its last value; Go's ParseRecord does the same.
-    if _declares_project_role(text):
+    # as its last value; Go's ParseRecord does the same. Only the frontmatter
+    # this parser read counts, never a line past its closing fence.
+    if _PROJECT_ROLE_LINE.search(m.group(1)):
         meta["role"] = ROLE_PROJECT
     _normalize_declares_into_meta(meta)
     return Record(path=path, meta=meta, body=m.group(2))
@@ -1035,7 +1036,7 @@ def parse_external_doc_record(text: str, rel_path: str) -> Record:
     # Frontmatter no parser could read keeps a project role it names, as the
     # Go fallback keeps it, and a `role: project` line wins over a repeated
     # role key.
-    if _declares_project_role(text):
+    if (_PROJECT_ROLE_LINE.search(m.group(1)) if read_frontmatter else _declares_project_role(text)):
         meta["role"] = ROLE_PROJECT
 
     stem = Path(rel_path).stem
@@ -3768,6 +3769,11 @@ def cmd_bootstrap(a) -> Dict[str, Any]:
             if cited_ids and a.write:
                 matched_existing = False
                 for rec in load_records(repo):
+                    # Never rewrite a file this can't render whole (an
+                    # unreadable file's stub would replace its content), or
+                    # a project record, which bootstrap doesn't own.
+                    if rec.meta.get("_parse_error") or rec.role == ROLE_PROJECT:
+                        continue
                     if rec.id in cited_ids:
                         ev = dict(rec.meta.get("evidence") or {})
                         rej_list = [str(x) for x in (ev.get("rejected_proposals") or [])]

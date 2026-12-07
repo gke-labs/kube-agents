@@ -1271,3 +1271,16 @@ func TestAnUnreadableProjectFilesIDIsHeldAgainstDocsAndRecall(t *testing.T) {
 		t.Error("recall's records don't hold the unreadable project file, so its shared copy would come back")
 	}
 }
+
+// A `role: project` line past the closing fence the parser used (here a
+// `----` line) is body, not a role: a shared record stays shared.
+func TestARoleLinePastAnOddClosingFenceIsBody(t *testing.T) {
+	text := "---\nid: LES-2026-241\ntype: lesson\nstatus: proposed\ntitle: Checkout\ndate: \"2026-12-01\"\nscope:\n  paths: [\"apps/**\"]\n----\nAn example:\nrole: project\n"
+	rec, err := ParseRecord(text, "knowledge/lessons/LES-2026-241.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.IsProject() {
+		t.Error("a role line in the body made a shared record project memory")
+	}
+}

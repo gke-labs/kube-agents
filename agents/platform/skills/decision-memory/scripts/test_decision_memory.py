@@ -547,8 +547,36 @@ class NoPathTurnsAProjectRecordSharedTests(unittest.TestCase):
         self.assertEqual(dm.parse_record(text, "knowledge/lessons/x.md").role, dm.ROLE_PROJECT)
         self.assertEqual(dm.parse_external_doc_record(text, "docs/adr/x.md").role, dm.ROLE_PROJECT)
 
+    def test_a_role_line_past_an_odd_closing_fence_is_body(self):
+        text = PROJECT_LESSON.replace("role: project\n", "").format(sources="").replace(
+            "\n---\n\n## Summary", "\n----\n\n## Summary\nrole: project\n", 1)
+        self.assertNotEqual(dm.parse_record(text, "knowledge/lessons/x.md").role, dm.ROLE_PROJECT)
+        self.assertNotEqual(dm.parse_external_doc_record(text, "docs/adr/x.md").role, dm.ROLE_PROJECT)
+
     def test_an_opening_fence_with_trailing_space_opens_frontmatter(self):
         self.assertTrue(dm._declares_project_role("--- \nrole: project\ntitle: [x\n---\n"))
+
+    def test_bootstrap_never_rewrites_an_unreadable_or_project_file(self):
+        self.r.write("knowledge/lessons/LES-2026-030-checkout.md", self.UNREADABLE)
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md",
+                     PROJECT_LESSON.format(sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        before = {p: (self.r.path / p).read_text() for p in
+                  ("knowledge/lessons/LES-2026-030-checkout.md", "knowledge/lessons/LES-2026-020-checkout.md")}
+        prs = [{"number": 271, "title": "lower checkout memory", "state": "closed",
+                "url": "https://github.com/acme/gitops/pull/271", "body": "Lower it.",
+                "_comments": [{"user": "reviewer", "can_write": True,
+                               "body": "Rejected: violates LES-2026-030, LES-2026-020 and LES-2026-001."}]}]
+        prs_file = self.r.path.parent / "prs-271.json"
+        issues_file = self.r.path.parent / "issues-271.json"
+        prs_file.write_text(json.dumps(prs))
+        issues_file.write_text("[]")
+        rc, out = self.r.run("bootstrap", "--prs-json", str(prs_file), "--issues-json", str(issues_file), "--write")
+        self.assertEqual(rc, 0, out)
+        for p, text in before.items():
+            self.assertEqual((self.r.path / p).read_text(), text, p)
+        # Control: the shared record cited beside them is still updated.
+        rec = dm.parse_record((self.r.path / "knowledge/lessons/LES-2026-001-checkout-oom.md").read_text(), "x")
+        self.assertIn("https://github.com/acme/gitops/pull/271 (#271)", rec.evidence.get("rejected_proposals") or [])
 
     def test_a_role_ending_in_a_python_space_is_project_in_both_checks(self):
         rec = dm.parse_record(PROJECT_LESSON.replace("role: project", 'role: "project\\x1f"').format(sources=""),
