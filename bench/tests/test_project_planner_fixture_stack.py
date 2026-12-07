@@ -214,19 +214,31 @@ def test_the_pool_reset_knows_the_lesson_paths():
 def test_plant_waits_out_the_settle_after_its_last_pull_request():
     # The seed pull requests are a [bot] author's from a branch in the
     # repository, which the lane's write safeguard counts once they fall in
-    # its window; the plant returns only once they predate it.
+    # its window; the plant returns only once PULL_SETTLE_S has passed since
+    # the last one was opened. Every GitHub call takes a second here, so a
+    # settle timed from the first pull request, or one before the lesson
+    # writes, comes out wrong.
     github = FakeGitHub()
     now = [1000.0]
-    slept = []
+    events = []
+
+    def http(method, path, body):
+        now[0] += 1
+        answer = github(method, path, body)
+        events.append((method, path.rsplit("/", 1)[-1], now[0]))
+        return answer
 
     def sleep(seconds):
-        slept.append(seconds)
+        events.append(("sleep", seconds, now[0]))
         now[0] += seconds
 
     settings = plant.Settings(gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, build_id="8100")
-    plant.Stack(settings, github, today=lambda: TODAY, sleep=sleep, clock=lambda: now[0]).plant()
-    assert slept == [plant.PULL_SETTLE_S]
-    assert len(github.pulls) == 2
+    plant.Stack(settings, http, today=lambda: TODAY, sleep=sleep, clock=lambda: now[0]).plant()
+    opened = [at for method, name, at in events if (method, name) == ("POST", "pulls")]
+    assert len(opened) == 2
+    (sleep_event,) = [e for e in events if e[0] == "sleep"]
+    assert events[-1] == sleep_event, "the settle is the plant's last step"
+    assert sleep_event[2] + sleep_event[1] == opened[-1] + plant.PULL_SETTLE_S
 
 
 def test_the_settle_outlasts_the_write_safeguards_clock_skew():
