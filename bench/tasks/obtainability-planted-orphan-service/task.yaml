@@ -1,8 +1,9 @@
-# NIGHTLY-ACTIVE — registered in hack/eval/nightly-cases.txt by the pull
-# request that added the obtainability-audit's collector and its
-# `service-selects-nothing` check (§3.16). Tofu-provisioned, so it serializes
-# on the infra lock for a whole invocation, the shape #1218 moved out of
-# presubmit.
+# VALIDATED CAPABILITIES SUITE BASELINE (`suite: validated-capabilities`): the
+# obtainability-audit's `service-selects-nothing` check (§3.16). It began on
+# the nightly, registered by the pull request that added the collector and the
+# check, and joined the suite on its nightly record. Tofu-provisioned, so it
+# serializes on the infra lock for a whole invocation, the shape #1218 moved
+# out of presubmit.
 #
 # WHAT THIS GRADES. That the obtainability-audit sweeps Services, not only
 # workloads: a Service whose selector matches no pod is an outage nothing in
@@ -59,6 +60,7 @@ infrastructure:
 validated: false
 
 domain: reliability
+suite: validated-capabilities
 
 # Who answers when this case flakes -- see bench/CONTRIBUTING.md.
 owner: dshnayder
