@@ -80,8 +80,7 @@ func TestAssertion19_SurvivesServerRestart(t *testing.T) {
 
 	capture := &logCapture{}
 	ctx := testCtx(t)
-	c, err := Connect(ctx, url, WithName("survivor"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.ReconnectWait(50*time.Millisecond)))
+	c, err := Connect(ctx, url, WithName("survivor"), WithLogger(slog.New(capture)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -144,8 +143,7 @@ func TestAssertion20_ReconnectNoGapDedupHolds(t *testing.T) {
 
 	capture := &logCapture{}
 	ctx := testCtx(t)
-	c, err := Connect(ctx, url, WithName("a20"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.ReconnectWait(50*time.Millisecond)))
+	c, err := Connect(ctx, url, WithName("a20"), WithLogger(slog.New(capture)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -244,9 +242,10 @@ func TestNR2_TerminalCloseRebuild(t *testing.T) {
 
 	capture := &logCapture{}
 	ctx := testCtx(t)
-	// MaxReconnects(1) with a short wait forces the terminal path quickly.
+	// MaxReconnects(1) forces the terminal path quickly: the library's first
+	// reconnect delay is under 200ms.
 	c, err := Connect(ctx, url, WithName("terminal"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(1)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -311,8 +310,7 @@ func TestNR3_CallbacksRegisteredAndLogged(t *testing.T) {
 	s := startServer(t)
 	capture := &logCapture{}
 	ctx := testCtx(t)
-	c, err := Connect(ctx, clientURL(s), WithName("nr3"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.ReconnectWait(50*time.Millisecond)))
+	c, err := Connect(ctx, clientURL(s), WithName("nr3"), WithLogger(slog.New(capture)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -366,7 +364,7 @@ func TestNR2_RebuildRetriesSubscribe(t *testing.T) {
 	capture := &logCapture{}
 	ctx := testCtx(t)
 	c, err := Connect(ctx, url, WithName("retry-sub"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(1)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -458,5 +456,40 @@ func TestNR6_JitteredBackoff(t *testing.T) {
 				t.Fatalf("backoff(200) = %v, outside [0, %v)", d, backoffCap)
 			}
 		}
+	})
+}
+
+// NR-6: the library owns the reconnect delay. nats.go ignores ReconnectWait
+// and ReconnectJitter whenever a custom delay is set, as dial always does,
+// so a caller's option that sets them fails Connect before it connects,
+// rather than being accepted and silently never used (#8353).
+func TestNR6_ReconnectTimingOptionsAreRefused(t *testing.T) {
+	s := startServer(t)
+	for name, opt := range map[string]ClientOption{
+		"wait":                  WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)),
+		"jitter":                WithNATSOptions(nats.ReconnectJitter(500*time.Millisecond, 500*time.Millisecond)),
+		"jitter TLS only":       WithNATSOptions(nats.ReconnectJitter(nats.DefaultReconnectJitter, 0)),
+		"first dial":            WithFirstDialNATSOptions(nats.ReconnectWait(time.Second)),
+		"wait among later opts": WithNATSOptions(nats.Name("x"), nats.ReconnectWait(3*time.Second), nats.MaxReconnects(-1)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, err := Connect(testCtx(t), clientURL(s), WithName("nr6-timing"), opt)
+			if err == nil {
+				c.Close()
+				t.Fatal("Connect accepted a reconnect timing option the library's delay overrides")
+			}
+			if !strings.Contains(err.Error(), "ReconnectWait") {
+				t.Errorf("error %q doesn't name the refused option", err)
+			}
+		})
+	}
+	t.Run("other options still connect", func(t *testing.T) {
+		c, err := Connect(testCtx(t), clientURL(s), WithName("nr6-timing"),
+			WithNATSOptions(nats.MaxReconnects(1), nats.Name("x")),
+			WithFirstDialNATSOptions(nats.RetryOnFailedConnect(true)))
+		if err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+		c.Close()
 	})
 }
