@@ -174,6 +174,9 @@ var discoveryPaths = sets.New(
 
 var readVerbs = sets.New(verbGet, verbList, verbWatch)
 
+// readMethods are the HTTP methods a get, list or watch request may use.
+var readMethods = sets.New(http.MethodGet, http.MethodHead)
+
 // dryRunVerbs are the verbs the API server honours dryRun=All on.
 var dryRunVerbs = sets.New(verbCreate, verbUpdate, verbPatch)
 
@@ -326,6 +329,7 @@ type Policy struct {
 
 // Evaluate returns nil when r may be forwarded, or the refusal. info must come from
 // NewRequestInfoFactory over the path SplitClusterPath returned. Evaluate does not modify r.
+// A get, list or watch on a resource is admitted only with GET or HEAD.
 func (p Policy) Evaluate(r *http.Request, info *request.RequestInfo) *PolicyError {
 	if r == nil || info == nil {
 		return invalidRoute("the request could not be classified")
@@ -341,6 +345,13 @@ func (p Policy) Evaluate(r *http.Request, info *request.RequestInfo) *PolicyErro
 
 	if !info.IsResourceRequest {
 		return evaluateNonResource(r, info)
+	}
+
+	// A read verb is admitted only with a read method, in every mode.
+	if readVerbs.Has(info.Verb) && !readMethods.Has(r.Method) {
+		return forbidden(ReasonVerbBlocked, fmt.Sprintf(
+			"%sHTTP method %q with verb %q on resource %q: a get, list or watch request must use GET or HEAD.%s",
+			policyPrefix, r.Method, info.Verb, info.Resource, boundaryNotice))
 	}
 
 	if groups, ok := reviewResources[info.APIGroup]; ok && groups.Has(info.Resource) {

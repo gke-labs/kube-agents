@@ -198,7 +198,8 @@ writes each event as one `slog` record, and the reverse proxy's own errors go to
 
 The policy has three modes. `read-only` permits `get`, `list` and `watch` and the discovery
 paths. `read-only-dry-run`, the default and the mode kube-agents runs, also permits `create`,
-`update` and `patch` carrying `dryRun=All`. `read-write` permits writes. Every mode refuses
+`update` and `patch` carrying `dryRun=All`. `read-write` permits writes. A `get`, `list` or
+`watch` request must use `GET` or `HEAD` in every mode. Every mode refuses
 stream upgrades (`exec`, `attach`, `portforward`, `proxy`; `read-write` can opt in),
 credential minting, assigning pods to nodes, and the token and access review APIs. With Secret
 redaction on, Secret subresources and Secret `update` and `patch` are refused in every mode,
@@ -384,6 +385,25 @@ others. The two per-caller flags stay the limits of a caller it does not answer 
 `MaxInFlight` or `MaxLongRunning` it returns as zero takes the flag's value, and a negative one is
 no limit for that caller whatever the flag says. Its key and group fields are used as returned.
 
+`Options.Streams` is `Config.Streams`: a `k8sapiproxy.Streams` the embedder creates with
+`NewStreams` and keeps. The handler registers every long-running request it forwards in it, by
+caller: a `watch`, any pod log read, and the `exec`, `attach`, `port-forward` and `proxy`
+subresources. A caller is authenticated once, when its request arrives, so a stream opened before
+the caller lost access otherwise runs until it ends by itself. `Streams.Close(match)` ends every
+tracked stream whose caller `match` reports true. A watch or log follow stops at the upstream, and
+an upgraded connection is closed. The audit event records the stream as `canceled`, with
+`k8sapiproxy.ErrStreamClosed` as its error. A `Close` also reaches a request that was already
+authenticated but not yet tracked when it ran: that request is refused with a 401 before it reaches
+the upstream, audited as `unauthenticated` with the same error. So a caller the embedder revokes and
+then closes keeps no stream, however its request raced the revocation. `match` runs under the
+`Streams` lock and must not call back into it. Requests that aren't long-running are never tracked.
+Nil tracks nothing, which is what the stock binary does.
+
+`Options.Collectors` are the embedder's own Prometheus collectors, registered on the metrics
+endpoint beside the server's (`Metrics.Register`). A collector the registry refuses stops `Run`:
+one reusing a metric name the server exports, or an unchecked one whose `Describe` sends nothing,
+since a clash it hid would fail every scrape, the server's own metrics included.
+
 `Options.AudienceCallers` maps a TokenReview audience to the caller usernames admitted for it, and
 adds those entries to the audiences the flags and the environment configure. A caller admitted this
 way is held to its pod like any other TokenReview caller, so the proxy's ServiceAccount needs `get`
@@ -437,12 +457,10 @@ Two container images hold the proxy, and they are not the same binary:
 
 - `ghcr.io/gke-labs/kube-agents/k8s-api-proxy` runs `cmd/k8s-api-proxy`, the binary this README
   describes, with no kube-agents code in it. Use it to run the proxy for another platform; the
-  [examples](examples/) do. Each publish run that completes on `main` pushes it under that commit's
-  SHA and `latest`, signed with Cosign; not every commit gets a run. A kube-agents release that
-  ships it tags it `X.Y.Z` and attaches its SBOM, `k8s-api-proxy-<X.Y.Z>.spdx.json`: look for that
-  asset on the release. A release without it has no image of this name, which covers releases cut
-  before the image joined the release and later patches on those lines. Until a release ships it,
-  pin a commit SHA tag.
+  [examples](examples/) do. A kube-agents release that ships it tags it `X.Y.Z`, signed with
+  Cosign, and attaches its SBOM, `k8s-api-proxy-<X.Y.Z>.spdx.json`: look for that asset on the
+  release; `latest` is the newest release. A release without it has no image of this name, which
+  covers releases cut before the image joined the release and later patches on those lines.
 - `ghcr.io/gke-labs/kube-agents/kube-proxy` is the image a kube-agents install runs. It runs
   [`kube-proxy/cmd/kube-proxy`](../kube-proxy/README.md), the same server with the kube-agents task
   credential gate linked in, and is not meant for use outside an install.
@@ -737,6 +755,6 @@ go get github.com/gke-labs/kube-agents/k8s-api-proxy@latest  # or @vX.Y.Z
 
 The module is v0: `Config`, `Policy` and its modes, `CallerAuthenticator`, `CallerIdentity`,
 `AuthorizeAttributes`, `AuthorizeError`, `CallerLimits`, `UpstreamTransport`, `AuditSink`, `CacheStore`,
-`AuditEvent`, `ValidateCallerHeaderNames`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError`, `tokenreview.CallerSet`, `tokenreview.CallerList` and `pkg/mtlsauth` may change in any release. The version moves with every
+`AuditEvent`, `ValidateCallerHeaderNames`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError`, `tokenreview.CallerSet`, `tokenreview.CallerList`, `k8sapiproxy.Streams`, `Metrics.Register` and `pkg/mtlsauth` may change in any release. The version moves with every
 kube-agents release, whether or not this module changed; a release at `1.0.0` or later tags no
 module until the module's own versioning is decided.

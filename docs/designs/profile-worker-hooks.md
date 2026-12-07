@@ -54,7 +54,7 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
 
 - The persona. The manifest is decoded strictly, so an unknown key fails. A skill's frontmatter
   holds four inert keys; a skill that carries `hooks` or `allowed-tools` is refused. The
-  `harness` hints map exists, and the Claude Code adapter ignores each key with a warning. An MCP
+  `harness` hints map exists, and the core-agent adapter does not read it. An MCP
   server is a broker relay by name; the format has no direct-URL kind. A profile reaches two
   tools of one relay server, `developer_knowledge`.
 - MCP processes. In a profile worker, the harness starts one stdio child for each relay server
@@ -63,14 +63,15 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   `A2A_DELEGATE_TOOL=off` on each profile worker.
 - The worker's configuration. Each task gets a new configuration directory. The worker writes
   `settings.json` there as an empty object, read-only, and starts the harness with
-  `--setting-sources user` and `--strict-mcp-config`. No code of the worker writes a `hooks` key
-  into it. (The hermes-bridge adds a `hooks.outbound` entry to the Hermes configuration of the
+  `--model`, `--persona-dir` and `--persona-required`. The core-agent harness reads no
+  configuration directory, and no code of the worker writes a `hooks` key into `settings.json`.
+  (The hermes-bridge adds a `hooks.outbound` entry to the Hermes configuration of the
   platform agent; that path does not reach a profile worker.)
 - The worker's process. The harness and each child of it run as the adapter's user, with no
   sandbox between them. They can read the task credential file and the broker token.
 - Refusals. No platform code runs before a tool call. The harness refuses a tool that the
-  persona does not grant (`--disallowedTools`), and the broker refuses a brokered call. After a
-  kubectl write that the broker's policy refused (`kubernetes.read-only` or
+  persona does not grant (the tool policy in the envelope of each turn), and the broker refuses a
+  brokered call. After a kubectl write that the broker's policy refused (`kubernetes.read-only` or
   `caller.kubectl-flag`), the adapter stops the harness. A refused version-control write does
   not stop it. A worker has no approval prompt: the harness runs headless.
 - The event stream. The adapter reads the harness's stream through a driver. For each tool call
@@ -78,9 +79,9 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   where the driver reads one). The publish is best-effort. The event for a tool result of the
   Antigravity driver carries no field: no id, no error flag, no result, no duration. The event of
   the core-agent driver carries the tool, the text, a failed flag and the call's id.
-  Since row 2 was built, the event of the Claude Code driver carries the call's id and the error
-  flag, and the adapter writes the log lines of [The per-tool record](#the-per-tool-record) for
-  the tool calls of a profile task. The adapter writes no audit log file for a tool call
+  Since row 2 was built, the adapter writes the log lines of
+  [The per-tool record](#the-per-tool-record) for the tool calls of a profile task. The adapter
+  writes no audit log file for a tool call
   (`core-agent-harness` writes only the per-task `active-skill` attribution file when a persona
   skill loads).
 - The broker's records. An `/v1/exec` call leaves a start record and an outcome record, each
@@ -96,11 +97,12 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   renders a `notice` artifact ("a PR it opened"); nothing produces one.
 - Telemetry. A worker pod emits no trace and no metric. Its one structured per-tool log is the
   record of row 2.
-- The second harness. The AgentProfile accepts the harness type `claude-code` only, and the
-  persona format has no Antigravity adapter. So a hook can be rendered for one harness of a
-  profile worker today. [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) says that
-  nothing can require one harness's feature, so a record that the platform needs cannot depend
-  on a persona hook.
+- The second harness. The harness type of an AgentProfile is `core-agent` when it is absent, the
+  operator refuses a profile whose type is `claude-code`, and the persona format has no
+  Antigravity adapter. The core-agent harness reads no configuration directory, so a hook can be
+  rendered for no harness that runs a profile worker today.
+  [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) says that nothing can require one
+  harness's feature, so a record that the platform needs cannot depend on a persona hook.
 - Skills from AgentPlugins. No persona holds the stockout investigator's skill.
   [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) plans shared skill packs that mount
   as plugins (#1726). No code does that.
@@ -305,16 +307,19 @@ Checked in the code on `main` at `be60d590d`: the list of enabled plugins; the h
 `audit.jsonl` line and the two readers that use the arguments and the result; the count of
 `platform_control` tools and what each group calls; the two sources of the `fleet_scope` read;
 the fields of the AgentPlugin CRD and the parts of the two shipped AgentPlugins; the strict
-decode of the manifest and the refusal of `hooks` in a skill; the empty `settings.json` and the
-two harness flags; that the harness runs as the adapter's user; the `--disallowedTools` list,
-the headless start and the stop after a refused kubectl write; the one stdio MCP server that a
+decode of the manifest and the refusal of `hooks` in a skill; the empty `settings.json`; that
+the harness runs as the adapter's user; the headless start and the stop after a refused kubectl
+write; the `harness` hints map, and for the core-agent harness its start flags, that it reads
+no configuration directory and the tool policy of a turn (the harness came to `main` after that
+commit; read at `9a9a60931`); the one stdio MCP server that a
 profile worker starts, and that the pool turns the delegate tool off; the `activity` entry of a
 tool call and the tool-result event of each driver (the core-agent driver came to `main` after
 that commit and was read at `ca2fe48e4`); the fields of a tool step in
 the recorded Antigravity stream; the broker's records for `/v1/exec` and the MCP relay; the
 broker's in-memory record and the claim token at `proposal-create`; that the worker image's
 client prints the token and that no worker code removes it; the profile's relay tools; the
-harness type that the AgentProfile accepts and the missing Antigravity adapter; that no profile
+harness type that the AgentProfile accepts (read again at `eedfe6622`, after the operator began
+to refuse `claude-code`) and the missing Antigravity adapter; that no profile
 controller names an AgentPlugin; that the worker's code names no trace or log shipper; that
 nothing in the bus code produces a `notice` artifact.
 
