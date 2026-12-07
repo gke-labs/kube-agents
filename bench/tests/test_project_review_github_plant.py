@@ -55,16 +55,29 @@ class FakeGitHub:
         self.next = 1
         self.calls: list[tuple[str, str]] = []
         self.drop_next_issue_answer = False
+        self.pulls: dict[int, dict] = {}
+        self.head_commits: dict[str, str] = {}
+        self.commits = 0
+        self.merged_numbers: list[int] = []
 
-    def add(self, title, state="open", pull=False, merged=False, body=""):
+    def add(self, title, state="open", pull=False, merged=False, body="", head=None, head_repo=GITOPS, base="main", files=None):
         number = self.next
         self.next += 1
         item = {"number": number, "title": title, "state": state, "body": body,
                 "html_url": f"{URL}/{'pull' if pull else 'issues'}/{number}"}
         if pull:
             item["pull_request"] = {"merged_at": "2026-12-07T07:00:00Z" if merged else None}
+            self.pulls[number] = {"head": head, "head_repo": head_repo, "base": base, "files": files}
         self.items[number] = item
         return item
+
+    def pull_files(self, number):
+        meta = self.pulls[number]
+        if meta["files"] is not None:
+            return meta["files"]
+        # What the head branch changes against main.
+        return sorted(path for (path, branch), text in self.files.items()
+                      if branch == meta["head"] and self.files.get((path, "main")) != text)
 
     def __call__(self, method, path, body):
         self.calls.append((method, path))
@@ -105,12 +118,24 @@ class FakeGitHub:
                 return (200, {"sha": "file-sha"}) if key in self.files else (404, None)
             if method == "PUT":
                 self.files[key] = base64.b64decode(body["content"]).decode()
-                return 201, {}
+                self.commits += 1
+                self.head_commits[key[1]] = f"commit-{self.commits}"
+                return 201, {"commit": {"sha": f"commit-{self.commits}"}}
             if method == "DELETE":
                 return (200, {}) if self.files.pop(key, None) is not None else (404, None)
         if method == "POST" and route == "/pulls":
-            return 201, self.add(body["title"], pull=True, body=body["body"])
+            if any((meta["head"], meta["head_repo"], meta["base"]) == (body["head"], GITOPS, body["base"])
+                   and self.items[n]["state"] == "open" for n, meta in self.pulls.items()):
+                return 422, None
+            return 201, self.add(body["title"], pull=True, body=body["body"], head=body["head"], base=body["base"])
+        if method == "GET" and (m := re.fullmatch(r"/pulls/(\d+)/files", route)):
+            return 200, [{"filename": f} for f in self.pull_files(int(m[1]))]
         if method == "PUT" and (m := re.fullmatch(r"/pulls/(\d+)/merge", route)):
+            meta = self.pulls[int(m[1])]
+            if body.get("sha") != self.head_commits.get(meta["head"]):
+                return 409, None  # the head moved since the sha the caller named
+            meta["files"] = self.pull_files(int(m[1]))  # GitHub keeps a merged pull request's files
+            self.merged_numbers.append(int(m[1]))
             pull = self.items[int(m[1])]
             pull["pull_request"]["merged_at"] = "2026-12-07T07:00:00Z"
             pull["state"] = "closed"
@@ -120,8 +145,9 @@ class FakeGitHub:
                     self.files[(path, "main")] = text
             return 200, {"merged": True}
         if method == "GET" and (m := re.fullmatch(r"/pulls/(\d+)", route)):
-            pull = self.items[int(m[1])]
-            return 200, {"merged": bool(pull["pull_request"]["merged_at"]), "html_url": pull["html_url"]}
+            pull, meta = self.items[int(m[1])], self.pulls[int(m[1])]
+            return 200, {"number": int(m[1]), "merged": bool(pull["pull_request"]["merged_at"]), "html_url": pull["html_url"],
+                         "head": {"ref": meta["head"], "repo": {"full_name": meta["head_repo"]}}, "base": {"ref": meta["base"]}}
         raise AssertionError(f"unexpected {method} {path}")
 
 
@@ -202,6 +228,52 @@ def test_an_earlier_marks_leftovers_are_closed_and_others_kept(github):
     assert stale["state"] == "closed"
     assert someone["state"] == "open"
     assert github.items[1]["state"] == "open" and github.items[2]["state"] == "open"
+
+
+@pytest.mark.parametrize(
+    "decoy",
+    [
+        {"head": "someone/else", "files": ["planner-eval/x.md"]},
+        {"head": f"planner-eval/{MARK}", "head_repo": "attacker/fleet-infra", "files": [f"planner-eval/{MARK}.md"]},
+        {"head": f"planner-eval/{MARK}", "base": "release", "files": [f"planner-eval/{MARK}.md"]},
+    ],
+)
+def test_an_open_pull_request_with_the_fix_title_that_isnt_ours_is_never_merged(github, decoy):
+    # Anyone can open a pull request with the title; the write token merges only the run's own.
+    theirs = github.add(plant.titles(MARK)["fix"], pull=True, **decoy)
+    state = seed(github)
+    assert theirs["number"] not in github.merged_numbers
+    assert theirs["pull_request"]["merged_at"] is None
+    assert state["fix_pull"] != theirs["html_url"]
+
+
+def test_a_merged_pull_request_with_the_title_that_isnt_ours_is_not_taken_as_the_fix(github):
+    theirs = github.add(plant.titles(MARK)["fix"], pull=True, merged=True, head="someone/else", files=["deploy.yaml"])
+    state = seed(github)
+    assert state["fix_pull"] != theirs["html_url"]
+
+
+def test_our_branch_carrying_another_file_is_not_merged(github):
+    # An earlier branch of this mark that someone added a file to.
+    github.files[("clusters/prod/evil.yaml", f"planner-eval/{MARK}")] = "kind: ClusterRoleBinding"
+    github.refs[f"heads/planner-eval/{MARK}"] = "base-sha"
+    with pytest.raises(SystemExit, match="not this run's branch and file alone"):
+        seed(github)
+    assert github.merged_numbers == []
+
+
+def test_a_head_moved_after_our_write_is_not_merged(github):
+    real = github.__call__
+
+    def moving(method, path, body):
+        status, parsed = real(method, path, body)
+        if method == "POST" and path.endswith("/pulls"):
+            github.head_commits[f"planner-eval/{MARK}"] = "someone-elses-commit"
+        return status, parsed
+
+    with pytest.raises(SystemExit):
+        plant.seed(plant.Repo(moving, GITOPS), MARK, "f_one", [GITOPS, PROJECT])
+    assert github.merged_numbers == []
 
 
 def test_teardown_undoes_its_own_mark_only(github):

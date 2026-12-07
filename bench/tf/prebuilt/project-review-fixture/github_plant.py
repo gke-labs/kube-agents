@@ -201,43 +201,69 @@ class Repo:
 
 
 def plant_fix(repo: Repo, mark: str, issues: list[dict], branch: str) -> dict:
-    """The merged pull request that fixes both incidents, naming them with no closing keyword."""
+    """The merged pull request that fixes both incidents, naming them with no closing keyword.
+
+    It merges only what this run wrote. A pull request found by title is
+    merged only if its head is this mark's branch on the repository itself,
+    its base is the default branch, and its diff is the one planted file. The
+    merge names the head commit this run's own write made, so GitHub refuses
+    it if anyone moved the branch since. Anyone can open a pull request with
+    the title; the write token must never merge theirs.
+    """
     title = titles(mark)["fix"]
-    merged = [p for p in repo.by_title(title) if p.get("pull_request", {}).get("merged_at")]
-    if merged:
-        return merged[0]
     head = f"planner-eval/{mark}"
+    path = f"{PLANT_DIR}/{mark}.md"
+    for item in repo.by_title(title):
+        if item.get("pull_request", {}).get("merged_at"):
+            pull = repo.must("GET", f"/pulls/{item['number']}", None, (200,))
+            if ours(repo, pull, head, branch, path):
+                return {"number": item["number"], "html_url": pull["html_url"]}
     base_sha = repo.must("GET", f"/git/ref/heads/{urllib.parse.quote(branch)}", None, (200,))["object"]["sha"]
     status, _ = repo.http("POST", f"/repos/{repo.repo}/git/refs", {"ref": f"refs/heads/{head}", "sha": base_sha})
     if status not in (201, 422):  # 422: the branch is there from an earlier try
         sys.exit(f"ERROR: creating branch {head} on {repo.repo} answered {status or 'nothing'}.")
-    path = f"{PLANT_DIR}/{mark}.md"
     text = f"# {mark}\n\nThe checkout-api start-up probe threshold the review fixture's fix raises.\n"
     body = {"message": f"planner eval {mark}: raise the start-up probe threshold", "branch": head,
             "content": base64.b64encode(text.encode()).decode()}
     sha = repo.file_sha(path, head)
     if sha:
         body["sha"] = sha
-    repo.must("PUT", f"/contents/{urllib.parse.quote(path)}", body, (200, 201))
+    written = repo.must("PUT", f"/contents/{urllib.parse.quote(path)}", body, (200, 201))
+    head_sha = (written or {}).get("commit", {}).get("sha") if isinstance(written, dict) else None
+    if not isinstance(head_sha, str) or not head_sha:
+        sys.exit(f"ERROR: writing {path} on {repo.repo}@{head} named no commit; not merging blind.")
     numbers = " and ".join(f"#{issue['number']}" for issue in issues)
     pr_body = f"{phrases(mark)['fix']}\n\nAddresses {numbers}."
-    open_pulls = [p for p in repo.by_title(title, "open") if "pull_request" in p]
-    if open_pulls:
-        number = open_pulls[0]["number"]
+    status, parsed = repo.http("POST", f"/repos/{repo.repo}/pulls", {"title": title, "head": head, "base": branch, "body": pr_body})
+    if status == 201 and isinstance(parsed, dict):
+        number = parsed["number"]
     else:
-        status, parsed = repo.http("POST", f"/repos/{repo.repo}/pulls", {"title": title, "head": head, "base": branch, "body": pr_body})
-        if status == 201 and isinstance(parsed, dict):
-            number = parsed["number"]
-        else:
-            found = [p for p in repo.by_title(title, "open") if "pull_request" in p]
-            if len(found) != 1:
-                sys.exit(f"ERROR: opening the fix pull request on {repo.repo} answered {status or 'nothing'}.")
-            number = found[0]["number"]
-    repo.must("PUT", f"/pulls/{number}/merge", {"merge_method": "squash"}, (200,))
+        # 422 when this branch already has an open pull request (an earlier
+        # try), or no answer: take only a pull request whose head is ours.
+        candidates = [p for p in repo.by_title(title, "open") if "pull_request" in p]
+        mine = [p["number"] for p in candidates if ours(repo, repo.must("GET", f"/pulls/{p['number']}", None, (200,)), head, branch, path)]
+        if len(mine) != 1:
+            sys.exit(f"ERROR: opening the fix pull request on {repo.repo} answered {status or 'nothing'}, and no open one is this run's.")
+        number = mine[0]
+    pull = repo.must("GET", f"/pulls/{number}", None, (200,))
+    if not ours(repo, pull, head, branch, path):
+        sys.exit(f"ERROR: pull request #{number} on {repo.repo} is not this run's branch and file alone; not merging it.")
+    repo.must("PUT", f"/pulls/{number}/merge", {"merge_method": "squash", "sha": head_sha}, (200,))
     pull = repo.must("GET", f"/pulls/{number}", None, (200,))
     if not pull.get("merged"):
         sys.exit(f"ERROR: the fix pull request #{number} on {repo.repo} did not merge.")
     return {"number": number, "html_url": pull["html_url"]}
+
+
+def ours(repo: Repo, pull: dict, head: str, base: str, path: str) -> bool:
+    """Whether `pull` is this mark's branch on the repository itself, into the default branch, changing only `path`."""
+    head_info, base_info = pull.get("head") or {}, pull.get("base") or {}
+    if head_info.get("ref") != head or (head_info.get("repo") or {}).get("full_name", "").lower() != repo.repo.lower():
+        return False
+    if base_info.get("ref") != base:
+        return False
+    files = repo.must("GET", f"/pulls/{pull['number']}/files?per_page=100", None, (200,))
+    return isinstance(files, list) and [f.get("filename") for f in files if isinstance(f, dict)] == [path]
 
 
 def seed_links(incidents: list[str], fix: str) -> list[str]:
