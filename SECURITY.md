@@ -37,9 +37,16 @@ The project is at `0.y.z`. It commits to no response time. The times in
 ## Remediation targets
 
 These targets apply to a known vulnerability in an image that a release ships. A vulnerability is
-fixable when a fix is available upstream: in the base image, in Hermes, or in the dependency that
-has the vulnerability. The time starts when that fix is available. The time stops when a
-kube-agents release contains the fix.
+fixable when a fix is available upstream: in the base image or in the dependency that has the
+vulnerability. The time starts when that fix is available. The time stops when a kube-agents
+release contains the fix.
+
+The fix ships in the latest release
+([Which releases get security fixes](#which-releases-get-security-fixes)). An older release gets
+no backport.
+
+Dependabot waits 7 days before it proposes a new version of a dependency. A fix for a Critical or
+High vulnerability does not wait for that time: a maintainer opens the pull request for the update.
 
 | Vulnerability                | Target                                              |
 | ---------------------------- | --------------------------------------------------- |
@@ -56,7 +63,8 @@ holds these assessments.
 
 ## Known issues and OpenVEX in a release
 
-The notes of each release have a section **Known Issues & Security**. The section has:
+The notes of each release have a section **Known Issues & Security**. Older releases have none.
+The section has:
 
 - A summary of each OpenVEX statement that applies to the images of the release, or a sentence
   that says that no statement applies. The section gives no scanner counts.
