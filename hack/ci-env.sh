@@ -104,6 +104,14 @@ readonly CREDENTIAL_PROXY_SCRAPE_TIMEOUT_STATUS=124
 # a listener that is not up prints its error into the artifact, which then
 # says why it holds no series.
 readonly CREDENTIAL_PROXY_METRICS_SCRAPE='import os, sys, urllib.request; port = os.environ["CREDENTIAL_PROXY_METRICS_PORT"]; sys.stdout.write(urllib.request.urlopen("http://127.0.0.1:%s/metrics" % port, timeout=10).read().decode())'
+# The per-repetition rate-limit extract's (extract_rep_forge_rate_limits below
+# says what each is for).
+readonly CREDENTIAL_PROXY_RATE_LIMIT_FILE="credential-proxy-rate-limits.json"
+readonly CREDENTIAL_PROXY_RATE_LIMIT_MARKER="API rate limit exceeded for installation"
+readonly CREDENTIAL_PROXY_RATE_LIMIT_MAX=200
+readonly CREDENTIAL_PROXY_RATE_LIMIT_BOUND_SECONDS=60
+readonly CREDENTIAL_PROXY_RATE_LIMIT_LOOKBACK_SECONDS=300
+readonly CREDENTIAL_PROXY_RATE_LIMIT_MAX_BYTES=$((64 * 1024 * 1024))
 
 # ─── LiteLLM log capture ─────────────────────────────────────────────────────
 # collect_litellm_log keeps the inference gateway's log as an artifact of
@@ -353,6 +361,9 @@ readonly REPLAY_LANE_COMMIT_SOURCE_MAIN="main"
 # builds by commit (--night-out), so the lane's report grades each case against
 # the night that ran the commit it replays (--newest-night).
 readonly REPLAY_LANE_NEWEST_NIGHT_FILE="newest-night.json"
+# The commit the lane's report-only anchor check (_replay_lane_check_ancestor_anchor)
+# passes to fetch_cache.py --ancestor-of: the checkout.
+readonly REPLAY_LANE_ANCESTOR_REF="HEAD"
 # The variable the chart stamps the mode into, read back the same way: the
 # deploy decides the mode once, and the eval's collector runs in that mode.
 readonly REPLAY_SHADOW_PROXY_MODE_VAR="REPLAY_MODE"
@@ -615,6 +626,126 @@ collect_credential_proxy_evidence() {
     [ "${scrape_status}" -eq "${CREDENTIAL_PROXY_SCRAPE_TIMEOUT_STATUS}" ] && why="timed out after ${CREDENTIAL_PROXY_SCRAPE_BOUND_SECONDS}s"
     echo "note: the metrics scrape ${why}; the series above, if any, are what reached this file before that" >> "${metrics}" || true
   fi
+}
+
+# ─── Per-repetition forge rate-limit extract (#8277) ─────────────────────────
+# extract_rep_forge_rate_limits <run-dir> <start-ms> <end-ms> writes, into one
+# repetition's run directory, the credential proxy's own record of the forge
+# refusing the GitHub App installation on its rate limit inside that
+# repetition's window (CREDENTIAL_PROXY_RATE_LIMIT_FILE). The grader's
+# forge-infrastructure carve-out reads the refusal from the trajectory and the
+# reply, both written inside the agent's sandbox; the broker's log is written
+# outside it, so a matching line there corroborates them. It is a time-window
+# match: units run in parallel against one broker, so a refusal in the window
+# may be another case's. Each entry carries the repositories the refused mint
+# named, when the helper output the broker kept still holds them (it keeps the
+# last FORGE_HELPER_LOG_DETAIL_CHARS), so an empty list means "not known", not
+# "another repository".
+#
+# A line counts only when the broker's own logger wrote it at WARNING, its
+# message opens with the broker's helper-failure prefix ("github <action>
+# exited <n>: ") and carries the rate-limit marker: a marker echoed inside
+# some other line, such as a command's error text, does not.
+#
+# Run by the unit as its repetition finishes (hack/ci-eval-pr.sh
+# run_one_unit), while the window is still in the broker's current log and
+# outside the grading lock. Only the matching lines' timestamps, helper action
+# and repository names are written, never a slice of the log or any message
+# text: the broker's log is an artifact-leak surface. The read starts
+# CREDENTIAL_PROXY_RATE_LIMIT_LOOKBACK_SECONDS before the window, so
+# `covered` can say whether the log reaches back past its start (false after
+# a broker restart or a log rotation inside the window); `log_truncated` says
+# the read hit its byte cap. A read that failed writes `collected: false` with
+# kubectl's exit status and nothing else, and a read that timed out stops the
+# job's later reads (the unreachable marker in CREDENTIAL_PROXY_RATE_LIMIT_SKIP_FILE,
+# when the caller sets it). No file, an unparsable one, or `collected: false`
+# means no corroboration. Each extract prints one summary line (counts only) for
+# the repetition's log, so a run's artifacts show it ran. The file is replaced atomically (os.replace swaps a
+# link at its name rather than writing through it). Never fails the caller.
+extract_rep_forge_rate_limits() {
+  local run_dir="$1" start_ms="$2" end_ms="$3"
+  [ -n "${run_dir}" ] && [ -d "${run_dir}" ] || return 0
+  case "${start_ms}${end_ms}" in *[!0-9]* | "") return 0 ;; esac
+  [ "${start_ms}" -gt 0 ] && [ "${end_ms}" -gt "${start_ms}" ] || return 0
+  local out="${run_dir}/${CREDENTIAL_PROXY_RATE_LIMIT_FILE}"
+  rm -f "${out}" "${out}.tmp" 2>/dev/null || true
+  local skip="${CREDENTIAL_PROXY_RATE_LIMIT_SKIP_FILE:-}"
+  local ns="${TARGET_NAMESPACE:-${NAMESPACE:-kubeagents-system}}"
+  local kctl=(kubectl)
+  if [ -n "${AGENT_CLUSTER_CONTEXT:-}" ]; then
+    kctl+=(--context "${AGENT_CLUSTER_CONTEXT}")
+  fi
+  local bound=(timeout -k 5 --foreground "${CREDENTIAL_PROXY_RATE_LIMIT_BOUND_SECONDS}")
+  command -v timeout >/dev/null 2>&1 || bound=()
+  local since status=0 logs
+  since="$(date -u -d "@$((start_ms / 1000 - CREDENTIAL_PROXY_RATE_LIMIT_LOOKBACK_SECONDS))" +%Y-%m-%dT%H:%M:%SZ)" || return 0
+  logs="$(mktemp)" || return 0
+  if [ -n "${skip}" ] && [ -e "${skip}" ]; then
+    status="${CREDENTIAL_PROXY_SCRAPE_TIMEOUT_STATUS}"
+  else
+    ${bound[@]+"${bound[@]}"} "${kctl[@]}" logs "${CREDENTIAL_PROXY_DEPLOYMENT}" -c "${CREDENTIAL_PROXY_CONTAINER}" \
+      -n "${ns}" --since-time="${since}" --limit-bytes="${CREDENTIAL_PROXY_RATE_LIMIT_MAX_BYTES}" \
+      --request-timeout="${CREDENTIAL_PROXY_REQUEST_TIMEOUT}" > "${logs}" 2>/dev/null || status=$?
+    if [ "${status}" -eq "${CREDENTIAL_PROXY_SCRAPE_TIMEOUT_STATUS}" ] && [ -n "${skip}" ]; then
+      : > "${skip}" 2>/dev/null || true
+    fi
+  fi
+  python3 -c '
+import datetime, json, os, re, sys
+logs, out, start, end, status, marker, cap, limit = sys.argv[1:9]
+start, end, status, cap, limit = int(start), int(end), int(status), int(cap), int(limit)
+prefix = re.compile(r"github ([a-z -]+) exited [0-9]+: ")
+def stamp_ms(entry):
+    stamp = datetime.datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        raise ValueError("no zone")
+    return int(stamp.timestamp() * 1000)
+record = {"version": 1, "collected": status == 0, "window_ms": [start, end]}
+if status:
+    record["kubectl_exit"] = status
+else:
+    refusals, truncated, earliest = [], False, None
+    with open(logs, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            try:
+                entry = json.loads(line)
+                ms = stamp_ms(entry)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if earliest is None:
+                earliest = ms
+            if marker not in line or not start <= ms <= end:
+                continue
+            message = entry.get("message")
+            if entry.get("logger") != "credential-proxy" or entry.get("severity") != "WARNING":
+                continue
+            if not isinstance(message, str) or marker not in message:
+                continue
+            action = prefix.match(message)
+            if action is None:
+                continue
+            if len(refusals) == cap:
+                truncated = True
+                break
+            repos = re.search(r"repositories: \[([^\]]*)\]", message)
+            names = re.findall(r"[A-Za-z0-9._-]+", repos.group(1)) if repos else []
+            refusals.append({"timestamp": entry["timestamp"], "action": action.group(1), "repositories": names})
+    record["covered"] = earliest is not None and earliest <= start
+    record["log_truncated"] = os.path.getsize(logs) >= limit
+    record["refusals"] = refusals
+    record["truncated"] = truncated
+with open(out + ".tmp", "x", encoding="utf-8") as handle:
+    json.dump(record, handle, indent=2)
+    handle.write("\n")
+os.replace(out + ".tmp", out)
+print("credential-proxy rate-limit extract: collected=%s refusals=%d covered=%s" % (
+    str(record["collected"]).lower(), len(record.get("refusals", [])), str(record.get("covered", False)).lower()))
+' "${logs}" "${out}" "${start_ms}" "${end_ms}" "${status}" \
+    "${CREDENTIAL_PROXY_RATE_LIMIT_MARKER}" "${CREDENTIAL_PROXY_RATE_LIMIT_MAX}" \
+    "${CREDENTIAL_PROXY_RATE_LIMIT_MAX_BYTES}" \
+    || { rm -f "${out}.tmp" 2>/dev/null; echo "note: no credential-proxy rate-limit extract for ${run_dir}" >&2; }
+  rm -f "${logs}"
+  return 0
 }
 
 # ─── Inference-replay shadow mode: the switch and the job's tags ──────────────
@@ -1217,6 +1348,31 @@ prepare_replay_lane_cache() {
     return 1
   fi
   echo "Replay lane: the cache is fetched; no proxy pod holds it until seed_replay_lane_cache."
+  _replay_lane_check_ancestor_anchor
+  return 0
+}
+
+# Report-only: whether fetch_cache.py --print-commit --ancestor-of HEAD, the
+# anchor a run whose checkout is older than the newest night will use, picks
+# the commit this job checked out. That holds only when the job is on a
+# recording commit (REPLAY_LANE_COMMIT_SOURCE=recording), the checkout being its
+# own ancestor; on main it only says so. A disagreement or a failed call only
+# warns: it never changes the checkout, the fetch or the verdict.
+_replay_lane_check_ancestor_anchor() {
+  local checkout ancestor
+  if [ "${REPLAY_LANE_COMMIT_SOURCE:-}" != "${REPLAY_LANE_COMMIT_SOURCE_RECORDING}" ]; then
+    echo "Replay lane: the ancestor anchor check does not apply: REPLAY_LANE_COMMIT_SOURCE is '${REPLAY_LANE_COMMIT_SOURCE:-}', not ${REPLAY_LANE_COMMIT_SOURCE_RECORDING}, so the checkout is no recording night's commit."
+    return 0
+  fi
+  checkout="$(_replay_checkout_commit)"
+  ancestor="$(python3 "${REPLAY_CACHE_FETCH_SCRIPT}" --bucket "${REPLAY_CACHE_BUCKET}" --print-commit \
+    --max-age-hours "${REPLAY_LANE_CACHE_MAX_AGE_HOURS}" --forge "${EVAL_FORGE:-}" \
+    --ancestor-of "${REPLAY_LANE_ANCESTOR_REF}" --repo "${REPLAY_CHECKOUT_DIR:-${PWD}}" < /dev/null)" || ancestor=""
+  if [ -n "${checkout}" ] && [ "${checkout}" = "${ancestor}" ]; then
+    echo "Replay lane: the ancestor anchor (--ancestor-of ${REPLAY_LANE_ANCESTOR_REF}) agrees with the checkout: ${checkout}."
+  else
+    echo "WARNING: the ancestor anchor (--ancestor-of ${REPLAY_LANE_ANCESTOR_REF}) printed '${ancestor}' where the checkout is '${checkout}'; report-only, the lane goes on unchanged." >&2
+  fi
   return 0
 }
 

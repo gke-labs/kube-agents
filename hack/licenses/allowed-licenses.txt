@@ -1,8 +1,8 @@
 # Licenses a Go dependency of a published binary may carry, one SPDX ID per
 # line. Read by hack/licenses/notices.sh, which the image builds run to
-# collect the notices they ship and fail on any other license; a CI check
-# running the same script is planned. Adding one is a reviewed change to this
-# file.
+# collect the notices they ship and fail on any other license, and which
+# .github/workflows/license-check.yml runs on every Go module. Adding one is a
+# reviewed change to this file.
 Apache-2.0
 BSD-2-Clause
 BSD-3-Clause
