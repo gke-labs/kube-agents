@@ -368,7 +368,7 @@ func StartProcess(t testing.TB, bin, conf string, ready time.Duration) (*Process
 	// http_host is not a key 2.10 knows; "host:port" in http is.
 	extra := fmt.Sprintf("\nhttp: \"127.0.0.1:-1\"\nports_file_dir: %q\n", portsDir)
 	confPath := filepath.Join(dir, "nats.conf")
-	if err := os.WriteFile(confPath, append(original, extra...), 0o600); err != nil {
+	if err := os.WriteFile(confPath, append(original, extra...), 0o600); err != nil { // #nosec G703 -- test helper: a file in the test's own temp dir
 		return nil, err
 	}
 	p := &Process{logPath: filepath.Join(dir, "nats-server.log"), exited: make(chan struct{})}
