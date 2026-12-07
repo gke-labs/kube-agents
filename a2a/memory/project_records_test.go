@@ -805,6 +805,10 @@ func TestAConfiguredProjectRepositoryIsNeverIndexed(t *testing.T) {
 		if !strings.Contains(resp.Error, "role is required") {
 			t.Errorf("an unlisted repository with no role: %+v, want the unconfigured answer", resp)
 		}
+		dream := cur.HandleDream(context.Background(), MemoryQueryRequest{Action: "dream", Repo: "acme/plans"})
+		if !strings.Contains(dream.Error, "is a project repository") {
+			t.Errorf("HandleDream on a project repository: %+v, want the project refusal", dream)
+		}
 	})
 
 	// All three lists, hand-mounted: project still wins over managed and context.

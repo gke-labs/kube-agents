@@ -327,3 +327,28 @@ func TestAProfileWorkerNeverSeesAProjectRepositoryUnderAnotherList(t *testing.T)
 		t.Errorf("managed_repos copy with no project_repos = %s", got)
 	}
 }
+
+// The worker filter compares repositories, not url strings.
+func TestProfileWorkerRepoKeyComparesRepositories(t *testing.T) {
+	want := "github.com/gke-labs/plans"
+	for _, url := range []string{
+		"https://github.com/gke-labs/plans",
+		"https://GitHub.com/gke-labs/Plans.git",
+		"https://github.com//gke-labs/plans/",
+		"https://token@github.com/gke-labs/plans",
+		"git@github.com:gke-labs/plans.git",
+		"ssh://git@ssh.github.com/gke-labs/plans",
+		"https://www.github.com/gke-labs/plans",
+		"gke-labs/plans",
+	} {
+		if got := profileWorkerRepoKey(url); got != want {
+			t.Errorf("profileWorkerRepoKey(%q) = %q, want %q", url, got, want)
+		}
+	}
+	if got := profileWorkerRepoKey("https://ghe.example.com:8443/acme/plans"); got != "ghe.example.com:8443/acme/plans" {
+		t.Errorf("a port was lost: %q", got)
+	}
+	if profileWorkerRepoKey("https://github.com/gke-labs/plans-2") == want {
+		t.Errorf("another repository compared equal")
+	}
+}

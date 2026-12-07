@@ -610,6 +610,15 @@ MUTATIONS: list[Mutation] = [
         "old entry, and every profile reads its name",
     ),
     Mutation(
+        "A3-project-dreamed",
+        "a2a/memory/curator.go",
+        ("\tif repoIsConfiguredProject(cleanRepo) {\n", "\tif false {\n"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "leave the dream path to the broker's project label, since IndexRepo "
+        "already refuses -- a dream request then snapshots a project repository "
+        "and upserts on the label alone",
+    ),
+    Mutation(
         "A3-curator-mount-drops-project-list",
         "k8s-operator/internal/controller/platformagent_a2a_curator.go",
         ("items := []corev1.KeyToPath{{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey}}",

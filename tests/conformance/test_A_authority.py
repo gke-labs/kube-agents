@@ -4063,6 +4063,10 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # repository; the project list stays in the mount.
         curator_go = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_curator.go").read_text()
         self.assertIn("items := []corev1.KeyToPath{{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey}}", curator_go)
+        # A dream upserts what it reads: the same refusal, ahead of its snapshot.
+        dream = curator[curator.index("func (c *Curator) RunDreamForRepo("):]
+        dream = dream[: dream.index("\n}\n")]
+        self.assertLess(dream.index("if repoIsConfiguredProject(cleanRepo) {"), dream.index("syncAndCaptureDreamSnapshot("))
 
     def test_A3_a_profile_worker_never_holds_the_project_repository_list(self) -> None:
         # The broker answers a refused profile as if a project repository were
