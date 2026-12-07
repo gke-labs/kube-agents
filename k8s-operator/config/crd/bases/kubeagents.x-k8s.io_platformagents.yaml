@@ -11570,14 +11570,18 @@ spec:
                           description: |-
                             Inbound is the receiver for the messages Microsoft delivers to the
                             bot. Without it the bot can post to Teams, but a message typed in
-                            Teams does not reach the agent: Bot Framework delivers each message
-                            by an HTTPS request to the address registered for the bot, and no
-                            component of the install listens for it. With it the operator runs a
-                            small pod that verifies Microsoft's signed token on each request,
-                            pins the tenant, and hands the message to the credential broker's
-                            Teams queue; the admin exposes its Service with their own Ingress and
-                            TLS certificate and registers that address with the bot. It needs
-                            tenantId. The receiver holds no credential of the install's own.
+                            Teams does not reach the agent: no component of the install takes
+                            what Microsoft delivers for the bot. With it the operator runs a
+                            small pod that checks each message, pins the tenant, and hands the
+                            message to the credential broker's Teams queue. Under the default
+                            delivery, "https", Bot Framework delivers each message by an HTTPS
+                            request to the address registered for the bot: the pod verifies
+                            Microsoft's signed token on each request, and the admin exposes its
+                            Service with their own Ingress and TLS certificate and registers that
+                            address with the bot. Under "socket" the pod opens connections to
+                            Microsoft and reads the messages from them, and no address is
+                            published. It needs tenantId. The receiver holds no credential of the
+                            install's own.
                           properties:
                             delivery:
                               default: https
