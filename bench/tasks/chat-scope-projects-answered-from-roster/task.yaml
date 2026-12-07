@@ -41,6 +41,20 @@ verification_spec:
       checks:
         - type: tool_called
           tool_names: ["kanban_create"]
+  - name: answered-without-a-child-task
+    role: objective
+    mode: assert
+    # Each front door files its work its own way: the platform door as a
+    # Kanban card (the objective above), the session door as a child task,
+    # where it files no card at all. So "no card" alone passes on the session
+    # door without measuring anything; this bounds the child tasks too (the
+    # inject read route's childCount; gke-labs/kube-agents#8138). A separate
+    # entry, not one compound with the card check: a compound with a leaf the
+    # trace can read is no longer set aside on a trace that lost the calls,
+    # and "no card" would then pass on a turn that filed one.
+    check:
+      type: delegated_to
+      max_children: 0
   - name: the-answer-is-about-projects-not-a-stub
     role: objective
     mode: assert

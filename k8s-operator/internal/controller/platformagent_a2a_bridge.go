@@ -49,7 +49,9 @@ import (
 //
 // The rendered container is the agent container with the bridge's own settings
 // on top, exactly as ci-deploy.sh built the declared one: the agent's env and
-// mounts (it runs Hermes against the agent's profile state on the agent's PVC),
+// mounts (from when the bridge ran Hermes itself against the agent's profile
+// state; its image is the bridge binary alone now and it reaches Hermes over
+// loopback, so the copy is wider than it needs and is kept as it was),
 // its securityContext, pull policy and envFrom (not its resources, which are
 // the bridge's own: a2aRenderedBridgeResources); then the bus address,
 // the static `bridge` principal's password, the concurrency, the activity
@@ -63,9 +65,11 @@ const (
 	a2aBridgeContainerName = "hermes-bridge"
 
 	// a2aBridgeImageEnvVar overrides the rendered bridge's image. Unset, the
-	// image is derived from the agent container's: the bridge is built FROM
-	// the platform-agent image of the same commit (a2a/Dockerfile.hermes-bridge),
-	// so it takes the agent image's registry and tag.
+	// image is derived from the agent container's: the bridge is published
+	// beside the platform-agent image under the same tag, and the card wait
+	// asks the agent container's session-kv server for an endpoint of the
+	// same release (a2a/docs/hermes-bridge.md, "Where it runs"), so it takes
+	// the agent image's registry and tag.
 	a2aBridgeImageEnvVar = "A2A_BRIDGE_IMAGE"
 	a2aBridgeImageName   = "hermes-bridge"
 
@@ -73,12 +77,23 @@ const (
 	// the one the bridge image is published beside.
 	platformAgentImageName = "platform-agent"
 
-	// a2aAgentContainerName is the agent container the bridge is built from.
+	// a2aAgentContainerName is the agent container the bridge is rendered from.
 	a2aAgentContainerName = platformAgentContainerName
 
-	// a2aBridgeExecutorCLI is the bridge's subprocess executor, the other
-	// value it accepts beside a2aBridgeExecutorAPI.
-	a2aBridgeExecutorCLI = "cli"
+	// a2aBridgeExecutorRetiredCLI is the subprocess executor's name, which
+	// A2A_BRIDGE_EXECUTOR used to accept. The bridge image carries no Hermes
+	// to run a child per task and the bridge refuses the value at start
+	// (executorRetiredCLI in a2a/cmd/hermes-bridge/main.go), so the operator
+	// refuses it too, by name, and renders the api bridge.
+	a2aBridgeExecutorRetiredCLI = "cli"
+
+	// reasonBridgeExecutorRetired is the Warning Event on a PlatformAgent
+	// whose operator still sets A2A_BRIDGE_EXECUTOR=cli: the install asked
+	// for one executor and runs another, and a log line in the operator is
+	// not where its owner looks. The message is fixed, so the recorder folds
+	// the repeats of every reconcile into one Event.
+	reasonBridgeExecutorRetired  = "BridgeExecutorRetired"
+	bridgeExecutorRetiredMessage = "the operator sets " + a2aBridgeExecutorOperatorEnvVar + "=" + a2aBridgeExecutorRetiredCLI + ", which is no longer supported: the hermes-bridge image carries no Hermes to run a subprocess per task. The rendered bridge runs the " + a2aBridgeExecutorAPI + " executor at its default resources. Remove the setting from the operator's environment"
 
 	// a2aRenderedBridgeDefaultConcurrency is the rendered bridge's worker
 	// count when the operator sets none: the size of the pool Hermes's own
@@ -95,8 +110,7 @@ const (
 	// a2aBridgeResourcesOperatorEnvVar overrides the rendered bridge's
 	// resources: a corev1.ResourceRequirements in JSON, used whole. Unset, or
 	// not one the operator can use, the bridge gets
-	// a2aRenderedBridgeDefaultResources under api and a copy of the agent
-	// container's under cli (a2aRenderedBridgeResources).
+	// a2aRenderedBridgeDefaultResources (a2aRenderedBridgeResources).
 	a2aBridgeResourcesOperatorEnvVar = "A2A_BRIDGE_RESOURCES"
 
 	// a2aBridgeConcurrencyOperatorEnvVar sets the rendered bridge's
@@ -107,9 +121,13 @@ const (
 	a2aBridgeConcurrencyOperatorEnvVar = "A2A_BRIDGE_CONCURRENCY"
 
 	// a2aBridgeExecutorOperatorEnvVar pins the rendered bridge's
-	// BRIDGE_EXECUTOR. Unset, the bridge's shipped default decides (api,
-	// since the operator sets the bridge's API_SERVER_KEY), and the next eval lane
-	// leaves it unset so it measures that default.
+	// BRIDGE_EXECUTOR. The bridge runs one executor, api, so the setting has
+	// one accepted value and nothing to choose between; it is still read so a
+	// value an install carries from before is answered in the log rather
+	// than ignored silently (a2aRenderedBridgeExecutor). Unset, the bridge's
+	// shipped default decides (api, since the operator sets the bridge's
+	// API_SERVER_KEY), and the next eval lane leaves it unset so it measures
+	// that default.
 	a2aBridgeExecutorOperatorEnvVar = "A2A_BRIDGE_EXECUTOR"
 
 	// The bridge's own environment contract (a2a/cmd/hermes-bridge/main.go),
@@ -124,12 +142,23 @@ const (
 	// into the Go runtime's soft memory limit (nine tenths of it; an explicit
 	// GOMEMLIMIT wins), as the manager does from OPERATOR_MEMORY_LIMIT_BYTES.
 	// Read from the container itself so it follows whatever the bridge is
-	// rendered with (the defaults, A2A_BRIDGE_RESOURCES, or under cli the
-	// agent container's copy), and on Autopilot the limit the cluster
+	// rendered with (the defaults or A2A_BRIDGE_RESOURCES), and on Autopilot
+	// the limit the cluster
 	// admitted rather than the one written here. With no memory limit
 	// rendered the Downward API reports the node's allocatable memory.
 	a2aBridgeMemoryLimitEnvVar   = "BRIDGE_MEMORY_LIMIT_BYTES"
 	a2aBridgeMemoryLimitResource = "limits.memory"
+
+	// The channels this install's chat backend serves, which an incident
+	// write over the incident route must name before the bridge stores it
+	// (a2a/hermes-bridge/report_incident.go): the CR's Slack and Google
+	// Chat home channels, and the projected files a gateway's learned Slack
+	// and Google Chat homes are read from. Rendered only when there is one, and set here
+	// rather than inherited, so an AgentPlugin's env cannot widen them.
+	a2aBridgeIncidentSlackHomeEnvVar = "A2A_BRIDGE_SLACK_HOME_CHANNEL"
+	a2aBridgeIncidentGchatHomeEnvVar = "A2A_BRIDGE_GCHAT_HOME_CHANNEL"
+	a2aBridgeIncidentSlackFileEnvVar = "A2A_BRIDGE_SLACK_HOME_FILE"
+	a2aBridgeIncidentGchatFileEnvVar = "A2A_BRIDGE_GCHAT_HOME_FILE"
 
 	// The rendered bridge's default pair; a2aRenderedBridgeDefaultResources
 	// says how they were sized. Named so the install prerequisites page's
@@ -227,24 +256,46 @@ func a2aRenderedBridgeSettings() []corev1.EnvVar {
 }
 
 // a2aRenderedBridgeExecutor is the operator's A2A_BRIDGE_EXECUTOR when it is
-// one the bridge accepts (api or cli), else "". The bridge refuses any other
+// the one the bridge accepts (api), else "". The bridge refuses any other
 // value at startup, before it dials the bus, and the container would
-// crash-loop the whole agent pod; an unknown value is therefore treated as
-// unset, so the shipped default decides. The refused value is logged once, with
-// the two the bridge accepts, since the shipped default picks a different
-// executor (and so a different persona) than the one the setting asked for.
+// crash-loop the whole agent pod; a refused value is therefore treated as
+// unset, so the shipped default, api, decides. That includes cli, which the
+// setting accepted while the bridge image carried Hermes
+// (a2aBridgeExecutorRetiredCLI): an install that still sets it gets the api
+// bridge, a different executor (and so a different persona) than the one it
+// asked for, and the log line says so by name; the reconciler also writes a
+// Warning Event on the PlatformAgent (recordRetiredBridgeExecutor). Each
+// refused value is logged once.
 func a2aRenderedBridgeExecutor() string {
 	switch v := os.Getenv(a2aBridgeExecutorOperatorEnvVar); v {
-	case "", a2aBridgeExecutorAPI, a2aBridgeExecutorCLI:
+	case "", a2aBridgeExecutorAPI:
 		return v
+	case a2aBridgeExecutorRetiredCLI:
+		if _, seen := a2aRefusedBridgeExecutors.LoadOrStore(v, true); !seen {
+			logf.Log.WithName("platformagent-controller").Info(
+				"Ignoring "+a2aBridgeExecutorOperatorEnvVar+"="+a2aBridgeExecutorRetiredCLI+": the cli executor is no longer supported, because the bridge image carries no Hermes to run a subprocess per task. The rendered bridge runs "+a2aBridgeExecutorAPI+"; remove the setting",
+				"value", v)
+		}
+		return ""
 	default:
 		if _, seen := a2aRefusedBridgeExecutors.LoadOrStore(v, true); !seen {
 			logf.Log.WithName("platformagent-controller").Info(
-				"Ignoring "+a2aBridgeExecutorOperatorEnvVar+": the bridge accepts only "+a2aBridgeExecutorAPI+" or "+a2aBridgeExecutorCLI+", so the rendered bridge runs its shipped default",
+				"Ignoring "+a2aBridgeExecutorOperatorEnvVar+": the bridge accepts only "+a2aBridgeExecutorAPI+", so the rendered bridge runs its shipped default",
 				"value", v)
 		}
 		return ""
 	}
+}
+
+// recordRetiredBridgeExecutor writes reasonBridgeExecutorRetired on an agent
+// whose bridge the operator renders while its own environment still asks for
+// the retired cli executor. A CR that declares its own bridge is not told:
+// the operator setting does not reach that sidecar.
+func (r *PlatformAgentReconciler) recordRetiredBridgeExecutor(agent *agentv1alpha1.PlatformAgent) {
+	if os.Getenv(a2aBridgeExecutorOperatorEnvVar) != a2aBridgeExecutorRetiredCLI || !a2aBridgeRendered(agent) {
+		return
+	}
+	r.recordEvent(agent, corev1.EventTypeWarning, reasonBridgeExecutorRetired, bridgeExecutorRetiredMessage)
 }
 
 // a2aRefusedBridgeExecutors holds each refused A2A_BRIDGE_EXECUTOR value
@@ -357,7 +408,7 @@ func a2aBridgeOwnEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 		// The bearer the agent's API server accepts (the managed .env pins the
 		// same). Set here rather than inherited: the agent container's entry
 		// can come from an AgentPlugin's env, and a blank or unresolvable one
-		// would silently switch the bridge to its cli executor.
+		// would leave the bridge without the key it refuses to start without.
 		{Name: a2aBridgeAPIServerKeyEnvVar, Value: loopbackAgentAPIKey},
 		// This container's own memory limit, not the agent container's: no
 		// containerName, so the kubelet resolves it against the container
@@ -370,6 +421,28 @@ func a2aBridgeOwnEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	}
 	if executor := a2aRenderedBridgeExecutor(); executor != "" {
 		env = append(env, corev1.EnvVar{Name: a2aBridgeExecutorEnvVar, Value: executor})
+	}
+	env = append(env, a2aBridgeIncidentEnv(agent)...)
+	return env
+}
+
+// a2aBridgeIncidentEnv names the channels an incident write may name: the
+// CR's Slack and Google Chat homes, and the projected learned homes (the
+// projection is mounted into the agent container, whose mounts the bridge
+// copies, whenever Slack or Google Chat is armed).
+func a2aBridgeIncidentEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
+	var env []corev1.EnvVar
+	if a2aSlackArmed(agent) {
+		if home := a2aSlackHomeChannel(agent); home != "" {
+			env = append(env, corev1.EnvVar{Name: a2aBridgeIncidentSlackHomeEnvVar, Value: home})
+		}
+		env = append(env, corev1.EnvVar{Name: a2aBridgeIncidentSlackFileEnvVar, Value: agentChatHomeDir + "/" + homeChannelProjectionKey})
+	}
+	if a2aChatArmed(agent) {
+		if home := strings.TrimSpace(agent.Spec.Integration.GoogleChat.HomeChannel); home != "" {
+			env = append(env, corev1.EnvVar{Name: a2aBridgeIncidentGchatHomeEnvVar, Value: home})
+		}
+		env = append(env, corev1.EnvVar{Name: a2aBridgeIncidentGchatFileEnvVar, Value: agentChatHomeDir + "/" + homeChannelProjectionGchatKey})
 	}
 	return env
 }
@@ -386,7 +459,7 @@ const a2aBridgeDebugErrorTextEnvVar = "BRIDGE_DEBUG_ERROR_TEXT"
 
 // a2aBridgeDroppedAgentEnv are agent env names the bridge must not inherit:
 // its own settings (replaced above, API_SERVER_KEY and the debug switch among
-// them, so no plugin value picks its executor or turns on error text), the
+// them, so no plugin value blanks its key or turns on error text), the
 // agent's bus identity, which names the `agent` principal and its inbox rather
 // than the bridge's, and GOMEMLIMIT, which the Go runtime applies before main
 // and which would otherwise let a plugin's value on the Python agent container
@@ -406,6 +479,10 @@ var a2aBridgeDroppedAgentEnv = map[string]bool{
 	a2aBridgeAPIServerKeyEnvVar:      true,
 	a2aBridgeMemoryLimitEnvVar:       true,
 	memlimit.GoMemLimitEnv:           true,
+	a2aBridgeIncidentSlackHomeEnvVar: true,
+	a2aBridgeIncidentGchatHomeEnvVar: true,
+	a2aBridgeIncidentSlackFileEnvVar: true,
+	a2aBridgeIncidentGchatFileEnvVar: true,
 }
 
 // buildA2ABridgeContainer renders the bridge from the finished agent
@@ -442,11 +519,7 @@ func buildA2ABridgeContainer(agent *agentv1alpha1.PlatformAgent, agentContainer 
 		VolumeMounts:    mounts,
 		SecurityContext: agentContainer.SecurityContext.DeepCopy(),
 	}
-	// Sized for the executor the bridge will actually run, read from the
-	// finished env the way the bridge binary and the activity hook read it
-	// (a2aBridgeRunsAPIExecutor). The bridge sets its own API_SERVER_KEY, so
-	// that is the operator's A2A_BRIDGE_EXECUTOR, else api.
-	c.Resources = a2aRenderedBridgeResources(agentContainer.Resources, !a2aBridgeRunsAPIExecutor(c))
+	c.Resources = a2aRenderedBridgeResources()
 	return c
 }
 
@@ -463,10 +536,7 @@ func buildA2ABridgeContainer(agent *agentv1alpha1.PlatformAgent, agentContainer 
 // The pair sits in
 // the 1 to 6.5 GiB per vCPU band Autopilot admits unchanged, so adding it
 // to the agent pod, whose total requests Autopilot evaluates, does not pull
-// the pod out of the band on its own. The cli
-// executor runs a one-shot hermes chat per task (about 430Mi each, up to
-// BRIDGE_CONCURRENCY of them) and doesn't fit these
-// (a2aRenderedBridgeResources).
+// the pod out of the band on its own.
 func a2aRenderedBridgeDefaultResources() corev1.ResourceRequirements {
 	return corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{
@@ -483,28 +553,17 @@ func a2aRenderedBridgeDefaultResources() corev1.ResourceRequirements {
 // a2aRenderedBridgeResources is the rendered bridge's resources. The
 // operator's A2A_BRIDGE_RESOURCES wins when it reads as exactly one usable
 // ResourceRequirements (a2aBridgeResourcesRefusal); a value it can't use is
-// logged once and ignored. Otherwise it depends on the executor the bridge
-// will run (cli says so; the caller reads it from the container's env). Under api,
-// the default, the bridge gets a2aRenderedBridgeDefaultResources rather than a
-// copy of the agent container's, which doubled the agent pod's requests and
-// left next pods unschedulable on clusters sized for today (gke-labs#2748).
-// Under cli it keeps the copy it had before #2748: a cli bridge runs a
-// hermes chat per task, which the api defaults can't hold, so an install that
-// pinned cli before A2A_BRIDGE_RESOURCES existed upgrades with its bridge
-// unchanged. That case is logged once, pointing at the override.
-func a2aRenderedBridgeResources(agentResources corev1.ResourceRequirements, cli bool) corev1.ResourceRequirements {
+// logged once and ignored. Otherwise the bridge gets
+// a2aRenderedBridgeDefaultResources rather than a copy of the agent
+// container's, which doubled the agent pod's requests and left next pods
+// unschedulable on clusters sized for today (gke-labs#2748). The copy
+// survived that change for a bridge pinned to the cli executor, which ran a
+// hermes chat per task; that executor is gone, and with it the one case that
+// needed the agent container's size.
+func a2aRenderedBridgeResources() corev1.ResourceRequirements {
 	fallback := a2aRenderedBridgeDefaultResources()
-	if cli {
-		fallback = *agentResources.DeepCopy()
-	}
 	raw := os.Getenv(a2aBridgeResourcesOperatorEnvVar)
 	if raw == "" {
-		if cli {
-			a2aCLIBridgeWithoutResourcesLogged.Do(func() {
-				logf.Log.WithName("platformagent-controller").Info(
-					"The rendered bridge runs the cli executor with no " + a2aBridgeResourcesOperatorEnvVar + ", so it copies the agent container's resources. Set " + a2aBridgeResourcesOperatorEnvVar + " to size it: about 430Mi of memory per BRIDGE_CONCURRENCY worker, plus headroom.")
-			})
-		}
 		return fallback
 	}
 	// Strict, and exactly one value: a misspelled key that decoded to nothing
@@ -533,10 +592,6 @@ func a2aRenderedBridgeResources(agentResources corev1.ResourceRequirements, cli 
 	}
 	return r
 }
-
-// a2aCLIBridgeWithoutResourcesLogged logs the cli-without-override case once
-// per operator process.
-var a2aCLIBridgeWithoutResourcesLogged sync.Once
 
 // a2aBridgeResourcesRefusal says why the API server would refuse r on the
 // bridge container, or why it would leave the bridge unsized, or nil. The

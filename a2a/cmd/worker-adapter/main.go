@@ -272,14 +272,12 @@ func run() int {
 			RequirePersonaIntegrity: requireIntegrity,
 			Harness:                 harness,
 			Workdir:                 workdir,
-			ConfigRoot:              envOrDefault(lib.EnvProfileConfigRoot, lib.ProfileConfigRoot),
 			// The broker's task-token file (#3889's proxy confinement).
 			TaskTokenFile: os.Getenv("CREDENTIAL_PROXY_TASK_TOKEN_FILE"),
 			// The persona's MCP servers through the broker's relay (#5495).
 			Relay: workeradapter.ProfileRelay(selfPath(), os.Getenv),
 			// The delegate tool, for a profile that delegates: none when
 			// profileModeConfig cleared the socket.
-			Delegate:   workeradapter.ProfileDelegate(selfPath(), cfg.DelegateSocket),
 			ResetPaths: resetPaths(os.Getenv(lib.EnvProfileResetPaths)),
 			// What a script-run task's credential is verified against
 			// (#5622): rendered into Job templates only.
@@ -631,8 +629,10 @@ func sessionTurnCredentialFile(session string, getenv func(string) string) strin
 }
 
 // sessionActiveSkillFile places a session pod's active-skill file beside
-// TurnCredentialFile (the pod's tmpfs task-token mount, outside /scratch so
-// the model's Write tool cannot modify it). Empty when the pod has no
+// TurnCredentialFile (on the pod's tmpfs task-token mount, off /scratch to
+// avoid workspace clutter; tool children share the pod UID and inherit
+// CREDENTIAL_PROXY_ACTIVE_SKILL_FILE, so spoofing is possible and harmless
+// because attribution is metrics-only). Empty when the pod has no
 // TurnCredentialFile (no cluster view or profile worker).
 func sessionActiveSkillFile(turnCredentialFile string) string {
 	return workeradapter.ActiveSkillPathForTokenFile(turnCredentialFile)

@@ -3,9 +3,12 @@
 The client is google-api-python-client on httplib2, and httplib2 uses a proxy
 from the environment only when PySocks is importable: without it
 `ProxyInfo.isgood()` is false and the request connects directly, with no
-error. The image installs PySocks and checks it at build time
-(deploy/docker/Dockerfile); the first tests hold that pairing by reading the
-Dockerfile. The last builds the transport the way the broker's relay does
+error. Two images install the client, and each installs PySocks and checks it
+at build time (deploy/docker/Dockerfile). The first tests here hold that
+pairing for the agent image's install step by reading the Dockerfile;
+tests/test_credential_proxy_requirements.py holds it for the credential-proxy
+image, which is the one the broker runs in and which installs from its own
+pinned requirements. The last builds the transport the way the broker's relay does
 (`GoogleChatRelay._build_http`) and sends a request to a proxy on loopback; it
 needs the client libraries, which requirements-test.txt lists for it.
 """

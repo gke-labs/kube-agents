@@ -315,8 +315,6 @@ class SpecToolRegistryTest(unittest.TestCase):
         "harness_idle_wait": "bench/kube_agents_bench/idle_reply.py",
         "harness_burst_reads": "bench/kube_agents_bench/burst_reads.py",
         "harness_session_cap_queued": "bench/kube_agents_bench/session_cap.py",
-        "harness_relay_report_posted": "bench/kube_agents_bench/relayed_report.py",
-        "harness_relay_replies": "bench/kube_agents_bench/relayed_report.py",
         "harness_report_planted": "bench/kube_agents_bench/planted_report.py",
         "harness_planted_reply": "bench/kube_agents_bench/planted_report.py",
     }
@@ -1085,7 +1083,7 @@ class WorkflowNameJoinTest(unittest.TestCase):
         self.assertNotIn("if", run_steps[0], "the bench run step is gated by an if, so the job can pass without running the suite")
 
     def test_the_required_python_check_fails_closed_on_its_shards(self):
-        """The required check is a join of three shards and the bench job, and a skip is a pass.
+        """The required check is a join of the shards and the bench job, and a skip is a pass.
 
         A job skipped because a job it needs failed reports success to a
         required check. So the join must run whatever the shards and the bench

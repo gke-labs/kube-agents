@@ -804,10 +804,6 @@ GCLOUD_EXECUTABLE = "gcloud"
 GCLOUD_AI_AGENT_ENV = "AI_AGENT"
 GCLOUD_AI_AGENT_VALUE = "kube-agents"
 GCLOUD_ATTRIBUTION_KWARG = "gcloud_attribution"
-GCLOUD_ATTRIBUTION_ERROR = (
-    f"{credential_proxy_client.GCLOUD_ATTRIBUTION_FIELD} must match "
-    "'agent-skills/<ver> (skill:<name>)'"
-)
 GCE_UNIVERSE_METADATA_URL = "http://169.254.169.254/computeMetadata/v1/universe/universe-domain"
 GCE_METADATA_FLAVOR_HEADER = "Metadata-Flavor"
 GCE_METADATA_FLAVOR_VALUE = "Google"
@@ -922,7 +918,14 @@ API_RELAY_READ_CHUNK_BYTES = 64 * 1024
 # replace the bearer header. Everything else in the query is forwarded
 # byte-for-byte; the filter grammar is Google's to validate.
 # `bearer_token` is the deprecated spelling of the same system parameter.
+# The keys are held in lower case, and a key is compared in lower case.
 API_RELAY_STRIPPED_QUERY_KEYS = frozenset({"key", "access_token", "oauth_token", "bearer_token"})
+# The strip reads a key as the profile check reads one
+# (profile_api_relay_refusal): decoded once, in any letter case, and after `;`
+# as after `&`. It is not verified that a Google front end takes `;` as a
+# separator or a key in another letter case; the strip holds in each case.
+API_RELAY_QUERY_PAIR_SEPARATOR = "&"
+API_RELAY_QUERY_PIECE_SEPARATOR = ";"
 # The two headers the upstream request carries beyond `Host`, and the only
 # two. Every header the caller sent is dropped.
 API_RELAY_ACCEPT = "application/json"
@@ -968,6 +971,10 @@ MCP_RELAY_USER_PROJECT = "X-Goog-User-Project"
 # shares the Cloud API relay's credential, timeouts and cap. The query keys the
 # Go API clients add to every call, and nothing else, are forwarded.
 WATCHER_GCP_QUERY_KEYS = frozenset({"alt", "prettyPrint"})
+# A raw `;` in a query is refused on the routes that hold a query to a list of
+# keys (both watcher halves and the platform Pub/Sub relay): `&` is the only
+# separator of a query there. A percent-encoded `;` is a part of a value.
+KEY_LISTED_QUERY_REFUSED_SEPARATOR = ";"
 # The Kubernetes half. The broker finds each cluster's control plane with the
 # GKE API and remembers it this long, so a watch reconnect does not cost a
 # describe call. A connect or TLS failure forgets it, so an address or CA that
@@ -3754,8 +3761,9 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # pod. The shell reads every stream and writes only the install's publish
     # key (no_forge%2Flocal when it has none) or a registered repository's key,
     # as it writes today's file store directly; a profile worker reads with a
-    # profile on the reports allowlist and writes only the stream its builtin
-    # schedule's trigger binds, to the publish key (report_read_permitted,
+    # profile on the reports allowlist, or, with the allowlist set, only the
+    # stream its builtin schedule's trigger binds (#5622), and writes only that
+    # stream, to the publish key (report_read_permitted,
     # report_write_permitted). The A2A gateway's report reader (#5618, the
     # a2a-reports role) reads one finished report, latest or one run, on the
     # publish key alone, which it names as REPORT_A2A_PUBLISH_KEY and the
@@ -4018,6 +4026,40 @@ REPORT_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+# The version-control read verbs a repository-read credential (#8290,
+# task_credential's ``repo_read_only``) reaches, and nothing else: identity,
+# clone, issue list and view, proposal list and view, and branch view. Read
+# verbs only: no write verb, and no read verb beyond these (proposal-commits
+# among them), is here, and the credential carries no permit, so
+# profile_vcs_refusal would refuse a write anyway. The client sends the
+# credential on these routes alone (credential_proxy_client.REPO_READ_VCS_VERBS,
+# held equal by a test).
+REPO_READ_VCS_VERBS = frozenset({
+    "identity",
+    "clone",
+    "issue-list",
+    "issue-view",
+    "proposal-list",
+    "proposal-view",
+    "branch-view",
+})
+
+# Every (method, path) a repository-read credential reaches, and nothing else:
+# a default-deny allowlist, as REPORT_CREDENTIAL_ROUTES is for a report
+# credential. It names no target, so it is refused on every route not listed
+# here, by ``repo_read_credential_permits``, before any route runs. Matched
+# whole against the raw request path, in the hyphenated spelling the client
+# sends: no query string, no trailing slash, no underscore spelling.
+REPO_READ_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    ("POST", re.compile(re.escape(VCS_ROUTE_PREFIX + verb))) for verb in sorted(REPO_READ_VCS_VERBS)
+)
+
+
+def repo_read_credential_permits(method: str, path: str) -> bool:
+    """Whether a repository-read credential may make this request (REPO_READ_CREDENTIAL_ROUTES)."""
+    return any(method == allowed and pattern.fullmatch(path) for allowed, pattern in REPO_READ_CREDENTIAL_ROUTES)
+
+
 def _report_store_key_is_plain(key: str) -> bool:
     """False for a store key that decodes, at any depth, to a traversal or a control character.
 
@@ -4103,6 +4145,9 @@ RULE_REPORT_NO_TRIGGER = "audit-report.no-trigger"
 RULE_REPORT_TRIGGER_ORIGIN = "audit-report.trigger-origin"
 RULE_REPORT_TRIGGER_STREAM = "audit-report.trigger-stream"
 RULE_REPORT_REPOSITORY_KEY = "audit-report.repository-key"
+# A profile outside the allowlist reads only its own schedule's stream
+# (report_read_permitted), never the list of every stream.
+RULE_REPORT_OWN_STREAM_ROUTE = "audit-report.own-stream-route"
 # A profile task's PUT of a run-start record named for any run but its own
 # task (#6812): it may write its own record alone (report_run_start_permitted).
 RULE_REPORT_RUN_START_TASK = "audit-report.run-start-task"
@@ -4209,6 +4254,29 @@ def _report_profile_permitted(profile: Any, allowlist: frozenset[str]) -> bool:
     return isinstance(profile, str) and bool(profile) and profile in allowlist
 
 
+# What a profile task's profile lets it reach of the store (_report_profile_reach).
+REPORT_REACH_ALL = "all"
+REPORT_REACH_OWN_STREAM = "own-stream"
+REPORT_REACH_NONE = "none"
+
+
+def _report_profile_reach(profile: Any, allowlist: frozenset[str]) -> str:
+    """How much of the store a profile task may reach, before its trigger is asked.
+
+    A profile in ``allowlist`` reaches every stream (REPORT_REACH_ALL). With
+    the allowlist set, any other profile reaches only its own schedule's
+    stream (REPORT_REACH_OWN_STREAM, #5622). With it unset or empty, no
+    profile task reaches the store, as before the own-stream rule: an install
+    that left it unset doesn't gain store access on upgrade. A profile that
+    isn't a non-empty string reaches nothing.
+    """
+    if _report_profile_permitted(profile, allowlist):
+        return REPORT_REACH_ALL
+    if allowlist and isinstance(profile, str) and profile:
+        return REPORT_REACH_OWN_STREAM
+    return REPORT_REACH_NONE
+
+
 def report_route_kind(path: str) -> str | None:
     """Which store route ``path`` is (REPORT_ROUTE_*), or None for any other shape.
 
@@ -4253,19 +4321,59 @@ def report_a2a_reports_read_permitted(route: Any, key: Any) -> str | None:
     return None
 
 
+def report_schedule_stream_refusal(trigger: Any, audit_id: Any) -> str | None:
+    """The rule ``trigger`` breaks as the grant for stream ``audit_id``, or None.
+
+    It must be of origin builtin and named ``schedule/<stream>``, with that
+    stream ``audit_id``: so only that schedule's own grant reaches that
+    stream. A missing trigger is RULE_REPORT_NO_TRIGGER, not read as one of
+    the wrong origin.
+    """
+    if trigger is None:
+        return RULE_REPORT_NO_TRIGGER
+    if getattr(trigger, "origin", None) != REPORT_TRIGGER_ORIGIN:
+        return RULE_REPORT_TRIGGER_ORIGIN
+    stream = getattr(trigger, "stream", None)
+    if (
+        not isinstance(stream, str)
+        or not stream
+        or stream != audit_id
+        or getattr(trigger, "name", None) != f"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}"
+    ):
+        return RULE_REPORT_TRIGGER_STREAM
+    return None
+
+
+def _report_install_key(gitops_key: str | None) -> str:
+    """The one store key a profile task may use: the install's publish key, or no_forge's."""
+    return gitops_key if gitops_key is not None else REPORT_NO_FORGE_STORE_KEY
+
+
 def report_read_permitted(
     role: Any,
     profile: Any,
     allowlist: frozenset[str],
     route: Any = None,
     key: Any = None,
+    trigger: Any = None,
+    audit_id: Any = None,
+    install_key: Callable[[], str | None] | None = None,
 ) -> str | None:
     """The rule a read of the store breaks, or None when the caller may read.
 
     - The shell reads every stream: it reads today's file store directly.
-    - A profile caller reads with a task credential whose profile is in
-      ``allowlist`` (REPORT_PROFILES_ENV); ``profile`` is that credential's,
-      None when the caller presented none.
+    - A profile caller reads every stream with a task credential whose profile
+      is in ``allowlist`` (REPORT_PROFILES_ENV); ``profile`` is that
+      credential's, None when the caller presented none.
+    - With ``allowlist`` set, a profile caller outside it reads only its own
+      schedule's stream (#5622): its credential's ``trigger`` passes
+      report_schedule_stream_refusal for ``audit_id`` (the route's stream),
+      ``route`` is one of that stream's routes, never REPORT_ROUTE_LIST, and
+      ``key`` is the install's publish key, which ``install_key`` returns
+      (report_install_store_keys' first; it is asked only here, and its
+      ReportStoreUnavailable is the caller's to answer). With no trigger it is
+      refused as before, RULE_REPORT_PROFILE. With ``allowlist`` unset or
+      empty, no profile caller reads (_report_profile_reach).
     - The a2a-reports role reads what report_a2a_reports_read_permitted allows
       of ``route`` and ``key``; left at their defaults, nothing.
     - Every other role is refused.
@@ -4275,12 +4383,41 @@ def report_read_permitted(
     if role == CALLER_ROLE_PROFILE:
         if profile is None:
             return RULE_REPORT_NO_TASK
-        if not _report_profile_permitted(profile, allowlist):
+        reach = _report_profile_reach(profile, allowlist)
+        if reach == REPORT_REACH_OWN_STREAM:
+            return report_own_stream_read_refusal(route, key, trigger, audit_id, install_key)
+        if reach != REPORT_REACH_ALL:
             return RULE_REPORT_PROFILE
         return None
     if role == CALLER_ROLE_A2A_REPORTS:
         return report_a2a_reports_read_permitted(route, key)
     return RULE_REPORT_ROLE
+
+
+def report_own_stream_read_refusal(
+    route: Any,
+    key: Any,
+    trigger: Any,
+    audit_id: Any,
+    install_key: Callable[[], str | None] | None,
+) -> str | None:
+    """The rule a read by a profile outside the allowlist breaks, or None (#5622).
+
+    See report_read_permitted. The route is checked before the key, so a
+    refused read costs no ConfigMap read.
+    """
+    if trigger is None:
+        return RULE_REPORT_PROFILE
+    if route is None or route == REPORT_ROUTE_LIST:
+        return RULE_REPORT_OWN_STREAM_ROUTE
+    rule = report_schedule_stream_refusal(trigger, audit_id)
+    if rule is not None:
+        return rule
+    if install_key is None or not isinstance(key, str):
+        return RULE_REPORT_REPOSITORY_KEY
+    if key != _report_install_key(install_key()):
+        return RULE_REPORT_REPOSITORY_KEY
+    return None
 
 
 def report_write_permitted(
@@ -4309,10 +4446,14 @@ def report_write_permitted(
     - The shell may write any stream, to the install's key or to the key of any
       repository in ``registered_keys`` (managed_repos as audit_report reads
       it, gitops_workspace.get_managed_repos; never the request): what `finish --repo` writes to the file store today.
-    - A profile caller needs all of: a task credential whose profile is in
-      ``allowlist``; a trigger of origin builtin, named ``schedule/<stream>``,
-      whose stream is ``audit_id`` (so only that schedule's grant writes that
-      audit's baseline); and the install's key.
+    - A profile caller needs all of: a task credential; a trigger of origin
+      builtin, named ``schedule/<stream>``, whose stream is ``audit_id`` (so
+      only that schedule's grant writes that audit's baseline,
+      report_schedule_stream_refusal); and the install's key; and a profile
+      _report_profile_reach lets reach the store: one in ``allowlist``, or,
+      with the allowlist set, any other (#5622: a scheduled task writes its
+      own stream). With no trigger outside the allowlist, or the allowlist
+      unset or empty, it is refused as before, RULE_REPORT_PROFILE.
     - The a2a-reports role (the A2A gateway's report reader, #5618) writes nothing.
     - Every other role is refused.
     """
@@ -4325,21 +4466,13 @@ def report_write_permitted(
     else:
         if profile is None:
             return RULE_REPORT_NO_TASK
-        if not _report_profile_permitted(profile, allowlist):
+        reach = _report_profile_reach(profile, allowlist)
+        if reach == REPORT_REACH_NONE or (reach == REPORT_REACH_OWN_STREAM and trigger is None):
             return RULE_REPORT_PROFILE
-        if trigger is None:
-            return RULE_REPORT_NO_TRIGGER
-        if getattr(trigger, "origin", None) != REPORT_TRIGGER_ORIGIN:
-            return RULE_REPORT_TRIGGER_ORIGIN
-        stream = getattr(trigger, "stream", None)
-        if (
-            not isinstance(stream, str)
-            or not stream
-            or stream != audit_id
-            or getattr(trigger, "name", None) != f"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}"
-        ):
-            return RULE_REPORT_TRIGGER_STREAM
-    writable = gitops_key if gitops_key is not None else REPORT_NO_FORGE_STORE_KEY
+        rule = report_schedule_stream_refusal(trigger, audit_id)
+        if rule is not None:
+            return rule
+    writable = _report_install_key(gitops_key)
     if not isinstance(key, str) or not isinstance(writable, str) or not writable:
         return RULE_REPORT_REPOSITORY_KEY
     if key == writable:
@@ -7740,6 +7873,8 @@ TASK_CREDENTIAL_MAX_LIFETIME_ENV = "A2A_TASK_CREDENTIAL_MAX_LIFETIME"
 RULE_TASK_CREDENTIAL = "caller.task-credential"
 # A report credential on a route outside REPORT_CREDENTIAL_ROUTES.
 RULE_REPORT_CREDENTIAL_ROUTE = "caller.report-credential-route"
+# A repository-read credential on a route outside REPO_READ_CREDENTIAL_ROUTES.
+RULE_REPO_READ_CREDENTIAL_ROUTE = "caller.repo-read-credential-route"
 
 
 class TaskCredentialRefused(Exception):
@@ -7801,7 +7936,10 @@ class ProfileTaskGate:
         fails: one that doesn't verify, is bound to another pod, UID, profile
         or tier, or names a target that isn't a GKE cluster. A report
         credential (no target, ``report_only``) is admitted with no
-        ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES.
+        ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES. A
+        repository-read credential (no target, ``repo_read_only``, #8290) is
+        admitted the same way, and the handler holds it to
+        REPO_READ_CREDENTIAL_ROUTES.
 
         A claims-only credential (no target, ``claims_only``, #5624) is bound
         like any other, so one minted for another pod, UID, profile or tier is
@@ -7838,6 +7976,8 @@ class ProfileTaskGate:
         if claims.claims_only:
             return principal
         if claims.report_only:
+            return replace(principal, caller=f"task {claims.task} jti {claims.jti}", task=claims, task_target=None)
+        if getattr(claims, "repo_read_only", False):
             return replace(principal, caller=f"task {claims.task} jti {claims.jti}", task=claims, task_target=None)
         if claims.target is None:
             # The verifier admits no other targetless shape; refused here too
@@ -17203,22 +17343,35 @@ def api_relay_query_key(pair: str) -> str:
     return urllib.parse.unquote_plus(pair.partition("=")[0])
 
 
+def _is_stripped_query_key(pair: str) -> bool:
+    """True when the key of ``pair`` is one of API_RELAY_STRIPPED_QUERY_KEYS,
+    decoded once and in any letter case."""
+    return api_relay_query_key(pair).lower() in API_RELAY_STRIPPED_QUERY_KEYS
+
+
 def strip_credential_query_keys(query: str) -> str:
     """The query with API_RELAY_STRIPPED_QUERY_KEYS removed and nothing else touched.
 
-    Split on `&` and rejoined rather than parsed and re-encoded, so every pair
-    that stays is forwarded byte-for-byte: the filter grammar is Google's to
+    Split and rejoined rather than parsed and re-encoded, so every piece that
+    stays is forwarded byte-for-byte: the filter grammar is Google's to
     validate, and a re-encoding here would be a second opinion about it.
+
+    A key is read as the profile check reads one (profile_api_relay_refusal):
+    decoded once, in any letter case, and after `;` as after `&`. Each piece
+    whose key is stripped goes, and no other piece: the other pieces of its
+    `&` pair keep their `;`. So a value that holds a raw `;` and then one of
+    these keys is cut there, with no message, for a front end that does not
+    split at `;`; a read that needs such a value encodes the `;`. An encoded
+    `;` is a part of a value.
     """
     kept = []
-    for pair in query.split("&"):
-        if not pair:
-            continue
-        key = api_relay_query_key(pair)
-        if key in API_RELAY_STRIPPED_QUERY_KEYS:
-            continue
-        kept.append(pair)
-    return "&".join(kept)
+    for pair in query.split(API_RELAY_QUERY_PAIR_SEPARATOR):
+        staying = [piece for piece in pair.split(API_RELAY_QUERY_PIECE_SEPARATOR) if not _is_stripped_query_key(piece)]
+        rest = API_RELAY_QUERY_PIECE_SEPARATOR.join(staying)
+        if rest:
+            # An empty pair is dropped, also one that is empty after the strip.
+            kept.append(rest)
+    return API_RELAY_QUERY_PAIR_SEPARATOR.join(kept)
 
 
 def _vcs_verb_label(verb: str) -> str:
@@ -18606,8 +18759,9 @@ def mcp_relay_decision(
     if principal is None or principal.role != CALLER_ROLE_PROFILE:
         return mcp_policy.evaluate(server_name, message), None
     offered = mcp_policy.PROFILE_SERVER_TOOLS.get(server_name, frozenset())
-    # A report credential confines nothing, so it is no task here (#5619).
-    if principal.task is None or getattr(principal.task, "report_only", False):
+    # A report credential confines nothing, so it is no task here (#5619), and
+    # nor is a repository-read one (#8290).
+    if principal.task is None or getattr(principal.task, "report_only", False) or getattr(principal.task, "repo_read_only", False):
         return (
             command_policy.Decision(
                 allowed=False,
@@ -18872,6 +19026,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         The token is never logged; a bound one is, by jti, in ``caller``. A
         report credential is admitted and then held to REPORT_CREDENTIAL_ROUTES:
         anything else is answered 403 with ``caller.report-credential-route``.
+        A repository-read credential likewise to REPO_READ_CREDENTIAL_ROUTES,
+        with ``caller.repo-read-credential-route``.
         """
         values = self.headers.get_all(TASK_CREDENTIAL_HEADER) or []
         try:
@@ -18919,6 +19075,25 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     "code": "SECURITY_POLICY_BLOCKED",
                     "rule": RULE_REPORT_CREDENTIAL_ROUTE,
                     "message": "A report credential names no cluster and reaches only the audit-report routes.",
+                },
+            )
+            return False
+        if task is not None and getattr(task, "repo_read_only", False) and not repo_read_credential_permits(self.command, self.path):
+            # Default deny (REPO_READ_CREDENTIAL_ROUTES): a repository-read
+            # credential reaches the version-control read verbs and nothing else.
+            LOGGER.warning(
+                "refused a repository-read credential outside the version-control read routes method=%s path=%s principal=%s",
+                _sanitize_for_logging(self.command),
+                _sanitize_for_logging(self.path),
+                _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_REPO_READ_CREDENTIAL_ROUTE,
+                    "message": "A repository-read credential names no cluster and reaches only the version-control read routes.",
                 },
             )
             return False
@@ -19340,8 +19515,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         After authentication, the role table, the drain and the exec pod. In
         order: the path must be one of REPORT_CREDENTIAL_ROUTES whole (else
         404); the caller must pass report_read_permitted or
-        report_write_permitted (else 403 with the rule); the store must be
-        configured (else 503); a PUT body must fit AUDIT_REPORT_MAX_BYTES (else
+        report_write_permitted (else 403 with the rule, or 503
+        GITOPS_REPO_UNAVAILABLE when the install's repositories a write, or a
+        read under the own-stream rule, is checked against can't be read); the
+        store must be configured (else 503); a PUT body must fit AUDIT_REPORT_MAX_BYTES (else
         413). Only then is anything sent to the listener, whose status and body
         come back. Nothing is relayed on any refusal.
         """
@@ -19413,7 +19590,28 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         else:
             route = report_route_kind(path)
             key = segments[REPORT_STORE_KEY_SEGMENT] if len(segments) > REPORT_STORE_KEY_SEGMENT else None
-            rule = report_read_permitted(role, profile, self.report_profiles, route, key)
+            try:
+                rule = report_read_permitted(
+                    role,
+                    profile,
+                    self.report_profiles,
+                    route,
+                    key,
+                    getattr(task, "trigger", None) if task is not None else None,
+                    segments[3] if len(segments) > 3 else None,
+                    lambda: report_install_store_keys()[0],
+                )
+            except ReportStoreUnavailable as exc:
+                LOGGER.warning("audit-report read refused: %s", exc)
+                self._log_audit_report(HTTPStatus.SERVICE_UNAVAILABLE, "gitops-repo-unavailable")
+                self._refuse_audit_report(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {
+                        "error": "the install's repositories could not be read, so no read is checked",
+                        "code": "GITOPS_REPO_UNAVAILABLE",
+                    },
+                )
+                return
             # The a2a-reports reader's REPORT_A2A_PUBLISH_KEY becomes the
             # install's publish key here, once the read is permitted, so a
             # refused read costs no ConfigMap read. No other role's key is
@@ -19666,14 +19864,6 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 session_id = None
             if session_id is not None and not (isinstance(session_id, str) and SESSION_ID_RE.match(session_id)):
                 raise ValueError(f"{SESSION_ID_FIELD} must be a short token of letters, digits, '.', '_', ':' or '-'")
-            gcloud_attribution = payload.get("gcloudAttribution")
-            if gcloud_attribution == "":
-                gcloud_attribution = None
-            if gcloud_attribution is not None and not (
-                isinstance(gcloud_attribution, str)
-                and credential_proxy_client.GCLOUD_ATTRIBUTION_RE.match(gcloud_attribution)
-            ):
-                raise ValueError(GCLOUD_ATTRIBUTION_ERROR)
             # The loop breaker's signature: the command as sent, before a
             # profile caller's confinement rewrites it, digested so the budget
             # keeps a fixed-size value per session rather than a body-sized one.
@@ -19712,6 +19902,36 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # from the TokenReview, not from the request, and a truncated identity
         # is an audit line that names the wrong ServiceAccount.
         principal_label = _sanitize_for_logging(principal.describe(), max_length=PRINCIPAL_LOG_LENGTH)
+        # Attribution is metrics-only and best-effort: log and drop malformed
+        # values rather than returning 400 so cross-version shim/broker skew
+        # never fails a command.
+        raw_gcloud_attribution = payload.get("gcloudAttribution")
+        if raw_gcloud_attribution is None or raw_gcloud_attribution == "":
+            gcloud_attribution = None
+        elif (
+            isinstance(raw_gcloud_attribution, str)
+            and credential_proxy_client.GCLOUD_ATTRIBUTION_RE.match(raw_gcloud_attribution)
+        ):
+            gcloud_attribution = raw_gcloud_attribution
+        else:
+            # Never echo unvalidated caller text into broker logs: it could
+            # carry credential shapes or control characters. Log type and
+            # length only so cross-version shim/broker skew stays visible.
+            if isinstance(raw_gcloud_attribution, str):
+                LOGGER.warning(
+                    "ignoring malformed gcloudAttribution request_id=%s principal=%s type=str length=%d",
+                    request_id,
+                    principal_label,
+                    len(raw_gcloud_attribution),
+                )
+            else:
+                LOGGER.warning(
+                    "ignoring malformed gcloudAttribution request_id=%s principal=%s type=%s",
+                    request_id,
+                    principal_label,
+                    type(raw_gcloud_attribution).__name__,
+                )
+            gcloud_attribution = None
 
         def audit(status: str, **fields: Any) -> dict[str, Any]:
             return {
@@ -21112,6 +21332,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
         if problem is None and not set(query) <= WATCHER_GCP_QUERY_KEYS:
             problem = (API_RELAY_BAD_QUERY, f"the {family} forwards no query keys but alt and prettyPrint")
+        if problem is None and KEY_LISTED_QUERY_REFUSED_SEPARATOR in parts.query:
+            problem = (API_RELAY_BAD_QUERY, f"the {family} forwards no query with a raw `;`; percent-encode it")
         if problem is not None:
             code, reason = problem
             LOGGER.warning("%s rejected request_id=%s code=%s", label, request_id, code)
@@ -21285,9 +21507,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         parts = urllib.parse.urlsplit(self.path)
         rest = parts.path[len(watcher_policy.WATCHER_K8S_PREFIX) :]
         self._log_watcher_request("watcher k8s", request_id, rest)
-        if len(parts.query) > API_RELAY_MAX_QUERY_BYTES or not API_RELAY_QUERY_SHAPE.match(parts.query):
+        if (
+            len(parts.query) > API_RELAY_MAX_QUERY_BYTES
+            or not API_RELAY_QUERY_SHAPE.match(parts.query)
+            or KEY_LISTED_QUERY_REFUSED_SEPARATOR in parts.query
+        ):
             # The same bound the Cloud API relay puts on a query it forwards:
             # bytes http.client will put on a request line, and not too many.
+            # And no raw `;`: `&` is the only separator of a query here.
             LOGGER.warning("watcher k8s rejected request_id=%s code=%s", request_id, API_RELAY_BAD_QUERY)
             self._json(
                 HTTPStatus.BAD_REQUEST,
