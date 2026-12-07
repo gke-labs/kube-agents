@@ -94,6 +94,20 @@ def declarable_checks(audit_id: str) -> frozenset[str]:
     return DECLARABLE_BY_AUDIT.get(audit_id, frozenset())
 
 
+# The suffix the operator names a built-in schedule's canary with
+# (builtinCanarySuffix, platformagent_builtin_schedules.go; a test holds the two
+# equal). A canary runs its audit as a shadow run under the stream
+# `<audit>-canary`, and that stream is the one its trigger, and so its
+# declared-intent record, is named for.
+CANARY_STREAM_SUFFIX = "-canary"
+
+
+def stream_audit_id(stream: str) -> str:
+    """The audit a report stream's runs are of: a canary's stream names its audit with the suffix."""
+    base = stream.removesuffix(CANARY_STREAM_SUFFIX)
+    return base if base != stream and base in DECLARABLE_BY_AUDIT else stream
+
+
 # Glob metacharacters git expands in a pathspec. `git --literal-pathspecs` is
 # the real guard (see build_git_add_command); rejecting these at validation time
 # means the refusal names the offending finding instead of silently staging the

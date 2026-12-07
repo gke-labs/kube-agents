@@ -33,6 +33,16 @@ class SharedSourceTest(unittest.TestCase):
             self.assertEqual(audit_report.audit_declarable_checks(aid), search.declarable_checks(aid))
         self.assertEqual(frozenset(), search.declarable_checks("no-such-stream"))
 
+    def test_a_canary_stream_searches_as_its_audit(self):
+        # A built-in's canary runs under `<audit>-canary`, the stream its
+        # record is named for; it searches as the audit itself does.
+        self.assertEqual("compliance-audit", search.stream_audit_id("compliance-audit-canary"))
+        self.assertEqual("compliance-audit", search.stream_audit_id("compliance-audit"))
+        self.assertEqual("no-such-canary", search.stream_audit_id("no-such-canary"))
+        self.assertEqual("x-canary-canary", search.stream_audit_id("x-canary-canary"))
+        go = (HERE.parents[2] / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_schedules.go").read_text()
+        self.assertIn(f'const builtinCanarySuffix = "{search.CANARY_STREAM_SUFFIX}"', go)
+
     def test_the_harness_uses_the_modules_own_objects(self):
         # Re-exported, not copied: one definition each.
         for name in ("search_tree", "parse_declarations", "read_intent_paths", "note_paths", "redact_secrets", "ValidationError"):

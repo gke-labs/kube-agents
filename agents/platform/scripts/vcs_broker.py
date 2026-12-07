@@ -1678,6 +1678,9 @@ class VcsBroker:
         """
         import declared_intent_search
 
+        # The record is named for the run's stream; a canary's is its audit's
+        # stream with the canary suffix, and searches as that audit does.
+        audit_id = declared_intent_search.stream_audit_id(audit_id)
         # A stream with no declared-intent step searches nothing, so nothing
         # is read, as the harness's own search returns before any copy.
         if not declared_intent_search.declarable_checks(audit_id):

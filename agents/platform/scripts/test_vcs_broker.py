@@ -5601,6 +5601,11 @@ class DeclaredIntentRecordTest(unittest.TestCase):
         self.assertEqual([".kube-agents/notes/pin.md"], [d["path"] for d in record["declarations"]])
         self.assertEqual([], list(self.scratch.iterdir()))
 
+    def test_a_canary_stream_is_searched_as_its_audit(self):
+        record = self.managed_broker().declared_intent_record(self.REPOSITORY, "compliance-audit-canary", "task-1")
+        self.assertEqual(1, len(record["searched"]))
+        self.assertEqual(["knowledge/checkout.md"], [d["path"] for d in record["declarations"]])
+
     def test_a_stream_with_no_declarable_checks_reads_nothing(self):
         broker = self.managed_broker()
         seen = self.snapshot_paths(broker)
