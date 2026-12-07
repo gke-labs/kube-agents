@@ -2084,7 +2084,7 @@ redact_helm_release_metadata() {
         next
       }
       if (diag_skipping) {
-        if (p ~ /^ *\342\225\265 *$/) {
+        if (p ~ /^ *╵ *$/) {
           diag_skipping = 0
           in_diag = 0
           print
@@ -2093,14 +2093,17 @@ redact_helm_release_metadata() {
         next
       }
       # A diagnostic runs from a bare corner line to a bare closing corner, or,
-      # printed unframed, from its "Error:" or "Warning:" line on.
-      if (p ~ /^ *\342\225\267 *$/) {
+      # printed unframed, from its "Error:" or "Warning:" line on. The box
+      # characters are written as themselves, not as octal byte escapes: an awk
+      # that reads UTF-8 (macOS awk, gawk) takes each as one character, which a
+      # byte escape never matches; a byte-oriented awk sees the same bytes.
+      if (p ~ /^ *╷ *$/) {
         in_diag = 1
         helm_diag = 0
-      } else if (p ~ /^ *\342\225\265 *$/) {
+      } else if (p ~ /^ *╵ *$/) {
         in_diag = 0
         helm_diag = 0
-      } else if (!in_diag && p ~ /^ *(\342\224\202 *)?(Error|Warning): /) {
+      } else if (!in_diag && p ~ /^ *(│ *)?(Error|Warning): /) {
         in_diag = 1
         helm_diag = 0
       }
@@ -2108,7 +2111,7 @@ redact_helm_release_metadata() {
         helm_diag = 1
       }
       if ((helm_diag && p ~ /[.]metadata|cty[.][A-Za-z]+Val[(]/) || p ~ /cty[.]StringVal[(]"[{[]/) {
-        frame = (p ~ /^ *\342\224\202/) ? "\342\224\202 " : ""
+        frame = (p ~ /^ *│/) ? "│ " : ""
         print frame "(a helm_release value hidden by lifecycle.sh: it repeats every chart value, credentials included)"
         fflush()
         diag_skipping = 1
