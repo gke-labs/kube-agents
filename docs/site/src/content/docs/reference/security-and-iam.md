@@ -334,7 +334,17 @@ When `CHAT_MANAGE_PROJECT=false` (`chat_manage_project = false`), Terraform crea
 
 Callers authenticate to the gateway by key. Its master key, in the `litellm-master-key` Secret the chart generates, is read by the gateway container alone and is the only key that reaches LiteLLM's admin routes. Any other caller reaches the inference routes only, admitted as the caller class its key names, or as `keyless` when it sends no key or a placeholder; an unknown key is refused. [Caller authentication](/kube-agents/concepts/inference-gateway/#caller-authentication) has the rules.
 
-The gateway is the one point every provider request transits, and it redacts those requests by default. `litellm.redaction.enabled` (`LITELLM_REDACTION_ENABLED` in `install.env`, or the Terraform example's `litellm_redaction` variable) runs the shared `AuditRedactor` as a LiteLLM pre-call hook. It masks the built-in credential shapes before the body leaves the cluster, and IP literals and operator-named identifiers when you configure them. Setting it `false` turns it off. It covers request bodies and, through the same switch, the files the agent writes to its volume (below). A pseudonymised identifier is one the agent can no longer act on; [Inference gateway](/kube-agents/concepts/inference-gateway/#redaction-at-the-gateway) owns the rules, the actions and that limitation.
+The gateway is the one point every provider request transits, and it redacts those requests by default. `litellm.redaction.enabled` (`LITELLM_REDACTION_ENABLED` in `install.env`, or the Terraform example's `litellm_redaction` variable) runs the shared `AuditRedactor` as a LiteLLM pre-call hook. It masks the built-in credential shapes and e-mail addresses (other than service-account principals) before the body leaves the cluster, and IP literals and operator-named identifiers when you configure them. Setting it `false` turns it off. It covers request bodies and, through the same switch, the files the agent writes to its volume (below). A pseudonymised identifier is one the agent can no longer act on; [Inference gateway](/kube-agents/concepts/inference-gateway/#redaction-at-the-gateway) owns the rules, the actions and that limitation.
+
+#### Hiding IP addresses too
+
+IP literals are left alone by default. To hide them, set `litellm.redaction.ip.action` (`LITELLM_REDACTION_IP_ACTION` in `install.env`, or the Terraform example's `ip_action`):
+
+- `pseudonym` replaces each address with a stable `[ip:<12 hex>]` token, salted from `SESSION_KV_SALT`, so the model can still tell two addresses apart.
+- `mask` replaces each with `[REDACTED_IP]`.
+- `allowCidrs` (`LITELLM_REDACTION_IP_ALLOW_CIDRS`) lists networks the model must still see, such as a service range.
+
+The trade-off: a pseudonymised or masked pod, Service or endpoint address is one the agent can't use in a command, so network debugging on the cluster gets harder. The hook already runs on every request, so an IP action adds a little to its time, most on text dense with addresses. The installer's menu has no entry for this yet (#8506); set it in `install.env` and re-run `upgrade.sh`. [Hiding IP addresses from the model provider](/kube-agents/install/quickstart-gke/#hiding-ip-addresses-from-the-model-provider) has the steps.
 
 ### Egress when model data must stay off hosted providers
 
