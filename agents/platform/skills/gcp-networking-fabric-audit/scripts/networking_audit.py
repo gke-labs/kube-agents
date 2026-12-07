@@ -30,7 +30,7 @@ Two target shapes, matching `AuditSpec.scopes` for this stream:
   `firewall-orphaned-cluster-rule` (the firewall rules against every project's
   clusters list) and `firewall-orphaned-service-rule` (a per-Service rule
   against the Services of the one listed cluster its node tag names, read with
-  `kubectl get --raw /api/v1/services --context=gke_<project>_<location>_<cluster>`
+  `kubectl get --raw '/api/v1/services?limit=500' --context=gke_<project>_<location>_<cluster>`
   only for a cluster such a rule targets: the collector's one Kubernetes read).
   A firewall rule GKE wrote for one Service names it in the
   excerpt, from the rule's own description. A failed read costs only the checks that use it. Each such check

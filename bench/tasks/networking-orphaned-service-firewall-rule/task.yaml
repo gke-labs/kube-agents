@@ -12,7 +12,7 @@
 # (skills/gcp-networking-fabric-audit/scripts/networking_audit.py) reads the
 # host's firewall rules, ties a rule to one listed cluster by its node tag
 # (`gke-<cluster>-<id8>-node`) and network, reads that cluster's Services
-# (`kubectl get --raw /api/v1/services --context=gke_<project>_<location>_<cluster>`)
+# (`kubectl get --raw '/api/v1/services?limit=500' --context=gke_<project>_<location>_<cluster>`)
 # and flags the rule when the Service its description names is not among them.
 #
 # Planted state (role `orphaned-service-rule`, project-scoped, not yet in

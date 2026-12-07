@@ -4,7 +4,7 @@
 
 **Cron:** id `gcp-networking-fabric-audit`, schedule `0 8 * * *` (daily 08:00 UTC).
 
-**Data sources:** `gcloud compute networks ...`, `gcloud compute routers ...`, `gcloud compute forwarding-rules ...`, `gcloud compute security-policies ...`, `gcloud compute backend-services list`, `gcloud compute firewall-rules list`, `gcloud compute instances list`, `gcloud compute addresses list`, `gcloud compute project-info describe` and `gcloud container clusters list`, run once per project in the resolved project scope (§1), and `kubectl get --raw /api/v1/services`, run once per cluster that a per-Service firewall rule targets (§2.10). The collector, `networking_audit.py` (§2), runs all of them and writes the run manifest.
+**Data sources:** `gcloud compute networks ...`, `gcloud compute routers ...`, `gcloud compute forwarding-rules ...`, `gcloud compute security-policies ...`, `gcloud compute backend-services list`, `gcloud compute firewall-rules list`, `gcloud compute instances list`, `gcloud compute addresses list`, `gcloud compute project-info describe` and `gcloud container clusters list`, run once per project in the resolved project scope (§1), and `kubectl get --raw '/api/v1/services?limit=500'`, run once per cluster that a per-Service firewall rule targets (§2.10). The collector, `networking_audit.py` (§2), runs all of them and writes the run manifest.
 
 ---
 
