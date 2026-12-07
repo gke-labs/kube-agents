@@ -492,6 +492,11 @@ func parseNegotiate(body []byte) (negotiated, error) {
 	if next, ok, err := strictString(obj, negotiateKeyURL); err != nil {
 		return negotiated{}, err
 	} else if ok {
+		// An empty url is no redirect: read as one it would pass for an
+		// answer with no connection in it.
+		if next == "" {
+			return negotiated{}, errMissingField
+		}
 		n.redirectURL = next
 		if n.redirectToken, _, err = strictString(obj, negotiateKeyToken); err != nil {
 			return negotiated{}, err

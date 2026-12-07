@@ -435,6 +435,75 @@ func TestASocketIsReplacedBeforeItsTicketExpiresWithCallsInFlight(t *testing.T) 
 	}
 }
 
+func TestRunSocketsWaitsForAReplacedSocketStillRetiring(t *testing.T) {
+	r := newSocketRig(t)
+	r.srv.socket.timing.replaceBefore = time.Second
+	r.srv.socket.timing.retireLinger = 10 * time.Millisecond
+	r.br.expiresIn = func(n int) float64 {
+		if n == 1 {
+			return 1.3
+		}
+		return 600
+	}
+	gate := make(chan struct{})
+	r.br.hold = func(n int) <-chan struct{} {
+		if n == 1 {
+			return gate
+		}
+		return nil
+	}
+	r.start()
+	old := r.socket()
+	old.activity("inv-in-flight", envelopeFor(activityJSON(nil), nil))
+	r.eventually("the call reaching the broker", func() bool { return r.br.eventCount() == 1 })
+	r.socket()
+	r.eventually("the replacement counted", func() bool { return r.metric(`socket_replacements_total{geo="amer"}`) == 1 })
+
+	// The old socket's call is still in flight when socket mode is told to
+	// end: RunSockets may not return before that socket is closed.
+	r.cancel()
+	select {
+	case <-r.done:
+		t.Fatalf("RunSockets returned with the replaced socket still open (closed = %v)", old.closed())
+	case <-time.After(testQuiet):
+	}
+	close(gate)
+	select {
+	case <-r.done:
+	case <-time.After(testWait):
+		t.Fatal("RunSockets never returned once the call in flight was answered")
+	}
+	select {
+	case <-old.gone:
+	case <-time.After(testWait):
+		t.Fatal("RunSockets returned and the replaced socket was never closed")
+	}
+}
+
+func TestAnEmptyRedirectURLInANegotiateAnswerIsRefused(t *testing.T) {
+	for _, body := range []string{
+		`{"url":""}`,
+		`{"url":"","accessToken":"token"}`,
+		`{"url":"","connectionId":"c","connectionToken":"t","availableTransports":[{"transport":"WebSockets","transferFormats":["Text"]}]}`,
+	} {
+		if n, err := parseNegotiate([]byte(body)); !errors.Is(err, errMissingField) {
+			t.Errorf("parseNegotiate(%s) = %+v, %v, want errMissingField", body, n, err)
+		}
+	}
+
+	// Through the client the failure is a negotiate failure: no socket is
+	// dialed on an answer with no connection in it.
+	r := newSocketRig(t)
+	r.ms.negotiate = func(*http.Request, int) (int, string) { return http.StatusOK, `{"url":""}` }
+	r.start()
+	r.eventually("the answer refused", func() bool {
+		return strings.Contains(r.logs.String(), stageNegotiate+": ")
+	})
+	if strings.Contains(r.logs.String(), stageDial+": ") {
+		t.Fatal("a socket was dialed on an empty redirect")
+	}
+}
+
 func TestAFailedReplacementIsTriedAgainWhileTheOldSocketServes(t *testing.T) {
 	r := newSocketRig(t)
 	r.srv.socket.timing.replaceBefore = time.Second

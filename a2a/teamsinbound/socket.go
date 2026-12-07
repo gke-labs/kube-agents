@@ -1093,6 +1093,10 @@ func (s *Server) superviseGeo(ctx context.Context, geo string) {
 	// upSince is when the geo last went from no socket to a ready one.
 	var upSince time.Time
 	stable := func() bool { return time.Since(upSince) >= m.timing.stableUptime }
+	// retiring counts the replaced sockets still closing: the supervisor
+	// waits for them before it returns.
+	var retiring sync.WaitGroup
+	defer retiring.Wait()
 	for ctx.Err() == nil {
 		replaces := ""
 		if current != nil && !current.ended() {
@@ -1124,7 +1128,11 @@ func (s *Server) superviseGeo(ctx context.Context, geo string) {
 		switch {
 		case replacing:
 			m.replacements.WithLabelValues(geo).Inc()
-			go current.retire(m.timing.retireLinger)
+			retiring.Add(1)
+			go func(old *socket) {
+				defer retiring.Done()
+				old.retire(m.timing.retireLinger)
+			}(current)
 		case everReady:
 			m.reconnects.WithLabelValues(geo).Inc()
 		}
