@@ -1450,7 +1450,11 @@ func (c *Curator) ProcessOutcome(ctx context.Context, ev OutcomeEvent, correlati
 		repoID = strings.TrimSpace(c.cfg.RepoID)
 	}
 	var gitByID map[string]Record
-	if ev.Kind == OutcomeApproved || ev.Kind == OutcomeModifiedMerged || ev.Kind == OutcomeRetired || ev.Kind == OutcomeRefused {
+	// A proposed event naming a record id loads the snapshot too, only so
+	// the project-record refusal below can see it: no proposed builder reads
+	// it.
+	if ev.Kind == OutcomeApproved || ev.Kind == OutcomeModifiedMerged || ev.Kind == OutcomeRetired || ev.Kind == OutcomeRefused ||
+		(ev.Kind == OutcomeProposed && strings.TrimSpace(ev.RecordID) != "") {
 		gitByID = c.loadGitVerifiedByID(ctx, repoID)
 	}
 
