@@ -640,10 +640,16 @@ def _buttons_shown(message: dict, msg_ts: str) -> str:
 
 
 def _option_text(text: str) -> str:
-    """``text`` as option text is compared: without markup, Slack's escapes, case or extra spaces."""
+    """``text`` as option text is compared: without markup, Slack's escapes, case or extra spaces.
+
+    The end before a clip's ellipsis is compared as the end of an unclipped text is, so a clipped
+    text and its stem differ by the ellipsis alone."""
     for escaped, char in SLACK_ESCAPES:
         text = text.replace(escaped, char)
-    return " ".join(text.translate(TYPED_MARKUP).split()).casefold().rstrip(OPTION_TEXT_END)
+    folded = " ".join(text.translate(TYPED_MARKUP).split()).casefold().rstrip(OPTION_TEXT_END)
+    if folded.endswith(CLIPPED_END):
+        return folded.removesuffix(CLIPPED_END).rstrip(OPTION_TEXT_END) + CLIPPED_END
+    return folded
 
 
 def _option_texts(message: dict) -> frozenset[tuple[str, str]]:

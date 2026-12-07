@@ -1564,6 +1564,31 @@ class RuntimeTest(unittest.TestCase):
                     self._options_incident(adapter, *labels)
                     check(adapter)
 
+    def test_a_title_clipped_after_a_sentence_end_counts_whole_too(self):
+        # The clip cuts at a space. After a "." or "!" the button shows that mark before the
+        # ellipsis, and the typed whole title still starts with the button's stem.
+        for end in ".!":
+            title = (
+                f"Roll back payments-api to the release of 14:02 and wait for the rollout{end} "
+                "Recreate payments-db-creds from the GitOps repo"
+            )
+            shown = presenter._clip(title, presenter.BUTTON_TEXT_MAX)
+            self.assertTrue(shown.endswith(f"rollout{end}…"), shown)
+            labels = ("apply Option A: Raise the limit", f"apply Option B: {title}")
+            cases = (
+                (self._drops, f"apply B: {title}"),
+                (self._drops, f"apply Option B: {shown}"),
+                (self._drops, f"apply B: {shown.removesuffix('…')}"),
+                (self._runs, f"apply A: {title}"),
+                (self._runs, f"apply B: {title[:40]}"),
+            )
+            for check, text in cases:
+                with self.subTest(end=end, text=text):
+                    importlib.reload(runtime)
+                    adapter = _Adapter(replies=[{"type": "message", "user": "U2", "text": text, "ts": "223.000"}])
+                    self._options_incident(adapter, *labels)
+                    check(adapter)
+
     def test_a_bare_apply_counts_only_for_a_letter_the_alert_offers(self):
         options = ("apply Option A: Raise the limit", "apply Option B: Restore the secret")
         single = ("apply: Roll back checkout-gateway",)
