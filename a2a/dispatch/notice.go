@@ -56,6 +56,9 @@ const (
 	// ReasonScriptNotAllowed: the submission's trigger names a script its
 	// profile's spec.scripts doesn't list (#5622).
 	ReasonScriptNotAllowed = "script-not-allowed"
+	// ReasonScriptsOnly: the submission names no script, and its profile
+	// takes script runs alone (spec.scriptsOnly, #5622).
+	ReasonScriptsOnly = "scripts-only"
 	// ReasonTerminalUnpublished names a profile task settled with no
 	// terminal on the bus, on a latched install (#5301): its six-token
 	// terminal was refused by the server's permissions until

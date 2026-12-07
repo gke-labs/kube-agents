@@ -208,9 +208,9 @@ func SessionConsumerName(session, role string) string {
 // two ends share this number.
 const ProfileWorkerStatusPort = 8080
 
-// The session pod's shipped Claude Code home: the persona file and the
-// skills directory cmd/session-persona writes at image build, beside the
-// state the harness keeps in the same directory.
+// The older Claude Code session home's names: its persona file and skills
+// directory. Nothing builds that home now (cmd/session-persona writes the
+// core-agent tree); these go with the dormant Claude Code code (#7795).
 const (
 	SessionHomePersonaFile = "CLAUDE.md"
 	SessionHomeSkillsDir   = "skills"
@@ -229,9 +229,10 @@ func SessionHomeCovers(rel string) bool {
 // (#3662). The operator's profilepod.PersonaMountPath is the same path.
 const ProfilePersonaDir = "/persona"
 
-// EnvProfileConfigRoot is where a profile worker makes each task's harness
-// config directory: its own emptyDir, apart from the working directory.
-// ProfileConfigRoot is the path the operator mounts it at.
+// EnvProfileConfigRoot and ProfileConfigRoot name the emptyDir the operator
+// still mounts on a profile worker for a per-task harness config directory.
+// The worker writes none now (core-agent reads its sealed persona), so it
+// reads neither; they go when the operator stops mounting it (#7795).
 const (
 	EnvProfileConfigRoot = "A2A_PROFILE_CONFIG_ROOT"
 	ProfileConfigRoot    = "/var/run/kube-agents/harness-config"

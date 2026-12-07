@@ -386,8 +386,8 @@ readonly SANDBOX_SSH_KEY_COMMENT="kube-agents-ci-eval"
 #     images from a2a/Dockerfile.* (the pull request's own builds, the same
 #     way the images above are; the operator would derive these same
 #     references from its own image, and step 5 names them anyway so the
-#     deploy's inputs are explicit) and the Hermes bridge sidecar image, FROM
-#     the platform-agent image of the same build; on the release-candidate
+#     deploy's inputs are explicit) and the Hermes bridge sidecar image, the
+#     bridge binary on the distroless base; on the release-candidate
 #     path it builds nothing and names the candidate's published images of
 #     the same six instead;
 #   - step 5 passes those references to the operator through the chart's
@@ -633,8 +633,8 @@ readonly BRIDGE_TEMPLATE_READ_ATTEMPTS=3
 # unset the rendered bridge carries no BRIDGE_EXECUTOR, and the bridge picks
 # api when BRIDGE_EXECUTOR is unset and the API_SERVER_KEY the operator sets on
 # it is present (bridgeExecutor in a2a/cmd/hermes-bridge/main.go).
-# A bridge without the key falls back to cli with a warning, so the start-line
-# wait below requires this executor rather than trusting the default. Under api
+# api is the one executor the bridge runs (without the key it refuses to
+# start), and the start-line wait below still requires it by name. Under api
 # a task is a turn in the pod's Hermes API server, whose profile is the chat
 # path's own (docs/designs/eval-next-transport.md, "What the lane grades").
 readonly BRIDGE_EXECUTOR_EXPECTED="api"
@@ -692,8 +692,9 @@ readonly FRONT_DOOR_SESSION_HEADROOM=2
 # inject transport ends as infrastructure.
 readonly BRIDGE_CONSUMING_LOG_MSG='"msg":"hermes bridge consuming"'
 readonly BRIDGE_CONSUMING_LOG_PROFILE='"profile":"platform"'
-# The executor field of that line, for BRIDGE_EXECUTOR_EXPECTED; a bridge that
-# fell back to cli logs the same line with "executor":"cli" and fails the wait.
+# The executor field of that line, for BRIDGE_EXECUTOR_EXPECTED; a bridge
+# without its key or told another executor exits at start, logs no such line,
+# and fails the wait.
 readonly BRIDGE_CONSUMING_LOG_EXECUTOR='"executor":"api"'
 readonly MODE_NEXT_BRIDGE_LOG_ATTEMPTS=60
 # The provisioning Job depends on NATS and on the callout. The operator now
@@ -1021,6 +1022,10 @@ if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
   replay_shadow_helm_args "${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}" "${TAG}"
   echo "Shadow replay proxy: goes in front of LiteLLM (${REPLAY_SHADOW_KIND}, ${REPLAY_SHADOW_MODE} mode, build ${REPLAY_SHADOW_BUILD}); EVAL_REPLAY_SHADOW=false turns it off"
 fi
+# EVAL_REPLAY_PROXY_FROM_BASE=true builds that image from PULL_BASE_SHA's
+# files, extracted under the directory step 4 uploads (the build's `.`);
+# stage_replay_proxy_base in ci-env.sh. Off, it sets nothing.
+stage_replay_proxy_base . || exit 1
 # Per-request eval run tags ride the proxy: on with it, off without it
 # (eval_run_tags_helm_args), and EVAL_RUN_TAGS=false turns them off alone.
 eval_run_tags_helm_args
@@ -2195,10 +2200,10 @@ if [ -n "${RC_COMMIT_SHA:-}" ]; then
 else
   STEP_START=$SECONDS
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Building Container Images (platform, credential-proxy, sandbox, operator) ==="
-  # One build, not four. The two agent images share the agent-base chain, so
-  # building them as consecutive steps on one worker lets the second reuse the
-  # first's layers instead of rebuilding that chain on a cold daemon; the sandbox
-  # and operator builds run alongside them. See the header of cloudbuild-ci.yaml,
+  # One build, not four. The platform and credential-proxy images share the
+  # Dockerfile's builder stages, so building them as consecutive steps on one
+  # worker lets the second reuse those instead of rebuilding them on a cold
+  # daemon; the sandbox and operator builds run alongside them. See the header of cloudbuild-ci.yaml,
   # and #635.
   # Set REQUIRE_CACHE=true in the job environment to fail the build on a cache
   # miss instead of cold-building. Default false so a broken cache source cannot
@@ -2222,7 +2227,7 @@ else
   echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, console and Teams inbound receiver images, the cluster, tse and fleet-audit personas and the Hermes bridge sidecar"
   REPLAY_SHADOW_BUILD_SUBSTITUTIONS=""
   if [ -n "${REPLAY_SHADOW_PROXY_URI:-}" ]; then
-    REPLAY_SHADOW_BUILD_SUBSTITUTIONS=",_REPLAY_SHADOW_PROXY_URI=${REPLAY_SHADOW_PROXY_URI}"
+    REPLAY_SHADOW_BUILD_SUBSTITUTIONS=",_REPLAY_SHADOW_PROXY_URI=${REPLAY_SHADOW_PROXY_URI}${REPLAY_SHADOW_CONTEXT_SUBSTITUTION}"
     echo "Shadow replay proxy: also building its image"
   fi
   # Submitted asynchronously and polled, never streamed (#3129). Without
@@ -3522,8 +3527,8 @@ for _ in $(seq 1 "${MODE_NEXT_BRIDGE_LOG_ATTEMPTS}"); do
 done
 if [ -z "${BRIDGE_CONSUMING}" ]; then
   echo "ERROR: the ${BRIDGE_SIDECAR_NAME} sidecar never logged ${BRIDGE_CONSUMING_LOG_MSG} with ${BRIDGE_CONSUMING_LOG_PROFILE} and ${BRIDGE_CONSUMING_LOG_EXECUTOR}"
-  echo "       The lane runs the bridge's default executor, ${BRIDGE_EXECUTOR_EXPECTED}. A consuming line with another executor means the"
-  echo "       bridge started without the agent container's API_SERVER_KEY, or the operator sets ${A2A_BRIDGE_EXECUTOR_OPERATOR_ENV_VAR}."
+  echo "       The lane runs the bridge's default executor, ${BRIDGE_EXECUTOR_EXPECTED}. A bridge that never logs the line may have refused to start:"
+  echo "       it needs the agent container's API_SERVER_KEY, and it refuses a BRIDGE_EXECUTOR other than ${BRIDGE_EXECUTOR_EXPECTED} (the operator's ${A2A_BRIDGE_EXECUTOR_OPERATOR_ENV_VAR})."
   echo "--- ${BRIDGE_SIDECAR_NAME} log ---"
   kubectl logs -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}" -c "${BRIDGE_SIDECAR_NAME}" --tail="${MODE_NEXT_DIAG_LOG_LINES}" || true
   kubectl logs -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}" -c "${BRIDGE_SIDECAR_NAME}" --previous --tail="${MODE_NEXT_DIAG_LOG_LINES}" 2>/dev/null || true
@@ -3746,6 +3751,23 @@ if [[ -n "${shipped_plugins_missing}" ]]; then
   exit 1
 fi
 echo "✓ The agent has the plugins its image ships, verified in $((SECONDS - STEP_START))s"
+
+# ─── 7d. What the cluster's admission does to the rendered templates (advisory) ─
+# The admission policies hold the dispatch Jobs and session pods the A2A stack
+# creates to what the operator rendered. The cluster's own admission can rewrite
+# those fields first: GKE Autopilot gives a safe-to-evict=false pod an
+# extended-duration affinity and a 500m CPU floor, which the Job policy then
+# refuses (#8140, #8143), and no case here creates a dispatch Job, so nothing
+# else would see it, although this host is Autopilot. autopilot_dry_run.py
+# server-side dry-runs the rendered fixtures here (nothing persists): the Job in
+# the profiles namespace beside a PodTemplate of it, as the operator defaults
+# the template the policy holds Jobs to, and reports any part the policy would
+# refuse. Advisory: it never stops the
+# deploy; its findings are in the job log and autopilot-dry-run.json.
+STEP_START=$SECONDS
+echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Dry-running the rendered templates against this cluster's admission (advisory) ==="
+python3 "${SCRIPT_DIR}/autopilot_dry_run.py" --namespace "${NAMESPACE}" --profiles-namespace "${NAMESPACE}${PROFILES_NAMESPACE_SUFFIX}" --out "${DEPLOY_ARTIFACT_DIR}/autopilot-dry-run.json" || echo "note: the template dry-run did not complete; see above"
+echo "✓ Template dry-run finished in $((SECONDS - STEP_START))s"
 
 TOTAL_DURATION=$((SECONDS - START_TIME))
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Deployment Ready in Namespace: ${NAMESPACE} (Total Duration: ${TOTAL_DURATION}s) ==="

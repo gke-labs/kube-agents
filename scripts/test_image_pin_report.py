@@ -1,0 +1,704 @@
+#!/usr/bin/env python3
+"""Unit tests for the image pin report.
+
+Run: cd scripts && python3 -m unittest test_image_pin_report
+
+Nothing reaches the network and nothing starts `crane`: the report gets a
+registry that answers from a dict, and the `crane` wrapper gets a command
+runner that answers from a list. The age of a pin is read with git from a small
+repository that each test builds. The workflow file is read as YAML, because a
+wrong trigger, permission or tool pin shows only on a runner.
+"""
+
+import contextlib
+import datetime
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import yaml
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+import image_pin_report as report
+
+REPO_ROOT = _HERE.parent
+WORKFLOW_FILE = REPO_ROOT / ".github" / "workflows" / "image-pin-report.yml"
+CADENCE_DOC = REPO_ROOT / "docs" / "pull-request-workflow.md"
+DAY = 86400
+T0 = 1_780_000_000
+NOW = datetime.datetime.fromtimestamp(T0 + 100 * DAY, tz=datetime.timezone.utc)
+DIGEST_A = "sha256:" + "a" * 64
+DIGEST_B = "sha256:" + "b" * 64
+# The identity and the signing switch go on the command line, so that the test
+# commits need no git configuration of the host and change none.
+GIT_IDENTITY = ("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false")
+# The tools of the host that the run text of the install step needs.
+STEP_TOOLS = ("bash", "tar", "sha256sum")
+# Stands in for curl: it writes the archive of the test to the file after `-o`.
+CURL_STAND_IN = """#!/bin/sh
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then cp "{archive}" "$2"; exit 0; fi
+  shift
+done
+exit 2
+"""
+# Stands in for sudo: it records its command and does the `install` into a folder of the test.
+SUDO_STAND_IN = """#!/bin/sh
+echo "$@" > "{calls}"
+[ "$1" = "install" ] || exit 2
+cp "$4" "{bin}/crane"
+chmod 0755 "{bin}/crane"
+"""
+
+
+def inventory(*entries):
+    return json.dumps({"images": list(entries)}, indent=2) + "\n"
+
+
+def entry(name, tag, origin="third-party", repository=None):
+    return {"name": name, "origin": origin, "repository": repository or f"reg.example/{name}", "tag": tag}
+
+
+def environ_without_git():
+    """The environment with no GIT_* variable: a GIT_DIR of the host (a hook, a
+    rebase step) would send each git command of a test to the host's repository."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+class GitRepo:
+    """A repository whose commits carry the times that a test gives them."""
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.git("init", "-q", "-b", "main")
+
+    def git(self, *args, at=None):
+        env = environ_without_git()
+        if at is not None:
+            env.update(GIT_AUTHOR_DATE=f"@{at} +0000", GIT_COMMITTER_DATE=f"@{at} +0000")
+        subprocess.run(["git", *GIT_IDENTITY, *args], cwd=self.root, env=env, check=True, capture_output=True)
+
+    def commit(self, files, at):
+        for name, text in files.items():
+            (self.root / name).write_text(text, encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change", at=at)
+
+
+class GitRepoCase(unittest.TestCase):
+    """A test with a repository in a temporary folder, and no GIT_* variable for the code under test."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patcher = mock.patch.dict(os.environ, environ_without_git(), clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.repo = GitRepo(tmp.name)
+
+
+class FakeRegistry:
+    """Tag lists and digests from dicts. A value that is an exception is raised. Each call is recorded."""
+
+    def __init__(self, tags=None, digests=None):
+        self._tags, self._digests, self.calls = tags or {}, digests or {}, []
+
+    def _answer(self, table, key):
+        answer = table[key]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def tags(self, repository):
+        self.calls.append(("tags", repository))
+        return self._answer(self._tags, repository)
+
+    def digest(self, repository, tag):
+        self.calls.append(("digest", repository))
+        return self._answer(self._digests, (repository, tag))
+
+
+class NewerTagsTest(unittest.TestCase):
+    def test_a_newer_patch_and_a_newer_line_are_told_apart(self):
+        tags = ["v1.108.6", "v1.108.18", "v1.108.9", "v1.112.1", "v1.109.0", "v1.107.9"]
+        self.assertEqual(report.newer_tags("v1.108.6", tags), ("v1.108.18", "v1.112.1"))
+
+    def test_numbers_compare_as_numbers(self):
+        self.assertEqual(report.newer_tags("1.9.9", ["1.9.10", "1.10.0"]), ("1.9.10", "1.10.0"))
+
+    def test_a_tag_of_another_form_is_not_compared(self):
+        # Another suffix, another prefix, a pre-release, another count of numbers.
+        tags = ["v1.108.18-lts", "1.108.18", "v1.108.18-rc1", "v1.108.18.dev1", "v1.109", "v2", "latest"]
+        self.assertEqual(report.newer_tags("v1.108.6", tags), (None, None))
+
+    def test_the_suffix_of_the_pin_is_kept(self):
+        tags = ["0.8.7-pg15", "0.8.8-pg15", "0.8.9-pg16", "0.8.9", "0.9.0-pg15"]
+        self.assertEqual(report.newer_tags("0.8.7-pg15", tags), ("0.8.8-pg15", "0.9.0-pg15"))
+
+    def test_a_tag_with_one_or_two_numbers_names_a_line(self):
+        self.assertEqual(report.newer_tags("3.14-slim", ["3.15-slim", "3.13-slim"]), (None, "3.15-slim"))
+        self.assertEqual(report.newer_tags("24-slim", ["26-slim", "22-slim"]), (None, "26-slim"))
+
+    def test_the_newest_pin_and_a_pin_with_no_version_have_nothing_newer(self):
+        self.assertEqual(report.newer_tags("v1.21.3", ["v1.21.3", "v1.21.2", "v1.20.9"]), (None, None))
+        self.assertEqual(report.newer_tags("nonroot", ["nonroot", "latest", "1.2.3"]), (None, None))
+
+
+class LoadPinsTest(unittest.TestCase):
+    def load(self, inventory_text, tags_env=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "images.json").write_text(inventory_text, encoding="utf-8")
+            if tags_env is not None:
+                (root / "tags.env").write_text(tags_env, encoding="utf-8")
+            return report.load_pins(root), inventory_text.splitlines()
+
+    def test_first_party_is_left_out_and_tag_from_reads_the_named_file(self):
+        pins, lines = self.load(
+            inventory(
+                {"name": "ours", "origin": "first-party", "repository": "reg.example/ours", "tagPolicy": "release"},
+                entry("gateway", f"v1.2.3@{DIGEST_A}"),
+                {
+                    "name": "base",
+                    "origin": "build-time",
+                    "repository": "reg.example/base",
+                    "tagFrom": {"file": "tags.env", "key": "BASE_TAG"},
+                },
+            ),
+            tags_env=f"# the base pin\nOTHER=1\nBASE_TAG=v9.9.9@{DIGEST_B}\n",
+        )
+        self.assertEqual([p["name"] for p in pins], ["gateway", "base"])
+        self.assertEqual((pins[0]["tag"], pins[0]["digest"], pins[0]["source"]), ("v1.2.3", DIGEST_A, "images.json"))
+        self.assertIn(f'"tag": "v1.2.3@{DIGEST_A}"', lines[pins[0]["line"] - 1])
+        self.assertEqual(
+            (pins[1]["tag"], pins[1]["digest"], pins[1]["source"], pins[1]["line"]),
+            ("v9.9.9", DIGEST_B, "tags.env", 3),
+        )
+
+    def test_an_entry_with_no_pin_fails_the_run_as_a_fault_of_the_inventory(self):
+        # A broken inventory is the state of the commit, and `make images-check`
+        # fails a pull request for it. The report does not hide it as a row.
+        broken = {"name": "no-pin", "origin": "third-party", "repository": "reg.example/no-pin"}
+        with self.assertRaises(KeyError):
+            self.load(inventory(entry("a", "v1.0.0"), broken))
+
+    def test_a_tag_from_key_that_its_file_does_not_hold_gives_a_row_with_no_pin_and_no_age(self):
+        base = {
+            "name": "base",
+            "origin": "build-time",
+            "repository": "reg.example/base",
+            "tagFrom": {"file": "tags.env", "key": "BASE_TAG"},
+        }
+        pins, _ = self.load(inventory(base), tags_env="OTHER=1\n")
+        self.assertEqual((pins[0]["tag"], pins[0]["digest"], pins[0]["line"]), ("", "", None))
+        row = report.assess(pins[0], None, FakeRegistry(), report.MAX_AGE_DAYS)
+        self.assertEqual((row["pin"], row["age_days"], row["over_cadence"], row["not_checked"]), ("", None, False, []))
+
+    def test_two_entries_with_the_same_pin_get_each_its_own_line(self):
+        pins, lines = self.load(inventory(entry("a", "v1.0.0"), entry("b", "v1.0.0"), entry("ab", "v1.0.0")))
+        numbers = [p["line"] for p in pins]
+        self.assertEqual(len(set(numbers)), 3)
+        for pin in pins:
+            # The pin line of an entry comes after its own name line and before the next name line.
+            name_line = next(n for n, text in enumerate(lines) if f'"name": "{pin["name"]}"' in text)
+            self.assertIn('"tag": "v1.0.0"', lines[pin["line"] - 1])
+            self.assertTrue(name_line < pin["line"] - 1 <= name_line + 3)
+
+
+class PinAgeTest(GitRepoCase):
+    def ages(self, now=NOW):
+        return {p["name"]: report.pin_age_days(self.repo.root, p, now) for p in report.load_pins(self.repo.root)}
+
+    def test_the_age_counts_from_the_commit_that_set_the_pin(self):
+        self.repo.commit({"images.json": inventory(entry("a", "1.0.0"), entry("b", "2.0.0"))}, at=T0)
+        self.repo.commit({"images.json": inventory(entry("a", "1.0.1"), entry("b", "2.0.0"))}, at=T0 + 60 * DAY)
+        # A later commit that adds another entry does not make a pin younger.
+        self.repo.commit(
+            {"images.json": inventory(entry("a", "1.0.1"), entry("b", "2.0.0"), entry("c", "3.0.0"))}, at=T0 + 90 * DAY
+        )
+        self.assertEqual(self.ages(), {"a": 40, "b": 100, "c": 10})
+
+    def test_a_pin_keeps_its_age_when_another_entry_with_the_same_pin_changes(self):
+        # Five entries of one project hold the same tag. The age is the age of
+        # the line of the entry, not of the text of the pin.
+        self.repo.commit({"images.json": inventory(entry("a", "v1.0.0"), entry("b", "v1.0.0"))}, at=T0)
+        self.repo.commit({"images.json": inventory(entry("a", "v1.0.0"), entry("b", "v1.0.1"))}, at=T0 + 90 * DAY)
+        self.assertEqual(self.ages(), {"a": 100, "b": 10})
+        self.repo.commit(
+            {"images.json": inventory(entry("a", "v1.0.0"), entry("b", "v1.0.1"), entry("c", "v1.0.0"))},
+            at=T0 + 95 * DAY,
+        )
+        self.assertEqual(self.ages(), {"a": 100, "b": 10, "c": 5})
+
+    def test_a_pin_that_went_back_to_an_old_value_counts_from_the_way_back(self):
+        self.repo.commit({"images.json": inventory(entry("a", "1.0.0"))}, at=T0)
+        self.repo.commit({"images.json": inventory(entry("a", "1.0.1"))}, at=T0 + 10 * DAY)
+        self.repo.commit({"images.json": inventory(entry("a", "1.0.0"))}, at=T0 + 20 * DAY)
+        self.assertEqual(self.ages(), {"a": 80})
+
+    def test_the_pin_of_tag_from_has_the_age_of_its_line_in_the_named_file(self):
+        base = {"name": "base", "origin": "build-time", "repository": "r/base", "tagFrom": {"file": "tags.env", "key": "BASE_TAG"}}
+        self.repo.commit({"images.json": inventory(base), "tags.env": "BASE_TAG=v1\n"}, at=T0)
+        self.repo.commit({"images.json": inventory(base), "tags.env": "BASE_TAG=v2\n"}, at=T0 + 70 * DAY)
+        self.assertEqual(self.ages(), {"base": 30})
+
+    def test_git_that_cannot_answer_gives_no_age(self):
+        pin = {"source": "images.json", "line": 4}
+        failed = subprocess.CompletedProcess([], 128, stdout="", stderr="fatal: not a git repository")
+        self.assertIsNone(report.pin_age_days(self.repo.root, pin, NOW, run=lambda *a, **k: failed))
+        self.assertIsNone(report.pin_age_days(self.repo.root, {"source": "images.json", "line": None}, NOW))
+
+
+class ReportTest(GitRepoCase):
+    """The whole run on a small repository, with a registry in memory."""
+
+    def setUp(self):
+        super().setUp()
+        old = [
+            entry("old-behind", "1.0.0"),
+            entry("old-current", "2.0.0"),
+            entry("old-moved", f"3.0.0@{DIGEST_A}"),
+            entry("unreachable", f"5.0.0@{DIGEST_A}"),
+            entry("no-version", f"stable@{DIGEST_A}"),
+        ]
+        self.repo.commit({"images.json": inventory(*old)}, at=T0)
+        self.repo.commit({"images.json": inventory(*old, entry("young-behind", "4.0.0"))}, at=T0 + 90 * DAY)
+        self.registry = FakeRegistry(
+            tags={
+                "reg.example/old-behind": ["1.0.0", "1.0.4", "1.1.0"],
+                "reg.example/old-current": ["2.0.0", "1.9.0"],
+                "reg.example/old-moved": ["3.0.0"],
+                "reg.example/unreachable": RuntimeError(
+                    "`crane ls reg.example/unreachable` failed with exit code 1: "
+                    "unexpected status code 503: <html>busy</html>"
+                ),
+                "reg.example/young-behind": ["4.0.0", "4.0.1"],
+            },
+            digests={
+                ("reg.example/old-moved", "3.0.0"): DIGEST_B,
+                ("reg.example/unreachable", "5.0.0"): DIGEST_A,
+                ("reg.example/no-version", "stable"): DIGEST_A,
+            },
+        )
+
+    def run_report(self, *argv, env=None):
+        out = io.StringIO()
+        # The summary variable of a runner does not reach a test that does not set it.
+        environ = {k: v for k, v in os.environ.items() if k != report.SUMMARY_ENV} | (env or {})
+        with mock.patch.dict(os.environ, environ, clear=True), contextlib.redirect_stdout(out):
+            code = report.main(["--root", str(self.repo.root), *argv], registry=self.registry, now=NOW)
+        return code, out.getvalue()
+
+    def rows(self, text):
+        return {
+            line.split("|")[1].strip(): [c.strip() for c in line.split("|")[2:-1]]
+            for line in text.splitlines()
+            if line.startswith("| `")
+        }
+
+    def test_each_pin_has_its_row_and_an_old_pin_does_not_fail_the_run(self):
+        code, text = self.run_report()
+        self.assertEqual(code, 0)
+        rows = self.rows(text)
+        self.assertEqual(
+            rows["`old-behind`"],
+            ["`1.0.0`", "**100** (more than 30)", "`1.0.4`", "`1.1.0`", "no digest pin", "—"],
+        )
+        self.assertEqual(rows["`old-current`"], ["`2.0.0`", "**100** (more than 30)", "—", "—", "no digest pin", "—"])
+        self.assertEqual(rows["`old-moved`"], ["`3.0.0`", "**100** (more than 30)", "—", "—", "**new digest**", "—"])
+        self.assertEqual(rows["`young-behind`"], ["`4.0.0`", "10", "`4.0.1`", "—", "no digest pin", "—"])
+
+    def test_a_read_that_fails_shows_as_not_checked_and_keeps_the_other_read_of_the_pin(self):
+        code, text = self.run_report()
+        self.assertEqual(code, 0)
+        row = self.rows(text)["`unreachable`"]
+        # The tag list failed; the digest of the same pin was still read.
+        self.assertEqual(row[:5], ["`5.0.0`", "**100** (more than 30)", "—", "—", "same"])
+        # The error text of a registry can have angle brackets; as markup the page would drop it.
+        self.assertEqual(
+            row[5],
+            "tags: RuntimeError: `crane ls reg.example/unreachable` failed with exit code 1: "
+            "unexpected status code 503: &lt;html&gt;busy&lt;/html&gt;",
+        )
+
+    def test_a_pin_with_no_version_in_its_tag_gets_the_digest_read_and_no_tag_list(self):
+        _, text = self.run_report()
+        self.assertEqual(self.rows(text)["`no-version`"], ["`stable`", "**100** (more than 30)", "—", "—", "same", "—"])
+        self.assertNotIn(("tags", "reg.example/no-version"), self.registry.calls)
+
+    def test_no_read_that_fails_ends_the_run(self):
+        # A time limit, a missing command, a failed command and a network fault.
+        faults = {
+            "reg.example/old-behind": subprocess.TimeoutExpired(["crane", "ls", "reg.example/old-behind"], 300),
+            "reg.example/old-current": FileNotFoundError(2, "No such file or directory", "crane"),
+            "reg.example/young-behind": RuntimeError("`crane ls reg.example/young-behind` failed with exit code 1: denied"),
+            "reg.example/old-moved": OSError("Network is unreachable"),
+        }
+        self.registry._tags.update(faults)
+        self.registry._digests[("reg.example/no-version", "stable")] = ValueError("`crane digest` gave no digest")
+        code, text = self.run_report()
+        self.assertEqual(code, 0)
+        rows = self.rows(text)
+        self.assertTrue(rows["`old-behind`"][5].startswith("tags: TimeoutExpired"))
+        self.assertTrue(rows["`old-current`"][5].startswith("tags: FileNotFoundError"))
+        self.assertTrue(rows["`young-behind`"][5].startswith("tags: RuntimeError"))
+        self.assertTrue(rows["`old-moved`"][5].startswith("tags: OSError"))
+        # A digest that could not be read is not a new digest, and the pin is not due for it.
+        self.assertEqual(rows["`no-version`"][4:], ["—", "digest: ValueError: `crane digest` gave no digest"])
+        self.assertIn("6 not checked", text)
+        self.assertIn("upstream): `old-moved`.", text)
+
+    def test_a_run_with_no_crane_shows_each_read_as_not_checked_and_does_not_fail(self):
+        def no_crane(argv, **kwargs):
+            raise FileNotFoundError(2, "No such file or directory", argv[0])
+
+        self.registry = report.Crane(run=no_crane)
+        code, text = self.run_report()
+        self.assertEqual(code, 0)
+        rows = self.rows(text)
+        self.assertEqual(len(rows), 6)
+        for name, row in rows.items():
+            self.assertIn("FileNotFoundError", row[5], name)
+            self.assertIn("crane", row[5], name)
+        self.assertIn("6 not checked", text)
+        self.assertIn("upstream): none.", text)
+
+    def test_the_counts_and_the_due_line(self):
+        _, text = self.run_report()
+        self.assertIn(
+            "6 third-party and build-time pins of `images.json`: 5 older than 30 days, "
+            "2 with a newer version upstream, 1 with a tag that has a new digest, 1 not checked.",
+            text,
+        )
+        # Due: old and something newer upstream. Not due: old and current, or behind and young.
+        self.assertIn("upstream): `old-behind`, `old-moved`.", text)
+
+    def test_the_tracking_output_holds_the_due_pins_and_the_old_pins_with_a_failed_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output.txt"
+            output.write_text("earlier=1\n", encoding="utf-8")
+            code, _ = self.run_report("--tracking-output", str(output))
+            lines = output.read_text(encoding="utf-8").splitlines()
+        # One more line `name=value` behind what the file had.
+        self.assertEqual((code, lines[0], len(lines)), (0, "earlier=1", 2))
+        name, _, value = lines[1].partition("=")
+        self.assertEqual(name, report.TRACKING_OUTPUT)
+        data = json.loads(value)
+        self.assertEqual(sorted(data), ["made_at", "max_age_days", "pins", "pins_sha256"])
+        self.assertEqual(data["made_at"], NOW.strftime(report.TRACKING_TIME_FORMAT))
+        self.assertEqual(data["max_age_days"], report.MAX_AGE_DAYS)
+        self.assertEqual(data["pins_sha256"], report.pins_sha256(report.load_pins(self.repo.root)))
+
+        def pin(name, tag, **fields):
+            base = {"newer_patch": None, "newer_line": None, "digest_moved": None, "not_checked": False}
+            return {"name": name, "pin": tag, "age_days": 100, **base, **fields}
+
+        # The same two pins as the due line, and the old pin whose tag list failed. Not in it:
+        # old and current, old with no version and the same digest, behind and young.
+        self.assertEqual(
+            data["pins"],
+            [
+                pin("old-behind", "1.0.0", newer_patch="1.0.4", newer_line="1.1.0"),
+                pin("old-moved", "3.0.0", digest_moved=True),
+                pin("unreachable", "5.0.0", digest_moved=False, not_checked=True),
+            ],
+        )
+        # The error text of the failed read is in the summary only.
+        self.assertNotIn("busy", value)
+
+    def test_the_sum_over_the_pins_changes_with_a_name_a_tag_or_a_digest(self):
+        pins = [{"name": "a", "repository": "reg.example/a", "tag": "1.0.0", "digest": ""}]
+        base = report.pins_sha256(pins)
+        self.assertRegex(base, r"^[0-9a-f]{64}$")
+        self.assertEqual(base, report.pins_sha256([dict(pins[0], source="images.json", line=3)]))
+        for change in ({"name": "b"}, {"repository": "reg.example/b"}, {"tag": "1.0.1"}, {"digest": DIGEST_A}):
+            self.assertNotEqual(base, report.pins_sha256([dict(pins[0], **change)]), change)
+        self.assertNotEqual(base, report.pins_sha256(pins * 2))
+
+    def test_a_nats_hop_holds_its_line_and_still_gets_patch_and_digest_reads(self):
+        """A hop pins the version a bus upgrade steps through: a newer line upstream
+        is never work for it, so it alone must not make the pin due."""
+        repo = "docker.io/library/nats"
+        tags = {repo: ["2.12.15-alpine", "2.12.16-alpine", "2.14.10-alpine"]}
+        digests = {(repo, "2.12.15-alpine"): DIGEST_A}
+        held = {"name": "nats-hop-2-12-15", "repository": repo, "tag": "2.12.15-alpine", "digest": DIGEST_A, "line_held": True}
+        row = report.assess(held, 100, FakeRegistry(tags, digests), report.MAX_AGE_DAYS)
+        self.assertIsNone(row["newer_line"])
+        self.assertEqual(row["newer_patch"], "2.12.16-alpine")
+        self.assertFalse(row["digest_moved"])
+        self.assertTrue(report.is_due(row))
+        tags[repo].remove("2.12.16-alpine")
+        row = report.assess(held, 100, FakeRegistry(tags, digests), report.MAX_AGE_DAYS)
+        self.assertFalse(report.is_due(row))
+        # The same pin without the mark is due for the newer line.
+        row = report.assess(dict(held, line_held=False), 100, FakeRegistry(tags, digests), report.MAX_AGE_DAYS)
+        self.assertEqual(row["newer_line"], "2.14.10-alpine")
+        self.assertTrue(report.is_due(row))
+
+    def test_only_the_hop_override_holds_the_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hop = dict(entry("nats-hop-2-12-15", "2.12.15-alpine"), override="A2A_NATS_HOP_IMAGES")
+            pin = dict(entry("nats", "2.10.29-alpine"), override="A2A_NATS_IMAGE")
+            (root / "images.json").write_text(inventory(pin, hop), encoding="utf-8")
+            held = {p["name"]: p["line_held"] for p in report.load_pins(root)}
+        self.assertEqual(held, {"nats": False, "nats-hop-2-12-15": True})
+
+    def test_a_pin_at_the_cadence_is_not_old_and_one_day_more_is(self):
+        pin = {"name": "p", "repository": "reg.example/p", "tag": "stable", "digest": ""}
+        cadence = report.MAX_AGE_DAYS
+        self.assertFalse(report.assess(pin, cadence, FakeRegistry(), cadence)["over_cadence"])
+        self.assertTrue(report.assess(pin, cadence + 1, FakeRegistry(), cadence)["over_cadence"])
+        # The same border through the whole run: the old pins are 100 days old.
+        _, text = self.run_report("--max-age-days", "100")
+        self.assertIn("0 older than 100 days", text)
+        _, text = self.run_report("--max-age-days", "99")
+        self.assertIn("5 older than 99 days", text)
+
+    def test_the_cadence_is_an_argument(self):
+        _, text = self.run_report("--max-age-days", "5")
+        self.assertIn("6 older than 5 days", text)
+        self.assertIn("upstream): `old-behind`, `old-moved`, `young-behind`.", text)
+        _, text = self.run_report("--max-age-days", "365")
+        self.assertIn("0 older than 365 days", text)
+        self.assertIn("upstream): none.", text)
+
+    def test_the_report_goes_to_the_job_summary_and_changes_no_file_of_the_repository(self):
+        before = (self.repo.root / "images.json").read_bytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary.md"
+            _, text = self.run_report(env={report.SUMMARY_ENV: str(summary)})
+            self.assertEqual(summary.read_text(encoding="utf-8"), text)
+        self.assertEqual((self.repo.root / "images.json").read_bytes(), before)
+        status = subprocess.run(
+            ["git", "status", "--porcelain"], cwd=self.repo.root, check=True, capture_output=True, text=True
+        )
+        self.assertEqual(status.stdout, "")
+
+
+class CraneTest(unittest.TestCase):
+    """The `crane` wrapper against a command runner that records each call and answers from a list."""
+
+    def runner(self, answers):
+        self.calls = []
+
+        def run(argv, **kwargs):
+            self.calls.append((argv, kwargs))
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        return run
+
+    def crane(self, answers):
+        return report.Crane(self.runner(answers))
+
+    @staticmethod
+    def done(stdout="", returncode=0, stderr=""):
+        return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=stderr)
+
+    def test_the_tag_list_is_one_crane_ls_with_no_shell_and_a_time_limit(self):
+        crane = self.crane([self.done("1.0.0\n1.0.1\nlatest\n")])
+        self.assertEqual(crane.tags("docker.io/library/nats"), ["1.0.0", "1.0.1", "latest"])
+        argv, kwargs = self.calls[0]
+        # `--` ends the options, so a name that starts with `-` stays a name.
+        self.assertEqual(argv, ["crane", "ls", "--", "docker.io/library/nats"])
+        self.assertFalse(kwargs.get("shell", False))
+        # The output comes back as text: the tags are compared as text.
+        self.assertTrue(kwargs["capture_output"])
+        self.assertTrue(kwargs["text"])
+        self.assertEqual(kwargs["timeout"], report.CRANE_TIMEOUT_SECONDS)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_repository_with_no_tag_gives_an_empty_list(self):
+        crane = self.crane([self.done("")])
+        self.assertEqual(crane.tags("quay.io/o/i"), [])
+
+    def test_the_digest_is_one_crane_digest_of_the_tag(self):
+        crane = self.crane([self.done(DIGEST_A + "\n")])
+        self.assertEqual(crane.digest("quay.io/o/i", "v1"), DIGEST_A)
+        self.assertEqual(self.calls[0][0], ["crane", "digest", "--", "quay.io/o/i:v1"])
+
+    def test_a_command_that_fails_raises_with_its_exit_code_and_the_end_of_its_error_text(self):
+        long_text = "x" * 500 + " GET https://quay.io/v2/: unexpected status code 503\n"
+        crane = self.crane([self.done(returncode=1, stderr=long_text)])
+        with self.assertRaises(RuntimeError) as raised:
+            crane.tags("quay.io/o/i")
+        text = str(raised.exception)
+        self.assertTrue(text.startswith("`crane ls -- quay.io/o/i` failed with exit code 1: "))
+        self.assertTrue(text.endswith("unexpected status code 503"))
+        self.assertLess(len(text), 400)
+
+    def test_a_tag_that_the_registry_does_not_have_is_a_fault_and_not_a_new_digest(self):
+        # What `crane digest` prints for an absent tag: two lines on stderr, exit code 1.
+        absent = (
+            "HEAD request failed, falling back on GET: HEAD https://quay.io/v2/o/i/manifests/v9: "
+            "unexpected status code 404 Not Found (HEAD responses have no body, use GET for details)\n"
+            "Error: GET https://quay.io/v2/o/i/manifests/v9: MANIFEST_UNKNOWN: manifest unknown; unknown tag=v9\n"
+        )
+        crane = self.crane([self.done(returncode=1, stderr=absent)])
+        with self.assertRaisesRegex(RuntimeError, r"exit code 1: .*MANIFEST_UNKNOWN: manifest unknown; unknown tag=v9$"):
+            crane.digest("quay.io/o/i", "v9")
+        # Through the report: the pin is "not checked" with that reason, and it is not due for it.
+        pin = {"name": "p", "repository": "quay.io/o/i", "tag": "v9", "digest": DIGEST_A}
+        answers = [self.done("v9\n"), self.done(returncode=1, stderr=absent)]
+        row = report.assess(pin, 100, self.crane(answers), report.MAX_AGE_DAYS)
+        self.assertIsNone(row["digest_moved"])
+        self.assertEqual(len(row["not_checked"]), 1)
+        self.assertIn("digest: RuntimeError", row["not_checked"][0])
+        self.assertIn("unknown tag=v9", row["not_checked"][0])
+
+    def test_an_answer_that_is_no_digest_is_a_fault_and_not_a_new_digest(self):
+        # Empty, a line beside the digest, and a digest that is too short.
+        for answer in ("\n", f"warning: x\n{DIGEST_A}\n", "sha256:abc\n"):
+            crane = self.crane([self.done(answer)])
+            with self.assertRaisesRegex(ValueError, "gave no digest", msg=repr(answer)):
+                crane.digest("quay.io/o/i", "v1")
+
+    def test_a_time_limit_and_a_missing_crane_go_to_the_caller(self):
+        # `assess` turns each into a "not checked" row; the wrapper hides neither.
+        expired = subprocess.TimeoutExpired(["crane", "ls", "quay.io/o/i"], report.CRANE_TIMEOUT_SECONDS)
+        missing = FileNotFoundError(2, "No such file or directory", "crane")
+        crane = self.crane([expired, missing])
+        with self.assertRaises(subprocess.TimeoutExpired):
+            crane.tags("quay.io/o/i")
+        with self.assertRaises(FileNotFoundError):
+            crane.digest("quay.io/o/i", "v1")
+
+
+class WorkflowTest(unittest.TestCase):
+    def setUp(self):
+        self.workflow = yaml.safe_load(WORKFLOW_FILE.read_text(encoding="utf-8"))
+
+    def test_the_workflow_starts_on_a_schedule_and_by_hand_only(self):
+        # PyYAML reads the key `on` as the boolean True.
+        triggers = self.workflow.get("on") or self.workflow[True]
+        self.assertEqual(set(triggers), {"schedule", "workflow_dispatch"})
+
+    def test_the_report_job_can_only_read(self):
+        # The report changes no pin and opens no pull request: its job has no
+        # permission that writes, and it names no secret. The jobs of the
+        # tracking issue are in test_image_pin_tracking.py.
+        self.assertEqual(self.workflow["permissions"], {})
+        job = self.workflow["jobs"]["report"]
+        self.assertEqual(job["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets.", json.dumps(job))
+
+    def test_the_checkout_has_the_history_that_the_age_needs(self):
+        steps = self.workflow["jobs"]["report"]["steps"]
+        checkout = next(s for s in steps if s.get("uses", "").startswith("actions/checkout@"))
+        self.assertEqual(checkout["with"]["fetch-depth"], 0)
+        self.assertTrue(any("scripts/image_pin_report.py" in s.get("run", "") for s in steps))
+
+    def test_crane_comes_in_by_version_and_checksum_before_the_report_runs(self):
+        # A tool with no pin would change what the weekly run does with no commit.
+        steps = [s for job in self.workflow["jobs"].values() for s in job["steps"]]
+        names = [s.get("name") for s in steps]
+        install = next(s for s in steps if s.get("name") == "Install crane")
+        self.assertRegex(install["env"]["CRANE_VERSION"], r"^v\d+\.\d+\.\d+$")
+        self.assertRegex(install["env"]["CRANE_SHA256"], r"^[0-9a-f]{64}$")
+        # The download and the check use the two pins.
+        self.assertIn("releases/download/${CRANE_VERSION}/", install["run"])
+        self.assertIn('echo "${CRANE_SHA256}  ', install["run"])
+        self.assertIn("| sha256sum -c -", install["run"])
+        self.assertLess(names.index("Install crane"), names.index("Write the report to the job summary"))
+        # An install that fails makes the run red: a green run with no read would tell nobody.
+        self.assertNotIn("|| true", install["run"])
+        self.assertNotIn("continue-on-error", install)
+        self.assertNotIn("if", install)
+        for job in self.workflow["jobs"].values():
+            self.assertNotIn("continue-on-error", job)
+
+
+@unittest.skipUnless(all(shutil.which(tool) for tool in STEP_TOOLS), "the install step needs bash, tar and sha256sum")
+class InstallStepTest(unittest.TestCase):
+    """The run text of the step "Install crane" against stand-in tools: no download and no root.
+
+    A stand-in `curl` gives an archive that the test made, with a `crane` that prints a
+    version. A stand-in `sudo` records its command and does the `install` into a folder of
+    the test. What only a run on a runner shows stays out: the real download, the real
+    archive, and `sudo` on the runner.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.runner_temp = self.tmp / "runner-temp"
+        self.runner_temp.mkdir()
+        workflow = yaml.safe_load(WORKFLOW_FILE.read_text(encoding="utf-8"))
+        steps = [s for job in workflow["jobs"].values() for s in job["steps"]]
+        self.step = next(s for s in steps if s.get("name") == "Install crane")
+
+        # The archive of the test: one member `crane`, a script that prints a version.
+        member = self.tmp / "crane"
+        member.write_text("#!/bin/sh\necho 0.0.0-of-the-test\n", encoding="utf-8")
+        member.chmod(0o755)
+        self.archive = self.tmp / "archive.tar.gz"
+        with tarfile.open(self.archive, "w:gz") as tar:
+            tar.add(member, arcname="crane")
+        self.archive_sha256 = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+
+        self.sudo_calls = self.tmp / "sudo-calls.txt"
+        self._tool("curl", CURL_STAND_IN.format(archive=self.archive))
+        self._tool("sudo", SUDO_STAND_IN.format(calls=self.sudo_calls, bin=self.bin))
+
+    def _tool(self, name, text):
+        path = self.bin / name
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o755)
+
+    def run_step(self, sha256):
+        env = dict(os.environ)
+        env.update(self.step["env"])
+        env.update(CRANE_SHA256=sha256, RUNNER_TEMP=str(self.runner_temp), PATH=f"{self.bin}{os.pathsep}{env['PATH']}")
+        # The shell line of a `run:` text on a runner: bash stops at the first command that fails.
+        return subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", self.step["run"]],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_with_the_right_checksum_the_step_unpacks_installs_and_runs_crane(self):
+        result = self.run_step(self.archive_sha256)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.sudo_calls.read_text(encoding="utf-8").split(),
+            ["install", "-m", "0755", f"{self.runner_temp}/crane", "/usr/local/bin/crane"],
+        )
+        # The last line of the step runs the installed command.
+        self.assertIn("0.0.0-of-the-test", result.stdout)
+
+    def test_with_a_wrong_checksum_the_step_fails_and_installs_nothing(self):
+        # The pin of the workflow is not the sum of the archive of the test.
+        result = self.run_step(self.step["env"]["CRANE_SHA256"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.sudo_calls.exists())
+        self.assertFalse((self.runner_temp / "crane").exists())
+
+
+class DocsTest(unittest.TestCase):
+    def test_the_docs_state_the_cadence_of_the_script(self):
+        text = " ".join(CADENCE_DOC.read_text(encoding="utf-8").split())
+        self.assertIn(f"The cadence is {report.MAX_AGE_DAYS} days as a first value", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
