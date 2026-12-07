@@ -140,15 +140,28 @@ class ShardJobsTest(unittest.TestCase):
 class RecordTest(unittest.TestCase):
     def test_it_writes_the_median_of_the_runs_that_count(self):
         with stand_ins() as (fixtures, env):
+            add_run(fixtures, 3, THREE_SHARD_JOBS, {})
+            add_run(fixtures, 2, [job(31, 1), job(32, 2)], {31: log(*A_10), 32: log(*B_50)})
+            add_run(fixtures, 1, [job(11, 1), job(12, 2)], {11: log(*A_30), 12: log(*B_70)})
+            durations = fixtures / "durations.tsv"
+            done = run_script(env, "record", str(durations), "5", str(SHARDS))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(shards.read_durations(durations), {"tests/test_a.py": 20.0, "tests/test_b.py": 60.0})
+            self.assertIn("run 3:", done.stderr)
+            self.assertNotIn("--job 21", "\n".join(calls(fixtures)))
+
+    def test_it_stops_at_a_run_that_does_not_count_after_one_that_did(self):
+        with stand_ins() as (fixtures, env):
+            add_run(fixtures, 4, THREE_SHARD_JOBS, {})
             add_run(fixtures, 3, [job(31, 1), job(32, 2)], {31: log(*A_10), 32: log(*B_50)})
             add_run(fixtures, 2, THREE_SHARD_JOBS, {})
             add_run(fixtures, 1, [job(11, 1), job(12, 2)], {11: log(*A_30), 12: log(*B_70)})
             durations = fixtures / "durations.tsv"
             done = run_script(env, "record", str(durations), "5", str(SHARDS))
             self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertEqual(shards.read_durations(durations), {"tests/test_a.py": 20.0, "tests/test_b.py": 60.0})
-            self.assertIn("run 2:", done.stderr)
-            self.assertNotIn("--job 21", "\n".join(calls(fixtures)))
+            self.assertEqual(shards.read_durations(durations), {"tests/test_a.py": 10.0, "tests/test_b.py": 50.0})
+            viewed = [call.split()[2] for call in calls(fixtures) if call.startswith("run view ")]
+            self.assertEqual(sorted(set(viewed)), ["2", "3", "4"])
 
     def test_it_reads_green_push_runs_of_the_workflow_on_main(self):
         with stand_ins() as (fixtures, env):

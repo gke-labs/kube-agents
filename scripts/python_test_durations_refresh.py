@@ -20,7 +20,9 @@ tree that `main` may never hold, and a file one of them changed takes a time
 A run counts when it has one green job for each of the `<shards>` shards,
 named as the workflow names them. A run from before the workflow had that many
 shards does not count. The script reads at most RUN_SCAN_LIMIT green runs,
-newest first, to find `<runs>` that count, and fails when none does.
+newest first, to find `<runs>` that count, and fails when none does. It stops
+at the first run that does not count after one that did: the runs older than
+that one are from before the workflow had that many shards.
 
 A job's log comes from `gh run view --job <id> --log`. The REST endpoint
 `actions/jobs/<id>/logs` answered with no content when this was written
@@ -130,6 +132,8 @@ def download(runs: int, shards: int, repository: str) -> list[str]:
         found = shard_jobs(jobs, shards)
         if found is None:
             print(f"run {run}: not one green job for each of {shards} shards; left out", file=sys.stderr)
+            if counted:
+                break
             continue
         for shard, job in sorted(found.items()):
             text = gh("run", "view", str(run), "--repo", repository, "--job", str(job), "--log")
