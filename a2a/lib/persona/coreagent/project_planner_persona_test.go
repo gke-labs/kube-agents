@@ -29,8 +29,8 @@ var projectPlannerVendored = map[string]string{
 }
 
 // The persona loads and renders for core-agent with read_file and shell
-// alone (no web search, no MCP server), its two skills, and no parameters:
-// a consult names no target.
+// alone (no web search, no MCP server), its four skills, and no parameters:
+// a consult names no target, and neither does the weekly review.
 func TestTheProjectPlannerPersonaRendersWhole(t *testing.T) {
 	p := load(t, projectPlannerPersonaDir)
 	grantsExactly(t, renderShipped(t, p), persona.ToolReadFile, persona.ToolShell)
@@ -39,7 +39,7 @@ func TestTheProjectPlannerPersonaRendersWhole(t *testing.T) {
 		skills = append(skills, s.Name)
 	}
 	slices.Sort(skills)
-	if want := []string{"project-records", "version-control"}; !slices.Equal(skills, want) {
+	if want := []string{"project-records", "project-review", "record-proposal", "version-control"}; !slices.Equal(skills, want) {
 		t.Errorf("skills = %v, want %v", skills, want)
 	}
 	if len(p.Manifest.Parameters) != 0 {
@@ -105,6 +105,46 @@ func TestTheProjectPlannerPersonaNamesNoPlatformHomeOrCluster(t *testing.T) {
 		for _, banned := range []string{"get-credentials", "kanban_", "/opt/data", "skill_view", "$HERMES_", "SETTINGS.md", "USER.md", "cluster_preflight"} {
 			if strings.Contains(text, banned) {
 				t.Errorf("%s still says %q", name, banned)
+			}
+		}
+	}
+}
+
+// The weekly review and the chat proposal keep the lines that hold them to
+// no write (a person commits a proposed record, I-203) and keep a candidate
+// in the digest to its links and label.
+func TestTheProjectPlannerReviewAndProposalSkillsWriteNothing(t *testing.T) {
+	p := load(t, projectPlannerPersonaDir)
+	text := map[string]string{}
+	for _, s := range p.Skills {
+		for _, f := range s.Files {
+			if persona.IsMarkdown(f.Path) {
+				text[s.Name] += string(f.Data)
+			}
+		}
+	}
+	for name, lines := range map[string][]string{
+		"project-review": {
+			"answer exactly `[SILENT]`",
+			"Never quote, paraphrase or draft the record it would become",
+			"python3 \"$S\" save --file state.json --digest digest.md",
+		},
+		"record-proposal": {
+			"Never push, publish, branch, commit, or open, comment on or update a pull request or an issue",
+			"The script writes nothing.",
+			"Never put this in the weekly digest.",
+		},
+	} {
+		for _, line := range lines {
+			if !strings.Contains(text[name], line) {
+				t.Errorf("%s no longer says %q", name, line)
+			}
+		}
+	}
+	for _, name := range []string{"project-review", "record-proposal"} {
+		for _, verb := range []string{"\" publish", "\" commit", "proposal create", "issue comment", "\" branch "} {
+			if strings.Contains(text[name], verb) {
+				t.Errorf("%s names the write verb %q", name, verb)
 			}
 		}
 	}

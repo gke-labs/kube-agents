@@ -297,5 +297,96 @@ class TheStore(unittest.TestCase):
         self.assertEqual((code, out), (1, {"error": "no scheduled task"}))
 
 
+SOURCES_FIXTURE = HERE.parents[1].parent / "a2a" / "memory" / "testdata" / "record_sources.json"
+
+
+class TheProposal(unittest.TestCase):
+    def make(self, **over):
+        args = dict(kind="lesson", record_id="LES-2026-014", title="checkout-api: start-up probe before liveness",
+                    sources=[{"type": "issue", "ref": "acme/infra#52"}, {"type": "pr", "ref": "acme/infra#56"}],
+                    managed=["acme/infra"], project_repo="acme/records", branch="main",
+                    body="checkout-api crash-looped twice before #56 added a start-up probe.\n", today="2026-12-07",
+                    scope={"resources": ["Deployment/shop/checkout-api"]})
+        args.update(over)
+        return ps.proposal(**args)
+
+    def test_the_file_path_and_link_a_person_needs(self):
+        out = self.make()
+        self.assertEqual(out["path"], "knowledge/lesson/LES-2026-014.md")
+        self.assertTrue(out["file"].startswith("---\ntype: lesson\nid: LES-2026-014\n"))
+        self.assertIn("status: proposed\n", out["file"])
+        self.assertIn("sources:\n  - type: issue\n    ref: acme/infra#52\n  - type: pr\n    ref: acme/infra#56\n", out["file"])
+        self.assertTrue(out["link"].startswith("https://github.com/acme/records/new/main?filename=knowledge/lesson/LES-2026-014.md&value="))
+        self.assertTrue(out["link_has_file"])
+        from urllib.parse import parse_qs, urlsplit
+        self.assertEqual(parse_qs(urlsplit(out["link"]).query)["value"], [out["file"]])
+
+    def test_the_record_passes_the_records_own_validator(self):
+        validator = HERE.parents[1] / "platform" / "skills" / "decision-memory" / "scripts" / "decision_memory.py"
+        out = self.make()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / out["path"]
+            path.parent.mkdir(parents=True)
+            path.write_text(out["file"])
+            import subprocess
+            done = subprocess.run([sys.executable, str(validator), "--repo", tmp, "validate"], capture_output=True, text=True, check=False)
+            report = json.loads(done.stdout)
+            self.assertTrue(report["ok"], report["problems"])
+
+    def test_a_long_record_gets_the_bare_link_and_the_file_to_paste(self):
+        out = self.make(body="x" * 8000)
+        self.assertFalse(out["link_has_file"])
+        self.assertEqual(out["link"], "https://github.com/acme/records/new/main?filename=knowledge/lesson/LES-2026-014.md")
+        self.assertIn("x" * 8000, out["file"])
+
+    def test_a_record_that_would_fail_the_source_check_is_not_offered(self):
+        cases = {
+            "no-source": [],
+            "unknown-source-type": [{"type": "record", "ref": "LES-2026-001"}],
+            "unparseable-ref": [{"type": "pr", "ref": "https://github.com/acme/infra/pull/56"}],
+            "repo-not-managed": [{"type": "pr", "ref": "acme/other-infra#12"}],
+        }
+        for refusal, sources in cases.items():
+            with self.subTest(refusal=refusal), self.assertRaisesRegex(ps.Refused, refusal):
+                self.make(sources=sources)
+
+    def test_the_shape_of_every_other_field_is_held(self):
+        for over, why in (
+            ({"record_id": "DEC-2026-014"}, "LES-YYYY-NNN"),
+            ({"kind": "plan"}, "--type"),
+            ({"title": "two\nlines"}, "one line"),
+            ({"project_repo": "records"}, "owner/name"),
+            ({"branch": "../main"}, "branch name"),
+            ({"body": "---\ntype: decision\n---\n"}, "frontmatter fence"),
+            ({"scope": {}}, "needs a scope"),
+            ({"scope": {"resources": ["two words"]}}, "one token"),
+        ):
+            with self.subTest(over=over), self.assertRaisesRegex(ps.Refused, why):
+                self.make(**over)
+
+    def test_the_command_line_writes_nothing_and_prints_the_three(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            body = Path(tmp) / "body.md"
+            body.write_text("Twice, then fixed.\n")
+            before = sorted(Path(tmp).iterdir())
+            code, out = ps.run(["proposal", "--type", "lesson", "--id", "LES-2026-014", "--title", "t",
+                                "--source", "pr:acme/infra#56", "--managed", "acme/infra",
+                                "--project-repo", "acme/records", "--body-file", str(body), "--date", "2026-12-07",
+                                "--scope-resource", "Deployment/shop/checkout-api"],
+                               store_factory=lambda: self.fail("a proposal opens no store"))
+            self.assertEqual(code, 0, out)
+            self.assertEqual(set(out), {"path", "file", "link", "link_has_file"})
+            self.assertEqual(sorted(Path(tmp).iterdir()), before)
+
+    def test_the_grammar_agrees_with_the_shared_record_source_cases(self):
+        if not SOURCES_FIXTURE.exists():
+            self.skipTest("a2a/memory/testdata/record_sources.json is not on this tree yet")
+        cases = json.loads(SOURCES_FIXTURE.read_text())["cases"]
+        managed = frozenset({"acme/gitops", "acme.inc/git_ops-2"})
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertEqual(ps.source_refusal({"type": case["type"], "ref": case["ref"]}, managed), case["want"])
+
+
 if __name__ == "__main__":
     unittest.main()

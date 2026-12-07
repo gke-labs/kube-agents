@@ -10,6 +10,11 @@ You read three things, all through the `version-control` skill, and nothing else
 
 You read no cluster. You don't run `kubectl` or `gcloud`, and you don't answer from what a cluster looks like now. If the question needs live state, say so in your answer.
 
+## Two other kinds of task
+
+- **The weekly project review.** When the task is the built-in schedule's review rather than a question, follow the `project-review` skill instead of "How to work" and "The answer" below. Its answer is a digest, or exactly `[SILENT]`.
+- **A record a person asks for.** When a person asks you to write up a lesson or decision, follow the `record-proposal` skill. You reply with the file, its path and a link, and they open the pull request.
+
 ## How to work
 
 1. Set `V` as the `version-control` skill says, then run `python3 "$V" identity` to learn the managed repositories. Those are the only repositories you can see. You read all of them: the skill's rule to stop when more than one repository could fit doesn't apply to you.

@@ -19,6 +19,12 @@ broker's report routes. Nothing else writes that stream.
         Checks the state and the digest against the rules below, prunes
         `named`, and writes `state-<task>`, the ring entry and `latest`. With
         --digest it writes `report-<task>` too. A silent run passes no --digest.
+    planner_state.py proposal --type lesson --id LES-2026-014 --title ... \
+            --source pr:acme/infra#12 --managed acme/infra --project-repo acme/records \
+            --scope-resource Deployment/shop/checkout-api --body-file body.md
+        For a person who asked in chat: prints a proposed record's file, its
+        path and a GitHub new-file link on the project repository. Writes
+        nothing anywhere. Refuses a record that wouldn't pass the source check.
 
 The rules `save` holds, so a run can't break them by wording:
 
@@ -266,6 +272,124 @@ def record_bytes(doc: dict) -> bytes:
     return (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
 
+# --- a proposed record, for a person to commit ------------------------------------
+#
+# Brian's call on the chat path (12-07): no agent write. Asked in chat, the
+# planner replies with the ready-to-commit record file, its path, and a link to
+# GitHub's new-file page on the project repository. The person opens the pull
+# request, and a person merges it.
+
+# The record source grammar, as a2a/memory/types.go and decision_memory.py read
+# it (a2a/memory/testdata/record_sources.json holds the three to the same
+# cases): a closed set of types, each ref parsed whole.
+SOURCE_TYPES = ("pr", "issue", "incident")
+SOURCE_FORGE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*#[1-9][0-9]*")
+SOURCE_INCIDENT_REF = re.compile(
+    r"[a-z][a-z0-9-]{4,28}[a-z0-9]/[a-z0-9-]{1,63}/[a-z]([a-z0-9-]{0,38}[a-z0-9])?/"
+    r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?@[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}"
+)
+# Go's strings.TrimSpace: str.strip() also strips \x1c-\x1f, which Go keeps.
+_GO_EDGE_SPACE = re.compile(r"^[^\S\x1c-\x1f]+|[^\S\x1c-\x1f]+$")
+REFUSAL_NO_SOURCE = "no-source"
+REFUSAL_UNKNOWN_TYPE = "unknown-source-type"
+REFUSAL_UNPARSEABLE = "unparseable-ref"
+REFUSAL_NOT_MANAGED = "repo-not-managed"
+
+RECORD_KINDS = {"lesson": "LES", "decision": "DEC"}
+RECORD_ID_RE = re.compile(r"\A(?P<prefix>LES|DEC)-\d{4}-\d{3,4}\Z")
+REPO_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+BRANCH_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._/-]{0,99}\Z")
+TITLE_MAX = 120
+BODY_MAX_BYTES = 8192
+# Browsers and GitHub take URLs well past this; past it, the person pastes the file.
+NEW_FILE_URL_MAX = 8000
+# The record format's scope (decision_memory.py: an unscoped record never matches).
+SCOPE_KEYS = ("resources", "paths", "checks")
+SCOPE_VALUE_RE = re.compile(r"\A[^\s\x00-\x1f]{1,200}\Z")
+
+
+def source_refusal(source: Any, managed: frozenset[str]) -> str:
+    """The named refusal for one `{type, ref}` source, or "" when it stands."""
+    if not isinstance(source, dict):
+        return REFUSAL_UNKNOWN_TYPE
+    kind = _GO_EDGE_SPACE.sub("", source.get("type")) if isinstance(source.get("type"), str) else ""
+    ref = _GO_EDGE_SPACE.sub("", source.get("ref")) if isinstance(source.get("ref"), str) else ""
+    if kind not in SOURCE_TYPES:
+        return REFUSAL_UNKNOWN_TYPE
+    if kind == "incident":
+        return "" if SOURCE_INCIDENT_REF.fullmatch(ref) else REFUSAL_UNPARSEABLE
+    if not SOURCE_FORGE_REF.fullmatch(ref):
+        return REFUSAL_UNPARSEABLE
+    return "" if ref.split("#", 1)[0].lower() in managed else REFUSAL_NOT_MANAGED
+
+
+def sources_refusal(sources: list, managed: frozenset[str]) -> str:
+    if not sources:
+        return REFUSAL_NO_SOURCE
+    for source in sources:
+        refusal = source_refusal(source, managed)
+        if refusal:
+            return refusal
+    return ""
+
+
+def parse_source_arg(text: str) -> dict:
+    kind, sep, ref = text.partition(":")
+    if not sep:
+        raise Refused(f"--source is <type>:<ref>, e.g. pr:acme/infra#12: {text!r}")
+    return {"type": kind, "ref": ref}
+
+
+def proposal(kind: str, record_id: str, title: str, sources: list[dict], managed: list[str], project_repo: str,
+             branch: str, body: str, today: str, scope: dict[str, list[str]] | None = None) -> dict:
+    """The record file, its path and the new-file link. Refuses a record that wouldn't pass the source check."""
+    if kind not in RECORD_KINDS:
+        raise Refused(f"--type is one of {sorted(RECORD_KINDS)}")
+    match = RECORD_ID_RE.match(record_id)
+    if not match or match.group("prefix") != RECORD_KINDS[kind]:
+        raise Refused(f"a {kind} record's id is {RECORD_KINDS[kind]}-YYYY-NNN: {record_id!r}")
+    if not title.strip() or len(title) > TITLE_MAX or "\n" in title or "\r" in title:
+        raise Refused(f"the title is one line of at most {TITLE_MAX} characters")
+    if not REPO_RE.match(project_repo):
+        raise Refused(f"--project-repo is owner/name: {project_repo!r}")
+    if not BRANCH_RE.match(branch) or ".." in branch:
+        raise Refused(f"--branch is a branch name: {branch!r}")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", today):
+        raise Refused("--date is YYYY-MM-DD")
+    allowed = frozenset(repo.lower() for repo in managed)
+    refusal = sources_refusal(sources, allowed)
+    if refusal:
+        raise Refused(f"the record would fail the source check ({refusal}); every source must be a pr, issue or incident this install can see")
+    if len(body.encode("utf-8")) > BODY_MAX_BYTES:
+        raise Refused(f"the body is over {BODY_MAX_BYTES} bytes")
+    if re.search(r"(?m)^---\s*$", body):
+        raise Refused("the body carries a frontmatter fence; the script writes the frontmatter")
+    scope = {key: [v for v in values if v] for key, values in (scope or {}).items() if key in SCOPE_KEYS}
+    if not any(scope.values()):
+        raise Refused("a record needs a scope: at least one --scope-resource, --scope-path or --scope-check")
+    for values in scope.values():
+        for value in values:
+            if not SCOPE_VALUE_RE.match(value):
+                raise Refused(f"a scope entry is one token of at most 200 characters: {value[:80]!r}")
+    lines = ["---", f"type: {kind}", f"id: {record_id}", f"title: {json.dumps(title.strip())}", "status: proposed",
+             f"date: {today}", "scope:"]
+    for key in SCOPE_KEYS:
+        if scope.get(key):
+            lines.append(f"  {key}:")
+            lines += [f"    - {json.dumps(value)}" for value in scope[key]]
+    lines.append("sources:")
+    for source in sources:
+        lines += [f"  - type: {_GO_EDGE_SPACE.sub('', source['type'])}", f"    ref: {_GO_EDGE_SPACE.sub('', source['ref'])}"]
+    text = "\n".join(lines) + "\n---\n\n" + body.strip() + "\n"
+    path = f"knowledge/{kind}/{record_id}.md"
+    from urllib.parse import quote  # noqa: PLC0415 -- only this subcommand needs it
+
+    base = f"https://github.com/{project_repo}/new/{quote(branch, safe='/')}?filename={quote(path, safe='/')}"
+    link = f"{base}&value={quote(text, safe='')}"
+    with_file = len(link) <= NEW_FILE_URL_MAX
+    return {"path": path, "file": text, "link": link if with_file else base, "link_has_file": with_file}
+
+
 # --- the store --------------------------------------------------------------------
 
 
@@ -372,8 +496,26 @@ def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now) ->
     save = commands.add_parser("save")
     save.add_argument("--file", required=True)
     save.add_argument("--digest")
+    prop = commands.add_parser("proposal")
+    prop.add_argument("--type", required=True, dest="kind")
+    prop.add_argument("--id", required=True, dest="record_id")
+    prop.add_argument("--title", required=True)
+    prop.add_argument("--source", action="append", default=[])
+    prop.add_argument("--managed", action="append", default=[])
+    prop.add_argument("--project-repo", required=True)
+    prop.add_argument("--branch", default="main")
+    prop.add_argument("--body-file", required=True)
+    prop.add_argument("--date")
+    prop.add_argument("--scope-resource", action="append", default=[])
+    prop.add_argument("--scope-path", action="append", default=[])
+    prop.add_argument("--scope-check", action="append", default=[])
     args = parser.parse_args(argv)
     try:
+        if args.command == "proposal":
+            sources = [parse_source_arg(text) for text in args.source]
+            return 0, proposal(args.kind, args.record_id, args.title, sources, args.managed, args.project_repo,
+                               args.branch, _read(args.body_file), args.date or now().strftime("%Y-%m-%d"),
+                               {"resources": args.scope_resource, "paths": args.scope_path, "checks": args.scope_check})
         if args.command == "window":
             text = _read(args.config) if args.config and os.path.exists(args.config) else None
             days, note = stall_days(text)

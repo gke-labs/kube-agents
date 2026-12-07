@@ -10,6 +10,8 @@ It's published as the `persona-project-planner` image (`a2a/Dockerfile.persona-p
 
 - [`skills/version-control/`](skills/version-control/SKILL.md) is a copy of the cluster persona's skill, `SKILL.md` and `scripts/vcs.py`, byte for byte. `a2a/lib/persona/coreagent/project_planner_persona_test.go` holds the copy to its source. The instructions forbid its write verbs. The broker refuses them unless the task's credential carries the change permit.
 - [`skills/project-records/`](skills/project-records/SKILL.md) is the persona's own: where the GitOps repository keeps decision and lesson records and how to read their status.
+- [`skills/project-review/`](skills/project-review/SKILL.md) is the weekly review a built-in schedule runs: what to look for, the digest's shape, and `scripts/planner_state.py`, which keeps the review's state in the audit-report store between runs and holds the digest's caps. Its tests are in `agents/project-planner/scripts/`, outside the image.
+- [`skills/record-proposal/`](skills/record-proposal/SKILL.md) answers a person who asks for a record: the ready-to-commit file, its path and a GitHub new-file link on the project repository, from `planner_state.py proposal`. The person opens the pull request; the persona writes nothing.
 
 ## What it needs before it runs
 
