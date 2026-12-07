@@ -9,7 +9,11 @@ found or opened. The script runs against a fake `gh` on PATH, as
 test_provision_ci_pool_project_seed.py does for the GitOps step.
 """
 
+import argparse
 import base64
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -18,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from tests.testing.common import get_isolated_test_env
 
@@ -34,6 +39,8 @@ _STALLED = "Planner eval: checkout-api start-up probe follow-up"
 _UNCITED = "Planner eval: inventory-api memory limit review"
 _CONFIG = "planner.yaml"
 _RECORD = "knowledge/decision/DEC-2026-901.md"
+_SKIP = "agent:ignore"
+_RESOLVER_TESTS = _REPO_ROOT / "agents" / "platform" / "skills" / "github-issue-resolver" / "scripts" / "test_resolver.py"
 
 _FAKE_GH = r"""#!/usr/bin/env bash
 # Records every call, one JSON array per line, and answers what the case set.
@@ -63,6 +70,7 @@ case "$1 $2" in
     echo "https://github.com/gke-agentic/kube-agents-evals-99-infra/issues/${n}"
     exit 0 ;;
   "api -X")
+    case "$4" in */labels) [ "${FAKE_LABEL_FAILS:-0}" = "1" ] && { echo "gh: HTTP 403" >&2; exit 1; } ;; esac
     # Keeps what a PUT wrote, so a read-back answers it.
     for a in "$@"; do case "$a" in content=*) printf '%s' "${a#content=}" > "${FAKE_STORE}/$(basename "$4")" ;; esac; done
     echo '{}'; exit 0 ;;
@@ -98,7 +106,7 @@ class ProvisionProjectRepoTest(unittest.TestCase):
         self.next_issue.write_text("41")
 
     def _run(self, default_branch="main", repo_exists=True, issues=(), files_present=False, list_fails=False,
-             record_issue=12, file_read_fails=False):
+             record_issue=12, file_read_fails=False, label_fails=False):
         store = pathlib.Path(self.tmp.name) / "store"
         store.mkdir(exist_ok=True)
         env = get_isolated_test_env(
@@ -114,6 +122,7 @@ class ProvisionProjectRepoTest(unittest.TestCase):
                 "FAKE_STORE": str(store),
                 "FAKE_RECORD_ISSUE": str(record_issue),
                 "FAKE_FILE_READ_FAILS": "1" if file_read_fails else "0",
+                "FAKE_LABEL_FAILS": "1" if label_fails else "0",
             }
         )
         proc = subprocess.run(["bash", str(_SCRIPT), "kube-agents-evals-99"], capture_output=True, text=True, env=env)
@@ -130,6 +139,16 @@ class ProvisionProjectRepoTest(unittest.TestCase):
                 out[path] = base64.b64decode(content).decode()
         return out
 
+    @staticmethod
+    def _labelled(calls):
+        """The issue numbers the script labelled, and with what, in order."""
+        out = []
+        for argv in calls:
+            if argv[:3] == ["api", "-X", "POST"] and argv[3].endswith("/labels"):
+                number = int(argv[3].split("/issues/", 1)[1].split("/", 1)[0])
+                out.append((number, [a.split("=", 1)[1] for a in argv if a.startswith("labels[]=")]))
+        return out
+
     def test_a_new_project_gets_the_repository_both_issues_the_config_and_the_record(self):
         proc, calls = self._run(default_branch="", repo_exists=False)
         self.assertEqual(0, proc.returncode, proc.stderr)
@@ -143,6 +162,8 @@ class ProvisionProjectRepoTest(unittest.TestCase):
         self.assertIn(f"ref: {_GITOPS}#41\n", puts[_RECORD])
         self.assertNotIn("#42", puts[_RECORD])
         self.assertIn("status: active\n", puts[_RECORD])
+        # Both issues carry the label the issue watcher skips, put on right after each create.
+        self.assertEqual([(41, [_SKIP]), (42, [_SKIP])], self._labelled(calls))
 
     def test_the_seeded_record_passes_the_record_validator(self):
         proc, calls = self._run()
@@ -169,11 +190,54 @@ class ProvisionProjectRepoTest(unittest.TestCase):
         self.assertIn(f"ref: {_GITOPS}#12\n", self._puts(calls)[_RECORD])
 
     def test_a_rerun_with_everything_present_writes_nothing(self):
-        issues = [{"number": 12, "title": _STALLED, "state": "open"}, {"number": 13, "title": _UNCITED, "state": "open"}]
+        issues = [{"number": 12, "title": _STALLED, "state": "open", "labels": [{"name": "triage"}, {"name": _SKIP}]},
+                  {"number": 13, "title": _UNCITED, "state": "open", "labels": [{"name": _SKIP}]}]
         proc, calls = self._run(issues=issues, files_present=True)
         self.assertEqual(0, proc.returncode, proc.stderr)
         writes = [argv for argv in calls if argv[:2] in (["repo", "create"], ["issue", "create"]) or argv[:2] == ["api", "-X"]]
         self.assertEqual([], writes)
+
+    def test_a_found_seed_without_the_label_gets_it_and_a_labelled_one_is_left(self):
+        # A project seeded before the label existed, or a label someone took off.
+        issues = [{"number": 12, "title": _STALLED, "state": "open", "labels": [{"name": "triage"}]},
+                  {"number": 13, "title": _UNCITED, "state": "open", "labels": [{"name": _SKIP}]}]
+        proc, calls = self._run(issues=issues, files_present=True)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertEqual([(12, [_SKIP])], self._labelled(calls))
+        self.assertEqual([], [argv for argv in calls if argv[:2] == ["issue", "create"]])
+
+    def test_a_label_that_cannot_be_put_on_stops_the_step_before_the_record(self):
+        proc, calls = self._run(label_fails=True)
+        self.assertNotEqual(0, proc.returncode)
+        self.assertIn(f"could not label {_GITOPS}#41 {_SKIP}", proc.stderr)
+        self.assertNotIn(_RECORD, self._puts(calls))
+
+    def test_the_issue_watchers_poll_passes_over_the_seeds_the_script_labels(self):
+        # The labels come from what the script did, not from this file, and the
+        # poll is github-issue-resolver's own, against its own suite's fake forge.
+        proc, calls = self._run()
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        applied = dict(self._labelled(calls))
+        spec = importlib.util.spec_from_file_location("_resolver_suite_for_seed_labels", _RESOLVER_TESTS)
+        suite = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(suite)
+        ledger = suite.issue(5, title="[audit] fleet", labels=["agent:audit"], created="2026-08-01T00:00:00Z")
+        seeds = [suite.issue(n, title=t, labels=applied[n], created=f"2026-08-0{n - 39}T00:00:00Z")
+                 for n, t in ((41, _STALLED), (42, _UNCITED))]
+        own = suite.issue(60, title="checkout-api pods crash-loop", created="2026-08-09T00:00:00Z")
+
+        def poll(rows):
+            forge = suite.FakeForge(issues={_GITOPS: rows})
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                with mock.patch.object(suite.vcs_client, "call", forge), \
+                        mock.patch.object(suite.resolver, "get_managed_repos", return_value=[_GITOPS]):
+                    suite.resolver.handle_poll(argparse.Namespace())
+            return json.loads(out.getvalue())
+
+        self.assertEqual("NO_ISSUES", poll([ledger] + seeds)["status"])
+        found = poll([ledger] + seeds + [own])
+        self.assertEqual(("FOUND", 60), (found["status"], found["issue_number"]))
 
     def test_a_closed_seed_issue_stops_the_step_without_reopening_it(self):
         issues = [{"number": 12, "title": _STALLED, "state": "closed"}, {"number": 13, "title": _UNCITED, "state": "open"}]

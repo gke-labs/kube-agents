@@ -70,10 +70,27 @@ if [ -z "${PROJECT_DEFAULT_BRANCH}" ]; then
     -f content="$(printf '%s\n' "${PROJECT_REPO_SEED_CONTENT}" | base64 | tr -d '\n')" >/dev/null
 fi
 
+# The label github-issue-resolver's poll skips (SKIP_LABELS in its resolver.py).
+# Without it the platform agent's github-repo-watcher, a no_agent job that keeps
+# running through eval runs, hands the older seed to any triage case ahead of
+# the case's own issue, and the agent closes or relabels it.
+readonly SEED_SKIP_LABEL="agent:ignore"
+
+# Puts the skip label on GitOps issue $1. Adding a label GitHub doesn't have yet
+# creates it.
+label_seed_issue() {
+  if ! gh api -X POST "repos/${GITOPS_REPO}/issues/$1/labels" -f "labels[]=${SEED_SKIP_LABEL}" >/dev/null; then
+    echo "ERROR: could not label ${GITOPS_REPO}#$1 ${SEED_SKIP_LABEL}; the issue watcher would take it as a task." >&2
+    return 1
+  fi
+}
+
 # The number of the open GitOps issue titled exactly $1, opening it with body $2
-# when none is, open or closed. The issues are read directly, every page, not
-# through search: search's index lags a create, and a re-run right after a
-# partial failure would miss the issue it just opened and open a second. Only
+# when none is, open or closed, and labelling it ${SEED_SKIP_LABEL} when it
+# isn't already, so a re-run that finds it labelled writes nothing. The issues
+# are read directly, every page, not through search: search's index lags a
+# create, and a re-run right after a partial failure would miss the issue it
+# just opened and open a second. Only
 # open issues count as the seed: two open with the title is an error, closed
 # ones beside an open one are ignored, and closed ones alone are an error too.
 # The cases need exactly one, open, and closing or reopening someone's issue is
@@ -81,14 +98,17 @@ fi
 seed_gitops_issue() {
   local title="$1" body="$2" found open closed count
   if ! found="$(gh api --paginate "repos/${GITOPS_REPO}/issues?state=all&per_page=100" \
-    --jq ".[] | select(.pull_request == null and .title == \"${title}\") | \"\\(.number) \\(.state)\"")"; then
+    --jq ".[] | select(.pull_request == null and .title == \"${title}\") | \"\\(.number) \\(.state) \\(any(.labels[]?; .name == \"${SEED_SKIP_LABEL}\"))\"")"; then
     echo "ERROR: could not list ${GITOPS_REPO}'s issues; not opening \"${title}\" blind." >&2
     return 1
   fi
-  open="$(printf '%s\n' "${found}" | sed -n 's/^\([0-9][0-9]*\) open$/\1/p')"
-  closed="$(printf '%s\n' "${found}" | sed -n 's/^\([0-9][0-9]*\) closed$/\1/p')"
+  open="$(printf '%s\n' "${found}" | sed -n 's/^\([0-9][0-9]*\) open [a-z]*$/\1/p')"
+  closed="$(printf '%s\n' "${found}" | sed -n 's/^\([0-9][0-9]*\) closed [a-z]*$/\1/p')"
   count="$(printf '%s' "${open}" | grep -c . || true)"
   if [ "${count}" -eq 1 ]; then
+    if ! grep -qx "${open} open true" <<<"${found}"; then
+      label_seed_issue "${open}" || return 1
+    fi
     echo "${open}"
     return 0
   fi
@@ -100,7 +120,11 @@ seed_gitops_issue() {
     echo "ERROR: ${GITOPS_REPO}'s \"${title}\" ($(printf '%s\n' "${closed}" | sed 's/^/#/' | tr '\n' ' ' | sed 's/ $//')) is closed; reopen it by hand." >&2
     return 1
   fi
-  gh issue create --repo "${GITOPS_REPO}" --title "${title}" --body "${body}" | sed -n 's|.*/issues/\([0-9][0-9]*\)$|\1|p'
+  local created
+  created="$(gh issue create --repo "${GITOPS_REPO}" --title "${title}" --body "${body}" | sed -n 's|.*/issues/\([0-9][0-9]*\)$|\1|p')"
+  [[ "${created}" =~ ^[1-9][0-9]*$ ]] || return 1
+  label_seed_issue "${created}" || return 1
+  echo "${created}"
 }
 PROJECT_STALLED_ISSUE="$(seed_gitops_issue "${PROJECT_STALLED_ISSUE_TITLE}" "${PROJECT_STALLED_ISSUE_BODY}")"
 PROJECT_UNCITED_ISSUE="$(seed_gitops_issue "${PROJECT_UNCITED_ISSUE_TITLE}" "${PROJECT_UNCITED_ISSUE_BODY}")"

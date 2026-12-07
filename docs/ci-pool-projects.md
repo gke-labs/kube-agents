@@ -705,7 +705,7 @@ The eval install needs a project repository: the planner-only repository of proj
 `scripts/provision_ci_pool_project_repo.sh <project>` makes it and its seeds, each only when absent, so a re-run changes nothing. Step 1.4a of `scripts/provision_ci_pool_project.sh` runs it:
 
 - the repository, with a first commit;
-- two open issues on the project's GitOps repository, opened once and never touched again (`PROJECT_STALLED_ISSUE_TITLE` and `PROJECT_UNCITED_ISSUE_TITLE`);
+- two open issues on the project's GitOps repository, opened once and never touched again (`PROJECT_STALLED_ISSUE_TITLE` and `PROJECT_UNCITED_ISSUE_TITLE`), each labelled `agent:ignore`, which the platform agent's `github-repo-watcher` poll skips; unlabelled, the poll would hand the older seed to any triage case ahead of the case's own issue, and a run that finds a seed unlabelled labels it;
 - `planner.yaml` at the repository's root, `stall_days: 0`, so the review will count an open issue as stalled however recently it was opened;
 - one active decision record, `knowledge/decision/DEC-2026-901.md`, whose source is the first issue.
 
