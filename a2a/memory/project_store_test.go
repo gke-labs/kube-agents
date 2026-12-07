@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 // projectHindsight is a stand-in Hindsight that records every request by bank
@@ -244,5 +246,234 @@ func TestTheProjectSyncRefusesASharedRecord(t *testing.T) {
 	}
 	if got := hs.retained[ProjectBankID]; len(got) != 0 {
 		t.Errorf("retained %v", got)
+	}
+}
+
+// recallHindsight answers a recall with hits and a document list with docs,
+// and records each recall's tags.
+type recallHindsight struct {
+	mu     sync.Mutex
+	hits   []map[string]any
+	docs   []HindsightDocument
+	recall [][]string
+	banks  []string
+}
+
+func (f *recallHindsight) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if rest, ok := strings.CutPrefix(r.URL.Path, "/v1/default/banks/"); ok {
+		bank, _, _ := strings.Cut(rest, "/")
+		f.banks = append(f.banks, bank)
+	}
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/memories/recall"):
+		var body struct {
+			Tags []string `json:"tags"`
+		}
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		f.recall = append(f.recall, body.Tags)
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": f.hits})
+	case strings.HasSuffix(r.URL.Path, "/documents"):
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": f.docs})
+	default:
+		_, _ = w.Write([]byte(`{}`))
+	}
+}
+
+func projectQuery(t *testing.T, fields map[string]any) []byte {
+	t.Helper()
+	body := map[string]any{"schema": ProjectQuerySchema, "query": "what do we know about checkout?"}
+	for k, v := range fields {
+		if v == nil {
+			delete(body, k)
+		} else {
+			body[k] = v
+		}
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// The request is read strictly: an unknown or missing schema, any key the
+// schema doesn't name (tags, bank, action, repo among them), trailing data
+// and over-cap fields are refused before anything is asked of Hindsight.
+func TestTheProjectQueryDecodesStrictly(t *testing.T) {
+	listProject(t, "acme/plans")
+	hs := &recallHindsight{}
+	srv := httptest.NewServer(http.HandlerFunc(hs.serve))
+	defer srv.Close()
+	cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops", Hindsight: NewHindsightClient(srv.URL, DefaultBankID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string][]byte{
+		"missing schema":   projectQuery(t, map[string]any{"schema": nil}),
+		"shared schema":    projectQuery(t, map[string]any{"schema": MemoryQueryReplySchema}),
+		"tags":             projectQuery(t, map[string]any{"tags": []string{SharedTag}}),
+		"bank":             projectQuery(t, map[string]any{"bank": DefaultBankID}),
+		"action":           projectQuery(t, map[string]any{"action": "index"}),
+		"repo":             projectQuery(t, map[string]any{"repo": "acme/other"}),
+		"empty query":      projectQuery(t, map[string]any{"query": "  "}),
+		"long query":       projectQuery(t, map[string]any{"query": strings.Repeat("q", maxProjectQueryBytes+1)}),
+		"too many records": projectQuery(t, map[string]any{"max_records": maxProjectRecords + 1}),
+		"negative records": projectQuery(t, map[string]any{"max_records": -1}),
+		"long task":        projectQuery(t, map[string]any{"task": strings.Repeat("t", maxProjectTaskBytes+1)}),
+		"trailing data":    append(projectQuery(t, nil), []byte(` {}`)...),
+		"not an object":    []byte(`["a2a"]`),
+		"oversized":        bytes.Repeat([]byte(" "), maxProjectRequestBytes+1),
+	}
+	for name, raw := range cases {
+		t.Run(name, func(t *testing.T) {
+			resp := cur.HandleProjectQuery(context.Background(), raw)
+			if resp.Error == "" || len(resp.Results) != 0 || resp.Schema != ProjectReplySchema {
+				t.Fatalf("%+v, want a refusal under the project reply schema", resp)
+			}
+		})
+	}
+	if len(hs.recall) != 0 {
+		t.Errorf("a refused request reached Hindsight: %v", hs.recall)
+	}
+	if resp := cur.HandleProjectQuery(context.Background(), projectQuery(t, map[string]any{"max_records": maxProjectRecords, "task": "t-1"})); resp.Error != "" {
+		t.Errorf("control: a valid request was refused: %+v", resp)
+	}
+}
+
+// The query asks the project bank alone, for each listed repository's
+// active records, and answers each hit with its repository, tags, capped text
+// and sources as indexed ([] when the document has none). Hits from another
+// repository or not active are dropped, whatever the bank answered.
+func TestTheProjectQueryAnswersFromTheProjectBank(t *testing.T) {
+	listProject(t, "acme/plans", "ACME/Plans")
+	const repo = "acme/plans"
+	good := DocPrefix + repo + ":LES-2026-230"
+	bare := DocPrefix + repo + ":LES-2026-231"
+	long := strings.Repeat("é", maxProjectResultTextBytes)
+	activeTags := []string{ProjectTagPrefix + repo, "status:active"}
+	hs := &recallHindsight{
+		hits: []map[string]any{
+			{"id": "m1", "document_id": good, "text": long, "tags": activeTags, "source": []string{"injected"}, "repo": "acme/evil"},
+			{"id": "m2", "document_id": bare, "text": "bare", "tags": activeTags},
+			{"id": "m3", "document_id": DocPrefix + "acme/other:LES-2026-232", "text": "other", "tags": activeTags},
+			{"id": "m4", "document_id": DocPrefix + repo + ":LES-2026-233", "text": "proposed", "tags": []string{ProjectTagPrefix + repo, "status:proposed"}},
+		},
+		docs: []HindsightDocument{
+			{ID: good, DocumentMetadata: map[string]string{projectSourcesMetadataKey: `[{"type":"pr","ref":"acme/gitops#297"},"a free-form note",{"type":"wiki","ref":"Home"}]`}},
+		},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(hs.serve))
+	defer srv.Close()
+	cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops", Hindsight: NewHindsightClient(srv.URL, DefaultBankID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := cur.HandleProjectQuery(context.Background(), projectQuery(t, nil))
+	if resp.Error != "" || resp.Backend != "hindsight" || resp.Schema != ProjectReplySchema || resp.Bank != ProjectBankID {
+		t.Fatalf("%+v", resp)
+	}
+	if len(hs.recall) != 1 || !slices.Equal(hs.recall[0], activeTags) {
+		t.Errorf("recall tags %v, want one recall (the two spellings are one repository) with %v", hs.recall, activeTags)
+	}
+	for _, b := range hs.banks {
+		if b != ProjectBankID {
+			t.Errorf("asked bank %q", b)
+		}
+	}
+	if len(resp.Results) != 2 {
+		t.Fatalf("results %+v, want the two active records of %s", resp.Results, repo)
+	}
+	first, second := resp.Results[0], resp.Results[1]
+	if first.Repo != repo || first.DocumentID != good || first.ID != "m1" || len(first.Text) > maxProjectResultTextBytes || !utf8.ValidString(first.Text) {
+		t.Errorf("first result %+v", first)
+	}
+	raw, _ := json.Marshal(first.Source)
+	if string(raw) != `[{"type":"pr","ref":"acme/gitops#297"},"a free-form note",{"type":"wiki","ref":"Home"}]` {
+		t.Errorf("first source %s, want the indexed list as written", raw)
+	}
+	if second.Source == nil || len(*second.Source) != 0 {
+		t.Errorf("a document with no stored sources answered %v, want []", second.Source)
+	}
+	out, _ := json.Marshal(resp)
+	if !bytes.Contains(out, []byte(`"source":[]`)) {
+		t.Errorf("the reply omits an empty source: %s", out)
+	}
+}
+
+// The shared recall never carries the project-only fields, even when
+// Hindsight's answer has keys by those names.
+func TestTheSharedRecallNeverCarriesProjectFields(t *testing.T) {
+	hs := &recallHindsight{hits: []map[string]any{{"id": "m1", "document_id": "okf:acme/gitops:LES-2026-240", "text": "t", "tags": []string{SharedTag}, "source": []any{map[string]string{"type": "pr", "ref": "a/b#1"}}, "repo": "acme/evil"}}}
+	srv := httptest.NewServer(http.HandlerFunc(hs.serve))
+	defer srv.Close()
+	hits, err := NewHindsightClient(srv.URL, DefaultBankID).Recall(context.Background(), "q", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 || hits[0].Source != nil || hits[0].Repo != "" {
+		t.Fatalf("%+v", hits)
+	}
+	raw, _ := json.Marshal(hits[0])
+	if bytes.Contains(raw, []byte(`"source"`)) || bytes.Contains(raw, []byte(`"repo"`)) {
+		t.Errorf("shared hit serialises project fields: %s", raw)
+	}
+}
+
+// Project memory is off without Hindsight and with no project repository
+// listed: backend "off", no results, and nothing asked of any bank.
+func TestTheProjectQueryIsOffWithoutHindsightOrAProjectRepository(t *testing.T) {
+	listProject(t, "acme/plans")
+	cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp := cur.HandleProjectQuery(context.Background(), projectQuery(t, nil)); resp.Backend != "off" || resp.Error != "" || len(resp.Results) != 0 {
+		t.Errorf("without Hindsight: %+v, want off", resp)
+	}
+
+	t.Setenv("GITOPS_STATE_PATH", t.TempDir())
+	hs := &recallHindsight{hits: []map[string]any{{"id": "m1", "document_id": "okf:acme/plans:LES-2026-250", "text": "t", "tags": []string{"project:acme/plans", "status:active"}}}}
+	srv := httptest.NewServer(http.HandlerFunc(hs.serve))
+	defer srv.Close()
+	cur, err = NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops", Hindsight: NewHindsightClient(srv.URL, DefaultBankID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp := cur.HandleProjectQuery(context.Background(), projectQuery(t, nil)); resp.Backend != "off" || resp.Error != "" || len(resp.Results) != 0 {
+		t.Errorf("with no project repository: %+v, want off", resp)
+	}
+	if len(hs.banks) != 0 {
+		t.Errorf("Hindsight was asked with no project repository: %v", hs.banks)
+	}
+}
+
+// However the caller and the list spell the repository, indexing keys it by
+// its canonical owner/name, the key the project query asks for.
+func TestAProjectIndexKeysTheRepositoryCanonically(t *testing.T) {
+	listProject(t, "ACME/Plans")
+	rec := projectRecord("LES-2026-226", goodPR)
+	broker := projectBroker(t, projectSnapshot(t, rec), "project")
+	hs := &projectHindsight{}
+	hsSrv := httptest.NewServer(http.HandlerFunc(hs.serve))
+	defer hsSrv.Close()
+	cur, err := NewCurator(CuratorConfig{
+		RepoDir: t.TempDir(), VerifiedRepoDir: t.TempDir(), BrokerURL: broker.URL, RepoID: "acme/gitops",
+		Hindsight: NewHindsightClient(hsSrv.URL, DefaultBankID),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := cur.IndexRepo(context.Background(), MemoryQueryRequest{Action: "index", Repo: "git@github.com:acme/PLANS.git"})
+	if !resp.OK {
+		t.Fatalf("%+v", resp)
+	}
+	if got := hs.retained[ProjectBankID]; !slices.Equal(got, []string{DocPrefix + "acme/plans:LES-2026-226"}) {
+		t.Errorf("retained %v, want the canonical document id", got)
+	}
+	if !slices.ContainsFunc(hs.paths, func(p string) bool { return strings.Contains(p, "/documents") }) {
+		t.Errorf("no stale-document sweep: %v", hs.paths)
 	}
 }

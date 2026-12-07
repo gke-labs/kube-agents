@@ -59,6 +59,13 @@ type HindsightRecallResult struct {
 	Type string `json:"type,omitempty"`
 	// MentionedAt is when the memory was ingested, as Hindsight reports it.
 	MentionedAt string `json:"mentioned_at,omitempty"`
+	// Repo and Source are set on the project query's reply only
+	// (HandleProjectQuery): the record's repository, and its sources as
+	// indexed. Source is always present there, [] when the record has none;
+	// the shared path leaves both empty, and nothing Hindsight answers sets
+	// them (RecallScoped clears them).
+	Repo   string          `json:"repo,omitempty"`
+	Source *[]RecordSource `json:"source,omitempty"`
 }
 
 // RecallQuery is one recall against a bank: the query text, the tags a hit
@@ -212,8 +219,21 @@ func (h *HindsightClient) RetainProjectRecord(ctx context.Context, repoID string
 	if !rec.IsProject() {
 		return fmt.Errorf("retain project record: %q is not a project record", rec.Meta.ID)
 	}
+	item := recordRetainItem(repoID, rec)
+	// The project query answers with each record's sources as indexed, and a
+	// recall hit carries no frontmatter, so they ride in the document's
+	// metadata, written back exactly as the file had them.
+	sources := rec.Meta.Sources
+	if sources == nil {
+		sources = []RecordSource{}
+	}
+	raw, err := json.Marshal(sources)
+	if err != nil {
+		return fmt.Errorf("retain project record %q: %w", rec.Meta.ID, err)
+	}
+	item["metadata"].(map[string]string)[projectSourcesMetadataKey] = string(raw)
 	return h.doBankJSON(ctx, ProjectBankID, http.MethodPost, "/memories", map[string]any{
-		"items": []any{recordRetainItem(repoID, rec)},
+		"items": []any{item},
 		"async": false,
 	}, nil)
 }
@@ -386,6 +406,9 @@ func (h *HindsightClient) RecallScoped(ctx context.Context, bankID string, q Rec
 	}
 	if err := h.doBankJSON(ctx, bankID, http.MethodPost, "/memories/recall", body, &resp); err != nil {
 		return nil, err
+	}
+	for i := range resp.Results {
+		resp.Results[i].Repo, resp.Results[i].Source = "", nil
 	}
 	return resp.Results, nil
 }

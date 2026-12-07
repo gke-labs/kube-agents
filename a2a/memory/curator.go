@@ -4021,7 +4021,7 @@ func parseRepoStateEntries(raw []byte) (entries []string, nonEmpty bool) {
 // dropped, and logged by id. Without Hindsight, project memory is off and
 // nothing is indexed. The records never enter the curator's local stores,
 // which shared queries read.
-func (c *Curator) indexProjectRepo(ctx context.Context, repoID string, req MemoryQueryRequest) MemoryQueryResponse {
+func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string, req MemoryQueryRequest) MemoryQueryResponse {
 	refuse := func(msg string) MemoryQueryResponse {
 		return MemoryQueryResponse{Schema: MemoryQueryReplySchema, Bank: ProjectBankID, Repo: repoID, Error: msg}
 	}
@@ -4049,8 +4049,15 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID string, req Memor
 	}
 	defer func() { _ = os.RemoveAll(tmp) }()
 	vDir := filepath.Join(tmp, "repo")
-	cleanRepo := strings.TrimSpace(repoID)
-	rev, err := c.fetchBrokerSnapshotLocked(ctx, cleanRepo, true, func(rev string, tarBytes []byte) (string, error) {
+	// One key per repository whatever spelling the caller or the list uses:
+	// the tags, document ids and the stale-document sweep all use it, so the
+	// project:<repo> tag here is the one the project query asks for. The
+	// broker is asked for the repository as the install lists it.
+	cleanRepo := CanonicalRepoID(listEntry)
+	if cleanRepo == "" {
+		return refuse(fmt.Sprintf("repo %q has no canonical owner/name", repoID))
+	}
+	rev, err := c.fetchBrokerSnapshotLocked(ctx, strings.TrimSpace(listEntry), true, func(rev string, tarBytes []byte) (string, error) {
 		if err := unpackVerifiedSnapshotArchive(tmp, vDir, cleanRepo, tarBytes, false); err != nil {
 			return "", err
 		}
@@ -4102,30 +4109,40 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID string, req Memor
 // can't be read counts as listing every repository: a project repository is
 // never indexed on a read error.
 func repoIsConfiguredProject(repoID string) bool {
-	listed, err := configuredProjectListing(repoID)
-	return listed || err != nil
+	entry, err := configuredProjectEntry(repoID)
+	return entry != "" || err != nil
 }
 
-// configuredProjectListing reports whether /etc/gitops/project_repos lists
-// repoID, and the error when the list exists but can't be read. A missing
-// list lists nothing. Callers that act on a listed repository (rather than
-// refuse it) must refuse on the error too.
-func configuredProjectListing(repoID string) (bool, error) {
+// configuredProjectEntry returns the /etc/gitops/project_repos entry naming
+// repoID ("" when none does), and the error when the list exists but can't be
+// read. A missing list lists nothing. Callers that act on a listed repository
+// (rather than refuse it) must refuse on the error too.
+func configuredProjectEntry(repoID string) (string, error) {
+	entries, err := configuredProjectEntries()
+	if err != nil {
+		return "", err
+	}
+	for _, entry := range entries {
+		if SameRepoSlug(entry, repoID) {
+			return entry, nil
+		}
+	}
+	return "", nil
+}
+
+// configuredProjectEntries reads /etc/gitops/project_repos. A missing list
+// is empty; one that exists but can't be read is an error.
+func configuredProjectEntries() ([]string, error) {
 	_, _, projectPath := gitopsStateFilePaths()
 	raw, err := readFileViaRoot(projectPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return false, nil
+			return nil, nil
 		}
-		return false, err
+		return nil, err
 	}
 	entries, _ := parseRepoStateEntries(raw)
-	for _, entry := range entries {
-		if SameRepoSlug(entry, repoID) {
-			return true, nil
-		}
-	}
-	return false, nil
+	return entries, nil
 }
 
 // resolveConfiguredRepoRole resolves repoID against /etc/gitops/managed_repos and /etc/gitops/context_repos.
@@ -4269,7 +4286,7 @@ func (c *Curator) IndexRepo(ctx context.Context, req MemoryQueryRequest) MemoryQ
 	// (indexProjectRepo). Asked first, whatever role the caller names, and
 	// whether or not the other lists are mounted. An unreadable list indexes
 	// nothing, as project or shared.
-	listedProject, projectErr := configuredProjectListing(repoID)
+	projectEntry, projectErr := configuredProjectEntry(repoID)
 	if projectErr != nil {
 		return MemoryQueryResponse{
 			Schema: MemoryQueryReplySchema,
@@ -4277,8 +4294,8 @@ func (c *Curator) IndexRepo(ctx context.Context, req MemoryQueryRequest) MemoryQ
 			Error:  "the project repository list could not be read; nothing is indexed",
 		}
 	}
-	if listedProject {
-		return c.indexProjectRepo(ctx, repoID, req)
+	if projectEntry != "" {
+		return c.indexProjectRepo(ctx, repoID, projectEntry, req)
 	}
 
 	var role string
