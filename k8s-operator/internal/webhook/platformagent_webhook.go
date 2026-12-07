@@ -67,8 +67,10 @@ const (
 	busCredsSecretForbiddenFmt       = "volume %q mounts Secret %q, which the operator renders with A2A bus credentials for its own workloads; it may not be mounted by the CR"                                                    // #nosec G101 -- Error message format, not a credential
 	forgeCredsSecretForbiddenFmt     = "volume %q mounts Secret %q, which a forge or an external MCP server names in credentialsRef for the credential proxy alone; it may not be mounted by the CR"                               // #nosec G101 -- Error message format, not a credential
 	forgeCredsEnvForbiddenFmt        = "container %q references Secret %q, which a forge or an external MCP server names in credentialsRef for the credential proxy alone; it may not be referenced by the CR"                     // #nosec G101 -- Error message format, not a credential
-	// externalMCPOperatorSecretForbiddenFmt is validateExternalMCPCredentialsRefs' refusal.
+	// externalMCPOperatorSecretForbiddenFmt and externalMCPForgeSecretForbiddenFmt
+	// are the two refusals of validateExternalMCPCredentialsRefs.
 	externalMCPOperatorSecretForbiddenFmt = "credentialsRef names Secret %q, a Secret whose name has one of the forms that the field credentialsRef lists; an external MCP server may not use it as its credential" // #nosec G101 -- Error message format, not a credential
+	externalMCPForgeSecretForbiddenFmt    = "credentialsRef names Secret %q, the Secret of a forge's credentialsRef; an external MCP server may not use it as its credential"                                       // #nosec G101 -- Error message format, not a credential
 	// inferenceKeySecretForbiddenFmt is validateInferenceKeySource's refusal.
 	inferenceKeySecretForbiddenFmt = "volume %q mounts Secret %q, which the operator writes inference gateway caller keys into; each caller is given its own class's key by the operator, and the CR may not mount one" // #nosec G101 -- Error message format, not a credential
 )
@@ -400,8 +402,9 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 	allErrs = append(allErrs, gitErrs...)
 	warnings = append(warnings, gitWarnings...)
 
-	// 4a. An external MCP server's credentialsRef may not name a Secret of the
-	// operator's own.
+	// 4a. An external MCP server's credentialsRef may not name a Secret with a
+	// name form of the operator's credential Secrets, or the Secret of a
+	// forge's credentialsRef.
 	allErrs = append(allErrs, validateExternalMCPCredentialsRefs(platformAgent)...)
 
 	// 5. The data volume size: above zero, at most maxStorageSize, and on an
@@ -719,22 +722,25 @@ func validateInferenceKeySource(vol corev1.Volume, agentName string, path *field
 
 // validateExternalMCPCredentialsRefs refuses an external MCP server whose
 // credentialsRef names a Secret with one of the name forms of
-// agentv1alpha1.IsOperatorCredentialSecretName, so that only the named
-// server's credential reaches the broker's pod. The render leaves such an
-// item out (ValidExternalMCPServers), because the chart's default
-// failurePolicy is Ignore. A guard against a misconfiguration by the CR's
-// author, as validateBusCredentialSource is.
+// agentv1alpha1.IsExternalMCPReservedSecretName (the credential Secrets that
+// the operator writes), or the Secret of a forge's credentialsRef. The render
+// leaves such an item out (ValidExternalMCPServers), because the chart's
+// default failurePolicy is Ignore. A guard against a misconfiguration by the
+// CR's author, as validateBusCredentialSource is.
 func validateExternalMCPCredentialsRefs(platformAgent *agentv1alpha1.PlatformAgent) field.ErrorList {
-	if platformAgent.Spec.Integration == nil {
+	integration := platformAgent.Spec.Integration
+	if integration == nil {
 		return nil
 	}
 	var errs field.ErrorList
-	for i, server := range platformAgent.Spec.Integration.MCPServers {
-		if agentv1alpha1.IsOperatorCredentialSecretName(server.CredentialsRef.Name) {
-			errs = append(errs, field.Forbidden(
-				integrationFieldRoot.Child("mcpServers").Index(i).Child("credentialsRef", "name"),
-				fmt.Sprintf(externalMCPOperatorSecretForbiddenFmt, server.CredentialsRef.Name),
-			))
+	for i, server := range integration.MCPServers {
+		name := server.CredentialsRef.Name
+		path := integrationFieldRoot.Child("mcpServers").Index(i).Child("credentialsRef", "name")
+		switch {
+		case agentv1alpha1.IsExternalMCPReservedSecretName(name):
+			errs = append(errs, field.Forbidden(path, fmt.Sprintf(externalMCPOperatorSecretForbiddenFmt, name)))
+		case integration.ExternalMCPCredentialsRefNamesForgeSecret(name):
+			errs = append(errs, field.Forbidden(path, fmt.Sprintf(externalMCPForgeSecretForbiddenFmt, name)))
 		}
 	}
 	return errs

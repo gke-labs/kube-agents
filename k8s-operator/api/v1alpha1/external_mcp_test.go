@@ -141,6 +141,8 @@ func TestValidExternalMCPServersHoldsTheClosedLists(t *testing.T) {
 		"an inference key Secret":    {[]ExternalMCPServerSpec{datadogItem("datadoghq.com", testMCPAgentName+"-inference-key-platform", "k")}, 0},
 		"the caller key map":         {[]ExternalMCPServerSpec{datadogItem("datadoghq.com", InferenceCallerKeysSecretName, "k")}, 0},
 		"a bus Secret of any agent":  {[]ExternalMCPServerSpec{datadogItem("datadoghq.com", A2ACalloutKeysSecretName("another"), "k")}, 0},
+		"the kube-proxy's key":       {[]ExternalMCPServerSpec{datadogItem("datadoghq.com", testMCPAgentName+"-kube-proxy-tls", "tls.key")}, 0},
+		"the A2A MCP access token":   {[]ExternalMCPServerSpec{datadogItem("datadoghq.com", testMCPAgentName+"-a2a-mcp-token", "token")}, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			in := &PlatformAgentIntegrationSpec{MCPServers: tc.items}
@@ -176,7 +178,7 @@ func TestAnOperatorSecretItemDoesNotHideALaterItem(t *testing.T) {
 	}
 }
 
-// The operator's own Secrets are known by the form of the name, for an agent
+// The shared rule knows these Secrets by the form of the name, for an agent
 // of any name: each Secret with a bus credential, each Secret with a caller
 // key of the inference gateway, and the caller-key map. A name with no agent
 // part or no class part does not have the form, and a Secret of the CR's
@@ -209,6 +211,106 @@ func TestIsOperatorCredentialSecretName(t *testing.T) {
 		if IsOperatorCredentialSecretName(name) {
 			t.Errorf("%q is reported as a Secret of the operator's own", name)
 		}
+	}
+}
+
+// The rule of an external MCP server's credentialsRef has each form of
+// IsOperatorCredentialSecretName, the endings of the other credential Secrets
+// that the operator writes, and the form of a bus migration run's Secret, for
+// an agent of any name. An ending alone, with no agent part before it, does
+// not have the form.
+func TestIsExternalMCPReservedSecretName(t *testing.T) {
+	endings := []string{"-a2a-mcp-token", "-a2a-inject", "-a2a-door", "-kube-proxy-tls", "-credential-proxy-control"}
+	if !reflect.DeepEqual(externalMCPReservedSecretEndings, endings) {
+		t.Fatalf("the endings are %v, expected %v", externalMCPReservedSecretEndings, endings)
+	}
+	var reserved []string
+	for _, agent := range []string{testMCPAgentName, "another", "a"} {
+		for _, ending := range endings {
+			reserved = append(reserved, agent+ending)
+		}
+		reserved = append(reserved, A2ACredentialSecretNames(agent)...)
+		reserved = append(reserved, agent+"-inference-key-platform", agent+"-bus-run-20261207t0101")
+	}
+	reserved = append(reserved, InferenceCallerKeysSecretName)
+	for _, name := range reserved {
+		if !IsExternalMCPReservedSecretName(name) {
+			t.Errorf("%q is not reserved", name)
+		}
+	}
+	other := []string{
+		"datadog-mcp", "", "team-credentials", "kube-proxy-tls", "a2a-door",
+		testMCPAgentName + "-a2a-door-copy", testMCPAgentName + "-shell-authorized-keys",
+		// The form of a bus migration run's Secret with no agent part or no run part.
+		"-bus-run-20261207t0101", testMCPAgentName + "-bus-run-", testMCPAgentName + "-bus-run",
+	}
+	other = append(other, endings...)
+	for _, name := range other {
+		if IsExternalMCPReservedSecretName(name) {
+			t.Errorf("%q is reserved", name)
+		}
+	}
+	// The shared rule of the two first families does not read the new endings.
+	for _, ending := range endings {
+		if IsOperatorCredentialSecretName(testMCPAgentName + ending) {
+			t.Errorf("IsOperatorCredentialSecretName reports %q", testMCPAgentName+ending)
+		}
+	}
+}
+
+// An item whose credentialsRef names the Secret of a forge's credentialsRef
+// is left out, with a warning for its position, and it does not take the
+// place of a later item. The compare reads the forge of any provider, also
+// one that ForgeCredentialSecretNames leaves out. With no forge that names
+// the Secret, the same item is given to the broker.
+func TestAnExternalMCPCredentialsRefMayNotNameAForgeCredentialSecret(t *testing.T) {
+	github := &PlatformAgentIntegrationSpec{
+		IntegrationSpec: IntegrationSpec{Forges: []ForgeSpec{{
+			Name: "ghes", Provider: GitProviderGitHub, Host: "ghes.example.com",
+			CredentialsRef: &ForgeCredentialsRef{Name: " ghes-token "},
+		}}},
+		MCPServers: []ExternalMCPServerSpec{datadogItem("datadoghq.com", "ghes-token", "token")},
+	}
+	if names := github.ForgeCredentialSecretNames(); len(names) != 0 {
+		t.Fatalf("the forge credential Secrets are %v, expected none for the provider github", names)
+	}
+	if got := github.ValidExternalMCPServers(); len(got) != 0 {
+		t.Errorf("got %v, expected no item: a forge of the provider github names the Secret", got)
+	}
+
+	forges := IntegrationSpec{Forges: []ForgeSpec{{
+		Name: "gitea", Provider: GitProviderGitea, Host: "gitea.example.com",
+		CredentialsRef: &ForgeCredentialsRef{Name: "gitea-token"},
+	}}}
+	in := &PlatformAgentIntegrationSpec{
+		IntegrationSpec: forges,
+		MCPServers: []ExternalMCPServerSpec{
+			datadogItem("datadoghq.com", "gitea-token", "token"),
+			datadogItem("datadoghq.eu", "datadog-mcp", "k"),
+		},
+	}
+	if names := in.ForgeCredentialSecretNames(); !reflect.DeepEqual(names, []string{"gitea-token"}) {
+		t.Fatalf("the forge credential Secrets are %v, expected only gitea-token", names)
+	}
+	got := in.ValidExternalMCPServers()
+	if len(got) != 1 || got[0].CredentialsRef.Name != "datadog-mcp" {
+		t.Errorf("got %v, expected only the item with the Secret datadog-mcp", got)
+	}
+	warnings := in.ExternalMCPServerWarnings()
+	if len(warnings) != 1 || !strings.HasPrefix(warnings[0], "spec.integration.mcpServers[0] ") {
+		t.Errorf("got the warnings %q, expected one for item 0", warnings)
+	}
+	if !in.ExternalMCPCredentialsRefNamesForgeSecret("gitea-token") || in.ExternalMCPCredentialsRefNamesForgeSecret("datadog-mcp") || in.ExternalMCPCredentialsRefNamesForgeSecret("") {
+		t.Errorf("ExternalMCPCredentialsRefNamesForgeSecret does not hold the forge Secret alone")
+	}
+
+	noForge := &PlatformAgentIntegrationSpec{MCPServers: in.MCPServers[:1]}
+	if got := noForge.ValidExternalMCPServers(); len(got) != 1 {
+		t.Errorf("with no forge that names the Secret, got %v, expected the item", got)
+	}
+	var absent *PlatformAgentIntegrationSpec
+	if absent.ExternalMCPCredentialsRefNamesForgeSecret("gitea-token") {
+		t.Errorf("no integration names a forge Secret")
 	}
 }
 
