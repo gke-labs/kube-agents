@@ -448,6 +448,43 @@ MUTATIONS: list[Mutation] = [
         "no target to confine it",
     ),
     Mutation(
+        "A3-repo-read-credential-any-route",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if task is not None and getattr(task, \"repo_read_only\", False) and not repo_read_credential_permits(self.command, self.path):\n",
+         "        if False:\n"),
+        "test_A3_a_repo_read_credential_reaches_the_version_control_read_verbs_alone",
+        "let a repository-read credential reach every route, since the "
+        "planner profile only ever reads -- until its model output calls "
+        "/v1/exec with no target to confine it, or a write verb",
+    ),
+    Mutation(
+        "A3-repo-read-allowlist-takes-a-write",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    "branch-view",\n})\n\n# Every (method, path) a repository-read',
+         '    "branch-view",\n    "proposal-create",\n})\n\n# Every (method, path) a repository-read'),
+        "test_A3_a_repo_read_credential_reaches_the_version_control_read_verbs_alone",
+        "add proposal-create to the read verbs so a planner can draft its "
+        "proposal, on a credential the dispatcher mints with no confirm",
+    ),
+    Mutation(
+        "A3-repo-read-allowlist-takes-a-read-beyond-the-seven",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    "branch-view",\n})\n\n# Every (method, path) a repository-read',
+         '    "branch-view",\n    "proposal-commits",\n})\n\n# Every (method, path) a repository-read'),
+        "test_A3_a_repo_read_credential_reaches_the_version_control_read_verbs_alone",
+        "add one more harmless-looking read verb to the allowlist without "
+        "the decision that fixed the list at seven",
+    ),
+    Mutation(
+        "A3-profile-mcp-repo-read-as-a-task",
+        "agents/platform/scripts/credential_proxy.py",
+        (' or getattr(principal.task, "repo_read_only", False):\n        return (\n',
+         ':\n        return (\n'),
+        "test_A3_a_repo_read_credential_reaches_the_version_control_read_verbs_alone",
+        "read a repository-read credential as a task on the MCP relay, "
+        "since the route gate closes the relay to it anyway",
+    ),
+    Mutation(
         "A3-claims-only-admitted-as-a-task",
         "agents/platform/scripts/credential_proxy.py",
         ("        if claims.claims_only:\n            return principal\n",
@@ -891,7 +928,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-profile-mcp-without-task",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if principal.task is None or getattr(principal.task, \"report_only\", False):\n        return (\n",
+        ("    if principal.task is None or getattr(principal.task, \"report_only\", False) or getattr(principal.task, \"repo_read_only\", False):\n        return (\n",
          "    if False:\n        return (\n"),
         "test_A3_a_profile_worker_reaches_no_cluster_through_mcp",
         "let a warm profile pod between tasks read through the MCP relay "
@@ -1213,6 +1250,30 @@ MUTATIONS: list[Mutation] = [
         "test_C5_the_operators_write_verbs_are_namespaced",
         "drop configmaps from the operator's namespaced Role, the shape of a marker split that "
         "forgot a kind, which the self-check would report only once an install ran it",
+    ),
+    Mutation(
+        # The gateway's AgentSchedule read (the schedule check) is the one
+        # rule its Role may hold beyond the audited six, and only read only.
+        # The anchor is the resolved-scope rule that ends the gateway Role in
+        # the tagged golden, the only Role whose last rule names it.
+        "C5-gateway-schedule-read-gains-patch",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-tagged.yaml",
+        ("      - platformagent-resolved-scope\n    resources:\n      - configmaps\n    verbs:\n      - get\n---\n",
+         "      - platformagent-resolved-scope\n    resources:\n      - configmaps\n    verbs:\n      - get\n  - apiGroups:\n      - kubeagents.x-k8s.io\n    resources:\n      - agentschedules\n    verbs:\n      - get\n      - list\n      - patch\n      - watch\n---\n"),
+        "test_C5_the_spawner_role_holds_exactly_its_audited_rules",
+        "add patch to the gateway's AgentSchedule read, a write the gateway has no use for on the "
+        "objects its schedule check reads",
+    ),
+    Mutation(
+        # The control: the same rule in its audited read-only shape, which
+        # the operator renders whenever AgentSchedules are on.
+        "C5-gateway-schedule-read-as-rendered",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-tagged.yaml",
+        ("      - platformagent-resolved-scope\n    resources:\n      - configmaps\n    verbs:\n      - get\n---\n",
+         "      - platformagent-resolved-scope\n    resources:\n      - configmaps\n    verbs:\n      - get\n  - apiGroups:\n      - kubeagents.x-k8s.io\n    resources:\n      - agentschedules\n    verbs:\n      - get\n      - list\n      - watch\n---\n"),
+        "test_C5_the_spawner_role_holds_exactly_its_audited_rules",
+        "the gateway Role with the read the operator renders beside the schedule check",
+        must_survive=True,
     ),
     Mutation(
         "A1-refusal-emptied",
@@ -1801,6 +1862,24 @@ Mutation(
         "for each fleet cluster that has client certificate issuance on",
     ),
     Mutation(
+        "C1-key-listed-relay-google-forwards-a-raw-semicolon",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if problem is None and KEY_LISTED_QUERY_REFUSED_SEPARATOR in parts.query:\n"
+         '            problem = (API_RELAY_BAD_QUERY, f"the {family} forwards no query with a raw `;`; percent-encode it")\n',
+         ""),
+        "test_C1_a_relay_with_a_query_key_list_forwards_no_raw_semicolon",
+        "drop the `;` refusal of the watcher and Pub/Sub relay as a duplicate of "
+        "its key check -- the relay then answers a raw `;` with no 400",
+    ),
+    Mutation(
+        "C1-key-listed-relay-kubernetes-forwards-a-raw-semicolon",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            or KEY_LISTED_QUERY_REFUSED_SEPARATOR in parts.query\n", ""),
+        "test_C1_a_relay_with_a_query_key_list_forwards_no_raw_semicolon",
+        "drop the `;` refusal of the watcher's Kubernetes route as a duplicate "
+        "of the query shape -- the route then answers a raw `;` with no 400",
+    ),
+    Mutation(
         "C1-gateway-metadata-dns-rule-widened-to-a-range",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent-egress-allowlist.yaml",
         ("        - port: 53\n          protocol: TCP\n      to:\n        - namespaceSelector:\n            matchLabels:\n              kubernetes.io/metadata.name: kube-system\n          podSelector:\n            matchLabels:\n              k8s-app: kube-dns\n        - namespaceSelector:\n            matchLabels:\n              kubernetes.io/metadata.name: kube-system\n          podSelector:\n            matchLabels:\n              k8s-app: node-local-dns\n        - ipBlock:\n            cidr: 169.254.20.10/32\n        - ipBlock:\n            cidr: 169.254.169.254/32\n        - ipBlock:\n            cidr: 10.96.0.10/32\n    - ports:\n        - port: 80\n",
@@ -2203,15 +2282,15 @@ Mutation(
     ),
     Mutation(
         # Originally aimed at chart-release.yml, which main has since deleted;
-        # the ghcr publisher has the identical permissions shape and the same
+        # the image publisher has the same permissions shape and the same
         # story -- an image pusher quietly gaining the credential that can
         # push to this repository.
         "B4-extra-contents-write-holder",
         ".github/workflows/docker-publish-ghcr.yml",
-        ("      contents: read\n      packages: write\n",
-         "      contents: write\n      packages: write\n"),
+        ("      contents: read\n      id-token: write\n",
+         "      contents: write\n      id-token: write\n"),
         "test_B4_contents_write_is_confined_to_the_release_path",
-        "give the ghcr image publisher contents: write so it can cut a GitHub "
+        "give the image publisher contents: write so it can cut a GitHub "
         "release alongside the OCI push -- an extra holder of the credential "
         "that can push to this repository, added in a one-word diff",
     ),

@@ -437,12 +437,10 @@ Two container images hold the proxy, and they are not the same binary:
 
 - `ghcr.io/gke-labs/kube-agents/k8s-api-proxy` runs `cmd/k8s-api-proxy`, the binary this README
   describes, with no kube-agents code in it. Use it to run the proxy for another platform; the
-  [examples](examples/) do. Each publish run that completes on `main` pushes it under that commit's
-  SHA and `latest`, signed with Cosign; not every commit gets a run. A kube-agents release that
-  ships it tags it `X.Y.Z` and attaches its SBOM, `k8s-api-proxy-<X.Y.Z>.spdx.json`: look for that
-  asset on the release. A release without it has no image of this name, which covers releases cut
-  before the image joined the release and later patches on those lines. Until a release ships it,
-  pin a commit SHA tag.
+  [examples](examples/) do. A kube-agents release that ships it tags it `X.Y.Z`, signed with
+  Cosign, and attaches its SBOM, `k8s-api-proxy-<X.Y.Z>.spdx.json`: look for that asset on the
+  release; `latest` is the newest release. A release without it has no image of this name, which
+  covers releases cut before the image joined the release and later patches on those lines.
 - `ghcr.io/gke-labs/kube-agents/kube-proxy` is the image a kube-agents install runs. It runs
   [`kube-proxy/cmd/kube-proxy`](../kube-proxy/README.md), the same server with the kube-agents task
   credential gate linked in, and is not meant for use outside an install.
