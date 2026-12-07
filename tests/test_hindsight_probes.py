@@ -206,10 +206,6 @@ class RolloutBudgetTest(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 _CHART_TEMPLATE = _ROOT / "charts" / "kube-agents" / "templates" / "hindsight.yaml"
 
 
@@ -244,3 +240,6 @@ class ChartMatchesKustomizeTest(unittest.TestCase):
         for name in ("startupProbe", "livenessProbe", "readinessProbe"):
             with self.subTest(probe=name):
                 self.assertEqual(_probe_block(chart, name), _probe_block(kustomize, name))
+
+if __name__ == "__main__":
+    unittest.main()
