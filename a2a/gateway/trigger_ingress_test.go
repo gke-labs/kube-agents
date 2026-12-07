@@ -338,7 +338,7 @@ func TestAPendingPromptRunOfAProfileThatTurnedScriptsOnlyIsRefused(t *testing.T)
 	retry := s
 	retry.Trigger.Script = "compliance-audit"
 	again := tr.submit(t, "schedule", retry)
-	if again.Refused == nil || again.Refused.Reason != lib.TriggerRefusedInvalid {
+	if again.Refused == nil || again.Refused.Reason != lib.TriggerRefusedInvalid || !strings.Contains(again.Refused.Detail, "accepts scripts only") {
 		t.Fatalf("the pending prompt run's retry naming a script: %+v; want refused %s", again, lib.TriggerRefusedInvalid)
 	}
 	if got := len(tr.submissions()); got != 1 {

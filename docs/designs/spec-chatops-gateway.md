@@ -859,10 +859,10 @@ leaves the record as it was:
    `project`, `location` and `cluster` parameters takes a cluster target. A profile pinned to a
    cluster (`clusterRef`) takes only that cluster, and gets its own cluster's parameters when it
    is addressed with none; a profile that takes a target and whose card sets `yieldToPinned`
-   (the generic cluster agent) yields to the one profile pinned to it, and one that doesn't (a
-   specialist) keeps the task; two profiles pinned to one cluster is refused rather than
-   guessed between; a profile
-   that takes no target refuses one.
+   (the generic cluster agent) yields to the one profile pinned to it that doesn't set
+   `scriptsOnly`, and one that doesn't (a specialist) keeps the task; two such profiles pinned
+   to one cluster is refused rather than guessed between; a profile that takes no target
+   refuses one.
 2. **Scope.** The target is checked against the install's `spec.scope`, from the `scope.json`
    the operator mounts into the gateway pod (`A2A_SCOPE_FILE`), read per task. An exclusion
    refuses, and `exclude.projects` matches as the reconcile does: an ID or a shell-style glob

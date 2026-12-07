@@ -139,7 +139,7 @@ The operator decides what each listed name renders, and reports it in the `Tiers
 
 `status.renderedTiers` records what the last pass rendered. The operator uses it to tell the tier a profile already serves from a newcomer. If status is lost (a restore, a GitOps apply), it reads the profile's own ServiceAccounts once instead.
 
-`yieldToPinned` hands a task addressed to this profile to the profile pinned (`clusterRef`) to its target cluster, when there is one. Set it on a generic profile whose pinned profiles are its per-cluster variants, as the chart does for `cluster`. A specialist leaves it unset and keeps the tasks addressed to it by name, pinned cluster or not. It has no effect on a pinned profile, or on one that takes no target.
+`yieldToPinned` hands a task addressed to this profile to the profile pinned (`clusterRef`) to its target cluster, when there is one that doesn't set `scriptsOnly`. Set it on a generic profile whose pinned profiles are its per-cluster variants, as the chart does for `cluster`. A specialist leaves it unset and keeps the tasks addressed to it by name, pinned cluster or not. It has no effect on a pinned profile, or on one that takes no target.
 
 `delegates` lets this profile's tasks hand tasks on to other profiles. With it set, the profile's worker offers each task a delegate tool. A task that delegates stays open until its children report back, or until its deadline is near, and then answers from their reports, which it reads as quoted data rather than instructions. A task that is itself a delegated child gets no tool. The gateway refuses a delegation from a task of a profile without it, and a child it starts is still held to the gateway's delegation checks: tier, scope, chain and the target's allow-lists. Leave it unset unless the profile is meant to fan work out.
 
@@ -203,4 +203,4 @@ How many warm pods a pool runs follows the route the operator resolved (`spec.ha
 
 ## Troubleshooting
 
-**A turn is refused with "cluster `<cluster>` is pinned to `<profile>`, which doesn't allow tier `<tier>`".** The profile pinned to that cluster (`clusterRef`) doesn't list the turn's tier in `allowedTiers`, and a pin's tiers bound every turn for its cluster. That holds for a scriptsOnly pin too, though it takes none of those turns itself. Add the tier to the pinned profile's `allowedTiers`; for a scriptsOnly helpers profile, list `read` beside `unattended`.
+**A turn is refused with "cluster `<project>/<location>/<cluster>` is pinned to `<profile>`, which doesn't allow tier `<tier>`".** The profile pinned to that cluster (`clusterRef`) doesn't list the turn's tier in `allowedTiers`, and a pin's tiers bound every turn for its cluster. That holds for a scriptsOnly pin too, though it takes none of those turns itself. Add the tier to the pinned profile's `allowedTiers`; for a scriptsOnly helpers profile, list `read` beside `unattended`.
