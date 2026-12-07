@@ -10747,6 +10747,8 @@ TEAMS_SOCKET_ERROR_UNAVAILABLE = "Teams socket connect unavailable"
 TEAMS_SOCKET_ERROR_UPSTREAM_FAILED = "Teams socket connect failed"
 TEAMS_SOCKET_ERROR_MALFORMED = "Teams socket connect answer is malformed"
 TEAMS_SOCKET_ERROR_TOKEN_FAILED = "Teams bot token request failed"
+# What a 400 says of a ``replaces`` that is null or not a connection id.
+TEAMS_SOCKET_ERROR_REPLACES = "Teams socket replaces must be a connection id"
 # The route's error body: the plain message, and under "teams" Microsoft's
 # status and, on a refusal, its message, as the outbound API route shapes them.
 TEAMS_SOCKET_BODY_ERROR_KEY = "error"
@@ -11014,7 +11016,7 @@ def _validate_teams_socket_fields(geo: Any, replaces: Any) -> None:
     if replaces is not None and (
         not isinstance(replaces, str) or not TEAMS_SOCKET_REPLACES_RE.fullmatch(replaces)
     ):
-        raise ValueError("Teams socket replaces must be a connection id")
+        raise ValueError(TEAMS_SOCKET_ERROR_REPLACES)
 
 
 def teams_socket_request(payload: Any) -> tuple[str, str | None]:
@@ -11029,7 +11031,7 @@ def teams_socket_request(payload: Any) -> tuple[str, str | None]:
         raise ValueError("Teams socket request takes geo and replaces only")
     geo = payload.get(TEAMS_SOCKET_GEO_KEY)
     if TEAMS_SOCKET_REPLACES_KEY in payload and payload[TEAMS_SOCKET_REPLACES_KEY] is None:
-        raise ValueError("Teams socket replaces must be a connection id")
+        raise ValueError(TEAMS_SOCKET_ERROR_REPLACES)
     replaces = payload.get(TEAMS_SOCKET_REPLACES_KEY)
     _validate_teams_socket_fields(geo, replaces)
     return geo, replaces

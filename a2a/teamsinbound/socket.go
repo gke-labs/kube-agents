@@ -690,7 +690,7 @@ func (s *Server) handleSocketActivity(ctx context.Context, args []json.RawMessag
 func (s *Server) serveEnvelope(ctx context.Context, env envelope, err error) (int, string) {
 	switch {
 	case errors.Is(err, errEnvelopeVersion):
-		return s.refuseFrame(reasonProtocolVersion, "the envelope names a protocol version this receiver does not speak")
+		return s.refuseFrame(reasonProtocolVersion, errEnvelopeVersion.Error())
 	case err != nil:
 		return s.refuseFrame(reasonBody, "the Activity call carries no readable envelope")
 	}
