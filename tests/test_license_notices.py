@@ -21,6 +21,11 @@ _ARG_VERSION = re.compile(r"^ARG GO_LICENSES_VERSION=(\S+)\s*$", re.MULTILINE)
 _ARG_ALLOWED = re.compile(r"^ARG GO_LICENSES_ALLOWED=(\S+)\s*$", re.MULTILINE)
 _INSTALL = "go install github.com/google/go-licenses/v2@${GO_LICENSES_VERSION}"
 _ANY_INSTALL = re.compile(r"github\.com/google/go-licenses/v2@\S+")
+#: The package a `go build` line compiles, and the packages go-licenses checks
+#: and saves, so the three lists can be compared.
+_BUILT = re.compile(r"go build\b[^\n]*?\s(\./cmd/\S+)")
+_CHECKED = re.compile(r"go-licenses check((?:\s+\./cmd/\S+)+)")
+_SAVED = re.compile(r"go-licenses save((?:\s+\./cmd/\S+)+)")
 _LICENSES_COPY = re.compile(r"COPY --from=\w+ /out/licenses/ /usr/share/licenses/kube-agents/")
 #: A Go build stage, with or without FROM's flags (`--platform=$BUILDPLATFORM`).
 _GO_BUILDER = re.compile(r"^FROM\s+(?:--\S+\s+)*\$\{GOLANG_IMAGE\}", re.MULTILINE)
@@ -81,6 +86,11 @@ class LicenseNoticesTest(unittest.TestCase):
                 self.assertIn('--allowed_licenses="$GO_LICENSES_ALLOWED"', text)
                 self.assertIn("go-licenses save", text)
                 self.assertRegex(text, _LICENSES_COPY)
+                built = set(_BUILT.findall(text))
+                self.assertTrue(built, "no ./cmd/... package in a go build line")
+                for name, pattern in (("check", _CHECKED), ("save", _SAVED)):
+                    named = {pkg for match in pattern.findall(text) for pkg in match.split()}
+                    self.assertEqual(named, built, f"go-licenses {name} names other packages than the image builds")
 
     def test_license_copies_match_the_root_license(self):
         root = (REPO_ROOT / "LICENSE").read_bytes()
