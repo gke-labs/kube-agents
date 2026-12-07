@@ -132,7 +132,7 @@ class StartupProbeTest(unittest.TestCase):
         # The startupProbe suspends them; it does not replace them. A wedged
         # API that has stopped accepting connections must still be restarted,
         # and one whose /health fails must still leave rotation.
-        self.assertEqual(self.container["livenessProbe"]["tcpSocket"]["port"], 8888)
+        self.assertEqual(self.container["livenessProbe"]["httpGet"]["port"], 8888)
         get = self.container["readinessProbe"]["httpGet"]
         self.assertEqual(get["path"], "/health")
         self.assertEqual(get["port"], 8888)
@@ -141,12 +141,13 @@ class StartupProbeTest(unittest.TestCase):
         # /health fails while hindsight-postgresql is unavailable, so a liveness
         # probe on it turned every database move into an API restart: 25 in 45
         # hours on an Autopilot install, where the autoscaler moves the one
-        # postgres pod during scale-down (#8439). Liveness checks the process
-        # alone; readiness keeps /health, so an outage leaves rotation instead.
-        live = self.container["livenessProbe"]
-        self.assertNotIn("httpGet", live, "liveness reads an HTTP path, which on this image depends on the database")
-        self.assertNotIn("exec", live)
-        self.assertIn("tcpSocket", live)
+        # postgres pod during scale-down (#8439). Liveness reads /metrics, which
+        # the API serves without the database (measured: 200 through a 3-minute
+        # postgres outage); readiness keeps /health, so an outage leaves
+        # rotation instead.
+        live = self.container["livenessProbe"]["httpGet"]
+        self.assertNotEqual(live["path"], "/health", "liveness reads /health, which fails while postgres is away")
+        self.assertEqual(live["path"], "/metrics")
 
     def test_liveness_and_readiness_carry_no_initial_delay(self):
         # Dead configuration with a startupProbe present, and misleading: it
