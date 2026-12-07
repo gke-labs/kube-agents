@@ -41,7 +41,7 @@ off.
 
 Only callers the identity map names. A caller the proxy admits whose username is not a key of the
 map is not asked for a credential and is handled as `k8s-api-proxy` handles it. An empty map (`{}`)
-turns the gate off.
+in the environment turns the gate off. A map read from a file keeps it on, with no workers (below).
 
 ### Who is admitted as a worker
 
@@ -57,7 +57,9 @@ The map's usernames are admitted for the profile audience only. The server refus
 one of them is also in `CREDENTIAL_PROXY_ALLOWED_CALLERS` or `CREDENTIAL_PROXY_SESSION_CALLERS`, or
 when the profile audience equals the proxy's own audience or the session audience. A worker's pod
 is held to its address like every TokenReview caller, so the proxy's ServiceAccount needs `get` on
-`pods` in each namespace a worker runs in.
+`pods` in each namespace a worker runs in. With the map read from a file, its usernames change while
+the proxy runs, so the overlap with the other caller lists is checked on every request instead: a
+username another list admits is refused for the profile audience.
 
 One caveat remains. A caller admitted through another audience, such as a ServiceAccount listed in
 the proxy's own allowed callers, is not in the map and so is not gated: it reaches every cluster the
