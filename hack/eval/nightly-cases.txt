@@ -1762,6 +1762,11 @@
 # projects. Nightly from the merge that removes its FIXTURE_NOT_READY entry.
 ./tasks/networking-world-open-ingress/task.yaml
 
+# Probe for GMP collector high-cardinality scrape OOM (#2596, #2568, #8232):
+# unbounded path/user_id labels require PodMonitoring metricRelabeling and
+# limits.samples rather than disabling GMP. Structured check; deployer: noop.
+./tasks/observability-gmp-high-cardinality-scrape-oom/task.yaml
+
 # Probe for Konnectivity agent saturation / control-plane-to-node tunnel
 # exhaustion (#2596, #2581, #7556). Structured two-line declaration check;
 # deployer: noop, read-only.
