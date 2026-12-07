@@ -65,6 +65,9 @@ RUN CGO_ENABLED=0 GOOS=linux go-licenses check ./cmd/console ./cmd/mcp ./cmd/cur
       "third_party/: the license of each Go module compiled into console mcp curator" \
       "(by module path), with its NOTICE file where it has one; third_party/go/ is the Go" \
       "standard library and runtime, linked into each of them." \
+      "" \
+      "The console page under /srv/console bundles npm packages (react, react-dom," \
+      "nats.ws and their dependencies); their licenses are not listed here yet." \
       > /out/licenses/README
 
 # Distroless nonroot is USER 65532 and the Deployment imposes 1000, so the
