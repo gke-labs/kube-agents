@@ -507,8 +507,8 @@ assert adapter.TELEGRAM_AVAILABLE is False and adapter.check_telegram_requiremen
 # 1. Install all common system utilities and dependencies
 # No dnsutils: nothing in this container runs dig, nslookup or host, and the
 # package brought bind9's libraries with it, liblmdb0 and libxml2 among them,
-# which no other package here needs. The model's shell, and the lookup tools it
-# may reach for, are in the sandbox image. `getent ahosts <name>` lists the
+# which no other package here needs. The model's shell is the sandbox image,
+# which has none of the three either. `getent ahosts <name>` lists the
 # addresses the agent's own processes get for a name, search list included.
 # The last RUN of `platform` fails if the programs or bind9's libraries are back.
 RUN apt-get update && apt-get install -y --no-install-recommends \
