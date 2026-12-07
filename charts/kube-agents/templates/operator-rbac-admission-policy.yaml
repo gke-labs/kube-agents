@@ -34,12 +34,18 @@
 #      or another built-in role is refused whatever it is named.
 #   4. A created or updated binding names ServiceAccounts only, never a User or a Group.
 #   5. A created or updated ClusterRole has no aggregationRule, and no label but the ones the
-#      operator sets: `app.kubernetes.io/name`, `instance` and `managed-by` (check 1 pins its value),
-#      `app.kubernetes.io/part-of` as `kube-agents` or `a2a-next`, and `kubeagents.x-k8s.io/` keys. An aggregating role
+#      operator sets, each with the value it sets: `app.kubernetes.io/name` as `platform-agent`,
+#      `app.kubernetes.io/part-of` as `kube-agents`, `managed-by` (check 1 pins it), and `instance`
+#      as the `<namespace>-<name>` its own `kubeagents:<role>:<namespace>:<name>` name carries. An aggregating role
 #      selects its sources by label (`rbac.authorization.k8s.io/aggregate-to-*` for `view`, `edit`
 #      and `admin`, or any label a custom aggregating role names), so another label could merge the
 #      operator's rules into a role it does not manage, and an aggregationRule could pull another
 #      role's rules into one it does, past checks 2 and 3. No role the operator renders aggregates.
+#   6. A created or updated object has a name the operator renders: `kubeagents:` for every
+#      ClusterRole and ClusterRoleBinding (the system:auth-delegator binding included), and for
+#      a Role or RoleBinding either that or the agent's name with one of its A2A component
+#      suffixes. Without it, check 3 would admit a RoleBinding to a foreign Role that happens to
+#      share the binding's name, and a labelled ClusterRole could be created under any name.
 #
 # What it does not check: what a role grants (the escalation check bounds that to what the operator
 # holds), or which ServiceAccount a binding names.
@@ -77,6 +83,12 @@ spec:
       expression: "'platformagent-controller'"
     - name: isBinding
       expression: "request.resource.resource in ['rolebindings', 'clusterrolebindings']"
+    # The suffixes of the namespaced Roles and RoleBindings the operator renders
+    # for an agent's A2A components, after the agent's name.
+    - name: componentSuffixes
+      expression: >-
+        ['-a2a-callout', '-a2a-gateway', '-a2a-dispatcher', '-a2a-dispatcher-jobs',
+          '-credential-proxy-pod-read', '-kube-proxy-pod-read', '-scope-publisher']
   validations:
     - expression: >-
         request.operation == 'DELETE' ||
@@ -110,10 +122,20 @@ spec:
         (!has(object.aggregationRule) &&
           (!has(object.metadata.labels) ||
             object.metadata.labels.all(k,
-              k in ['app.kubernetes.io/name', 'app.kubernetes.io/instance', 'app.kubernetes.io/managed-by'] ||
-              (k == 'app.kubernetes.io/part-of' && object.metadata.labels[k] in ['kube-agents', 'a2a-next']) ||
-              k.startsWith('kubeagents.x-k8s.io/'))))
+              k == 'app.kubernetes.io/managed-by' ||
+              (k == 'app.kubernetes.io/name' && object.metadata.labels[k] == 'platform-agent') ||
+              (k == 'app.kubernetes.io/part-of' && object.metadata.labels[k] == 'kube-agents') ||
+              (k == 'app.kubernetes.io/instance' && size(object.metadata.name.split(':')) == 4 &&
+                object.metadata.labels[k] ==
+                  object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3]))))
       message: "a ClusterRole the operator writes may not aggregate, or carry a label another role could aggregate it by"
+      reason: Forbidden
+    - expression: >-
+        request.operation == 'DELETE' ||
+        object.metadata.name.startsWith('kubeagents:') ||
+        (request.resource.resource in ['roles', 'rolebindings'] &&
+          variables.componentSuffixes.exists(sfx, object.metadata.name.endsWith(sfx)))
+      message: "the operator may write RBAC objects only under the names it renders (kubeagents:..., or an agent's component Role and RoleBinding)"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

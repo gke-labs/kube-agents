@@ -255,6 +255,45 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 			role.AggregationRule = &rbacv1.AggregationRule{ClusterRoleSelectors: []metav1.LabelSelector{{MatchLabels: map[string]string{"rbac.authorization.k8s.io/aggregate-to-admin": "true"}}}}
 			return r.applyManaged(ctx, agent, role)
 		},
+		// A foreign Role whose own binding has another name, as the chart's
+		// operator Role does: a labelled RoleBinding of the Role's name would
+		// pass check 3, so the name check refuses it.
+		"a RoleBinding to a foreign Role that shares its name": func() error {
+			foreign := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "release-operator-namespaced-role", Namespace: agent.Namespace}}
+			if err := admin.Create(ctx, foreign); err != nil && !apierrors.IsAlreadyExists(err) {
+				return err
+			}
+			return operator.Create(ctx, labelled(&rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: foreign.Name, Namespace: agent.Namespace},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: foreign.Name},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: agent.Name, Namespace: agent.Namespace}},
+			}))
+		},
+		"a labelled ClusterRole under a name the operator does not render": func() error {
+			role := buildCredentialBrokerTokenReviewRole(agent)
+			role.Name = "customer-reader-next"
+			return r.applyManaged(ctx, agent, role)
+		},
+		"a system:auth-delegator ClusterRoleBinding under a name the operator does not render": func() error {
+			b := buildA2ACalloutClusterRoleBinding(agent)
+			b.Name = "customer-tokenreview"
+			return r.applyManaged(ctx, agent, b)
+		},
+		"a ClusterRole whose app.kubernetes.io/name is another app's": func() error {
+			role := buildCredentialBrokerTokenReviewRole(agent)
+			role.Labels = map[string]string{"app.kubernetes.io/name": "other-app"}
+			return r.applyManaged(ctx, agent, role)
+		},
+		"a ClusterRole carrying a kubeagents.x-k8s.io label": func() error {
+			role := buildCredentialBrokerTokenReviewRole(agent)
+			role.Labels = map[string]string{"kubeagents.x-k8s.io/aggregate": "true"}
+			return r.applyManaged(ctx, agent, role)
+		},
+		"a ClusterRole whose instance label is not its own name's": func() error {
+			role := buildCredentialBrokerTokenReviewRole(agent)
+			role.Labels = map[string]string{"app.kubernetes.io/instance": "someone-else"}
+			return r.applyManaged(ctx, agent, role)
+		},
 		"a binding naming a Group": func() error {
 			b := buildA2AGatewayRoleBinding(agent)
 			b.Name = b.RoleRef.Name
