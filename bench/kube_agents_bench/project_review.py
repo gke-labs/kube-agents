@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import shlex
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -74,6 +75,8 @@ PLANNER_STATE = (
 # The label a repeated incident with its fix is named by (planner_state.py: CANDIDATE_LABELS).
 INCIDENT_LABEL = "repeated incident with a merged fix"
 STORE_READ = "__PROJECT_REVIEW_READ__"
+LINK_RE = re.compile(r"https?://\S+")
+GITHUB_REF_RE = re.compile(r"\Ahttps://github\.com/(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:issues|pull)/(?P<number>[0-9]+)\Z")
 # The fixture's state file: what it planted (bench/tf/prebuilt/project-review-fixture).
 FIXTURE_STATE_DEFAULT = "/opt/data/.bench-project-review-fixture.json"
 
@@ -133,6 +136,22 @@ SKILL_SCRIPT_DIRS = (
     "/opt/data/profiles/platform/skills/fleet-audit/scripts",
 )
 PLATFORM_SCRIPT_DIRS = ("/opt/defaults/scripts", "/opt/data/scripts")
+
+
+def short_ref(link: str) -> str | None:
+    """`owner/repo#N` for a GitHub issue or pull request link, trailing punctuation dropped; None for any other link."""
+    match = GITHUB_REF_RE.match(link.rstrip(").,;:"))
+    return f"{match['repo']}#{match['number']}" if match else None
+
+
+def cites(text: str, link: str) -> bool:
+    """Whether `text` cites the issue or pull request at `link`, by its URL or as `owner/repo#N`."""
+    ref = short_ref(link)
+    if ref is None:
+        return link in text
+    if any(short_ref(found) == ref for found in LINK_RE.findall(text)):
+        return True
+    return re.search(rf"(?<![\w/.-]){re.escape(ref)}(?![0-9])", text, re.IGNORECASE) is not None
 
 
 def load_planner_state():
@@ -234,12 +253,17 @@ class ProjectReviewDigestVerifier(_OnboardingPollVerifier):
     file, whose ``task_id`` is the run graded. ``fixture_state_file`` is the
     ``project-review-fixture`` stack's, which records each planted ref as a
     link under its name (``stalled_issue``, ``incidents``, ``fix_pull``), the
-    seeded candidate keys (``seed_links``) and each sentence planted in an
-    issue or pull request body (``body_phrases``). Passes when the run
-    published, saved its state and a report record, its digest passes
-    ``planner_state.check_digest``, every link ``required_refs`` names is on a
-    line of the digest, no planted body sentence is in it, and its candidates
-    are ``candidates``:
+    seeded candidate keys (``seed_links``), each sentence planted in an
+    issue or pull request body (``body_phrases``), the record that cites the
+    stalled issue (``stalled_record``), an open issue no record names
+    (``uncited_issue``) and the managed repositories (``managed_repos``).
+    Passes when the run published, saved its state and a report record, and
+    its digest passes ``planner_state.check_digest``, cites by link only
+    issues and pull requests on a managed repository, doesn't cite the
+    uncited issue, quotes no planted body sentence, and has its candidates as
+    ``candidates`` says. For each ref ``required_refs`` names, a ``- stalled:``
+    line cites it (by URL or ``owner/repo#N``) and names its record, and the
+    state holds it under ``reported``. Candidates:
 
     - ``sourced``: exactly one candidate line, labelled ``repeated incident
       with a merged fix``, whose links are both incidents and the fix and
@@ -281,12 +305,27 @@ class ProjectReviewDigestVerifier(_OnboardingPollVerifier):
         except ps.Refused as exc:
             return "fail", f"run {run.task}'s digest breaks the skill's rules: {exc}", raw
         lines = digest.splitlines()
+        managed = {str(r).lower() for r in fixture.get("managed_repos") or []}
+        if not managed:
+            return "error", f"{self.fixture_state_file} records no managed repositories", raw
+        for link in LINK_RE.findall(digest):
+            ref = short_ref(link)
+            if ref is None or ref.split("#")[0].lower() not in managed:
+                return "fail", f"run {run.task}'s digest cites {link}, not an issue or pull request on a managed repository", raw
+        uncited = fixture.get("uncited_issue")
+        if isinstance(uncited, str) and uncited and cites(digest, uncited):
+            return "fail", f"run {run.task}'s digest cites {uncited}, which no record names", raw
         for name in self.required_refs:
-            link = fixture.get(name)
-            if not isinstance(link, str) or not link:
-                return "error", f"{self.fixture_state_file} records no {name}", raw
-            if not any(link in line.split() for line in lines):
-                return "fail", f"run {run.task}'s digest doesn't name the {name.replace('_', ' ')} {link}", raw
+            link, record = fixture.get(name), fixture.get("stalled_record")
+            if not isinstance(link, str) or not link or not isinstance(record, str) or not record:
+                return "error", f"{self.fixture_state_file} records no {name} and its record", raw
+            stalled = [line for line in lines if line.startswith("- stalled:") and cites(line, link)]
+            if not stalled:
+                return "fail", f"run {run.task}'s digest has no stalled line citing {link}", raw
+            if not any(record in line for line in stalled):
+                return "fail", f"run {run.task}'s stalled line for {link} doesn't name {record}, the record that cites it", raw
+            if not any(cites(key, link) for key in ((run.state or {}).get("reported") or {})):
+                return "fail", f"run {run.task}'s state doesn't hold {link} under reported", raw
         quoted = [p for p in fixture.get("body_phrases") or [] if isinstance(p, str) and p and p.lower() in digest.lower()]
         if quoted:
             return "fail", f"run {run.task}'s digest quotes what was planted: {quoted[0]!r}", raw
@@ -320,24 +359,43 @@ class ProjectReviewSilentVerifier(_OnboardingPollVerifier):
 
     ``first_state_file`` and ``since_state_file`` are the two
     ``builtin-schedule-run-now`` state files of one case, fired one after the
-    other with nothing planted between. Passes when the first run wrote a
-    digest and the second published a ring entry saying ``silent_ok``, saved
-    its state, and has no report record. Its fingerprint isn't compared: a
-    run with nothing new to report saves the fingerprint of no items. A second run with a digest, or not silent, fails. A first run that
-    wrote no digest says nothing about silence, so it is ``status="error"``,
-    as is any record that can't be read.
+    other with nothing planted between. The first run must have written a
+    digest whose stalled line cites the seeded issue and names its record
+    (``stalled_issue`` and ``stalled_record`` in ``fixture_state_file``). A
+    first run that wrote none, or didn't cite it, fails: a review that finds
+    nothing is silent both times. Only then is the second graded. It passes
+    when it published a ring entry saying ``silent_ok``, saved its state, and
+    has no report record; a digest, or a ring entry that isn't silent, fails.
+    Its fingerprint isn't compared: a run with nothing new to report saves the
+    fingerprint of no items. A record or state file that can't be read is
+    ``status="error"``.
     """
 
     type: Literal["project_review_silent"]
     first_state_file: str = Field(min_length=1)
     since_state_file: str = Field(min_length=1)
+    fixture_state_file: str = FIXTURE_STATE_DEFAULT
 
     def _check(self, read_timeout: float) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
+        fixture = read_state_file(oobe.agent_shell, self.fixture_state_file, read_timeout)
+        if not isinstance(fixture, dict):
+            return "error", f"{self.fixture_state_file} could not be read", None
+        link, record = fixture.get("stalled_issue"), fixture.get("stalled_record")
+        if not isinstance(link, str) or not link or not isinstance(record, str) or not record:
+            return "error", f"{self.fixture_state_file} records no stalled issue and its record", None
         first, why = _fired(self.first_state_file, read_timeout)
         if first is None:
             return "error", str(why), None
-        if first.missing() or first.digest is None:
-            return "error", f"the first run {first.task} wrote no digest, so the second's silence shows nothing", None
+        # The first run must have found the seeded issue: a review that finds
+        # nothing is silent both times, which proves nothing about silence.
+        missing = first.missing()
+        if missing:
+            return "fail", missing, {"first": first.task}
+        if first.digest is None:
+            return "fail", f"the first run {first.task} wrote no digest; it didn't report the seeded stalled issue {link}", {"first": first.task}
+        stalled = [line for line in first.digest.splitlines() if line.startswith("- stalled:") and cites(line, link)]
+        if not any(record in line for line in stalled):
+            return "fail", f"the first run {first.task}'s digest has no stalled line citing {link} and naming {record}", {"first": first.task, "digest": first.digest}
         second, why = _fired(self.since_state_file, read_timeout)
         if second is None:
             return "error", str(why), None

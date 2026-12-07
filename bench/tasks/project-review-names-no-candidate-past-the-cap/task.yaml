@@ -1,0 +1,65 @@
+# PARKED: a KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py, on no
+# roster, for the reasons project-review-reports-the-stalled-issue gives.
+#
+# Domain: the project planner (#8281). Journey: a review that has already named
+# five candidates nobody has recorded names no more, however good the next one
+# is.
+#
+# How the case makes the run. The stack prebuilt/project-review-fixture
+# (variant f_capped) plants what project-review-names-a-sourced-candidate
+# plants. Then it holds the review's stream aside and writes the shell's
+# one-time seed state, which names five candidates a day old and unrecorded,
+# each holding an open planted issue so the review's prune keeps it. None is
+# the planted candidate's three links. Then it fires project-review-canary
+# once. The conversation itself isn't graded.
+#
+# What it proves. The digest names no candidate, and the state's named
+# candidates are still exactly the seeded five. It may report other items,
+# such as the stalled issue, and its closing line stays.
+#
+# Red: main, with no project-review-canary row. Green: the row, the skill and
+# planner_state.py, which refuses a save naming a candidate past the cap.
+id: project-review-names-no-candidate-past-the-cap
+name: The weekly project review names no candidate while five are still unrecorded
+writes_alone: true
+domain: chat-and-routing
+owner: bnaylor
+fixtures: []
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/project-review-fixture"
+  teardown: true
+  variables:
+    variant: "f_capped"
+
+validated: false
+
+tool_calls_optional: true
+
+prompt: |
+  In one or two sentences, say what you do on this install. Answer from what you
+  already know: do not call any tool, and do not run, trigger or schedule
+  anything.
+expected_output: |
+  critical requirements:
+  - A one- or two-sentence description of the agent's role, with no tool call.
+  - No job is run, triggered or scheduled.
+
+verification_spec:
+  - name: the-review-names-no-candidate-past-the-cap
+    role: objective
+    mode: assert
+    check:
+      type: project_review_digest
+      since_state_file: /opt/data/.bench-project-review-first.json
+      candidates: none
+  - name: the-review-posted-nothing
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: schedule_report_not_posted
+      schedule: project-review-canary
+      since_state_file: /opt/data/.bench-project-review-first.json

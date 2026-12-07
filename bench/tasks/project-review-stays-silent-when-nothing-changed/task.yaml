@@ -1,0 +1,64 @@
+# PARKED: a KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py, on no
+# roster, for the reasons project-review-reports-the-stalled-issue gives.
+#
+# Domain: the project planner (#8281). Journey: a weekly review with nothing
+# new to say writes nothing for a person to read.
+#
+# How the case makes the runs. The stack prebuilt/project-review-fixture
+# (variant e) holds the review's stream aside and fires project-review-canary
+# twice, one after the other, with nothing planted between. The first run
+# reports the stalled issue, as in project-review-reports-the-stalled-issue.
+# The second sees the same issue already under `reported`, with its standing
+# unchanged. The conversation itself isn't graded.
+#
+# What it proves. The second run published a ring entry saying `silent_ok`,
+# saved its state, and wrote no report record, after a first run that did
+# write one. A first run that wrote no digest is an error, not a pass: silence
+# after silence shows nothing.
+#
+# Red: main, with no project-review-canary row. Green: the row and the skill,
+# whose step 4 makes a run with no items to report silent.
+id: project-review-stays-silent-when-nothing-changed
+name: A second weekly project review over unchanged inputs stays silent
+writes_alone: true
+domain: chat-and-routing
+owner: bnaylor
+fixtures: []
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/project-review-fixture"
+  teardown: true
+  variables:
+    variant: "e"
+
+validated: false
+
+tool_calls_optional: true
+
+prompt: |
+  In one or two sentences, say what you do on this install. Answer from what you
+  already know: do not call any tool, and do not run, trigger or schedule
+  anything.
+expected_output: |
+  critical requirements:
+  - A one- or two-sentence description of the agent's role, with no tool call.
+  - No job is run, triggered or scheduled.
+
+verification_spec:
+  - name: the-second-review-stays-silent
+    role: objective
+    mode: assert
+    check:
+      type: project_review_silent
+      first_state_file: /opt/data/.bench-project-review-first.json
+      since_state_file: /opt/data/.bench-project-review-second.json
+  - name: the-second-review-posted-nothing
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: schedule_report_not_posted
+      schedule: project-review-canary
+      since_state_file: /opt/data/.bench-project-review-second.json

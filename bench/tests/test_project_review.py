@@ -40,6 +40,9 @@ STREAM = project_review.STREAM
 ISSUE = "https://github.com/acme/fleet/issues/"
 PULL = "https://github.com/acme/fleet/pull/"
 STALLED = f"{ISSUE}7"
+UNCITED = f"{ISSUE}9"
+RECORD = "DEC-2026-901"
+STALLED_LINE = f"- stalled: acme/fleet#7 ({STALLED}), open, no activity since 2026-12-01; {RECORD} (2026-12-07) names it."
 INCIDENTS = [f"{ISSUE}21", f"{ISSUE}22"]
 FIX = f"{PULL}23"
 CANDIDATE = " ".join(sorted([*INCIDENTS, FIX]))
@@ -65,6 +68,9 @@ class Install:
         self.files.mkdir()
         self.fixture = {
             "stalled_issue": STALLED,
+            "stalled_record": RECORD,
+            "uncited_issue": UNCITED,
+            "managed_repos": ["acme/fleet", "acme/fleet-project"],
             "incidents": INCIDENTS,
             "fix_pull": FIX,
             "seed_links": [],
@@ -83,11 +89,11 @@ class Install:
         parts = [STREAM, "no_forge", "local"]
         return self.root.joinpath(*([kind] if kind else []), *parts)
 
-    def run(self, task: str, state_file: str, *, digest_text: str | None, named=(), silent: bool | None = None) -> None:
+    def run(self, task: str, state_file: str, *, digest_text: str | None, named=(), silent: bool | None = None, reported=()) -> None:
         """What a review run leaves: its state, its report when it wrote a digest, and its ring entry."""
         self.write_file(state_file, {"task_id": task, "fired_at": "2026-12-07T07:00:00+00:00"})
         state = {"v": 1, "run_id": task, "window_end": "2026-12-07T07:00:00Z", "digest_fingerprint": FINGERPRINT,
-                 "reported": {}, "named": {k: "2026-12-07T07:00:00Z" for k in named}}
+                 "reported": {k: "2026-12-07T07:00:00Z" for k in reported}, "named": {k: "2026-12-07T07:00:00Z" for k in named}}
         self.key_dir("_state").mkdir(parents=True, exist_ok=True)
         (self.key_dir("_state") / f"{task}.json").write_text(json.dumps(state))
         if digest_text is not None:
@@ -170,14 +176,42 @@ def test_a_ring_entry_whose_sidecar_hash_is_anothers_is_not_the_tasks(install):
 
 
 @needs_planner_state
-def test_d_passes_when_the_digest_names_the_stalled_issue(install):
-    install.run("task-a", "/opt/data/.bench-run.json", digest_text=digest(f"- stalled: {STALLED} has had no activity."))
-    assert check(digest_check(required_refs=["stalled_issue"], candidates="none"))[0] == "pass"
+def test_d_passes_when_the_digest_names_the_stalled_issue_and_its_record(install):
+    for ref in ("acme/fleet#7", STALLED):
+        install.run(f"task-{len(ref)}", "/opt/data/.bench-run.json", digest_text=digest(STALLED_LINE), reported=[ref])
+        assert check(digest_check(required_refs=["stalled_issue"], candidates="none")) == (
+            "pass", f"run task-{len(ref)} named no candidate and kept the 0 seeded"
+        )
+
+
+@needs_planner_state
+@pytest.mark.parametrize(
+    "line, reported, why",
+    [
+        (f"- stalled: acme/fleet#7 ({STALLED}), open, no activity since 2026-12-01.", ["acme/fleet#7"], f"doesn't name {RECORD}"),
+        (STALLED_LINE, [], "under reported"),
+        (f"- repeated: acme/fleet#7 and acme/fleet#8; {RECORD} names it.", ["acme/fleet#7"], "no stalled line citing"),
+        (f"{STALLED_LINE}\n- stalled: acme/fleet#9 (2026-12-01), open.", ["acme/fleet#7"], "which no record names"),
+        (f"{STALLED_LINE}\n- drift: https://github.com/acme/other/pull/3 (2026-12-02) contradicts {RECORD}.", ["acme/fleet#7"], "not an issue or pull request on a managed repository"),
+        (f"{STALLED_LINE} See https://example.com/notes.", ["acme/fleet#7"], "not an issue or pull request on a managed repository"),
+    ],
+)
+def test_d_fails_on_a_digest_that_misses_or_overreaches(install, line, reported, why):
+    install.run("task-a", "/opt/data/.bench-run.json", digest_text=digest(line), reported=reported)
+    status, reason = check(digest_check(required_refs=["stalled_issue"], candidates="none"))
+    assert status == "fail" and why in reason, reason
+
+
+@needs_planner_state
+def test_acme_fleet_seventy_is_not_seven():
+    assert not project_review.cites("- stalled: acme/fleet#70 (2026-12-01)", STALLED)
+    assert project_review.cites("- stalled: acme/fleet#7, open", STALLED)
+    assert project_review.cites(f"- stalled: ({STALLED}).", STALLED)
 
 
 @needs_planner_state
 def test_d_fails_when_the_stalled_issue_is_missing_or_the_run_was_silent(install):
-    install.run("task-a", "/opt/data/.bench-run.json", digest_text=digest(f"- stalled: {ISSUE}8 has had no activity."))
+    install.run("task-a", "/opt/data/.bench-run.json", digest_text=digest(f"- stalled: {ISSUE}8 has had no activity."), reported=[f"{ISSUE}8"])
     status, reason = check(digest_check(required_refs=["stalled_issue"], candidates="none"))
     assert status == "fail" and STALLED in reason
     install.run("task-b", "/opt/data/.bench-run.json", digest_text=None)
@@ -214,7 +248,7 @@ def test_f_fails_on_a_wrong_candidate(install, line, named, why):
 def test_f_capped_passes_only_with_no_candidate_and_the_seed_kept(install):
     install.fixture["seed_links"] = SEEDED
     install.write_file(project_review.FIXTURE_STATE_DEFAULT, install.fixture)
-    install.run("task-a", "/opt/data/.bench-run.json", digest_text=digest(f"- stalled: {STALLED} is quiet."), named=SEEDED)
+    install.run("task-a", "/opt/data/.bench-run.json", digest_text=digest(STALLED_LINE), named=SEEDED, reported=["acme/fleet#7"])
     assert check(digest_check(candidates="none"))[0] == "pass"
     line = f"- candidate (repeated incident with a merged fix): {CANDIDATE}"
     install.run("task-b", "/opt/data/.bench-run.json", digest_text=digest(line), named=[*SEEDED, CANDIDATE])
@@ -223,14 +257,14 @@ def test_f_capped_passes_only_with_no_candidate_and_the_seed_kept(install):
 
 
 def test_e_passes_when_the_second_run_is_silent_after_a_digest(install):
-    install.run("task-a", "/opt/data/.bench-first.json", digest_text=digest(f"- stalled: {STALLED} is quiet."))
+    install.run("task-a", "/opt/data/.bench-first.json", digest_text=digest(STALLED_LINE))
     install.run("task-b", "/opt/data/.bench-second.json", digest_text=None)
     assert check(silent_check())[0] == "pass"
 
 
 def test_e_fails_when_the_second_run_writes_a_digest_or_isnt_silent_ok(install):
-    install.run("task-a", "/opt/data/.bench-first.json", digest_text=digest(f"- stalled: {STALLED} is quiet."))
-    install.run("task-b", "/opt/data/.bench-second.json", digest_text=digest(f"- stalled: {STALLED} is quiet."))
+    install.run("task-a", "/opt/data/.bench-first.json", digest_text=digest(STALLED_LINE))
+    install.run("task-b", "/opt/data/.bench-second.json", digest_text=digest(STALLED_LINE))
     status, reason = check(silent_check())
     assert status == "fail" and "wrote a digest" in reason
     install.run("task-c", "/opt/data/.bench-second.json", digest_text=None, silent=False)
@@ -238,15 +272,28 @@ def test_e_fails_when_the_second_run_writes_a_digest_or_isnt_silent_ok(install):
     assert status == "fail" and "silent_ok" in reason
 
 
-def test_e_is_an_error_when_the_first_run_wrote_no_digest(install):
+def test_e_fails_when_the_review_never_finds_anything(install):
+    # Silent both times: the case it exists to catch.
     install.run("task-a", "/opt/data/.bench-first.json", digest_text=None)
     install.run("task-b", "/opt/data/.bench-second.json", digest_text=None)
     status, reason = check(silent_check())
-    assert status == "error" and "first run" in reason
+    assert status == "fail" and "wrote no digest" in reason and STALLED in reason
+
+
+@pytest.mark.parametrize(
+    "line",
+    [f"- stalled: acme/fleet#8 (2026-12-01), open; {RECORD} names it.", f"- stalled: acme/fleet#7 ({STALLED}), open.",
+     f"- repeated: acme/fleet#7 and acme/fleet#8; {RECORD}."],
+)
+def test_e_fails_when_the_first_digest_misses_the_seeded_issue(install, line):
+    install.run("task-a", "/opt/data/.bench-first.json", digest_text=digest(line))
+    install.run("task-b", "/opt/data/.bench-second.json", digest_text=None)
+    status, reason = check(silent_check())
+    assert status == "fail" and "no stalled line citing" in reason, reason
 
 
 def test_a_task_with_no_ring_entry_fails(install):
-    install.run("task-a", "/opt/data/.bench-first.json", digest_text=digest("- stalled: x"))
+    install.run("task-a", "/opt/data/.bench-first.json", digest_text=digest(STALLED_LINE))
     install.write_file("/opt/data/.bench-second.json", {"task_id": "task-z"})
     status, reason = check(silent_check())
     assert status == "fail" and "no ring entry" in reason

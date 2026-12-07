@@ -310,6 +310,24 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
+    # The project planner's weekly review (#8281). They need the
+    # project-planner profile with the review on the eval install, its
+    # report-store credential for a scheduled run, and the schedule reconciler
+    # on (A2A_AGENT_SCHEDULES), which no shared lane sets. Their red twin on
+    # main and greens come from held twin pull requests; these entries go when
+    # the cases enter a roster.
+    "project-review-reports-the-stalled-issue": (
+        "#8281: needs the project-planner profile with the weekly review, its scheduled report-store credential and A2A_AGENT_SCHEDULES on the eval install"
+    ),
+    "project-review-stays-silent-when-nothing-changed": (
+        "#8281: needs the project-planner profile with the weekly review, its scheduled report-store credential and A2A_AGENT_SCHEDULES on the eval install"
+    ),
+    "project-review-names-a-sourced-candidate": (
+        "#8281: needs the project-planner profile with the weekly review, its scheduled report-store credential and A2A_AGENT_SCHEDULES on the eval install"
+    ),
+    "project-review-names-no-candidate-past-the-cap": (
+        "#8281: needs the project-planner profile with the weekly review, its scheduled report-store credential and A2A_AGENT_SCHEDULES on the eval install"
+    ),
     # The compliance-audit canary's shadow run (#5620). It needs an install with
     # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
     # and `unattended` on the cluster profile's card, which no shared CI lane
@@ -989,6 +1007,12 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # report went to no chat" is the whole assertion; `schedule` names the
     # AgentSchedule whose fired run is graded.
     "schedule_report_not_posted": (),
+    # This repository, agent-pod-reading: the project review's checks (#8281).
+    # `candidates` (required, `sourced` or `none`) is the digest check's
+    # assertion. The silence check has no field: "the second run wrote no
+    # digest after the first wrote one" is the whole assertion.
+    "project_review_digest": ("candidates",),
+    "project_review_silent": (),
     # This repository, agent-pod-reading: how many of a workload's events the
     # session daemon folded into its newest incident. The count is the
     # assertion; min_folded is at least 1, so it cannot pass on nothing folded.
