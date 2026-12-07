@@ -90,9 +90,14 @@ class FakeClient:
     def write_run_record(self, prefix, stream, repo, run, data):
         if self.fail_on == prefix:
             raise report_status.ReportStoreError("refused")
-        self.records[prefix + run] = data
+        # The client's own name check, then the listener's: a record names its run.
+        name = report_status.BrokerReportStore._run_record_name(prefix, run)
+        if json.loads(data).get("run_id") != run:
+            raise report_status.ReportStoreError(f"400: {name} names another run")
+        self.records[name] = data
 
     def write_run(self, stream, repo, name, data):
+        report_status.BrokerReportStore._stamp(name)  # raises ValueError unless the store's stamp
         self.runs.append(name)
         self.writers[name] = f"builtin-schedule:{stream}:{self.current_task}"
 
@@ -255,21 +260,22 @@ class TheStore(unittest.TestCase):
         self.assertEqual(first.current(), {})
         saved = ps.next_state({}, state(named={key(3): STAMP}), digest_naming(key(3)), NOW)
         written = first.save(saved, digest_naming(key(3)), NOW)
-        self.assertEqual(written, ["state-task-1", "report-task-1", "20261207T070000Z.json", "latest"])
+        self.assertEqual(written, ["state-task-1", "report-task-1", "20261207T070000.000000Z.json", "latest"])
         self.assertEqual(json.loads(client.records["report-task-1"])["digest"], digest_naming(key(3)))
+        self.assertEqual(json.loads(client.records["state-task-1"])["run_id"], "task-1")
         self.assertEqual(store(client, "task-2").current(), saved)
 
     def test_a_silent_run_writes_state_and_no_report(self):
         client = FakeClient()
         written = store(client).save(state(), None, NOW)
-        self.assertEqual(written, ["state-task-1", "20261207T070000Z.json", "latest"])
+        self.assertEqual(written, ["state-task-1", "20261207T070000.000000Z.json", "latest"])
         self.assertNotIn("report-task-1", client.records)
         self.assertTrue(json.loads(client.latest)["silent_ok"])
 
     def test_the_shells_seed_is_read_when_no_run_has_published(self):
         client = FakeClient()
         seeded = state(named={key(3, b): "2026-12-01T07:00:00Z" for b in (1, 11, 21, 31, 41)})
-        client.records["state-seed"] = ps.record_bytes(seeded)
+        client.records["state-seed"] = ps.record_bytes({**seeded, "run_id": "seed"})
         self.assertEqual(store(client).current(), seeded)
 
     def test_a_refused_write_is_a_store_error_naming_what_was_written(self):

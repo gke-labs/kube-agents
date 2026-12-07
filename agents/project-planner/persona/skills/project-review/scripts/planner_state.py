@@ -91,6 +91,7 @@ FINGERPRINT_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 # Text only a proposed record carries: its frontmatter.
 PROPOSED_TEXT_RE = re.compile(r"(?im)^\s*(?:---\s*$|status:\s*proposed\b|type:\s*(?:decision|lesson|incident)\b)")
 
+RING_STAMP_FORMAT = "%Y%m%dT%H%M%S.%fZ"
 STATE_KEYS = {"v", "window_end", "digest_fingerprint", "reported", "named", "config_note", "closed_links"}
 
 
@@ -422,13 +423,16 @@ class Store:
             raise StoreError(f"state-{run} is not JSON") from None
         if not isinstance(state, dict) or state.get("v") != STATE_VERSION:
             raise StoreError(f"state-{run} is not a version-{STATE_VERSION} state")
+        # The store's own field (every run record names its run), not the review's.
+        state.pop("run_id", None)
         return state
 
     def save(self, state: dict, digest: str | None, now: datetime) -> list[str]:
         rs = _report_status()
         if not self.run:
             raise StoreError("this run has no task id to name its records by")
-        stamp = now.strftime("%Y%m%dT%H%M%SZ")
+        # The ring's name for a run (audit_report_store.py: REPORT_STAMP_FORMAT); the store refuses any other.
+        stamp = now.strftime(RING_STAMP_FORMAT)
         envelope = {
             "audit_id": self.stream,
             "repo": self.repo,
@@ -437,9 +441,12 @@ class Store:
             "silent_ok": digest is None,
             "digest_fingerprint": state["digest_fingerprint"],
         }
-        writes = [(rs.STATE_RECORD_PREFIX, record_bytes(state))]
+        # The store takes a run record only when its run_id is the record's run.
+        writes = [(rs.STATE_RECORD_PREFIX, record_bytes({**state, "run_id": self.run}))]
         if digest is not None:
-            writes.append((rs.REPORT_RECORD_PREFIX, record_bytes({"version": STATE_VERSION, "digest": digest})))
+            writes.append(
+                (rs.REPORT_RECORD_PREFIX, record_bytes({"version": STATE_VERSION, "run_id": self.run, "digest": digest}))
+            )
         written = []
         try:
             for prefix, data in writes:
