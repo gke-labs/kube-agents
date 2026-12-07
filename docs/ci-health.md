@@ -225,7 +225,9 @@ spare again; for drift no re-apply clears, at the time or event the message
 names) — a case whose grade depends on the drifted fixture is recorded as
 infrastructure on a run whose own lease-time scan saw the drift, and a red on such a
 case from a run whose scan could not read the role is the fixture's, not the change's; for pool
-drift, once the pool owner has run the repair the issue carries. Who the
+drift, once the pool owner has run the repair the issue carries, or, for a missing required
+API or platform GSA role, once the fleet reconcile's requirements backfill has held each project
+([`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). Who the
 fleet owner, the pool owner and the person who owns the gate are is recorded
 in [`docs/ownership.md`](ownership.md).
 
@@ -1876,9 +1878,12 @@ run passes with is said the other way round: the verifier lists those in
 the lease and exports no traces; the one case that reads those traces,
 `observability-trace-latency-brokered`, runs in the nightly and fails its report
 check on such a cluster, while a presubmit run still passes the lease;
-`iam/compute-sweeper/missing`, which fails only the Compute plant sweep; and
+`iam/compute-sweeper/missing`, which fails only the Compute plant sweep;
 `iam/platform-gsa/missing/calendar-mode-advice-role`, a project whose agent
-lacks the one permission only a nightly-only case exercises),
+lacks the one permission only a nightly-only case exercises; and
+`iam/fleet-reconciler/missing/roles/iam.roleAdmin` and
+`…/roles/serviceusage.serviceUsageAdmin`, which only the reconcile's requirements
+backfill uses),
 `health.py` splits the firing findings once,
 into the incident's `passes_leases` and `reds_runs` with the projects one of
 the latter is on under `reds_runs_projects` (the `pool_state` block carries the
