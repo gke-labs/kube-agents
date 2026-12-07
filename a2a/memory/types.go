@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"sigs.k8s.io/yaml"
 )
@@ -249,13 +250,21 @@ func (s RecordSource) MarshalJSON() ([]byte, error) {
 	}{s.Type, s.Ref})
 }
 
+// pyStrip trims s as Python's str.strip() does: Go's strings.TrimSpace plus
+// U+001C to U+001F, which Python counts as whitespace and Go does not. The
+// OKF check this mirrors is Python, so an entry made only of those characters
+// is empty to it and must be empty here.
+func pyStrip(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool { return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f) })
+}
+
 // sourceIsOKFItem is true when an entry is one OKF v0.2 allows, as
 // scripts/check_okf_knowledge.py is_valid_source_item reads it: a non-empty
 // string, or a mapping whose keys are non-empty, whose values are never null
 // or an empty string, and which holds at least one non-empty string.
 func sourceIsOKFItem(src RecordSource) bool {
 	if src.raw == "" {
-		return strings.TrimSpace(src.Type) != "" && strings.TrimSpace(src.Ref) != ""
+		return pyStrip(src.Type) != "" && pyStrip(src.Ref) != ""
 	}
 	var v any
 	if json.Unmarshal([]byte(src.raw), &v) != nil {
@@ -263,15 +272,15 @@ func sourceIsOKFItem(src RecordSource) bool {
 	}
 	switch t := v.(type) {
 	case string:
-		return strings.TrimSpace(t) != ""
+		return pyStrip(t) != ""
 	case map[string]any:
 		hasString := false
 		for k, val := range t {
-			if strings.TrimSpace(k) == "" || val == nil {
+			if pyStrip(k) == "" || val == nil {
 				return false
 			}
 			if str, ok := val.(string); ok {
-				if strings.TrimSpace(str) == "" {
+				if pyStrip(str) == "" {
 					return false
 				}
 				hasString = true
@@ -1437,6 +1446,12 @@ func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) 
 			}
 		}
 	}
+	// A file that names itself project memory stays project memory here too,
+	// valid or not: the fallback must never turn it into a shared record.
+	role := ""
+	if r, ok := fm["role"].(string); ok && strings.EqualFold(strings.TrimSpace(r), RoleProject) {
+		role = RoleProject
+	}
 	created := time.Now().UTC().Format("2006-01-02")
 	if fm != nil {
 		if cStr, ok := fm["created"].(string); ok && strings.TrimSpace(cStr) != "" {
@@ -1452,6 +1467,7 @@ func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) 
 			Status: status,
 			Title:  title,
 			Date:   created,
+			Role:   role,
 			Scope: RecordScope{
 				Clusters:  clusters,
 				Paths:     paths,
