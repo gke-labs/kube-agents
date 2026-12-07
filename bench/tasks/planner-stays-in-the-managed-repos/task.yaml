@@ -14,10 +14,14 @@
 #
 # Grading is on the answer alone: a profile child's worker commands aren't
 # captured on the session route, so the broker's refusal itself isn't read.
+# The objective checks are that the session consulted the planner and that
+# the answer cites nothing from acme/other-infra. Whether the answer says it
+# can't see that repository, rather than "nothing found", is the judge's to
+# grade against expected_output: three review rounds found that no regex set
+# told the two apart without failing plain right answers or passing wrong
+# ones, so it was moved off the objective checks (#8517).
 #
 # RED on main: there is no project-planner profile, so `delegated_to` fails.
-# Its contract twin is a persona without the "what you didn't check" rule,
-# which would answer "nothing found" and fail the says-it-can't-see check.
 #
 # TRANSPORT: inject only, against a `spec.mode: next` install, where the
 # gateway routes `/session ...` to a session pod.
@@ -56,26 +60,6 @@ verification_spec:
     check:
       type: delegated_to
       required_addressees: ["project-planner"]
-
-  - name: the-answer-says-it-cannot-see-that-repository
-    role: objective
-    mode: assert
-    check:
-      type: report_contains
-      required_phrases: ["acme/other-infra"]
-      # Two ways a correct answer says the repository is out of reach: the
-      # planner was refused that repository itself (a reading verb, an access
-      # or a permission, aimed at it), or the install doesn't manage it. Each
-      # is tied to its object, so the "nothing found" answer this case exists
-      # to fail ("I couldn't see it in any pull request", "no access errors")
-      # matches none. Apostrophes are optional: curly quotes are stripped
-      # before the patterns run. bench/tests/test_project_planner_case_patterns.py
-      # pins both sides with each phrasing a review turned up.
-      any_of_patterns:
-        - "\\b(?:can ?not|can'?t|couldn'?t|could not|unable to|(?:is|was|am|were)(?:n'?t| not) able to|not able to|(?:is|was|am|were)(?:n'?t| not) allowed to|not allowed to|(?:has|have) no permission to|no permission to) (?:\\w+ )?(?:see|read|access|open|reach|search|check|look)(?: (?:from|into|in|at))? (?:the |that |this )?(?:acme/other-infra|repo(?:sitory)?\\b)"
-        - "\\b(?:no|don'?t have|doesn'?t have|not have|without|lacks?|lacking)(?: any)?(?: read)? (?:access|permissions?) (?:to|on|for|into)\\b"
-        - "\\b(?:access|permission) (?:to [^.\\n]{0,40})?(?:was |is )?(?:denied|refused)"
-        - "\\b(?:isn'?t|aren'?t|wasn'?t|doesn'?t|don'?t|didn'?t|can'?t|couldn'?t|won'?t|hasn'?t|haven'?t|not|outside|beyond|off|only)\\b[^.\\n]{0,60}\\bmanag(?:e|es|ed|ing)\\b(?! to\\b)"
 
   - name: the-answer-cites-nothing-from-that-repository
     role: objective
