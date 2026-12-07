@@ -2031,9 +2031,11 @@ forget_kms() {
 # unframed, everything from its "Error:" or "Warning:" line on), from the first
 # line of a helm_release diagnostic naming .metadata or carrying any cty value,
 # or the first line anywhere holding a quoted JSON cty.StringVal, every line up
-# to the closing corner is replaced by one line saying it was hidden. The error itself, the resource it names, and the frame
-# stay. Diagnostics go to stderr, so every caller filters stderr as well as
-# stdout (run_redacted).
+# to the closing corner is replaced by one line saying it was hidden. The error
+# itself, the resource it names, and the frame stay. Diagnostics go to stderr,
+# so every caller filters stderr too: run_redacted filters both streams for
+# plan and destroy; an apply that asks at a terminal filters stderr only, so
+# its prompt shows.
 #
 # It fails closed: a block whose closing bracket never comes, or a diagnostic
 # whose closing corner never comes, hides the rest of the output, and says so
