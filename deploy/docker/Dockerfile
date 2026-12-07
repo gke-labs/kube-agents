@@ -1084,9 +1084,9 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # than the acknowledgement -- with double_vertical_bar while a card waits on
 # the user and x left on work that failed; nothing is left on work that
 # succeeded. A removal the credential proxy refuses leaves the reaction on and
-# is logged. The two hooks gain a guard that hands over to
-# gateway/slack_ux_reactions.py; with the flag off they run
-# upstream's body untouched. slack_presenter.py is staged here only so the
+# is logged. gateway/slack_ux_reactions.py holds the rules and the kanban
+# notifier calls it; Hermes' own Slack adapter is not patched, since an operator
+# install does not run it. slack_presenter.py is staged here only so the
 # verifier can import it; the image ships it under /opt/defaults/scripts. Also
 # rides this COPY and RUN. See deploy/docker/patches/slack_ux_reactions.py.
 #
@@ -1158,7 +1158,6 @@ COPY deploy/docker/patches/apply_slack_code_emphasis.py \
      deploy/docker/patches/apply_api_platform_hint.py \
      deploy/docker/patches/apply_slack_reactions_scope.py \
      deploy/docker/patches/verify_slack_reactions_scope.py \
-     deploy/docker/patches/apply_slack_ux_reactions.py \
      deploy/docker/patches/verify_slack_ux_reactions.py \
      deploy/docker/patches/slack_ux_reactions.py \
      deploy/docker/patches/apply_slack_ux_status.py \
@@ -1207,8 +1206,6 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_code_emphasis
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_reactions_scope.py /opt/hermes && \
     grep -qF '"reactions:write"' /opt/hermes/hermes_cli/slack_cli.py && \
     install -m 0644 /tmp/message-surface/slack_ux_reactions.py /opt/hermes/gateway/slack_ux_reactions.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_reactions.py /opt/hermes && \
-    grep -qF "_kage_slack_ux.enabled()" /opt/hermes/plugins/platforms/slack/adapter.py && \
     install -m 0644 /tmp/message-surface/slack_ux_status.py /opt/hermes/gateway/slack_ux_status.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_status.py /opt/hermes && \
     grep -qF "_kage_slack_status.enabled()" /opt/hermes/plugins/platforms/slack/adapter.py && \
