@@ -198,7 +198,8 @@ writes each event as one `slog` record, and the reverse proxy's own errors go to
 
 The policy has three modes. `read-only` permits `get`, `list` and `watch` and the discovery
 paths. `read-only-dry-run`, the default and the mode kube-agents runs, also permits `create`,
-`update` and `patch` carrying `dryRun=All`. `read-write` permits writes. Every mode refuses
+`update` and `patch` carrying `dryRun=All`. `read-write` permits writes. A `get`, `list` or
+`watch` request must use `GET` or `HEAD` in every mode. Every mode refuses
 stream upgrades (`exec`, `attach`, `portforward`, `proxy`; `read-write` can opt in),
 credential minting, assigning pods to nodes, and the token and access review APIs. With Secret
 redaction on, Secret subresources and Secret `update` and `patch` are refused in every mode,
