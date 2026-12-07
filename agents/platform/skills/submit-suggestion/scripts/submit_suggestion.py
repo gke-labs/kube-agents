@@ -648,9 +648,11 @@ def _check_decision_memory(
 def attribute_changes(session: dict, base: str) -> list[str]:
     """Stamp attribution keys on the objects the change writes; the paths stamped.
 
-    Diffs the working copy against the merge target (the same revision the
-    Decision Memory check reads), so a revision the caller committed itself is
-    covered too. Each object is compared with the base of its own file; one
+    Diffs the working copy against the revision the Decision Memory check
+    reads, so a revision the caller committed itself is covered too. That is
+    the merge target on a first round; on a follow-up round the copy holds the
+    proposal's branch alone, so it is the previous round's head, and an object
+    an earlier round created already carries the created-by label. Each object is compared with the base of its own file; one
     the base declared in another changed file and the change removed there is
     a move, compared with its old text, not a creation.
     Off when the install sets `KUBEAGENTS_GITOPS_ATTRIBUTION=false`.
@@ -671,13 +673,16 @@ def attribute_changes(session: dict, base: str) -> list[str]:
     for status, path in manifests:
         try:
             if status in BASE_SIDE_STATUSES:
-                before = vcs_client.local_git(tree, "show", f"{against}:{path}", check=False)
+                # Bytes, both sides: universal newlines would hide a carriage
+                # return from yaml_edit, which refuses one, and the write-back
+                # would then change every line ending in the file.
+                before = vcs_client.local_git(tree, "show", f"{against}:{path}", check=False, text=False)
                 if before.returncode != 0:
                     continue
-                bases[path] = manifest_attribution.objects_in(before.stdout)
+                bases[path] = manifest_attribution.objects_in(before.stdout.decode("utf-8"))
             target = tree / path
             if status in HEAD_SIDE_STATUSES and target.is_file() and not target.is_symlink():
-                heads[path] = target.read_text(encoding="utf-8")
+                heads[path] = target.read_bytes().decode("utf-8")
         except (OSError, UnicodeDecodeError) as unreadable:
             # A file this cannot read is left as it is; submit goes on.
             log(f"Attribution keys not added to {path}: {unreadable}")
@@ -685,8 +690,11 @@ def attribute_changes(session: dict, base: str) -> list[str]:
     # Objects that left the file the base declared them in, so one that
     # reappears in another file is a move, not a creation. Only those: the
     # same name under another cluster's directory is another object.
+    # A head yaml_edit refuses still holds its objects as far as anyone knows.
     moved = {}
     for path, objects in bases.items():
+        if heads.get(path) and manifest_attribution.refuses(heads[path]):
+            continue
         still = manifest_attribution.objects_in(heads.get(path))
         moved.update({identity: doc for identity, doc in objects.items() if identity not in still})
     stamped = []
@@ -696,7 +704,7 @@ def attribute_changes(session: dict, base: str) -> list[str]:
         text = heads[path]
         attributed = manifest_attribution.stamp(text, {**moved, **bases.get(path, {})})
         if attributed != text:
-            (tree / path).write_text(attributed, encoding="utf-8")
+            (tree / path).write_bytes(attributed.encode("utf-8"))
             stamped.append(path)
     return stamped
 
@@ -870,16 +878,8 @@ def handle_submit(args) -> int:
     # refused at `prepare`, and again by the broker on publish.
     refuse_branch_on_its_own_base(branch, base, "submit")
 
-    already_pending = pending_changes(session)
-    stamped = attribute_changes(session, base)
-    if stamped:
-        log(f"Added kube-agents attribution keys to {len(stamped)} file(s): {', '.join(stamped)}")
     pending = pending_changes(session)
-    if stamped and not already_pending:
-        # Every change of the caller's own is already a revision, so the keys
-        # get one of their own rather than a refusal for a missing --title.
-        vcs_client.commit(ATTRIBUTION_COMMIT_MESSAGE, paths=stamped, spec=repo, key=copy_key)
-    elif pending:
+    if pending:
         if not args.title:
             raise ValueError(
                 f"{session['path']} has uncommitted changes and no --title to "
@@ -888,6 +888,13 @@ def handle_submit(args) -> int:
             )
         log(f"Recording {len(pending.splitlines())} pending change(s)...")
         vcs_client.commit(args.title, spec=repo, key=copy_key)
+    # After the caller's changes are a revision and before anything else can
+    # refuse: a refusal here would leave the keys on disk, and the retry would
+    # read them as the caller's own uncommitted change.
+    stamped = attribute_changes(session, base)
+    if stamped:
+        log(f"Added kube-agents attribution keys to {len(stamped)} file(s): {', '.join(stamped)}")
+        vcs_client.commit(ATTRIBUTION_COMMIT_MESSAGE, paths=stamped, spec=repo, key=copy_key)
 
     if vcs_client.already_published(session, branch):
         # The state a retry has to be able to walk back into: the publish landed

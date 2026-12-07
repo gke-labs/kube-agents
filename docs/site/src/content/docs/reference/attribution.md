@@ -34,6 +34,7 @@ When the agent opens or updates a pull request, the submit step adds one key to 
 | New, with an `app.kubernetes.io/created-by` label from another tool | Annotation `attribution.kubeagents.x-k8s.io/assisted-by: kube-agents` |
 | New, a Config Connector object (`*.cnrm.cloud.google.com`)          | Annotation `attribution.kubeagents.x-k8s.io/assisted-by: kube-agents` |
 | Existing, and the pull request edits it                             | Annotation `attribution.kubeagents.x-k8s.io/assisted-by: kube-agents` |
+| Already labelled `app.kubernetes.io/created-by: kube-agents`        | No other key                                                          |
 
 The step writes only in the object's top-level `metadata`. It never changes `spec.selector`, a pod template, or a `volumeClaimTemplates` entry, so an attributed edit starts no rollout of its own. It never removes or rewrites a key that is already there. A Config Connector object gets no label because Config Connector copies labels to the Google Cloud resource, and a Cloud label key cannot hold `.` or `/`. The fleet audit's PodDisruptionBudget fix carries the label too.
 

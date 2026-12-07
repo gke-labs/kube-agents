@@ -1511,8 +1511,8 @@ class SubmitSuggestionTestCase(unittest.TestCase):
                 "    app: web\nspec:", "    app: web\n  annotations:\n    attribution.kubeagents.x-k8s.io/assisted-by: kube-agents\nspec:", 1
             ),
         )
-        subjects = git(self.origin, "log", "--format=%s", "refs/heads/platform-agent/scale-web").stdout.split("\n")
-        self.assertEqual(subjects[0], "t")
+        subjects = git(self.origin, "log", "--format=%s", "-2", "refs/heads/platform-agent/scale-web").stdout.splitlines()
+        self.assertEqual(subjects, [submit_suggestion.ATTRIBUTION_COMMIT_MESSAGE, "t"])
 
     def test_submit_records_the_keys_in_a_revision_of_their_own_after_the_agent_committed(self):
         self.seed_deployment()
@@ -1552,6 +1552,52 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         code, _ = self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
         self.assertEqual(code, 0)
         self.assertTrue(any("latin1.yaml" in line for line in self.logged))
+
+    def test_a_refused_submit_leaves_no_keys_for_the_retry_to_trip_on(self):
+        """Refused for an untracked file, the copy holds the caller's change
+        and nothing of submit's; the retry after the file is gone publishes."""
+        self.seed_deployment()
+        prepared = self.prepare()
+        workspace = Path(prepared["workspace"])
+        (workspace / "web.yaml").write_text(ATTRIBUTION_DEPLOYMENT.replace("replicas: 2", "replicas: 3"))
+        (workspace / "scratch.txt").write_text("notes")
+        with self.assertRaises(vcs_client.VcsError):
+            self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        self.assertNotIn("assisted-by", (workspace / "web.yaml").read_text())
+        (workspace / "scratch.txt").unlink()
+        self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        self.assertIn("attribution.kubeagents.x-k8s.io/assisted-by: kube-agents", self.published("web.yaml"))
+
+    def test_submit_leaves_a_crlf_manifest_byte_for_byte(self):
+        self.seed_deployment()
+        prepared = self.prepare()
+        edited = ATTRIBUTION_DEPLOYMENT.replace("replicas: 2", "replicas: 3").replace("\n", "\r\n").encode()
+        (Path(prepared["workspace"]) / "web.yaml").write_bytes(edited)
+        self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        shown = subprocess.run(
+            ["git", "-C", str(self.origin), "cat-file", "blob", "refs/heads/platform-agent/scale-web:web.yaml"],
+            capture_output=True,
+            check=True,
+        )
+        self.assertEqual(shown.stdout, edited)
+
+    def test_a_file_whose_head_is_refused_moves_none_of_its_objects(self):
+        """The same Deployment added under another cluster is new there, not a
+        move out of a file yaml_edit can no longer read."""
+        (self.origin / "a").mkdir()
+        (self.origin / "a" / "web.yaml").write_text(ATTRIBUTION_DEPLOYMENT)
+        git(self.origin, "add", "a")
+        git(self.origin, "commit", "--quiet", "-m", "cluster a")
+        prepared = self.prepare()
+        workspace = Path(prepared["workspace"])
+        (workspace / "a" / "web.yaml").write_text(ATTRIBUTION_DEPLOYMENT.replace("namespace: shop", "namespace: &ns shop"))
+        (workspace / "b").mkdir()
+        (workspace / "b" / "web.yaml").write_text(ATTRIBUTION_DEPLOYMENT.replace("replicas: 2", "replicas: 3"))
+        vcs_client.local(vcs_client.resolve_session("acme/infra"), ["add", "--", "b/web.yaml"], "add")
+        self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        published = self.published("b/web.yaml")
+        self.assertIn("app.kubernetes.io/created-by: kube-agents", published)
+        self.assertNotIn("assisted-by", published)
 
     def test_submit_adds_no_keys_on_an_install_that_turned_them_off(self):
         self.seed_deployment()
