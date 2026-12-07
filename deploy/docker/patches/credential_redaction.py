@@ -524,7 +524,11 @@ def apply_operator_rules(text: str) -> str:
 WRAPPED_TOKENS_INSTALLED_MARKER = "_kube_agents_wrapped_tokens_installed"
 
 
-def install_wrapped_token_pass(upstream: Callable[..., str], enabled: Callable[[], bool]) -> Callable[..., str]:
+def install_wrapped_token_pass(
+    upstream: Callable[..., str],
+    enabled: Callable[[], bool],
+    vault_scrub: Callable[[str], str],
+) -> Callable[..., str]:
     """Return ``upstream`` with the shared module's wrapped-token pass run first (#8484).
 
     Upstream's redactor masks a token's head and keeps the rest of a token a
@@ -535,6 +539,11 @@ def install_wrapped_token_pass(upstream: Callable[..., str], enabled: Callable[[
     can't find it. It runs exactly when upstream masks, ``force=True`` or the
     profile's ``security.redact_secrets`` on (``enabled``, upstream's own
     switch), so the opt-out means what it meant.
+
+    ``vault_scrub`` (upstream's ``redact_registered_vault_values``) runs before
+    the pass. Upstream scrubs a registered vault value by exact match, ahead of
+    everything else; a value the pass rewrote part of would no longer match,
+    and the rest of it would go out in the clear.
 
     Called by the trailer on ``agent/redact.py`` before ``install_operator_rules``,
     and unconditionally: the wrapped rest of a token is redacted like its head,
@@ -558,7 +567,7 @@ def install_wrapped_token_pass(upstream: Callable[..., str], enabled: Callable[[
     @functools.wraps(upstream)
     def redact(text: str, *args, **kwargs) -> str:
         if isinstance(text, str) and "\n" in text and (kwargs.get("force") or enabled()):
-            text = wrapped(text)
+            text = wrapped(vault_scrub(text))
         return upstream(text, *args, **kwargs)
 
     setattr(redact, WRAPPED_TOKENS_INSTALLED_MARKER, True)

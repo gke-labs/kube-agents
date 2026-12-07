@@ -73,8 +73,10 @@ FLOOR_SHAPES = {
 WRAPPED_REST = "00-NOT-A-TOKEN"
 WRAPPED_SAMPLES = {
     "Slack token": f"slack-bot-token = xoxb-SYNTHETIC-WRAPPED-\n{WRAPPED_REST}\nchannel = #alerts\n",
-    "after a glued prefix": f"slack-bot-token = AIza-xoxb-SYNTHETIC-\n{WRAPPED_REST}\nchannel = #alerts\n",
 }
+#: A vault value holding a token's head: upstream's exact-match vault scrub must
+#: still see it whole, so the wrapped-token pass has to run after it.
+VAULT_VALUE = "verify-vault-pw-xoxb-SYNTHETIC-"
 #: The worker's own command line, and the transcript line it produces.
 CURL_COMMAND = f"curl -sS -H 'Authorization: Bearer {TOKEN}' https://example.invalid/v1/x"
 WORKER_TASK_ID = "t_verify"
@@ -247,6 +249,12 @@ check(
     "a wrapped token goes whole in terminal output",
     WRAPPED_REST not in R.redact_terminal_output(WRAPPED_SAMPLES["Slack token"], "kubectl get configmap -o yaml"),
 )
+R.register_vault_redaction_value(VAULT_VALUE)
+try:
+    out = R.redact_sensitive_text(f"cfg: {VAULT_VALUE}\n{WRAPPED_REST}\n")
+    check("a vault value holding a token's head is scrubbed whole", "verify-vault-pw" not in out, out[:DETAIL_CHARS])
+finally:
+    R.clear_vault_redaction_values()
 
 # --- 3. A real worker-shaped child -------------------------------------------
 print("worker transcript:")

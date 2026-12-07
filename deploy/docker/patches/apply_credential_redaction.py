@@ -88,7 +88,8 @@ except Exception:  # noqa: BLE001 - a failed registration must not break import
 # its rest. Rebound before the operator's rules wrap it, so they compose over
 # this, and whether or not a rule file is projected. A shared redactor module
 # that can't be loaded is logged by name and leaves the masking above as it
-# was. See agent/credential_redaction.py.
+# was. Upstream's exact-match vault scrub runs first, so the pass never
+# rewrites part of a registered vault value. See agent/credential_redaction.py.
 try:
     from agent.credential_redaction import (
         install_wrapped_token_pass as _kube_agents_install_wrapped_token_pass,
@@ -97,7 +98,9 @@ except Exception:  # noqa: BLE001 - the module ships in the image; a missing one
     logger.warning("kube-agents: wrapped-token redaction unavailable", exc_info=True)
     _kube_agents_install_wrapped_token_pass = None
 if _kube_agents_install_wrapped_token_pass is not None:
-    redact_sensitive_text = _kube_agents_install_wrapped_token_pass(redact_sensitive_text, _redact_enabled)
+    redact_sensitive_text = _kube_agents_install_wrapped_token_pass(
+        redact_sensitive_text, _redact_enabled, redact_registered_vault_values
+    )
 
 try:
     from agent.credential_redaction import (
@@ -111,6 +114,7 @@ if _kube_agents_install_operator_rules is not None:
 '''
 RULES_MARKER = "_kube_agents_install_operator_rules"
 WRAPPED_TOKENS_MARKER = "_kube_agents_install_wrapped_token_pass"
+VAULT_SCRUB_FUNCTION = "redact_registered_vault_values"
 
 DISPLAY_ANCHOR = (
     '    if tool_name == "browser_type" and isinstance(args.get("text"), str):\n'
@@ -208,6 +212,7 @@ def _apply_redact(root: Path) -> None:
     patch = patchlib.Patch(root, REDACT_RELATIVE, prefix=PREFIX)
     patch.refuse_if_patched(REDACT_MARKER, RULES_MARKER, WRAPPED_TOKENS_MARKER)
     patch.find_def(REGISTRY_FUNCTION, label="pattern registry")
+    patch.find_def(VAULT_SCRUB_FUNCTION, label="vault scrub the wrapped-token pass runs after")
     patch.append(REDACT_TRAILER)
     patch.commit("kube-agents pattern registration trailer")
 
