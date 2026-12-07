@@ -248,7 +248,7 @@ do.
 The bridge connects as the static `bridge` user, whose grants are written for this
 program and nothing else: subscribe `a2a.tasks.platform.*.in`, publish
 `a2a.tasks.platform.*.events`, `$KV.runtime-state.>` both ways for the in-flight
-registry below, `_INBOX.bridge.>`, and the board route's two subjects below. Nothing wider - a bridge that can publish
+registry below, `_INBOX.bridge.>`, and the board and incident routes' two subjects each below. Nothing wider - a bridge that can publish
 submissions is a bridge that can impersonate the gateway.
 
 The board route is the Slack Home tab's read of this pod: the bridge subscribes `chat.board`
@@ -261,6 +261,15 @@ A request with a body is a board action instead (`lib.BoardAction`): a board-hea
 Drop, or a tap on the Home tab's autonomy dial. The
 bridge relays its known fields to session-kv's `POST /v1/board/actions` on a goroutine of its own,
 so a snapshot is not held behind it, and answers with what session-kv said, or the error.
+
+The incident route keeps a scheduled report the gateway posted against the thread it landed
+in, so a reply there is answered with it: the bridge subscribes `chat.incident`, checks the
+request names a channel this install's chat backend serves (the CR's Slack or Google Chat home
+channel, or the Slack or Google Chat home a gateway learned, read from its projected file:
+`A2A_BRIDGE_SLACK_HOME_CHANNEL`, `A2A_BRIDGE_GCHAT_HOME_CHANNEL`, `A2A_BRIDGE_SLACK_HOME_FILE`,
+`A2A_BRIDGE_GCHAT_HOME_FILE`), stores it with session-kv's `POST /v1/incidents` under the address its own lookup reads, and
+answers under `chat.incident.reply.gateway.`. A request naming any other channel is refused.
+It is bound on the same condition as the board route. The route stores Slack and Google Chat posts only, so the gateway doesn't ask it to keep a Teams post: a reply there has only the gateway's in-memory copy, which a gateway restart loses.
 
 Two of those grants are the capability check's: publish `a2a.cap.verify.platform` and
 subscribe `a2a.cap.reply.platform.>`. Both are single subjects rather than wildcards,

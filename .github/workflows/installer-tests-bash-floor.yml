@@ -66,6 +66,8 @@ on:
       - "tests/testdata/**"
       - "tests/data/**"
       - "Makefile"
+      - "scripts/python_test_shards.py"
+      - "scripts/python_test_durations.tsv"
       - "tags.env"
       - "requirements-test.txt"
       - "admin_console/requirements.txt"
