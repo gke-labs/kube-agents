@@ -3551,6 +3551,21 @@ class RedactHelmReleaseMetadataTest(unittest.TestCase):
         plain = _plain(self._filter(cut + tail))
         self.assertNotIn(_FAKE_KEY, plain)
 
+    def test_a_hidden_helm_diagnostic_does_not_carry_into_the_lines_after_it(self):
+        # Once a hidden diagnostic closes, its helm_release flag goes with it:
+        # a later plan line naming .metadata or holding a cty value is not a
+        # diagnostic and hides nothing.
+        after = "\n".join([
+            "Changes to Outputs:",
+            '  ~ ns = "kubernetes_namespace.agents.metadata[0].name"',
+            '  ~ note = "cty.StringVal(x)"',
+            "Plan: 0 to add, 1 to change, 0 to destroy.",
+        ]) + "\n"
+        plain = _plain(self._filter(_INCONSISTENT_RESULT + after))
+        self.assertNotIn(_FAKE_KEY, plain)
+        self.assertTrue(plain.endswith(after), plain)
+        self.assertNotIn("never closed", plain)
+
     def test_a_block_that_never_closes_hides_the_rest_and_says_so(self):
         # Fails closed: a missing closer must not let the values through.
         closer = "        } -> (known after apply)"

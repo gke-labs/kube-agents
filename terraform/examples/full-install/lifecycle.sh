@@ -2089,6 +2089,7 @@ redact_helm_release_metadata() {
         if (p ~ /^ *╵ *$/) {
           diag_skipping = 0
           in_diag = 0
+          helm_diag = 0
           print
           fflush()
         }
@@ -2112,7 +2113,7 @@ redact_helm_release_metadata() {
       if (in_diag && p ~ /helm_release[.]/) {
         helm_diag = 1
       }
-      if ((helm_diag && p ~ /[.]metadata|cty[.][A-Za-z]+Val[(]/) || p ~ /cty[.]StringVal[(]"[{[]/) {
+      if ((in_diag && helm_diag && p ~ /[.]metadata|cty[.][A-Za-z]+Val[(]/) || p ~ /cty[.]StringVal[(]"[{[]/) {
         frame = (p ~ /^ *│/) ? "│ " : ""
         print frame "(a helm_release value hidden by lifecycle.sh: it repeats every chart value, credentials included)"
         fflush()
