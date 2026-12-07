@@ -848,7 +848,13 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
         that relabels the upgrade table's `pending` rows (#5673). It cannot land
         that change itself: main takes a pull request only through review and
         the merge queue, and `lgtm` comes only from the OWNERS file's people,
-        which lists no machine account. A new grant is a red test and
+        which lists no machine account. `python-test-durations-refresh.yml`'s
+        `open-pull-request` job mints the same two scopes, Contents and Pull
+        requests write without Workflows, for the same kind of change: each
+        week it may push one branch that holds the re-recorded
+        `scripts/python_test_durations.tsv` and open the pull request for it
+        (#8244). The job that reads the downloaded logs holds no App token.
+        A new grant is a red test and
         a conversation, as for the holder list above, and so is a minting step
         that names no scope, which gets every permission the App holds.
         """
@@ -889,6 +895,8 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
         expected |= {("auto-enqueue.yml", scope) for scope in release | {"permission-pull-requests"}}
         expected.add(("ci-health.yml", "permission-issues"))
         expected.add(("release-publish.yml", "permission-pull-requests"))
+        expected.add(("python-test-durations-refresh.yml", "permission-contents"))
+        expected.add(("python-test-durations-refresh.yml", "permission-pull-requests"))
         self.assertEqual(expected, grants)
         self.assertEqual({"auto-enqueue.yml"}, key_readers)
         self.assertTrue(saw_smoke_trigger_step, "auto-enqueue.yml smoke-trigger-token step missing or renamed")
