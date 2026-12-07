@@ -198,7 +198,7 @@ type FileIdentities struct {
 	lastStat  fileStat
 	lastBytes []byte
 	loaded    bool
-	// lastFailure is the last failure's text, so a failure that persists (a missing file
+	// lastFailure keys the last failure (fail), so a failure that persists (a missing file
 	// checked every interval) is logged and counted once, not every interval.
 	lastFailure string
 }
@@ -292,7 +292,10 @@ func (f *FileIdentities) Run(ctx context.Context) {
 func (f *FileIdentities) check() {
 	st, err := statFile(f.path)
 	if err != nil {
-		f.fail(err)
+		// Forget the stat, so a recovery to the same file (a transient error clearing, or a
+		// symlink restored to the same target) is read and re-arms the failure count.
+		f.lastStat = fileStat{}
+		f.fail(nil, err)
 		return
 	}
 	if f.loaded && st == f.lastStat {
@@ -300,7 +303,8 @@ func (f *FileIdentities) check() {
 	}
 	raw, err := os.ReadFile(f.path)
 	if err != nil {
-		f.fail(err)
+		f.lastStat = fileStat{}
+		f.fail(nil, err)
 		return
 	}
 	f.lastStat = st
@@ -312,7 +316,7 @@ func (f *FileIdentities) check() {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		// ParseIdentityMap takes blank as no map; here it is more likely a truncated write or
 		// an empty Secret key than an intent to revoke every worker. No workers is "{}".
-		f.fail(errEmptyIdentitiesFile)
+		f.fail(raw, errEmptyIdentitiesFile)
 		return
 	}
 	sum := sha256.Sum256(raw)
@@ -320,7 +324,7 @@ func (f *FileIdentities) check() {
 	workers, err := ParseIdentityMap(string(raw))
 	if err != nil {
 		// lastStat is kept, so an unchanged bad file is counted once, not every interval.
-		f.fail(err)
+		f.fail(raw, err)
 		return
 	}
 	// Pinned, a map other than the operator's loads only if it narrows the one the gate
@@ -329,7 +333,7 @@ func (f *FileIdentities) check() {
 	// brings the new pin, and an edited file can take workers away, which any edit could,
 	// but never add one or change one's profile or tier.
 	if f.pin != "" && generation != f.pin && !f.narrows(workers) {
-		f.fail(fmt.Errorf("the file's SHA-256 %s is not the %s the proxy was rendered with (%s), and it adds or changes a worker: it is not the map the operator wrote", generation, IdentitiesSHA256Env, f.pin))
+		f.fail(raw, fmt.Errorf("the file's SHA-256 %s is not the %s the proxy was rendered with (%s), and it adds or changes a worker: it is not the map the operator wrote", generation, IdentitiesSHA256Env, f.pin))
 		return
 	}
 	if workers == nil {
@@ -365,12 +369,19 @@ func (f *FileIdentities) narrows(workers map[string]Identity) bool {
 	return true
 }
 
-func (f *FileIdentities) fail(err error) {
-	if text := fmt.Sprint(err); text == f.lastFailure {
-		return
-	} else {
-		f.lastFailure = text
+// fail logs and counts a failure unless it is the one last reported. A failure is keyed on
+// the bytes read, when there are any, and the error, so two different bad files are two even
+// when they fail alike, as in the broker.
+func (f *FileIdentities) fail(raw []byte, err error) {
+	key := fmt.Sprint(err)
+	if raw != nil {
+		sum := sha256.Sum256(raw)
+		key = hex.EncodeToString(sum[:]) + " " + key
 	}
+	if key == f.lastFailure {
+		return
+	}
+	f.lastFailure = key
 	f.failures.Inc()
 	f.logger.Warn(reloadFailedMessage, logKeyPath, f.path, logKeyGeneration, f.live.Generation(), "error", fmt.Sprint(err))
 }
