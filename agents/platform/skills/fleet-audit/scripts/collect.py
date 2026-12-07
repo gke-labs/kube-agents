@@ -9755,12 +9755,13 @@ _BASELINE_AUTHENTICATED_ROLES = frozenset({
     "system:public-info-viewer",
     "system:service-account-issuer-discovery",
 })
-# A GKE fleet membership's read grant. The eval pool's fleet-registered
-# seeded-a carries `ClusterRoleBinding/membership-reader`, binding a role of
-# that name to an authenticated group (read on a pool cluster, 2026-12-04); a
-# GKE cluster not registered to a fleet carries no such binding (read on a
-# fresh Standard cluster, 2026-12-06). It is skipped by its rules, not its
-# name: only a
+# A GKE fleet membership's read grant. Registering a cluster to a fleet
+# creates `ClusterRoleBinding/membership-reader`, which binds a ClusterRole of
+# that name, one rule, `get` on `memberships.hub.gke.io`, to the
+# `system:serviceaccounts` group (read on a scratch Standard cluster before and
+# after `gcloud container fleet memberships register`, 2026-12-07; the pool's
+# fleet-registered seeded-a carries it too). An unregistered cluster carries no
+# such binding. It is skipped by its rules, not its name: only a
 # ClusterRole of this name whose every rule is read-only on
 # `memberships.hub.gke.io` counts as baseline, so a hand-written role of the
 # same name with any other grant still counts as a grant.
