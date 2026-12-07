@@ -147,6 +147,10 @@ type childWait struct {
 	// files maps each end saveResults has handled to its file's path, or
 	// "" when none could be written (#8359).
 	files map[fileKey]string
+	// unsaved maps each end saveResults left unwritten because the quoted
+	// text is not the child's (cut at the cap, or changed by the scrub) to
+	// why, for the report's line.
+	unsaved map[fileKey]string
 }
 
 // roundEntry keys a batch entry's end: the same entry in two rounds is two
@@ -249,6 +253,9 @@ func (w *childWait) childDelivery(scrub func(string) string, roundsLeft int) str
 		b.WriteString("\n")
 		if path := w.fileOf(c); path != "" {
 			fmt.Fprintf(&b, childReportFile, path)
+			b.WriteString("\n")
+		} else if why := w.unsaved[fileKeyOf(c)]; why != "" {
+			fmt.Fprintf(&b, childReportNotSaved, why)
 			b.WriteString("\n")
 		}
 		b.WriteString(quote(scrub(truncate(c.Text, lib.ChildResultTextCap))))

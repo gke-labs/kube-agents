@@ -2,6 +2,7 @@ package workeradapter
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,24 +52,25 @@ func readFile(t *testing.T, path string) string {
 	return string(b)
 }
 
-// Each child's text is written, as the delivery quotes it (scrubbed), to a
+// Each child's text is written, byte for byte as the delivery quotes it, to a
 // fresh read-only file named by its task id, in a private directory the
 // adapter creates; the delivery names the path under the report's header,
 // entry and all.
 func TestEachDelegatedResultIsSavedAsTheDeliveryQuotesItAndNamed(t *testing.T) {
+	same := func(s string) string { return s }
 	dir := filepath.Join(tempDir(t), "delegations")
 	w := twoEntryWait(t,
 		lib.ChildResult{ChildTaskID: childIDA, Addressee: "cluster", State: lib.StateCompleted, Text: "record one\nsealed"},
 		lib.ChildResult{ChildTaskID: childIDB, Addressee: "cluster", State: lib.StateFailed, Text: "it failed"},
 	)
-	if errs := w.saveResults(dir, strings.ToUpper); len(errs) != 0 {
+	if errs := w.saveResults(dir, same); len(errs) != 0 {
 		t.Fatalf("saveResults: %v", errs)
 	}
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
 		t.Fatalf("the directory: %v %v", info, err)
 	}
-	for id, want := range map[string]string{childIDA: "RECORD ONE\nSEALED", childIDB: "IT FAILED"} {
+	for id, want := range map[string]string{childIDA: "record one\nsealed", childIDB: "it failed"} {
 		path := filepath.Join(dir, id+delegationFileSuffix)
 		if got := readFile(t, path); got != want {
 			t.Errorf("%s = %q, want %q", path, got, want)
@@ -77,10 +79,10 @@ func TestEachDelegatedResultIsSavedAsTheDeliveryQuotesItAndNamed(t *testing.T) {
 			t.Errorf("%s mode: %v %v", path, fi, err)
 		}
 	}
-	got := w.childDelivery(strings.ToUpper, 0)
+	got := w.childDelivery(same, 0)
 	for _, want := range []string{
-		"Report 1 of 2 (entry 1, task " + childIDA + ", from cluster, state completed):\nSaved verbatim to " + filepath.Join(dir, childIDA+".txt") + "\n> RECORD ONE\n> SEALED",
-		"Report 2 of 2 (entry 2, task " + childIDB + ", from cluster, state failed):\nSaved verbatim to " + filepath.Join(dir, childIDB+".txt") + "\n> IT FAILED",
+		"Report 1 of 2 (entry 1, task " + childIDA + ", from cluster, state completed):\nSaved verbatim to " + filepath.Join(dir, childIDA+".txt") + "\n> record one\n> sealed",
+		"Report 2 of 2 (entry 2, task " + childIDB + ", from cluster, state failed):\nSaved verbatim to " + filepath.Join(dir, childIDB+".txt") + "\n> it failed",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the delivery lacks %q:\n%s", want, got)
@@ -88,19 +90,56 @@ func TestEachDelegatedResultIsSavedAsTheDeliveryQuotesItAndNamed(t *testing.T) {
 	}
 }
 
-// A file holds no more than the turn: the child-result cap cuts it as it
-// cuts the quote.
-func TestASavedResultIsCutToTheChildResultCap(t *testing.T) {
+// assertNotSaved checks that the one child got no file, an error naming the
+// child and why (and none of the text), and a report line that says why and
+// carries no "Saved verbatim" line.
+func assertNotSaved(t *testing.T, dir string, w *childWait, errs []error, scrub func(string) string, why, text string) {
+	t.Helper()
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), childIDA) || !strings.Contains(errs[0].Error(), why) ||
+		strings.Contains(errs[0].Error(), text) {
+		t.Errorf("errs = %v, want one naming the child and %q", errs, why)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, childIDA+delegationFileSuffix)); !os.IsNotExist(err) {
+		t.Errorf("a file was written: %v", err)
+	}
+	got := w.childDelivery(scrub, 0)
+	if strings.Contains(got, "Saved verbatim") {
+		t.Errorf("a path line:\n%s", got)
+	}
+	if want := fmt.Sprintf(childReportNotSaved, why); !strings.Contains(got, want+"\n> ") {
+		t.Errorf("the delivery lacks %q:\n%s", want, got)
+	}
+}
+
+// A result over the child-result cap is quoted cut, so it is not the child's
+// text: no file, and the report says why.
+func TestAResultCutAtTheCapIsNotSaved(t *testing.T) {
+	same := func(s string) string { return s }
 	dir := tempDir(t)
 	long := strings.Repeat("a", lib.ChildResultTextCap+100)
 	w := newChildWait(lib.DelegateRequest{Addressee: "cluster", Text: "x"}, 1)
 	w.add(lib.ChildResult{ChildTaskID: childIDA, Addressee: "cluster", State: lib.StateCompleted, Text: long})
-	if errs := w.saveResults(dir, func(s string) string { return s }); len(errs) != 0 {
-		t.Fatal(errs)
+	assertNotSaved(t, dir, w, w.saveResults(dir, same), same, unsavedCut, long)
+}
+
+// A result the scrub changed is not the child's text either (a sealed record
+// in it would fail its seal): no file, and the report says why. The scrubbed
+// quote still goes in the turn, as before.
+func TestAResultTheScrubChangedIsNotSaved(t *testing.T) {
+	scrub := func(s string) string { return strings.ReplaceAll(s, "TOKEN", "[redacted]") }
+	dir := tempDir(t)
+	w := newChildWait(lib.DelegateRequest{Addressee: "cluster", Text: "x"}, 1)
+	w.add(lib.ChildResult{ChildTaskID: childIDA, Addressee: "cluster", State: lib.StateCompleted, Text: "record TOKEN"})
+	assertNotSaved(t, dir, w, w.saveResults(dir, scrub), scrub, unsavedScrubbed, "record TOKEN")
+	if got := w.childDelivery(scrub, 0); !strings.Contains(got, "> record [redacted]") || strings.Contains(got, "TOKEN") {
+		t.Errorf("the quote:\n%s", got)
 	}
-	got := readFile(t, filepath.Join(dir, childIDA+".txt"))
-	if want := truncate(long, lib.ChildResultTextCap); got != want || len(got) >= len(long) {
-		t.Errorf("file is %d bytes, want the turn's cut text (%d bytes)", len(got), len(want))
+	// A delivery built again writes nothing and keeps the reason.
+	if errs := w.saveResults(dir, scrub); len(errs) != 0 {
+		t.Errorf("second save: %v", errs)
+	}
+	if got := w.childDelivery(scrub, 0); !strings.Contains(got, fmt.Sprintf(childReportNotSaved, unsavedScrubbed)) {
+		t.Errorf("the reason was lost:\n%s", got)
 	}
 }
 
@@ -331,21 +370,5 @@ func TestASecondEndNamingTheSameChildGetsNoPathLine(t *testing.T) {
 	}
 	if f := readFile(t, filepath.Join(dir, childIDA+".txt")); f != "FIRST" {
 		t.Errorf("file = %q", f)
-	}
-}
-
-// The file is cut before it is scrubbed, as the turn is: a scrub that grows
-// the text still writes the turn's bytes.
-func TestASavedResultIsCutThenScrubbedAsTheTurnIs(t *testing.T) {
-	dir := tempDir(t)
-	long := strings.Repeat("a", lib.ChildResultTextCap+100)
-	grow := func(s string) string { return strings.ReplaceAll(s, "a", "aa") }
-	w := newChildWait(lib.DelegateRequest{Addressee: "cluster", Text: "x"}, 1)
-	w.add(lib.ChildResult{ChildTaskID: childIDA, Addressee: "cluster", State: lib.StateCompleted, Text: long})
-	if errs := w.saveResults(dir, grow); len(errs) != 0 {
-		t.Fatal(errs)
-	}
-	if got, want := readFile(t, filepath.Join(dir, childIDA+".txt")), grow(truncate(long, lib.ChildResultTextCap)); got != want {
-		t.Errorf("file is %d bytes, want the turn's %d", len(got), len(want))
 	}
 }

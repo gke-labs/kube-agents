@@ -52,6 +52,14 @@ const (
 	// The path is the directory and a task id held to delegationFileID, so
 	// it carries no line of its own.
 	childReportFile = "Saved verbatim to %s"
+	// childReportNotSaved is the line under a report's header when the text
+	// the delivery quotes is not the child's, so no file is written: a
+	// "Saved verbatim" line would be false, and a sealed record in it would
+	// not verify. It names why and carries none of the text.
+	childReportNotSaved = "Not saved to a file: %s, so this is not the child's exact text"
+	// unsavedCut and unsavedScrubbed are childReportNotSaved's reasons.
+	unsavedCut      = "it was cut at the result size cap"
+	unsavedScrubbed = "the secret scrub replaced part of it"
 )
 
 // delegationFileID is the only shape a child task id may have to name a
@@ -125,7 +133,10 @@ func writeDelegationFile(dirfd int, dir, child, text string) (string, error) {
 }
 
 // saveResults writes each counted end that has a child task id and no file
-// yet, as the delivery quotes it (cut, then scrubbed). Each end is keyed on
+// yet, as the delivery quotes it (cut, then scrubbed), when that is the
+// child's text byte for byte. An end the cap cut or the scrub changed gets no
+// file and a reason in unsaved, and an error naming the child and the reason
+// (never the text) for the log. Each end is keyed on
 // its entry and child, so a delivery built twice writes once, and a second
 // end naming a child already written gets no file of its own (O_EXCL): no
 // path line ever names bytes another end's report carries. Empty dir writes
@@ -137,6 +148,9 @@ func (w *childWait) saveResults(dir string, scrub func(string) string) []error {
 	}
 	if w.files == nil {
 		w.files = map[fileKey]string{}
+	}
+	if w.unsaved == nil {
+		w.unsaved = map[fileKey]string{}
 	}
 	var todo []lib.ChildResult
 	for _, c := range w.got {
@@ -157,7 +171,22 @@ func (w *childWait) saveResults(dir string, scrub func(string) string) []error {
 	defer func() { _ = unix.Close(dirfd) }()
 	var errs []error
 	for _, c := range todo {
-		path, err := writeDelegationFile(dirfd, dir, c.ChildTaskID, scrub(truncate(c.Text, lib.ChildResultTextCap)))
+		cut := truncate(c.Text, lib.ChildResultTextCap)
+		text := scrub(cut)
+		why := ""
+		switch {
+		case cut != c.Text:
+			why = unsavedCut
+		case text != cut:
+			why = unsavedScrubbed
+		}
+		if why != "" {
+			w.files[fileKeyOf(c)] = ""
+			w.unsaved[fileKeyOf(c)] = why
+			errs = append(errs, fmt.Errorf("child %s: %s", c.ChildTaskID, why))
+			continue
+		}
+		path, err := writeDelegationFile(dirfd, dir, c.ChildTaskID, text)
 		if err != nil {
 			errs = append(errs, err)
 		}
