@@ -5535,8 +5535,9 @@ func (c *Curator) RunDreamForRepo(ctx context.Context, repoID string) (DreamRepo
 	if cleanRepo == "" {
 		cleanRepo = strings.TrimSpace(c.cfg.RepoID)
 	}
-	// A dream upserts what it reads, so a project repository is refused here
-	// as IndexRepo refuses it, whoever calls.
+	// A dream upserts what it reads, so a project repository is refused here,
+	// whoever calls: IndexRepo sends it to the project bank, and a dream
+	// writes only the shared one.
 	if repoIsConfiguredProject(cleanRepo) {
 		return DreamReport{}, fmt.Errorf("repo %q is a project repository; project records are not indexed into shared memory", cleanRepo)
 	}
