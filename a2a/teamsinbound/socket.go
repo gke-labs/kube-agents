@@ -59,11 +59,17 @@ const (
 	replaceBefore = 60 * time.Second
 	retireLinger  = 5 * time.Second
 	retryCeiling  = 15 * time.Second
-	// refusedRetry is the wait after Microsoft refuses the connect call
-	// (401 or 403). Microsoft's page says to stop on those; this receiver
-	// retries once a minute so the admin's switch at Microsoft is picked up
-	// without a restart.
+	// refusedRetry is the wait after Microsoft's 403 on the connect call,
+	// and after any other refusal once its quick tries are spent.
+	// Microsoft's page says to stop on a 401 or a 403; this receiver retries
+	// once a minute so the admin's switch at Microsoft is picked up without
+	// a restart.
 	refusedRetry = time.Minute
+	// refusedQuickTries is how many refusals in a row, other than
+	// Microsoft's 403, a geo retries on the schedule (1, 2, 4, 8 and 15
+	// seconds) before it falls back to refusedRetry. A refusal at pod start
+	// can pass by itself; a socket that comes up starts the count again.
+	refusedQuickTries = 5
 	// retryJitter is the share of a scheduled wait added at random, so the
 	// three geos do not retry in step.
 	retryJitter = 0.2
@@ -108,8 +114,10 @@ const (
 	readyKeyConnection  = "connectionId"
 	closingKeyCode      = "code"
 	closingCodeMaxChars = 64
-	// The refusal-log key of a refused connect call, per geo.
-	refusedLogKeyPrefix = "socket_refused_"
+	// The refusal-log keys, per geo, of a connect call Microsoft refused and
+	// of a ticket request the broker itself did not admit.
+	refusedLogKeyPrefix     = "socket_refused_"
+	notAdmittedLogKeyPrefix = "socket_not_admitted_"
 	// ticketLogWord is all a ticket ever logs as.
 	ticketLogWord = "[ticket]"
 	// jsonNull is the JSON null literal.
@@ -336,14 +344,17 @@ func (t *ticket) take() (string, string, error) {
 }
 
 // ticketError is a ticket request that produced no ticket: the outcome it is
-// counted under, the broker's status, Microsoft's refusal message where the
-// broker passed one on, and the wait a rate limit asked for.
+// counted under, the broker's status, the refusal's message (Microsoft's
+// where the broker passed one on, the broker's own where notAdmitted), and
+// the wait a rate limit asked for. notAdmitted marks a 401 or 403 the broker
+// answered itself, before any call to Microsoft.
 type ticketError struct {
-	outcome    string
-	status     int
-	message    string
-	retryAfter time.Duration
-	cause      error
+	outcome     string
+	status      int
+	message     string
+	retryAfter  time.Duration
+	cause       error
+	notAdmitted bool
 }
 
 func (e *ticketError) Error() string {
@@ -436,7 +447,11 @@ func (s *Server) fetchTicket(ctx context.Context, geo, replaces string) (*ticket
 		}
 		return t, nil
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return nil, &ticketError{outcome: connectRefused, status: resp.StatusCode, message: refusalMessage(answer)}
+		message, fromMicrosoft := readRefusal(answer)
+		if !fromMicrosoft {
+			return nil, &ticketError{outcome: connectTicketFailed, status: resp.StatusCode, message: message, notAdmitted: true}
+		}
+		return nil, &ticketError{outcome: connectRefused, status: resp.StatusCode, message: message}
 	case http.StatusTooManyRequests:
 		wait := time.Duration(0)
 		if secs, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get(retryAfterHeader))); err == nil && secs > 0 {
@@ -448,18 +463,42 @@ func (s *Server) fetchTicket(ctx context.Context, geo, replaces string) (*ticket
 	}
 }
 
-// refusalMessage is Microsoft's own message from the broker's refusal body,
-// bounded and stripped of control characters, or empty.
-func refusalMessage(body []byte) string {
+// readRefusal reads the body of the broker's 401 or 403 and reports whose
+// refusal it is. The broker puts Microsoft's status under "teams" when it
+// relays Microsoft's answer, and never when it refuses the receiver itself
+// (a token it could not authenticate, a role the route does not admit). The
+// message is Microsoft's own for the first and the broker's "error" for the
+// second, bounded and stripped of control characters, or empty.
+func readRefusal(body []byte) (message string, fromMicrosoft bool) {
 	var refusal struct {
-		Teams struct {
-			Message string `json:"message"`
+		Error any `json:"error"`
+		Teams *struct {
+			Status  json.Number `json:"status"`
+			Message string      `json:"message"`
 		} `json:"teams"`
 	}
 	if err := json.Unmarshal(body, &refusal); err != nil {
-		return ""
+		return "", false
 	}
-	return printable(refusal.Teams.Message, refusalMessageMaxChars)
+	if refusal.Teams != nil && refusal.Teams.Status != "" {
+		return printable(refusal.Teams.Message, refusalMessageMaxChars), true
+	}
+	text, _ := refusal.Error.(string)
+	return printable(text, refusalMessageMaxChars), false
+}
+
+// refusedHold is the wait after a refused ticket request, and whether it
+// used one of the geo's quick tries. Microsoft's 403 says socket mode is not
+// on for the bot, which only the admin changes: once a minute. Any other
+// refusal (Microsoft's 401, or the broker's own 401 or 403) may pass by
+// itself, as at pod start: the schedule for refusedQuickTries tries, of which
+// quickUsed are spent, then once a minute.
+func (m *socketMode) refusedHold(te *ticketError, quickUsed int) (time.Duration, bool) {
+	notEnabled := !te.notAdmitted && te.status == http.StatusForbidden
+	if notEnabled || quickUsed >= refusedQuickTries {
+		return m.timing.refusedRetry, false
+	}
+	return m.jitter(retryDelay(quickUsed)), true
 }
 
 // printable keeps the printable characters of s, up to limit of them.
@@ -884,10 +923,11 @@ func (s *Server) serveCall(sock *socket, msg hubMessage) {
 
 // connectGeo makes one attempt to bring a socket up in geo: a new ticket,
 // the socket it is good for, and SocketReady within readyWait. It returns
-// the ready socket, the outcome the attempt is counted under, and the wait
-// the outcome itself asks for before the next attempt (zero for the
-// schedule's).
-func (s *Server) connectGeo(ctx context.Context, geo, replaces string) (*socket, string, time.Duration) {
+// the ready socket, the outcome the attempt is counted under, the wait the
+// outcome itself asks for before the next attempt (zero for the schedule's),
+// and whether that wait used one of the geo's quick tries after a refusal,
+// of which quickUsed are spent (refusedHold).
+func (s *Server) connectGeo(ctx context.Context, geo, replaces string, quickUsed int) (*socket, string, time.Duration, bool) {
 	m := s.socket
 	t, err := s.fetchTicket(ctx, geo, replaces)
 	if err != nil {
@@ -895,30 +935,37 @@ func (s *Server) connectGeo(ctx context.Context, geo, replaces string) (*socket,
 		if !errors.As(err, &te) {
 			te = &ticketError{outcome: connectTicketFailed, cause: err}
 		}
-		switch te.outcome {
-		case connectRefused:
-			if held, ok := s.refusalLogDue(refusedLogKeyPrefix + geo); ok {
-				s.log.Warn("teams inbound: Microsoft refused a socket; trying again", "geo", geo, "status", te.status, "detail", te.message, "next", m.timing.refusedRetry, "held_back", held)
+		switch {
+		case te.notAdmitted:
+			hold, quick := m.refusedHold(te, quickUsed)
+			if held, ok := s.refusalLogDue(notAdmittedLogKeyPrefix + geo); ok {
+				s.log.Warn("teams inbound: the broker did not admit this receiver's ticket request; trying again", "geo", geo, "status", te.status, "detail", te.message, "next", hold, "held_back", held)
 			}
-			return nil, connectRefused, m.timing.refusedRetry
-		case connectRateLimited:
+			return nil, connectTicketFailed, hold, quick
+		case te.outcome == connectRefused:
+			hold, quick := m.refusedHold(te, quickUsed)
+			if held, ok := s.refusalLogDue(refusedLogKeyPrefix + geo); ok {
+				s.log.Warn("teams inbound: Microsoft refused a socket; trying again", "geo", geo, "status", te.status, "detail", te.message, "next", hold, "held_back", held)
+			}
+			return nil, connectRefused, hold, quick
+		case te.outcome == connectRateLimited:
 			s.log.Warn("teams inbound: the socket connect call was rate limited", "geo", geo, "retry_after", te.retryAfter)
-			return nil, connectRateLimited, te.retryAfter
-		case connectProtocolVersion:
+			return nil, connectRateLimited, te.retryAfter, false
+		case te.outcome == connectProtocolVersion:
 			s.log.Error("teams inbound: Microsoft's ticket names a socket-mode protocol version this receiver does not speak", "geo", geo, "supported", supportedProtocolVersion)
-			return nil, connectProtocolVersion, m.timing.refusedRetry
+			return nil, connectProtocolVersion, m.timing.refusedRetry, false
 		}
 		s.log.Warn("teams inbound: no ticket for a socket", "geo", geo, "err", te.Error())
-		return nil, connectTicketFailed, 0
+		return nil, connectTicketFailed, 0, false
 	}
 	rawURL, token, err := t.take()
 	if err != nil {
-		return nil, connectTicketFailed, 0
+		return nil, connectTicketFailed, 0, false
 	}
 	conn, err := m.signalr.open(ctx, rawURL, token)
 	if err != nil {
 		s.log.Warn("teams inbound: a socket could not be opened", "geo", geo, "err", describeOpenFailure(err))
-		return nil, connectSocketFailed, 0
+		return nil, connectSocketFailed, 0, false
 	}
 	sock := s.startSocket(geo, conn, t.lifetime)
 	wait := time.NewTimer(m.timing.readyWait)
@@ -934,16 +981,16 @@ func (s *Server) connectGeo(ctx context.Context, geo, replaces string) (*socket,
 	// close next.
 	if sock.reportedReady() {
 		s.log.Info("teams inbound: a socket is ready", "geo", geo, "connection", sock.connectionID(), "replacing", replaces != "", "lifetime", t.lifetime)
-		return sock, connectReady, 0
+		return sock, connectReady, 0, false
 	}
 	if !sock.ended() && ctx.Err() == nil {
 		s.log.Warn("teams inbound: a socket did not report ready in time", "geo", geo, "bound", m.timing.readyWait)
 	}
 	sock.retire(0)
 	if sock.closingCode() == closeSocketModeDisabled {
-		return nil, connectNoReady, s.socketModeDisabled(geo)
+		return nil, connectNoReady, s.socketModeDisabled(geo), false
 	}
-	return nil, connectNoReady, 0
+	return nil, connectNoReady, 0, false
 }
 
 // describeOpenFailure words a failure to open a socket for the log: the
@@ -971,13 +1018,16 @@ func (s *Server) superviseGeo(ctx context.Context, geo string) {
 	m := s.socket
 	var current *socket
 	failures := 0
+	// quickUsed counts the quick tries spent on refusals since the geo last
+	// had a socket (refusedHold).
+	quickUsed := 0
 	everReady := false
 	for ctx.Err() == nil {
 		replaces := ""
 		if current != nil && !current.ended() {
 			replaces = current.connectionID()
 		}
-		next, outcome, hold := s.connectGeo(ctx, geo, replaces)
+		next, outcome, hold, quick := s.connectGeo(ctx, geo, replaces, quickUsed)
 		if ctx.Err() != nil {
 			if next != nil {
 				next.retire(0)
@@ -990,12 +1040,16 @@ func (s *Server) superviseGeo(ctx context.Context, geo string) {
 				hold = m.jitter(retryDelay(failures))
 			}
 			failures++
+			if quick {
+				quickUsed++
+			}
 			if !m.pause(ctx, hold) {
 				break
 			}
 			continue
 		}
 		failures = 0
+		quickUsed = 0
 		switch {
 		case current != nil && !current.ended():
 			m.replacements.WithLabelValues(geo).Inc()

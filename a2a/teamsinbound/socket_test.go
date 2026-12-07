@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -638,11 +639,9 @@ func TestARefusedConnectCallIsRetriedOnceAMinuteAndPickedUpWithoutARestart(t *te
 	r.srv.now = func() time.Time { return now }
 	const refusals = 4
 	r.br.ticket = func(_ ticketAsk, n int) (int, http.Header, string) {
-		switch {
-		case n == 2:
-			// The broker's token refused: the same slow retry.
-			return http.StatusUnauthorized, nil, `{"error":"Teams socket connect refused","teams":{"status":401}}`
-		case n <= refusals:
+		if n <= refusals {
+			// From the first attempt after start on: Microsoft's 403 is
+			// never retried on the quick schedule.
 			return http.StatusForbidden, nil, `{"error":"Teams socket connect refused","teams":{"status":403,"message":"Socket mode is not enabled for this bot."}}`
 		}
 		return 0, nil, ""
@@ -663,6 +662,123 @@ func TestARefusedConnectCallIsRetriedOnceAMinuteAndPickedUpWithoutARestart(t *te
 	// Microsoft's own message, once per interval.
 	if got := strings.Count(r.logs.String(), "Socket mode is not enabled for this bot."); got != 1 {
 		t.Fatalf("Microsoft's message was logged %d times inside one interval, want 1\n%s", got, r.logs.String())
+	}
+}
+
+// quickThenSlow is the waits after refusals that may pass by themselves: the
+// schedule for refusedQuickTries tries, then once a minute.
+var quickThenSlow = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 15 * time.Second, time.Minute, time.Minute}
+
+func TestAMicrosoft401IsRetriedOnTheScheduleForABoundedNumberOfTriesThenOnceAMinute(t *testing.T) {
+	if refusedQuickTries != 5 {
+		t.Fatalf("refusedQuickTries = %d, want the schedule's 1, 2, 4, 8 and 15 seconds", refusedQuickTries)
+	}
+	r := newSocketRig(t)
+	refuseUntil := len(quickThenSlow)
+	r.br.ticket = func(_ ticketAsk, n int) (int, http.Header, string) {
+		if n <= refuseUntil || n == refuseUntil+2 {
+			// Microsoft's 401, as the broker relays it: no message.
+			return http.StatusUnauthorized, nil, `{"error":"Teams socket connect refused","teams":{"status":401}}`
+		}
+		return 0, nil, ""
+	}
+	r.start()
+	fs := r.socket()
+	if p := r.pausesSoFar(); !slices.Equal(p, quickThenSlow) {
+		t.Fatalf("waits = %v, want %v", p, quickThenSlow)
+	}
+	if got := r.metric(`socket_connects_total{geo="amer",outcome="refused"}`); got != float64(refuseUntil) {
+		t.Fatalf("connects refused = %v, want %d", got, refuseUntil)
+	}
+	if got := r.metric(`socket_connects_total{geo="amer",outcome="ticket_failed"}`); got != 0 {
+		t.Fatalf("connects ticket_failed = %v, want 0: Microsoft's refusal is not the broker's", got)
+	}
+	if logs := r.logs.String(); !strings.Contains(logs, "Microsoft refused a socket") || strings.Contains(logs, "the broker did not admit") {
+		t.Fatalf("the log must name Microsoft's refusal and not the broker's\n%s", logs)
+	}
+	// A socket that came up gives the geo its quick tries back: after the
+	// close's own 1 s, the next 401 waits 1 s again, not a minute.
+	fs.drop()
+	r.socket()
+	want := append(append([]time.Duration(nil), quickThenSlow...), time.Second, time.Second)
+	if p := r.pausesSoFar(); !slices.Equal(p, want) {
+		t.Fatalf("waits = %v, want %v", p, want)
+	}
+}
+
+func TestTheBrokersOwnRefusalIsToldApartFromMicrosoftsAndRetriedQuickly(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		detail string
+	}{
+		{"the token was not authenticated", http.StatusUnauthorized, `{"error":"caller could not be authenticated"}`, "caller could not be authenticated"},
+		{"the role is not admitted", http.StatusForbidden, `{"error":"this route is not available to this caller","code":"CALLER_ROLE_FORBIDDEN"}`, "this route is not available to this caller"},
+		{"a body that is not JSON", http.StatusUnauthorized, `Unauthorized`, ""},
+		{"an empty body", http.StatusUnauthorized, ``, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newSocketRig(t)
+			refuseUntil := len(quickThenSlow)
+			r.br.ticket = func(_ ticketAsk, n int) (int, http.Header, string) {
+				if n <= refuseUntil {
+					return tc.status, nil, tc.body
+				}
+				return 0, nil, ""
+			}
+			r.start()
+			r.socket()
+			// The first attempt after start is refused and the receiver
+			// is back within the schedule, not after a minute.
+			if p := r.pausesSoFar(); !slices.Equal(p, quickThenSlow) {
+				t.Fatalf("waits = %v, want %v", p, quickThenSlow)
+			}
+			if got := r.metric(`socket_connects_total{geo="amer",outcome="ticket_failed"}`); got != float64(refuseUntil) {
+				t.Fatalf("connects ticket_failed = %v, want %d", got, refuseUntil)
+			}
+			if got := r.metric(`socket_connects_total{geo="amer",outcome="refused"}`); got != 0 {
+				t.Fatalf("connects refused = %v, want 0: the broker's refusal is not Microsoft's", got)
+			}
+			logs := r.logs.String()
+			if !strings.Contains(logs, "the broker did not admit this receiver's ticket request") || strings.Contains(logs, "Microsoft refused") {
+				t.Fatalf("the log must name the broker's refusal and not Microsoft's\n%s", logs)
+			}
+			if !strings.Contains(logs, `"status":`+strconv.Itoa(tc.status)) || !strings.Contains(logs, `"detail":"`+tc.detail+`"`) {
+				t.Fatalf("the log must carry the status and the broker's words %q\n%s", tc.detail, logs)
+			}
+			if r.dials.Load() != dialsPerSocket {
+				t.Fatalf("the SignalR service was dialled %d times; a refused ticket request opens nothing", r.dials.Load())
+			}
+		})
+	}
+}
+
+func TestARefusalIsReadAsMicrosoftsOnlyWhenTheBrokerRelaysItsStatus(t *testing.T) {
+	long := strings.Repeat("x", refusalMessageMaxChars+10)
+	for _, tc := range []struct {
+		name          string
+		body          string
+		message       string
+		fromMicrosoft bool
+	}{
+		{"Microsoft's 403 with its message", `{"error":"Teams socket connect refused","teams":{"status":403,"message":"Socket mode is not enabled for this bot."}}`, "Socket mode is not enabled for this bot.", true},
+		{"Microsoft's 401 with no message", `{"error":"Teams socket connect refused","teams":{"status":401}}`, "", true},
+		{"control characters are dropped", `{"teams":{"status":403,"message":"a\nb"}}`, "ab", true},
+		{"a long message is cut", `{"teams":{"status":403,"message":"` + long + `"}}`, long[:refusalMessageMaxChars], true},
+		{"the broker's own 401", `{"error":"caller could not be authenticated"}`, "caller could not be authenticated", false},
+		{"teams with no status", `{"error":"x","teams":{}}`, "x", false},
+		{"teams null", `{"error":"x","teams":null}`, "x", false},
+		{"an error that is not a string", `{"error":{"code":1}}`, "", false},
+		{"not JSON", `nope`, "", false},
+		{"empty", ``, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			message, fromMicrosoft := readRefusal([]byte(tc.body))
+			if message != tc.message || fromMicrosoft != tc.fromMicrosoft {
+				t.Fatalf("readRefusal = %q, %v; want %q, %v", message, fromMicrosoft, tc.message, tc.fromMicrosoft)
+			}
+		})
 	}
 }
 
