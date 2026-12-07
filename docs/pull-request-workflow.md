@@ -307,7 +307,7 @@ refuses a ref that is not `main`.
 [`scripts/image_pin_tracking.py`](../scripts/image_pin_tracking.py) holds the rules and the text of
 the issue.
 
-**Tool pins.** A job of the same weekly workflow reports the pins of four tools in the image
+**Tool pins.** A job of the same weekly workflow reports the pins of these tools in the image
 Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy/docker/Dockerfile`.
 Each pin is a version and the sha256 of the download for amd64 and for arm64.
 [`scripts/tool_pin_report.py`](../scripts/tool_pin_report.py) holds the rules. The job changes no
@@ -315,16 +315,18 @@ pin and opens no pull request: its report is the job summary, with one row for e
 moves only to a patch release on the line of the pin (`3.22.1` to `3.22.2`). A newer line (`4.3.3`)
 is in the table for a person, who decides that bump. The cooldown is 7 days: a pin moves to a
 release only when its publish time on GitHub is 7 days old or more. That is the same number as the
-`cooldown` of Dependabot in `.github/dependabot.yml`, so one number holds for each kind of
-dependency. A younger release is in the table with the day on which it leaves the cooldown. Before
+`cooldown` of Dependabot in `.github/dependabot.yml`; `scripts/test_tool_pin_report.py` holds the
+two equal. A younger release is in the table with the day on which it leaves the cooldown. Before
 a pin moves, the job downloads the release file of each arch, computes its sha256, and requires
 that sum in the checksum file of the release; a tool with a failed read shows as not checked. The
 run keeps the pins that can move as one patch file, the artifact `tool-pin-patch`. To apply it, run
 `gh run download <run id> -n tool-pin-patch` and then `git apply tool-pins.patch` in the repository
 root, and open a pull request with the change. A Critical or High security fix does not wait for
 the weekly run or for the cooldown: bump the pin by hand at once. A run by hand with `skip_cooldown`
-on gives the patch for a release that is younger than 7 days. kubectl stays a bump by hand: it has
-three copies, and a version change measures its cost table again.
+on, and `dry_run` left on, gives the patch for a release that is younger than 7 days. That patch
+holds each tool with a newer patch release; remove the part of a tool that must wait. kubectl,
+leeway and gcloud stay a bump by hand. kubectl has a copy in each Dockerfile that installs it, and a
+version change measures its cost table again.
 
 **CodeQL alerts.** CodeQL runs here through
 [`codeql.yml`](../.github/workflows/codeql.yml): on every pull request that touches Python, Go,

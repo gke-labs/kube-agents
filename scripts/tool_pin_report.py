@@ -9,7 +9,8 @@ sha256 of its download for amd64 and for arm64. For each tool, the report shows:
 - the newest patch release on the line of the pin that can move now (`3.22.1`
   -> `3.22.2`); the line of a pin is each number but the last;
 - a newer patch release that is still in the cooldown (COOLDOWN_DAYS from its
-  publish time), with the day on which it leaves the cooldown;
+  publish time), with the day on which it leaves the cooldown; with
+  `--skip-cooldown` such a release moves, and its row keeps that mark;
 - the newest release on a newer line (`4.3.3`). That is for a person: the
   report never moves a pin to another line.
 
@@ -34,8 +35,8 @@ from one GraphQL read. This script calls no GitHub API and gets no credential.
 Its downloads are anonymous.
 
 kubectl is not in the report: it has three copies, and a version change needs a
-cost table that a person measures. The pins of the same tools under `hack/` are
-not in the report either.
+cost table that a person measures. leeway and gcloud are not in the report
+either. The pins of helm and tofu under `hack/` are also not in the report.
 
 Run: python3 scripts/tool_pin_report.py --releases-dir DIR --patch-output FILE
      [--skip-cooldown] [--github-output FILE] [--root DIR]
@@ -115,11 +116,14 @@ ARG_LINE = r"^ARG {name}=(.*)$"
 # repository's number, `cooldown: default-days` in .github/dependabot.yml.
 # scripts/test_tool_pin_report.py holds the two in step.
 COOLDOWN_DAYS = 7
+# One number of a version: ASCII digits with no leading zero. `\d` also takes
+# digits of other scripts, and `int` reads those and a leading zero as a number.
+NUMBER = r"(?:0|[1-9][0-9]*)"
 # A version: numbers with dots, two numbers or more, so that a pin always has a line.
-VERSION_RE = re.compile(r"\d+(?:\.\d+)+")
+VERSION_RE = re.compile(rf"{NUMBER}(?:\.{NUMBER})+")
 # The tag of a release that counts: `v` and a version. A tag of another form
-# (`v3.22.0-rc.1`, `helm-3.22.1`) is not compared.
-TAG_RE = re.compile(r"v(?P<version>\d+(?:\.\d+)+)")
+# (`v3.22.0-rc.1`, `helm-3.22.1`, `v3.22.02`) is not compared.
+TAG_RE = re.compile(rf"v(?P<version>{VERSION_RE.pattern})")
 # A sha256 as the Dockerfiles hold it.
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 # The form of `published_at` in the release list (UTC).
@@ -138,6 +142,10 @@ MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
 CHUNK_BYTES = 1024 * 1024
 # How much of the text of a fault goes into the report.
 FAULT_CHARS = 300
+# The characters of a fault text that get a backslash in a table cell: Markdown
+# reads them as markup or as the end of the cell. The backslash is first,
+# because it is the escape itself.
+MARKDOWN_CHARS = "\\`[]!*_|"
 SUMMARY_ENV = "GITHUB_STEP_SUMMARY"
 # The id of the workflow run, for the download line of the report.
 RUN_ID_ENV = "GITHUB_RUN_ID"
@@ -203,7 +211,8 @@ def load_releases(path):
 def choose(pin, releases, now, skip_cooldown):
     """(the version that the pin can move to now, the newer patch release in the cooldown as
     (version, the time at which it leaves), the newest version on a newer line); None where
-    there is none. A pin or a publish time of another form raises."""
+    there is none. With `skip_cooldown`, a release in the cooldown moves and keeps its mark:
+    it is both the first and the second value. A pin or a publish time of another form raises."""
     if not VERSION_RE.fullmatch(pin):
         raise ValueError(f"the pin {pin!r} is no version")
     pin_key = version_key(pin)
@@ -224,10 +233,12 @@ def choose(pin, releases, now, skip_cooldown):
     for release in sorted(on_line, key=lambda r: r["key"]):
         published = datetime.datetime.strptime(release["published_at"], PUBLISHED_FORMAT)
         leaves = published.replace(tzinfo=datetime.timezone.utc) + datetime.timedelta(days=COOLDOWN_DAYS)
-        if skip_cooldown or leaves <= now:
+        if leaves <= now:
             move, cooling = release["version"], None
         else:
             cooling = (release["version"], leaves)
+            if skip_cooldown:
+                move = release["version"]
     return move, cooling, (newer_line["version"] if newer_line else None)
 
 
@@ -252,7 +263,9 @@ def fetch_https(url, opener=None):
     deadline = time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS
     chunks, size = [], 0
     with opener.open(url, timeout=SOCKET_TIMEOUT_SECONDS) as response:
-        while chunk := response.read(CHUNK_BYTES):
+        # `read1` gives what one read of the socket has. `read` waits until it has the whole
+        # chunk, so on a slow host the time limit below would not hold.
+        while chunk := response.read1(CHUNK_BYTES):
             size += len(chunk)
             if size > MAX_DOWNLOAD_BYTES:
                 raise ValueError(f"the download is larger than {MAX_DOWNLOAD_BYTES} bytes")
@@ -349,8 +362,12 @@ def patch_text(texts, rows):
 
 
 def _cell_text(text):
-    """A fault text as a table cell: no markup, no cell end, one line."""
-    return html.escape(" ".join(text.split())[:FAULT_CHARS], quote=False).replace("|", "\\|")
+    """A fault text as a table cell: no HTML, no Markdown, no cell end, one line. The text
+    can come from a host (a redirect address, a reason phrase)."""
+    cell = html.escape(" ".join(text.split())[:FAULT_CHARS], quote=False)
+    for char in MARKDOWN_CHARS:
+        cell = cell.replace(char, "\\" + char)
+    return cell
 
 
 def render(rows, skip_cooldown, patch_name):
@@ -371,7 +388,11 @@ def render(rows, skip_cooldown, patch_name):
     else:
         patch = "In the patch: none. The run wrote no patch file."
     if skip_cooldown:
-        cooldown = "The cooldown was off for this run (`--skip-cooldown`): a patch release of each age can move."
+        cooldown = (
+            "The cooldown was off for this run (`--skip-cooldown`): the patch holds each tool with a newer "
+            f"patch release. A release that is younger than {COOLDOWN_DAYS} days keeps its mark in the column "
+            '"In the cooldown". Before you apply the patch, remove the part of a tool that must wait.'
+        )
     else:
         cooldown = f"A release moves a pin only when it is {COOLDOWN_DAYS} days old or more (the cooldown)."
     lines = [

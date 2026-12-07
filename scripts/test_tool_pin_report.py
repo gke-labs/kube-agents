@@ -80,6 +80,19 @@ YQ_CHECKSUM_LINE = (
 )
 
 
+# The text of the step that gets the token, up to the one call for each tool. A list that
+# the API did not give is removed, and the step goes on.
+READ_STEP_RUN = """mkdir -p "$RUNNER_TEMP/tool-releases"
+read_releases() {
+  if ! gh api graphql -f query="$RELEASES_QUERY" -f owner="${2%%/*}" -f name="${2##*/}" \\
+    --jq "$RELEASES_FILTER" > "$RUNNER_TEMP/tool-releases/$1.json"; then
+    rm -f "$RUNNER_TEMP/tool-releases/$1.json"
+    echo "::warning::No release list of $1. The report shows it as not checked."
+  fi
+}
+"""
+
+
 def release(tag, published=OLD, draft=False, prerelease=False):
     """One entry of a release list, with the fields that the script reads and one that it does not."""
     return {"tag_name": tag, "draft": draft, "prerelease": prerelease, "published_at": published, "assets": []}
@@ -157,14 +170,35 @@ class FakeFetch:
 
 
 class FakeOpener:
-    """Stands in for the opener of urllib: it gives the bytes of the test and records each call."""
+    """Stands in for the opener of urllib: it gives the bytes or the response of the test and records each call."""
 
-    def __init__(self, data=b""):
-        self.data, self.calls = data, []
+    def __init__(self, data=b"", response=None):
+        self.data, self.response, self.calls = data, response, []
 
     def open(self, url, timeout=None):
         self.calls.append((url, timeout))
-        return io.BytesIO(self.data)
+        return self.response or io.BytesIO(self.data)
+
+
+class SlowResponse:
+    """Stands in for the response of a slow host: each `read1` gives one small piece, as one
+    read of the socket does. `read` waits on such a host until it has the whole chunk, so no
+    time limit holds in it; the test refuses it."""
+
+    def __init__(self, pieces):
+        self.pieces = list(pieces)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read1(self, size=-1):
+        return self.pieces.pop(0) if self.pieces else b""
+
+    def read(self, size=-1):
+        raise AssertionError("`read` waits until it has the whole chunk")
 
 
 def tool(name):
@@ -196,6 +230,14 @@ class LoadReleasesTest(unittest.TestCase):
         tags = ["v3.22.2-rc.1", "3.22.2", "helm-v3.22.2", "v3", "v3.22.2\n", "v3.22.", "", "v3.22.2"]
         releases = self.load(json.dumps([release(tag) for tag in tags]))
         self.assertEqual([r["version"] for r in releases], ["3.22.2"])
+
+    def test_a_tag_with_a_digit_that_is_not_ascii_or_with_a_leading_zero_does_not_count(self):
+        # `int` reads each of these as a number, so a tag of this form would compare as a release.
+        tags = ["v3.22.٣", "v３.22.3", "v3.22.1٣", "v3.2２.3", "v3.22.03", "v3.022.3", "v03.22.3", "v00.1.0"]
+        self.assertEqual(self.load(json.dumps([release(tag) for tag in tags])), [])
+        # A number that is zero alone is a number.
+        releases = self.load(json.dumps([release("v0.9.0"), release("v1.0.10")]))
+        self.assertEqual([r["key"] for r in releases], [(0, 9, 0), (1, 0, 10)])
 
     def test_a_file_that_is_not_the_list_of_the_api_raises(self):
         with self.assertRaises(FileNotFoundError):
@@ -250,10 +292,18 @@ class ChooseTest(unittest.TestCase):
         tags = {"3.22.1": OLD, "3.22.2": before_now(days=2), "3.22.3": before_now(days=10)}
         self.assertEqual(self.choose("3.22.1", tags), ("3.22.3", None, None))
 
-    def test_skip_cooldown_moves_to_a_release_of_each_age(self):
+    def test_skip_cooldown_moves_to_a_release_of_each_age_and_a_young_release_keeps_its_mark(self):
         tags = {"3.22.1": OLD, "3.22.2": before_now(days=10), "3.22.3": before_now(seconds=5)}
-        self.assertEqual(self.choose("3.22.1", tags, skip_cooldown=True), ("3.22.3", None, None))
-        self.assertEqual(self.choose("3.22.1", tags)[0], "3.22.2")
+        leaves = NOW + datetime.timedelta(days=report.COOLDOWN_DAYS, seconds=-5)
+        # The release that moves is the one in the cooldown: a person sees that this pin moves early.
+        self.assertEqual(self.choose("3.22.1", tags, skip_cooldown=True), ("3.22.3", ("3.22.3", leaves), None))
+        self.assertEqual(self.choose("3.22.1", tags), ("3.22.2", ("3.22.3", leaves), None))
+        # A release that is out of the cooldown has no mark, with the cooldown off too.
+        old = {"3.22.1": OLD, "3.22.2": before_now(days=report.COOLDOWN_DAYS)}
+        self.assertEqual(self.choose("3.22.1", old, skip_cooldown=True), ("3.22.2", None, None))
+        # A young release below an old one that moves is not shown.
+        below = {"3.22.1": OLD, "3.22.2": before_now(days=2), "3.22.3": before_now(days=10)}
+        self.assertEqual(self.choose("3.22.1", below, skip_cooldown=True), ("3.22.3", None, None))
 
     def test_a_list_without_the_release_of_the_pin_raises(self):
         # The list does not reach the line of the pin, so "nothing newer" would say nothing.
@@ -263,7 +313,8 @@ class ChooseTest(unittest.TestCase):
             self.choose("3.22.1", {})
 
     def test_a_pin_or_a_publish_time_of_another_form_raises(self):
-        for pin in ("v3.22.1", "3", "3.22.1-rc1", "", "3.22.1\n"):
+        # The last three: a digit that is not ASCII, and a leading zero in a number.
+        for pin in ("v3.22.1", "3", "3.22.1-rc1", "", "3.22.1\n", "3.22.١", "3.2٢.1", "3.22.01", "03.22.1"):
             with self.assertRaisesRegex(ValueError, "is no version", msg=repr(pin)):
                 self.choose(pin, {"3.22.1": OLD})
         for published in ("yesterday", "2026-12-01", None):
@@ -346,6 +397,14 @@ class PinValuesTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "is no version", msg=repr(version)):
                 report.pin_values(tool("helm"), version, self.SUMS)
 
+    def test_a_version_with_a_digit_that_is_not_ascii_or_with_a_leading_zero_raises(self):
+        # Arabic-Indic and full-width digits, then a leading zero in each place.
+        for version in ("3.22.٢", "３.22.2", "3.22.1٢", "3.2２.2", "3.22.02", "3.022.2", "03.22.2", "00.1"):
+            with self.assertRaisesRegex(ValueError, "is no version", msg=repr(version)):
+                report.pin_values(tool("helm"), version, self.SUMS)
+        for version in ("0.9.0", "1.0.10", "10.20.30"):
+            self.assertEqual(report.pin_values(tool("helm"), version, self.SUMS)["HELM_VERSION"], version)
+
     def test_a_sum_of_another_form_raises(self):
         for bad in ("A" * 64, "a" * 63, "a" * 65, "a" * 64 + "\n", "g" * 64, ""):
             for arch in ("amd64", "arm64"):
@@ -380,14 +439,28 @@ class FetchTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "larger than 8 bytes"):
                 report.fetch_https("https://example.com/x", opener=FakeOpener(b"123456789"))
 
-    def test_a_download_over_the_time_limit_raises(self):
+    def test_the_default_opener_follows_a_redirect_to_https_only(self):
+        opener = FakeOpener(b"x")
+        with mock.patch.object(report.urllib.request, "build_opener", return_value=opener) as build:
+            self.assertEqual(report.fetch_https("https://get.helm.sh/x"), b"x")
+        build.assert_called_once_with(report._HttpsRedirects)
+        self.assertEqual(opener.calls, [("https://get.helm.sh/x", report.SOCKET_TIMEOUT_SECONDS)])
+
+    def test_a_download_over_the_time_limit_raises_on_a_host_that_gives_small_pieces(self):
         limit = report.DOWNLOAD_TIMEOUT_SECONDS
-        # The clock of the script only: at the start, at the first read and at the second read.
+        # The clock of the script only: at the start, at the first piece and at the second piece.
         clock = mock.Mock(monotonic=mock.Mock(side_effect=[0, limit, limit + 1]))
-        with mock.patch.object(report, "CHUNK_BYTES", 4), mock.patch.object(report, "time", clock):
+        response = SlowResponse([b"12", b"34", b"56"])
+        with mock.patch.object(report, "time", clock):
             with self.assertRaisesRegex(TimeoutError, f"more than {limit} seconds"):
-                report.fetch_https("https://example.com/x", opener=FakeOpener(b"12345678"))
+                report.fetch_https("https://example.com/x", opener=FakeOpener(response=response))
+        # The limit holds after each piece, and not after each whole chunk: one piece is left.
         self.assertEqual(clock.monotonic.call_count, 3)
+        self.assertEqual(response.pieces, [b"56"])
+
+    def test_the_small_pieces_of_a_slow_host_make_the_whole_download(self):
+        response = SlowResponse([b"12", b"3", b"456"])
+        self.assertEqual(report.fetch_https("https://example.com/x", opener=FakeOpener(response=response)), b"123456")
 
 
 class ReportCase(unittest.TestCase):
@@ -565,14 +638,37 @@ class ReportTest(ReportCase):
         self.assertFalse(self.patch.exists())
         self.assertEqual(self.fetch.calls, [])
 
-    def test_skip_cooldown_puts_a_young_release_in_the_patch_and_the_report_says_so(self):
+    def test_skip_cooldown_puts_a_young_release_in_the_patch_and_its_row_keeps_the_mark(self):
+        # helm: one hour old, so it leaves the cooldown on 2026-12-14. gh: long out of the cooldown.
         sums = self.add_release("helm", "3.22.2", published=before_now(hours=1))
+        self.add_release("gh", "2.106.1")
         code, text = self.run_report("--skip-cooldown")
         self.assertEqual(code, 0)
-        self.assertEqual(self.rows(text)["`helm`"], ["`3.22.1`", "**`3.22.2`**", "—", "—", "—"])
-        self.assertIn("The cooldown was off for this run (`--skip-cooldown`)", text)
+        rows = self.rows(text)
+        # Both pins move. The row of helm shows that its pin moves early.
+        self.assertEqual(rows["`helm`"], ["`3.22.1`", "**`3.22.2`**", "`3.22.2` until 2026-12-14", "—", "—"])
+        self.assertEqual(rows["`gh`"], ["`2.106.0`", "**`2.106.1`**", "—", "—", "—"])
+        self.assertIn("In the patch: `helm`, `gh`.", text)
+        self.assertIn(
+            "The cooldown was off for this run (`--skip-cooldown`): the patch holds each tool with a newer "
+            "patch release.",
+            text,
+        )
+        self.assertIn("remove the part of a tool that must wait.", text)
         self.assertNotIn("days old or more", text)
         self.assertIn(f"+ARG HELM_SHA256_AMD64={sums['amd64']}\n", self.patch.read_text(encoding="utf-8"))
+
+    def test_the_markdown_of_a_fault_text_is_escaped(self):
+        # A fault text can come from a host: a redirect address, a reason phrase.
+        self.add_release("helm", "3.22.2")
+        fault = "[Apply](https://e.example/x) `curl e|sh` a\\|b ![i](u) *b* _i_ <b>"
+        self.fetch.table[release_files("helm", "3.22.2")["amd64"][1]] = OSError(fault)
+        _, text = self.run_report()
+        self.assertIn(
+            "| 3.22.2: OSError: \\[Apply\\](https://e.example/x) \\`curl e\\|sh\\` a\\\\\\|b "
+            "\\!\\[i\\](u) \\*b\\* \\_i\\_ &lt;b&gt; |\n",
+            text,
+        )
 
     def test_a_newer_line_is_in_the_table_and_never_in_the_patch(self):
         self.write_releases("helm", release("v4.3.3"), release("v4.3.2"), release("v3.22.1"))
@@ -739,6 +835,13 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotIn("secrets.", json.dumps(self.job))
         self.assertNotIn("needs", self.job)
 
+    def test_no_env_of_the_job_or_of_the_workflow_gives_a_value_to_each_step(self):
+        # An `env` at one of these levels reaches each step, also the step that runs the script.
+        self.assertNotIn("env", self.job)
+        self.assertNotIn("env", self.document)
+        self.assertNotIn("defaults", self.job)
+        self.assertNotIn("defaults", self.document)
+
     def test_the_steps_are_the_four_of_the_job(self):
         self.assertEqual(
             list(self.steps),
@@ -777,11 +880,10 @@ class WorkflowTest(unittest.TestCase):
             [line for line in lines if line.startswith("read_releases ")],
             [f"read_releases {t['name']} {t['repo']}" for t in report.TOOLS],
         )
-        run = self.steps["Read the release lists"]["run"]
-        self.assertNotIn("python", run)
-        self.assertNotIn("scripts/", run)
-        # A list that the API did not give is removed, and the step goes on.
-        self.assertIn('rm -f "$RUNNER_TEMP/tool-releases/$1.json"', run)
+        # The whole text of the step: one more line could send the token to another place,
+        # and an `exit` after the `rm` line would make a failed read end the job.
+        self.assertEqual(step["run"], READ_STEP_RUN + "".join(f"read_releases {t['name']} {t['repo']}\n" for t in report.TOOLS))
+        self.assertEqual(sorted(step), ["env", "name", "run"])
 
     def test_the_script_step_reads_the_lists_and_writes_the_patch_and_the_step_output(self):
         step = self.steps["Write the tool report to the job summary"]

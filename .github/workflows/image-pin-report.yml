@@ -48,7 +48,8 @@ on:
 # state and open the issue two times. GitHub holds one pending run for a group
 # and cancels an older pending run. That is safe: the last run of the group
 # reads the registries again. A dry run has a group of its own, so it cannot
-# replace a pending run that writes.
+# replace a pending run that writes. A dispatch with `skip_cooldown` keeps
+# `dry_run` on, so it has a group of its own.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && github.run_id || 'write' }}
   cancel-in-progress: false
@@ -113,10 +114,10 @@ jobs:
     # where nobody reads its summary.
     if: github.repository == 'gke-labs/kube-agents'
     runs-on: ubuntu-latest
-    # A backstop. A run takes some minutes: four release lists and, for each
-    # pin that can move, two downloads. A read that fails shows as "not
-    # checked" in the report. A host that hangs on many reads ends the job
-    # here, and that run is red.
+    # A backstop. A run takes some minutes: the release lists and, for each pin
+    # that can move, the release file and the checksum file of each arch. A
+    # read that fails shows as "not checked" in the report. A host that hangs
+    # on many reads ends the job here, and that run is red.
     timeout-minutes: 30
     permissions:
       contents: read # check out the Dockerfiles that hold the pins
@@ -126,11 +127,10 @@ jobs:
         with:
           persist-credentials: false
 
-      # The only step of this job that gets the token. The token of this job
-      # can only read contents. It goes to four fixed `gh api` calls, each a
-      # read of the public release list of one tool. It lifts the rate limit
-      # of the public API, which is low for the shared address of a runner.
-      # The Python script below gets no token.
+      # The only `run:` step of this job that gets the token. The token of this
+      # job can only read contents. It goes to four fixed `gh api` calls, each
+      # a read of the public release list of one tool. The GraphQL API takes
+      # no call without a token. The Python script below gets no token.
       #
       # Each call is one GraphQL read of the four fields that the script
       # needs, for the newest 100 releases; the filter gives them the names of
