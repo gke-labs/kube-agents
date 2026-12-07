@@ -343,6 +343,44 @@ class DownloadTest(RootCase):
                 self.assert_one_fault(f"{BUILD_STAGE}RUN {download}\n", 2, "writes `/tmp/t`")
                 self.assert_passes(f"{BUILD_STAGE}RUN {download} && {check_line}\n")
 
+    def test_an_o_in_the_attached_argument_of_another_option_names_no_file(self):
+        # `-uuser:token` is the option `-u` with its argument, not a group that ends with `-o`.
+        for download in (
+            "curl -fsSL -uuser:token https://example.com/t | tar -xz",
+            "curl -fsSL -ufoo:bar https://example.com/t | tar -xz",
+            "curl -fsSL -dfoo=bar https://example.com/t | tar -xz",
+            "curl -fsSL -HHost:example.com https://example.com/t | tar -xz",
+            "curl -fsSL -Afoo https://example.com/t | tar -xz",
+            "wget -q -UMozilla https://example.com/t",
+            "wget -q -PDOWNLOADS https://example.com/t",
+            "wget -q -POUT https://example.com/t",
+        ):
+            with self.subTest(download=download):
+                self.assert_passes(f"{BUILD_STAGE}RUN {download}\n")
+
+    def test_the_output_letter_after_flags_with_no_argument_is_read(self):
+        for download in (
+            "curl -#fsSLo /tmp/t https://example.com/t",
+            "curl -sS4kLo/tmp/t https://example.com/t",
+            "curl -Oo /tmp/t https://example.com/t",
+            "wget -nvO /tmp/t https://example.com/t",
+            "wget -cqO/tmp/t https://example.com/t",
+            # `9` is no option of the two tools: a letter that the lists do not name counts as a flag.
+            "curl -fsS9o /tmp/t https://example.com/t",
+            "wget -q9O /tmp/t https://example.com/t",
+        ):
+            with self.subTest(download=download):
+                self.assert_one_fault(f"{BUILD_STAGE}RUN {download}\n", 2, "writes `/tmp/t`")
+
+    def test_an_output_option_after_an_option_with_an_attached_argument_is_read(self):
+        for download in (
+            "curl -fsSL -uuser:token -o /tmp/t https://example.com/t",
+            "curl -uuser:token -fsSLo /tmp/t https://example.com/t",
+            "wget -UMozilla -qO /tmp/t https://example.com/t",
+        ):
+            with self.subTest(download=download):
+                self.assert_one_fault(f"{BUILD_STAGE}RUN {download}\n", 2, "writes `/tmp/t`")
+
     def test_an_apt_list_that_names_curl_and_wget_is_not_a_download(self):
         text = (
             BUILD_STAGE

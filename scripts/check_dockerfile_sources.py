@@ -115,11 +115,19 @@ SHELL_TOKEN_RE = re.compile(r"&&|\|\||[;|()`\n]|(?:[^\s'\";|()`&]|&(?!&))+")
 STATEMENT_ENDS = ("&&", "||", ";", "\n")
 # What ends the arguments of one command in a statement.
 COMMAND_ENDS = ("|", "(", ")", "`")
+# The short options of each download tool that take an argument (the output
+# letter is one of them). A word with one of them before the output letter
+# (`-uuser:token`, `-HHost:example.com`) is that option with its argument
+# attached, and an `o` in that argument names no file. Each other letter
+# before the output letter counts as a flag (`-fsSLo`), also a letter that
+# these lists do not name: the check then reads the download.
+CURL_ARGUMENT_OPTIONS = "ACDEFHKPQTUXYbcdehmortuwxyz"
+WGET_ARGUMENT_OPTIONS = "ABDIOPQRTUXaeilotw"
 # For each download tool: the short option that names the output file (alone,
 # in a group such as `-fsSLo`, or with the file attached), and the long option.
 OUTPUT_OPTIONS = {
-    "curl": (re.compile(r"-(?!-)[^o]*o(?P<file>.*)"), "--output"),
-    "wget": (re.compile(r"-(?!-)[^O]*O(?P<file>.*)"), "--output-document"),
+    "curl": (re.compile(rf"-[^-{CURL_ARGUMENT_OPTIONS}]*o(?P<file>.*)"), "--output"),
+    "wget": (re.compile(rf"-[^-{WGET_ARGUMENT_OPTIONS}]*O(?P<file>.*)"), "--output-document"),
 }
 # The output names that are no file: the standard output, and the null device
 # (`curl -o /dev/null` reads a URL and keeps nothing).
