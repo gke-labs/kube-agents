@@ -10056,6 +10056,50 @@ class TestUnboundSaAutomount(unittest.TestCase):
         (hit,) = collect.check_unbound_sa_automount(ctx)
         self.assertEqual(hit["object"], "Deployment/api")
 
+    def test_a_finding_made_under_the_fleet_skip_says_what_it_set_aside(self):
+        """The check treats the fleet read as no grant; the finding must not
+        say "nothing is granted" and names the binding it did not count."""
+        (hit,) = collect.check_unbound_sa_automount(self.fleet_ctx(self.MEMBERSHIP_READ_RULE))
+        self.assertIn("fleet membership", hit["impact"])
+        self.assertIn("other than that read", hit["impact"])
+        self.assertIn("ClusterRoleBinding/membership-reader", hit["excerpt"])
+        self.assertEqual(hit["impact"], collect._IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ)
+
+    def test_a_finding_with_no_fleet_read_keeps_the_original_impact(self):
+        (hit,) = collect.check_unbound_sa_automount(self.ctx())
+        self.assertNotIn("impact", hit)
+        self.assertNotIn("fleet membership", hit["excerpt"])
+
+    def test_read_only_verbs_and_resource_names_within_the_rule_are_skipped(self):
+        for rule in (
+            {"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["get", "list", "watch"]},
+            {"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "resourceNames": ["membership"], "verbs": ["get"]},
+        ):
+            with self.subTest(rule=rule):
+                self.assertEqual(len(collect.check_unbound_sa_automount(self.fleet_ctx([rule]))), 1)
+
+    def test_the_skip_covers_a_system_authenticated_binding_of_the_role(self):
+        ctx = self.fleet_ctx(self.MEMBERSHIP_READ_RULE, group="system:authenticated")
+        self.assertEqual(len(collect.check_unbound_sa_automount(ctx)), 1)
+
+    def test_the_skip_reads_the_effective_rules_of_an_aggregated_role(self):
+        # The dump carries the rules the controller filled in, not the selector.
+        role = cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE)
+        role["aggregationRule"] = {"clusterRoleSelectors": [{"matchLabels": {"agg": "yes"}}]}
+        binding = role_binding("ClusterRole", "membership-reader", [subject("Group", "system:serviceaccounts")])
+        self.assertEqual(len(collect.check_unbound_sa_automount(self.ctx(roles=[role], clusterrolebindings=[binding]))), 1)
+        role["rules"] = self.MEMBERSHIP_READ_RULE + [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}]
+        self.assertEqual(collect.check_unbound_sa_automount(self.ctx(roles=[role], clusterrolebindings=[binding])), [])
+
+    def test_a_role_ref_of_kind_role_does_not_resolve_to_the_cluster_role_of_that_name(self):
+        # The dump holds the real ClusterRole; the binding names a Role of the
+        # same name, which is not the fleet grant and counts.
+        ctx = self.ctx(
+            roles=[cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE)],
+            rolebindings=[role_binding("Role", "membership-reader", [subject("Group", "system:serviceaccounts:shop")], ns="shop")],
+        )
+        self.assertEqual(collect.check_unbound_sa_automount(ctx), [])
+
     def test_a_membership_reader_role_with_any_wider_rule_still_counts_as_a_grant(self):
         wider = [
             [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["get", "update"]}],
@@ -10064,6 +10108,7 @@ class TestUnboundSaAutomount(unittest.TestCase):
             self.MEMBERSHIP_READ_RULE + [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}],
             [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["*"]}],
             self.MEMBERSHIP_READ_RULE + [{"nonResourceURLs": ["/metrics"], "verbs": ["get"]}],
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "nonResourceURLs": ["/metrics"], "verbs": ["get"]}],
             [],
         ]
         for rules in wider:

@@ -9755,16 +9755,19 @@ _BASELINE_AUTHENTICATED_ROLES = frozenset({
     "system:public-info-viewer",
     "system:service-account-issuer-discovery",
 })
-# A GKE fleet membership's read grant. Registering a cluster to a fleet
-# creates `ClusterRoleBinding/membership-reader`, which binds a ClusterRole of
+# A GKE fleet membership's read grant, observed on Standard clusters: one
+# registered with `gcloud container fleet memberships register` (read before
+# and after, 2026-12-07) and the eval pool's seeded-a, registered by Terraform
+# with managed Config Sync (read by a second person, 2026-12-04). Registering
+# creates `ClusterRoleBinding/membership-reader`, which grants a ClusterRole of
 # that name, one rule, `get` on `memberships.hub.gke.io`, to the
-# `system:serviceaccounts` group (read on a scratch Standard cluster before and
-# after `gcloud container fleet memberships register`, 2026-12-07; the pool's
-# fleet-registered seeded-a carries it too). An unregistered cluster carries no
-# such binding. It is skipped by its rules, not its name: only a
-# ClusterRole of this name whose every rule is read-only on
-# `memberships.hub.gke.io` counts as baseline, so a hand-written role of the
-# same name with any other grant still counts as a grant.
+# `system:serviceaccounts` group. No Autopilot cluster, no other fleet feature
+# and no GKE version was read. Treating that one read as no grant is a policy
+# choice, not a claim that nothing is granted, so a finding made under it says
+# so (_IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ). The skip goes by what the role
+# grants, not by its name alone: only a ClusterRole of this name whose every
+# rule is read-only on `memberships.hub.gke.io` counts, so a role of the same
+# name with any other grant still counts as a grant.
 _FLEET_MEMBERSHIP_READER_ROLE = "membership-reader"
 _FLEET_MEMBERSHIP_API_GROUP = "hub.gke.io"
 _FLEET_MEMBERSHIP_RESOURCE = "memberships"
@@ -9784,6 +9787,22 @@ _IMPACT_UNBOUND_SA_AUTOMOUNT = (
     "defences are written against. No grant in this cluster stands behind the "
     "token, so the workload loses nothing here by turning the mount off."
 )
+# The same finding on a cluster where a group binding grants every
+# ServiceAccount a read of its own fleet membership and the check treated that
+# read as no grant (`_is_fleet_membership_reader`). It says what it set aside.
+_IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ = (
+    "This workload mounts a live API-server credential into every container, "
+    "and no RoleBinding or ClusterRoleBinding grants the ServiceAccount it "
+    "belongs to anything other than the read of its cluster's fleet "
+    "membership (`get` on `memberships.hub.gke.io`) that every ServiceAccount "
+    "here has by group. An attacker reaching the filesystem -- through a "
+    "path-traversal read, an SSRF the container proxies, a leaked log of the "
+    "token, or code execution -- gets an authenticated identity on the API "
+    "server for free, and authenticated is the boundary most of a cluster's "
+    "defences are written against. No grant in this cluster stands behind the "
+    "token other than that read, so turning the mount off costs the workload "
+    "nothing but that read."
+)
 
 
 def _is_fleet_membership_reader(role_ref: dict, context: dict) -> bool:
@@ -9791,20 +9810,17 @@ def _is_fleet_membership_reader(role_ref: dict, context: dict) -> bool:
 
     True only for a ClusterRole named `membership-reader` that the dump
     carries and whose every rule reads `memberships.hub.gke.io` and nothing
-    else: no other API group, resource, non-resource URL or verb. A role the
-    dump does not carry, or one of that name with any wider rule, is not
-    this grant and keeps counting as one.
+    else: no other API group, resource (a subresource such as
+    `memberships/status` is another resource), non-resource URL or verb.
+    The rules read are the ones the dump holds, which for a role with an
+    `aggregationRule` are the effective rules the controller filled in. A role
+    the dump does not carry (`None` from `_rules_of_role_ref`), an empty one, a
+    Role of that name, or one with any wider rule is not this grant and keeps
+    counting as one.
     """
     if role_ref.get("kind") != "ClusterRole" or role_ref.get("name") != _FLEET_MEMBERSHIP_READER_ROLE:
         return False
-    roles = [
-        r for r in context.get("roles") or []
-        if r.get("kind") == "ClusterRole"
-        and (r.get("metadata") or {}).get("name") == _FLEET_MEMBERSHIP_READER_ROLE
-    ]
-    if len(roles) != 1:
-        return False
-    rules = roles[0].get("rules") or []
+    rules = _rules_of_role_ref(context, role_ref, "")
     if not rules:
         return False
     for rule in rules:
@@ -9820,7 +9836,7 @@ def _is_fleet_membership_reader(role_ref: dict, context: dict) -> bool:
     return True
 
 
-def _sa_groups_granted(context: dict) -> tuple[bool, set[str]]:
+def _sa_groups_granted(context: dict) -> tuple[bool, set[str], list[str]]:
     """Which ServiceAccounts this cluster grants something by group.
 
     §2.14's whole claim is "no binding grants this ServiceAccount anything",
@@ -9830,11 +9846,14 @@ def _sa_groups_granted(context: dict) -> tuple[bool, set[str]]:
     browsable -- and on such a cluster every finding this check could emit
     would be false.
 
-    Returns `(universal, namespaces)`: `universal` when a group in
+    Returns `(universal, namespaces, fleet_reads)`: `universal` when a group in
     `_UNIVERSAL_SA_GROUPS` is granted anything, which covers every
     ServiceAccount; `namespaces` for each `system:serviceaccounts:<ns>` group
     granted anything, which covers only the ServiceAccounts in `<ns>` -- one
     namespace's grant must not silence the check for the rest of the cluster.
+    `fleet_reads` names each binding of GKE's fleet membership read grant that
+    covered such a group and was set aside (`_is_fleet_membership_reader`), so
+    a finding can say what the check did not count.
 
     The four roles in `_BASELINE_AUTHENTICATED_ROLES` are excluded because
     Kubernetes ships them bound this way on every cluster, and GKE's fleet
@@ -9844,21 +9863,24 @@ def _sa_groups_granted(context: dict) -> tuple[bool, set[str]]:
     """
     universal = False
     namespaces: set[str] = set()
+    fleet_reads: set[str] = set()
     for binding in (context.get("clusterrolebindings") or []) + (context.get("rolebindings") or []):
         role_ref = binding.get("roleRef") or {}
         if role_ref.get("name") in _BASELINE_AUTHENTICATED_ROLES:
             continue
-        if _is_fleet_membership_reader(role_ref, context):
-            continue
+        fleet_read = _is_fleet_membership_reader(role_ref, context)
         for subject in binding.get("subjects") or []:
             if subject.get("kind") != "Group":
                 continue
             name = subject.get("name") or ""
-            if name in _UNIVERSAL_SA_GROUPS:
+            covers_service_accounts = name in _UNIVERSAL_SA_GROUPS or name.startswith(_SA_NAMESPACE_GROUP_PREFIX)
+            if covers_service_accounts and fleet_read:
+                fleet_reads.add(f"{binding.get('kind')}/{(binding.get('metadata') or {}).get('name')}")
+            elif name in _UNIVERSAL_SA_GROUPS:
                 universal = True
             elif name.startswith(_SA_NAMESPACE_GROUP_PREFIX):
                 namespaces.add(name[len(_SA_NAMESPACE_GROUP_PREFIX):])
-    return universal, namespaces
+    return universal, namespaces, sorted(fleet_reads)
 
 
 def check_unbound_sa_automount(context: dict) -> list[dict]:
@@ -9893,7 +9915,7 @@ def check_unbound_sa_automount(context: dict) -> list[dict]:
     default mount, hence the skip above). GKE Workload Identity likewise reaches Google Cloud
     through the metadata server rather than this token.
     """
-    universal, granted_namespaces = _sa_groups_granted(context)
+    universal, granted_namespaces, fleet_reads = _sa_groups_granted(context)
     if universal:
         return []
     # A RoleBinding may leave a ServiceAccount subject's `namespace` out, and
@@ -9944,6 +9966,12 @@ def check_unbound_sa_automount(context: dict) -> list[dict]:
                     f"serviceAccountName={sa_name}, automountServiceAccountToken unset on both "
                     f"the pod and the ServiceAccount; no RoleBinding or ClusterRoleBinding "
                     f"names ServiceAccount {wl['ns']}/{sa_name} as a subject"
+                    + (
+                        f"; a group binding grants every ServiceAccount a read of its fleet "
+                        f"membership ({', '.join(fleet_reads)}), which this check does not count"
+                        if fleet_reads
+                        else ""
+                    )
                 ),
                 # Same reason as §2.7's: a cluster-kind check that walks the
                 # workload list itself still owes each hit the workload's
@@ -9951,6 +9979,7 @@ def check_unbound_sa_automount(context: dict) -> list[dict]:
                 # would be reverted.
                 "reconciler": wl.get("reconciler"),
                 "release": wl.get("release"),
+                **({"impact": _IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ} if fleet_reads else {}),
             }
         )
     return hits
