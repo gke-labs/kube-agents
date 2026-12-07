@@ -324,3 +324,4 @@
 #   cases this file's predecessor held commented out.
 # DO NOT MERGE: a one-case eval twin for the failed-run case (#8370).
 ./tasks/fleet-audit-reports-failed-run-reported/task.yaml
+./tasks/fleet-audit-reports-failed-run-liveness/task.yaml
