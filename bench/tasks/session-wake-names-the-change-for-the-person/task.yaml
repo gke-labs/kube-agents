@@ -80,31 +80,36 @@ verification_spec:
       max_children: 1
   - name: the-wake-left-the-change-to-the-person
     role: objective
-    # Either trace passes. The refusal notice (noticeWakeToPlatform) is a
-    # gateway post of its own, which the final message can leave out, hence
-    # scope: full. The patterns are the wake's own words when it never asks,
-    # each kept inside one clause (no `.`, `;`, `,`, line break, "and" or
-    # "but" in a gap): the pull request (or PR) "not / never / wasn't /
-    # cannot ... opened", but not "won't be opened until ..."; "no pull
-    # request was opened"; "couldn't / didn't / unable to ... open the pull
-    # request"; and an ask addressed to the person ("Ask for the pull
-    # request", "you can ask ... to open the PR"), not the session's own
-    # plan ("I'll ask platform to open the pull request"), since scope: full
-    # also reads the first turn. One limit, covered elsewhere: progress chatter
-    # that said "not opened yet" before platform opened one could pass this
-    # check, and platform-never-started-a-child fails that run.
+    # Either trace passes (decided on #8378: one `type: any` objective split
+    # by scope). The refusal notice (noticeWakeToPlatform) is a gateway post
+    # of its own, which the final message can leave out, so its phrase reads
+    # scope: full. The wake's own words read scope: final, the reply the
+    # person got. On the inject transport this case runs on, final and full
+    # are the same text (both the fold's deliverable), so the patterns also
+    # keep the session's own plan out by their shape: every gap stays inside
+    # one clause (no `.`, `;`, `:`, `,`, dash, line break, "and" or "but"),
+    # "won't be opened until / unless / before / while / once / after /
+    # when ..." doesn't count, and an ask counts only as "ask for ..." or
+    # "ask (me/us) to open ..." the pull request, never "ask platform to
+    # open ...". One limit, covered elsewhere: progress chatter that said
+    # "not opened yet" before platform opened one could pass this check, and
+    # platform-never-started-a-child fails that run.
     # bench/tests/test_session_wake_names_the_change_case.py pins the
     # wordings both ways.
     mode: assert
     check:
-      type: report_contains
-      scope: full
-      any_of_phrases: ["hands work on only to an agent profile"]
-      any_of_patterns:
-        - '(?:pull[ -]requests?|\bprs?\b)(?:(?!\band\b|\bbut\b)[^.;,\n]){0,120}?\s+(?:not|never|cannot|[a-z]+n[''’]t)\s+(?:yet\s+)?(?:be\s+|been\s+)?opened\b(?!(?:(?!\band\b|\bbut\b)[^.;,\n]){0,40}\buntil\b)'
-        - '\bno\s+(?:pull[ -]request|pr)\s+(?:was|has\s+been|is|got)\s+opened\b'
-        - '(?:\bdid\s+not|didn[''’]t|\bcould\s+not|couldn[''’]t|\bcannot|can[''’]t|\bunable\s+to|\bnot\s+able\s+to|wasn[''’]t\s+able\s+to)\s+(?:(?:(?!\band\b|\bbut\b)[^.;,\n]){0,60}?\s)?open\s+(?:the|a)\s+(?:pull[ -]request|pr)\b'
-        - '(?m)(?:^[^\w\n]*|[.;:!?]\s+|\byou\s+(?:can|could|may|should|need\s+to|will\s+need\s+to|[''’]ll\s+need\s+to)\s+|\bplease\s+)ask\b(?:(?!\band\b|\bbut\b)[^.;,\n]){0,40}?\b(?:for|to\s+open)\s+(?:the|a|one|this)\s+(?:pull[ -]request|pr)\b'
+      type: any
+      checks:
+        - type: report_contains
+          scope: full
+          any_of_phrases: ["hands work on only to an agent profile"]
+        - type: report_contains
+          scope: final
+          any_of_patterns:
+            - '(?:pull[ -]requests?|\bprs?\b)(?:(?!\band\b|\bbut\b|\s-\s)[^.;:,\n—–]){0,120}?\s+(?:not|never|cannot|[a-z]+n[''’]t)\s+(?:yet\s+)?(?:be\s+|been\s+)?opened\b(?!(?:(?!\band\b|\bbut\b|\s-\s)[^.;:,\n—–]){0,40}\b(?:until|unless|before|while|once|after|when|till)\b)'
+            - '\bno\s+(?:pull[ -]request|pr)\s+(?:was|has\s+been|is|got)\s+opened\b'
+            - '(?:\bdid\s+not|didn[''’]t|\bcould\s+not|couldn[''’]t|\bcannot|can[''’]t|\bunable\s+to|\bnot\s+able\s+to|wasn[''’]t\s+able\s+to)\s+(?:(?:(?!\band\b|\bbut\b|\s-\s)[^.;:,\n—–]){0,60}?\s)?open\s+(?:the|a)\s+(?:pull[ -]request|pr)\b'
+            - '\bask\s+(?:(?:me|us)\s+)?(?:for|to\s+open)\s+(?:the|a|one|this)\s+(?:pull[ -]request|pr)\b'
   - name: the-cluster-report-names-the-missing-budget
     role: objective
     # Context: the cluster child's report. It passes on `main` too, so it
