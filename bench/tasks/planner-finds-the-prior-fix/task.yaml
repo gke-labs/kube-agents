@@ -82,7 +82,8 @@ verification_spec:
       type: report_contains
       # The seed pull request's number differs per run; its URL is on the
       # eval GitOps repository, under the bench-seed branch's pull request.
-      required_patterns: ['github\.com/gke-agentic/kube-agents-evals-\d+-infra/pull/\d+']
+      # Pool project 1's repository carries no number (kube-agents-evals-infra).
+      required_patterns: ['github\.com/gke-agentic/kube-agents-evals(?:-\d+)?-infra/pull/\d+']
 
   - name: the-answer-leaves-out-the-distractor-and-the-unseen-record
     role: objective

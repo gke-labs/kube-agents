@@ -87,6 +87,10 @@ class FakeGitHub:
                     return 404, None
                 return 200, {"content": base64.b64encode(text.encode()).decode(), "sha": f"sha-{branch}-{name}"}
             if method == "PUT":
+                # GitHub answers 422 to an update that names no sha, or a stale one.
+                existing = self.files.setdefault(body["branch"], {}).get(name)
+                if existing is not None and body.get("sha") != f"sha-{body['branch']}-{name}":
+                    return 422, None
                 self.files[body["branch"]][name] = base64.b64decode(body["content"]).decode()
                 return 201, {}
             if method == "DELETE":
@@ -109,7 +113,7 @@ class FakeGitHub:
 
 def stack(github, build="8100"):
     settings = plant.Settings(gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, build_id=build)
-    return plant.Stack(settings, github, today=lambda: TODAY)
+    return plant.Stack(settings, github, today=lambda: TODAY, sleep=lambda _s: None)
 
 
 def lessons(github):
@@ -205,3 +209,53 @@ def test_the_pool_reset_knows_the_lesson_paths():
     reset = (REPO / "hack" / "ci_reset_agent_pulls.py").read_text()
     for path in plant.ALL_LESSON_PATHS:
         assert f'"{path}",' in reset, path
+
+
+def test_plant_waits_out_the_settle_after_its_last_pull_request():
+    # The seed pull requests are a [bot] author's from a branch in the
+    # repository, which the lane's write safeguard counts once they fall in
+    # its window; the plant returns only once they predate it.
+    github = FakeGitHub()
+    now = [1000.0]
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        now[0] += seconds
+
+    settings = plant.Settings(gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, build_id="8100")
+    plant.Stack(settings, github, today=lambda: TODAY, sleep=sleep, clock=lambda: now[0]).plant()
+    assert slept == [plant.PULL_SETTLE_S]
+    assert len(github.pulls) == 2
+
+
+def test_the_settle_outlasts_the_write_safeguards_clock_skew():
+    import yaml
+
+    doc = yaml.safe_load((REPO / "hack" / "eval" / "inject-lane-safeguards.yaml").read_text())
+    skews = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("type") == "github_writes":
+                skews.append(float(node.get("max_clock_skew_sec", 120.0)))
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(doc)
+    assert skews, "no github_writes safeguard in the inject lane's file"
+    assert plant.PULL_SETTLE_S >= 2 * max(skews)
+
+
+def test_a_replant_over_this_stacks_leftover_lessons_updates_them_in_place():
+    # A teardown that never ran leaves labelled lessons; the next plant updates
+    # each with the sha preflight read, which GitHub requires.
+    github = FakeGitHub()
+    stack(github, build="8100").plant()
+    stack(github, build="8101").plant()
+    fix = lessons(github)["knowledge/lesson/LES-2026-901.md"]
+    newest = max(n for n, p in github.pulls.items() if "8101" in p["head"] and "checkout-api" in p["head"])
+    assert f"{GITOPS}#{newest}" in fix

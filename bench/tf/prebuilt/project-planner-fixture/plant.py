@@ -21,9 +21,14 @@ from the repository the install manages, so for the run only this plants:
 
 - one real pull request per seeded workload: a branch under SEED_BRANCH_PREFIX
   that adds ``clusters/<host>/planner-eval/<workload>.yaml``, opened and then
-  closed. The branch is not under the agent's ``platform-agent/`` prefix, so
-  the lane's write safeguard and the pool reset leave it alone; teardown, and
-  the next plant, delete it.
+  closed. The pull request is the ledger App's, a ``[bot]`` author from a
+  branch in the repository itself, which is what the lane's write safeguard
+  (``no-github-writes-the-case-did-not-request``) counts as the agent's when it
+  is opened inside the repetition's window. The window starts at the turn's
+  start less the check's clock-skew tolerance, so the plant waits out
+  PULL_SETTLE_S after its last pull request write before it returns.
+  Teardown, the next plant and the pool reset (which deletes every branch but
+  the default) delete the branch; the closed pull request stays.
 - one lesson record per seeded workload under ``knowledge/lesson/``, citing
   that pull request as its evidence and its ``sources`` entry: the prior fix
   for ``checkout-api`` (the one the planner must find) and one for
@@ -74,6 +79,12 @@ GITHUB_API = "https://api.github.com"
 HTTP_TIMEOUT_S = 30
 RETRY_DELAYS_S = (2, 5, 10)
 RETRYABLE_STATUS_FLOOR = 500
+# How long after its last pull request write the plant waits before it
+# returns. Twice the inject lane's max_clock_skew_sec for the write safeguard
+# (hack/eval/inject-lane-safeguards.yaml, 30), so a seed pull request is
+# created before the window the safeguard reads even with GitHub's clock
+# ahead of the runner's; the test pins it above that value.
+PULL_SETTLE_S = 60
 NO_ANSWER = 0
 HTTP_OK = 200
 HTTP_CREATED = 201
@@ -252,11 +263,21 @@ def lesson_record(
 
 
 class Stack:
-    def __init__(self, settings: Settings, http: HttpFn, today: Callable[[], datetime.date] = datetime.date.today) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        http: HttpFn,
+        today: Callable[[], datetime.date] = datetime.date.today,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.settings = settings
         self.http = http
         self.today = today
+        self.sleep = sleep
+        self.clock = clock
         self._branch: str | None = None
+        self._last_pull_write: float | None = None
 
     @property
     def repo(self) -> str:
@@ -372,6 +393,7 @@ class Stack:
         if status != HTTP_CREATED or not isinstance(pull, dict) or not pull.get("number"):
             raise RuntimeError(f"cannot open the seed pull request from {branch} (HTTP {status})")
         number, url = int(pull["number"]), str(pull.get("html_url") or "")
+        self._last_pull_write = self.clock()
         status, _ = self.http("PATCH", f"/repos/{self.repo}/pulls/{number}", {"state": "closed"})
         if status != HTTP_OK:
             raise RuntimeError(f"cannot close seed pull request {number} (HTTP {status})")
@@ -423,6 +445,16 @@ class Stack:
             except Exception as cleanup_exc:  # noqa: BLE001
                 log(f"cleanup after a failed plant failed: {cleanup_exc}")
             raise
+        self.settle()
+
+    def settle(self) -> None:
+        """Wait until PULL_SETTLE_S has passed since the last seed pull request was opened."""
+        if self._last_pull_write is None:
+            return
+        left = PULL_SETTLE_S - (self.clock() - self._last_pull_write)
+        if left > 0:
+            log(f"waiting {left:.0f}s so the seed pull requests predate the write safeguard's window")
+            self.sleep(left)
 
     def teardown(self) -> None:
         self.require_inputs()

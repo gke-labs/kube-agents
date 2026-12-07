@@ -168,7 +168,11 @@ ConfigConnectorContext. A value the run does not know is left unset. A stack wit
 of these. A writing stack must remove what it writes at destroy. devops-bench logs a teardown error and
 goes on, so for a file a failed or killed teardown leaves, the repository reset is the backstop, for the
 paths it knows
-([`docs/ci-pool-projects.md`](../docs/ci-pool-projects.md#55-the-repository-reset-and-the-sweep-behind-it)).
+([`docs/ci-pool-projects.md`](../docs/ci-pool-projects.md#55-the-repository-reset-and-the-sweep-behind-it)). A pull request the
+stack opens with the token is a `[bot]` author's from a branch in the repository, which the lane's write
+safeguard charges to the case when it was opened inside the repetition's window. Wait at least twice that
+check's `max_clock_skew_sec` after the last one before the stack returns, as
+`bench/tf/prebuilt/project-planner-fixture/plant.py` does (`PULL_SETTLE_S`).
 
 Declare each of these in your stack's `variables.tf` to receive it. An injected variable the stack
 does not declare is dropped with nothing but a log warning, so a missing declaration surfaces as a
