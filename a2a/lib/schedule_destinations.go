@@ -13,8 +13,10 @@ import (
 // schedule"): the channels a built-in schedule's reports post to instead of
 // the home channel. The operator owns it, a ConfigMap of one JSON document
 // (schedule name to platform key to channel) mounted read-only as a
-// directory in the gateway pod and in the Hermes bridge's container, and
-// each reader opens the file on every use, so a change needs no restart.
+// directory in the gateway pod and in the Hermes bridge's container. A
+// reader opens the file on every use, so a change needs no restart. The
+// bridge's incident route is the one reader today; the gateway's delivery
+// path is the design's second and does not read it yet.
 // This file holds what the readers share: the file's name, the platform
 // keys, the decoder, and the shapes a channel takes on Slack and Google
 // Chat, which are a home channel's.
@@ -25,7 +27,8 @@ const (
 	ScheduleDestinationsFileName = "destinations.json"
 	// ScheduleDestinationKeySlack, ScheduleDestinationKeyGchat and
 	// ScheduleDestinationKeyTeams are an entry's platform keys, spelled as
-	// the fields of a PlatformAgent's spec.schedules.destinations entry.
+	// the design spells the fields of a spec.schedules.destinations entry,
+	// a list the PlatformAgent does not have yet.
 	ScheduleDestinationKeySlack = "slack"
 	ScheduleDestinationKeyGchat = "googleChat"
 	ScheduleDestinationKeyTeams = "teams"

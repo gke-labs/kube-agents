@@ -267,8 +267,13 @@ in, so a reply there is answered with it: the bridge subscribes `chat.incident`,
 request names a channel this install's chat backend serves (the CR's Slack or Google Chat home
 channel, or the Slack or Google Chat home a gateway learned, read from its projected file:
 `A2A_BRIDGE_SLACK_HOME_CHANNEL`, `A2A_BRIDGE_GCHAT_HOME_CHANNEL`, `A2A_BRIDGE_SLACK_HOME_FILE`,
-`A2A_BRIDGE_GCHAT_HOME_FILE`), stores it with session-kv's `POST /v1/incidents` under the address its own lookup reads, and
+`A2A_BRIDGE_GCHAT_HOME_FILE`; or a channel the operator's schedule destinations table names for
+the request's platform), stores it with session-kv's `POST /v1/incidents` under the address its own lookup reads, and
 answers under `chat.incident.reply.gateway.`. A request naming any other channel is refused.
+The bridge reads the table at `/etc/kube-agents/schedule-destinations/destinations.json`, a fixed
+path that no environment variable changes, on each request for a channel that is not the home
+channel. A table that is missing or does not parse names no channel, and neither does a value
+that fails the platform's home-channel shape check.
 It is bound on the same condition as the board route. The route stores Slack and Google Chat posts only, so the gateway doesn't ask it to keep a Teams post: a reply there has only the gateway's in-memory copy, which a gateway restart loses.
 
 Two of those grants are the capability check's: publish `a2a.cap.verify.platform` and
