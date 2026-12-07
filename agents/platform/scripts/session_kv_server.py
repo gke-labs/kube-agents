@@ -45,6 +45,7 @@ import findings_nudge_card
 import findings_queue
 import gitops_workspace
 import kanban_board_health
+import kanban_session_cards
 import slack_audit_report
 import slack_blocks_post
 import slack_presenter
@@ -564,9 +565,9 @@ CONVERSATION_HASHED_PREFIX = "h-"
 CONVERSATION_HASHED_HEX_CHARS = 32
 # The conversation key's prefix for each platform the A2A gateway can hold, as
 # the gateway spells its session-record keys (gchatConversationID,
-# slackConversationID, teamsConversationID); a key for another backend is
-# refused.
-CONVERSATION_KEY_PREFIXES = {"google_chat": "gchat:", "slack": "slack:", "teams": "teams:", "console": "console:"}
+# slackConversationID, teamsConversationID, and the eval inject door's
+# injectConversationKey); a key for another backend is refused.
+CONVERSATION_KEY_PREFIXES = {"google_chat": "gchat:", "slack": "slack:", "teams": "teams:", "console": "console:", "inject": "inject:"}
 # The metadata key the route is kept under. Its own key, not the row's
 # platform/chat_id/thread_id: those are a chat thread's address, which other
 # readers (send_notification, the delegation headers) use as one, and a
@@ -602,6 +603,9 @@ CONVERSATION_ROUTE_TASK_KEY = "task_id"
 # kanban_chat_notify.CONSOLE_THREAD_TASK_SEP spell it too). The card stop
 # matches such a thread to its conversation by the key before it.
 CONSOLE_CONVERSATION_PREFIX = "console:"
+# An eval install's inject conversations (the inject notify route), whose card
+# threads carry the turn's task after the key as a console card's do.
+INJECT_CONVERSATION_PREFIX = "inject:"
 CONSOLE_THREAD_TASK_SEP = "#"
 CONVERSATION_TASK_ID_TOKEN = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 
@@ -1783,10 +1787,21 @@ def init_db() -> None:
                     thread_id TEXT NOT NULL,
                     report    TEXT NOT NULL,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    source    TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (chat_id, thread_id)
                 )
                 """
             )
+            # `source` names the writer whose `replace` may update a row
+            # (POST /v1/incidents); it arrived after the table shipped, so
+            # an existing database gains it here, every older row reading ''
+            # (the writers that never replace).
+            if "source" not in {row[1] for row in conn.execute("PRAGMA table_info(incidents)")}:
+                try:
+                    conn.execute("ALTER TABLE incidents ADD COLUMN source TEXT NOT NULL DEFAULT ''")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
             # One row per `apply` in an incident's thread (INCIDENT_APPLY_CARD_WINDOW_S).
             # applied_at is epoch seconds, the unit kanban.db's tasks.created_at
             # is compared in; created_at is what cleanup_old_records ages.
@@ -9364,19 +9379,58 @@ def list_sessions(limit: int = 100) -> Dict[str, Any]:
     return {"sessions": sessions}
 
 
+# A writer's name on the incidents it stores (POST /v1/incidents `source`).
+_INCIDENT_SOURCE_RE = re.compile(r"[a-z0-9-]{1,32}")
+
+
 @app.post("/v1/incidents", dependencies=[Depends(verify_api_key)])
 def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
+    """Stores a report against the thread it was posted in.
+
+    By default the FIRST report per thread is kept (the one carrying the
+    options): a later write for the same thread changes nothing. With
+    ``replace: true`` and a ``source`` the write replaces the thread's report,
+    and restarts its ``created_at`` so the cleanup TTL counts from the newest,
+    but only on a row the same source wrote: a row any other writer stored
+    (a relayed cron report, a triage card's, any row from before the column,
+    whose source is '') stays first-write-wins, and the answer says it was
+    kept. That is the A2A gateway's scheduled reports, which post into one
+    thread per schedule per UTC day and whose replies are answered with the
+    newest (a2a/hermes-bridge/report_incident.go, source ``a2a-schedule``).
+    Replace without a source is refused, so it can never reach the '' rows.
+    """
     chat_id, thread_id, report = body.get("chat_id"), body.get("thread_id"), body.get("report")
     if not (chat_id and thread_id and report):
         raise HTTPException(status_code=400, detail="chat_id, thread_id, report required")
+    replace = body.get("replace", False)
+    if not isinstance(replace, bool):
+        raise HTTPException(status_code=400, detail="replace must be a boolean")
+    source = body.get("source", "")
+    if not isinstance(source, str) or (source and not _INCIDENT_SOURCE_RE.fullmatch(source)):
+        raise HTTPException(status_code=400, detail="source must be 1-32 of a-z, 0-9 and -")
+    if replace and not source:
+        raise HTTPException(status_code=400, detail="replace needs a source")
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         with conn:
-            # keep the FIRST report per thread (the one carrying the options)
-            conn.execute(
-                "INSERT OR IGNORE INTO incidents (chat_id, thread_id, report) VALUES (?, ?, ?)",
-                (chat_id, thread_id, report),
-            )
+            if replace:
+                cur = conn.execute(
+                    "INSERT INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(chat_id, thread_id) DO UPDATE SET report = excluded.report, "
+                    "created_at = CURRENT_TIMESTAMP WHERE incidents.source = excluded.source",
+                    (chat_id, thread_id, report, source),
+                )
+                stored = cur.rowcount > 0
+            else:
+                # keep the FIRST report per thread (the one carrying the options)
+                conn.execute(
+                    "INSERT OR IGNORE INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?)",
+                    (chat_id, thread_id, report, source),
+                )
+                stored = True
             cleanup_old_records(conn)
+    if not stored:
+        # Another writer's row: kept as it was.
+        return {"status": "kept"}
     return {"status": "stored"}
 
 
@@ -10967,10 +11021,11 @@ def _collect_card_tree(
 
     frontier = reach([r[0] for r in _ids_where_in(conn, "SELECT id FROM tasks WHERE session_id IN ({marks})", sessions)], "session")
     if conversation and _has_table(conn, "kanban_notify_subs"):
-        # A console card's thread carries its turn's task after the key
-        # (CONSOLE_THREAD_TASK_SEP), so it is matched by that prefix too.
+        # A console card's thread, and an inject card's on an eval install,
+        # carries its turn's task after the key (CONSOLE_THREAD_TASK_SEP), so
+        # it is matched by that prefix too.
         thread_match, thread_args = "s.thread_id = ?", [conversation]
-        if conversation.startswith(CONSOLE_CONVERSATION_PREFIX):
+        if conversation.startswith((CONSOLE_CONVERSATION_PREFIX, INJECT_CONVERSATION_PREFIX)):
             prefix = conversation + CONSOLE_THREAD_TASK_SEP
             thread_match = "(s.thread_id = ? OR substr(s.thread_id, 1, ?) = ?)"
             thread_args = [conversation, len(prefix), prefix]
@@ -11904,6 +11959,19 @@ def get_board() -> Dict[str, Any]:
                 return board_snapshot.snapshot(session_db, kanban, datetime.now(timezone.utc))
     except Exception as exc:  # noqa: BLE001 — a source that cannot be read is a 503, whatever raised
         raise HTTPException(status_code=503, detail=f"the board could not be read: {exc}") from None
+
+
+@app.post("/v1/kanban/session-cards", dependencies=[Depends(verify_api_key)])
+def post_kanban_session_cards(body: Dict[str, Any]) -> Dict[str, Any]:
+    """A session's cards for the Hermes bridge's card wait.
+
+    A POST so the tracked ids travel in the body. The whole answer, and what
+    each status means, is `kanban_session_cards.answer`.
+    """
+    status, payload = kanban_session_cards.answer(_kanban_db_path(), body)
+    if status != kanban_session_cards.STATUS_OK:
+        raise HTTPException(status_code=status, detail=payload["detail"])
+    return payload
 
 
 @app.get("/v1/post-merge/clean-merges", dependencies=[Depends(verify_api_key)])

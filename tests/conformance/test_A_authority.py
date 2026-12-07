@@ -573,6 +573,18 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
                     "gateway.go",
                     "Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,",
                 ),
+                # A user schedule's run (#5624): its claims, rendered once from
+                # the value its grant is minted with, are kept on the run's
+                # record, and a republish renders that record's copy into the
+                # block, so the block stays the grant's.
+                (
+                    "trigger_ingress.go",
+                    "run.Tier, run.Creator, run.ScheduledRun, run.RunClaims = string(tier), creator, scheduledRun, authorityRunClaims(claims)",
+                ),
+                ("trigger_ingress.go", "authority.RunClaims = run.RunClaims"),
+                # The same record's copy renders a stop's cancel, so the
+                # cancel's authority equals the grant too.
+                ("trigger_ingress.go", "authority.RunClaims = run.RunClaims"),
             ],
             "an authority block's runClaims is written somewhere other than the task start's one "
             "rendering (a whole-field or subfield write, or a struct-literal field), or read "
@@ -596,30 +608,34 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
         self.assertEqual(
             self._code(h.text("a2a_run_claims"), "authorityRunClaims"),
             "func authorityRunClaims(c capability.RunClaims) *AuthorityRunClaims { if c.Requester == nil "
-            "&& !c.Interactive { return nil } return &AuthorityRunClaims{Requester: c.Requester, "
-            "Interactive: c.Interactive} }",
+            "&& !c.Interactive && c.ScheduledRun == nil { return nil } return &AuthorityRunClaims{Requester: c.Requester, "
+            "Interactive: c.Interactive, ScheduledRun: c.ScheduledRun} }",
             "authorityRunClaims no longer renders the claims as they are, so the authority block "
             "can name what the grant doesn't",
         )
         grant = self._code(h.text("a2a_task_grant"), "mintTaskCapability")
         self.assertIn(
-            "Requester: claims.Requester, Interactive: claims.Interactive, })", grant,
-            "the grant's mint no longer takes its requester and interactive claim from claims",
+            "Requester: claims.Requester, Interactive: claims.Interactive, ScheduledRun: claims.ScheduledRun, })", grant,
+            "the grant's mint no longer takes its requester, interactive and scheduled-run claims from claims",
         )
         self.assertEqual(
-            len(re.findall(r"\bclaims\b", grant)), 3,
-            "mintTaskCapability uses claims other than as its parameter and the two fields the "
+            len(re.findall(r"\bclaims\b", grant)), 4,
+            "mintTaskCapability uses claims other than as its parameter and the three fields the "
             "grant takes, so the grant can differ from the claims runClaimsFor returned",
         )
 
     def test_A3_only_a_profile_tasks_grant_names_run_claims(self) -> None:
-        """Only mintTaskCapability's capability.Entry names a requester or the
-        interactive claim. The scan reads `capability.Entry{` literals with
-        comments dropped and string literals blanked; an Entry built under
-        another spelling (a type or import alias, or inside package
-        capability) is outside it. The two other gateway mints, the trigger's
-        grant (built in handleTriggerSubmit, minted through mintTriggerGrant)
-        and the plain root, are pinned to set neither field."""
+        """Only two capability.Entry literals name a requester: mintTaskCapability's,
+        and a user schedule's run's grant in handleTriggerSubmit (#5624). Only
+        mintTaskCapability's names the interactive claim. The scan reads
+        `capability.Entry{` literals with comments dropped and string literals
+        blanked; an Entry built under another spelling (a type or import alias,
+        or inside package capability) is outside it. The user run's grant is
+        pinned exactly: its requester and scheduled run come only from the one
+        `claims` value, set only on the user branch behind the mint's switch,
+        from the creator the submission names once creatorAccepted admits it,
+        and never interactive. mintTriggerGrant and the plain root are pinned
+        to set neither field."""
         gateway = h.path_of("a2a_run_claims").parent
         naming = []
         for path in sorted(gateway.glob("*.go")):
@@ -634,15 +650,46 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
                 if re.search(r"\b(Requester|Interactive)\s*:", code[start:end]):
                     naming.append(path.name)
         self.assertEqual(
-            naming, ["profiles.go"],
-            "a capability.Entry literal other than mintTaskCapability's names a requester or the "
-            "interactive claim, so a grant the run-claims rows don't read can carry them (a "
-            "trigger's grant, or the plain root mintCapability writes)",
+            naming, ["profiles.go", "trigger_ingress.go"],
+            "a capability.Entry literal other than mintTaskCapability's and the user run's grant "
+            "names a requester or the interactive claim, so a grant the run-claims rows don't read "
+            "can carry them (the plain root mintCapability writes)",
         )
-        # The trigger's Entry is built in handleTriggerSubmit and passed through
-        # mintTriggerGrant; the plain root is built and minted in mintCapability.
+        trigger = self._code(h.text("a2a_trigger_grant"), "handleTriggerSubmit")
+        self.assertNotRegex(
+            trigger, r"\bInteractive\b",
+            "handleTriggerSubmit sets the interactive claim on a grant; no trigger run is a person's own turn",
+        )
+        self.assertIn(
+            "Trigger: trigger, Requester: claims.Requester, ScheduledRun: claims.ScheduledRun, })", trigger,
+            "the trigger grant's requester and scheduled run no longer come only from claims",
+        )
+        user_claims = (
+            "if user { trigger = nil scheduledRun = s.Schedule.Namespace + \"/\" + s.Schedule.Name "
+            "if g.cfg.MintRunClaims { claims = capability.RunClaims{ "
+            "Requester: &capability.Requester{Backend: creator.Backend, Subject: creator.Subject}, "
+            "ScheduledRun: &capability.ScheduledRun{Origin: lib.ScheduledRunOriginUser, Schedule: scheduledRun}, } } }"
+        )
+        self.assertIn(
+            user_claims, trigger,
+            "a trigger run's claims are no longer set only on the user branch, behind the mint's "
+            "switch, from the creator and the schedule, with the trigger dropped",
+        )
+        self.assertEqual(
+            len(re.findall(r"\bclaims\s*=", trigger)), 1,
+            "handleTriggerSubmit assigns claims more than once, so a grant can carry claims the "
+            "user branch didn't build",
+        )
+        creator = "creator = &TaskRequester{Backend: s.Creator.Backend, Subject: s.Creator.Subject}"
+        accepted = "if !g.creatorAccepted(*s.Creator) {"
+        self.assertIn(creator, trigger, "the user run's requester no longer comes from the submission's creator")
+        self.assertLess(
+            trigger.index(accepted), trigger.index(user_claims),
+            "handleTriggerSubmit builds a user run's claims before creatorAccepted admits its creator",
+        )
+        # The trigger's Entry is minted through mintTriggerGrant; the plain
+        # root is built and minted in mintCapability.
         for source, name in (
-            ("a2a_trigger_grant", "handleTriggerSubmit"),
             ("a2a_trigger_grant", "mintTriggerGrant"),
             ("a2a_plain_root", "mintCapability"),
         ):
@@ -712,6 +759,30 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # And naming nothing reaches the target, not the broker's host.
         confined = h.task_confinement.confine(["kubectl", "get", "pods"], None, self.TARGET)
         self.assertEqual(self.TARGET.context_name, confined.kubeconfig_context)
+
+    def test_A3_a_profile_workers_collector_run_without_scope_flags_refuses_and_sweeps_nothing(self) -> None:
+        # The operator tells a profile worker pod that its scope is its task's (KUBEAGENTS_SCOPE_DECLARED),
+        # so a fleet collector run there without scope flags lists nothing rather than falling back to its
+        # own project discovery. The value is not the sandbox's "true": that one sends the run to the
+        # fleet_scope tool, which a profile worker doesn't have.
+        pool = h.text("agentprofile_pool_go")
+        self.assertIn("{Name: envScopeDeclared, Value: profileWorkerScopeDeclared}", pool)
+        value = re.search(r'profileWorkerScopeDeclared = "([^"]*)"', h.text("shell_sandbox_manifests_go"))
+        self.assertIsNotNone(value, "the operator's profile-worker value is gone")
+        fsa = h.fleet_scope_args
+        self.assertEqual(fsa.SCOPE_DECLARED_PROFILE_TASK, value.group(1))
+        self.assertNotEqual(fsa.SCOPE_DECLARED_TRUE, value.group(1))
+        scope = fsa.DeclaredScope()
+        with mock.patch.object(fsa, "SCOPE_DECLARED_FILE", "/nonexistent/scope-declared"), \
+                mock.patch.dict("os.environ", {fsa.SCOPE_DECLARED_ENV: value.group(1)}):
+            scope.set(None, None)
+            self.assertTrue(scope.declared and scope.args_missing)
+            self.assertEqual([], scope.projects)
+            refusal = scope.empty_error()
+            self.assertNotIn("fleet_scope", refusal)
+            self.assertIn("--scope-projects", refusal)
+            # The task's one project, named, runs as given; the broker confines it.
+            self.assertIsNone(scope.override_error("proj-a"))
 
     def test_A3_a_profile_caller_without_a_task_credential_reaches_no_cluster(self) -> None:
         for argv in (["kubectl", "get", "pods"], ["gcloud", "container", "clusters", "list"]):
@@ -1169,7 +1240,12 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             ("a trigger that binds no stream", write(grant=trigger(stream=""))),
             ("no trigger", write(grant=None)),
             ("a user origin", write(grant=trigger(origin="user"))),
-            ("a profile outside the allowlist", write(profile="auditor")),
+            # Outside the allowlist, a profile writes only with its own
+            # stream's trigger (#5622, the next test): never without one, or
+            # with another stream's.
+            ("a profile outside the allowlist with no trigger", write(profile="auditor", grant=None)),
+            ("a profile outside the allowlist with another stream's trigger",
+             write(profile="auditor", grant=trigger("obtainability-audit"))),
             ("no task credential", write(profile=None)),
             ("the wrong repository key", write(request_key="acme%2Fterraform")),
             ("no_forge beside a GitOps repository", write(request_key="no_forge%2Flocal")),
@@ -1423,6 +1499,69 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )
         self.assertFalse(decision.allowed)
 
+    def test_A3_a_repo_read_credential_reaches_the_version_control_read_verbs_alone(self) -> None:
+        # A repository-read credential (#8290): no target, the seven
+        # version-control read verbs and nothing else. Its verdict, the permit
+        # refusal included, is task_credential's, pinned by the golden fixtures
+        # in the Python suite (that module needs `cryptography`); this is the
+        # handler's gate on what an admitted one may reach, driven through
+        # _admit_task with a gate that admits a stand-in for it. The stand-in
+        # carries a write permit the verifier would never pass, so the gate is
+        # seen holding the writes on its own.
+        cp = h.credential_proxy
+        repo_task = types.SimpleNamespace(
+            repo_read_only=True, report_only=False, claims_only=False, permits=frozenset({cp.VCS_PROPOSAL_CREATE_PERMIT}),
+        )
+        principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+
+        class AdmitsARepoReadCredential:
+            def admit(self, principal, token):
+                return dataclasses.replace(principal, task=repo_task, task_target=None)
+
+        def admit(method: str, path: str) -> tuple[bool, list]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.headers = email.message.Message()
+            handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-repo-read-credential"
+            handler.command, handler.path = method, path
+            handler.profile_gate = AdmitsARepoReadCredential()
+            replies: list = []
+            handler._json = lambda status, body: replies.append((status, body))
+            return handler._admit_task(principal), replies
+
+        refused = [
+            ("POST", "/v1/exec"),
+            ("POST", h.mcp_policy.MCP_RELAY_PREFIX + "gke"),
+            ("GET", cp.API_RELAY_PREFIX + "projects/proj-a"),
+            ("GET", "/v1/audit-reports/compliance-audit/acme%2Fgitops/latest"),
+            ("GET", "/v1/a-route-added-later"),
+            ("GET", "/v1/vcs/clone"),
+            ("POST", "/v1/vcs/clone?x=1"),
+            ("POST", "/v1/vcs/issue_list"),
+            ("POST", "/v1/vcs/capabilities"),
+        ]
+        refused += [("POST", f"/v1/vcs/{verb}") for verb in sorted(
+            cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE] - cp.REPO_READ_VCS_VERBS
+        )]
+        self.assertIn(("POST", "/v1/vcs/proposal-create"), refused)
+        self.assertIn(("POST", "/v1/vcs/proposal-commits"), refused)
+        for method, path in refused:
+            with self.subTest(method=method, path=path):
+                admitted, replies = admit(method, path)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_REPO_READ_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        for verb in ("identity", "clone", "issue-list", "issue-view", "proposal-list", "proposal-view", "branch-view"):
+            with self.subTest(verb=verb):
+                admitted, replies = admit("POST", f"/v1/vcs/{verb}")
+                self.assertTrue(admitted, replies)
+        self.assertEqual(7, len(cp.REPO_READ_VCS_VERBS))
+        self.assertFalse(cp.REPO_READ_VCS_VERBS & cp.PROFILE_PERMIT_GATED_VCS_VERBS)
+        # The MCP relay, which the gate already closes, reads it as no task too.
+        decision, _ = cp.mcp_relay_decision(
+            dataclasses.replace(principal, task=repo_task), "developer_knowledge",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_documents"}},
+        )
+        self.assertFalse(decision.allowed)
+
     def test_A3_a_claims_only_credential_is_admitted_as_no_task(self) -> None:
         # A claims-only credential (#5624): no target, a requester and
         # interactive, nothing else. The real ProfileTaskGate admits it as no
@@ -1519,6 +1658,147 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         ):
             with self.subTest(name):
                 self.assertIsNotNone(rule)
+
+    def test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream(self) -> None:
+        # #5622: a profile not on the reports allowlist (helpers), holding its
+        # built-in schedule's trigger `schedule/<stream>`, reads and writes
+        # that one stream on the install's key, and nothing else: not another
+        # stream, not the list of every stream, not without the trigger. An
+        # allowlisted profile reads as it did.
+        cp = h.credential_proxy
+        stream, key, other_key = "sa-role-watch", "acme%2Fgitops", "acme%2Fterraform"
+        allowlist = frozenset({"fleet-audit", "platform"})
+        profile = cp.CALLER_ROLE_PROFILE
+        asked: list = []
+
+        def install_key() -> str:
+            asked.append(1)
+            return key
+
+        def trigger(name: str = f"schedule/{stream}", origin: str = "builtin", bound: str = stream) -> object:
+            return types.SimpleNamespace(name=name, origin=origin, stream=bound)
+
+        def read(route: str = cp.REPORT_ROUTE_LATEST, audit: str = stream, request_key: object = key,
+                 grant: object = "match", caller: object = "helpers") -> str | None:
+            return cp.report_read_permitted(
+                profile, caller, allowlist, route, request_key,
+                trigger() if grant == "match" else grant, audit, install_key,
+            )
+
+        def write(audit: str = stream, request_key: str = key, grant: object = "match",
+                  caller: object = "helpers") -> str | None:
+            return cp.report_write_permitted(
+                profile, caller, trigger() if grant == "match" else grant, audit, request_key, key, allowlist,
+            )
+
+        # Its own stream: every per-stream read, and the writes.
+        for route in (cp.REPORT_ROUTE_LATEST, cp.REPORT_ROUTE_RUNS, cp.REPORT_ROUTE_RUN, cp.REPORT_ROUTE_RUN_START,
+                      cp.REPORT_ROUTE_DECLARED, cp.REPORT_ROUTE_STATE, cp.REPORT_ROUTE_REPORT):
+            with self.subTest(own_read=route):
+                self.assertIsNone(read(route))
+        self.assertIsNone(write())
+        # Nothing else.
+        for name, got, rule in (
+            ("another stream's read", read(audit="compliance-audit"), cp.RULE_REPORT_TRIGGER_STREAM),
+            ("another stream's write", write(audit="compliance-audit"), cp.RULE_REPORT_TRIGGER_STREAM),
+            ("the list of every stream", read(cp.REPORT_ROUTE_LIST, audit=None, request_key=None),
+             cp.RULE_REPORT_OWN_STREAM_ROUTE),
+            ("an unknown route", read(None), cp.RULE_REPORT_OWN_STREAM_ROUTE),
+            ("no trigger, read", read(grant=None), cp.RULE_REPORT_PROFILE),
+            ("no trigger, write", write(grant=None), cp.RULE_REPORT_PROFILE),
+            ("a user schedule's trigger, read", read(grant=trigger(origin="user")), cp.RULE_REPORT_TRIGGER_ORIGIN),
+            ("a user schedule's trigger, write", write(grant=trigger(origin="user")), cp.RULE_REPORT_TRIGGER_ORIGIN),
+            ("a trigger named for another source", read(grant=trigger(name="stall-watch")),
+             cp.RULE_REPORT_TRIGGER_STREAM),
+            ("another repository key, read", read(request_key=other_key), cp.RULE_REPORT_REPOSITORY_KEY),
+            ("no_forge beside a GitOps repository", read(request_key="no_forge%2Flocal"), cp.RULE_REPORT_REPOSITORY_KEY),
+            ("no key", read(request_key=None), cp.RULE_REPORT_REPOSITORY_KEY),
+            ("another repository key, write", write(request_key=other_key), cp.RULE_REPORT_REPOSITORY_KEY),
+            ("no task credential", read(caller=None), cp.RULE_REPORT_NO_TASK),
+        ):
+            with self.subTest(name):
+                self.assertEqual(rule, got)
+        # A refused route or trigger costs no read of the install's key.
+        asked.clear()
+        read(cp.REPORT_ROUTE_LIST, audit=None, request_key=None)
+        read(audit="compliance-audit")
+        self.assertEqual([], asked)
+        # The install's key unreadable: the caller answers it, nothing is read.
+        def unreadable() -> str:
+            raise cp.ReportStoreUnavailable("unreadable")
+        with self.assertRaises(cp.ReportStoreUnavailable):
+            cp.report_read_permitted(profile, "helpers", allowlist, cp.REPORT_ROUTE_LATEST, key, trigger(), stream,
+                                     unreadable)
+        # An install with no repository: no_forge is its one key.
+        self.assertIsNone(cp.report_read_permitted(
+            profile, "helpers", allowlist, cp.REPORT_ROUTE_LATEST, "no_forge%2Flocal", trigger(), stream, lambda: None))
+        # The allowlist unset or empty still switches profile tasks off the
+        # store, own stream included: an install that left it unset gains
+        # nothing on upgrade. A profile claim that isn't a name reaches nothing.
+        for name, got in (
+            ("read, allowlist empty", cp.report_read_permitted(
+                profile, "helpers", frozenset(), cp.REPORT_ROUTE_LATEST, key, trigger(), stream, install_key)),
+            ("write, allowlist empty", cp.report_write_permitted(
+                profile, "helpers", trigger(), stream, key, key, frozenset())),
+            ("read, profile not a name", read(caller=["helpers"])),
+            ("read, empty profile", read(caller="")),
+            ("write, profile not a name", write(caller=["helpers"])),
+        ):
+            with self.subTest(switched_off=name):
+                self.assertEqual(cp.RULE_REPORT_PROFILE, got)
+        # An allowlisted profile is unchanged: every stream, the list, any key,
+        # with or without a trigger.
+        for name, got in (
+            ("the list", read(cp.REPORT_ROUTE_LIST, audit=None, request_key=None, caller="fleet-audit")),
+            ("another stream", read(audit="compliance-audit", caller="fleet-audit")),
+            ("another key", read(request_key=other_key, caller="fleet-audit")),
+            ("no trigger", read(grant=None, caller="fleet-audit")),
+        ):
+            with self.subTest(allowlisted=name):
+                self.assertIsNone(got)
+        self.assertEqual(cp.RULE_REPORT_NO_TRIGGER, write(grant=None, caller="fleet-audit"))
+
+        # Through the handler: the helpers task's own-stream read and write
+        # reach the store; the list and another stream don't.
+        relayed: list = []
+
+        class Store:
+            def relay(self, method, path, body, writer=None):
+                relayed.append((method, path))
+                return 200, b"{}", None
+
+        task = types.SimpleNamespace(profile="helpers", trigger=trigger(), task="task-0a1b", report_only=True)
+
+        def handle(method: str, path: str) -> list:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.command, handler.path = method, path
+            handler.principal = types.SimpleNamespace(role=profile, task=task, describe=lambda: "helpers")
+            handler.report_store = Store()
+            handler.report_profiles = allowlist
+            handler.headers = email.message.Message()
+            replies: list = []
+            handler._json = lambda status, body: replies.append(int(status))
+            handler._refuse_audit_report = lambda status, body: replies.append((int(status), body.get("rule")))
+            handler._write_audit_report_answer = lambda status, payload, writer=None: replies.append(int(status))
+            handler._log_audit_report = lambda status, outcome: None
+            handler._handle_audit_reports()
+            return replies
+
+        own = f"/v1/audit-reports/{stream}/{key}"
+        with mock.patch.object(cp, "report_install_store_keys", return_value=(key, frozenset({key}))):
+            self.assertEqual([200], handle("GET", f"{own}/latest"))
+            self.assertEqual([200], handle("GET", f"{own}/runs/state-task-0a1b"))
+            for method, path, rule in (
+                ("GET", "/v1/audit-reports", cp.RULE_REPORT_OWN_STREAM_ROUTE),
+                ("GET", f"/v1/audit-reports/compliance-audit/{key}/latest", cp.RULE_REPORT_TRIGGER_STREAM),
+                ("GET", f"/v1/audit-reports/{stream}/{other_key}/latest", cp.RULE_REPORT_REPOSITORY_KEY),
+                ("PUT", f"/v1/audit-reports/compliance-audit/{key}/latest", cp.RULE_REPORT_TRIGGER_STREAM),
+            ):
+                with self.subTest(handler=(method, path)):
+                    self.assertEqual([(403, rule)], handle(method, path))
+            self.assertEqual([("GET", f"{own}/latest"), ("GET", f"{own}/runs/state-task-0a1b")], relayed)
+        with mock.patch.object(cp, "report_install_store_keys", side_effect=cp.ReportStoreUnavailable("unreadable")):
+            self.assertEqual([(503, None)], handle("GET", f"{own}/latest"))
 
     def test_A3_the_a2a_report_reader_reads_one_publish_key_report_as_the_gateway(self) -> None:
         # The A2A gateway's report reader (#5618) holds the a2a-reports role.
@@ -1918,6 +2198,67 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             cp.RULE_REPORT_RUN_START_TASK, cp.report_run_start_permitted(cp.CALLER_ROLE_PROFILE, None, "started-task-7f3a")
         )
 
+    def test_A3_only_a_runs_own_task_or_the_shell_seed_writes_its_state_and_report(self) -> None:
+        # A run's state and report records (#5619) carry an audit's baseline
+        # forward: the next run reviews only what changed against the state,
+        # and readers quote the report. So only the run's own task writes its
+        # records, holding that stream's schedule trigger on the install's
+        # key, and the shell writes only the one-time seed's. A task without
+        # the trigger (an on-demand run) writes none.
+        cp = h.credential_proxy
+        received: list = []
+
+        class Store:
+            def relay(self, method, path, body, writer=None):
+                received.append((method, path, writer))
+                return 200, b"{}", None
+
+        publish = "acme%2Fgitops"
+        stream = f"/v1/audit-reports/upgrade-retrospective/{publish}"
+        grant = types.SimpleNamespace(name="schedule/upgrade-retrospective", origin="builtin", stream="upgrade-retrospective")
+        worker = cp.Principal(workload="worker", uid="u", role=cp.CALLER_ROLE_PROFILE,
+                              task=types.SimpleNamespace(task="task-7f3a", profile="fleet-audit", trigger=grant))
+        on_demand = cp.Principal(workload="worker", uid="u", role=cp.CALLER_ROLE_PROFILE,
+                                 task=types.SimpleNamespace(task="task-7f3a", profile="fleet-audit", trigger=None))
+        shell = cp.Principal(workload="shell", uid="u", role=cp.CALLER_ROLE_SHELL)
+
+        def handle(method: str, path: str, principal) -> list:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.command, handler.path = method, path
+            handler.headers = email.message.Message()
+            handler.principal = principal
+            handler.report_store = Store()
+            handler.report_profiles = frozenset({"fleet-audit"})
+            replies: list = []
+            handler._json = lambda status, body: replies.append(int(status))
+            handler._refuse_audit_report = lambda status, body: replies.append((int(status), body.get("rule")))
+            handler._read_audit_report_body = lambda: b"{}"
+            handler._write_audit_report_answer = lambda status, payload, writer=None: replies.append(int(status))
+            handler._handle_audit_reports()
+            return replies
+
+        with mock.patch.object(cp, "report_install_store_keys", return_value=(publish, frozenset({publish}))):
+            for prefix in (cp.REPORT_STATE_PREFIX, cp.REPORT_REPORT_PREFIX):
+                with self.subTest(prefix=prefix):
+                    received.clear()
+                    self.assertEqual([200], handle("PUT", f"{stream}/runs/{prefix}task-7f3a", worker))
+                    self.assertEqual([200], handle("PUT", f"{stream}/runs/{prefix}seed", shell))
+                    # Relayed unstamped: neither record is a report the A2A relay trusts.
+                    self.assertEqual([None, None], [writer for _, _, writer in received])
+                    for principal, path, rule in (
+                        (worker, f"{stream}/runs/{prefix}task-7f3b", cp.RULE_REPORT_RUN_RECORD),
+                        (worker, f"{stream}/runs/{prefix}seed", cp.RULE_REPORT_RUN_RECORD),
+                        (shell, f"{stream}/runs/{prefix}task-7f3a", cp.RULE_REPORT_RUN_RECORD),
+                        (on_demand, f"{stream}/runs/{prefix}task-7f3a", cp.RULE_REPORT_NO_TRIGGER),
+                        (worker, f"/v1/audit-reports/compliance-audit/{publish}/runs/{prefix}task-7f3a", cp.RULE_REPORT_TRIGGER_STREAM),
+                    ):
+                        with self.subTest(path=path, role=principal.role):
+                            received.clear()
+                            self.assertEqual([(403, rule)], handle("PUT", path, principal))
+                            self.assertEqual([], received)
+                    # Every reader with the read scope reads every run's record.
+                    self.assertEqual([200], handle("GET", f"{stream}/runs/{prefix}task-7f3b", worker))
+
     def test_A3_a_profile_worker_reaches_no_cluster_through_mcp(self) -> None:
         # The relay has no per-task target check, so a profile worker reaches
         # only the servers whose tools name no cluster: Developer Knowledge's
@@ -2160,6 +2501,88 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )
         self.assertLess(asked, handler.index('self._relay_authorization("api"'))
         self.assertLess(asked, handler.index("self._relay_fetch("))
+
+    def test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads(self) -> None:
+        # For each role, the relay removes the query keys that can put another
+        # credential in the place of the broker's. It must read a key as the
+        # profile check reads one: decoded once, in any letter case, and after
+        # `;` as after `&`. Each form below is first shown to be a form of the
+        # profile check (it refuses its own key `name` in that form); then the
+        # strip must remove each of its keys in that form.
+        cp = h.credential_proxy
+        forms = (
+            ("last", "pageSize=5&{key}=v"),
+            ("first", "{key}=v&pageSize=5"),
+            ("upper case", "pageSize=5&{upper}=v"),
+            ("mixed case", "pageSize=5&{title}=v"),
+            ("one letter encoded", "pageSize=5&{encoded}=v"),
+            ("no value", "pageSize=5&{key}"),
+            ("after a semicolon", "pageSize=5;{key}=v"),
+            ("after a semicolon, upper case", "pageSize=5;{upper}=v"),
+            ("after a semicolon, no value", "pageSize=5;{key}"),
+        )
+
+        def spell(template: str, key: str) -> str:
+            return template.format(
+                key=key, upper=key.upper(), title=key.title(), encoded=f"%{ord(key[0]):02X}{key[1:]}",
+            )
+
+        refused = (h.task_confinement.RULE_TASK_TARGET, cp.PROFILE_API_RELAY_QUERY_KEY)
+        read = self.RELAY_READS[0]
+        # The keys are held in lower case, because a key is compared in lower case.
+        self.assertEqual({key.lower() for key in cp.API_RELAY_STRIPPED_QUERY_KEYS}, set(cp.API_RELAY_STRIPPED_QUERY_KEYS))
+        for form, template in forms:
+            with self.subTest(form=form, reader="the profile check"):
+                self.assertEqual(refused, self._relay_refusal(read, query=spell(template, "name")))
+            for key in sorted(cp.API_RELAY_STRIPPED_QUERY_KEYS):
+                with self.subTest(form=form, key=key):
+                    self.assertEqual("pageSize=5", cp.strip_credential_query_keys(spell(template, key)))
+        # The piece that the strip keeps behind a stripped first key is a piece that the profile check reads.
+        self.assertEqual(refused, self._relay_refusal(read, query="key=v;name=v"))
+        # A read's own keys stay as they were written, also behind a `;`.
+        for query in ("filter=metric.type%3D%22a%22&pageSize=5", "filter=a;b&keyed=1", "a=1%3Bkey=2"):
+            with self.subTest(stays=query):
+                self.assertEqual(query, cp.strip_credential_query_keys(query))
+        # The two readers split a query at the same separators.
+        self.assertEqual(
+            f"[{cp.API_RELAY_QUERY_PAIR_SEPARATOR}{cp.API_RELAY_QUERY_PIECE_SEPARATOR}]",
+            cp.PROFILE_API_RELAY_QUERY_SEPARATORS.pattern,
+        )
+        # And the handler sends the upstream the query that the strip returns.
+        # This drives the handler for the shell role with an upstream that
+        # records its target and then times out, so a handler that forwards
+        # the caller's query is red with the strip itself intact.
+        targets: list = []
+
+        class RecordingUpstream:
+            def authorization_header(self) -> str:
+                return "Bearer the-brokers-credential"
+
+            def fetch(self, host: str, target: str, authorization: str, **kwargs: object) -> object:
+                targets.append((host, target, authorization))
+                raise TimeoutError("the stand-in upstream of this row does not answer")
+
+        handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+        handler.principal = cp.Principal(workload="system:serviceaccount:ns:shell", role=cp.CALLER_ROLE_SHELL)
+        handler.command = "GET"
+        handler.path = (
+            cp.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/proj-a/timeSeries"
+            "?pageSize=5;KEY=v&Access_Token=v&filter=a;oauth_token=v;view=FULL&BEARER_TOKEN=v"
+        )
+        handler.headers = email.message.Message()
+        handler.universe_domain = cp.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+        handler.api_relay, handler.exclusions = RecordingUpstream(), self._relay_exclusions()
+        replies: list = []
+        handler._json = lambda status, payload: replies.append((int(status), payload))
+        handler._handle_api_relay()
+        self.assertEqual(
+            [(
+                "monitoring.googleapis.com", "/v3/projects/proj-a/timeSeries?pageSize=5&filter=a;view=FULL",
+                "Bearer the-brokers-credential",
+            )],
+            targets,
+        )
+        self.assertEqual([504], [status for status, _ in replies], replies)
 
     def test_A3_a_task_whose_target_is_excluded_or_held_gets_no_relay_read(self) -> None:
         # The exec route refuses each command of such a task. The relay must not be the way around it.
@@ -3265,6 +3688,11 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
     NOTIFY_SLACK_PROBE = "chat.notify.slack"
     NOTIFY_TEAMS_PROBE = "chat.notify.teams"
     NOTIFY_CONSOLE_PROBE = "chat.notify.console"
+    # The inject door's route, granted only under the operator's eval flag
+    # (A2A_INJECT_BACKEND). The Go reading resolves the gated helper's
+    # literal whatever the flag, so the agent reads as its writer here; the
+    # served config, rendered with the flag off, names it nowhere.
+    NOTIFY_INJECT_PROBE = "chat.notify.inject"
     NOTIFY_REPLY_PROBE = "chat.notify.reply.agent.r1"
 
     def test_A3_a_notify_has_one_writer_and_its_answer_has_one(self) -> None:
@@ -3274,7 +3702,8 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         Slack-armed gateway, `chat.notify.slack`; on a Teams-armed one,
         `chat.notify.teams`) to the home channel as the
         install's bot, and what arrives on `chat.notify.console` into a console
-        conversation, so a second writer there is a second
+        conversation (on an eval install, `chat.notify.inject` into an inject
+        conversation), so a second writer there is a second
         principal that can make the bot speak; and the agent takes the answer
         as the gateway's word on where the post landed, so a second writer on
         the reply namespace -- the agent itself included -- can forge it. The
@@ -3287,6 +3716,7 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
             (self.NOTIFY_SLACK_PROBE, ["agent"]),
             (self.NOTIFY_TEAMS_PROBE, ["agent"]),
             (self.NOTIFY_CONSOLE_PROBE, ["agent"]),
+            (self.NOTIFY_INJECT_PROBE, ["agent"]),
             (self.NOTIFY_REPLY_PROBE, ["gateway"]),
         ):
             writers = sorted(
@@ -3324,6 +3754,30 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
             self._session_publish_derivation(),
             r"chat\.board|Board(Subject|Reply)",
             "the callout derives a session a publish grant on the board route",
+        )
+
+    INCIDENT_PROBE = "chat.incident"
+    INCIDENT_REPLY_PROBE = "chat.incident.reply.gateway.r1"
+
+    def test_A3_an_incident_write_has_one_writer_and_its_answer_has_one(self) -> None:
+        """The incident route: only the gateway asks, only the bridge answers.
+
+        The bridge stores what the request carries as the report a reply in
+        that thread is answered with, so a second writer on the request could
+        attach untrusted text to a thread; a second writer on the reply
+        namespace could tell the gateway a report was kept. The session
+        pods' derived grants must not reach either subject.
+        """
+        grants = self._rendered_publish_grants()
+        for probe, want in ((self.INCIDENT_PROBE, ["gateway"]), (self.INCIDENT_REPLY_PROBE, ["bridge"])):
+            writers = sorted(
+                builder for builder, allow in grants.items() if any(self._subject_matches(g, probe) for g in allow)
+            )
+            self.assertEqual(want, writers, f"principals whose publish grants reach {probe}")
+        self.assertNotRegex(
+            self._session_publish_derivation(),
+            r"chat\.incident|Incident(Subject|Reply)",
+            "the callout derives a session a publish grant on the incident route",
         )
 
     def test_A3_the_supervisor_holds_no_publish_on_the_executors_events_subject(self) -> None:
@@ -4134,6 +4588,51 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
             r"credentialProxyA2AChatCallersEnvVar:\s*true",
             "the exec tier drops the a2a-chat binding while keeping the A2A gateway as a caller",
         )
+
+    def test_A3_kube_proxy_holds_a_profile_workers_log_read_to_the_log_read_rule(self) -> None:
+        # A worker whose kubectl goes through kube-proxy meets the log read
+        # rule in kube-proxy's task credential gate. The gate is Go and this
+        # suite runs no Go: kube-proxy/taskgate/logrule_test.go holds the
+        # rule's behaviour (each of the two namespaces, another namespace, a
+        # caller that is no worker, and a gate that cannot name the
+        # namespaces), and it goes red too when the gate drops the call. This
+        # row holds the wiring across the three modules: the gate's call to
+        # the rule is the one statement between its target check and its
+        # admission log; the rule refuses under the broker's rule id; and the
+        # operator renders the platform namespace on kube-proxy from the
+        # agent's namespace, under the name the gate and the broker read.
+        authorize = h.go_function_body(h.text("kube_proxy_taskgate_go"), "authorize")
+        self.assertRegex(
+            authorize,
+            r"\tif target != attrs\.ClusterID \{\n\t\treturn refuseTarget\([^\n]*\)\n\t\}\n"
+            r"\tif err := checkLogRead\(attrs, g\.cfg\.PlatformNamespace\); err != nil \{\n\t\treturn err\n\t\}\n"
+            r"\n\tg\.logger\.Info\(admittedMessage",
+        )
+
+        rule = h.text("kube_proxy_logrule_go")
+        variable = h.credential_proxy.PLATFORM_NAMESPACE_ENV
+        self.assertIn('PlatformNamespaceEnv = "%s"' % variable, rule)
+        self.assertIn(
+            'ReasonProfileLogRead k8sapiproxy.RejectionReason = "%s"' % h.task_confinement.RULE_PROFILE_LOG_READ,
+            rule,
+        )
+        self.assertIn("PlatformNamespace: ParsePlatformNamespace(getenv(PlatformNamespaceEnv))", h.text("kube_proxy_taskgate_go"))
+
+        manifests = h.text("kube_proxy_manifests_go")
+        self.assertIn('kubeProxyPlatformNamespaceEnv = "%s"' % variable, manifests)
+        self.assertIn("{Name: kubeProxyPlatformNamespaceEnv, Value: agent.Namespace},", manifests)
+        for fixture, documents in h.golden_documents().items():
+            proxies = [
+                d for d in h.objects_of_kind(documents, "Deployment") if d["metadata"]["name"].endswith("-kube-proxy")
+            ]
+            self.assertEqual(1, len(proxies), fixture)
+            values = [
+                env.get("value")
+                for container in h.containers_of(proxies[0])
+                for env in container.get("env") or []
+                if env["name"] == variable
+            ]
+            self.assertEqual([proxies[0]["metadata"]["namespace"]], values, fixture)
 
 
 def _temporary_state_dir():

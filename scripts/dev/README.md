@@ -7,6 +7,7 @@ shared helpers two of them source live in the sibling [`../installer/`](../insta
 
 | Script                                     | What it does                                                                            |
 | ------------------------------------------ | --------------------------------------------------------------------------------------- |
+| `audit_canary_compare.py`                  | Compares each recent canary run of a fleet audit with the live run beside it, read-only |
 | `dev_rebuild_agent.sh`                     | Rebuilds the agent image and the two that follow its tag, and redeploys (see below)     |
 | `measure_kubectl_admission_overhead.sh`    | Times kubectl with and without its wrapper inside a pod; prints p50 and p95 (see below) |
 | `profile_kubectl_costs.py`                 | Profiles each fleet-wide `kubectl get` and writes `deploy/sandbox/kubectl-costs.json`   |
@@ -19,7 +20,7 @@ shared helpers two of them source live in the sibling [`../installer/`](../insta
 `dev_rebuild_agent.sh` is what `make dev-rebuild-agent` runs. It builds three images under one
 dev tag, because the operator takes two sidecar images from the agent image on the
 `PlatformAgent` (the same registry path and tag): `platform-agent`, `credential-proxy` and
-`hermes-bridge`, the last one built from the new agent image
+`hermes-bridge`, the last one the bridge binary alone under the same tag
 ([where the bridge runs](../../a2a/docs/hermes-bridge.md)). An operator that has
 `A2A_BRIDGE_IMAGE` or `CREDENTIAL_PROXY_IMAGE` set keeps that image for the sidecar. `kube-proxy`,
 the shell sandbox and the `a2a-*` images follow the operator's image, so a rebuild does not move

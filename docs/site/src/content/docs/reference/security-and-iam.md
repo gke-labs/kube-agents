@@ -286,7 +286,7 @@ The _escalation-prevention reads_ are read-only grants the controller holds for 
 
 Four of these the controller also reads itself: a DaemonSet, by name, for its port; the callout's ReplicaSets, listed in its namespace; `PodMetrics` (`metrics.k8s.io`), listed for `sizingProfile: auto`; and the Secrets named above, by name.
 
-The _controller's own reads_ are the few it does by name or in one namespace. They are the agent namespace's LimitRanges for sizing, the `kubernetes` Endpoints for the egress policy, a RuntimeClass to validate the sandbox's, and a StorageClass (`get` only) to learn whether a data claim can expand. It also gets the A2A bus StatefulSet's ControllerRevisions (`get` only) to tell which AgentProfiles every bus server has loaded. The dispatcher Job's admission policy and its binding are read by name (`get`) to confirm they are in place.
+The _controller's own reads_ are the few it does by name or in one namespace. They are the agent namespace's LimitRanges for sizing, the `kubernetes` Endpoints for the egress policy, a RuntimeClass to validate the sandbox's, and a StorageClass (`get` only) to learn whether a data claim can expand. It also gets the A2A bus StatefulSet's ControllerRevisions (`get` only) to tell which AgentProfiles every bus server has loaded. The dispatcher Job's admission policy and its binding are read by name (`get`) to confirm they are in place. So are the AgentSchedule creator policy and its binding (`kube-agents-agentschedule-creator`), and the controller creates a SelfSubjectReview to learn its own username, the one identity that policy may exempt.
 
 **The RBAC rule is bounded by the escalation check, not by names.** The controller holds every verb on ClusterRoles and ClusterRoleBindings, and unscoped `list` and `watch` on Roles and RoleBindings. It writes the per-agent objects named above: `kubeagents:minimal:<namespace>:<name>`, `kubeagents:tokenreview:<namespace>:<name>` and `kubeagents:a2a-callout-tokenreview:<namespace>:<name>` cluster-wide, plus the namespaced local, leader, gateway, callout, dispatcher and scope-publisher roles. Every name carries the agent's namespace and name, so `resourceNames` cannot pin them, and the informers that watch them for drift need unscoped `list` and `watch`. What bounds the grant is the API server's escalation check: no subject may author or bind a role conferring permissions it does not itself hold. The controller holds no `escalate`, the verb that waives the check.
 
@@ -473,9 +473,10 @@ the dial. The broker keeps the last level it was given for as long as its Pod li
 which every operator roll makes, reads Explain until it is given one.
 
 The level is set through the broker's `POST /v1/dial` route, which only the agent Pod's chat role may call, so no command the agent
-runs in the sandbox can move it. Below Auto-merge proven fixes the broker also refuses any write that
-adds the `kube-agents:auto-merge` label, with the code `DIAL_AUTOMERGE_OFF`. Nothing calls the route
-yet, so turning `KUBEAGENTS_DIAL` on today makes the install explain-only.
+runs in the sandbox can move it. Per-kind, per-repository clean-merge track-record summaries are reported to `POST /v1/track-record`
+under the same chat-role-only guard, and the broker deterministically stamps (or strips spoofed) track-record lines directly on fix pull
+request bodies on the forge. Below Auto-merge proven fixes the broker also withholds the `kube-agents/auto-merge` commit status and refuses any write that
+adds the `kube-agents:auto-merge` label, with the code `DIAL_AUTOMERGE_OFF`. `session-kv` reports the stored level (defaulting to Propose fixes) on startup and every minute while `KUBEAGENTS_DIAL` is `on`, and the Slack Home tab raises or lowers it.
 
 ## Change control & safety
 

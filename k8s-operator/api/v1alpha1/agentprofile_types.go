@@ -178,6 +178,15 @@ type AgentProfileSpec struct {
 	// +optional
 	Scripts []AgentProfileScript `json:"scripts,omitempty"`
 
+	// ScriptsOnly, set, makes the profile run script-run tasks alone
+	// (#5622): the gateway refuses any other submission to it, a chat turn,
+	// a delegation or a schedule run with a prompt, and the dispatcher
+	// refuses one that reaches it anyway. It is an opt-in, never inferred
+	// from spec.scripts, so a profile with no scripts listed yet can still
+	// refuse model turns. Absent or false, the profile takes both.
+	// +optional
+	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
+
 	// Resources is the pod resource class.
 	// +required
 	Resources AgentProfileResources `json:"resources"`
@@ -273,7 +282,9 @@ type AgentProfileHarness struct {
 	// +optional
 	Model string `json:"model,omitempty"`
 
-	// MaxTurns is the turn budget.
+	// MaxTurns is the turn budget: how many model calls one task's turn may
+	// make. On core-agent the call past it is refused and the task fails
+	// with error_max_turns. Unset or 0 is the worker's default, 20.
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	MaxTurns int32 `json:"maxTurns,omitempty"`

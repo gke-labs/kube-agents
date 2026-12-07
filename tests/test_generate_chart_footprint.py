@@ -511,18 +511,18 @@ class A2AStackFootprintTest(unittest.TestCase):
         ):
             self.assertIn(key, self.following)
         self.assertEqual(
-            set(self.following["agentPod"]), {"base", "dashboard", "hermesBridge", "hermesBridgeCli"}
+            set(self.following["agentPod"]), {"base", "dashboard", "hermesBridge", "hermesBridgeOverrideFloor"}
         )
 
-    def test_the_cli_bridge_is_the_agent_containers_size(self):
-        """Under A2A_BRIDGE_EXECUTOR=cli the operator copies the agent container's resources."""
+    def test_the_overridden_bridges_floor_is_the_agent_containers_size(self):
+        """The preflight's stand-in for a bridge whose A2A_BRIDGE_RESOURCES it cannot read."""
         (agent,) = [
             c for c in _gateway_pod_spec(self.docs)["containers"] if c["name"] == "platform-agent"
         ]
-        cli = self.following["agentPod"]["hermesBridgeCli"]
-        self.assertEqual(cli["pods"], 0)
-        self.assertEqual(cli["cpuMillisRequest"], gcf.parse_cpu_millis(agent["resources"]["requests"]["cpu"]))
-        self.assertEqual(cli["memoryBytesLimit"], gcf.parse_bytes(agent["resources"]["limits"]["memory"]))
+        floor = self.following["agentPod"]["hermesBridgeOverrideFloor"]
+        self.assertEqual(floor["pods"], 0)
+        self.assertEqual(floor["cpuMillisRequest"], gcf.parse_cpu_millis(agent["resources"]["requests"]["cpu"]))
+        self.assertEqual(floor["memoryBytesLimit"], gcf.parse_bytes(agent["resources"]["limits"]["memory"]))
 
     def test_each_workload_is_its_golden_containers_times_its_replicas(self):
         for key, (kind, name, names) in gcf._A2A_WORKLOADS.items():
@@ -1044,6 +1044,21 @@ class SessionPodFootprintTest(unittest.TestCase):
             (api / "a.go").write_text("package v1alpha1\n")
             with self.assertRaises(ValueError):
                 gcf._session_ephemeral_storage(api)
+
+    def test_the_fleet_memory_limit_is_read_from_its_constant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = pathlib.Path(tmp)
+            (api / "a.go").write_text('package v1alpha1\n\nconst DefaultSessionMemoryLimitFleet = "6Gi"\n')
+            self.assertEqual(gcf._session_fleet_memory_limit(api), "6Gi")
+            (api / "a.go").write_text("package v1alpha1\n")
+            with self.assertRaises(ValueError) as caught:
+                gcf._session_fleet_memory_limit(api)
+            self.assertIn("DefaultSessionMemoryLimitFleet", str(caught.exception))
+
+    def test_the_session_pod_carries_the_fleet_memory_limit(self):
+        entry = gcf.extract_footprint()["operatorRenderedPerReplica"]["sessionPod"]
+        self.assertEqual(entry["memoryBytesLimitFleet"], gcf.parse_bytes(gcf._session_fleet_memory_limit()))
+        self.assertGreater(entry["memoryBytesLimitFleet"], entry["memoryBytesLimit"])
 
     def test_the_ephemeral_constant_matches_the_gateways(self):
         """The gateway still sets the pod's ephemeral storage from its own constant."""

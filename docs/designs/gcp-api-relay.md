@@ -119,8 +119,14 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    `Accept: application/json`. Every header the caller sent is dropped. Four query parameters
    are removed if present because each is a way to substitute a credential or change the
    response class: `key`, `access_token`, `oauth_token` and its deprecated spelling
-   `bearer_token`. Everything else in the query is
-   forwarded byte-for-byte (`strip_credential_query_keys` splits on `&` and rejoins rather
+   `bearer_token`. A key is read decoded once, in any letter case, and after `;` as after `&`,
+   as `profile_api_relay_refusal` reads a key for a profile caller
+   ([the broker surface of a profile](profile-broker-surface.md)); it is not verified that a
+   Google front end takes `;` as a separator or a key in another letter case, and the strip
+   holds in each case. Each piece whose key is one of the four goes, and no other piece. So
+   a value that holds a raw `;` and then one of these keys is cut there, with no message; a
+   read that needs such a value encodes the `;`. Everything else in the query is
+   forwarded byte-for-byte (`strip_credential_query_keys` splits and rejoins rather
    than parsing and re-encoding); the filter grammar is Google's to validate.
 5. Forwards with a connect timeout and a total deadline, reads at most the response cap, and
    returns the upstream status code, `Content-Type` and body unchanged, except on a route
@@ -598,9 +604,12 @@ standing in for `monitoring.googleapis.com` and the real `GoogleApiRelay.fetch` 
   `cloud-platform` scope, refresh happens only when the credentials report invalid,
   construction imports nothing, and the upstream connection is TLS on 443 with the bounded
   connect.
-- `ApiRelayQueryStrippingTest`: the four credential keys are removed wherever they sit and
-  however the key is encoded, every other pair is forwarded byte-for-byte, and a key that
-  merely contains a stripped one stays.
+- `ApiRelayQueryStrippingTest`: the four credential keys are removed wherever they sit,
+  however the key is encoded, in any letter case and after a `;`; every other piece is
+  forwarded byte-for-byte, and a key that merely contains a stripped one stays. The
+  conformance row
+  `test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads`
+  holds each form against the profile check and drives the handler.
 
 `test_credential_proxy_client.py` (`ApiSessionTest`):
 
@@ -655,6 +664,9 @@ and treats a relay 403 — whose body names the `gcp.api.*` rule — as that clu
 prescribes for a usage check that did not run. Nothing in the sandbox can use `google.auth`,
 so inside it the relay is the only path. `fleet_waste.py` falls back to Application Default
 Credentials only when `CREDENTIAL_PROXY_URL` is unset, which is a run outside the sandbox.
+
+[`billing-export-queries.md`](billing-export-queries.md) proposes an opt-in BigQuery read for the
+install's billing export, which would be the first route to read resources an install's setting names.
 
 ## Rejected alternatives
 

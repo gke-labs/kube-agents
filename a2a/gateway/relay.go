@@ -126,6 +126,8 @@ var reasonSentences = map[string]string{
 	"script-timeout": "the scheduled script ran past its time limit and was stopped",
 	// A script-run task naming a script its profile doesn't list (#5622).
 	"script-not-allowed": "this agent isn't set up to run the script this schedule asked for, so it didn't run; whoever manages this agent can allow the script, or change the schedule",
+	// A model turn sent to a profile that runs scripts alone (#5622).
+	"scripts-only": "this agent runs scheduled scripts only, so it didn't take this request; ask another agent",
 	// The agent ran and produced no answer.
 	"hermes-exited-nonzero":         "the agent stopped with an error before it answered",
 	"stream-ended-without-result":   "the agent stopped before it produced an answer",

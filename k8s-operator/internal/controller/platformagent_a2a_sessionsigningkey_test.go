@@ -376,3 +376,23 @@ func secretDataKeys(m map[string][]byte) []string {
 	}
 	return out
 }
+
+// A CR's spec.deployment.env can't choose the bus TLS server name or the bus
+// token file that the broker's revocation process reads.
+func TestTheRevocationProcessBusEnvIsReserved(t *testing.T) {
+	merged := mergeCredentialProxyEnv(nil, []corev1.EnvVar{
+		{Name: a2aNATSTLSServerNameEnv, Value: "theirs.example"},
+		{Name: a2aBusTokenFileEnv, Value: "/tmp/theirs"},
+		{Name: "NATS_URL", Value: "nats://theirs:4222"},
+		{Name: a2aNATSCAFileEnv, Value: "/tmp/theirs-ca"},
+		{Name: "HARMLESS_PLUGIN_SETTING", Value: "kept"},
+	})
+	for _, name := range []string{a2aNATSTLSServerNameEnv, a2aBusTokenFileEnv, "NATS_URL", a2aNATSCAFileEnv} {
+		if _, count := envValueCount(merged, name); count != 0 {
+			t.Errorf("%s survived the merge from spec.deployment.env", name)
+		}
+	}
+	if value, count := envValueCount(merged, "HARMLESS_PLUGIN_SETTING"); count != 1 || value != "kept" {
+		t.Error("the merge dropped an unrelated variable; the reserved list is too wide")
+	}
+}

@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Report the third-party and build-time pins of images.json that are old.
+
+For each `third-party` and `build-time` entry, the report shows:
+
+- the age of the pin: the days since the last commit that changed its line, and
+  whether that is more than the refresh cadence (MAX_AGE_DAYS);
+- a newer patch release on the line of the pin (`v1.108.6` -> `v1.108.18`), and
+  a newer line (`v1.112.1`), each read from the tag list of the registry; a
+  NATS hop (LINE_HELD_OVERRIDES) holds its line, so it gets no newer line;
+- for a pin by digest, whether the tag has another digest now.
+
+It is a report and not a gate. It changes no file of the repository, and an
+old pin does not make it fail. A registry read that fails does not make it fail either: that
+pin shows as "not checked" with the reason. The exit code is 0 unless the
+script cannot read the inventory itself. The `first-party` entries are not in
+the report: each release builds those images again.
+
+The registry reads go through `crane`: `crane ls` for the tag list and
+`crane digest` for the digest of a tag. The workflow has no login step, so the
+reads are anonymous there. They go to the registry itself and not to
+mirror.gcr.io: the mirror can trail the registry by days, so it cannot say what
+is new.
+
+`--tracking-output FILE` appends the pins that are due to FILE as one line of
+JSON, the step output `tracking`. `scripts/image_pin_tracking.py` keeps one
+tracking issue current from that line; this script sends nothing to GitHub.
+
+Run: python3 scripts/image_pin_report.py [--root DIR] [--max-age-days N] [--tracking-output FILE]
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+INVENTORY = "images.json"
+# The refresh cadence in days: a first value, which the owners of the image
+# inventory set. docs/pull-request-workflow.md states the same number ("Refresh
+# cadence"); scripts/test_image_pin_report.py holds the two in step.
+MAX_AGE_DAYS = 30
+REPORTED_ORIGINS = ("third-party", "build-time")
+# Entries whose line is held on purpose: a NATS hop pins the version a bus
+# upgrade steps through, so a refresh may take a newer patch or digest but
+# never a newer line. Their newer line is not read, so it never makes them due.
+LINE_HELD_OVERRIDES = ("A2A_NATS_HOP_IMAGES",)
+SUMMARY_ENV = "GITHUB_STEP_SUMMARY"
+# The name of the step output that holds the data for the tracking issue;
+# image-pin-report.yml gives it to scripts/image_pin_tracking.py.
+TRACKING_OUTPUT = "tracking"
+# The form of the time of the report in that data (UTC).
+TRACKING_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+SECONDS_PER_DAY = 86400
+# A version tag names a patch release when it has this many numbers or more.
+PATCH_NUMBER_COUNT = 3
+# The command that reads the registries; image-pin-report.yml installs it.
+CRANE = "crane"
+# The time limit of one `crane` call. Most reads take seconds; the tag list of
+# a repository with very many tags takes some minutes.
+CRANE_TIMEOUT_SECONDS = 300
+# What `crane digest` prints for a tag.
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+# How much of the error text of a failed `crane` command goes into the report.
+CRANE_ERROR_CHARS = 300
+# A version tag: an optional `v`, numbers with dots, and suffixes that start
+# with a letter (`-alpine`, `-pg15`). A tag of another form (`nonroot`, `musl`,
+# `1.2.3-rc1` beside a pin with no suffix) is not compared.
+VERSION_RE = re.compile(r"^(?P<prefix>v?)(?P<numbers>\d+(?:\.\d+)*)(?P<suffix>(?:-[A-Za-z][A-Za-z0-9.]*)*)$")
+# The line of `git blame --porcelain` that holds the time of the commit.
+BLAME_TIME_PREFIX = "committer-time "
+NO_VALUE = "—"
+
+
+class Crane:
+    """Registry reads through the `crane` command. `run` is the test seam."""
+
+    def __init__(self, run=subprocess.run):
+        self._run = run
+
+    def _read(self, *args):
+        # An argument list and no shell. A missing `crane` and a time limit raise
+        # by themselves; a command that fails raises here with its error text.
+        result = self._run(
+            [CRANE, *args], capture_output=True, text=True, check=False, timeout=CRANE_TIMEOUT_SECONDS
+        )
+        if result.returncode != 0:
+            error = " ".join(result.stderr.split())[-CRANE_ERROR_CHARS:]
+            raise RuntimeError(f"`{CRANE} {' '.join(args)}` failed with exit code {result.returncode}: {error}")
+        return result.stdout
+
+    # `--` ends the options of `crane`, so a name is never read as an option.
+    def tags(self, repository):
+        return self._read("ls", "--", repository).split()
+
+    def digest(self, repository, tag):
+        digest = self._read("digest", "--", f"{repository}:{tag}").strip()
+        if not DIGEST_RE.match(digest):
+            raise ValueError(f"`{CRANE} digest` gave no digest")
+        return digest
+
+
+def _line_number(lines, wanted, start=0):
+    """The 1-based number of the first line from `start` that holds `wanted`; None if there is none."""
+    return next((n + 1 for n in range(start, len(lines)) if wanted in lines[n]), None)
+
+
+def load_pins(root):
+    """The reported entries, each with its pin and the file and line that hold it."""
+    inventory_text = (root / INVENTORY).read_text(encoding="utf-8")
+    inventory_lines = inventory_text.splitlines()
+    pins = []
+    for image in json.loads(inventory_text)["images"]:
+        if image["origin"] not in REPORTED_ORIGINS:
+            continue
+        if "tagFrom" in image:
+            source, key = image["tagFrom"]["file"], image["tagFrom"]["key"]
+            lines = (root / source).read_text(encoding="utf-8").splitlines()
+            line = next((n + 1 for n, text in enumerate(lines) if text.startswith(f"{key}=")), None)
+            pin = lines[line - 1].split("=", 1)[1] if line else ""
+        else:
+            source, pin = INVENTORY, image["tag"]
+            # The pin line of this entry: the first one after its name line. Two
+            # entries can hold the same pin, so the text alone does not find it.
+            name_line = _line_number(inventory_lines, json.dumps(image["name"]))
+            line = _line_number(inventory_lines, f'"tag": {json.dumps(pin)}', name_line or 0) if name_line else None
+        tag, _, digest = pin.partition("@")
+        pins.append(
+            {
+                "name": image["name"],
+                "repository": image["repository"],
+                "tag": tag,
+                "digest": digest,
+                "source": source,
+                "line": line,
+                "line_held": image.get("override") in LINE_HELD_OVERRIDES,
+            }
+        )
+    return pins
+
+
+def pin_age_days(root, pin, now, run=subprocess.run):
+    """Days since the last commit that changed the line of the pin; None if git cannot say."""
+    if not pin["line"]:
+        return None
+    result = run(
+        ["git", "-C", str(root), "blame", "--porcelain", "-L", f"{pin['line']},{pin['line']}", "--", pin["source"]],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    stamp = next((ln[len(BLAME_TIME_PREFIX) :] for ln in result.stdout.splitlines() if ln.startswith(BLAME_TIME_PREFIX)), "")
+    if result.returncode != 0 or not stamp.isdigit():
+        return None
+    return max(0, int((now.timestamp() - int(stamp)) // SECONDS_PER_DAY))
+
+
+def newer_tags(pin_tag, tags):
+    """(newer patch on the line of the pin, newest tag on a newer line); None where there is none."""
+    pin = VERSION_RE.match(pin_tag)
+    if not pin:
+        return None, None
+    pin_key = tuple(int(n) for n in pin["numbers"].split("."))
+    patch = line = None
+    for tag in tags:
+        match = VERSION_RE.match(tag)
+        if not match or (match["prefix"], match["suffix"]) != (pin["prefix"], pin["suffix"]):
+            continue
+        key = tuple(int(n) for n in match["numbers"].split("."))
+        if len(key) != len(pin_key) or key <= pin_key:
+            continue
+        # The line of a pin is each number but the last: `1.108` for `v1.108.6`.
+        # A tag with fewer numbers (`3.14-slim`, `24-slim`) names a line itself.
+        if len(pin_key) >= PATCH_NUMBER_COUNT and key[:-1] == pin_key[:-1]:
+            if patch is None or key > patch[0]:
+                patch = (key, tag)
+        elif line is None or key > line[0]:
+            line = (key, tag)
+    return (patch[1] if patch else None), (line[1] if line else None)
+
+
+def assess(pin, age_days, registry, max_age_days):
+    """One row of the report. A registry fault goes into the row and never out of this function."""
+    row = {
+        "name": pin["name"],
+        "pin": pin["tag"],
+        "digest_pinned": bool(pin["digest"]),
+        "age_days": age_days,
+        "over_cadence": age_days is not None and age_days > max_age_days,
+        "newer_patch": None,
+        "newer_line": None,
+        # True or False after a read of the digest; None with no digest pin or no read.
+        "digest_moved": None,
+        "not_checked": [],
+    }
+    # Each read has its own guard, and it is wide on purpose: a read that fails
+    # (a registry that does not answer, a time limit, a missing `crane`) must not
+    # end the run or hide the other read of this pin.
+    if VERSION_RE.match(pin["tag"]):
+        try:
+            row["newer_patch"], row["newer_line"] = newer_tags(pin["tag"], registry.tags(pin["repository"]))
+            if pin.get("line_held"):
+                row["newer_line"] = None
+        except Exception as err:
+            row["not_checked"].append(f"tags: {type(err).__name__}: {err}")
+    if pin["digest"]:
+        try:
+            row["digest_moved"] = registry.digest(pin["repository"], pin["tag"]) != pin["digest"]
+        except Exception as err:
+            row["not_checked"].append(f"digest: {type(err).__name__}: {err}")
+    return row
+
+
+def is_due(row):
+    """Due for a refresh: older than the cadence, with a newer version or digest upstream.
+    Age alone asks for no work: a pin with nothing newer upstream is current."""
+    return bool(row["over_cadence"] and (row["newer_patch"] or row["newer_line"] or row["digest_moved"]))
+
+
+def cannot_say(row):
+    """The report cannot say whether the pin is due: git gave no age and something is newer
+    upstream or a read failed, or the pin is older than the cadence and a read failed."""
+    if is_due(row):
+        return False
+    if row["age_days"] is None:
+        return bool(row["newer_patch"] or row["newer_line"] or row["digest_moved"] or row["not_checked"])
+    return bool(row["over_cadence"] and row["not_checked"])
+
+
+def pins_sha256(pins):
+    """One sum over the name, the repository and the pin of each reported entry, in the
+    order of the inventory. The tracking script compares it with the pins of its own
+    checkout before it writes, so data of a tree with other pins is refused."""
+    text = json.dumps([[pin["name"], pin["repository"], pin["tag"], pin["digest"]] for pin in pins])
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def tracking_data(pins, rows, max_age_days, now):
+    """What the tracking issue needs: each pin that is due, each pin of which the report
+    cannot say whether it is due (`not_checked`), and the time of the report, so that the
+    tracking script refuses old data. The error text of a failed read stays out: only the
+    fact goes to the job that writes."""
+    listed = [
+        {
+            "name": r["name"],
+            "pin": r["pin"],
+            "age_days": r["age_days"],
+            "newer_patch": r["newer_patch"],
+            "newer_line": r["newer_line"],
+            "digest_moved": r["digest_moved"],
+            "not_checked": cannot_say(r),
+        }
+        for r in rows
+        if is_due(r) or cannot_say(r)
+    ]
+    return {
+        "made_at": now.astimezone(datetime.timezone.utc).strftime(TRACKING_TIME_FORMAT),
+        "max_age_days": max_age_days,
+        "pins_sha256": pins_sha256(pins),
+        "pins": listed,
+    }
+
+
+def _cell_text(text):
+    """A fault text as a table cell: no markup, no cell end, one line."""
+    return html.escape(" ".join(text.split()), quote=False).replace("|", "\\|")
+
+
+def render(rows, max_age_days):
+    """The report as Markdown: the counts, the pins that are due, and one table row for each pin."""
+    counts = (
+        f"{sum(r['over_cadence'] for r in rows)} older than {max_age_days} days, "
+        f"{sum(bool(r['newer_patch'] or r['newer_line']) for r in rows)} with a newer version upstream, "
+        f"{sum(bool(r['digest_moved']) for r in rows)} with a tag that has a new digest, "
+        f"{sum(bool(r['not_checked']) for r in rows)} not checked"
+    )
+    due = [f"`{r['name']}`" for r in rows if is_due(r)]
+    lines = [
+        "## Image pin report",
+        "",
+        f"{len(rows)} third-party and build-time pins of `{INVENTORY}`: {counts}.",
+        "",
+        f"Due for a refresh (older than {max_age_days} days, with a newer version or digest upstream): "
+        f"{', '.join(due) or 'none'}.",
+        "",
+        "This report changes no pin. It does not read the release date of a tag, so it also shows a "
+        "release that is only some days old. The refresh cadence and the steps of a refresh are in "
+        "`docs/pull-request-workflow.md` (Image pins).",
+        "",
+        "| Image | Pin | Age in days | Newer patch | Newer line | Digest of the tag | Not checked |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for r in rows:
+        age = "not known" if r["age_days"] is None else str(r["age_days"])
+        if r["over_cadence"]:
+            age = f"**{age}** (more than {max_age_days})"
+        if not r["digest_pinned"]:
+            digest = "no digest pin"
+        elif r["digest_moved"] is None:
+            digest = NO_VALUE
+        else:
+            digest = "**new digest**" if r["digest_moved"] else "same"
+        cells = [
+            f"`{r['name']}`",
+            f"`{r['pin']}`",
+            age,
+            f"`{r['newer_patch']}`" if r["newer_patch"] else NO_VALUE,
+            f"`{r['newer_line']}`" if r["newer_line"] else NO_VALUE,
+            digest,
+            _cell_text("; ".join(r["not_checked"])) if r["not_checked"] else NO_VALUE,
+        ]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv=None, registry=None, now=None, run=subprocess.run):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument("--max-age-days", type=int, default=MAX_AGE_DAYS)
+    parser.add_argument(
+        "--tracking-output",
+        type=Path,
+        help=f"append the data for the tracking issue to this file, as the step output `{TRACKING_OUTPUT}`",
+    )
+    args = parser.parse_args(argv)
+    registry = registry or Crane()
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+
+    pins = load_pins(args.root)
+    rows = [assess(pin, pin_age_days(args.root, pin, now, run), registry, args.max_age_days) for pin in pins]
+    report = render(rows, args.max_age_days)
+    sys.stdout.write(report)
+    summary = os.environ.get(SUMMARY_ENV)
+    if summary:
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write(report)
+    if args.tracking_output:
+        # One line `name=value`: JSON with ASCII only has no line end in it.
+        with open(args.tracking_output, "a", encoding="utf-8") as handle:
+            handle.write(f"{TRACKING_OUTPUT}={json.dumps(tracking_data(pins, rows, args.max_age_days, now))}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

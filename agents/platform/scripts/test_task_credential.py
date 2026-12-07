@@ -60,8 +60,11 @@ class GoldenFixtureTest(unittest.TestCase):
                     )
                     self.assertEqual(bool(want.get("report_only")), claims.report_only)
                     self.assertEqual(bool(want.get("claims_only")), claims.claims_only)
-                    # A credential with no target is exactly one of the two.
-                    self.assertEqual(want["target"] is None, claims.report_only or claims.claims_only)
+                    self.assertEqual(bool(want.get("repo_read_only")), claims.repo_read_only)
+                    self.assertEqual(bool(want.get("repo_read")), claims.repo_read)
+                    # A credential with no target is exactly one of the three.
+                    shapes = [claims.report_only, claims.claims_only, claims.repo_read_only]
+                    self.assertEqual(1 if want["target"] is None else 0, sum(shapes))
                     want_trigger = want.get("trigger")
                     self.assertEqual(
                         task_credential.TaskTrigger(**want_trigger) if want_trigger else None,
@@ -78,6 +81,11 @@ class GoldenFixtureTest(unittest.TestCase):
                     self.assertEqual(
                         task_credential.TaskScheduledRun(**want_run) if want_run else None,
                         claims.scheduled_run,
+                    )
+                    want_report_run = want.get("report_run")
+                    self.assertEqual(
+                        task_credential.TaskReportRun(**want_report_run) if want_report_run else None,
+                        claims.report_run,
                     )
                     self.assertTrue(claims.jti)
                 else:
@@ -162,6 +170,8 @@ class GoldenFixtureTest(unittest.TestCase):
             *(name for name, _ in RUN_CLAIM_REFUSED),
             *CLAIMS_ONLY_ACCEPTED,
             *(name for name, _ in CLAIMS_ONLY_REFUSED),
+            *REPO_READ_ACCEPTED,
+            *(name for name, _ in REPO_READ_REFUSED),
             "a null requester",
             "a null scheduled run",
         ):
@@ -329,6 +339,32 @@ RUN_CLAIM_REFUSED = (
     ("a scheduled run on the nats audience", "may appear only on"),
 )
 
+# The report run (#7950): each malformed shape and combination, by the
+# fixture's name, with what the refusal names.
+REPORT_RUN_REFUSED = (
+    ("a report run with a trigger", "both a report run and a trigger"),
+    ("a report run with a requester", "beside another run claim"),
+    ("a report run with interactive", "beside another run claim"),
+    ("a report run with a scheduled run", "beside another run claim"),
+    ("a report run with a dotted task", "report run task"),
+    ("a report run with no task", "has no 'task'"),
+    ("a report run with an uppercase stream", "report run stream"),
+    ("a report run with no stream", "has no 'stream'"),
+    ("a report run with a slashed stream", "report run stream"),
+    ("a report run task as a number", "task is not a string"),
+    ("a report run with an unknown key", "unknown key 'key'"),
+    ("a report run with a case-variant key", "unknown key 'Task'"),
+    ("a case-variant report_run claim", "unknown key 'Report_Run'"),
+    ("a camelCase reportRun claim", "unknown key 'reportRun'"),
+    ("a report run that is a string", "report_run is not an object"),
+    ("a duplicate report run", "appears twice"),
+    ("a report run with a duplicate task", "appears twice"),
+    ("a report run at the unattended tier", "at tier 'unattended'"),
+    ("a report run on the nats audience", "may appear only on"),
+    ("no target and a report run", "names no target"),
+    ("a claims-only credential with a report run", "beside another run claim"),
+)
+
 
 class RunClaimsTest(unittest.TestCase):
     """The run claims (#4685, Track 7): read when well formed, refused by name when not."""
@@ -411,6 +447,40 @@ class RunClaimsTest(unittest.TestCase):
             (task_credential.TaskRequester(**requester), False, None),
             task_credential._run_claims({"tier": "unattended", "requester": requester}, trigger),
         )
+
+    def test_a_report_run_is_read_out(self):
+        want = task_credential.TaskReportRun("task-0123456789abcdef0123456789abcdef", "compliance-audit")
+        for name in ("a report run alone", "a report run minted by taskcred.Mint", "a report run with a permit"):
+            with self.subTest(case=name):
+                claims = self.verify(name)
+                self.assertEqual(want, claims.report_run)
+                self.assertFalse(claims.claims_only)
+                self.assertFalse(claims.report_only)
+        self.assertIsNone(self.verify("valid").report_run)
+
+    def test_each_malformed_report_run_is_refused_by_name(self):
+        for name, pattern in REPORT_RUN_REFUSED:
+            with self.subTest(case=name), self.assertRaisesRegex(TaskCredentialError, pattern):
+                self.verify(name)
+
+    def test_a_null_report_run_is_go_ok_and_proxy_refused(self):
+        name = "a null report run"
+        self.assertTrue(self.cases[name]["go_ok"])
+        self.assertFalse(self.cases[name]["proxy_ok"])
+        with self.assertRaisesRegex(TaskCredentialError, "report_run is not an object"):
+            self.verify(name)
+
+    def test_a_verifier_without_the_report_run_refuses_it(self):
+        # Why report_run's readers ship a release before anything mints it
+        # (#7950): a broker older than the claim refuses the whole credential
+        # carrying it, rather than ignoring the claim.
+        original = task_credential.NATS_CLAIMS
+        task_credential.NATS_CLAIMS = original - {"report_run"}
+        try:
+            with self.assertRaisesRegex(TaskCredentialError, "unknown key 'report_run'"):
+                self.verify("a report run alone")
+        finally:
+            task_credential.NATS_CLAIMS = original
 
     def test_a_verifier_without_the_run_claims_refuses_them(self):
         # The rollout this change exists for: a broker older than the claims
@@ -640,6 +710,97 @@ CLAIMS_ONLY_REFUSED = (
     ("a claims-only credential at the report tier with a trigger", "interactive and names a trigger"),
     ("a claims-only credential on the nats audience", "may appear only on"),
 )
+
+
+REPO_READ_ACCEPTED = (
+    "a repository-read credential: repo_read, no target",
+    "a repository-read credential at a custom tier",
+    "a repository-read credential with a requester",
+    "a repository-read credential minted by taskcred.Mint",
+)
+REPO_READ_REFUSED = (
+    ("a repository-read credential with a write permit", "carries a permit"),
+    ("a repository-read credential with the unattended write permit", "needs a builtin schedule trigger"),
+    ("a repository-read credential with a trigger", "names a trigger"),
+    ("a repository-read credential with interactive", "is interactive"),
+    ("a repository-read credential with a scheduled run", "names a scheduled run"),
+    ("a repository-read credential with a report run", "or a report run"),
+    ("a repository-read credential at the report tier", "at tier 'unattended'"),
+    ("a repository-read credential at the report tier with a trigger", "names a trigger"),
+    ("a repository-read credential with a target", "names a target"),
+    ("repo_read false", "present and not true"),
+    ("repo_read null", "present and not true"),
+    ("repo_read as a string", "present and not true"),
+    ("repo_read as a number", "present and not true"),
+    ("a case-variant repo_read claim", ""),
+    ("a camelCase repoRead claim", ""),
+    ("a duplicate repo_read", ""),
+    ("a repository-read credential on the nats audience", "may appear only on"),
+    ("a claims-only credential claiming repo_read", "is interactive"),
+)
+
+
+class RepoReadTest(unittest.TestCase):
+    """The repository-read credential (#8290): accepted in its one shape, never with a permit."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = load_fixtures()
+        cls.cases = {case["name"]: case for case in cls.doc["cases"]}
+
+    def verify(self, name):
+        case = self.cases[name]
+        return task_credential.verify(
+            case["token"], tuple(self.doc["trusted"]), case["now"], self.doc["max_lifetime_seconds"], self.doc["skew_seconds"]
+        )
+
+    def test_a_repo_read_credential_is_accepted_and_is_no_other_shape(self):
+        for name in REPO_READ_ACCEPTED:
+            with self.subTest(case=name):
+                self.assertTrue(self.cases[name]["go_ok"] and self.cases[name]["proxy_ok"])
+                claims = self.verify(name)
+                self.assertIsNone(claims.target)
+                self.assertTrue(claims.repo_read and claims.repo_read_only)
+                self.assertFalse(claims.permits)
+                self.assertFalse(claims.claims_only or claims.report_only)
+
+    def test_each_other_repo_read_shape_is_refused_by_name(self):
+        for name, pattern in REPO_READ_REFUSED:
+            with self.subTest(case=name):
+                self.assertFalse(self.cases[name]["go_ok"])
+                with self.assertRaisesRegex(TaskCredentialError, pattern):
+                    self.verify(name)
+
+    def test_the_property_states_the_whole_shape(self):
+        # On TaskClaims directly, so each condition of repo_read_only is seen
+        # on its own, without the verifier refusing first.
+        requester = task_credential.TaskRequester("slack", "hmac:0123456789abcdef0123456789abcdef")
+        trigger = task_credential.TaskTrigger("schedule/a", "builtin", "a")
+        run = task_credential.TaskScheduledRun("user", "ns/daily")
+        report_run = task_credential.TaskReportRun("task-1", "a")
+        target = task_credential.TaskTarget("proj-a", "us-central1", "cluster-a")
+        base = task_credential.TaskClaims(
+            task="task-1", profile="auditor", tier="read", pod="auditor-read-x7k2p",
+            pod_uid="0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", expires=2, issued_at=1, jti="j", issuer="i",
+            target=None, repo_read=True,
+        )
+        self.assertTrue(base.repo_read_only)
+        self.assertTrue(replace(base, requester=requester).repo_read_only)
+        for name, edit in (
+            ("no repo_read", {"repo_read": False}),
+            ("a target", {"target": target}),
+            ("a permit", {"permits": frozenset({task_credential.PERMIT_VCS_PROPOSAL_CREATE})}),
+            ("a trigger", {"trigger": trigger}),
+            ("interactive", {"requester": requester, "interactive": True}),
+            ("a scheduled run", {"scheduled_run": run}),
+            ("a report run", {"report_run": report_run}),
+            ("the report tier", {"tier": task_credential.REPORT_TIER}),
+        ):
+            with self.subTest(edit=name):
+                self.assertFalse(replace(base, **edit).repo_read_only)
+        # A report-tier credential with a trigger and repo_read is not a
+        # report credential either.
+        self.assertFalse(replace(base, tier=task_credential.REPORT_TIER, trigger=trigger).report_only)
 
 
 class ClaimsOnlyTest(unittest.TestCase):

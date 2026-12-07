@@ -166,7 +166,10 @@ spec:
                       minLength: 1
                       type: string
                     maxTurns:
-                      description: MaxTurns is the turn budget.
+                      description: |-
+                        MaxTurns is the turn budget: how many model calls one task's turn may
+                        make. On core-agent the call past it is refused and the task fails
+                        with error_max_turns. Unset or 0 is the worker's default, 20.
                       format: int32
                       minimum: 0
                       type: integer
@@ -378,6 +381,15 @@ spec:
                   x-kubernetes-list-map-keys:
                     - name
                   x-kubernetes-list-type: map
+                scriptsOnly:
+                  description: |-
+                    ScriptsOnly, set, makes the profile run script-run tasks alone
+                    (#5622): the gateway refuses any other submission to it, a chat turn,
+                    a delegation or a schedule run with a prompt, and the dispatcher
+                    refuses one that reaches it anyway. It is an opt-in, never inferred
+                    from spec.scripts, so a profile with no scripts listed yet can still
+                    refuse model turns. Absent or false, the profile takes both.
+                  type: boolean
                 tools:
                   description: |-
                     Tools are OCI images of command-line tools for the profile's pods. Each

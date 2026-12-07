@@ -1,4 +1,4 @@
-"""`make docker-build` also builds the Hermes bridge image, from the agent image of the same run.
+"""`make docker-build` also builds the Hermes bridge image, under the agent image's tag.
 
 The operator takes the bridge sidecar's image from the agent image on the
 `PlatformAgent` when that image has the name `platform-agent` and a tag: the
@@ -6,6 +6,10 @@ same registry path and tag, with the name `hermes-bridge` (`a2aBridgeImage` in
 k8s-operator/internal/controller/platformagent_a2a_bridge.go). So a path that
 builds a `platform-agent` image must also give that tag a `hermes-bridge`
 image. `make docker-build` built the agent image and no bridge image (#6180).
+
+The bridge image is the bridge binary on a distroless base. It was built FROM
+the agent image, so its build took that image as an argument and ran after the
+agent's; it takes neither now, and the bridge target builds the bridge alone.
 
 These are dry runs: what is asserted is the command that make would issue.
 """
@@ -28,6 +32,9 @@ BRIDGE_IMAGE = f"{REGISTRY}/hermes-bridge:latest"
 BRIDGE_DOCKERFILE = "a2a/Dockerfile.hermes-bridge"
 BRIDGE_TARGET = "docker-build-hermes-bridge"
 GOLANG_MIRROR = "registry.example/mirror/golang"
+DISTROLESS_MIRROR = "registry.example/mirror/distroless/static"
+# The build argument the bridge build took while it was built FROM the agent image.
+RETIRED_AGENT_IMAGE_ARG = "PLATFORM_AGENT_IMAGE"
 
 
 def docker_builds(*args):
@@ -44,28 +51,39 @@ def tagged(builds, image):
 
 
 class DockerBuildHermesBridgeTest(unittest.TestCase):
-    def assert_bridge_follows_agent(self, builds):
-        [agent] = tagged(builds, AGENT_IMAGE)
+    def assert_bridge_build(self, builds):
         [bridge] = tagged(builds, BRIDGE_IMAGE)
-        self.assertLess(agent, bridge, "the bridge image is built FROM the agent image, so the agent build comes first")
         words = builds[bridge]
-        self.assertIn(f"PLATFORM_AGENT_IMAGE={AGENT_IMAGE}", words)
+        self.assertFalse(
+            [w for w in words if RETIRED_AGENT_IMAGE_ARG in w],
+            "the bridge image is not built from the agent image; its Dockerfile declares no such argument",
+        )
         self.assertEqual(words[words.index("-f") + 1], BRIDGE_DOCKERFILE)
         # The deployment nodes are amd64; an arm64 host must not compile its own architecture in.
         self.assertEqual(words[words.index("--platform") + 1], "linux/amd64")
         # The Dockerfile copies go.mod from the a2a module root.
         self.assertEqual(words[-1], "a2a")
 
-    def test_docker_build_builds_the_bridge_from_the_agent_image_of_the_same_run(self):
-        self.assert_bridge_follows_agent(docker_builds("docker-build"))
+    def test_docker_build_builds_the_bridge_beside_the_agent_image(self):
+        builds = docker_builds("docker-build")
+        self.assertEqual(len(tagged(builds, AGENT_IMAGE)), 1, "docker-build builds the agent image the bridge's tag follows")
+        self.assert_bridge_build(builds)
 
-    def test_the_bridge_target_alone_builds_the_agent_image_first(self):
-        self.assert_bridge_follows_agent(docker_builds(BRIDGE_TARGET))
+    def test_the_bridge_target_alone_builds_only_the_bridge(self):
+        builds = docker_builds(BRIDGE_TARGET)
+        self.assert_bridge_build(builds)
+        self.assertEqual(tagged(builds, AGENT_IMAGE), [], "the bridge build no longer needs the agent image")
+        self.assertEqual(len(builds), 1)
 
     def test_a_mirrored_golang_base_reaches_the_bridge_build(self):
         builds = docker_builds(BRIDGE_TARGET, f"GOLANG_IMAGE={GOLANG_MIRROR}")
         [bridge] = tagged(builds, BRIDGE_IMAGE)
         self.assertIn(f"GOLANG_IMAGE={GOLANG_MIRROR}", builds[bridge])
+
+    def test_a_mirrored_distroless_base_reaches_the_bridge_build(self):
+        builds = docker_builds(BRIDGE_TARGET, f"DISTROLESS_IMAGE={DISTROLESS_MIRROR}")
+        [bridge] = tagged(builds, BRIDGE_IMAGE)
+        self.assertIn(f"DISTROLESS_IMAGE={DISTROLESS_MIRROR}", builds[bridge])
 
 
 if __name__ == "__main__":

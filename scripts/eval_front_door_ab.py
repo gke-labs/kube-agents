@@ -31,12 +31,27 @@ This reads both and puts every case in one class:
   lane set every repetition aside), so the case can't be compared.
 - ``a-only`` / ``b-only``: the case ran on one side.
 
+A class is only as good as the checks behind it on each door. The platform door
+files work as Kanban cards and the session door as gateway child tasks, so a
+check about card filing can't measure B. A case that grades filing a card
+declares ``requires_route: platform`` and is set aside on B until its
+session-door twin exists. A check that no card was filed passes on B whatever
+the turn did, unless it also bounds the child tasks (``delegated_to``
+``max_children: 0``). So a B pass on a "no card" safeguard is not parity
+evidence: read those rows by hand (gke-labs/kube-agents#8138).
+
 It prints a Markdown table and exits 1 when any case regressed, 0 otherwise.
 When both runs carry their grading log (``eval-grading.log``), it also compares
 each case's median answer words, infrastructure repetitions left out, and
 flags a case whose answer runs over A's by more than ``LENGTH_MARGIN``; ``--length-gate`` makes such a case exit 1 too, since
 answer length is part of front-door parity, and exits 2 when a run has no
-shapes to compare.
+shapes to compare. It also prints each case's median opening-turn seconds on
+each side (`turn1_s`, from the door accepting the task to its answer, so a
+cold session pod's start is in it), the same repetitions left out, with how
+many cases B ran slower. Only an opening that completed inside the deadline
+is timed, so each cell also says how many graded repetitions carried a time,
+and the summary counts the untimed ones per side. That is recorded only: it never changes the exit
+code (#6538).
 It exits 2 when the two runs can't be compared: a directory it can't read, a
 run with no case hand-offs (often a path one level too high), every case of B
 unscored or missing (the session route broke before any case could be graded,
@@ -56,7 +71,7 @@ two sides can be in one run or in several, so it takes one or more artifact
 directories, and prints each one's front door (``front_door``, with its
 refusals) and commit. A side A must come from a run on the platform front
 door; a pair's case with a hand-off in two directories, and no pair graded on
-both sides, are refused too (exit 2). Answer length is not compared.
+both sides, are refused too (exit 2). Answer length and time are not compared.
 
 Usage: scripts/eval_front_door_ab.py <run A artifacts> <run B artifacts>
        scripts/eval_front_door_ab.py --pairs hack/eval/permit-pairs.txt <artifacts> [<artifacts> ...]
@@ -84,6 +99,15 @@ GRADING_LOG = "eval-grading.log"
 TASK_LINE = re.compile(r"^Task (\S+) Result:")
 REP_LINE = re.compile(r"^\s+rep (\d+): (\S+) --")
 ANSWER_WORDS = re.compile(r"^\s+rep (\d+) shape: .*\banswer_words=(\d+)")
+# Each graded repetition's opening turn in seconds, `rep N timing: ...
+# turn1_s=S` (bench-gate case): from the door accepting the task to its
+# terminal, so a cold session pod's start is in it. The harness times only an
+# opening that completed inside the deadline; a failed or timed-out opening,
+# and a value that rounds to zero, leave no `turn1_s`, so that repetition is
+# graded but untimed here (TurnSeconds).
+# Any timing line matches, so a run whose openings all failed is told from one
+# with no timing lines; group 2 is None on a line without `turn1_s`.
+TURN_SECONDS = re.compile(r"^\s+rep (\d+) timing:(?:.*\bturn1_s=(\d+(?:\.\d+)?))?")
 INFRA_OUTCOME = "infra"
 # A case is wordier on B when its median answer runs longer than A's by more
 # than this share: 3 repetitions carry noise, so small differences aren't
@@ -306,24 +330,78 @@ def read_answer_words(directory: Path) -> dict[str, float]:
     nearest-rank median over its repetitions that weren't infrastructure, as
     the dashboard's shape rollup takes it. Empty when the run has no log (an
     older run, or one that delivered nothing)."""
+    values, _ = _rep_values(directory, ANSWER_WORDS)
+    return {c: _median(v) for c, v in values.items() if v}
+
+
+@dataclass(frozen=True)
+class TurnSeconds:
+    """One case's opening-turn seconds in a run: the median over the
+    repetitions that carry a time (``None`` when none does), how many did,
+    and how many were graded. The harness times only an opening that
+    completed inside the deadline, so a failed or timed-out opening is graded
+    but untimed, and the median says nothing about it: ``timed`` against
+    ``graded`` is how a reader sees that."""
+
+    median: float | None
+    timed: int
+    graded: int
+
+    def cell(self) -> str:
+        median = "-" if self.median is None else f"{self.median:.1f}"
+        return f"{median} ({self.timed}/{self.graded})"
+
+
+def read_turn_seconds(directory: Path) -> dict[str, TurnSeconds]:
+    """Each graded case's opening-turn seconds in a run, from its grading log,
+    infrastructure repetitions left out as for :func:`read_answer_words`.
+    Empty when the run has no log or its log has no timing lines."""
+    values, graded = _rep_values(directory, TURN_SECONDS)
+    if not values:
+        # No timing line at all: an older run, or one without the timing
+        # file. A run whose lines carry no `turn1_s` holds empty lists here
+        # and goes on, so its cases read `- (0/n)` rather than vanish.
+        return {}
+    return {
+        c: TurnSeconds(_median(values[c]) if values.get(c) else None, len(values.get(c, [])), n)
+        for c, n in graded.items()
+        if n
+    }
+
+
+def _rep_values(
+    directory: Path, pattern: re.Pattern[str]
+) -> tuple[dict[str, list[float]], dict[str, int]]:
+    """Per case, the values ``pattern`` reads off its repetitions' lines in the
+    run's grading log (group 1 the repetition, group 2 the value), and how
+    many repetitions were graded; infrastructure repetitions are left out of
+    both."""
     path = directory / GRADING_LOG
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except FileNotFoundError:
-        return {}
+        return {}, {}
     except OSError as err:
         raise UnreadableRun(f"{path}: {err}") from err
-    words: dict[str, list[int]] = {}
+    values: dict[str, list[float]] = {}
+    graded: dict[str, int] = {}
     case, infra = None, set()
     for line in lines:
         if m := TASK_LINE.match(line):
             case, infra = m.group(1), set()
+            graded.setdefault(case, 0)
         elif case and (m := REP_LINE.match(line)):
             if m.group(2) == INFRA_OUTCOME:
                 infra.add(m.group(1))
-        elif case and (m := ANSWER_WORDS.match(line)) and m.group(1) not in infra:
-            words.setdefault(case, []).append(int(m.group(2)))
-    return {c: sorted(w)[(len(w) - 1) // 2] for c, w in words.items() if w}
+            else:
+                graded[case] += 1
+        elif case and (m := pattern.match(line)) and m.group(1) not in infra:
+            # A line that matched without a value still marks the case as
+            # having lines of this kind (an untimed repetition).
+            values.setdefault(case, [])
+            if m.group(2) is not None:
+                values[case].append(float(m.group(2)))
+    return values, graded
 
 
 def wordier(a_words: float | None, b_words: float | None) -> bool:
@@ -373,10 +451,13 @@ def markdown(
     a_words: dict[str, float] | None = None,
     b_words: dict[str, float] | None = None,
     title: str = FRONT_DOOR_TITLE,
+    a_seconds: dict[str, TurnSeconds] | None = None,
+    b_seconds: dict[str, TurnSeconds] | None = None,
 ) -> str:
     counts = {kind: sum(1 for row in rows if row[1] == kind) for kind in ORDER}
     summary = ", ".join(f"{counts[kind]} {kind}" for kind in ORDER if counts[kind])
     lengths = bool(a_words) and bool(b_words)
+    times = bool(a_seconds) and bool(b_seconds)
     lines = [
         title,
         "",
@@ -390,11 +471,39 @@ def markdown(
             f"Answer length: {flagged} {'case' if flagged == 1 else 'cases'} wordier on B "
             f"(median answer words over A's by more than {LENGTH_MARGIN:.0%} and {MIN_EXTRA_WORDS} words)"
         )
+    if times:
+        both = [
+            c
+            for c, *_ in rows
+            if c in a_seconds and c in b_seconds and a_seconds[c].median is not None and b_seconds[c].median is not None
+        ]
+        untimed = {
+            side: sum(t.graded - t.timed for t in secs.values())
+            for side, secs in (("A", a_seconds), ("B", b_seconds))
+        }
+        summary = "Opening turn: "
+        if both:
+            slower = sum(1 for c in both if b_seconds[c].median > a_seconds[c].median)
+            summary += (
+                f"B slower on {slower} of {len(both)} {'case' if len(both) == 1 else 'cases'} timed on both; "
+                f"median across them A {_median([a_seconds[c].median for c in both]):.1f}s, "
+                f"B {_median([b_seconds[c].median for c in both]):.1f}s"
+            )
+        else:
+            summary += "no case timed on both"
+        summary += (
+            f". Untimed graded repetitions (an opening that failed or ran past the deadline): "
+            f"A {untimed['A']}, B {untimed['B']}. "
+            "(Median seconds from the door accepting the task to its answer, timed/graded repetitions per cell; "
+            "recorded, not gated.)"
+        )
+        lines.append(summary)
     lines += [
         "",
         "| Case | Class | A passes | B passes |"
-        + (" A words | B words | |" if lengths else ""),
-        "|---|---|---|---|" + ("---|---|---|" if lengths else ""),
+        + (" A words | B words | |" if lengths else "")
+        + (" A s | B s |" if times else ""),
+        "|---|---|---|---|" + ("---|---|---|" if lengths else "") + ("---|---|" if times else ""),
     ]
     for case, kind, a, b in rows:
         row = f"| `{case}` | {kind} | {a.cell() if a else '-'} | {b.cell() if b else '-'} |"
@@ -404,8 +513,16 @@ def markdown(
             row += (
                 f" {cell(aw)} | {cell(bw)} | {'wordier' if wordier(aw, bw) else ''} |"
             )
+        if times:
+            secs = lambda t: "-" if t is None else t.cell()
+            row += f" {secs(a_seconds.get(case))} | {secs(b_seconds.get(case))} |"
         lines.append(row)
     return "\n".join(lines) + "\n"
+
+
+def _median(values: list[float]) -> float:
+    """The nearest-rank median, as the per-case medians are taken."""
+    return sorted(values)[(len(values) - 1) // 2]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -449,10 +566,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         check_comparable(args.run_a, args.run_b, a_run, b_run)
         rows = compare(a_run, b_run)
         a_words, b_words = read_answer_words(args.run_a), read_answer_words(args.run_b)
+        a_seconds, b_seconds = read_turn_seconds(args.run_a), read_turn_seconds(args.run_b)
     except UnreadableRun as err:
         print(f"ERROR: {err}", file=sys.stderr)
         return 2
-    sys.stdout.write(markdown(rows, a_words, b_words))
+    sys.stdout.write(markdown(rows, a_words, b_words, a_seconds=a_seconds, b_seconds=b_seconds))
     if any(kind == REGRESSION for _, kind, _, _ in rows):
         return 1
     if args.length_gate:

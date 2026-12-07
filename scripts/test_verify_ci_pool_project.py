@@ -548,8 +548,12 @@ class GkeAndCmekTest(unittest.TestCase):
                 checker.FINDING_PLATFORM_CALENDAR_MODE_ROLE,
             })
             | checker.FORGE_FINDINGS
-            | {checker.FINDING_CONFIG_MANAGEMENT_API, checker.FINDING_FLEET_RECONCILER_GKEHUB},
+            | {checker.FINDING_CONFIG_MANAGEMENT_API, checker.FINDING_FLEET_RECONCILER_GKEHUB}
+            | {"iam/fleet-reconciler/missing/roles/iam.roleAdmin", "iam/fleet-reconciler/missing/roles/serviceusage.serviceUsageAdmin"},
         )
+        # The reconciler's two backfill roles: only its requirements backfill
+        # uses them, so a leased run and the fleet's re-apply pass without them.
+        self.assertLessEqual(checker.FLEET_RECONCILER_BACKFILL_ROLES, checker.FLEET_RECONCILER_ROLES)
         # The seeded fleet's Config Sync needs the API and the reconciler's
         # gkehub grant; only the reconcile reads them, so a leased run passes
         # without them. The ids are the ones the API and IAM checks emit.
@@ -4332,6 +4336,52 @@ class IamGrantsTest(unittest.TestCase):
             {f.id: f.repair for f in result.findings},
             {"iam/fleet-reconciler/missing/roles/container.admin": checker._project_binding("kube-agents-evals-3", checker.FLEET_RECONCILER_MEMBER, "roles/container.admin")},
         )
+        self.assertIn("re-apply of bench/tf/fleet fails here", named[0])
+
+    def test_a_stack_role_missing_beside_a_backfill_role_still_says_the_apply_fails(self):
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy("kube-agents-evals-3")),
+                _ok(self._litellm_wi_policy("kube-agents-evals-3")),
+                _ok(self._project_policy(reconciler_roles=checker.FLEET_RECONCILER_ROLES - {"roles/container.admin", "roles/iam.roleAdmin"})),
+                _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
+            ]
+            result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
+        named = [d for d in result.details if "seeded-fleet reconciler" in d]
+        self.assertEqual(len(named), 1, result.details)
+        self.assertIn("re-apply of bench/tf/fleet fails here", named[0])
+        self.assertNotIn("requirements backfill cannot", named[0])
+
+    def test_the_calendar_mode_role_title_is_the_one_the_module_and_the_runbook_use(self):
+        module = (checker._ROOT / "terraform" / "modules" / "kube-agents-iam" / "main.tf").read_text()
+        page = (checker._ROOT / "docs" / "ci-pool-projects.md").read_text()
+        self.assertRegex(module, r'title\s*=\s*"%s"' % re.escape(checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE))
+        self.assertIn(f'--title="{checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE}"', page)
+
+    def test_a_missing_backfill_role_does_not_say_the_fleet_apply_fails(self):
+        """The two roles the reconciler holds for its requirements backfill are
+        not the stack's: without them the fleet still re-applies, and only the
+        backfill cannot enable an API or create the calendar-mode role."""
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy("kube-agents-evals-3")),
+                _ok(self._litellm_wi_policy("kube-agents-evals-3")),
+                _ok(self._project_policy(reconciler_roles=checker.FLEET_RECONCILER_ROLES - checker.FLEET_RECONCILER_BACKFILL_ROLES)),
+                _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
+            ]
+            result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
+        self.assertFalse(result.passed)
+        named = [d for d in result.details if "seeded-fleet reconciler" in d]
+        self.assertEqual(len(named), 1, result.details)
+        self.assertIn("requirements backfill cannot", named[0])
+        self.assertNotIn("re-apply of bench/tf/fleet fails", named[0])
+        self.assertEqual(
+            {f.id for f in result.findings},
+            {"iam/fleet-reconciler/missing/roles/iam.roleAdmin", "iam/fleet-reconciler/missing/roles/serviceusage.serviceUsageAdmin"},
+        )
+        self.assertLessEqual({f.id for f in result.findings}, checker.LEASE_SILENT_FINDINGS)
 
     def test_a_missing_compute_sweeper_role_fails_and_names_the_one_off_grant(self):
         # A project registered before the Compute plant sweep existed has no
@@ -5360,6 +5410,10 @@ FLEET_RESOURCE_ROLES = {
 FLEET_KUBERNETES_ROLES = {"roles/container.admin"}
 # Needed by every google_* call regardless of type.
 FLEET_PROVIDER_ROLES = {"roles/serviceusage.serviceUsageConsumer"}
+# Held for the reconcile's requirements backfill, which no type in the stack
+# needs: creating the platform GSA's calendar-mode advice role and enabling a
+# required API (hack/fleet_reconcile.py `backfill_requirements`).
+FLEET_BACKFILL_ROLES = set(checker.FLEET_RECONCILER_BACKFILL_ROLES)
 
 
 class FleetKubernetesProvidersUseExecAuthTest(unittest.TestCase):
@@ -5511,9 +5565,9 @@ class FleetResourceTypesAreCoveredByReconcilerRolesTest(unittest.TestCase):
         # The reverse direction: a role in the reconciler's set that no type
         # and not the provider needs is either a stale grant or a type the
         # table maps too thinly (the leg that would miss compute.viewer gone).
-        accounted = set().union(FLEET_PROVIDER_ROLES, FLEET_KUBERNETES_ROLES, *FLEET_RESOURCE_ROLES.values())
+        accounted = set().union(FLEET_PROVIDER_ROLES, FLEET_BACKFILL_ROLES, FLEET_KUBERNETES_ROLES, *FLEET_RESOURCE_ROLES.values())
         self.assertEqual(sorted(checker.FLEET_RECONCILER_ROLES - accounted), [], "a reconciler role no mapped type needs: map the type that needs it, or drop the grant")
-        self.assertLessEqual(FLEET_PROVIDER_ROLES, checker.FLEET_RECONCILER_ROLES)
+        self.assertLessEqual(FLEET_PROVIDER_ROLES | FLEET_BACKFILL_ROLES, checker.FLEET_RECONCILER_ROLES)
 
 
 class FleetReconcilerRolesMatchGrantersTest(unittest.TestCase):

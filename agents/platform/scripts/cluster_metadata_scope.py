@@ -379,8 +379,9 @@ def namespace_log_clause(namespaces: frozenset[str]) -> str:
     the entries of a namespace with one of these names are dropped on each
     cluster of the project: more than the rule, never less. The caller holds
     each name to the DNS label grammar, so it needs no escaping in the regex
-    or the quotes."""
-    names = scope_exclude.LOG_REGEX_OR.join(sorted(namespaces))
+    or the quotes. Each name is written by scope_exclude.spelled, so the clause
+    never holds the word that takes gcloud's `--freshness` bound off."""
+    names = scope_exclude.LOG_REGEX_OR.join(sorted(scope_exclude.spelled(name) for name in namespaces))
     match = (
         f"{LOG_NAMESPACE_LABEL}{scope_exclude.LOG_REGEX_MATCH}"
         f"{_QUOTE}{scope_exclude.LOG_REGEX_OPEN}{names}{scope_exclude.LOG_REGEX_CLOSE}{_QUOTE}"
