@@ -6,14 +6,18 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
 const testProjectRepo = "acme/project"
@@ -949,5 +953,198 @@ func TestANewRecordIDAvoidsAVerifiedProjectRecord(t *testing.T) {
 				t.Fatalf("new record took %s, a verified project record's id", id)
 			}
 		})
+	}
+}
+
+// staleHindsight serves the given shared documents as already in the bank
+// and records every delete and memory write.
+func staleHindsight(t *testing.T, docIDs ...string) (hs *HindsightClient, deleted *[]string, writes *atomic.Int32) {
+	t.Helper()
+	deleted, writes = &[]string{}, &atomic.Int32{}
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/documents"):
+			var items []HindsightDocument
+			for _, id := range docIDs {
+				items = append(items, HindsightDocument{ID: id, Tags: []string{SharedTag}, DocumentMetadata: map[string]string{"status": "proposed"}})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+		case r.Method == http.MethodDelete:
+			mu.Lock()
+			*deleted = append(*deleted, r.URL.Path)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			if strings.Contains(r.URL.Path, "/memories") {
+				writes.Add(1)
+			}
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return NewHindsightClient(srv.URL, DefaultBankID), deleted, writes
+}
+
+func deletedNames(deleted []string, docID string) bool {
+	for _, p := range deleted {
+		if strings.Contains(p, url.PathEscape(docID)) || strings.Contains(p, docID) {
+			return true
+		}
+	}
+	return false
+}
+
+// A project record that fails the record check (here: no source) is still
+// project memory: a sync never retains it and still deletes its earlier
+// shared copy, under the primary repository or the one it names, and an
+// index of the directory keeps it for the sync to see.
+func TestAnInvalidProjectRecordStillDeletesItsSharedCopy(t *testing.T) {
+	for name, repo := range map[string]string{"primary": "", "another repository": testProjectRepo} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			proj := projectRecord("LES-2026-220") // no sources: ValidateRecord refuses it
+			proj.Meta.Repo = repo
+			if len(ValidateRecord(proj)) == 0 {
+				t.Fatal("fixture: the project record must fail the record check")
+			}
+			if err := SaveRecord(dir, &proj); err != nil {
+				t.Fatal(err)
+			}
+			docRepo := "acme/gitops"
+			if repo != "" {
+				docRepo = repo
+			}
+			stale := "okf:" + docRepo + ":LES-2026-220"
+			hs, deleted, writes := staleHindsight(t, stale)
+			up, _, err := SyncRecordsToHindsight(context.Background(), hs, "acme/gitops", dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if slices.Contains(up, "LES-2026-220") || writes.Load() != 0 {
+				t.Errorf("upserted %v (%d writes), want the project record neither retained nor reported", up, writes.Load())
+			}
+			if !deletedNames(*deleted, stale) {
+				t.Errorf("deleted %v, want the earlier shared copy %s deleted", *deleted, stale)
+			}
+			recs, err := loadSingleDirRecordsForIndex(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.ContainsFunc(recs, func(r Record) bool { return r.Meta.ID == "LES-2026-220" && r.IsProject() }) {
+				t.Error("the index loader dropped the invalid project record before the sync could see it")
+			}
+		})
+	}
+}
+
+// The doc fallback's raw role read covers frontmatter alone: a `role:
+// project` line in the body of a doc whose frontmatter reads is not a role.
+func TestARoleLineInADocBodyIsNotARole(t *testing.T) {
+	for name, text := range map[string]string{
+		"no role in the frontmatter":       "---\nid: ADR-0007\ntitle: Pick a queue\n---\nAn example:\n\nrole: project\n",
+		"a shared role in the frontmatter": "---\nid: ADR-0008\nrole: context\ntitle: Pick a queue\n---\nrole: project\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if rec, _ := parseExternalDocRecord(text, "docs/adr/ADR-0007.md"); rec.IsProject() {
+				t.Fatal("a role line in the body made the doc project memory")
+			}
+		})
+	}
+	if !DeclaresProjectRole("---\nid: ADR-0009\nrole: project\ntitle: [unclosed\n---\nBody.\n") {
+		t.Error("a role line in unreadable frontmatter was missed")
+	}
+	if DeclaresProjectRole("---\nid: ADR-0009\ntitle: [unclosed\n---\nrole: project\n") {
+		t.Error("a role line after the closing fence counted")
+	}
+}
+
+// An external doc naming itself project memory under an explicit DEC- or
+// LES- id, in RepoDir or the verified snapshot, holds its id: a new record
+// never takes it, and an outcome naming it is refused.
+func TestAnExternalProjectDocHoldsItsID(t *testing.T) {
+	year := time.Now().UTC().Year()
+	id := fmt.Sprintf("DEC-%d-001", year)
+	doc := fmt.Sprintf("---\nid: %s\ntype: decision\nrole: project\ntitle: Cut over checkout\n---\nBody.\n", id)
+	for _, where := range []string{"RepoDir", "verified snapshot"} {
+		t.Run(where, func(t *testing.T) {
+			withDoc := t.TempDir()
+			p := filepath.Join(withDoc, "docs", "decisions", "0001-cutover.md")
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(doc), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := CuratorConfig{RepoDir: withDoc, RepoID: "acme/gitops"}
+			if where != "RepoDir" {
+				cfg.RepoDir, cfg.VerifiedRepoDir = t.TempDir(), withDoc
+			}
+			cur, err := NewCurator(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cur.mu.Lock()
+			got := cur.nextRecordIDLocked(context.Background(), RecordTypeDecision, year)
+			cur.mu.Unlock()
+			if got == id {
+				t.Errorf("new record took %s, an external project doc's id", got)
+			}
+			for _, kind := range []OutcomeKind{OutcomeApproved, OutcomeResolvedMerged, OutcomeRefused} {
+				_, err = cur.ProcessOutcome(context.Background(), OutcomeEvent{
+					Schema: OutcomeSchema, Kind: kind, RecordID: id, RecordType: RecordTypeDecision,
+					Repo: "acme/gitops", PRNumber: 301, Title: "Shared text", Rule: "Cut over checkout.",
+				}, "")
+				if err == nil || !strings.Contains(err.Error(), "project record") {
+					t.Errorf("%s: err = %v, want the project record refused", kind, err)
+				}
+			}
+		})
+	}
+}
+
+// A startup proposal never matches a project record, as ProcessOutcome's
+// matching never does, so the catch-up doesn't skip it on that account.
+func TestAStartupProposalNeverMatchesAProjectRecord(t *testing.T) {
+	proj := projectRecord("LES-2026-221", goodPR)
+	ev := OutcomeEvent{Schema: OutcomeSchema, Kind: OutcomeProposed, RecordType: RecordTypeLesson,
+		Repo: testProjectRepo, Title: proj.Meta.Title, Rule: "Keep checkout memory >= 512Mi."}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	art, err := json.Marshal(lib.Artifact{Parts: []lib.Part{{Kind: "data", Data: raw}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := &lib.Envelope{Payload: art}
+	if _, ok := ExtractOutcomeEvent(env); !ok {
+		t.Fatal("fixture: envelope not read as an outcome event")
+	}
+	shared := proj
+	shared.Meta.Role = ""
+	if !shouldSkipStartupEnvelope(env, []Record{shared}) {
+		t.Fatal("control: the proposal didn't match the same record when shared")
+	}
+	if shouldSkipStartupEnvelope(env, []Record{proj}) {
+		t.Fatal("a startup proposal matched a project record and was skipped")
+	}
+}
+
+// The role is trimmed as Python's str.strip() trims it, so the curator and
+// decision_memory.py agree a role ending in U+001F is project memory.
+func TestARoleTrimmedAsPythonTrimsItIsProject(t *testing.T) {
+	rec := projectRecord("LES-2026-222", goodPR)
+	rec.Meta.Role = "project\x1f"
+	if !rec.IsProject() {
+		t.Fatal("a role ending in U+001F isn't project memory, while Python reads it as project")
+	}
+}
+
+// A doc with a byte-order mark has its frontmatter read, not just its role.
+func TestADocWithAByteOrderMarkReadsItsFrontmatter(t *testing.T) {
+	rec, _ := parseExternalDocRecord("\ufeff---\nid: ADR-0011\ntitle: Pick a queue\n---\nBody.\n", "docs/adr/x.md")
+	if rec.Meta.ID != "ADR-0011" || rec.Meta.Title != "Pick a queue" {
+		t.Fatalf("id %q title %q, want the frontmatter's", rec.Meta.ID, rec.Meta.Title)
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -289,22 +290,13 @@ func (c *Curator) ensureKnownIDsLocked(ctx context.Context) {
 	if c.knownIDs == nil {
 		c.knownIDs = map[string]bool{}
 	}
-	if records, err := LoadRecords(c.cfg.RepoDir); err == nil {
-		for _, r := range records {
+	// RepoDir and the verified snapshots, knowledge records and external
+	// docs alike, read each time: a project record is in neither the shared
+	// bank nor the digest, so without this a new record could take its id.
+	for _, dir := range append([]string{c.cfg.RepoDir}, c.verifiedSnapshotDirs()...) {
+		for _, r := range loadAllRecordsForDir(dir) {
 			if reRecordID.MatchString(r.Meta.ID) {
 				c.knownIDs[r.Meta.ID] = true
-			}
-		}
-	}
-	// The verified snapshots too, read each time as RepoDir is: a project
-	// record there is in neither the shared bank nor the digest, so without
-	// this a new record could take its id.
-	for _, dir := range c.verifiedSnapshotDirs() {
-		if records, err := LoadRecords(dir); err == nil {
-			for _, r := range records {
-				if reRecordID.MatchString(r.Meta.ID) {
-					c.knownIDs[r.Meta.ID] = true
-				}
 			}
 		}
 	}
@@ -517,7 +509,10 @@ func shouldSkipStartupEnvelope(env *lib.Envelope, records []Record) bool {
 		return true
 	}
 	if ev.Kind == OutcomeProposed && ev.RecordID == "" {
-		if matchExistingProposedOrActive(ev, records) != "" {
+		// Project records are left out, as ProcessOutcome leaves them out
+		// of matching: a startup proposal never matches one.
+		shared := slices.DeleteFunc(slices.Clone(records), Record.IsProject)
+		if matchExistingProposedOrActive(ev, shared) != "" {
 			return true
 		}
 	}
@@ -1389,6 +1384,43 @@ func (c *Curator) syncVerifiedSnapshotWithRevisionLocked(ctx context.Context, re
 	}
 }
 
+// externalDocProjectIDs is the id of every external doc, in RepoDir and in
+// repoID's Git-verified snapshot, that names itself project memory. Those
+// docs are in neither LoadRecords nor gitByID.
+func (c *Curator) externalDocProjectIDs(repoID string) map[string]bool {
+	c.indexMu.Lock()
+	vDir := c.verifiedRepoDirFor(repoID)
+	c.indexMu.Unlock()
+	ids := map[string]bool{}
+	for _, dir := range []string{c.cfg.RepoDir, vDir} {
+		if dir == "" {
+			continue
+		}
+		recs, err := LoadSingleRepoExternalDocRecords(dir)
+		if err != nil {
+			continue
+		}
+		for _, r := range recs {
+			if r.IsProject() && strings.TrimSpace(r.Meta.ID) != "" {
+				ids[r.Meta.ID] = true
+			}
+		}
+	}
+	return ids
+}
+
+// loadAllRecordsForDir is every record a directory holds, valid or not:
+// LoadRecords' knowledge records and the external docs. A check that must
+// see every id (the known-ids scan) reads this, so it can't miss one of the
+// two sources.
+func loadAllRecordsForDir(dir string) []Record {
+	recs, _ := LoadRecords(dir)
+	if ext, err := LoadSingleRepoExternalDocRecords(dir); err == nil {
+		recs = append(recs, ext...)
+	}
+	return recs
+}
+
 func (c *Curator) loadGitVerifiedByID(ctx context.Context, repoID string) map[string]Record {
 	c.indexMu.Lock()
 	defer c.indexMu.Unlock()
@@ -1483,11 +1515,11 @@ func (c *Curator) ProcessOutcome(ctx context.Context, ev OutcomeEvent, correlati
 		repoID = strings.TrimSpace(c.cfg.RepoID)
 	}
 	var gitByID map[string]Record
-	// A proposed event naming a record id loads the snapshot too, only so
-	// the project-record refusal below can see it: no proposed builder reads
-	// it.
+	// Any event naming a record id loads the snapshot too, whatever its
+	// kind, so the project-record refusal below sees it; only the approved,
+	// modified-merged, retired and refused builders read it otherwise.
 	if ev.Kind == OutcomeApproved || ev.Kind == OutcomeModifiedMerged || ev.Kind == OutcomeRetired || ev.Kind == OutcomeRefused ||
-		(ev.Kind == OutcomeProposed && strings.TrimSpace(ev.RecordID) != "") {
+		strings.TrimSpace(ev.RecordID) != "" {
 		gitByID = c.loadGitVerifiedByID(ctx, repoID)
 	}
 
@@ -1529,6 +1561,11 @@ func (c *Curator) ProcessOutcome(ctx context.Context, ev OutcomeEvent, correlati
 			if r.Meta.ID == id && r.IsProject() {
 				return OutcomeProcessResult{}, fmt.Errorf("record %s is a project record; outcomes can't change it", id)
 			}
+		}
+		// And an external doc (docs/decisions and the like) naming itself
+		// project memory under an explicit id, in RepoDir or the snapshot.
+		if c.externalDocProjectIDs(repoID)[id] {
+			return OutcomeProcessResult{}, fmt.Errorf("record %s is a project record; outcomes can't change it", id)
 		}
 	}
 	for id, r := range gitByID {
@@ -3838,7 +3875,9 @@ func loadSingleDirRecordsForIndex(dir string) ([]Record, error) {
 	}
 	var out []Record
 	for _, r := range records {
-		if len(ValidateRecord(r)) == 0 {
+		// An invalid project record is kept: it is never retained, and the
+		// sync needs its id to delete an earlier shared copy.
+		if len(ValidateRecord(r)) == 0 || (r.IsProject() && strings.TrimSpace(r.Meta.ID) != "") {
 			out = append(out, r)
 		}
 	}
@@ -4531,7 +4570,9 @@ func SyncRecordsToHindsight(ctx context.Context, hs *HindsightClient, repoID, re
 	var combined []Record
 	var secondary []Record
 	for _, r := range records {
-		if len(ValidateRecord(r)) != 0 {
+		// An invalid project record goes on: it is never retained, and its
+		// id is what deletes an earlier shared copy.
+		if len(ValidateRecord(r)) != 0 && (!r.IsProject() || strings.TrimSpace(r.Meta.ID) == "") {
 			continue
 		}
 		recRepo := strings.TrimSpace(r.Meta.Repo)

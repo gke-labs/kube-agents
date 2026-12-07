@@ -667,8 +667,12 @@ func (r Record) UntrustedSource() string {
 }
 
 // IsProject reports whether the record is project memory (RoleProject).
+//
+// The role is trimmed as Python's str.strip() trims it, U+001C to U+001F
+// included, so decision_memory.py and the curator agree on every file; the
+// wider trim errs toward project.
 func (r Record) IsProject() bool {
-	return strings.EqualFold(strings.TrimSpace(r.Meta.Role), RoleProject)
+	return strings.EqualFold(pyStrip(r.Meta.Role), RoleProject)
 }
 
 // Tags returns the sorted Hindsight tag list for this record. A project
@@ -679,7 +683,7 @@ func (r Record) Tags() []string {
 		"status:" + string(r.Meta.Status): {},
 	}
 	if r.IsProject() {
-		seen[ProjectTagPrefix+strings.TrimSpace(r.Meta.Repo)] = struct{}{}
+		seen[ProjectTagPrefix+pyStrip(r.Meta.Repo)] = struct{}{}
 	} else {
 		seen[SharedTag] = struct{}{}
 	}
@@ -1342,15 +1346,11 @@ func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) 
 		return parsed, true
 	}
 	// A file that names itself project memory stays project memory on the
-	// fallback, valid or not, however its frontmatter fails to read: a
-	// record ParseRecord read as project, frontmatter the fallback reads
-	// (below), or, when neither can read it (a byte-order mark the fallback
-	// doesn't strip, no closing fence, YAML that doesn't parse), a file
-	// opening with a fence and holding a `role: project` line. Erring
-	// toward project keeps a file out of shared memory, never puts one in.
+	// fallback, valid or not: a record ParseRecord read as project,
+	// frontmatter the fallback reads (below), or, when neither can read it,
+	// DeclaresProjectRole's look at the raw frontmatter.
 	text = strings.TrimPrefix(text, "\ufeff")
-	projectRole := (parseErr == nil && parsed.IsProject()) ||
-		((strings.HasPrefix(text, "---\n") || strings.HasPrefix(text, "---\r\n")) && reProjectRoleLine.MatchString(text))
+	projectRole := parseErr == nil && parsed.IsProject()
 	var fm map[string]any
 	body := strings.TrimSpace(text)
 	if strings.HasPrefix(text, "---\n") || strings.HasPrefix(text, "---\r\n") {
@@ -1364,6 +1364,9 @@ func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) 
 			body = strings.TrimSpace(strings.TrimLeft(after, "\r\n"))
 			_ = yaml.Unmarshal([]byte(rawFM), &fm)
 		}
+	}
+	if parseErr != nil && fm == nil && DeclaresProjectRole(text) {
+		projectRole = true
 	}
 	stem := strings.TrimSuffix(filepath.Base(relPath), filepath.Ext(relPath))
 	rtype, prefix := inferExternalDocTypeAndPrefix(fm, relPath)
@@ -1460,7 +1463,7 @@ func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) 
 	// A file that names itself project memory stays project memory here too,
 	// valid or not: the fallback must never turn it into a shared record.
 	role := ""
-	if r, ok := fm["role"].(string); projectRole || (ok && strings.EqualFold(strings.TrimSpace(r), RoleProject)) {
+	if r, ok := fm["role"].(string); projectRole || (ok && strings.EqualFold(pyStrip(r), RoleProject)) {
 		role = RoleProject
 	}
 	created := time.Now().UTC().Format("2006-01-02")
@@ -1490,9 +1493,36 @@ func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) 
 	}, explicitID
 }
 
-// reProjectRoleLine is a frontmatter line naming the project role, read by
-// the doc fallback when no parser can read the frontmatter itself.
+// reProjectRoleLine is a frontmatter line naming the project role.
 var reProjectRoleLine = regexp.MustCompile(`(?im)^role:[ \t]*["']?project["']?[ \t]*\r?$`)
+
+// DeclaresProjectRole reads the role from a file's raw frontmatter, for when
+// no parser can read the frontmatter itself: a byte-order mark, no closing
+// fence, YAML that doesn't parse. It reports whether the file opens with a
+// fence and its frontmatter holds a `role: project` line. The frontmatter
+// ends at the first closing fence, or, with none, runs to the end of the
+// file; a line in the body never counts. Erring toward project keeps a
+// file out of shared memory, never puts one in. decision_memory.py's
+// _declares_project_role is its twin.
+func DeclaresProjectRole(text string) bool {
+	text = strings.TrimPrefix(text, "\ufeff")
+	var rest string
+	switch {
+	case strings.HasPrefix(text, "---\n"):
+		rest = text[4:]
+	case strings.HasPrefix(text, "---\r\n"):
+		rest = text[5:]
+	default:
+		return false
+	}
+	if loc := reClosingFence.FindStringIndex(rest); loc != nil {
+		rest = rest[:loc[0]]
+	}
+	return reProjectRoleLine.MatchString(rest)
+}
+
+// reClosingFence is the line that closes a frontmatter block.
+var reClosingFence = regexp.MustCompile(`(?m)^---[ \t]*\r?$`)
 
 var (
 	reSafeRepoSegment = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)

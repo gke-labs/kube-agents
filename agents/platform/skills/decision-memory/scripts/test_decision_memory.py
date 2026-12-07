@@ -382,6 +382,145 @@ class RecordSourceTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
 
 
+class NoPathTurnsAProjectRecordSharedTests(unittest.TestCase):
+    """The Python twin of TestNoPathTurnsAProjectRecordShared: a project
+    record goes into each path decision_memory.py has, and none turns it
+    shared."""
+
+    KINDS = ("proposed", "approved", "modified-merged", "resolved-merged",
+             "pr-merged-persists", "refused", "retired")
+
+    def setUp(self):
+        self.r = Repo()
+
+    def tearDown(self):
+        self.r.close()
+
+    def _run_outcome(self, kind, rid):
+        f = self.r.path.parent / "outcome.json"
+        f.write_text(json.dumps({
+            "outcome": kind, "record_id": rid, "type": "lesson",
+            "pull_request": "acme/gitops#301", "title": "Shared text under a project id",
+            "merged_at": "2026-12-01T10:00:00Z", "files": ["apps/checkout/deploy.yaml"],
+            "root_cause": "Memory too low.", "fix": "Raised it.", "prevention": "Keep it raised.",
+        }))
+        return self.r.run("from-outcome", str(f), "--write")
+
+    def test_an_outcome_of_every_kind_naming_a_project_record_is_refused(self):
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md",
+                     PROJECT_LESSON.format(sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        doc = "---\nid: DEC-2026-030\ntype: decision\nrole: project\ntitle: Cut over\n---\nBody.\n"
+        self.r.write("docs/decisions/0030-cutover.md", doc)
+        before = sorted(p.as_posix() for p in self.r.path.rglob("*.md"))
+        for kind in self.KINDS:
+            for rid in ("LES-2026-020", "DEC-2026-030"):
+                with self.subTest(kind=kind, record=rid):
+                    _, out = self._run_outcome(kind, rid)
+                    self.assertFalse(out["written"], out)
+                    self.assertTrue(any("project record" in p for p in out["problems"]), out["problems"])
+        self.assertEqual(sorted(p.as_posix() for p in self.r.path.rglob("*.md")), before)
+        # Control: the same outcome naming no record is written.
+        _, out = self._run_outcome("resolved-merged", "")
+        self.assertTrue(out["written"], out["problems"])
+
+    def test_a_new_id_skips_an_external_project_docs_id(self):
+        self.r.write("docs/decisions/0001-cutover.md",
+                     "---\nid: LES-2026-002\ntype: lesson\nrole: project\ntitle: Cut over\n---\nBody.\n")
+        self.assertNotEqual(dm._next_id(self.r.path, "lesson", 2026), "LES-2026-002")
+
+    def test_unreadable_frontmatter_naming_project_stays_project(self):
+        for name, text in {
+            "byte-order mark": "\ufeff---\nid: ADR-0003\ntype: adr\nrole: project\ntitle: Q\n---\nBody.\n",
+            "no closing fence": "---\nid: ADR-0004\nrole: project\ntitle: Q\nBody.\n",
+            "invalid YAML": "---\nid: ADR-0005\nrole: \"project\"\ntitle: [unclosed\n---\nBody.\n",
+            "CRLF, invalid YAML": "---\r\nrole: project\r\ntitle: [unclosed\r\n---\r\nBody.\r\n",
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(dm.parse_external_doc_record(text, "docs/adr/ADR-0003.md").role, dm.ROLE_PROJECT)
+        for name, text in {
+            "role line in the body": "---\nid: ADR-0007\ntitle: Q\n---\nrole: project\n",
+            "role line in the body, unreadable frontmatter": "---\nid: ADR-0008\ntitle: [unclosed\n---\nrole: project\n",
+            "no frontmatter": "# Q\n\nrole: project\n",
+        }.items():
+            with self.subTest(name):
+                self.assertNotEqual(dm.parse_external_doc_record(text, "docs/adr/ADR-0007.md").role, dm.ROLE_PROJECT)
+
+    def test_a_doc_with_a_byte_order_mark_reads_its_frontmatter(self):
+        rec = dm.parse_external_doc_record("\ufeff---\nid: ADR-0011\ntitle: Pick a queue\n---\nBody.\n", "docs/adr/x.md")
+        self.assertEqual((rec.id, rec.title), ("ADR-0011", "Pick a queue"))
+
+    def test_a_knowledge_record_with_a_byte_order_mark_parses(self):
+        rec = dm.parse_record("\ufeff" + PROJECT_LESSON.format(sources=""), "knowledge/lessons/x.md")
+        self.assertEqual(rec.role, dm.ROLE_PROJECT)
+
+    def _index_deletes(self, *index_args, docs):
+        deleted, retained = [], []
+
+        class FakeHS:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def ensure_bank(self):
+                pass
+
+            def documents(self):
+                return [{"id": d, "tags": ["scope:shared", "status:proposed"],
+                         "document_metadata": {"status": "proposed"}} for d in docs]
+
+            def delete_document(self, doc_id):
+                deleted.append(doc_id)
+
+            def retain(self, rec, *_a, **_k):
+                retained.append(rec.id)
+                return {}
+
+        with mock.patch.object(dm, "Hindsight", FakeHS):
+            rc, out = self.r.run("--hindsight-url", "http://127.0.0.1:9", "--repo-id", "acme/gitops",
+                                 "index", *index_args)
+        self.assertEqual(rc, 0, out)
+        return deleted, retained
+
+    def test_index_deletes_the_shared_copy_of_an_invalid_project_record(self):
+        # No sources: validate_record refuses the record, and it is still
+        # project memory.
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md", PROJECT_LESSON.format(sources=""))
+        self.assertTrue(dm.validate_record(
+            [r for r in dm.load_records(self.r.path) if r.id == "LES-2026-020"][0]))
+        stale = "okf:acme/gitops:LES-2026-020"
+        for args in ((), ("--role", "context")):
+            with self.subTest(args=args):
+                deleted, retained = self._index_deletes(*args, docs=[stale])
+                self.assertIn(stale, deleted)
+                self.assertNotIn("LES-2026-020", retained)
+                self.assertIn("LES-2026-001", retained)
+
+    def test_index_never_retains_an_unreadable_project_doc(self):
+        self.r.write("docs/adr/ADR-0005.md", "\ufeff---\nid: ADR-0005\nrole: project\ntitle: [unclosed\n---\nBody.\n")
+        deleted, retained = self._index_deletes(docs=[])
+        self.assertNotIn("ADR-0005", retained)
+        self.assertIn("LES-2026-001", retained)
+
+    def test_an_invalid_extra_repo_record_shadows_a_same_id_doc(self):
+        extra = self.r.path.parent / "extra-shadow"
+        lesson = PROJECT_LESSON.replace("LES-2026-020", "LES-2026-022").format(sources="")
+        p = extra / "knowledge" / "lessons" / "LES-2026-022-checkout.md"
+        p.parent.mkdir(parents=True)
+        p.write_text(lesson)
+        d = extra / "docs" / "decisions" / "0022-shared.md"
+        d.parent.mkdir(parents=True)
+        d.write_text("---\nid: LES-2026-022\ntitle: Shared copy\n---\nShared body.\n")
+        recs = dm.load_external_doc_records(self.r.path, [str(extra)])
+        same = [r for r in recs if r.id == "LES-2026-022"]
+        self.assertEqual(len(same), 1, [r.path for r in same])
+        self.assertEqual(same[0].role, dm.ROLE_PROJECT)
+
+    def test_a_role_ending_in_a_python_space_is_project_in_both_checks(self):
+        rec = dm.parse_record(PROJECT_LESSON.replace("role: project", 'role: "project\\x1f"').format(sources=""),
+                              "knowledge/lessons/x.md")
+        self.assertEqual(rec.role, dm.ROLE_PROJECT)
+        self.assertTrue(any(e.startswith("sources:") for e in dm.validate_record(rec)))
+
+
 class GuardTests(unittest.TestCase):
     def test_quantities(self):
         self.assertTrue(dm.compare("512Mi", ">=", "256Mi"))

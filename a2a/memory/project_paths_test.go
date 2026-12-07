@@ -310,7 +310,7 @@ func TestNoPathTurnsAProjectRecordShared(t *testing.T) {
 	// Outcomes: naming the project record, whether RepoDir or the verified
 	// snapshot holds it, is refused and writes nothing.
 	for _, where := range []string{"RepoDir", "verified snapshot"} {
-		for _, kind := range []OutcomeKind{OutcomeProposed, OutcomeApproved, OutcomeModifiedMerged, OutcomeRefused, OutcomeRetired} {
+		for _, kind := range []OutcomeKind{OutcomeProposed, OutcomeApproved, OutcomeModifiedMerged, OutcomeResolvedMerged, OutcomePRMergedPersists, OutcomeRefused, OutcomeRetired} {
 			t.Run("outcome "+string(kind)+", record in "+where, func(t *testing.T) {
 				dir, _ := sweepDir(t, sweepRecords("")[1:], nil)
 				cfg := CuratorConfig{RepoDir: dir, RepoID: sweepPrimary}

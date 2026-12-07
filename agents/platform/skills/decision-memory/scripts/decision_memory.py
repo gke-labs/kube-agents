@@ -410,6 +410,29 @@ class Record:
 
 
 FRONTMATTER = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?(.*)\Z", re.S)
+_PROJECT_ROLE_LINE = re.compile(r"""^role:[ \t]*["']?project["']?[ \t]*\r?$""", re.I | re.M)
+_CLOSING_FENCE = re.compile(r"^---[ \t]*\r?$", re.M)
+
+
+def _declares_project_role(text: str) -> bool:
+    """Read the role from a file's raw frontmatter, for when no parser can
+    read the frontmatter itself: a byte-order mark, no closing fence, YAML
+    that doesn't parse. True when the file opens with a fence and its
+    frontmatter (up to the first closing fence, or the end of the file with
+    none) holds a `role: project` line; a line in the body never counts.
+    Erring toward project keeps a file out of shared memory. The twin of
+    DeclaresProjectRole in Go."""
+    text = text[1:] if text.startswith("\ufeff") else text
+    if text.startswith("---\n"):
+        rest = text[4:]
+    elif text.startswith("---\r\n"):
+        rest = text[5:]
+    else:
+        return False
+    m = _CLOSING_FENCE.search(rest)
+    if m:
+        rest = rest[: m.start()]
+    return bool(_PROJECT_ROLE_LINE.search(rest))
 
 
 def _is_truthy_flag(value: Any) -> bool:
@@ -691,6 +714,8 @@ def _normalize_declares_into_meta(meta: Dict[str, Any]) -> None:
 
 
 def parse_record(text: str, path: str) -> Record:
+    # A leading byte-order mark is dropped, as Go's ParseRecord drops it.
+    text = text[1:] if text.startswith("\ufeff") else text
     m = FRONTMATTER.match(text)
     if not m:
         raise ValueError(f"{path}: no YAML frontmatter")
@@ -824,7 +849,7 @@ def validate_record(rec: Record, require_sources: bool = False) -> List[str]:
         errs.append("a superseded record must name superseded_by")
     # Only a project record's sources are checked, as in Go: a shared record's
     # free-form or failing entries are kept and never tagged.
-    if require_sources or str(rec.meta.get("role") or "").strip().lower() == ROLE_PROJECT:
+    if require_sources or rec.role == ROLE_PROJECT:
         why = sources_refusal(rec.meta.get("sources"))
         if why:
             errs.append(f"sources: {why}")
@@ -955,8 +980,10 @@ def _infer_external_doc_type_and_prefix(meta: Dict[str, Any], rel_path: str) -> 
 
 def parse_external_doc_record(text: str, rel_path: str) -> Record:
     """Parse a Markdown ADR, RFC, runbook, or OKF knowledge document into a Record."""
+    text = text[1:] if text.startswith("\ufeff") else text
     meta: Dict[str, Any] = {}
     body = text
+    read_frontmatter = False
     m = FRONTMATTER.match(text)
     if m:
         try:
@@ -964,8 +991,13 @@ def parse_external_doc_record(text: str, rel_path: str) -> Record:
             if isinstance(loaded, dict):
                 meta = dict(loaded)
                 body = m.group(2)
+                read_frontmatter = True
         except yaml.YAMLError:
             pass
+    # Frontmatter no parser could read keeps a project role it names, as the
+    # Go fallback keeps it.
+    if not read_frontmatter and _declares_project_role(text):
+        meta["role"] = ROLE_PROJECT
 
     stem = Path(rel_path).stem
     rtype, prefix = _infer_external_doc_type_and_prefix(meta, rel_path)
@@ -1174,8 +1206,14 @@ def load_external_doc_records(repo: Path, extra_repos: Optional[Iterable[str]] =
         prefix = "" if idx == 0 else f"{rdir.name}:"
         if idx > 0:
             for r in load_records(rdir):
-                if not validate_record(r) and r.id not in seen_ids:
+                if r.id in seen_ids or r.meta.get("_parse_error"):
+                    continue
+                # Every record's id shadows a same-id doc, valid or not. An
+                # invalid record is kept only when it is project memory: it
+                # is never indexed, and its id deletes an earlier shared copy.
+                if r.id:
                     seen_ids.add(r.id)
+                if not validate_record(r) or (r.role == ROLE_PROJECT and r.id):
                     r_meta = dict(r.meta)
                     r_meta.setdefault("role", ROLE_CONTEXT)
                     out.append(Record(path=f"{prefix}{r.path}", meta=r_meta, body=r.body))
@@ -2113,9 +2151,17 @@ def cmd_index(a) -> Dict[str, Any]:
     explicit_role = str(getattr(a, "role", "") or "").strip().lower()
     if explicit_role and explicit_role not in (ROLE_MANAGED, ROLE_CONTEXT):
         raise ValueError(f"role must be {ROLE_MANAGED!r} or {ROLE_CONTEXT!r}")
+    loaded = load_records(repo)
+    # A project record's document ID is read before any check that drops a
+    # record, so an invalid one still has its earlier shared copy deleted
+    # (SyncRecordsToHindsight keeps invalid project records the same way).
+    invalid_project_doc_ids = {
+        r.document_id(repo_id) for r in loaded
+        if r.role == ROLE_PROJECT and r.id and not r.meta.get("_parse_error")
+    }
     if explicit_role == ROLE_CONTEXT:
         records = []
-        for r in load_records(repo):
+        for r in loaded:
             if r.meta.get("_parse_error") or not r.title:
                 continue
             r_meta = dict(r.meta)
@@ -2134,7 +2180,7 @@ def cmd_index(a) -> Dict[str, Any]:
                 r_meta["status"] = "proposed"
             records.append(Record(path=r.path, meta=r_meta, body=r.body))
     else:
-        records = [r for r in load_records(repo) if not validate_record(r)]
+        records = [r for r in loaded if not validate_record(r)]
     records.extend(load_external_doc_records(repo, extra_repos))
     if explicit_role == ROLE_CONTEXT:
         for rec in records:
@@ -2144,7 +2190,7 @@ def cmd_index(a) -> Dict[str, Any]:
     # curator's RetainRecord skips it the same way).
     # Their document IDs are kept, so an earlier shared copy is deleted below
     # whatever its status, as SyncRecordListToHindsight does.
-    project_doc_ids = {r.document_id(repo_id) for r in records if r.role == ROLE_PROJECT}
+    project_doc_ids = {r.document_id(repo_id) for r in records if r.role == ROLE_PROJECT} | invalid_project_doc_ids
     records = [r for r in records if r.role != ROLE_PROJECT]
     wanted = {r.document_id(repo_id): r for r in records}
     existing = {d["id"]: d for d in hs.documents() if str(d.get("id", "")).startswith(f"{DOC_PREFIX}{repo_id}:")}
@@ -2462,10 +2508,22 @@ def cmd_why(a) -> Dict[str, Any]:
     }
 
 
+def _all_records(repo: Path) -> List[Record]:
+    """Every record repo holds, valid or not: knowledge records and external
+    docs (loadAllRecordsForDir in Go)."""
+    return load_records(repo) + load_external_doc_records(repo)
+
+
+def _project_record_ids(repo: Path) -> set:
+    return {r.id for r in _all_records(repo) if r.role == ROLE_PROJECT and r.id and not r.meta.get("_parse_error")}
+
+
 def _next_id(repo: Path, kind: str, year: int) -> str:
     prefix = "LES" if kind == "lesson" else "DEC"
     n = 0
-    for rec in load_records(repo):
+    # External docs hold their ids too: a project doc there is in no bank, so
+    # without it a new record could take its id (the curator reads both).
+    for rec in _all_records(repo):
         m = re.fullmatch(rf"{prefix}-{year}-(\d+)", rec.id)
         if m:
             n = max(n, int(m.group(1)))
@@ -2737,6 +2795,11 @@ def cmd_from_outcome(a) -> Dict[str, Any]:
     rel = f"{_record_dir_for(repo, record_type)}/{rid}-{slug(title)}.md"
     text = render_record(meta, body)
     errs = validate_record(parse_record(text, rel))
+    # Project records are read-only to outcomes, of every kind, as in the
+    # curator's ProcessOutcome: a draft under a project record's id would be
+    # a shared record that takes its place.
+    if rid in _project_record_ids(repo):
+        errs.append(f"record {rid} is a project record; outcomes can't change it")
     if a.write and not errs:
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(text)
