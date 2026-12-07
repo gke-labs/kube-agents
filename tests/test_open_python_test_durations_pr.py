@@ -36,6 +36,8 @@ ARTIFACT_FILE = "python_test_durations.tsv"
 BRANCH = "python-test-durations/refresh"
 TITLE = "ci(python-tests): re-record the shard durations file"
 OWNER = "gke-labs"
+REPOSITORY = f"{OWNER}/kube-agents"
+OURS = f"4242 {REPOSITORY}\n"
 ISOLATED_ENV_VARS = (
     "GIT_USER_NAME",
     "GIT_USER_EMAIL",
@@ -62,7 +64,7 @@ BODY_FLAG = " --body "
 STUBBED_CALL_PREFIXES = ("gh ", "make ")
 NOT_LIVE_TESTED_PREFIX = "Not live-tested: "
 LIVE_VALIDATION_HEADING = "### Live validation"
-# `make` prints $STUB_REPORT, the comparison. `gh pr list` prints $STUB_OPEN_PRS, the open pull
+# `make` prints $STUB_REPORT, the comparison. `gh api` prints $STUB_OPEN_PRS, the open pull
 # requests as the script's --jq writes them, and exits $STUB_LIST_STATUS.
 STUB = """#!/bin/sh
 echo "$(basename "$0") $*" >> "{log}"
@@ -70,7 +72,7 @@ if [ "$(basename "$0")" = make ]; then
   echo "make GH_TOKEN=${{GH_TOKEN:-unset}}" >> "{log}"
   printf '%s\\n' "$STUB_REPORT"
 fi
-if [ "$(basename "$0")" = gh ] && [ "$1 $2" = "pr list" ]; then
+if [ "$(basename "$0")" = gh ] && [ "$1" = "api" ]; then
   printf '%s' "${{STUB_OPEN_PRS:-}}"
   exit "${{STUB_LIST_STATUS:-0}}"
 fi
@@ -92,6 +94,13 @@ exit 1
 PASSING_MAKE = """#!/bin/sh
 echo "Wrote the file"
 """
+# A grep that cannot read its input, for the line check alone; any other call is the real grep.
+REAL_GREP = shutil.which("grep")
+UNREADABLE_GREP = f"""#!/bin/sh
+case "$1" in -Eavn) exit 2 ;; esac
+exec {REAL_GREP} "$@"
+"""
+NUL = b"\x00"
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -136,14 +145,16 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
         clean.update(
             PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             STUB_REPORT=report,
+            GITHUB_REPOSITORY=REPOSITORY,
             GITHUB_REPOSITORY_OWNER=OWNER,
         )
         clean.update(env)
         argv = [str(self.artifact)] if args is None else list(args)
         return subprocess.run(["bash", SCRIPT, *argv], cwd=self.work, capture_output=True, text=True, env=clean)
 
-    def re_record(self, text: str = RE_RECORDED) -> None:
-        (self.artifact / ARTIFACT_FILE).write_text(text)
+    def re_record(self, text: str | bytes = RE_RECORDED) -> None:
+        data = text if isinstance(text, bytes) else text.encode()
+        (self.artifact / ARTIFACT_FILE).write_bytes(data)
 
     def calls(self) -> list[str]:
         return self.log.read_text(encoding="utf-8").splitlines()
@@ -244,6 +255,49 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
         self.re_record(shards.DURATIONS_HEADER)
         self.assert_refused_before_anything_ran(self.run_script(), "holds no entry")
 
+    def test_a_nul_in_the_header_is_refused(self):
+        # $(head ...) drops a NUL, so a comparison through a command substitution reads these as equal.
+        header = shards.DURATIONS_HEADER.encode()
+        for data in (header[:10] + NUL + header[10:] + ENTRIES.encode(), header + NUL + ENTRIES.encode()):
+            with self.subTest(data=data):
+                self.re_record(data)
+                self.assert_refused_before_anything_ran(self.run_script(), "the recorder does not write")
+
+    def test_a_nul_between_two_entries_is_refused(self):
+        # grep ends a line at a NUL in a binary file, so each half reads as an entry of its own.
+        first, second = b"100\ttests/test_a.py", b"90\ttests/test_b.py"
+        for data in (first + NUL + second + b"\n", first + b"\n" + NUL + second + b"\n", first + b"\n" + second + NUL):
+            with self.subTest(data=data):
+                self.re_record(shards.DURATIONS_HEADER.encode() + data)
+                self.assert_refused_before_anything_ran(self.run_script(), "the recorder does not write")
+
+    def test_any_other_byte_the_recorder_does_not_write_is_refused(self):
+        for extra in (b"12\ttests/test_a.py\r\n", "12\ttests/t\u00e9st.py\n".encode(), b"12\ttests/\x1b[2Ja.py\n", b"\xff\n"):
+            with self.subTest(extra=extra):
+                self.re_record(RE_RECORDED.encode() + extra)
+                self.assert_refused_before_anything_ran(self.run_script(), "the recorder does not write")
+
+    def test_a_last_line_with_no_newline_is_refused(self):
+        self.re_record(RE_RECORDED.rstrip("\n"))
+        self.assert_refused_before_anything_ran(self.run_script(), "does not end with a newline")
+
+    def test_a_line_check_that_cannot_read_its_input_is_a_refusal(self):
+        # Only grep's "no line selected" passes: a grep that fails is not a file with no bad line.
+        tools = Path(self.tmp.name, "grep-bin")
+        tools.mkdir()
+        stub = tools / "grep"
+        stub.write_text(UNREADABLE_GREP)
+        stub.chmod(0o755)
+        self.re_record()
+        path = f"{tools}{os.pathsep}{self.bin}{os.pathsep}{os.environ['PATH']}"
+        self.assert_refused_before_anything_ran(self.run_script(PATH=path), "a line the recorder does not write")
+
+    def test_the_file_committed_is_the_copy_that_was_checked(self):
+        self.re_record()
+        self.assertEqual(self.run_script().returncode, 0)
+        self.assertEqual(self.origin_git("show", f"{BRANCH}:{DURATIONS}").encode(), RE_RECORDED.encode())
+        self.assertEqual((self.artifact / ARTIFACT_FILE).read_text(), RE_RECORDED)
+
     def test_a_missing_file_is_refused(self):
         self.assert_refused_before_anything_ran(self.run_script(), "must hold one regular file")
 
@@ -284,6 +338,18 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("usage:", result.stderr)
                 self.assertEqual(self.calls(), [])
+
+    def test_no_repository_is_a_usage_error(self):
+        self.re_record()
+        result = self.run_script(GITHUB_REPOSITORY="", GITHUB_REPOSITORY_OWNER="")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("usage:", result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_the_owner_is_read_from_the_repository_when_it_is_not_given(self):
+        self.re_record()
+        self.assertEqual(self.run_script(GITHUB_REPOSITORY_OWNER="").returncode, 0)
+        self.assertIn(f"head={OWNER}:{BRANCH}", self.gh_calls("gh api")[0])
 
     # --- the comparison ---
 
@@ -350,18 +416,22 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
 
     # --- which open pull request is this repository's ---
 
-    def test_the_listing_asks_for_what_tells_a_forks_pull_request_apart(self):
+    def test_the_listing_asks_github_for_this_repositorys_own_branch(self):
+        """`<owner>:<branch>` is filtered by GitHub, so no number of fork pull requests from a
+        branch of the same name can fill the page ahead of this repository's own."""
         self.re_record()
         self.assertEqual(self.run_script().returncode, 0)
-        (listed,) = self.gh_calls("gh pr list")
-        self.assertIn(f"--head {BRANCH}", listed)
-        self.assertIn("--state open", listed)
-        self.assertIn("--json number,isCrossRepository,headRepositoryOwner", listed)
-        self.assertIn(r'--jq .[] | "\(.number) \(.isCrossRepository) \(.headRepositoryOwner.login)"', listed)
+        (listed,) = self.gh_calls("gh api")
+        self.assertIn(f"api --method GET repos/{REPOSITORY}/pulls ", listed)
+        self.assertIn(f"-f head={OWNER}:{BRANCH}", listed)
+        self.assertIn("-f base=main", listed)
+        self.assertIn("-f state=open", listed)
+        self.assertIn(r'--jq .[] | "\(.number) \(.head.repo.full_name)"', listed)
+        self.assertFalse(self.gh_calls("gh pr list"))
 
     def test_a_re_run_updates_the_open_pull_request_and_opens_no_other(self):
         self.re_record()
-        result = self.run_script(STUB_OPEN_PRS=f"4242 false {OWNER}\n")
+        result = self.run_script(STUB_OPEN_PRS=OURS)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("#4242", result.stdout)
         self.assertTrue(self.origin_has_branch())
@@ -373,14 +443,14 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
 
     def test_a_forks_pull_request_from_a_branch_of_the_same_name_is_passed_over(self):
         self.re_record()
-        result = self.run_script(STUB_OPEN_PRS=f"99 true stranger\n4242 false {OWNER}\n")
+        result = self.run_script(STUB_OPEN_PRS="99 stranger/kube-agents\n" + OURS)
         self.assertEqual(result.returncode, 0, result.stderr)
         (edit,) = self.gh_calls("gh pr edit")
         self.assertIn("gh pr edit 4242 ", edit)
         self.assertFalse(self.gh_calls("gh pr create"))
 
     def test_with_only_a_forks_pull_request_open_it_opens_its_own_and_edits_none(self):
-        for listed in ("99 true stranger\n", f"99 true {OWNER}\n", "99 false stranger\n"):
+        for listed in ("99 stranger/kube-agents\n", f"99 {OWNER}/another\n", "99 null\n", "99\n"):
             with self.subTest(listed=listed):
                 self.log.write_text("", encoding="utf-8")
                 git(self.work, "switch", "-q", "main")
@@ -403,7 +473,7 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
         git(self.work, "switch", "-q", "main")
         later = RE_RECORDED + "50\ttests/test_e.py\n"
         self.re_record(later)
-        self.assertEqual(self.run_script(STUB_OPEN_PRS=f"7 false {OWNER}\n").returncode, 0)
+        self.assertEqual(self.run_script(STUB_OPEN_PRS=f"7 {REPOSITORY}\n").returncode, 0)
         self.assertEqual(self.origin_git("show", f"{BRANCH}:{DURATIONS}"), later)
         self.assertEqual(self.origin_git("rev-list", "--count", BRANCH).strip(), "2")
 
@@ -530,10 +600,12 @@ class WorkflowTest(unittest.TestCase):
                 GITHUB_STEP_SUMMARY=str(summary),
                 REFRESH_LOG=str(Path(tmp, "refresh.log")),
             )
-            # As Actions runs a `run:` step: bash with -e and pipefail.
-            done = subprocess.run(
-                ["bash", "-e", "-o", "pipefail", "-c", step["run"]], capture_output=True, text=True, env=env, cwd=tmp
-            )
+            # As Actions runs a `run:` step that names no shell: `bash -e <file>`, with no pipefail
+            # (that comes only with an explicit `shell: bash`). The step has no pipeline to need it.
+            self.assertNotIn("shell", step)
+            script = Path(tmp, "step.sh")
+            script.write_text(step["run"])
+            done = subprocess.run(["bash", "-e", str(script)], capture_output=True, text=True, env=env, cwd=tmp)
             return done, summary.read_text()
 
     def test_a_re_record_that_fails_fails_the_step_and_the_summary_says_why(self):
