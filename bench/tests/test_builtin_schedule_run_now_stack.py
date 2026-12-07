@@ -710,8 +710,12 @@ def test_main_runs_every_step_with_the_schedule_and_the_waits():
 
 
 def test_the_state_file_is_where_the_checks_are_told_to_read():
+    # By default; a stack that fires twice names its own file for each fire.
     main = (STACK / "main.tf").read_text()
-    assert re.search(r'state_file = "([^"]+)"', main).group(1) == STATE
+    assert "state_file = var.state_file" in main
+    variables = (STACK / "variables.tf").read_text()
+    block = variables[variables.index('variable "state_file"'):]
+    assert re.search(r'default\s+= "([^"]+)"', block).group(1) == STATE
 
 
 def test_the_annotation_and_the_label_are_the_operators():
