@@ -90,6 +90,14 @@ const (
 	// as dead: the post's own time, plus the reserve its thread and
 	// outcome writes run in.
 	scheduledPostStale = scheduledPostTimeout + scheduledKVReserve
+	// scheduledStatusStale is the age past which the status reader
+	// (scheduledReportStatus) answers post_unknown for a record still
+	// posting. The operator keeps the first final answer it reads, so this
+	// waits longer than scheduledPostStale: past a writer whose outcome
+	// write is still retrying (each try scheduledKVTimeout, then the
+	// read-back), and past another replica's clock running ahead
+	// (scheduleClaimSkew).
+	scheduledStatusStale = scheduledPostStale + scheduleClaimSkew
 	// scheduledKVReserve is what a post leaves of the batch's budget for
 	// the record writes after it.
 	scheduledKVReserve = 10 * time.Second
@@ -107,6 +115,9 @@ const (
 	scheduledTextMax = 24 << 10
 	// scheduledTruncatedNote ends a cut report.
 	scheduledTruncatedNote = "\n\n[report truncated: %d bytes not shown; the task's full result is on its stream]"
+	// scheduledNoTimeToPost is a record's lastError when its batch had no
+	// time left to post and its try could not go back for another.
+	scheduledNoTimeToPost = "no time left in the batch to post"
 	// scheduledStoredTruncatedNote ends a cut report read from the report
 	// store, where the whole report stays.
 	scheduledStoredTruncatedNote = "\n\n[report truncated: %d bytes not shown; the full report is in the fleet audit's report store]"
@@ -398,7 +409,13 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	}
 	if postTimeout <= 0 {
 		// No time left in this batch to post and record the outcome: the
-		// record goes first, then the terminal goes back untried.
+		// record goes first, then the terminal goes back untried. A try
+		// that can't go back is given up on: no post started, so
+		// post_failed is what happened.
+		if !try.redeliverable {
+			report.Status, report.LastError, report.DeliveryReason = scheduledPostFailed, scheduledNoTimeToPost, lib.ScheduleReportNoTime
+			g.log.Warn("scheduled report not posted: "+scheduledNoTimeToPost, logArgs...)
+		}
 		if _, err := store.put(key, report, rev); err != nil {
 			return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status)
 		}
@@ -438,10 +455,12 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 			append(logArgs, "attempts", report.Attempts, "err", postErr)...)
 	}
 	if _, err := store.put(key, report, rev); err != nil {
-		// The record still says a post started: a redelivery reads it as
-		// post_unknown once scheduledPostStale has passed, and posts
-		// nothing.
+		// The record still says a post started. The terminal goes back
+		// when it can, and its redelivery reads the record as post_unknown
+		// once scheduledPostStale has passed, posting nothing; without
+		// one, the status reader does the same (scheduledReportStatus).
 		g.log.Error("scheduled report outcome not recorded", append(logArgs, "status", report.Status, "err", err)...)
+		return try.redeliverable
 	}
 	if report.Status == scheduledPosted {
 		g.log.Info("scheduled report posted", append(logArgs, "platform", report.Platform, "chatId", report.ChatID, "threadId", report.ThreadID)...)
@@ -532,14 +551,32 @@ func (st scheduledStore) get(key string) (r *ScheduledReport, rev uint64, err er
 	return r, rev, err
 }
 
-// put writes r at key over revision rev (0: a create).
+// put writes r at key over revision rev (0: a create). A write that meets
+// an existing key or a moved revision may be its own earlier try that
+// landed with its answer lost: the record is read back, and when it holds
+// the exact bytes sent, the write is taken as landed at the stored revision.
 func (st scheduledStore) put(key string, r ScheduledReport, rev uint64) (next uint64, err error) {
+	data, err := encodeScheduledReport(r)
+	if err != nil {
+		return 0, err
+	}
 	err = st.do(func(ctx context.Context, kv jetstream.KeyValue) error {
 		var e error
-		next, e = putScheduledReport(ctx, kv, key, r, rev)
+		next, e = writeScheduledReport(ctx, kv, key, data, rev)
 		return e
 	})
-	return next, err
+	if !errors.Is(err, jetstream.ErrKeyExists) && !isMintedAlready(err) {
+		return next, err
+	}
+	var stored jetstream.KeyValueEntry
+	if rerr := st.do(func(ctx context.Context, kv jetstream.KeyValue) error {
+		var e error
+		stored, e = kv.Get(ctx, key)
+		return e
+	}); rerr == nil && bytes.Equal(stored.Value(), data) {
+		return stored.Revision(), nil
+	}
+	return 0, err
 }
 
 // getScheduledReport reads key's record and its revision, nil when there is
@@ -563,13 +600,27 @@ func getScheduledReport(ctx context.Context, kv jetstream.KeyValue, key string) 
 // of that revision, so a second writer's record is never overwritten blind.
 // HTML escaping is off: it would grow a report's '<', '>' and '&' six-fold.
 func putScheduledReport(ctx context.Context, kv jetstream.KeyValue, key string, r ScheduledReport, rev uint64) (uint64, error) {
+	data, err := encodeScheduledReport(r)
+	if err != nil {
+		return 0, err
+	}
+	return writeScheduledReport(ctx, kv, key, data, rev)
+}
+
+// encodeScheduledReport is r's stored JSON.
+func encodeScheduledReport(r ScheduledReport) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(r); err != nil {
-		return 0, err
+		return nil, err
 	}
-	data := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// writeScheduledReport writes data at key: a create when rev is 0, else an
+// update of that revision.
+func writeScheduledReport(ctx context.Context, kv jetstream.KeyValue, key string, data []byte, rev uint64) (uint64, error) {
 	if rev == 0 {
 		return kv.Create(ctx, key, data)
 	}
@@ -589,6 +640,11 @@ func (g *Gateway) scheduledReportStatus(ctx context.Context, jobKey, taskID stri
 	r, _, err := getScheduledReport(ctx, kv, scheduledReportKey(jobKey, taskID))
 	if err != nil || r == nil {
 		return "", "", err
+	}
+	if r.Status == scheduledPosting && !r.PostStartedAt.IsZero() && g.scheduleClock().Sub(r.PostStartedAt) >= scheduledStatusStale {
+		// A post that started and recorded no outcome in time: what a
+		// redelivery would record. The stored record is left as it is.
+		return scheduledPostUnknown, lib.ScheduleReportOutcomeLost, nil
 	}
 	return r.Status, r.replyReason(), nil
 }
