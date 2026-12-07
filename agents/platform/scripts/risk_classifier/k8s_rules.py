@@ -450,8 +450,19 @@ ALLOWED_LOW_RISK_METADATA_KEYS = frozenset(
     }
 )
 
+# The kube-agents attribution annotation an agent pull request adds to an
+# object it edits (manifest_attribution.py). Low risk with exactly this value
+# in top-level metadata, on any kind: it records who wrote the change and
+# nothing reads it. Its prefix is outside PROTECTED_METADATA_PREFIXES.
+ATTRIBUTION_ANNOTATION = ("attribution.kubeagents.x-k8s.io/assisted-by", "kube-agents")
+
 PROTECTED_METADATA_EXACT = frozenset(
     {
+        # The requester keys of the same scheme, which only the trusted runtime
+        # may set (docs/designs/audit-logging-user-attribution.md): outside the
+        # `kubeagents.` prefix, so protected by name.
+        "attribution.kubeagents.x-k8s.io/requested-by",
+        "attribution.kubeagents.x-k8s.io/request-id",
         "environment",
         "env",
         "stage",
@@ -2660,6 +2671,14 @@ def _check_metadata_edits(
                     blast=BLAST_MEDIUM,
                     field_path=d.dotted,
                     security=True,
+                )
+            elif (sub, key, d.after) == ("annotations", *ATTRIBUTION_ANNOTATION) and len(d.tokens) == 3:
+                ev.add(
+                    "ALLOWLISTED_METADATA_EDIT",
+                    DIM_BLAST_RADIUS,
+                    RISK_LOW,
+                    f"adds the kube-agents attribution annotation {key!r}",
+                    field_path=d.dotted,
                 )
             elif not allow_low_metadata or key not in ALLOWED_LOW_RISK_METADATA_KEYS:
                 ev.add(
