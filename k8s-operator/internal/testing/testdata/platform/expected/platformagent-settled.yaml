@@ -6223,6 +6223,14 @@ rules:
       - get
       - update
   - apiGroups:
+      - kubeagents.x-k8s.io
+    resources:
+      - agentschedules
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
       - ""
     resourceNames:
       - platformagent-resolved-scope
@@ -6611,6 +6619,8 @@ spec:
               value: "true"
             - name: A2A_RESOLVED_SCOPE_CONFIGMAP
               value: platformagent-resolved-scope
+            - name: A2A_SCHEDULE_CHECK
+              value: "true"
             - name: A2A_GATEWAY_LEASE
               value: platformagent-a2a-gateway
             - name: POD_NAME

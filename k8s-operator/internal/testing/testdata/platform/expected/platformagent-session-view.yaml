@@ -6277,6 +6277,14 @@ rules:
       - get
       - update
   - apiGroups:
+      - kubeagents.x-k8s.io
+    resources:
+      - agentschedules
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
       - ""
     resourceNames:
       - platformagent-resolved-scope
