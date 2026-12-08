@@ -375,10 +375,50 @@ def test_a_real_run_that_lands_during_the_wait_fails_the_seed(store):
     a_real_run_at(NOW - timedelta(seconds=30))
     clock = Clock(NOW)
 
+    during = {}
+
     def sleep(seconds):
         clock.sleep(seconds)
         a_real_run_at(clock.now - timedelta(seconds=1))
+        during["store"] = snapshot(store)
 
     with pytest.raises(SystemExit, match="still too new"):
         plant.seed(audit_report, AUDIT, GITOPS, NOW, clock=clock, sleep=sleep)
-    assert not (stream_dir() / plant.PLANT_NOTE).exists()
+    assert snapshot(store) == during["store"]
+
+
+def test_a_real_run_at_exactly_the_oldest_planted_stamp_is_waited_out(store):
+    a_real_run_at(NOW - plant.GOOD_GAP)
+    clock = Clock(NOW)
+    plant.seed(audit_report, AUDIT, GITOPS, NOW, clock=clock, sleep=clock.sleep)
+    assert clock.slept == [1.0]
+
+
+def test_a_real_run_at_exactly_now_is_waited_out_not_refused(store):
+    a_real_run_at(NOW)
+    clock = Clock(NOW)
+    plant.seed(audit_report, AUDIT, GITOPS, NOW, clock=clock, sleep=clock.sleep)
+    assert clock.slept == [plant.GOOD_GAP.total_seconds() + 1]
+
+
+def test_a_real_run_landing_at_exactly_the_new_oldest_stamp_fails_the_seed(store):
+    a_real_run_at(NOW - timedelta(seconds=30))
+    clock = Clock(NOW)
+
+    def sleep(seconds):
+        clock.sleep(seconds)
+        a_real_run_at(clock.now - plant.GOOD_GAP)
+
+    with pytest.raises(SystemExit, match="still too new"):
+        plant.seed(audit_report, AUDIT, GITOPS, NOW, clock=clock, sleep=sleep)
+
+
+@pytest.mark.parametrize("name", ["manual.json", "20261399T000000.000000Z.json"])
+def test_a_newest_ring_entry_that_is_not_a_run_stamp_fails_the_seed(store, name):
+    # The file store's reader takes the last *.json by name, stamp or not.
+    a_real_run_at(NOW - timedelta(minutes=30))
+    (stream_dir() / "runs" / name).write_text('{"status": "REAL"}')
+    before = snapshot(store)
+    with pytest.raises(SystemExit, match="not a run stamp"):
+        plant.seed(audit_report, AUDIT, GITOPS, NOW, clock=Clock(NOW), sleep=Clock(NOW).sleep)
+    assert snapshot(store) == before

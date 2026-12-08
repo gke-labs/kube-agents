@@ -11,9 +11,9 @@
 # store is the one the audit worker uses (the shell sandbox with the file store,
 # the gateway's platform-agent container with the broker store), with
 # audit_report's own functions, the stack writes one good `latest` for the
-# compliance-audit stream (a CLEAN run on an invented cluster, a minute old) and
-# then a newer run-start record, written through the store client exactly as
-# `start` writes it, that is never marked done. A `latest` already there is
+# compliance-audit stream (a CLEAN run on an invented cluster, a minute before
+# the record) and then a newer run-start record, written through the store
+# client exactly as `start` writes it, that is never marked done. A `latest` already there is
 # moved aside and put back by the teardown, which removes the plant by exact
 # path (run_start.py says more). audit_streams holds the stream's lock, so no
 # other unit's run of the stream writes between the plant and the reply.
