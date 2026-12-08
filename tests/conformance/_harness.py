@@ -57,6 +57,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 # above has already run, and import order inside a module is exactly the kind of
 # invisible precondition that turns into a skipped test later.
 import cluster_metadata_scope  # noqa: E402
+import instance_metadata  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402
 import fleet_scope_args  # noqa: E402
@@ -454,6 +455,17 @@ SOURCES: dict[str, Source] = {
     "a2a_task_grant": Source(
         "a2a/gateway/profiles.go",
         ("func (g *Gateway) mintTaskCapability(",),
+    ),
+    # The capability chain's own rules for the child-script claim (#8282): a
+    # hop carries it unchanged, and profile.run requires the request's to
+    # equal the grant's both ways.
+    "a2a_capability_narrows": Source(
+        "a2a/capability/entry.go",
+        ("func Narrows(parent, child Entry) error {", "child.ChildScript != parent.ChildScript"),
+    ),
+    "a2a_capability_profile_permit": Source(
+        "a2a/capability/verb.go",
+        ("func PermitsProfile(", "func PermitsProfileScript("),
     ),
     # The gateway's other two mints, which name no run claims.
     "a2a_trigger_grant": Source(
