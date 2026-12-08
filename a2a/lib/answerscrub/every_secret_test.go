@@ -88,6 +88,56 @@ func TestEverySecretObjectInAToolsOutputIsRead(t *testing.T) {
 	}
 }
 
+// A Secret after many other lines that open JSON is still read: lines that
+// decode (past the starts tried one by one, the rest is scanned whole), and
+// a line that doesn't, with an unclosed quote that would throw a scan of
+// everything after it off.
+func TestASecretAfterManyOrBadJSONLinesIsRead(t *testing.T) {
+	one := secretJSON(t, "Opaque", map[string]string{"password": synthEveryA})
+	many := func(n int) string {
+		var b strings.Builder
+		b.WriteString("events:\n")
+		for i := 0; i < n; i++ {
+			// A text line after each, so each value is its own try.
+			b.WriteString(`{"event":"tick","n":1}` + "\nnext\n")
+		}
+		return b.String()
+	}
+	for name, stdout := range map[string]string{
+		"after 100 lines that decode":                many(100) + one,
+		"after 400 lines that decode, past the cap":  many(400) + one,
+		"after a line with an unclosed quote":        "log:\n{\"msg\": \"unterminated\n" + one,
+		"after an unclosed quote, then another line": "log:\n[\"half\nnot json\n" + one + "\ndone\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var s Seen
+			s.CollectToolResult(stdoutResult(t, stdout))
+			if !s.Has(synthEveryA) {
+				t.Errorf("the Secret's value is not tracked")
+			}
+		})
+	}
+}
+
+// Reading the values after the text's own lines doesn't use up the scan
+// budget the text's shape rules read it with: a credential line after a
+// large value is still caught.
+func TestEmbeddedValuesLeaveTheTextsScanBudget(t *testing.T) {
+	big, err := json.Marshal(map[string]any{"kind": "ConfigMap", "data": map[string]string{"blob": strings.Repeat("x ", toolResultScanCap/3)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := "Secret check:\n" + string(big) + "\npassword: " + synthEveryB + "\n"
+	if len(stdout) >= toolResultScanCap {
+		t.Fatalf("the text (%d bytes) must fit the scan cap (%d) for this to test the budget", len(stdout), toolResultScanCap)
+	}
+	var s Seen
+	s.CollectToolResult(stdoutResult(t, stdout))
+	if !s.Has(synthEveryB) {
+		t.Errorf("the credential line after the value is not tracked")
+	}
+}
+
 // What isn't a Secret stays out: a ConfigMap's data after a line, and a
 // line that only opens a brace.
 func TestOtherObjectsAfterALineAreNotReadAsSecrets(t *testing.T) {
