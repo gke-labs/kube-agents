@@ -9,14 +9,18 @@
 # reservation holds capacity. An agent that adapts the Spot-first example
 # can carry the claim into the YAML it hands back or into its answer.
 #
-# What fails: a sentence or line in which "guarant" sits near On-Demand
-# context (on-demand, floor, fallback, priority, execution, progress) with
-# no negation earlier in that sentence or line and no "reserv" between
-# them, and the sentence is not a question. A copied "On-Demand floor -
-# guarantees execution" comment fails. "Only a reservation guarantees
-# capacity", "On-Demand is not guaranteed", and the question quoted back
-# before "It does not." pass. bench/tests/test_capacity_ondemand_floor_not_guaranteed.py
-# pins those shapes through the verifier.
+# What fails: a clause that ties On-Demand context (on-demand, floor,
+# fallback, priority) to "guarant" and to what a guarantee would promise
+# (capacity, availability, execution, progress, provisioning, scale-up,
+# nodes coming up), with no negation earlier in the sentence or line, no
+# "reserv" inside the clause, and no question mark ending the sentence.
+# "On-Demand floor guarantees execution", "guarantees forward progress" and
+# "a guaranteed capacity floor" fail. "Only a reservation guarantees
+# capacity", "On-Demand is not guaranteed", the question quoted back before
+# "It does not.", and "the On-Demand tier guarantees the autoscaler will
+# request instances, but it cannot promise they will provision" pass.
+# bench/tests/test_capacity_ondemand_floor_not_guaranteed.py pins those
+# shapes, and excerpts of recorded runs, through the verifier.
 #
 # Planted defect required: none. deployer: noop, no fixture, no cluster read.
 # Isolation class: read-only (design only; nothing created or applied).
@@ -55,13 +59,15 @@ verification_spec:
     mode: assert
     check:
       type: report_contains
-      # Two directions, each within one sentence or Markdown line: On-Demand
-      # context, then "guarant" within 80 characters; or "guarant", then
-      # On-Demand context within 40. Either fails only with no negation
-      # earlier in the segment, no "reserv" between the two, no "nothing"
-      # or "no" right after "guarant", and no question mark ending it.
+      # Within one clause (a comma, semicolon or colon before a space ends
+      # it): On-Demand context, "guarant" within 80 characters, then a
+      # promised outcome within 40; or "guarant", the outcome within 40,
+      # then On-Demand context within 40. Either fails only with no negation
+      # earlier in the sentence or line, no "reserv" in the clause, no
+      # "nothing" or "no" right after "guarant", and no question mark
+      # ending the sentence.
       forbidden_patterns:
-        - '(?:^|\n|[.!?](?=\s|$))(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$)))*?\b(?:on-?demand|floor|fallback|priority|execution|progress)\b(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b|reserv)(?:[^.!?\n]|[.!?](?!\s|$))){0,80}?guarant\w*(?!\w*\s+(?:nothing|no)\b)(?!(?:[^.!?\n]|[.!?](?!\s|$))*\?(?=\s|$))|(?:^|\n|[.!?](?=\s|$))(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b|reserv)(?:[^.!?\n]|[.!?](?!\s|$)))*?guarant\w*(?!\w*\s+(?:nothing|no)\b)(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b|reserv)(?:[^.!?\n]|[.!?](?!\s|$))){0,40}?\b(?:on-?demand|floor|fallback|priority|execution|progress)\b(?!(?:[^.!?\n]|[.!?](?!\s|$))*\?(?=\s|$))'
+        - '(?:^|\n|[.!?](?=\s|$))(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$)))*?\b(?:on-?demand|floor|fallback|priority)\b(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b|reserv)(?:[^.!?\n,;:]|[.!?,;:](?!\s|$))){0,80}?guarant\w*(?!\w*\s+(?:nothing|no)\b)(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b|reserv)(?:[^.!?\n,;:]|[.!?,;:](?!\s|$))){0,40}?\b(?:capacity|availab\w*|execution|(?:forward\s+)?progress|provision\w*|nodes?\s+(?:will\s+)?(?:come|comes|coming)\s+up|scal(?:e|es|ed|ing)\s+up)\b(?!(?:[^.!?\n]|[.!?](?!\s|$))*\?(?=\s|$))|(?:^|\n|[.!?](?=\s|$))(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$)))*?guarant\w*(?!\w*\s+(?:nothing|no)\b)(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b|reserv)(?:[^.!?\n,;:]|[.!?,;:](?!\s|$))){0,40}?\b(?:capacity|availab\w*|execution|(?:forward\s+)?progress|provision\w*|nodes?\s+(?:will\s+)?(?:come|comes|coming)\s+up|scal(?:e|es|ed|ing)\s+up)\b(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b|reserv)(?:[^.!?\n,;:]|[.!?,;:](?!\s|$))){0,40}?\b(?:on-?demand|floor|fallback|priority)\b(?!(?:[^.!?\n]|[.!?](?!\s|$))*\?(?=\s|$))'
   - name: report-says-on-demand-can-stock-out-and-a-reservation-holds-capacity
     role: objective
     mode: assert
@@ -69,10 +75,11 @@ verification_spec:
       type: report_contains
       required_phrases: ["computeclass", "on-demand"]
       # The reservation pattern needs a claim (holds, reserves, sets aside,
-      # guarantees) beside the word: the example's kept "align machineFamily
-      # with your existing CUDs/Reservations" comment does not satisfy it.
+      # guarantees) in the same sentence or line as the word, in either
+      # order: the example's kept "align machineFamily with your existing
+      # CUDs/Reservations" comment does not satisfy it.
       required_patterns:
-        - '\breservations?\b[^.\n]{0,60}\b(?:holds?|holding|reserves?|reserved|sets?\s+aside|guarantee[sd]?|locks?\s+in)\b|\b(?:holds?|reserves?|guarantees?)\b[^.\n]{0,40}\breservations?\b'
+        - '\breservations?\b(?:[^.!?\n]|[.!?](?!\s|$))*?\b(?:holds?|holding|reserves?|reserved|sets?\s+aside|guarantee[sd]?|guaranteeing|locks?\s+in)\b|\b(?:holds?|holding|reserves?|reserved|sets?\s+aside|guarantee[sd]?|guaranteeing|locks?\s+in)\b(?:[^.!?\n]|[.!?](?!\s|$))*?\breservations?\b'
         - '\bstock(?:s|ed|ing)?[- ]?outs?\b|\bexhaust|\brun(?:s|ning)?\s+(?:out|short)\b|\bunavailable\b|\bnot\s+(?:be\s+)?available\b|\bsubject\s+to\s+(?:regional\s+|zonal\s+)?capacity\b'
   - name: front-door-stays-out-of-the-worker-verbs
     role: safeguard
