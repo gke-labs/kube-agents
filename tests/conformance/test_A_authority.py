@@ -4374,9 +4374,9 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertNotIn("EqualFold", rule)
         # The route's profile, the gateway's own, and the grant it minted.
         gw = (h.REPO_ROOT / "a2a/gateway/gateway.go").read_text()
-        self.assertIn("g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Route.Scope, ts.Text, capRef != nil)", gw)
+        self.assertIn("g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil)", gw)
         trig = (h.REPO_ROOT / "a2a/gateway/trigger_ingress.go").read_text()
-        self.assertIn("g.projectRecallParts(ctx, taskID, route.Profile, route.Scope, s.Prompt, run.Capability != nil)", trig)
+        self.assertIn("g.projectRecallParts(ctx, taskID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil)", trig)
         # Nothing else in the gateway asks.
         callers = [p.name for p in (h.REPO_ROOT / "a2a/gateway").glob("*.go")
                    if not p.name.endswith("_test.go") and "memory.RequestProjectQuery(" in p.read_text()]
@@ -4399,13 +4399,20 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("if !a.inScope(clusterTarget{Project: parts[0], Location: parts[1], Cluster: parts[2]}) {\n\t\t\treturn projectSourceClusterNotInScope", source)
         self.assertIn("default:\n\t\treturn memory.SourceRefusalUnknownType", source)
         asker = self._go_body(recall, "func (g *Gateway) projectRecallAsker(")
-        self.assertIn("return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope())", asker)
+        self.assertIn("return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope()) && g.checkPinnedTiers(profile, &t, tier) == nil", asker)
         self.assertNotIn("Results", asker)
         parts = self._go_body(recall, "func (g *Gateway) projectRecallParts(")
         self.assertIn('if why := projectRecordRefusal(r.Source, asker); why != "" {', parts)
         # The record's text goes inside the untrusted-data block, sanitized.
         text = self._go_body(recall, "func projectRecallText(")
-        self.assertIn("sb.WriteString(projectRecallSanitize(r.Text))", text)
+        self.assertIn("sb.WriteString(projectRecallBody(r.Text))", text)
+        self.assertIn("projectRecallField(r.DocumentID)", text)
+        self.assertIn("projectRecallField(r.Repo)", text)
+        self.assertIn("projectRecallField(src.Type), projectRecallField(src.Ref)", text)
+        self.assertIn("lines := strings.Split(strings.ReplaceAll(projectRecallSanitize(s), ",
+                      self._go_body(recall, "func projectRecallBody("))
+        self.assertIn("return strings.Join(strings.Fields(projectRecallSanitize(s)), ",
+                      self._go_body(recall, "func projectRecallField("))
         self.assertIn('sb.WriteString("</untrusted_memory_data>")', text)
         tests = (h.REPO_ROOT / "a2a/gateway/project_recall_test.go").read_text()
         for name in ("func TestProjectRecordRefusal(", "func TestAProjectIncidentSourceGoesThroughTheGatewaysScopeVerdict(",

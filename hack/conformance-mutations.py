@@ -854,11 +854,29 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-incident-outside-the-grant",
         "a2a/gateway/project_recall.go",
-        ("return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope())",
-         "return verdict(t) == nil"),
+        ("return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope()) && g.checkPinnedTiers(profile, &t, tier) == nil",
+         "return verdict(t) == nil && g.checkPinnedTiers(profile, &t, tier) == nil"),
         "test_A3_project_records_need_a_source_the_asker_can_see",
         "check an incident's cluster against the install's scope alone -- a task "
         "granted one cluster reads incidents from every cluster",
+    ),
+    Mutation(
+        "A3-project-incident-ignores-the-tier",
+        "a2a/gateway/project_recall.go",
+        ("return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope()) && g.checkPinnedTiers(profile, &t, tier) == nil",
+         "return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope())"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "drop the pinned-tier check -- a task at a tier a cluster's pinned "
+        "profile refuses still reads that cluster's incidents",
+    ),
+    Mutation(
+        "A3-project-record-id-unsanitized",
+        "a2a/gateway/project_recall.go",
+        ('fmt.Fprintf(&sb, "record: %s\\n", projectRecallField(r.DocumentID))',
+         'fmt.Fprintf(&sb, "record: %s\\n", r.DocumentID)'),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "write a record's id raw -- its newlines and tags then open a line, or "
+        "close the block, outside the record's indented text",
     ),
     Mutation(
         "A3-project-list-in-worker-copy",

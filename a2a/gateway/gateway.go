@@ -285,6 +285,9 @@ type Gateway struct {
 	// /etc/gitops/managed_repos.
 	projectQueryFn func(context.Context, memory.ProjectQueryRequest) (memory.MemoryQueryResponse, error)
 	managedReposFn func() ([]string, error)
+	// projectRecallPausedUntil is when the project recall may run again
+	// (UnixNano), after a round trip that timed out or found no curator.
+	projectRecallPausedUntil atomic.Int64
 	// schedules is the AgentSchedule watch the schedule check reads
 	// (SetScheduleSource, Config.ScheduleCheck); nil until armed, which
 	// answers every schedule submission unavailable while the check is on.
@@ -4141,7 +4144,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// see (project_recall.go). Only a profile task the gateway holds a grant
 	// for qualifies; every miss attaches nothing.
 	if ts.Route != nil {
-		extra = append(extra, g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Route.Scope, ts.Text, capRef != nil)...)
+		extra = append(extra, g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil)...)
 	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {
