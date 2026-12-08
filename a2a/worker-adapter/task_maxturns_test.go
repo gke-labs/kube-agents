@@ -1,9 +1,11 @@
 package workeradapter
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -207,5 +209,32 @@ exit 0
 		if env.MaxTurns != 5 {
 			t.Errorf("process %d's envelope carries max_turns %d, want the task's 5", n, env.MaxTurns)
 		}
+	}
+}
+
+// A task asking for more than the worker's budget keeps the budget, and the
+// worker says so on its log with the task, what it asked and the budget;
+// a task asking for less, or for none, says nothing (#8659).
+func TestATasksCapAboveTheBudgetIsLogged(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&buf, nil))
+	budget20 := WithMaxTurns(newCoreAgentDriver(), 20)
+
+	_ = taskTurnBudget(budget20, 50, log, "task-over")
+	var line map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &line); err != nil {
+		t.Fatalf("log %q: %v", buf.String(), err)
+	}
+	if line["msg"] != "the task asked for more model turns than the worker's budget; the budget stands" ||
+		line["task"] != "task-over" || line["asked"] != float64(50) || line["budget"] != float64(20) || line["level"] != "INFO" {
+		t.Errorf("log line %v", line)
+	}
+
+	buf.Reset()
+	_ = taskTurnBudget(budget20, 5, log, "task-under")
+	_ = taskTurnBudget(budget20, 0, log, "task-none")
+	_ = taskTurnBudget(budget20, 20, log, "task-equal")
+	if buf.Len() != 0 {
+		t.Errorf("a cap at or below the budget, or none, logged %q", buf.String())
 	}
 }

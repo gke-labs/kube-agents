@@ -54,6 +54,8 @@ RUN CGO_ENABLED=0 GOOS=linux go-licenses check ./cmd/web-console \
       "third_party/: the license of each Go module compiled into web-console" \
       "(by module path), with its NOTICE file where it has one; third_party/go/ is the Go" \
       "standard library and runtime, linked into each of them." \
+      "" \
+      "Operating system packages, their licenses and their source: https://gke-labs.github.io/kube-agents/reference/third-party-software/" \
       > /out/licenses/README
 
 # The page is embedded in the binary and nothing is written to disk, so the
