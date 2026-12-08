@@ -63,3 +63,4 @@
 # agent-kanban-smoke
 # vcs-spent-branch-reuse
 # compliance-rbac-overgrant
+upgrade-retrospective-canary-merges-child-reviews
