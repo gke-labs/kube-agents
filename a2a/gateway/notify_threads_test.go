@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -457,5 +458,98 @@ func TestAnEventThreadDeliveryPostsIntoItsThread(t *testing.T) {
 	}
 	if posts := home.all(); len(posts) != 1 || posts[0].thread != alertThreadTS {
 		t.Fatalf("posts = %+v, want one reply in the alert's thread", posts)
+	}
+}
+
+// pendingAgain marks the trigger's only run unpublished, as a publish that
+// failed leaves it, and applies edit to it.
+func pendingAgain(t *testing.T, tr *triggerRig, edit func(*TriggerRun)) {
+	t.Helper()
+	ctx := context.Background()
+	rec, err := tr.g.reg.Get(ctx, "trigger:schedule/kubeagents-system/compliance-audit")
+	if err != nil || rec == nil || len(rec.TriggerRuns) != 1 {
+		t.Fatalf("record: %+v, %v", rec, err)
+	}
+	// As a failed publish restores it: the run's task entry and active task
+	// gone, so the republish writes them again.
+	task := rec.TriggerRuns[0].Task
+	rec.TriggerRuns[0].Published = false
+	rec.Tasks = slices.DeleteFunc(rec.Tasks, func(r TaskRef) bool { return r.ID == task })
+	rec.ActiveTask = nil
+	if edit != nil {
+		edit(&rec.TriggerRuns[0])
+	}
+	if err := tr.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAPendingRunKeepsItsFirstSubmissionsDelivery: a pending run is
+// published again with the delivery it was minted with, as it is with its
+// trigger, whatever delivery the retry carries.
+func TestAPendingRunKeepsItsFirstSubmissionsDelivery(t *testing.T) {
+	tr := startTriggerRig(t, nil)
+	tr.g.setHomeReporters(&threadedReporter{})
+	s := goodScheduleSubmit()
+	first := tr.submit(t, "schedule", s)
+	if first.Refused != nil || first.TaskID == "" {
+		t.Fatalf("first reply = %+v, want a task", first)
+	}
+	waitFor(t, "the first publish", func() bool { return len(tr.submissions()) == 1 })
+	pendingAgain(t, tr, nil)
+
+	retry := threadSubmit(func(d *lib.ScheduleDelivery) { d.ThreadID = unrecordedTS })
+	retry.IdempotencyKey = s.IdempotencyKey
+	again := tr.submit(t, "schedule", retry)
+	if again.Refused != nil || again.TaskID != first.TaskID {
+		t.Fatalf("the pending run's retry = %+v, want task %s", again, first.TaskID)
+	}
+	waitFor(t, "the run published again", func() bool { return len(tr.submissions()) == 2 })
+
+	rec, err := tr.g.reg.Get(context.Background(), "trigger:schedule/kubeagents-system/compliance-audit")
+	if err != nil || rec == nil {
+		t.Fatalf("record: %v", err)
+	}
+	if rec.Delivery == nil || *rec.Delivery != s.Delivery {
+		t.Errorf("the conversation's delivery = %+v, want the first submission's %+v", rec.Delivery, s.Delivery)
+	}
+	var entry *TaskRef
+	for i := range rec.Tasks {
+		if rec.Tasks[i].ID == first.TaskID {
+			entry = &rec.Tasks[i]
+		}
+	}
+	if entry == nil || entry.Delivery == nil || *entry.Delivery != s.Delivery {
+		t.Errorf("the run's task entry = %+v, want the first submission's delivery %+v", entry, s.Delivery)
+	}
+	if run := rec.triggerRun(s.IdempotencyKey); run == nil || run.Delivery == nil || *run.Delivery != s.Delivery {
+		t.Errorf("the recorded run = %+v, want its delivery pinned to the first submission's", run)
+	}
+}
+
+// TestAPendingRunWithNoPinnedDeliveryTakesTheThreadChecks: a pending run
+// recorded before the delivery was pinned publishes its retry's delivery,
+// so a retry naming a thread takes the ingress thread checks.
+func TestAPendingRunWithNoPinnedDeliveryTakesTheThreadChecks(t *testing.T) {
+	tr := startTriggerRig(t, nil)
+	tr.g.setHomeReporters(&threadedReporter{})
+	recordAlertThread(t, tr.g, threadedHomeID, alertThreadTS)
+	s := goodScheduleSubmit()
+	first := tr.submit(t, "schedule", s)
+	if first.Refused != nil || first.TaskID == "" {
+		t.Fatalf("first reply = %+v, want a task", first)
+	}
+	waitFor(t, "the first publish", func() bool { return len(tr.submissions()) == 1 })
+	pendingAgain(t, tr, func(r *TriggerRun) { r.Delivery = nil })
+
+	retry := threadSubmit(nil)
+	retry.IdempotencyKey = s.IdempotencyKey
+	again := tr.submit(t, "schedule", retry)
+	if again.Refused == nil || again.Refused.Reason != lib.TriggerRefusedInvalid || again.TaskID != "" {
+		t.Fatalf("the retry from a source not trusted for threads = %+v, want refused %s", again, lib.TriggerRefusedInvalid)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := len(tr.submissions()); n != 1 {
+		t.Fatalf("%d submissions, want the first alone", n)
 	}
 }

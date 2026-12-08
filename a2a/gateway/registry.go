@@ -250,6 +250,11 @@ type TriggerRun struct {
 	// refuses an authority that doesn't equal its grant. Nil on runs
 	// recorded before the field existed, which publish from the retry.
 	Trigger *capability.Trigger `json:"trigger,omitempty"`
+	// Delivery is the first submission's delivery, pinned like Trigger: a
+	// pending run is published again with it, whatever delivery the retry
+	// carries. Nil on runs recorded before the field existed, whose retry
+	// takes ingress's delivery checks and publishes its own.
+	Delivery *lib.ScheduleDelivery `json:"delivery,omitempty"`
 	// Published says the run's submission is on the bus.
 	Published bool `json:"published,omitempty"`
 	// Tier, Creator, ScheduledRun and RunClaims are a user schedule's run's
