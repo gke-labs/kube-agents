@@ -1,6 +1,7 @@
 package answerscrub
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -94,6 +95,9 @@ func TestEverySecretObjectInAToolsOutputIsRead(t *testing.T) {
 // everything after it off.
 func TestASecretAfterManyOrBadJSONLinesIsRead(t *testing.T) {
 	one := secretJSON(t, "Opaque", map[string]string{"password": synthEveryA})
+	// A Secret whose first data value is cut mid-line: the next pair is read as a pair.
+	cutValue := "log:\n{\"kind\":\"Secret\",\"data\":{\n  \"a\": \"QUJD\n  \"b\": \"" + base64.StdEncoding.EncodeToString([]byte(synthEveryA)) + "\",\n  \"c\": \"" + base64.StdEncoding.EncodeToString([]byte(synthEveryB)) + "\"\n}}\n"
+	nested0 := "log:\n{\n\"kind\": \"Secret\",\n\"metadata\":\n{\"name\": \"app-db\"},\n\"data\":\n{\"password\": \"" + base64.StdEncoding.EncodeToString([]byte(synthEveryA)) + "\"}\n}\n"
 	many := func(n int) string {
 		var b strings.Builder
 		b.WriteString("events:\n")
@@ -120,6 +124,30 @@ func TestASecretAfterManyOrBadJSONLinesIsRead(t *testing.T) {
 		// Past the per-line tries, but one bad line among the first lines:
 		// the lines must still be tried one by one there.
 		"after lines that decode with a bad one among them": "events:\n{\"n\":1}\nnext\n{\"msg\": \"unterminated\nnext\n{\"n\":2}\nnext\n" + one,
+		// Past the per-line tries the rest is scanned in one piece: a stray
+		// quote there must not pair with a later line's.
+		"past the cap, after a line with an unclosed quote":             many(400) + "{\"msg\": \"unterminated\n" + one,
+		"past the cap, after an unclosed quote and a quoted word":       many(400) + "{\"msg\": \"unterminated\nsee \"x\" here\n" + one,
+		"past the cap, after an unclosed quote ending in a backslash":   many(400) + "{\"msg\": \"unterminated\\\n" + compact(t, one),
+		"after an unclosed quote, scanned with the Secret in one piece": "log:\n{\"msg\": \"unterminated\n{\"x\": \"y\"}\n" + one,
+		// A nested value on a line of its own no deeper than the Secret's
+		// opening brace: still inside it, after its key's colon or an item's comma.
+		"with a nested object at the opening indent":                     "log:\n  {\n    \"apiVersion\": \"v1\",\n    \"kind\": \"Secret\",\n    \"metadata\":\n  {\n    \"name\": \"app-db\"\n  },\n    \"data\": {\"password\": \"" + base64.StdEncoding.EncodeToString([]byte(synthEveryA)) + "\"}\n  }\n",
+		"after a value cut mid-line inside the data block":               cutValue,
+		"past the cap, after a value cut mid-line inside the data block": many(400) + cutValue,
+		"with a nested object at column 0":                               nested0,
+		// A retry that reads a broken line's object with the Secret after it:
+		// the Secret's line is still tried on its own.
+		"as a broken Secret's data, read by a retry":                                "log:\n{\"kind\": \"Secret\", \"data\":\n" + compact(t, one) + "\n}\n",
+		"under a key a later one overwrites, read by a retry":                       "log:\n{\"x\":\n" + compact(t, one) + "\n, \"x\": 1}\n",
+		"on the line after a value a retry read":                                    "log:\n{\"x\":\n{\"a\": 1}\n} " + compact(t, one) + "\n",
+		"with a nested object at column 0, after two broken lines ending in commas": "log:\n{\"x\": oops,\n{\"y\": oops,\n" + nested0 + strings.Repeat("padding line\n", 2000),
+		// A broken line ending in a key's colon, then a Secret on a line of its
+		// own: the Secret is a value of its own, not that key's.
+		"after a broken line ending in a data key's colon":       "log:\n{\"data\":\n" + one,
+		"after a broken line ending in a stringData key's colon": "log:\n{\"x\": 1, \"stringData\":\n" + one,
+		"after a broken line ending in a comma":                  "log:\n[{\"x\": oops},\n" + one,
+		"in a List whose item starts at the list's indent":       "log:\n{\"kind\": \"List\", \"items\": [\n" + one + "\n]}\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			var s Seen
@@ -200,18 +228,38 @@ func TestOtherObjectsAfterALineAreNotReadAsSecrets(t *testing.T) {
 // Reading objects after other lines stays linear: many lines that open a
 // brace and decode to nothing, then a long one that never closes.
 func TestEmbeddedObjectsAreReadInLinearTime(t *testing.T) {
-	var b strings.Builder
-	b.WriteString("Secret listing\n")
+	var bad strings.Builder
+	bad.WriteString("Secret listing\n")
 	for i := 0; i < 20000; i++ {
-		b.WriteString("{ not json\n[1]\n")
+		bad.WriteString("{ not json\n[1]\n")
 	}
-	b.WriteString(strings.Repeat("[", 1<<20))
-	start := time.Now()
-	var s Seen
-	s.CollectToolResult(stdoutResult(t, b.String()))
-	// About two seconds, the same as the scan before embedded objects were
-	// read: the read decodes each byte at most twice.
-	if d := time.Since(start); d > 30*time.Second {
-		t.Errorf("a %d-byte result took %v", b.Len(), d)
+	bad.WriteString(strings.Repeat("[", 1<<20))
+	for name, text := range map[string]string{
+		"lines that decode to nothing, then one that never closes": bad.String(),
+		// Each try's stretch ends at the next line; the decode stops there, cut
+		// short, and its retry reads on to the end of the text: the retries
+		// are bounded by the text's length in all.
+		"values cut short at their stretch, the rest one long value": "Secret\n" + strings.Repeat("{\"k\": [\n", 250) + strings.Repeat("1,\n", 1<<20),
+		// Values that decode, then a long tail: nothing reads ahead past a try.
+		// The same, the long value broken at its end: each retry fails there, on a syntax error.
+		"values cut short at their stretch, the rest one long broken value": "Secret\n" + strings.Repeat("{\"k\": [\n", 250) + strings.Repeat("1,\n", 1<<20) + "x",
+		"values that decode, then a long tail":                              "Secret\n" + strings.Repeat("{},\n", 250) + strings.Repeat("x,\n", 1<<20),
+	} {
+		t.Run(name, func(t *testing.T) {
+			start := time.Now()
+			var s Seen
+			s.CollectToolResult(stdoutResult(t, text))
+			if d := time.Since(start); d > 30*time.Second {
+				t.Errorf("a %d-byte result took %v", len(text), d)
+			}
+			// What the retries' decoders take from the text is bounded by a
+			// multiple of its length: twice past their stretches, once more
+			// for the stretches themselves, and the decoder's buffering.
+			// Unbounded, these take it once per try.
+			c := toolResultCollector{set: &Seen{}}
+			if got := c.embeddedJSON(text, 0); got > 8*len(text) {
+				t.Errorf("the retries took %d bytes of a %d-byte text", got, len(text))
+			}
+		})
 	}
 }
