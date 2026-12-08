@@ -559,15 +559,15 @@ func TestAConfigRollInFlightDelaysTheFirstStep(t *testing.T) {
 }
 
 // A record below the first hop over a bus running an image whose tag says no
-// version holds the bus: the running server's version is unknown, so a step
-// from the record could start an older server on its stores.
+// version holds the bus: the tag can't say what runs, so a step from the
+// record could start an older server on its stores. The servers decide the
+// record: they report 2.15.0, so that is recorded and advised, never the
+// stale 2.10.29 below them (#8568 review).
 func TestAnUnversionedLiveImageUnderAPreHopRecordHoldsTheBus(t *testing.T) {
-	// The servers report a newer version than the record, so nothing the
-	// operator can render is safe to start from them.
 	rig := newWalkRig(t, 3, "2.15.0", "nats:latest", recJSON("2.10.29"))
 	g := rig.reconcile()
-	if g.image != "" || rig.record() != "2.10.29" || !strings.Contains(g.message, "2.10.29") {
-		t.Fatalf("guard = %+v, record %s; want the StatefulSet held and the record kept", g, rig.record())
+	if g.image != "" || rig.record() != "2.15.0" || strings.Contains(g.message, "2.10.29") || !strings.Contains(g.message, "NATS server 2.15.0") {
+		t.Fatalf("guard = %+v, record %s; want the StatefulSet held, the record at 2.15.0 and nothing below it advised", g, rig.record())
 	}
 }
 
@@ -796,7 +796,7 @@ func TestAHeldBusUnderAForeignNewerImageAdvisesTheNewestServersVersion(t *testin
 	rig := newWalkRig(t, 3, "2.10.29", "mirror.example/x/nats:2.14.10-alpine", recJSON("2.10.29"))
 	rig.version["test-agent-a2a-nats-2"] = "2.13.4"
 	g := rig.reconcile()
-	if strings.Contains(g.message, "Fix the annotation to the version the bus runs") || !strings.Contains(g.message, "set the bus image to one that is NATS server 2.13.4") {
+	if strings.Contains(g.message, "Fix the annotation to the version the bus runs") || !strings.Contains(g.message, "set the bus StatefulSet's server container image to one that is NATS server 2.13.4") {
 		t.Fatalf("message = %q; want advice to set the image to 2.13.4, not to record the StatefulSet's tag", g.message)
 	}
 }
@@ -811,7 +811,7 @@ func TestAHeldBusUnderAForeignOlderImageAdvisesTheNewestServersVersion(t *testin
 	if g.image != "" || rig.record() != "2.13.4" {
 		t.Fatalf("guard = %+v, record %s; want the bus held with the record at 2.13.4", g, rig.record())
 	}
-	if strings.Contains(g.message, "Fix the annotation") || !strings.Contains(g.message, "set the bus image to one that is NATS server 2.13.4") {
+	if strings.Contains(g.message, "Fix the annotation") || !strings.Contains(g.message, "set the bus StatefulSet's server container image to one that is NATS server 2.13.4") {
 		t.Fatalf("message = %q; want advice to set the image to 2.13.4, not to edit the record", g.message)
 	}
 }
@@ -823,7 +823,62 @@ func TestTheRecordHoldDoesntCallTheOperatorsOwnImageForeign(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.10.29", defaultA2ANATSImage, recJSON("2.10.29"))
 	rig.version["test-agent-a2a-nats-2"] = "2.13.4"
 	g := rig.reconcile()
-	if g.image != "" || strings.Contains(g.message, "isn't this operator's image") || !strings.Contains(g.message, "set the bus image to one that is NATS server 2.13.4") {
+	if g.image != "" || strings.Contains(g.message, "isn't this operator's image") || !strings.Contains(g.message, "set the bus StatefulSet's server container image to one that is NATS server 2.13.4") {
 		t.Fatalf("guard = %+v; want the bus held, advice to set 2.13.4, and no claim that the operator's image is foreign", g)
+	}
+}
+
+// A record below a running server, under a tag that says no version, must
+// never be held with advice to set an image below that server (#8568 review).
+func TestAStaleRecordUnderAnUnversionedTagNeverAdvisesAnImageBelowARunningServer(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.10.29", "nats:alpine", recJSON("2.10.29"))
+	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	g := rig.reconcile()
+	if strings.Contains(g.message, "set the bus StatefulSet's server container image to one that is NATS server 2.10.29") {
+		t.Fatalf("record %s, message = %q; advises an image below a server on 2.14.10", rig.record(), g.message)
+	}
+}
+
+// That hold records the newest server and advises its version, which is at
+// or above every server, on the StatefulSet's container, not A2A_NATS_IMAGE
+// (which pins the bus).
+func TestAStaleRecordUnderAnUnversionedTagRecordsTheNewestServer(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.10.29", "nats:alpine", recJSON("2.10.29"))
+	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	g := rig.reconcile()
+	if g.image != "" || rig.record() != "2.14.10" {
+		t.Fatalf("guard = %+v, record %s; want the bus held with the record at 2.14.10", g, rig.record())
+	}
+	if !strings.Contains(g.message, "set the bus StatefulSet's server container image to one that is NATS server 2.14.10") || !strings.Contains(g.message, a2aNATSImageEnvVar) {
+		t.Fatalf("message = %q; want the StatefulSet's container image at 2.14.10, and a word on %s", g.message, a2aNATSImageEnvVar)
+	}
+}
+
+// With a server unreadable, the newest version can't be known: the bus is
+// held without advising any image.
+func TestAStaleRecordUnderAnUnversionedTagWithAnUnreadableServerAdvisesNoImage(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.10.29", "nats:alpine", recJSON("2.10.29"))
+	r := rig.poller.r
+	inner := r.busVarz
+	r.busVarz = func(ctx context.Context, a *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error) {
+		if pod.Name == "test-agent-a2a-nats-2" {
+			return a2aBusVarz{}, errors.New("connection refused")
+		}
+		return inner(ctx, a, pod)
+	}
+	g := rig.reconcile()
+	if g.image != "" || g.message == "" || strings.Contains(g.message, "set the bus") || strings.Contains(g.message, "newer than NATS server") {
+		t.Fatalf("guard = %+v; want the bus held, no image advised, and no claim the tag is newer", g)
+	}
+}
+
+// Servers newer than the operator's own version, under a hand-set image, are
+// recorded before the guard reads the record, so the operator's older image
+// is refused rather than rolled over them (#8568 review).
+func TestServersNewerThanTheOperatorsVersionRefuseItsOlderImage(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.15.0", "mirror.example/x/nats:2.15.0-alpine", recJSON("2.12.15"))
+	g := rig.reconcile()
+	if g.image == defaultA2ANATSImage || rig.record() != "2.15.0" {
+		t.Fatalf("guard = %+v, record %s; want the record at 2.15.0 and the operator's 2.14.10 image not rendered", g, rig.record())
 	}
 }

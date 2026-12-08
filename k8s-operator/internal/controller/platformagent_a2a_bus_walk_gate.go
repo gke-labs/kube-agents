@@ -61,8 +61,17 @@ func (r *PlatformAgentReconciler) readA2ABusWalkGate(ctx context.Context, agent 
 		servers[v.Pod] = true
 	}
 	replicas := int(busServers(sts))
-	if c := meta.FindStatusCondition(agent.Status.Conditions, busStreamsPresentConditionType); c == nil || c.Status != metav1.ConditionTrue {
+	// A one-server bus is judged by its server alone, so it needs
+	// BusStreamsPresent True. A multi-server bus is judged from every
+	// server's /jsz below; there BusStreamsPresent holds the gate only when
+	// it is False (a stream the provision Job creates is missing), not while
+	// it is Unknown, as it stays without the exporter image.
+	c := meta.FindStatusCondition(agent.Status.Conditions, busStreamsPresentConditionType)
+	if replicas <= 1 && (c == nil || c.Status != metav1.ConditionTrue) {
 		return fail(true, "%s isn't True", busStreamsPresentConditionType)
+	}
+	if replicas > 1 && c != nil && c.Status == metav1.ConditionFalse {
+		return fail(true, "%s is False", busStreamsPresentConditionType)
 	}
 	if replicas <= 1 {
 		return a2aBusGateResult{Pass: true, Settled: true}

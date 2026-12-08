@@ -194,3 +194,27 @@ func TestTheGateOnAMultiServerBusNeedsItsStreamsPresent(t *testing.T) {
 		t.Fatalf("gate = %+v, want a failure naming %s", g, busStreamsPresentConditionType)
 	}
 }
+
+// Without the exporter BusStreamsPresent stays Unknown; on a multi-server
+// bus the gate judges streams from each server's /jsz, so Unknown doesn't
+// hold it, while False (a stream the provision Job creates is missing) does.
+func TestTheGateOnAMultiServerBusIgnoresAnUnknownStreamsPresent(t *testing.T) {
+	rig := newBusWalkRig(t, 3, "2.11.17")
+	rig.setStreamsPresent(metav1.ConditionUnknown)
+	if g := rig.gate("2.11.17"); !g.Pass {
+		t.Fatalf("gate = %+v, want a pass with BusStreamsPresent Unknown", g)
+	}
+	rig.setStreamsPresent(metav1.ConditionFalse)
+	if g := rig.gate("2.11.17"); g.Pass || !strings.Contains(g.Failed, busStreamsPresentConditionType) {
+		t.Fatalf("gate = %+v, want a failure naming %s", g, busStreamsPresentConditionType)
+	}
+}
+
+// A one-server bus is judged by its server alone, so it still needs True.
+func TestTheGateOnAOneServerBusNeedsStreamsPresentTrueNotUnknown(t *testing.T) {
+	rig := newBusWalkRig(t, 1, "2.11.17")
+	rig.setStreamsPresent(metav1.ConditionUnknown)
+	if g := rig.gate("2.11.17"); g.Pass {
+		t.Fatalf("gate = %+v, want a failure with BusStreamsPresent Unknown on one server", g)
+	}
+}
