@@ -1477,6 +1477,15 @@
 # FIXTURE_NOT_READY entry.
 ./tasks/fleet-audit-manifest-fix-names-stalled-config-connector/task.yaml
 
+# A "Not published" note gives the words that ask for the full audit (#5076).
+# When the completion gate closes a card that asked for an audit by its SOP
+# and ran none, its note now ends with a fixed per-stream request. Graded on
+# the note as the person reads it; red only when the worker misses the audit
+# route twice, which the dev installs did not show (registered under the
+# "didn't turn red on demand" exemption). deployer: noop, read-only on the
+# project; a full reliability audit, in the band of the other fleet-audit cases.
+./tasks/fleet-audit-not-published-note-gives-the-request/task.yaml
+
 # An on-demand audit that moved nothing still reports its ledger URL (#1929).
 # prebuilt/stale-audit-ledger with ledger_kind "gap" opens an ai-security-audit
 # ledger that a coverage gap opened; the clean run closes it with nothing new
