@@ -407,7 +407,7 @@ def graded(record: Dict[str, object]) -> bool:
 
     A build's records list every run it has graded so far (publish_cache.py
     rebuilds `runs` from the verdicts on each call), so its newest record
-    speaks for it. A record listing none is a build still before its first
+    speaks for it, in night_commit() and fetch() alike. A record listing none is a build still before its first
     verdict, or one that grades no case on the lane's matrix:
     ci-kube-agents-eval-nightly-slack records as the lane's mode and forge with
     no runs every morning, and would otherwise anchor any lane run after it on
@@ -807,11 +807,13 @@ class Fetcher:
                 if not self._same_job(record):
                     result.other_job_records += 1
                     continue
+                newest_of_build = build not in produced_by
                 produced_by.setdefault(build, set()).update(produced, counts)
                 for pair, count in counts.items():
                     counted.setdefault(build, {}).setdefault(pair, count)  # newest record first
                 # Objects and runs still come from an ungraded build; only the night skips it.
-                if graded(record):
+                # Its newest record decides, as in night_commit(): an older one listing runs does not.
+                if newest_of_build and graded(record):
                     try:
                         commits.setdefault(build, self._commit(record))
                     except Refused:
