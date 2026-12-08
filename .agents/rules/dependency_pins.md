@@ -47,6 +47,8 @@ Not a new pin:
 - A second use of a GitHub Action or image the tree already pins. Use the commit the tree uses.
 - An indirect version the resolver adds to a manifest that exists at the base, and a workflow or
   action of this repository.
+- A lower bound, such as a Terraform `required_providers` range: the exception under "What is
+  current" says why.
 
 ## What is current
 
