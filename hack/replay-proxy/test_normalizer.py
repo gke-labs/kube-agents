@@ -1667,15 +1667,41 @@ class EvalPoolProjectTest(unittest.TestCase):
         self.assertEqual(norm("project_id%3D%22kube-agents-evals-22%22"), "project_id%3D%22⟦EVALPROJECT_1⟧%22")
         self.assertEqual(norm("gitlab.com%2Fgke-agentic%2Fkube-agents-evals-22-infra"),
                          "gitlab.com%2Fgke-agentic%2F⟦EVALPROJECT_1⟧-infra")
-        self.assertEqual(norm("x%2Fkube-agents-evals-token-minter"), "x%2Fkube-agents-evals-token-minter")
+        self.assertEqual(norm("x%2Fkube-agents-evals-large-gitops"), "x%2Fkube-agents-evals-large-gitops")
 
     def test_two_projects_in_one_request_stay_apart(self):
         self.assertEqual(norm("kube-agents-evals-3 and kube-agents-evals-31"), "⟦EVALPROJECT_1⟧ and ⟦EVALPROJECT_2⟧")
 
     def test_names_that_are_no_pool_project_stay_literal(self):
-        for raw in ("kube-agents-evals-token-minter[bot]", "gke-agentic/kube-agents-evals-large-gitops",
+        for raw in ("gke-agentic/kube-agents-evals-large-gitops",
                     "kube-agents-evals-project", "gs://kube-agents-evals-nightly-logs/", "kube-agents-evals-ledger-reader",
                     "kube-agents-evals-31x", "xkube-agents-evals-31", "kube-agents-evalsx", "kube-agents-evals-2b"):
+            with self.subTest(raw=raw):
+                self.assertEqual(norm(raw), raw)
+
+
+class EvalMinterAppTest(unittest.TestCase):
+    """The pool's repositories are spread over copies of the token-minter App,
+    so the name the agent writes as follows from the project a run leased."""
+
+    def test_the_app_name_is_one_identifier_with_or_without_its_number(self):
+        for raw in ("kube-agents-evals-token-minter", "kube-agents-evals-token-minter-2", "kube-agents-evals-token-minter-12"):
+            with self.subTest(raw=raw):
+                self.assertEqual(norm(f"opened by {raw}[bot]"), "opened by ⟦EVALMINTER_1⟧[bot]")
+                self.assertEqual(norm(f"https://github.com/apps/{raw}"), "https://github.com/apps/⟦EVALMINTER_1⟧")
+                self.assertEqual(norm(f"apps%2F{raw}"), "apps%2F⟦EVALMINTER_1⟧")
+
+    def test_runs_on_projects_of_different_apps_match(self):
+        def body(project, app):
+            return request(f"You are cluster-{project}-seeded-a-us-central1-a, project {project}",
+                           json.dumps({"output": f"pull request 12 in gke-agentic/{project}-infra opened by {app}[bot]"}))
+        first = fp(body("kube-agents-evals-4", "kube-agents-evals-token-minter"))
+        self.assertEqual(first, fp(body("kube-agents-evals-37", "kube-agents-evals-token-minter-4")))
+        self.assertEqual(first, fp(body("kube-agents-evals-12", "kube-agents-evals-token-minter-2")))
+
+    def test_names_that_only_start_like_the_app_stay_literal(self):
+        for raw in ("kube-agents-evals-token-minter-2b", "kube-agents-evals-token-minterx", "xkube-agents-evals-token-minter",
+                    "kube-agents-evals-token-minter-key", "kube-agents-evals-ledger-reader-2"):
             with self.subTest(raw=raw):
                 self.assertEqual(norm(raw), raw)
 
