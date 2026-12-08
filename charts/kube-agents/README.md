@@ -1025,6 +1025,17 @@ release where `operator.mcpServer.enabled` defaulted to `false` uses
 [MCP server page](https://gke-labs.github.io/kube-agents/reference/a2a-mcp/) is canonical for
 what it renders and how a client connects.
 
+### Scheduled runs (`operator.agentSchedules.enabled`)
+
+The operator runs `AgentSchedule` objects by default (`operator.agentSchedules.enabled: true`):
+it submits each due run to the A2A gateway as an unattended task and renders the built-in
+schedules. The one built-in row is the compliance-audit canary, which renders only where the fleet-audit profile is enabled (`profiles.fleetAudit.enabled`, off by default) and runs that audit daily in shadow. A user-created schedule is admitted but doesn't fire yet. Setting
+`operator.agentSchedules.enabled: false` sets `A2A_AGENT_SCHEDULES=false` on the controller
+manager: schedules are then stored and nothing fires, and the operator holds no trigger grant
+on the bus. An `A2A_AGENT_SCHEDULES` entry in `operator.extraEnv` still works and wins over the
+value. The [AgentSchedule page](https://gke-labs.github.io/kube-agents/operator/agentschedule-crd/)
+is canonical for what a schedule does.
+
 ### Card stop (`operator.cardStop.enabled`)
 
 `operator.cardStop.enabled: true` sets `A2A_CARD_STOP=true` on the controller manager, which

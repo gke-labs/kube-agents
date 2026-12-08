@@ -311,6 +311,11 @@ operator.profileDispatcher.
 - name: A2A_PROFILE_DISPATCHER
   value: "false"
 {{- end -}}
+{{- $schedules := (.Values.operator.agentSchedules | default dict) -}}
+{{- if and (hasKey $schedules "enabled") (eq (toString $schedules.enabled) "false") (not (hasKey $named "A2A_AGENT_SCHEDULES")) }}
+- name: A2A_AGENT_SCHEDULES
+  value: "false"
+{{- end -}}
 {{- if and (.Values.operator.cardStop | default dict).enabled (not (hasKey $named "A2A_CARD_STOP")) }}
 - name: A2A_CARD_STOP
   value: "true"

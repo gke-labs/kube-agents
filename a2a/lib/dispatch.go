@@ -542,6 +542,12 @@ type DispatchProfile struct {
 	// script not listed here. A script-run task's path comes from here,
 	// never from the task.
 	Scripts []DispatchScript `json:"scripts,omitempty"`
+	// RepositoryReads is the profile's spec.repositoryReads (#8290): its
+	// read-tier tasks that name no cluster and carry no trigger are minted a
+	// repository-read credential (taskcred.Claims.RepoRead), which the
+	// broker admits to the version-control read verbs alone. False, they are
+	// minted none, as before.
+	RepositoryReads bool `json:"repositoryReads,omitempty"`
 	// ScriptsOnly, set, makes the profile take script-run tasks alone
 	// (spec.scriptsOnly, #5622): the dispatcher refuses a submission whose
 	// trigger names no script. The gateway refuses the same first, from the
