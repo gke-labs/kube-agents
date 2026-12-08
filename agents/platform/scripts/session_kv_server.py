@@ -3406,6 +3406,11 @@ ALERT_SENT_WITHOUT_THREAD = "\x00alert-sent-without-thread"
 # of a home channel and kept it for the digest it posts once one is set
 # (chat_notify.kept). Nothing posted now; the caller must not re-send.
 ALERT_KEPT_FOR_DIGEST = "\x00alert-kept-for-digest"
+# How long the initial alert's send may run before it is killed. `hermes send`
+# under gVisor spends over a minute on Python startup alone and took minutes per
+# alert on kube-agents-autopush (#2460), so this is generous; what matters is
+# that it is finite, so a hung send ends in a log line instead of nothing.
+INITIAL_ALERT_SEND_TIMEOUT_SECONDS = 600
 
 
 def _run_alert_send(active_platform: str, alert_msg: str, session_id: str = "") -> subprocess.CompletedProcess:
@@ -3427,7 +3432,8 @@ def _run_alert_send(active_platform: str, alert_msg: str, session_id: str = "") 
                 capture_output=True,
                 text=True,
                 stdin=subprocess.DEVNULL,
-                env=_run_env()
+                env=_run_env(),
+                timeout=chat_notify.subprocess_timeout(active_platform, INITIAL_ALERT_SEND_TIMEOUT_SECONDS),
             )
         except subprocess.CalledProcessError as exc:
             if delay is None or not chat_notify.route_unavailable(exc.returncode):
@@ -3470,6 +3476,14 @@ def _post_initial_alert(active_platform: str, alert_msg: str, session_id: str = 
             logger.warning(f"Alert to '{active_platform}' was refused for want of a home channel and kept by the gateway for its digest")
             return ALERT_KEPT_FOR_DIGEST
         logger.error(f"Failed to post warning alert. Stdout: {exc.stdout}. Stderr: {exc.stderr}. Exc: {exc}")
+    except subprocess.TimeoutExpired as exc:
+        # Killed mid-send: the post may have landed before the hang, so like
+        # the gateway's no-answer above it counts as sent and is not re-sent.
+        logger.error(
+            f"Alert to '{active_platform}' did not finish in {exc.timeout:g}s and was killed; "
+            "treating it as sent, unconfirmed"
+        )
+        return ALERT_SENT_WITHOUT_THREAD
     except Exception as exc:
         logger.error(f"Failed to post warning alert or parse message_id response: {exc}")
     return None
