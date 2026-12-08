@@ -36858,6 +36858,41 @@ class TestShadowRun(BaseTestCase):
         declarations = json.loads(Path(out[audit_report.DECLARATIONS_PATH_KEY]).read_text(encoding="utf-8"))
         self.assertEqual(declarations[audit_report.DECLARATIONS_KEY], [])
 
+    def delegated_store(self, run_id="task-1", fails=None):
+        store = mock.MagicMock()
+        self.patch_attr("shadow_store_repo", lambda audit_id: "acme/gitops")
+        if fails is not None:
+            store.request_declared.side_effect = fails
+        self.patch_attr("_report_store_client", lambda: store)
+        status = audit_report._report_status()
+        patcher = patch.object(status, "task_id_from_credential", return_value=run_id)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return store
+
+    def test_a_delegated_start_asks_the_broker_for_its_record_on_its_own_stream(self):
+        # The broker computes the record (#7950): start asks once, with no
+        # body, on the run's own stream and under its own task id.
+        store = self.delegated_store()
+        with patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: f"{AUDIT}-canary"}):
+            self.start(audit_report.STORE_ONLY_FLAG, audit_report.SEARCH_DELEGATED_FLAG)
+        store.request_declared.assert_called_once_with(f"{AUDIT}-canary", "acme/gitops", "task-1")
+
+    def test_a_delegated_start_whose_request_fails_still_starts_and_withholds(self):
+        self.delegated_store(fails=RuntimeError("HTTP 502"))
+        lines: list[str] = []
+        real_log = audit_report.log
+        with patch.object(audit_report, "log", side_effect=lambda msg: (lines.append(msg), real_log(msg))):
+            out = self.start(audit_report.STORE_ONLY_FLAG, audit_report.SEARCH_DELEGATED_FLAG)
+        self.assertTrue(out[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
+        self.assertTrue(any("computed no record" in line and "withheld" in line for line in lines), lines)
+
+    def test_a_start_without_the_flag_asks_no_broker(self):
+        store = self.delegated_store()
+        with patch.object(audit_report, "discover_declarations", return_value=([], [], [])):
+            self.start(audit_report.STORE_ONLY_FLAG)
+        store.request_declared.assert_not_called()
+
     def test_a_start_without_the_flag_still_searches(self):
         with patch.object(audit_report, "discover_declarations", return_value=([], [], [])) as discover:
             out = self.start(audit_report.STORE_ONLY_FLAG)
@@ -36876,6 +36911,7 @@ class TestShadowRun(BaseTestCase):
     def stored_declared(self, raw, run_id="task-1"):
         """Patch the broker store client to answer `raw` for this run's declared-intent record."""
         store = mock.MagicMock()
+        self.patch_attr("shadow_store_repo", lambda audit_id: "acme/gitops")
         store.read_declared.return_value = raw
         self.patch_attr("_report_store_client", lambda: store)
         status = audit_report._report_status()
@@ -36883,6 +36919,12 @@ class TestShadowRun(BaseTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         return store
+
+    def test_an_install_with_no_store_repository_reads_no_delegated_record(self):
+        store = self.stored_declared(b"{}")
+        self.patch_attr("shadow_store_repo", lambda audit_id: audit_report.NO_FORGE_REPO)
+        self.assertIsNone(audit_report.delegated_search_result(AUDIT, self.delegated_record()))
+        store.read_declared.assert_not_called()
 
     def test_a_delegated_searchs_record_is_read_for_this_run_and_repository(self):
         good = {"check": "default-sa-automount", "namespace": "payments ", "object": "Deployment / checkout",
@@ -36892,8 +36934,10 @@ class TestShadowRun(BaseTestCase):
             audit_report.RUN_RECORD_SEARCHED_KEY: ["acme/gitops@0123abc", "acme/other@0123abc", "acme/gitops@nothex"],
             audit_report.DECLARATIONS_KEY: [good, "not a dict"],
         }).encode())
-        searched, declarations = audit_report.delegated_search_result(AUDIT, self.delegated_record())
-        store.read_declared.assert_called_once_with(AUDIT, "acme/gitops", "task-1")
+        # Read from the run's own stream: a canary's trigger names it.
+        with patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: f"{AUDIT}-canary"}):
+            searched, declarations = audit_report.delegated_search_result(AUDIT, self.delegated_record())
+        store.read_declared.assert_called_once_with(f"{AUDIT}-canary", "acme/gitops", "task-1")
         # Only the record's own repository, with a commit, is credited.
         self.assertEqual(["acme/gitops@0123abc"], searched)
         # Rebuilt through the parser: canonical fields, nothing extra.

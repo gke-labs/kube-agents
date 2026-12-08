@@ -20070,13 +20070,40 @@ def join_harness_declarations(
     return [str(finding.get("id", "")) for finding in moved] + from_manifest, shielded, shield_filed_namespaces(standing)
 
 
+def request_delegated_search(audit_id: str) -> bool:
+    """Ask the broker to compute this run's declared-intent record (#7950); whether it answered with one.
+
+    A shadow run on a profile reads no repository, so `start --search-delegated`
+    leaves the search to the credential broker: an empty PUT of
+    `runs/declared-<this task>` on the run's own stream (`shadow_stream`) and
+    the install's store key (`shadow_store_repo`, the key the broker admits),
+    and the broker searches the install's publish repository itself and
+    stores the result. Nothing here raises: a store that can't be reached, a refusal
+    or a failed search leaves no record, and `finish` then withholds every
+    declarable posture, as it does for a search of its own that failed.
+    """
+    store = _report_store_client()
+    run_id = _report_status().task_id_from_credential()
+    if store is None or run_id is None:
+        log("Declared intent: the search is delegated, but no report store or task id is available; withheld.")
+        return False
+    try:
+        store.request_declared(shadow_stream(audit_id), shadow_store_repo(audit_id), run_id)
+    except Exception as exc:  # noqa: BLE001 - no record is the one answer
+        log(f"Declared intent: the broker computed no record for this run ({exc}); withheld.")
+        return False
+    log("Declared intent: the broker searched the publish repository for this run; finish reads its record.")
+    return True
+
+
 def delegated_search_result(audit_id: str, record: dict | None) -> tuple[list[str], list[dict]] | None:
     """`(searched, declarations)` from this run's declared-intent record in the report store, or None.
 
     Read only when the run's record says its search was delegated
-    (`start --search-delegated`, #7950), and only from the broker store, under
-    this task's own run id and the record's repository: the record the broker
-    let a task of this run write (credential_proxy.report_declared_permitted).
+    (`start --search-delegated`, #7950), and only from the broker store, on
+    the run's own stream (`shadow_stream`) and the install's store key
+    (`shadow_store_repo`), under this task's own run id: the record the broker
+    computed itself when `start` asked for it (`request_delegated_search`).
     Anything that isn't that record, for this run and repository, is no
     record, and no record leaves every declarable posture withheld. A
     `searched` entry is kept only when it names the record's own repository
@@ -20086,12 +20113,17 @@ def delegated_search_result(audit_id: str, record: dict | None) -> tuple[list[st
         return None
     store = _report_store_client()
     run_id = _report_status().task_id_from_credential()
-    repo = record.get("repo")
-    if store is None or run_id is None or not isinstance(repo, str) or not repo:
+    # The install's store key, as `start` asked under and as the broker
+    # names the record's repository: never the run record's word for it.
+    try:
+        repo = shadow_store_repo(audit_id)
+    except Exception:  # noqa: BLE001 - a list that can't be read is no record
+        repo = None
+    if store is None or run_id is None or not isinstance(repo, str) or not repo or repo == NO_FORGE_REPO:
         log("Declared intent: the search was delegated, but no report store record can be read; withheld.")
         return None
     try:
-        raw = store.read_declared(audit_id, repo, run_id)
+        raw = store.read_declared(shadow_stream(audit_id), repo, run_id)
     except Exception as exc:  # noqa: BLE001 — an unreadable record is no record
         log(f"Declared intent: the delegated search's record could not be read ({exc}); withheld.")
         return None
@@ -23116,6 +23148,8 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
         shadow=shadow,
         search_delegated=search_delegated,
     )
+    if search_delegated:
+        request_delegated_search(audit_id)
 
     print(
         json.dumps(

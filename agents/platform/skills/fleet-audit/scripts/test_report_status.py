@@ -635,20 +635,6 @@ class TestRunStartRecords(ReportStatusTestCase):
         self.assertEqual(first, json.loads(path.read_text())["received_at"])
         self.assertEqual("task-new", self.unfinished()["run_id"])
 
-    def test_a_task_credential_names_its_report_run(self):
-        token = Path(self.scratch) / "task-token"
-        for claims, want in (
-            ({"task": "task-c", "report_run": {"task": "task-p", "stream": "compliance-audit"}}, ("task-p", "compliance-audit")),
-            ({"task": "task-c"}, None),
-            ({"task": "task-c", "report_run": {"task": "Task-P", "stream": "compliance-audit"}}, None),
-            ({"task": "task-c", "report_run": {"task": "task-p", "stream": "a/b"}}, None),
-            ({"task": "task-c", "report_run": "task-p"}, None),
-        ):
-            with self.subTest(claims=claims):
-                token.write_text(f"e30.{base64_claims({'nats': claims})}.sig")
-                with patch.dict(os.environ, {report_status.TASK_TOKEN_FILE_ENV: str(token)}):
-                    self.assertEqual(want, report_status.report_run_from_credential())
-
     def test_a_task_credential_names_the_run(self):
         claims = base64_claims({"nats": {"task": "task-7f3a", "profile": "fleet-audit"}})
         token = Path(self.scratch) / "task-token"

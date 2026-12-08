@@ -170,17 +170,20 @@ class FakeBroker:
         if rest == ["runs"] and method == "GET":
             return 200, sorted((store or {"runs": {}})["runs"], reverse=True)
         if len(rest) == 2 and rest[0] == "runs" and rest[1].startswith(report_status.DECLARED_PREFIX):
-            # As the listener: kept outside the stream, no store needed, written once.
+            # As the broker: an empty PUT computes the record once and answers
+            # it (a stored one as it is); a body is refused. No store needed.
             run_id = rest[1][len(report_status.DECLARED_PREFIX):]
             kept = self.declared.setdefault((audit, key), {})
             if method == "GET":
                 data = kept.get(run_id)
                 return (200, data) if data is not None else (404, {"error": "not found"})
             if method == "PUT":
-                if run_id in kept and kept[run_id] != body:
-                    return 409, {"error": "written already"}
-                kept[run_id] = body
-                return 204, None
+                if body:
+                    return 400, {"code": "DECLARED_INTENT_BODY_REFUSED"}
+                if run_id not in kept:
+                    kept[run_id] = {"run_id": run_id, "repo": REPO, "searched": [f"{REPO}@{'a' * 40}"],
+                                    "declarations": [], "computed_by": "broker"}
+                return 200, kept[run_id]
         if len(rest) == 2 and rest[0] == "runs" and rest[1].startswith(report_status.RUN_RECORD_PREFIXES):
             if not self.run_records:
                 return 404, {"status": "not_found"}
@@ -536,20 +539,19 @@ class TestRunStartRecords(BrokerTestCase):
 
 
 class TestDeclaredRecords(BrokerTestCase):
-    """A run's declared-intent record (#7950) through the broker: the run route, written once, no store needed."""
+    """A run's declared-intent record (#7950) through the broker: asked for once with no body, computed there, no store needed."""
 
-    def test_a_record_round_trips_without_a_store_and_is_written_once(self):
+    def test_the_run_asks_once_with_no_body_and_reads_the_record_back(self):
         store = self.store()
-        body = json.dumps({"run_id": "task-1", "repo": REPO}).encode()
-        store.write_declared(AUDIT, REPO, "task-1", body)
-        self.assertEqual([("PUT", f"{PREFIX}/{AUDIT}/{KEY}/runs/declared-task-1")], self.broker.calls("PUT"))
-        self.assertEqual(body, store.read_declared(AUDIT, REPO, "task-1"))
+        answer = json.loads(store.request_declared(AUDIT, REPO, "task-1"))
+        self.assertEqual(("task-1", "broker"), (answer["run_id"], answer["computed_by"]))
+        puts = [c for c in self.broker.requests if c["method"] == "PUT"]
+        self.assertEqual([f"{PREFIX}/{AUDIT}/{KEY}/runs/declared-task-1"], [c["path"] for c in puts])
+        self.assertEqual([b""], [c["body"] for c in puts])
+        self.assertEqual(answer, json.loads(store.read_declared(AUDIT, REPO, "task-1")))
         self.assertIsNone(store.read_declared(AUDIT, REPO, "task-2"))
-        # The same bytes again is a retry; other bytes are refused.
-        store.write_declared(AUDIT, REPO, "task-1", body)
-        with self.assertRaises(Exception):
-            store.write_declared(AUDIT, REPO, "task-1", json.dumps({"run_id": "task-1", "repo": "x"}).encode())
-        # No stream store was made or seeded for it.
+        # Asking again answers the stored record; no stream store is made.
+        self.assertEqual(answer, json.loads(store.request_declared(AUDIT, REPO, "task-1")))
         self.assertNotIn((AUDIT, KEY), self.broker.streams)
 
     def test_a_run_id_that_is_no_label_is_refused_before_any_request(self):
@@ -557,6 +559,8 @@ class TestDeclaredRecords(BrokerTestCase):
         for bad in ("Task-1", "../latest", "", "a" * 64):
             with self.subTest(run_id=bad), self.assertRaises(ValueError):
                 self.store().read_declared(AUDIT, REPO, bad)
+            with self.subTest(run_id=bad, ask=True), self.assertRaises(ValueError):
+                self.store().request_declared(AUDIT, REPO, bad)
         self.assertEqual([], self.broker.requests)
 
 
