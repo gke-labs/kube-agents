@@ -1222,7 +1222,8 @@ The operator admits no user `AgentSchedule` until the creator policy is in place
 such step. On a manual Method 2 upgrade (or a shared cluster with multiple installs), re-apply
 `config/admission/a2a-gateway-pod-policy.yaml` **before** rolling the operator or setting
 `shellSandbox.runtimeClassName: gvisor` so the cluster-singleton policy admits gVisor A2A session
-pods. Skipping it here leaves agent RBAC without its admission backstop, and leaves the
+pods. Re-apply `config/admission/operator-rbac-policy.yaml` too, which holds the operator's own RBAC
+writes to the objects it renders. Skipping it here leaves agent RBAC without its admission backstop, and leaves the
 pods the A2A gateway creates free to run as any ServiceAccount in the
 namespace. The operator on this path does not get the chart's `A2A_GATEWAY_POD_POLICY` signal, so
 an operator feature that needs the second policy stays off. Likewise `A2A_DISPATCHER_JOB_POLICY`:

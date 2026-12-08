@@ -1563,7 +1563,8 @@ Helm refuses the second install on ownership rather than duplicating them. The
 first release's gateway pod policy also holds the second release's gateway,
 since it derives the install's name from the requester, but the second release's
 operator does not get `A2A_GATEWAY_POD_POLICY`, so features gated on it stay off
-there.
+there. The first release's `kube-agents-operator-rbac` names the first release's
+operator only, so the second release's operator's RBAC writes go unchecked.
 
 ### Quota preflight
 

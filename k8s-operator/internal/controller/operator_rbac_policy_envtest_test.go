@@ -189,11 +189,16 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 	// An agent whose namespace and name join past a label value's 63
 	// characters: instanceLabel truncates its instance label, and its
 	// ClusterRoles are still its own.
-	{
+	// Joined lengths of 63 (kept whole), 64 (one past the limit) and well past.
+	for _, joined := range []int{63, 64, 0} {
 		long := agent.DeepCopy()
 		long.Name = "an-agent-whose-name-runs-well-past-the-label-value-limit"
-		if got := instanceLabel(long.Namespace, long.Name); got == long.Namespace+"-"+long.Name {
-			t.Fatalf("the long agent's instance label %q is not truncated; lengthen its name", got)
+		if joined > 0 {
+			long.Name = strings.Repeat("b", joined-len(long.Namespace)-1)
+		}
+		full := long.Namespace + "-" + long.Name
+		if got := instanceLabel(long.Namespace, long.Name); (len(full) > 63) == (got == full) {
+			t.Fatalf("agent %q: instance label %q; want it cut only past 63 characters", long.Name, got)
 		}
 		for _, obj := range []client.Object{buildMinimalPlatformRole(long), buildCredentialBrokerTokenReviewRole(long)} {
 			if err := r.applyManaged(ctx, long, obj); err != nil {
@@ -315,6 +320,23 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 		},
 		// A prefix of the name's own value is another agent's label: agent
 		// "<ns>/<name>x" carrying "<ns>-<name>" would pass for agent <name>.
+		// Check 6 alone: four colon parts, so the instance label matches the
+		// name, but not a kubeagents: name.
+		"a labelled ClusterRole under a four-part name that isn't kubeagents:": func() error {
+			role := buildCredentialBrokerTokenReviewRole(agent)
+			role.Name = "customer:tokenreview:" + agent.Namespace + ":" + agent.Name
+			return r.applyManaged(ctx, agent, role)
+		},
+		"a ClusterRole whose part-of label is another app's": func() error {
+			role := buildCredentialBrokerTokenReviewRole(agent)
+			role.Labels = map[string]string{"app.kubernetes.io/part-of": "other-app"}
+			return r.applyManaged(ctx, agent, role)
+		},
+		"a labelled Role under a name the operator does not render": func() error {
+			role := buildA2AGatewayRole(agent)
+			role.Name = "customer-role"
+			return r.applyManaged(ctx, agent, role)
+		},
 		"a ClusterRole whose instance label is a shorter agent's": func() error {
 			other := agent.DeepCopy()
 			other.Name = agent.Name + "x"
