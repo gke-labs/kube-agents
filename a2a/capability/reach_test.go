@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net"
 	"strings"
@@ -517,5 +518,17 @@ func TestKVStoreGetRevisionBoundsAndRetriesAcrossADropUnderALongDeadline(t *test
 	}
 	if elapsed >= storeGetTimeout {
 		t.Fatalf("GetRevision took %s across a mid-request drop, want under storeGetTimeout (%s)", elapsed, storeGetTimeout)
+	}
+
+	// Deterministic local key-validation errors return ErrNotFound immediately
+	// without retrying for storeGetTimeout.
+	invalidStart := time.Now()
+	_, err = store.GetRevision(ctx, "invalid key with spaces", 1)
+	invalidElapsed := time.Since(invalidStart)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetRevision on an invalid key returned %v, want ErrNotFound", err)
+	}
+	if invalidElapsed > promptly {
+		t.Fatalf("GetRevision on an invalid key took %s, want immediate return under %s", invalidElapsed, promptly)
 	}
 }

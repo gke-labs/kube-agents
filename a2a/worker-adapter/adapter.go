@@ -76,6 +76,10 @@ var (
 	// (kubectl get, git status). Any other program's next word could be data, so
 	// its title is the program alone.
 	verbCLIs = map[string]bool{"kubectl": true, "gcloud": true, "git": true, "helm": true, "gh": true, "terraform": true, "docker": true, "kustomize": true}
+
+	// errConsumerConnDropped marks a consumer API request or fetch aborted
+	// because the raw bus connection disconnected or reconnected mid-call.
+	errConsumerConnDropped = errors.New("the bus connection dropped or reconnected while the consumer operation was in flight")
 )
 
 // Config is the adapter's contract with its pod: everything here arrives as
@@ -2684,17 +2688,23 @@ func (a *adapter) sessionConsumer(ctx context.Context, role, filter string, cfg 
 // runConsumerOp runs fn under a per-call timeout (consumerOpTimeout) after
 // waiting for nc to be connected, and cancels the call's context as soon as
 // nc disconnects or reconnects after the call begins. reconnects is nc's
-// reconnect count when fn began, and dropped reports whether a connection
-// drop or reconnect interrupted fn.
-func runConsumerOp[T any](ctx context.Context, nc *nats.Conn, fn func(context.Context) (T, error)) (res T, reconnects uint64, dropped bool, err error) {
+// reconnect count when fn began.
+func runConsumerOp[T any](ctx context.Context, nc *nats.Conn, fn func(context.Context) (T, error)) (res T, reconnects uint64, err error) {
 	opCtx, cancel := context.WithTimeout(ctx, consumerOpTimeout)
 	defer cancel()
 	if nc == nil {
 		res, err = fn(opCtx)
-		return res, 0, false, err
+		return res, 0, err
 	}
 	if werr := awaitBus(opCtx, func() bool { return nc.IsConnected() || nc.IsClosed() }); werr != nil {
-		return res, 0, ctx.Err() == nil, werr
+		if ctx.Err() == nil && !nc.IsClosed() {
+			werr = fmt.Errorf("%w: %w", errConsumerConnDropped, werr)
+		}
+		return res, 0, werr
+	}
+	if nc.IsClosed() {
+		res, err = fn(opCtx)
+		return res, 0, err
 	}
 	reconnects = nc.Stats().Reconnects
 	var lost atomic.Bool
@@ -2704,26 +2714,29 @@ func runConsumerOp[T any](ctx context.Context, nc *nats.Conn, fn func(context.Co
 		if awaitBus(opCtx, func() bool {
 			return !nc.IsConnected() || nc.Stats().Reconnects != reconnects
 		}) == nil {
-			lost.Store(true)
+			if !nc.IsClosed() {
+				lost.Store(true)
+			}
 			cancel()
 		}
 	}()
 	res, err = fn(opCtx)
 	cancel()
 	<-watched
-	return res, reconnects, err != nil && lost.Load(), err
+	if err != nil && lost.Load() && ctx.Err() == nil && !nc.IsClosed() {
+		err = fmt.Errorf("%w: %w", errConsumerConnDropped, err)
+	}
+	return res, reconnects, err
 }
 
 // isTransientConsumerErr reports whether err is a transient connection or
 // request failure that should be retried once the connection is back.
-func isTransientConsumerErr(err error, dropped bool) bool {
-	if err == nil {
+func isTransientConsumerErr(err error) bool {
+	if err == nil || errors.Is(err, nats.ErrConnectionClosed) {
 		return false
 	}
-	if dropped {
-		return true
-	}
-	return errors.Is(err, nats.ErrDisconnected) ||
+	return errors.Is(err, errConsumerConnDropped) ||
+		errors.Is(err, nats.ErrDisconnected) ||
 		errors.Is(err, nats.ErrConnectionReconnecting) ||
 		errors.Is(err, nats.ErrTimeout) ||
 		errors.Is(err, nats.ErrNoResponders) ||
@@ -2742,13 +2755,13 @@ func deleteConsumer(ctx context.Context, nc *nats.Conn, js jetstream.JetStream, 
 			case <-time.After(resendConnPoll):
 			}
 		}
-		_, _, dropped, err := runConsumerOp(ctx, nc, func(opCtx context.Context) (struct{}, error) {
+		_, _, err := runConsumerOp(ctx, nc, func(opCtx context.Context) (struct{}, error) {
 			return struct{}{}, js.DeleteConsumer(opCtx, lib.TasksStream, name)
 		})
 		if err == nil || errors.Is(err, jetstream.ErrConsumerNotFound) {
 			return nil
 		}
-		if ctx.Err() != nil || !isTransientConsumerErr(err, dropped) {
+		if ctx.Err() != nil || !isTransientConsumerErr(err) {
 			return err
 		}
 		lastErr = err
@@ -2769,13 +2782,13 @@ func createConsumer(ctx context.Context, nc *nats.Conn, js jetstream.JetStream, 
 			case <-time.After(resendConnPoll):
 			}
 		}
-		cons, reconnects, dropped, err := runConsumerOp(ctx, nc, func(opCtx context.Context) (jetstream.Consumer, error) {
+		cons, reconnects, err := runConsumerOp(ctx, nc, func(opCtx context.Context) (jetstream.Consumer, error) {
 			return js.CreateOrUpdateConsumer(opCtx, lib.TasksStream, cfg)
 		})
 		if err == nil {
 			return cons, reconnects, nil
 		}
-		if ctx.Err() != nil || !isTransientConsumerErr(err, dropped) {
+		if ctx.Err() != nil || !isTransientConsumerErr(err) {
 			return nil, 0, err
 		}
 		lastErr = err
@@ -2830,8 +2843,18 @@ func (a *adapter) priorEvents(ctx context.Context) (*lib.Task, error) {
 				return nil, ctx.Err()
 			case <-time.After(resendConnPoll):
 			}
+			// On a retry after a mid-batch disconnect, drop the previous
+			// attempt's AckNonePolicy consumer even on a one-task pod so
+			// CreateOrUpdateConsumer does not rebind to an advanced cursor.
+			_ = deleteConsumer(ctx, a.nc, a.js, name)
 		}
-		events, dropped, err := a.fetchPriorEvents(ctx, subject)
+		cons, err := a.sessionConsumer(ctx, lib.SessionConsumerEvents, subject, jetstream.ConsumerConfig{
+			DeliverPolicy: jetstream.DeliverAllPolicy,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("events consumer on %s: %w", subject, err)
+		}
+		events, err := a.fetchPriorEvents(ctx, cons, subject)
 		if err == nil {
 			if len(events) == 0 {
 				return nil, nil
@@ -2842,7 +2865,7 @@ func (a *adapter) priorEvents(ctx context.Context) (*lib.Task, error) {
 			}
 			return task, nil
 		}
-		if ctx.Err() != nil || !isTransientConsumerErr(err, dropped) {
+		if ctx.Err() != nil || !isTransientConsumerErr(err) {
 			return nil, err
 		}
 		lastErr = err
@@ -2850,19 +2873,12 @@ func (a *adapter) priorEvents(ctx context.Context) (*lib.Task, error) {
 	return nil, lastErr
 }
 
-// fetchPriorEvents creates the events consumer and drains what the stream
-// holds now with FetchNoWait, aborting the batch wait if a.nc disconnects or
-// reconnects mid-fetch.
-func (a *adapter) fetchPriorEvents(ctx context.Context, subject string) ([]*lib.Envelope, bool, error) {
-	cons, err := a.sessionConsumer(ctx, lib.SessionConsumerEvents, subject, jetstream.ConsumerConfig{
-		DeliverPolicy: jetstream.DeliverAllPolicy,
-	})
-	if err != nil {
-		return nil, false, fmt.Errorf("events consumer on %s: %w", subject, err)
-	}
+// fetchPriorEvents drains what the stream holds now on cons with FetchNoWait,
+// aborting the batch wait if a.nc disconnects or reconnects mid-fetch.
+func (a *adapter) fetchPriorEvents(ctx context.Context, cons jetstream.Consumer, subject string) ([]*lib.Envelope, error) {
 	var events []*lib.Envelope
 	for {
-		n, _, dropped, err := runConsumerOp(ctx, a.nc, func(opCtx context.Context) (int, error) {
+		n, _, err := runConsumerOp(ctx, a.nc, func(opCtx context.Context) (int, error) {
 			batch, err := cons.FetchNoWait(originFetchBatch)
 			if err != nil {
 				return 0, fmt.Errorf("events fetch on %s: %w", subject, err)
@@ -2900,10 +2916,10 @@ func (a *adapter) fetchPriorEvents(ctx context.Context, subject string) ([]*lib.
 			return count, nil
 		})
 		if err != nil {
-			return nil, dropped, err
+			return nil, err
 		}
 		if n < originFetchBatch {
-			return events, false, nil
+			return events, nil
 		}
 	}
 }
@@ -3144,32 +3160,27 @@ func (a *adapter) consumeIn(ctx context.Context, startSeq uint64, originEnvelope
 				return nil, fmt.Errorf("in consumer: %w", ctx.Err())
 			case <-time.After(resendConnPoll):
 			}
+			_ = deleteConsumer(ctx, a.nc, a.js, lib.SessionConsumerName(a.cfg.consumerStem(), lib.SessionConsumerIn))
 		}
 		cons, err = a.sessionConsumer(ctx, lib.SessionConsumerIn, subject, jetstream.ConsumerConfig{
 			DeliverPolicy: jetstream.DeliverByStartSequencePolicy,
 			OptStartSeq:   nextSeq,
 		})
 		if err != nil {
-			if ctx.Err() != nil || !isTransientConsumerErr(err, false) {
-				stopSuper()
-				return nil, fmt.Errorf("in consumer: %w", err)
-			}
-			continue
+			stopSuper()
+			return nil, fmt.Errorf("in consumer: %w", err)
 		}
 		cc, err = cons.Consume(handler, jetstream.ConsumeErrHandler(errHandler))
 		if err == nil {
 			break
 		}
-		if ctx.Err() != nil || !isTransientConsumerErr(err, false) {
+		if ctx.Err() != nil || !isTransientConsumerErr(err) {
 			stopSuper()
 			return nil, fmt.Errorf("consume in subject: %w", err)
 		}
 	}
 	if err != nil {
 		stopSuper()
-		if cons == nil {
-			return nil, fmt.Errorf("in consumer: %w", err)
-		}
 		return nil, fmt.Errorf("consume in subject: %w", err)
 	}
 

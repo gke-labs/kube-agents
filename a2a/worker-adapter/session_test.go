@@ -1,7 +1,6 @@
 package workeradapter
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1049,84 +1048,19 @@ if [ "$n" = 1 ]; then read -r first; printf '%s' "$first" > "$dir/prompt.$n"; ex
 	waitOutcome(t, done, 30*time.Second)
 }
 
-// startConsumerDropProxy puts a TCP proxy in front of busURL that drops the
-// client connection the first time it sees a CONSUMER.CREATE request, holding
-// back the server's reply so the in-flight request never hears it.
-func startConsumerDropProxy(t *testing.T, busURL string) (*busProxy, string, *atomic.Int64) {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("proxy listen: %v", err)
-	}
-	p := &busProxy{t: t, ln: ln, upstream: strings.TrimPrefix(busURL, "nats://")}
-	var dropped atomic.Int64
-	t.Cleanup(func() {
-		ln.Close()
-		p.dropAll()
-	})
-	go func() {
-		for {
-			cl, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			up, err := net.Dial("tcp", p.upstream)
-			if err != nil {
-				cl.Close()
-				continue
-			}
-			p.mu.Lock()
-			p.conns = append(p.conns, cl, up)
-			p.mu.Unlock()
-			var hold atomic.Bool
-			go func() {
-				buf := make([]byte, 64<<10)
-				for {
-					n, rerr := up.Read(buf)
-					if n > 0 && !hold.Load() {
-						_, _ = cl.Write(buf[:n])
-					}
-					if rerr != nil {
-						cl.Close()
-						return
-					}
-				}
-			}()
-			go func() {
-				buf := make([]byte, 64<<10)
-				for {
-					n, rerr := cl.Read(buf)
-					if n > 0 {
-						chunk := buf[:n]
-						_, _ = up.Write(chunk)
-						if bytes.Contains(chunk, []byte("$JS.API.CONSUMER.CREATE.")) && dropped.CompareAndSwap(0, 1) {
-							hold.Store(true)
-							cl.Close()
-							up.Close()
-							return
-						}
-					}
-					if rerr != nil {
-						up.Close()
-						return
-					}
-				}
-			}()
-		}
-	}()
-	return p, "nats://" + ln.Addr().String(), &dropped
-}
-
-// When the raw connection drops while CreateOrUpdateConsumer is waiting for
-// its reply under a long caller deadline, runConsumerOp aborts the wait on
-// the disconnect and createConsumer retries on the reconnected connection
-// rather than waiting out the caller's deadline.
+// When the raw connection drops while CreateOrUpdateConsumer or priorEvents's
+// FetchNoWait is waiting for its reply under a long caller deadline,
+// runConsumerOp aborts the wait on the disconnect and retries on the
+// reconnected connection (deleting the previous attempt's AckNonePolicy events
+// consumer on a one-task pod so prior events are not skipped) rather than
+// waiting out the caller's deadline, while a closed connection fails at once.
 func TestSessionConsumerRecoversAcrossAMidRequestDropUnderALongDeadline(t *testing.T) {
 	busURL := startBus(t)
-	_, proxyURL, dropped := startConsumerDropProxy(t, busURL)
+	proxy, proxyURL := startBusProxy(t, busURL)
 	const session, taskID = "chat-drop-c1", "task-drop-1"
 	a := resendAdapter(t, proxyURL, session, taskID)
 
+	proxy.dropOnceOn = []byte("$JS.API.CONSUMER.CREATE.")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	start := time.Now()
@@ -1140,11 +1074,47 @@ func TestSessionConsumerRecoversAcrossAMidRequestDropUnderALongDeadline(t *testi
 	if cons == nil {
 		t.Fatal("sessionConsumer returned a nil consumer")
 	}
-	if dropped.Load() != 1 {
-		t.Fatalf("the proxy dropped %d CONSUMER.CREATE requests, want 1", dropped.Load())
+	if proxy.droppedOnce.Load() != 1 {
+		t.Fatalf("the proxy dropped %d CONSUMER.CREATE requests, want 1", proxy.droppedOnce.Load())
 	}
 	if elapsed >= consumerOpTimeout {
 		t.Fatalf("sessionConsumer took %s across a mid-request drop, want under %s", elapsed, consumerOpTimeout)
+	}
+
+	// On a one-task pod (!SessionReuse && !ProfileExecutor), priorEvents drops
+	// the first attempt's AckNonePolicy consumer before retrying after a
+	// mid-FetchNoWait disconnect, so the task's prior events are still read.
+	if err := a.publishStatusAcked(ctx, lib.StateSubmitted); err != nil {
+		t.Fatalf("publish submitted: %v", err)
+	}
+	proxy.dropOnceOn = []byte("$JS.API.CONSUMER.MSG.NEXT.")
+	proxy.droppedOnce.Store(0)
+	priorStart := time.Now()
+	prior, err := a.priorEvents(ctx)
+	priorElapsed := time.Since(priorStart)
+	if err != nil {
+		t.Fatalf("priorEvents failed after %s: %v", priorElapsed, err)
+	}
+	if prior == nil || prior.State != lib.StateSubmitted {
+		t.Fatalf("priorEvents after a mid-batch drop = %+v, want submitted", prior)
+	}
+	if proxy.droppedOnce.Load() != 1 {
+		t.Fatalf("the proxy dropped %d MSG.NEXT requests, want 1", proxy.droppedOnce.Load())
+	}
+	if priorElapsed >= consumerOpTimeout {
+		t.Fatalf("priorEvents took %s across a mid-batch drop, want under %s", priorElapsed, consumerOpTimeout)
+	}
+
+	// A permanently closed raw connection fails fast without retrying.
+	a.nc.Close()
+	closedStart := time.Now()
+	if _, err := a.sessionConsumer(ctx, lib.SessionConsumerOrigin, lib.TaskInSubject(session, taskID), jetstream.ConsumerConfig{
+		DeliverPolicy: jetstream.DeliverAllPolicy,
+	}); !errors.Is(err, nats.ErrConnectionClosed) {
+		t.Fatalf("sessionConsumer on a closed connection = %v, want ErrConnectionClosed", err)
+	}
+	if closedElapsed := time.Since(closedStart); closedElapsed >= resendConnPoll {
+		t.Fatalf("sessionConsumer on a closed connection took %s, want immediate failure", closedElapsed)
 	}
 }
 

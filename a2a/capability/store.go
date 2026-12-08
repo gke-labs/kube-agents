@@ -75,13 +75,13 @@ func (s kvStore) GetRevision(ctx context.Context, key string, revision uint64) (
 		switch {
 		case err == nil:
 			return e.Value(), nil
-		case errors.Is(err, jetstream.ErrKeyNotFound), errors.Is(err, jetstream.ErrKeyDeleted):
+		case errors.Is(err, jetstream.ErrKeyNotFound), errors.Is(err, jetstream.ErrKeyDeleted), errors.Is(err, jetstream.ErrInvalidKey):
 			// GetRevision fetches by stream sequence and then checks the
 			// message's subject matches the key, so a pin that resolves to
 			// some other key's write lands here rather than returning the
-			// wrong entry.
+			// wrong entry. An invalid key name can never exist in the bucket.
 			return nil, ErrNotFound
-		case errors.Is(err, nats.ErrConnectionClosed) || ctx.Err() != nil:
+		case !isTransientStoreErr(err) || ctx.Err() != nil:
 			return nil, err
 		}
 		select {
@@ -91,6 +91,17 @@ func (s kvStore) GetRevision(ctx context.Context, key string, revision uint64) (
 		}
 		backoff = min(backoff*2, reachBackoffMax)
 	}
+}
+
+func isTransientStoreErr(err error) bool {
+	if errors.Is(err, nats.ErrConnectionClosed) {
+		return false
+	}
+	return errors.Is(err, nats.ErrDisconnected) ||
+		errors.Is(err, nats.ErrConnectionReconnecting) ||
+		errors.Is(err, nats.ErrTimeout) ||
+		errors.Is(err, nats.ErrNoResponders) ||
+		errors.Is(err, context.DeadlineExceeded)
 }
 
 // Minter is the write side, and it is deliberately not a jetstream.KeyValue.
