@@ -62,7 +62,8 @@ Which sweeps need a read of a project with no cluster:
   such a project can have no cluster.
 - The networking fabric audit and the fleet health sweep need no cluster target: each reads
   `container clusters list` and project reads for each project. Two checks of the networking
-  audit (subnet usage, the firewall check) join the reads of all projects.
+  audit (subnet usage, the firewall check) join the reads of all projects. Its per-Service rule
+  check also reads the Services of each cluster such a rule targets, with `kubectl --context`.
 - `sa-role-watch` reads the IAM policy of each project in the scope. It also reads the
   PlatformAgent and one ServiceAccount of the management cluster with `kubectl`.
 - The waste audit, the stockout audit, the patch-readiness audit, the upgrade retrospective and
