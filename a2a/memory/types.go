@@ -666,9 +666,11 @@ func (r Record) UntrustedSource() string {
 	return ""
 }
 
-// IsProject reports whether the record is project memory (RoleProject).
+// IsProject reports whether the record is project memory (RoleProject). The
+// role is trimmed as Python's str.strip() trims it (pyStrip), so Go and
+// decision_memory.py agree on every file.
 func (r Record) IsProject() bool {
-	return strings.EqualFold(strings.TrimSpace(r.Meta.Role), RoleProject)
+	return strings.EqualFold(pyStrip(r.Meta.Role), RoleProject)
 }
 
 // Tags returns the sorted Hindsight tag list for this record. A project
@@ -1449,7 +1451,7 @@ func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) 
 	// A file that names itself project memory stays project memory here too,
 	// valid or not: the fallback must never turn it into a shared record.
 	role := ""
-	if r, ok := fm["role"].(string); ok && strings.EqualFold(strings.TrimSpace(r), RoleProject) {
+	if r, ok := fm["role"].(string); ok && strings.EqualFold(pyStrip(r), RoleProject) {
 		role = RoleProject
 	}
 	created := time.Now().UTC().Format("2006-01-02")

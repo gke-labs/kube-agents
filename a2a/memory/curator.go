@@ -955,6 +955,10 @@ func (c *Curator) projectRecordIDs() map[string]bool {
 		if err != nil {
 			continue
 		}
+		// External docs (docs/adr/ and the like) can declare the role too.
+		if docs, dErr := LoadSingleRepoExternalDocRecords(dir); dErr == nil {
+			recs = append(recs, docs...)
+		}
 		for _, r := range recs {
 			if id := strings.TrimSpace(r.Meta.ID); id != "" && r.IsProject() {
 				ids[id] = true
@@ -4551,7 +4555,9 @@ func SyncRecordsToHindsight(ctx context.Context, hs *HindsightClient, repoID, re
 	var combined []Record
 	var secondary []Record
 	for _, r := range records {
-		if len(ValidateRecord(r)) != 0 {
+		// An invalid project record with an id is passed on, never retained:
+		// its id is what deletes an earlier shared copy.
+		if len(ValidateRecord(r)) != 0 && !(r.IsProject() && strings.TrimSpace(r.Meta.ID) != "") {
 			continue
 		}
 		recRepo := strings.TrimSpace(r.Meta.Repo)

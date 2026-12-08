@@ -2134,7 +2134,10 @@ def cmd_index(a) -> Dict[str, Any]:
                 r_meta["status"] = "proposed"
             records.append(Record(path=r.path, meta=r_meta, body=r.body))
     else:
-        records = [r for r in load_records(repo) if not validate_record(r)]
+        # An invalid project record with an id is kept, never retained: its id
+        # is what deletes an earlier shared copy (as SyncRecordsToHindsight).
+        records = [r for r in load_records(repo)
+                   if not validate_record(r) or (r.role == ROLE_PROJECT and r.id)]
     records.extend(load_external_doc_records(repo, extra_repos))
     if explicit_role == ROLE_CONTEXT:
         for rec in records:
@@ -2465,7 +2468,8 @@ def cmd_why(a) -> Dict[str, Any]:
 def _next_id(repo: Path, kind: str, year: int) -> str:
     prefix = "LES" if kind == "lesson" else "DEC"
     n = 0
-    for rec in load_records(repo):
+    # External docs hold ids too: a new draft never takes one.
+    for rec in load_records(repo) + load_external_doc_records(repo):
         m = re.fullmatch(rf"{prefix}-{year}-(\d+)", rec.id)
         if m:
             n = max(n, int(m.group(1)))
@@ -2629,7 +2633,8 @@ def _project_record_ids(repo: Path) -> set:
     """The ids of the records in repo that declare ``role: project``. Such a
     file sits in a repository every profile reads, so it is refused at index;
     its id is still held, so no outcome draft takes it."""
-    return {r.id for r in load_records(repo) if r.role == ROLE_PROJECT and r.id}
+    records = load_records(repo) + load_external_doc_records(repo)
+    return {r.id for r in records if r.role == ROLE_PROJECT and r.id}
 
 
 def cmd_from_outcome(a) -> Dict[str, Any]:

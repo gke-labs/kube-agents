@@ -268,6 +268,33 @@ class ProjectRecordOutcomeTests(unittest.TestCase):
         _, out = self._run_outcome(outcome="resolved-merged", id="LES-2026-030")
         self.assertFalse(any("project record" in p for p in out["problems"]), out["problems"])
 
+    EXTERNAL_DOC = """---
+id: LES-2026-021
+title: Checkout project note
+type: lesson
+status: active
+role: project
+sources:
+  - type: pr
+    ref: acme/gitops#297
+---
+
+# Checkout project note
+
+Raise checkout memory.
+"""
+
+    def test_an_external_project_doc_holds_its_id(self):
+        self.r.write("docs/adr/0021-project.md", self.EXTERNAL_DOC)
+        self.r.commit("docs: an external project doc (#47)")
+        docs = [r for r in dm.load_external_doc_records(self.r.path) if r.id == "LES-2026-021"]
+        self.assertEqual([d.role for d in docs], [dm.ROLE_PROJECT], "fixture: the doc should load as project")
+        _, out = self._run_outcome(outcome="refused", id="LES-2026-021")
+        self.assertFalse(out["written"], out)
+        self.assertTrue(any("project record" in p for p in out["problems"]), out["problems"])
+        _, out = self._run_outcome(outcome="resolved-merged")
+        self.assertNotIn(out["id"], ("LES-2026-020", "LES-2026-021"))
+
     def test_a_new_draft_never_takes_a_project_record_id(self):
         _, out = self._run_outcome(outcome="resolved-merged")
         self.assertNotEqual(out["id"], "LES-2026-020")
@@ -411,6 +438,46 @@ class RecordSourceTests(unittest.TestCase):
         # The project record's proposed copy goes; another proposed document
         # with no git record is kept, as before.
         self.assertEqual(deleted, [stale["id"]])
+
+    def test_index_deletes_the_shared_copy_of_an_invalid_project_record(self):
+        # No sources: invalid as a project record, so never retained, but its
+        # id still deletes an earlier shared copy (as SyncRecordsToHindsight).
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md", PROJECT_LESSON.format(sources=""))
+        repo_id = "acme/gitops"
+        stale = {"id": f"okf:{repo_id}:LES-2026-020", "tags": ["scope:shared", "status:proposed"],
+                 "document_metadata": {"status": "proposed"}}
+        deleted, retained = [], []
+
+        class FakeHS:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def ensure_bank(self):
+                pass
+
+            def documents(self):
+                return [stale]
+
+            def delete_document(self, doc_id):
+                deleted.append(doc_id)
+
+            def retain(self, *a, **_k):
+                retained.append(repr(a))
+                return {}
+
+        with mock.patch.object(dm, "Hindsight", FakeHS):
+            rc, out = self.r.run("--hindsight-url", "http://127.0.0.1:9", "--repo-id", repo_id, "index")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(deleted, [stale["id"]])
+        self.assertFalse([r for r in retained if "LES-2026-020" in r], retained)
+
+    def test_a_role_padded_with_python_whitespace_is_project(self):
+        # Go's IsProject trims as str.strip() does (pyStrip); both read this
+        # role as project (TestARoleTrimmedAsPythonTrimsItIsProject).
+        for role in ("\x1cproject", "project\x1f", " Project\t"):
+            with self.subTest(role=repr(role)):
+                rec = dm.Record(path="knowledge/lessons/x.md", meta={"role": role}, body="")
+                self.assertEqual(rec.role, dm.ROLE_PROJECT)
 
     def test_index_never_retains_a_project_record_from_an_extra_repo(self):
         extra = self.r.path.parent / "extra-project"

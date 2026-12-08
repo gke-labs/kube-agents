@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -177,5 +178,134 @@ func TestAStartupProposalNeverMatchesAProjectRecord(t *testing.T) {
 	}
 	if shouldSkipStartupEnvelope(env, []Record{proj}) {
 		t.Fatal("a startup proposal matched a project record and was skipped")
+	}
+}
+
+const externalProjectDoc = `---
+id: LES-2026-001
+title: Checkout project note
+type: lesson
+status: active
+role: project
+sources:
+  - type: pr
+    ref: acme/gitops#297
+---
+
+# Checkout project note
+
+Raise checkout memory.
+`
+
+// A role: project external doc (docs/adr/) holds its id like a knowledge/
+// file: an outcome naming it is refused, and a new record never takes it.
+func TestAnExternalProjectDocHoldsItsID(t *testing.T) {
+	newCurator := func(t *testing.T) (*Curator, string) {
+		repoDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(repoDir, "docs", "adr"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, "docs", "adr", "0001-project.md"), []byte(externalProjectDoc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		docs, err := LoadSingleRepoExternalDocRecords(repoDir)
+		if err != nil || len(docs) != 1 || !docs[0].IsProject() || docs[0].Meta.ID != "LES-2026-001" {
+			t.Fatalf("fixture: external docs %+v (err %v), want one project doc LES-2026-001", docs, err)
+		}
+		cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, RepoID: "acme/gitops"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cur, repoDir
+	}
+	for _, kind := range []OutcomeKind{OutcomeProposed, OutcomeRefused, OutcomeRetired} {
+		t.Run(string(kind), func(t *testing.T) {
+			cur, repoDir := newCurator(t)
+			_, err := cur.ProcessOutcome(context.Background(), OutcomeEvent{
+				Schema: OutcomeSchema, Kind: kind, RecordID: "LES-2026-001", RecordType: RecordTypeLesson,
+				PRNumber: 303, Title: "Raise checkout memory limit", Rule: "Keep checkout memory >= 512Mi.",
+			}, "")
+			if err == nil || !strings.Contains(err.Error(), "project record") {
+				t.Fatalf("err = %v, want the project-record refusal", err)
+			}
+			if recs, _ := LoadRecords(repoDir); len(recs) != 0 {
+				t.Errorf("the refused outcome wrote %d record(s)", len(recs))
+			}
+		})
+	}
+	t.Run("new id", func(t *testing.T) {
+		cur, _ := newCurator(t)
+		res, err := cur.ProcessOutcome(context.Background(), OutcomeEvent{
+			Schema: OutcomeSchema, Kind: OutcomeProposed, RecordType: RecordTypeLesson, Date: "2026-12-08",
+			PRNumber: 304, Title: "Pin the checkout image digest", Rule: "Checkout images are pinned by digest.",
+		}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.RecordID == "LES-2026-001" {
+			t.Errorf("the new record took the external project doc's id %s", res.RecordID)
+		}
+	})
+}
+
+// Go trims a role as Python's str.strip() does, so a role padded with
+// U+001C to U+001F is project memory in both.
+func TestARoleTrimmedAsPythonTrimsItIsProject(t *testing.T) {
+	for _, role := range []string{"\x1cproject", "project\x1f", " Project\t"} {
+		r := projectRecord("LES-2026-270", goodPR)
+		r.Meta.Role = role
+		if !r.IsProject() {
+			t.Errorf("role %q is not project; Python's strip() reads it as project", role)
+		}
+		if slices.Contains(r.Tags(), SharedTag) {
+			t.Errorf("role %q is tagged %s", role, SharedTag)
+		}
+	}
+}
+
+// An invalid project record (here, no sources) is never retained, and its id
+// still deletes an earlier shared copy on sync.
+func TestAnInvalidProjectRecordStillDeletesItsSharedCopy(t *testing.T) {
+	const repo = "acme/gitops"
+	staleDoc := "okf:" + repo + ":LES-2026-280"
+	var deleted []string
+	var writes atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/documents"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []HindsightDocument{
+				{ID: staleDoc, Tags: []string{SharedTag, "status:proposed"}, DocumentMetadata: map[string]string{"status": "proposed"}},
+			}})
+		case r.Method == http.MethodDelete:
+			deleted = append(deleted, r.URL.Path)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			if strings.Contains(r.URL.Path, "/memories") {
+				writes.Add(1)
+			}
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	repoDir := t.TempDir()
+	proj := projectRecord("LES-2026-280") // no sources: invalid as a project record
+	proj.Meta.Repo = repo
+	if len(ValidateRecord(proj)) == 0 {
+		t.Fatal("fixture: the project record should be invalid")
+	}
+	if err := SaveRecord(repoDir, &proj); err != nil {
+		t.Fatal(err)
+	}
+	up, del, err := SyncRecordsToHindsight(context.Background(), NewHindsightClient(srv.URL, DefaultBankID), repo, repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(up) != 0 || writes.Load() != 0 {
+		t.Errorf("upserted %v (%d writes), want none", up, writes.Load())
+	}
+	if !slices.Equal(del, []string{staleDoc}) {
+		t.Errorf("deleted %v, want the stale shared copy %s", del, staleDoc)
 	}
 }
