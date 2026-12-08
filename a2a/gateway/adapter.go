@@ -280,7 +280,8 @@ type MarkObserver interface {
 // a turn waits at the session cap, or the cap refuses the click's own turn)
 // is reported as dropped too: no turn
 // runs, so the clicked message must keep its buttons. Called once per
-// message, on the conversation's inbox worker: before the session lock is
+// message, and again for each retry of a turn from the session cap's line,
+// on the conversation's inbox worker: before the session lock is
 // taken, but for a verified option click, whose word waits until routeTurn
 // has decided, under the lock (optionClickVerdict). Record and return. A
 // shortcut's turn is told to a ShortcutVerifiedObserver instead, when the

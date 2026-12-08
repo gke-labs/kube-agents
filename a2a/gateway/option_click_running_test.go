@@ -212,6 +212,7 @@ func TestAStaleRetryOfAParkedOptionClickIsDroppedWithNoRefusal(t *testing.T) {
 	const conv = "discord:g1/t-option-click-retry"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-click", Text: clickTestReply, Click: true, Clicked: "1699.1"}
 	waitFor(t, "the queue notice", noticeReads(r, conv, sessionQueuedNext))
+	awaitKeptTry(t, r, conv)
 
 	pending := func(n int) func() bool {
 		return func() bool {
@@ -262,7 +263,10 @@ func TestAnOptionClickTheSessionCapRefusesIsToldItDoesNotGoOn(t *testing.T) {
 					t.Fatal("could not hold the cap check")
 				}
 				t.Cleanup(r.g.releaseCapCheck)
-				r.g.turnBudget = 300 * time.Millisecond
+				// Long enough for the steps of the turn before the cap
+				// check on a busy machine; the wait for the check then
+				// takes the rest of it.
+				r.g.turnBudget = 2 * time.Second
 			},
 			notice: "this one waited too long",
 		},
@@ -335,6 +339,61 @@ func TestAnOptionClickThatWaitsInTheCapLineIsToldItGoesOn(t *testing.T) {
 	if got := r.adapter.verifiedCalls(); slices.Contains(got, "m-click:false") {
 		t.Fatalf("the adapter was told %q, want no word that the click does not go on", got)
 	}
+}
+
+// A click waits in the session cap's line, and a task then runs in its
+// conversation by another way. The click's retry, whose place in the line
+// still stands, meets that task: it is refused as each other option click
+// is, it starts no turn, and it does not join the task.
+func TestARetryOfAParkedOptionClickThatMeetsARunningTaskIsRefused(t *testing.T) {
+	t.Parallel()
+	r, spawn, free := queueRig(t, 1)
+	r.g.capPollOverride.Store(int64(time.Hour))
+	r.g.kickCapQueue()
+	const conv = "discord:g1/t-option-click-retry-running"
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-click", Text: clickTestReply, Click: true, Clicked: "1699.1"}
+	waitFor(t, "the queue notice", noticeReads(r, conv, sessionQueuedNext))
+	awaitKeptTry(t, r, conv)
+
+	ctx := context.Background()
+	rec, err := r.g.reg.Get(ctx, conv)
+	if err != nil || rec == nil {
+		t.Fatalf("the record of the waiting conversation: %v, %v", rec, err)
+	}
+	rec.ActiveTask = &ActiveTask{TaskID: "task-other-way", CorrelationID: "corr-other-way", SubmittedAt: time.Now()}
+	if err := r.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	free()
+	waitFor(t, "the refusal of the retry", postedContaining(r, noticeTurnNotStarted+noticeOptionClickWhileRunning))
+	waitFor(t, "the inbox worker ran the retry", func() bool {
+		r.g.inbox.mu.Lock()
+		defer r.g.inbox.mu.Unlock()
+		_, running := r.g.inbox.m[conv]
+		return !running
+	})
+	if n := len(spawn.calls()); n != 0 {
+		t.Fatalf("%d spawns, want none: the retry met a running task", n)
+	}
+	if strings.Contains(r.logs.String(), "routing as steer") {
+		t.Fatal("the retry of the click joined the running task as a steer")
+	}
+}
+
+// awaitKeptTry waits until the first try of conv's waiter is over. The park's
+// own nudge sends the head of the line to try once; with no room that try is
+// kept, and the conversation's inbox is idle again.
+func awaitKeptTry(t *testing.T, r *rig, conv string) {
+	t.Helper()
+	waitFor(t, "the conversation's inbox idle, its first try kept", func() bool {
+		r.g.inbox.mu.Lock()
+		_, running := r.g.inbox.m[conv]
+		r.g.inbox.mu.Unlock()
+		r.g.capMu.Lock()
+		defer r.g.capMu.Unlock()
+		w, _ := r.g.capWaiterLocked(conv)
+		return !running && w != nil && w.retry == 0
+	})
 }
 
 // The word on a verified option click is held for routeTurn on the click's

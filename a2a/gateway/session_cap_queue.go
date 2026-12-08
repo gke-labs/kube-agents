@@ -270,6 +270,19 @@ func (g *Gateway) parkedAtCap(key string) bool {
 	return w != nil
 }
 
+// leftCapLine reports whether msg is a retry from the line whose waiter has
+// left the line since the retry was put on the inbox: the retry that
+// routeParked drops.
+func (g *Gateway) leftCapLine(key string, msg InboundMessage) bool {
+	if msg.capRetry == 0 {
+		return false
+	}
+	g.capMu.Lock()
+	defer g.capMu.Unlock()
+	w, _ := g.capWaiterLocked(key)
+	return w == nil || msg.capRetry != w.retry
+}
+
 // dequeueLocked takes w out of the line and marks it closed. The caller
 // holds capMu.
 func (g *Gateway) dequeueLocked(w *capWaiter) {
