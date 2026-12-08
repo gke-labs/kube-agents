@@ -27,7 +27,11 @@ _WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "bus-nats-server-versions.yml
 _RUN_LIST = re.compile(r"-run\s+'\^\((?P<names>[^)]*)\)\$'")
 _PACKAGE = re.compile(r"(?<!\S)(\./[\w./-]*)")
 _TEST_NAME = re.compile(r"^Test\w+$")
-_BUILD_LINE = re.compile(r"^//go:build (?P<expr>.+)$", re.MULTILINE)
+_BUILD_LINE = re.compile(r"^//go:build[ \t]+(?P<expr>.+)$", re.MULTILINE)
+_PACKAGE_CLAUSE = re.compile(r"^package\s", re.MULTILINE)
+# Go's filename constraints: name_GOOS, name_GOARCH or name_GOOS_GOARCH, before _test.go.
+_KNOWN_OS = {"aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos", "ios", "js", "linux", "netbsd", "openbsd", "plan9", "solaris", "wasip1", "windows", "zos"}
+_KNOWN_ARCH = {"386", "amd64", "arm", "arm64", "loong64", "mips", "mipsle", "mips64", "mips64le", "ppc64", "ppc64le", "riscv64", "s390x", "wasm"}
 _BUILD_TAG = re.compile(r"[A-Za-z0-9_.]+")
 # The tags a plain `go test` on the workflow's ubuntu-latest runner satisfies;
 # every other tag (another system, a custom tag like integration) is unset.
@@ -73,10 +77,26 @@ def _run_lists() -> list[tuple[str, pathlib.Path, list[str], list[pathlib.Path]]
     return found
 
 
+def _name_builds_on_linux(filename: str) -> bool:
+    """Whether a _test.go file's name keeps it in a linux/amd64 build: Go reads
+    a trailing _GOOS, _GOARCH or _GOOS_GOARCH in the name as a constraint."""
+    parts = filename.removesuffix("_test.go").split("_")
+    tail = parts[1:][-2:]
+    if len(tail) == 2 and tail[0] in _KNOWN_OS and tail[1] in _KNOWN_ARCH:
+        return tail == ["linux", "amd64"]
+    if tail and tail[-1] in _KNOWN_OS:
+        return tail[-1] == "linux"
+    if tail and tail[-1] in _KNOWN_ARCH:
+        return tail[-1] == "amd64"
+    return True
+
+
 def _builds_on_linux(text: str) -> bool:
     """Whether a file's //go:build line, if any, holds on the workflow's runner
-    under a plain go test: _RUNNER_TAGS and go1.N tags are set, nothing else."""
-    m = _BUILD_LINE.search(text)
+    under a plain go test: _RUNNER_TAGS and go1.N tags are set, nothing else.
+    Only the header counts, the lines before the package clause."""
+    clause = _PACKAGE_CLAUSE.search(text)
+    m = _BUILD_LINE.search(text[: clause.start()] if clause else text)
     if m is None:
         return True
 
@@ -94,7 +114,7 @@ def _defined(name: str, packages: list[pathlib.Path]) -> bool:
     for pkg in packages:
         for f in pkg.glob("*_test.go"):
             text = f.read_text(encoding="utf-8")
-            if decl.search(text) and _builds_on_linux(text):
+            if decl.search(text) and _name_builds_on_linux(f.name) and _builds_on_linux(text):
                 return True
     return False
 
@@ -134,6 +154,22 @@ class BusVersionWorkflowRunNamesTest(unittest.TestCase):
         self.assertFalse(_builds_on_linux("//go:build integration\n\npackage gateway\n"))
         self.assertTrue(_builds_on_linux("//go:build !windows && (linux || darwin)\n\npackage gateway\n"))
         self.assertTrue(_builds_on_linux("package gateway\n"))
+
+    def test_a_file_named_for_another_system_does_not_count(self):
+        self.assertFalse(_name_builds_on_linux("probe_darwin_test.go"))
+        self.assertFalse(_name_builds_on_linux("probe_windows_amd64_test.go"))
+        self.assertFalse(_name_builds_on_linux("probe_arm64_test.go"))
+        self.assertTrue(_name_builds_on_linux("probe_linux_test.go"))
+        self.assertTrue(_name_builds_on_linux("probe_linux_amd64_test.go"))
+        self.assertTrue(_name_builds_on_linux("thread_cpu_other_test.go"))
+        self.assertTrue(_name_builds_on_linux("people_restart_test.go"))
+        # A bare GOOS name is not a constraint: Go reads the suffix only after an underscore.
+        self.assertTrue(_name_builds_on_linux("windows_test.go"))
+
+    def test_only_the_header_constrains_a_file(self):
+        body = "package gateway\n\nconst probe = `\n//go:build !linux\n`\n"
+        self.assertTrue(_builds_on_linux(body))
+        self.assertFalse(_builds_on_linux("//go:build\t!linux\n\npackage gateway\n"))
 
     def test_a_command_ends_at_its_last_continued_line(self):
         run = "go test -run '^(TestA)$' \\\n  ./a/\necho ./b/\n"

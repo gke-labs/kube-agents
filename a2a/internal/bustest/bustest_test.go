@@ -146,7 +146,9 @@ func TestARestartedServerKeepsItsAddressAndItsStreams(t *testing.T) {
 // here (#8660). The version workflow runs this in each module's step; with
 // the environment unset there is nothing to check.
 func TestTheNamedBinaryIsTheServerTheTestsReach(t *testing.T) {
-	want := os.Getenv(VersionEnv)
+	// A leading v is accepted, as resolveBinary accepts it; the server's own
+	// INFO carries none.
+	want := strings.TrimPrefix(os.Getenv(VersionEnv), "v")
 	if Binary(t) == "" {
 		t.Skip("no binary named; the tests run embedded")
 	}
