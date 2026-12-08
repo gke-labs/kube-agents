@@ -347,6 +347,7 @@ if [ "${REGION}" != "us-central1" ]; then
 fi
 
 GITOPS_REPO="gke-agentic/${PROJECT_ID}-infra"
+PROJECT_REPO="gke-agentic/${PROJECT_ID}-project"
 
 # Set by step 1.4 to the App installation this org has for ${APP_ID}, so step 5
 # can link straight to it. Empty means no installation was found, which is a
@@ -358,6 +359,7 @@ echo " Provisioning CI Pool Project: ${PROJECT_ID}"
 echo " Region:       ${REGION}"
 echo " Host cluster: ${HOST_CLUSTER_NAME}"
 echo " GitOps Repo:  ${GITOPS_REPO}"
+echo " Project Repo: ${PROJECT_REPO}"
 echo " GitHub App:   ${APP_ID}"
 echo "================================================================================"
 
@@ -755,7 +757,7 @@ if [ -n "${INST_JSON}" ]; then
   echo "Found GitHub App installation ID: ${INST_ID}"
   # Adding the repo to the installation is the security review (see
   # terraform/examples/ci-pool-minter/README.md), so it happens in the UI.
-  echo "⚠ ${GITOPS_REPO} must be added to GitHub App ${APP_ID}'s installation by hand."
+  echo "⚠ ${GITOPS_REPO} and ${PROJECT_REPO} must be added to GitHub App ${APP_ID}'s installation by hand."
   echo "  That edit widens where a minted token can write. Do it while this runs:"
   echo "  https://github.com/organizations/gke-agentic/settings/installations/${INST_ID}"
   echo "  Step 5 asks you to confirm it before ${PROJECT_ID} can be marked verified."
@@ -780,6 +782,13 @@ echo "  (reader App ${LEDGER_READER_NUMBER} of ${LEDGER_SHARD_COUNT}: ${LEDGER_R
 echo "  except that until the Prow job mounts this App's key the eval reads through reader App 1, so keep the repository on that installation too)."
 echo "  That edit widens which repositories the App can read issues and pull requests in:"
 echo "  https://github.com/organizations/gke-agentic/settings/installations/${LEDGER_INSTALLATION_ID}"
+
+# ─── Step 1.4a: The project repository and the review cases' seeds ─────────────
+echo -e "\n==> [Step 1.4a] Checking the project repository and its seeds..."
+# The repository the eval install's project review reads (docs/ci-pool-projects.md
+# 5.14). Its own script, so a project onboarded before it can get it by hand
+# without a re-run of this one (section 8).
+"${SCRIPT_DIR}/provision_ci_pool_project_repo.sh" "${PROJECT_ID}" "${GITOPS_REPO}" "${PROJECT_REPO}"
 
 # ─── Step 1.4b: The post-merge sync's repository side ─────────────────────────
 echo -e "\n==> [Step 1.4b] Seeding the post-merge fixture and its read-only deploy key..."
@@ -1199,13 +1208,15 @@ if [ "${VERIFY_RC}" -eq 2 ] && [ -t 0 ]; then
   fi
   echo "and check that ${GITOPS_REPO} is listed. To add it: Configure -> Repository"
   echo "access -> leave \"Only select repositories\" selected -> add the repo -> Save."
+  echo "Check ${PROJECT_REPO} the same way; the verifier below doesn't read it, so"
+  echo "this check is the only one it gets."
   echo "Do not switch to \"All repositories\"; that list is what keeps the App off"
   echo "every other repository in the org."
   # Every `read` is `|| ...`: at EOF it returns nonzero, which under `set -e`
   # would kill the run at the prompt, and an unanswered prompt has to land on
   # "unconfirmed" rather than fall through into asserting the opposite.
   REPO_CONFIRMED=""
-  read -r -p "Is it listed? [y/N] " REPO_CONFIRMED || REPO_CONFIRMED=""
+  read -r -p "Are both listed? [y/N] " REPO_CONFIRMED || REPO_CONFIRMED=""
   # "No" is a pause, not a dead end -- the operator is at the keyboard and the
   # fix is a browser tab away, so waiting beats ending the run and making them
   # go and find the verifier's re-run invocation. Ctrl-C here is safe: nothing
@@ -1217,7 +1228,7 @@ if [ "${VERIFY_RC}" -eq 2 ] && [ -t 0 ]; then
       # answered the question it was asking -- the operator confirmed nothing.
       echo "Add it now, then answer again (Ctrl-C to finish later)."
       REPO_CONFIRMED=""
-      read -r -p "Is ${GITOPS_REPO} listed? [y/N] " REPO_CONFIRMED || REPO_CONFIRMED=""
+      read -r -p "Are ${GITOPS_REPO} and ${PROJECT_REPO} listed? [y/N] " REPO_CONFIRMED || REPO_CONFIRMED=""
       case "${REPO_CONFIRMED}" in
         [yY] | [yY][eE][sS]) REPO_CONFIRMED="yes" ;;
         *) REPO_CONFIRMED="" ;;
