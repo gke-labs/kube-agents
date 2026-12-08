@@ -8,6 +8,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -165,30 +166,19 @@ func a2aBusUnsafeTarget(x, n a2aBusServerVersion, servers a2aBusServers) []strin
 
 // a2aBusUnsafeRollMessage says why the bus is held under the hold rule and
 // the ways out.
-func a2aBusUnsafeRollMessage(kept string, x, n a2aBusServerVersion, bad []string) string {
-	if x.Less(n) {
+func a2aBusUnsafeRollMessage(kept string, x, n a2aBusServerVersion, bad, atNewest []string) string {
+	if len(atNewest) > 0 {
+		bad = atNewest
+	} else if x.Less(n) {
 		return fmt.Sprintf("%s: it is NATS server %s, older than %s, which has run on the stores (the %s annotation records it), and an older server isn't promised to read a newer one's stores. Set an image at NATS server %s or later, at most one released line above every server.",
 			kept, x, n, a2aBusVersionAnnotation, n)
 	}
-	if a2aBusStepAllowedForAll(n, bad) {
+	if len(atNewest) == 0 {
 		return fmt.Sprintf("%s: NATS server %s is more than one released minor line above a server (%s), which upstream doesn't support in one step. The operator holds the bus; set an image at most one released line above every server, or leave the image to the operator, which steps one line at a time.",
 			kept, x, strings.Join(bad, ", "))
 	}
 	return fmt.Sprintf("%s: NATS server %s has run on the stores (the %s annotation records it), and %s, more than one released minor line behind it, so no image is safe for every server: one below %s would start a server older than the stores, and one at or above it would take those servers past a released line in one step. The operator holds the bus. Bring each lagging server forward one released line at a time by hand, or remove the %s annotation, which loses the bus's data.",
 		kept, n, a2aBusVersionAnnotation, strings.Join(bad, ", "), n, a2aBusVersionAnnotation)
-}
-
-// a2aBusStepAllowedForAll reports whether n itself is a safe image for the
-// servers named in bad (their versions are the phrase's last word).
-func a2aBusStepAllowedForAll(n a2aBusServerVersion, bad []string) bool {
-	for _, b := range bad {
-		f := strings.Fields(b)
-		v, ok := parseA2ABusServerVersion(f[len(f)-1])
-		if !ok || !a2aBusStepAllowed(v, n) {
-			return false
-		}
-	}
-	return true
 }
 
 // a2aBusContainerStarted reports whether the pod's server container has ever
@@ -201,7 +191,9 @@ func a2aBusContainerStarted(p *corev1.Pod) bool {
 		}
 		return cs.RestartCount > 0 || cs.State.Running != nil || cs.State.Terminated != nil || cs.LastTerminationState.Terminated != nil
 	}
-	return false
+	// No status for the server container: a pending pod hasn't started it;
+	// past that, it isn't known, so it counts as started.
+	return p.Status.Phase != corev1.PodPending
 }
 
 // a2aBusUnreadBlockers names each server that didn't answer and may have run
@@ -210,6 +202,11 @@ func a2aBusContainerStarted(p *corev1.Pod) bool {
 // an image whose tag is above rec, says no version, or is a pre-release. A
 // pod whose container never started is ignored, since it wrote nothing.
 func (r *PlatformAgentReconciler) a2aBusUnreadBlockers(ctx context.Context, agent *agentv1alpha1.PlatformAgent, srv a2aBusServers, rec a2aBusServerVersion) []string {
+	if len(srv.running) == 0 {
+		// No server was listed (the list failed, or found none): nothing is
+		// known about what ran.
+		return []string{"the bus servers can't be listed"}
+	}
 	var out []string
 	for _, rv := range srv.running {
 		if rv.Err == nil && !rv.Down {
@@ -217,20 +214,34 @@ func (r *PlatformAgentReconciler) a2aBusUnreadBlockers(ctx context.Context, agen
 		}
 		pod := &corev1.Pod{}
 		if err := r.podReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: rv.Pod}, pod); err != nil {
-			out = append(out, rv.Pod+" (missing)")
+			if apierrors.IsNotFound(err) {
+				out = append(out, rv.Pod+" (missing)")
+			} else {
+				out = append(out, rv.Pod+" (its pod can't be read)")
+			}
 			continue
 		}
 		if !a2aBusContainerStarted(pod) {
 			continue
 		}
-		image := ""
+		// The image it ran, as its spec names it and as its container
+		// status reports it: either above rec, or unversioned, blocks.
+		images := []string{}
 		for _, c := range pod.Spec.Containers {
 			if c.Name == a2aNATSServerContainer {
-				image = c.Image
+				images = append(images, c.Image)
 			}
 		}
-		if v, ok := a2aBusImageVersion(image); !ok || rec.Less(v) {
-			out = append(out, rv.Pod+" ("+image+")")
+		for _, cs := range pod.Status.ContainerStatuses {
+			if cs.Name == a2aNATSServerContainer && cs.Image != "" && (len(images) == 0 || cs.Image != images[0]) {
+				images = append(images, cs.Image)
+			}
+		}
+		for _, image := range images {
+			if v, ok := a2aBusImageVersion(image); !ok || rec.Less(v) {
+				out = append(out, rv.Pod+" ("+image+")")
+				break
+			}
 		}
 	}
 	return out

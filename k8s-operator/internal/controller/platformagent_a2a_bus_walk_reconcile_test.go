@@ -1092,6 +1092,9 @@ func TestTheHoldRuleReadsEachServerOnceWhileWalking(t *testing.T) {
 		return inner(ctx, a, pod)
 	}
 	rig.reconcile()
+	if len(reads) != 3 {
+		t.Fatalf("read %d servers, want all 3", len(reads))
+	}
 	for pod, n := range reads {
 		if n != 1 {
 			t.Errorf("%s read %d times in one walking reconcile, want once", pod, n)
@@ -1200,6 +1203,54 @@ func TestTheHoldRuleHoldsARepairWhenAnUnreadServerStartedAboveTheRecord(t *testi
 	for pass := 1; pass <= 2; pass++ {
 		if g := rig.reconcile(); g.image != "" || !strings.Contains(g.message, "test-agent-a2a-nats-2 (mirror.example/x/nats:2.15.0-alpine)") {
 			t.Fatalf("pass %d = %+v; want the roll held, naming the server that started on 2.15.0", pass, g)
+		}
+	}
+}
+
+// Hold rule: with no server listed (the pod list failed, or found none),
+// nothing is known about what ran, so even a roll back to the record is
+// blocked (#8568 review).
+func TestTheHoldRuleBlocksARepairWhenNoServerIsListed(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+	blockers := rig.poller.r.a2aBusUnreadBlockers(context.Background(), rig.agent(), a2aBusServers{read: true}, mustBusVersion(t, "2.14.10"))
+	if len(blockers) == 0 {
+		t.Fatal("no blocker with no server listed; want the repair blocked")
+	}
+}
+
+// Hold rule: an unread server that started on an image whose tag says no
+// version blocks the repair.
+func TestTheHoldRuleHoldsARepairOverAnUnversionedStartedServer(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", "nats:latest", recJSON("2.14.10"))
+	setBusServerPod(t, rig, "test-agent-a2a-nats-2", "nats:latest", true)
+	unreadBusServers(rig, "test-agent-a2a-nats-2")
+	for pass := 1; pass <= 2; pass++ {
+		if g := rig.reconcile(); g.image != "" || !strings.Contains(g.message, "test-agent-a2a-nats-2 (nats:latest)") {
+			t.Fatalf("pass %d = %+v; want the repair held, naming the unversioned server", pass, g)
+		}
+	}
+}
+
+// Hold rule: an image below N over servers more than a line apart says no
+// image is safe, not "set an image at N or later".
+func TestTheHoldRuleSaysNoImageIsSafeForAnOldImageOverServersApart(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", busWalkImage21117, recJSON("2.14.10"))
+	rig.version["test-agent-a2a-nats-1"] = "2.11.17"
+	t.Setenv(a2aNATSImageEnvVar, busWalkImage21117)
+	g := rig.reconcile()
+	if !strings.Contains(g.message, "no image is safe for every server") || strings.Contains(g.message, "or later") {
+		t.Fatalf("message = %q; want no image safe, not advice to set one", g.message)
+	}
+}
+
+// Hold rule: an unversioned pin on a bus with no record is rendered as
+// before; it can't be judged by version, and the rule doesn't change it.
+func TestTheHoldRuleLeavesAnUnversionedPinWithNoRecord(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", "example.com/nats:pinned", "")
+	t.Setenv(a2aNATSImageEnvVar, "example.com/nats:pinned")
+	for pass := 1; pass <= 2; pass++ {
+		if g := rig.reconcile(); g.image != "example.com/nats:pinned" || g.message != "" {
+			t.Fatalf("pass %d = %+v; want the unversioned pin rendered, no hold", pass, g)
 		}
 	}
 }

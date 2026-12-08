@@ -247,6 +247,9 @@ type a2aBusImageDecision struct {
 	unsafeTarget  a2aBusServerVersion
 	unsafeNewest  a2aBusServerVersion
 	unsafeServers []string
+	// unsafeAtNewest are the servers an image at unsafeNewest itself would
+	// move more than one released line: when set, no image is safe.
+	unsafeAtNewest []string
 	// For a ServersUnread refusal from the final gate: what blocks the roll.
 	unreadBlockers []string
 }
@@ -378,9 +381,10 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	case recErr != nil:
 		d = guardA2ABusImage(want, rec, recErr, live)
 	case pinned:
-		if rec == nil && srv.anyRead {
-			// With no record, the pin is judged against the newest server
-			// that answered, which becomes the record.
+		if rec == nil && srv.anyRead && wantVersioned {
+			// With no record, a versioned pin is judged against the newest
+			// server that answered, which becomes the record. An unversioned
+			// pin can't be judged by version and renders as before.
 			raised = &a2aBusVersionRecord{Version: srv.newest}
 			rec = raised
 		}
@@ -436,12 +440,13 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	if raised != nil && d.Record == nil {
 		d.Record = raised
 	}
-	// A record hold advises an image at the record. If that image itself
+	// A hold that advises an image (the record hold, an older image refused)
+	// advises one at or above the record. If an image at the record itself
 	// would move a server that answered more than one released line, no
 	// single image is safe, and the hold says so in its place.
-	if d.Refused == a2aBusRecordAhead && rec != nil && srv.known {
+	if (d.Refused == a2aBusRecordAhead || d.Refused == a2aBusImageOlder) && rec != nil && srv.known {
 		if bad := a2aBusUnsafeTarget(rec.Version, rec.Version, srv); len(bad) > 0 {
-			d = a2aBusImageDecision{Refused: a2aBusUnsafeRoll, Live: live, Record: d.Record, unsafeTarget: rec.Version, unsafeNewest: rec.Version, unsafeServers: bad}
+			d = a2aBusImageDecision{Refused: a2aBusUnsafeRoll, Live: live, Record: d.Record, unsafeTarget: rec.Version, unsafeNewest: rec.Version, unsafeServers: bad, unsafeAtNewest: bad}
 		}
 	}
 	// The final gate (invariants 1 and 2): any change of the StatefulSet's
@@ -467,7 +472,7 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			unsafe := x.Less(n) || len(bad) > 0
 			switch {
 			case unsafe && (roll || srv.known):
-				d = a2aBusImageDecision{Refused: a2aBusUnsafeRoll, Live: live, Record: raised, unsafeTarget: x, unsafeNewest: n, unsafeServers: bad}
+				d = a2aBusImageDecision{Refused: a2aBusUnsafeRoll, Live: live, Record: raised, unsafeTarget: x, unsafeNewest: n, unsafeServers: bad, unsafeAtNewest: a2aBusUnsafeTarget(n, n, srv)}
 				version = a2aBusVersionState{}
 			case roll && !srv.known:
 				// A roll to the record's version is a repair: it never goes
@@ -475,7 +480,9 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 				// unread, unless one of them may have run something newer.
 				// A roll above the record waits for every server.
 				var blockers []string
-				if rec == nil || x != rec.Version {
+				if rec == nil {
+					blockers = []string{"no recorded version to repair to"}
+				} else if x != rec.Version {
 					blockers = []string{"a roll above the recorded version"}
 				} else {
 					blockers = r.a2aBusUnreadBlockers(ctx, agent, srv, rec.Version)
@@ -568,7 +575,7 @@ func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersi
 		kept = "The A2A bus keeps running " + want
 	}
 	if d.Refused == a2aBusUnsafeRoll {
-		return a2aBusUnsafeRollMessage(kept, d.unsafeTarget, d.unsafeNewest, d.unsafeServers)
+		return a2aBusUnsafeRollMessage(kept, d.unsafeTarget, d.unsafeNewest, d.unsafeServers, d.unsafeAtNewest)
 	}
 	if d.Refused == a2aBusServersUnread {
 		names := d.Live
@@ -577,7 +584,7 @@ func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersi
 		} else {
 			names += ", the " + a2aBusVersionAnnotation + " annotation records NATS server " + rec.Version.String() + ", which not every server runs,"
 		}
-		msg := fmt.Sprintf("%s: the bus StatefulSet names %s and not every bus server's version can be read from its /varz, so the operator can't tell the newest version that has run on the stores. It holds any change to the bus until every server answers. A server that can't start (an image set by hand that won't run, say) never answers: set the StatefulSet's server image back by hand to the one the bus ran.",
+		msg := fmt.Sprintf("%s: the bus StatefulSet names %s and not every bus server's version can be read from its /varz, so the operator can't tell the newest version that has run on the stores. It holds the change until every server answers. A server that can't start (an image set by hand that won't run, say) never answers: set the StatefulSet's server image back by hand to the one the bus ran.",
 			kept, names)
 		if len(d.unreadBlockers) > 0 {
 			msg += " What holds it: " + strings.Join(d.unreadBlockers, ", ") + "."
