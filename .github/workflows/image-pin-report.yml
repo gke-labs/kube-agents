@@ -9,6 +9,16 @@ name: Image Pin Report
 # old pin does not make it red, and a registry read that fails shows as "not
 # checked". It is on no pull request and in no required check.
 #
+# The job `tools` reports the tool pins of the image Dockerfiles (helm, yq,
+# tofu, gh): a newer patch release on the line of each pin, and a newer line
+# for a person. `scripts/tool_pin_report.py` holds the rules. This job also
+# changes no pin and opens no pull request. Its report is the job summary. The
+# pins that can move are a patch file, kept as an artifact, that a person
+# applies. A pin moves only to a release that is 7 days old or more: the
+# cooldown, the same number as in .github/dependabot.yml. A dispatch with
+# `skip_cooldown` turns the cooldown off, for a security fix. The weekly run
+# always keeps it.
+#
 # The run can also keep one tracking issue current with the pins that are
 # due; `scripts/image_pin_tracking.py` holds its rules and its text. Nothing
 # writes until a maintainer starts it. The weekly run writes only if the
@@ -22,19 +32,24 @@ name: Image Pin Report
 on:
   schedule:
     - cron: "37 6 * * 1" # Monday
-  #checkov:skip=CKV_GHA_7:One boolean, dry_run, which selects the job; no input goes into a shell line
+  #checkov:skip=CKV_GHA_7:Two booleans. dry_run selects the job; skip_cooldown goes through env to a shell test. No input goes into a shell line
   workflow_dispatch:
     inputs:
       dry_run:
         description: Print the action for the tracking issue and write nothing
         type: boolean
         default: true
+      skip_cooldown:
+        description: For an on-demand run for a security fix. The tool pin report also takes a release that is younger than 7 days
+        type: boolean
+        default: false
 
 # The runs that can write share one group, so two runs never read the same
 # state and open the issue two times. GitHub holds one pending run for a group
 # and cancels an older pending run. That is safe: the last run of the group
 # reads the registries again. A dry run has a group of its own, so it cannot
-# replace a pending run that writes.
+# replace a pending run that writes. With `dry_run` left on, a dispatch for
+# `skip_cooldown` has a group of its own.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && github.run_id || 'write' }}
   cancel-in-progress: false
@@ -91,6 +106,93 @@ jobs:
       - name: Write the report to the job summary
         id: report
         run: python3 scripts/image_pin_report.py --tracking-output "$GITHUB_OUTPUT"
+
+  tools:
+    name: Report newer tool releases
+    # This job uses no secret of the repository; one step gets the token of the
+    # job, which can only read. The guard keeps the weekly run off a fork,
+    # where nobody reads its summary.
+    if: github.repository == 'gke-labs/kube-agents'
+    runs-on: ubuntu-latest
+    # A backstop. A run takes some minutes: the release lists and, for each pin
+    # that can move, the release file and the checksum file of each arch. A
+    # read that fails shows as "not checked" in the report. A host that hangs
+    # on many reads ends the job here, and that run is red.
+    timeout-minutes: 30
+    permissions:
+      contents: read # check out the Dockerfiles that hold the pins
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The only `run:` step of this job that gets the token. The token of this
+      # job can only read contents. It goes to four fixed `gh api` calls, each
+      # a read of the public release list of one tool. The GraphQL API takes
+      # no call without a token. The Python script below gets no token.
+      #
+      # Each call is one GraphQL read of the four fields that the script
+      # needs, for the newest 100 releases; the filter gives them the names of
+      # the REST release list. The REST list itself holds each file of each
+      # release and is tens of megabytes for one tool.
+      #
+      # A call that fails does not make the job red: the list of that tool is
+      # then missing, and the report shows the tool as "not checked". The step
+      # removes the file of a failed call, which can hold an error answer.
+      - name: Read the release lists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASES_QUERY: >-
+            query($owner: String!, $name: String!) {
+            repository(owner: $owner, name: $name) {
+            releases(first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {
+            nodes { tagName isDraft isPrerelease publishedAt } } } }
+          RELEASES_FILTER: >-
+            [.data.repository.releases.nodes[] |
+            {tag_name: .tagName, draft: .isDraft, prerelease: .isPrerelease, published_at: .publishedAt}]
+        run: |
+          mkdir -p "$RUNNER_TEMP/tool-releases"
+          read_releases() {
+            if ! gh api graphql -f query="$RELEASES_QUERY" -f owner="${2%%/*}" -f name="${2##*/}" \
+              --jq "$RELEASES_FILTER" > "$RUNNER_TEMP/tool-releases/$1.json"; then
+              rm -f "$RUNNER_TEMP/tool-releases/$1.json"
+              echo "::warning::No release list of $1. The report shows it as not checked."
+            fi
+          }
+          read_releases helm helm/helm
+          read_releases yq mikefarah/yq
+          read_releases tofu opentofu/opentofu
+          read_releases gh cli/cli
+
+      # The script needs the standard library only. It calls no GitHub API and
+      # gets no token; its downloads from the release hosts are anonymous. The
+      # weekly run always keeps the cooldown: only a dispatch has the input.
+      # The input reaches the script through the environment and a shell test,
+      # and never as text of the shell line.
+      - name: Write the tool report to the job summary
+        id: tool-report
+        env:
+          SKIP_COOLDOWN: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_cooldown }}
+        run: |
+          set -- --releases-dir "$RUNNER_TEMP/tool-releases" \
+            --patch-output "$RUNNER_TEMP/tool-pins.patch" --github-output "$GITHUB_OUTPUT"
+          if [ "$SKIP_COOLDOWN" = "true" ]; then
+            set -- "$@" --skip-cooldown
+          fi
+          python3 scripts/tool_pin_report.py "$@"
+
+      # The patch file holds the pins that can move. A person downloads it and
+      # applies it with `git apply`: docs/pull-request-workflow.md (Tool pins).
+      # The script writes no file when no pin moves.
+      - name: Keep the patch file
+        if: steps.tool-report.outputs.has_patch == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tool-pin-patch
+          path: ${{ runner.temp }}/tool-pins.patch
+          if-no-files-found: error
+          retention-days: 30
 
   # The two jobs below give the token to the tracking script. They run no
   # `crane` and read no registry. The report job did that; its token can only

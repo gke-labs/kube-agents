@@ -57,9 +57,12 @@ class FakeGitHub:
     def api(self, method, path, authorization, body=None, limit_as_error=False):
         self.calls.append((method, path, authorization, body))
         if path.startswith("/repos/"):
-            return {"id": 4242}
+            # Each repository's installation, so each App's token differs.
+            return {"id": 4242 + (1 if "-12-" in path else 0)}
         if path.endswith("/access_tokens"):
-            return {"token": _TOKEN, "expires_at": "2030-01-01T00:00:00Z"}
+            installation = path.split("/")[3]
+            token = _TOKEN if installation == "4242" else _TOKEN + "-" + installation
+            return {"token": token, "expires_at": "2030-01-01T00:00:00Z"}
         if path == "/rate_limit":
             return {"resources": {"core": dict(self.core)}}
         if path == "/installation/token" and method == "DELETE":
@@ -70,7 +73,10 @@ class FakeGitHub:
 class PublisherTest(unittest.TestCase):
     MAPPING = {"kube-agents-evals-2": "gke-agentic/kube-agents-evals-2-infra", "kube-agents-evals": "gke-agentic/kube-agents-evals-infra"}
 
-    def _run(self, fake, duration=0, interval=60, publish="gs://bucket/evals/minter-budget.json", jwt=None, gcloud_rc=0):
+    # One row: every project on minter App 1, as before the pool was sharded.
+    APPS = [("4675512", "155534965", "1")]
+
+    def _run(self, fake, duration=0, interval=60, publish="gs://bucket/evals/minter-budget.json", jwt=None, gcloud_rc=0, apps=None):
         gcloud_calls = []
 
         def runner(argv, **kwargs):
@@ -81,19 +87,20 @@ class PublisherTest(unittest.TestCase):
 
         self.published = []
         clock = [1_900_000_000.0]
-        args = mock.Mock(app_id="4675512", publish=publish, duration=duration, interval=interval)
+        args = mock.Mock(app_id=None, publish=publish, duration=duration, interval=interval)
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(budget.sweep, "api", fake.api), mock.patch.object(
-            budget.sweep, "app_jwt", jwt or (lambda app_id, project, runner: _JWT)
+            budget.sweep, "app_jwt", jwt or (lambda app_id, project, runner, key_version="1": _JWT)
         ), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err), mock.patch.dict(
             "os.environ", {"ARTIFACTS": self.artifacts}
         ):
-            published = budget.run(
+            published, self.unread = budget.run(
                 args,
                 runner=runner,
                 sleep=lambda s: clock.__setitem__(0, clock[0] + s),
                 now=lambda: clock[0],
                 mapping=self.MAPPING,
+                apps=apps or self.APPS,
             )
         return published, out.getvalue(), err.getvalue(), gcloud_calls
 
@@ -130,21 +137,22 @@ class PublisherTest(unittest.TestCase):
         self._run(fake)
         doc = self.published[0]
         self.assertEqual(
-            {"schema": 1, "app_id": "4675512", "installation_id": 4242, "limit": 15000, "used": 1200, "remaining": 13800, "reset": 2000000000, "read_at": 1900000000},
+            {"schema": 2, "apps": {"4675512": {"installation_id": 4242, "limit": 15000, "used": 1200, "remaining": 13800, "reset": 2000000000, "read_at": 1900000000}}},
             doc,
         )
-        # The shell's reader lists the five keys it needs; each must be here.
+        # The shell's reader lists the five keys it needs; each must be in an entry.
         reader = _lift(r'^minter_budget_pause\(\) \{.*?^\}', "minter_budget_pause", re.DOTALL | re.MULTILINE)
+        self.assertIn('d["apps"].get(app)', reader)
         for key in ("limit", "used", "remaining", "reset", "read_at"):
             self.assertIn(f'"{key}"', reader)
-            self.assertIn(key, doc)
+            self.assertIn(key, doc["apps"]["4675512"])
 
     def test_reads_every_interval_until_the_duration(self):
         fake = FakeGitHub()
         published, out, _, _ = self._run(fake, duration=240, interval=60)
         self.assertEqual(5, published)
         self.assertEqual(5, len(self.published))
-        self.assertIn("minter budget: 13800 of 15000 left on installation 4242 (1200 used)", out)
+        self.assertIn("minter budget: App 4675512: 13800 of 15000 left on installation 4242 (1200 used)", out)
 
     def test_published_without_cache(self):
         fake = FakeGitHub()
@@ -157,7 +165,7 @@ class PublisherTest(unittest.TestCase):
     def test_a_key_that_will_not_sign_moves_to_the_next_project(self):
         fake = FakeGitHub()
 
-        def jwt(app_id, project, runner):
+        def jwt(app_id, project, runner, key_version="1"):
             if project == "kube-agents-evals":
                 raise budget.sweep.SweepError("gcloud could not sign with kube-agents-evals's key: PERMISSION_DENIED")
             return _JWT
@@ -181,12 +189,12 @@ class PublisherTest(unittest.TestCase):
         def runner(argv, **kwargs):
             raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
 
-        args = mock.Mock(app_id="4675512", publish="gs://b/o.json", duration=0, interval=60)
+        args = mock.Mock(app_id=None, publish="gs://b/o.json", duration=0, interval=60)
         err = io.StringIO()
         with mock.patch.object(budget.sweep, "api", fake.api), mock.patch.object(
-            budget.sweep, "app_jwt", lambda app_id, project, runner: _JWT
+            budget.sweep, "app_jwt", lambda app_id, project, runner, key_version="1": _JWT
         ), mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", err):
-            published = budget.run(args, runner=runner, sleep=lambda s: None, now=lambda: 0.0, mapping=self.MAPPING)
+            published, _ = budget.run(args, runner=runner, sleep=lambda s: None, now=lambda: 0.0, mapping=self.MAPPING, apps=self.APPS)
         self.assertEqual(0, published)
         self.assertIn("did not finish writing", err.getvalue())
         self.assertEqual(("DELETE", "/installation/token"), fake.calls[-1][:2])
@@ -208,7 +216,7 @@ class PublisherTest(unittest.TestCase):
     def test_a_signing_timeout_moves_to_the_next_project(self):
         fake = FakeGitHub()
 
-        def jwt(app_id, project, runner):
+        def jwt(app_id, project, runner, key_version="1"):
             if project == "kube-agents-evals":
                 raise subprocess.TimeoutExpired(["gcloud", "kms", "asymmetric-sign"], 60)
             return _JWT
@@ -232,13 +240,79 @@ class PublisherTest(unittest.TestCase):
 
         published, _, err, _ = self._run(Broken(), duration=120)
         self.assertEqual(2, published)
-        self.assertIn("reading not published", err)
+        self.assertIn("App 4675512 not read", err)
         self.assertTrue(pathlib.Path(self.artifacts, budget.ARTIFACT_FILE).exists())
+
+    def test_each_app_is_read_through_its_own_row_and_key_version(self):
+        fake = FakeGitHub()
+        signed = []
+
+        def jwt(app_id, project, runner, key_version="1"):
+            signed.append((app_id, project, key_version))
+            return _JWT
+
+        mapping = {"kube-agents-evals": "o/kube-agents-evals-infra", "kube-agents-evals-12": "o/kube-agents-evals-12-infra"}
+        apps = [("4675512", "155534965", "1"), ("6110676", "190321951", "2")]
+        with mock.patch.object(self, "MAPPING", mapping):
+            self._run(fake, jwt=jwt, apps=apps)
+        self.assertEqual([("4675512", "kube-agents-evals", "1"), ("6110676", "kube-agents-evals-12", "2")], signed)
+        mints = [c[3]["repositories"] for c in fake.calls if c[1].endswith("/access_tokens")]
+        self.assertEqual([["kube-agents-evals-infra"], ["kube-agents-evals-12-infra"]], mints)
+        self.assertEqual({"4675512", "6110676"}, set(self.published[0]["apps"]))
+        revoked = {c[2] for c in fake.calls if c[1] == "/installation/token"}
+        self.assertEqual({"Bearer " + _TOKEN, "Bearer " + _TOKEN + "-4243"}, revoked)
+        self.assertEqual([], self.unread)
+
+    def test_a_mint_that_dies_still_revokes_the_tokens_minted_before_it(self):
+        fake = FakeGitHub()
+
+        def jwt(app_id, project, runner, key_version="1"):
+            if app_id == "6110676":
+                raise KeyboardInterrupt
+            return _JWT
+
+        mapping = {"kube-agents-evals": "o/kube-agents-evals-infra", "kube-agents-evals-12": "o/kube-agents-evals-12-infra"}
+        apps = [("4675512", "155534965", "1"), ("6110676", "190321951", "2")]
+        with mock.patch.object(self, "MAPPING", mapping), self.assertRaises(KeyboardInterrupt):
+            self._run(fake, jwt=jwt, apps=apps)
+        self.assertIn(("DELETE", "/installation/token", "Bearer " + _TOKEN), [c[:3] for c in fake.calls])
+
+    def test_main_exits_2_when_an_app_was_never_read(self):
+        with mock.patch.object(budget, "run", return_value=(3, ["6110676"])), mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(2, budget.main([]))
+        with mock.patch.object(budget, "run", return_value=(3, [])):
+            self.assertEqual(0, budget.main([]))
+        with mock.patch.object(budget, "run", return_value=(0, ["4675512"])):
+            self.assertEqual(1, budget.main([]))
+
+    def test_an_app_whose_key_will_not_sign_is_left_out_and_the_rest_are_read(self):
+        fake = FakeGitHub()
+
+        def jwt(app_id, project, runner, key_version="1"):
+            if app_id == "6110676":
+                raise budget.sweep.SweepError("gcloud could not sign: PERMISSION_DENIED")
+            return _JWT
+
+        mapping = {"kube-agents-evals": "o/kube-agents-evals-infra", "kube-agents-evals-12": "o/kube-agents-evals-12-infra"}
+        apps = [("4675512", "155534965", "1"), ("6110676", "190321951", "2")]
+        with mock.patch.object(self, "MAPPING", mapping):
+            published, _, err, _ = self._run(fake, jwt=jwt, apps=apps)
+        self.assertEqual(1, published)
+        self.assertEqual({"4675512"}, set(self.published[0]["apps"]))
+        self.assertIn("App 6110676", err)
+        self.assertEqual(["6110676"], self.unread)
+
+    def test_app_id_reads_one_row(self):
+        fake = FakeGitHub()
+        mapping = {"kube-agents-evals": "o/kube-agents-evals-infra", "kube-agents-evals-12": "o/kube-agents-evals-12-infra"}
+        apps = [("4675512", "155534965", "1"), ("6110676", "190321951", "2")]
+        rows = budget.app_rows(mapping, "6110676", apps)
+        self.assertEqual([("6110676", "2", {"kube-agents-evals-12": "o/kube-agents-evals-12-infra"})], rows)
 
     def test_no_key_signs(self):
         fake = FakeGitHub()
 
-        def jwt(app_id, project, runner):
+        def jwt(app_id, project, runner, key_version="1"):
             raise budget.sweep.SweepError("no signer")
 
         with self.assertRaises(budget.BudgetError):
@@ -249,7 +323,7 @@ class PauseTest(unittest.TestCase):
     """minter_budget_pause, lifted out of hack/ci-eval-pr.sh with gcloud and
     sleep stubbed."""
 
-    def _pause(self, doc=None, gcloud_ok=True, forge_kind="github", app_id="4675512", percent=None, waited=0, twice=False):
+    def _pause(self, doc=None, gcloud_ok=True, forge_kind="github", app_id="4675512", percent=None, waited=0, twice=False, leased_app="4675512"):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         doc_file = pathlib.Path(tmp.name, "doc.json")
@@ -269,6 +343,10 @@ class PauseTest(unittest.TestCase):
                 _lift(r"^readonly EVAL_MINTER_BUDGET_CLOCK_SKEW_SECONDS=.*$", "EVAL_MINTER_BUDGET_CLOCK_SKEW_SECONDS"),
                 _lift(r"^MINTER_BUDGET_WAITED=.*$", "MINTER_BUDGET_WAITED"),
                 f"MINTER_BUDGET_WAITED={waited}",
+                _lift(r"^MINTER_BUDGET_APP_ID=.*$", "MINTER_BUDGET_APP_ID"),
+                f"MINTER_BUDGET_APP_ID={leased_app}",
+                # Stands in for the lifted deploy table (MinterBudgetAppTest pins the real one).
+                'minter_budget_app() { echo ""; }',
                 # The pause's sleep runs off stdout, so the stub records to a file.
                 f'sleep() {{ echo "slept $1" >> {slept_file}; }}',
                 _lift(r"^minter_budget_pause\(\) \{.*?^\}", "minter_budget_pause", re.DOTALL | re.MULTILINE),
@@ -296,7 +374,8 @@ class PauseTest(unittest.TestCase):
     @staticmethod
     def _doc(remaining, limit=15000, reset_in=600, age=30):
         now = int(time.time())
-        return {"schema": 1, "limit": limit, "used": limit - remaining, "remaining": remaining, "reset": now + reset_in, "read_at": now - age}
+        entry = {"installation_id": 1, "limit": limit, "used": limit - remaining, "remaining": remaining, "reset": now + reset_in, "read_at": now - age}
+        return {"schema": 2, "apps": {"4675512": entry}}
 
     def _slept(self, out):
         match = re.search(r"^slept (\d+)$", out, re.MULTILINE)
@@ -307,7 +386,7 @@ class PauseTest(unittest.TestCase):
 
     def test_plenty_left_logs_and_goes_on(self):
         out = self._pause(self._doc(remaining=9000))
-        self.assertIn("Minter budget (case-a rep 1): 9000 of 15000 left, 6000 used", out)
+        self.assertIn("Minter budget (case-a rep 1): App 4675512: 9000 of 15000 left, 6000 used", out)
         self.assertIsNone(self._slept(out))
 
     def test_below_the_threshold_waits_for_the_reset_plus_jitter(self):
@@ -349,6 +428,30 @@ class PauseTest(unittest.TestCase):
             self.assertIn("below 20% (3000)", out)
             self.assertIsNotNone(self._slept(out))
 
+    def test_the_leased_projects_app_entry_is_the_one_read(self):
+        doc = self._doc(remaining=9000)
+        doc["apps"]["6110676"] = dict(doc["apps"]["4675512"], remaining=10, used=14990)
+        self.assertIsNotNone(self._slept(self._pause(doc, leased_app="6110676")))
+        self.assertIsNone(self._slept(self._pause(doc, leased_app="4675512")))
+
+    def test_no_entry_for_the_leased_app_does_not_wait(self):
+        out = self._pause(self._doc(remaining=10), leased_app="6110676")
+        self.assertIn("has no reading for App 6110676; not pausing", out)
+        self.assertIsNone(self._slept(out))
+
+    def test_a_schema_1_document_counts_only_for_the_app_it_names(self):
+        entry = self._doc(remaining=10)["apps"]["4675512"]
+        old = dict(entry, schema=1, app_id="4675512")
+        self.assertIsNotNone(self._slept(self._pause(old, leased_app="4675512")))
+        out = self._pause(old, leased_app="6110676")
+        self.assertIn("has no reading for App 6110676; not pausing", out)
+        self.assertIsNone(self._slept(out))
+
+    def test_no_known_app_does_not_wait(self):
+        out = self._pause(self._doc(remaining=10), leased_app="")
+        self.assertIn("no minter App is known", out)
+        self.assertIsNone(self._slept(out))
+
     def test_stale_reading_does_not_wait(self):
         out = self._pause(self._doc(remaining=10, age=301))
         self.assertIn("older than 300s; not pausing", out)
@@ -362,7 +465,7 @@ class PauseTest(unittest.TestCase):
 
     def test_another_schema_is_unreadable(self):
         doc = self._doc(remaining=10)
-        doc["schema"] = 2
+        doc["schema"] = 3
         out = self._pause(doc)
         self.assertIn("not read; not pausing", out)
         self.assertIsNone(self._slept(out))
@@ -381,6 +484,32 @@ class PauseTest(unittest.TestCase):
             out = self._pause(self._doc(remaining=10), **kwargs)
             self.assertNotIn("Minter budget", out)
             self.assertIsNone(self._slept(out))
+
+
+class MinterBudgetAppTest(unittest.TestCase):
+    """minter_budget_app reads hack/ci-deploy.sh's own table, so the pause
+    reads the App the deploy gave the leased project's minter."""
+
+    def _app(self, project, gitops_repo="", app_id="4675512"):
+        script = "\n".join(["set -euo pipefail", _lift(r"^minter_budget_app\(\) \{.*?^\}", "minter_budget_app", re.DOTALL | re.MULTILINE), "minter_budget_app"])
+        env = get_isolated_test_env(overrides={"SCRIPT_DIR": str(_ROOT / "hack"), "PROJECT_ID": project, "EVAL_GITOPS_REPO": gitops_repo, "EVAL_GITHUB_APP_ID": app_id})
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, check=False)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        return proc.stdout.strip()
+
+    def test_matches_the_deploys_row_for_each_shard(self):
+        rows = [line.split()[0] for line in (_ROOT / "hack" / "eval" / "minter-apps.txt").read_text().splitlines() if line.split("#", 1)[0].strip()]
+        self.assertEqual(rows[0], self._app("kube-agents-evals"))
+        self.assertEqual(rows[0], self._app("kube-agents-evals-10"))
+        if len(rows) > 1:
+            self.assertEqual(rows[1], self._app("kube-agents-evals-11"))
+        self.assertEqual(rows[min(2, len(rows) - 1)], self._app("kube-agents-evals-23"))
+
+    def test_no_project_names_no_app(self):
+        self.assertEqual("", self._app(""))
+
+    def test_a_developers_gitops_repo_uses_the_app_as_given(self):
+        self.assertEqual("999", self._app("kube-agents-evals-23", gitops_repo="me/repo", app_id="999"))
 
 
 class PlacementTest(unittest.TestCase):

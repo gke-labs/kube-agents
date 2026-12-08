@@ -44,10 +44,12 @@ type Envelope struct {
 	// (a session pod's cluster-access lines),
 	// added to the agent's instruction, never to the conversation's history.
 	Instructions []string `json:"instructions,omitempty"`
-	// MaxTurns caps the turn's model calls, the worker's turn budget (an
-	// AgentProfile's spec.harness.maxTurns, A2A_MAX_TURNS). The call past it
-	// is refused and the turn ends failed with ReasonMaxTurns. Zero (an
-	// older worker) is no cap.
+	// MaxTurns caps the turn's model calls: the worker's turn budget (an
+	// AgentProfile's spec.harness.maxTurns, A2A_MAX_TURNS), or the task's
+	// own cap when it is lower (a schedule's spec.maxTurns, carried on the
+	// task's taskParameters part, #8121). The call past it is refused and
+	// the turn ends failed with ReasonMaxTurns. Zero (an older worker) is no
+	// cap.
 	MaxTurns int `json:"max_turns,omitempty"`
 }
 

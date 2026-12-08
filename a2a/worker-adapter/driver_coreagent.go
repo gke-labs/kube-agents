@@ -47,9 +47,10 @@ type coreAgentDriver struct {
 	// turn's envelope (WithInstructions). A profile worker has none: its
 	// persona is its instruction layer.
 	Instructions []string
-	// MaxTurns is the worker's turn budget, sent in each turn's envelope
-	// (WithMaxTurns): the harness refuses the model call past it. Zero is
-	// no cap.
+	// MaxTurns is the turn budget sent in each turn's envelope: the
+	// worker's (WithMaxTurns), or for one task the lower of that and the
+	// task's own cap (taskTurnBudget). The harness refuses the model call
+	// past it. Zero is no cap.
 	MaxTurns int
 
 	conv *coreAgentConversations

@@ -201,6 +201,8 @@ readonly EVAL_MINTER_BUDGET_CLOCK_SKEW_SECONDS=60
 # a pause's sleep while one runs (profile_and_dump_on_exit kills it).
 MINTER_BUDGET_WAITED=0
 MINTER_BUDGET_SLEEP_PID=""
+# The leased project's minter App id, worked out on the first unit (minter_budget_app).
+MINTER_BUDGET_APP_ID=""
 readonly EVAL_FIXTURE_DRIFT_DIR="fixture-drift"
 # Where a second-phase unit whose card fence could not reach the gateway is
 # noted (fence_live_cards), one file per unit, read by run_one_unit, which
@@ -6038,11 +6040,40 @@ skip_unit() { # <task-path> <task-name> <rep> <streams> <has-stack> <why, for th
   fi
 }
 
+# The token-minter App the deploy gave the leased project's minter: its row of
+# hack/eval/minter-apps.txt, through hack/ci-deploy.sh's own
+# minter_app_for_project (lifted, as eval_forge_profile lifts forge_profile,
+# so the two scripts read one table), or EVAL_GITHUB_APP_ID when a developer's
+# EVAL_GITOPS_REPO makes the deploy use that App as given. Prints the App id;
+# empty when it cannot be worked out.
+minter_budget_app() {
+  local body row
+  if [ -n "${EVAL_GITOPS_REPO:-}" ]; then
+    echo "${EVAL_GITHUB_APP_ID:-}"
+    return 0
+  fi
+  # The deploy's table reads an unnumbered name as project 1; with no project
+  # at all there is no App to name.
+  [ -n "${PROJECT_ID:-}" ] || return 0
+  body="$(sed -n '/^minter_app_for_project() {/,/^}$/p' "${SCRIPT_DIR}/ci-deploy.sh" 2>/dev/null)"
+  [ -n "${body}" ] || return 0
+  row="$(
+    eval "$(sed -n 's/^readonly \(EVAL_MINTER_APPS_FILE=.*\)$/\1/p; s/^readonly \(MINTER_APP_SHARD_SIZE=.*\)$/\1/p' "${SCRIPT_DIR}/ci-deploy.sh")"
+    eval "${body}"
+    minter_app_for_project "${PROJECT_ID:-}" 2>/dev/null
+  )" || true
+  echo "${row%% *}"
+}
+
 # Waits, before launch_units starts a unit (before its fence, its settle, its
-# locks and its recorded start), while the minter App installation's hourly
-# budget is below EVAL_MINTER_BUDGET_MIN_PERCENT of its limit (#8457): the
-# agent's tokens all come from that one installation, and a unit started on an
-# empty budget loses its repetition to a refused credential refresh. In the
+# locks and its recorded start), while the leased project's minter App
+# installation's hourly budget is below EVAL_MINTER_BUDGET_MIN_PERCENT of its
+# limit (#8457): the agent's tokens all come from that installation, and a
+# unit started on an empty budget loses its repetition to a refused credential
+# refresh. The document holds one entry per App (schema 2), or one App's
+# reading at the top level (schema 1, the first publisher's); either way only
+# the leased project's App counts, and a document with no entry for it is
+# logged and nothing waits. In the
 # launcher, so a waiting unit holds no lock a sibling queues on, the fence and
 # settle that follow are fresh when it starts, and the run's total wait can be
 # capped. Reads the document hack/ci_minter_budget.py publishes, numbers only,
@@ -6058,6 +6089,14 @@ minter_budget_pause() { # <label>
   if [ "${EVAL_FORGE_KIND:-github}" = "gitlab" ] || [ -z "${EVAL_GITHUB_APP_ID:-}" ]; then
     return 0
   fi
+  # Worked out once per run: the lease does not change.
+  if [ -z "${MINTER_BUDGET_APP_ID:-}" ]; then
+    MINTER_BUDGET_APP_ID="$(minter_budget_app)"
+  fi
+  if [ -z "${MINTER_BUDGET_APP_ID}" ]; then
+    echo "Minter budget (${label}): no minter App is known for PROJECT_ID=${PROJECT_ID:-unset}; not pausing"
+    return 0
+  fi
   percent="${EVAL_MINTER_BUDGET_MIN_PERCENT}"
   # No leading zeros: bash arithmetic would read 08 as a bad octal number.
   if ! [[ "${percent}" =~ ^([0-9]|[1-9][0-9]|100)$ ]]; then
@@ -6069,15 +6108,30 @@ minter_budget_pause() { # <label>
   fi
   reading="$(${bound[@]+"${bound[@]}"} gcloud storage cat "${EVAL_MINTER_BUDGET_PUBLISHED}" 2>/dev/null | python3 -c '
 import json, sys
+app = sys.argv[1]
 try:
     d = json.load(sys.stdin)
     if d.get("schema") == 1:
-        print(" ".join(str(int(d[k])) for k in ("limit", "used", "remaining", "reset", "read_at")))
+        entry = d if str(d.get("app_id")) == app else None
+    elif d.get("schema") == 2:
+        entry = d["apps"].get(app)
+    else:
+        sys.exit(0)
+    if entry is None:
+        print("none")
+    else:
+        print(" ".join(str(int(entry[k])) for k in ("limit", "used", "remaining", "reset", "read_at")))
 except Exception:
     pass
-' 2>/dev/null || true)"
+' "${MINTER_BUDGET_APP_ID}" 2>/dev/null || true)"
+  # Five numbers for the App; "none" when the document is readable but has no
+  # entry for it; nothing when it cannot be read.
   if [ -z "${reading}" ]; then
     echo "Minter budget (${label}): ${EVAL_MINTER_BUDGET_PUBLISHED} not read; not pausing"
+    return 0
+  fi
+  if [ "${reading}" = "none" ]; then
+    echo "Minter budget (${label}): ${EVAL_MINTER_BUDGET_PUBLISHED} has no reading for App ${MINTER_BUDGET_APP_ID}; not pausing"
     return 0
   fi
   read -r limit used remaining reset read_at <<< "${reading}"
@@ -6090,7 +6144,7 @@ except Exception:
     return 0
   fi
   age=$(( now - read_at ))
-  echo "Minter budget (${label}): ${remaining} of ${limit} left, ${used} used, resets $(date -u -d "@${reset}" +%H:%M:%SZ 2>/dev/null || echo "${reset}"), read ${age}s ago"
+  echo "Minter budget (${label}): App ${MINTER_BUDGET_APP_ID}: ${remaining} of ${limit} left, ${used} used, resets $(date -u -d "@${reset}" +%H:%M:%SZ 2>/dev/null || echo "${reset}"), read ${age}s ago"
   if [ "${age}" -gt "${EVAL_MINTER_BUDGET_STALE_SECONDS}" ]; then
     echo "Minter budget (${label}): reading older than ${EVAL_MINTER_BUDGET_STALE_SECONDS}s; not pausing"
     return 0
