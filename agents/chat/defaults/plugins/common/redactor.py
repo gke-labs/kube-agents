@@ -357,6 +357,20 @@ class AuditRedactor:
         r"(?:\"(?P<dq>(?:[^\"\\\r\n]|\\.)*)\"|'(?P<sq>[^'\r\n]*)'"
         r"|(?P<bare>(?:[^\"'\s,}{\[\]\\]|\\(?![nrt\"/]))(?:[^\"'\s,}{\]\\]|\\(?![nrt\"/]))*))"
     )
+    # SECRET_KV_PATTERN's lazy prefix is tried at every word boundary, which
+    # on text full of boundaries and no credential word costs far more than
+    # one scan (#8467). _redact_kv_pairs finds the credential-name words
+    # first, with these, and runs SECRET_KV_PATTERN only near one:
+    # - every position a credential-name word starts at, overlapping;
+    # - the word, its boundary and the separator after it, as the pattern
+    #   reads them, with no value: reading the value here would read it
+    #   again from every word inside it, which is quadratic on a long one;
+    # - one character of the prefix's alphabet, for the walk back.
+    SECRET_KV_NAME_START_PATTERN = re.compile(r"(?i)(?=" + CREDENTIAL_NAME_WORDS + r")")
+    SECRET_KV_SEPARATOR_PATTERN = re.compile(r"(?i)" + CREDENTIAL_NAME_WORDS + r"\b[\"']?[ \t]*[:=]")
+    SECRET_KV_NAME_CHAR_PATTERN = re.compile(r"[\w.\-]")
+    SECRET_KV_PREFIX_MAX = 64
+    WORD_BOUNDARY_PATTERN = re.compile(r"\b")
     # A container env entry. Its value is a credential when its name is one,
     # but kubectl prints the two on separate lines (YAML) or as sibling fields
     # (JSON), where neither SECRET_KV_PATTERN nor a token shape sees them.
@@ -1086,9 +1100,46 @@ class AuditRedactor:
         text = cls.PREFIXED_SK_TOKEN_PATTERN.sub(REDACTED_SECRET_MARKER, text)
         text = cls.OPENAI_TOKEN_PATTERN.sub("[REDACTED_SECRET]", text)
         text = cls.AWS_ACCESS_KEY_ID_PATTERN.sub(REDACTED_SECRET_MARKER, text)
-        text = cls.SECRET_KV_PATTERN.sub(cls._mask_kv_value, text)
+        text = cls._redact_kv_pairs(text)
         text = cls._redact_emails(text)
         return text
+
+    @classmethod
+    def _redact_kv_pairs(cls, text: str) -> str:
+        """``SECRET_KV_PATTERN.sub(cls._mask_kv_value, text)``, the same result
+        in time near one scan of the text (#8467).
+
+        A match needs a credential-name word followed by its separator
+        (SECRET_KV_SEPARATOR_PATTERN), and starts at the leftmost word boundary
+        at most SECRET_KV_PREFIX_MAX name characters before that word. The
+        words are visited in order, and SECRET_KV_PATTERN itself is matched at
+        that boundary, so the first match found is the leftmost, and the
+        groups, and what _mask_kv_value is handed, are its own. A word whose
+        separator follows it ends in a character outside the prefix's
+        alphabet, so no later word's walk back crosses it. A position with no
+        credential-name word costs one lookahead.
+        """
+        out: List[str] = []
+        last = 0
+        for found in cls.SECRET_KV_NAME_START_PATTERN.finditer(text):
+            word = found.start()
+            if word < last or cls.SECRET_KV_SEPARATOR_PATTERN.match(text, word) is None:
+                continue
+            floor, start = max(last, word - cls.SECRET_KV_PREFIX_MAX), word
+            while start > floor and cls.SECRET_KV_NAME_CHAR_PATTERN.match(text, start - 1):
+                start -= 1
+            while start <= word and not cls.WORD_BOUNDARY_PATTERN.match(text, start):
+                start += 1
+            match = cls.SECRET_KV_PATTERN.match(text, start) if start <= word else None
+            if match is None:
+                continue
+            out.append(text[last:match.start()])
+            out.append(cls._mask_kv_value(match))
+            last = match.end()
+        if not out:
+            return text
+        out.append(text[last:])
+        return "".join(out)
 
     @classmethod
     def _redact_emails(cls, text: str) -> str:

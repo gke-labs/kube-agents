@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+
+	"github.com/gke-labs/kube-agents/a2a/internal/bustest"
 )
 
 // logCapture is a slog.Handler that records formatted lines for assertions.
@@ -72,10 +74,11 @@ func (l *logCapture) String() string {
 // transient path (NR-1): the same client object rides it out, nothing is
 // rebuilt. NR-3's log evidence is asserted on the way.
 func TestAssertion19_SurvivesServerRestart(t *testing.T) {
-	dir := t.TempDir()
-	s1 := runJetStreamServer(t, -1, dir, nil)
-	port := serverPort(s1)
-	url := clientURL(s1)
+	// A port below the ephemeral range, so no outgoing socket takes it
+	// while the server is down.
+	o := bustest.Options{Name: "r19", StoreDir: t.TempDir(), Port: bustest.FreePorts(t, 1)[0]}
+	s1 := bustest.Start(t, o)
+	url := s1.ClientURL()
 	provisionTasksStream(t, url)
 
 	capture := &logCapture{}
@@ -110,13 +113,13 @@ func TestAssertion19_SurvivesServerRestart(t *testing.T) {
 	pub("env-r19-before")
 	waitFor(t, 5e9, "pre-restart delivery", func() bool { return col.count() == 1 })
 
-	// Transport-level kill: no drain, no lame duck; every connection drops.
+	// A server stop with no lame duck: every connection drops.
 	s1.Shutdown()
-	s1.WaitForShutdown()
 	waitFor(t, 10e9, "disconnect logged", func() bool { return capture.contains("nats disconnected") })
 
-	s2 := runJetStreamServer(t, port, dir, nil)
-	t.Cleanup(s2.Shutdown)
+	// The same client port and store dir, so the client reconnects to the
+	// server it knew and finds its stream and consumer there.
+	bustest.Restart(t, o, s1)
 
 	waitFor(t, 15e9, "reconnect logged", func() bool { return capture.contains("nats reconnected") })
 	pub("env-r19-after")
@@ -135,10 +138,11 @@ func TestAssertion19_SurvivesServerRestart(t *testing.T) {
 // the restarted server accepts it, racing the consumer's reconnect; whichever
 // side wins the race, the consumer must deliver it.
 func TestAssertion20_ReconnectNoGapDedupHolds(t *testing.T) {
-	dir := t.TempDir()
-	s1 := runJetStreamServer(t, -1, dir, nil)
-	port := serverPort(s1)
-	url := clientURL(s1)
+	// A port below the ephemeral range, so no outgoing socket takes it
+	// while the server is down.
+	o := bustest.Options{Name: "a20", StoreDir: t.TempDir(), Port: bustest.FreePorts(t, 1)[0]}
+	s1 := bustest.Start(t, o)
+	url := s1.ClientURL()
 	provisionTasksStream(t, url)
 
 	capture := &logCapture{}
@@ -180,14 +184,14 @@ func TestAssertion20_ReconnectNoGapDedupHolds(t *testing.T) {
 	waitFor(t, 5e9, "pre-restart delivery", func() bool { return col.count() == 3 })
 
 	s1.Shutdown()
-	s1.WaitForShutdown()
 	waitFor(t, 10e9, "disconnect logged", func() bool { return capture.contains("nats disconnected") })
 
-	s2 := runJetStreamServer(t, port, dir, nil)
-	t.Cleanup(s2.Shutdown)
+	// The same client port and store dir, so the client reconnects to the
+	// server it knew and finds its stream and consumer there.
+	s2 := bustest.Restart(t, o, s1)
 
 	// Published before waiting for the consumer's reconnect: the no-gap half.
-	pubC, err := Connect(ctx, clientURL(s2), WithName("a20-pub"))
+	pubC, err := Connect(ctx, s2.ClientURL(), WithName("a20-pub"))
 	if err != nil {
 		t.Fatalf("Connect publisher: %v", err)
 	}
@@ -204,7 +208,7 @@ func TestAssertion20_ReconnectNoGapDedupHolds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publishRaw(t, clientURL(s2), subject, dup)
+	publishRaw(t, s2.ClientURL(), subject, dup)
 	pub(pubC, "env-a20-5")
 
 	waitFor(t, 15e9, "post-reconnect delivery", func() bool {
@@ -284,7 +288,7 @@ func TestNR2_TerminalCloseRebuild(t *testing.T) {
 
 	// Delivery resumes on the rebuilt connection through the re-subscribed
 	// durable, publishing via a separate connection.
-	pubC, err := Connect(ctx, clientURL(s2), WithName("nr2-pub"))
+	pubC, err := Connect(ctx, s2.ClientURL(), WithName("nr2-pub"))
 	if err != nil {
 		t.Fatalf("Connect publisher: %v", err)
 	}
@@ -396,10 +400,10 @@ func TestNR2_RebuildRetriesSubscribe(t *testing.T) {
 		t.Fatalf("rebuild declared complete (%d) while its durable is dead", got)
 	}
 
-	provisionTasksStream(t, clientURL(s2))
+	provisionTasksStream(t, s2.ClientURL())
 	waitFor(t, 15e9, "rebuild completes after stream returns", func() bool { return c.rebuilds.Load() == 1 })
 
-	pubC, err := Connect(ctx, clientURL(s2), WithName("rr-pub"))
+	pubC, err := Connect(ctx, s2.ClientURL(), WithName("rr-pub"))
 	if err != nil {
 		t.Fatalf("Connect publisher: %v", err)
 	}

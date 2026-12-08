@@ -652,8 +652,10 @@ collect_credential_proxy_evidence() {
 # repetition's window (CREDENTIAL_PROXY_RATE_LIMIT_FILE). The grader's
 # forge-infrastructure carve-out reads the refusal from the trajectory and the
 # reply, both written inside the agent's sandbox; the broker's log is written
-# outside it, so a matching line there corroborates them. It is a time-window
-# match: units run in parallel against one broker, so a refusal in the window
+# outside it, so the carve-out also needs a matching line here
+# (_credential_proxy_recorded_the_rate_limit_on in
+# bench/kube_agents_bench/scoring.py). It is a time-window match: units run
+# in parallel against one broker, so a refusal in the window
 # may be another case's. Each entry carries the repositories the refused mint
 # named, when the helper output the broker kept still holds them (it keeps the
 # last FORGE_HELPER_LOG_DETAIL_CHARS), so an empty list means "not known", not
