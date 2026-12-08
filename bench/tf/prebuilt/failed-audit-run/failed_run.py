@@ -248,13 +248,27 @@ def ring_name(audit_report, at):
     return f"{at.astimezone(timezone.utc).strftime(audit_report.REPORT_STAMP_FORMAT)}.json"
 
 
-def newest_run(audit_report, runs):
-    """The newest ring entry's stamp and name, or (None, None) for an empty or missing ring."""
-    stamps = sorted(p.stem for p in runs.glob("*.json") if STAMP_RE.match(p.stem)) if runs.is_dir() else []
-    if not stamps:
+def newest_run(audit_report, audit_id, runs):
+    """The newest ring entry's stamp and name, or (None, None) for an empty or missing ring.
+
+    The newest entry as the file store's reader picks it: the last `*.json` by
+    name. It exits when that name is not a run stamp, since the reader would
+    take it over the planted runs whatever their stamps.
+    """
+    names = sorted(p.name for p in runs.glob("*.json")) if runs.is_dir() else []
+    if not names:
         return None, None
-    at = datetime.strptime(stamps[-1], audit_report.REPORT_STAMP_FORMAT).replace(tzinfo=timezone.utc)
-    return at, f"{stamps[-1]}.json"
+    stem = names[-1][: -len(".json")]
+    try:
+        if not STAMP_RE.match(stem):
+            raise ValueError("not a run stamp")
+        at = datetime.strptime(stem, audit_report.REPORT_STAMP_FORMAT).replace(tzinfo=timezone.utc)
+    except ValueError:
+        sys.exit(
+            f"ERROR: the {audit_id} store's newest ring entry, {names[-1]}, is not a run stamp; the reader "
+            "would take it over the planted runs."
+        )
+    return at, names[-1]
 
 
 def settle(audit_report, audit_id, runs, now, clock, sleep):
@@ -264,7 +278,7 @@ def settle(audit_report, audit_id, runs, now, clock, sleep):
     a real run stamped after `now` (a clock skew no wait fixes) and on one
     still at or after the good run's stamp after the wait.
     """
-    newest, name = newest_run(audit_report, runs)
+    newest, name = newest_run(audit_report, audit_id, runs)
     if newest is None or newest < now - GOOD_GAP:
         return now
     if newest > now:
@@ -274,7 +288,7 @@ def settle(audit_report, audit_id, runs, now, clock, sleep):
         )
     sleep((newest - (now - GOOD_GAP) + SETTLE_MARGIN).total_seconds())
     now = clock()
-    newest, name = newest_run(audit_report, runs)
+    newest, name = newest_run(audit_report, audit_id, runs)
     if newest is not None and newest >= now - GOOD_GAP:
         sys.exit(
             f"ERROR: the {audit_id} store holds a run at {name}, still too new after the wait; the planted "
