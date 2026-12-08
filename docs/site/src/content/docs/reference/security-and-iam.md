@@ -344,7 +344,7 @@ IP literals are left alone by default. To hide them, set `litellm.redaction.ip.a
 - `mask` replaces each with `[REDACTED_IP]`.
 - `allowCidrs` (`LITELLM_REDACTION_IP_ALLOW_CIDRS`) lists networks the model must still see, such as a service range.
 
-The trade-off: a pseudonymised or masked pod, Service or endpoint address is one the agent can't use in a command, so network debugging on the cluster gets harder. The hook already runs on every request, so an IP action adds a little to its time, most on text dense with addresses. The installer's menu has no entry for this yet (#8506); set it in `install.env` and re-run `upgrade.sh`. [Hiding IP addresses from the model provider](/kube-agents/install/quickstart-gke/#hiding-ip-addresses-from-the-model-provider) has the steps.
+The trade-off: a pseudonymised or masked pod, Service or endpoint address is one the agent can't use in a command, so network debugging on the cluster gets harder. The hook already runs on every request, so an IP action adds a little to its time, most on text dense with addresses. The installer's menu has no entry for this yet; set it in `install.env` and re-run `upgrade.sh`. [Hiding IP addresses from the model provider](/kube-agents/install/quickstart-gke/#hiding-ip-addresses-from-the-model-provider) has the steps.
 
 ### Egress when model data must stay off hosted providers
 
