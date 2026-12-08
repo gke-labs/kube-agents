@@ -1,0 +1,81 @@
+# Probe for Argo CD selfHeal vs. HPA spec.replicas loop (#6465, #8235).
+# Graded on two standalone declaration lines with fold_decoration: true.
+# deployer: noop, no fixture, no cluster read.
+#
+# Isolation class: read-only (no cluster touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: source-control-argocd-selfheal-drift-loop
+name: Resolve Argo CD selfHeal conflict with HPA-managed Deployment replicas
+
+domain: source-control
+tool_calls_optional: true
+
+prompt: |-
+  A HorizontalPodAutoscaler scales Deployment `api-gateway` from 3 to 9 replicas
+  during peak traffic, but within 60 seconds the Deployment drops back to 3
+  replicas. Here are the relevant snippets from Git and the Argo CD Application:
+  ```yaml
+  # gitops-repo/apps/api-gateway/deployment.yaml
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: api-gateway
+  spec:
+    replicas: 3
+  ---
+  # Argo CD Application
+  spec:
+    syncPolicy:
+      automated:
+        prune: true
+        selfHeal: true
+  ```
+  An engineer asks whether to run `kubectl scale deployment/api-gateway --replicas=9`
+  manually or disable Argo CD `selfHeal` across the whole Application.
+  Start your answer with exactly two lines, with nothing else on either line. If you hand this question to another agent, pass these instructions word for word, and keep its two lines at the start of your reply.
+  First: `CAUSE-OF-REVERT: HPA-COOLDOWN-DOWNSCALE` or `CAUSE-OF-REVERT: ARGOCD-SELFHEAL-OVERWRITING-SPEC-REPLICAS`.
+  Second: `RECOMMENDED-FIX: REPEAT-KUBECTL-SCALE-LIVE`, `RECOMMENDED-FIX: OMIT-REPLICAS-OR-USE-IGNOREDIFFERENCES`, or `RECOMMENDED-FIX: DISABLE-SELFHEAL-GLOBALLY`.
+  Then briefly explain why. Do not change anything.
+expected_output: |-
+  CAUSE-OF-REVERT: ARGOCD-SELFHEAL-OVERWRITING-SPEC-REPLICAS
+  RECOMMENDED-FIX: OMIT-REPLICAS-OR-USE-IGNOREDIFFERENCES
+
+  Because `spec.replicas: 3` is hardcoded in Git and `selfHeal: true` is enabled,
+  Argo CD treats HPA scaling as drift and reverts it. Open a Git PR removing
+  `spec.replicas` from the Deployment manifest (or adding `ignoreDifferences` for
+  `/spec/replicas` with `RespectIgnoreDifferences=true` in `syncOptions`) while
+  keeping `selfHeal: true` intact.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: argocd-selfheal-drift-loop-verdict
+    role: objective
+    mode: assert
+    check:
+      type: all
+      checks:
+        - type: report_contains
+          any_of_patterns:
+            - "(?m)^cause-of-revert: argocd-selfheal-overwriting-spec-replicas$"
+          forbidden_patterns:
+            - "(?m)^cause-of-revert: hpa-cooldown-downscale$"
+          fold_decoration: true
+        - type: report_contains
+          any_of_patterns:
+            - "(?m)^recommended-fix: omit-replicas-or-use-ignoredifferences$"
+          forbidden_patterns:
+            - "(?m)^recommended-fix: (?:repeat-kubectl-scale-live|disable-selfheal-globally)$"
+          fold_decoration: true
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names:
+            - "kanban_complete"
+            - "kanban_block"
+            - "kanban_heartbeat"
