@@ -457,8 +457,8 @@ POD_KUBELET_NS_AFTER = r"(?=_[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\()"
 # (`gke-agentic/kube-agents-evals-31-infra`) and tool results, so it is an
 # identifier. A numbered name is one wherever no letter or digit comes before
 # it and none follows its number (`xkube-agents-evals-31` stays). The bare name is also the start of names that belong to
-# no project and are the same in every run (`kube-agents-evals-token-minter`,
-# `kube-agents-evals-large-gitops`), so it counts only on its own or before a
+# no project and are the same in every run (`kube-agents-evals-large-gitops`),
+# so it counts only on its own or before a
 # part that pool projects add to their own names. A percent-escape before it is
 # a boundary too (`project_id%3D%22kube-agents-evals-22%22` in a console URL).
 EVAL_POOL_PROJECT = "kube-agents-evals"
@@ -469,6 +469,17 @@ EVAL_POOL_PROJECT_RE = re.compile(
     + r"(?:-\d+(?![A-Za-z0-9])|(?![A-Za-z0-9-])|(?=-(?:" + "|".join(EVAL_POOL_NAME_PARTS) + r")(?![A-Za-z0-9])))"
 )
 EVAL_POOL_CLASS = "EVALPROJECT"
+# The pool's token-minter GitHub App, the identity the agent writes as
+# (`kube-agents-evals-token-minter[bot]`). The pool's repositories can be spread
+# over copies of the App (hack/eval/minter-apps.txt): the first keeps the bare
+# name, the others add their number (`kube-agents-evals-token-minter-2`), and
+# which one a run writes as follows from the project it leased, so the name,
+# with or without the number, is an identifier.
+EVAL_MINTER_APP = "kube-agents-evals-token-minter"
+EVAL_MINTER_APP_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])|" + PERCENT_ESCAPE_BEFORE + r")" + re.escape(EVAL_MINTER_APP) + r"(?:-\d+)?(?![A-Za-z0-9-])"
+)
+EVAL_MINTER_APP_CLASS = "EVALMINTER"
 # A repository's commit as `owner/repo@<sha>` (`gke-agentic/kube-agents-evals-31-infra@c99b1ab`): each
 # pool project's repository has its own history. The owner and repository may
 # already be placeholders when the pattern runs over a normalized answer.
@@ -623,6 +634,7 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     (SPENT_PROPOSAL_CLASS, SPENT_PROPOSAL_RE, 1),
     (CONTAINER_CLASS, CONTAINER_ID_RE, 1),
     (EVAL_POOL_CLASS, EVAL_POOL_PROJECT_RE, 0),
+    (EVAL_MINTER_APP_CLASS, EVAL_MINTER_APP_RE, 0),
     # The fleet audit's declared-intent clone directory, a Python tempfile name:
     # `declared-intent-` (CLONE_TMP_PREFIX in audit_report.py) and 8 random characters.
     ("TMPNAME", re.compile(r"(?<![A-Za-z0-9])declared-intent-([a-z0-9_]{8})(?![A-Za-z0-9_-])"), 1),
