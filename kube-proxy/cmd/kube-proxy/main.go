@@ -1,7 +1,7 @@
 // Command kube-proxy is the kube-agents build of k8s-api-proxy: the same server, with the
-// task credential gate as its Authorize hook when the environment configures one, the
-// gate's workers as the callers admitted for the profile audience, and a limit on what each
-// of those workers may have open at once.
+// kube-agents/<version> outbound User-Agent suffix, the task credential gate as its Authorize
+// hook when the environment configures one, the gate's workers as the callers admitted for the
+// profile audience, and a limit on what each of those workers may have open at once.
 package main
 
 import (
@@ -41,6 +41,12 @@ const (
 		"Set %[1]s to an audience that is neither --audience nor CREDENTIAL_PROXY_SESSION_AUDIENCE, " +
 		"keep every ServiceAccount %[2]s names out of --allowed-callers and CREDENTIAL_PROXY_SESSION_CALLERS, " +
 		"and keep token-review in --auth-mode; or unset %[2]s to turn the gate off"
+
+	// userAgentProductPrefix and defaultBuildVersion format the outbound User-Agent suffix
+	// appended to forwarded Kubernetes API requests and sent on proxy-originated API calls.
+	userAgentProductPrefix = "kube-agents/"
+	defaultBuildVersion    = "dev"
+	maxBuildVersionBytes   = 64
 )
 
 // helpFlags are the names the flag package answers with the usage text.
@@ -86,9 +92,9 @@ func startupError(err error, opts proxyserver.Options) error {
 	}
 }
 
-// options are what this binary adds to the stock server: its version, the task credential
-// gate the environment asks for, and the credential's header among the ones never
-// forwarded, gate or no gate. With the gate on, the server also accepts the profile
+// options are what this binary adds to the stock server: its version, its outbound
+// User-Agent suffix (kube-agents/<version>), the task credential gate the environment asks
+// for, and the credential's header among the ones never forwarded, gate or no gate. With the gate on, the server also accepts the profile
 // audience, from exactly the ServiceAccounts the gate's identity map names: a worker the
 // proxy admits for that audience is always one the gate checks, and each of them is held to
 // the gate's worker limits, which no other caller gets. With the gate off it accepts no
@@ -101,6 +107,7 @@ func startupError(err error, opts proxyserver.Options) error {
 func options(args []string, getenv func(string) string, logger *slog.Logger) (proxyserver.Options, func(context.Context), error) {
 	opts := proxyserver.Options{
 		Version:            version,
+		UserAgentSuffix:    userAgentSuffix(version),
 		ExtraCallerHeaders: taskgate.CallerHeaders(),
 	}
 	noReload := func(context.Context) {}
@@ -195,4 +202,30 @@ func asksForVersionOrHelp(args []string) bool {
 // refuseAll is the Authorize hook of a binary whose gate configuration did not load.
 func refuseAll(k8sapiproxy.AuthorizeAttributes) error {
 	return errGateUnconfigured
+}
+
+// userAgentSuffix returns the product/version token kube-proxy stamps on outbound requests.
+// An empty or non-token build version falls back to defaultBuildVersion so a local build
+// with a free-form version stamp cannot fail startup validation.
+func userAgentSuffix(buildVersion string) string {
+	v := strings.TrimSpace(buildVersion)
+	if !isValidVersionToken(v) {
+		v = defaultBuildVersion
+	}
+	return userAgentProductPrefix + v
+}
+
+func isValidVersionToken(v string) bool {
+	if v == "" || len(v) > maxBuildVersionBytes {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '.', c == '-', c == '_':
+		default:
+			return false
+		}
+	}
+	return true
 }

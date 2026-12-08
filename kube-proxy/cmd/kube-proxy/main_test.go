@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"io"
 	"log/slog"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/k8sapiproxy"
+	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/proxyserver"
 	"github.com/gke-labs/kube-agents/kube-proxy/taskgate"
 )
 
@@ -108,8 +110,8 @@ func TestOptions(t *testing.T) {
 		if opts.Authorize != nil {
 			t.Error("Authorize is set with no identity map, want the stock server's nil")
 		}
-		if opts.Version != "test-build" || !slices.Equal(opts.ExtraCallerHeaders, taskgate.CallerHeaders()) {
-			t.Errorf("options = (version %q, headers %v), want the build's version and %v", opts.Version, opts.ExtraCallerHeaders, taskgate.CallerHeaders())
+		if opts.Version != "test-build" || opts.UserAgentSuffix != "kube-agents/test-build" || !slices.Equal(opts.ExtraCallerHeaders, taskgate.CallerHeaders()) {
+			t.Errorf("options = (version %q, ua %q, headers %v), want the build's version, kube-agents/test-build, and %v", opts.Version, opts.UserAgentSuffix, opts.ExtraCallerHeaders, taskgate.CallerHeaders())
 		}
 		if opts.AudienceCallers != nil {
 			t.Errorf("AudienceCallers = %v with no identity map, want the stock server's nil", opts.AudienceCallers)
@@ -427,5 +429,65 @@ func TestWorkersAreLimitedAndOtherCallersAreNot(t *testing.T) {
 				t.Errorf("a worker's %s after the held ones finished: code = %d, want 200", name, rec.Code)
 			}
 		}
+	}
+}
+
+func TestUserAgentSuffix(t *testing.T) {
+	for _, tc := range []struct {
+		buildVersion string
+		want         string
+	}{
+		{"0.53.0", "kube-agents/0.53.0"},
+		{"v0.53.0-rc.1", "kube-agents/v0.53.0-rc.1"},
+		{"a1b2c3d4", "kube-agents/a1b2c3d4"},
+		{" 0.53.0 \n", "kube-agents/0.53.0"},
+		{"", "kube-agents/dev"},
+		{"   ", "kube-agents/dev"},
+		{"bad version with spaces", "kube-agents/dev"},
+		{"bad/slash", "kube-agents/dev"},
+		{"bad\r\nheader", "kube-agents/dev"},
+		{strings.Repeat("a", maxBuildVersionBytes+1), "kube-agents/dev"},
+	} {
+		if got := userAgentSuffix(tc.buildVersion); got != tc.want {
+			t.Errorf("userAgentSuffix(%q) = %q, want %q", tc.buildVersion, got, tc.want)
+		}
+	}
+}
+
+func TestKubeProxyStampsOutboundUserAgent(t *testing.T) {
+	version = "0.53.0"
+	t.Cleanup(func() { version = "" })
+
+	var sawUA string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawUA = r.Header.Get("User-Agent")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"kind":"PodList","apiVersion":"v1","items":[]}`)
+	}))
+	t.Cleanup(up.Close)
+
+	opts, _, err := options(nil, envOf(nil), slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("options: %v", err)
+	}
+	fs := flag.NewFlagSet("kube-proxy", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	args := []string{"--auth-mode=none", "--listen-addr=127.0.0.1:18443", "--upstream-url=" + up.URL}
+	h, err := proxyserver.NewHandler(context.Background(), fs, args, opts)
+	if err != nil {
+		t.Fatalf("proxyserver.NewHandler: %v", err)
+	}
+
+	const kubectlUA = "kubectl/v1.36.4 (linux/amd64) kubernetes/bb826b1"
+	req := httptest.NewRequest(http.MethodGet, "/clusters/in-cluster/api/v1/pods", nil)
+	req.Header.Set("User-Agent", kubectlUA)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	want := kubectlUA + " kube-agents/0.53.0"
+	if sawUA != want {
+		t.Errorf("upstream User-Agent = %q, want %q", sawUA, want)
 	}
 }

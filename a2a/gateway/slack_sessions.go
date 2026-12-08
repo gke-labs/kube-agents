@@ -45,8 +45,7 @@ const (
 	slackAuthScheme      = "Bearer "
 )
 
-// slackSuggestedPrompts are Mock 01's three asks, the prompts today's path
-// offers (deploy/docker/patches/apply_slack_agent_view.py), without the dev
+// slackSuggestedPrompts are Mock 01's three asks, without the dev
 // fleet's cluster name: a static prompt cannot know which clusters an install
 // has. Slack sends a tapped prompt's message as the user.
 var slackSuggestedPrompts = []string{

@@ -52,6 +52,7 @@ readonly REQUEST_TIMEOUT_SECONDS="20"
 # Overridable for one run, as the installer's Helm timeouts are.
 readonly OPENSSL_TIMEOUT_VARIABLE="CHECK_TEAMS_OPENSSL_TIMEOUT_SECONDS"
 readonly OPENSSL_TIMEOUT_SECONDS="${CHECK_TEAMS_OPENSSL_TIMEOUT_SECONDS:-20}"
+readonly WATCHDOG_DRAIN_SECONDS="1"
 readonly WHOLE_SECONDS_PATTERN='^[0-9]+$'
 # A certificate this close to its end is reported before Teams goes quiet.
 readonly CERT_MIN_DAYS_LEFT="14"
@@ -184,17 +185,27 @@ readonly EVENTS_URL="https://${TARGET_HOST}${EVENTS_PATH}"
 
 # The openssl read and its watchdog while they run, so that an exit for any
 # reason, a signal included, takes them along.
+openssl_launching=false
 reader_pid=""
 watchdog_pid=""
 WORK_DIR="$(mktemp -d)"
 readonly WORK_DIR
 cleanup() {
-  if [ -n "$reader_pid" ]; then
-    kill "$reader_pid" 2>/dev/null || true
+  local pid pending_pid=""
+  [ "${BASH_SUBSHELL:-0}" -eq 0 ] || return 0
+  if [ "$openssl_launching" = true ]; then
+    pending_pid="${!:-}"
   fi
-  if [ -n "$watchdog_pid" ]; then
-    kill "$watchdog_pid" 2>/dev/null || true
-  fi
+  for pid in "$pending_pid" "$reader_pid" "$watchdog_pid"; do
+    if [ -n "$pid" ]; then
+      kill -ALRM "$pid" 2>/dev/null || true
+    fi
+  done
+  for pid in "$pending_pid" "$watchdog_pid" "$reader_pid"; do
+    if [ -n "$pid" ]; then
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
   rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
@@ -204,6 +215,7 @@ readonly PROBE_OUT_FILE="${WORK_DIR}/probe.out"
 readonly CURL_ERR_FILE="${WORK_DIR}/curl.err"
 readonly SCLIENT_OUT_FILE="${WORK_DIR}/s_client.out"
 readonly CERT_FILE="${WORK_DIR}/cert.pem"
+readonly READER_PID_FILE="${WORK_DIR}/reader.pid"
 
 failures=0
 
@@ -499,24 +511,54 @@ check_certificate() {
 # killed after OPENSSL_TIMEOUT_SECONDS: s_client has no timeout flag, and
 # timeout(1) is not on every machine this runs on.
 read_certificate_with_openssl() {
-  local target="$1" reader
-  openssl s_client -connect "$target" -servername "$TARGET_HOST" </dev/null >"$SCLIENT_OUT_FILE" 2>/dev/null &
-  reader=$!
-  reader_pid="$reader"
-  # The watchdog waits on its own sleep, so that ending the watchdog ends
-  # the sleep with it and nothing outlives the read.
+  local target="$1" reader prior_bg_pid="${!:-}"
+  : >"$READER_PID_FILE"
+  openssl_launching=true
+  # The watchdog starts first so that reader has watchdog_pid from the fork on
+  # and can end the watchdog before the main shell reaps either process. SIGALRM
+  # stays at SIG_DFL in the main shell, so a signal that lands before a
+  # subshell installs its trap terminates it in the kernel before it forks a
+  # child, and a signal that lands after runs the trap to SIGKILL and reap the
+  # child.
   (
+    trap '' EXIT
+    trap 'if [ -n "${!:-}" ] && [ "${!:-}" != "$prior_bg_pid" ]; then kill -KILL "$!" 2>/dev/null || true; wait "$!" 2>/dev/null || true; fi; exit 0' HUP INT ALRM TERM
     sleep "$OPENSSL_TIMEOUT_SECONDS" &
-    sleeper=$!
-    trap 'kill "$sleeper" 2>/dev/null' TERM
-    wait "$sleeper" && kill "$reader" 2>/dev/null
+    first_sleeper=$!
+    wait "$first_sleeper" 2>/dev/null || true
+    prior_bg_pid="$first_sleeper"
+    if [ -s "$READER_PID_FILE" ]; then
+      IFS= read -r target_pid <"$READER_PID_FILE" || true
+      if [ -n "$target_pid" ]; then
+        kill -ALRM "$target_pid" 2>/dev/null || true
+      fi
+      sleep "$WATCHDOG_DRAIN_SECONDS" &
+      second_sleeper=$!
+      wait "$second_sleeper" 2>/dev/null || true
+      prior_bg_pid="$second_sleeper"
+    fi
   ) >/dev/null 2>&1 &
   watchdog_pid=$!
-  wait "$reader" 2>/dev/null || true
-  reader_pid=""
-  kill "$watchdog_pid" 2>/dev/null || true
+  (
+    trap '' EXIT
+    prior_bg_pid="$watchdog_pid"
+    trap 'if [ -n "${!:-}" ] && [ "${!:-}" != "$prior_bg_pid" ]; then kill -KILL "$!" 2>/dev/null || true; wait "$!" 2>/dev/null || true; fi; kill -ALRM "$watchdog_pid" 2>/dev/null || true; exit 0' HUP INT ALRM TERM
+    openssl s_client -connect "$target" -servername "$TARGET_HOST" </dev/null >"$SCLIENT_OUT_FILE" 2>/dev/null &
+    sclient_pid=$!
+    wait "$sclient_pid" 2>/dev/null || true
+    prior_bg_pid="$sclient_pid"
+    kill -ALRM "$watchdog_pid" 2>/dev/null || true
+  ) >/dev/null 2>&1 &
+  reader=$!
+  reader_pid="$reader"
+  openssl_launching=false
+  printf '%s\n' "$reader" >"$READER_PID_FILE"
   wait "$watchdog_pid" 2>/dev/null || true
   watchdog_pid=""
+  kill -ALRM "$reader" 2>/dev/null || true
+  wait "$reader" 2>/dev/null || true
+  reader_pid=""
+  : >"$READER_PID_FILE"
   openssl x509 -in "$SCLIENT_OUT_FILE" -outform PEM >"$CERT_FILE" 2>/dev/null || true
 }
 

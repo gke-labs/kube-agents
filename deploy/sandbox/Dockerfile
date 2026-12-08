@@ -240,7 +240,8 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # helm, tofu is not one of the tools the command policy governs, because there
 # is nothing here for it to reach. OpenTofu rather than Terraform for its MPL
 # licence. Pinned and checked against the release's SHA256SUMS, per
-# architecture.
+# architecture. hack/install-opentofu.sh, CI's installer, pins the same three
+# values; tests/test_install_opentofu.py fails until both move together.
 ARG OPENTOFU_VERSION=1.13.11
 ARG OPENTOFU_SHA256_AMD64=a1a6709a90d0e83a8ad8108df9a1aeec7e9d33127670e5a4ccbe244125a79e44
 ARG OPENTOFU_SHA256_ARM64=f161e2190a1b1c743748bc73acb2a0d9f139e01334d10fbf5213ced0cf7484aa

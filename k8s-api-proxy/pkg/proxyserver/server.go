@@ -126,6 +126,8 @@ const (
 	maxLongRunningPerCallerEnv  = "KUBE_PROXY_MAX_LONG_RUNNING_PER_CALLER"
 	// noCallerLimit is the per-caller flags' default: the stock binary limits no caller.
 	noCallerLimit = 0
+	// userAgentSeparator joins the default client-go User-Agent and an embedder's suffix.
+	userAgentSeparator = " "
 )
 
 type unauthenticatedAuthenticator struct{}
@@ -145,6 +147,11 @@ type Options struct {
 	// ExtraCallerHeaders is k8sapiproxy.Config.ExtraCallerHeaders; a name the handler
 	// refuses stops Run with the handler's error.
 	ExtraCallerHeaders []string
+	// UserAgentSuffix is k8sapiproxy.Config.UserAgentSuffix: appended (space-separated) to
+	// the outbound User-Agent of every forwarded request and sent on the server's own
+	// upstream discovery, token-exchange and in-cluster API calls. An invalid value stops
+	// Run at startup; empty leaves outbound User-Agent headers unchanged.
+	UserAgentSuffix string
 	// AudienceCallers adds TokenReview audiences, each with the caller usernames admitted for
 	// it, to the ones the flags and the environment configure: a caller is admitted when its
 	// token verifies for a key and its username is in that key's list, and is held to its pod
@@ -389,12 +396,16 @@ func startMetricsListener(ctx context.Context, port int, metrics *k8sapiproxy.Me
 	}()
 }
 
-func inClusterConfig(apiServer, caFile, tokenFile string) *rest.Config {
-	return &rest.Config{
+func inClusterConfig(apiServer, caFile, tokenFile, userAgentSuffix string) *rest.Config {
+	cfg := &rest.Config{
 		Host:            apiServer,
 		BearerTokenFile: tokenFile,
 		TLSClientConfig: rest.TLSClientConfig{CAFile: caFile},
 	}
+	if userAgentSuffix != "" {
+		cfg.UserAgent = rest.DefaultKubernetesUserAgent() + userAgentSeparator + userAgentSuffix
+	}
+	return cfg
 }
 
 // upstreamCAReloadError reports a changed --upstream-ca-file that could not be loaded the
@@ -549,6 +560,9 @@ func buildHandler(
 	if cfg.denyStreaming && cfg.allowUpgradeSubresources {
 		return nil, errors.New("--deny-streaming cannot be combined with --allow-upgrade-subresources")
 	}
+	if err := k8sapiproxy.ValidateUserAgentSuffix(cfg.embedder.UserAgentSuffix); err != nil {
+		return nil, fmt.Errorf("invalid Options.UserAgentSuffix: %w", err)
+	}
 
 	trimAuthFlags(&cfg)
 	modes, err := parseAuthModes(cfg.authMode)
@@ -595,7 +609,7 @@ func buildHandler(
 			if err != nil {
 				return nil, err
 			}
-			inCluster = inClusterConfig(cfg.kubeAPIServer, cfg.kubeCAFile, cfg.kubeTokenFile)
+			inCluster = inClusterConfig(cfg.kubeAPIServer, cfg.kubeCAFile, cfg.kubeTokenFile, cfg.embedder.UserAgentSuffix)
 			audienceCallers, err := parseSessionAudienceCallers(cfg.sessionAudience, cfg.sessionCallers)
 			if err != nil {
 				return nil, err
@@ -698,7 +712,7 @@ func buildHandler(
 		defaultClusterID = k8sapiproxy.InClusterID
 	} else {
 		if inCluster == nil {
-			inCluster = inClusterConfig(cfg.kubeAPIServer, cfg.kubeCAFile, cfg.kubeTokenFile)
+			inCluster = inClusterConfig(cfg.kubeAPIServer, cfg.kubeCAFile, cfg.kubeTokenFile, cfg.embedder.UserAgentSuffix)
 		}
 		probeMetadata := strings.HasPrefix(cfg.hostClusterID, gkeClusterIDPrefix) ||
 			strings.HasPrefix(cfg.excludeHostCluster, gkeClusterIDPrefix) ||
@@ -717,6 +731,7 @@ func buildHandler(
 			WIFTokenFile:      cfg.wifTokenFile,
 			STSURL:            stsURLForUniverse(resolvedUniverse),
 			IAMCredentialsURL: iamCredentialsURL,
+			UserAgent:         cfg.embedder.UserAgentSuffix,
 		})
 
 		if scopedPoolEnabled(cfg.scopedSAPool) {
@@ -724,7 +739,7 @@ func buildHandler(
 			if err != nil {
 				return nil, fmt.Errorf("failed to load scoped service account pool: %w", err)
 			}
-			upstreamTransport, err = newScopedPoolTransport(ctx, members, gcpTokens, iamCredentialsURL, nil, inCluster, containerAPIURL)
+			upstreamTransport, err = newScopedPoolTransport(ctx, members, gcpTokens, iamCredentialsURL, nil, inCluster, containerAPIURL, cfg.embedder.UserAgentSuffix)
 			if err != nil {
 				return nil, fmt.Errorf("failed to initialize scoped upstream transport: %w", err)
 			}
@@ -734,6 +749,7 @@ func buildHandler(
 				HostClusterID:   cfg.hostClusterID,
 				TokenSource:     gcpTokens,
 				ContainerAPIURL: containerAPIURL,
+				UserAgent:       cfg.embedder.UserAgentSuffix,
 			})
 			if err != nil {
 				return nil, fmt.Errorf("failed to initialize upstream transport: %w", err)
@@ -757,6 +773,7 @@ func buildHandler(
 		Authenticator:      authn,
 		Authorize:          cfg.embedder.Authorize,
 		ExtraCallerHeaders: callerHeaders,
+		UserAgentSuffix:    cfg.embedder.UserAgentSuffix,
 		Upstream:           upstreamTransport,
 		Policy: k8sapiproxy.Policy{
 			Mode:                     mode,

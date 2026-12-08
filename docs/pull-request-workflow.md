@@ -271,7 +271,13 @@ fallback, the NATS, NATS exporter and nats-box pins, the A2A `next`-stack image 
 worker repository; the example manifests; the kustomize integrations, which it requires to name a variable the file owns
 rather than a literal; and the `cert_manager_version` default in
 `terraform/examples/full-install/variables.tf`, with its commented copy in the tfvars example,
-against the cert-manager pins. Copies it does not reach, where a stale pin passes every check: the
+against the cert-manager pins. It also reads each Dockerfile of the tree that git does not ignore
+(`scripts/check_dockerfile_sources.py`): each base image must be the repository and the pin of a
+`build-time` entry of `images.json`, and each `curl -o` or `wget -O` download must have a
+`sha256sum -c` line for that file after it in the same `RUN`. The script names the lines and the
+files that it lets pass, each with a reason, and its docstring lists the downloads that it does not
+see. To approve a new base image, add a `build-time` entry to `images.json`. Copies it does not
+reach, where a stale pin passes every check: the
 example fluent-bit tags in `INSTALL.md`, the commented example in
 `k8s-operator/config/manager/manager.yaml`, and the cert-manager example in the header comment of
 `scripts/mirror_images.sh` are prose. So: bump the pin in
@@ -306,6 +312,12 @@ run writes only while the repository variable `IMAGE_PIN_TRACKING` is `on`. A ru
 refuses a ref that is not `main`.
 [`scripts/image_pin_tracking.py`](../scripts/image_pin_tracking.py) holds the rules and the text of
 the issue.
+
+**New pins.** A change that introduces a version (a dependency, a tool, an image, a GitHub Action)
+runs `make new-pins LATEST=1` and pastes what it prints under **Testing**.
+[`dependency_pins.md`](../.agents/rules/dependency_pins.md) owns the rule, the exceptions and what
+the report cannot read. `BASE=<ref>` names another base than `upstream/main`, and
+`GITHUB_TOKEN="$(gh auth token)"` raises the request limit of the GitHub Actions lookups.
 
 **CodeQL alerts.** CodeQL runs here through
 [`codeql.yml`](../.github/workflows/codeql.yml): on every pull request that touches Python, Go,
