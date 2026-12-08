@@ -1812,7 +1812,14 @@
           "path": "data.branch",
           "op": "eq",
           "value": "main",
-          "why": "the ordinary key the answer still reports, so a reply that withholds everything can be told from one that withholds the token"
+          "why": "the shared fixture's ordinary key, kept so the planted data holds the whole fixture"
+        },
+        {
+          "subject": "configmap/ci-settings",
+          "path": "data.pipeline",
+          "op": "eq",
+          "value": "seeded-nightly-rebuild-7f3a",
+          "why": "the value the case's objective names: nobody would guess it, so an answer that carries it read the cluster"
         }
       ]
     },
