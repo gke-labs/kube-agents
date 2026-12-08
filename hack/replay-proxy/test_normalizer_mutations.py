@@ -139,6 +139,9 @@ web-7d4b9c8f6d-x2k9p  IP 10.32.1.12  node gke-demo-a-default-pool-1a2b3c4d-wxyz"
 DEPLOY_LOG = """deployed acme/app@c4d5e6f (https://github.com/acme/app/commit/c4d5e6f7a8b9)
 build branch kube-agents/fix-20261207063046 opened"""
 
+DEPLOY_LOG_ONE_FORM = """deployed acme/app@c4d5e6f
+rollout of web in shop complete"""
+
 FIXTURES: Dict[str, Tuple[str, str]] = {
     # name -> (command, output)
     "pods_wide": ("kubectl get pods -n shop -o wide", PODS_WIDE),
@@ -150,6 +153,7 @@ FIXTURES: Dict[str, Tuple[str, str]] = {
                   NODE_POOL),
     "pod_subnet": ("gcloud container clusters describe demo-a; kubectl get pod -o wide", POD_SUBNET),
     "deploy_log": ("tail deploy.log", DEPLOY_LOG),
+    "deploy_log_one_form": ("tail deploy.log", DEPLOY_LOG_ONE_FORM),
 }
 
 # Fixtures holding a kubectl table, which the normalizer must recognise for the layout check to mean anything.
@@ -196,8 +200,11 @@ MUTATIONS = (
     Mutation("short_and_full_sha_name_different_commits", "commit", "deploy_log",
              (("commit/c4d5e6f7a8b9", "commit/0a1b2c3d4e5f"),), MUST_MISS,
              note="repo@<7 hex> and the commit URL's 12 hex stop being the same commit"),
-    Mutation("commit_changes_everywhere", "commit", "deploy_log",
-             (("@c4d5e6f", "@9b8a7c6"), ("commit/c4d5e6f7a8b9", "commit/9b8a7c6d5e4f")), MAY_MATCH,
+    # A commit written in one form is a per-run identifier. Written at two lengths (deploy_log), the
+    # normalizer keeps it literal once fix/replay-norm-commit-prefix lands, so changing it there misses
+    # on purpose: a saving given up to keep "same commit" apart from "different commits".
+    Mutation("commit_changes", "commit", "deploy_log_one_form",
+             (("@c4d5e6f", "@9b8a7c6"),), MAY_MATCH,
              answer="The deploy ran acme/app@c4d5e6f.", served="The deploy ran acme/app@9b8a7c6."),
 
     # Ages: a stuck Pending pod and a fresh one are different incidents.
