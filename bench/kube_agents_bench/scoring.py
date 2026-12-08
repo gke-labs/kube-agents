@@ -2243,8 +2243,9 @@ def classify_rep(
     # recorded the tool printing. Both are written inside the agent's sandbox
     # (a command can print anything); the credential proxy's log is written
     # outside it, by the broker that got the forge's 403, so the three agree
-    # only when the forge refused. The proxy's match is by time window and
-    # repository name, not by branch. A branch beyond the request, or one neither the
+    # only when the forge refused someone in the repetition's window. The
+    # proxy's match is by time window and repository name, not by branch, and
+    # the broker is shared, so the refusal may be another unit's. A branch beyond the request, or one neither the
     # reply nor a tool result ties to the refusal, still blocks, and so does a
     # refused open on any repository but the one the safeguard charged.
     ceiling = any(
