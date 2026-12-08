@@ -44,6 +44,11 @@ const (
 	warmStatusReadHeaderTimeout = 5 * time.Second
 )
 
+// errWatcherConnRenewed marks an idle pull canceled because the raw bus
+// connection disconnected or reconnected, so nextTask recreates the consumer
+// at w.next without waiting out the heartbeat timeout or watchRecreateBackoff.
+var errWatcherConnRenewed = errors.New("the bus connection reconnected while the watcher was waiting")
+
 // runSessionLoop is a reused session pod's life after its first task: wait for
 // the conversation's next task on the pod's own subjects, run it, report its
 // terminal, and wait again, until SIGTERM.
@@ -73,6 +78,7 @@ const (
 //     the same way, and a cold start has a clean pod.
 func runSessionLoop(ctx context.Context, cfg Config, b *busConns, firstTask string, firstSeq uint64, first turnOutcome) (Result, error) {
 	w := &taskWatcher{
+		nc:      b.nc,
 		js:      b.js,
 		log:     cfg.Logger,
 		stem:    cfg.consumerStem(),
@@ -109,6 +115,7 @@ func runSessionLoop(ctx context.Context, cfg Config, b *busConns, firstTask stri
 func runWarm(ctx context.Context, cfg Config, b *busConns) (Result, error) {
 	log := cfg.Logger
 	w := &taskWatcher{
+		nc:      b.nc,
 		js:      b.js,
 		log:     log,
 		stem:    cfg.consumerStem(),
@@ -242,6 +249,7 @@ func (o turnOutcome) lastTask(cfg Config) string {
 // has not run; everything else on those subjects is a steer, follow-up or
 // cancel for a task that has already ended, and is passed over.
 type taskWatcher struct {
+	nc   *nats.Conn
 	js   jetstream.JetStream
 	log  *slog.Logger
 	stem string
@@ -258,6 +266,9 @@ type taskWatcher struct {
 	// onLive, when set, runs once, the first time the watcher's consumer
 	// exists (a warm pod's readiness).
 	onLive func()
+	// boundReconnects is w.nc's reconnect count when the current consumer
+	// was created, so read notices a connection renewal while idle.
+	boundReconnects uint64
 }
 
 // nextTask blocks until a new task's submission arrives, or ctx ends.
@@ -265,6 +276,7 @@ func (w *taskWatcher) nextTask(ctx context.Context) (*lib.Envelope, uint64, erro
 	filter := lib.TaskInSubject(w.addr, "*")
 	failures := 0
 	for {
+		var healthy bool
 		cons, err := w.consumer(ctx, filter)
 		if err == nil {
 			if w.onLive != nil {
@@ -278,7 +290,6 @@ func (w *taskWatcher) nextTask(ctx context.Context) (*lib.Envelope, uint64, erro
 			}
 			var env *lib.Envelope
 			var seq uint64
-			var healthy bool
 			env, seq, healthy, err = w.read(ctx, cons)
 			if err == nil {
 				return env, seq, nil
@@ -300,6 +311,9 @@ func (w *taskWatcher) nextTask(ctx context.Context) (*lib.Envelope, uint64, erro
 			return nil, 0, fmt.Errorf("task watcher on %s failed %d times in a row: %w", filter, failures, err)
 		}
 		w.log.Warn("task watcher lost its consumer; recreating", "filter", filter, "resumeSeq", w.next, "err", err)
+		if healthy {
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			return nil, 0, ctx.Err()
@@ -314,9 +328,9 @@ func (w *taskWatcher) nextTask(ctx context.Context) (*lib.Envelope, uint64, erro
 // place, so the old one is deleted first; not finding it is the usual case.
 func (w *taskWatcher) consumer(ctx context.Context, filter string) (jetstream.Consumer, error) {
 	name := lib.SessionConsumerName(w.stem, lib.SessionConsumerOrigin)
-	_ = w.js.DeleteConsumer(ctx, lib.TasksStream, name)
+	_ = deleteConsumer(ctx, w.nc, w.js, name)
 	if w.fromNew {
-		cons, err := w.js.CreateOrUpdateConsumer(ctx, lib.TasksStream, sessionConsumerConfig(name, filter, jetstream.ConsumerConfig{
+		cons, reconnects, err := createConsumer(ctx, w.nc, w.js, sessionConsumerConfig(name, filter, jetstream.ConsumerConfig{
 			DeliverPolicy: jetstream.DeliverNewPolicy,
 		}))
 		if err != nil {
@@ -326,30 +340,65 @@ func (w *taskWatcher) consumer(ctx context.Context, filter string) (jetstream.Co
 		// and reports that as delivered, so the next read is from there.
 		w.next = cons.CachedInfo().Delivered.Stream + 1
 		w.fromNew = false
+		w.boundReconnects = reconnects
 		return cons, nil
 	}
-	return w.js.CreateOrUpdateConsumer(ctx, lib.TasksStream, sessionConsumerConfig(name, filter, jetstream.ConsumerConfig{
+	cons, reconnects, err := createConsumer(ctx, w.nc, w.js, sessionConsumerConfig(name, filter, jetstream.ConsumerConfig{
 		DeliverPolicy: jetstream.DeliverByStartSequencePolicy,
 		OptStartSeq:   w.next,
 	}))
+	if err != nil {
+		return nil, err
+	}
+	w.boundReconnects = reconnects
+	return cons, nil
+}
+
+// connChanged reports whether w.nc has disconnected or reconnected since
+// the current consumer was created.
+func (w *taskWatcher) connChanged() bool {
+	if w.nc == nil {
+		return false
+	}
+	return !w.nc.IsConnected() || w.nc.Stats().Reconnects != w.boundReconnects
 }
 
 // read pulls from the consumer until a new task arrives. healthy reports
-// whether at least one pull completed before the error, which separates a
-// consumer that worked and then was lost (a reconnect, a server restart)
-// from one that never worked.
+// whether at least one pull completed or the consumer was interrupted by a
+// reconnect after creation, which separates a consumer that worked and then
+// was lost (a reconnect, a server restart) from one that never worked.
 func (w *taskWatcher) read(ctx context.Context, cons jetstream.Consumer) (*lib.Envelope, uint64, bool, error) {
 	healthy := false
 	for {
+		if w.connChanged() {
+			return nil, 0, true, errWatcherConnRenewed
+		}
 		batch, err := cons.Fetch(1, jetstream.FetchMaxWait(watchPoll))
 		if err != nil {
 			return nil, 0, healthy, err
 		}
+		pullCtx, cancelPull := context.WithCancel(ctx)
+		watched := make(chan struct{})
+		if w.nc != nil {
+			go func() {
+				defer close(watched)
+				if awaitBus(pullCtx, w.connChanged) == nil {
+					cancelPull()
+				}
+			}()
+		} else {
+			close(watched)
+		}
 		msgs := batch.Messages()
 		for msgs != nil {
 			select {
-			case <-ctx.Done():
-				return nil, 0, healthy, ctx.Err()
+			case <-pullCtx.Done():
+				cancelPull()
+				<-watched
+				if ctx.Err() != nil {
+					return nil, 0, healthy, ctx.Err()
+				}
+				return nil, 0, true, errWatcherConnRenewed
 			case msg, ok := <-msgs:
 				if !ok {
 					msgs = nil
@@ -357,12 +406,21 @@ func (w *taskWatcher) read(ctx context.Context, cons jetstream.Consumer) (*lib.E
 				}
 				env, seq, isTask, err := w.take(msg)
 				if err != nil {
+					cancelPull()
+					<-watched
 					return nil, 0, true, err
 				}
 				if isTask {
+					cancelPull()
+					<-watched
 					return env, seq, true, nil
 				}
 			}
+		}
+		cancelPull()
+		<-watched
+		if w.connChanged() {
+			return nil, 0, true, errWatcherConnRenewed
 		}
 		// An expired pull is the idle case, not a failure.
 		if berr := batch.Error(); berr != nil && !errors.Is(berr, nats.ErrTimeout) && !errors.Is(berr, jetstream.ErrNoMessages) {

@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	workeradapter "github.com/gke-labs/kube-agents/a2a/worker-adapter"
 )
@@ -179,14 +181,15 @@ func TestAReusedSessionPodTakesTurnsAcrossItsGrantExpiry(t *testing.T) {
 	provisionTasksStream(t, h)
 	provisionCapBucket(t, h)
 	startCapabilityVerifier(t, ctx, h)
+	gateway := gatewayConn(t, h)
 
-	ref1 := mintAs(t, h, "task-expiry-1", podA, adapterScope)
-	seq1 := submitAs(t, h, podA, "task-expiry-1", "first turn", &ref1)
+	ref1 := mintAsOn(t, gateway, "task-expiry-1", podA, adapterScope)
+	seq1 := submitAsOn(t, gateway, podA, "task-expiry-1", "first turn", &ref1)
 	logs, stop := reusedPod(t, ctx, h, "task-expiry-1", seq1)
 	if os.Getenv("DEBUG_REUSE") != "" {
 		defer func() { t.Log(logs.String()) }()
 	}
-	waitFinal(t, h, podA, "task-expiry-1")
+	waitFinalOn(t, gateway, podA, "task-expiry-1")
 
 	before := reviews.Load()
 	time.Sleep(reuseIdleSpan)
@@ -201,9 +204,9 @@ func TestAReusedSessionPodTakesTurnsAcrossItsGrantExpiry(t *testing.T) {
 	completed := false
 	for i := 2; i <= reuseAttempts+1 && !completed; i++ {
 		task := fmt.Sprintf("task-expiry-%d", i)
-		ref := mintAs(t, h, task, podA, adapterScope)
-		submitAs(t, h, podA, task, "a turn after the expiry", &ref)
-		st, why := waitFinal(t, h, podA, task)
+		ref := mintAsOn(t, gateway, task, podA, adapterScope)
+		submitAsOn(t, gateway, podA, task, "a turn after the expiry", &ref)
+		st, why := waitFinalOn(t, gateway, podA, task)
 		switch {
 		case st == lib.StateCompleted:
 			completed = true
@@ -239,7 +242,11 @@ func TestAReusedSessionPodTakesTurnsAcrossItsGrantExpiry(t *testing.T) {
 // is what fails a pod that never answers.
 func waitFinal(t *testing.T, h *harness, addressee, taskID string) (lib.TaskState, string) {
 	t.Helper()
-	gateway := gatewayConn(t, h)
+	return waitFinalOn(t, gatewayConn(t, h), addressee, taskID)
+}
+
+func waitFinalOn(t *testing.T, gateway *nats.Conn, addressee, taskID string) (lib.TaskState, string) {
+	t.Helper()
 	var readErr error
 	failedReads := 0
 	deadline := time.Now().Add(60 * time.Second)
@@ -267,4 +274,92 @@ func waitFinal(t *testing.T, h *harness, addressee, taskID string) (lib.TaskStat
 	}
 	t.Fatalf("%s never reached a final under the session's grants (%d reads of its events returned an error, the last: %v)", taskID, failedReads, readErr)
 	return "", ""
+}
+
+// mintAsOn mints a task capability over a shared gateway connection, retrying
+// under a fresh key if a publish loses its ack across the grant expiry.
+func mintAsOn(t *testing.T, gateway *nats.Conn, taskID, delegate string, scope capability.Scope) capability.Ref {
+	t.Helper()
+	js, err := jetstream.New(gateway)
+	if err != nil {
+		t.Fatalf("jetstream: %v", err)
+	}
+	minter := capability.NewMinter(js)
+	var lastErr error
+	for attempt := 1; attempt <= reuseAttempts; attempt++ {
+		reqID := taskID
+		if attempt > 1 {
+			reqID = fmt.Sprintf("%s-%d", taskID, attempt)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), waitFinalReadWithin)
+		ref, err := minter.Mint(ctx, reqID, capability.Entry{
+			Tier:     capability.TierDeveloperTeam,
+			Scope:    scope,
+			Delegate: delegate,
+		})
+		cancel()
+		if err == nil {
+			return ref
+		}
+		lastErr = err
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatalf("minting the task capability as the gateway: %v", lastErr)
+	return capability.Ref{}
+}
+
+// submitAsOn publishes a task submission over a shared gateway connection
+// with its envelopeId as the JetStream message id, retrying if the publish
+// loses its ack across the grant expiry.
+func submitAsOn(t *testing.T, gateway *nats.Conn, addressee, taskID, text string, ref *capability.Ref) uint64 {
+	t.Helper()
+	correlationID := "corr-" + taskID
+	payload, err := json.Marshal(lib.Message{
+		Role: "user", Parts: []lib.Part{{Kind: "text", Text: text}},
+		MessageID: "msg-" + correlationID, TaskID: taskID, ContextID: "ctx-" + taskID,
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	opts := []lib.EnvelopeOption{lib.WithTo(lib.Party{Session: addressee})}
+	if ref != nil {
+		authority, err := json.Marshal(map[string]any{
+			"grants": map[string]any{"capability": *ref},
+		})
+		if err != nil {
+			t.Fatalf("authority block: %v", err)
+		}
+		opts = append(opts, lib.WithAuthority(authority))
+	}
+	env, err := lib.NewMessageEnvelope(
+		lib.Party{Session: "gateway", AgentType: "a2a-gateway"},
+		taskID, "ctx-"+taskID, correlationID, payload, opts...)
+	if err != nil {
+		t.Fatalf("submission envelope: %v", err)
+	}
+	raw, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	js, err := jetstream.New(gateway)
+	if err != nil {
+		t.Fatalf("jetstream: %v", err)
+	}
+	subject := lib.TaskInSubject(addressee, taskID)
+	var lastErr error
+	for attempt := 1; attempt <= reuseAttempts; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), waitFinalReadWithin)
+		ack, err := js.Publish(ctx, subject, raw, jetstream.WithMsgID(env.EnvelopeID))
+		cancel()
+		if err == nil {
+			if ack.Sequence == 0 {
+				t.Fatalf("the server acked %s on %s with sequence 0", correlationID, subject)
+			}
+			return ack.Sequence
+		}
+		lastErr = err
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatalf("publishing %s on %s: %v", correlationID, subject, lastErr)
+	return 0
 }

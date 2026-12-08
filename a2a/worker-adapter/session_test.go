@@ -1,6 +1,7 @@
 package workeradapter
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -739,6 +740,12 @@ func TestDialBusGivesTheRawConnectionTheLibraryDialTimeout(t *testing.T) {
 	if lib.DialTimeout <= nats.DefaultTimeout {
 		t.Fatalf("lib.DialTimeout = %s is not longer than nats.go's default %s", lib.DialTimeout, nats.DefaultTimeout)
 	}
+	if b.nc.Opts.CustomReconnectDelayCB == nil {
+		t.Fatal("raw connection has no custom reconnect delay; it would wait nats.DefaultReconnectWait on every reconnect")
+	}
+	if b.nc.Opts.MaxReconnect != -1 {
+		t.Fatalf("raw connection MaxReconnect = %d, want -1", b.nc.Opts.MaxReconnect)
+	}
 }
 
 // reapChildren takes every exited child and returns once there are none,
@@ -1040,4 +1047,188 @@ if [ "$n" = 1 ]; then read -r first; printf '%s' "$first" > "$dir/prompt.$n"; ex
 	}
 	cancel()
 	waitOutcome(t, done, 30*time.Second)
+}
+
+// startConsumerDropProxy puts a TCP proxy in front of busURL that drops the
+// client connection the first time it sees a CONSUMER.CREATE request, holding
+// back the server's reply so the in-flight request never hears it.
+func startConsumerDropProxy(t *testing.T, busURL string) (*busProxy, string, *atomic.Int64) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("proxy listen: %v", err)
+	}
+	p := &busProxy{t: t, ln: ln, upstream: strings.TrimPrefix(busURL, "nats://")}
+	var dropped atomic.Int64
+	t.Cleanup(func() {
+		ln.Close()
+		p.dropAll()
+	})
+	go func() {
+		for {
+			cl, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			up, err := net.Dial("tcp", p.upstream)
+			if err != nil {
+				cl.Close()
+				continue
+			}
+			p.mu.Lock()
+			p.conns = append(p.conns, cl, up)
+			p.mu.Unlock()
+			var hold atomic.Bool
+			go func() {
+				buf := make([]byte, 64<<10)
+				for {
+					n, rerr := up.Read(buf)
+					if n > 0 && !hold.Load() {
+						_, _ = cl.Write(buf[:n])
+					}
+					if rerr != nil {
+						cl.Close()
+						return
+					}
+				}
+			}()
+			go func() {
+				buf := make([]byte, 64<<10)
+				for {
+					n, rerr := cl.Read(buf)
+					if n > 0 {
+						chunk := buf[:n]
+						_, _ = up.Write(chunk)
+						if bytes.Contains(chunk, []byte("$JS.API.CONSUMER.CREATE.")) && dropped.CompareAndSwap(0, 1) {
+							hold.Store(true)
+							cl.Close()
+							up.Close()
+							return
+						}
+					}
+					if rerr != nil {
+						up.Close()
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return p, "nats://" + ln.Addr().String(), &dropped
+}
+
+// When the raw connection drops while CreateOrUpdateConsumer is waiting for
+// its reply under a long caller deadline, runConsumerOp aborts the wait on
+// the disconnect and createConsumer retries on the reconnected connection
+// rather than waiting out the caller's deadline.
+func TestSessionConsumerRecoversAcrossAMidRequestDropUnderALongDeadline(t *testing.T) {
+	busURL := startBus(t)
+	_, proxyURL, dropped := startConsumerDropProxy(t, busURL)
+	const session, taskID = "chat-drop-c1", "task-drop-1"
+	a := resendAdapter(t, proxyURL, session, taskID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	start := time.Now()
+	cons, err := a.sessionConsumer(ctx, lib.SessionConsumerOrigin, lib.TaskInSubject(session, taskID), jetstream.ConsumerConfig{
+		DeliverPolicy: jetstream.DeliverAllPolicy,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("sessionConsumer failed after %s: %v", elapsed, err)
+	}
+	if cons == nil {
+		t.Fatal("sessionConsumer returned a nil consumer")
+	}
+	if dropped.Load() != 1 {
+		t.Fatalf("the proxy dropped %d CONSUMER.CREATE requests, want 1", dropped.Load())
+	}
+	if elapsed >= consumerOpTimeout {
+		t.Fatalf("sessionConsumer took %s across a mid-request drop, want under %s", elapsed, consumerOpTimeout)
+	}
+}
+
+// When the raw connection reconnects while taskWatcher.read is waiting on an
+// idle pull, read cancels the pull and nextTask recreates the consumer
+// immediately without waiting out the ten-second heartbeat timeout or the
+// five-second watchRecreateBackoff.
+func TestTheWatcherCancelsAnIdlePullOnReconnectWithoutWaitingOutBackoff(t *testing.T) {
+	busURL := startBus(t)
+	proxy, proxyURL := startBusProxy(t, busURL)
+	const session, taskID = "chat-watch-r1", "t1"
+
+	rawNC, err := nats.Connect(proxyURL, nats.Timeout(lib.DialTimeout), lib.ReconnectDelay, nats.MaxReconnects(-1))
+	if err != nil {
+		t.Fatalf("raw connect: %v", err)
+	}
+	defer rawNC.Close()
+	rawJS, err := jetstream.New(rawNC)
+	if err != nil {
+		t.Fatalf("raw jetstream: %v", err)
+	}
+
+	directNC, err := nats.Connect(busURL)
+	if err != nil {
+		t.Fatalf("direct connect: %v", err)
+	}
+	defer directNC.Close()
+	directJS, err := jetstream.New(directNC)
+	if err != nil {
+		t.Fatalf("direct jetstream: %v", err)
+	}
+
+	w := &taskWatcher{
+		nc:      rawNC,
+		js:      rawJS,
+		log:     slog.Default(),
+		stem:    session,
+		addr:    session,
+		next:    1,
+		handled: map[string]bool{},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	type nextResult struct {
+		env *lib.Envelope
+		seq uint64
+		err error
+	}
+	done := make(chan nextResult, 1)
+	go func() {
+		env, seq, nerr := w.nextTask(ctx)
+		done <- nextResult{env, seq, nerr}
+	}()
+
+	name := lib.SessionConsumerName(session, lib.SessionConsumerOrigin)
+	awaitResend(t, "the watcher's consumer to exist", func() bool {
+		cctx, ccancel := context.WithTimeout(ctx, time.Second)
+		defer ccancel()
+		_, cerr := directJS.Consumer(cctx, lib.TasksStream, name)
+		return cerr == nil
+	})
+
+	start := time.Now()
+	proxy.dropAll()
+	_ = directJS.DeleteConsumer(ctx, lib.TasksStream, name)
+	awaitResend(t, "the raw connection to reconnect", func() bool {
+		return rawNC.IsConnected() && rawNC.Stats().Reconnects >= 1
+	})
+	publishMessage(ctx, t, directJS, lib.TaskInSubject(session, taskID), "after reconnect")
+
+	select {
+	case res := <-done:
+		elapsed := time.Since(start)
+		if res.err != nil {
+			t.Fatalf("nextTask returned %v after %s", res.err, elapsed)
+		}
+		if res.env == nil || res.env.TaskID != taskID {
+			t.Fatalf("nextTask returned %+v, want task %s", res.env, taskID)
+		}
+		if elapsed >= watchRecreateBackoff {
+			t.Fatalf("nextTask took %s after a reconnect, want under %s (watchRecreateBackoff)", elapsed, watchRecreateBackoff)
+		}
+	case <-time.After(watchRecreateBackoff):
+		t.Fatalf("nextTask did not recover within %s (watchRecreateBackoff)", watchRecreateBackoff)
+	}
 }
