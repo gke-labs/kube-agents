@@ -39,10 +39,18 @@ variable "project_number" {
 }
 
 variable "source_project_numbers" {
-  description = "Per source project, keyed by its project ID, the project's number: project_number for a project in source_projects, for the same reason. A project in source_projects with no entry here has its number read inside the module; a key naming a project outside source_projects is ignored. The keys have to be known at plan time."
+  description = "Per source project, keyed by its project ID, the project's number: project_number for a project in source_projects, for the same reason. A project in source_projects with no entry here has its number read inside the module; a key naming a project outside source_projects is ignored. The keys have to be known at plan time. Leave a project out, rather than giving it an empty value, to have the module read its number."
   type        = map(string)
   default     = {}
   nullable    = false
+
+  # Unlike project_number, an empty value cannot mean "read it here": the keys
+  # decide which projects the module reads, and filtering on the values would
+  # make that set unknown whenever a value is.
+  validation {
+    condition     = alltrue([for number in values(var.source_project_numbers) : number != ""])
+    error_message = "source_project_numbers must not hold an empty value; leave the project out to have the module read its number."
+  }
 }
 
 variable "source_sink_writer_identity_overrides" {

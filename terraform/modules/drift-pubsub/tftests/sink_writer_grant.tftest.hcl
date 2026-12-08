@@ -587,3 +587,14 @@ run "passed_numbers_name_the_grants_and_replace_the_modules_own_reads" {
     error_message = "only a source project without a passed number may be read in the module: ${jsonencode(keys(data.google_project.source))}"
   }
 }
+
+run "an_empty_source_project_number_is_refused" {
+  command = plan
+
+  variables {
+    source_projects        = ["drift-project-2"]
+    source_project_numbers = { "drift-project-2" = "" }
+  }
+
+  expect_failures = [var.source_project_numbers]
+}
