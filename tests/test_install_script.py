@@ -14053,6 +14053,45 @@ class ScopeCheckWiringTest(unittest.TestCase):
         menu_check = self.text.index('        check_scope_container_access || exit 1\n        check_scope_export_sink_access || exit 1\n        enable_scope_selector_apis "$PROJECT_ID"\n        apply_crd_upgrades "$repo_dir"')
         self.assertLess(menu_check, handoff)
 
+    def test_the_dry_run_plan_goes_through_lifecycle_s_filter(self):
+        # A dry run against an existing install plans the helm_release, whose
+        # metadata repeats every chart value; a failed refresh prints the
+        # values in a diagnostic on stderr. The plan runs through lifecycle.sh's
+        # run_redacted, which filters both streams, as every other plan does.
+        plan = self.text.index('print_info "Previewing the resources a real run would create (terraform plan)..."')
+        block = self.text[plan:self.text.index("\n        )\n", plan)]
+        self.assertIn("KUBE_AGENTS_SOURCE_ONLY=true source ./lifecycle.sh", block)
+        self.assertIn("run_redacted terraform plan -input=false -lock=false", block)
+        self.assertNotIn("\n          terraform plan", block)
+
+    def test_lifecycle_s_filter_sources_cleanly_inside_the_installer(self):
+        # Sourced in the dry run's subshell after install.sh, lifecycle.sh must
+        # not trip over a readonly name install.sh already set, and its
+        # run_redacted must filter a diagnostic on stderr.
+        fake = "fake-dry-run-key-13579"
+        diag = (
+            "\u2577\n"
+            "\u2502 Error: Provider produced inconsistent result after apply\n"
+            "\u2502 When applying changes to helm_release.kube_agents[0], provider\n"
+            "\u2502 new value: .metadata.values: was\n"
+            f'\u2502 cty.StringVal("{{\\"api_key\\":\\"{fake}\\"}}")\n'
+            "\u2575\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            errors = pathlib.Path(tmp) / "diag.txt"
+            errors.write_text(diag)
+            comp = _REPO_ROOT / "terraform" / "examples" / "full-install"
+            script = (
+                f'KUBE_AGENTS_SOURCE_ONLY=true source "{_INSTALL_SH}"\n'
+                f'( cd "{comp}"; KUBE_AGENTS_SOURCE_ONLY=true source ./lifecycle.sh; '
+                f'run_redacted bash -c \'cat "{errors}" >&2; exit 3\' ) || echo "rc=$?"\n'
+            )
+            result = _run_installer_bash(script, get_isolated_test_env(), cwd=_REPO_ROOT)
+        both = result.stdout + result.stderr
+        self.assertIn("rc=3", result.stdout, both)
+        self.assertNotIn(fake, both)
+        self.assertIn("hidden by lifecycle.sh", both)
+
     def test_the_dry_run_skips_its_plan_while_a_selector_api_is_off(self):
         # A dry run enables nothing, so with a selector declared and one of
         # the three APIs off its plan would be refused for a reason the real
