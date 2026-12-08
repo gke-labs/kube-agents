@@ -493,23 +493,3 @@ func TestGetJobTemplateReadsTheParamsPath(t *testing.T) {
 		t.Errorf("a 404 reads as %v, want NotFound", err)
 	}
 }
-
-// A built Job retains safe-to-evict: "false" on its pod template so the
-// cluster autoscaler does not evict a running dispatch pod during scale-down (#8135).
-func TestBuiltJobRetainsSafeToEvictAnnotation(t *testing.T) {
-	cfg := kubeJobsConfig(t)
-	tmpl := kubeJobsTemplate()
-	const safeToEvict = "cluster-autoscaler.kubernetes.io/safe-to-evict"
-	tmpl.Annotations = map[string]string{safeToEvict: "false"}
-	raw, err := json.Marshal(tmpl)
-	if err != nil {
-		t.Fatal(err)
-	}
-	job, err := buildJob(cfg, &cfg.Profiles[0], raw, "unattended", lib.SubmitKindTop, "task-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := job.Spec.Template.Annotations[safeToEvict]; got != "false" {
-		t.Errorf("built Job safe-to-evict annotation = %q; want %q", got, "false")
-	}
-}

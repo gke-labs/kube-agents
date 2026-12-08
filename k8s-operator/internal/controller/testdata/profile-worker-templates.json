@@ -431,9 +431,6 @@
           "kubeagents.x-k8s.io/a2a-component": "agentprofile-worker",
           "kubeagents.x-k8s.io/agentprofile": "auditor",
           "kubeagents.x-k8s.io/agentprofile-tier": "read"
-        },
-        "annotations": {
-          "cluster-autoscaler.kubernetes.io/safe-to-evict": "false"
         }
       },
       "spec": {
@@ -1250,9 +1247,6 @@
           "kubeagents.x-k8s.io/a2a-component": "agentprofile-worker",
           "kubeagents.x-k8s.io/agentprofile": "auditor",
           "kubeagents.x-k8s.io/agentprofile-tier": "read"
-        },
-        "annotations": {
-          "cluster-autoscaler.kubernetes.io/safe-to-evict": "false"
         }
       },
       "spec": {
@@ -2086,9 +2080,6 @@
           "kubeagents.x-k8s.io/a2a-component": "agentprofile-worker",
           "kubeagents.x-k8s.io/agentprofile": "auditor",
           "kubeagents.x-k8s.io/agentprofile-tier": "read"
-        },
-        "annotations": {
-          "cluster-autoscaler.kubernetes.io/safe-to-evict": "false"
         }
       },
       "spec": {

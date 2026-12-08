@@ -36,9 +36,11 @@ The project is at `0.y.z`. It commits to no response time. The times in
 
 ## Remediation targets
 
-These targets apply to a known vulnerability in an image that a release ships. A vulnerability is
-fixable when a fix is available upstream: in the base image or in the dependency that has the
-vulnerability. The time starts when that fix is available. The time stops when a kube-agents
+These targets apply to a known vulnerability in an image that a release ships, when
+[Image Vulnerability Scan](https://github.com/gke-labs/kube-agents/blob/main/.github/workflows/image-scan.yml)
+reports it as Critical or High. A vulnerability is fixable when a fix is available upstream: in the
+base image or in the dependency that has the vulnerability. The time starts when the vulnerability
+is public and that fix is available, whichever comes later. The time stops when a kube-agents
 release contains the fix.
 
 The fix ships in the latest release
@@ -62,6 +64,7 @@ take until a fix is available.
 holds these assessments. Each assessment names the first release that it applies to. An earlier
 release, such as a patch of an older release line, does not get the statement. A release gets a
 statement only when the commit of that release has the assessment in this file.
+A security approver of the project must approve each change to this file.
 
 ## Known issues and OpenVEX in a release
 

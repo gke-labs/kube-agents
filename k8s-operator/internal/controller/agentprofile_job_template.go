@@ -96,11 +96,6 @@ const (
 	// profileWorkerTaskSigningKeysEnvVar is the callout's and the proxy's
 	// variable, read the same way by the worker (#5622).
 	profileWorkerTaskSigningKeysEnvVar = a2aCalloutTaskSigningKeysEnvVar
-
-	// safeToEvictAnnotation marks dispatch Job pods as not safe to evict
-	// during cluster autoscaler scale-down, so a running task is not evicted
-	// mid-execution (#8135).
-	safeToEvictAnnotation = "cluster-autoscaler.kubernetes.io/safe-to-evict"
 )
 
 // profileWorkerPodSpecForJob is the worker pod a profile's Job runs: the warm
@@ -143,16 +138,11 @@ func buildProfileJobTemplateAt(agent *agentv1alpha1.PlatformAgent, p *agentv1alp
 	}
 	settleForPlatformMutation(&spec, p)
 	return &corev1.PodTemplateSpec{
-		ObjectMeta: metav1.ObjectMeta{
-			Labels: map[string]string{
-				a2aComponentLabel:     agentProfileWorkerComponent,
-				agentProfileNameLabel: p.Name,
-				agentProfileTierLabel: tier,
-			},
-			Annotations: map[string]string{
-				safeToEvictAnnotation: "false",
-			},
-		},
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+			a2aComponentLabel:     agentProfileWorkerComponent,
+			agentProfileNameLabel: p.Name,
+			agentProfileTierLabel: tier,
+		}},
 		Spec: spec,
 	}
 }
