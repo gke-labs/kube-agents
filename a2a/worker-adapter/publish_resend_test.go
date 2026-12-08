@@ -560,6 +560,32 @@ func TestAPublishWhoseAckIsLostIsSentAgainAndStoredOnce(t *testing.T) {
 			statusState: lib.StateWorking,
 			statuses:    1,
 		},
+		{
+			name: "script turn",
+			publish: func(a *adapter) error {
+				payload, err := json.Marshal(lib.Message{
+					Role: "user", Parts: []lib.Part{{Kind: "text", Text: "go"}}, MessageID: "msg-" + a.taskID,
+					TaskID: a.taskID, ContextID: a.contextID,
+				})
+				if err != nil {
+					return err
+				}
+				origin, err := lib.NewMessageEnvelope(gatewayParty, a.taskID, a.contextID, a.correlationID,
+					payload, lib.WithTo(lib.Party{Session: a.cfg.Addressee()}))
+				if err != nil {
+					return err
+				}
+				// originSeq 0 begins consumeIn at stream sequence 1 without
+				// publishing the submission through the proxy first, so the
+				// first task publish through the proxy is runScript's working
+				// status.
+				out := a.runScript(context.Background(), origin, 0, &scriptRun{
+					name: "ok", path: "/bin/sh", env: []string{"PATH=/usr/bin:/bin"}, timeout: 10 * time.Second,
+				})
+				return out.err
+			},
+			finals: 1, results: 1, statusState: lib.StateWorking, statuses: 1,
+		},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

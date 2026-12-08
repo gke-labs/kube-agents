@@ -568,7 +568,7 @@ func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq
 	if a.abandoned() {
 		return done(Result{Abandoned: true}, nil)
 	}
-	if err := a.exec.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+	if err := a.publishStatusAcked(ctx, lib.StateWorking); err != nil {
 		return done(Result{State: lib.StateFailed}, fmt.Errorf("publish working: %w", err))
 	}
 	start := time.Now()
