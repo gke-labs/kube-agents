@@ -54,7 +54,7 @@ _IMAGE_ENV_NAMES = (
 # the upstream repository. All four are pinned by digest as well as tag upstream;
 # the mirror holds them by tag alone, so under a prefix the digest has to go.
 _BUS_IMAGES = {
-    "nats": "docker.io/library/nats:2.11.17-alpine@sha256:",
+    "nats": "docker.io/library/nats:2.14.10-alpine@sha256:",
     "nats-box": "docker.io/natsio/nats-box:0.14.5@sha256:",
     "nats-server-config-reloader": "docker.io/natsio/nats-server-config-reloader:0.25.0@sha256:",
     "prometheus-nats-exporter": "docker.io/natsio/prometheus-nats-exporter:0.20.3@sha256:",
@@ -248,7 +248,7 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
         # The bus's four: <prefix>/<name>:<tag>, the digest dropped, which is
         # the copy `make mirror-images` pushes.
         env = self._operator_env(docs)
-        self.assertEqual(env["A2A_NATS_IMAGE"], f"{third_mirror}/nats:2.11.17-alpine")
+        self.assertEqual(env["A2A_NATS_IMAGE"], f"{third_mirror}/nats:2.14.10-alpine")
         self.assertEqual(env["A2A_PROVISION_IMAGE"], f"{third_mirror}/nats-box:0.14.5")
         self.assertEqual(env["A2A_NATS_RELOADER_IMAGE"], f"{third_mirror}/nats-server-config-reloader:0.25.0")
         self.assertEqual(env["A2A_NATS_EXPORTER_IMAGE"], f"{third_mirror}/prometheus-nats-exporter:0.20.3")
@@ -287,7 +287,7 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
             "--set", "a2aBus=null",
             "--set", f"global.thirdPartyImageRegistry={third_mirror}",
         ))
-        self.assertEqual(env["A2A_NATS_IMAGE"], f"{third_mirror}/nats:2.11.17-alpine")
+        self.assertEqual(env["A2A_NATS_IMAGE"], f"{third_mirror}/nats:2.14.10-alpine")
         self.assertEqual(env["A2A_PROVISION_IMAGE"], f"{third_mirror}/nats-box:0.14.5")
         self.assertEqual(env["A2A_NATS_RELOADER_IMAGE"], f"{third_mirror}/nats-server-config-reloader:0.25.0")
         self.assertEqual(env["A2A_NATS_EXPORTER_IMAGE"], f"{third_mirror}/prometheus-nats-exporter:0.20.3")
@@ -327,8 +327,8 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
         """A2A_NATS_HOP_IMAGES lists each hop as version=image, the image at its
         images.json pin, digest included, in the inventory's order."""
         hops = self._inventory_hops()
-        # 2.11.17 equals the bus pin today; the walk ignores a hop equal to the
-        # pin, and an install still on 2.10 needs it once the pin moves past it.
+        # 2.14.10 equals the bus pin; the walk ignores a hop equal to the pin,
+        # and 2.11.17 is the step an install still on 2.10 takes first.
         self.assertEqual([h["name"] for h in hops], ["nats-hop-2-11-17", "nats-hop-2-12-15", "nats-hop-2-14-10"])
         want = ",".join(f"{h['tag'].split('-')[0]}={h['repository']}:{h['tag']}" for h in hops)
         # The key absent while a2aBus.images is set is what `helm upgrade
