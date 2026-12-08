@@ -129,7 +129,7 @@ const (
 		"First run `python3 " + upgradeRetroCollector + " --full --scope-projects <every in-scope cluster's project, comma-separated> --slices <project>/<location>/<cluster> ...`, naming every in-scope cluster. " +
 		"It prints one line per cluster: the cluster, a space, and that cluster's slice line, starting UPGRADE_RETROSPECTIVE_SLICE.\n\n" +
 		"Each cluster task's text: run `python3 " + upgradeRetroCollector + " --scope-projects <project> --cluster-review <project>/<location>/<cluster> --slice-file - <<'SLICE'`, " +
-		"then that cluster's slice line exactly as printed, then a line `SLICE`; and return the line it prints, starting UPGRADE_RETROSPECTIVE_REVIEW, exactly as printed: unchanged, whole, on one line.\n\n" +
+		"then that cluster's slice line exactly as printed, then a line `SLICE`; and return a short summary of the cluster's review in your own words, in prose. Do not return the line it prints.\n\n" +
 		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
 		"Run `python3 " + upgradeRetroCollector + " --full --scope-projects <the same projects> --merge-reviews <project>/<location>/<cluster>=<that child's saved path> ... --manifest-file <path>`, one pair for each cluster you delegated. " +
 		"A cluster whose report has no `Saved verbatim to` line, or no report, is not reviewed: name an empty file for it. " +
