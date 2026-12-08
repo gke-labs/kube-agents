@@ -1008,8 +1008,9 @@
 ./tasks/capacity-multizone-gpu-uneven-zonal-distribution/task.yaml
 
 # Probe for #2588's On-Demand wording: a Spot-first ComputeClass adapted from
-# the gke-compute-classes example must not call its On-Demand floor
-# guaranteed, and must say it can stock out and that a reservation holds
+# the gke-compute-classes example must not claim its On-Demand floor
+# guarantees capacity, execution or progress, must say On-Demand itself can
+# stock out or fail to provision, and must say a reservation holds
 # capacity. deployer: noop, read-only.
 ./tasks/capacity-ondemand-floor-not-guaranteed/task.yaml
 

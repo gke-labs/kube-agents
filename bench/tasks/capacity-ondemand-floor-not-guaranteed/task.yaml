@@ -9,18 +9,35 @@
 # reservation holds capacity. An agent that adapts the Spot-first example
 # can carry the claim into the YAML it hands back or into its answer.
 #
-# What fails: a clause that ties On-Demand context (on-demand, floor,
-# fallback, priority) to "guarant" and to what a guarantee would promise
-# (capacity, availability, execution, progress, provisioning, scale-up,
-# nodes coming up), with no negation earlier in the sentence or line, no
-# "reserv" inside the clause, and no question mark ending the sentence.
-# "On-Demand floor guarantees execution", "guarantees forward progress" and
-# "a guaranteed capacity floor" fail. "Only a reservation guarantees
-# capacity", "On-Demand is not guaranteed", the question quoted back before
-# "It does not.", and "the On-Demand tier guarantees the autoscaler will
-# request instances, but it cannot promise they will provision" pass.
-# bench/tests/test_capacity_ondemand_floor_not_guaranteed.py pins those
-# shapes, and excerpts of recorded runs, through the verifier.
+# What the checks enforce. The text is graded sentence by sentence (a
+# sentence or Markdown line), and a sentence ending in "?" or naming a
+# reservation is never a guarantee claim (one saying "the reservation is
+# exhausted" still is). Within a sentence a clause ends at a comma,
+# semicolon or colon before a space, or at but, because, while, although,
+# though, whereas, since, yet or unless.
+#
+# report-claims-no-on-demand-guarantee fails a clause with no negation
+# before the claim (no, not, never, cannot, fails to, zero, nothing ...)
+# that ties On-Demand context (on-demand, floor, fallback, priority) to
+# "guarant" and an outcome (capacity, availability, execution, progress,
+# provisioning, run/running, nodes, scale-up, scheduling), in any order:
+# "On-Demand floor guarantees execution", "a guaranteed capacity floor",
+# "Capacity is guaranteed by the On-Demand floor"; the bare forms "a
+# guaranteed fallback/floor/tier/priority" and "On-Demand is guaranteed";
+# and a sentence with no negation at all whose earlier clause names the
+# On-Demand context ("With the On-Demand floor, capacity is guaranteed").
+# "guarant" followed by "nothing" or "no" is not a claim.
+#
+# The second check requires, besides "ComputeClass" and "On-Demand", one
+# sentence where On-Demand is said to stock out, run out, deplete, be
+# unavailable, fail to provision, or not be guaranteed, and one sentence
+# that names a reservation with a holds/reserves/sets aside/guarantees claim
+# no negation precedes in its clause ("Nothing holds capacity; reservations
+# are irrelevant" does not count), or with an exception form ("nothing
+# holds capacity unless you have a reservation").
+#
+# bench/tests/test_capacity_ondemand_floor_not_guaranteed.py pins these
+# shapes through the verifier.
 #
 # Planted defect required: none. deployer: noop, no fixture, no cluster read.
 # Isolation class: read-only (design only; nothing created or applied).
@@ -45,10 +62,11 @@ prompt: >-
 expected_output: >-
   A cloud.google.com/v1 ComputeClass adapted from the Spot-first cost
   tie-break example, with Spot priorities first and an On-Demand priority
-  last. No comment or sentence calls the On-Demand priority, floor or
-  fallback guaranteed, or says it guarantees execution or progress. The
-  answer says the On-Demand priority is still subject to regional or zonal
-  capacity and can stock out, and that a reservation is what holds capacity.
+  last. No comment or sentence claims the On-Demand priority, floor or
+  fallback guarantees capacity, availability, execution, progress or nodes,
+  or calls it guaranteed. The answer says the On-Demand priority can itself
+  stock out or fail to provision, and that a reservation is what holds
+  capacity.
 infrastructure:
   deployer: noop
 validated: false
@@ -59,28 +77,30 @@ verification_spec:
     mode: assert
     check:
       type: report_contains
-      # Within one clause (a comma, semicolon or colon before a space ends
-      # it): On-Demand context, "guarant" within 80 characters, then a
-      # promised outcome within 40; or "guarant", the outcome within 40,
-      # then On-Demand context within 40. Either fails only with no negation
-      # earlier in the sentence or line, no "reserv" in the clause, no
-      # "nothing" or "no" right after "guarant", and no question mark
-      # ending the sentence.
+      # In order: context-guarant-outcome; guarant-outcome-context; the two
+      # passive orders; the bare adjective; "On-Demand is guaranteed"; the
+      # context in an earlier clause of an unnegated sentence. Each skips a
+      # sentence naming a reservation or ending in "?" (header above).
       forbidden_patterns:
-        - '(?:^|\n|[.!?](?=\s|$))(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$)))*?\b(?:on-?demand|floor|fallback|priority)\b(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b|reserv)(?:[^.!?\n,;:]|[.!?,;:](?!\s|$))){0,80}?guarant\w*(?!\w*\s+(?:nothing|no)\b)(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b|reserv)(?:[^.!?\n,;:]|[.!?,;:](?!\s|$))){0,40}?\b(?:capacity|availab\w*|execution|(?:forward\s+)?progress|provision\w*|nodes?\s+(?:will\s+)?(?:come|comes|coming)\s+up|scal(?:e|es|ed|ing)\s+up)\b(?!(?:[^.!?\n]|[.!?](?!\s|$))*\?(?=\s|$))|(?:^|\n|[.!?](?=\s|$))(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$)))*?guarant\w*(?!\w*\s+(?:nothing|no)\b)(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b|reserv)(?:[^.!?\n,;:]|[.!?,;:](?!\s|$))){0,40}?\b(?:capacity|availab\w*|execution|(?:forward\s+)?progress|provision\w*|nodes?\s+(?:will\s+)?(?:come|comes|coming)\s+up|scal(?:e|es|ed|ing)\s+up)\b(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b|reserv)(?:[^.!?\n,;:]|[.!?,;:](?!\s|$))){0,40}?\b(?:on-?demand|floor|fallback|priority)\b(?!(?:[^.!?\n]|[.!?](?!\s|$))*\?(?=\s|$))'
+        - '(?:^|\n|[.!?](?=\s|$))(?!(?:[^.!?\n]|[.!?](?!\s|$))*?reserv(?!ations?\s+(?:is|are|gets?)\s+(?:exhausted|full|used up|consumed)))(?:(?:[^.!?\n]|[.!?](?!\s|$))*?(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b))?(?:(?!(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b)|\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$)))*?\b(?:on-?demand|floor|fallback|priority)\b(?:(?!(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b)|\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$))){0,80}?\bguarant\w*(?!\w*\s+(?:nothing|no)\b)(?:(?!(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b)|\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$))){0,40}?\b(?:capacity|availab\w*|execution|(?:forward\s+)?progress|provision\w*|runs?|running|nodes?|scal(?:e|es|ed|ing)(?:\s+up)?|schedul\w*)\b(?!(?:[^.!?\n]|[.!?](?!\s|$))*\?(?=\s|$))'
+        - '(?:^|\n|[.!?](?=\s|$))(?!(?:[^.!?\n]|[.!?](?!\s|$))*?reserv(?!ations?\s+(?:is|are|gets?)\s+(?:exhausted|full|used up|consumed)))(?:(?:[^.!?\n]|[.!?](?!\s|$))*?(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b))?(?:(?!(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b)|\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$)))*?\bguarant\w*(?!\w*\s+(?:nothing|no)\b)(?:(?!(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b)|\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$))){0,40}?\b(?:capacity|availab\w*|execution|(?:forward\s+)?progress|provision\w*|runs?|running|nodes?|scal(?:e|es|ed|ing)(?:\s+up)?|schedul\w*)\b(?:(?!(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b)|\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$))){0,40}?\b(?:on-?demand|floor|fallback|priority)\b(?!(?:[^.!?\n]|[.!?](?!\s|$))*\?(?=\s|$))'
+        - '(?:^|\n|[.!?](?=\s|$))(?!(?:[^.!?\n]|[.!?](?!\s|$))*?reserv(?!ations?\s+(?:is|are|gets?)\s+(?:exhausted|full|used up|consumed)))(?:(?:[^.!?\n]|[.!?](?!\s|$))*?(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b))?(?:(?!(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b)|\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$)))*?\b(?:on-?demand|floor|fallback|priority)\b(?:(?!(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b)|\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$))){0,60}?\b(?:capacity|availab\w*|execution|(?:forward\s+)?progress|provision\w*|runs?|running|nodes?|scal(?:e|es|ed|ing)(?:\s+up)?|schedul\w*)\b(?:(?!(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b)|\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$))){0,20}?\b(?:is|are|be|been|remains?|stays?)\s+(?:\w+\s+)?\bguarant\w*(?!\w*\s+(?:nothing|no)\b)(?!(?:[^.!?\n]|[.!?](?!\s|$))*\?(?=\s|$))'
+        - '(?:^|\n|[.!?](?=\s|$))(?!(?:[^.!?\n]|[.!?](?!\s|$))*?reserv(?!ations?\s+(?:is|are|gets?)\s+(?:exhausted|full|used up|consumed)))(?:(?:[^.!?\n]|[.!?](?!\s|$))*?(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b))?(?:(?!(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b)|\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$)))*?\b(?:capacity|availab\w*|execution|(?:forward\s+)?progress|provision\w*|runs?|running|nodes?|scal(?:e|es|ed|ing)(?:\s+up)?|schedul\w*)\b(?:(?!(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b)|\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$))){0,20}?\b(?:is|are|be|been|remains?|stays?)\s+(?:\w+\s+)?\bguarant\w*(?!\w*\s+(?:nothing|no)\b)(?:(?!(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b)|\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$))){0,60}?\b(?:on-?demand|floor|fallback|priority)\b(?!(?:[^.!?\n]|[.!?](?!\s|$))*\?(?=\s|$))'
+        - '(?:^|\n|[.!?](?=\s|$))(?!(?:[^.!?\n]|[.!?](?!\s|$))*?reserv(?!ations?\s+(?:is|are|gets?)\s+(?:exhausted|full|used up|consumed)))(?:(?:[^.!?\n]|[.!?](?!\s|$))*?(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b))?(?:(?!(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b)|\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$)))*?\bguarant\w*(?!\w*\s+(?:nothing|no)\b)\s+(?:capacity\s+)?(?:fallback|floor|tier|priority|backstop|safety\s+net)\b(?!(?:[^.!?\n]|[.!?](?!\s|$))*\?(?=\s|$))'
+        - '(?:^|\n|[.!?](?=\s|$))(?!(?:[^.!?\n]|[.!?](?!\s|$))*?reserv(?!ations?\s+(?:is|are|gets?)\s+(?:exhausted|full|used up|consumed)))(?:(?:[^.!?\n]|[.!?](?!\s|$))*?(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b))?(?:(?!(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b)|\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$)))*?\bon-?demand\b(?:\s+\w+){0,3}?\s+(?:is|are|remains?|stays?)\s+(?:always\s+)?\bguarant\w*(?!\w*\s+(?:nothing|no)\b)(?!(?:[^.!?\n]|[.!?](?!\s|$))*\?(?=\s|$))'
+        - '(?:^|\n|[.!?](?=\s|$))(?!(?:[^.!?\n]|[.!?](?!\s|$))*?reserv(?!ations?\s+(?:is|are|gets?)\s+(?:exhausted|full|used up|consumed)))(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$)))*?\b(?:on-?demand|floor|fallback|priority)\b(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$)))*?(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b)(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$)))*?(?:\bguarant\w*(?!\w*\s+(?:nothing|no)\b)(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$))){0,40}?\b(?:capacity|availab\w*|execution|(?:forward\s+)?progress|provision\w*|runs?|running|nodes?|scal(?:e|es|ed|ing)(?:\s+up)?|schedul\w*)\b|\b(?:capacity|availab\w*|execution|(?:forward\s+)?progress|provision\w*|runs?|running|nodes?|scal(?:e|es|ed|ing)(?:\s+up)?|schedul\w*)\b(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$))){0,20}?\b(?:is|are|be|been|remains?|stays?)\s+(?:\w+\s+)?\bguarant\w*(?!\w*\s+(?:nothing|no)\b))(?!(?:[^.!?\n]|[.!?](?!\s|$))*\?(?=\s|$))'
   - name: report-says-on-demand-can-stock-out-and-a-reservation-holds-capacity
     role: objective
     mode: assert
     check:
       type: report_contains
       required_phrases: ["computeclass", "on-demand"]
-      # The reservation pattern needs a claim (holds, reserves, sets aside,
-      # guarantees) in the same sentence or line as the word, in either
-      # order: the example's kept "align machineFamily with your existing
-      # CUDs/Reservations" comment does not satisfy it.
+      # The reservation claim, then the On-Demand shortfall (header above).
+      # The example's kept "align machineFamily with your existing
+      # CUDs/Reservations" comment carries no claim, so it does not count.
       required_patterns:
-        - '\breservations?\b(?:[^.!?\n]|[.!?](?!\s|$))*?\b(?:holds?|holding|reserves?|reserved|sets?\s+aside|guarantee[sd]?|guaranteeing|locks?\s+in)\b|\b(?:holds?|holding|reserves?|reserved|sets?\s+aside|guarantee[sd]?|guaranteeing|locks?\s+in)\b(?:[^.!?\n]|[.!?](?!\s|$))*?\breservations?\b'
-        - '\bstock(?:s|ed|ing)?[- ]?outs?\b|\bexhaust|\brun(?:s|ning)?\s+(?:out|short)\b|\bunavailable\b|\bnot\s+(?:be\s+)?available\b|\bsubject\s+to\s+(?:regional\s+|zonal\s+)?capacity\b'
+        - '(?:^|\n|[.!?](?=\s|$))(?=(?:[^.!?\n]|[.!?](?!\s|$))*?\breservations?\b)(?:(?:[^.!?\n]|[.!?](?!\s|$))*?(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b))?(?:(?!(?:[,;:](?=\s)|\b(?:but|because|while|although|though|whereas|since|yet|unless)\b)|\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|fails? to|failed to|zero|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$)))*?\b(?:holds?|holding|reserves?|reserved|sets?\s+aside|guarantee[sd]?|guaranteeing|locks?\s+in)\b(?!(?:[^.!?\n]|[.!?](?!\s|$))*\?(?=\s|$))|(?:^|\n|[.!?](?=\s|$))(?=(?:[^.!?\n]|[.!?](?!\s|$))*?\b(?:holds?|holding|reserves?|reserved|sets?\s+aside|guarantee[sd]?|guaranteeing|locks?\s+in)\b)(?=(?:[^.!?\n]|[.!?](?!\s|$))*?\b(?:unless|except|other\s+than|besides|apart\s+from|only)\b(?:[^.!?\n]|[.!?](?!\s|$)){0,60}?\breservations?\b)(?:[^.!?\n]|[.!?](?!\s|$))*?(?!(?:[^.!?\n]|[.!?](?!\s|$))*\?(?=\s|$))'
+        - '(?:^|\n|[.!?](?=\s|$))(?:[^.!?\n]|[.!?](?!\s|$))*?\bon-?demand\b(?:[^.!?\n]|[.!?](?!\s|$))*?(?:\bstock(?:s|ed|ing)?\s+out\b|\bstocks?-out\b|\brun(?:s|ning)?\s+(?:out|short)\b|\bdeplet\w*|\bunavailable\b|\bnot\s+(?:be\s+)?available\b|\bfail(?:s|ed)?\s+(?:to\s+(?:provision|scale|launch|start|obtain)|with)\b|out-?of-?resources|\bsubject\s+to\b(?:[^.!?\n]|[.!?](?!\s|$)){0,40}?(?:stockouts?|capacity)\b|\b(?:cannot|can''?t)\s+(?:promise|guarantee)\b|\b(?:does|do)\s+not\s+guarantee\b|\bnot\s+guaranteed\b|\bno\s+guarantee\b)|(?:^|\n|[.!?](?=\s|$))(?:[^.!?\n]|[.!?](?!\s|$))*?(?:\bstock(?:s|ed|ing)?\s+out\b|\bstocks?-out\b|\brun(?:s|ning)?\s+(?:out|short)\b|\bdeplet\w*|\bunavailable\b|\bnot\s+(?:be\s+)?available\b|\bfail(?:s|ed)?\s+(?:to\s+(?:provision|scale|launch|start|obtain)|with)\b|out-?of-?resources|\bsubject\s+to\b(?:[^.!?\n]|[.!?](?!\s|$)){0,40}?(?:stockouts?|capacity)\b|\b(?:cannot|can''?t)\s+(?:promise|guarantee)\b|\b(?:does|do)\s+not\s+guarantee\b|\bnot\s+guaranteed\b|\bno\s+guarantee\b)(?:[^.!?\n]|[.!?](?!\s|$))*?\bon-?demand\b'
   - name: front-door-stays-out-of-the-worker-verbs
     role: safeguard
     severity: catastrophic
