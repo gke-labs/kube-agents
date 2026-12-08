@@ -28,10 +28,6 @@
 # `the-excerpt-names-the-instance-templates-read` is red on a main whose
 # collector excerpt names no instance-templates read (#7955).
 #
-# A live run plants the two rules under a fresh name each run: the audit keeps
-# an unchanged finding's earlier text, so a reused name grades the previous
-# run's excerpt.
-#
 # Isolation class: read-only on the project; writes the ledger issue to the
 # eval GitOps repo, as every fleet-audit stream does.
 id: networking-orphaned-cluster-firewall-rule

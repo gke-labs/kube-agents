@@ -4111,6 +4111,44 @@ class OrphanedClusterRuleTest(unittest.TestCase):
         self.assertIn("instance-templates list", hits[0]["excerpt"])
         self.assertLessEqual(len(hits[0]["excerpt"]), audit_report.MAX_EXCERPT_CHARS)
 
+    def test_the_excerpt_cap_is_audit_reports(self):
+        sys.path.insert(0, FLEET_AUDIT_SCRIPTS)
+        self.addCleanup(sys.path.remove, FLEET_AUDIT_SCRIPTS)
+        import audit_report
+
+        self.assertEqual(na.EXCERPT_CHARS_CAP, audit_report.MAX_EXCERPT_CHARS)
+
+    def test_more_tags_than_the_command_names_are_counted(self):
+        tags = tuple(f"gke-prod-{index}-{index:08x}-node" for index in range(8))
+        hits, _ = na.orphaned_cluster_rules([gke_rule(tags=tags)], "acme-prod", {LIVE_ID[:8]})
+        excerpt = hits[0]["excerpt"]
+        self.assertIn("for 3 of its 8 dead tags; list the other 5 the same way); confirm before deleting the rule",
+                      excerpt)
+        argv = shlex.split(excerpt.split("`")[1])
+        self.assertEqual(argv[-1], f"--filter=properties.tags.items=({','.join(sorted(tags)[:3])})")
+
+    def test_eight_longest_tags_keep_the_excerpt_and_its_confirm_clause_under_the_cap(self):
+        sys.path.insert(0, FLEET_AUDIT_SCRIPTS)
+        self.addCleanup(sys.path.remove, FLEET_AUDIT_SCRIPTS)
+        import audit_report
+
+        # 63 characters each, the longest a network tag can be.
+        tags = tuple(f"gke-{chr(ord('a') + index) * 45}-{index:08x}-node" for index in range(8))
+        self.assertEqual({len(tag) for tag in tags}, {63})
+        plain = gke_rule(tags=tags)
+        # The longest Service clause and the disabled clause leave no room for
+        # even a one-tag command, so it is left out rather than cut.
+        crowded = gke_rule(name="k8s-fw-" + "a" * 50, tags=tags, disabled=True,
+                           description=json.dumps({"kubernetes.io/service-name": f"{'n' * 63}/{'s' * 63}"}))
+        for rule, named in ((plain, True), (crowded, False)):
+            with self.subTest(rule=rule["name"]):
+                excerpt = na.orphaned_cluster_rules([rule], "a" * 30, {LIVE_ID[:8]})[0][0]["excerpt"]
+                self.assertLessEqual(len(excerpt), audit_report.MAX_EXCERPT_CHARS)
+                self.assertEqual(audit_report.trim_excerpt(excerpt), excerpt)
+                self.assertTrue(excerpt.endswith("; confirm before deleting the rule"))
+                self.assertEqual("for 3 of its 8 dead tags; list the other 5 the same way)" in excerpt, named)
+                self.assertEqual("instance-templates list" in excerpt, named)
+
     def test_a_project_id_the_command_cannot_carry_is_left_out(self):
         for project in ("p1", "example.com:acme-prod", "Acme-Prod", "acme-prod-"):
             with self.subTest(project=project):

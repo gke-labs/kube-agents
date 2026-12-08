@@ -528,12 +528,17 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         # `instance-templates list --filter=properties.tags.items=<tag>` as
         # the read that checks it before the rule is deleted. Its default
         # output is name, machine type and creation time. Under a chosen
-        # `--format` a template's `properties` carry the same metadata,
-        # service account and tags that `instances list` and `describe` above
-        # already return for each instance built from it, through the same
-        # tool-output redaction. `list` only: no SOP names a single-template
-        # `describe`. `instance-templates create` and `delete` stay refused,
-        # and the tests assert it.
+        # `--format` a template's `properties` carry its metadata
+        # (`startup-script`, `ssh-keys`, a GKE node pool's `kube-env`), service
+        # accounts and tags. For a template with live instances that is what
+        # `instances list` above already returns; for one with none (a group
+        # scaled to zero, an old or orphaned node-pool template) it is newly
+        # readable, and tool-output redaction masks only credential shapes in
+        # it. roles/compute.viewer already grants compute.instanceTemplates.list
+        # to the install's identity, so this widens the gate, not the
+        # privilege. `list` only: no SOP names a single-template `describe`.
+        # `instance-templates create` and `delete` stay refused, and the tests
+        # assert it.
         ("compute", "instance-templates", "list"),
         ("compute", "sole-tenancy", "node-groups", "list"),
         ("compute", "sole-tenancy", "node-groups", "list-nodes"),
