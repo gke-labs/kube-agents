@@ -36887,6 +36887,33 @@ class TestShadowRun(BaseTestCase):
         self.assertTrue(out[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
         self.assertTrue(any("computed no record" in line and "withheld" in line for line in lines), lines)
 
+    def test_the_task_decides_whether_the_search_is_delegated(self):
+        # Decided as shadow mode is, not by the model: a shadow run dispatched
+        # from a schedule delegates on its own; nothing else does unless the
+        # flag asks, and never a live run.
+        decide = audit_report.search_is_delegated
+        no_flag, flag = argparse.Namespace(search_delegated=False), argparse.Namespace(search_delegated=True)
+        for stream, shadow, args, want in (
+            (f"{AUDIT}-canary", True, no_flag, True),
+            (f"{AUDIT}-canary", False, no_flag, False),
+            ("", True, no_flag, False),
+            ("", False, no_flag, False),
+            ("", True, flag, True),
+            ("  ", True, no_flag, False),
+        ):
+            with self.subTest(stream=stream, shadow=shadow, flag=args.search_delegated):
+                with patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: stream}):
+                    self.assertEqual(want, decide(args, shadow))
+
+    def test_a_scheduled_shadow_start_delegates_without_the_flag(self):
+        store = self.delegated_store()
+        with patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: f"{AUDIT}-canary"}), \
+                patch.object(audit_report, "discover_declarations") as discover:
+            out = self.start(audit_report.STORE_ONLY_FLAG)
+        discover.assert_not_called()
+        self.assertTrue(out[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
+        store.request_declared.assert_called_once_with(f"{AUDIT}-canary", "acme/gitops", "task-1")
+
     def test_a_start_without_the_flag_asks_no_broker(self):
         store = self.delegated_store()
         with patch.object(audit_report, "discover_declarations", return_value=([], [], [])):

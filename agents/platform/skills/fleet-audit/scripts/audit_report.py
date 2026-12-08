@@ -3596,11 +3596,12 @@ SHADOW_STREAM_KEY = "shadow_stream"
 SHADOW_SUMMARY_KEY = "shadow_summary"
 # The run record's mark that `start` began a shadow run.
 RUN_RECORD_SHADOW_KEY = "shadow"
-# `start --search-delegated` (#7950): the run's declared-intent search is not
-# the harness's own. A fleet-audit profile task's credential reads no
-# repository, so the search runs elsewhere, and this run's record says so:
-# `searched` is empty, the record carries this key, and `finish` withholds
-# every repository's postures until a search result is joined.
+# A delegated declared-intent search (#7950): a fleet-audit profile task's
+# credential reads no repository, so its `start` asks the credential broker to
+# search the install's publish repository (`search_is_delegated`: a scheduled
+# shadow run on its own, or `--search-delegated` by hand). This run's record
+# says so: `searched` is empty, the record carries this key, and `finish`
+# joins the broker's record or withholds every declarable posture.
 SEARCH_DELEGATED_FLAG = "--search-delegated"
 RUN_RECORD_SEARCH_DELEGATED_KEY = "search_delegated"
 # What reads as "not a shadow run" in SHADOW_TASK_ENV; anything else set reads
@@ -20070,6 +20071,20 @@ def join_harness_declarations(
     return [str(finding.get("id", "")) for finding in moved] + from_manifest, shielded, shield_filed_namespaces(standing)
 
 
+def search_is_delegated(args: argparse.Namespace, shadow: bool) -> bool:
+    """Whether this `start` leaves its declared-intent search to the credential broker (#7950).
+
+    Decided by the task, not the model's command line, as shadow mode is: a
+    shadow run dispatched from a schedule (SHADOW_TRIGGER_STREAM_ENV set) is a
+    profile task, whose credential reads no repository, so its search is the
+    broker's. `--search-delegated` asks the same of a shadow run started by
+    hand. A live run's search is always its own.
+    """
+    if getattr(args, "search_delegated", False):
+        return True
+    return shadow and bool((os.environ.get(SHADOW_TRIGGER_STREAM_ENV) or "").strip())
+
+
 def request_delegated_search(audit_id: str) -> bool:
     """Ask the broker to compute this run's declared-intent record (#7950); whether it answered with one.
 
@@ -23130,7 +23145,7 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
     #
     # With --search-delegated nothing is read here: the run's credential reads
     # no repository, and the record says the search is owed by another task.
-    search_delegated = bool(getattr(args, "search_delegated", False))
+    search_delegated = search_is_delegated(args, shadow)
     if search_delegated:
         declarations, searched, sources = [], [], []
     else:
@@ -28718,9 +28733,11 @@ def build_parser() -> argparse.ArgumentParser:
         dest="search_delegated",
         action="store_true",
         help=(
-            "The declared-intent search runs in another task: start reads no repository and its "
-            "record says the search is owed, so finish withholds every declarable posture until a "
-            f"search result is joined. Shadow runs ({STORE_ONLY_FLAG}) only."
+            "Leave the declared-intent search to the credential broker: start reads no repository "
+            "and asks the broker to search the install's publish repository for this run, and finish "
+            "joins its record, or withholds every declarable posture without one. A shadow run "
+            "dispatched from a schedule does this on its own; the flag asks it of a shadow run "
+            f"started by hand. Shadow runs ({STORE_ONLY_FLAG}) only."
         ),
     )
 
