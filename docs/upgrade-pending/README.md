@@ -4,7 +4,7 @@ A fragment is one row of the "Breaking changes in recent releases" table on the 
 
 A fragment for a row your pull request adds never carries `origin`. `origin` is only for a pending row already on `main`'s table, which only the migration of those rows into fragments moves (#8356). It names the full commit that first added that row. A commit that exists only on a pull request's branch fails `make docs-check-upgrade-releases` once the pull request is squash-merged, because it isn't in `main`'s history. A wrong commit that is in that history passes the check but traces the row to the wrong release.
 
-Run `prettier --write` on a new fragment before pushing. CI's Prettier check covers it and `make docs-check-upgrade-releases` doesn't. Prettier wants double quotes, and single quotes only around text that itself holds a double quote.
+Run `npx prettier@3.9.6 --write <fragment>` on a new fragment before pushing (the version CI pins). CI's Prettier check covers it and `make docs-check-upgrade-releases` doesn't. Prettier wants double quotes, and single quotes only around text that itself holds a double quote.
 
 The docs site's build shows every fragment as a `pending` row on top of the table. Once a release contains the change, the release job's relabel pull request moves the row into the table under that release and deletes the fragment. `make docs-check-upgrade-releases` checks the fragments by the same rules as the table's rows.
 
