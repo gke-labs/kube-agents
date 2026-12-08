@@ -7,7 +7,8 @@ description: >-
   capacity plan, DR failover scale-up pre-check, GPU/TPU batch schedule, or a
   free-standing availability question needs live evidence: machine-type
   availability (gcloud compute machine-types list), regional quota verification
-  (gcloud compute regions describe), reservations, capacity obtainability
+  (gcloud compute regions describe; N4/C4 per-family limits via gcloud alpha
+  services quota list), reservations, capacity obtainability
   advice (gcloud beta compute advice capacity / capacity-history) across zones
   and provisioning models, and future window advice (gcloud beta compute advice
   calendar-mode) for "when will this shape be obtainable". For handling an
@@ -356,7 +357,27 @@ gcloud compute regions describe us-central1 --format="json(quotas.filter(metric=
 gcloud compute regions describe us-central1 --format="json(quotas.filter(metric=NVIDIA_L4_GPUS))"
 ```
 
-_Note: Filter by other metric names (e.g., `N4_CPUS`, `C4_CPUS`, `NVIDIA_T4_GPUS`, `NVIDIA_A100_GPUS`) to inspect specific hardware._
+_Note: Filter by other metric names (e.g., `N2_CPUS`, `C3_CPUS`, `NVIDIA_T4_GPUS`, `NVIDIA_A100_GPUS`) to inspect specific hardware._
+
+`regions describe` lists no CPU metric for N4, C4, N4D, C4D or the other newer
+families: no `N4_CPUS` row is not a limit of 0. Read their per-family limit
+from Service Usage, with the family in upper case:
+
+```bash
+gcloud alpha services quota list --service=compute.googleapis.com --consumer=projects/<project> \
+  --flatten="consumerQuotaLimits[].quotaBuckets[]" \
+  --filter="metric=compute.googleapis.com/cpus_per_vm_family AND consumerQuotaLimits.quotaBuckets.dimensions.region=us-central1 AND consumerQuotaLimits.quotaBuckets.dimensions.vm_family=N4" \
+  --format="value(consumerQuotaLimits.quotaBuckets.effectiveLimit)"
+```
+
+The value is the limit in vCPUs, and `-1` is unlimited. An empty value is no
+limit the read can show, which may be 0: report the family's quota as
+unconfirmed, never as open. It is a limit only: no read the agent has returns
+these families' usage, so report the limit and say the headroom is unknown,
+never `limit - usage`.
+
+Run this read from the Platform Agent itself. A task handed to a per-cluster
+profile cannot run it: task confinement admits no `alpha services quota` read.
 
 #### B. Reservations Check
 
@@ -575,11 +596,14 @@ gcloud compute regions describe <dr-region> --project=<project> --format="json(q
   current node count (net of matching standby nodes already running in a paired
   DR cluster) against the DR region's offered shapes and quota headroom
   (`limit - usage`) for each pool's active metric: `CPUS` for N1/E2 families,
-  dedicated `<FAMILY>_CPUS` (for example `N2D_CPUS`, `N4_CPUS`) for all other
+  dedicated `<FAMILY>_CPUS` (for example `N2D_CPUS`, `C3_CPUS`) for all other
   families, GPU metrics (`NVIDIA_L4_GPUS`, `NVIDIA_A100_GPUS`), and
   `PREEMPTIBLE_*` metrics for Spot/preemptible pools when a positive
   preemptible quota limit is configured. Also check combined regional demand
   across all production pools sharing an active metric on the primary cluster.
+- N4, C4 and the other families `regions describe` lists no metric for have a
+  limit (read as in "A. Quota Verification") and no usage. Name such a pool's
+  DR quota headroom as unmeasured rather than clearing it.
 - `machine-types list` checks machine family and exact shape availability
   (including fixed-GPU machine families such as `g2`, `a2`, and `a3`). Attached
   accelerators on general-purpose shapes (such as `n1-*`) are checked through

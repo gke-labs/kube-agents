@@ -1869,6 +1869,52 @@ class GcloudReadOnlyTest(unittest.TestCase):
                 with self.subTest(argv=argv):
                     self.assertTrue(evaluate(argv).allowed, argv)
 
+    def test_per_family_cpu_quota_read_is_allowed_on_the_alpha_track(self):
+        # The spellings capacity-obtainability and the stockout SOP give for
+        # the per-family CPU quota of N4, C4 and the other families `compute
+        # regions describe` does not list.
+        for argv in (
+            ["gcloud", "alpha", "services", "quota", "list", "--service=compute.googleapis.com",
+             "--consumer=projects/p", "--flatten=consumerQuotaLimits[].quotaBuckets[]",
+             "--filter=metric=compute.googleapis.com/cpus_per_vm_family"
+             " AND consumerQuotaLimits.quotaBuckets.dimensions.region=us-central1"
+             " AND consumerQuotaLimits.quotaBuckets.dimensions.vm_family=N4",
+             "--format=value(consumerQuotaLimits.quotaBuckets.effectiveLimit)"],
+            ["gcloud", "alpha", "services", "quota", "list", "--service", "compute.googleapis.com",
+             "--consumer", "projects/p", "--format=json"],
+            ["gcloud", "--project", "p", "alpha", "services", "quota", "list",
+             "--service=compute.googleapis.com", "--consumer=projects/p"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(argv).allowed, argv)
+
+    def test_quota_writes_and_other_quota_spellings_are_refused(self):
+        # `quota update` and `delete` set and remove a consumer override; the
+        # allowlist matches the track word as typed, so the GA and beta
+        # spellings of the read grant nothing. Cloud Quotas reads stay out:
+        # their permission is in no default role. Every argv carries only
+        # flags the table knows, so the refusal is the allowlist's and not the
+        # unknown-flag gate's.
+        for argv in (
+            ["gcloud", "alpha", "services", "quota", "update", "--service=compute.googleapis.com",
+             "--consumer=projects/p"],
+            ["gcloud", "alpha", "services", "quota", "delete", "--service=compute.googleapis.com",
+             "--consumer=projects/p"],
+            ["gcloud", "beta", "services", "quota", "list", "--service=compute.googleapis.com",
+             "--consumer=projects/p"],
+            ["gcloud", "services", "quota", "list", "--service=compute.googleapis.com",
+             "--consumer=projects/p"],
+            ["gcloud", "beta", "quotas", "info", "describe", "CPUS-PER-VM-FAMILY-per-project-region",
+             "--service=compute.googleapis.com", "--project=p"],
+            ["gcloud", "beta", "quotas", "info", "list", "--service=compute.googleapis.com", "--project=p"],
+            ["gcloud", "beta", "quotas", "preferences", "create", "--service=compute.googleapis.com",
+             "--project=p"],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual("gcp.read-only", decision.rule_id, argv)
+
     def test_monitoring_alert_policy_writes_and_channel_reads_are_refused(self):
         # The writes one word away change or remove alerting. Channel reads are
         # refused too, because a channel label can hold a webhook URL with a

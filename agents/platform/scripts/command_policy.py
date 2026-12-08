@@ -460,6 +460,22 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("beta", "monitoring", "policies", "list"),
         ("monitoring", "policies", "describe"),
         ("monitoring", "policies", "list"),
+        # Per-family CPU quota limits for the machine families `compute
+        # regions describe` does not list (N4, C4, N4D, C4D and the other
+        # newer ones report no `<FAMILY>_CPUS` metric there): the Service
+        # Usage consumer quota read of `compute.googleapis.com/cpus_per_vm_family`,
+        # one limit per region and `vm_family`. Limits only, no usage. Service
+        # Usage rather than Cloud Quotas (`beta quotas info describe`, the same
+        # limits): this read runs on serviceusage.quotas.get, which
+        # roles/compute.viewer and roles/serviceusage.serviceUsageConsumer in
+        # the default role list already carry, on an API every project has on;
+        # Cloud Quotas needs cloudquotas.quotas.get, which no default role
+        # carries, and cloudquotas.googleapis.com enabled in the calling
+        # project. gcloud has the verb on the alpha track only. The writes one
+        # word away (`alpha services quota update` and `delete`, which set a
+        # consumer override, and `quotas preferences create`) stay refused, and
+        # the tests hold that door.
+        ("alpha", "services", "quota", "list"),
         # Budget reads for the cost skills. list only: budgets are written
         # by humans, and `billing accounts list` is deliberately absent --
         # the skills take the account id from configuration, not discovery.
@@ -727,6 +743,9 @@ _GCLOUD_FLAGS_WITH_VALUE = frozenset(
         "--target-ttft-milliseconds", "--use-case", "--namespace", "--output",
         # `recommender recommendations list` and `recommender insights list` selectors.
         "--recommender", "--insight-type",
+        # `alpha services quota list` requires both: the service whose quotas
+        # are read and the consumer (`projects/<id>`) they belong to.
+        "--service", "--consumer",
     }
 )
 
