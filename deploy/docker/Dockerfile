@@ -3267,7 +3267,7 @@ ENV PYTHONUNBUFFERED=1 \
 # providers/github/forge.py says why). The code and the binary ship in this one
 # image, so the check after the install is what keeps a pin moved back below
 # that flag from shipping: the build fails instead of every diff read.
-ARG GCLOUD_VERSION=594.0.1
+ARG GCLOUD_VERSION=595.0.0
 ARG KUBECTL_VERSION=1.36.7
 ARG KUBECTL_SHA256_AMD64=b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26
 ARG KUBECTL_SHA256_ARM64=4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163d4f544aaf
