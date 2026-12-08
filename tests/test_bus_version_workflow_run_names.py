@@ -7,7 +7,8 @@ nothing as nothing to run: it prints `ok ... [no tests to run]` and exits 0.
 A renamed or deleted test, or a typo in the list, would drop out of the
 real-binary run with every row still green (#8660). This reads each step's
 list and packages, and fails on a name with no `func <Name>(t *testing.T)` in
-a `_test.go` file of those packages.
+a `_test.go` file of those packages that a Linux runner builds, and on a
+`-run` it can't read.
 """
 
 from __future__ import annotations
@@ -23,10 +24,14 @@ _WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "bus-nats-server-versions.yml
 
 # go test -count=3 -run '^(TestA|TestB)$' \
 #   ./pkg/ ./other/
-_GO_TEST = re.compile(r"go test\b(?P<args>.*?)(?:\n\s*\n|\Z)", re.DOTALL)
 _RUN_LIST = re.compile(r"-run\s+'\^\((?P<names>[^)]*)\)\$'")
 _PACKAGE = re.compile(r"(?<!\S)(\./[\w./-]*)")
 _TEST_NAME = re.compile(r"^Test\w+$")
+_BUILD_LINE = re.compile(r"^//go:build (?P<expr>.+)$", re.MULTILINE)
+_BUILD_TAG = re.compile(r"[A-Za-z0-9_.]+")
+# The tags a plain `go test` on the workflow's ubuntu-latest runner satisfies;
+# every other tag (another system, a custom tag like integration) is unset.
+_RUNNER_TAGS = {"linux", "unix", "amd64", "gc", "cgo"}
 
 
 def _steps() -> list[dict]:
@@ -34,27 +39,64 @@ def _steps() -> list[dict]:
     return [s for job in doc["jobs"].values() for s in job.get("steps", [])]
 
 
+def _go_test_commands(run: str) -> list[str]:
+    """Each go test command in a run block, its backslash continuations joined
+    and nothing after its last line."""
+    commands, current = [], None
+    for line in run.splitlines():
+        if current is None and "go test" in line:
+            current = line[line.index("go test") :]
+        elif current is not None:
+            current += " " + line.strip()
+        if current is not None and not line.rstrip().endswith("\\"):
+            commands.append(current.replace("\\", " "))
+            current = None
+    if current is not None:
+        commands.append(current.replace("\\", " "))
+    return commands
+
+
 def _run_lists() -> list[tuple[str, pathlib.Path, list[str], list[pathlib.Path]]]:
-    """(step name, module dir, test names, package dirs) for each go test -run."""
+    """(step name, module dir, test names, package dirs) for each go test -run.
+    A go test with a -run this can't read fails, rather than going unchecked."""
     found = []
     for step in _steps():
-        run = step.get("run", "")
-        if "go test" not in run:
-            continue
         module = _REPO_ROOT / step.get("working-directory", ".")
-        for m in _GO_TEST.finditer(run):
-            args = m.group("args").replace("\\\n", " ")
-            names = _RUN_LIST.search(args)
-            if names is None:
+        for cmd in _go_test_commands(step.get("run", "")):
+            if "-run" not in cmd:
                 continue
-            packages = [module / p for p in _PACKAGE.findall(args[names.end() :])]
+            names = _RUN_LIST.search(cmd)
+            if names is None:
+                raise AssertionError(f"{step.get('name', '?')}: write -run as '^(Name|Name)$' so its names can be checked: {cmd}")
+            packages = [module / p for p in _PACKAGE.findall(cmd[names.end() :])]
             found.append((step.get("name", "?"), module, names.group("names").split("|"), packages))
     return found
 
 
+def _builds_on_linux(text: str) -> bool:
+    """Whether a file's //go:build line, if any, holds on the workflow's runner
+    under a plain go test: _RUNNER_TAGS and go1.N tags are set, nothing else."""
+    m = _BUILD_LINE.search(text)
+    if m is None:
+        return True
+
+    def tag(t: re.Match) -> str:
+        name = t.group(0)
+        return "True" if name in _RUNNER_TAGS or name.startswith("go1.") else "False"
+
+    expr = _BUILD_TAG.sub(tag, m.group("expr"))
+    expr = expr.replace("&&", " and ").replace("||", " or ").replace("!", " not ")
+    return bool(eval(expr, {"__builtins__": {}}))  # noqa: S307 -- only True/False/and/or/not/parens remain
+
+
 def _defined(name: str, packages: list[pathlib.Path]) -> bool:
     decl = re.compile(rf"^func {re.escape(name)}\(t \*testing\.T\) {{", re.MULTILINE)
-    return any(decl.search(f.read_text(encoding="utf-8")) for pkg in packages for f in pkg.glob("*_test.go"))
+    for pkg in packages:
+        for f in pkg.glob("*_test.go"):
+            text = f.read_text(encoding="utf-8")
+            if decl.search(text) and _builds_on_linux(text):
+                return True
+    return False
 
 
 class BusVersionWorkflowRunNamesTest(unittest.TestCase):
@@ -84,6 +126,18 @@ class BusVersionWorkflowRunNamesTest(unittest.TestCase):
         _, _, names, packages = _run_lists()[0]
         self.assertTrue(_defined(names[0], packages))
         self.assertFalse(_defined(names[0] + "Typo", packages))
+
+    def test_a_file_built_off_linux_does_not_count(self):
+        self.assertFalse(_builds_on_linux("//go:build !linux\n\npackage gateway\n"))
+        self.assertFalse(_builds_on_linux("//go:build darwin || windows\n\npackage gateway\n"))
+        self.assertTrue(_builds_on_linux("//go:build linux && amd64\n\npackage gateway\n"))
+        self.assertFalse(_builds_on_linux("//go:build integration\n\npackage gateway\n"))
+        self.assertTrue(_builds_on_linux("//go:build !windows && (linux || darwin)\n\npackage gateway\n"))
+        self.assertTrue(_builds_on_linux("package gateway\n"))
+
+    def test_a_command_ends_at_its_last_continued_line(self):
+        run = "go test -run '^(TestA)$' \\\n  ./a/\necho ./b/\n"
+        self.assertEqual([c.split()[-1] for c in _go_test_commands(run)], ["./a/"])
 
 
 if __name__ == "__main__":

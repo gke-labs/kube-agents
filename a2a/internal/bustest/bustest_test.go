@@ -151,6 +151,8 @@ func TestTheNamedBinaryIsTheServerTheTestsReach(t *testing.T) {
 		t.Skip("no binary named; the tests run embedded")
 	}
 	s := Start(t, Options{Name: "v", StoreDir: t.TempDir()})
+	// The type guards a future fallback; the version is what tells a real
+	// binary from the embedded server today, as long as the two differ.
 	if _, ok := s.(*Process); !ok {
 		t.Fatalf("%s names a binary, but Start returned a %T", BinEnv, s)
 	}

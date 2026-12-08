@@ -13,9 +13,10 @@ name: Bus nats-server Version Tests
 #   - the rendered nats.conf forming a cluster over verified routes, and its
 #     retry when the seed route port is taken;
 #   - bustest's own cluster check, a restart keeping the server's address and
-#     streams, Kill sending SIGKILL and no graceful stop (#7104 needs an
-#     abrupt loss), and, in each module, a check that the server the tests
-#     reach is the named binary at its version (#8660);
+#     streams, and, in each module, a check that the server the tests reach
+#     is the named binary at its version (#8660);
+#   - Kill sending SIGKILL and no graceful stop: version-independent (a fake
+#     server), run here because the #7104 shape needs an abrupt loss;
 #   - in a2a, through its copy of bustest (#8505): an ephemeral consumer
 #     create with one of three servers killed (the #7104 shape, which can hang
 #     on any version before 2.14.8 without lib's bounded retry), a server
