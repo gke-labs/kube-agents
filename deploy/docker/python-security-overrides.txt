@@ -26,10 +26,10 @@ aiohttp==3.14.5
 anyio==4.16.0
 brotlicffi==1.2.1.0
 certifi==2026.11.20
-grpcio==1.85.4
-grpcio-status==1.85.4
-httpcore2==2.16.2
-httpx2==2.16.2
+grpcio==1.86.0
+grpcio-status==1.86.0
+httpcore2==2.17.0
+httpx2==2.17.0
 mcp==2.3.0
 mcp-types==2.3.0
 multidict==7.2.1
