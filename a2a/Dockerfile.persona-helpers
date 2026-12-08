@@ -1,8 +1,8 @@
 # persona-helpers: the helpers AgentProfile's persona (agents/helpers/persona,
 # #5622) as a persona image. The helpers profile runs allowlisted helper
 # scripts with no model turn, so the persona is only a manifest that grants no
-# tools and a short instructions file; the scripts are in the worker image
-# (/opt/kube-agents/scripts, a2a/Dockerfile.worker).
+# tools and a short instructions file. Each helper's port adds its script to
+# the worker image (/opt/kube-agents/scripts, a2a/Dockerfile.worker).
 #
 # The operator mounts an image's /files at /persona in the profile's worker
 # pod (k8s-operator/internal/profilepod). Where the cluster can't mount image

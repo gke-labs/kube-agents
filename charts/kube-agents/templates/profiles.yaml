@@ -203,10 +203,12 @@ spec:
 The helpers profile (#5622): runs the install's deterministic helper scripts
 as script-run tasks, one script from spec.scripts per task, with no model turn.
 Its persona is agents/helpers/persona, published as the persona-helpers image,
-which grants no tools; the scripts are in the worker image under
-/opt/kube-agents/scripts. It ships with no scripts, so a task on it has nothing
-to run: each helper adds its entry with the schedule that runs it. It takes no
-target; its parameters are the persona's non-target set. Off by default.
+which grants no tools. It ships with no scripts, so a task on it has nothing
+to run: each helper's port adds its script to the worker image and its entry
+here, with the schedule that runs it. scriptsOnly is always set, so the gateway
+refuses a prompt task (a chat turn, a delegation, a schedule's prompt run). It
+takes no target; its parameters are the persona's non-target set. Off by
+default.
 */}}
 {{- define "kube-agents.helpersProfileDefaults" -}}
 description: >-
@@ -266,6 +268,11 @@ spec:
   identity: {}
   allowedTiers:
     {{- toYaml $hp.allowedTiers | nindent 4 }}
+  {{- /* Not a value: scriptsOnly is what the profile is. An AgentProfile CRD
+  from before the field would prune it silently, and the profile would take
+  prompt tasks again, so the render fails there instead. */}}
+  {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpers.enabled" "field" "scriptsOnly") }}
+  scriptsOnly: true
   {{- /* The persona's own parameters (agents/helpers/persona/persona.yaml), in
   its order: the non-target set helper schedules pass. The gateway refuses a
   parameter the card doesn't declare, and the worker refuses a list that
