@@ -819,6 +819,48 @@ MUTATIONS: list[Mutation] = [
         "project answer the curator sends, the gateway's included",
     ),
     Mutation(
+        "A3-gateway-asks-with-no-planner",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("if gatewayAsksProjectMemory(agent) {", "if a2aCuratorEnabled() {"),
+        "test_A3_only_the_gateway_asks_the_project_query_for_the_named_planner",
+        "render the gateway's project query grant whenever the curator runs -- "
+        "harmless-looking, and the gate on a named planner is gone from the bus",
+    ),
+    Mutation(
+        "A3-project-recall-folds-case",
+        "a2a/gateway/project_recall.go",
+        ("\tcase profile != planner:\n", "\tcase !strings.EqualFold(profile, planner):\n"),
+        "test_A3_only_the_gateway_asks_the_project_query_for_the_named_planner",
+        "compare the planner's name case-insensitively -- a second profile "
+        "differing only in case reads the planner's records",
+    ),
+    Mutation(
+        "A3-project-record-no-source-passes",
+        "a2a/gateway/project_recall.go",
+        ("if sources == nil || len(*sources) == 0 {\n\t\treturn memory.SourceRefusalNone",
+         "if sources == nil || len(*sources) == 0 {\n\t\treturn \"\""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "let a record with no source through -- nothing then says the asker could see it",
+    ),
+    Mutation(
+        "A3-project-source-any-repository",
+        "a2a/gateway/project_recall.go",
+        ('if !a.managedOK || key == "" || !slices.Contains(a.managed, key) {',
+         'if !a.managedOK || key == "" {'),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "accept a pr or issue on any repository -- a record built from an "
+        "unmanaged repository's history reaches the planner",
+    ),
+    Mutation(
+        "A3-project-incident-outside-the-grant",
+        "a2a/gateway/project_recall.go",
+        ("return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope())",
+         "return verdict(t) == nil"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "check an incident's cluster against the install's scope alone -- a task "
+        "granted one cluster reads incidents from every cluster",
+    ),
+    Mutation(
         "A3-project-list-in-worker-copy",
         "k8s-operator/internal/controller/agentprofile_pool.go",
         ("var profileGitopsStateKeys = []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, ",
