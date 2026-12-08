@@ -4,6 +4,7 @@
 import argparse
 import base64
 import builtins
+import importlib.util
 import inspect
 import io
 import fnmatch
@@ -3409,6 +3410,48 @@ class TokenMinterTest(unittest.TestCase):
         self._run(versions=_ok(self._versions(ids=(1, 2))))
         self.assertEqual(self.probe_mock.call_args.args[2], "1")
 
+    def test_a_rows_key_version_is_probed_in_place_of_the_charts_pin(self):
+        # A project moved to another minter App holds that App's key as a
+        # later version; its row names it, and the chart's pin is not read.
+        with mock.patch.object(checker, "run_cmd") as run, \
+             mock.patch.object(checker, "_chart_pinned_key_version", return_value=("1", "")), \
+             mock.patch.object(checker, "_probe_github_app_identity", return_value=("ok", "accepted")) as probe:
+            run.side_effect = [_ok(self._versions(ids=(1, 2))), _ok(self._key()), _ok(self._key_policy()), _ok(self._gsa_policy())]
+            result = checker.check_token_minter("kube-agents-evals-3", key_version="2")
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(probe.call_args.args[2], "2")
+
+    def test_a_moved_projects_first_app_version_is_not_one_to_disable(self):
+        # A project on a later row keeps the first row's version: a checkout
+        # older than its row still deploys the first App with it. Any other
+        # extra ENABLED version is still one to disable.
+        for ids, warned in (((1, 2), False), ((1, 2, 3), True)):
+            with self.subTest(ids=ids), mock.patch.object(checker, "run_cmd") as run, \
+                 mock.patch.object(checker, "_chart_pinned_key_version", return_value=("1", "")):
+                run.side_effect = [_ok(self._versions(ids=ids)), _ok(self._key()), _ok(self._key_policy()), _ok(self._gsa_policy())]
+                result = checker.check_token_minter("kube-agents-evals-3", probe_app=False, key_version="2")
+                self.assertTrue(result.passed, result.details)
+                self.assertEqual(warned, any("ENABLED versions" in w for w in result.warnings), result.warnings)
+                if warned:
+                    # The advice names the version to disable, never the kept one.
+                    self.assertTrue(any(w.endswith("so disable 3") for w in result.warnings), result.warnings)
+
+    def test_a_rows_missing_or_unusable_version_is_repaired_in_the_row_not_the_chart(self):
+        # The deploy sets the row's version over the chart's, so the chart's
+        # values file is not where an operator fixes it.
+        for versions, finding in (
+            (self._versions(ids=(1,)), "token-minter/pinned-version/missing"),
+            (json.dumps([{"name": ".../cryptoKeyVersions/1", "state": "ENABLED"},
+                         {"name": ".../cryptoKeyVersions/2", "state": "DESTROYED"}]), "token-minter/pinned-version/not-enabled"),
+        ):
+            with self.subTest(finding=finding), mock.patch.object(checker, "run_cmd") as run, \
+                 mock.patch.object(checker, "_chart_pinned_key_version", return_value=("1", "")):
+                run.side_effect = [_ok(versions), _ok(self._key()), _ok(self._key_policy()), _ok(self._gsa_policy())]
+                result = checker.check_token_minter("kube-agents-evals-3", probe_app=False, key_version="2")
+                repairs = {f.id: f.repair for f in result.findings}
+                self.assertEqual(repairs[finding], checker.REPAIR_MINTER_ROW_ROTATION)
+                self.assertNotIn("values.yaml", repairs[finding])
+
     def test_rotation_that_disables_the_pinned_version_fails(self):
         # import v2, disable v1 -- the rotation token-minter.md describes. The
         # old highest-ENABLED probe greened here while every lease deployed a
@@ -3449,6 +3492,176 @@ class TokenMinterTest(unittest.TestCase):
         self.assertIn("v1", self._run().message)
 
 
+class MinterAppsTest(unittest.TestCase):
+    """The App and key version the check probes are the ones a lease deploys:
+    the project's row of hack/eval/minter-apps.txt, by the rule
+    hack/ci-deploy.sh, hack/ci_sweep_agent_pulls.py and
+    scripts/provision_ci_pool_project.sh apply."""
+
+    APPS = (checker.MinterApp(111, 9001, "1"), checker.MinterApp(222, 9002, "2"))
+
+    def test_the_first_row_is_the_default_app(self):
+        self.assertEqual(checker.MINTER_APPS[0].app_id, checker.DEFAULT_GITHUB_APP_ID)
+
+    def test_a_project_reads_the_row_of_its_ten_and_the_first_past_the_last(self):
+        with mock.patch.object(checker, "MINTER_APPS", self.APPS):
+            for project, app in (
+                ("kube-agents-evals", 111),
+                ("kube-agents-evals-10", 111),
+                ("kube-agents-evals-11", 222),
+                ("kube-agents-evals-20", 222),
+                ("kube-agents-evals-21", 111),
+            ):
+                with self.subTest(project=project):
+                    self.assertEqual(checker.minter_app_for(project).app_id, app)
+
+    def _minter_call(self, project, **kwargs):
+        with mock.patch.object(checker, "MINTER_APPS", self.APPS), \
+             mock.patch.object(checker, "check_token_minter", return_value=checker.CheckResult("k", True)) as minter:
+            checker.run_checks(project, checks=[checker.CHECK_TOKEN_MINTER], **kwargs)
+        return minter.call_args
+
+    def test_the_check_probes_the_rows_app_with_the_rows_key_version(self):
+        call = self._minter_call("kube-agents-evals-12")
+        self.assertEqual(call.args[1], 222)
+        self.assertEqual(call.kwargs["key_version"], "2")
+
+    def test_an_app_named_by_the_caller_keeps_the_charts_pin(self):
+        call = self._minter_call("kube-agents-evals-12", app_id=333)
+        self.assertEqual(call.args[1], 333)
+        self.assertIsNone(call.kwargs["key_version"])
+
+    def test_a_malformed_or_empty_table_names_its_line(self):
+        for text, where in (("4675512 155534965\n", ":1:"), ("# only a comment\n", "names no token-minter App"), ("1 2 v1\n", ":1:")):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                table = Path(tmp) / "minter-apps.txt"
+                table.write_text(text, encoding="utf-8")
+                with self.assertRaises(ValueError) as raised:
+                    checker._parse_minter_apps(table)
+                self.assertIn(where, str(raised.exception))
+
+    def test_the_three_rules_agree_on_every_project(self):
+        """minter_app_for_project in hack/ci-deploy.sh, the one in
+        scripts/provision_ci_pool_project.sh, and minter_app_for here."""
+        function = re.compile(r"^minter_app_for_project\(\) \{.*?^\}", re.M | re.S)
+        deploy_fn = function.search((checker._ROOT / "hack" / "ci-deploy.sh").read_text(encoding="utf-8"))
+        provision_fn = function.search((checker._ROOT / "scripts" / "provision_ci_pool_project.sh").read_text(encoding="utf-8"))
+        self.assertIsNotNone(deploy_fn, "could not find minter_app_for_project in hack/ci-deploy.sh")
+        self.assertIsNotNone(provision_fn, "could not find minter_app_for_project in scripts/provision_ci_pool_project.sh")
+        size = f"MINTER_APP_SHARD_SIZE={checker.MINTER_APP_SHARD_SIZE}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            table = Path(tmp) / "eval" / "minter-apps.txt"
+            table.parent.mkdir()
+            table.write_text("# two Apps\n111 9001 1\n\n222 9002 2  # the second ten\n", encoding="utf-8")
+            for project in ("kube-agents-evals", "kube-agents-evals-0", "kube-agents-evals-2", "kube-agents-evals-10",
+                            "kube-agents-evals-11", "kube-agents-evals-20", "kube-agents-evals-21"):
+                with self.subTest(project=project):
+                    with mock.patch.object(checker, "MINTER_APPS", self.APPS):
+                        expected = checker.minter_app_for(project)
+                    past = project == "kube-agents-evals-21"
+                    deploy = subprocess.run(
+                        ["bash", "-c", "set -euo pipefail\n" + f'SCRIPT_DIR="{tmp}"\nEVAL_MINTER_APPS_FILE="eval/minter-apps.txt"\n' + size
+                         + deploy_fn.group(0) + f'\nminter_app_for_project "{project}"'],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(0, deploy.returncode, deploy.stderr)
+                    self.assertEqual(f"{expected.app_id} {expected.key_version}", deploy.stdout.strip())
+                    provision = subprocess.run(
+                        ["bash", "-c", "set -euo pipefail\n" + f'MINTER_APPS_FILE="{table}"\n' + size
+                         + provision_fn.group(0) + f'\nminter_app_for_project "{project}"\necho "${{APP_ID}}"'],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(0, provision.returncode, provision.stderr)
+                    self.assertEqual(str(expected.app_id), provision.stdout.strip())
+                    for shell in (deploy, provision):
+                        self.assertEqual(past, "is on minter App 3" in shell.stderr, shell.stderr)
+                    said = io.StringIO()
+                    with mock.patch.object(sys, "stderr", said):
+                        swept = self._sweeper().minter_app_for(project, [("111", "9001", "1"), ("222", "9002", "2")])
+                    self.assertEqual((str(expected.app_id), expected.key_version), swept)
+                    self.assertEqual(past, "is on minter App 3" in said.getvalue(), said.getvalue())
+
+    @staticmethod
+    def _sweeper():
+        spec = importlib.util.spec_from_file_location("ci_sweep_agent_pulls", checker._ROOT / "hack" / "ci_sweep_agent_pulls.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_one_row_serves_the_whole_pool_without_a_warning(self):
+        """Until a second App is registered there is nothing to append a row
+        for, so no reader warns about the projects past the first ten."""
+        function = re.compile(r"^minter_app_for_project\(\) \{.*?^\}", re.M | re.S)
+        size = f"MINTER_APP_SHARD_SIZE={checker.MINTER_APP_SHARD_SIZE}\n"
+        project = "kube-agents-evals-21"
+        said = io.StringIO()
+        with mock.patch.object(checker, "MINTER_APPS", self.APPS[:1]), mock.patch.object(sys, "stderr", said):
+            self.assertEqual(checker.minter_app_for(project), self.APPS[0])
+            self.assertEqual(self._sweeper().minter_app_for(project, [("111", "9001", "1")]), ("111", "1"))
+        self.assertEqual("", said.getvalue())
+        with tempfile.TemporaryDirectory() as tmp:
+            table = Path(tmp) / "eval" / "minter-apps.txt"
+            table.parent.mkdir()
+            table.write_text("111 9001 1\n", encoding="utf-8")
+            for path, preamble, tail in (
+                ("hack/ci-deploy.sh", f'SCRIPT_DIR="{tmp}"\nEVAL_MINTER_APPS_FILE="eval/minter-apps.txt"\n', ""),
+                ("scripts/provision_ci_pool_project.sh", f'MINTER_APPS_FILE="{table}"\n', '\necho "${APP_ID} 1"'),
+            ):
+                with self.subTest(path=path):
+                    body = function.search((checker._ROOT / path).read_text(encoding="utf-8")).group(0)
+                    ran = subprocess.run(
+                        ["bash", "-c", "set -euo pipefail\n" + preamble + size + body + f'\nminter_app_for_project "{project}"' + tail],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual((0, "111 1", ""), (ran.returncode, ran.stdout.strip(), ran.stderr))
+
+    def test_the_installation_lookups_read_every_page(self):
+        """The organisation's installation list is paged, and a minter App
+        on a later page would read as not installed."""
+        verifier = (checker._ROOT / "scripts" / "verify_ci_pool_project.py").read_text(encoding="utf-8")
+        provision = (checker._ROOT / "scripts" / "provision_ci_pool_project.sh").read_text(encoding="utf-8")
+        self.assertIn('"gh", "api", "--paginate", "/orgs/gke-agentic/installations",', verifier)
+        self.assertEqual(1, verifier.count('"/orgs/gke-agentic/installations"'))
+        self.assertIn("gh api --paginate /orgs/gke-agentic/installations ", provision)
+        self.assertNotIn("gh api /orgs/gke-agentic/installations", provision)
+
+    def test_the_check_warns_past_the_last_row_as_the_deploy_does(self):
+        said = io.StringIO()
+        with mock.patch.object(checker, "MINTER_APPS", self.APPS), mock.patch.object(sys, "stderr", said):
+            self.assertEqual(checker.minter_app_for("kube-agents-evals-21"), self.APPS[0])
+        self.assertIn("kube-agents-evals-21 is on minter App 3", said.getvalue())
+
+    def test_provisioning_names_an_app_to_the_check_only_when_the_operator_did(self):
+        """Without --app-id the check resolves the project's row itself and
+        probes the row's key version; handed --app-id it probes the chart's
+        pin, so the script must not pass the flag on its own."""
+        script = (checker._ROOT / "scripts" / "provision_ci_pool_project.sh").read_text(encoding="utf-8")
+        calls = re.findall(r'^\s*python3 "\$\{REPO_ROOT\}/scripts/verify_ci_pool_project\.py" \\\n(.*)$', script, re.M)
+        self.assertEqual(2, len(calls), calls)
+        for call in calls:
+            self.assertIn('${VERIFY_APP_ARGS[@]+"${VERIFY_APP_ARGS[@]}"}', call)
+            self.assertNotIn("--app-id", call)
+        self.assertEqual(1, script.count("--app-id=\"${APP_ID}\""))
+        self.assertRegex(script, r'VERIFY_APP_ARGS=\(\)\nif \[ -n "\$\{APP_ID_FLAG\}" \]; then\n  VERIFY_APP_ARGS=\(--app-id="\$\{APP_ID\}"\)\nelse\n  minter_app_for_project "\$\{PROJECT_ID\}"\nfi')
+
+    def test_the_shard_size_and_the_table_are_the_other_scripts(self):
+        root = checker._ROOT
+        sizes = {
+            "hack/ci-deploy.sh": r"^readonly MINTER_APP_SHARD_SIZE=(\d+)$",
+            "hack/ci_sweep_agent_pulls.py": r"^MINTER_APP_SHARD_SIZE = (\d+)$",
+            "scripts/provision_ci_pool_project.sh": r"^MINTER_APP_SHARD_SIZE=(\d+)$",
+        }
+        for path, pattern in sizes.items():
+            with self.subTest(path=path):
+                found = re.search(pattern, (root / path).read_text(encoding="utf-8"), re.M)
+                self.assertIsNotNone(found, f"could not find MINTER_APP_SHARD_SIZE in {path}")
+                self.assertEqual(int(found.group(1)), checker.MINTER_APP_SHARD_SIZE)
+        # A project's reader App and minter App have the same number.
+        self.assertEqual(checker.MINTER_APP_SHARD_SIZE, checker.LEDGER_READER_SHARD_SIZE)
+        self.assertIn('readonly EVAL_MINTER_APPS_FILE="eval/minter-apps.txt"', (root / "hack" / "ci-deploy.sh").read_text(encoding="utf-8"))
+        self.assertEqual(checker._MINTER_APPS_FILE, root / "hack" / "eval" / "minter-apps.txt")
+
+
 class ChartKeyVersionPinTest(unittest.TestCase):
     """The pin is only authoritative if it is read correctly and not overridden."""
 
@@ -3463,12 +3676,15 @@ class ChartKeyVersionPinTest(unittest.TestCase):
         self.assertEqual(detail, "")
         self.assertTrue(version and version.isdigit(), f"unreadable pin {version!r}: {detail}")
 
-    def test_ci_deploy_does_not_override_the_pin(self):
-        # The chart's value is what the pool signs with only because nothing
-        # overrides it at deploy time. An override added to GITHUB_MINTER_ARGS
-        # later would make this whole check verify the wrong version again, so
-        # it fails here rather than in a fifteen-minute helm timeout.
-        self.assertNotIn("kms.keyVersion", checker._CI_DEPLOY.read_text(encoding="utf-8"))
+    def test_ci_deploy_sets_the_version_from_the_minter_apps_row_and_nowhere_else(self):
+        # A pool project signs with the version in its row of the minter
+        # Apps' file, which the check is handed (MinterAppsTest). A second
+        # override in hack/ci-deploy.sh would make this whole check verify
+        # the wrong version again, so it fails here rather than in a
+        # fifteen-minute helm timeout.
+        deploy = checker._CI_DEPLOY.read_text(encoding="utf-8")
+        self.assertEqual(deploy.count("kms.keyVersion"), 1)
+        self.assertIn('--set-string "githubMinter.kms.keyVersion=${MINTER_KEY_VERSION}"', deploy)
 
     def test_a_pin_outside_the_githubminter_block_is_not_read(self):
         with self._values('other:\n  kms:\n    keyVersion: "9"\ngithubMinter:\n  kms:\n    keyVersion: "3"\n'):
@@ -6121,10 +6337,15 @@ class ChecksSelectionTest(unittest.TestCase):
             gemini.assert_called_once_with("kube-agents-evals-3")
             for never in (mapping, fleet, app, note, manifest, gitlab_manifest, ledger, post_merge):
                 never.assert_not_called()
-            minter.assert_called_once_with("kube-agents-evals-3", checker.DEFAULT_GITHUB_APP_ID, "us-central1", probe_app=False)
+            minter.assert_called_once_with(
+                "kube-agents-evals-3", checker.DEFAULT_GITHUB_APP_ID, "us-central1", probe_app=False, key_version=checker.MINTER_APPS[0].key_version
+            )
             everything = checker.run_checks("kube-agents-evals-3")
             self.assertEqual([r.check_id for r in everything], [c for c in checker.CHECK_IDS if c not in (checker.CHECK_TOKEN_MINTER_KMS, checker.CHECK_GITLAB_WORKLOAD_MANIFEST, checker.CHECK_POST_MERGE_SYNC)])
-            self.assertEqual(minter.call_args_list[-1], mock.call("kube-agents-evals-3", checker.DEFAULT_GITHUB_APP_ID, "us-central1"))
+            self.assertEqual(
+                minter.call_args_list[-1],
+                mock.call("kube-agents-evals-3", checker.DEFAULT_GITHUB_APP_ID, "us-central1", key_version=checker.MINTER_APPS[0].key_version),
+            )
             # iam alone still needs the project number, and reports only iam.
             alone = checker.run_checks("kube-agents-evals-3", checks=[checker.CHECK_IAM])
             self.assertEqual([r.check_id for r in alone], [checker.CHECK_IAM])
