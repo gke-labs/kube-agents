@@ -248,8 +248,10 @@ type TriggerRun struct {
 	// Trigger is the trigger the grant was minted with, which a pending
 	// run's publish writes into authority.trigger rather than rebuilding it
 	// from the retry: a retry may name another script, and the verifier
-	// refuses an authority that doesn't equal its grant. Nil on runs
-	// recorded before the field existed, which publish from the retry.
+	// refuses an authority that doesn't equal its grant. Nil on a user
+	// schedule's run, which binds no trigger, and on runs recorded before
+	// the field existed, which have no Request either and are not
+	// published again.
 	Trigger *capability.Trigger `json:"trigger,omitempty"`
 	// Request is what the first submission asked for, and the route its
 	// grant was minted for, pinned like Trigger: a pending run is published

@@ -560,7 +560,8 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	taskID := run.Task
 	trigger := run.Trigger
 	// A user schedule's run (run.Creator) binds no trigger. A built-in run
-	// recorded before Trigger was kept rebuilds it from the retry.
+	// recorded before Trigger was kept has no Request either and is
+	// refused before here; the rebuild from the submission is a fallback.
 	if trigger == nil && run.Creator == nil {
 		trigger = &capability.Trigger{Name: s.Trigger.Name, Origin: s.Trigger.Origin, Stream: s.Trigger.Stream, Script: s.Trigger.Script}
 	}
