@@ -145,6 +145,12 @@ The operator decides what each listed name renders, and reports it in the `Tiers
 
 After a rollback to a release before the field, that release's operator doesn't render it onto the card, so the gateway refuses the profile's delegations, which fails safe. The field stays on the profile unless the older CRD is applied too, so it takes effect again on the next upgrade.
 
+`repositoryReads` lets this profile's tasks at the built-in `read` tier that name no cluster read the install's managed repositories. The dispatcher mints such a task a repository-read credential: no cluster, never a write permit. The credential broker admits it to the version-control read verbs alone: identity, clone, issue and pull request list and view, and branch view. Every other route refuses it. A task that names a cluster, carries a trigger, or runs at another tier or in unattended mode gets the credential it would without the field. A scheduled run of the profile at the `read` tier gets it too, without its scheduled-run claim.
+
+A person's own turn of the profile carries its requester on this credential but not the interactive claim, so a step that needs an interactive turn treats it as not one. Leave it unset unless the profile's persona reads repositories without a cluster, as a project planner does.
+
+After a rollback to a release before the field, that release's dispatcher mints no such credential, so the profile's no-cluster tasks reach no version-control verb again, which fails safe.
+
 Before `yieldToPinned`, every profile that takes a target handed off to a pinned profile: a generic profile you created yourself, not the chart's, needs `yieldToPinned: true` for its pinned profiles to keep receiving its tasks. The chart refuses to render its `cluster` profile against an AgentProfile CRD that predates the field, since the API server would drop it silently; apply `charts/kube-agents/crds/` first, as `upgrade.sh` does.
 
 `parameters` lists the task parameters the profile's persona declares, at most 16, each a lower-case identifier the worker exports as `PROFILE_TASK_<NAME>`. The gateway and the dispatcher read it here because neither can read the persona image: the gateway sends cluster work to a profile that declares `project`, `location` and `cluster`, and the dispatcher refuses a submission missing a `required` one. The list must match the persona's, and a worker refuses to run a task when they differ.
