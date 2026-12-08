@@ -908,3 +908,26 @@ func TestAPinBelowARunningServerIsRefusedThoughAboveTheRecord(t *testing.T) {
 		t.Fatalf("guard = %+v, record %s; want the 2.12.16 pin refused and the record at 2.14.10", g, rig.record())
 	}
 }
+
+// The mixed-servers hold is decided from one read of each server, not two
+// that a pod restarting between them could split (#8568 review).
+func TestTheMixedHoldReadsEachServerOnce(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
+	rig.version["test-agent-a2a-nats-2"] = "2.12.15"
+	r := rig.poller.r
+	inner := r.busVarz
+	reads := map[string]int{}
+	r.busVarz = func(ctx context.Context, a *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error) {
+		reads[pod.Name]++
+		return inner(ctx, a, pod)
+	}
+	g := rig.reconcile()
+	if g.image != "" || rig.record() != "2.12.15" {
+		t.Fatalf("guard = %+v, record %s; want the mixed hold", g, rig.record())
+	}
+	for pod, n := range reads {
+		if n != 1 {
+			t.Errorf("%s read %d times, want once", pod, n)
+		}
+	}
+}

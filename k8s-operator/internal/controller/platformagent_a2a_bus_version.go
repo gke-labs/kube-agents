@@ -337,7 +337,7 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 		// record, so a pin below it is refused rather than rendered over it.
 		var raised *a2aBusVersionRecord
 		if rec != nil {
-			if newest, known := r.a2aBusNewestServer(ctx, agent, stsRead); known && rec.Version.Less(newest) {
+			if newest, _, known := r.a2aBusNewestServer(ctx, agent, stsRead); known && rec.Version.Less(newest) {
 				raised = &a2aBusVersionRecord{Version: newest}
 				rec = raised
 			}
@@ -369,7 +369,7 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			// has, the walk goes on from the record and renders that version's
 			// image in place of it. A
 			// server that can't be read may have, so the bus is held.
-			newest, known := r.a2aBusNewestServer(ctx, agent, stsRead)
+			newest, _, known := r.a2aBusNewestServer(ctx, agent, stsRead)
 			switch {
 			case !known:
 				serversUnread = true
@@ -393,9 +393,11 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			// restarting in a roll mustn't hold the walk, and a hold reads
 			// the servers again before it advises anything.
 			start = &rec.Version
-			if newest, known := r.a2aBusNewestServer(ctx, agent, stsRead); known && rec.Version.Less(newest) {
+			// One read decides both, so a pod restarting between two reads
+			// can't split the answer.
+			if newest, all, known := r.a2aBusNewestServer(ctx, agent, stsRead); known && rec.Version.Less(newest) {
 				seeded = &a2aBusVersionRecord{Version: newest}
-				if r.a2aBusAllServersRun(ctx, agent, stsRead, newest) {
+				if all {
 					start = &newest
 				} else {
 					mixedAboveRecord = true
@@ -608,23 +610,30 @@ func a2aBusImageIsOwn(image string, v a2aBusServerVersion, want string) bool {
 }
 
 // a2aBusNewestServer is the newest version any bus server reports from its
-// /varz. known is false when a server can't be read or isn't running, since it
-// may have run something newer.
-func (r *PlatformAgentReconciler) a2aBusNewestServer(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet) (newest a2aBusServerVersion, known bool) {
+// /varz, and all is whether every server reports it, both from one read of
+// each server so the two answers can't disagree. known is false when a server
+// can't be read or isn't running, since it may have run something newer.
+func (r *PlatformAgentReconciler) a2aBusNewestServer(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet) (newest a2aBusServerVersion, all, known bool) {
 	if sts == nil {
-		return newest, false
+		return newest, false, false
 	}
 	versions, err := r.readA2ABusRunningVersions(ctx, agent, sts)
 	if err != nil || len(versions) == 0 {
-		return newest, false
+		return newest, false, false
 	}
 	for _, rv := range versions {
 		if rv.Err != nil || rv.Down {
-			return newest, false
+			return newest, false, false
 		}
 		if newest.Less(rv.Version) {
 			newest = rv.Version
 		}
 	}
-	return newest, true
+	all = true
+	for _, rv := range versions {
+		if rv.Version != newest {
+			all = false
+		}
+	}
+	return newest, all, true
 }

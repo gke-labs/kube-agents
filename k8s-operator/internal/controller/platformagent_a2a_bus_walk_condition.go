@@ -164,7 +164,8 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 	progress := r.busWalkProgressOf(agent, hop)
 	now := a2aBusWalkNow()
 	if keep == "" {
-		if live != "" && !r.a2aBusAllServersRun(ctx, agent, sts, hop) {
+		newest, all, known := r.a2aBusNewestServer(ctx, agent, sts)
+		if live != "" && !(known && all && newest == hop) {
 			// The record names a version nothing renders, over a bus running
 			// an image that isn't it (another version, or one whose tag says
 			// none): stepping from the record could start a server lines
@@ -174,7 +175,7 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 			// image at the record) is never below a server that runs. If a
 			// server can't be read now, the newest isn't known, and the bus
 			// is held without advice until every server answers.
-			if _, known := r.a2aBusNewestServer(ctx, agent, sts); !known {
+			if !known {
 				return a2aBusWalkStep{decision: a2aBusImageDecision{Refused: a2aBusServersUnread, Live: live, Record: seeded}}
 			}
 			return a2aBusWalkStep{decision: a2aBusImageDecision{Refused: a2aBusRecordAhead, Live: live, Record: seeded}}
@@ -367,21 +368,3 @@ func (r *PlatformAgentReconciler) noteBusMigrationWaitsForWalk(agent *agentv1alp
 // reasonA2ABusMigrationWaitsForWalk is the Event a busReplicas change gets
 // while the version walk is under way.
 const reasonA2ABusMigrationWaitsForWalk = "A2ABusMigrationWaitsForVersionWalk"
-
-// a2aBusAllServersRun reports whether every bus server is running and reports
-// v from its /varz.
-func (r *PlatformAgentReconciler) a2aBusAllServersRun(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, v a2aBusServerVersion) bool {
-	if sts == nil {
-		return false
-	}
-	versions, err := r.readA2ABusRunningVersions(ctx, agent, sts)
-	if err != nil || len(versions) == 0 {
-		return false
-	}
-	for _, rv := range versions {
-		if rv.Err != nil || rv.Down || rv.Version != v {
-			return false
-		}
-	}
-	return true
-}
