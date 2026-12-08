@@ -508,7 +508,7 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(status(found, answer)[0], "behind")
 
     def test_a_lower_bound_reads_floor_and_asks_no_registry(self):
-        def no_fetch(url):
+        def no_fetch(url, headers):
             raise AssertionError(f"a lower bound asked {url}")
 
         for ecosystem in ("pip", "npm"):
