@@ -13,36 +13,147 @@ image installed it from is gone.
 from __future__ import annotations
 
 import re
+import shlex
 import unittest
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-# Any @anthropic-ai package, Claude Code's install script, or a copied or
-# downloaded `claude` binary.
+# Any @anthropic-ai package.
 _SDK_PACKAGE = re.compile(r"@anthropic-ai/")
-_CLAUDE_INSTALL = re.compile(
-    r"claude\.ai/install|/bin/claude\b|\bnpm\b[^\n]*\bclaude\b"
-    r"|claude[-_]agent[-_]sdk|claude[-_]code\b"
-    # A release asset: a claude- name with a platform in it (claude-linux-x64,
-    # claude-${VER}-linux-x64.tar.gz), or a claude archive.
-    r"|\bclaude[-_][\w.${}-]*(linux|darwin|macos|windows|win32|win64)|\bclaude\.(tar\.gz|tgz|tar\.xz|zip)\b"
-    # A URL, plain or templated, whose path ends in the bare binary: quoted or
-    # not, with or without a query.
-    r"|(https?://|\$\{?\w+\}?)[^\s\"']*/claude(?=[\s\"'?#]|$)"
-    # ADD with any flags naming claude; COPY or install of a file named claude.
-    r"|^\s*ADD\b[^\n]*\bclaude\b|^\s*COPY\b[^\n]*/claude(?=[\s\"']|$)|\binstall\b[^\n]*\s\S*/claude(?=[\s\"']|$)",
-    re.IGNORECASE | re.MULTILINE,
+# In a RUN: Claude Code's install script or its SDK or CLI package by name.
+_CLAUDE_PACKAGE = re.compile(r"claude\.ai/install|claude[-_]agent[-_]sdk|claude[-_]code\b", re.IGNORECASE)
+# An npm package argument that is Claude Code: claude itself, with or without
+# a version.
+_NPM_CLAUDE = re.compile(r"claude(@[\w.^~<>=-]+)?", re.IGNORECASE)
+# A file name that is the claude binary or a release asset of it: claude
+# itself, or claude- / claude. with a platform, an architecture or an archive
+# in the name (claude-linux-x64, claude-${VER}-x64.tar.gz, claude.exe).
+_CLAUDE_FILE = re.compile(
+    r"claude(?:[-_.](?:[\w${}]+[-_.])*?"
+    r"(?:linux|darwin|macos|windows|win32|win64|x64|x86_64|amd64|arm64|aarch64|exe|tar\.gz|tgz|tar\.xz|zip)"
+    r"(?:[-_.][\w.${}-]*)?)?",
+    re.IGNORECASE,
 )
+_URL = re.compile(r"(https?://|\$\{?\w)", re.IGNORECASE)
+# install(1)'s options that take the next word as their value.
+_INSTALL_VALUE_FLAGS = {"-m", "-o", "-g", "-t", "-S", "--mode", "--owner", "--group", "--target-directory", "--suffix"}
+# Words before a command that run it: sudo, env and its NAME=value words.
+_COMMAND_PREFIXES = {"sudo", "env", "exec", "command"}
+_SHELL_OPERATORS = {";", "&&", "||", "|", "&", "(", ")"}
 # The Claude Code home the worker image used to ship.
 _CLAUDE_HOME = re.compile(r"\.claude\b|CLAUDE_CONFIG_DIR")
 _REMOVED_DIR = _REPO_ROOT / "a2a" / "worker-harness"
 
 
-def _instructions(text: str) -> str:
-    """The Dockerfile's instructions: comments dropped, since they may name the
-    removed harness, and each continued line joined into one instruction."""
-    kept = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
-    return re.sub(r"\\\n", " ", kept)
+def _instructions(text: str) -> list[str]:
+    """The Dockerfile's instructions, one per entry: comments dropped, since they
+    may name the removed harness, each continued line joined into one, and a
+    heredoc's body (RUN <<EOF ... EOF) folded into its instruction as commands."""
+    kept = [l for l in text.splitlines() if not l.lstrip().startswith("#")]
+    lines = re.sub(r"\\\n", " ", "\n".join(kept)).splitlines()
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
+        if not line:
+            continue
+        heredoc = re.search(r"<<-?\s*[\"']?(\w+)[\"']?", line)
+        if heredoc:
+            body = []
+            while i < len(lines) and lines[i].strip() != heredoc.group(1):
+                body.append(lines[i].strip())
+                i += 1
+            i += 1
+            line = line[: heredoc.start()] + " ; " + " ; ".join(body)
+        out.append(line)
+    return out
+
+
+def _words(rest: str) -> list[str]:
+    """An instruction's arguments: the JSON-array form's strings, or the shell
+    form's words with quotes removed and shell operators as words of their own."""
+    if rest.lstrip().startswith("["):
+        return re.findall(r'"((?:[^"\\]|\\.)*)"', rest)
+    lex = shlex.shlex(rest, posix=True, punctuation_chars=";&|()")
+    lex.whitespace_split = True
+    try:
+        return list(lex)
+    except ValueError:
+        return [w.strip("\"'") for w in rest.split()]
+
+
+def _is_claude_file(word: str) -> bool:
+    """Whether a path or URL names the claude binary or a release asset of it.
+    A path ending in / is a directory, not the file."""
+    path = re.split(r"[?#]", word, maxsplit=1)[0]
+    return not path.endswith("/") and _CLAUDE_FILE.fullmatch(path.rsplit("/", 1)[-1]) is not None
+
+
+def _commands(words: list[str]) -> list[list[str]]:
+    """A shell command line's simple commands, each with any sudo or env prefix
+    and its NAME=value words dropped and the command named by its base name."""
+    commands: list[list[str]] = [[]]
+    for w in words:
+        if w in _SHELL_OPERATORS:
+            commands.append([])
+        else:
+            commands[-1].append(w)
+    out = []
+    for cmd in commands:
+        while cmd and (cmd[0] in _COMMAND_PREFIXES or re.fullmatch(r"\w+=\S*", cmd[0])):
+            cmd = cmd[1:]
+        if cmd:
+            out.append([cmd[0].rsplit("/", 1)[-1]] + cmd[1:])
+    return out
+
+
+def _install_sources(args: list[str]) -> list[str]:
+    """install(1)'s source operands: the words that aren't options or their
+    values, less the destination (the last word, unless -t names it)."""
+    operands, target_dir, skip = [], False, False
+    for w in args:
+        if skip:
+            skip = False
+            continue
+        if w in _INSTALL_VALUE_FLAGS:
+            skip, target_dir = True, target_dir or w in ("-t", "--target-directory")
+        elif w.startswith("--target-directory="):
+            target_dir = True
+        elif not w.startswith("-"):
+            operands.append(w)
+    return operands if target_dir else operands[:-1]
+
+
+def _installs_claude(text: str) -> bool:
+    """Whether any instruction installs the claude binary: a COPY or ADD whose
+    source is it, a curl or wget of a URL (plain or templated) that names it, an
+    install(1) of it, or a RUN that installs Claude Code's npm package or runs
+    its install script. A path that is only a destination, a directory or a
+    value (COPY conf /etc/claude, install -d /var/lib/claude, curl -o
+    /usr/local/bin/claude) is not an install."""
+    for instruction in _instructions(text):
+        verb, _, rest = instruction.partition(" ")
+        verb = verb.upper()
+        if verb in ("COPY", "ADD"):
+            sources = [w for w in _words(rest) if not w.startswith("--")][:-1]
+            if any(_is_claude_file(w) for w in sources):
+                return True
+        elif verb == "RUN":
+            if _CLAUDE_PACKAGE.search(rest):
+                return True
+            for cmd in _commands(_words(rest)):
+                name, args = cmd[0], cmd[1:]
+                if name in ("curl", "wget") and any(_URL.match(w) and _is_claude_file(w) for w in args):
+                    return True
+                if name == "install" and not any(w == "-d" or w.startswith("--directory") for w in args):
+                    if any(_is_claude_file(w) for w in _install_sources(args)):
+                        return True
+                if name == "npm" and args and args[0] in ("i", "install", "add"):
+                    packages = [w for i, w in enumerate(args[1:], 1) if not w.startswith("-") and args[i - 1] != "--prefix"]
+                    if any(_NPM_CLAUDE.fullmatch(w) for w in packages):
+                        return True
+    return False
 
 
 def _dockerfiles() -> list[Path]:
@@ -62,7 +173,7 @@ class NoImageCarriesTheSdkHarness(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             with self.subTest(dockerfile=str(path.relative_to(_REPO_ROOT))):
                 self.assertIsNone(_SDK_PACKAGE.search(text), "installs an @anthropic-ai package")
-                self.assertIsNone(_CLAUDE_INSTALL.search(_instructions(text)), "installs or copies a claude binary")
+                self.assertFalse(_installs_claude(text), "installs or copies a claude binary")
                 self.assertNotIn("worker-harness", text, "copies the removed harness package tree")
 
     def test_the_worker_image_ships_no_claude_code_home(self) -> None:
@@ -77,7 +188,7 @@ class NoImageCarriesTheSdkHarness(unittest.TestCase):
         self.assertFalse(_REMOVED_DIR.exists(), f"{_REMOVED_DIR.relative_to(_REPO_ROOT)} is back")
 
 
-class TheInstallPatternReadsTheFormsAnImageWouldUse(unittest.TestCase):
+class TheInstallCheckReadsTheFormsAnImageWouldUse(unittest.TestCase):
     _CAUGHT = (
         'RUN curl -fsSL -o cc "https://x/claude"',
         "RUN curl -fsSL -o cc 'https://x/claude' && chmod +x cc",
@@ -95,6 +206,18 @@ class TheInstallPatternReadsTheFormsAnImageWouldUse(unittest.TestCase):
         'COPY ["/out/claude", "/usr/local/bin/cc"]',
         'COPY --from=dl "/out/claude" /usr/local/bin/cc',
         'RUN install -m755 "/tmp/claude" /usr/local/bin/cc',
+        "COPY claude /usr/local/bin/",
+        "RUN curl https://x/claude; chmod +x cc",
+        "RUN curl -fsSL https://x/claude-x64 -o cc",
+        "RUN curl -fsSL https://x/claude.exe -o cc",
+        'RUN curl -fsSL "${BASE}/claude" -o cc',
+        "RUN <<EOF\nset -e\ncurl -fsSL https://x/claude -o /usr/local/bin/cc\nEOF",
+        "RUN install -t /usr/local/bin /tmp/claude",
+        "RUN install --target-directory=/usr/local/bin /tmp/claude",
+        "RUN sudo curl -fsSL https://x/claude -o cc",
+        "RUN env X=1 /usr/bin/curl -fsSL https://x/claude -o cc",
+        "RUN curl -fsSL -o cc HTTPS://x/claude",
+        "RUN npm i -g claude@1.0.0",
     )
     _PASSED = (
         "RUN curl -fsSL https://x/core-agent-harness -o /usr/local/bin/core-agent-harness",
@@ -106,17 +229,32 @@ class TheInstallPatternReadsTheFormsAnImageWouldUse(unittest.TestCase):
         "RUN curl -fsSL https://x/kubectl -o k \\\n    && mkdir -p /etc/claude-proxy",
         "RUN curl -fsSL https://x/models/claude-opus-5.json -o m.json",
         "ENV MODEL=claude.windows-default",
+        # A claude path that is a destination, a directory or a value.
+        "RUN mkdir -p $HOME/claude",
+        "WORKDIR ${HOME}/claude",
+        "ENV DOCS_URL=https://github.com/example/claude",
+        "RUN install -d /var/lib/claude",
+        "COPY conf /etc/claude",
+        'RUN curl -o "/usr/local/bin/claude" https://x/core-agent',
+        "RUN install -m 755 /tmp/core /usr/local/bin/claude",
+        "RUN install -o claude -g claude /tmp/x /opt/x",
+        "RUN install -t /usr/local/bin /tmp/core",
+        "RUN ln -s /opt/x /usr/local/bin/claude",
+        "COPY claude/ /opt/x/",
+        "RUN curl -fsSL https://x/claude/ -o v",
+        "RUN npm install --prefix /opt/claude express",
+        "RUN npm install -g claude-cli-docs",
     )
 
     def test_each_install_form_is_caught(self) -> None:
         for text in self._CAUGHT:
             with self.subTest(text=text):
-                self.assertIsNotNone(_CLAUDE_INSTALL.search(_instructions(text)))
+                self.assertTrue(_installs_claude(text))
 
     def test_lines_that_only_look_alike_pass(self) -> None:
         for text in self._PASSED:
             with self.subTest(text=text):
-                self.assertIsNone(_CLAUDE_INSTALL.search(_instructions(text)))
+                self.assertFalse(_installs_claude(text))
 
 
 if __name__ == "__main__":
