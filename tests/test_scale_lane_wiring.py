@@ -161,8 +161,12 @@ _EXIT_STOP_CEILING_SECONDS = 10
 _CELL_STOP_CEILING_SECONDS = 60
 #: The longest one `curl` may take: each is one request to a loopback port.
 _CURL_CEILING_SECONDS = 10
-_CURL_CALL = re.compile(r"^.*\bcurl -.*$", re.MULTILINE)
-_CURL_BOUND = re.compile(r'--max-time "\$(?P<constant>[A-Z_]+)"')
+# Every place the script runs curl, however the call is written, and the one
+# line that only names it as a tool the script needs.
+_CURL_USE = re.compile(r"(?<![\w-])curl(?=\s)")
+_CURL_NEEDED = re.compile(r"^need .*$", re.MULTILINE)
+# The one form of call this file can read: the flags first, the bound among them.
+_CURL_BOUND = re.compile(r'(?<![\w-])curl -\w+ --max-time "\$(?P<constant>[A-Z_]+)"')
 #: A CLI call through the proxy, and the `timeout` every one of them runs
 #: under, on its line or the line before. Every `timeout` in the script is
 #: read: the constant SIGKILL follows after, and how long the command may run.
@@ -701,16 +705,24 @@ class SaturationWiringTest(unittest.TestCase):
         for call in timeouts:
             with self.subTest(timeout=call.group(0)):
                 self.assertIn(call.group("duration"), _TIMEOUT_DURATIONS)
-                self.assertLessEqual(int(self.script[call.group("kill_after")]), _KILL_AFTER_CEILING_SECONDS)
+                kill_after = int(self.script[call.group("kill_after")])
+                self.assertGreater(kill_after, 0)
+                self.assertLessEqual(kill_after, _KILL_AFTER_CEILING_SECONDS)
         bounded = [call for call in timeouts if call.group("command").lstrip("\\\n ") == _PROXY_CLI_CALL]
         self.assertEqual(len(bounded), text.count(_PROXY_CLI_CALL))
-        curls = _CURL_CALL.findall(text)
-        self.assertGreater(len(curls), 0)
-        for line in curls:
-            with self.subTest(line=line.strip()):
-                bound = _CURL_BOUND.search(line)
-                self.assertIsNotNone(bound, "a curl without --max-time from a constant")
-                self.assertLessEqual(int(self.script[bound.group("constant")]), _CURL_CEILING_SECONDS)
+        bounds = list(_CURL_BOUND.finditer(text))
+        self.assertGreater(len(bounds), 0)
+        self.assertEqual(
+            len(bounds),
+            len(_CURL_USE.findall(_CURL_NEEDED.sub("", text))),
+            "a curl this file cannot read, or one without --max-time from a constant straight after its flags",
+        )
+        for bound in bounds:
+            with self.subTest(curl=bound.group(0)):
+                seconds = int(self.script[bound.group("constant")])
+                # curl reads --max-time 0 as no limit.
+                self.assertGreater(seconds, 0)
+                self.assertLessEqual(seconds, _CURL_CEILING_SECONDS)
 
     def test_readme_gives_the_readiness_wait_as_the_script_makes_it(self):
         """A wiring pin: the README's count of health probes and their length are the script's constants."""
