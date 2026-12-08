@@ -29,7 +29,7 @@ _NPM_CLAUDE = re.compile(r"claude(@[\w.^~<>=-]+)?", re.IGNORECASE)
 # itself, or claude- / claude. with a platform, an architecture or an archive
 # in the name (claude-linux-x64, claude-${VER}-x64.tar.gz, claude.exe).
 _CLAUDE_FILE = re.compile(
-    r"claude(?:[-_.](?:[\w${}]+[-_.])*?"
+    r"claude(?:[-_.](?:[A-Za-z0-9${}]+[-_.])*?"
     r"(?:linux|darwin|macos|windows|win32|win64|x64|x86_64|amd64|arm64|aarch64|exe|tar\.gz|tgz|tar\.xz|zip)"
     r"(?:[-_.][\w.${}-]*)?)?",
     re.IGNORECASE,
