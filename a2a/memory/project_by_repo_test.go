@@ -309,3 +309,49 @@ func TestAnInvalidProjectRecordStillDeletesItsSharedCopy(t *testing.T) {
 		t.Errorf("deleted %v, want the stale shared copy %s", del, staleDoc)
 	}
 }
+
+// Only an invalid project record with a well-formed record id is passed on to
+// delete a shared copy: a malformed id never names a document to delete.
+func TestAnInvalidProjectRecordWithAMalformedIDDeletesNothing(t *testing.T) {
+	const repo = "acme/gitops"
+	var deleted []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/documents"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []HindsightDocument{
+				{ID: "okf:other/repo:ADR-0001", Tags: []string{SharedTag}, DocumentMetadata: map[string]string{"status": "proposed"}},
+			}})
+		case r.Method == http.MethodDelete:
+			deleted = append(deleted, r.URL.Path)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	repoDir := t.TempDir()
+	proj := projectRecord("ADR-0001")
+	proj.Meta.Repo = "other/repo"
+	text, err := RenderRecord(proj.Meta, proj.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// SaveRecord refuses the id, so the file is written as a person would.
+	if err := os.MkdirAll(filepath.Join(repoDir, "knowledge", "lessons"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "knowledge", "lessons", "ADR-0001-x.md"), []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if recs, _ := LoadRecords(repoDir); len(recs) != 1 || recs[0].Meta.ID != "ADR-0001" || !recs[0].IsProject() {
+		t.Fatalf("fixture: loaded %+v, want the malformed-id project record", recs)
+	}
+	if _, _, err := SyncRecordsToHindsight(context.Background(), NewHindsightClient(srv.URL, DefaultBankID), repo, repoDir); err != nil {
+		t.Fatal(err)
+	}
+	if len(deleted) != 0 {
+		t.Errorf("deleted %v, want nothing", deleted)
+	}
+}

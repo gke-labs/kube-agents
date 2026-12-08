@@ -2134,10 +2134,13 @@ def cmd_index(a) -> Dict[str, Any]:
                 r_meta["status"] = "proposed"
             records.append(Record(path=r.path, meta=r_meta, body=r.body))
     else:
-        # An invalid project record with an id is kept, never retained: its id
-        # is what deletes an earlier shared copy (as SyncRecordsToHindsight).
+        # An invalid project record with a well-formed record id is kept, never
+        # retained: its id is what deletes an earlier shared copy (as
+        # SyncRecordsToHindsight). Only a well-formed id, so an invalid file
+        # can't name an arbitrary document.
         records = [r for r in load_records(repo)
-                   if not validate_record(r) or (r.role == ROLE_PROJECT and r.id)]
+                   if not validate_record(r)
+                   or (r.role == ROLE_PROJECT and re.fullmatch(r"(DEC|LES)-\d{4}-\d{3,}", r.id))]
     records.extend(load_external_doc_records(repo, extra_repos))
     if explicit_role == ROLE_CONTEXT:
         for rec in records:

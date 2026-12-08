@@ -4555,9 +4555,10 @@ func SyncRecordsToHindsight(ctx context.Context, hs *HindsightClient, repoID, re
 	var combined []Record
 	var secondary []Record
 	for _, r := range records {
-		// An invalid project record with an id is passed on, never retained:
-		// its id is what deletes an earlier shared copy.
-		if len(ValidateRecord(r)) != 0 && !(r.IsProject() && strings.TrimSpace(r.Meta.ID) != "") {
+		// An invalid project record with a well-formed record id is passed on,
+		// never retained: its id is what deletes an earlier shared copy. Only a
+		// well-formed id, so an invalid file can't name an arbitrary document.
+		if len(ValidateRecord(r)) != 0 && !(r.IsProject() && reRecordID.MatchString(r.Meta.ID)) {
 			continue
 		}
 		recRepo := strings.TrimSpace(r.Meta.Repo)

@@ -471,6 +471,35 @@ class RecordSourceTests(unittest.TestCase):
         self.assertEqual(deleted, [stale["id"]])
         self.assertFalse([r for r in retained if "LES-2026-020" in r], retained)
 
+    def test_an_invalid_project_record_with_a_malformed_id_deletes_nothing(self):
+        self.r.write("knowledge/lessons/ADR-0001-checkout.md",
+                     PROJECT_LESSON.format(sources="").replace("id: LES-2026-020", "id: ADR-0001"))
+        repo_id = "acme/gitops"
+        stale = {"id": f"okf:{repo_id}:ADR-0001", "tags": ["scope:shared"], "document_metadata": {"status": "proposed"}}
+        deleted = []
+
+        class FakeHS:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def ensure_bank(self):
+                pass
+
+            def documents(self):
+                return [stale]
+
+            def delete_document(self, doc_id):
+                deleted.append(doc_id)
+
+            def retain(self, *_a, **_k):
+                return {}
+
+        self.assertTrue([r for r in dm.load_records(self.r.path) if r.id == "ADR-0001"], "fixture: the record should load")
+        with mock.patch.object(dm, "Hindsight", FakeHS):
+            rc, out = self.r.run("--hindsight-url", "http://127.0.0.1:9", "--repo-id", repo_id, "index")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(deleted, [])
+
     def test_a_role_padded_with_python_whitespace_is_project(self):
         # Go's IsProject trims as str.strip() does (pyStrip); both read this
         # role as project (TestARoleTrimmedAsPythonTrimsItIsProject).
