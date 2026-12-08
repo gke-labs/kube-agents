@@ -559,6 +559,8 @@ class WrappedTokenTest(unittest.TestCase):
             (f"v: {WRAPPED_HEAD}\nMID-\nnext line of the log\n", f"v: {cs.REDACTED}\nnext line of the log\n"),
             (f"v: {WRAPPED_HEAD}\nMID-\n{WRAPPED_REST}\"\n", f"v: {cs.REDACTED}\n{WRAPPED_REST}\"\n"),
             (f"v: ({WRAPPED_HEAD}\nMID-)\nNEXT0\n", f"v: ({cs.REDACTED})\nNEXT0\n"),
+            (f"v: {WRAPPED_HEAD}\nMID-\nRUN) = other\n", f"v: {cs.REDACTED}\nRUN) = other\n"),
+            (f"v: {WRAPPED_HEAD}\nMID-\nRUN]: other\n", f"v: {cs.REDACTED}\nRUN]: other\n"),
             (f"v: {WRAPPED_HEAD}\nMID0\nNEXT0\n", f"v: {cs.REDACTED}\nNEXT0\n"),
         ):
             with self.subTest(text=text):
@@ -602,6 +604,15 @@ class WrappedTokenTest(unittest.TestCase):
                 out, _ = credential_proxy.redact_tool_output(text[:cut], cut_at=cut)
                 self.assertNotIn("SYNTHETIC", out)
                 self.assertNotIn(text[start:cut], out.replace(cs.REDACTED, ""))
+
+    def test_a_cut_anywhere_in_a_token_wrapped_across_three_lines_leaves_no_fragment(self) -> None:
+        import credential_proxy
+
+        text = f"v: {WRAPPED_HEAD}\nMID-\n{WRAPPED_REST}"
+        for cut in range(text.index("\n"), len(text) + 1):
+            with self.subTest(cut=cut):
+                out, _ = credential_proxy.redact_tool_output(text[:cut] + "\n[cut]", cut_at=cut)
+                self.assertEqual("v: ", out.replace(cs.REDACTED, "").replace("[cut]", "").replace("\n", ""))
 
     def test_a_cut_inside_a_short_heads_rest_leaves_no_fragment(self) -> None:
         # Each head is short of its shape's minimum on its own line, so only

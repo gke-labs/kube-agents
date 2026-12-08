@@ -747,6 +747,7 @@ class TestWrappedToken(unittest.TestCase):
             (f"v {self.HEAD}\nA-\nB_\nC.\nD-\nEND0\nnext\n", f"v {self.MARK}\nnext\n"),
             (f"v {self.HEAD}\r\n  MID-  \r\n    {self.REST}\r\n", f"v {self.MARK}\r\n"),
             (f"v {self.HEAD}\nMID-\n{self.REST})\n", f"v {self.MARK})\n"),
+            (f"v {self.HEAD}\nMID-\n{self.REST}", f"v {self.MARK}"),
         ):
             with self.subTest(text=text):
                 self.assertEqual(expected, AuditRedactor.redact_text(text))
@@ -756,6 +757,9 @@ class TestWrappedToken(unittest.TestCase):
             (f"v {self.HEAD}\nMID-\nnext line of the log\n", f"v {self.MARK}\nnext line of the log\n"),
             (f"v {self.HEAD}\nMID-\n{self.REST}`\n", f"v {self.MARK}\n{self.REST}`\n"),
             (f"v ({self.HEAD}\nMID-)\nNEXT0\n", f"v ({self.MARK})\nNEXT0\n"),
+            # The key keeps its own line, and its own rule masks its value.
+            (f"v {self.HEAD}\nMID-\nclient_secret = other\n", f"v {self.MARK}\nclient_secret = {self.MARK}\n"),
+            (f"v {self.HEAD}\nMID-\nRUN) = other\n", f"v {self.MARK}\nRUN) = other\n"),
             (f"v {self.HEAD}\nMID0\nNEXT0\n", f"v {self.MARK}\nNEXT0\n"),
         ):
             with self.subTest(text=text):

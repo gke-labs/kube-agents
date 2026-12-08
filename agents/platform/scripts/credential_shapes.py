@@ -493,6 +493,9 @@ def _wrapped_chain_end(text: str, end: int) -> int:
     part. A false positive redacts text rather than leaking a credential.
     A value folded at a fixed width (base64 at 64 or 76 characters) breaks
     wherever the width falls, usually not after a joiner, so it isn't joined.
+    Whether it is a token is decided by the head and its first rest alone
+    (`_wrapped_token_span`), so a token wrapped so narrowly that those two
+    fall short of its shape isn't taken.
     """
     while text[end - 1] in WRAPPED_TOKEN_JOINERS:
         at = end

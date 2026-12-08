@@ -1048,7 +1048,10 @@ Consequences:
   token starts (a prefix glued to it by a joiner stays). A token wrapped
   across more lines goes on while each line ends in a joiner and the next
   holds only one run by the same rule, with no cap on the lines; a lone word
-  ending in a joiner after a wrapped token goes with it, failing closed. The output cap is applied while the command runs,
+  ending in a joiner after a wrapped token goes with it, and so does the lone
+  run on the line after that, failing closed. Whether it is a token is read
+  from its first two lines, so one wrapped so narrowly that they fall short
+  of its shape isn't taken. The output cap is applied while the command runs,
   so the bytes past a cut are never held; the redaction is carried across the
   cut instead: the characters just before it also get the shapes' leading
   literals matched, with their leading boundary and at least four characters
