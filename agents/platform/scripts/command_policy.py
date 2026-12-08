@@ -522,6 +522,19 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         # tests assert it.
         ("compute", "instance-groups", "managed", "describe"),
         ("compute", "instance-groups", "managed", "list"),
+        # The networking SOP's 2.9 (firewall-orphaned-cluster-rule) blind
+        # spot: a managed instance group scaled to zero whose template carries
+        # a dead cluster's node tag. The collector's excerpt names
+        # `instance-templates list --filter=properties.tags.items=<tag>` as
+        # the read that checks it before the rule is deleted. Its default
+        # output is name, machine type and creation time. Under a chosen
+        # `--format` a template's `properties` carry the same metadata,
+        # service account and tags that `instances list` and `describe` above
+        # already return for each instance built from it, through the same
+        # tool-output redaction. `list` only: no SOP names a single-template
+        # `describe`. `instance-templates create` and `delete` stay refused,
+        # and the tests assert it.
+        ("compute", "instance-templates", "list"),
         ("compute", "sole-tenancy", "node-groups", "list"),
         ("compute", "sole-tenancy", "node-groups", "list-nodes"),
         # The daily `gcp-networking-fabric-audit` cron executes

@@ -2833,6 +2833,35 @@ class TheAllowlistCoversWhatTheProductActuallyRuns(unittest.TestCase):
                     verb,
                 )
 
+    def test_the_orphaned_rule_instance_templates_read_is_allowed(self):
+        # The command the networking collector names in a flagged
+        # firewall-orphaned-cluster-rule excerpt, as shlex.join prints it:
+        # one dead tag bare, several as gcloud's `=(a,b)` any-of list.
+        tag = "gke-gone-abc-0badf00d-node"
+        for argv, desc in (
+            (["gcloud", "compute", "instance-templates", "list", "--project=acme-prod",
+              f"--filter=properties.tags.items={tag}"],
+             "one tag, the excerpt's spelling"),
+            (["gcloud", "compute", "instance-templates", "list", "--project=acme-prod",
+              f"--filter=properties.tags.items=({tag},gke-old-def-12345678-node)"],
+             "several tags"),
+            (["gcloud", "compute", "instance-templates", "list", "--project", "acme-prod",
+              "--filter", f"properties.tags.items={tag}", "--format=json"],
+             "space-separated flags, JSON"),
+        ):
+            with self.subTest(desc=desc):
+                decision = evaluate(argv)
+                self.assertTrue(decision.allowed, f"{desc}: {decision.message}")
+
+    def test_instance_template_writes_stay_refused(self):
+        # Only `list` was admitted; `describe` is not listed either.
+        for verb in ("create", "delete", "create-with-container", "set-iam-policy",
+                     "add-iam-policy-binding", "describe"):
+            with self.subTest(verb=verb):
+                decision = evaluate(["gcloud", "compute", "instance-templates", verb, "tpl-1"])
+                self.assertFalse(decision.allowed, verb)
+                self.assertEqual("gcp.read-only", decision.rule_id, verb)
+
     def test_the_world_open_ingress_firewall_read_is_allowed(self):
         # A rule's `sourceRanges`, `allowed` and `direction` have no other
         # surface, so a world-open-ingress read has no data without `list`.
