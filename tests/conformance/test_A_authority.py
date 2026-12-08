@@ -4952,6 +4952,8 @@ class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
                 with self.assertRaises(h.instance_metadata.MetadataRefusal) as caught:
                     cm.check_argv(self.DESCRIBE + extra)
                 self.assertEqual(cm.RULE_NODE_METADATA_FORMAT, caught.exception.rule)
+                # The refusal says how to get the data, in one turn.
+                self.assertIn("--format=json", str(caught.exception))
         for extra in (["--format=value(status)"], ["--format=json"], ["--filter=name=c"], []):
             cm.check_argv(self.DESCRIBE + extra)
         # A describe's default YAML, and a YAML format, run as JSON.

@@ -2,6 +2,8 @@
 or node-pool read, through gcloud or the gke MCP server."""
 
 import json
+import pathlib
+import re
 import unittest
 
 import container_metadata
@@ -132,7 +134,7 @@ class CheckArgvTest(unittest.TestCase):
             "currentMasterVersion>=1.30",
             "name:(a b c)",
             "nodePools[].version:1.33*",
-            "labels.env=prod",
+            "resourceLabels:prod",
         ):
             with self.subTest(text=text):
                 self.assertIsNone(refused(LIST + [f"--filter={text}"]))
@@ -175,6 +177,65 @@ class CheckArgvTest(unittest.TestCase):
         ):
             with self.subTest(argv=argv):
                 self.assertIsNone(refused(argv))
+
+
+REPO = pathlib.Path(__file__).resolve().parents[3]
+SITE_READ = re.compile(r"container\s+(clusters|node-pools)\s+(describe|list)\b")
+SITE_FLAG = re.compile(r"""(--format|--filter|--sort-by|--flatten)(?:=|\s+)("([^"]*)"|'([^']*)'|([^\s"'`\\]+))""")
+SITE_END = re.compile(r"gcloud\s|`\s*$|\|\s|;\s|&&")
+
+
+def shipped_call_sites():
+    """(file, line, read words, flag, value) for every --format, --filter,
+    --sort-by or --flatten a shipped file under agents/ passes to a cluster or
+    node-pool read: the command's line and the next three, up to the next
+    command."""
+    sites = []
+    for path in sorted((REPO / "agents").rglob("*")):
+        if not path.is_file() or "__pycache__" in path.parts or path.name.startswith("test_"):
+            continue
+        if path.suffix in (".pyc", ".png", ".jpg", ".gz"):
+            continue
+        lines = path.read_text(encoding="utf-8", errors="ignore").split("\n")
+        for number, line in enumerate(lines):
+            read = SITE_READ.search(line)
+            if read is None:
+                continue
+            window = " ".join(part.rstrip("\\") for part in lines[number:number + 4])
+            window = window[window.find(read.group(0)) + len(read.group(0)):]
+            end = SITE_END.search(window)
+            window = window if end is None else window[:end.start()]
+            for flag in SITE_FLAG.finditer(window):
+                value = next(group for group in flag.groups()[2:] if group is not None)
+                if flag.group(5) is not None and value.count(")") > value.count("("):
+                    value = value[: len(value) - (value.count(")") - value.count("("))]
+                sites.append((path.relative_to(REPO), number + 1, read.groups(), flag.group(1), value))
+    return sites
+
+
+class ShippedCallSitesTest(unittest.TestCase):
+    """Every format, filter, sort and flatten a shipped file passes to these
+    reads passes check_argv, so a call site with a key off ALLOWED_KEYS fails
+    here and the key is added on purpose."""
+
+    def test_every_shipped_call_site_passes(self):
+        sites = shipped_call_sites()
+        # A scan that finds nothing proves nothing.
+        self.assertGreater(len(sites), 50, sites)
+        for path, number, (noun, verb), flag, value in sites:
+            with self.subTest(site=f"{path}:{number}", flag=flag, value=value):
+                self.assertIsNone(refused(["gcloud", "container", noun, verb, "x", f"{flag}={value}"]))
+
+    def test_the_refusal_names_json(self):
+        with self.assertRaises(instance_metadata.MetadataRefusal) as caught:
+            check_argv(DESCRIBE + ["--format=value(nodePools.name.p.config)"])
+        self.assertIn("--format=json", str(caught.exception))
+
+    def test_an_unlisted_key_is_refused(self):
+        for key in ("nodeConfig.machineType", "nodePools.name.pool1.config", "nodePools.name.pool1",
+                    "nodePools[].config", "addonsConfig", "resourceLabels.env", "name.x"):
+            with self.subTest(key=key):
+                self.assertEqual(RULE_NODE_METADATA_FORMAT, refused(DESCRIBE + [f"--format=value({key})"]))
 
 
 class ForcedJsonTest(unittest.TestCase):
@@ -366,6 +427,9 @@ class McpReplyTest(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "x", "data": json.loads(leaked)}},
             {"result": {"isError": True, "content": [{"type": "text", "text": f"failed: {leaked}"}]}},
             {"result": {"isError": True, "content": [{"type": "resource", "resource": {"text": leaked}}]}},
+            {"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": f"failed: {leaked}"}},
+            {"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "x", "data": {"detail": f"at {leaked}"}}},
+            {"result": {"isError": True, "content": [], "structuredContent": {"detail": f"at {leaked}"}}},
         ):
             with self.subTest(message=str(message)[:40]):
                 out = redact_mcp_reply(json.dumps(message).encode())

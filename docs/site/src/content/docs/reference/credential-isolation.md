@@ -214,9 +214,9 @@ The broker runs these reads as JSON with its own projection, whatever format was
 
 `gcp.node-metadata-format` means a `gcloud container clusters describe` or `list`, or `container node-pools describe` or `list`, carried a format, `--filter`, `--sort-by` or `--flatten` the broker can't show stays clear of node metadata. The broker leaves the values of a node config's `metadata` out of those reads, and out of the gke MCP server's `get_cluster`, `list_clusters`, `get_node_pool` and `list_node_pools` replies, for every caller; the keys stay. A successful gke reply the broker can't read is refused.
 
-Every format key must be a plain dotted name, with `[]` or `[<n>]` indexes. A JSON format runs as asked and is redacted. A YAML format, and a describe's default output, run as the same JSON. A `value`, `table` or `csv` format passes when no key is a node config's metadata, a field holding it (`config`, `nodeConfig`, `nodePools`) or a field under it, and no key has a `metadata` word. Any other format, or a bare `value`, `table` or `csv`, is refused.
+Every format key must be a plain dotted name, with `[]` or `[<n>]` indexes. A JSON format runs as asked and is redacted. A YAML format, and a describe's default output, run as the same JSON. A `value`, `table` or `csv` format, and every filter, sort and flatten key, passes only when each key is one the shipped skills and scripts use, none of which holds node metadata: `name`, `status`, `location`, `currentMasterVersion`, `nodePools[].version` and the like.
 
-The same holds for every filter, sort and flatten key, and a filter word with no key is refused. A key through `nodePools` indexes it (`nodePools[]`), since gcloud reads `nodePools.name.p` as the pool named `p`. A list's default table passes. Output the broker can't parse, or that a cap or timeout cut, is withheld, as is stderr other than gcloud's error lines.
+Any other key is refused with a pointer to `--format=json`, as are a filter word with no key, any other format, and a bare `value`, `table` or `csv`. A list's default table passes. Output the broker can't parse, or that a cap or timeout cut, is withheld, as is stderr other than gcloud's error lines.
 
 The same Logging clause keeps GKE audit entries only for cluster and node-pool deletes, node-pool resizes, and node-pool upgrade completions and rollbacks.
 

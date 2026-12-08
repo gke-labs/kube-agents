@@ -15,20 +15,21 @@ reads the broker:
   - passes a JSON format (`json`, or `json(<keys>)` with plain keys, below)
     as the caller wrote it, then parses the output and replaces the value of
     every entry of every map under a `metadata` key, at any depth, booleans
-    and nulls kept (redact_output). Output it can't
-    parse, or that the output cap or a timeout cut, is withheld whole.
+    and nulls kept (redact_output). Output it can't parse, or that the
+    output cap or a timeout cut, is withheld whole.
   - rewrites a YAML format (`yaml`, `yaml(<keys>)`), and describe's default
     output, which is YAML, to the same JSON format (forced_json), so the
     output can be read.
-  - passes a `value`, `table` or `csv` format whose keys provably miss
-    metadata, unchanged, and refuses one with a key that equals a metadata
-    path, is an ancestor of one (`config`, `nodePools`) or a descendant, or
-    has a `metadata` word anywhere (check_argv). A bare `value`, `table` or
-    `csv` is refused. A key is a plain dotted name with `[]` or `[<n>]` indexes
-    and nothing else; any other format, attribute, transform or key is
-    refused. A list's default table passes: its columns carry no metadata.
+  - passes a `value`, `table` or `csv` format unchanged only when every key
+    is on ALLOWED_KEYS, matched exactly after folding (check_argv): keys the
+    shipped call sites use, none of which is or holds node metadata. Any
+    other key is refused, whatever gcloud's grammar would read it as. A bare
+    `value`, `table` or `csv` is refused. A key is a plain dotted name with
+    `[]` or `[<n>]` indexes and nothing else; any other format, attribute,
+    transform or key is refused. A list's default table passes: its columns
+    carry no metadata.
   - holds every key of a `--filter`, `--sort-by` or `--flatten` to the same
-    rule, and refuses a filter it can't parse, since gcloud filters and sorts
+    list, and refuses a filter it can't parse, since gcloud filters and sorts
     on the real values.
 
 A `--help` query reads nothing and passes. Every other command is unchanged.
@@ -67,24 +68,31 @@ PARSED_FORMATS = frozenset({FORMAT_JSON})
 REWRITTEN_FORMATS = frozenset({FORMAT_YAML})
 KEYED_FORMATS = frozenset({"value", "table", "csv"})
 
-# The key the metadata maps sit under, and where a cluster or a node pool
-# holds one: a cluster's default node config, each of its pools' config, and
-# a pool's own config, folded as _folded folds a key's words. A key is checked
-# against these after its indexes are dropped and its words are folded. Any key with a `metadata` word in it
-# is refused too, wherever it sits.
+# The key the metadata maps sit under, for redact_tree.
 METADATA_KEY = "metadata"
-METADATA_PATHS = (
-    ("nodeconfig", METADATA_KEY),
-    ("nodepools", "config", METADATA_KEY),
-    ("config", METADATA_KEY),
+# The keys a `value`, `table` or `csv` format, a filter, a sort or a flatten
+# may name, and nothing else: the keys the shipped call sites use, the list
+# default columns, and `name` for the broker's own exclusion clause. None of
+# them is, or holds, a node config's metadata. A key matches one exactly after
+# both are folded (_key_shape): an unknown key, whatever gcloud's grammar
+# would make of it, is refused. A test reads the shipped call sites and
+# checks every key they use is here, so a new one is added on purpose.
+ALLOWED_KEYS = (
+    "name", "location", "locations", "zone", "status", "statusMessage", "version",
+    "currentMasterVersion", "currentNodeVersion", "currentNodeCount", "releaseChannel.channel",
+    "resourceLabels", "autopilot.enabled", "selfLink", "createTime",
+    "autoscaling.enabled", "autoscaling.minNodeCount", "autoscaling.maxNodeCount",
+    "autoscaling.enableNodeAutoprovisioning",
+    "config.machineType", "config.imageType", "config.diskSizeGb", "config.workloadMetadataConfig.mode",
+    "management.autoRepair", "management.autoUpgrade",
+    "networkConfig.datapathProvider", "networkPolicy.enabled", "shieldedNodes.enabled",
+    "workloadIdentityConfig.workloadPool", "databaseEncryption.currentState",
+    "secretManagerConfig.enabled", "costManagementConfig.enabled", "maintenancePolicy.window",
+    "monitoringConfig.componentConfig.enableComponents",
+    "controlPlaneEndpointsConfig.dnsEndpointConfig.endpoint",
+    "controlPlaneEndpointsConfig.dnsEndpointConfig.allowExternalTraffic",
+    "nodePools[].name", "nodePools[].version", "nodePools[].status", "nodePools[].config.machineType",
 )
-# gcloud reads `<list>.<field>.<value>` as the item of the list whose field
-# equals the value, using up both words (resource_property.Get), so
-# `nodePools.name.p.config` is a pool's config whatever the words between.
-# A key through the node pool list has to index it (`nodePools[]`,
-# `nodePools[0]`), which makes the next word a field of each item, so the
-# path check above holds.
-SELECTED_LISTS = frozenset({"nodepools"})
 REDACTED = instance_metadata.REDACTED
 
 # A format: its name, then optionally its keys in parentheses, and nothing
@@ -111,9 +119,8 @@ FILTER_NOT = "NOT"
 
 REFUSED_FORMAT = (
     "this read returns GKE cluster or node-pool settings, and the broker leaves node metadata values"
-    " out of them; it can't show that this --format, --filter, --sort-by or --flatten stays clear of"
-    " them. Use --format=json (or json(<keys>)) and plain dotted keys that don't name a node config's"
-    " metadata or a field that holds it (config, nodeConfig, nodePools)"
+    " out of them; this --format, --filter, --sort-by or --flatten names a key it doesn't know is clear"
+    " of them. Use --format=json (or json(<plain dotted keys>)) and filter or sort the JSON yourself"
 )
 WITHHELD_OUTPUT = (
     "[the broker withheld this output: it returns GKE node settings, whose metadata values are left out,"
@@ -153,30 +160,16 @@ def _folded(word: str) -> str:
     return word.replace("_", "").lower()
 
 
-def _key_path(key: str) -> tuple[str, ...]:
-    """A plain key's words, folded (_folded), its indexes dropped."""
-    return tuple(_folded(word) for word in INDEX.sub("", key).split("."))
+def _key_shape(key: str) -> tuple[str, ...]:
+    """A plain key's words, folded (_folded), each index written `[]`."""
+    return tuple(_folded(INDEX.sub("", word)) + ("[]" if INDEX.search(word) else "") for word in key.split("."))
 
 
-def _reaches_metadata(key: str) -> bool:
-    """Whether a plain key equals a metadata path, is an ancestor of one, or
-    is a descendant of one, or has a `metadata` word anywhere, or names the
-    node pool list without an index (SELECTED_LISTS)."""
-    path = _key_path(key)
-    if METADATA_KEY in path:
-        return True
-    for word in key.split("."):
-        if _folded(INDEX.sub("", word)) in SELECTED_LISTS and not INDEX.search(word):
-            return True
-    for metadata in METADATA_PATHS:
-        shorter = min(len(path), len(metadata))
-        if path[:shorter] == metadata[:shorter]:
-            return True
-    return False
+ALLOWED_SHAPES = frozenset(_key_shape(key) for key in ALLOWED_KEYS)
 
 
 def _checked_key(key: str) -> None:
-    if not PLAIN_KEY.fullmatch(key) or _reaches_metadata(key):
+    if not PLAIN_KEY.fullmatch(key) or _key_shape(key) not in ALLOWED_SHAPES:
         raise _refusal()
 
 
@@ -444,6 +437,30 @@ MCP_WITHHELD_ENTRY = {
 }
 
 
+def _withheld_unread(value: Any, count: int) -> tuple[Any, int]:
+    """value, from an error reply after redact_tree, with every string that
+    holds a `{` but doesn't parse as JSON replaced by the withheld note's
+    text, and count raised by one for each: an error's free text can quote an
+    object the walk can't read."""
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            out[key], count = _withheld_unread(item, count)
+        return out, count
+    if isinstance(value, list):
+        out_list = []
+        for item in value:
+            redacted, count = _withheld_unread(item, count)
+            out_list.append(redacted)
+        return out_list, count
+    if isinstance(value, str) and "{" in value:
+        try:
+            json.loads(value)
+        except ValueError:
+            return MCP_WITHHELD_ENTRY["text"], count + 1
+    return value, count
+
+
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """A JSON object's dict, or ValueError for one with a repeated key, which
     a reader other than this one may resolve differently."""
@@ -484,8 +501,9 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
         return None
     result = message.get("result")
     if result is None:
-        # A JSON-RPC error: its data is walked, and nothing is refused.
-        redacted, total = redact_tree(message)
+        # A JSON-RPC error: its data is walked, and nothing is refused; a
+        # string in it that holds an object the walk can't read is withheld.
+        redacted, total = _withheld_unread(*redact_tree(message))
         if not total:
             return body, 0
         return json.dumps(redacted, separators=(",", ":")).encode(), total
@@ -521,6 +539,8 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
     # structuredContent, and any other result field, is walked whole.
     for field in [name for name in result if name != MCP_CONTENT]:
         redacted, count = redact_tree(result[field])
+        if failed:
+            redacted, count = _withheld_unread(redacted, count)
         result[field] = redacted
         total += count
     if not total:
