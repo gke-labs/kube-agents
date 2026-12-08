@@ -121,6 +121,13 @@ MIB = 1024 * 1024
 # Memory the shell keeps for everything that is not an admitted read: sshd, terminals,
 # scripts. One read may take at most the guard's watermark less this.
 SHELL_FLOOR_BYTES = 256 * MIB
+# The limit a pod's own run directory (a session or profile worker pod, never the shell
+# sandbox) is admitted against when no limit can be read (#8100): no limit file, no
+# SANDBOX_MEMORY_LIMIT_BYTES, and no cgroup limit the guard trusts, as under gVisor, whose
+# cgroup v1 limit is the sandbox's whole memory. Below every shipped session pod limit, so a
+# pod whose limit never reached the admission refuses the large reads rather than running
+# them into its own OOM kill.
+FAIL_CLOSED_LIMIT_BYTES = 1024 * MIB
 # kubectl decodes the full objects for these outputs (`-o name` included); the plain
 # table is built by the API server and costs about a third as much.
 HEAVY_FORMATS = ("json", "yaml", "jsonpath", "custom-columns", "go-template", "template", "name")
@@ -709,6 +716,26 @@ def load_slow_path() -> None:
     import subprocess
 
 
+def pod_limit(guard) -> int | None:
+    """The memory limit the admission charges against: the run directory's limit file, else
+    the guard's reading. The shell sandbox's guard reads the cgroup only, since its root-owned
+    file is the operator's figure and a session there controls its own environment. A pod with
+    a run directory of its own (a session or profile worker pod, whose user owns that directory
+    and the file in it anyway) also takes SANDBOX_MEMORY_LIMIT_BYTES, which the gateway and the
+    operator set from the container's limit through the Downward API, and with no limit at all
+    is held to FAIL_CLOSED_LIMIT_BYTES rather than admitting every read (#8100)."""
+    text = read(LIMIT_FILE) or ""
+    if text.isdecimal() and int(text) > 0:
+        return int(text)
+    if RUN_DIR == DEFAULT_RUN_DIR:
+        return guard.memory_limit({})
+    limit = guard.memory_limit(os.environ)
+    if limit is None:
+        log({"event": "no-limit", "limit": FAIL_CLOSED_LIMIT_BYTES})
+        return FAIL_CLOSED_LIMIT_BYTES
+    return limit
+
+
 def main(argv: list[str]) -> int:
     try:
         # Decide a pass-through before loading the guard and the table: most calls are one.
@@ -723,8 +750,7 @@ def main(argv: list[str]) -> int:
         tier = read(TIER_FILE) or plain_tier(os.environ.get(TIER_ENV)) or DEFAULT_TIER
         if RUN_DIR != DEFAULT_RUN_DIR:
             make_state_dirs()
-        text = read(LIMIT_FILE) or ""
-        limit = int(text) if text.isdecimal() and int(text) > 0 else guard.memory_limit({})
+        limit = pod_limit(guard)
         return admit(argv, guard, table, tier, limit)
     except Exception as exc:  # noqa: BLE001 -- an admission failure must not block the command
         sys.stderr.write(f"kubectl admission skipped ({type(exc).__name__}: {exc})\n")

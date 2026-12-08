@@ -94,6 +94,20 @@ def declarable_checks(audit_id: str) -> frozenset[str]:
     return DECLARABLE_BY_AUDIT.get(audit_id, frozenset())
 
 
+# The suffix the operator names a built-in schedule's canary with
+# (builtinCanarySuffix, platformagent_builtin_schedules.go; a test holds the two
+# equal). A canary runs its audit as a shadow run under the stream
+# `<audit>-canary`, and that stream is the one its trigger, and so its
+# declared-intent record, is named for.
+CANARY_STREAM_SUFFIX = "-canary"
+
+
+def stream_audit_id(stream: str) -> str:
+    """The audit a report stream's runs are of: a canary's stream names its audit with the suffix."""
+    base = stream.removesuffix(CANARY_STREAM_SUFFIX)
+    return base if base != stream and base in DECLARABLE_BY_AUDIT else stream
+
+
 # Glob metacharacters git expands in a pathspec. `git --literal-pathspecs` is
 # the real guard (see build_git_add_command); rejecting these at validation time
 # means the refusal names the offending finding instead of silently staging the
@@ -489,8 +503,12 @@ _NON_SECRET_VALUE_RE = re.compile(
 # `scheme://user:password@host`. No field name announces this one — it arrives
 # inside a `--model-url=` argument or a connection string — so it is redacted
 # on shape wherever it appears, like a self-identifying token. The host survives
-# because it is the half of the finding worth reading.
-_URL_CREDENTIAL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+:)[^\s@/]+(@)")
+# because it is the half of the finding worth reading. The match starts at the
+# literal `://`, not at the scheme: a scheme start can sit at every word
+# boundary of a long run, and each one read the rest of the run before failing,
+# which made the search quadratic. The scheme is kept either way, and a
+# credential after a missing or malformed scheme is redacted too.
+_URL_CREDENTIAL_RE = re.compile(r"(://[^\s:/@]+:)[^\s@/]+(@)")
 
 
 # Token shapes that identify themselves. Redacted anywhere they appear, because
@@ -500,17 +518,69 @@ _URL_CREDENTIAL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+:)[^\s@/]
 # OpenAI or Anthropic key, an NVIDIA NGC key. Their lengths are set well above
 # the real minimum so that a Kubernetes object named `sk-something` has to be
 # implausibly long before it is mistaken for a key.
-_TOKEN_SHAPE_RE = re.compile(
-    r"(?:gh[pousr]_[A-Za-z0-9]{16,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|ya29\.[A-Za-z0-9._\-]{20,}"
-    r"|AIza[A-Za-z0-9_\-]{30,}"
-    r"|xox[baprs]-[A-Za-z0-9\-]{10,}"
-    r"|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"
-    r"|hf_[A-Za-z0-9]{20,}"
-    r"|sk-[A-Za-z0-9_\-]{32,}"
-    r"|nvapi-[A-Za-z0-9_\-]{32,})"
+_TOKEN_SHAPES = (
+    r"gh[pousr]_[A-Za-z0-9]{16,}",
+    r"github_pat_[A-Za-z0-9_]{20,}",
+    r"ya29\.[A-Za-z0-9._\-]{20,}",
+    r"AIza[A-Za-z0-9_\-]{30,}",
+    r"xox[baprs]-[A-Za-z0-9\-]{10,}",
+    r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
+    r"hf_[A-Za-z0-9]{20,}",
+    r"sk-[A-Za-z0-9_\-]{32,}",
+    r"nvapi-[A-Za-z0-9_\-]{32,}",
 )
+_TOKEN_SHAPE_RE = re.compile("(?:" + "|".join(_TOKEN_SHAPES) + ")")
+# The JWT shape is tried apart from the rest (`_redact_token_shapes`), so
+# the pass is linear in the text (#8324). One search finds the leftmost of
+# another shape's match and an `eyJ`; no other shape starts with `e`, so at
+# any position at most one of the two can start, and the JWT is tried only
+# where `eyJ` is leftmost, which is what the alternation's `sub` does.
+_JWT_SHAPE_RE = re.compile(next(shape for shape in _TOKEN_SHAPES if shape.startswith("eyJ")))
+_OTHER_SHAPE_OR_JWT_PREFIX_RE = re.compile(
+    "(?:" + "|".join(shape for shape in _TOKEN_SHAPES if not shape.startswith("eyJ")) + ")|(?P<jwt>eyJ)"
+)
+# A JWT's first segment as _JWT_SHAPE_RE reads it, up to its first `.` or
+# other character outside the segment's alphabet.
+_JWT_FIRST_SEGMENT_RE = re.compile(r"eyJ[A-Za-z0-9_\-]*")
+
+
+def _redact_token_shapes(text: str) -> str:
+    """`_TOKEN_SHAPE_RE.sub(REDACTED, text)`, in time linear in the text.
+
+    The alternation's `sub` tries the JWT shape at every `eyJ`, and each try
+    reads the rest of its run before it fails, so a long run of `eyJ-eyJ-...`
+    with no `.` took quadratic time. Here a JWT that fails at an `eyJ` makes
+    the later `eyJ`s in its first segment skip the try: each reaches the same
+    `.` with a shorter first segment and the same segments after it, so it
+    fails too. The other shapes are still found inside that segment, by the
+    same single search, which reads each position once.
+    """
+    pieces: list[str] = []
+    kept_from = position = 0
+    # Where the first segment of the last JWT that failed ends.
+    jwt_fails_until = 0
+    while True:
+        found = _OTHER_SHAPE_OR_JWT_PREFIX_RE.search(text, position)
+        if found is None:
+            break
+        if found.group("jwt") is None:
+            match = found
+        elif found.start() < jwt_fails_until:
+            position = found.start() + 1
+            continue
+        else:
+            match = _JWT_SHAPE_RE.match(text, found.start())
+            if match is None:
+                jwt_fails_until = _JWT_FIRST_SEGMENT_RE.match(text, found.start()).end()
+                position = found.start() + 1
+                continue
+        pieces.append(text[kept_from : match.start()])
+        pieces.append(REDACTED)
+        kept_from = position = match.end()
+    if not pieces:
+        return text
+    pieces.append(text[kept_from:])
+    return "".join(pieces)
 
 
 # The body between a PEM header and its footer, header and footer preserved so
@@ -721,7 +791,7 @@ def redact_secrets(text: str | None) -> str:
     out = _SECRET_KEY_RE.sub(_blank_named_value, out)
     out = _BEARER_RE.sub(rf"\1 {REDACTED}", out)
     out = _URL_CREDENTIAL_RE.sub(rf"\1{REDACTED}\2", out)
-    return _TOKEN_SHAPE_RE.sub(REDACTED, out)
+    return _redact_token_shapes(out)
 
 
 def publishable_text(text: str | None) -> str:
@@ -1357,3 +1427,110 @@ def strip_fenced_blocks(text: str) -> str:
             continue
         out.append(line)
     return "\n".join(out)
+
+
+# The credential broker's half (#7950): a run's declared-intent record, computed
+# from one revision of the install's GitOps repository by the search above, so
+# no task's words reach it. The record's keys are the ones the fleet-audit
+# harness's `finish` reads back when it folds a delegated search (#7950).
+RECORD_RUN_ID_KEY = "run_id"
+RECORD_REPO_KEY = "repo"
+RECORD_SEARCHED_KEY = "searched"
+RECORD_DECLARATIONS_KEY = "declarations"
+RECORD_PATHS_KEY = "paths"
+RECORD_COMPUTED_BY_KEY = "computed_by"
+RECORD_COMPUTED_BY_BROKER = "broker"
+# A commit id, as `git rev-parse` prints it: SHA-1 or SHA-256.
+_REVISION_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+# What an archived symlink becomes in the copy: a link to a name that is in no
+# repository, so it is still a link to every reader above (which never follows
+# one) and names nothing if some later reader did. Its own target is never
+# written, so no link in the copy points out of it.
+INERT_LINK_TARGET = ".declared-intent-inert-link"
+
+
+class UnsafeArchive(ValueError):
+    """An archive member whose name would land outside the copy, or a type the copy refuses."""
+
+
+def extract_archive(archive: bytes, into: Path) -> None:
+    """Write a `git archive --format=tar` of one revision into the empty directory `into`.
+
+    Regular files and directories as they are; a symlink as a link to
+    INERT_LINK_TARGET, so the readers see a link where the checkout has one
+    and nothing it pointed at is reachable. Any other member type, and any
+    name that is absolute, holds `..` or an empty part, or passes through a
+    link, raises UnsafeArchive: the record is then not computed at all.
+    """
+    import io
+    import tarfile
+
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
+        for member in tar:
+            if member.type == tarfile.XGLTYPE or member.name == "pax_global_header":
+                continue
+            name = member.name.rstrip("/")
+            # Split by hand: PurePosixPath drops "" and "." segments, which
+            # are refused here, not normalised away.
+            parts = tuple(name.split("/"))
+            if not name or name.startswith("/") or any(part in ("", ".", "..") for part in parts):
+                raise UnsafeArchive(f"archive member {member.name!r} is not a plain repository-relative name")
+            dest = into.joinpath(*parts)
+            if _symlinked_component(into, PurePosixPath(*parts[:-1]).as_posix() if len(parts) > 1 else "") is not None:
+                raise UnsafeArchive(f"archive member {member.name!r} passes through a link")
+            if member.isdir():
+                dest.mkdir(parents=True, exist_ok=True)
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if member.issym():
+                os.symlink(INERT_LINK_TARGET, dest)
+            elif member.isreg():
+                source = tar.extractfile(member)
+                if source is None:
+                    raise UnsafeArchive(f"archive member {member.name!r} has no content")
+                with source, open(dest, "xb") as out:
+                    out.write(source.read())
+            else:
+                raise UnsafeArchive(f"archive member {member.name!r} is not a file, directory or link")
+
+
+def unsearched_record(*, repo: str, run_id: str) -> dict:
+    """A record that credits no search: `searched` and `declarations` empty."""
+    return {
+        RECORD_RUN_ID_KEY: run_id,
+        RECORD_REPO_KEY: repo,
+        RECORD_SEARCHED_KEY: [],
+        RECORD_DECLARATIONS_KEY: [],
+        RECORD_PATHS_KEY: [],
+        RECORD_COMPUTED_BY_KEY: RECORD_COMPUTED_BY_BROKER,
+    }
+
+
+def broker_record(tree: Path, *, repo: str, revision: str, audit_id: str, run_id: str) -> dict:
+    """The declared-intent record for `run_id`, from the copy of `repo` at `revision` in `tree`.
+
+    The same search `start` runs on a checkout (`search_tree`), on the same
+    rules: a stream with no declared-intent step searches nothing, and a copy
+    with a note under the bound the search could not read is not searched.
+    `searched` then holds nothing, `declarations` nothing, and `finish`
+    withholds every declarable posture for the run, as it does when its own
+    search fails.
+    """
+    record = unsearched_record(repo=repo, run_id=run_id)
+    declarable = declarable_checks(audit_id)
+    if not declarable:
+        return record
+    if not _REVISION_RE.fullmatch(revision or ""):
+        log(f"WARNING: {repo}: no commit id for the copy; not searched.")
+        return record
+    found, prefixes, unread = search_tree(tree, repo=repo, declarable=declarable)
+    if unread:
+        log(
+            f"WARNING: {repo}: {len(unread)} path(s) under the searched paths could not be read "
+            f"({', '.join(unread[:5])}); not searched."
+        )
+        return record
+    record[RECORD_SEARCHED_KEY] = [f"{repo}@{revision}"]
+    record[RECORD_DECLARATIONS_KEY] = found
+    record[RECORD_PATHS_KEY] = prefixes
+    return record

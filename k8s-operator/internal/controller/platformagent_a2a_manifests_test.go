@@ -938,8 +938,11 @@ func TestBuildA2AGatewayIdentityAndOwnerWiring(t *testing.T) {
 	}
 
 	role := buildA2AGatewayRole(agent)
-	if len(role.Rules) != 5 {
-		t.Fatalf("gateway Role has %d rules, want the session-pod rule, the pinned owner get, the pinned PlatformAgent get, the pinned home-channel record and the pinned resolved scope", len(role.Rules))
+	// Six with schedules on, the default (#8262): the sixth is the
+	// AgentSchedules read the schedule check needs, which
+	// TestTheGatewayReadsAgentSchedulesExactlyWithTheReconciler pins.
+	if len(role.Rules) != 6 {
+		t.Fatalf("gateway Role has %d rules, want the session-pod rule, the pinned owner get, the pinned PlatformAgent get, the pinned home-channel record, the pinned resolved scope and the AgentSchedules read", len(role.Rules))
 	}
 	// The owner rule is one verb on one named object — a deployments read
 	// would be a finding.
@@ -2368,7 +2371,7 @@ func TestA2AProvisionJobConditionsDriveStatus(t *testing.T) {
 				// max_consumers change on a stream that exists -
 				// "stream configuration update can not change
 				// MaxConsumers", in every release this operator's
-				// pinned nats:2.10 bus can be - so that remedy sent
+				// pinned nats:2.11 bus can be - so that remedy sent
 				// operators to a command that could only fail. The
 				// flag and not the command: the script's
 				// max_msgs_per_subject report names a `nats stream
@@ -3697,6 +3700,8 @@ func TestBridgeHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"a2a.cap.reply." + a2aBridgeAddressee + ".>",
 		// The Home tab's board request, which the bridge answers.
 		"chat.board",
+		// The gateway's incident write, which the bridge answers.
+		"chat.incident",
 		"_INBOX." + a2aBridgeUser + ".>",
 	}; !reflect.DeepEqual(sub, want) {
 		t.Errorf("bridge subscribe allow-list changed.\n got: %q\nwant: %q", sub, want)
@@ -3713,7 +3718,7 @@ func TestBridgeHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 	// let this principal name itself anything; one subject is what makes
 	// the subject-as-identity check sound. No read on the cap bucket
 	// appears anywhere in this list, and that is the point of asking.
-	want = append(want, "a2a.cap.verify."+a2aBridgeAddressee, "chat.board.reply.gateway.>")
+	want = append(want, "a2a.cap.verify."+a2aBridgeAddressee, "chat.board.reply.gateway.>", "chat.incident.reply.gateway.>")
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("bridge publish allow-list changed.\n got: %q\nwant: %q", got, want)
 	}
@@ -4013,6 +4018,7 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		// Attested trigger ingress (#5617): every source's submissions and
 		// status queries, read only.
 		"a2a.trigger.*.submit", "a2a.trigger.*.status", "a2a.trigger.*.stop",
+		"chat.incident.reply.gateway.>",
 		"_INBOX.gateway.>",
 	}; !reflect.DeepEqual(sub, want) {
 		t.Errorf("gateway subscribe allow-list changed.\n got: %q\nwant: %q", sub, want)
@@ -4043,6 +4049,8 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		// The answers to trigger submissions and status queries, in the
 		// trigger reply namespace and never a source's _INBOX (#5617).
 		"a2a.trigger.reply.>",
+		// A posted scheduled report to keep, answered by the bridge.
+		"chat.incident",
 		// A session turn's end, core NATS; the gateway is its one writer.
 		"credential.session.turnend",
 	}
@@ -5186,9 +5194,15 @@ const (
 	boardReply   = "chat.board.reply.gateway.>"
 )
 
+// The incident route's two subjects, spelled independently for the same reason.
+const (
+	incidentRequest = "chat.incident"
+	incidentReply   = "chat.incident.reply.gateway.>"
+)
+
 // chatDoorSubjects is every chat.* grant the render may produce, each
 // admitted as an exact subject.
-var chatDoorSubjects = []string{consoleInbound, consoleConfirm, consoleOutbound, notifyRequest, notifyRequestSlack, notifyRequestTeams, notifyRequestConsole, notifyRequestInject, notifyReply, boardRequest, boardReply}
+var chatDoorSubjects = []string{consoleInbound, consoleConfirm, consoleOutbound, notifyRequest, notifyRequestSlack, notifyRequestTeams, notifyRequestConsole, notifyRequestInject, notifyReply, boardRequest, boardReply, incidentRequest, incidentReply}
 
 // grantNamespaceAllowed is rule 2's spelling check. A grant's first token
 // must name one of the bus's own namespaces, or the grant must BE one of the
@@ -5235,6 +5249,8 @@ func TestGrantNamespaceCheckRefusesChatBeyondTheDoor(t *testing.T) {
 		{notifyRequestConsole, true},
 		{notifyRequestInject, true},
 		{notifyReply, true},
+		{incidentRequest, true},
+		{incidentReply, true},
 		{"a2a.task.>", true},
 		{"agents.hb.>", true},
 		{"$JS.API.STREAM.INFO.a2a", true},
@@ -5258,6 +5274,9 @@ func TestGrantNamespaceCheckRefusesChatBeyondTheDoor(t *testing.T) {
 		{"chat.notify.>", false},
 		{"chat.notify.reply.>", false},
 		{"chat.notify.reply.agent.x", false},
+		// The incident route, likewise: its two subjects and nothing around.
+		{"chat.incident.>", false},
+		{"chat.incident.reply.>", false},
 		{"chat.>", false},
 		{"chat", false},
 		// And the wildcards that cover every namespace at once.
@@ -6801,6 +6820,36 @@ func TestTheExecutorEnvIsNotSharedBetweenSidecars(t *testing.T) {
 	if sources["first"] == sources["second"] {
 		t.Error("both sidecars share one *EnvVarSource for POD_NAMESPACE; build the owed env inside " +
 			"the loop, or the first in-place edit to one container's env reaches the other")
+	}
+}
+
+// TestChatIncidentSubjectsHaveExactlyOneWriterAndOneReader is the incident
+// route's authorization, as the board route's: the gateway alone asks and
+// reads the answers, the bridge alone reads the asks and answers. A second
+// writer on the request subject could have the bridge attach a report to a
+// thread; a second reader would see every report the gateway posts.
+func TestChatIncidentSubjectsHaveExactlyOneWriterAndOneReader(t *testing.T) {
+	ids := a2aIdentities(a2aTestAgent())
+	rules := []struct{ verb, pattern, owner string }{
+		{"publish", incidentRequest, "gateway"},
+		{"subscribe", incidentReply, "gateway"},
+		{"subscribe", incidentRequest, a2aBridgeUser},
+		{"publish", incidentReply, a2aBridgeUser},
+	}
+	for _, r := range rules {
+		var holders []string
+		for _, id := range ids {
+			list := id.publish
+			if r.verb == "subscribe" {
+				list = id.subscribe
+			}
+			if slices.ContainsFunc(list, func(g string) bool { return subjectPatternsOverlap(g, r.pattern) }) {
+				holders = append(holders, id.user)
+			}
+		}
+		if !slices.Equal(holders, []string{r.owner}) {
+			t.Errorf("%s %s is held by %v; want %s alone", r.verb, r.pattern, holders, r.owner)
+		}
 	}
 }
 

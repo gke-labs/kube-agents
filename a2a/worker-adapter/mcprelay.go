@@ -454,7 +454,7 @@ func relayCredentials() (map[string]string, error) {
 // alike), read without verifying: it decides only whether to send it, and the
 // broker verifies whatever is sent. A token whose claims can't be read is not
 // called one, so it is sent and the broker refuses it loudly
-// (credential_proxy_client._is_report_credential).
+// (credential_proxy_client._targetless_nats).
 func isReportCredential(token string) bool {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {

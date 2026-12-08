@@ -1,13 +1,12 @@
 """React to a Slack ask by its kind until it is answered, then leave ❌ only if it failed.
 
 Installed into the image at ``/opt/hermes/gateway/slack_ux_reactions.py``.
-``apply_slack_ux_reactions.py`` makes the Slack adapter's two reaction hooks
-(``on_processing_start``, ``on_processing_complete``) hand over to this module
-when ``KAGE_SLACK_UX`` is on, and ``kanban_progress_lines.py`` (installed by
-``apply_kanban_progress_lines.py``) calls :func:`settle_delegated` after the
-kanban notifier delivers a terminal event or an ``unblocked`` one.
-With the flag off neither caller reaches anything here, and the adapter keeps
-upstream's 👀 then ✅/❌.
+``kanban_progress_lines.py`` (installed by ``apply_kanban_progress_lines.py``)
+calls :func:`settle_delegated` after the kanban notifier delivers a terminal
+event or an ``unblocked`` one. No patch wires this module into Hermes' own Slack
+adapter, which an operator install does not run, so nothing in the image calls
+:func:`on_processing_start` or :func:`on_processing_complete`: the A2A gateway
+puts the reactions on an ask. With the flag off the caller reaches nothing here.
 
 Upstream, and why it changes
 ----------------------------

@@ -312,6 +312,14 @@ func configFromEnv(log *slog.Logger) (hermesbridge.Config, error) {
 		APIKey:   os.Getenv(apiServerKeyEnv),
 		RouteURL: envOr("BRIDGE_ROUTE_URL", hermesbridge.DefaultRouteURL),
 		RouteKey: os.Getenv(hermesbridge.RouteKeyEnv),
+		// The channels an incident write may name (report_incident.go).
+		IncidentSlackHome:     os.Getenv(hermesbridge.IncidentSlackHomeEnv),
+		IncidentGchatHome:     os.Getenv(hermesbridge.IncidentGchatHomeEnv),
+		IncidentSlackHomeFile: os.Getenv(hermesbridge.IncidentSlackHomeFileEnv),
+		IncidentGchatHomeFile: os.Getenv(hermesbridge.IncidentGchatHomeFileEnv),
+		// The schedule destinations table, at the operator's mount: a fixed
+		// path, never the environment's (report_incident_destinations.go).
+		IncidentDestinationsFile: hermesbridge.DefaultIncidentDestinationsFile,
 		// Inject door routes, on an eval install alone (route.go).
 		InjectRoute:    hermesbridge.InjectRouteFromEnv(),
 		ActivitySecret: os.Getenv(hermesbridge.ActivitySecretEnv),

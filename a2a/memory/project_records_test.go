@@ -700,6 +700,137 @@ func TestAnInPlaceRefusalOrRetirementTakesTheEventsSources(t *testing.T) {
 	}
 }
 
+// An external doc that names itself project memory stays project memory when
+// it fails the record check and takes the frontmatter fallback, so a sync
+// never retains it as a shared record.
+func TestAnExternalDocNamingItselfProjectStaysProject(t *testing.T) {
+	for name, tc := range map[string]struct{ path, text string }{
+		"no source": {"docs/decisions/0001-cutover.md",
+			"---\nid: DEC-2026-010\ntype: decision\nrole: project\ntitle: Cut over checkout\n---\nBody.\n"},
+		"not a DEC or LES id": {"docs/adr/ADR-0001.md",
+			"---\nid: ADR-0001\ntype: adr\nrole: Project\ntitle: Pick a queue\nsources:\n  - type: pr\n    ref: acme/gitops#297\n---\nBody.\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec, _ := parseExternalDocRecord(tc.text, tc.path)
+			if !rec.IsProject() {
+				t.Fatalf("role %q, want the file's project role kept", rec.Meta.Role)
+			}
+		})
+	}
+	shared, _ := parseExternalDocRecord("---\nid: ADR-0002\ntype: adr\ntitle: Pick a cache\n---\nBody.\n", "docs/adr/ADR-0002.md")
+	if shared.IsProject() {
+		t.Fatal("a doc naming no role came out as project memory")
+	}
+}
+
+// A project record whose repo names another repository goes the secondary
+// way; it is never retained there either, its earlier shared copy under that
+// repository is deleted, and it isn't reported as upserted.
+func TestASyncDeletesASharedCopyOfAProjectRecordNamingAnotherRepository(t *testing.T) {
+	repoDir := t.TempDir()
+	proj := projectRecord("LES-2026-196", goodPR) // repo: testProjectRepo, not the primary
+	if err := SaveRecord(repoDir, &proj); err != nil {
+		t.Fatal(err)
+	}
+	var writes atomic.Int32
+	var deleted []string
+	stale := "okf:" + testProjectRepo + ":LES-2026-196"
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/documents"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []HindsightDocument{
+				{ID: stale, Tags: []string{SharedTag}, DocumentMetadata: map[string]string{"status": "proposed"}},
+				{ID: "okf:" + testProjectRepo + ":LES-2026-197", Tags: []string{SharedTag}, DocumentMetadata: map[string]string{"status": "proposed"}},
+			}})
+		case r.Method == http.MethodDelete:
+			deleted = append(deleted, r.URL.Path)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			if strings.Contains(r.URL.Path, "/memories") {
+				writes.Add(1)
+			}
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	up, del, err := SyncRecordsToHindsight(context.Background(), NewHindsightClient(srv.URL, DefaultBankID), "acme/gitops", repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(up, "LES-2026-196") || writes.Load() != 0 {
+		t.Errorf("upserted %v (%d writes), want the project record neither retained nor reported", up, writes.Load())
+	}
+	if !slices.Contains(del, stale) || slices.Contains(del, "okf:"+testProjectRepo+":LES-2026-197") {
+		t.Errorf("deleted %v, want %s alone of the two", del, stale)
+	}
+}
+
+// An outcome that only attaches a pull request to a proposed record, or names
+// it with no new text, still carries the event's sources onto it.
+func TestAnOutcomeAttachingToAProposedRecordCarriesItsSources(t *testing.T) {
+	srcs := []RecordSource{{Type: SourceTypeIssue, Ref: "acme/gitops#12"}}
+	// The first attaches a pull request to a PR-less proposed record in place;
+	// the second names a closed record with no new text, which the proposed
+	// builder reopens from the existing record. (Naming a proposed record with
+	// no new pull request is a duplicate and writes nothing.)
+	for name, tc := range map[string]struct {
+		status RecordStatus
+		ev     OutcomeEvent
+	}{
+		"attaching a pull request": {StatusProposed, OutcomeEvent{Repo: "acme/infra", PRNumber: 298}},
+		"no new text":              {StatusRejected, OutcomeEvent{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ev := tc.ev
+			repoDir := t.TempDir()
+			rec := Record{Meta: RecordMeta{
+				ID: "LES-2026-198", Type: RecordTypeLesson, Status: tc.status, Title: "Raise checkout memory limit",
+				Date: "2026-12-01", Scope: RecordScope{Paths: []string{"apps/checkout/**"}},
+			}, Body: "## Summary\nCheckout crash loop.\n"}
+			if err := SaveRecord(repoDir, &rec); err != nil {
+				t.Fatal(err)
+			}
+			cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, RepoID: "acme/gitops"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ev.Schema, ev.Kind, ev.RecordID, ev.RecordType, ev.Sources = OutcomeSchema, OutcomeProposed, "LES-2026-198", RecordTypeLesson, srcs
+			if _, err := cur.ProcessOutcome(context.Background(), ev, ""); err != nil {
+				t.Fatal(err)
+			}
+			recs, err := LoadRecords(repoDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range recs {
+				if r.Meta.ID == "LES-2026-198" {
+					if !slices.Equal(r.Meta.Sources, srcs) {
+						t.Fatalf("sources %+v, want the event's %+v", r.Meta.Sources, srcs)
+					}
+					return
+				}
+			}
+			t.Fatal("LES-2026-198 is gone")
+		})
+	}
+}
+
+// The OKF check is Python, whose str.strip() also trims U+001C to U+001F; an
+// entry made only of those is empty to it, so the curator refuses it too.
+func TestAnOutcomeSourceBlankToPythonIsRefused(t *testing.T) {
+	for _, raw := range []string{`"\u001c\u001d"`, `{"\u001f": "x"}`, `{"note": "\u001e"}`, `{"type": "pr", "ref": "\u001c"}`} {
+		var src RecordSource
+		if err := json.Unmarshal([]byte(raw), &src); err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		if OutcomeSourcesRefusal([]RecordSource{src}) == "" {
+			t.Errorf("%s was accepted, want it refused as the OKF check refuses it", raw)
+		}
+	}
+}
+
 // A broker snapshot of a project_repos repository is never unpacked, whatever
 // role the curator was asked to index it under.
 func TestABrokerSnapshotOfAProjectRepositoryIsNeverUnpacked(t *testing.T) {

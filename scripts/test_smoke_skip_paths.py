@@ -70,6 +70,7 @@ NOT_READ = {
     "bench/dashboard/": "a SQL file for the dashboard; the harness does not read it",
     "bench/tests/": "the harness's unit tests, run by python-tests, not by the eval",
     "scripts/check_skill_size.py": "deploy/docker/skill_documents.py names it as one of its own readers",
+    "scripts/check_prompt_assets.py": "deploy/docker/skill_documents.py names it as one of its own readers",
     "LICENSE": "ci-revalidate.sh names it in its inert-path regex",
     "OWNERS": "ci-revalidate.sh names it in its inert-path regex",
     "OWNERS_ALIASES": "ci-revalidate.sh names it in its inert-path regex",

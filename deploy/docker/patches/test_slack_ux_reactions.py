@@ -2,11 +2,9 @@
 
 Run: python3 -m pytest deploy/docker/patches/test_slack_ux_reactions.py
 
-The fixture carries upstream's two reaction hooks verbatim (v2026.9.14). The
-tests apply the patch, exec both the patched and the unpatched fixture, and
-drive them with a stub adapter: with the flag off the patched hooks must make
-exactly the calls upstream makes, which is the flag-off identity for this
-surface; with it on, the runtime module takes over.
+The fixture carries upstream's two reaction hooks verbatim (v2026.9.14), for
+the verifier's read of the adapter members the runtime module calls. The
+runtime module is driven with a stub adapter.
 """
 
 import asyncio
@@ -26,7 +24,6 @@ SCRIPTS = HERE.parents[2] / "agents" / "platform" / "scripts"
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(SCRIPTS))
 
-import apply_slack_ux_reactions as applier
 import slack_ux_reactions as runtime
 import verify_slack_ux_reactions as verifier
 
@@ -120,7 +117,7 @@ class _Root:
 
     def __init__(self):
         self.dir = Path(tempfile.mkdtemp())
-        adapter = self.dir / applier.RELATIVE
+        adapter = self.dir / verifier.ADAPTER
         adapter.parent.mkdir(parents=True)
         adapter.write_text(UPSTREAM)
         gateway = self.dir / "gateway"
@@ -128,51 +125,22 @@ class _Root:
         shutil.copy(HERE / "slack_ux_reactions.py", gateway / "slack_ux_reactions.py")
         (gateway / "__init__.py").write_text("")
 
-    def load(self, name):
-        """Exec the (possibly patched) fixture adapter with ``gateway`` importable."""
-        sys.path.insert(0, str(self.dir))
-        try:
-            sys.modules.pop("gateway", None)
-            sys.modules.pop("gateway.slack_ux_reactions", None)
-            namespace = {"MessageEvent": object, "__name__": name}
-            exec(compile((self.dir / applier.RELATIVE).read_text(), name, "exec"), namespace)  # noqa: S102
-            return namespace
-        finally:
-            sys.path.remove(str(self.dir))
-
     def cleanup(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
-class ApplierTest(unittest.TestCase):
+class VerifierTest(unittest.TestCase):
     def setUp(self):
         self.root = _Root()
         self.addCleanup(self.root.cleanup)
 
-    def test_applies_once(self):
-        applier.apply(self.root.dir)
-        text = (self.root.dir / applier.RELATIVE).read_text()
-        self.assertEqual(text.count(applier.BUILD_MARKER), 2)
-        with self.assertRaises(SystemExit):
-            applier.apply(self.root.dir)
-
-    def test_drifted_docstring_fails_loudly(self):
-        path = self.root.dir / applier.RELATIVE
-        path.write_text(UPSTREAM.replace("when message processing begins", "on start"))
-        with self.assertRaises(SystemExit) as caught:
-            applier.apply(self.root.dir)
-        self.assertIn("on_processing_start docstring", str(caught.exception))
-        self.assertEqual(path.read_text(), UPSTREAM.replace("when message processing begins", "on start"))
-
-    def test_verifier_passes_on_patched_tree(self):
+    def test_verifier_passes_on_the_adapter_fixture(self):
         # The board read needs the image's hermes_cli; the image build runs it.
-        applier.apply(self.root.dir)
         with mock.patch.dict(os.environ, {}, clear=False):
             verifier.main(self.root.dir, board_read=False)
 
     def test_verifier_refuses_a_drifted_adapter_member(self):
-        applier.apply(self.root.dir)
-        path = self.root.dir / applier.RELATIVE
+        path = self.root.dir / verifier.ADAPTER
         patched = path.read_text()
         drifts = {
             "react keyword": ("team_id, *, remove):", "team_id, remove=False):"),
@@ -187,10 +155,6 @@ class ApplierTest(unittest.TestCase):
                 'self._reacting_message_ids = {"m"}',
                 'self._reacting_message_ids = {"m"}\n        self._reacting_message_ids = []',
             ),
-            "hook parameter renamed": (
-                "event: MessageEvent, outcome: ProcessingOutcome)",
-                "event: MessageEvent, result: ProcessingOutcome)",
-            ),
         }
         for name, (old, new) in drifts.items():
             with self.subTest(drift=name):
@@ -203,8 +167,7 @@ class ApplierTest(unittest.TestCase):
 
     def test_verifier_reads_the_set_off_the_adapter_class(self):
         # A set assigned in another class does not make the adapter's a set.
-        applier.apply(self.root.dir)
-        path = self.root.dir / applier.RELATIVE
+        path = self.root.dir / verifier.ADAPTER
         patched = path.read_text()
         drifted = patched.replace('self._reacting_message_ids = {"m"}', "self._reacting_message_ids = []")
         drifted += "\n\nclass Other:\n    def __init__(self):\n        self._reacting_message_ids = set()\n"
@@ -215,8 +178,7 @@ class ApplierTest(unittest.TestCase):
     def test_verifier_reads_the_members_off_the_adapter_class(self):
         # A mixin above the adapter keeps the expected shape; the adapter's own
         # _react swaps timestamp and emoji, which the runtime would call wrong.
-        applier.apply(self.root.dir)
-        path = self.root.dir / applier.RELATIVE
+        path = self.root.dir / verifier.ADAPTER
         patched = path.read_text()
         mixin = "class _Mixin:\n    async def _react(self, channel, timestamp, emoji, team_id, *, remove):\n        pass\n\n\n"
         drifted = patched.replace(
@@ -227,79 +189,6 @@ class ApplierTest(unittest.TestCase):
         path.write_text(drifted)
         with self.assertRaises(SystemExit):
             verifier.check_adapter(self.root.dir)
-
-    def test_verifier_reads_the_hooks_off_the_adapter_class(self):
-        # Guarded hooks on another class do not guard the adapter's own, which
-        # the runtime calls. Placed before the adapter they catch a module walk
-        # that takes the first match; after it, one that takes the last.
-        applier.apply(self.root.dir)
-        path = self.root.dir / applier.RELATIVE
-        other = path.read_text().replace("class SlackAdapter", "class Other", 1)
-        for name, source in (("other first", other + "\n\n" + UPSTREAM), ("other last", UPSTREAM + "\n\n" + other)):
-            with self.subTest(name):
-                path.write_text(source)
-                with self.assertRaises(SystemExit):
-                    verifier.check_adapter(self.root.dir)
-
-    def test_verifier_refuses_unpatched_tree(self):
-        with self.assertRaises(SystemExit):
-            verifier.main(self.root.dir)
-
-
-class FlagOffIdentityTest(unittest.TestCase):
-    """With KAGE_SLACK_UX off the patched hooks make exactly upstream's calls."""
-
-    SCENARIOS = (
-        ("fix it", "SUCCESS"),
-        ("is it down?", "FAILURE"),
-        ("checkout is down", "CANCELLED"),
-    )
-
-    def _calls(self, namespace, text, outcome):
-        adapter = namespace["SlackAdapter"]()
-        event = _event(text)
-        _run(adapter.on_processing_start(event))
-        _run(adapter.on_processing_complete(event, namespace["ProcessingOutcome"][outcome]))
-        untracked = namespace["SlackAdapter"]()
-        untracked._reacting_message_ids = set()
-        _run(untracked.on_processing_start(event))
-        return adapter.calls + untracked.calls
-
-    def test_identical_to_upstream(self):
-        root = _Root()
-        self.addCleanup(root.cleanup)
-        upstream = root.load("upstream_fixture")
-        applier.apply(root.dir)
-        patched = root.load("patched_fixture")
-        for value in ("", "0", "false"):
-            with mock.patch.dict(os.environ, {"KAGE_SLACK_UX": value}):
-                for text, outcome in self.SCENARIOS:
-                    with self.subTest(flag=value, text=text, outcome=outcome):
-                        self.assertEqual(
-                            self._calls(patched, text, outcome), self._calls(upstream, text, outcome)
-                        )
-
-    def test_flag_on_hands_over(self):
-        root = _Root()
-        self.addCleanup(root.cleanup)
-        applier.apply(root.dir)
-        patched = root.load("patched_fixture_on")
-        reactions = sys.modules["gateway.slack_ux_reactions"]
-        adapter = patched["SlackAdapter"]()
-        event = _event("fix it")
-        with mock.patch.dict(os.environ, {"KAGE_SLACK_UX": "1"}), mock.patch.object(
-            reactions, "open_cards", mock.AsyncMock(return_value={})
-        ):
-            _run(adapter.on_processing_start(event))
-            _run(adapter.on_processing_complete(event, patched["ProcessingOutcome"].SUCCESS))
-            adapter._reacting_message_ids = {"m"}
-            _run(adapter.on_processing_start(event))
-            _run(adapter.on_processing_complete(event, patched["ProcessingOutcome"].FAILURE))
-        kind = (CHANNEL, ASK, "hammer_and_wrench", TEAM)
-        self.assertEqual(
-            adapter.calls,
-            [(*kind, False), (*kind, True), (*kind, False), (CHANNEL, ASK, "x", TEAM, False), (*kind, True)],
-        )
 
 
 class DisplayTest(unittest.TestCase):

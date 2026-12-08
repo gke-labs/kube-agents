@@ -86,8 +86,7 @@ func TestHeldStopWhileReconnectingHandsBackAtOnce(t *testing.T) {
 	t.Cleanup(direct.Close)
 	for round := 0; round < 5; round++ {
 		proxy := newCutProxy(t, target)
-		x, err := Connect(h.ctx, proxy.url(), WithName("proxied"),
-			WithNATSOptions(nats.ReconnectWait(50*time.Millisecond)))
+		x, err := Connect(h.ctx, proxy.url(), WithName("proxied"))
 		if err != nil {
 			t.Fatalf("Connect proxied: %v", err)
 		}
@@ -169,8 +168,7 @@ func TestHeldStopJustBeforeAReconnectHandsBackAtOnce(t *testing.T) {
 	t.Cleanup(direct.Close)
 	for round := 0; round < 1; round++ {
 		proxy := newCutProxy(t, target)
-		x, err := Connect(h.ctx, proxy.url(), WithName("proxied"),
-			WithNATSOptions(nats.ReconnectWait(50*time.Millisecond)))
+		x, err := Connect(h.ctx, proxy.url(), WithName("proxied"))
 		if err != nil {
 			t.Fatalf("Connect proxied: %v", err)
 		}

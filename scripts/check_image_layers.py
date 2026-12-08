@@ -10,7 +10,7 @@ you how close it is.
 This module owns the question of which image the gate points at, and the
 Dockerfile's layer-budget note defers to it. That chain used to end at
 ``credential-proxy``, which is why this checked the sidecar image; the sidecar
-now builds from ``agent-base`` through a short ``proxy-tools`` stage instead, so
+now builds from the python base through a short ``proxy-tools`` stage instead, so
 ``platform`` is the deepest thing shipped and is what the default below names.
 Move ``DEFAULT_IMAGE`` if that ever stops being true -- a gate pointed at the
 shallower chain reports headroom that is not the headroom at risk. The one
