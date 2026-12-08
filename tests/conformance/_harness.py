@@ -501,7 +501,7 @@ SOURCES: dict[str, Source] = {
     # reads: under a project's grant, that project's own scope alone (#6667).
     "a2a_capability_verb": Source(
         "a2a/capability/verb.go",
-        ("func PermitsProfile(", "func Permits("),
+        ("func PermitsProfile(", "func PermitsProfileScript(", "func Permits("),
     ),
     "a2a_capability_entry": Source(
         "a2a/capability/entry.go",
