@@ -1033,7 +1033,7 @@ def get_target_projects(
         # Refused before anything is read: a scoped sandbox without the flags
         # must not describe a project the worker named, since the refusal that
         # follows says the collector may not touch it.
-        if declared_scope.args_missing:
+        if declared_scope.bare_override_refused():
             if notes is not None:
                 notes.append(declared_scope.empty_error())
             return []

@@ -268,8 +268,10 @@ type Config struct {
 	// pod) file where core-agent-harness synchronously records the most
 	// recently loaded persona skill so mcp-relay and credential_proxy_client
 	// can attach standard agent-skills attribution (activeskill.go). Sits
-	// beside TaskTokenFile or TurnCredentialFile outside the model's writable
-	// workdir; empty disables active-skill propagation.
+	// beside TaskTokenFile or TurnCredentialFile on the task-token tmpfs off
+	// /scratch (same-UID tool children can read/write it, which is harmless
+	// because attribution is metrics-only); empty disables active-skill
+	// propagation.
 	ActiveSkillFile string
 
 	// TaskDeadline bounds the harness wall clock below the pod's own
@@ -286,6 +288,11 @@ type Config struct {
 	// the adapter on (the `worker-adapter mcp` subcommand dials it). Empty
 	// disables the listener, and the harness has no way to delegate.
 	DelegateSocket string
+
+	// DelegationResultDir is where a dispatched task's delegated results
+	// are also written as files when its wait settles (#8359): one per
+	// child, named in the delivery turn. Empty writes none.
+	DelegationResultDir string
 
 	// TaskStem names the consumers of a profile worker's task connection
 	// (lib.TaskConsumerStem), which the callout grants instead of the pod's.
@@ -846,10 +853,6 @@ type turnPlan struct {
 	// result line prices its own turn rather than the whole session.
 	costSeen  float64
 	costKnown bool
-	// setupErr is a pod-side setup failure from before the run (the
-	// dispatched worker's persona config). The run publishes a failed
-	// terminal for it and runs nothing.
-	setupErr error
 	// script is the helper script a script-run task runs in place of the
 	// harness, cleared by prepareScript (#5622). scriptRefusal, set
 	// instead, is why it can't run: the task is rejected and nothing runs.
@@ -948,12 +951,6 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		if err := exec.PublishStatus(ctx, lib.StateSubmitted, false); err != nil {
 			return done(Result{}, fmt.Errorf("publish submitted: %w", err))
 		}
-	}
-
-	if plan.setupErr != nil {
-		state := lib.StateFailed
-		ferr := a.finalize(state, "reason: harness-config-failed - "+plan.setupErr.Error(), "")
-		return broken(Result{State: state}, ferr)
 	}
 
 	// Authorization comes before content. The capability the gateway minted
@@ -1516,6 +1513,9 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		left := 0
 		if why != "deadline-reserve" {
 			left = roundsLeft()
+		}
+		for _, err := range wait.saveResults(a.cfg.DelegationResultDir, a.scrub) {
+			log.Warn("a delegated result's file not written; its report goes without a path", "task", a.taskID, "err", err)
 		}
 		return wait.childDelivery(a.scrub, left)
 	}
@@ -2438,20 +2438,13 @@ func (a *adapter) publishResult(text string, layout bool) error {
 		return errPanicked
 	}
 	a.seam(seamResult, a.taskID)
+	// The scrub and the layout are CPU only, so they run before the publish
+	// window opens, as the Hermes bridge folds its answer before its window
+	// (finalizeLocked): on an answer near the cap under load they would
+	// otherwise spend the time the chunks' publishes need.
+	shown, chat := a.resultParts(text, layout)
 	ctx, cancel := context.WithTimeout(context.Background(), terminalPublishTimeout)
 	defer cancel()
-	scrubbed := a.scrub(text)
-	shown := scrubbed
-	var chat []lib.Part
-	if layout {
-		if part, ok := chatanswer.ResultPart(scrubbed); ok {
-			chat = []lib.Part{part}
-		}
-		// The text a person reads carries no step line: the step is the chat
-		// message's button, and a backend that shows the text alone shows no
-		// bracketed line either (the Hermes bridge's rule, chatanswer.VisibleOr).
-		shown = chatanswer.VisibleOr(scrubbed)
-	}
 	chunks := chunkString(shown, resultChunkSize)
 	for i, chunk := range chunks {
 		last := i == len(chunks)-1
@@ -2472,6 +2465,23 @@ func (a *adapter) publishResult(text string, layout bool) error {
 		}
 	}
 	return nil
+}
+
+// resultParts is the result's text as a person reads it and, with layout,
+// its kube-agents.chat/v1 message: both read off the scrubbed answer. The
+// text carries no step line: the step is the chat message's button, and a
+// backend that shows the text alone shows no bracketed line either (the
+// Hermes bridge's rule, chatanswer.VisibleOr).
+func (a *adapter) resultParts(text string, layout bool) (string, []lib.Part) {
+	scrubbed := a.scrub(text)
+	if !layout {
+		return scrubbed, nil
+	}
+	var chat []lib.Part
+	if part, ok := chatanswer.ResultPart(scrubbed); ok {
+		chat = []lib.Part{part}
+	}
+	return chatanswer.VisibleOr(scrubbed), chat
 }
 
 // publishSteerRefusal answers one steer that arrived too late to absorb with
