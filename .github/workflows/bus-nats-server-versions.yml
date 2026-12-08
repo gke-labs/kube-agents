@@ -12,7 +12,10 @@ name: Bus nats-server Version Tests
 #     append, on a real server;
 #   - the rendered nats.conf forming a cluster over verified routes, and its
 #     retry when the seed route port is taken;
-#   - bustest's own cluster check.
+#   - bustest's own cluster check;
+#   - the bus version walk's gate reading three real servers' /varz and
+#     /jsz (#8445). That one has no embedded form: it skips unless the
+#     binary is set, so this workflow is the only place it runs.
 #
 # The binary comes from the pinned image by digest, through
 # hack/nats-server-bin.sh: no container runtime, every blob checked against
@@ -43,6 +46,7 @@ on:
       - "k8s-operator/internal/controller/platformagent_a2a_bus_walk*"
       - "k8s-operator/internal/controller/platformagent_a2a_bus_running.go"
       - "k8s-operator/internal/controller/platformagent_a2a_bus_meta_repair.go"
+      - "k8s-operator/internal/controller/platformagent_a2a_bus_version.go"
       - "k8s-operator/internal/controller/platformagent_a2a_manifests.go"
       - "k8s-operator/go.mod"
       - "k8s-operator/go.sum"
@@ -88,6 +92,7 @@ jobs:
               - "k8s-operator/internal/controller/platformagent_a2a_bus_walk*"
               - "k8s-operator/internal/controller/platformagent_a2a_bus_running.go"
               - "k8s-operator/internal/controller/platformagent_a2a_bus_meta_repair.go"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_version.go"
               - "k8s-operator/internal/controller/platformagent_a2a_manifests.go"
               - "k8s-operator/go.mod"
               - "k8s-operator/go.sum"

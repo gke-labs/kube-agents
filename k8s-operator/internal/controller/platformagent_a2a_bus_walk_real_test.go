@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,9 +25,12 @@ import (
 // A2A_BUS_NATS_SERVER_BIN names (#8445). The rig's other tests feed the gate
 // decoded answers; this one gives it each server's own /varz and /jsz, read
 // with the decoders the operator uses, so a field a version renames or moves
-// fails here rather than on a cluster. Only the address differs from
-// production: a pod IP on the monitor port there, each server's own
-// monitoring listener here.
+// fails here rather than on a cluster. The reads are the operator's own
+// decoders and HTTP client at each server's own monitoring listener, where
+// production goes by pod IP on the monitor port; the version read keeps the
+// operator's ordinal fence and its server-name check. Not covered: the pod
+// lookups and URL building, and the production config's named account (the
+// servers here keep their streams in the global account).
 func TestTheGateReadsARealServerAtItsVersion(t *testing.T) {
 	bin := bustest.Binary(t)
 	if bin == "" {
@@ -79,13 +83,23 @@ func TestTheGateReadsARealServerAtItsVersion(t *testing.T) {
 		}
 		return views, nil
 	}
+	// The last decode of each server's streams, kept so the test can check
+	// that the stream half of the gate judged a real replica group: the gate
+	// passes a server that reports no streams at all, so without this a
+	// renamed /jsz stream field would pass here too.
+	var streamsMu sync.Mutex
+	decoded := map[string]map[string]a2aBusStreamCluster{}
 	r.busServerStreams = func(ctx context.Context, _ *agentv1alpha1.PlatformAgent, pod string) (map[string]a2aBusStreamCluster, error) {
 		resp, err := realBusGet(ctx, monitor[pod]+a2aBusJszPath+a2aBusJszStreamsQuery)
 		if err != nil {
 			return nil, err
 		}
 		defer func() { _ = resp.Body.Close() }()
-		return decodeA2ABusServerStreams(resp.Body)
+		streams, err := decodeA2ABusServerStreams(resp.Body)
+		streamsMu.Lock()
+		decoded[pod] = streams
+		streamsMu.Unlock()
+		return streams, err
 	}
 
 	// One replicated stream, so the per-stream read has a replica group to
@@ -126,6 +140,30 @@ func TestTheGateReadsARealServerAtItsVersion(t *testing.T) {
 	}
 	if !g.Pass || !g.Settled || g.Failed != "" {
 		t.Fatalf("gate at the binary's own version %s = %+v, want a pass", version, g)
+	}
+	// The pass has to rest on the stream: its leader's report, as decoded,
+	// names all three servers, each current.
+	streamsMu.Lock()
+	var leaderView *a2aBusStreamCluster
+	for pod, streams := range decoded {
+		if c, ok := streams["$G/TASKS"]; ok && c.Leader == pod {
+			leaderView = &c
+		}
+	}
+	streamsMu.Unlock()
+	if leaderView == nil {
+		t.Fatalf("no server's decoded /jsz streams named itself leader of TASKS (decoded %v): the stream half of the gate judged nothing", decoded)
+	}
+	current := map[string]bool{}
+	for _, m := range leaderView.Members {
+		if m.Current {
+			current[m.Name] = true
+		}
+	}
+	for name := range monitor {
+		if !current[name] {
+			t.Fatalf("TASKS's leader %s reports members %+v: want %s among them, current", leaderView.Leader, leaderView.Members, name)
+		}
 	}
 
 	next := version
