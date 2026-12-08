@@ -128,6 +128,12 @@ const (
 	noCallerLimit = 0
 	// userAgentSeparator joins the default client-go User-Agent and an embedder's suffix.
 	userAgentSeparator = " "
+
+	// The fail-fast window's flag and variable: k8sapiproxy.Config.ConnectFailureTTL.
+	connectFailureTTLFlag = "connect-failure-ttl"
+	connectFailureTTLEnv  = "KUBE_PROXY_CONNECT_FAILURE_TTL"
+	// connectFailFastOff is the flag's default: the stock binary answers for no cluster.
+	connectFailFastOff time.Duration = 0
 )
 
 type unauthenticatedAuthenticator struct{}
@@ -233,6 +239,7 @@ type proxyConfig struct {
 	maxInFlight              int
 	maxInFlightPerCaller     int
 	maxLongRunningPerCaller  int
+	connectFailureTTL        time.Duration
 	jwtIssuer                string
 	jwtKeySetURL             string
 	jwtAudiences             string
@@ -293,6 +300,7 @@ func registerFlags(fs *flag.FlagSet, cfg *proxyConfig) {
 	fs.IntVar(&cfg.maxInFlight, "max-in-flight", envIntOrDefault(maxInFlightEnv, defaultMaxInFlight), "Forwarded requests in flight before kube-proxy answers 429 with Retry-After; watches and long-running subresources do not count (0 disables the cap)")
 	fs.IntVar(&cfg.maxInFlightPerCaller, maxInFlightPerCallerFlag, envIntOrDefault(maxInFlightPerCallerEnv, noCallerLimit), "Requests one caller, by username, may have in flight before kube-proxy answers its next 429 with Retry-After; checked before --max-in-flight, and watches and long-running subresources do not count (0 sets no limit)")
 	fs.IntVar(&cfg.maxLongRunningPerCaller, maxLongRunningPerCallerFlag, envIntOrDefault(maxLongRunningPerCallerEnv, noCallerLimit), "Watches and long-running subresource requests (log, exec, attach, portforward, proxy) one caller, by username, may have open before kube-proxy answers its next 429 with Retry-After (0 sets no limit)")
+	fs.DurationVar(&cfg.connectFailureTTL, connectFailureTTLFlag, envDurationOrDefault(connectFailureTTLEnv, connectFailFastOff), "How long kube-proxy answers a cluster's requests 502 without a connection attempt after two attempts, one after the other, failed to connect, before one request tries again (0s, the default, is off; a negative value is an error)")
 }
 
 func parseFlags(fs *flag.FlagSet, args []string, cfg *proxyConfig) error {
@@ -577,6 +585,10 @@ func buildHandler(
 	if err != nil {
 		return nil, err
 	}
+	connectFailureTTL, err := connectFailureTTLConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
 	callerLimits, err := callerLimitsFunc(cfg)
 	if err != nil {
 		return nil, err
@@ -781,17 +793,18 @@ func buildHandler(
 			AllowUpgradeSubresources: cfg.allowUpgradeSubresources,
 			DenyStreaming:            cfg.denyStreaming,
 		},
-		DefaultClusterID: defaultClusterID,
-		Cache:            cacheCfg,
-		CallerPartition:  callerPartition,
-		Exclusions:       k8sapiproxy.NewExclusions(cfg.scopeFile, cfg.excludeHostCluster),
-		Holds:            k8sapiproxy.NewHolds(cfg.holdFile, cfg.excludeHostCluster),
-		Logger:           logger,
-		Metrics:          metrics,
-		TracerProvider:   tp,
-		MaxInFlight:      cfg.maxInFlight,
-		CallerLimits:     callerLimits,
-		Streams:          cfg.embedder.Streams,
+		DefaultClusterID:  defaultClusterID,
+		Cache:             cacheCfg,
+		CallerPartition:   callerPartition,
+		Exclusions:        k8sapiproxy.NewExclusions(cfg.scopeFile, cfg.excludeHostCluster),
+		Holds:             k8sapiproxy.NewHolds(cfg.holdFile, cfg.excludeHostCluster),
+		Logger:            logger,
+		Metrics:           metrics,
+		TracerProvider:    tp,
+		MaxInFlight:       cfg.maxInFlight,
+		CallerLimits:      callerLimits,
+		Streams:           cfg.embedder.Streams,
+		ConnectFailureTTL: connectFailureTTL,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize k8s-api-proxy handler: %w", err)
@@ -802,6 +815,17 @@ func buildHandler(
 		}
 	}
 	return handler, nil
+}
+
+// connectFailureTTLConfig is the k8sapiproxy.Config.ConnectFailureTTL --connect-failure-ttl
+// asks for: the flag's value, where 0 is off and a positive duration is the window. The
+// library reads a negative value as off too; the binary refuses one, since it is more
+// likely a mistake than a way to say 0.
+func connectFailureTTLConfig(cfg proxyConfig) (time.Duration, error) {
+	if cfg.connectFailureTTL < 0 {
+		return 0, fmt.Errorf("--%s %s is negative", connectFailureTTLFlag, cfg.connectFailureTTL)
+	}
+	return cfg.connectFailureTTL, nil
 }
 
 // callerLimitsFunc is the k8sapiproxy.Config.CallerLimits the flags and the embedder ask

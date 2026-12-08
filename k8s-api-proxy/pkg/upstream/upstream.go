@@ -287,7 +287,20 @@ func (t *Transport) RoundTripCluster(ctx context.Context, clusterID string, req 
 	// client-go's bearer token round tripper keeps an Authorization header it finds, so a
 	// caller's credential must not reach it even if a caller of this method left one.
 	out.Header.Del(authorizationHeader)
-	resp, err := rt.forRequest(out).RoundTrip(out)
+	// For a handler that asks (k8sapiproxy.Config.ConnectFailureTTL), a failure to connect
+	// comes back as a *k8sapiproxy.UpstreamConnectError, which it counts towards answering
+	// the cluster's requests without calling here. An upgrade is left out: it dials a
+	// connection of its own every time, so its failure says nothing about the pooled
+	// connections the cluster's other requests use. The transports stay as client-go builds
+	// them: its 30-second dial and 10-second TLS handshake timeouts, and no
+	// response-header timeout, which would cut off a slow list.
+	var resp *http.Response
+	var err error
+	if isUpgrade(out) {
+		resp, err = rt.forRequest(out).RoundTrip(out)
+	} else {
+		resp, err = k8sapiproxy.RoundTripUpstream(rt.forRequest(out), out)
+	}
 	if err != nil {
 		if ctx.Err() == nil && target != t.inClusterTarget {
 			// The endpoint may have moved, as when a cluster is recreated; resolve it again,
@@ -629,10 +642,15 @@ func newRoundTrippers(cfg *rest.Config) (*roundTrippers, error) {
 }
 
 func (r *roundTrippers) forRequest(req *http.Request) http.RoundTripper {
-	if httpguts.HeaderValuesContainsToken(req.Header[connectionHeader], upgradeToken) {
+	if isUpgrade(req) {
 		return r.upgrade
 	}
 	return r.rt
+}
+
+// isUpgrade reports a request that asks to switch protocols, which goes over r.upgrade.
+func isUpgrade(req *http.Request) bool {
+	return httpguts.HeaderValuesContainsToken(req.Header[connectionHeader], upgradeToken)
 }
 
 // targetURL parses an API server address, adding https:// to a bare host or IP address, and

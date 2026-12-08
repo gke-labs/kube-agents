@@ -36,6 +36,7 @@ const (
 	inFlightSlotsCapacityName   = "in_flight_slots_capacity"
 	inFlightSlotsRefusedName    = "in_flight_slots_refused_total"
 	longRunningRequestsName     = "long_running_requests"
+	upstreamFailFastTotalName   = "upstream_fail_fast_total"
 	processStartTimeSecondsName = "process_start_time_seconds"
 	certReloadFailuresTotalName = "certificate_reload_failures_total"
 
@@ -223,6 +224,7 @@ type Metrics struct {
 	slotsCapacity    prometheus.Gauge
 	slotsRefused     prometheus.Counter
 	longRunning      prometheus.Gauge
+	upstreamFailFast prometheus.Counter
 	processStart     prometheus.Gauge
 	certReloadFails  prometheus.Counter
 }
@@ -305,6 +307,12 @@ func NewMetrics() *Metrics {
 			Name:      inFlightSlotsRefusedName,
 			Help:      "Total Kubernetes API requests answered 429 because every shared in-flight slot (--max-in-flight) was taken; a caller's or a group's own limit is not counted here.",
 		}),
+		upstreamFailFast: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      upstreamFailFastTotalName,
+			Help:      "Total Kubernetes API requests answered 502 without a connection attempt because the last attempts to connect to their cluster failed; the attempts that failed are not counted here.",
+		}),
 		longRunning: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
@@ -336,6 +344,7 @@ func NewMetrics() *Metrics {
 		m.slotsInUse,
 		m.slotsCapacity,
 		m.slotsRefused,
+		m.upstreamFailFast,
 		m.longRunning,
 		m.processStart,
 		m.certReloadFails,
@@ -424,6 +433,14 @@ func (m *Metrics) recordSlotRefusal() {
 		return
 	}
 	m.slotsRefused.Inc()
+}
+
+// recordUpstreamFailFast counts a request answered without a connection attempt.
+func (m *Metrics) recordUpstreamFailFast() {
+	if m == nil {
+		return
+	}
+	m.upstreamFailFast.Inc()
 }
 
 // addLongRunning moves the count of admitted long-running requests open by delta.
