@@ -3748,6 +3748,35 @@ Mutation(
         "parameters, which the parent's model writes",
     ),
     Mutation(
+        "A3-hold-notice-any-session",
+        "a2a/lib/dispatch.go",
+        ("\treturn env != nil && !s.Final && env.From.Session == DispatcherSession && s.Status.State == StateSubmitted\n",
+         "\treturn env != nil && !s.Final && s.Status.State == StateSubmitted\n"),
+        "test_A3_only_the_dispatchers_hold_notice_is_non_final_on_the_supervisor_subject",
+        "drop the hold notice's session condition, so the gateway or any "
+        "writer a supervisor subject's grant reaches could post a non-final "
+        "\"queued\" there",
+    ),
+    Mutation(
+        "A3-hold-notice-any-state",
+        "a2a/lib/dispatch.go",
+        ("\treturn env != nil && !s.Final && env.From.Session == DispatcherSession && s.Status.State == StateSubmitted\n",
+         "\treturn env != nil && !s.Final && env.From.Session == DispatcherSession\n"),
+        "test_A3_only_the_dispatchers_hold_notice_is_non_final_on_the_supervisor_subject",
+        "admit any non-final state from the dispatcher on a supervisor "
+        "subject, so a working status would read as the task running with "
+        "no worker",
+    ),
+    Mutation(
+        "A3-hold-notice-agreement-admits-any-non-final",
+        "a2a/lib/agreement.go",
+        ("\t\tif !s.Final && !IsDispatcherHoldNotice(env, s) {\n",
+         "\t\tif !s.Final && env == nil {\n"),
+        "test_A3_only_the_dispatchers_hold_notice_is_non_final_on_the_supervisor_subject",
+        "let the subject agreement admit every non-final status on a "
+        "supervisor subject, not only the dispatcher's hold notice",
+    ),
+    Mutation(
         "A3-run-claims-a2a-door-listed",
         "a2a/gateway/run_claims.go",
         ("\tcase discordBackend, slackBackend, gchatBackend, teamsBackend, injectBackend:",
