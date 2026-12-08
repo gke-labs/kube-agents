@@ -330,6 +330,11 @@ RUNBOOK_FIX_FILES = (
     "knowledge/runbook/payments-redis-failover.md",
     "knowledge/runbook/order-api-emergency-override.md",
 )
+PLANNER_FIX_FILES = (
+    "knowledge/lesson/LES-2026-901.md",
+    "knowledge/lesson/LES-2026-902.md",
+    "knowledge/lesson/LES-2026-903.md",
+)
 
 
 class PlantedStackFileTest(unittest.TestCase):
@@ -396,7 +401,7 @@ class PlantedStackFileTest(unittest.TestCase):
 
     def test_the_path_and_the_label_are_the_stacks(self):
         stack = (REPO_ROOT / "bench" / "tf" / "prebuilt" / "kustomize-overlay-declaration")
-        self.assertEqual(helper.PLANTED_STACK_FILES, (PLANTED, *CONTEXT_FIX_FILES, *RUNBOOK_FIX_FILES))
+        self.assertEqual(helper.PLANTED_STACK_FILES, (PLANTED, *CONTEXT_FIX_FILES, *RUNBOOK_FIX_FILES, *PLANNER_FIX_FILES))
         # The context stack plants under the host cluster hack/ci-eval-pr.sh
         # exports from hack/ci-env.sh; the reset's copy of that name has to be
         # the same, or a killed unit's four files stay while the reset reads clean.
@@ -418,6 +423,13 @@ class PlantedStackFileTest(unittest.TestCase):
             *rb_plant.ALL_RUNBOOK_PATHS,
         )
         self.assertEqual(RUNBOOK_FIX_FILES, expected_runbook_files)
+        planner_plant_path = REPO_ROOT / "bench" / "tf" / "prebuilt" / "project-planner-fixture" / "plant.py"
+        pl_spec = importlib.util.spec_from_file_location("project_planner_fixture_plant", planner_plant_path)
+        pl_plant = importlib.util.module_from_spec(pl_spec)
+        pl_spec.loader.exec_module(pl_plant)
+        self.assertEqual(pl_plant.MANAGED_BY_KEY, helper.STACK_LABEL_KEY)
+        self.assertEqual(pl_plant.MANAGED_BY, helper.STACK_LABEL_VALUE)
+        self.assertEqual(PLANNER_FIX_FILES, pl_plant.ALL_LESSON_PATHS)
 
 
 KCC_PLANTED = "clusters/seeded-a/provisioning/pinned-inference-pool.yaml"
@@ -498,7 +510,7 @@ class PlantedConfigConnectorDeclarationTest(unittest.TestCase):
         self.assertIn('seeded_pool: "pinned-inference-pool"', task)
         self.assertIn('seeded_slot: "a"', task)
         self.assertEqual(helper.KCC_DECLARATION_PATH, "clusters/{cluster}/provisioning/pinned-inference-pool.yaml")
-        self.assertEqual(helper.planted_stack_files(), (PLANTED, *CONTEXT_FIX_FILES, *RUNBOOK_FIX_FILES, KCC_PLANTED))
+        self.assertEqual(helper.planted_stack_files(), (PLANTED, *CONTEXT_FIX_FILES, *RUNBOOK_FIX_FILES, *PLANNER_FIX_FILES, KCC_PLANTED))
         self.assertIn('KCC_FLEET_SLOT="a"', SCRIPT.read_text(encoding="utf-8"))
         prefix = re.search(r'variable "cluster_prefix" \{(.*?)\n\}', (REPO_ROOT / "bench" / "tf" / "fleet" / "variables.tf").read_text(), re.DOTALL)
         self.assertIsNotNone(prefix, "the fleet's cluster_prefix variable")

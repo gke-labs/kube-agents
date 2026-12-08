@@ -1928,3 +1928,54 @@ func TestTransportRetiredPoolBoundsAndExpiryHeap(t *testing.T) {
 		t.Errorf("after failureTTL: keepActive=%v, dropActive=%v; want true, false", keepActive, dropActive)
 	}
 }
+
+func TestTransportUserAgentValidationAndDiscoveryHeader(t *testing.T) {
+	inClusterSrv := newFakeAPIServer(t, nil)
+	inCluster := &rest.Config{
+		Host:            inClusterSrv.URL,
+		BearerToken:     testSAToken,
+		TLSClientConfig: rest.TLSClientConfig{CAData: inClusterSrv.caPEM()},
+	}
+
+	if _, err := New(context.Background(), Config{InCluster: inCluster, UserAgent: "bad\r\nagent"}); err == nil {
+		t.Fatal("New accepted an invalid Config.UserAgent")
+	}
+
+	gkeAPI := newFakeAPIServer(t, nil)
+	var sawDiscoveryUA atomic.Value
+	containerSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawDiscoveryUA.Store(r.Header.Get("User-Agent"))
+		desc := clusterDescription{Endpoint: strings.TrimPrefix(gkeAPI.URL, "https://")}
+		desc.MasterAuth.ClusterCACertificate = base64.StdEncoding.EncodeToString(gkeAPI.caPEM())
+		_ = json.NewEncoder(w).Encode(desc)
+	}))
+	t.Cleanup(containerSrv.Close)
+
+	const wantUA = "test-proxy/1.2.3"
+	tr, err := New(context.Background(), Config{
+		InCluster:       inCluster,
+		TokenSource:     oauth2.StaticTokenSource(&oauth2.Token{AccessToken: testToken}),
+		ContainerAPIURL: containerSrv.URL,
+		UserAgent:       wantUA,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	tr.discovery.Transport = &oauth2.Transport{
+		Source: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: testToken}),
+		Base:   containerSrv.Client().Transport,
+	}
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://proxy/api/v1/pods", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := tr.RoundTripCluster(context.Background(), testClusterID, req)
+	if err != nil {
+		t.Fatalf("RoundTripCluster: %v", err)
+	}
+	_ = resp.Body.Close()
+	if got, _ := sawDiscoveryUA.Load().(string); got != wantUA {
+		t.Errorf("Container API discovery User-Agent = %q, want %q", got, wantUA)
+	}
+}
