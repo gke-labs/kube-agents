@@ -408,6 +408,14 @@ type Claims struct {
 	// ScheduledRun, and never at ReportTier. Readers came first: nothing mints
 	// it yet.
 	ReportRun *ReportRun
+	// RepoRead marks a repository-read credential (RepoReadOnly): an
+	// AudienceCredentialProxy credential with no Target that the broker
+	// admits on its version-control read verbs alone. It never carries
+	// Permits, a Trigger, Interactive, a ScheduledRun or a ReportRun, and is
+	// never at ReportTier; a Requester may come with it. Mint writes the claim
+	// only when true, and Verify refuses it present and anything but true.
+	// Readers came first: nothing mints it yet.
+	RepoRead bool
 
 	// IssuedAt, ID (the jti) and Issuer are set by Mint and read back by
 	// Verify; Mint ignores what a caller puts in them.
@@ -438,6 +446,7 @@ type payload struct {
 	Interactive  bool          `json:"interactive,omitempty"`
 	ScheduledRun *ScheduledRun `json:"scheduled_run,omitempty"`
 	ReportRun    *ReportRun    `json:"report_run,omitempty"`
+	RepoRead     bool          `json:"repo_read,omitempty"`
 }
 
 // Mint signs a credential with a task-signing key.
@@ -511,6 +520,9 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 	if c.ReportRun != nil {
 		gc.Data["report_run"] = *c.ReportRun
 	}
+	if c.RepoRead {
+		gc.Data["repo_read"] = true
+	}
 	return gc.Encode(kp)
 }
 
@@ -535,10 +547,10 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 //     AudienceCredentialProxy; permits, when present, is a non-empty list of
 //     known permits, none twice; and an AudienceCredentialProxy credential
 //     with no target must be a report credential (ReportOnly: tier
-//     ReportTier and a trigger) or a claims-only one (ClaimsOnly: a
+//     ReportTier and a trigger), a claims-only one (ClaimsOnly: a
 //     requester and interactive, no permit, trigger, scheduled run or
 //     report run, at
-//     any other tier).
+//     any other tier) or a repository-read one (RepoReadOnly).
 //   - PermitVCSUnattendedWrite needs a builtin schedule/<name> trigger that
 //     binds its stream, and never appears beside PermitVCSProposalCreate.
 //   - requester, interactive and scheduled_run, like trigger, may appear
@@ -548,6 +560,9 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 //   - report_run, likewise only under AudienceCredentialProxy, stands alone:
 //     never beside a trigger, requester, interactive or scheduled_run, and
 //     never at ReportTier.
+//   - repo_read, when present, is true, under AudienceCredentialProxy, with
+//     no target, permit, trigger, interactive, scheduled_run or report_run,
+//     and never at ReportTier.
 func Verify(token string, trusted []string, aud Audience, now time.Time, maxLifetime, skew time.Duration) (Claims, error) {
 	if !aud.known() {
 		return Claims{}, fmt.Errorf("audience %q is not one this package verifies", aud)
@@ -596,6 +611,10 @@ func Verify(token string, trusted []string, aud Audience, now time.Time, maxLife
 	// The same for interactive: Mint writes it only when true.
 	if v, present := gc.Data["interactive"]; present && v != true {
 		return Claims{}, fmt.Errorf("task credential interactive is present and not true")
+	}
+	// And for repo_read.
+	if v, present := gc.Data["repo_read"]; present && v != true {
+		return Claims{}, fmt.Errorf("task credential repo_read is present and not true")
 	}
 	if p.Type != TokenType {
 		return Claims{}, fmt.Errorf("token type %q is not a task credential", p.Type)
@@ -657,6 +676,7 @@ func Verify(token string, trusted []string, aud Audience, now time.Time, maxLife
 		Interactive:  p.Interactive,
 		ScheduledRun: p.ScheduledRun,
 		ReportRun:    p.ReportRun,
+		RepoRead:     p.RepoRead,
 		IssuedAt:     iat,
 		ID:           gc.ID,
 		Issuer:       gc.Issuer,
@@ -733,6 +753,9 @@ func (c Claims) validate() error {
 	if err := c.validateRunClaims(); err != nil {
 		return err
 	}
+	if err := c.validateRepoRead(); err != nil {
+		return err
+	}
 	if slices.Contains(c.Permits, PermitVCSUnattendedWrite) {
 		if slices.Contains(c.Permits, PermitVCSProposalCreate) {
 			return fmt.Errorf("a task credential may not carry both %q and %q", PermitVCSUnattendedWrite, PermitVCSProposalCreate)
@@ -741,12 +764,39 @@ func (c Claims) validate() error {
 			return fmt.Errorf("task credential permit %q needs a builtin %s/<name> trigger that binds its stream", PermitVCSUnattendedWrite, lib.TriggerSourceSchedule)
 		}
 	}
-	// A proxy credential with no target confines nothing, so only two shapes
-	// may omit it: a report credential and a claims-only credential. The
-	// Python verifier's rule, held here too so Mint never makes a shape the
-	// broker refuses (#5619, #5624).
-	if c.Audience == AudienceCredentialProxy && c.Target == nil && !c.ReportOnly() && !c.ClaimsOnly() {
-		return fmt.Errorf("a %q task credential names no target; only a %q task started by a trigger, or an interactive one naming its requester and nothing else, may omit it", AudienceCredentialProxy, ReportTier)
+	// A proxy credential with no target confines nothing, so only three
+	// shapes may omit it: a report credential, a claims-only credential and a
+	// repository-read credential. The Python verifier's rule, held here too
+	// so Mint never makes a shape the broker refuses (#5619, #5624, #8290).
+	if c.Audience == AudienceCredentialProxy && c.Target == nil && !c.ReportOnly() && !c.ClaimsOnly() && !c.RepoReadOnly() {
+		return fmt.Errorf("a %q task credential names no target; only a %q task started by a trigger, an interactive one naming its requester and nothing else, or a repository-read one may omit it", AudienceCredentialProxy, ReportTier)
+	}
+	return nil
+}
+
+// validateRepoRead holds repo_read to its one shape (RepoReadOnly), so Mint
+// never makes, and Verify never takes, a credential that claims it beside
+// anything that would widen what the broker admits it to: a target, a permit
+// (a repository-read credential never writes), a trigger, interactive, a
+// scheduled run or a report run, or ReportTier. A requester may come with it:
+// a task below a person's turn carries one.
+func (c Claims) validateRepoRead() error {
+	if !c.RepoRead {
+		return nil
+	}
+	switch {
+	case c.Audience != AudienceCredentialProxy:
+		return fmt.Errorf("a %q task credential may not carry repo_read; only %q does", c.Audience, AudienceCredentialProxy)
+	case c.Target != nil:
+		return fmt.Errorf("a repository-read task credential names a target")
+	case len(c.Permits) > 0:
+		return fmt.Errorf("a repository-read task credential carries a permit")
+	case c.Trigger != nil:
+		return fmt.Errorf("a repository-read task credential names a trigger")
+	case c.Interactive || c.ScheduledRun != nil || c.ReportRun != nil:
+		return fmt.Errorf("a repository-read task credential is interactive or names a scheduled run or a report run")
+	case c.Tier == ReportTier:
+		return fmt.Errorf("a repository-read task credential is at tier %q", ReportTier)
 	}
 	return nil
 }
@@ -755,7 +805,19 @@ func (c Claims) validate() error {
 // credential with no target, at ReportTier, that a trigger started. It
 // confines no cluster, and the broker holds it to the audit-report routes.
 func (c Claims) ReportOnly() bool {
-	return c.Audience == AudienceCredentialProxy && c.Target == nil && c.Tier == ReportTier && c.Trigger != nil
+	return c.Audience == AudienceCredentialProxy && c.Target == nil && c.Tier == ReportTier && c.Trigger != nil && !c.RepoRead
+}
+
+// RepoReadOnly reports whether c is a repository-read credential (#8290): a
+// proxy credential with no target that claims repo_read and carries no
+// permit, trigger, interactive, scheduled run or report run, at any tier but
+// ReportTier. It confines no cluster; the broker admits it on its
+// version-control read verbs alone and on no other route. Stated in full, as
+// ClaimsOnly is, so a later change to validateRepoRead cannot widen it.
+func (c Claims) RepoReadOnly() bool {
+	return c.Audience == AudienceCredentialProxy && c.Target == nil && c.RepoRead &&
+		len(c.Permits) == 0 && c.Trigger == nil && !c.Interactive && c.ScheduledRun == nil && c.ReportRun == nil &&
+		c.Tier != ReportTier
 }
 
 // ClaimsOnly reports whether c is a claims-only credential (#5624, Track 7):
@@ -770,7 +832,7 @@ func (c Claims) ClaimsOnly() bool {
 	return c.Audience == AudienceCredentialProxy && c.Target == nil &&
 		c.Requester != nil && c.Interactive &&
 		len(c.Permits) == 0 && c.Trigger == nil && c.ScheduledRun == nil && c.ReportRun == nil &&
-		c.Tier != ReportTier
+		!c.RepoRead && c.Tier != ReportTier
 }
 
 // validateRunClaims holds the run claims (#4685, Track 7) to the rules the
@@ -865,7 +927,7 @@ func checkHeader(token string) error {
 var (
 	topLevelClaims = map[string]bool{"jti": true, "iat": true, "iss": true, "name": true, "sub": true, "aud": true, "exp": true, "nbf": true, "nats": true}
 	natsClaims     = map[string]bool{"type": true, "version": true, "task": true, "profile": true, "tier": true, "pod": true, "pod_uid": true, "target": true, "permits": true, "trigger": true,
-		"requester": true, "interactive": true, "scheduled_run": true, "report_run": true}
+		"requester": true, "interactive": true, "scheduled_run": true, "report_run": true, "repo_read": true}
 	targetClaims       = map[string]bool{"project": true, "location": true, "cluster": true}
 	triggerClaims      = map[string]bool{"name": true, "origin": true, "stream": true, "script": true}
 	requesterClaims    = map[string]bool{"backend": true, "subject": true}
