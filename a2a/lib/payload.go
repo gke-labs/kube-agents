@@ -1187,6 +1187,50 @@ func SteerNoticeOf(parts []Part) (SteerNotice, bool) {
 	return SteerNotice{}, false
 }
 
+// ChildWait is the childWait data part beside a working status's text: the
+// executor's word that the task is waiting open on its delegated tasks, and
+// how many are still out (#7904). A gateway that knows it shows the wait on
+// the task's line rather than posting it; a reader that does not sees the
+// text part beside it.
+type ChildWait struct {
+	Outstanding int `json:"outstanding"`
+}
+
+const childWaitKey = "childWait"
+
+// ChildWaitPart is w as the data part a status message carries.
+func ChildWaitPart(w ChildWait) (Part, error) {
+	data, err := json.Marshal(map[string]ChildWait{childWaitKey: w})
+	if err != nil {
+		return Part{}, err
+	}
+	return Part{Kind: "data", Data: data}, nil
+}
+
+// ChildWaitOf finds the child-wait part among parts. A data part that is not
+// one, or one with no task outstanding, is skipped.
+func ChildWaitOf(parts []Part) (ChildWait, bool) {
+	for _, p := range parts {
+		if p.Kind != "data" || len(p.Data) == 0 {
+			continue
+		}
+		var wrap map[string]json.RawMessage
+		if json.Unmarshal(p.Data, &wrap) != nil {
+			continue
+		}
+		raw, ok := wrap[childWaitKey]
+		if !ok {
+			continue
+		}
+		var w ChildWait
+		if json.Unmarshal(raw, &w) != nil || w.Outstanding < 1 {
+			continue
+		}
+		return w, true
+	}
+	return ChildWait{}, false
+}
+
 // CardStop is the cardStop data part: the gateway's request that the
 // executor stop the kanban cards a conversation's turns filed (#3263), and
 // the executor's answer. It rides a task of its own, so the request is

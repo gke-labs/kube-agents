@@ -1027,6 +1027,15 @@ func (g *Gateway) applyStatus(ctx context.Context, rec *SessionRecord, rs *relay
 		if s.Status.Message != nil {
 			if n, ok := lib.SteerNoticeOf(s.Status.Message.Parts); ok {
 				g.applySteerNotice(rec, rs, taskID, n)
+			} else if _, ok := lib.ChildWaitOf(s.Status.Message.Parts); ok {
+				// A task waiting open on its delegated tasks is not posted
+				// (#7904): the wait shows on the status line of the task it
+				// waits on, the child's, which holds the conversation and reads
+				// "(delegated to <profile>)" while it runs. A post saying
+				// "waiting" would read as stale once the answer lands. Nothing
+				// is put on the waiting task's own line either: it is not drawn
+				// while the child holds the conversation, and it would come
+				// back stale after the hand-over.
 			} else if note := joinTextParts(s.Status.Message.Parts); note != "" {
 				g.post(rec.Key, "ℹ️ "+note)
 			}
@@ -1385,6 +1394,16 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		// post IS the answer.
 		if muted {
 			g.logCanceledDrop(rec, taskID, droppedResult)
+			answerChat = chatmsg.Reading{}
+		} else if forParent := g.profileParentWaitsOn(ctx, rec, ref); forParent {
+			// A profile parent waiting open on this child answers with its
+			// result (deliverChildResult hands it over below), so the room
+			// gets that answer once, from the parent, and not the child's
+			// as well (#7904; spec-profiles-dispatch.md, "Results and
+			// stop": a child's terminal goes to its parent task). A parent
+			// that already ended or was stopped reads nothing, so the
+			// child's answer posts as any task's does.
+			g.log.Info("child result left to its waiting profile parent", "taskId", taskID, "parent", ref.ParentTaskID)
 			answerChat = chatmsg.Reading{}
 		} else if !isConsoleConversation(rec.Key) {
 			if ref.TerminalObserved && result == completedNonTextResult {

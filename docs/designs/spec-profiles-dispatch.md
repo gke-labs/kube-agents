@@ -804,7 +804,15 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
 ### Results and stop
 
 - A top-level task's results and progress go back through the gateway relay to the asking
-  conversation, whichever door it came in on. A child's terminal goes to its parent task.
+  conversation, whichever door it came in on. A child's terminal goes to its parent task: a
+  child that completes while its profile parent waits open on it posts nothing to the
+  conversation, and the parent's answer, built from the child's result, is the one post. A child
+  that fails or is canceled still posts its notice, and one whose parent already ended, was
+  stopped or withdrew the batch it belongs to posts its answer, since no parent reads it. A
+  parent that is ending, but whose end the gateway hasn't read yet, still counts as waiting, so
+  a child completing in that window is handed to a parent that won't answer with it. While a
+  profile task waits on its children, its waiting note isn't posted: the child's status line,
+  "(delegated to <profile>)", shows the wait (#7904).
 - Stop on a conversation cancels its task tree through the supervisor path: the dispatcher
   tells warm workers to abandon the task (and resets them) or deletes the Job. It learns of the
   stop from a stop record the gateway writes beside each profile task's cancel

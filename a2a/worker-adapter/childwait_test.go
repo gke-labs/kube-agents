@@ -204,6 +204,12 @@ func waitWorkingNote(t *testing.T, url, addressee, taskID, want string) {
 				t.Fatalf("a final status (%s) went out while the task waited on its children", s.Status.State)
 			}
 			if s.Status.State == lib.StateWorking && s.Status.Message != nil && joinParts(s.Status.Message.Parts) == want {
+				// The note carries the childWait part beside its text, so a
+				// gateway that knows it shows the wait on the task's line
+				// rather than posting it (#7904).
+				if w, ok := lib.ChildWaitOf(s.Status.Message.Parts); !ok || w.Outstanding < 1 {
+					t.Fatalf("the working note %q carries no childWait part", want)
+				}
 				return
 			}
 		}

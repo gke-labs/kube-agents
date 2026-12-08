@@ -913,3 +913,186 @@ func TestAProfileTurnsStatusLineNamesItsProfile(t *testing.T) {
 		t.Errorf("a plain turn's status line names profile %q, answering %q", p.Profile, p.InReplyTo)
 	}
 }
+
+// TestAChildPostsNothingOnlyWhileItsProfileParentWaitsOnIt (#7904): the relay
+// leaves a completed child's answer to its profile parent only while that
+// parent waits open on it. A parent that was stopped, ended, or whose relay
+// already retired its index entry reads nothing, so the child's answer posts;
+// a session parent is woken instead and its child posts as before.
+func TestAChildPostsNothingOnlyWhileItsProfileParentWaitsOnIt(t *testing.T) {
+	t.Parallel()
+	r := startProfileRig(t)
+	ctx := context.Background()
+	cases := []struct {
+		name    string
+		parent  TaskRef
+		indexed bool
+		want    bool
+	}{
+		{"waiting profile parent", TaskRef{ID: "p-wait", Addressee: "cluster", Tier: "read"}, true, true},
+		{"stopped", TaskRef{ID: "p-stop", Addressee: "cluster", Tier: "read", Canceled: true}, true, false},
+		{"ended", TaskRef{ID: "p-end", Addressee: "cluster", Tier: "read", TerminalObserved: true}, true, false},
+		{"ended, not yet handled", TaskRef{ID: "p-unread", Addressee: "cluster", Tier: "read", endedUnread: true}, true, false},
+		{"relay retired its index", TaskRef{ID: "p-gone", Addressee: "cluster", Tier: "read"}, false, false},
+		{"session parent", TaskRef{ID: "p-session", Addressee: "platform"}, true, false},
+		{"withdrew the batch", TaskRef{ID: "p-withdrew", Addressee: "cluster", Tier: "read", DelegationEnd: "withdrawn"}, true, false},
+	}
+	for _, tc := range cases {
+		rec := &SessionRecord{Key: "discord:20/" + tc.parent.ID, ContextID: "ctx-" + tc.parent.ID}
+		child := TaskRef{ID: tc.parent.ID + "-child", Addressee: "prod-east", Tier: "read", Role: taskRoleChild, ParentTaskID: tc.parent.ID}
+		if tc.parent.DelegationEnd != "" {
+			child.BatchIndex = 1
+		}
+		rec.Tasks = []TaskRef{tc.parent, child}
+		if tc.indexed {
+			if err := r.g.reg.IndexTask(ctx, tc.parent.ID, rec.Key); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := r.g.profileParentWaitsOn(ctx, rec, child); got != tc.want {
+			t.Errorf("%s: profileParentWaitsOn = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	top := TaskRef{ID: "p-top", Addressee: "cluster", Tier: "read"}
+	if r.g.profileParentWaitsOn(ctx, &SessionRecord{Key: "discord:20/top", Tasks: []TaskRef{top}}, top) {
+		t.Error("a task that isn't a child counts as waited on")
+	}
+}
+
+// publishChildWait publishes the worker's waiting note as a profile parent
+// sends it while its children run: the text, with the childWait part beside
+// it (lib.ChildWait, #7904).
+func publishChildWait(t *testing.T, r *rig, origin *lib.Envelope, addressee string, outstanding int) {
+	t.Helper()
+	part, err := lib.ChildWaitPart(lib.ChildWait{Outstanding: outstanding})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := json.Marshal(lib.StatusUpdate{TaskID: origin.TaskID, ContextID: origin.ContextID,
+		Status: lib.TaskStatus{State: lib.StateWorking, Message: &lib.Message{Role: "agent", MessageID: "msg-wait-" + origin.TaskID,
+			Parts: []lib.Part{{Kind: "text", Text: "waiting on 1 delegated task"}, part}}}})
+	env, err := lib.NewStatusUpdateEnvelope(lib.Party{Session: addressee, AgentType: "test-executor"},
+		origin.TaskID, origin.ContextID, origin.CorrelationID, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.bus.Publish(context.Background(), lib.TaskEventsSubject(addressee, origin.TaskID), env); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// delegatingProfileTurn starts a delegating profile task on conv, has it
+// delegate to prod-east, and returns the parent's and the child's
+// executions and the parent's origin.
+func delegatingProfileTurn(t *testing.T, r *rig, conv string) (parent, child *lib.TaskExecution, origin *lib.Envelope) {
+	t.Helper()
+	ctx := context.Background()
+	r.adapter.inbox <- profileTurn(conv, "chat", nil)
+	origin = submissionOn(t, r, "chat")
+	parent = r.execFor(t, origin, "chat")
+	_ = parent.PublishStatus(ctx, lib.StateWorking, false)
+	data, _ := json.Marshal(lib.DelegateRequest{Addressee: "prod-east", Text: "look at prod"})
+	if err := parent.PublishArtifact(ctx, lib.Artifact{ArtifactID: "artifact-" + lib.ArtifactDelegate, Name: lib.ArtifactDelegate,
+		Parts: []lib.Part{{Kind: "data", Data: data}}}); err != nil {
+		t.Fatal(err)
+	}
+	childEnv := submissionOn(t, r, "prod-east")
+	return parent, r.execFor(t, childEnv, "prod-east"), origin
+}
+
+func postsFor(r *rig, conv string) []string { return r.adapter.postTextsFor(conv) }
+
+// TestADelegatingProfileTaskShowsTheRoomOneAnswer (#7904): a profile task
+// that delegates and answers from its child's result shows the room that one
+// answer. Its waiting note isn't posted (the child's line shows the wait),
+// and its child's answer goes to the parent, not into the thread.
+func TestADelegatingProfileTaskShowsTheRoomOneAnswer(t *testing.T) {
+	t.Parallel()
+	r := startProfileRig(t)
+	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Delegates: true})
+	conv := "discord:30/one"
+	parent, child, origin := delegatingProfileTurn(t, r, conv)
+	publishChildWait(t, r, origin, "chat", 1)
+	completeTask(t, child, "CHILD-ANSWER: 3 namespaces")
+	waitFor(t, "the child's result on the parent's .in", func() bool {
+		for _, e := range streamEnvelopes(t, r.url, lib.TaskInSubject("chat", origin.TaskID)) {
+			if c, ok := lib.ChildResultOf(messageParts(t, e.env)); ok && c.Text == "CHILD-ANSWER: 3 namespaces" {
+				return true
+			}
+		}
+		return false
+	})
+	completeTask(t, parent, "PARENT-ANSWER: 3 namespaces, kubeagents-system among them")
+	waitFor(t, "the parent's answer", func() bool {
+		for _, p := range postsFor(r, conv) {
+			if strings.Contains(p, "PARENT-ANSWER") {
+				return true
+			}
+		}
+		return false
+	})
+	answers := 0
+	for _, p := range postsFor(r, conv) {
+		if strings.Contains(p, "CHILD-ANSWER") {
+			t.Errorf("the child's answer was posted: %q", p)
+		}
+		if strings.Contains(p, "waiting on") {
+			t.Errorf("the waiting note was posted: %q", p)
+		}
+		if strings.Contains(p, "PARENT-ANSWER") {
+			answers++
+		}
+	}
+	if answers != 1 {
+		t.Errorf("the parent's answer was posted %d times, want once", answers)
+	}
+}
+
+// TestAWaitingProfileParentsFailedChildStillShowsItsNotice: only a completed
+// child's answer is left to the parent; a child that fails still posts its
+// notice, so the room sees what went wrong.
+func TestAWaitingProfileParentsFailedChildStillShowsItsNotice(t *testing.T) {
+	t.Parallel()
+	r := startProfileRig(t)
+	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Delegates: true})
+	conv := "discord:30/fail"
+	_, child, _ := delegatingProfileTurn(t, r, conv)
+	if err := child.PublishStatus(context.Background(), lib.StateFailed, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the child's failure notice", func() bool {
+		for _, p := range postsFor(r, conv) {
+			if strings.Contains(p, terminalNotice(lib.StateFailed, "")) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// TestAChildOfAnEndedProfileParentStillPosts: a parent that has ended reads
+// no result, so a child whose answer arrives then posts it as any task's.
+// Normally the parent's end cancels its live children first (and a canceled
+// child's result is muted); this is the race where the child's terminal is
+// relayed after the relay retired the parent's index entry but before that
+// cancel. The parent's terminal itself is not published here, so nothing
+// cancels the child.
+func TestAChildOfAnEndedProfileParentStillPosts(t *testing.T) {
+	t.Parallel()
+	r := startProfileRig(t)
+	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Delegates: true})
+	conv := "discord:30/ended"
+	_, child, origin := delegatingProfileTurn(t, r, conv)
+	if err := r.g.reg.DropTask(context.Background(), origin.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	completeTask(t, child, "CHILD-LATE: 3 namespaces")
+	waitFor(t, "the late child's answer", func() bool {
+		for _, p := range postsFor(r, conv) {
+			if strings.Contains(p, "CHILD-LATE") {
+				return true
+			}
+		}
+		return false
+	})
+}

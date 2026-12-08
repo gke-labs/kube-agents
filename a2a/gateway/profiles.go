@@ -846,6 +846,28 @@ func (g *Gateway) profileParentListens(ctx context.Context, parent *TaskRef, chi
 	return true
 }
 
+// profileParentWaitsOn reports whether ref is a delegated child whose parent
+// is a profile task still waiting open on it: the parent deliverChildResult
+// would hand the child's end to. Unlike profileParentListens it logs nothing
+// and records nothing on the parent, so the relay can ask before it posts.
+func (g *Gateway) profileParentWaitsOn(ctx context.Context, rec *SessionRecord, ref TaskRef) bool {
+	if ref.Role != taskRoleChild || ref.ParentTaskID == "" {
+		return false
+	}
+	parent, ok := rec.TaskRefFor(ref.ParentTaskID)
+	if !ok || parent.Tier == "" || parent.endedUnread || parent.Canceled || parent.TerminalObserved {
+		return false
+	}
+	// A batch the parent withdrew had each entry's end sent then
+	// (endWithdrawnProfileBatch), and profileBatchChildEnded sends it no
+	// more: a child of that batch that completes now reaches no parent, so
+	// its answer posts.
+	if ref.BatchIndex > 0 && parent.DelegationEnd != "" {
+		return false
+	}
+	return !g.parentEnded(ctx, parent.ID)
+}
+
 // sendChildResult publishes a child's end to its profile parent, logs how
 // that went, and reports whether it was published.
 func (g *Gateway) sendChildResult(ctx context.Context, rec *SessionRecord, parent, child TaskRef, state lib.TaskState, result, reason string) bool {

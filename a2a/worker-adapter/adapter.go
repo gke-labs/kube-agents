@@ -1720,7 +1720,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 								"task", a.taskID, "outstanding", wait.outstanding())
 							// Not after a stop: the task isn't waiting any more.
 							if !canceled && !deadlineHit {
-								a.publishWorkingNote(waitingText(wait.outstanding()))
+								a.publishWaitingNote(wait.outstanding())
 							}
 							continue
 						} else if pendingTurns <= 0 && heldWhy != "" && !canceled && !deadlineHit {
@@ -2471,20 +2471,29 @@ func (a *adapter) publishSteerRefusal(steer, reason string) {
 	a.log.Info("steer refusal published", "task", a.taskID)
 }
 
-// publishWorkingNote publishes text as a non-final working status-update,
-// best-effort like publishSteerRefusal: a dispatched task's word, mid-wait,
-// of what it is waiting on.
-func (a *adapter) publishWorkingNote(text string) {
+// publishWaitingNote publishes the waiting note for n delegated tasks still
+// out, with the childWait part beside its text, so a gateway that knows the
+// part shows the wait on the task's line instead of posting it (#7904).
+func (a *adapter) publishWaitingNote(n int) {
 	ctx, cancel := context.WithTimeout(context.Background(), steerRefusalPublishTimeout)
 	defer cancel()
-	if err := a.publishWorking(ctx, text); err != nil {
-		a.log.Warn("working note publish failed", "task", a.taskID, "err", err)
+	parts := []lib.Part{{Kind: "text", Text: waitingText(n)}}
+	if p, err := lib.ChildWaitPart(lib.ChildWait{Outstanding: n}); err == nil {
+		parts = append(parts, p)
+	}
+	if err := a.publishWorkingParts(ctx, parts); err != nil {
+		a.log.Warn("waiting note publish failed", "task", a.taskID, "err", err)
 	}
 }
 
 // publishWorking publishes one non-final status-update in state working
 // carrying text: never the thing that moves the task, and never final.
 func (a *adapter) publishWorking(ctx context.Context, text string) error {
+	return a.publishWorkingParts(ctx, []lib.Part{{Kind: "text", Text: text}})
+}
+
+// publishWorkingParts is publishWorking with the message's parts given.
+func (a *adapter) publishWorkingParts(ctx context.Context, parts []lib.Part) error {
 	update := lib.StatusUpdate{
 		TaskID:    a.taskID,
 		ContextID: a.contextID,
@@ -2493,7 +2502,7 @@ func (a *adapter) publishWorking(ctx context.Context, text string) error {
 			Message: &lib.Message{
 				Role:      "agent",
 				MessageID: "msg-" + nuid.Next(),
-				Parts:     []lib.Part{{Kind: "text", Text: text}},
+				Parts:     parts,
 			},
 		},
 		Final: false,
