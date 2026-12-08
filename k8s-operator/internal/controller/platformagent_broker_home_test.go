@@ -95,7 +95,7 @@ func volumeNamed(volumes []corev1.Volume, name string) *corev1.Volume {
 // The command policy closed `--kuberc`, and it then turned out that kubectl
 // honours $HOME/.kube/kuberc with no flag present. That default path is closed
 // by `KUBECTL_KUBERC=false` in the executor environment (asserted in
-// test_credential_proxy.py) and, underneath it, by the broker's HOME living on
+// test_credential_proxy_executor.py) and, underneath it, by the broker's HOME living on
 // a volume nothing else can write. The second half was accidental: nothing
 // asserted it, so a plausible rearrangement of the mounts — pointing
 // CREDENTIAL_PROXY_STATE_DIR at a shared claim so the kubeconfig cache survives
