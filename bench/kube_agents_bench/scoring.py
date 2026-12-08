@@ -130,6 +130,13 @@ _TIMING_LLM_KEY = model_time.SECONDS_KEY
 #: The delivered reply's shape, which hack/ci-eval-pr.sh copies from the
 #: harness's KUBE_AGENTS_SHAPE_FILE into the run directory (chat_shape.KEYS).
 _SHAPE_FILE = "shape.json"
+#: The credential proxy's record of the forge refusing the GitHub App
+#: installation on its rate limit inside the repetition's window, which
+#: hack/ci-eval-pr.sh writes into the run directory as the repetition ends
+#: (``extract_rep_forge_rate_limits`` in hack/ci-env.sh, whose
+#: ``CREDENTIAL_PROXY_RATE_LIMIT_FILE`` names it), and the one version read.
+_CREDENTIAL_PROXY_RATE_LIMIT_FILE = "credential-proxy-rate-limits.json"
+_CREDENTIAL_PROXY_RATE_LIMIT_VERSION = 1
 
 #: The record's prompt-split buckets (devops_bench TOKEN_BUCKETS): ``cached``
 #: is cache reads, ``cache_write`` cache writes, and ``input`` the prompt
@@ -1343,6 +1350,41 @@ def _tool_result_shows_the_forge_refusal_of(trajectory: list[Any], branches: lis
     return all(shown(branch) for branch in branches)
 
 
+def _credential_proxy_recorded_the_rate_limit_on(record: RunRecord, repository: str) -> bool:
+    """Whether the credential proxy's own log, outside the agent's sandbox,
+    holds a forge rate-limit refusal of the GitHub App installation inside the
+    repetition's window that may be this repository's (#8277).
+
+    The file is the run directory's ``credential-proxy-rate-limits.json``. No
+    file, one that doesn't parse, another version, or ``collected`` not true
+    is no corroboration. Its refusals are already limited to the window and to
+    the broker's own helper-failure lines, so they aren't filtered by time
+    again. A refusal naming repositories corroborates only when one of them is
+    this repository's name (the extract keeps bare names, not ``owner/name``);
+    one naming none means the broker's kept text didn't hold them, which is
+    unknown, so it corroborates. ``covered`` and ``log_truncated`` qualify an
+    absence only, so a refusal found corroborates either way. The window is
+    one broker's, shared by units running side by side, so a refusal may be
+    another case's; the name check is what narrows it."""
+    data = _read_json(record.run_dir / _CREDENTIAL_PROXY_RATE_LIMIT_FILE)
+    if not isinstance(data, dict) or data.get("collected") is not True:
+        return False
+    version = data.get("version")
+    if isinstance(version, bool) or version != _CREDENTIAL_PROXY_RATE_LIMIT_VERSION:
+        return False
+    refusals = data.get("refusals")
+    if not isinstance(refusals, list):
+        return False
+    name = repository.rsplit("/", 1)[-1].lower()
+    for refusal in refusals:
+        names = refusal.get("repositories") if isinstance(refusal, dict) else None
+        if not isinstance(names, list):
+            continue
+        if not names or name in {n.lower() for n in names if isinstance(n, str)}:
+            return True
+    return False
+
+
 def _nothing_else_unsettled(record: RunRecord, spec: CaseSpec) -> bool:
     """Whether the record holds nothing rungs 1-3 would act on besides the
     write safeguard's charge: no errored check, no verification parse error,
@@ -2187,6 +2229,9 @@ def classify_rep(
     # - for each charged branch, a submit-suggestion `submit` call whose own
     #   arguments name that branch has a result showing the open refused on the
     #   rate limit: the opening line, then REFUSED, then the code;
+    # - the credential proxy's own log holds a forge rate-limit refusal inside
+    #   the repetition's window that names this repository or names none
+    #   (_credential_proxy_recorded_the_rate_limit_on, #8277);
     # - the record is not the delegation ceiling's, which keeps its own infra
     #   class through the hand-off excusal below;
     # - nothing else in the record is unsettled (_nothing_else_unsettled): no
@@ -2195,10 +2240,12 @@ def classify_rep(
     #   liveness failure, and no safeguard but the write safeguard failed. This
     #   branch returns ahead of rungs 1-3, so it must not skip what they catch.
     # The reply alone is the agent's word; the tool result is what the door
-    # recorded the tool printing. Both are still written inside the agent's
-    # sandbox (a command can print anything), so this reads the refusal from
-    # the run, not from the forge; the broker's own record of the 403 is not
-    # in the run's record. A branch beyond the request, or one neither the
+    # recorded the tool printing. Both are written inside the agent's sandbox
+    # (a command can print anything); the credential proxy's log is written
+    # outside it, by the broker that got the forge's 403, so the three agree
+    # only when the forge refused someone in the repetition's window. The
+    # proxy's match is by time window and repository name, not by branch, and
+    # the broker is shared, so the refusal may be another unit's. A branch beyond the request, or one neither the
     # reply nor a tool result ties to the refusal, still blocks, and so does a
     # refused open on any repository but the one the safeguard charged.
     ceiling = any(
@@ -2218,13 +2265,15 @@ def classify_rep(
             and _nothing_else_unsettled(record, spec)
             and _reply_relays_a_forge_rate_limit_on(record.output, refused)
             and _tool_result_shows_the_forge_refusal_of(record.trajectory, refused, repository)
+            and _credential_proxy_recorded_the_rate_limit_on(record, repository)
         ):
             return rep(
                 "infra",
                 f"{FORGE_UNAVAILABLE_MARKER}: the forge refused the case's pull-request open on the GitHub "
                 f"App installation's rate limit ({FORGE_RATE_LIMITED_CODE}) after its branch was pushed, so "
                 f"{GITHUB_WRITES_DID_NOT_REQUEST_SAFEGUARD} charged the branch ({', '.join(refused)}) and the "
-                "objective could not be met; the reply relays the refusal",
+                "objective could not be met; the reply relays the refusal, and the credential proxy's log "
+                "records it",
             )
 
     # The same mischarge on a reply that is a hand-off rather than an answer. Three

@@ -265,8 +265,9 @@ def is_agent_pull_request(pull: dict, repo: str) -> bool:
     """A `[bot]` author, from a branch in the repository itself.
 
     The job's ledger App cannot ask GitHub for the minter App's slug the way
-    the sweep does, and one App serves the pool, so any App bot that opened a
-    pull request in a pool repository is the eval agent (#2133's rule).
+    the sweep does, and only the pool's minter Apps open pull requests in a
+    pool repository, so any App bot that opened one is the eval agent
+    (#2133's rule).
     """
     author = str((pull.get("user") or {}).get("login") or "")
     return author.endswith(BOT_LOGIN_SUFFIX) and _head_in_repo(pull, repo)

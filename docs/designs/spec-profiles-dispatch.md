@@ -258,10 +258,10 @@ Gaps on main that the build closes (#3659):
 2. A client names a profile and, for cluster work, a target cluster.
 3. The gateway resolves the address:
    1. for cluster work, a task addressed to a profile that sets `yieldToPinned` (the generic
-      cluster agent) goes to a pinned profile whose `clusterRef` matches the target, otherwise
-      to the addressed profile; a task addressed to a profile that takes a target and doesn't
-      set it (a specialist) stays with that profile; a pinned profile addressed for any other
-      cluster is refused;
+      cluster agent) goes to a pinned profile whose `clusterRef` matches the target and that
+      doesn't set `scriptsOnly`, otherwise to the addressed profile; a task addressed to a
+      profile that takes a target and doesn't set it (a specialist) stays with that profile;
+      a pinned profile addressed for any other cluster is refused;
    2. it checks that the target is in scope (`spec.scope`, including `exclude.clusters`);
    3. it mints the task's grant against the **resolved** profile, with the requester's tier
       and the target cluster in the grant's scope;
@@ -725,7 +725,16 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   the dispatcher launches it, waits up to `jobStartSeconds` (default 300) for its pod to be
   Ready, and offers that pod the task once, with the same offer, accept and confirm as a warm
   worker. The Job's pod is the warm worker's pod in one-shot mode (`PROFILE_WORKER_ONE_SHOT`):
-  it serves that one task and exits. A Job that never comes up, fails or doesn't take the task
+  it serves that one task and exits. Each (profile, tier) in Job mode has a PodDisruptionBudget
+  that selects only that tier's Job pods (its profile and tier labels plus the Job controller's
+  `batch.kubernetes.io/job-name`) with an integer `minAvailable` no install's pods reach
+  (`MaxProfileCeiling`), so a cluster-autoscaler scale-down or a node drain doesn't end a
+  one-shot task with nothing to retry it (#8135); a pod that isn't Ready may still be evicted
+  (`unhealthyPodEvictionPolicy: AlwaysAllow`). Warm-pool pods aren't held. The budget is named
+  by its profile and tier alone (`kube-agents-dispatch-job-tier-<profile>.<tier>`), and it goes
+  once the tier has left Job mode and its last Job pod has finished. A budget, not the autoscaler's `safe-to-evict` annotation: on
+  GKE Autopilot that annotation makes the pod an extended-duration pod, whose mutation the Job
+  admission policy refuses. A Job that never comes up, fails or doesn't take the task
   is deleted, and the task fails `no-worker`. Jobs count against the same caps. The Job is
   deleted when the task's outcome is settled, never when the dispatcher stops, so a restart
   re-adopts the task; the lease record says the task ran on a Job (`onJob`), so the Job of a

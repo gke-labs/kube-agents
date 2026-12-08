@@ -559,6 +559,21 @@ class KubectlPinTest(unittest.TestCase):
                 self.assertEqual(_arg(proxy, name), _arg(sandbox, name))
 
 
+# The first Google Cloud CLI release whose Go binaries (gke-gcloud-auth-plugin,
+# gcloud-crc32c) come from a Go release that has the correction for
+# CVE-2026-97040. No scan in this repository reports that CVE, so this floor
+# is the only check that fails when the pin moves back.
+GCLOUD_VERSION_ARG = "GCLOUD_VERSION"
+GCLOUD_VERSION_FLOOR = (595, 0, 0)
+
+
+class GcloudPinTest(unittest.TestCase):
+    def test_the_pin_is_at_or_above_the_go_toolchain_floor(self) -> None:
+        proxy = _stage_body(DOCKERFILE.read_text(encoding="utf-8"), PROXY_TOOLS_STAGE)
+        pin = tuple(int(part) for part in _arg(proxy, GCLOUD_VERSION_ARG).split("."))
+        self.assertGreaterEqual(pin, GCLOUD_VERSION_FLOOR)
+
+
 # A download in the image's stages, as curl writes it, and the check that must
 # follow it in the same RUN: the file's digest, read from a variable.
 CURL_OUTPUT_RE = re.compile(r"\bcurl\b[^&|;]*?\s-o\s+(\S+)")

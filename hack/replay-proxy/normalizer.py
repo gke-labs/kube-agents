@@ -17,9 +17,10 @@ from __future__ import annotations
 import bisect
 import calendar
 import hashlib
+import ipaddress
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path, PurePosixPath
@@ -443,12 +444,78 @@ IP_CLASS = "IP"
 IPV4_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.]|/\d)")
 CIDR_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}/\d{1,2}(?!\d)")
 IPV4_OCTET_MAX = 255
+# Special-purpose IPv4 addresses (RFC 6890) stay literal even without a CIDR:
+# each means one thing on every host and in every run (loopback, "any address",
+# link-local such as the metadata server 169.254.169.254, limited broadcast), so a
+# placeholder only hides which one the text names (`127.0.0.1` against `0.0.0.0`).
+SPECIAL_IPV4_NETWORKS = tuple(ipaddress.IPv4Network(net) for net in (
+    "127.0.0.0/8",
+    "0.0.0.0/32",
+    "169.254.0.0/16",
+    "255.255.255.255/32",
+))
 
 # Kubernetes' random-suffix alphabet (k8s.io/apimachinery rand.SafeEncodeString).
 K8S_SAFE = "bcdfghjklmnpqrstvwxz2456789"
 # Kubelet event and status text names a pod `<pod>_<namespace>(<uid>)`, as in
 # `pod=web-7d4b9c8f6d-x2k9p_shop(…)`: the POD class's right edge there.
 POD_KUBELET_NS_AFTER = r"(?=_[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\()"
+# A ReplicaSet's pod is `<workload>-<template hash>-<5 random>`, its ReplicaSet
+# `<workload>-<template hash>`, and the pod carries `pod-template-hash=<hash>`.
+# The hash and the 5 random characters get placeholders of their own
+# (TEMPLATE_HASH_CLASS, POD). Once a pod name or label has bound a hash, the
+# same placeholder replaces it wherever a later string, or the whole of the
+# same string (text before the pod too), holds it as a whole token, as a
+# ReplicaSet's name does (template_hash_refs). So pods of one rollout key alike
+# across runs. A hash the key already kept literal (a ReplicaSet named in an
+# earlier message or JSON value than any pod of it: in text, a JSON key, an
+# escaped or a shortened name)
+# stays literal for the whole request (Mapping.hash_kept_literal): bound
+# later, the earlier literal would no longer say whether the pods are that
+# ReplicaSet's. Binding follows walk order only, so a message's key never
+# depends on the messages after it. Not covered: after a pod has bound the
+# hash, or earlier in the pod's own string, a ReplicaSet named as a JSON object
+# key, escaped (`web\u002d<hash>`), shortened (`web-<hash start>…`) or joined
+# by `_` (`web-<hash>_shop`) stays literal beside the pod's placeholder, as the
+# whole ReplicaSet name did before the hash had its own class. Two more stay
+# as before: an all-digit hash (JOB_POD_RE) is one POD value with its suffix,
+# untied to its label and controller; and a pod's `generateName: <workload>-
+# <hash>-` is no whole token, so it keeps the hash literal beside the pod's
+# placeholder, or, as a parsed JSON value read first, keeps the pod's hash
+# literal (lost hits across builds, never a wrong answer).
+TEMPLATE_HASH_CLASS = "PODHASH"
+POD_CLASS = "POD"
+POD_NAME_START = r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-"
+TEMPLATE_HASH = r"[" + K8S_SAFE + r"]{6,10}"
+POD_SUFFIX = r"[" + K8S_SAFE + r"]{5}"
+POD_NAME_END = r"(?:\b|" + POD_KUBELET_NS_AFTER + r")"
+# A Job's pod, `<cronjob>-<scheduled minute>-<5 random>`, has digits where a
+# ReplicaSet's has its hash. The two stay one POD value, as before the hash had
+# its own class: the minute is no hash, and bound alone it would be swapped
+# wherever the same number stood as a token (`wrote 29945678 bytes`). A
+# ReplicaSet whose hash happens to be all digits takes this path too.
+K8S_SAFE_DIGITS = "".join(c for c in K8S_SAFE if c.isdigit())
+JOB_POD_RE = re.compile(POD_NAME_START + r"([" + K8S_SAFE_DIGITS + r"]{6,10}-" + POD_SUFFIX + r")" + POD_NAME_END)
+TEMPLATE_HASH_RE = re.compile(POD_NAME_START + r"(" + TEMPLATE_HASH + r")(?=-" + POD_SUFFIX + POD_NAME_END + r")")
+# The 5 characters after a hash or its placeholder (group 1), as group 2. The
+# pair is what names one pod: an answer's suffix is swapped only where the
+# request held it after the same hash (Mapping.pod_pairs), so `web-<other
+# hash>-<bound suffix>` stays literal and is refused, as when the two were
+# one value.
+POD_RE = re.compile(POD_NAME_START + r"(" + TEMPLATE_HASH + r"|" + re.escape(OPEN) + TEMPLATE_HASH_CLASS
+                    + r"_\d+" + re.escape(CLOSE) + r")-(" + POD_SUFFIX + r")" + POD_NAME_END)
+# The label's key in a parsed JSON object, whose value is the bare hash.
+TEMPLATE_HASH_LABEL_KEY = "pod-template-hash"
+TEMPLATE_HASH_FULL_RE = re.compile(TEMPLATE_HASH)
+# A run of the hash alphabet in walked text, whatever borders it: what
+# Mapping.literal_hash_runs collects. As long as a hash's shortest, so a name
+# shortened to its first characters (`web-7d4b9c8…`) still counts.
+HASH_ALPHABET_RUN_MIN = 6
+HASH_ALPHABET_RUN_RE = re.compile(r"[" + K8S_SAFE + r"]{" + str(HASH_ALPHABET_RUN_MIN) + r",}")
+# The label as `--show-labels` (`=`), YAML (`: `) or JSON (`": "`, its quotes
+# maybe backslash-escaped) writes it.
+TEMPLATE_HASH_LABEL_RE = re.compile(
+    r"\bpod-template-hash(?:=|\\*\"?\s*:\s*\\*\"?)(" + TEMPLATE_HASH + r")(?![A-Za-z0-9_-])")
 
 # The eval pool's GCP projects (docs/ci-pool-projects.md): `kube-agents-evals`,
 # then `kube-agents-evals-2` up. Every Prow build leases its own, and the name
@@ -457,8 +524,8 @@ POD_KUBELET_NS_AFTER = r"(?=_[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\()"
 # (`gke-agentic/kube-agents-evals-31-infra`) and tool results, so it is an
 # identifier. A numbered name is one wherever no letter or digit comes before
 # it and none follows its number (`xkube-agents-evals-31` stays). The bare name is also the start of names that belong to
-# no project and are the same in every run (`kube-agents-evals-token-minter`,
-# `kube-agents-evals-large-gitops`), so it counts only on its own or before a
+# no project and are the same in every run (`kube-agents-evals-large-gitops`),
+# so it counts only on its own or before a
 # part that pool projects add to their own names. A percent-escape before it is
 # a boundary too (`project_id%3D%22kube-agents-evals-22%22` in a console URL).
 EVAL_POOL_PROJECT = "kube-agents-evals"
@@ -469,6 +536,17 @@ EVAL_POOL_PROJECT_RE = re.compile(
     + r"(?:-\d+(?![A-Za-z0-9])|(?![A-Za-z0-9-])|(?=-(?:" + "|".join(EVAL_POOL_NAME_PARTS) + r")(?![A-Za-z0-9])))"
 )
 EVAL_POOL_CLASS = "EVALPROJECT"
+# The pool's token-minter GitHub App, the identity the agent writes as
+# (`kube-agents-evals-token-minter[bot]`). The pool's repositories can be spread
+# over copies of the App (hack/eval/minter-apps.txt): the first keeps the bare
+# name, the others add their number (`kube-agents-evals-token-minter-2`), and
+# which one a run writes as follows from the project it leased, so the name,
+# with or without the number, is an identifier.
+EVAL_MINTER_APP = "kube-agents-evals-token-minter"
+EVAL_MINTER_APP_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])|" + PERCENT_ESCAPE_BEFORE + r")" + re.escape(EVAL_MINTER_APP) + r"(?:-\d+)?(?![A-Za-z0-9-])"
+)
+EVAL_MINTER_APP_CLASS = "EVALMINTER"
 # A repository's commit as `owner/repo@<sha>` (`gke-agentic/kube-agents-evals-31-infra@c99b1ab`): each
 # pool project's repository has its own history. The owner and repository may
 # already be placeholders when the pattern runs over a normalized answer.
@@ -623,6 +701,7 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     (SPENT_PROPOSAL_CLASS, SPENT_PROPOSAL_RE, 1),
     (CONTAINER_CLASS, CONTAINER_ID_RE, 1),
     (EVAL_POOL_CLASS, EVAL_POOL_PROJECT_RE, 0),
+    (EVAL_MINTER_APP_CLASS, EVAL_MINTER_APP_RE, 0),
     # The fleet audit's declared-intent clone directory, a Python tempfile name:
     # `declared-intent-` (CLONE_TMP_PREFIX in audit_report.py) and 8 random characters.
     ("TMPNAME", re.compile(r"(?<![A-Za-z0-9])declared-intent-([a-z0-9_]{8})(?![A-Za-z0-9_-])"), 1),
@@ -655,10 +734,13 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     # (`gke-⟦EVALPROJECT_1⟧-default-pool-…`, `gk3-…-nap-⟦NAP_1⟧-…`).
     ("NODE", re.compile(GKE_NAME_START + r"-([0-9a-f]{8}-[a-z0-9]{4})\b"), 1),
     # Pod of a ReplicaSet: <workload>-<template hash>-<5>; the workload stays.
+    # The hash first, then the 5 characters after it or after its placeholder.
     # Kubelet text joins the namespace with `_` (POD_KUBELET_NS_AFTER), which
     # `\b` does not end at.
-    ("POD", re.compile(r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-([" + K8S_SAFE + r"]{6,10}-[" + K8S_SAFE + r"]{5})"
-                       r"(?:\b|" + POD_KUBELET_NS_AFTER + r")"), 1),
+    (POD_CLASS, JOB_POD_RE, 1),
+    (TEMPLATE_HASH_CLASS, TEMPLATE_HASH_RE, 1),
+    (TEMPLATE_HASH_CLASS, TEMPLATE_HASH_LABEL_RE, 1),
+    (POD_CLASS, POD_RE, 2),
 ]
 
 # The identifier classes, whose values a stored answer must never keep literal
@@ -798,11 +880,12 @@ ENCODING_ERRORS = "surrogatepass"
 # characters that may border a token are excluded on each side.
 TOKEN_BEFORE = r"(?<![A-Za-z0-9+/=_-])"
 TOKEN_AFTER = r"(?![A-Za-z0-9+/=_-])"
-# Classes whose value is the tail of a longer name (`web-` + the pod's hash
-# suffix, `gke-…-` + the node's): in an answer that tail follows a `-` or `_`,
-# so those may border it on the left.
-SUFFIX_CLASSES = ("POD", "NODE", "SCRATCH", "TERMOUT", "TMPNAME", "GKEOP", MIG_CLASS, POD_RANGE_CLASS, NAP_CLASS,
-                  STAMP_CLASS)
+# Classes whose value is the tail of a longer name (`web-` + a ReplicaSet's
+# template hash, `gke-…-` + the node's suffix): in an answer that tail follows a
+# `-` or `_`, so those may border it on the left. Not a pod's 5 characters: after
+# a dash they follow its hash, and the POD pattern reads the two together.
+SUFFIX_CLASSES = (TEMPLATE_HASH_CLASS, "NODE", "SCRATCH", "TERMOUT", "TMPNAME", "GKEOP", MIG_CLASS, POD_RANGE_CLASS,
+                  NAP_CLASS, STAMP_CLASS)
 SUFFIX_TOKEN_BEFORE = r"(?<![A-Za-z0-9+/=])"
 # A bare number is a token when no word character, `.` or `-` precedes it and
 # no word character or `.`+digit follows it: `1` in `1.31`, `node-pool-1` or
@@ -1273,6 +1356,34 @@ class Mapping:
     # Stamps the key left literal (Normalizer.stamp_recent), which an answer may
     # repeat: has_identifier refuses any other stamp.
     literal_stamps: set = field(default_factory=set)
+    # Runs of the template-hash alphabet the key kept literal
+    # (HASH_ALPHABET_RUN_RE), which a pod name or label met later must not bind
+    # a hash inside or a start of (hash_kept_literal).
+    literal_hash_runs: set = field(default_factory=set)
+    # (template hash, suffix) of each pod POD_RE bound, the hash as written
+    # (pod_swap).
+    pod_pairs: set = field(default_factory=set)
+
+    def pod_swap(self, m: "re.Match[str]") -> str:
+        """A POD_RE match with its suffix swapped for its placeholder, if the request held this hash with it."""
+        hash_value = self.to_value.get(m.group(1), m.group(1))
+        token = self.bound(m.group(2))
+        if token is None or token_class(token) != POD_CLASS or (hash_value, m.group(2)) not in self.pod_pairs:
+            return m.group(0)
+        return m.group(0)[: m.start(2) - m.start(0)] + token + m.group(0)[m.end(2) - m.start(0) :]
+
+    @staticmethod
+    def bare_pod_suffix(token: str, value: str) -> bool:
+        """Whether a bound value is a pod's 5 characters alone, swapped only after its hash (pod_swap)."""
+        return token_class(token) == POD_CLASS and "-" not in value
+
+    def hash_held_literal(self, value: str) -> bool:
+        """Whether a template hash appears whole in a run the key kept literal (an answer may repeat it)."""
+        return any(value in run for run in self.literal_hash_runs)
+
+    def hash_kept_literal(self, value: str) -> bool:
+        """Whether a template hash lies inside a run the key kept literal, or such a run lies inside it."""
+        return any(value in run or run in value for run in self.literal_hash_runs)
 
     def add_date(self, when: "date", today: bool) -> None:
         self.dates.add(when)
@@ -1298,12 +1409,9 @@ class Mapping:
         return self.to_placeholder[key]
 
     def copy(self) -> "Mapping":
-        return Mapping(dict(self.to_placeholder), dict(self.to_value), dict(self.counts), set(self.bare_numbers),
-                       set(self.comment_numbers), set(self.dates), set(self.today_dates), list(self.time_occurrences), set(self.ages),
-                       set(self.dropped_counts), set(self.dropped_count_keys), set(self.dropped_hex),
-                       set(self.proposal_numbers), set(self.dropped_files), self.create_queued,
-                       set(self.dropped_ledger_numbers),
-                       set(self.literal_stamps))
+        """A copy with each container copied, field by field by name."""
+        return Mapping(**{f.name: (type(value)(value) if isinstance(value, (dict, set, list)) else value)
+                          for f in fields(self) for value in (getattr(self, f.name),)})
 
     def swappable_values(self) -> Dict[str, str]:
         """Values an answer may be rewritten with: not opaque, not bare numbers."""
@@ -1360,6 +1468,9 @@ class Mapping:
             swapped = self.apply_to_parsed(parsed)
             return json.dumps(swapped, ensure_ascii=False) if swapped != parsed else text
         for cls, pattern, group in ID_CLASSES:
+            if pattern is POD_RE:
+                text = POD_RE.sub(self.pod_swap, text)
+                continue
             text = Normalizer.sub_group(pattern, group, lambda v: self.bound(v) or v, text)
         text = IPV4_RE.sub(lambda m: self.bound(m.group(0)) or m.group(0), text)
         text = self.swap_bare_commits(text)
@@ -1374,7 +1485,7 @@ class Mapping:
     def swap_whole_tokens(self, text: str) -> str:
         """Swap each bound value where it is a whole token, longest first; a suffix class's may follow `-` or `_`."""
         for value, token in sorted(self.swappable_values().items(), key=lambda kv: len(kv[0]), reverse=True):
-            if value not in text:
+            if value not in text or self.bare_pod_suffix(token, value):
                 continue
             suffix = token[len(OPEN):].rsplit("_", 1)[0] in SUFFIX_CLASSES
             before = (SUFFIX_TOKEN_BEFORE if suffix else TOKEN_BEFORE) if value[0].isalnum() else ""
@@ -1436,6 +1547,15 @@ class Mapping:
                     return True
             if value not in text:
                 continue
+            if self.bare_pod_suffix(token, value):
+                # Literal only as a pod's suffix: `port 52478` is not the pod `web-…-52478`. That is
+                # a pod-shaped name ending in it, or its hash and it anywhere, in a shape no
+                # pattern reads (`/var/log/containers/web-<hash>-<suffix>_shop_app-….log`).
+                if any(m.group(2) == value for m in POD_RE.finditer(text)):
+                    return True
+                if any(suffix == value and f"{pod_hash}-{suffix}" in text for pod_hash, suffix in self.pod_pairs):
+                    return True
+                continue
             if token_class(token) != IP_CLASS or re.search(IP_LITERAL_BEFORE + re.escape(value) + IP_LITERAL_AFTER, text):
                 return True
         return False
@@ -1453,6 +1573,11 @@ class Mapping:
         counts unless the key left the same stamp literal (literal_stamps).
         """
         for cls, pattern, _ in ID_CLASSES:
+            if pattern is TEMPLATE_HASH_LABEL_RE:
+                # A label naming a hash the key kept literal is as safe as the ReplicaSet name it shares.
+                if any(not self.hash_held_literal(m.group(1)) for m in pattern.finditer(text)):
+                    return True
+                continue
             if cls != STAMP_CLASS and pattern.search(text):
                 return True
         if any(m.group(1) not in self.literal_stamps for m in STAMP_RE.finditer(text)):
@@ -1591,6 +1716,10 @@ class Normalizer:
         self.kanban_create_calls: Set[str] = set()
         # The tool_call ids of the discovery-order file searches walked so far (walk_message).
         self.file_search_calls: Set[str] = set()
+        # The pattern template_hash_refs finds the mapping's bound template
+        # hashes by, and how many were bound when it was made.
+        self.template_hash_re: Optional["re.Pattern[str]"] = None
+        self.template_hash_count = 0
 
     # -- structure ---------------------------------------------------------
     #
@@ -1609,11 +1738,17 @@ class Normalizer:
         if isinstance(obj, (list, dict)):
             items = self.kept_items(obj, key, is_tool_call)
             self.dropped_guards(obj, key)
+            # A dict's keys are kept as written, before any value under them.
+            for _, item_key, _, _ in items:
+                if isinstance(item_key, str):
+                    self.kept_literal(item_key)
             beside = self.siblings_timed(items)
             walked = [self.beside(flag, lambda item=item: self.walk(*item)) for item, flag in zip(items, beside)]
             if isinstance(obj, dict):
                 return {item[1]: value for item, value in zip(items, walked)}
             return walked
+        if isinstance(obj, (int, float)) and not isinstance(obj, bool):
+            self.kept_literal(str(obj))
         return obj
 
     def walk_message(self, message: Any) -> Any:
@@ -1727,7 +1862,12 @@ class Normalizer:
         return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
 
     def id_placeholder(self, cls: str, pattern: "re.Pattern[str]", value: str) -> str:
-        """The placeholder an ID_CLASSES match binds, or the value itself for a `sha` or `revision` field, or a stamp, kept literal."""
+        """The placeholder an ID_CLASSES match binds, or the value itself where it stays literal.
+
+        Literal: a `sha` or `revision` field's sha (literal_shas), a stamp outside
+        the hour (stamp_recent), a template hash the key already kept literal
+        (Mapping.hash_kept_literal).
+        """
         if pattern is SHA_FIELD_RE and value in self.literal_shas:
             return value
         if pattern is STAMP_RE:
@@ -1738,7 +1878,37 @@ class Normalizer:
             # in another shape ("created 2026-12-03") is not saved (answer_repeats_date).
             when = datetime.strptime(value, STAMP_FORMAT).date()
             self.mapping.add_date(when, today=when == datetime.fromtimestamp(self.now, timezone.utc).date())
+        if (cls == TEMPLATE_HASH_CLASS and self.mapping.bound(value) is None
+                and self.mapping.hash_kept_literal(value)):
+            return value
         return self.mapping.placeholder(cls, value)
+
+    def pod_bind(self, m: "re.Match[str]") -> str:
+        """Bind a POD_RE match's suffix and note it with its hash (Mapping.pod_pairs)."""
+        self.mapping.pod_pairs.add((self.mapping.to_value.get(m.group(1), m.group(1)), m.group(2)))
+        token = self.id_placeholder(POD_CLASS, POD_RE, m.group(2))
+        return m.group(0)[: m.start(2) - m.start(0)] + token + m.group(0)[m.end(2) - m.start(0) :]
+
+    def template_hash_refs(self, text: str) -> str:
+        """Replace a bound template hash where it is a whole token, as in a ReplicaSet's `<workload>-<hash>`.
+
+        The bounds are swap_whole_tokens' for a suffix class, so an answer naming
+        the ReplicaSet is swapped back the same way. Binds nothing new.
+        """
+        count = self.mapping.counts.get(TEMPLATE_HASH_CLASS, 0)
+        if count != self.template_hash_count:
+            hashes = sorted((re.escape(value) for token, value in self.mapping.to_value.items()
+                             if token_class(token) == TEMPLATE_HASH_CLASS), key=len, reverse=True)
+            self.template_hash_re = re.compile(SUFFIX_TOKEN_BEFORE + r"(" + "|".join(hashes) + r")" + TOKEN_AFTER)
+            self.template_hash_count = count
+        if self.template_hash_re is None:
+            return text
+        return self.template_hash_re.sub(lambda m: self.mapping.bound(m.group(1)) or m.group(1), text)
+
+    def kept_literal(self, text: str) -> str:
+        """Note the hash-alphabet runs a walked string kept literal (Mapping.literal_hash_runs), and return it."""
+        self.mapping.literal_hash_runs.update(HASH_ALPHABET_RUN_RE.findall(text))
+        return text
 
     def stamp_recent(self, value: str) -> bool:
         """Whether a STAMP_RE value is a UTC time from the hour before the request (STAMP_WINDOW_SECONDS)."""
@@ -1762,6 +1932,8 @@ class Normalizer:
             return lambda: self.mapping.placeholder(COMMIT_CLASS, obj)
         if key in AGE_KEYS and isinstance(obj, str) and AGE_FULL_RE.match(obj):
             return lambda: self.age(obj)
+        if key == TEMPLATE_HASH_LABEL_KEY and isinstance(obj, str) and TEMPLATE_HASH_FULL_RE.fullmatch(obj):
+            return lambda: self.id_placeholder(TEMPLATE_HASH_CLASS, TEMPLATE_HASH_LABEL_RE, obj)
         return None
 
     @staticmethod
@@ -1990,10 +2162,17 @@ class Normalizer:
             # (looked up, never bound here), then the bare-commit and whole-token
             # swaps, so a commit equal to one segment of a bound uuid never splits it.
             for cls, pattern, group in ID_CLASSES:
+                if pattern is POD_RE:
+                    text = POD_RE.sub(self.mapping.pod_swap, text)
+                    continue
                 text = self.sub_group(pattern, group, lambda v: self.mapping.bound(v) or v, text)
             text = self.mapping.swap_whole_tokens(self.mapping.swap_bare_commits(text))
         for cls, pattern, group in ID_CLASSES:
+            if pattern is POD_RE:
+                text = POD_RE.sub(self.pod_bind, text)
+                continue
             text = self.sub_group(pattern, group, lambda v, c=cls, p=pattern: self.id_placeholder(c, p, v), text)
+        text = self.template_hash_refs(text)
         text = ATTEMPT_HEADING_AGE_RE.sub(self.attempt_age, text)
         text = self.timestamps(text)
         text = self.sub_group(KEYED_NUMBER_TEXT_RE, 3, self.keyed_number, text)
@@ -2006,12 +2185,12 @@ class Normalizer:
         text = AGE_AGO_RE.sub(lambda m: self.age(m.group(1)), text)
         text = AGE_WORDS_AGO_RE.sub(self.age_words, text)
         if not regions:
-            return text
+            return self.kept_literal(text)
         if text.count("\n") != line_count:
             # A rule took a line break (a date across two lines): the lines no
             # longer match the regions.
-            return text.replace(CELL_START_MARK, " ")
-        return realign_tables(text, regions)
+            return self.kept_literal(text.replace(CELL_START_MARK, " "))
+        return self.kept_literal(realign_tables(text, regions))
 
     def nested_json(self, text: str) -> Any:
         """The JSON object or list `text` holds, else None; parsed once per request (the parse holds container ids)."""
@@ -2055,7 +2234,12 @@ class Normalizer:
 
     def ip(self, m: "re.Match[str]") -> str:
         value = m.group(0)
-        if any(int(octet) > IPV4_OCTET_MAX for octet in value.split(".")):
+        octets = [int(octet) for octet in value.split(".")]
+        if any(octet > IPV4_OCTET_MAX for octet in octets):
+            return value
+        # Built from the octets: IPv4Address refuses a leading zero (`010.1.2.3`).
+        address = ipaddress.IPv4Address(bytes(octets))
+        if any(address in net for net in SPECIAL_IPV4_NETWORKS):
             return value
         return self.mapping.placeholder(IP_CLASS, value)
 
