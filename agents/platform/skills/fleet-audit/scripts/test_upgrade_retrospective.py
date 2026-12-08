@@ -7781,6 +7781,93 @@ class ClusterReviewMergeTest(unittest.TestCase):
             self.assertIn("the merge could not use the children's reviews", merged["refused_reviews"].get(cluster, ""))
         self.assertIn("report", merged)
 
+    def test_the_safety_net_never_reruns_a_state_error_or_a_run_that_began_writing(self):
+        # Neither is the children's records: a second run would replace the
+        # real cause with the crash record the first one set aside, or write
+        # the store's state again after it was saved.
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        real = ur.collect_fleet
+        raises = {
+            "a state error": lambda *a, **k: (_ for _ in ()).throw(ur.StateUnreadable("the real cause")),
+            "a store path it may not use": lambda *a, **k: (_ for _ in ()).throw(PermissionError("denied")),
+            "after a write began": lambda *a, **k: (k["on_write"](), (_ for _ in ()).throw(KeyError("project")))[1],
+        }
+        for name, first in raises.items():
+            calls = []
+
+            def counted(*a, first=first, **k):
+                calls.append(1)
+                return first(*a, **k) if len(calls) == 1 else real(*a, **k)
+
+            with self.subTest(case=name), mock.patch.object(ur, "collect_fleet", side_effect=counted):
+                with self.assertRaises((ur.StateUnreadable, PermissionError, KeyError)) as caught:
+                    ur.merge_reviews(args(), good, now=later)
+                self.assertEqual(len(calls), 1)
+                if name == "a state error":
+                    self.assertEqual(str(caught.exception), "the real cause")
+
+    def test_the_write_hook_fires_before_the_first_write_and_never_on_a_dry_run(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        for dry_run in (True, False):
+            told = []
+            real = ur.collect_fleet
+
+            def watched(*a, **k):
+                inner = k["on_write"]
+
+                def hook():
+                    told.append((ur.LEDGER_FILENAME, json.loads((self.home / ur.LEDGER_FILENAME).read_text())["clusters"]))
+                    inner()
+                k["on_write"] = hook
+                return real(*a, **k)
+
+            before = json.loads((self.home / ur.LEDGER_FILENAME).read_text())["clusters"]
+            with self.subTest(dry_run=dry_run), mock.patch.object(ur, "collect_fleet", side_effect=watched):
+                ur.merge_reviews(args(dry_run=dry_run), good, now=later)
+                self.assertEqual(len(told), 0 if dry_run else 1)
+                if told:
+                    self.assertEqual(told[0][1], before)
+
+    def test_slices_refuse_the_states_the_collector_refuses(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        ledger, guards = self.home / ur.LEDGER_FILENAME, self.home / ur.GUARDS_FILENAME
+
+        def slices():
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(err), mock.patch.object(ur, "broker_state", return_value=None):
+                code = ur.main(["--scope-projects", PROJECT, "--full", "--slices", SEEDED])
+            return code, out.getvalue(), err.getvalue()
+
+        saved = guards.read_bytes()
+        guards.unlink()
+        code, out, err = slices()
+        self.assertEqual((code, out), (ur.EXIT_USAGE, ""))
+        self.assertIn("is absent beside a live", err)
+        guards.write_bytes(saved)
+        # A ledger set aside by an earlier run: with guards beside no
+        # ledger, only the crash-record check stands between the slices
+        # and an empty baseline.
+        crash = self.home / (ur.LEDGER_FILENAME + ".unreadable-20261208T000000Z")
+        ledger.rename(crash)
+        code, out, err = slices()
+        self.assertEqual((code, out), (ur.EXIT_USAGE, ""))
+        self.assertIn("a crash record", err)
+        crash.rename(ledger)
+        self.assertEqual(slices()[0], 0)
+        link = self.home.parent / (self.home.name + "-link")
+        link.symlink_to(self.home)
+        try:
+            with mock.patch.object(ur, "data_dir", return_value=link):
+                code, out, err = slices()
+        finally:
+            link.unlink()
+        self.assertEqual((code, out), (ur.EXIT_USAGE, ""))
+        self.assertIn("is a symbolic link", err)
+
     def test_a_result_nested_past_the_interpreter_is_refused_not_a_crash(self):
         # Under the line cap, and deep enough that json.loads raises
         # RecursionError on the interpreters the worker image may carry.

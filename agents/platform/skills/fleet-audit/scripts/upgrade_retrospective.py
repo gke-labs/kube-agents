@@ -6716,7 +6716,20 @@ def live_reads() -> Reads:
     )
 
 
-def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: datetime | None = None, max_workers: int | None = None, discovery: tuple[list[str], list[str], str | None] | None = None, clock: Callable[[], float] = time.monotonic, started: float | None = None, session: SessionFn | None = None, session_factory: Callable[[], SessionFn] | None = None, reads_for: Callable[[dict, dict], Reads] | None = None, state: tuple[dict, dict] | None = None, only: str | None = None) -> dict:
+def _refuse_crash_records(ledger_path: Path, guards_path: Path) -> None:
+    """Raise StateUnreadable when a state file is absent beside its own crash record."""
+    for state_path in (ledger_path, guards_path):
+        if not state_path.exists():
+            # Records are named after the file they came from, so a --ledger
+            # or --guards path finds its own.
+            crash_records = sorted(state_path.parent.glob(state_path.name + UNREADABLE_GLOB_SUFFIX))
+            if crash_records:
+                # A set-aside guards file blocks like a ledger's: restarting
+                # with no guards while the ledger says "unchanged" loses them.
+                raise StateUnreadable(CRASH_RECORD_TEXT.format(path=crash_records[-1], name=state_path.name))
+
+
+def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: datetime | None = None, max_workers: int | None = None, discovery: tuple[list[str], list[str], str | None] | None = None, clock: Callable[[], float] = time.monotonic, started: float | None = None, session: SessionFn | None = None, session_factory: Callable[[], SessionFn] | None = None, reads_for: Callable[[dict, dict], Reads] | None = None, state: tuple[dict, dict] | None = None, only: str | None = None, on_write: Callable[[], None] | None = None) -> dict:
     """The run. `max_workers` sizes every pool the run opens (the server
     configs, the reviews, the re-checks); unset, it is what the credential
     broker admits at once, less chat headroom, as for the sibling collectors
@@ -6779,15 +6792,8 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
     broker = decided["broker_state"] if "broker_state" in decided else broker_state()
     if state is not None:
         broker = None
-    for state_path in (ledger_path, guards_path) if broker is None and state is None else ():
-        if not state_path.exists():
-            # Records are named after the file they came from, so a --ledger
-            # or --guards path finds its own.
-            crash_records = sorted(state_path.parent.glob(state_path.name + UNREADABLE_GLOB_SUFFIX))
-            if crash_records:
-                # A set-aside guards file blocks like a ledger's: restarting
-                # with no guards while the ledger says "unchanged" loses them.
-                raise StateUnreadable(CRASH_RECORD_TEXT.format(path=crash_records[-1], name=state_path.name))
+    if broker is None and state is None:
+        _refuse_crash_records(ledger_path, guards_path)
     # Before a state file is read: a set-aside would otherwise rename through
     # a planted link, and every write below goes under the same root.
     if state is not None:
@@ -7269,6 +7275,9 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
     result["report"] = render_report(result)
     if args.dry_run:
         return result
+    if on_write is not None:
+        # Told before the first record or file is written.
+        on_write()
     if broker is not None:
         # Profile work: no file is written. A full run saves its state and
         # report as records before the manifest, so a record the store
@@ -8084,6 +8093,7 @@ def merge_reviews(args: argparse.Namespace, results: list[tuple[str, str]], *, n
     command; what it writes is what a run that read would."""
     refused_out: dict[str, str] = {}
     refuse_all = ""
+    writing: list[bool] = []
 
     def reads_for(ledger: dict, guards: dict) -> Reads:
         reads, refused = _replay_reads(results, ledger, guards, run_flags(args), refuse_all)
@@ -8091,8 +8101,13 @@ def merge_reviews(args: argparse.Namespace, results: list[tuple[str, str]], *, n
         return reads
 
     try:
-        result = collect_fleet(args, run=_no_parent_reads, now=now, discovery=discovery, reads_for=reads_for)
+        result = collect_fleet(args, run=_no_parent_reads, now=now, discovery=discovery, reads_for=reads_for, on_write=lambda: writing.append(True))
     except Exception as exc:  # noqa: BLE001 - the safety net below
+        # A state the run could not read, a store path it may not use, or
+        # anything raised once it began writing is not the children's
+        # records: `main` reports it as it is, and nothing is run twice.
+        if writing or isinstance(exc, (StateUnreadable, PermissionError, argparse.ArgumentTypeError)):
+            raise
         # Records that each passed their checks still broke the merge. Run
         # again with every record refused: each cluster is held, its state
         # kept and named as not reviewed, and the manifest still prints.
@@ -8128,6 +8143,12 @@ def _load_state(args: argparse.Namespace) -> tuple[dict, dict]:
         return load_broker_state(broker)
     ledger_path = Path(args.ledger) if args.ledger else data_dir() / LEDGER_FILENAME
     guards_path = Path(args.guards) if args.guards else data_dir() / GUARDS_FILENAME
+    # The collector's checks, before any read: a slice cut from empty state
+    # would send every child to review against a baseline that isn't there.
+    _refuse_crash_records(ledger_path, guards_path)
+    _refuse_symlinked_store_path(data_dir())
+    if ledger_path.exists() and not guards_path.exists():
+        raise StateUnreadable(GUARDS_ABSENT_TEXT.format(guards=guards_path, ledger=ledger_path, reports=REPORTS_SUBDIR))
     return (load_json(ledger_path, empty_ledger(), version=LEDGER_VERSION, move_aside=False),
             load_json(guards_path, empty_guards(), version=GUARDS_VERSION, move_aside=False))
 
