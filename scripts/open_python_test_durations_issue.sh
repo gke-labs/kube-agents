@@ -150,8 +150,12 @@ if [ "${grep_status}" -ne "${GREP_NO_LINE_SELECTED}" ]; then
   printf '%s\n' "${bad_line}" | head -n 1 >&2
   exit 1
 fi
-if tail -n "+${entries_from}" "${candidate}" | LC_ALL=C grep -Eaq "${PATH_OUTSIDE_REPOSITORY_RE}"; then
-  echo "❌ ERROR: the re-recorded durations file names a path outside the repository." >&2
+# Fail closed in the same way: grep reads every line, and only "no line selected" passes.
+outside_status=0
+outside_line="$(tail -n "+${entries_from}" "${candidate}" | LC_ALL=C grep -Ean "${PATH_OUTSIDE_REPOSITORY_RE}")" || outside_status=$?
+if [ "${outside_status}" -ne "${GREP_NO_LINE_SELECTED}" ]; then
+  echo "❌ ERROR: the re-recorded durations file names a path outside the repository:" >&2
+  printf '%s\n' "${outside_line}" | head -n 1 >&2
   exit 1
 fi
 # The lines have the recorder's form; now the file is one the recorder writes. The recorder of this
