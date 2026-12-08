@@ -199,18 +199,12 @@ class ProfileFixture:
     def run(
         self,
         *,
-        legacy_long_descriptions: dict[str, int] | None = None,
         legacy_get_credentials: dict[str, int] | None = None,
     ) -> list[cpa.Finding]:
-        if legacy_long_descriptions is None:
-            legacy_long_descriptions = {}
         if legacy_get_credentials is None:
             legacy_get_credentials = {}
         with (
             mock.patch.object(cpa, "REPO", self.root),
-            mock.patch.object(
-                cpa, "LEGACY_LONG_DESCRIPTION_SKILLS", legacy_long_descriptions
-            ),
             mock.patch.object(
                 cpa, "LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS", legacy_get_credentials
             ),
@@ -657,7 +651,6 @@ class SyntheticProfileTests(unittest.TestCase):
         # Prove the guard is wired through main() (what `make prompt-check` runs).
         with (
             mock.patch.object(cpa, "REPO", self.fixture.root),
-            mock.patch.object(cpa, "LEGACY_LONG_DESCRIPTION_SKILLS", {}),
             mock.patch.object(cpa, "LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS", {}),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(io.StringIO()),
@@ -816,73 +809,12 @@ class SyntheticProfileTests(unittest.TestCase):
         errors = io.StringIO()
         with (
             mock.patch.object(cpa, "REPO", self.fixture.root),
-            mock.patch.object(cpa, "LEGACY_LONG_DESCRIPTION_SKILLS", {}),
             mock.patch.object(cpa, "LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS", {}),
             contextlib.redirect_stdout(io.StringIO()),
             contextlib.redirect_stderr(errors),
         ):
             self.assertEqual(cpa.main(["--no-annotate"]), 1)
         self.assertIn(".agents/skills/odd-skill/SKILL.md", errors.getvalue())
-
-    def test_long_description_monotonic_ratchet(self):
-        """Pinned legacy ceilings pass at exact bytes; growth, shrink, fix, missing, or YAML error fail."""
-        ceiling = cpa.MAX_SKILL_DESCRIPTION_BYTES + 20
-        over_cap = "a" * ceiling
-        pinned = "agents/platform/skills/legacy-long/SKILL.md"
-        legacy = {pinned: ceiling}
-
-        # Pinned legacy skill with valid YAML at exact ceiling passes.
-        self.fixture.skill("legacy-long", description=over_cap)
-        self.assertEqual([], self.fixture.run(legacy_long_descriptions=legacy))
-
-        # Expanding the pinned skill beyond its ceiling fails immediately.
-        self.fixture.skill("legacy-long", description=over_cap + "b")
-        findings = self.fixture.run(legacy_long_descriptions=legacy)
-        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
-        self.assertIn("grew to", findings[0].message)
-
-        # Partially shrinking (still > 1024 but < ceiling) fails to lower ceiling.
-        self.fixture.skill(
-            "legacy-long", description="a" * (cpa.MAX_SKILL_DESCRIPTION_BYTES + 5)
-        )
-        findings = self.fixture.run(legacy_long_descriptions=legacy)
-        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
-        self.assertIn("lower its ceiling", findings[0].message)
-
-        # Restore pinned skill; a new unpinned skill > 1024 bytes fails immediately.
-        self.fixture.skill("legacy-long", description=over_cap)
-        self.fixture.skill("new-long", description=over_cap)
-        findings = self.fixture.run(legacy_long_descriptions=legacy)
-        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
-        self.assertEqual("agents/platform/skills/new-long/SKILL.md", findings[0].where)
-        self.assertIn(str(cpa.MAX_SKILL_DESCRIPTION_BYTES), findings[0].message)
-
-        # Remove the unpinned skill; introduce a YAML syntax error on the pinned
-        # skill (unquoted `: `) -- YAML validation MUST still fail!
-        (self.fixture.root / "agents/platform/skills/new-long/SKILL.md").unlink()
-        (self.fixture.root / "agents/platform/skills/new-long").rmdir()
-        self.fixture.write(
-            pinned,
-            f"---\nname: legacy-long\ndescription: Run audit: {over_cap}\n---\n\n# x\n",
-        )
-        findings = self.fixture.run(legacy_long_descriptions=legacy)
-        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
-        self.assertIn("unquoted ': '", findings[0].message)
-
-        # Shortening the pinned skill to <= 1024 bytes fails with stale-ratchet error.
-        self.fixture.skill("legacy-long", description="short enough now")
-        findings = self.fixture.run(legacy_long_descriptions=legacy)
-        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
-        self.assertEqual(pinned, findings[0].where)
-        self.assertIn("LEGACY_LONG_DESCRIPTION_SKILLS", findings[0].message)
-
-        # Deleting the pinned skill fails with stale-ratchet error.
-        (self.fixture.root / pinned).unlink()
-        (self.fixture.root / "agents/platform/skills/legacy-long").rmdir()
-        findings = self.fixture.run(legacy_long_descriptions=legacy)
-        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
-        self.assertEqual(pinned, findings[0].where)
-        self.assertIn("LEGACY_LONG_DESCRIPTION_SKILLS", findings[0].message)
 
     def test_cluster_get_credentials_monotonic_ratchet(self):
         """Pinned legacy ceilings pass at exact count; additions, reductions, fixes, or missing fail."""
@@ -2143,7 +2075,6 @@ class AnnotationTests(unittest.TestCase):
             buffer = io.StringIO()
             with (
                 mock.patch.object(cpa, "REPO", fixture.root),
-                mock.patch.object(cpa, "LEGACY_LONG_DESCRIPTION_SKILLS", {}),
                 mock.patch.object(cpa, "LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS", {}),
                 mock.patch.dict(cpa.os.environ, environment, clear=True),
                 contextlib.redirect_stdout(buffer),
@@ -2169,7 +2100,6 @@ class AnnotationTests(unittest.TestCase):
             errors = io.StringIO()
             with (
                 mock.patch.object(cpa, "REPO", fixture.root),
-                mock.patch.object(cpa, "LEGACY_LONG_DESCRIPTION_SKILLS", {}),
                 mock.patch.object(cpa, "LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS", {}),
                 mock.patch.dict(cpa.os.environ, {}, clear=True),
                 contextlib.redirect_stdout(io.StringIO()),
