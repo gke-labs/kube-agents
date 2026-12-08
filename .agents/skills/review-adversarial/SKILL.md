@@ -1,6 +1,6 @@
 ---
 name: review-adversarial
-description: Reviews a change adversarially — establishes what it claims to do, hunts candidates from eleven angles, then re-derives every candidate from source as a hostile second reader and reports only what survives.
+description: Reviews a change adversarially — establishes what it claims to do, hunts candidates from twelve angles, then re-derives every candidate from source as a hostile second reader and reports only what survives.
 ---
 
 # Task
@@ -104,9 +104,9 @@ finding. And do not treat the stated intent as a description of the diff: where 
 the diff is what merges. A description promising a behaviour the diff does not implement, or
 silent about one it does, is itself a finding.
 
-## 4. Find candidates (eleven angles)
+## 4. Find candidates (twelve angles)
 
-Work all eleven angles yourself, in sequence. Do not skip an angle because an earlier one found
+Work all twelve angles yourself, in sequence. Do not skip an angle because an earlier one found
 nothing there, and do not let one angle's conclusion suppress another's — if two angles flag the
 same line for different reasons, record both.
 
@@ -310,6 +310,21 @@ instead of the value it stands for, a constant copied across files instead of im
 passes only in one order, and a test that pins incidental wording. Name the sturdier form or the
 smaller design that drops no behaviour; a candidate with no named alternative is a remark, not a
 finding.
+
+**Angle L — hostile author.** Every angle so far assumes the author meant well. Read the diff once
+more as if the author, or an account that took over theirs, wants something in it to slip past
+review, and judge each hunk by what it would let a hostile author do, not by whether it is
+defensible on its own. Flag: a dependency, download, install step, network call or credential read
+the intent sentence from step 3 does not need; a check, refusal, allowlist, test or guard the change
+weakens, skips or makes optional; behaviour that depends on a hostname, user, date, environment
+variable, or an encoded or obfuscated string; a change to a file review and CI trust — `OWNERS`,
+hooks, `.agents/rules/`, skills, `.github/workflows/`, release scripts — that the intent does not
+name; and a hunk the description explains only if the author is malicious. Angles B, C, D and I may
+flag the same line; record it here too, because the failure scenario differs: name what the hostile
+author gains (a secret read out, a gate that no longer fires, code that runs only on one host) and
+the input or setting that triggers it. A hunk the intent sentence needs is not a candidate here
+because it is powerful; a hunk nothing in the intent asks for is a candidate because of what it
+can do.
 
 For the cleanup, altitude, maintainability, conventions, scope, and sibling candidates the
 `failure_scenario` states the concrete cost — what is duplicated, wasted, harder to maintain, out
