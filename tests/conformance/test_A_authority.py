@@ -4915,6 +4915,7 @@ class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
         for text, cut in ((yaml.safe_dump(self.CLUSTER), False), (json.dumps(self.CLUSTER), True)):
             out, _ = cm.redact_output(parsed, text, cut=cut)
             self.assertNotIn(self.VALUE, out)
+            self.assertNotIn("nodePools", out)
         # Its stderr, unless it is gcloud's own error lines.
         out, _ = cm.redact_stderr(self.DESCRIBE, f"ERROR: gcloud crashed: {self.VALUE}\n")
         self.assertNotIn(self.VALUE, out)
@@ -4929,6 +4930,8 @@ class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
             ["--format=value(addonsConfig.metadata)"],
             ["--format=value(name.basename())"],
             ["--format=value"],
+            ["--format=json(nodeConfig.metadata.k:label=x)"],
+            ["--sort-by=name.basename()"],
             ["--format=flattened"],
             ["--filter=nodePools.config.metadata.k:v"],
             ["--filter=v"],
