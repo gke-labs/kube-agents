@@ -4236,8 +4236,8 @@ Mutation(
         ),
         "test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule",
         "accept a shadow canary's envelope without its AgentSchedule in the "
-        "watch: any shadow envelope on an <audit>-canary stream would post "
-        "with no built-in row behind it (#8623)",
+        "watch. Defence in depth beside the submission check and the writer "
+        "stamp (#8623)",
     ),
     Mutation(
         "C-canary-report-read-under-the-audit",
@@ -4248,7 +4248,7 @@ Mutation(
         ),
         "test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule",
         "read the store under the audit the canary's envelope names, not "
-        "the run's stream: a canary run would post the base audit's report",
+        "the run's stream. Defence in depth beside the writer stamp (#8623)",
     ),
     Mutation(
         "C-canary-report-no-suffix-equality",
@@ -4258,8 +4258,8 @@ Mutation(
             'if env.AuditID == "" {',
         ),
         "test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule",
-        "drop the stream-is-the-audit's-canary check: a dry-run canary's "
-        "run would post a shadow envelope naming any audit (#8623)",
+        "drop the stream-is-the-audit's-canary check, so the envelope's "
+        "audit and stream no longer have to agree (#8623)",
     ),
     Mutation(
         "C-canary-report-unsynced-watch-passes",
@@ -4278,7 +4278,7 @@ Mutation(
         ('reportStoreCanarySuffix = "-canary"', 'reportStoreCanarySuffix = "-shadow"'),
         "test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule",
         "the gateway's copy of the canary suffix drifts from the operator's "
-        "builtinCanarySuffix: a hand-started shadow run's stream would pass",
+        "builtinCanarySuffix, so no canary's report is accepted (#8623)",
     ),
     Mutation(
         "C1-delegate-gateway-skips-the-shared-validator",
