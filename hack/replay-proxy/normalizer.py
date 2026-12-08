@@ -207,26 +207,38 @@ AGE_WORD_UNITS = {"second": "s", "minute": "m", "hour": "h", "day": "d", "week":
 # One number and its unit letter in an age (`4m50s` is two).
 AGE_PART_RE = re.compile(r"(\d+)([smhdy])")
 SECONDS_PER_MINUTE = 60
-SECONDS_PER_HOUR = 60 * SECONDS_PER_MINUTE
-SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR
-# kubectl counts a year as 365 days; a month, which only a sentence names, as 30.
+SECONDS_PER_HOUR = 3600
+SECONDS_PER_DAY = 86400
+DAYS_PER_WEEK = 7
+# Also the timestamp buckets' month and year (TIME_BUCKETS). kubectl counts a
+# year as 365 days; a month, which only a sentence names, is 30.
+DAYS_PER_MONTH_BUCKET = 30
+DAYS_PER_YEAR_BUCKET = 365
 AGE_UNIT_SECONDS = {
     "s": 1, "m": SECONDS_PER_MINUTE, "h": SECONDS_PER_HOUR, "d": SECONDS_PER_DAY,
-    "w": 7 * SECONDS_PER_DAY, "mo": 30 * SECONDS_PER_DAY, "y": 365 * SECONDS_PER_DAY,
+    "w": DAYS_PER_WEEK * SECONDS_PER_DAY, "mo": DAYS_PER_MONTH_BUCKET * SECONDS_PER_DAY,
+    "y": DAYS_PER_YEAR_BUCKET * SECONDS_PER_DAY,
 }
+# The kubelet's CrashLoopBackOff delay doubles up to a cap of 5 minutes (its
+# MaxContainerBackOff, 300 s by default), so a container still
+# crash-looping shows a last BackOff under 5m ago, and one seen 5m or more ago
+# has stopped.
+KUBELET_MAX_BACKOFF_SECONDS = 5 * SECONDS_PER_MINUTE
 # An age keys as the step of kubectl's own formatting its length falls in
 # (k8s.io/apimachinery pkg/util/duration HumanDuration), named for the units
 # kubectl writes in that step: under 2m `45s`, under 10m `4m50s`, under 3h `52m`,
 # under 8h `3h15m`, under 2d `20h`, under 8d `2d3h`, under 2y `40d`, under 8y
-# `2y10d`, then `9y`. The number is never keyed, but crossing a step is: a last
-# BackOff 4m50s ago and one 52m ago, or a pod Pending 4m and one Pending 78m, key
-# apart, while 5m and 5m30s, or 52m and 78m, key alike. Each edge is where
+# `2y10d`, then `9y`. The `4m50s` step is split once more at the kubelet's backoff
+# cap (`ms5` from 5m). The number is never keyed, but crossing an edge is: a last
+# BackOff 3m ago and one 7m ago, or a pod Pending 4m and one Pending 78m, key
+# apart, while 5m and 5m30s, or 52m and 78m, key alike. Every other edge is where
 # HumanDuration changes format, so the bucket reads the same from `5m` as from
 # `5m0s`, and an age written by another tool (`2h`, `2 hours ago`) lands where
 # kubectl's `120m` would.
 AGE_BUCKET_EDGES = (
     (2 * SECONDS_PER_MINUTE, "s"),
-    (10 * SECONDS_PER_MINUTE, "ms"),
+    (KUBELET_MAX_BACKOFF_SECONDS, "ms"),
+    (10 * SECONDS_PER_MINUTE, "ms5"),
     (3 * SECONDS_PER_HOUR, "m"),
     (8 * SECONDS_PER_HOUR, "hm"),
     (48 * SECONDS_PER_HOUR, "h"),
@@ -295,11 +307,6 @@ TIME_CLASS = "TIME"
 # buckets at the same positions, so a position names the same field in both.
 TIME_LITERAL_CLASS = "TIMEVAL"
 TIME_POSITION_SEPARATOR = "."
-SECONDS_PER_MINUTE = 60
-SECONDS_PER_HOUR = 3600
-SECONDS_PER_DAY = 86400
-DAYS_PER_MONTH_BUCKET = 30
-DAYS_PER_YEAR_BUCKET = 365
 TIME_BUCKETS = (
     (SECONDS_PER_DAY, "hours"),
     (SECONDS_PER_DAY * DAYS_PER_MONTH_BUCKET, "days"),

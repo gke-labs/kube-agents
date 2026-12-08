@@ -190,7 +190,7 @@ class AgeTest(unittest.TestCase):
         )
         out = norm(table)
         self.assertIn("⟦AGEdh_1⟧", out)
-        self.assertIn("⟦AGEms_1⟧", out)
+        self.assertIn("⟦AGEms5_1⟧", out)
         self.assertNotIn("3d2h", out)
 
     def test_age_keeps_its_unit(self):
@@ -210,12 +210,12 @@ class AgeTest(unittest.TestCase):
         self.assertIn("⟦AGEms_1⟧ (x5 over ⟦AGEm_1⟧)", norm(table))
 
     def test_age_and_last_seen_fields(self):
-        self.assertEqual(norm('age: 5m, "lastSeen": "3h"'), 'age: ⟦AGEms_1⟧, "lastSeen": "⟦AGEhm_1⟧"')
+        self.assertEqual(norm('age: 5m, "lastSeen": "3h"'), 'age: ⟦AGEms5_1⟧, "lastSeen": "⟦AGEhm_1⟧"')
         out = normalizer.Normalizer(NOW, False).walk({"age": "2d", "lastSeen": "45s"})
         self.assertEqual(out, {"age": "⟦AGEdh_1⟧", "lastSeen": "⟦AGEs_1⟧"})
 
     def test_ago(self):
-        self.assertEqual(norm("restarted 3 (5m ago); done 2 hours ago"), "restarted 3 (⟦AGEms_1⟧ ago); done ⟦AGEm_1⟧ ago")
+        self.assertEqual(norm("restarted 3 (5m ago); done 2 hours ago"), "restarted 3 (⟦AGEms5_1⟧ ago); done ⟦AGEm_1⟧ ago")
 
     def test_crossing_one_of_kubectls_format_steps_keys_apart(self):
         events = "  Type     Reason   Age   From     Message\n  Warning  BackOff  {}  kubelet  Back-off\n"
@@ -223,16 +223,22 @@ class AgeTest(unittest.TestCase):
         pods = "NAME                   READY   STATUS    RESTARTS   AGE\nweb-7d4b9c8f6d-x2k9p   0/1     Pending   0          {}\n"
         self.assertNotEqual(fp(request(pods.format("4m"))), fp(request(pods.format("78m"))))
 
+    def test_a_backoff_past_the_kubelets_cap_keys_apart(self):
+        events = "  Type     Reason   Age   From     Message\n  Warning  BackOff  {}  kubelet  Back-off\n"
+        for still, stopped in (("3m", "7m"), ("4m50s", "9m")):
+            with self.subTest(still=still, stopped=stopped):
+                self.assertNotEqual(fp(request(events.format(still))), fp(request(events.format(stopped))))
+
     def test_ages_inside_one_step_key_alike(self):
-        for ages in (("5m", "5m30s", "9m59s"), ("52m", "78m", "179m"), ("3h", "3h15m", "7h59m"), ("40d", "77d")):
+        for ages in (("2m", "3m", "4m59s"), ("5m", "5m30s", "9m59s"), ("52m", "78m", "179m"), ("3h", "3h15m", "7h59m"), ("40d", "77d")):
             with self.subTest(ages=ages):
                 self.assertEqual(len({fp(request(f"age: {age}")) for age in ages}), 1)
 
     def test_each_step_edge(self):
         # Under and at each edge of k8s.io/apimachinery HumanDuration's formats.
-        edges = (("119s", "2m"), ("9m59s", "10m"), ("179m", "3h"), ("7h59m", "8h"), ("47h", "2d"), ("7d23h", "8d"),
+        edges = (("119s", "2m"), ("4m59s", "5m"), ("9m59s", "10m"), ("179m", "3h"), ("7h59m", "8h"), ("47h", "2d"), ("7d23h", "8d"),
                  ("729d", "2y"), ("7y364d", "8y"))
-        names = ["s", "ms", "m", "hm", "h", "dh", "d", "yd", "y"]
+        names = ["s", "ms", "ms5", "m", "hm", "h", "dh", "d", "yd", "y"]
         for i, (under, at) in enumerate(edges):
             with self.subTest(under=under, at=at):
                 self.assertEqual(norm(f"age: {under}"), f"age: ⟦AGE{names[i]}_1⟧")
@@ -310,7 +316,7 @@ class AgeColumnTest(unittest.TestCase):
         line = '{"name":"' + "x" * 28 + '","uid":"6f79db96-15b3-4308-83df-7c4f203b6015","phase":"Pending"}'
         out = norm("\n".join((header, row, line)))
         self.assertIn('"uid":"⟦UID_1⟧"', out)
-        self.assertRegex(out, r"⟦AGEms_\d+⟧")
+        self.assertRegex(out, r"⟦AGEms5_\d+⟧")
 
 
 class TablePaddingTest(unittest.TestCase):
@@ -338,7 +344,7 @@ class TablePaddingTest(unittest.TestCase):
         self.assertNotEqual(norm(self.wide("10.4.4.17", pod="g7vgx")), norm(self.wide("10.4.4.17", pod="hbwvd")).replace("POD_1", "POD_2"))
 
     def test_restarts_with_a_space_inside_realign(self):
-        self.assertEqual(norm(self.wide("10.4.4.17", restarts="5 (2m ago)")), norm(self.wide("10.4.13.170", restarts="5 (9m ago)")))
+        self.assertEqual(norm(self.wide("10.4.4.17", restarts="5 (2m ago)")), norm(self.wide("10.4.13.170", restarts="5 (4m ago)")))
 
     def test_a_blank_cell_leaves_the_table_as_written(self):
         # Which column is blank is the information: re-splitting on gaps would shift cells left.
@@ -2267,7 +2273,7 @@ class NestedJsonTest(unittest.TestCase):
     def test_tool_result_json_is_normalized_inside(self):
         content = json.dumps({"output": "pod web-7d4b9c8f6d-x2k9p age: 5m", "exit_code": 0, "pid": 4821})
         self.assertEqual(
-            json.loads(norm(content)), {"exit_code": 0, "output": "pod web-⟦POD_1⟧ age: ⟦AGEms_1⟧", "pid": "⟦NUM_1⟧"}
+            json.loads(norm(content)), {"exit_code": 0, "output": "pod web-⟦POD_1⟧ age: ⟦AGEms5_1⟧", "pid": "⟦NUM_1⟧"}
         )
 
 
@@ -2508,10 +2514,10 @@ class HistorySwapTest(unittest.TestCase):
                  "name": "terminal", "arguments": json.dumps({"command": "kubectl get pod web-5f6c7d8b9c-m8n7q"})}}]},
         ]}, NOW)
         self.assertEqual(n.messages[2], {
-            "content": "web-⟦POD_1⟧ restarted ⟦AGEms_1⟧ ago, pid ⟦NUM_2⟧, see acme/app@⟦COMMIT_1⟧", "role": "assistant",
+            "content": "web-⟦POD_1⟧ restarted ⟦AGEms5_1⟧ ago, pid ⟦NUM_2⟧, see acme/app@⟦COMMIT_1⟧", "role": "assistant",
             "tool_calls": [{"function": {"arguments": json.dumps({"command": "kubectl get pod web-⟦POD_2⟧"}, ensure_ascii=False),
                                          "name": "terminal"}, "id": "⟦OPAQUE_2⟧", "type": "function"}]})
-        self.assertEqual(n.mapping.counts, {"TASK": 1, "POD": 2, "COMMIT": 1, "NUM": 2, "OPAQUE": 2, "IP": 1, "AGEms": 1})
+        self.assertEqual(n.mapping.counts, {"TASK": 1, "POD": 2, "COMMIT": 1, "NUM": 2, "OPAQUE": 2, "IP": 1, "AGEms5": 1})
 
 
 if __name__ == "__main__":

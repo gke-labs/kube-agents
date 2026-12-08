@@ -124,10 +124,11 @@ The rules that keep this safe:
   rises between runs, so cases with a live defect replay less, and that is correct.
 - **Only real ages are treated as ages, and they keep their step.** An age keys as the step of
   `kubectl`'s own age format its length falls in (under 2m, 10m, 3h, 8h, 2d, 8d, 2y, 8y, or older),
-  never as its number: `5m` and `9m30s` key alike, and so do `52m` and `78m`, but a pod Pending `4m`
-  and one Pending `78m`, or a last BackOff `4m50s` ago and one `52m` ago, key apart, because a pod
-  being just created instead of stuck, or still crash-looping instead of stopped, can be the whole
-  finding. Which of two ages in the same step is older is not kept. And
+  with the under-10m step split once more at 5m, the kubelet's CrashLoopBackOff cap, never as its
+  number: `5m` and `9m30s` key alike, and so do `52m` and `78m`, but a pod Pending `4m` and one
+  Pending `78m`, or a last BackOff `3m` ago and one `7m` ago, key apart, because a pod being just
+  created instead of stuck, or still crash-looping instead of stopped, can be the whole finding.
+  Which of two ages in the same step is older is not kept. And
   something only counts as an age when it clearly is one: in an `AGE` column, an `age:` or
   `lastSeen` field, or "… ago". Kubernetes writes CPU the same way (`120m` means 0.12 of a core),
   and cases get graded on CPU and memory numbers, so those are never touched. (The prototype
