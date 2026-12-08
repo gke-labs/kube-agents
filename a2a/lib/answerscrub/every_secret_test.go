@@ -116,6 +116,8 @@ func TestASecretAfterManyOrBadJSONLinesIsRead(t *testing.T) {
 		"after a first line that opens a bracket and isn't JSON": "[INFO] reading \"app-db\n" + one,
 		"after a template line":                                  "{{ template \"x }}\n" + one,
 		"later on the first line, after a value":                 "{\"a\":1} then " + compact(t, one),
+		// The same after a line of text, so the whole-text scan does not run.
+		"later on a line, after a value and text, after another line": "log:\n{\"a\":1} then " + compact(t, one),
 		// Indented, after an indented bad line.
 		"indented, after an indented unclosed quote": "log:\n  {\"msg\": \"unterminated\n  " + strings.ReplaceAll(one, "\n", "\n  "),
 		// Two values on one line, and one straight after another.
@@ -136,6 +138,10 @@ func TestASecretAfterManyOrBadJSONLinesIsRead(t *testing.T) {
 		"after a value cut mid-line inside the data block":               cutValue,
 		"past the cap, after a value cut mid-line inside the data block": many(400) + cutValue,
 		"with a nested object at column 0":                               nested0,
+		// Cut short at the end, so the retry fails too: its kind and data are
+		// still read together.
+		"cut short, with a nested object at the opening indent": "log:\n  {\n    \"apiVersion\": \"v1\",\n    \"kind\": \"Secret\",\n    \"data\":\n  {\n    \"password\": \"" + base64.StdEncoding.EncodeToString([]byte(synthEveryA)) + "\"",
+		"cut short, with a nested object at column 0":           "log:\n{\n\"kind\": \"Secret\",\n\"data\":\n{\"password\": \"" + base64.StdEncoding.EncodeToString([]byte(synthEveryA)) + "\",\n\"other\":",
 		// A retry that reads a broken line's object with the Secret after it:
 		// the Secret's line is still tried on its own.
 		"as a broken Secret's data, read by a retry":                                "log:\n{\"kind\": \"Secret\", \"data\":\n" + compact(t, one) + "\n}\n",
@@ -243,7 +249,9 @@ func TestEmbeddedObjectsAreReadInLinearTime(t *testing.T) {
 		// Values that decode, then a long tail: nothing reads ahead past a try.
 		// The same, the long value broken at its end: each retry fails there, on a syntax error.
 		"values cut short at their stretch, the rest one long broken value": "Secret\n" + strings.Repeat("{\"k\": [\n", 250) + strings.Repeat("1,\n", 1<<20) + "x",
-		"values that decode, then a long tail":                              "Secret\n" + strings.Repeat("{},\n", 250) + strings.Repeat("x,\n", 1<<20),
+		// The same with "Secret" at its end, so a retry that reads to the end scans to it.
+		"values cut short at their stretch, the rest one long value ending in Secret": "Secret\n" + strings.Repeat("{\"k\": [\n", 250) + strings.Repeat("1,\n", 1<<20) + "\"Secret\"",
+		"values that decode, then a long tail":                                        "Secret\n" + strings.Repeat("{},\n", 250) + strings.Repeat("x,\n", 1<<20),
 	} {
 		t.Run(name, func(t *testing.T) {
 			start := time.Now()

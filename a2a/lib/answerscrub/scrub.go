@@ -615,15 +615,16 @@ const toolResultEmbeddedStarts = 256
 // early, with the stretch. Then it is decoded again from where that decode
 // started, over the rest of t, and the decoder finds its end; the lines
 // inside it are then still tried from the stretch's end. A retry that fails
-// falls back to the stretch as above. What the retries read past
+// falls back to the stretch as above; the first that reads to the end of t
+// also scans from its start to the end, once. What the retries read past
 // their stretches is bounded by len(t) in all (retry), so the work stays
 // linear; past that, a value cut by its stretch is scanned as above: the
 // last retry may read to the end of t, so the retries read at most twice
 // len(t) past their stretches in all. It returns how many bytes the
-// retries' decoders took from t, counted apart from that bound (a test
-// holds them to a multiple of len(t)).
+// retries' decoders took from t, and the scan to the end read, counted
+// apart from that bound (a test holds them to a multiple of len(t)).
 func (c *toolResultCollector) embeddedJSON(t string, depth int) (retried int) {
-	tries, retry := 0, len(t)
+	tries, retry, scannedToEnd := 0, len(t), false
 	for off := 0; off < len(t); {
 		nl := strings.IndexByte(t[off:], '\n')
 		lineEnd := len(t)
@@ -683,6 +684,19 @@ func (c *toolResultCollector) embeddedJSON(t string, depth int) (retried int) {
 				off = end
 				continue
 			}
+			if past == len(t)-end && !scannedToEnd {
+				// The retry read to the end of t, cut short: the value may
+				// run to the end of the output. What it read is scanned
+				// once, from the try's start, so a cut-short Secret's kind
+				// and data are read in one scan. Only the first such retry
+				// scans; the lines are still tried after it, as below, since
+				// what failed may be a broken line before a value of its own.
+				scannedToEnd = true
+				if strings.Contains(t[from:], "Secret") {
+					c.jsonSecretScan(t[from:])
+					retried += len(t) - from
+				}
+			}
 		}
 		if failed {
 			// The failed decode read the stretch from the last value read
@@ -695,11 +709,18 @@ func (c *toolResultCollector) embeddedJSON(t string, depth int) (retried int) {
 			off = end
 			continue
 		}
+		// The values read end before other text on their last line: the
+		// rest of that line is scanned, as a value read whole after other
+		// text on its line would be.
 		next := start + read
+		lineEnd = len(t)
+		off = len(t)
 		if i := strings.IndexByte(t[next:], '\n'); i >= 0 {
-			off = next + i + 1
-		} else {
-			off = len(t)
+			lineEnd = next + i
+			off = lineEnd + 1
+		}
+		if strings.Contains(t[next:lineEnd], "Secret") {
+			c.jsonSecretScan(t[next:lineEnd])
 		}
 	}
 	return retried
