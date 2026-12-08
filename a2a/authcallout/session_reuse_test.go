@@ -13,6 +13,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	workeradapter "github.com/gke-labs/kube-agents/a2a/worker-adapter"
 )
@@ -179,14 +180,15 @@ func TestAReusedSessionPodTakesTurnsAcrossItsGrantExpiry(t *testing.T) {
 	provisionTasksStream(t, h)
 	provisionCapBucket(t, h)
 	startCapabilityVerifier(t, ctx, h)
+	gateway := gatewayConn(t, h)
 
-	ref1 := mintAs(t, h, "task-expiry-1", podA, adapterScope)
-	seq1 := submitAs(t, h, podA, "task-expiry-1", "first turn", &ref1)
+	ref1 := mintAsOn(t, gateway, "task-expiry-1", podA, adapterScope)
+	seq1 := submitAsOn(t, gateway, podA, "task-expiry-1", "first turn", &ref1)
 	logs, stop := reusedPod(t, ctx, h, "task-expiry-1", seq1)
 	if os.Getenv("DEBUG_REUSE") != "" {
 		defer func() { t.Log(logs.String()) }()
 	}
-	waitFinal(t, h, podA, "task-expiry-1")
+	waitFinalOn(t, gateway, podA, "task-expiry-1")
 
 	before := reviews.Load()
 	time.Sleep(reuseIdleSpan)
@@ -201,9 +203,9 @@ func TestAReusedSessionPodTakesTurnsAcrossItsGrantExpiry(t *testing.T) {
 	completed := false
 	for i := 2; i <= reuseAttempts+1 && !completed; i++ {
 		task := fmt.Sprintf("task-expiry-%d", i)
-		ref := mintAs(t, h, task, podA, adapterScope)
-		submitAs(t, h, podA, task, "a turn after the expiry", &ref)
-		st, why := waitFinal(t, h, podA, task)
+		ref := mintAsOn(t, gateway, task, podA, adapterScope)
+		submitAsOn(t, gateway, podA, task, "a turn after the expiry", &ref)
+		st, why := waitFinalOn(t, gateway, podA, task)
 		switch {
 		case st == lib.StateCompleted:
 			completed = true
@@ -239,7 +241,11 @@ func TestAReusedSessionPodTakesTurnsAcrossItsGrantExpiry(t *testing.T) {
 // is what fails a pod that never answers.
 func waitFinal(t *testing.T, h *harness, addressee, taskID string) (lib.TaskState, string) {
 	t.Helper()
-	gateway := gatewayConn(t, h)
+	return waitFinalOn(t, gatewayConn(t, h), addressee, taskID)
+}
+
+func waitFinalOn(t *testing.T, gateway *nats.Conn, addressee, taskID string) (lib.TaskState, string) {
+	t.Helper()
 	var readErr error
 	failedReads := 0
 	deadline := time.Now().Add(60 * time.Second)
@@ -267,4 +273,19 @@ func waitFinal(t *testing.T, h *harness, addressee, taskID string) (lib.TaskStat
 	}
 	t.Fatalf("%s never reached a final under the session's grants (%d reads of its events returned an error, the last: %v)", taskID, failedReads, readErr)
 	return "", ""
+}
+
+// mintAsOn mints a task capability over a shared gateway connection, retrying
+// under a fresh key if a publish loses its ack across the grant expiry.
+func mintAsOn(t *testing.T, gateway *nats.Conn, taskID, delegate string, scope capability.Scope) capability.Ref {
+	t.Helper()
+	return mintAsWith(t, gateway, taskID, delegate, scope, reuseAttempts, waitFinalReadWithin)
+}
+
+// submitAsOn publishes a task submission over a shared gateway connection
+// with its envelopeId as the JetStream message id, retrying if the publish
+// loses its ack across the grant expiry.
+func submitAsOn(t *testing.T, gateway *nats.Conn, addressee, taskID, text string, ref *capability.Ref) uint64 {
+	t.Helper()
+	return publishInboundAsWith(t, gateway, addressee, taskID, "corr-"+taskID, text, ref, reuseAttempts, waitFinalReadWithin)
 }

@@ -43,3 +43,10 @@ variable "manage" {
   default     = true
   nullable    = false
 }
+
+variable "project_number" {
+  description = "project_id's number, from which the module derives the Workspace Add-ons service agent it grants publish on the topic. Empty (the default) makes the module read it with a data \"google_project\" of its own. A caller that gives the module a depends_on should pass it from a read outside that depends_on, as full-install does: a module-level depends_on defers every data source in the module while a target has a planned change, which leaves the grant's member unknown and, member being ForceNew, replaces the grant while Google Chat keeps publishing to the topic. The value has to be known at plan time; one that is not (a project created in the same apply) cannot decide whether the module reads the number itself, so leave it empty there. Unused when manage is false."
+  type        = string
+  default     = ""
+  nullable    = false
+}

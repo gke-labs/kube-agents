@@ -80,11 +80,12 @@ func (b *restartableBus) stop() {
 }
 
 // fastRawReconnects makes the raw connection retry every few milliseconds,
-// so nats.go's default budget of sixty attempts, two minutes at its default
-// wait, is spent in well under a second.
+// so nats.go's default budget of sixty attempts is spent in well under a
+// second. It replaces the library's reconnect delay (lib.ReconnectDelay), a
+// custom delay, which nats.go uses in place of ReconnectWait.
 func fastRawReconnects(t *testing.T) {
 	t.Helper()
-	rawConnTestOptions = []nats.Option{nats.ReconnectWait(5 * time.Millisecond), nats.ReconnectJitter(0, 0)}
+	rawConnTestOptions = []nats.Option{nats.CustomReconnectDelay(func(int) time.Duration { return 5 * time.Millisecond })}
 	t.Cleanup(func() { rawConnTestOptions = nil })
 }
 
@@ -112,11 +113,11 @@ func waitStatus(t *testing.T, nc *nats.Conn, want nats.Status, within time.Durat
 	}
 }
 
-// A session pod's raw connection carries its task watcher, so it has to ride
-// out a bus outage as long as the pod's library connection does (#7090). It
-// used to keep nats.go's default of sixty attempts, about two minutes, and
-// close for good after that. A profile executor's always reconnected without
-// limit, and still does.
+// A pod's raw connection carries its task watcher, so it has to ride out a
+// bus outage as long as the pod's library connection does (#7090). A
+// session pod's kept nats.go's default of sixty attempts, about two minutes,
+// until #8721 gave every pod's unlimited reconnects; a profile executor's
+// always had them. This keeps both.
 func TestEveryPodsRawConnectionOutlivesNATSDefaultReconnects(t *testing.T) {
 	for _, tc := range []struct {
 		name string
