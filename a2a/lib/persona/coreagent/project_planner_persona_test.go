@@ -82,6 +82,8 @@ func TestTheProjectPlannerPersonaKeepsItsRules(t *testing.T) {
 		"**A record's source must be one you can open.**",
 		"**Say what you can see, not what the person can.**",
 		"what you didn't check",
+		"**Your reply is the answer and nothing else.** Work silently",
+		"Never name a record or item you left out",
 	} {
 		if !strings.Contains(p.Instructions, rule) {
 			t.Errorf("instructions no longer say %q", rule)
