@@ -35,7 +35,8 @@ queue slot that the first one could have saved. Three shapes this has taken here
 ## What is a new pin
 
 A version this pull request introduces: a dependency, a tool, a container image, a GitHub Action,
-a Terraform provider or a Helm chart dependency whose name the manifest did not have at the base.
+a Terraform provider held to one version or a Helm chart dependency whose name the manifest did not
+have at the base.
 The rule binds the lines you add.
 
 Not a new pin:
@@ -47,6 +48,9 @@ Not a new pin:
 - A second use of a GitHub Action or image the tree already pins. Use the commit the tree uses.
 - An indirect version the resolver adds to a manifest that exists at the base, and a workflow or
   action of this repository.
+- A lower bound, such as a Terraform `required_providers` range: the exception under "What is
+  current" says why. The report lists a lower bound that it reads with the status `floor`; the
+  record can hold that line, and a record without it is complete.
 
 ## What is current
 
@@ -119,7 +123,7 @@ release and applies the cooldown. Each line has one status:
 The report reads Go modules, pip requirements, `package.json` and GitHub Actions. It lists new
 images without a registry read. It does not read:
 
-- Terraform providers and Helm chart dependencies;
+- Terraform providers held to one version, and Helm chart dependencies;
 - lockfiles (`package-lock.json`, `go.sum`);
 - `uses: docker://` and the `container.image` of a workflow;
 - a second tag of an image repository that `images.json` already has;
