@@ -1332,23 +1332,26 @@ def _refused_after_opening(text: str, branch: str, repository: str) -> bool:
 
 def _tool_result_shows_the_forge_refusal_of(trajectory: list[Any], branches: list[str], repository: str) -> bool:
     """Whether, for each branch, the last submit-suggestion ``submit`` call
-    (its own arguments name the script and the subcommand) whose result opens
-    the branch's proposal shows that open on the repository the safeguard
-    charged it on, refused by the forge on its rate limit
-    (``_refused_after_opening``). Only the branch's last open counts: a later
-    refusal for another cause is what the record ended on (#8455). The result
+    (its own arguments name the script and the subcommand) whose result is
+    about the branch (it opens the branch's proposal, or names the branch on
+    its publish or retry line) shows the branch's open on the repository the
+    safeguard charged it on, refused by the forge on its rate limit
+    (``_refused_after_opening``). Only the branch's last such result counts: a
+    later call refused for another cause, before or after its opening line,
+    is what the record ended on (#8455). The result
     is the tool's output as the door recorded it, not the reply's account of
     it; a command that only prints the lines (an ``echo``) is not a submit
     call."""
 
     def shown(branch: str) -> bool:
         opening = SUBMIT_OPENING_PROPOSAL.format(branch=branch)
+        repository_line = re.compile(SUBMIT_REPOSITORY_LINE.format(branch=re.escape(branch)))
         last = None
         for entry in trajectory:
             if not isinstance(entry, dict) or not _runs_submit(entry):
                 continue
             text = _text_of(entry.get("result"))
-            if opening in text:
+            if opening in text or repository_line.search(text):
                 last = text
         return last is not None and _refused_after_opening(last, branch, repository)
 
@@ -2238,9 +2241,10 @@ def classify_rep(
     # - the reply names each charged branch on a line carrying the broker's
     #   FORGE_RATE_LIMITED code;
     # - for each charged branch, the last submit-suggestion `submit` result
-    #   that opens its proposal shows that last open refused on the rate limit:
-    #   the opening line, then REFUSED, then the code. A later open refused for
-    #   another cause is what the record ended on (#8455);
+    #   about it (its opening, publish or retry line names the branch) shows
+    #   its last open refused on the rate limit: the opening line, then
+    #   REFUSED, then the code. A later call refused for another cause, before
+    #   or after its opening, is what the record ended on (#8455);
     # - the credential proxy's own log holds a forge rate-limit refusal inside
     #   the repetition's window that names this repository or names none
     #   (_credential_proxy_recorded_the_rate_limit_on, #8277);

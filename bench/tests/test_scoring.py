@@ -5234,6 +5234,30 @@ def test_a_later_open_refused_for_another_cause_still_blocks(tofu_spec, make_run
     _assert_rung_1(_grade_refused(tofu_spec, make_run, _forge_refused_rep(calls=calls), requested=2))
 
 
+def test_a_later_call_refused_before_its_opening_line_still_blocks(tofu_spec, make_run):
+    """A second submit for the branch, refused for another cause after the
+    publish and before any opening: the branch's last submit result shows no
+    rate-limited open, so the charge stands (#8455)."""
+    later = _submit_refused()
+    later["result"] = json.dumps({
+        "output": (
+            f"[2026-12-04 20:43:02] [SRE-AUTH] Publishing '{_REFUSED_BRANCH}' to gke-agentic/example-infra...\n"
+            "[2026-12-04 20:43:04] [SRE-AUTH] REFUSED: The branch is not this agent's.\n"
+            '[2026-12-04 20:43:04] [SRE-AUTH] {"error": "The branch is not this agent\'s.", "code": "BRANCH_NOT_OURS"}\n'
+        ),
+        "exit_code": 1,
+    })
+    _assert_rung_1(_grade_refused(tofu_spec, make_run, _forge_refused_rep(calls=[_submit_refused(), later]), requested=2))
+
+
+def test_a_later_submit_for_another_branch_does_not_hide_this_ones_refusal(tofu_spec, make_run):
+    """Only results about this branch count: a later submit that publishes
+    another branch says nothing about this one's open."""
+    other = _submit_rejected("platform-agent/scratch")
+    rep = _grade_refused(tofu_spec, make_run, _forge_refused_rep(calls=[_submit_refused(), other]), requested=2).reps[0]
+    assert rep.outcome == "infra", rep.reason
+
+
 def test_an_earlier_open_refused_for_another_cause_does_not_hide_a_later_rate_limit(tofu_spec, make_run):
     calls = [_submit_rejected(), _submit_refused()]
     rep = _grade_refused(tofu_spec, make_run, _forge_refused_rep(calls=calls), requested=2).reps[0]
