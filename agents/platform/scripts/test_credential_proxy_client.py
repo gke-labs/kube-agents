@@ -1815,6 +1815,41 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         self.token_path.write_text(token, encoding="utf-8")
         self.assertEqual({}, self.headers_for("/v1/vcs/clone"))
 
+    def test_a_report_credential_is_sent_on_the_version_control_read_verbs_too(self):
+        # I-145: the broker admits a report credential on the seven read verbs
+        # for a schedule its table lists, which the client can't see, so it
+        # sends it there and the broker decides. Never on a write, exec, a
+        # relay or another verb.
+        token = self.jwt_shaped({"type": "task", "tier": "unattended", "trigger": {"name": "schedule/s", "origin": "builtin"}})
+        self.token_path.write_text(token, encoding="utf-8")
+        sent = {credential_proxy_client.TASK_CREDENTIAL_HEADER: token}
+        for path in ["/v1/vcs/" + verb for verb in sorted(credential_proxy_client.REPO_READ_VCS_VERBS)] + ["/v1/audit-reports/s/k/latest"]:
+            with self.subTest(path=path):
+                self.assertEqual(sent, self.headers_for(path))
+        for path in (
+            "/v1/exec", "/v1/mcp/developer_knowledge", "/v1/vcs/publish", "/v1/vcs/proposal-create",
+            "/v1/vcs/proposal-update", "/v1/vcs/proposal-commits", "/v1/vcs/capabilities", "/v1/vcs/",
+            "/v1/vcs/clone/x", "/v1/vcs/clone?x=1", "/v1/vcs/issue_list", "/",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual({}, self.headers_for(path))
+        # A trigger at another tier, or no trigger (a claims-only credential),
+        # is no report credential: it goes on no version-control route.
+        for nats in (
+            {"type": "task", "tier": "read", "trigger": {"name": "schedule/s"}},
+            {"type": "task", "tier": "unattended"},
+            {"type": "task", "tier": "unattended", "trigger": "schedule/s"},
+            {"type": "task", "tier": "read", "requester": {"subject": "u"}, "interactive": True},
+        ):
+            with self.subTest(nats=nats):
+                self.token_path.write_text(self.jwt_shaped(nats), encoding="utf-8")
+                self.assertEqual({}, self.headers_for("/v1/vcs/clone"))
+
+    def test_the_report_tier_is_the_verifiers(self):
+        import task_credential
+
+        self.assertEqual(task_credential.REPORT_TIER, credential_proxy_client.REPORT_TIER)
+
     def test_the_repo_read_verbs_are_the_brokers(self):
         import credential_proxy
 
