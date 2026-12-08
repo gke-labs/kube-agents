@@ -817,6 +817,11 @@ func taskTargetContext(credential string) (context string, targeted bool) {
 	if target == nil {
 		return "", false
 	}
+	if !target.IsCluster() {
+		// A target that names a project alone (#6667) has no cluster to
+		// address: the task's kubectl is refused, as for a bad name.
+		return "", true
+	}
 	for _, part := range []string{target.Project, target.Location, target.Cluster} {
 		if !gkeContextPart.MatchString(part) {
 			return "", true

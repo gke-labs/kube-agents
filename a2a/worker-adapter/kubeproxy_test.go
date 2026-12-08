@@ -894,6 +894,10 @@ func TestTheTargetContextComesFromTheCredentialsClaims(t *testing.T) {
 		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":"a\nb"}}}`):          {"", true},
 		claimsCredential(`{"nats":{"target":{"project":"","location":"us-central1","cluster":"alpha"}}}`):             {"", true},
 		claimsCredential(`{"nats":{"target":{"project":"example.com:proj","location":"us-central1","cluster":"a"}}}`): {"", true},
+		// A target that names a project alone (#6667) addresses no cluster.
+		claimsCredential(`{"nats":{"target":{"project":"proj"}}}`):                                       {"", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"","cluster":""}}}`):            {"", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":""}}}`): {"", true},
 	} {
 		if context, targeted := taskTargetContext(credential); context != want.context || targeted != want.targeted {
 			t.Errorf("taskTargetContext(%q) = %q, %v; want %q, %v", credential, context, targeted, want.context, want.targeted)
