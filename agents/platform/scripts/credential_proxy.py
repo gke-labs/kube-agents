@@ -8432,7 +8432,7 @@ def drain_request_body(handler: BaseHTTPRequestHandler, max_bytes: int) -> None:
     unbounded stream from an unauthenticated caller to make an error message
     survive, which is the trade the size limit already refused.
     """
-    if getattr(handler, "connection", None) is None:
+    if getattr(handler, "connection", None) is None or getattr(handler, "_body_drained", False):
         return
     if handler.headers.get("Transfer-Encoding"):
         return
@@ -8448,6 +8448,7 @@ def drain_request_body(handler: BaseHTTPRequestHandler, max_bytes: int) -> None:
     remaining = content_length - already_read
     if remaining <= 0:
         return
+    handler._body_drained = True
     previous_timeout = handler.connection.gettimeout()
     arm = getattr(handler, "_arm_request_read_deadline", None)
     if arm is not None:
@@ -22567,9 +22568,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         return consumed - start < self._body_length
 
     def _unread_body_drain_limit(self, method: str | None = None) -> int:
-        if (method or getattr(self, "command", None)) == "PUT":
-            return AUDIT_REPORT_MAX_BYTES
+        if getattr(self, "principal", None) is None:
+            return self.max_request_bytes
         path = urllib.parse.urlsplit(getattr(self, "path", "")).path
+        if (method or getattr(self, "command", None)) == "PUT" and is_audit_report_path(path):
+            return AUDIT_REPORT_MAX_BYTES
         limit = self.max_request_bytes
         if path.startswith(VCS_ROUTE_PREFIX):
             return self._vcs_body_limit()
@@ -22628,7 +22631,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self.path = ""
         self.requestline = ""
         self.raw_requestline = b""
+        self.principal = None
         self._response_started = False
+        self._body_drained = False
         self._arm_request_read_deadline()
         try:
             super().handle_one_request()
