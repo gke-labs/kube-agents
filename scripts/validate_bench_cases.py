@@ -173,8 +173,8 @@ RUN_RECORD_RULE = (
 # The tag PyYAML gives a `<<:` merge key; its pairs are merged in, not repeated.
 YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
 # The rosters hack/ci-eval-pr.sh reads at startup (#1546): what the presubmit
-# runs, what the nightly adds, and what the fleet-audit lane runs in the
-# nightly's place (#7832). A case is registered by being in one of them.
+# runs, what the nightly adds, and what the fleet-audit lane adds to the
+# nightly's main-c shard (#7832). A case is registered by being in one of them.
 PRESUBMIT_CASES_FILE = eval_rosters.PRESUBMIT_CASES_FILE
 NIGHTLY_CASES_FILE = eval_rosters.NIGHTLY_CASES_FILE
 # The fleet-audit lane's file (#7832): its cases run on that lane alone, in
@@ -1966,7 +1966,7 @@ def registered_cases() -> set[str] | None:
 
     An entry in any of the three files is registered; the presubmit one runs
     on every pull request, the nightly one every night (EVAL_TIER=nightly in
-    hack/ci-eval-pr.sh), the fleet-audit lane's on that lane's nightly
+    hack/ci-eval-pr.sh), the fleet-audit lane's on the nightly's main-c shard
     (EVAL_FLEET_AUDIT_LANE=true, #7832). A case whose task file carries the bare line
     `suite: validated-capabilities` is registered on the validated-capabilities lane
     (EVAL_TIER=validated-capabilities) and sits in no file. A commented-out path counts

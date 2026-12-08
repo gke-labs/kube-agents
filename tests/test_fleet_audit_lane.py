@@ -1,7 +1,8 @@
-"""The fleet-audit lane (#7832): EVAL_FLEET_AUDIT_LANE=true runs
-hack/eval/fleet-audit-lane-cases.txt in place of the nightly matrix, on an
-install hack/ci-deploy.sh gives the fleet-audit profile, the AgentSchedule
-reconciler and the cluster profile's `unattended` tier.
+"""The fleet-audit lane (#7832): EVAL_FLEET_AUDIT_LANE=true appends
+hack/eval/fleet-audit-lane-cases.txt to a nightly run's matrix, on an install
+hack/ci-deploy.sh gives the fleet-audit profile, the AgentSchedule reconciler
+and the cluster profile's `unattended` tier. hack/ci-env.sh turns it on for
+the nightly's main-c shard and off everywhere else.
 
 A lane case runs only where its install is, so the lane file shares no case
 with the presubmit or nightly file, lists each case once, and names at least
@@ -92,6 +93,7 @@ class FleetAuditLaneMatrixTest(unittest.TestCase):
 def _lane_block():
     text = _CI_EVAL.read_text()
     start = text.index('EVAL_FLEET_AUDIT_LANE_CASES_FILE="${SCRIPT_DIR}/${EVAL_FLEET_AUDIT_LANE_CASES_REL}"')
+    assert text.index("NIGHTLY_PART_KEPT=()") < start, "the lane must append after the nightly part's split"
     return text[start:text.index("\nesac\n", start) + 6]
 
 
@@ -116,15 +118,16 @@ def _run_block(env):
 
 
 class FleetAuditLaneBlockTest(unittest.TestCase):
-    """The block as the periodic runs it: EVAL_TIER=nightly and the lane on,
-    with nothing else set, before the script defaults EVAL_NIGHTLY_PART."""
+    """The block as the main-c shard runs it, after the nightly part's split:
+    the shard's cases are in TASKS, and the lane appends its own."""
 
-    def test_the_lane_replaces_the_matrix_with_nothing_else_set(self):
+    def test_the_lane_appends_its_cases_to_the_matrix(self):
         proc = _run_block({"EVAL_FLEET_AUDIT_LANE": "true"})
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        names = [_ENTRY_RE.match(line).group(1) for line in proc.stdout.splitlines() if _ENTRY_RE.match(line)]
-        self.assertEqual(names, eval_rosters.fleet_audit_lane_cases())
-        self.assertNotIn("./tasks/from-the-tier/task.yaml", proc.stdout)
+        lines = [line for line in proc.stdout.splitlines() if _ENTRY_RE.match(line)]
+        self.assertEqual(lines[0], "./tasks/from-the-tier/task.yaml")
+        self.assertEqual([_ENTRY_RE.match(line).group(1) for line in lines[1:]], eval_rosters.fleet_audit_lane_cases())
+        self.assertIn("join the matrix", proc.stdout)
 
     def test_off_leaves_the_matrix_alone(self):
         for env in ({}, {"EVAL_FLEET_AUDIT_LANE": "false"}):
@@ -136,12 +139,11 @@ class FleetAuditLaneBlockTest(unittest.TestCase):
     def test_the_lane_refuses_what_it_cannot_run_with(self):
         for env, why in (({"EVAL_TIER": "presubmit"}, "nightly tier"),
                          ({"LANE_CASES_FILE": "/x/gitlab-cases.txt"}, "EVAL_FORGE"),
-                         ({"EVAL_REPLAY_LANE": "true"}, "EVAL_REPLAY_LANE"),
-                         ({"EVAL_NIGHTLY_PART": "main-e"}, "EVAL_NIGHTLY_PART")):
+                         ({"EVAL_REPLAY_LANE": "true"}, "EVAL_REPLAY_LANE")):
             with self.subTest(why=why):
                 proc = _run_block({"EVAL_FLEET_AUDIT_LANE": "true", **env})
                 self.assertNotEqual(proc.returncode, 0)
-                self.assertIn("runs its own roster", proc.stderr)
+                self.assertIn("adds its cases to a nightly run", proc.stderr)
 
     def test_the_script_names_the_lane_file_the_block_is_run_with(self):
         self.assertIn('readonly EVAL_FLEET_AUDIT_LANE_CASES_REL="eval/fleet-audit-lane-cases.txt"\n', _CI_EVAL.read_text())
@@ -151,6 +153,32 @@ class FleetAuditLaneBlockTest(unittest.TestCase):
         proc = _run_block({"EVAL_FLEET_AUDIT_LANE": "yes"})
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("must be 'true' or 'false'", proc.stderr)
+
+
+class FleetAuditLaneDefaultTest(unittest.TestCase):
+    """hack/ci-env.sh's default: on for the nightly's main-c shard, off for any
+    other run, and an explicit value wins."""
+
+    def _default(self, env):
+        text = (_ROOT / "hack" / "ci-env.sh").read_text()
+        start = text.index('readonly FLEET_AUDIT_LANE_PART="main-c"')
+        block = text[start:text.index("export EVAL_FLEET_AUDIT_LANE\n", start) + len("export EVAL_FLEET_AUDIT_LANE\n")]
+        proc = subprocess.run([shutil.which("bash"), "-c", "set -euo pipefail\n" + block + 'printf "%s" "${EVAL_FLEET_AUDIT_LANE}"'],
+                              capture_output=True, text=True, timeout=_SHELL_TIMEOUT_SECONDS,
+                              env={"PATH": "/usr/bin:/bin", **env})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout
+
+    def test_on_for_main_c_only(self):
+        self.assertEqual(self._default({"EVAL_TIER": "nightly", "EVAL_NIGHTLY_PART": "main-c"}), "true")
+        for env in ({}, {"EVAL_TIER": "nightly"}, {"EVAL_TIER": "nightly", "EVAL_NIGHTLY_PART": "main-e"},
+                    {"EVAL_TIER": "presubmit", "EVAL_NIGHTLY_PART": "main-c"}, {"EVAL_TIER": "validated-capabilities"}):
+            with self.subTest(env=env):
+                self.assertEqual(self._default(env), "false")
+
+    def test_an_explicit_value_wins(self):
+        self.assertEqual(self._default({"EVAL_FLEET_AUDIT_LANE": "true"}), "true")
+        self.assertEqual(self._default({"EVAL_FLEET_AUDIT_LANE": "false", "EVAL_TIER": "nightly", "EVAL_NIGHTLY_PART": "main-c"}), "false")
 
 
 class FleetAuditLaneRosterTest(unittest.TestCase):
@@ -208,6 +236,8 @@ class FleetAuditLaneDeployTest(unittest.TestCase):
                     self.assertIn(f"operator.extraEnv[{names}].value=true", env_args)
                     self.assertIn("profiles.fleetAudit.enabled=true", helm_sets)
                     self.assertIn("profiles.cluster.allowedTiers={read,unattended}", helm_sets)
+                    self.assertIn("platformAgent.schedules.overrides[0].name=compliance-audit-canary", helm_sets)
+                    self.assertIn("platformAgent.schedules.overrides[0].suspend=true", helm_sets)
                 else:
                     self.assertFalse([a for a in env_args if "A2A_AGENT_SCHEDULES" in a])
                     self.assertEqual(helm_sets, [""] if helm_sets else [])

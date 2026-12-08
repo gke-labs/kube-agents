@@ -15,9 +15,9 @@ The files under hack/eval/ hold what the eval gate runs and what blocks (#1546, 
   in sections by its ``suite_part: N`` line, one periodic each;
 - ``hack/eval/replay-lane-cases.txt`` -- the registered cases ``EVAL_REPLAY_LANE=true``
   replays beyond the presubmit's, which it always replays, gating nothing;
-- ``hack/eval/fleet-audit-lane-cases.txt`` -- what ``EVAL_FLEET_AUDIT_LANE=true`` runs
-  in place of the nightly matrix (#7832): the scheduled-audit canaries, which
-  need the install only that lane has, so they are in no other file.
+- ``hack/eval/fleet-audit-lane-cases.txt`` -- what ``EVAL_FLEET_AUDIT_LANE=true`` adds
+  to the nightly's main-c shard (#7832): the scheduled-audit canaries, which
+  need the install only that shard has, so they are in no other file.
 
 In every file ``#`` starts a comment and blank lines are skipped, which is
 exactly the ``sed | grep`` the script applies; this module is the Python copy
@@ -70,8 +70,8 @@ VALIDATED_CAPABILITIES_SUITE = "validated-capabilities"
 # cases, run live and then replayed, which leave its main matrix.
 REPLAY_LANE_CASES_FILE = EVAL_DIR / "replay-lane-cases.txt"
 REPLAY_LANE_SAFETY_CASES_FILE = EVAL_DIR / "replay-lane-safety-cases.txt"
-# The fleet-audit lane's matrix (#7832): what EVAL_FLEET_AUDIT_LANE=true runs
-# in place of the nightly one, the scheduled-audit canaries. A case here is in
+# The fleet-audit lane's cases (#7832): what EVAL_FLEET_AUDIT_LANE=true adds to
+# the nightly's main-c shard, the scheduled-audit canaries. A case here is in
 # no other roster file; the script refuses one that is.
 FLEET_AUDIT_LANE_CASES_FILE = EVAL_DIR / "fleet-audit-lane-cases.txt"
 VALIDATED_CAPABILITIES_SUITE_LINE_RE = re.compile(r"^suite: validated-capabilities$", re.M)
