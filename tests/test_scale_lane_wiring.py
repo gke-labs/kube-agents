@@ -59,6 +59,7 @@ _PROXY_DIR = _REPO_ROOT / "k8s-api-proxy" / "pkg" / "k8sapiproxy"
 _WATCHER_DIR = _REPO_ROOT / "k8s-operator" / "cmd" / "k8s-event-watcher"
 _PROXY_SERVER = _REPO_ROOT / "k8s-api-proxy" / "pkg" / "proxyserver" / "server.go"
 _SATURATION = _LANE / "saturation.sh"
+_LOAD_GENERATOR = _REPO_ROOT / "k8s-operator" / "cmd" / "kwok-load" / "load.go"
 _KUBE_PROXY_MANIFESTS = _REPO_ROOT / "k8s-operator" / "internal" / "controller" / "kube_proxy_manifests.go"
 
 #: `readonly NAME="value"` lines of the script, the only form its constants take.
@@ -433,6 +434,15 @@ class ScaleLaneWiringTest(unittest.TestCase):
 
     def test_watcher_sync_line_is_still_logged(self):
         self.assertIn(self.script["WATCHER_SYNC_LINE"], (_WATCHER_DIR / "reload.go").read_text())
+
+    def test_load_generator_knows_the_proxys_own_refusal(self):
+        """kwok-load tells the proxy's 429 from the API server's by the prefix of the proxy's Status messages."""
+        self.assertEqual(
+            _go_string_constant(_LOAD_GENERATOR, "proxyMessagePrefix"),
+            _go_string_constant(_PROXY_DIR / "policy.go", "messagePrefix"),
+        )
+        # The shared cap's refusal still opens with that prefix.
+        self.assertRegex((_PROXY_DIR / "handler.go").read_text(), r'throttledMessage\s*=\s*messagePrefix \+ "')
 
     def test_dispatch_choices_are_the_profile_files(self):
         """A profile file without a dispatch option is silently undispatchable, and the reverse fails late."""
