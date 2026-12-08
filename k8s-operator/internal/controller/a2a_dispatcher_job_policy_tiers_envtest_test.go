@@ -85,8 +85,9 @@ func waitAdmitted(ctx context.Context, t *testing.T, dispatcher client.Client, n
 // waitEnforced creates, as the dispatcher, a Job running as an account no
 // template runs as until the policy refuses it. A Job is admitted before the
 // API server enforces a policy it just stored as readily as an allowed one
-// after, so an admitted Job says nothing about enforcement; only a refusal
-// does (#8605).
+// after, so an admitted Job says nothing about enforcement; only the policy's
+// own refusal does (#8605). Any other refusal (RBAC before the dispatcher's
+// RoleBinding is seen) is waited out, not taken for enforcement.
 func waitEnforced(ctx context.Context, t *testing.T, dispatcher client.Client, tmpl *corev1.PodTemplateSpec) {
 	t.Helper()
 	probe := tmpl.DeepCopy()
@@ -94,7 +95,7 @@ func waitEnforced(ctx context.Context, t *testing.T, dispatcher client.Client, t
 	deadline := time.Now().Add(2 * gatewayPodPolicyActivation)
 	for n := 0; ; n++ {
 		err := dispatcher.Create(ctx, dispatcherJob(fmt.Sprintf("enforced-%d", n), probe, nil))
-		if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
+		if (apierrors.IsForbidden(err) || apierrors.IsInvalid(err)) && strings.Contains(err.Error(), dispatcherJobPolicyName) {
 			return
 		}
 		if time.Now().After(deadline) {
