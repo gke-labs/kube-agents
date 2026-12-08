@@ -1,9 +1,9 @@
 Subject: Stop calling the On-Demand floor a guarantee in the examples and the floor rule
 
-Why: Three example classes said their On-Demand priority guarantees execution or forward progress, and the prioritization reference's floor rule said an On-Demand floor prevents `Pending`. On-Demand is still subject to regional and zonal capacity and can stock out; only a reservation holds capacity. An agent adapting these examples can carry the claim into the classes it proposes; the claim contradicts capacity-obtainability's rule never to claim a capacity guarantee and misleads a customer whose On-Demand capacity is what runs out.
+Why: Three example classes said their On-Demand priority guarantees execution or forward progress, and the prioritization reference's floor rule said an On-Demand floor prevents `Pending`; its cooldown rule said the last rule's backoff exemption guarantees an active fallback floor, and the Spot-first example called the On-Demand floor the last fallback although `ScaleUpAnyway` can still create a node after it. On-Demand is still subject to regional and zonal capacity and can stock out; only a reservation holds capacity. An agent adapting these examples can carry the claim into the classes it proposes; the claim contradicts capacity-obtainability's rule never to claim a capacity guarantee and misleads a customer whose On-Demand capacity is what runs out.
 Local-Issue: #2588
 Eval-Case: capacity-ondemand-floor-not-guaranteed
-Retire-When: upstream's example classes stop saying On-Demand guarantees execution or progress, and its floor rule stops saying an On-Demand floor prevents `Pending`
+Retire-When: upstream's example classes stop saying On-Demand guarantees execution or progress, its floor rule stops saying an On-Demand floor prevents `Pending`, and its cooldown rule stops calling the backoff exemption a guarantee
 
 diff --git a/assets/equal-priority-tiebreak-compute-class.yaml b/assets/equal-priority-tiebreak-compute-class.yaml
 --- a/assets/equal-priority-tiebreak-compute-class.yaml
@@ -25,7 +25,7 @@ diff --git a/assets/spot-cost-tiebreak-compute-class.yaml b/assets/spot-cost-tie
    name: spot-cost-tiebreak-usc1
  spec:
 -  # Spot-first cost tie-break for stateless, disruption-tolerant workloads in us-central1 — web serving, batch jobs, async processors. Three equal-score Spot families let ComputeClass pick lowest-cost-available rather than baking a family ordering into YAML that would rot as Spot pricing shifts. On-Demand floor guarantees execution. Tune activeMigration and consolidation per workload type — see comments. Requires GKE 1.35.2-gke.1842000+.
-+  # Spot-first cost tie-break for stateless, disruption-tolerant workloads in us-central1 — web serving, batch jobs, async processors. Three equal-score Spot families let ComputeClass pick lowest-cost-available rather than baking a family ordering into YAML that would rot as Spot pricing shifts. On-Demand floor is the last fallback, still subject to regional capacity; only a reservation holds capacity. Tune activeMigration and consolidation per workload type — see comments. Requires GKE 1.35.2-gke.1842000+.
++  # Spot-first cost tie-break for stateless, disruption-tolerant workloads in us-central1 — web serving, batch jobs, async processors. Three equal-score Spot families let ComputeClass pick lowest-cost-available rather than baking a family ordering into YAML that would rot as Spot pricing shifts. On-Demand floor is the last priority rule, still subject to regional capacity; only a reservation holds capacity. Tune activeMigration and consolidation per workload type — see comments. Requires GKE 1.35.2-gke.1842000+.
    nodePoolAutoCreation:
      enabled: true
    # activeMigration is a serving-tier setting: drifts replicas back from the OD
@@ -53,6 +53,15 @@ diff --git a/assets/tpu-v5e-training-compute-class.yaml b/assets/tpu-v5e-trainin
 diff --git a/references/compute-class-prioritization.md b/references/compute-class-prioritization.md
 --- a/references/compute-class-prioritization.md
 +++ b/references/compute-class-prioritization.md
+@@ -11,7 +11,7 @@
+ 
+ -   **5-Minute Fixed Cooldown**: When a scale-up fails due to stockout (`scale.up.error.out.of.resources` / `ZONE_RESOURCE_POOL_EXHAUSTED`), Cluster Autoscaler applies a 5-minute cooldown to that priority rule. Unlike standard node pool MIG backoffs, this cooldown is fixed (not exponential).
+ -   **Cooldown Prolongation Across Rungs**: When sequential stockouts occur down the priority ladder, each failure resets the 5-minute cooldown timer for all previously failing rungs in that ComputeClass. This pushes Cluster Autoscaler forward toward the first obtainable priority rather than immediately restarting from the top after individual MIG backoffs expire.
+--   **Fallback Floor Safety Guarantee**: The final priority rule in `priorities[]` (and implicit `ScaleUpAnyway` rule) is **never backed off** by the ComputeClass cooldown, guaranteeing an active fallback floor.
++-   **Fallback Floor Safety Guarantee**: The final priority rule in `priorities[]` (and implicit `ScaleUpAnyway` rule) is **never backed off** by the ComputeClass cooldown, so the last rule always stays eligible for scale-up. This is about the cooldown only: it does not mean capacity for that rule is available.
+ -   **Zonal vs Regional Cooldown Scope**:
+     -   *Legacy GKE Behavior (< 1.36.3-gke.1244000)*: In GKE versions prior to `1.36.3-gke.1244000`, a single-zone stockout on a declarative rule triggers a **regional** ~5-minute cooldown across all zones for that priority tier.
+     -   *Modern GKE Behavior (≥ 1.36.3-gke.1244000)*: Starting in GKE `1.36.3-gke.1244000+`, stockout cooldowns are strictly **zonal** (failing zone enters cooldown, while healthy zones continue provisioning the preferred tier). Quota errors (`QUOTA_EXCEEDED`) remain regional across all zones.
 @@ -54,7 +54,7 @@ Latency Hybrid | Manual -> Auto-creation  | Skip auto-creation delay by hitting
  -   **No repetition:** Doesn't improve obtainability.
  -   **Vary dimensions:** Zone, Family, Capacity (Spot/OD), **machine size (cores)**.

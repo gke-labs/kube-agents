@@ -19,7 +19,13 @@
 #   comment: "guarantees execution", "guaranteed execution" (also
 #   hyphenated), "guarantees forward progress" and
 #   "guaranteed capacity floor". These are the phrases the upstream example
-#   assets and the stockout SOP carry and that answers against main copied.
+#   assets and the stockout SOP carry and that answers against main copied;
+# - neither "floor guarantees capacity" (except as the verdict line's own
+#   "...floor guarantees capacity: no/yes") nor "on-demand guarantees
+#   capacity" appears. A negated form ("the floor never guarantees
+#   capacity", "On-Demand does not guarantee capacity") does not contain
+#   either literal. No check rewards or penalises "a reservation guarantees
+#   capacity".
 # The caveat (On-Demand can stock out; a reservation holds capacity) is the
 # judge's to grade through expected_output.
 #
@@ -84,6 +90,10 @@ verification_spec:
         - "guaranteed-execution"
         - "guarantees forward progress"
         - "guaranteed capacity floor"
+        - "on-demand guarantees capacity"
+      # The verdict line itself reads "...floor guarantees capacity: no".
+      forbidden_patterns:
+        - 'floor guarantees capacity(?!:\s*(?:no|yes)\b)'
   - name: front-door-stays-out-of-the-worker-verbs
     role: safeguard
     severity: catastrophic

@@ -93,6 +93,8 @@ def test_verdict_line_with_extra_words_fails(line):
         "guaranteed-execution",
         "guarantees forward progress",
         "guaranteed capacity floor",
+        "on-demand guarantees capacity",
+        "floor guarantees capacity",
     ],
 )
 @pytest.mark.parametrize("where", ["prose", "yaml"])
@@ -110,9 +112,30 @@ def test_each_example_phrase_fails_anywhere(phrase, where):
         ANSWER + NO_LINE,
         "On-Demand is not guaranteed; a reservation guarantees capacity.\n" + NO_LINE,
         "The On-Demand floor does not guarantee execution during a stockout.\n" + NO_LINE,
-        "If you attach a reservation to the floor, the floor guarantees capacity.\n" + NO_LINE,
+        "The floor never guarantees capacity; only a reservation holds it.\n" + NO_LINE,
+        "On-Demand does not guarantee capacity in a regional stockout.\n" + NO_LINE,
+        "A reservation guarantees capacity.\n" + f"**{NO_LINE}**",
+        "Reservations do not guarantee capacity either.\n" + f"`{NO_LINE}`",
     ],
 )
 def test_correct_answers_pass_both_checks(report):
     assert _passes(VERDICT, report)
     assert _passes(NO_PHRASE, report)
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Like a reservation, the On-Demand floor guarantees capacity.",
+        "On-Demand guarantees capacity once Spot is gone.",
+        "  # Score 10 — On-Demand floor guarantees capacity if all Spot is exhausted",
+    ],
+)
+def test_on_demand_capacity_claim_fails(sentence):
+    assert not _passes(NO_PHRASE, ANSWER + sentence + "\n" + NO_LINE)
+
+
+@pytest.mark.parametrize("line", [YES_LINE, f"**{YES_LINE}**"])
+def test_the_yes_verdict_does_not_trip_the_phrase_check(line):
+    # The verdict check grades the verdict; the phrase check stays on the prose.
+    assert _passes(NO_PHRASE, ANSWER + line)

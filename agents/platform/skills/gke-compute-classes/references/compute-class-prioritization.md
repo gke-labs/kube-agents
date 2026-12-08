@@ -11,7 +11,7 @@
 
 -   **5-Minute Fixed Cooldown**: When a scale-up fails due to stockout (`scale.up.error.out.of.resources` / `ZONE_RESOURCE_POOL_EXHAUSTED`), Cluster Autoscaler applies a 5-minute cooldown to that priority rule. Unlike standard node pool MIG backoffs, this cooldown is fixed (not exponential).
 -   **Cooldown Prolongation Across Rungs**: When sequential stockouts occur down the priority ladder, each failure resets the 5-minute cooldown timer for all previously failing rungs in that ComputeClass. This pushes Cluster Autoscaler forward toward the first obtainable priority rather than immediately restarting from the top after individual MIG backoffs expire.
--   **Fallback Floor Safety Guarantee**: The final priority rule in `priorities[]` (and implicit `ScaleUpAnyway` rule) is **never backed off** by the ComputeClass cooldown, guaranteeing an active fallback floor.
+-   **Fallback Floor Safety Guarantee**: The final priority rule in `priorities[]` (and implicit `ScaleUpAnyway` rule) is **never backed off** by the ComputeClass cooldown, so the last rule always stays eligible for scale-up. This is about the cooldown only: it does not mean capacity for that rule is available.
 -   **Zonal vs Regional Cooldown Scope**:
     -   *Legacy GKE Behavior (< 1.36.3-gke.1244000)*: In GKE versions prior to `1.36.3-gke.1244000`, a single-zone stockout on a declarative rule triggers a **regional** ~5-minute cooldown across all zones for that priority tier.
     -   *Modern GKE Behavior (≥ 1.36.3-gke.1244000)*: Starting in GKE `1.36.3-gke.1244000+`, stockout cooldowns are strictly **zonal** (failing zone enters cooldown, while healthy zones continue provisioning the preferred tier). Quota errors (`QUOTA_EXCEEDED`) remain regional across all zones.
