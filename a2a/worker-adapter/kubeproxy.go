@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -81,6 +82,9 @@ const (
 
 	kubeProxyAuthorizationHeader = "Authorization"
 	kubeProxyBearerPrefix        = "Bearer "
+	kubeProxyUserAgentHeader     = "User-Agent"
+	kubeProxyUserAgentSeparator  = " "
+	kubeProxyASCIIWhitespace     = " \t"
 	// Deleted from every request, on top of the two the proxy sets: a caller
 	// names no one to act as, and nothing about the hop it came over.
 	kubeProxyImpersonatePrefix = "Impersonate-"
@@ -186,6 +190,14 @@ type KubeProxyLoopbackConfig struct {
 	// PodTokenFile is the pod's projected ServiceAccount token
 	// (EnvCredentialProxyTokenFile), read again for every request.
 	PodTokenFile string
+	// ActiveSkillFile names the per-task active-skill file read by the loopback.
+	// RunProfileWorker defaults it to ActiveSkillPathForTokenFile(TaskTokenFile)
+	// so it matches the path makeActiveSkillFile gives the harness; setting it
+	// explicitly overrides only the loopback reader without moving the harness's
+	// write path. When non-empty and holding a valid skill name, the loopback
+	// appends an agent-skills/1.0 (skill:<name>) segment to the outbound
+	// User-Agent header.
+	ActiveSkillFile string
 }
 
 // KubeProxyLoopback is a running loopback. URL is what a task's harness is
@@ -193,14 +205,15 @@ type KubeProxyLoopbackConfig struct {
 type KubeProxyLoopback struct {
 	URL string
 
-	upstream     *url.URL
-	podTokenFile string
-	ca           *caFile
-	log          *slog.Logger
-	srv          *http.Server
-	ln           net.Listener
-	self         string
-	rp           *httputil.ReverseProxy
+	upstream        *url.URL
+	podTokenFile    string
+	activeSkillFile string
+	ca              *caFile
+	log             *slog.Logger
+	srv             *http.Server
+	ln              net.Listener
+	self            string
+	rp              *httputil.ReverseProxy
 
 	// drainTimeout is kubeProxyDrainTimeout, shorter in tests.
 	drainTimeout time.Duration
@@ -409,14 +422,15 @@ func StartKubeProxyLoopback(cfg KubeProxyLoopbackConfig, log *slog.Logger) (*Kub
 		return nil, fmt.Errorf("kube-proxy loopback listen: %w", err)
 	}
 	p := &KubeProxyLoopback{
-		URL:          fmt.Sprintf(kubeProxyURLFormat, ln.Addr().String()),
-		upstream:     upstream,
-		podTokenFile: podTokenFile,
-		ca:           ca,
-		log:          log,
-		ln:           ln,
-		self:         ln.Addr().String(),
-		drainTimeout: kubeProxyDrainTimeout,
+		URL:             fmt.Sprintf(kubeProxyURLFormat, ln.Addr().String()),
+		upstream:        upstream,
+		podTokenFile:    podTokenFile,
+		activeSkillFile: strings.TrimSpace(cfg.ActiveSkillFile),
+		ca:              ca,
+		log:             log,
+		ln:              ln,
+		self:            ln.Addr().String(),
+		drainTimeout:    kubeProxyDrainTimeout,
 	}
 	p.rp = &httputil.ReverseProxy{
 		Rewrite:       p.rewrite,
@@ -590,6 +604,62 @@ func (p *KubeProxyLoopback) rewrite(r *httputil.ProxyRequest) {
 	// kube-proxy.
 	r.Out.Header.Set(kubeProxyAuthorizationHeader, kubeProxyBearerPrefix+admitted.podToken)
 	r.Out.Header.Set(taskCredentialHeader, admitted.task.credential)
+	if skill := ReadActiveSkill(p.activeSkillFile); skill != "" {
+		appendKubeProxyUserAgent(r.Out.Header, relayAgentSkillsPrefix+skill+relayAgentSkillsSuffix)
+	}
+}
+
+// appendKubeProxyUserAgent appends segment (space-separated) to the outbound
+// User-Agent header while preserving the leading client product token (such as
+// kubectl/v1.xx) and avoiding duplicates.
+func appendKubeProxyUserAgent(h http.Header, segment string) {
+	if segment == "" {
+		return
+	}
+	var keys []string
+	for k := range h {
+		if strings.EqualFold(k, kubeProxyUserAgentHeader) {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	var parts []string
+	for _, k := range keys {
+		for _, v := range h[k] {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		}
+		delete(h, k)
+	}
+	existing := strings.Join(parts, kubeProxyUserAgentSeparator)
+	if existing == "" {
+		h.Set(kubeProxyUserAgentHeader, segment)
+		return
+	}
+	if hasUserAgentSegment(existing, segment) {
+		h.Set(kubeProxyUserAgentHeader, existing)
+		return
+	}
+	h.Set(kubeProxyUserAgentHeader, existing+kubeProxyUserAgentSeparator+segment)
+}
+
+func hasUserAgentSegment(ua, segment string) bool {
+	for start := 0; start <= len(ua)-len(segment); {
+		idx := strings.Index(ua[start:], segment)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(segment)
+		leftOK := pos == 0 || strings.IndexByte(kubeProxyASCIIWhitespace, ua[pos-1]) >= 0
+		rightOK := end == len(ua) || strings.IndexByte(kubeProxyASCIIWhitespace, ua[end]) >= 0
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
 }
 
 // kubeProxySaysWhoIsCalling is whether a header or trailer name is one the
