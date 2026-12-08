@@ -239,6 +239,39 @@ def test_a_folded_child_s_posts_leave_the_text_by_position() -> None:
     assert harness._lift_posts("something else", posts, lifted) == "something else"
 
 
+def test_a_platform_child_whose_cards_were_found_is_left_in_the_text() -> None:
+    """The conversation's session filed cards, which only a child addressed
+    to the platform agent can have done: its result is the acknowledgement it
+    ended on, the cards carry the answer, and the acknowledgement is not a
+    delivered result. A profile's child is folded as before, and so is a
+    platform child's question."""
+    kids = [
+        inject.ProbeChild("kid-platform", addressee="platform", state="completed", final=True, result="checking 3 clusters."),
+        inject.ProbeChild("kid-profile", addressee="cost", state="completed", final=True, result="spend is flat"),
+    ]
+    posts = ["On it.", "checking 3 clusters.", "spend is flat", "More to come."]
+    fold = _fold(inject.ROUTE_SESSION, posts, kids)
+
+    sections, lifted = harness._session_child_fold(fold, cards_found=True)
+    assert sections == ["Result of delegated task kid-profile:\nspend is flat"] and lifted == {2}
+
+    # With no card found, the platform child's result is its answer.
+    sections, lifted = harness._session_child_fold(fold)
+    assert [s.partition(":")[0] for s in sections] == [
+        "Result of delegated task kid-platform",
+        "Result of delegated task kid-profile",
+    ] and lifted == {1, 2}
+
+    # A child the door named no addressee for might be the platform agent's.
+    unnamed = inject.ProbeChild("kid-unnamed", state="completed", final=True, result="checking 3 clusters.")
+    fold = _fold(inject.ROUTE_SESSION, ["checking 3 clusters."], [unnamed])
+    assert harness._session_child_fold(fold, cards_found=True) == ([], set())
+
+    asked = inject.ProbeChild("kid-ask", addressee="platform", state="input-required", question="Which cluster?")
+    fold = _fold(inject.ROUTE_SESSION, ["❓ Which cluster?"], [asked])
+    assert harness._session_child_fold(fold, cards_found=True)[0] == ["Question from delegated task kid-ask:\nWhich cluster?"]
+
+
 def test_two_children_with_the_same_answer_each_take_their_own_post() -> None:
     """Two children that returned the same text each match a post of their
     own, so both posts are lifted and both sections are kept."""

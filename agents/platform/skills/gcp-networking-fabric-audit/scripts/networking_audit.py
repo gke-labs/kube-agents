@@ -303,12 +303,34 @@ CLUSTER_ID_FIELD = "id"
 # What the orphaned-rule check cannot tell, named in its excerpt. A Shared VPC
 # host's rules are never decided (ORPHAN_XPN_HOST), so the clusters that can
 # own a decided rule are its own project's, all of which were listed.
+# `{templates}` is ORPHAN_TEMPLATES_CLAUSE, or "" when the project id cannot be
+# printed as one.
 ORPHAN_BLIND_SPOT = (
     "the rule is judged by its GKE name and node tag, so a rule a person named like GKE's reads as GKE's; "
     "the verdict holds for the clusters and instances listed when the run read them, and instance templates "
-    "are not read, so a managed instance group scaled to zero whose template carries the tag is not seen; "
-    "confirm before deleting the rule"
+    "are not read, so a managed instance group scaled to zero whose template carries the tag is not seen"
+    "{templates}; confirm before deleting the rule"
 )
+# The read that lists the templates the collector does not: the rule's project
+# and its dead node tag(s), one tag bare or several as gcloud's `=(a,b)`
+# any-of list (`gcloud topic filters`).
+ORPHAN_TEMPLATES_CLAUSE = " (`{command}` lists those templates{rest})"
+# How many dead tags the command names; the rest are counted. Fewer are named,
+# down to none, when the excerpt would pass EXCERPT_CHARS_CAP, so `finish`
+# (trim_excerpt) never cuts the command or the closing "confirm" clause.
+MAX_TEMPLATE_TAGS = 3
+# fleet-audit's audit_report.MAX_EXCERPT_CHARS; each script ships standalone,
+# so the test suite pins the copy.
+EXCERPT_CHARS_CAP = 2000
+TEMPLATE_TAGS_REST = " for {named} of its {total} dead tags; list the other {rest} the same way"
+TEMPLATES_LIST_ARGV = (GCLOUD, "compute", "instance-templates", "list")
+TEMPLATE_TAGS_FILTER = "--filter=properties.tags.items={tags}"
+TEMPLATE_TAGS_ANY_OF = "({tags})"
+TEMPLATE_TAGS_SEPARATOR = ","
+# A project id the excerpt's command can name (agents/platform/scripts/
+# autonomy_target.py GKE_PROJECT_ID_RE). A domain-scoped id (`example.com:p`)
+# is left out of the command rather than quoted into it.
+PROJECT_ID_RE = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
 # A partial or failed instances read can leave out a VM that carries the tag.
 ORPHAN_INSTANCES_UNREAD = "the instances read was partial or failed in {projects}, so a VM there can carry the tag"
 # The carrier labels in ORPHAN_TAG_CARRIED.
@@ -371,9 +393,17 @@ ORPHAN_DENY_CLAUSE = "it is a DENY, so a VM that later carries the tag loses the
 # The creationTimestamp form gcloud prints, offset included.
 TIMESTAMP_ZULU = "Z"
 UTC_OFFSET = "+00:00"
+# The hand check names the clusters read with the two fields a dead tag can
+# still sit in (tag_carriers): each project that can use the rule's network,
+# for a host each one `shared-vpc list-associated-resources` names, which the
+# install may not read.
 UNDECIDED_ORPHAN_LIMITATION = (
     "firewall-orphaned-cluster-rule could not decide {count} GKE rule(s) whose target node tags "
-    "name no cluster the audit read; confirm by hand that the cluster is gone: {names}"
+    "name no cluster the audit read; confirm by hand that the cluster is gone: in each project that can "
+    "use the rule's network, `gcloud container clusters list --project=<each> "
+    "'--format=json(name,location,id,nodePools,nodePoolAutoConfig)'` lists no cluster whose id starts "
+    "with the tag's 8 hex characters, and no nodePools[].config.tags or "
+    "nodePoolAutoConfig.networkTags.tags carries the tag: {names}"
 )
 # SOP 2.10: a per-Service rule GKE wrote for a LoadBalancer Service that no
 # longer exists in the cluster the rule targets. GKE deletes those rules with
@@ -2905,18 +2935,42 @@ def orphaned_cluster_rules(
             undecided.append(f"{name} ({reason})")
             continue
         clusters = sorted({f"{m.group('cluster')} (id starting {m.group('id')})" for m in matches})
+        head = (
+            f"targets node tag(s) {', '.join(sorted(m.group(0) for m in matches))} of GKE cluster(s) "
+            f"{', '.join(clusters)}, which no clusters list the audit read returns"
+            + service_clause(SERVICE_SUBJECT_RULE, [rule])
+            + f"; {ORPHAN_DENY_CLAUSE if rule.get('denied') else ORPHAN_ALLOW_CLAUSE}"
+            + ("; the rule is disabled" if rule.get("disabled") else "")
+            + "; "
+        )
+        budget = EXCERPT_CHARS_CAP - len(head) - len(ORPHAN_BLIND_SPOT.format(templates=""))
         hits.append({
             "object": f"FirewallRule/{name}",
-            "excerpt": (
-                f"targets node tag(s) {', '.join(sorted(m.group(0) for m in matches))} of GKE cluster(s) "
-                f"{', '.join(clusters)}, which no clusters list the audit read returns"
-                + service_clause(SERVICE_SUBJECT_RULE, [rule])
-                + f"; {ORPHAN_DENY_CLAUSE if rule.get('denied') else ORPHAN_ALLOW_CLAUSE}"
-                + ("; the rule is disabled" if rule.get("disabled") else "")
-                + f"; {ORPHAN_BLIND_SPOT}"
-            ),
+            "excerpt": head + ORPHAN_BLIND_SPOT.format(templates=templates_clause(project, matches, budget)),
         })
     return hits, sorted(undecided)
+
+
+def templates_clause(project: str, matches: list[re.Match], budget: int = EXCERPT_CHARS_CAP) -> str:
+    """ORPHAN_TEMPLATES_CLAUSE naming the instance-templates read for a flagged
+    rule's project and its first MAX_TEMPLATE_TAGS dead node tags (counting the
+    rest), as many as fit in `budget` characters; "" when none fits or the
+    project id cannot be printed in the command. The tags fullmatched
+    GKE_NODE_TAG_RE, so none needs quoting."""
+    if not PROJECT_ID_RE.fullmatch(project):
+        return ""
+    tags = sorted({m.group(0) for m in matches})
+    for count in range(min(len(tags), MAX_TEMPLATE_TAGS), 0, -1):
+        named = tags[:count]
+        value = named[0] if count == 1 else TEMPLATE_TAGS_ANY_OF.format(tags=TEMPLATE_TAGS_SEPARATOR.join(named))
+        command = shlex.join(
+            [*TEMPLATES_LIST_ARGV, f"{PROJECT_FLAG}={project}", TEMPLATE_TAGS_FILTER.format(tags=value)]
+        )
+        rest = TEMPLATE_TAGS_REST.format(named=count, total=len(tags), rest=len(tags) - count) if len(tags) > count else ""
+        clause = ORPHAN_TEMPLATES_CLAUSE.format(command=command, rest=rest)
+        if len(clause) <= budget:
+            return clause
+    return ""
 
 
 def orphan_limitation(undecided: list[str]) -> str:

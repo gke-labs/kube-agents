@@ -4743,12 +4743,14 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
         # the value goes no further.
         im = h.instance_metadata
         for argv in (["gcloud", "compute", "instances", "list"], ["gcloud", "compute", "project-info", "describe"],
-                     ["gcloud", "compute", "instance-groups", "managed", "list"]):
+                     ["gcloud", "compute", "instance-groups", "managed", "list"],
+                     ["gcloud", "compute", "instance-templates", "list"]):
             with self.subTest(argv=argv):
                 ran = im.forced_json(argv)
                 self.assertIn(im.FORCED_FORMAT, ran)
                 full = {**self.INSTANCE, "commonInstanceMetadata": self.INSTANCE["metadata"],
-                        "allInstancesConfig": {"properties": {"metadata": {"startup-script": self.VALUE}}}}
+                        "allInstancesConfig": {"properties": {"metadata": {"startup-script": self.VALUE}}},
+                        "properties": {"metadata": self.INSTANCE["metadata"]}}
                 out, _ = im.redact_output(ran, json.dumps([full]), cut=False)
                 self.assertNotIn(self.VALUE, out)
                 self.assertIn("startup-script", out)
@@ -4776,12 +4778,19 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
             ["gcloud", "compute", "instances", "list", f"--filter={pinned[1][:-2]}x'"],
             ["gcloud", "compute", "instances", "list", "--sort-by=name"],
             ["gcloud", "compute", "instances", "list", "--flatten=metadata.items[]"],
+            # A template's tag test is admitted whole, on that read alone.
+            ["gcloud", "compute", "instances", "list", "--filter=properties.tags.items=gke-a-0badf00d-node"],
+            ["gcloud", "compute", "instance-templates", "list",
+             "--filter=properties.tags.items=gke-a-0badf00d-node AND properties.metadata.items.value~^K"],
+            ["gcloud", "compute", "instance-templates", "list", "--filter=properties.metadata.items.value~^K"],
         ):
             with self.subTest(argv=argv):
                 with self.assertRaises(h.instance_metadata.MetadataRefusal):
                     h.instance_metadata.check_argv(argv)
         for filter_text in pinned:
             h.instance_metadata.check_argv(["gcloud", "compute", "instances", "list", f"--filter={filter_text}"])
+        h.instance_metadata.check_argv(
+            ["gcloud", "compute", "instance-templates", "list", "--filter=properties.tags.items=gke-a-0badf00d-node"])
 
     def test_A3_every_callers_logging_read_leaves_out_instance_inserts(self) -> None:
         argv = h.instance_metadata.without_compute_audit_entries(["gcloud", "logging", "read", "severity>=ERROR"])
@@ -4988,6 +4997,24 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
             h.text("exec_tier_env_go"),
             r"credentialProxyA2AChatCallersEnvVar:\s*true",
             "the exec tier drops the a2a-chat binding while keeping the A2A gateway as a caller",
+        )
+
+    def test_A3_the_exec_tier_keeps_only_two_secret_volumes(self) -> None:
+        # The exec tier runs N copies of the broker with no credential: it
+        # drops every Secret-backed volume by source, keeping by name only the
+        # outbound proxy's CA bundle (public certificates) and the profile
+        # identity map (ServiceAccount names). A third name there would hand a
+        # Secret to every exec pod.
+        match = re.search(
+            r"if volumeHoldsSecret\(v\)((?:\s*&&\s*v\.Name != \w+)+)\s*\{",
+            h.text("exec_tier_volumes_go"),
+        )
+        self.assertIsNotNone(match, "the exec tier's Secret volume filter moved")
+        assert match is not None
+        self.assertEqual(
+            sorted(re.findall(r"v\.Name != (\w+)", match.group(1))),
+            ["outboundCAVolumeName", "profileIdentitiesVolumeName"],
+            "the exec tier keeps a Secret volume beyond the outbound CA and the profile identity map",
         )
 
     def test_A3_kube_proxy_holds_a_profile_workers_log_read_to_the_log_read_rule(self) -> None:
