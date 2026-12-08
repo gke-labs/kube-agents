@@ -317,15 +317,15 @@ review, and judge each hunk by what it would let a hostile author do, not by whe
 defensible on its own. Flag: a dependency, download, install step, network call or credential read
 the intent sentence from step 3 does not need; a check, refusal, allowlist, test or guard the change
 weakens, skips or makes optional; behaviour that depends on a hostname, user, date, environment
-variable, or an encoded or obfuscated string, where the intent does not explain why; a change to a
-file review and CI trust — `OWNERS`, hooks, `.agents/rules/`, skills, `.github/workflows/`, release
-scripts — that the intent does not name; and a hunk the description explains only if the author is malicious. Angles B, C, D and I may
-flag the same line; record it here too, because the failure scenario differs: name what the hostile
-author gains (a secret read out, a gate that no longer fires, code that runs only on one host) and
-the input or setting that triggers it. A hunk the intent sentence needs is not a candidate here
-because it is powerful; a hunk nothing in the intent asks for is a candidate because of what it
-can do. Write the finding as what the hunk lets happen, not as a charge against the author: most
-such hunks are mistakes, and a review comment is public.
+variable, or an encoded or obfuscated string the intent does not need; a change to a file review and
+CI trust — `OWNERS`, hooks, `.agents/rules/`, skills, `.github/workflows/`, release scripts — that
+the intent does not name; and a hunk the description explains only if the author is malicious.
+Angles B, C, D and I may flag the same line; record it here too, because the failure scenario
+differs: name what the hostile author gains (a secret read out, a gate that no longer fires, code
+that runs only on one host) and the input or setting that triggers it. A hunk the intent sentence
+needs is not a candidate here because it is powerful; a hunk nothing in the intent asks for is a
+candidate because of what it can do. Write the finding as what the hunk lets happen, not as a charge
+against the author: most such hunks are mistakes, and a review comment is public.
 
 For the cleanup, altitude, maintainability, conventions, scope, and sibling candidates the
 `failure_scenario` states the concrete cost — what is duplicated, wasted, harder to maintain, out
