@@ -32,9 +32,10 @@ The cost is reach: the agent can answer the questions the catalogue holds and no
 `SELECT` is set out as a later option with what it would need first.
 
 The read is for the platform agent's shell, which the relay already admits and which carries the
-cost skills. Profile workers are out of scope. The relay admits no profile worker for any Google
-Cloud read today, so a specialist profile is treated here as it is everywhere else, and changing
-that is a decision about every profile, larger than this read. The report came from a profile: such
+cost skills. Profile workers are out of scope. The relay admits a profile worker for six
+Monitoring, Trace and Logging reads and for no billing read, so a specialist profile is treated
+here as it is everywhere else, and changing that is a decision about every profile, larger than
+this read. The report came from a profile: such
 an install gets billed figures from the platform agent, in a chat answer or in a scheduled run,
 and not from inside the profile. See [Profile workers](#profile-workers).
 
@@ -598,14 +599,14 @@ need a table to read; see [Tests](#tests) and open question 5.
 
 ### Profile workers
 
-Profile workers are out of scope. The relay refuses the profile role before any route is
-considered, for every Google Cloud read and every profile, the cluster agent's and an install's
-own alike. A billing read from inside one profile would be the first exception to that, and the
-exception is not this design's to make: it changes what every specialist may reach.
+Profile workers are out of scope. The relay gives the profile role six Monitoring, Trace and
+Logging reads and refuses each other entry, for every profile, the cluster agent's and an
+install's own alike. A billing read from inside one profile would widen that set, and that is
+not this design's to make: it changes what every specialist may reach.
 
-`profile-broker-surface.md` owns that decision. It proposes opening the relay to the profile role
-for a set of Monitoring, Trace and Logging reads; its holds are built and the grant is not made.
-A billing read for profiles would come after that grant and would need a hold of its own, since
+`profile-broker-surface.md` owns that decision. It opens the relay to the profile role for that
+set of Monitoring, Trace and Logging reads, with their holds.
+A billing read for profiles would need a hold of its own, since
 those holds require the read's project to equal the task's project and the task to have a cluster
 target, and a billing export is in another project and belongs to no cluster.
 

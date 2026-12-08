@@ -2,7 +2,8 @@
 """Which Google Cloud REST reads the credential proxy relays for the sandbox.
 
 The broker's `/v1/gcp/<host>/<path>?<query>` route forwards a `GET` from the
-shell sandbox to a Google API on the broker's own credential, and a `POST` for
+shell sandbox (or, for the entries the broker lists, from a profile worker) to
+a Google API on the broker's own credential, and a `POST` for
 a read whose arguments travel in a JSON body. This module is
 the whole of what decides whether it may: an allowlist of (host, method, path
 shape) entries, each `POST` entry with the check its body must pass, in the style of `command_policy.GCLOUD_READ_COMMANDS`, reviewed

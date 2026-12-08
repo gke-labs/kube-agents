@@ -51,7 +51,8 @@ The last two shape the security section: the policy table is the enforcement, no
 ## The decision
 
 One new route on the broker, `GET /v1/gcp/<host>/<path>?<query>`, admitted for the shell
-caller role, evaluated by a new `api_policy` module in the style of `command_policy`, and
+caller role (and, since [the profile broker surface](profile-broker-surface.md#routes), for six
+reads of a profile worker on the project of its task), evaluated by a new `api_policy` module in the style of `command_policy`, and
 served by the same handler class that serves `/v1/exec`. Envoy needs no change: its single
 route forwards every prefix to the Python runtime with no timeout.
 
@@ -89,8 +90,10 @@ The broker (`CredentialProxyHandler._handle_api_relay` in
 `agents/platform/scripts/credential_proxy.py`):
 
 1. Authenticates the caller through `_authenticated()`, exactly as every other route does,
-   and refuses a caller whose role is not `shell` through `ROUTE_ROLES`, which carries the
-   entry `("/v1/gcp/", (CALLER_ROLE_SHELL,))`.
+   and refuses a caller whose role is not `shell` or `profile` through `ROUTE_ROLES`, which
+   carries the entry `(API_RELAY_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE))`. A profile
+   caller is also held by the profile check (`profile_api_relay_refusal`), which runs after the
+   policy decision and the body step below.
 2. Splits the path into `host` (the first segment after `/v1/gcp/`) and `path` (the rest),
    after rejecting any request that is not already in normal form
    (`api_relay_target_problem`): a `..`, `.` or empty segment, a percent-encoded slash, a
@@ -138,7 +141,7 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    that carries a projection (the two GKE cluster reads below): its 2xx body is cut down to
    the fields the route names, and a 2xx body the projection cannot read is a 502
    `UPSTREAM_UNEXPECTED` rather than relayed. For a caller of `REDACTED_OUTPUT_ROLES` (the
-   profile and session roles, which the route table does not admit on this route) the body
+   profile role, and the session role, which the route table does not admit on this route) the body
    then goes through `redact_reply_body`, as an MCP relay reply does, and a body that the
    function cannot process is a 502 `UPSTREAM_UNEXPECTED` rather than relayed. What the
    broker answers on its own account, each with a `code` the caller can branch on:
@@ -171,6 +174,7 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    api request_id=%s principal=%s host=%s path=%s
    api rejected request_id=%s code=%s reason=%s
    api blocked request_id=%s rule=%s
+   api refused for a profile caller request_id=%s rule=%s
    api body checked request_id=%s rule=%s resource=%s
    api reply redacted request_id=%s shapes=%d
    api forwarded request_id=%s host=%s status=%d bytes=%d duration_ms=%d[ resource=%s]
@@ -535,7 +539,7 @@ query entry is refused on its method before the host is read.
 | Put a byte on the upstream request line the broker did not choose    | `API_RELAY_QUERY_SHAPE`: URL query characters (RFC 3986's plus `[` `]`) and complete percent-escapes only, 400 before the table                                                                                    |
 | Send the front end an over-long URL on demand                        | `API_RELAY_MAX_QUERY_BYTES`, 400 before the table; a 414 that does arrive is passed through like any other status                                                                                                  |
 | Forge an audit line                                                  | `_sanitize_for_logging` on every caller-supplied field, as on `/v1/exec`; a body's resource name is logged only after `check_logging_entries_list` held it to `projects/<project>`                                 |
-| Call it from the gateway role                                        | `ROUTE_ROLES` admits `shell` only                                                                                                                                                                                  |
+| Call it from the gateway role                                        | `ROUTE_ROLES` admits `shell` and `profile` only                                                                                                                                                                    |
 | Exhaust the broker with a huge response, or hand it a page cut short | `API_RELAY_MAX_RESPONSE_BYTES`, read in chunks with a cap rather than `.read()`; a body short of its `Content-Length` is `UPSTREAM_TRUNCATED`, none of it relayed                                                  |
 | Park a broker thread on a stalled upstream                           | `API_RELAY_CONNECT_TIMEOUT_S` on the connect; `API_RELAY_DEADLINE_S` re-armed on the socket before every `read1`                                                                                                   |
 | Redirect the broker somewhere else                                   | Redirects are not followed; a 3xx is returned to the caller as a 502 with no `Location`                                                                                                                            |

@@ -48,7 +48,7 @@ or a trace.
 | The join key              | Each envelope has a `correlationId`, which the gateway makes once and each hop copies. [`spec-a2a-payloads.md`](spec-a2a-payloads.md) calls it authoritative. The envelope's `traceparent` is optional, and no caller sets it.                                                                                                                                                                                                                                                                                                                                                         |
 | Traces                    | None from the pod: the `a2a` module has no OpenTelemetry dependency, and the Claude harness runs with its own telemetry off. The inference gateway has metrics for each model call, and spans only where `litellm.otel` is on (off by default in the chart).                                                                                                                                                                                                                                                                                                                           |
 | Metrics                   | None on the pod. The dispatcher has no metrics port. The schedule controller counts runs and skips for each schedule. The gateway's task counter counts a delegation chain one time, under its root, so a delegated profile task has no count of its own.                                                                                                                                                                                                                                                                                                                              |
-| Credentialed calls        | The profile role reaches four broker routes. Only the exec route writes an audit record: the tool, a label for the subcommand, the result status and the caller, never the arguments. The version-control route writes a metric and no record. The MCP relay writes two plain lines. The audit-report store writes one plain line. The Cloud API relay and the feedback route also write the record, but the profile role does not reach them. The task id and the `jti` of the credential are inside the text of `principal`; the profile shows only through the ServiceAccount name. |
+| Credentialed calls        | The profile role reaches five broker routes. The exec route and the Cloud API relay write an audit record: the tool, a label for the subcommand, the result status and the caller, never the arguments. The version-control route writes a metric and no record. The MCP relay writes two plain lines. The audit-report store writes one plain line. The feedback route also writes this record, but the profile role does not reach that one. The task id and the `jti` of the credential are inside the text of `principal`; the profile shows only through the ServiceAccount name. |
 
 ## What a profile pod can forge
 
@@ -191,9 +191,9 @@ the failure reasons.
   rule's behaviour in the Go tests beside the gate.
 - A duty that must read the install's own logs gets a grant of its own.
 
-The broker-surface design ([`profile-broker-surface.md`](profile-broker-surface.md)) proposes to
-grant the Logging reads of the Cloud API relay to each profile. This rule applies to that route
-also.
+The broker-surface design ([`profile-broker-surface.md`](profile-broker-surface.md)) grants the
+Logging read of the Cloud API relay to each profile, a fourth route with a log read. This rule
+applies to that route also.
 
 ### What the platform has and this proposal does not give
 

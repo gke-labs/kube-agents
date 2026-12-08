@@ -58,9 +58,10 @@ Three rules follow from that work. The design of the queue holds each of them:
 
 ## What a profile can reach today
 
-The credential broker gives the profile role four routes (`ROUTE_ROLES` in
+The credential broker gives the profile role five routes (`ROUTE_ROLES` in
 `agents/platform/scripts/credential_proxy.py`): `/v1/exec` for `kubectl` and `gcloud`, the MCP
-relay, `/v1/vcs/`, and `/v1/audit-reports`. The last one is the only state route:
+relay, `/v1/vcs/`, six reads of the Cloud API relay, and `/v1/audit-reports`. The last one is the
+only state route:
 
 - The store is a tree on the agent's volume. A listener of its own
   (`agents/platform/scripts/audit_report_store.py`, port 8700, in the `agent-api-auth` container of
