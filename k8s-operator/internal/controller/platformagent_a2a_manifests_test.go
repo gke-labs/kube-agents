@@ -1314,6 +1314,10 @@ func TestNextRenderFollowsTheAgentImageMirror(t *testing.T) {
 	if mcp.Image != mirror+"/a2a-tools:0.3.0" {
 		t.Errorf("MCP server image %q does not follow the agent image's mirror", mcp.Image)
 	}
+	curator := buildA2ACuratorDeployment(agent).Spec.Template.Spec.Containers[0]
+	if curator.Image != mirror+"/a2a-tools:0.3.0" {
+		t.Errorf("curator image %q does not follow the agent image's mirror", curator.Image)
+	}
 }
 
 func TestBuildA2AGatewaySpawnArming(t *testing.T) {
