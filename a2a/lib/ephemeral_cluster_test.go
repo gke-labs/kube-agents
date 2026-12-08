@@ -19,9 +19,10 @@ import (
 // #7104 on a real cluster: with one of three servers down, an ephemeral
 // consumer create on the R3 TASKS stream can be placed on the offline peer,
 // and that create gets no answer until the peer returns. Measured on real
-// binaries, every nats-server before 2.14.8 does this, the 2.11.17 pin
-// included; 2.14.8 and later (nats-server#8643), and the embedded server,
-// never do. CreateEphemeralConsumer bounds each attempt and retries, and each
+// binaries, every nats-server before 2.14.8 does this, the 2.11.17 and
+// 2.12.15 upgrade hops included (2.11.17 was the pin until #8444); 2.14.8 and
+// later (nats-server#8643), the 2.14.10 pin among them, and the embedded
+// server, never do. CreateEphemeralConsumer bounds each attempt and retries, and each
 // retry is a new placement, so every create still returns well inside its
 // caller's wait. That is what this test holds, on whichever server bustest
 // runs.
