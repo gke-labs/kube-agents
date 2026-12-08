@@ -812,8 +812,7 @@ class CheckTeamsEndpointTest(unittest.TestCase):
             deadline = time.monotonic() + 30
             while "s_client" not in log.read_text():
                 self.assertLess(time.monotonic(), deadline, "the run never reached openssl")
-                time.sleep(0.05)
-            time.sleep(0.3)
+                time.sleep(0.005)
             os.kill(proc.pid, signal.SIGTERM)
             self.assertEqual(proc.wait(timeout=15), 143)
             self.assertTrue(self._group_is_empty(proc.pid), "openssl or the watchdog outlived a terminated run")
