@@ -108,6 +108,7 @@ const (
 		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
 		"Run `python3 " + fleetDriftCollector + " --vote-records <project>/<location>/<cluster>=<that child's saved path> ...`, one pair for each cluster you delegated. " +
 		"A cluster whose report has no `Saved verbatim to` line, or no report, is not compared: name an empty file for it. " +
+		"Run that vote once. If it refuses a record, that cluster is not compared: never edit a record file or run the vote again. " +
 		"Save the vote's output as the collector manifest. Compose the findings document from that manifest, reporting each candidate it names and each gate-failed row as a cluster not compared, " +
 		"and finish with `--manifest-file` naming it."
 )
