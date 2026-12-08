@@ -1215,6 +1215,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		r.recordIntegrationWarnings(instance)
 	}
 	r.recordRetiredBridgeExecutor(instance)
+	r.recordDriftDetectorNotHonoured(instance)
 
 	// 1. Intercept Deletion
 	if !instance.ObjectMeta.DeletionTimestamp.IsZero() {
@@ -6168,6 +6169,7 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.prunedBusMigrationStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.singleServerBusWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedObservedVersion.Delete(client.ObjectKeyFromObject(agent))
+	driftDetectorNotHonouredRecorded.Delete(agent.UID)
 	r.prunedSizingTier.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedSizingStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.sizingUtilState.Delete(client.ObjectKeyFromObject(agent))
@@ -7302,6 +7304,38 @@ func (r *PlatformAgentReconciler) recordIntegrationWarnings(agent *agentv1alpha1
 		r.recordEvent(agent, corev1.EventTypeWarning, conditionReasonIntegrationWarning, warning)
 	}
 }
+
+// reasonDriftDetectorNotStarted is the Event reason for a driftDetector.enabled:
+// true the operator turned off (driftDetectorNotHonoured).
+const reasonDriftDetectorNotStarted = "DriftDetectorNotStarted"
+
+// recordDriftDetectorNotHonoured writes a Warning Event on an agent whose
+// driftDetector.enabled: true is turned off for want of the harness triple or
+// for a numeric projectId, naming the fields to fix (#1933). An Event rather
+// than a status condition: a condition would change the CRD's status contract
+// for one field, and an Event needs no grant the operator lacks.
+//
+// Once per generation and message, not every reconcile: client-go's spam
+// filter shares one Warning budget per object across every reason, so a
+// standing misconfiguration written each pass would crowd out the controller's
+// other Warnings on the same CR. A spec edit, or an operator restart, writes it
+// again.
+func (r *PlatformAgentReconciler) recordDriftDetectorNotHonoured(agent *agentv1alpha1.PlatformAgent) {
+	reason := driftDetectorNotHonoured(agent)
+	if reason == "" {
+		driftDetectorNotHonouredRecorded.Delete(agent.UID)
+		return
+	}
+	key := fmt.Sprintf("%d\x00%s", agent.Generation, reason)
+	if prev, loaded := driftDetectorNotHonouredRecorded.Swap(agent.UID, key); loaded && prev == key {
+		return
+	}
+	r.recordEvent(agent, corev1.EventTypeWarning, reasonDriftDetectorNotStarted, reason)
+}
+
+// driftDetectorNotHonouredRecorded holds, per PlatformAgent UID, the generation
+// and message last written by recordDriftDetectorNotHonoured.
+var driftDetectorNotHonouredRecorded sync.Map
 
 // recordEvent writes an Event on obj through the manager's recorder, and
 // nothing when there is none: tests and the golden harness build the

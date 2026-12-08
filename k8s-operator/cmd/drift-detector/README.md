@@ -199,6 +199,11 @@ differently at each:
   reconcile. The other six appear when it is on, so that
   an install that will never run the detector does not carry the harness triple twice under a
   second set of names.
+- The switch is written `false` when `enabled: true` is set but `spec.harness` lacks its
+  `projectId`, `location` or `clusterName`, or gives the project as a number: the detector would
+  exit on every start. The operator then writes a `DriftDetectorNotStarted` Warning Event on the
+  `PlatformAgent` naming the fields to fix (`kubectl describe platformagent <name>`), because the
+  entrypoint's disabled branch is silent for the ordinary off state and cannot tell the two apart.
 - `DRIFT_DETECTOR_LOG_DROPPED` is the one the operator does not write. The entrypoint reads it and
   turns it into `--log-dropped`; an install that wants it sets it under `spec.deployment.env`,
   which reaches this sidecar through `mergeCredentialProxyEnv` — a denylist, so a name the
