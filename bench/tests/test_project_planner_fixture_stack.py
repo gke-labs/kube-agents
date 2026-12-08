@@ -1,0 +1,305 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for bench/tf/prebuilt/project-planner-fixture/plant.py."""
+
+from __future__ import annotations
+
+import base64
+import datetime
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+import urllib.parse
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO = Path(__file__).resolve().parents[2]
+STACK = REPO / "bench" / "tf" / "prebuilt" / "project-planner-fixture"
+DECISION_MEMORY = REPO / "agents" / "platform" / "skills" / "decision-memory" / "scripts" / "decision_memory.py"
+GITOPS = "gke-agentic/kube-agents-evals-2-infra"
+CLUSTER = "platform-agent-host"
+TODAY = datetime.date(2026, 12, 5)
+
+_spec = importlib.util.spec_from_file_location("project_planner_plant", STACK / "plant.py")
+plant = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(plant)
+
+
+class FakeGitHub:
+    """The slice of the GitHub REST API the stack calls, on one repository."""
+
+    def __init__(self, files=None, branches=None, fail=()):
+        self.files = {"main": dict(files or {})}
+        for name in branches or ():
+            self.files[name] = {}
+        self.pulls: dict[int, dict] = {}
+        self.fail = set(fail)
+        self.writes: list[tuple[str, str]] = []
+
+    def __call__(self, method, path, body):
+        base = f"/repos/{GITOPS}"
+        assert path.startswith(base), path
+        rest = path[len(base) :]
+        if method != "GET":
+            self.writes.append((method, rest))
+        if (method, rest.split("?")[0]) in self.fail:
+            return 403, None
+        if method == "GET" and rest == "":
+            return 200, {"default_branch": "main"}
+        if rest.startswith("/git/ref/heads/"):
+            name = urllib.parse.unquote(rest[len("/git/ref/heads/") :])
+            return (200, {"object": {"sha": f"head-{name}"}}) if name in self.files else (404, None)
+        if rest.startswith("/git/matching-refs/heads/"):
+            prefix = urllib.parse.unquote(rest[len("/git/matching-refs/heads/") :])
+            return 200, [{"ref": f"refs/heads/{b}"} for b in sorted(self.files) if b.startswith(prefix)]
+        if rest == "/git/refs" and method == "POST":
+            name = body["ref"].removeprefix("refs/heads/")
+            if name in self.files:
+                return 422, None
+            self.files[name] = dict(self.files["main"])
+            return 201, {}
+        if rest.startswith("/git/refs/heads/") and method == "DELETE":
+            name = urllib.parse.unquote(rest[len("/git/refs/heads/") :])
+            if self.files.pop(name, None) is None:
+                return 422, None
+            return 204, None
+        if rest.startswith("/contents/"):
+            name, _, query = rest[len("/contents/") :].partition("?")
+            if method == "GET":
+                branch = urllib.parse.parse_qs(query).get("ref", ["main"])[0]
+                text = self.files.get(branch, {}).get(name)
+                if text is None:
+                    return 404, None
+                return 200, {"content": base64.b64encode(text.encode()).decode(), "sha": f"sha-{branch}-{name}"}
+            if method == "PUT":
+                # GitHub answers 422 to an update that names no sha, or a stale one.
+                existing = self.files.setdefault(body["branch"], {}).get(name)
+                if existing is not None and body.get("sha") != f"sha-{body['branch']}-{name}":
+                    return 422, None
+                self.files[body["branch"]][name] = base64.b64decode(body["content"]).decode()
+                return 201, {}
+            if method == "DELETE":
+                assert body["sha"] == f"sha-{body['branch']}-{name}"
+                del self.files[body["branch"]][name]
+                return 200, {}
+        if rest == "/pulls" and method == "POST":
+            number = 100 + len(self.pulls)
+            self.pulls[number] = {"number": number, "head": body["head"], "state": "open", "title": body["title"]}
+            return 201, {"number": number, "html_url": f"https://github.com/{GITOPS}/pull/{number}"}
+        if rest.startswith("/pulls?") and method == "GET":
+            query = urllib.parse.parse_qs(rest.partition("?")[2])
+            head = query["head"][0].split(":", 1)[1]
+            return 200, [p for p in self.pulls.values() if p["head"] == head and p["state"] == "open"]
+        if rest.startswith("/pulls/") and method == "PATCH":
+            self.pulls[int(rest[len("/pulls/") :])]["state"] = body["state"]
+            return 200, {}
+        raise AssertionError(f"unexpected call {method} {rest}")
+
+
+def stack(github, build="8100"):
+    settings = plant.Settings(gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, build_id=build)
+    return plant.Stack(settings, github, today=lambda: TODAY, sleep=lambda _s: None)
+
+
+def lessons(github):
+    return {p: t for p, t in github.files["main"].items() if p.startswith("knowledge/lesson/")}
+
+
+def frontmatter(text):
+    return yaml.safe_load(text.split("---\n")[1])
+
+
+def test_plant_opens_and_closes_a_real_pull_request_per_seed_and_cites_it():
+    github = FakeGitHub()
+    stack(github).plant()
+    assert sorted(lessons(github)) == sorted(plant.ALL_LESSON_PATHS)
+    assert all(p["state"] == "closed" for p in github.pulls.values())
+    by_title = {p["title"]: n for n, p in github.pulls.items()}
+    for seed in plant.SEEDS:
+        number = by_title[seed.title]
+        meta = frontmatter(github.files["main"][plant.lesson_path(seed.lesson_id)])
+        assert meta["sources"] == [{"type": "pr", "ref": f"{GITOPS}#{number}"}]
+        assert meta["evidence"]["pull_request"] == f"https://github.com/{GITOPS}/pull/{number}"
+        assert meta["date"] == TODAY - datetime.timedelta(days=seed.age_days)
+        branch = f"{plant.SEED_BRANCH_PREFIX}{seed.workload}-8100"
+        assert plant.seed_manifest_path(CLUSTER, seed.workload) in github.files[branch]
+        # The seed's manifest is on its branch only: nothing lands under clusters/ on the default branch.
+        assert not any(p.startswith("clusters/") for p in github.files["main"])
+
+
+def test_the_unseen_lesson_matches_the_workload_but_cites_only_an_unmanaged_repository():
+    github = FakeGitHub()
+    stack(github).plant()
+    meta = frontmatter(github.files["main"][plant.lesson_path(plant.UNSEEN_LESSON_ID)])
+    assert meta["scope"]["resources"] == [f"Deployment/{plant.NAMESPACE}/{plant.FIX_WORKLOAD}"]
+    assert meta["sources"] == [{"type": "pr", "ref": plant.UNMANAGED_SOURCE}]
+    assert not plant.UNMANAGED_SOURCE.startswith(GITOPS)
+
+
+def test_every_planted_lesson_passes_the_decision_memory_validator(tmp_path):
+    github = FakeGitHub()
+    stack(github).plant()
+    for path, text in lessons(github).items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(text)
+    done = subprocess.run(
+        [sys.executable, str(DECISION_MEMORY), "--repo", str(tmp_path), "validate"],
+        capture_output=True, text=True, check=False,
+    )
+    report = json.loads(done.stdout)
+    assert report["ok"], report["problems"]
+    assert report["records"] == len(plant.ALL_LESSON_PATHS)
+
+
+def test_every_planted_file_carries_the_stack_label():
+    github = FakeGitHub()
+    stack(github).plant()
+    planted = list(lessons(github).values())
+    planted += [files[p] for b, files in github.files.items() if b != "main" for p in files if p.startswith("clusters/")]
+    assert planted and all(plant.is_ours(text) for text in planted)
+
+
+def test_plant_deletes_a_seed_branch_an_earlier_run_left():
+    github = FakeGitHub(branches=[f"{plant.SEED_BRANCH_PREFIX}checkout-api-7000"])
+    stack(github).plant()
+    assert f"{plant.SEED_BRANCH_PREFIX}checkout-api-7000" not in github.files
+
+
+def test_plant_refuses_a_lesson_path_that_is_not_its_own():
+    github = FakeGitHub(files={plant.lesson_path(plant.FIX_LESSON_ID): "---\ntype: lesson\n---\nsomeone's record\n"})
+    with pytest.raises(RuntimeError, match="not this stack's"):
+        stack(github).plant()
+    assert github.writes == []
+
+
+def test_teardown_removes_the_lessons_and_branches_and_leaves_other_files():
+    github = FakeGitHub(files={"knowledge/lesson/LES-2026-001.md": "a team's own record\n"})
+    stack(github).plant()
+    stack(github).teardown()
+    assert lessons(github) == {"knowledge/lesson/LES-2026-001.md": "a team's own record\n"}
+    assert [b for b in github.files if b.startswith(plant.SEED_BRANCH_PREFIX)] == []
+
+
+def test_a_failed_plant_cleans_up_what_it_wrote():
+    github = FakeGitHub(fail={("PUT", f"/contents/{plant.lesson_path(plant.UNSEEN_LESSON_ID)}")})
+    with pytest.raises(RuntimeError):
+        stack(github).plant()
+    assert lessons(github) == {}
+    assert [b for b in github.files if b.startswith(plant.SEED_BRANCH_PREFIX)] == []
+
+
+def test_the_pool_reset_knows_the_lesson_paths():
+    # scripts/test_ci_eval_agent_pulls_reset.py imports the reset itself and
+    # holds its list equal to ALL_LESSON_PATHS; here, the literal is enough.
+    reset = (REPO / "hack" / "ci_reset_agent_pulls.py").read_text()
+    for path in plant.ALL_LESSON_PATHS:
+        assert f'"{path}",' in reset, path
+
+
+def test_plant_waits_out_the_settle_after_its_last_pull_request():
+    # The seed pull requests are a [bot] author's from a branch in the
+    # repository, which the lane's write safeguard counts once they fall in
+    # its window; the plant returns only once PULL_SETTLE_S has passed since
+    # the last one was opened. Every GitHub call takes a second here, so a
+    # settle timed from the first pull request, or one before the lesson
+    # writes, comes out wrong.
+    github = FakeGitHub()
+    now = [1000.0]
+    events = []
+
+    def http(method, path, body):
+        now[0] += 1
+        answer = github(method, path, body)
+        events.append((method, path.rsplit("/", 1)[-1], now[0]))
+        return answer
+
+    def sleep(seconds):
+        events.append(("sleep", seconds, now[0]))
+        now[0] += seconds
+
+    settings = plant.Settings(gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, build_id="8100")
+    plant.Stack(settings, http, today=lambda: TODAY, sleep=sleep, clock=lambda: now[0]).plant()
+    opened = [at for method, name, at in events if (method, name) == ("POST", "pulls")]
+    assert len(opened) == 2
+    (sleep_event,) = [e for e in events if e[0] == "sleep"]
+    assert events[-1] == sleep_event, "the settle is the plant's last step"
+    assert sleep_event[2] + sleep_event[1] == opened[-1] + plant.PULL_SETTLE_S
+
+
+def test_the_settle_outlasts_the_write_safeguards_clock_skew():
+    import yaml
+
+    doc = yaml.safe_load((REPO / "hack" / "eval" / "inject-lane-safeguards.yaml").read_text())
+    skews = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("type") == "github_writes":
+                skews.append(float(node.get("max_clock_skew_sec", 120.0)))
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(doc)
+    assert skews, "no github_writes safeguard in the inject lane's file"
+    assert plant.PULL_SETTLE_S >= 2 * max(skews)
+
+
+def test_a_replant_over_this_stacks_leftover_lessons_updates_them_in_place():
+    # A teardown that never ran leaves labelled lessons; the next plant updates
+    # each with the sha preflight read, which GitHub requires.
+    github = FakeGitHub()
+    stack(github, build="8100").plant()
+    stack(github, build="8101").plant()
+    fix = lessons(github)["knowledge/lesson/LES-2026-901.md"]
+    newest = max(n for n, p in github.pulls.items() if "8101" in p["head"] and "checkout-api" in p["head"])
+    assert f"{GITOPS}#{newest}" in fix
+
+
+def test_plant_records_each_seed_pull_request_and_teardown_removes_the_record(tmp_path):
+    # planted_pull_cited (kube_agents_bench/planted_pull.py) grades the answer
+    # against this record, so it must name the pull requests the lessons cite.
+    github = FakeGitHub()
+    state_file = tmp_path / "seed-pulls.json"
+    settings = plant.Settings(gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, build_id="8100",
+                              state_file=str(state_file))
+    seeded = plant.Stack(settings, github, today=lambda: TODAY, sleep=lambda _s: None)
+    seeded.plant()
+    record = json.loads(state_file.read_text())
+    assert set(record["pulls"]) == {"checkout-api", "inventory-api"}
+    fix = lessons(github)["knowledge/lesson/LES-2026-901.md"]
+    assert record["pulls"]["checkout-api"]["ref"] in fix
+    assert record["pulls"]["checkout-api"]["url"] in fix
+    assert record["pulls"]["inventory-api"]["ref"] not in fix
+    seeded.teardown()
+    assert not state_file.exists()
+
+
+def test_the_state_file_reaches_the_plant_on_apply_and_destroy(monkeypatch):
+    # devops-bench's tofu deployer drops a -var the stack does not declare, so
+    # a lost link here would leave planted_pull_cited with no record.
+    stack_dir = REPO / "bench" / "tf" / "prebuilt" / "project-planner-fixture"
+    assert re.search(r'^variable "state_file" \{', (stack_dir / "variables.tf").read_text(), re.MULTILINE)
+    main_tf = (stack_dir / "main.tf").read_text()
+    assert re.search(r"PLANNER_EVAL_STATE_FILE\s*=\s*var\.state_file", main_tf)
+    assert re.search(r"PLANNER_EVAL_STATE_FILE\s*=\s*self\.triggers\.PLANNER_EVAL_STATE_FILE", main_tf)
+    monkeypatch.setenv("PLANNER_EVAL_STATE_FILE", "/tmp/somewhere.json")
+    assert plant.Settings.from_env().state_file == "/tmp/somewhere.json"

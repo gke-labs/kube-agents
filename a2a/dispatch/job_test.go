@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -84,6 +85,18 @@ func (f *fakeJobs) launchCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.launches)
+}
+
+func (f *fakeJobs) launchesOf(taskID string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, id := range f.launches {
+		if id == taskID {
+			n++
+		}
+	}
+	return n
 }
 
 // unattendedInstall is an install with one profile allowing only the
@@ -608,6 +621,75 @@ func jobRefusalIsReported(t *testing.T, launchErr error) {
 	}
 	if h := d.Health(); h.JobAdmission != "" {
 		t.Errorf("Health still reports %q after a Job was admitted", h.JobAdmission)
+	}
+}
+
+// A refused Job's report goes with its task (#8159): once the only task
+// refused is canceled, Health reports no refusal, though no Job has been
+// admitted since and the policy still refuses.
+func TestARefusedJobsReportEndsWithItsTask(t *testing.T) {
+	b := newBus(t)
+	withStopStream(t, b)
+	b.ensure("inv", 1, 0, "unattended")
+	jobs := newFakeJobs(0)
+	jobs.launchErr = fmt.Errorf("%w: forbidden by kube-agents-a2a-dispatcher-job", ErrJobRefusedByPolicy)
+	d, _ := b.runDispatcherWith(testConfig(), unattendedInstall(1, nil), &fakeVerifier{}, jobs)
+	b.submit("inv", "unattended", lib.SubmitKindTop, "task-1")
+	waitFor(t, 10*time.Second, "the refusal in Health", func() bool { return d.Health().JobAdmission != "" })
+	b.stop("inv", "task-1")
+	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCanceled {
+		t.Fatalf("terminal %+v, want canceled", ts)
+	}
+	if h := d.Health(); h.JobAdmission != "" {
+		t.Errorf("Health still reports %q after the refused task was canceled", h.JobAdmission)
+	}
+}
+
+// A refusal is logged as an error once, when it starts, not again on each
+// pass that is refused again.
+func TestARefusedJobIsLoggedOnce(t *testing.T) {
+	b := newBus(t)
+	b.ensure("inv", 1, 0, "unattended")
+	jobs := newFakeJobs(0)
+	jobs.launchErr = fmt.Errorf("%w: forbidden by kube-agents-a2a-dispatcher-job", ErrJobRefusedByPolicy)
+	logs := &syncBuffer{}
+	b.runDispatcherOpt(testConfig(), unattendedInstall(1, nil), &fakeVerifier{}, func(d *Dispatcher) {
+		d.UseJobs(jobs)
+		d.log = slog.New(slog.NewTextHandler(logs, nil))
+	})
+	b.submit("inv", "unattended", lib.SubmitKindTop, "task-1")
+	waitFor(t, 10*time.Second, "three refused passes", func() bool { return jobs.launchesOf("task-1") >= 3 })
+	n := 0
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(line, "level=ERROR") && strings.Contains(line, "a Job couldn't be made") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("%d error lines for one task's refusals, want 1:\n%s", n, logs.String())
+	}
+}
+
+// Canceling one refused task leaves another's refusal reported: the other
+// task still waits on a Job the policy refuses.
+func TestARefusedJobsReportOutlivesAnotherTasksCancel(t *testing.T) {
+	b := newBus(t)
+	withStopStream(t, b)
+	b.ensure("inv", 2, 0, "unattended")
+	jobs := newFakeJobs(0)
+	jobs.launchErr = fmt.Errorf("%w: forbidden by kube-agents-a2a-dispatcher-job", ErrJobRefusedByPolicy)
+	d, _ := b.runDispatcherWith(testConfig(), unattendedInstall(2, nil), &fakeVerifier{}, jobs)
+	b.submit("inv", "unattended", lib.SubmitKindTop, "task-1")
+	b.submit("inv", "unattended", lib.SubmitKindTop, "task-2")
+	waitFor(t, 10*time.Second, "both tasks' Jobs refused", func() bool {
+		return jobs.launchesOf("task-1") > 0 && jobs.launchesOf("task-2") > 0
+	})
+	b.stop("inv", "task-1")
+	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCanceled {
+		t.Fatalf("terminal %+v, want canceled", ts)
+	}
+	if h := d.Health(); h.JobAdmission == "" {
+		t.Error("Health reports no refusal while task-2's Job is still refused")
 	}
 }
 

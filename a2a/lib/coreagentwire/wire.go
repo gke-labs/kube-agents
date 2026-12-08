@@ -41,7 +41,7 @@ type Envelope struct {
 	// process and closed at its exit.
 	MCP []MCPServer `json:"mcp,omitempty"`
 	// Instructions are the worker's own system-prompt lines for the turn
-	// (a session pod's, as Claude Code gets them on --append-system-prompt),
+	// (a session pod's cluster-access lines),
 	// added to the agent's instruction, never to the conversation's history.
 	Instructions []string `json:"instructions,omitempty"`
 	// MaxTurns caps the turn's model calls, the worker's turn budget (an

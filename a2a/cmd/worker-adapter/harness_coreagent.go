@@ -75,7 +75,7 @@ func (coreAgentBuilder) command(spec harnessSpec) []string {
 // credential, endpoint or Vertex setting. startHarnessGateway then points
 // GOOGLE_GEMINI_BASE_URL at the loopback gateway proxy, and the harness
 // sends only a placeholder key.
-func (coreAgentBuilder) env(env []string, _ func(string) bool) []string {
+func (coreAgentBuilder) env(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, kv := range env {
 		if i := strings.Index(kv, "="); i > 0 && coreAgentWithheld(kv[:i]) {

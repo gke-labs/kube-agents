@@ -1,5 +1,5 @@
 {
-  "_comment": "Cases both record-source checkers must agree on (a2a/memory/types.go and decision_memory.py). cases: one typed entry, want is SourceRefusal's name, empty when it parses. records: a record's sources list read from YAML frontmatter (omitted means no sources key); want is the record's sources refusal, empty when it stands; tags are the source:<type> tags it carries. Entries that are strings, or mappings without a closed-set type, are OKF free-form: kept, never checked or tagged.",
+  "_comment": "Cases both record-source checkers must agree on (a2a/memory/types.go and decision_memory.py). cases: one typed entry, want is SourceRefusal's name, empty when it parses. records: a record's sources list read from YAML frontmatter (omitted means no sources key); want is the record's sources refusal, empty when it stands; tags are the source:<type> tags it carries. Entries that are strings, or mappings without a closed-set type, are OKF free-form: kept, never checked or tagged. A sources value that is not a list is kept as written and counts as no sources.",
   "cases": [
     {"type": "pr", "ref": "acme/gitops#297", "want": ""},
     {"type": "issue", "ref": "acme/gitops#1", "want": ""},
@@ -46,6 +46,10 @@
     {"name": "shared, a passing and a failing typed entry", "role": "shared", "sources": [{"type": "pr", "ref": "acme/gitops#2"}, {"type": "issue", "ref": "bad"}], "want": "", "tags": ["pr"]},
     {"name": "shared, an OKF mapping with a list value", "role": "shared", "sources": [{"uri": "clusters/prod/x.yaml", "kind": "manifest", "tags": ["a", "b"]}], "want": "", "tags": []},
     {"name": "project, a type with spaces round it", "role": "project", "sources": [{"type": " pr ", "ref": "acme/gitops#3"}], "want": "", "tags": ["pr"]},
-    {"name": "project, a type ending in a unit separator", "role": "project", "sources": [{"type": "pr\u001f", "ref": "acme/gitops#3"}], "want": "unknown-source-type", "tags": []}
+    {"name": "project, a type ending in a unit separator", "role": "project", "sources": [{"type": "pr\u001f", "ref": "acme/gitops#3"}], "want": "unknown-source-type", "tags": []},
+    {"name": "project, a typed mapping that isn't in a list", "role": "project", "sources": {"type": "pr", "ref": "acme/gitops#297"}, "want": "no-source", "tags": []},
+    {"name": "project, a string that isn't in a list", "role": "project", "sources": "acme/gitops#297", "want": "no-source", "tags": []},
+    {"name": "shared, a string that isn't in a list", "role": "shared", "sources": "https://example.com/postmortem/42", "want": "", "tags": []},
+    {"name": "shared, a mapping that isn't in a list", "role": "shared", "sources": {"url": "https://example.com/postmortem/42"}, "want": "", "tags": []}
   ]
 }

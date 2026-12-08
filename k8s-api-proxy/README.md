@@ -165,7 +165,7 @@ to judge, and is still a plain error by choice, so a chain can admit the caller 
 
 `upstream.Transport` (`upstream.New`, distinct from `upstream.StaticTransport` below) sends `in-cluster`, and the proxy's `--host-cluster-id` `gke_` cluster, to the API server through the pod's service account. Any other
 `gke_` cluster is reached with the proxy's Google credentials (Workload Identity Federation or
-Application Default Credentials): it describes the cluster through the Container API and picks its
+Application Default Credentials): it describes the cluster through the Container API (sending `Config.UserAgent` when set, validated with `k8sapiproxy.ValidateUserAgentSuffix`) and picks its
 endpoint by rules 1, 2 and 4 of
 [`private-endpoint-selection.md`](../docs/designs/private-endpoint-selection.md) (the private
 endpoint of rule 3 is not chosen yet). A resolved endpoint is reused for ten minutes and a failed
@@ -377,8 +377,17 @@ func main() {
 ```
 
 `Options.Authorize` and `Options.ExtraCallerHeaders` become the `Config` fields of the same names,
+`Options.UserAgentSuffix` becomes `Config.UserAgentSuffix` (and is also sent on the server's own
+Container API discovery, WIF/IAM token exchange, and host-cluster API requests),
 and `Options.Version` is what `--version` and the startup log report after the name
-`k8s-api-proxy`.
+`k8s-api-proxy`. `Config.UserAgentSuffix` appends a space-separated suffix (without duplicating it when already
+present at whitespace boundaries) to each forwarded request's outbound `User-Agent` after header
+sanitization (or sets `User-Agent` when the caller sent none or named it in `Connection`),
+preserving the caller's leading product token and leaving `AuditEvent.UserAgent` unchanged; a value
+over 128 bytes, with leading/trailing spaces, or with non-printable or non-ASCII bytes
+(`ValidateUserAgentSuffix`) is a startup error. This `User-Agent` stamping is for metrics-only
+attribution and is not an authorization signal (a caller can supply its own suffix segment, which
+deduplication preserves).
 
 `Options.CallerLimits` is `Config.CallerLimits` for an embedder that limits some callers and not
 others. The two per-caller flags stay the limits of a caller it does not answer for: a
@@ -395,8 +404,9 @@ an upgraded connection is closed. The audit event records the stream as `cancele
 `k8sapiproxy.ErrStreamClosed` as its error. A `Close` also reaches a request that was already
 authenticated but not yet tracked when it ran: that request is refused with a 401 before it reaches
 the upstream, audited as `unauthenticated` with the same error. So a caller the embedder revokes and
-then closes keeps no stream, however its request raced the revocation. `match` runs under the
-`Streams` lock and must not call back into it. Requests that aren't long-running are never tracked.
+then closes keeps no stream, however its request raced the revocation. A tracked stream that a
+`Close` ends before the upstream has answered gets the same 401, audited as `canceled`. `match`
+runs under the `Streams` lock and must not call back into it. A `match` that panics fails the `Close` and each pending request it is then called for, and no other request: the lock is released, and streams the `Close` had already matched are still ended. Requests that aren't long-running are never tracked.
 Nil tracks nothing, which is what the stock binary does.
 
 `Options.Collectors` are the embedder's own Prometheus collectors, registered on the metrics
@@ -430,7 +440,8 @@ on `pods` in the caller's namespace. The audiences themselves are fixed at start
 Breaking any of these is an `*AudienceCallersError` at startup. Because a set can change, the rule
 that a caller is admitted for one audience is checked on every request instead of at startup: a
 caller that `--allowed-callers`, the session callers, `Options.AudienceCallers` or another
-reloadable set admits is refused for a reloadable audience. An empty set admits no one.
+reloadable set admits is refused for a reloadable audience. An empty set admits no one. So does one
+set bound to two reloadable audiences: each audience's check finds the caller in the other's set.
 
 `proxyserver.NewHandler` returns the handler `Run` would serve for the same arguments and options,
 with the flags registered on a `flag.FlagSet` the caller passes and nothing started. It is for a
@@ -755,6 +766,6 @@ go get github.com/gke-labs/kube-agents/k8s-api-proxy@latest  # or @vX.Y.Z
 
 The module is v0: `Config`, `Policy` and its modes, `CallerAuthenticator`, `CallerIdentity`,
 `AuthorizeAttributes`, `AuthorizeError`, `CallerLimits`, `UpstreamTransport`, `AuditSink`, `CacheStore`,
-`AuditEvent`, `ValidateCallerHeaderNames`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError`, `tokenreview.CallerSet`, `tokenreview.CallerList`, `k8sapiproxy.Streams`, `Metrics.Register` and `pkg/mtlsauth` may change in any release. The version moves with every
+`AuditEvent`, `ValidateCallerHeaderNames`, `ValidateUserAgentSuffix`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError`, `tokenreview.CallerSet`, `tokenreview.CallerList`, `k8sapiproxy.Streams`, `Metrics.Register` and `pkg/mtlsauth` may change in any release. The version moves with every
 kube-agents release, whether or not this module changed; a release at `1.0.0` or later tags no
 module until the module's own versioning is decided.

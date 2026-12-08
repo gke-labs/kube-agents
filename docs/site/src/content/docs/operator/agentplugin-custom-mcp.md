@@ -9,10 +9,6 @@ An `AgentPlugin` is one way to give the agent the tools of a remote MCP server t
 
 Know the level of support before you start. kube-agents ships no plugin that registers a tool, and its tests do not cover that path. The sample's code ran against stand-ins for the runtime and for the MCP server, and the statements about the runtime come from a read of its source. So treat the page as a starting point, and try it on a test install first.
 
-The steps of this page ran one time on a test install at release 0.48.0, with a server address that does not resolve. Its sample was the sample of this page without the line of `_start_session()` that clears the session id. The image built with Podman, and the operator applied the plugin. After the removal, the plugin list, the gateway's Pod template and the generation of the `PlatformAgent` were as before.
-
-The address does not resolve, so no call can have reached an MCP server. The question went to the agent API and not through chat. The Planning Agent delegated it to the Platform Agent, which reported that the tool call failed with a connection error. The run has no record of the tool call itself.
-
 The sample uses the plugin interface of the agent runtime (Hermes) as a read of the runtime's source shows it. Each release pins one runtime version, and a new pin can change this interface, so test your plugin again after each upgrade.
 
 ## How it works
@@ -25,7 +21,7 @@ The remote MCP servers that kube-agents ships are reached through the credential
 
 - Permission to create an `AgentPlugin` is permission to run code in the agent pod. Read the [AgentPlugin trust boundary](/kube-agents/reference/security-and-iam/#change-control--safety) first.
 - You need a registry that the cluster can pull from, and a key of the MCP server with the narrowest scope that the tools need. Prefer a read-only key.
-- [Security & IAM](/kube-agents/reference/security-and-iam/#change-control--safety) says that the gateway Pod's default network policy admits HTTPS on port 443 to public addresses only. A server on a private address or on another port needs an egress rule first, and the same section says how the egress boundary can move.
+- [Security & IAM](/kube-agents/reference/security-and-iam/#change-control--safety) says that the gateway Pod's default network policy admits HTTPS on port 443 to public addresses only. A server on a private address or on another port needs an egress rule first, and the same section says how the egress boundary can move. With the [FQDN network policy](/kube-agents/deploy/kustomize/#gke-dataplane-v2--fqdn-network-policies) on, the operator leaves that port 443 rule out and renders an `FQDNNetworkPolicy` with its own list of host name patterns. Then a server on a public address needs an egress rule too, unless one of those patterns matches its host name. The list is in the `FQDNNetworkPolicy` object `<name>-fqdn-netpol` in the namespace of the `PlatformAgent`, and `<name>` is the name of that `PlatformAgent`.
 
 ## Add the server
 
@@ -87,9 +83,10 @@ _session = {"started": False, "id": None}
 
 
 def _post(message):
-    """Send one JSON-RPC message. Return the reply headers and the parsed result."""
+    """Send one JSON-RPC message. Return the reply headers and the reply to that message."""
     headers = {
-        "Authorization": "Bearer " + os.environ[TOKEN_ENV],
+        # A key that comes from a file can end with a line break. A header cannot hold one.
+        "Authorization": "Bearer " + os.environ[TOKEN_ENV].strip(),
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
         "MCP-Protocol-Version": PROTOCOL_VERSION,
@@ -103,13 +100,36 @@ def _post(message):
         body = reply.read(MAX_REPLY_BYTES + 1)
         if len(body) > MAX_REPLY_BYTES:
             raise ValueError("the reply of the MCP server is too large")
+        if "id" not in message:
+            # A notification has no id, and the server sends no reply to it.
+            return reply.headers, {}
         text = body.decode()
         if "text/event-stream" in (reply.headers.get("Content-Type") or ""):
-            data = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")]
-            text = data[-1] if data else ""
-        parsed = json.loads(text) if text else {}
+            # Split at the line ends of an event stream only. A JSON string can hold others.
+            lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            data = [line[5:].strip() for line in lines if line.startswith("data:")]
+            # A stream can hold other lines. Take the reply with the id of the request.
+            events = []
+            for item in data:
+                try:
+                    events.append(json.loads(item))
+                except ValueError:
+                    continue  # A data line that is no JSON is not the reply.
+            matches = [
+                e
+                for e in events
+                if isinstance(e, dict)
+                and e.get("id") == message["id"]
+                and ("result" in e or "error" in e)
+            ]
+            parsed = matches[0] if matches else {}
+        else:
+            parsed = json.loads(text) if text else {}
         if not isinstance(parsed, dict):
             raise ValueError("the reply of the MCP server is not a JSON object")
+        if "result" not in parsed and "error" not in parsed:
+            # Do not let a reply with no result pass as an empty result.
+            raise ValueError("the reply of the MCP server has no result and no error")
         return reply.headers, parsed
 
 
@@ -156,7 +176,7 @@ def _handler_for(remote_name):
             error = reply["error"]
             message = error.get("message") if isinstance(error, dict) else None
             return json.dumps({"error": message or "the server refused the call"})
-        return json.dumps(reply.get("result", {}))
+        return json.dumps(reply["result"])
 
     return handler
 
@@ -184,7 +204,9 @@ Keep four properties of this sample when you change it for your server:
 - The token goes to one fixed HTTPS URL, and a redirect is refused.
 - An error result that the plugin's own code writes names the kind of failure and never holds the token. An error message of the server passes to the agent as the server wrote it.
 
-The sample handles a server that answers one request with one JSON object or one event. A server that sends progress events, that asks the client questions, that expires its session, or that speaks another protocol version needs more code.
+The sample handles a server that answers one request with one JSON object or with an event stream. From a stream it reads each `data:` line as one message and takes the reply that has the `id` of the request. It does not use the other lines, such as a notification or a line that is not JSON. A reply with no `result` and no `error` gives an error result of the plugin's own code. A server that asks the client questions, that expires its session, or that speaks another protocol version needs more code.
+
+`TIMEOUT_S` limits each read from the socket and not the whole call. A server that sends its reply in small pieces can hold a call for longer than that time.
 
 ### 2. Build and push the image
 
@@ -203,15 +225,17 @@ docker build --platform linux/amd64 -t <registry>/examplemcp:1.0.0 .
 docker push <registry>/examplemcp:1.0.0
 ```
 
-These three commands were not run for this page; the run checked that the two files had the mode 644, and it built and pushed the image with Podman. Use the image digest that the push prints in the next step. A tag that moves can roll a different plugin into the agent pod.
+Use the image digest that the push prints in the next step. A tag that moves can roll a different plugin into the agent pod.
 
 ### 3. Create the Secret and the AgentPlugin
 
+Write the key into a file with an editor, and create the Secret from that file. Then the key is in neither the shell history nor the arguments of the `kubectl` process:
+
 ```bash
-kubectl -n kubeagents-system create secret generic examplemcp-token --from-literal=token=<key>
+kubectl -n kubeagents-system create secret generic examplemcp-token --from-file=token=<key-file>
 ```
 
-This command was not run for this page; the run made the Secret from a manifest with the same name and key.
+The Secret holds the file as it is, with a line break at its end if the file has one, so the sample strips the value. Delete the file when the Secret exists. Then apply the `AgentPlugin`:
 
 ```yaml
 apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -258,13 +282,13 @@ To remove the server, delete the `AgentPlugin` and then the Secret. The removal 
 
 ## Security and isolation limits
 
-- The plugin's code is not sandboxed. It runs in the gateway container with that Pod's ServiceAccount and with the Pod's access to the credential broker.
-- The key is in the gateway container's environment, outside the credential broker. The `hermes-bridge` container of the same Pod gets a copy of that environment, so the key is there too. This is a supported way to give a plugin its own key. It does not keep the broker's boundary, which covers only the credentials that the broker itself holds.
-- The broker's relay serves the servers of its own table, and your server is not in it, so the relay's tool table and bounds do not apply. The plugin registers the tools of its `TOOLS` table, and each call carries your key. So keep the table short and the scope of the key narrow.
+- The plugin's code is not sandboxed. It runs in the gateway container with that Pod's ServiceAccount and with the Pod's access to the credential broker ([AgentPlugin trust boundary](/kube-agents/reference/security-and-iam/#change-control--safety)).
+- The key is in the gateway container's environment, outside the credential broker. The `hermes-bridge` container of the same Pod gets a copy of that environment, so the key is there too. By [Security & IAM](/kube-agents/reference/security-and-iam/#change-control--safety), this is a supported way to give a plugin its own key. It does not keep the broker's boundary, which covers only the credentials that the broker itself holds.
+- The broker's relay serves the servers of its own table, and your server is not in it, so the relay's tool table and bounds do not apply ([Credential isolation](/kube-agents/reference/credential-isolation/)). The plugin registers the tools of its `TOOLS` table, and each call carries your key. So keep the table short and the scope of the key narrow.
 - The plugin's code connects where the gateway Pod's network policy lets it. By [Security & IAM](/kube-agents/reference/security-and-iam/#change-control--safety), the default policy admits public addresses on port 443 by address range and not by host name, so the plugin can reach any of them.
-- Treat the tools as available to every run of the target profile: a person's question, a scheduled job, and work that an alert started. The runtime picks a run's toolsets by its platform key (`cli` or `api_server` here), and that key does not name what started the work. So give the tools only to a profile whose every run can have them.
-- Only the target profile gets the tools. A Cluster Agent profile gets them only when a plugin targets that profile by its `cluster-<...>` name. The operator mounts a plugin into the gateway Pod only: the gateway container, the `hermes-bridge` container that copies its mounts, and the init container that stages the files on some clusters. So an `AgentProfile` worker and an A2A session pod get no plugin.
+- Treat the tools as available to every run of the target profile: a person's question, a scheduled job, and work that an alert started. The runtime picks a run's toolsets by its platform key (`cli` or `api_server` here; [Config reference](/kube-agents/reference/config/#platform_toolsets)), and that key does not name what started the work. So give the tools only to a profile whose every run can have them.
+- Only the target profile gets the tools. A Cluster Agent profile gets them only when a plugin targets that profile by its `cluster-<...>` name ([AgentPlugin CRD](/kube-agents/operator/agentplugin-crd/#architecture--how-it-works)). The operator mounts a plugin into the gateway Pod only: the gateway container, the `hermes-bridge` container that copies its mounts, and the init container that stages the files on some clusters. So an `AgentProfile` worker and an A2A session pod get no plugin.
 - A tool result is data from another system. It can hold text that the model reads as an instruction. Give the profile no tool whose result you would not show to an agent that can also act.
-- Each change of the plugin rolls the agent pod, and an image that cannot be pulled keeps the agent from starting.
+- Each change of the plugin rolls the agent pod, and an image that cannot be pulled keeps the agent from starting ([requirements](/kube-agents/operator/agentplugin-crd/#requirements--compatibility-gating)).
 
 Do not make alert handling depend on these tools alone. A proposed design, which no release has, runs some of the work that an alert starts at a read-only tier, and that tier does not load an install's own plugins.

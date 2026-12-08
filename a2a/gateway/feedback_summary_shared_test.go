@@ -9,18 +9,18 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/feedbacksummary"
 )
 
-// chatTurnsPrefix starts the one line the gateway fills from its session
+// gatewayTasksPrefix starts the one line the gateway fills from its session
 // records and the shared block leaves unavailable.
-const chatTurnsPrefix = "chat turns ("
+const gatewayTasksPrefix = "gateway tasks ("
 
-// chatTurnsUnavailable ends that line when no roll-up was handed to the render.
-const chatTurnsUnavailable = ": unavailable"
+// gatewayTasksUnavailable ends that line when no roll-up was handed to the render.
+const gatewayTasksUnavailable = ": unavailable"
 
 // TestFeedbackSummaryPostsTheSharedBlock: what the gateway posts for the
 // shared fixture is lib/feedbacksummary's block_without_rollup.txt, the file
 // the web console's endpoint is held to, line for line, but for the three
 // lines that are the door's or the day's: the title's date, the install's
-// age, and the chat-turns roll-up only the gateway can count.
+// age, and the task roll-up only the gateway can count.
 func TestFeedbackSummaryPostsTheSharedBlock(t *testing.T) {
 	t.Parallel()
 	want, err := os.ReadFile(filepath.Join("..", "lib", "feedbacksummary", "testdata", "block_without_rollup.txt"))
@@ -42,7 +42,7 @@ func TestFeedbackSummaryPostsTheSharedBlock(t *testing.T) {
 	if len(gotLines) != len(wantLines) {
 		t.Fatalf("the gateway posted %d lines, the shared block has %d:\n%s", len(gotLines), len(wantLines), got)
 	}
-	varying := []string{feedbacksummary.Title + " (", "  installed: ", chatTurnsPrefix}
+	varying := []string{feedbacksummary.Title + " (", "  installed: ", gatewayTasksPrefix}
 	rollupDiffered := false
 	for i := range wantLines {
 		if gotLines[i] == wantLines[i] {
@@ -50,7 +50,7 @@ func TestFeedbackSummaryPostsTheSharedBlock(t *testing.T) {
 		}
 		// The gateway's line carries its count; the shared block's ends in the
 		// word the render prints with no roll-up.
-		if strings.HasPrefix(gotLines[i], chatTurnsPrefix) && !strings.HasSuffix(gotLines[i], chatTurnsUnavailable) {
+		if strings.HasPrefix(gotLines[i], gatewayTasksPrefix) && !strings.HasSuffix(gotLines[i], gatewayTasksUnavailable) {
 			rollupDiffered = true
 		}
 		ok := false
@@ -62,6 +62,6 @@ func TestFeedbackSummaryPostsTheSharedBlock(t *testing.T) {
 		}
 	}
 	if !rollupDiffered {
-		t.Fatal("the chat-turns line must differ: the gateway counts the roll-up the shared block lacks")
+		t.Fatal("the gateway tasks line must differ: the gateway counts the roll-up the shared block lacks")
 	}
 }

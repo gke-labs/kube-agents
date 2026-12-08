@@ -505,7 +505,8 @@ func shouldSkipStartupEnvelope(env *lib.Envelope, records []Record) bool {
 		return true
 	}
 	if ev.Kind == OutcomeProposed && ev.RecordID == "" {
-		if matchExistingProposedOrActive(ev, records) != "" {
+		// A project record is never matched, as in ProcessOutcome.
+		if matchExistingProposedOrActive(ev, withoutProjectRecords(records)) != "" {
 			return true
 		}
 	}
@@ -914,6 +915,109 @@ func (c *Curator) verifiedBaseDir() string {
 		return filepath.Join(c.cfg.RepoDir, verifiedGitSubdir)
 	}
 	return ""
+}
+
+// verifiedSnapshotDirs lists every Git-verified snapshot on disk: the primary
+// repository's and each secondary repository's under .repos/.
+func (c *Curator) verifiedSnapshotDirs() []string {
+	base := c.verifiedBaseDir()
+	if base == "" {
+		return nil
+	}
+	dirs := []string{base}
+	entries, err := os.ReadDir(filepath.Join(base, verifiedReposSubdir))
+	if err != nil {
+		return dirs
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			dirs = append(dirs, filepath.Join(base, verifiedReposSubdir, e.Name()))
+		}
+	}
+	return dirs
+}
+
+// projectRecordIDs returns the ids of records that declare role: project. Such
+// a file sits in a repository every profile reads, so it is refused at index,
+// but its id is still held. all is every such id in the working repository or
+// any Git-verified snapshot, whichever repository the snapshot is of: no new
+// record takes one. inRepo is the ids in the two places an outcome for repoID
+// reads records from, the working repository and repoID's own Git-verified
+// snapshot: no outcome may target one. A project file in another repository
+// can't be reached by that outcome, and record ids are numbered per
+// repository, so it doesn't block the same id here. It takes indexMu, so call
+// it before c.mu (the lock order is indexMu, then mu).
+func (c *Curator) projectRecordIDs(repoID string) (all, inRepo map[string]bool) {
+	c.indexMu.Lock()
+	defer c.indexMu.Unlock()
+	all, inRepo = map[string]bool{}, map[string]bool{}
+	outcomeDirs := map[string]bool{}
+	for _, dir := range []string{c.cfg.RepoDir, c.verifiedRepoDirFor(repoID)} {
+		if strings.TrimSpace(dir) != "" {
+			outcomeDirs[filepath.Clean(dir)] = true
+		}
+	}
+	for _, dir := range append([]string{c.cfg.RepoDir}, c.verifiedSnapshotDirs()...) {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		recs, err := LoadRecords(dir)
+		if err != nil {
+			continue
+		}
+		// External docs (docs/adr/ and the like) can declare the role too.
+		if docs, dErr := LoadSingleRepoExternalDocRecords(dir); dErr == nil {
+			recs = append(recs, docs...)
+		}
+		for _, r := range recs {
+			if id := strings.TrimSpace(r.Meta.ID); id != "" && r.IsProject() {
+				all[id] = true
+				if outcomeDirs[filepath.Clean(dir)] {
+					inRepo[id] = true
+				}
+			}
+		}
+	}
+	return all, inRepo
+}
+
+// syncsAsShared reports whether a sync retains r in the shared bank: it has
+// an id and isn't project memory.
+func syncsAsShared(r Record) bool {
+	return strings.TrimSpace(r.Meta.ID) != "" && !r.IsProject()
+}
+
+// HeldProjectRecord reports whether r is a project record that fails
+// validation but carries a well-formed record id. A sync never retains it, and
+// uses its id to delete an earlier shared copy, so every loader that feeds a
+// sync keeps it beside the valid records. Only a well-formed id, so an invalid
+// file can't name an arbitrary document for deletion.
+func HeldProjectRecord(r Record) bool {
+	return r.IsProject() && reRecordID.MatchString(r.Meta.ID) && len(ValidateRecord(r)) != 0
+}
+
+// SharedUpsertIDs is the ids a sync of records would report upserted. Every
+// report written without Hindsight (the curator's and the curator CLI's)
+// lists these, so none reports a project record as indexed.
+func SharedUpsertIDs(records []Record) []string {
+	ids := make([]string, 0, len(records))
+	for _, r := range records {
+		if syncsAsShared(r) {
+			ids = append(ids, r.Meta.ID)
+		}
+	}
+	return ids
+}
+
+// withoutProjectRecords returns records less every project record.
+func withoutProjectRecords(records []Record) []Record {
+	out := records[:0:0]
+	for _, r := range records {
+		if !r.IsProject() {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 func clampVerifiedRepoSlug(s string) string {
@@ -1464,9 +1568,16 @@ func (c *Curator) ProcessOutcome(ctx context.Context, ev OutcomeEvent, correlati
 	if ev.Kind == OutcomeApproved || ev.Kind == OutcomeModifiedMerged || ev.Kind == OutcomeRetired || ev.Kind == OutcomeRefused {
 		gitByID = c.loadGitVerifiedByID(ctx, repoID)
 	}
+	// Read before c.mu: it takes indexMu.
+	projectIDs, outcomeProjectIDs := c.projectRecordIDs(repoID)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// A new record's id never repeats a project record's.
+	c.ensureKnownIDsLocked(ctx)
+	for id := range projectIDs {
+		c.knownIDs[id] = true
+	}
 
 	dateStr := ev.Date
 	if len(dateStr) < 10 {
@@ -1489,23 +1600,22 @@ func (c *Curator) ProcessOutcome(ctx context.Context, ev OutcomeEvent, correlati
 	if why := OutcomeSourcesRefusal(ev.Sources); why != "" {
 		return OutcomeProcessResult{}, fmt.Errorf("outcome sources: %s", why)
 	}
-	// Project records are read-only to the curator: an outcome may not target,
-	// match, or supersede one, or the rebuilt record would lose its role and
-	// land in the shared bank.
+	// Project records are read-only to the curator: an outcome of any kind may
+	// not target, match, or supersede one in the working repository or the
+	// named repository's Git-verified snapshot (the two places it reads), or
+	// the rebuilt record would lose its role and land in the shared bank.
 	if id := strings.TrimSpace(ev.RecordID); id != "" {
+		held := outcomeProjectIDs[id]
 		for _, r := range records {
 			if r.Meta.ID == id && r.IsProject() {
-				return OutcomeProcessResult{}, fmt.Errorf("record %s is a project record; outcomes can't change it", id)
+				held = true
 			}
 		}
-	}
-	shared := records[:0:0]
-	for _, r := range records {
-		if !r.IsProject() {
-			shared = append(shared, r)
+		if held {
+			return OutcomeProcessResult{}, fmt.Errorf("record %s is a project record; outcomes can't change it", id)
 		}
 	}
-	records = shared
+	records = withoutProjectRecords(records)
 	byID := map[string]Record{}
 	for _, r := range records {
 		byID[r.Meta.ID] = r
@@ -1575,6 +1685,7 @@ func (c *Curator) ProcessOutcome(ctx context.Context, ev OutcomeEvent, correlati
 						existing.Meta.Evidence.FindingID = firstNonEmpty(existing.Meta.Evidence.FindingID, ev.FindingID)
 						existing.Meta.Evidence.Outcome = firstNonEmpty(strings.TrimSpace(ev.Outcome), existing.Meta.Evidence.Outcome)
 						existing.Meta.Evidence.SoakWindow = firstNonEmpty(existing.Meta.Evidence.SoakWindow, ev.SoakWindow)
+						existing.Meta.Sources = firstSources(ev.Sources, existing.Meta.Sources)
 						targetRec = existing
 						break
 					}
@@ -1749,6 +1860,7 @@ func (c *Curator) buildProposedRecord(ctx context.Context, ev OutcomeEvent, byID
 		existing.Meta.Evidence.FindingID = firstNonEmpty(ev.FindingID, existing.Meta.Evidence.FindingID)
 		existing.Meta.Evidence.Outcome = firstNonEmpty(strings.TrimSpace(ev.Outcome), existing.Meta.Evidence.Outcome)
 		existing.Meta.Evidence.SoakWindow = firstNonEmpty(ev.SoakWindow, existing.Meta.Evidence.SoakWindow)
+		existing.Meta.Sources = firstSources(ev.Sources, existing.Meta.Sources)
 		return existing
 	}
 
@@ -2636,10 +2748,12 @@ func firstSlice(a, b []string) []string {
 // one the bank tagged project or role:project, or whose document the curator
 // knows as a project record. The curator never retains project records in the
 // shared bank; this holds the line if one is there anyway.
-func dropProjectRecallResults(results []HindsightRecallResult, byDocID map[string]Record) []HindsightRecallResult {
+func dropProjectRecallResults(results []HindsightRecallResult, primaryRepoID string, byID, byDocID map[string]Record) []HindsightRecallResult {
 	out := results[:0:0]
 	for _, hr := range results {
-		if rec, ok := byDocID[hr.DocumentID]; ok && rec.IsProject() {
+		// The same lookup the filter and framing passes use, so a stale shared
+		// copy those passes resolve to a project record is dropped too.
+		if rec, ok := lookupRecordForRecallResult(hr, primaryRepoID, byID, byDocID); ok && rec.IsProject() {
 			continue
 		}
 		project := false
@@ -2983,7 +3097,7 @@ func (c *Curator) HandleQuery(ctx context.Context, req MemoryQueryRequest) (resp
 		hsErr = err
 		if hsErr == nil {
 			backend = "hindsight"
-			results = dropProjectRecallResults(FilterRecallResultsForRepo(rawResults, c.cfg.RepoID, byID, byDocID, req.Cluster, req.Path), byDocID)
+			results = dropProjectRecallResults(FilterRecallResultsForRepo(rawResults, c.cfg.RepoID, byID, byDocID, req.Cluster, req.Path), c.cfg.RepoID, byID, byDocID)
 		}
 	}
 
@@ -3799,7 +3913,7 @@ func loadSingleDirRecordsForIndex(dir string) ([]Record, error) {
 	}
 	var out []Record
 	for _, r := range records {
-		if len(ValidateRecord(r)) == 0 {
+		if len(ValidateRecord(r)) == 0 || HeldProjectRecord(r) {
 			out = append(out, r)
 		}
 	}
@@ -3815,7 +3929,7 @@ func filterValidManagedRecords(recs []Record) []Record {
 		if strings.TrimSpace(r.Meta.ID) == "" || strings.TrimSpace(r.Meta.Title) == "" {
 			continue
 		}
-		if reRecordID.MatchString(r.Meta.ID) && len(ValidateRecord(r)) > 0 {
+		if reRecordID.MatchString(r.Meta.ID) && len(ValidateRecord(r)) > 0 && !HeldProjectRecord(r) {
 			continue
 		}
 		out = append(out, r)
@@ -4254,10 +4368,7 @@ func (c *Curator) IndexRepo(ctx context.Context, req MemoryQueryRequest) MemoryQ
 			}
 			backend = "hindsight"
 		} else {
-			upserted = make([]string, 0, len(normalized))
-			for _, r := range normalized {
-				upserted = append(upserted, r.Meta.ID)
-			}
+			upserted = SharedUpsertIDs(normalized)
 			deleted = []string{}
 		}
 		c.mu.Lock()
@@ -4362,10 +4473,7 @@ func (c *Curator) IndexRepo(ctx context.Context, req MemoryQueryRequest) MemoryQ
 		}
 		backend = "hindsight"
 	} else {
-		upserted = make([]string, 0, len(normalized))
-		for _, r := range normalized {
-			upserted = append(upserted, r.Meta.ID)
-		}
+		upserted = SharedUpsertIDs(normalized)
 		deleted = []string{}
 	}
 
@@ -4449,6 +4557,8 @@ func docStatusIsGitGoverned(doc HindsightDocument) bool {
 
 // SyncRecordListToHindsight upserts the given records for repoID into Hindsight
 // under okf:<repoID>:<ID> and removes stale Git-governed documents for repoID.
+// A project record is never upserted, and any earlier shared copy of one is
+// deleted whatever its status.
 func SyncRecordListToHindsight(ctx context.Context, hs *HindsightClient, repoID string, records []Record) ([]string, []string, error) {
 	if hs == nil {
 		return nil, nil, errors.New("hindsight client is nil")
@@ -4504,7 +4614,9 @@ func SyncRecordListToHindsight(ctx context.Context, hs *HindsightClient, repoID 
 // SyncRecordsToHindsight upserts all valid local OKF records and external
 // documentation records into Hindsight and deletes only removed status:active or
 // status:superseded documents for repoID, preserving pending status:proposed and
-// closed status:rejected or status:retired records in Hindsight.
+// closed status:rejected or status:retired records in Hindsight. A project
+// record is never upserted, and any earlier shared copy of one is deleted
+// whatever its status.
 func SyncRecordsToHindsight(ctx context.Context, hs *HindsightClient, repoID, repoDir string) ([]string, []string, error) {
 	if hs == nil {
 		return nil, nil, errors.New("hindsight client is nil")
@@ -4517,7 +4629,7 @@ func SyncRecordsToHindsight(ctx context.Context, hs *HindsightClient, repoID, re
 	var combined []Record
 	var secondary []Record
 	for _, r := range records {
-		if len(ValidateRecord(r)) != 0 {
+		if len(ValidateRecord(r)) != 0 && !HeldProjectRecord(r) {
 			continue
 		}
 		recRepo := strings.TrimSpace(r.Meta.Repo)
@@ -4534,12 +4646,34 @@ func SyncRecordsToHindsight(ctx context.Context, hs *HindsightClient, repoID, re
 	if err != nil {
 		return upserted, deleted, err
 	}
+	// A project record naming another repository is never retained either,
+	// and an earlier shared copy under that repository's prefix is deleted.
+	staleProject := map[string]bool{}
 	for _, r := range secondary {
 		secRepo := strings.TrimSpace(r.Meta.Repo)
+		if r.IsProject() {
+			staleProject[r.DocumentID(secRepo)] = true
+			continue
+		}
 		if err := hs.RetainRecord(ctx, secRepo, r); err != nil {
 			return upserted, deleted, err
 		}
 		upserted = append(upserted, r.Meta.ID)
+	}
+	if len(staleProject) > 0 {
+		docs, err := hs.ListDocuments(ctx)
+		if err != nil {
+			return upserted, deleted, err
+		}
+		for _, doc := range docs {
+			if !staleProject[doc.ID] {
+				continue
+			}
+			if err := hs.DeleteDocument(ctx, doc.ID); err != nil {
+				return upserted, deleted, err
+			}
+			deleted = append(deleted, doc.ID)
+		}
 	}
 	return upserted, deleted, nil
 }
@@ -5507,11 +5641,7 @@ func (c *Curator) RunDreamForRepo(ctx context.Context, repoID string) (DreamRepo
 		report.Upserted = upserted
 		report.Deleted = deleted
 	} else {
-		for _, r := range verifiedRecords {
-			if strings.TrimSpace(r.Meta.ID) != "" {
-				report.Upserted = append(report.Upserted, r.Meta.ID)
-			}
-		}
+		report.Upserted = append(report.Upserted, SharedUpsertIDs(verifiedRecords)...)
 	}
 
 	setDreamSilent(&report)
@@ -5625,11 +5755,13 @@ func (c *Curator) RunDream(ctx context.Context) (DreamReport, error) {
 		report.Upserted = upserted
 		report.Deleted = deleted
 	} else {
+		valid := make([]Record, 0, len(records))
 		for _, r := range records {
 			if len(ValidateRecord(r)) == 0 {
-				report.Upserted = append(report.Upserted, r.Meta.ID)
+				valid = append(valid, r)
 			}
 		}
+		report.Upserted = append(report.Upserted, SharedUpsertIDs(valid)...)
 	}
 
 	setDreamSilent(&report)
