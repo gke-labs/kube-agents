@@ -86,6 +86,25 @@ spec:
       expression: "request.resource.resource in ['rolebindings', 'clusterrolebindings']"
     # The suffixes of the namespaced Roles and RoleBindings the operator renders
     # for an agent's A2A components, after the agent's name.
+    # A ClusterRole's labels the operator may not write: any but the ones it
+    # sets, with the values it sets (check 5). On an UPDATE, a label the object
+    # already had with the same value passes, so a label another manager added
+    # (server-side apply keeps it) doesn't fail every reconcile; a label new to
+    # the object is still refused.
+    - name: refusedClusterRoleLabels
+      expression: >-
+        request.operation == 'DELETE' || request.resource.resource != 'clusterroles' || !has(object.metadata.labels) ? [] :
+          object.metadata.labels.filter(k, !(
+            (k == 'app.kubernetes.io/managed-by' ||
+              (k == 'app.kubernetes.io/name' && object.metadata.labels[k] == 'platform-agent') ||
+              (k == 'app.kubernetes.io/part-of' && object.metadata.labels[k] == 'kube-agents') ||
+              (k == 'app.kubernetes.io/instance' && size(object.metadata.name.split(':')) == 4 &&
+                (size((object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3])) <= 63 ? object.metadata.labels[k] == (object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3]) :
+                  ((object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3]).substring(0, 63).startsWith(object.metadata.labels[k]) &&
+                    (object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3]).substring(0, 63).substring(size(object.metadata.labels[k])).matches('^[-_.]*$') &&
+                    !object.metadata.labels[k].matches('[-_.]$'))))) ||
+            (request.operation == 'UPDATE' && has(oldObject.metadata.labels) && k in oldObject.metadata.labels &&
+              oldObject.metadata.labels[k] == object.metadata.labels[k])))
     - name: componentSuffixes
       expression: >-
         ['-a2a-callout', '-a2a-gateway', '-a2a-dispatcher', '-a2a-dispatcher-jobs',
@@ -125,18 +144,12 @@ spec:
       reason: Forbidden
     - expression: >-
         request.operation == 'DELETE' || request.resource.resource != 'clusterroles' ||
-        (!has(object.aggregationRule) &&
-          (!has(object.metadata.labels) ||
-            object.metadata.labels.all(k,
-              k == 'app.kubernetes.io/managed-by' ||
-              (k == 'app.kubernetes.io/name' && object.metadata.labels[k] == 'platform-agent') ||
-              (k == 'app.kubernetes.io/part-of' && object.metadata.labels[k] == 'kube-agents') ||
-              (k == 'app.kubernetes.io/instance' && size(object.metadata.name.split(':')) == 4 &&
-                (size((object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3])) <= 63 ? object.metadata.labels[k] == (object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3]) :
-                  ((object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3]).substring(0, 63).startsWith(object.metadata.labels[k]) &&
-                    (object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3]).substring(0, 63).substring(size(object.metadata.labels[k])).matches('^[-_.]*$') &&
-                    !object.metadata.labels[k].matches('[-_.]$')))))))
-      message: "a ClusterRole the operator writes may not aggregate, or carry a label another role could aggregate it by"
+        (!has(object.aggregationRule) && size(variables.refusedClusterRoleLabels) == 0)
+      messageExpression: >-
+        has(object.aggregationRule) ?
+          'a ClusterRole the operator writes may not aggregate other roles' :
+          'a ClusterRole the operator writes may carry only the labels it sets, or ones it already had: refused ' +
+          variables.refusedClusterRoleLabels.join(', ')
       reason: Forbidden
     - expression: >-
         request.operation == 'DELETE' ||

@@ -221,6 +221,32 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 		}
 	}
 
+	// A label someone else adds to an operator ClusterRole stays through the
+	// operator's next reconcile (server-side apply keeps it), and a label new
+	// to the object is still refused, named in the message.
+	{
+		role := &rbacv1.ClusterRole{}
+		key := client.ObjectKey{Name: "kubeagents:minimal:" + agent.Namespace + ":" + agent.Name}
+		if err := admin.Get(ctx, key, role); err != nil {
+			t.Fatal(err)
+		}
+		role.Labels["cost-center"] = "team-a"
+		if err := admin.Update(ctx, role); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.reconcileRBAC(ctx, agent); err != nil {
+			t.Errorf("reconcileRBAC with another manager's label on the minimal ClusterRole: %v", err)
+		}
+		if err := admin.Get(ctx, key, role); err != nil {
+			t.Fatal(err)
+		}
+		role.Labels["rbac.authorization.k8s.io/aggregate-to-view"] = "true"
+		err := operator.Update(ctx, role)
+		if !refusedByThePolicy(err) || !strings.Contains(err.Error(), "rbac.authorization.k8s.io/aggregate-to-view") || strings.Contains(err.Error(), "cost-center") {
+			t.Errorf("a new aggregation label on an update: %v, want refused naming that label alone", err)
+		}
+	}
+
 	// What the operator does not manage, refused.
 	labelled := func(obj client.Object) client.Object {
 		withCommonLabels(obj, agent)
