@@ -46,7 +46,7 @@ const (
 
 // kubeProxyFixtureVariables are the variables a fixture case's environment
 // holds: kube-proxy's own audience and callers, the session pair, and the
-// gate's four.
+// gate's variables.
 var kubeProxyFixtureVariables = append([]string{
 	"CREDENTIAL_PROXY_AUDIENCE",
 	"CREDENTIAL_PROXY_ALLOWED_CALLERS",
