@@ -5,55 +5,44 @@ description: Bootstrap a GKE cluster, the kube-agents operator, and the Platform
 
 import { Aside, Steps } from "@astrojs/starlight/components";
 
-The installer (`install.sh`) bootstraps everything you need for a running Platform Agent on GKE: cluster, CRDs, IAM, secrets, Chat integration, inference gateway, and, for a GitOps repository on GitHub, the token minter. It drives the Terraform composition [`terraform/examples/full-install`](https://github.com/gke-labs/kube-agents/tree/main/terraform/examples/full-install), which owns every GCP resource and installs the [`kube-agents` Helm chart](https://github.com/gke-labs/kube-agents/tree/main/charts/kube-agents), which owns every Kubernetes resource.
+Install kube-agents in read-only mode on GKE in one guided command (`install.sh`). Choose the cluster path that matches your environment:
 
-Prefer declarative IaC over the interview? Apply the same composition by hand with your own `terraform.tfvars` — see [the composition README](https://github.com/gke-labs/kube-agents/tree/main/terraform/examples/full-install) for the hand-driven path. Both paths run the same Terraform, so they create the same resources. If your team reconciles Kubernetes workloads through Flux or Argo CD with separate Google Cloud IAM Terraform and an existing `cert-manager`, follow [Enterprise Helm & GitOps](/kube-agents/install/enterprise-gitops/) instead of running `install.sh`.
+- **Path A — Use an existing GKE cluster (fastest way to evaluate):** Installs into its own isolated `kubeagents-system` namespace alongside other workloads on an existing GKE Standard or Autopilot cluster.
+- **Path B — Provision a new GKE cluster:** Lets the installer create a dedicated GKE Autopilot or Standard cluster and IAM bindings automatically.
 
 <Aside type="note">
 
-Prerequisites: a GCP project with billing enabled and `gcloud` authenticated.
-If you're starting from a fresh project, the installer creates the GKE cluster
-for you. You do **not** need to pre-install
-[cert-manager](/kube-agents/install/prerequisites/#cert-manager-on-the-target-cluster)
-— the composition installs it automatically if it isn't already present.
+**Prerequisites:** a GCP project with billing enabled and an authenticated `gcloud` session. On both paths, you do not need to pre-install [cert-manager](/kube-agents/install/prerequisites/#cert-manager-on-the-target-cluster) — the installer installs it automatically if it is not already present. Under the hood, `install.sh` runs the [`terraform/examples/full-install`](https://github.com/gke-labs/kube-agents/tree/main/terraform/examples/full-install) composition and installs the [`kube-agents` Helm chart](https://github.com/gke-labs/kube-agents/tree/main/charts/kube-agents). Prefer declarative Terraform without the interactive prompts? Apply that composition directly with your own `terraform.tfvars` (both paths create the exact same resources). If your team reconciles Kubernetes workloads through Flux or Argo CD with separate Google Cloud IAM Terraform and an existing `cert-manager`, follow [Enterprise Helm & GitOps](/kube-agents/install/enterprise-gitops/) instead of running `install.sh`.
 
-If you plan to connect a GitOps repository on GitHub for automated PRs
-(`submit-suggestion`), you need a GitHub App and a Cloud KMS signing key
-holding its private key. Either hand the installer the `.pem` with
-`--github-pem-path` and it imports the key, or pre-provision it Ahead-Of-Time
-(AOT); see
-[Prerequisites](/kube-agents/install/prerequisites/#gitops-repo--github-token-minter-for-submit-suggestion)
-and [Token minter](/kube-agents/deploy/token-minter/). A GitOps repository on
-GitLab or Bitbucket needs an access token instead, and no GitHub App, minter or KMS key:
-see [GitLab as the GitOps forge](/kube-agents/install/gitlab/), and for Bitbucket,
-[Bitbucket as the GitOps forge](/kube-agents/install/bitbucket/). For a GitOps
-repository on a GitHub Enterprise Server, create the App on the instance and
-add `--gitops-host` (and, for a private CA, `--gitops-ca-file`): see
-[INSTALL.md](https://github.com/gke-labs/kube-agents/blob/main/INSTALL.md#github-enterprise-server).
+**Optional GitOps PR setup:** To let the agent open pull requests (`submit-suggestion`) on GitHub, supply a GitHub App and `.pem` key via `--github-pem-path` (imported into Cloud KMS) or pre-provision the key ahead of time — see [Prerequisites](/kube-agents/install/prerequisites/#gitops-repo--github-token-minter-for-submit-suggestion) and [Token minter](/kube-agents/deploy/token-minter/). For GitHub Enterprise Server, add `--gitops-host` (see [INSTALL.md](https://github.com/gke-labs/kube-agents/blob/main/INSTALL.md#github-enterprise-server)). For [GitLab](/kube-agents/install/gitlab/) or [Bitbucket](/kube-agents/install/bitbucket/), an access token is enough (no GitHub App or KMS key).
 
 </Aside>
 
-## Run the Zero-Friction One-Liner Installer
+## Run the interactive installer
 
 <Aside type="tip">
-  You can bootstrap `kube-agents` directly from any Linux terminal, Cloud Shell,
-  or AI Agent without cloning the repository manually.
+  Run kube-agents directly from Google Cloud Shell, any Linux or macOS terminal,
+  or an AI coding assistant without cloning the repository first.
 </Aside>
 
-Run the release-pinned installer (substituting `<RELEASE_VERSION>` with the desired release tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases), for example `0.19.0`; a GitLab install needs `0.9.0` or later, a Bitbucket install `0.29.0` or later):
+Run the latest published GA release installer (hosted from the newest official [GitHub Release](https://github.com/gke-labs/kube-agents/releases) with its release tag stamped in):
+
+```bash
+curl -fsSL https://gke-labs.github.io/kube-agents/install.sh | bash
+```
+
+The interactive installer detects your active `gcloud` context and walks you through project selection, existing vs. new cluster choice, chat integrations, and model provider credentials.
+
+Need a specific release tag instead of the latest GA? Replace `<RELEASE_VERSION>` with a tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash
 ```
 
-The interactive installer is strongly recommended for initial installation: it detects context from your `gcloud` session and guides you through project selection, cluster options, and model provider credentials with minimal typing.
-
-When running the release-pinned installer, the baked release version is used automatically.
-
-For headless environments, AI Agents, or CI/CD automated deployments where an interactive TTY is unavailable, use `--non-interactive` with parameter flags:
+For headless environments, CI/CD pipelines, or automated setups without a TTY, pass `--non-interactive` and flags:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash -s -- \
+curl -fsSL https://gke-labs.github.io/kube-agents/install.sh | bash -s -- \
   --non-interactive \
   --gcp-project-id="my-gcp-project" \
   --gke-cluster-name="platform-agent-host" \
@@ -93,11 +82,13 @@ Only run the real install after I say yes.
    Download and extract the self-contained release archive from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases) (recommended):
 
    ```bash
-   curl -fsSL https://github.com/gke-labs/kube-agents/releases/download/<RELEASE_VERSION>/kube-agents-<RELEASE_VERSION>.tar.gz | tar -xz
-   cd kube-agents-<RELEASE_VERSION>
+   VER="<RELEASE_VERSION>" # latest tag from GitHub Releases
+   BASE="https://github.com/gke-labs/kube-agents/releases/download"
+   curl -fsSL "${BASE}/${VER}/kube-agents-${VER}.tar.gz" | tar -xz
+   cd "kube-agents-${VER}"
    ```
 
-   Alternatively, if you require a Git checkout, clone pinned to an official release tag (for example, `0.19.0`; a GitLab install needs `0.9.0` or later):
+   Alternatively, if you require a Git checkout, clone pinned to an official release tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases):
 
    ```bash
    git clone --branch <RELEASE_VERSION> https://github.com/gke-labs/kube-agents.git
