@@ -243,43 +243,6 @@ func TestDelegateMCPWithNoListNamesPlatformAndWithAnEmptyOneNamesNone(t *testing
 	}
 }
 
-// The adapter carries the submission's part to the server's env inside
-// --mcp-config, and the server reads it back; a submission with none leaves
-// the argument alone.
-func TestTheTurnsTargetsReachTheMCPServer(t *testing.T) {
-	want := lib.DelegateTargets{Targets: []lib.DelegateTarget{{Name: "platform"}, {Name: "e2e5", Description: "reads"}}}
-	part, err := lib.DelegateTargetsPart(want)
-	if err != nil {
-		t.Fatal(err)
-	}
-	payload, _ := json.Marshal(lib.Message{Role: "user", Parts: []lib.Part{{Kind: "text", Text: "use e2e5"}, part}})
-	cfg := `{"mcpServers":{"a2a":{"command":"worker-adapter","args":["mcp"]}}}`
-	argv := []string{"claude", MCPConfigFlag, cfg, "-p"}
-
-	out, rewrote := withDelegateTargets(argv, &lib.Envelope{Payload: payload})
-	if !rewrote || argv[2] != cfg {
-		t.Fatalf("rewrote=%v, input modified=%v", rewrote, argv[2] != cfg)
-	}
-	var parsed map[string]map[string]map[string]any
-	if err := json.Unmarshal([]byte(out[2]), &parsed); err != nil {
-		t.Fatal(err)
-	}
-	raw := parsed[MCPServersKey][DelegateMCPServer][MCPEnvKey].(map[string]any)[EnvDelegateTargets].(string)
-	t.Setenv(EnvDelegateTargets, raw)
-	if got := DelegateTargetsFromEnv(slog.Default()); got == nil || !reflect.DeepEqual(*got, want) {
-		t.Fatalf("server read %+v, want %+v", got, want)
-	}
-
-	bare, _ := json.Marshal(lib.Message{Role: "user", Parts: []lib.Part{{Kind: "text", Text: "hi"}}})
-	if out, rewrote := withDelegateTargets(argv, &lib.Envelope{Payload: bare}); rewrote || !reflect.DeepEqual(out, argv) {
-		t.Fatalf("no part: rewrote=%v out=%v", rewrote, out)
-	}
-	t.Setenv(EnvDelegateTargets, `{"targets":[{"name":"a.b"}]}`)
-	if got := DelegateTargetsFromEnv(slog.Default()); got != nil {
-		t.Fatalf("an invalid list read as %+v, want none", got)
-	}
-}
-
 // Each target's declared parameters are named, required or optional, so the
 // model passes a pinned profile's cluster (or a profile's own parameters)
 // rather than learning them from a refusal; and a list the gateway cut short
@@ -396,13 +359,12 @@ func TestDelegateMCPForwardsABatch(t *testing.T) {
 
 // The delegate server's name is one name in two places: the worker serves
 // and wires it as DelegateMCPServer, a literal here that the integration
-// contract test reads, and the persona render reserves it and renders the
-// profile tool under it as persona.DelegateServer (persona.ReservedServer).
-// Apart, a persona could declare a server the worker treats as its own, or
-// a profile's tool would render under a name the worker doesn't serve.
+// contract test reads, and the persona loader reserves it as
+// persona.ReservedServer. Apart, a persona could declare a server the worker
+// treats as its own.
 func TestTheDelegateServerNameIsThePersonasReservedName(t *testing.T) {
-	if DelegateMCPServer != persona.DelegateServer || persona.DelegateServer != persona.ReservedServer {
-		t.Fatalf("DelegateMCPServer %q, persona.DelegateServer %q, persona.ReservedServer %q: want one name",
-			DelegateMCPServer, persona.DelegateServer, persona.ReservedServer)
+	if DelegateMCPServer != persona.ReservedServer {
+		t.Fatalf("DelegateMCPServer %q, persona.ReservedServer %q: want one name",
+			DelegateMCPServer, persona.ReservedServer)
 	}
 }

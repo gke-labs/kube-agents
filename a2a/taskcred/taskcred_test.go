@@ -777,3 +777,115 @@ func TestTheUnattendedWriteTriggerRuleStandsWithoutTheTriggerShapeCheck(t *testi
 		}
 	}
 }
+
+// TestIsCluster: a target names a cluster only with a location and a cluster
+// beside its project; one that names a project alone (#6667) names none.
+func TestIsCluster(t *testing.T) {
+	for _, c := range []struct {
+		target Target
+		want   bool
+	}{
+		{Target{Project: "proj", Location: "us-central1", Cluster: "alpha"}, true},
+		{Target{Project: "proj"}, false},
+		{Target{Project: "proj", Location: "us-central1"}, false},
+		{Target{Project: "proj", Cluster: "alpha"}, false},
+	} {
+		if got := c.target.IsCluster(); got != c.want {
+			t.Errorf("%+v.IsCluster() = %v, want %v", c.target, got, c.want)
+		}
+	}
+}
+
+// TestIsProject: a project target names a project and neither a location nor
+// a cluster (#6667); a cluster target is never one, nor is a partial target.
+func TestIsProject(t *testing.T) {
+	for _, c := range []struct {
+		target Target
+		want   bool
+	}{
+		{Target{Project: "proj"}, true},
+		{Target{Project: "proj", Location: "us-central1", Cluster: "alpha"}, false},
+		{Target{Project: "proj", Location: "us-central1"}, false},
+		{Target{Project: "proj", Cluster: "alpha"}, false},
+		{Target{}, false},
+	} {
+		if got := c.target.IsProject(); got != c.want {
+			t.Errorf("%+v.IsProject() = %v, want %v", c.target, got, c.want)
+		}
+	}
+}
+
+// Mint refuses a project target in the release whose verifiers first read
+// one (#6667, row 19), while validate, which Verify shares, admits it and
+// holds its rules: no partial target, no permit beside it. A project target
+// encodes as {"project": ...} alone, the spelling Verify requires.
+func TestMintRefusesAProjectTargetThatValidateAdmits(t *testing.T) {
+	kp, err := NewSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := Claims{Task: "task-1", Profile: "auditor", Tier: "read", Pod: "auditor-read-x7k2p",
+		PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: AudienceCredentialProxy, Expires: time.Now().Add(10 * time.Minute)}
+
+	c := base
+	c.Target = &Target{Project: "proj-a"}
+	if err := c.validate(); err != nil {
+		t.Fatalf("validate refuses a project target: %v", err)
+	}
+	if _, err := Mint(kp, c); err == nil || !strings.Contains(err.Error(), "not minted yet") {
+		t.Fatalf("Mint of a project target = %v; want the not-minted-yet refusal", err)
+	}
+	encoded, err := json.Marshal(c.Target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != `{"project":"proj-a"}` {
+		t.Errorf("a project target encodes as %s, want {\"project\":\"proj-a\"}", encoded)
+	}
+	cluster := base
+	cluster.Target = &Target{Project: "proj-a", Location: "us-central1", Cluster: "cluster-a"}
+	if _, err := Mint(kp, cluster); err != nil {
+		t.Fatalf("Mint of a cluster target: %v", err)
+	}
+
+	for name, edit := range map[string]func(*Claims){
+		"a permit":                  func(c *Claims) { c.Permits = []Permit{PermitVCSProposalCreate} },
+		"a location and no cluster": func(c *Claims) { c.Target.Location = "us-central1" },
+		"a cluster and no location": func(c *Claims) { c.Target.Cluster = "cluster-a" },
+		"no project":                func(c *Claims) { c.Target.Project = "" },
+		"the nats audience":         func(c *Claims) { c.Audience = AudienceNATS },
+	} {
+		c := base
+		c.Target = &Target{Project: "proj-a"}
+		edit(&c)
+		if err := c.validate(); err == nil {
+			t.Errorf("%s beside a project target: validate admits it; want a refusal", name)
+		}
+	}
+}
+
+// checkTargetKeys holds the raw target claim to its two key sets on its own,
+// whatever validate would also refuse after it.
+func TestCheckTargetKeys(t *testing.T) {
+	for name, c := range map[string]struct {
+		target any
+		ok     bool
+	}{
+		"a cluster target":              {map[string]any{"project": "p", "location": "l", "cluster": "c"}, true},
+		"a project target":              {map[string]any{"project": "p"}, true},
+		"no target object":              {nil, true},
+		"no project":                    {map[string]any{"location": "l", "cluster": "c"}, false},
+		"a location and no cluster":     {map[string]any{"project": "p", "location": "l"}, false},
+		"a cluster and no location":     {map[string]any{"project": "p", "cluster": "c"}, false},
+		"an empty location and cluster": {map[string]any{"project": "p", "location": "", "cluster": ""}, false},
+		"a null cluster":                {map[string]any{"project": "p", "location": "l", "cluster": nil}, false},
+	} {
+		nats := map[string]interface{}{}
+		if c.target != nil {
+			nats["target"] = c.target
+		}
+		if err := checkTargetKeys(nats); (err == nil) != c.ok {
+			t.Errorf("%s: checkTargetKeys = %v, want ok=%v", name, err, c.ok)
+		}
+	}
+}

@@ -1000,3 +1000,65 @@ def test_a_stored_finding_of_another_grade_fails_through_the_store(root):
     result = _verify_finding(severity="minor")
     assert result.status == "fail"
     assert "its severity is 'major', not 'minor'" in result.reason
+
+
+# --- the drift audit's scheduled run (fleet-audit-scheduled-drift-run-files-the-finding) ---
+
+SCHEDULED_DRIFT_CASE = REPO / "bench" / "tasks" / "fleet-audit-scheduled-drift-run-files-the-finding" / "task.yaml"
+
+
+def _scheduled_drift_check() -> dict:
+    """The case's objective as its file declares it, less the stack's state file, so the run's start is the bound."""
+    spec = yaml.safe_load(SCHEDULED_DRIFT_CASE.read_text())["verification_spec"]
+    check = dict(next(entry for entry in spec if entry["name"] == "the-scheduled-run-stored-the-outlier-finding")["check"])
+    assert check.pop("since_state_file") == "/opt/data/.bench-audit-chat-report.json"
+    return check
+
+
+def _store_scheduled_drift(root: Path, extra: dict, fid: str = OUTLIER_ID) -> None:
+    _store_finding(root, fid=fid, ring_mark=None)
+    path = root / "fleet-consistency-drift" / "acme" / "infra" / "latest.json"
+    envelope = json.loads(path.read_text(encoding="utf-8"))
+    envelope.update(extra)
+    path.write_text(json.dumps(envelope), encoding="utf-8")
+
+
+def test_the_scheduled_drift_case_declares_the_check():
+    node = parse_node({**_scheduled_drift_check(), "since_state_file": "/opt/data/.bench-audit-chat-report.json"})
+    assert isinstance(node, AuditReportStoredVerifier)
+    assert node.audit == "fleet-consistency-drift"
+    assert node.required_envelope == {"scheduled": True, "precheck": None}
+    assert node.finding is not None and node.finding.id_contains == OUTLIER
+    assert node.required_finding_phrases == []
+
+
+def test_a_scheduled_run_that_stored_the_outlier_finding_passes(root):
+    _store_scheduled_drift(root, {"scheduled": True})
+    result = AuditReportStoredVerifier(**_scheduled_drift_check()).verify(ONE_READ)
+    assert result.status == "pass", result.reason
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({}, id="a-requested-run"),
+        pytest.param({"scheduled": True, "precheck": "unchanged"}, id="closed-by-the-precheck"),
+    ],
+)
+def test_a_report_not_stored_by_a_full_scheduled_run_fails(root, extra):
+    _store_scheduled_drift(root, extra)
+    result = AuditReportStoredVerifier(**_scheduled_drift_check()).verify(ONE_READ)
+    assert result.status == "fail"
+
+
+@pytest.mark.parametrize(
+    "fid",
+    [
+        pytest.param("authorized-networks.acme-us-central1-a-seeded-a._.cluster-seeded-a", id="another-cluster"),
+        pytest.param("no-environment-label.acme-us-central1-a-seeded-c._.cluster-seeded-c", id="another-check"),
+    ],
+)
+def test_a_scheduled_run_without_the_outlier_finding_fails(root, fid):
+    _store_scheduled_drift(root, {"scheduled": True}, fid=fid)
+    result = AuditReportStoredVerifier(**_scheduled_drift_check()).verify(ONE_READ)
+    assert result.status == "fail"

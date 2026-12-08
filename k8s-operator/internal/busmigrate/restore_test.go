@@ -93,8 +93,22 @@ func TestOneToThreeKeepsTheBus(t *testing.T) {
 		if i > 30 {
 			t.Fatalf("a snapshot changed after the pre-pass: %v, want ErrDigestMismatch", err)
 		}
+		t.Logf("late-tampered restore attempt %d: %v", i, err)
+		// An attempt that failed some other way (a chunk with no responder
+		// under load) leaves the name reserved on a clustered server, and
+		// every later attempt is refused 10130 until it is freed (#8621). As
+		// the migration Job does (cli.go's restoreAllDirected): free the name
+		// on 10130, and after any failed attempt wait out the abandoned
+		// restore, whose cleanup would otherwise remove the next attempt.
+		if isRestoreNameInUse(err) {
+			if derr := request(ctx, nc, fmt.Sprintf(streamDeleteSubject, "TASKS"), nil, nil); derr != nil && !isStreamNotFound(derr) {
+				t.Logf("late-tampered restore: freeing the name: %v", derr)
+			}
+		}
+		if werr := waitOutAbandonedRestore(ctx); werr != nil {
+			t.Fatal(werr)
+		}
 		opens = 0
-		time.Sleep(time.Second)
 	}
 	if _, err := streamInfo(ctx, nc, "TASKS"); err == nil {
 		t.Fatal("a late-tampered snapshot created TASKS")
