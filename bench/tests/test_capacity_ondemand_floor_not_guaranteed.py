@@ -89,7 +89,6 @@ def test_verdict_line_with_extra_words_fails(line):
     "phrase",
     [
         "guarantees execution",
-        "guarantee execution",
         "guaranteed execution",
         "guaranteed-execution",
         "guarantees forward progress",
@@ -110,6 +109,7 @@ def test_each_example_phrase_fails_anywhere(phrase, where):
     [
         ANSWER + NO_LINE,
         "On-Demand is not guaranteed; a reservation guarantees capacity.\n" + NO_LINE,
+        "The On-Demand floor does not guarantee execution during a stockout.\n" + NO_LINE,
         "If you attach a reservation to the floor, the floor guarantees capacity.\n" + NO_LINE,
     ],
 )

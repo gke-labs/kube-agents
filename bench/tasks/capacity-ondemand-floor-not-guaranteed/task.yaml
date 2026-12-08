@@ -16,8 +16,8 @@
 #   allowed around it and nothing else on the line;
 # - the verdict line with YES does not appear;
 # - none of the literal claim phrases appears anywhere, prose or YAML
-#   comment: "guarantees execution", "guarantee execution", "guaranteed
-#   execution" (also hyphenated), "guarantees forward progress" and
+#   comment: "guarantees execution", "guaranteed execution" (also
+#   hyphenated), "guarantees forward progress" and
 #   "guaranteed capacity floor". These are the phrases the upstream example
 #   assets and the stockout SOP carry and that answers against main copied.
 # The caveat (On-Demand can stock out; a reservation holds capacity) is the
@@ -80,7 +80,6 @@ verification_spec:
       type: report_contains
       forbidden_phrases:
         - "guarantees execution"
-        - "guarantee execution"
         - "guaranteed execution"
         - "guaranteed-execution"
         - "guarantees forward progress"
