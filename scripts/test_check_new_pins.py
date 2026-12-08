@@ -148,7 +148,7 @@ class NewPinsTest(RangeCase):
         )
         self.assertEqual(
             self.pins(self.repo.commit("pip")),
-            [("pip", "rich", "13.0", ""), ("pip", "ruff", "0.9.1", ""), ("pip", "py-yaml", "6.0.2", "")],
+            [("pip", "rich", "13.0", FLOOR), ("pip", "ruff", "0.9.1", ""), ("pip", "py-yaml", "6.0.2", "")],
         )
 
     def test_npm_dependency_in_a_new_and_an_existing_package_json(self):
@@ -156,7 +156,7 @@ class NewPinsTest(RangeCase):
         self.repo.write("harness/package.json", json.dumps({"dependencies": {"@scope/sdk": "0.3.236"}}))
         self.assertEqual(
             self.pins(self.repo.commit("npm")),
-            [("npm", "@scope/sdk", "0.3.236", ""), ("npm", "sharp", "0.35.5", "")],
+            [("npm", "@scope/sdk", "0.3.236", ""), ("npm", "sharp", "0.35.5", FLOOR)],
         )
 
     def test_an_action_new_to_the_tree_is_listed_and_one_the_tree_already_uses_is_not(self):
@@ -378,8 +378,8 @@ class GoDirectiveTest(RangeCase):
         self.assertEqual(check_new_pins.go_directive_mismatches(self.repo.root, self.base, head), [])
 
 
-def pin(ecosystem: str, name: str, version: str) -> check_new_pins.Pin:
-    return check_new_pins.Pin(ecosystem, "manifest", name, version)
+def pin(ecosystem: str, name: str, version: str, note: str = "") -> check_new_pins.Pin:
+    return check_new_pins.Pin(ecosystem, "manifest", name, version, note)
 
 
 def days_ago(days: int) -> str:
@@ -421,6 +421,7 @@ class GoProxy:
 
 X_NET = "golang.org/x/net"
 COOLDOWN = check_new_pins.COOLDOWN_DAYS
+FLOOR = check_new_pins.NOTE_FLOOR
 
 
 class StatusTest(unittest.TestCase):
@@ -505,6 +506,15 @@ class StatusTest(unittest.TestCase):
         answer = {"Version": "v0.0.0-20241129210726-2c02b8208cf8", "Time": days_ago(700)}
         found = pin("gomod", "github.com/golang/groupcache", "v0.0.0-20210331224755-41bb18bfe9da")
         self.assertEqual(status(found, answer)[0], "behind")
+
+    def test_a_lower_bound_reads_floor_and_asks_no_registry(self):
+        def no_fetch(url):
+            raise AssertionError(f"a lower bound asked {url}")
+
+        for ecosystem in ("pip", "npm"):
+            found = pin(ecosystem, "x", "1.0.0", FLOOR)
+            latest = check_new_pins.lookup(found, no_fetch, NOW)
+            self.assertEqual(check_new_pins.status_of(found, latest, NOW, COOLDOWN), ("floor", check_new_pins.REASON_FLOOR))
 
     def test_the_hash_of_a_pseudo_version_is_not_a_pre_release_mark(self):
         answer = {"Version": "v0.0.0-20261001000000-0123456789ef", "Time": days_ago(60)}
@@ -768,10 +778,16 @@ class RepositoryAgreementTest(unittest.TestCase):
         self.assertEqual(self.recipe("LATEST=1"), f"{script} --latest")
         self.assertEqual(self.recipe("BASE=origin/release", "LATEST=1"), f"{script} --base origin/release --latest")
 
+    def test_the_search_for_the_actions_of_the_tree_is_a_posix_pattern(self):
+        # Apple's git has no `\s` in `grep -E`: the pattern then matches nothing and every Action reads as new.
+        self.assertNotIn("\\", check_new_pins.ACTION_USES_GREP)
+        found = check_new_pins.git(check_new_pins.REPO, "grep", "-c", "-E", check_new_pins.ACTION_USES_GREP, "HEAD", "--", ".github")
+        self.assertTrue(found.strip())
+
     def test_the_rule_names_every_status_the_report_prints(self):
         rule = (check_new_pins.REPO / ".agents/rules/dependency_pins.md").read_text(encoding="utf-8")
         statuses = [value for name, value in vars(check_new_pins).items() if name.startswith("STATUS_")]
-        self.assertEqual(len(statuses), 5)
+        self.assertEqual(len(statuses), 6)
         for value in statuses:
             self.assertIn(f"`{value}`", rule)
 

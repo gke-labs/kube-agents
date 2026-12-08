@@ -36,8 +36,10 @@ What it reads:
              `replace` points at a directory is not a pin. A newer major
              version has another module path, so the report cannot see it.
     pip      requirements*.txt / *.in lines and pyproject.toml dependencies
-             with ==, >= or ~=; pypi.org.
+             with ==, >= or ~=; pypi.org. A `>=` or `~=` is a lower bound and
+             reads `floor`, with no registry asked.
     npm      dependencies of package.json (not the lockfile); registry.npmjs.org.
+             A `^` or `~` range is a lower bound and reads `floor`.
     actions  `uses: owner/repo@ref # vX` in workflows and action.yml; the
              highest stable version among the GitHub releases of the
              repository (GITHUB_TOKEN raises the request limit). A workflow or
@@ -104,6 +106,9 @@ STATUS_BEHIND = "behind"
 STATUS_COOLDOWN = "cooldown"
 STATUS_AHEAD = "ahead"
 STATUS_NOT_CHECKED = "not checked"
+# A lower bound (`>=`, `~=`, `^`, `~`): the oldest version that works, which the rule does not hold
+# to the latest release, so the report asks no registry about it.
+STATUS_FLOOR = "floor"
 
 GOMOD_NAME = "go.mod"
 PYPROJECT_NAME = "pyproject.toml"
@@ -134,8 +139,13 @@ GOMOD_COMMENT_PREFIX = "//"
 GO_PATH_SEPARATOR = "/"
 PIP_SPEC_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(==|>=|~=)\s*([0-9][^\s,;#\\]*)")
 PIP_NAME_SEPARATOR_RE = re.compile(r"[-_.]+")
+PIP_EXACT_OPERATOR = "=="
+# `git grep -E` is POSIX: Apple's git has no `\s` there, and a pattern that matches nothing would
+# list every Action of the tree as new.
+ACTION_USES_GREP = "uses:[[:space:]]"
 NPM_DEPENDENCY_KEYS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
 NPM_VERSION_RE = re.compile(r"^[~^=v]*(\d[^\s|<>]*)$")
+NPM_FLOOR_PREFIXES = ("^", "~")
 ACTION_USES_RE = re.compile(r"^\s*-?\s*uses:\s*['\"]?([\w.-]+/[\w.-]+(?:/[\w./-]+)?)@([\w.-]+)['\"]?\s*(?:#\s*(\S+))?")
 ACTION_REPO_SEGMENTS = 2
 # A workflow or action of this repository is this repository's code, not a pin.
@@ -200,9 +210,11 @@ EXIT_GIT_ERROR = 2
 NOTE_INDIRECT = "indirect"
 NOTE_NEW_MANIFEST = "new manifest"
 NOTE_TOOL = "tool"
+NOTE_FLOOR = "lower bound"
 NOTE_LISTED_ONLY = "see scripts/image_pin_report.py"
 NO_PINS_LINE = "New pins: none in {range}."
 REASON_NO_REGISTRY = "no registry lookup for this kind of pin"
+REASON_FLOOR = "a lower bound is not held to the latest release"
 REASON_NO_RELEASE_DATE = "the registry gave no release date"
 REASON_NO_OLDER_RELEASES = "the releases before it could not be read"
 REASON_NO_VERSION_COMMENT = "pinned by commit with no version in a trailing comment"
@@ -349,7 +361,8 @@ def parse_pip_specs(path: str, specs: list[str]) -> dict[str, Pin]:
         found = PIP_SPEC_RE.match(spec.strip())
         if found:
             name = pip_name(found.group(1))
-            pins[name] = Pin(ECOSYSTEM_PIP, path, name, found.group(3))
+            note = "" if found.group(2) == PIP_EXACT_OPERATOR else NOTE_FLOOR
+            pins[name] = Pin(ECOSYSTEM_PIP, path, name, found.group(3), note)
     return pins
 
 
@@ -373,9 +386,11 @@ def parse_package_json(path: str, text: str) -> dict[str, Pin]:
     pins: dict[str, Pin] = {}
     for key in NPM_DEPENDENCY_KEYS:
         for name, spec in (data.get(key) or {}).items():
-            found = NPM_VERSION_RE.match(str(spec).strip())
+            text_spec = str(spec).strip()
+            found = NPM_VERSION_RE.match(text_spec)
             if found:
-                pins[name] = Pin(ECOSYSTEM_NPM, path, name, found.group(1))
+                note = NOTE_FLOOR if text_spec.startswith(NPM_FLOOR_PREFIXES) else ""
+                pins[name] = Pin(ECOSYSTEM_NPM, path, name, found.group(1), note)
     return pins
 
 
@@ -475,7 +490,7 @@ def read_at(root: Path, ref: str | None, path: str) -> str:
 def base_action_names(root: Path, base: str) -> set[str]:
     """Every action a `uses:` line names anywhere under .github at the base."""
     names: set[str] = set()
-    out = git(root, "grep", "-h", "-E", r"uses:\s", base, "--", *ACTION_SEARCH_PATHS, check=False)
+    out = git(root, "grep", "-h", "-E", ACTION_USES_GREP, base, "--", *ACTION_SEARCH_PATHS, check=False)
     for line in out.splitlines():
         found = ACTION_USES_RE.match(line)
         if found:
@@ -694,6 +709,8 @@ LOOKUPS: dict[str, Callable[[Pin, Fetch, datetime.datetime, int], Latest]] = {
 def lookup(pin: Pin, fetch: Fetch, now: datetime.datetime, cooldown_days: int = COOLDOWN_DAYS) -> Latest:
     """The latest stable release of a pin; a failure is a reason, never an exception."""
     find = LOOKUPS.get(pin.ecosystem)
+    if pin.note == NOTE_FLOOR:
+        return Latest()
     if find is None:
         return Latest(error=REASON_NO_REGISTRY)
     try:
@@ -749,6 +766,8 @@ def same_version(left: str, right: str) -> bool:
 
 def status_of(pin: Pin, latest: Latest, now: datetime.datetime, cooldown_days: int) -> tuple[str, str]:
     """(status, detail) for one pin against what its registry said."""
+    if pin.note == NOTE_FLOOR:
+        return STATUS_FLOOR, REASON_FLOOR
     if latest.error:
         return STATUS_NOT_CHECKED, latest.error
     if same_version(pin.version, latest.version):

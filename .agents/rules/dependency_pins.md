@@ -51,7 +51,7 @@ Not a new pin:
 ## What is current
 
 The latest stable release on the day the pull request opens. Releases marked alpha, beta or
-release candidate do not count. Four exceptions:
+release candidate do not count. Five exceptions:
 
 - **Cooldown.** Dependabot waits `cooldown.default-days` (`.github/dependabot.yml`) before it
   proposes a release. A release younger than that is permitted and not required: the newest release
@@ -71,6 +71,12 @@ release candidate do not count. Four exceptions:
   `hack/check-image-inventory.sh`. `tests/test_go_toolchain_floor.py` holds every module to the same
   selected Go (its `toolchain` line, or its `go` line where it has none), at or above the floor that
   test names, with no `toolchain` line older than its `go` line.
+- **A lower bound is not a pin.** A constraint that names the oldest version that works leaves the
+  version to the resolver or to the user of the module: a Terraform `required_version` or
+  `required_providers` range (`>= 6.11, < 8.0`, `~> 1.5`), a `>=` or `~=` in a `pyproject.toml` or a
+  requirements file, a `^` or `~` range in a `package.json`. Set the bound to what the code needs;
+  the `terraform-floor` job tests the low end on purpose. The lockfile beside a lower bound holds
+  the pin, and a new lockfile is resolved in this tree.
 
 A new manifest has no base, so its whole graph is new. Upgrade it once before the first commit:
 
@@ -104,8 +110,9 @@ tree; it uses `origin/main` when that ref is absent, and `BASE=<ref>` names anot
 pin whose name the base did not have, and with `LATEST=1` it asks the registry for the latest stable
 release and applies the cooldown. Each line has one status:
 
-- `current` and `cooldown` need no reason. `cooldown` says that the only newer release is younger
-  than the cooldown.
+- `current`, `cooldown` and `floor` need no reason. `cooldown` says that the only newer release is
+  younger than the cooldown. `floor` says that the line is a lower bound, and the report asks no
+  registry about it.
 - `behind` is fixed, or the record names the exception beside it.
 - `ahead` and `not checked` get one sentence from you.
 

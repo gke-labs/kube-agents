@@ -55,8 +55,8 @@ for the mechanics.
 <!-- Automated checks: unit tests, builds, `make docs-check`, `prettier --check`.
 A new or changed test: the line `scripts/dev/repeat_under_load.sh` printed, one per test command.
 A version this PR introduces (dependency, tool, image, GitHub Action): what `make new-pins LATEST=1`
-printed, with the reason beside a `behind`, `ahead` or `not checked` line; `current` and `cooldown`
-need none (.agents/rules/dependency_pins.md). -->
+printed, with the reason beside a `behind`, `ahead` or `not checked` line; `current`, `cooldown` and
+`floor` need none (.agents/rules/dependency_pins.md). -->
 
 -
 
