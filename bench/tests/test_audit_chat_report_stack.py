@@ -47,7 +47,10 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _STACK = _REPO_ROOT / "bench" / "tf" / "prebuilt" / "audit-chat-report"
 _ARM = _STACK / "arm.py"
 _STORE = _STACK / "store.sh"
-_CASE = _REPO_ROOT / "bench" / "tasks" / "fleet-audit-scheduled-run-files-the-finding" / "task.yaml"
+_CASES = tuple(
+    _REPO_ROOT / "bench" / "tasks" / name / "task.yaml"
+    for name in ("fleet-audit-scheduled-run-files-the-finding", "fleet-audit-scheduled-drift-run-files-the-finding")
+)
 _AGENT_HOME = "/opt/data"
 _MOVED = ".bench-moved"
 _MAIN_TF = _STACK / "main.tf"
@@ -334,16 +337,20 @@ class StoreTest(_StoreCase):
 
 
 class CaseTest(unittest.TestCase):
-    """What the scheduled-run case and its stack have to agree on by name."""
+    """What each scheduled-run case and its stack have to agree on by name."""
 
     def test_the_scheduled_run_cases_state_file_is_the_arms(self):
         arm = _load(_ARM, "audit_chat_report_arm_for_case")
-        declared = re.search(r"^\s+since_state_file: (\S+)$", _CASE.read_text(encoding="utf-8"), re.M)
-        self.assertIsNotNone(declared, "the case names no since_state_file")
-        self.assertEqual(declared.group(1), f"{_AGENT_HOME}/{arm.STATE_NAME}")
+        for case in _CASES:
+            with self.subTest(case=case.parent.name):
+                declared = re.search(r"^\s+since_state_file: (\S+)$", case.read_text(encoding="utf-8"), re.M)
+                self.assertIsNotNone(declared, "the case names no since_state_file")
+                self.assertEqual(declared.group(1), f"{_AGENT_HOME}/{arm.STATE_NAME}")
 
     def test_the_case_sets_the_unfinished_run_option_the_stack_declares(self):
-        self.assertRegex(_CASE.read_text(encoding="utf-8"), rf"(?m)^\s+{_UNFINISHED_VARIABLE}: true$")
+        for case in _CASES:
+            with self.subTest(case=case.parent.name):
+                self.assertRegex(case.read_text(encoding="utf-8"), rf"(?m)^\s+{_UNFINISHED_VARIABLE}: true$")
         self.assertIn(f'variable "{_UNFINISHED_VARIABLE}"', _VARIABLES_TF.read_text(encoding="utf-8"))
 
 

@@ -92,7 +92,7 @@ in the conversation, because each request embeds the ones before it. Hashing nea
 per-message `timestamp` stripped), as the example proxy does, gave 5–7% token-weighted hits in a two-run measurement on a dev install on 2026-09-04.
 
 The normalizer replaces each identifier with a placeholder numbered by first appearance in the
-request (`⟦TASK_1⟧`, `⟦POD_2⟧`, `⟦AGEm_1⟧`), and the mapping works both ways. A stored answer
+request (`⟦TASK_1⟧`, `⟦POD_2⟧`, `⟦AGEms_1⟧`), and the mapping works both ways. A stored answer
 is kept with placeholders; on a hit the placeholders are filled from the current request's
 values, so a replayed `kanban_show` names this run's card, not the recording's. An answer that
 names a placeholder the current request does not bind is not served.
@@ -130,8 +130,14 @@ The rules that keep this safe:
   or escaped, shortened or joined by `_`; an all-digit hash, which stays one value with the pod's suffix; and a pod's
   `generateName`, which keeps `kubectl get pod -o json/yaml` output from matching across builds
   that change the hash.
-- **Only real ages are treated as ages, and they keep their unit.** `5m` and `3d` get different
-  placeholders, because a pod being minutes old instead of days old can be the whole finding. And
+- **Only real ages are treated as ages, and they keep their step.** An age keys as the step of
+  `kubectl`'s own age format its length falls in (under 2m, 10m, 3h, 8h, 2d, 8d, 2y, 8y, or older),
+  with the under-10m step split once more at 5m, the kubelet's CrashLoopBackOff cap, never as its
+  number: `5m` and `9m30s` key alike, and so do `52m` and `78m`, but a pod Pending `4m` and one
+  Pending `78m`, or a last BackOff `3m` ago and one `7m` ago, key apart, because a pod being just
+  created instead of stuck, or still crash-looping instead of stopped, can be the whole finding.
+  An age in words (`2 hours ago`) also keys the unit word it is written in, so `52 minutes ago`
+  and `2 hours ago` stay apart. Which of two ages in the same step is older is not kept. And
   something only counts as an age when it clearly is one: in an `AGE` column, an `age:` or
   `lastSeen` field, or "… ago". Kubernetes writes CPU the same way (`120m` means 0.12 of a core),
   and cases get graded on CPU and memory numbers, so those are never touched. (The prototype
