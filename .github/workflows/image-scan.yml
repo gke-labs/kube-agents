@@ -1,8 +1,9 @@
 name: Image Vulnerability Scan
 
 # Scans each image that an install pulls for known vulnerabilities and for the
-# licenses of its packages, and reports what it finds. It is a report: its job is not a required check, and the
-# release workflow has no step for it, so it stops no merge and no release.
+# licenses of its packages, and reports what it finds. It is a report: its job
+# is not a required check, and the release workflow has no step for it, so it
+# stops no merge and no release.
 #
 # The job also stays green when something outside the commit fails: GitHub, a
 # registry, the scanner or its database, or code scanning. The summary then
@@ -117,8 +118,9 @@ jobs:
     # is this repository, so the guard does not skip that run.
     if: github.repository == 'gke-labs/kube-agents'
     runs-on: ubuntu-latest
-    # The script starts no scan after 40 minutes and gives code scanning 5
-    # minutes; this limit is far above the two, for a runner that hangs.
+    # The script starts no scan after 40 minutes, a scan ends at most 40
+    # minutes after it starts, and code scanning gets 5 minutes; this limit is
+    # above the sum, for a runner that hangs.
     timeout-minutes: 120
     permissions:
       contents: read

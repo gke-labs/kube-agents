@@ -146,12 +146,16 @@ SARIF_SUFFIX = ".sarif"
 REDUCED_SUFFIX = ".summary.json"
 ERROR_SUFFIX = ".error"
 LICENSE_DIR = "licenses"
+# The full license result of `trivy`: not in RESULT_DIR, which the full results artifact keeps.
+LICENSE_RESULT_DIR = "license-scan"
 LICENSE_RESULT_SUFFIX = ".licenses.json"
 LICENSE_REDUCED_SUFFIX = ".licenses.summary.json"
 LICENSE_ERROR_SUFFIX = ".licenses.error"
 NOT_UPLOADED_FILE = "not-uploaded.json"
-# All images together: `scan` starts no image after 40 minutes. One try of `trivy` has 20 minutes
-# (SCAN_ARGUMENTS) and an image has two tries, so the scan ends inside the time limit of the job.
+# All images together: `scan` starts no scan after 40 minutes. One try of `trivy` has 20 minutes
+# (SCAN_ARGUMENTS, LICENSE_ARGUMENTS) and a scan has two tries, so the last scan to start ends by
+# minute 80, inside the time limit of the job. The budget is read before the vulnerability scan of
+# an image and again before its license scan, so one image never runs two scans past it.
 SCAN_BUDGET_SECONDS = 40 * 60
 
 GH = "gh"
@@ -332,9 +336,11 @@ def license_list(scan: dict) -> list[dict]:
 
 def reduce_licenses(listed: list[dict]) -> dict:
     """What the report needs of one license list: the count of each category, and the packages with a forbidden license."""
+    # One package at two places (two copies of a Python package) is one package here.
+    unique = sorted({(item["package"], item["license"], item["category"]) for item in listed})
     return {
-        "counts": {category: sum(1 for item in listed if item["category"] == category) for category in LICENSE_CATEGORIES},
-        "forbidden": [{"package": item["package"], "license": item["license"]} for item in listed if item["category"] == FORBIDDEN],
+        "counts": {category: sum(1 for item in unique if item[2] == category) for category in LICENSE_CATEGORIES},
+        "forbidden": [{"package": package, "license": license_} for package, license_, category in unique if category == FORBIDDEN],
     }
 
 
@@ -342,7 +348,7 @@ def scan_licenses(row: dict, work: Path, run=None) -> str:
     """Scan the licenses of one image and write its license list and reduced file. Returns the reason if it has no result."""
     run = run or subprocess.run
     name = row["name"]
-    result = work / RESULT_DIR / f"{name}{LICENSE_RESULT_SUFFIX}"
+    result = work / LICENSE_RESULT_DIR / f"{name}{LICENSE_RESULT_SUFFIX}"
     reason = run_trivy_image(row, work, LICENSE_ARGUMENTS, result, run)
     if reason:
         return reason
@@ -420,7 +426,7 @@ def read_license_reduced(work: Path, name: str) -> tuple[dict | None, str]:
             for item in reduced["forbidden"]:
                 str(item["package"]), str(item["license"])
             return reduced, ""
-        except (ValueError, KeyError, TypeError) as problem:
+        except (ValueError, KeyError, TypeError, OSError) as problem:
             return None, f"the license result of this image cannot be read ({type(problem).__name__}: {problem})"[:REASON_LENGTH]
     if error.is_file():
         reason = " ".join(error.read_text(encoding="utf-8", errors="replace").split())
@@ -430,24 +436,28 @@ def read_license_reduced(work: Path, name: str) -> tuple[dict | None, str]:
 
 def build_license_report(rows: list[dict], work: Path) -> dict:
     """The license counts of each image, the packages with a forbidden license, and the images with no license result."""
-    images, forbidden, not_scanned = [], [], []
+    images, no_license, forbidden, not_scanned = [], [], [], []
     for row in rows:
         reduced, reason = read_license_reduced(work, row["name"])
         if reduced is None:
             not_scanned.append({"name": row["name"], "ref": row["ref"], "reason": reason})
             continue
-        images.append({"name": row["name"], "counts": reduced["counts"]})
+        if any(reduced["counts"].values()):
+            images.append({"name": row["name"], "counts": reduced["counts"]})
+        else:
+            no_license.append(row["name"])
         forbidden.extend({"name": row["name"], **item} for item in reduced["forbidden"])
-    return {"images": images, "forbidden": forbidden, "not_scanned": not_scanned}
+    return {"images": images, "no_license": no_license, "forbidden": forbidden, "not_scanned": not_scanned}
 
 
 def render_license_summary(report: dict, release: str) -> str:
     """The license part of the job summary, as Markdown."""
-    images, forbidden, not_scanned = report["images"], report["forbidden"], report["not_scanned"]
+    images, no_license, forbidden, not_scanned = report["images"], report["no_license"], report["forbidden"], report["not_scanned"]
     lines = [f"## Image license scan: release {release}", ""]
     lines.append(
-        f"{len(images)} images scanned, {len(not_scanned)} not scanned. This report stops no merge and no release. "
-        "A count is of package licenses in that category: a package with two licenses counts once for each. "
+        f"{len(images) + len(no_license)} images scanned ({len(no_license)} of them with no license found), "
+        f"{len(not_scanned)} not scanned. This report stops no merge and no release. "
+        "A count is of packages with a license in that category: a package with two licenses counts once for each. "
         "The license list of each image is an artifact of this run."
     )
     lines.append("")
@@ -465,6 +475,13 @@ def render_license_summary(report: dict, release: str) -> str:
     if len(forbidden) > FORBIDDEN_SHOWN:
         lines.append(f"- and {len(forbidden) - FORBIDDEN_SHOWN} more with the same form")
     if forbidden:
+        lines.append("")
+    lines.append(f"### No license found: {len(no_license)}")
+    lines.append("")
+    if no_license:
+        lines.append("The scanner found no license in these images, for example an image of Go binaries alone, so the table says nothing about them.")
+        lines.append("")
+        lines.extend(f"- `{name}`" for name in no_license)
         lines.append("")
     lines.append(f"### Licenses not scanned: {len(not_scanned)}")
     lines.append("")
@@ -648,17 +665,15 @@ def command_list(arguments: argparse.Namespace) -> int:
 
 def command_scan(arguments: argparse.Namespace) -> int:
     work = Path(arguments.work).resolve()
-    for folder in (RESULT_DIR, SARIF_DIR, REDUCED_DIR, LICENSE_DIR):
+    for folder in (RESULT_DIR, SARIF_DIR, REDUCED_DIR, LICENSE_DIR, LICENSE_RESULT_DIR):
         (work / folder).mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
     for row in read_rows(arguments.images):
         # Workflow commands: the log of each image folds, and a failure shows as an annotation on the run.
         print(f"::group::{row['name']}", flush=True)
-        if time.monotonic() - start > SCAN_BUDGET_SECONDS:
-            reason = license_reason = f"the scan had no time left for this image ({SCAN_BUDGET_SECONDS // 60} minutes for all images)"
-        else:
-            reason = scan_image(row, work, arguments.public_output)
-            license_reason = scan_licenses(row, work)
+        no_time = f"the scan had no time left for this image ({SCAN_BUDGET_SECONDS // 60} minutes for all images)"
+        reason = no_time if time.monotonic() - start > SCAN_BUDGET_SECONDS else scan_image(row, work, arguments.public_output)
+        license_reason = no_time if time.monotonic() - start > SCAN_BUDGET_SECONDS else scan_licenses(row, work)
         print("::endgroup::", flush=True)
         if reason:
             (work / REDUCED_DIR / f"{row['name']}{ERROR_SUFFIX}").write_text(reason + "\n", encoding="utf-8")
@@ -682,12 +697,13 @@ def command_report(arguments: argparse.Namespace) -> int:
     baseline = read_baseline(Path(arguments.baseline) if arguments.baseline else None, arguments.public_output)
     rows = read_rows(arguments.images)
     report = build_report(rows, Path(arguments.work), baseline, arguments.release, arguments.run_url, arguments.public_output)
-    licenses = build_license_report(rows, Path(arguments.work))
     baseline_out = Path(arguments.baseline_out)
     baseline_out.parent.mkdir(parents=True, exist_ok=True)
     baseline_out.write_text(json.dumps(report["next_baseline"], indent=1, sort_keys=True) + "\n", encoding="utf-8")
     with open(arguments.summary, "a", encoding="utf-8") as summary:
         summary.write(render_summary(report))
+        # After the baseline and the vulnerability part are written, so that the license part cannot cost either.
+        licenses = build_license_report(rows, Path(arguments.work))
         summary.write("\n" + render_license_summary(licenses, arguments.release))
     if report["new_findings"]:
         print(f"::warning title=Image vulnerability scan::{len(report['new_findings'])} new Critical or High findings since the baseline")

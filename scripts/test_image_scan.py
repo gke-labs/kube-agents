@@ -71,7 +71,7 @@ class WorkFolder(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.work = Path(tmp.name)
-        for folder in (image_scan.RESULT_DIR, image_scan.SARIF_DIR, image_scan.REDUCED_DIR, image_scan.LICENSE_DIR):
+        for folder in (image_scan.RESULT_DIR, image_scan.SARIF_DIR, image_scan.REDUCED_DIR, image_scan.LICENSE_DIR, image_scan.LICENSE_RESULT_DIR):
             (self.work / folder).mkdir()
 
     def reduced(self, name, *vulnerabilities, public_output=IDS, scan=None):
@@ -234,6 +234,11 @@ class LicenseListTest(unittest.TestCase):
         reduced = image_scan.reduce_licenses(listed)
         self.assertEqual(reduced["counts"], {"forbidden": 1, "restricted": 1, "reciprocal": 0, "notice": 1, "permissive": 0, "unencumbered": 0, "unknown": 0})
         self.assertEqual(reduced["forbidden"], [{"package": "lib", "license": "AGPL-3.0-only"}])
+
+    def test_one_package_at_two_places_counts_once(self):
+        scan = license_result(package_license("certifi", "MPL-2.0", "reciprocal", path="a/METADATA"), package_license("certifi", "MPL-2.0", "reciprocal", path="b/METADATA"), target="Python")
+        self.assertEqual(len(image_scan.license_list(scan)), 2)
+        self.assertEqual(image_scan.reduce_licenses(image_scan.license_list(scan))["counts"]["reciprocal"], 1)
 
     def test_a_result_with_no_license_has_zero_in_each_category(self):
         self.assertEqual(image_scan.reduce_licenses(image_scan.license_list(trivy_result())), {"counts": dict.fromkeys(image_scan.LICENSE_CATEGORIES, 0), "forbidden": []})
@@ -399,7 +404,8 @@ class ScanTest(WorkFolder):
         trivy = FakeTrivy()
         reason, _ = self.scan_licenses(row("api"), trivy)
         self.assertEqual(reason, "")
-        self.assertEqual(self.files(), ["licenses/api.json", "reduced/api.licenses.summary.json", "scan/api.licenses.json"])
+        # The full license result is not in scan/, which the full results artifact keeps.
+        self.assertEqual(self.files(), ["license-scan/api.licenses.json", "licenses/api.json", "reduced/api.licenses.summary.json"])
         ((command, options),) = trivy.calls
         for flag in ("--image-src", "remote", "--platform", "linux/amd64", "--quiet"):
             self.assertIn(flag, command)
@@ -416,7 +422,7 @@ class ScanTest(WorkFolder):
         reason, _ = self.scan_licenses(row("api"), FakeTrivy(fail_licenses={"quay.io/example/api:1"}))
         self.assertEqual(reason, "FATAL the license scan failed")
         self.assertNotIn("reduced/api.licenses.summary.json", self.files())
-        self.assertNotIn("scan/api.licenses.json", self.files())
+        self.assertNotIn("license-scan/api.licenses.json", self.files())
 
     def test_a_license_result_that_cannot_be_read_is_not_a_good_scan(self):
         reason, _ = self.scan_licenses(row("api"), FakeTrivy(licenses="not json"))
@@ -445,8 +451,28 @@ class ScanTest(WorkFolder):
         self.assertIn("::warning title=Image vulnerability scan::api was not scanned", out)
         self.assertNotIn("::error", out)
 
+    def test_the_budget_is_read_again_before_the_license_scan_of_an_image(self):
+        # The vulnerability scan of api starts inside the budget and ends past it: its license scan does not start.
+        times = iter([0.0, 1.0, image_scan.SCAN_BUDGET_SECONDS + 1.0, image_scan.SCAN_BUDGET_SECONDS + 2.0, image_scan.SCAN_BUDGET_SECONDS + 3.0])
+        trivy = FakeTrivy()
+        code, out = self.scan_command(trivy, clock=lambda: next(times))
+        self.assertEqual(code, 0)
+        self.assertEqual([(command[-1], scanner(command)) for command, _ in trivy.calls if command[1] == "image"], [("quay.io/example/api:1", "vuln")])
+        self.assertTrue((self.work / "reduced" / "api.summary.json").is_file())
+        self.assertIn("no time left", (self.work / "reduced" / "api.licenses.error").read_text(encoding="utf-8"))
+        self.assertIn("::warning title=Image license scan::the licenses of api were not scanned", out)
+
+    def test_a_license_result_that_cannot_be_read_leaves_the_vulnerability_files_as_they_are(self):
+        code, out = self.scan_command(FakeTrivy(licenses="not json"))
+        self.assertEqual(code, 0)
+        for name in ("api", "web"):
+            self.assertTrue((self.work / "reduced" / f"{name}.summary.json").is_file())
+            self.assertTrue((self.work / "sarif" / f"{name}.sarif").is_file())
+            self.assertIn("cannot be read", (self.work / "reduced" / f"{name}.licenses.error").read_text(encoding="utf-8"))
+        self.assertNotIn("Image vulnerability scan", out)
+
     def test_the_scan_command_starts_no_image_after_its_time_is_used(self):
-        times = iter([0.0, 1.0, image_scan.SCAN_BUDGET_SECONDS + 1.0])
+        times = iter([0.0, 1.0, 2.0, image_scan.SCAN_BUDGET_SECONDS + 1.0, image_scan.SCAN_BUDGET_SECONDS + 2.0])
         trivy = FakeTrivy()
         code, out = self.scan_command(trivy, clock=lambda: next(times))
         self.assertEqual(code, 0)
@@ -780,13 +806,18 @@ class LicenseReportTest(WorkFolder):
         self.licenses("db")
         self.license_error("web", "FATAL no such image\n")
         report = image_scan.build_license_report(self.rows, self.work)
-        self.assertEqual([image["name"] for image in report["images"]], ["api", "db"])
+        self.assertEqual([image["name"] for image in report["images"]], ["api"])
+        # An image with no license found is a state of its own, not a row of zeros.
+        self.assertEqual(report["no_license"], ["db"])
         self.assertEqual(report["images"][0]["counts"]["restricted"], 1)
         self.assertEqual(report["forbidden"], [{"name": "api", "package": "lib", "license": "AGPL-3.0-only"}])
         self.assertEqual(report["not_scanned"], [{"name": "web", "ref": "quay.io/example/web:1", "reason": "FATAL no such image"}])
         summary = image_scan.render_license_summary(report, RELEASE)
         self.assertTrue(summary.startswith("## Image license scan: release 1.2.3\n"))
-        self.assertIn("2 images scanned, 1 not scanned. This report stops no merge and no release.", summary)
+        self.assertIn("2 images scanned (1 of them with no license found), 1 not scanned. This report stops no merge and no release.", summary)
+        self.assertNotIn("| `db` |", summary)
+        self.assertIn("### No license found: 1\n\nThe scanner found no license in these images", summary)
+        self.assertIn("\n- `db`\n", summary)
         self.assertIn("| Image | Forbidden | Restricted | Reciprocal | Notice | Permissive | Unencumbered | Unknown |", summary)
         self.assertIn("| `api` | 1 | 1 | 0 | 0 | 0 | 0 | 0 |", summary)
         self.assertIn("### Packages with a forbidden license: 1\n\n- `api`: `lib` (`AGPL-3.0-only`)", summary)
