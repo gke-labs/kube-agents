@@ -382,7 +382,7 @@ def read_board(board: Path, sweep_id: str) -> dict | None:
         archived_keys = set()
         for tid, cstatus, key, title in conn.execute(
             "SELECT id, status, idempotency_key, title FROM tasks WHERE idempotency_key LIKE ? "
-            "AND created_at >= ? ORDER BY idempotency_key, id",
+            "AND created_at >= ?",
             (CLUSTER_KEY_PREFIX + "%", created_at),
         ).fetchall():
             if cstatus == ARCHIVED:
@@ -394,6 +394,7 @@ def read_board(board: Path, sweep_id: str) -> dict | None:
                 "metadata": _metadata(conn, tid) if cstatus == DONE else {},
                 "block_reason": _block_reason(conn, tid) if cstatus in (BLOCKED, TRIAGE) else "",
             })
+        # In Python, not SQL: the order reads the cards' metadata (#5610).
         clusters.sort(key=card_order)
         # Open onboarding cards the board would answer a create with instead of
         # filing a new one: an earlier run's, and a ranking card this hand-off
@@ -630,11 +631,13 @@ def compose(state: dict, timed_out: bool, now: float | None = None) -> str:
     ``metadata.fleet``; a fleet cluster nobody reported on is a gap, because a
     silent gap reads as a clean cluster.
 
-    Every section lists clusters by (project, location, cluster), so one fleet
-    gives one file however the board ordered its cards (#5610).
+    Coverage, the fleet and workload tables, the remediation plan and the
+    findings block list clusters by (project, location, cluster); Gaps groups
+    its lines by kind, each group in a fixed order. One fleet gives one file
+    however the board ordered its cards (#5610).
     """
     sweep = state["sweep"]
-    # (order, metadata, source card): every section lists clusters in this order.
+    # (order, metadata, source card): the order every per-cluster section lists audits in.
     ranked: list[tuple[tuple, dict, str]] = []
     gaps: list[str] = []
     for card in sorted(state["clusters"], key=card_order):

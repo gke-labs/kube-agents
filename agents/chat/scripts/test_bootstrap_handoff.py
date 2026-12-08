@@ -420,6 +420,29 @@ class ClusterOrderTest(unittest.TestCase):
         self.assertLess(gaps.index("orphan-a"), gaps.index("orphan-b"))
         self.assertLess(gaps.index("no-agent-a (example-project"), gaps.index("no-agent-b (example-project"))
 
+    def test_audits_of_one_cluster_keep_one_order(self):
+        # A Cluster Agent card and the sweep can both report one cluster, and the merge keeps every
+        # location-less sweep entry, so two of them can share an identity.
+        card = _metadata()["t_ccbfda55"]
+        twins = [dict(card, location="", findings=[], gaps=[gap]) for gap in ("first copy", "second copy")]
+        sweep_copy = dict(card, gaps=["the sweep's copy"])
+        # The fleet list can name one cluster twice too, with two statuses.
+        fleet = [{"project": card["project"], "location": card["location"], "cluster": card["cluster"], "status": status}
+                 for status in ("ERROR", "DEGRADED")]
+
+        def text(sweep_entries, fleet_entries):
+            return h.compose(
+                ComposeTest._state(self, [("t_ccbfda55", "done", card, "")],
+                                   {"clusters": sweep_entries, "fleet": fleet_entries}),
+                timed_out=False, now=NOW,
+            )
+
+        forward = text([sweep_copy] + twins, fleet)
+        self.assertEqual(text(twins[::-1] + [sweep_copy], fleet[::-1]), forward)
+        coverage = forward[forward.index("## Coverage"):forward.index("## GKE Fleet Discovery")]
+        located = "| seeded-a | example-project | us-central1-a |"
+        self.assertLess(coverage.index(f"{located} t_ccbfda55 |"), coverage.index(f"{located} {SWEEP} |"))
+
     def test_the_board_read_lists_cards_by_identity_then_by_key(self):
         with tempfile.TemporaryDirectory() as d:
             board = Path(d) / "kanban.db"
