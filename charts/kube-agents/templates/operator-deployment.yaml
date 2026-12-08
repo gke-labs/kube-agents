@@ -236,7 +236,8 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- /* Operator flags set by first-class values (operator.mcpServer.enabled,
-                   operator.profileDispatcher.enabled, operator.slackTestUsers). */}}
+                   operator.profileDispatcher.enabled, operator.agentSchedules.enabled,
+                   operator.slackTestUsers). */}}
             {{- with (include "kube-agents.operatorFlagEnv" .) }}
             {{- . | nindent 12 }}
             {{- end }}
