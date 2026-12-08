@@ -118,7 +118,8 @@ OWNERS_TREE = {
     ),
 }
 # The away list's fixtures: a day inside the holidays, and two return dates.
-AWAY_TODAY = datetime.date(2026, 12, 24)
+# A Thursday at noon on the away list's clock.
+AWAY_NOW = datetime.datetime(2026, 12, 24, 12, tzinfo=rr.AWAY_ZONE)
 AWAY_BACK = datetime.date(2027, 1, 5)
 AWAY_BACK_SOONER = datetime.date(2026, 12, 29)
 ROOT_APPROVERS = {"antontyb", "bradhoekstra", "jayantid"}
@@ -747,12 +748,12 @@ class SelectionTest(unittest.TestCase):
 
 
 class AwayListTest(unittest.TestCase):
-    """`parse_away`: who the away list says is away on a given day."""
+    """`parse_away`: who the away list says is away at a given time."""
 
-    def parse(self, entries, today=AWAY_TODAY):
+    def parse(self, entries, now=AWAY_NOW):
         raw = entries if isinstance(entries, str) else json.dumps(entries)
         with contextlib.redirect_stderr(io.StringIO()) as stderr:
-            away = rr.parse_away(raw, today)
+            away = rr.parse_away(raw, now)
         self.log = stderr.getvalue()
         return away
 
@@ -767,10 +768,40 @@ class AwayListTest(unittest.TestCase):
     def test_an_entry_that_has_not_started_is_not_away(self):
         self.assertEqual(self.parse([{"login": "jayantid", "from": "2026-12-25", "back": "2027-01-05"}]), {})
 
-    def test_the_first_day_away_and_the_day_back_are_the_edges(self):
+    def test_the_day_back_is_the_far_edge(self):
         entry = [{"login": "jayantid", "from": "2026-12-24", "back": "2026-12-25"}]
         self.assertEqual(self.parse(entry), {"jayantid": datetime.date(2026, 12, 25)})
-        self.assertEqual(self.parse(entry, today=datetime.date(2026, 12, 25)), {})
+        self.assertEqual(self.parse(entry, now=datetime.datetime(2026, 12, 25, tzinfo=rr.AWAY_ZONE)), {})
+
+    def test_time_away_starts_at_the_end_of_the_working_day_before(self):
+        # 2027-01-04 is a Monday, 2027-01-02 a Saturday, 2026-12-30 a Wednesday.
+        for first_day, evening_before in (
+            ("2027-01-04", datetime.datetime(2027, 1, 1, 17)),
+            ("2027-01-02", datetime.datetime(2027, 1, 1, 17)),
+            ("2026-12-30", datetime.datetime(2026, 12, 29, 17)),
+        ):
+            entry = [{"login": "jayantid", "from": first_day, "back": "2027-02-01"}]
+            starts = evening_before.replace(tzinfo=rr.AWAY_ZONE)
+            with self.subTest(first_day=first_day):
+                self.assertEqual(self.parse(entry, now=starts - datetime.timedelta(minutes=1)), {})
+                self.assertEqual(self.parse(entry, now=starts), {"jayantid": datetime.date(2027, 2, 1)})
+                # The Friday at 19:00, and the weekend, for a Monday away.
+                self.assertIn("jayantid", self.parse(entry, now=starts + datetime.timedelta(hours=2)))
+                self.assertIn("jayantid", self.parse(entry, now=starts + datetime.timedelta(days=1)))
+
+    def test_the_time_is_read_on_the_away_clock_whatever_zone_it_arrives_in(self):
+        # 17:00 in Toronto on Friday 2027-01-01 is 22:00 UTC.
+        entry = [{"login": "jayantid", "from": "2027-01-04", "back": "2027-02-01"}]
+        utc = datetime.timezone.utc
+        self.assertEqual(self.parse(entry, now=datetime.datetime(2027, 1, 1, 21, 59, tzinfo=utc)), {})
+        self.assertIn("jayantid", self.parse(entry, now=datetime.datetime(2027, 1, 1, 22, tzinfo=utc)))
+        # The day back begins at midnight on the same clock: 05:00 UTC.
+        self.assertIn("jayantid", self.parse(entry, now=datetime.datetime(2027, 2, 1, 4, 59, tzinfo=utc)))
+        self.assertEqual(self.parse(entry, now=datetime.datetime(2027, 2, 1, 5, tzinfo=utc)), {})
+
+    def test_a_first_day_with_no_day_before_it_is_away_already(self):
+        away = self.parse([{"login": "jayantid", "from": "0001-01-01", "back": "2027-01-05"}])
+        self.assertEqual(away, {"jayantid": datetime.date(2027, 1, 5)})
 
     def test_an_entry_whose_back_date_has_passed_is_ignored_quietly(self):
         self.assertEqual(self.parse([{"login": "jayantid", "back": "2026-12-01"}]), {})
@@ -782,7 +813,7 @@ class AwayListTest(unittest.TestCase):
 
     def test_an_unset_or_blank_list_is_nobody_away(self):
         for raw in (None, "", "  \n"):
-            self.assertEqual(self.parse(raw) if raw is not None else rr.parse_away(None, AWAY_TODAY), {})
+            self.assertEqual(self.parse(raw) if raw is not None else rr.parse_away(None, AWAY_NOW), {})
 
     def test_a_list_that_does_not_parse_is_nobody_away_and_a_warning(self):
         for raw in ("{not json", '{"login": "jayantid"}', '"jayantid"'):
