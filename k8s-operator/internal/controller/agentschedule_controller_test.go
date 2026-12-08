@@ -1298,7 +1298,7 @@ func TestAgentScheduleTheConditionNotesRunLimitsThatAreNotApplied(t *testing.T) 
 		{name: "equal", deadline: ptr.To[int64](3600), notWant: []string{"not applied"}},
 		{name: "unset", notWant: []string{"not applied"}},
 		{name: "differs", deadline: ptr.To[int64](900), want: []string{"spec.activeDeadlineSeconds 900 is not applied", "profile's 3600"}},
-		{name: "turns", deadline: ptr.To[int64](3600), turns: ptr.To[int32](50), want: []string{"spec.maxTurns 50 is not applied"}, notWant: []string{"activeDeadlineSeconds"}},
+		{name: "turns", deadline: ptr.To[int64](3600), turns: ptr.To[int32](50), notWant: []string{"maxTurns", "activeDeadlineSeconds", "not applied"}},
 		// The install caps the profile's 3600 at 1800, so 1800 is what runs get.
 		{name: "capped equal", deadline: ptr.To[int64](1800), maxTask: 1800, notWant: []string{"not applied"}},
 		{name: "capped differs", deadline: ptr.To[int64](3600), maxTask: 1800, want: []string{"spec.activeDeadlineSeconds 3600 is not applied", "profile's 1800"}},

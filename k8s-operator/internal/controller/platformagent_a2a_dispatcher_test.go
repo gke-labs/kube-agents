@@ -293,6 +293,39 @@ func TestTheDispatchConfigCarriesScriptsOnly(t *testing.T) {
 	}
 }
 
+// A pinned profile's entry says so, so the dispatcher lets it keep its
+// cluster target even when its card declares project alone (#6667); an
+// unpinned profile's entry carries no pinned key at all, so the config an
+// older dispatcher reads is unchanged for it.
+func TestTheDispatchConfigMarksAPinnedProfile(t *testing.T) {
+	agent := a2aTestAgent()
+	pinned := testAgentProfile(agent.Namespace, "prod-agent", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "project", Required: true}}
+	})
+	plain := testAgentProfile(agent.Namespace, "tse")
+	cfg, err := desiredDispatchConfig(agent, []agentv1alpha1.AgentProfile{pinned, plain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range cfg.Profiles {
+		raw, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch p.Name {
+		case "prod-agent":
+			if !p.Pinned || !strings.Contains(string(raw), `"pinned":true`) {
+				t.Errorf("the pinned profile's entry %s doesn't say it is pinned", raw)
+			}
+		case "tse":
+			if p.Pinned || strings.Contains(string(raw), `"pinned"`) {
+				t.Errorf("an unpinned profile's entry %s carries a pinned key", raw)
+			}
+		}
+	}
+}
+
 // The cross-module fixtures: the identity map with the dispatcher in it,
 // which the callout suite runs a real server against, and the dispatch
 // config, which lib decodes and validates.

@@ -137,7 +137,10 @@ type TriggerSubmit struct {
 	// reconciler's Lost deadline to follow first, or an older operator
 	// records a shorter run Lost while it still runs.
 	ActiveDeadlineSeconds int64 `json:"activeDeadlineSeconds,omitempty"`
-	// MaxTurns is validated and not yet applied: the run has the profile's.
+	// MaxTurns caps each of the run's turns' model calls below its profile's
+	// per-turn budget: the
+	// gateway carries it on the task (TaskParameters.MaxTurns), and the
+	// worker runs the task with the lower of the two (#8121).
 	MaxTurns int32 `json:"maxTurns,omitempty"`
 	// Delivery is where the result goes.
 	Delivery ScheduleDelivery `json:"delivery"`
