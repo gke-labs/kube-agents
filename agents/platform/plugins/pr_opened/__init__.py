@@ -17,8 +17,8 @@ record's token is presented to the broker's ``proposal-claim`` verb
 (:func:`claim`), addressed to the record's ``repo`` whatever shape the forge
 gives its url (``…/pull/7``, ``…/pulls/7``, ``…/pull-requests/7``,
 ``…/-/merge_requests/7``). The broker burns the token, checks with the forge
-that the proposal the token was minted for is open, recent and authored by the
-broker's own account, and answers the forge's ``url``, ``number`` and ``title``. Only a claimed
+that the proposal the token was minted for is open or merged, recent and authored by the
+broker's own account, and answers the forge's ``url``, ``number``, ``title`` and ``state``. Only a claimed
 proposal counts: it is written to the Session KV ledger
 (``POST /v1/proposals/opened``) with the origin of this process
 (:func:`resolve_origin`), and in a kanban worker it is also appended to the card
@@ -48,7 +48,7 @@ the sandbox hop outlasts the hook, and a claim that times out is an unanswered
 hop. The claim is one broker call through the sandbox
 (``forge.call``), made in line rather than on a thread because a worker leaves
 through ``os._exit``, which would drop a thread still
-waiting on the broker. A claim or a write that fails is logged: the PR is open
+waiting on the broker. A claim or a write that fails is logged: the PR exists
 either way, and it counts as missed. Background processes are not covered,
 since this hook runs on foreground output only. Design:
 ``docs/designs/proposal-origin.md`` §2.2.
@@ -97,6 +97,9 @@ PROPOSAL_OPENED_FIELDS = ("url", "number", "title", "claim", "repo", "target")
 #: The record's field that holds the broker's one-time claim token
 #: (``vcs_client.CLAIM_TOKEN_FIELD``).
 CLAIM_FIELD = "claim"
+
+#: The claim answer's field carrying the forge's proposal state (``open`` or ``merged``).
+STATE_FIELD = "state"
 
 #: The record's field that names the managed repository the broker resolved for
 #: the create (``vcs_client.REPO_FIELD``). The claim is sent to it; the broker
@@ -226,6 +229,9 @@ NO_ORIGIN = ("other", "")
 SESSION_KV_URL = "http://127.0.0.1:8699"
 SESSION_KV_KEY_ENV = "SESSION_KV_API_KEY"
 LEDGER_PATH = "/v1/proposals/opened"
+#: A proxy from the environment must not get a request to the server and its
+#: key, and urllib does not leave out a loopback host by itself.
+_SESSION_KV_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 #: The ledger write waits at most this long, on loopback.
 LEDGER_TIMEOUT_SECONDS = 2.0
@@ -380,7 +386,9 @@ class ClaimUnanswered(Exception):
 
 
 def claim(record, timeout_s=None):
-    """The forge's ``{url, number, title}`` when the broker accepts ``record``'s token, else None.
+    """The forge's ``{url, number, title, state}`` when the broker accepts ``record``'s token, else None.
+
+    ``state`` is included when the broker returned it (``open`` or ``merged``).
 
     ``timeout_s`` is the ceiling on the broker call, passed to ``forge.call``;
     None keeps its default. A call that times out is an unanswered hop.
@@ -419,7 +427,11 @@ def claim(record, timeout_s=None):
     if number is None:
         match = PROPOSAL_URL.match(answer["url"])
         number = int(match.group(2)) if match else None
-    return {"url": answer["url"], "number": number, "title": str(answer.get("title") or "")[:TITLE_MAX]}
+    claimed = {"url": answer["url"], "number": number, "title": str(answer.get("title") or "")[:TITLE_MAX]}
+    state = answer.get(STATE_FIELD)
+    if isinstance(state, str) and state.strip():
+        claimed[STATE_FIELD] = state.strip()
+    return claimed
 
 
 def _first_module(names):
@@ -461,7 +473,7 @@ def _session_kv_post(path, payload, timeout_s=LEDGER_TIMEOUT_SECONDS):
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=timeout_s) as response:
+    with _SESSION_KV_OPENER.open(request, timeout=timeout_s) as response:
         loaded = json.loads(response.read() or b"{}")
     return loaded if isinstance(loaded, dict) else {}
 
@@ -512,20 +524,27 @@ def post_merge_target(target):
 
 
 def write_post_merge_record(confirmed, target, origin, task_id):
-    """Record the claimed fix at ``confirmed`` for the post-merge check. Logged, never raised.
+    """Record the claimed proposal at ``confirmed`` for the post-merge check. Logged, never raised.
 
-    Nothing is written unless ``target`` names a finding of a kind the check
-    knows and the switch is on. A scheduled run is not a kanban worker, so its
-    record has no thread.
+    Recipe fixes carry a ``target`` naming a known finding kind. Non-recipe
+    proposals (``target is None``) are recorded as ``track_risk=True`` with no
+    opener-supplied classification whenever ``KUBEAGENTS_POST_MERGE_CHECK`` is
+    enabled; ``post_merge_check.py`` populates broker-verified risk metadata on
+    merge and drops non-trackable rows. (``KUBEAGENTS_AUTOMERGE_MAX_RISK`` is a
+    credential-broker-only switch stripped from the agent pod.) Nothing is
+    written while ``KUBEAGENTS_POST_MERGE_CHECK`` is off. A scheduled run is
+    not a kanban worker, so its record has no thread.
     """
+    if not post_merge_check_on():
+        return
     found = post_merge_target(target)
-    if found is None or not post_merge_check_on():
+    if found is None and target is not None:
         return
     platform, chat_id, thread_id = card_thread(task_id)
     payload = {
         "url": confirmed["url"],
         "number": confirmed.get("number"),
-        **found,
+        **(found if found is not None else {"track_risk": True}),
         "origin": origin[0],
         "platform": origin[1],
         "task_id": task_id,

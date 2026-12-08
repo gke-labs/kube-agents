@@ -117,7 +117,11 @@ Sources:
               last segment. nightly.py files a run as the writers part only
               under DEFAULT_NIGHTLY_WRITERS_JOB, so a prefix ending in any
               other job is collected but reported as the main part, and is
-              warned about.
+              warned about. Among --nightly-prefix and the part flags, each
+              job and each prefix is listed once, under the first flag that
+              names it, --nightly-prefix first: a part flag naming a job or
+              a prefix an earlier flag already lists is warned about and not
+              read (a trailing `/` does not make a prefix another one).
   --nightly-main-b-prefix  the same, for the periodic that runs the
               main part's main-b shard (EVAL_NIGHTLY_PART=main-b; the main
               job runs main-a). Given without a value it is
@@ -335,6 +339,10 @@ INDEX_POINTER_SUFFIX = ".txt"
 GS_SCHEME = links.GS_SCHEME
 POINTER_EXCERPT_CHARS = 80
 
+# What separates the segments of a gs:// path. A prefix names one place in the
+# bucket with or without a trailing one.
+GS_PATH_SEPARATOR = "/"
+
 # Every bucket read is `gcloud storage ls` or `gcloud storage cat` through
 # this binary (--gcloud overrides it; the tests point it at a fake).
 DEFAULT_GCLOUD = "gcloud"
@@ -529,13 +537,15 @@ _REP_LINE = re.compile(
 #   rep 2 report: I looked for a pool named pinned-inference-pool and found ...
 _REP_REPORT_LINE = re.compile(r"^\s+rep (?P<n>\d+) report: (?P<text>.*)$")
 # How long a repetition took: one optional line right under a repetition's
-# grading line, printed by `bench-gate case` with each of two values it knows,
-# one decimal each -- `agent_s` the agent run's wall clock (results.json's
-# `latency`: no provisioning, verification or judge in it),
+# grading line, printed by `bench-gate case` with each value it knows, one
+# decimal each. Kept: `agent_s` the agent run's wall clock
+# (results.json's `latency`: no provisioning, verification or judge in it),
 # `turn1_s` the opening chat turn (on the inject transport, the opening task
-# to its terminal). Its own shape, `rep N timing:`, so `_REP_LINE` never
-# matches it.
-#   rep 2 timing: agent_s=143.2 turn1_s=6.4
+# to its terminal). The line can also carry `llm_s`, the seconds the model
+# calls of the run's opening turn and workers took, which is not collected: it is not in `_REP_TIMING_KEYS`,
+# and an unknown key is skipped. Its own shape, `rep N timing:`, so
+# `_REP_LINE` never matches it.
+#   rep 2 timing: agent_s=143.2 turn1_s=6.4 llm_s=61.0
 _REP_TIMING_LINE = re.compile(r"^\s+rep (?P<n>\d+) timing: (?P<fields>.*)$")
 _REP_TIMING_KEYS = ("agent_s", "turn1_s")
 # What a repetition billed: one optional line right under its timing line,
@@ -2011,6 +2021,11 @@ def _periodic_job(prefix: str) -> str:
     return prefix.rstrip("/").rsplit("/", 1)[-1]
 
 
+def _prefix_key(prefix: str) -> str:
+    """What two spellings of one log prefix share: it without a trailing separator."""
+    return prefix.rstrip(GS_PATH_SEPARATOR)
+
+
 def runs_from_periodic(
     prefix: str,
     gcloud: str = DEFAULT_GCLOUD,
@@ -2581,27 +2596,39 @@ def collect(
         ["--nightly-writers-b-prefix", nightly_writers_b_prefix, writers_b_job, DEFAULT_NIGHTLY_WRITERS_B_JOB],
         ["--nightly-writers-c-prefix", nightly_writers_c_prefix, writers_c_job, DEFAULT_NIGHTLY_WRITERS_C_JOB],
     ]
-    for flag, prefix, job, expected in part_sources:
-        if job != expected:
-            # nightly.py tells the part by this job name alone.
-            part = nightly.night_part({"job": job})
-            print(
-                f"warning: {flag} {prefix} names job {job}, not {expected};"
-                f" the report files its runs as the {part} part",
-                file=sys.stderr,
-            )
     # A part flag naming a job an earlier flag already lists (the main
     # job, or the writers job under --nightly-main-b-prefix) would list it
     # twice and take that job's runs out of its own watermark: list each
     # job once, under the first flag that names it, and drop the later one.
+    # --nightly-job renames the main flag's job, so a part flag can name the
+    # main flag's prefix under another job: list that prefix once as well,
+    # or its runs are read twice and filed under the part flag's job. Only
+    # the main flag can collide this way: a part flag's job is its prefix's
+    # last segment, so two part flags naming one prefix name one job. The
+    # runs of a flag dropped for its prefix are the main flag's, under the
+    # main flag's job, so that flag gets no warning about the part its
+    # runs file as.
     main_job = (nightly_job or _periodic_job(nightly_prefix)) if nightly_prefix else None
+    main_prefix_key = _prefix_key(nightly_prefix) if nightly_prefix else None
     listed_by: dict[str, str] = {main_job: "--nightly-prefix"} if main_job is not None else {}
     for source in part_sources:
         flag, prefix, job, default = source
         if not prefix:
             continue
+        names_main_prefix = job not in listed_by and _prefix_key(prefix) == main_prefix_key
+        if job != default and not names_main_prefix:
+            # nightly.py tells the part by this job name alone.
+            part = nightly.night_part({"job": job})
+            print(
+                f"warning: {flag} {prefix} names job {job}, not {default};"
+                f" the report files its runs as the {part} part",
+                file=sys.stderr,
+            )
         if job in listed_by:
             print(f"warning: {flag} names job {job}, as {listed_by[job]} does; listing it once", file=sys.stderr)
+            source[1], source[2] = None, default
+        elif names_main_prefix:
+            print(f"warning: {flag} names prefix {prefix}, as --nightly-prefix does; listing it once", file=sys.stderr)
             source[1], source[2] = None, default
         else:
             listed_by[job] = flag

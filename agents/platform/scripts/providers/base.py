@@ -121,19 +121,31 @@ LABEL_FIELDS: tuple[str, ...] = ("labels", "labelsAdd", "labelsRemove", "exclude
 # against a URL on every forge. `snapshot` is git against a URL too.
 # `proposal-claim` is the broker's because the claim token it burns is the
 # broker's: no forge has one. `revision-contains` is git against a URL too.
-# `proposal-reviews` is a forge read, kept here rather than in
-# COLLABORATION_VERBS because only a library caller runs it.
+# `proposal-reviews` and `proposal-closer` are forge reads, kept here rather than in
+# COLLABORATION_VERBS because only a library caller runs them.
 BROKER_VERBS: tuple[str, ...] = (
     "capabilities", "clone", "snapshot", "publish", "identity", "branch-view", "branch-delete",
-    "proposal-claim", "revision-contains", "proposal-practice-label", "proposal-reviews",
+    "branch-protection", "proposal-claim", "revision-contains", "proposal-practice-label",
+    "proposal-classify-risk", "proposal-risk-label", "proposal-reviews", "proposal-closer",
 )
 # Served to library callers only (`vcs_client.snapshot`, the `pr_opened` hook's
 # claim, the post-merge check's ancestry and change-request reads, the fleet
-# audit's auto-merge label), so `capabilities` does not advertise them: no
-# `vcs.py` command runs them, and an advertised verb sends the agent to a
-# command that does not exist.
+# audit's auto-merge label, deterministic PR risk classification and labelling,
+# the proposal sweep's closer check, and the autonomy dial's branch protection
+# check), so `capabilities` does not advertise them: no `vcs.py` command runs
+# them, and an advertised verb sends the agent to a command that does not exist.
 LIBRARY_VERBS: frozenset[str] = frozenset(
-    {"snapshot", "proposal-claim", "revision-contains", "proposal-practice-label", "proposal-reviews"}
+    {
+        "snapshot",
+        "branch-protection",
+        "proposal-claim",
+        "revision-contains",
+        "proposal-practice-label",
+        "proposal-classify-risk",
+        "proposal-risk-label",
+        "proposal-reviews",
+        "proposal-closer",
+    }
 )
 
 
@@ -269,6 +281,11 @@ class Forge:
     # CLI-backed forge grants no forge CLI.
     transport = "http"
     cli = ""
+    # Arguments the CLI is given on a raw read (`raw=`, a media type the body
+    # comes back as text in, such as a diff), after the request's own. A CLI
+    # that guards its output against terminal escape sequences needs to be
+    # told that this side returns the text, never prints it.
+    cli_raw_read_args: tuple[str, ...] = ()
     scheme = "https"
     schemes: tuple[str, ...] = ("https",)
     accepts_port = False
@@ -317,6 +334,9 @@ class Forge:
     # find their own items by branch prefix and body marker. Off by default,
     # so a new forge that forgets it refuses a label instead of dropping one.
     labels = False
+    # Whether the broker can record SHA-bound commit statuses on this forge.
+    # Broker-internal only: no caller route exposes commit-status writes.
+    commit_statuses = False
     # Whether text a caller writes -- a comment, a description -- can itself
     # set a label on this forge (a `/label` quick action). Where it
     # can, no label is the broker's alone, so the broker applies none it
@@ -618,6 +638,14 @@ class Forge:
     def label_ensure(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         return self._unsupported("label-ensure")
 
+    def commit_status_set(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """Record a broker-owned commit status on `payload["revision"]`."""
+        return self._unsupported("commit-status-set")
+
+    def branch_protection(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """Read branch protection, rulesets, and repository auto-merge setting for `payload["branch"]`."""
+        return self._unsupported("branch-protection")
+
 
 class StubForge(Forge):
     """A host this install recognises and cannot yet serve.
@@ -690,5 +718,5 @@ class StubForge(Forge):
     proposal_create = proposal_list = proposal_view = proposal_comment = _refuse
     proposal_update = proposal_close = proposal_commits = proposal_acknowledge = _refuse
     issue_create = issue_list = issue_view = issue_comment = _refuse
-    issue_update = issue_close = label_ensure = _refuse
+    issue_update = issue_close = label_ensure = commit_status_set = _refuse
     proposal_list_by_author = proposal_tally = proposal_reviews = proposal_closer = _refuse

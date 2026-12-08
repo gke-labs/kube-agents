@@ -1,7 +1,7 @@
 # Readiness rules, one per catalogue entry
 
 The per-entry rules `fleet_upgrade_report.py --readiness` runs after the PodDisruptionBudget,
-webhook, maintenance and skew rules: one module per entry of the repository's upgrade-failure
+webhook, maintenance and skew rules: one or more modules per entry of the repository's upgrade-failure
 catalogue (its design document names the twenty-six; entries 21 to 26 are the support-case rules, each reading a list the report makes once per project or per location) under `scripts/readiness_rules/`, registered in
 `EXTRA_RULES` in `scripts/upgrade_readiness.py` in catalogue-entry order, which is the order the
 table and the JSON list their findings in. The package docstring in
@@ -49,13 +49,26 @@ numbered rule, and is listed last here.
   add a secondary Pod range; hold a reservation for the surge node, or set the in-place strategy
   (`max-surge` 0, `max-unavailable` 1) on a pool with a spare accelerator node for the drained pods.
   No target is one unknown for the surge pools; Nodes not read, or a record with no Pod range, is
-  unknown for the range half while the accelerator half still grades. Quota is not read here: the
-  stockout-prevention audit reads it. Action: Keep `maxSurge` at least 1 and `maxUnavailable` 0 with
-  one node of headroom, or give the stranded pods a node they may schedule on. For a short Pod
-  range, lower `max-surge` or add a secondary Pod range. For an accelerator pool, hold a reservation
-  for the surge node, or set the in-place strategy (`max-surge` 0, `max-unavailable` 1) only on a
-  pool with a spare accelerator node for the drained pods: on one whose accelerators are all
-  requested, in-place strands them, the placement half's blocker.
+  unknown for the range half while the accelerator half still grades. For regional GCE quota
+  headroom (`gcloud compute regions describe <region> --format="json(quotas)"`, cached once per
+  `(project, region)` for Standard clusters), every `RUNNING` pool below the target on `SURGE`
+  (`maxSurge > 0`, default 1, bounded per zone by `min(maxSurge, live_in_zone)`) or standard
+  `BLUE_GREEN` (full live pool; `autoscaledRolloutPolicy` = 0; scale-to-zero pools = 0) is checked
+  against regional `CPUS` (for N1 and E2) or its dedicated `<FAMILY>_CPUS` metric (`C3_CPUS`,
+  `N2_CPUS`, etc.; for Spot/Preemptible pools, `PREEMPTIBLE_<FAMILY>_CPUS` when `limit > 0`, else
+  `PREEMPTIBLE_CPUS` when `limit > 0`, else the base metric, never falling back to N1/E2 `CPUS`),
+  GPU family quotas, boot disk quotas (`SSD_TOTAL_GB`, `DISKS_TOTAL_GB`, or Hyperdisk), and
+  `IN_USE_ADDRESSES` when nodes are not private. Any shortfall blocks; a failed `region_quotas`
+  read or unreadable nodes for a blue-green pool is `unknown`; `RECONCILING`/`PROVISIONING` pools
+  and Autopilot clusters are skipped. Action: Keep `maxSurge` at least 1 and `maxUnavailable` 0
+  with one node of headroom, or give the stranded pods a node they may schedule on. For a short Pod
+  range, lower `max-surge` or add a secondary Pod range. For an accelerator pool, hold a
+  reservation for the surge node, or set the in-place strategy (`max-surge` 0, `max-unavailable` 1)
+  only on a pool with a spare accelerator node for the drained pods: on one whose accelerators are
+  all requested, in-place strands them, the placement half's blocker. For a regional GCE quota
+  shortfall, request a regional quota increase before the maintenance window, move the pool to a
+  machine family with headroom, or lower `max-surge` / switch blue-green to surge (or set in-place
+  `max-surge` 0, `max-unavailable` 1 where the workload can take unavailability).
 - `data-on-the-node` (Data on the node), entry 4, risk. Reads: Deployments and StatefulSets are read
   for state, not scratch: a StatefulSet's `emptyDir` (its identity survives the rebuild, its
   node-local data does not), a `hostPath` a container mounts writable, a `hostPath` under a Local
@@ -140,6 +153,25 @@ numbered rule, and is listed last here.
   Autopilot, nor for a pool that is empty today and scales from zero (a note), and it is `unknown`
   when the Node read failed. Action: Replace the label in the selector with its GA name
   (`kubernetes.io/arch`, `topology.kubernetes.io/zone`) before the pool crosses the drop.
+- `compute-class-pool-taint` (Untainted ComputeClass node pool), entry 12, risk. Reads: Every node
+  pool in `cluster.nodePools` (`context["pools"]`) carrying a non-default
+  `cloud.google.com/compute-class` in its labels (`cloud.google.com/compute-class=default`, the
+  cluster-level default ComputeClass, is exempt per the ComputeClass concepts documentation) without
+  a matching `cloud.google.com/compute-class=<class>` `NoSchedule` or `NoExecute` taint when the
+  target minor is 1.35 or later (or when no target is resolved and the pool's or control plane's
+  running minor is 1.35 or later; GKE marks a non-default ComputeClass naming an untainted pool
+  `NodepoolMisconfigured` / `TaintMissing`, and on GKE 1.35.6 and later Cluster Autoscaler
+  pre-filtering skips untainted compute-class pools for pods that do not select the class in
+  `nodeSelector` or required `nodeAffinity`, blocking scale-up). Autopilot members are not graded.
+  Action: When no other untainted node pool without a `cloud.google.com/compute-class` label exists
+  on the cluster, remove the `cloud.google.com/compute-class` label from the pool or first ensure an
+  untainted general node pool exists before adding taint
+  `cloud.google.com/compute-class=<class>:NoSchedule` and selecting
+  `cloud.google.com/compute-class: <class>` in workload `nodeSelector` or required `nodeAffinity`
+  (GKE automatically adds the matching compute-class `NoSchedule` toleration to pods that select the
+  class); when another untainted general pool already exists, add taint
+  `cloud.google.com/compute-class=<class>:NoSchedule` and select the class on workloads, or remove
+  the label.
 - `container-runtime` (Container runtime), entry 13, risk. Reads: For each pool below the target,
   the containerd major its nodes report (`status.nodeInfo.containerRuntimeVersion`, or the table by
   the pool's minor when the nodes were not read or no node of the pool reports a runtime, saying
@@ -261,7 +293,7 @@ A blocking rule declares what its mechanism holds (`HOLDS`): a control-plane mov
 
 Once per project is once per reporter process: the skill's fleet run and the daily watch grade a project in one process and make the lists once; the Monday audit runs the reporter once per behind cluster and makes them per cluster.
 
-A failed project or location read is an error row under the table (exit 1), and the rules that need it say `unknown`; a rule that can block then leaves the member `unknown`, one that cannot is reported in the note. The three list reads are projected to the fields the rules use, so a project of a few thousand instances stays under the credential proxy's output cap; a list the proxy cut is the same error, naming the cap. The three list reads need `roles/compute.viewer` (backend services, instances) and `roles/container.viewer` (operations) in each project the report reads; the default role list carries both. A custom list without them leaves the rules that need the read `unknown`, the member `unknown` where the rule can block, and the run at exit 1.
+A failed project or location read is an error row under the table (exit 1), and the rules that need it say `unknown`; a rule that can block then leaves the member `unknown`, one that cannot is reported in the note. The three list reads are projected to the fields the rules use, so a project of a few thousand instances stays under the credential proxy's output cap; a list the proxy cut is the same error, naming the cap. The three list reads and the regional quota read (`compute regions describe`) need `roles/compute.viewer` (backend services, instances, region quotas) and `roles/container.viewer` (operations) in each project the report reads; the default role list carries both. A custom list without them leaves the rules that need the read `unknown`, the member `unknown` where the rule can block, and the run at exit 1.
 
 ## A per-rule answer
 

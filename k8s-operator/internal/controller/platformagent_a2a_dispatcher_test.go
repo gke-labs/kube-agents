@@ -272,6 +272,60 @@ func TestTheDispatchConfigCarriesAProfilesScripts(t *testing.T) {
 	}
 }
 
+// spec.scriptsOnly reaches the dispatch config as written, so the dispatcher
+// refuses a submission naming no script even when the gateway that sent it
+// read no card saying so (#5622). It isn't inferred from spec.scripts either
+// way: a profile with scripts and no opt-in takes prompts too.
+func TestTheDispatchConfigCarriesScriptsOnly(t *testing.T) {
+	agent := a2aTestAgent()
+	helpers := testAgentProfile(agent.Namespace, "helpers", func(p *agentv1alpha1.AgentProfile) { p.Spec.ScriptsOnly = true })
+	scripted := testAgentProfile(agent.Namespace, "tse", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{{Name: "stall-watch", Path: agentv1alpha1.AgentProfileScriptRoot + "stall_watch.py", TimeoutSeconds: 120}}
+	})
+	cfg, err := desiredDispatchConfig(agent, []agentv1alpha1.AgentProfile{helpers, scripted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range cfg.Profiles {
+		if want := p.Name == "helpers"; p.ScriptsOnly != want {
+			t.Errorf("%s: scriptsOnly %v; want %v", p.Name, p.ScriptsOnly, want)
+		}
+	}
+}
+
+// A pinned profile's entry says so, so the dispatcher lets it keep its
+// cluster target even when its card declares project alone (#6667); an
+// unpinned profile's entry carries no pinned key at all, so the config an
+// older dispatcher reads is unchanged for it.
+func TestTheDispatchConfigMarksAPinnedProfile(t *testing.T) {
+	agent := a2aTestAgent()
+	pinned := testAgentProfile(agent.Namespace, "prod-agent", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "project", Required: true}}
+	})
+	plain := testAgentProfile(agent.Namespace, "tse")
+	cfg, err := desiredDispatchConfig(agent, []agentv1alpha1.AgentProfile{pinned, plain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range cfg.Profiles {
+		raw, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch p.Name {
+		case "prod-agent":
+			if !p.Pinned || !strings.Contains(string(raw), `"pinned":true`) {
+				t.Errorf("the pinned profile's entry %s doesn't say it is pinned", raw)
+			}
+		case "tse":
+			if p.Pinned || strings.Contains(string(raw), `"pinned"`) {
+				t.Errorf("an unpinned profile's entry %s carries a pinned key", raw)
+			}
+		}
+	}
+}
+
 // The cross-module fixtures: the identity map with the dispatcher in it,
 // which the callout suite runs a real server against, and the dispatch
 // config, which lib decodes and validates.
@@ -287,6 +341,9 @@ func TestRenderedDispatcherFixtures(t *testing.T) {
 	tse := testAgentProfile(agent.Namespace, "tse", func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "project", Required: true}, {Name: "location", Required: true}, {Name: "cluster", Required: true}}
 		p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{{Name: "stall-watch", Path: agentv1alpha1.AgentProfileScriptRoot + "stall_watch.py", TimeoutSeconds: 300}}
+		// Set, so lib's strict decode holds the JSON name equal (#8290).
+		p.Spec.RepositoryReads = true
+		p.Spec.ScriptsOnly = true
 	})
 	cm, _ := singleA2AAuthMapShard(t, agent, []agentv1alpha1.AgentProfile{tse})
 	checkFixture(t, dispatcherMapFixturePath, cm.Data[a2aAuthMapKey])
@@ -298,6 +355,25 @@ func TestRenderedDispatcherFixtures(t *testing.T) {
 	var decoded map[string]any
 	if err := json.Unmarshal([]byte(cfgMap.Data[a2aDispatchConfigKey]), &decoded); err != nil {
 		t.Fatalf("the dispatch config is not JSON: %v", err)
+	}
+}
+
+// spec.repositoryReads reaches the profile's dispatch entry (#8290), and
+// unset writes no key, so a profile that never set it renders the bytes it
+// did before the field existed and the config's version doesn't move.
+func TestRepositoryReadsReachesTheDispatchEntry(t *testing.T) {
+	agent := authMapTestAgent()
+	on := testAgentProfile(agent.Namespace, "planner", func(p *agentv1alpha1.AgentProfile) { p.Spec.RepositoryReads = true })
+	off := testAgentProfile(agent.Namespace, "tse")
+	if e := dispatchProfileEntry(agent, &on, nil); !e.RepositoryReads {
+		t.Errorf("opted-in entry %+v; want repositoryReads", e)
+	}
+	raw, err := json.Marshal(dispatchProfileEntry(agent, &off, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "repositoryReads") {
+		t.Errorf("an unset profile's entry writes the key: %s", raw)
 	}
 }
 

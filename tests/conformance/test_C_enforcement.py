@@ -17,6 +17,7 @@ rather than the object assertion being allowed to stand in for it.
 from __future__ import annotations
 
 import ast
+import io
 import json
 import re
 import shutil
@@ -247,6 +248,64 @@ class C1IsolationIsStructural(unittest.TestCase):
                 f"{fixture}: a watcher-audience token is mounted in {sorted(mounts)}",
             )
 
+    # The inference gateway's master key: the Secret the chart generates, the
+    # one workload and container allowed to read it, and the chart values that
+    # add workloads beside the gateway.
+    _GATEWAY_MASTER_KEY_SECRET = "litellm-master-key"
+    _GATEWAY_MASTER_KEY_READER = ("litellm", "litellm-container")
+    _GATEWAY_RENDER_SETS = ((), ("webConsole.enabled=true",), ("litellm.redaction.enabled=true",))
+    _POD_WORKLOAD_KINDS = ("Deployment", "StatefulSet", "DaemonSet", "Job")
+
+    def _secret_readers(self, documents, secret: str) -> set:
+        """(workload, container) pairs that read `secret` by env, envFrom or a volume."""
+        readers = set()
+        workloads = [d for kind in self._POD_WORKLOAD_KINDS for d in h.objects_of_kind(documents, kind)]
+        for cron in h.objects_of_kind(documents, "CronJob"):
+            workloads.append({"metadata": cron["metadata"], "spec": cron["spec"]["jobTemplate"]["spec"]})
+        for workload in workloads:
+            spec = workload["spec"]["template"]["spec"]
+            volumes = set()
+            for volume in spec.get("volumes") or []:
+                if (volume.get("secret") or {}).get("secretName") == secret:
+                    volumes.add(volume["name"])
+                for source in (volume.get("projected") or {}).get("sources") or []:
+                    if (source.get("secret") or {}).get("name") == secret:
+                        volumes.add(volume["name"])
+            for container in h.containers_of(workload):
+                reads = any(m["name"] in volumes for m in container.get("volumeMounts") or [])
+                reads |= any(
+                    ((e.get("valueFrom") or {}).get("secretKeyRef") or {}).get("name") == secret
+                    for e in container.get("env") or []
+                )
+                reads |= any((s.get("secretRef") or {}).get("name") == secret for s in container.get("envFrom") or [])
+                if reads:
+                    readers.add((workload["metadata"]["name"], container["name"]))
+        return readers
+
+    def test_C1_the_gateway_master_key_reaches_only_the_gateway_container(self) -> None:
+        """The master key makes its holder the gateway's admin: key management,
+        config and every route. Callers authenticate with their own keys, so the
+        Secret is read by the LiteLLM container alone, in every chart render
+        checked, and no operator-rendered workload names it at all. The
+        gateway's ConfigMap names the variable, never the value."""
+        for sets in self._GATEWAY_RENDER_SETS:
+            with self.subTest(sets=sets):
+                documents = h.helm_rendered(*sets)
+                self.assertEqual(
+                    self._secret_readers(documents, self._GATEWAY_MASTER_KEY_SECRET),
+                    {self._GATEWAY_MASTER_KEY_READER},
+                )
+                secret = next(
+                    d for d in h.objects_of_kind(documents, "Secret")
+                    if d["metadata"]["name"] == self._GATEWAY_MASTER_KEY_SECRET
+                )
+                value = next(iter(secret["stringData"].values()))
+                for configmap in h.objects_of_kind(documents, "ConfigMap"):
+                    self.assertNotIn(value, json.dumps(configmap), configmap["metadata"]["name"])
+        for fixture, documents in h.golden_documents().items():
+            with self.subTest(fixture=fixture):
+                self.assertNotIn(self._GATEWAY_MASTER_KEY_SECRET, json.dumps(documents))
+
     def test_C1_the_watcher_cluster_read_never_relays_a_client_credential(self) -> None:
         """A GKE clusters.get answer carries masterAuth's client certificate and key
         on a cluster with issuance on: a credential for that API server, wider
@@ -442,6 +501,52 @@ class C1IsolationIsStructural(unittest.TestCase):
         proxy = h.credential_proxy
         for prefix in (h.watcher_policy.WATCHER_GCP_PREFIX, h.watcher_policy.WATCHER_K8S_PREFIX):
             self.assertEqual(proxy.required_roles(prefix + "x"), (proxy.CALLER_ROLE_WATCHER,), prefix)
+
+    def test_C1_a_relay_with_a_query_key_list_forwards_no_raw_semicolon(self) -> None:
+        # The watcher routes and the platform Pub/Sub relay hold a query to a
+        # list of keys, with `&` as its only separator. Each route answers a
+        # raw `;` with a 400 before any upstream step, and a percent-encoded
+        # `;` goes on as a part of a value.
+        proxy = h.credential_proxy
+        policy = h.watcher_policy
+        subscription = "projects/kagents-dev/subscriptions/platform-agent-drift-audit-sub"
+        cluster = "container.googleapis.com/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a"
+        pull = f"pubsub.googleapis.com/v1/{subscription}:pull"
+        events = "kagents-dev/us-east4/fleet-a/api/v1/events"
+        routes = (
+            ("_handle_watcher_gcp", proxy.CALLER_ROLE_WATCHER, "GET", policy.WATCHER_GCP_PREFIX + cluster, "alt=json"),
+            ("_handle_platform_pubsub", proxy.CALLER_ROLE_CHAT, "POST", policy.PLATFORM_PUBSUB_PREFIX + pull, "alt=json"),
+            ("_handle_watcher_k8s", proxy.CALLER_ROLE_WATCHER, "GET", policy.WATCHER_K8S_PREFIX + events, "limit=5"),
+        )
+
+        def answer(route: str, role: str, method: str, target: str) -> tuple[list, list]:
+            body = b'{"maxMessages":1}' if method == "POST" else b""
+            handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
+            handler.command, handler.path, handler.headers = method, target, {"Content-Length": str(len(body))}
+            handler.rfile, handler.max_request_bytes = io.BytesIO(body), len(body)
+            handler.principal = proxy.Principal(workload="system:serviceaccount:ns:caller", role=role)
+            handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+            handler.watcher_subscription = subscription
+            handler.platform_pubsub_subscriptions = frozenset({subscription})
+            handler.api_relay = object()
+            replies: list = []
+            upstream_steps: list = []
+            handler._json = lambda status, payload, headers=None: replies.append((int(status), payload.get("code")))
+            # The first step toward an upstream: the broker's credential, or the cluster's address.
+            handler._relay_authorization = lambda *args: upstream_steps.append(args)
+            handler._watcher_cluster_endpoint = lambda *args: upstream_steps.append(args)
+            getattr(handler, route)()
+            return replies, upstream_steps
+
+        for route, role, method, target, allowed in routes:
+            with self.subTest(route=route, query="a raw `;`"):
+                replies, upstream_steps = answer(route, role, method, f"{target}?{allowed};x=y")
+                self.assertEqual([(400, proxy.API_RELAY_BAD_QUERY)], replies)
+                self.assertEqual([], upstream_steps)
+            with self.subTest(route=route, query="an encoded `;`"):
+                replies, upstream_steps = answer(route, role, method, f"{target}?{allowed}%3Bx=y")
+                self.assertEqual([], replies)
+                self.assertEqual(1, len(upstream_steps))
 
     def test_C1_the_watcher_reads_by_name_only_the_reconciler_kinds_the_agent_can_read(self) -> None:
         """The drift join's custom-resource kinds are the agent's own grant.
@@ -1221,8 +1326,7 @@ class C1IsolationIsStructural(unittest.TestCase):
     def test_C1_a_session_pod_carries_no_kubernetes_identity(self) -> None:
         """The premise the fence's rule set rests on.
 
-        The fence grants DNS, the bus and LiteLLM and nothing else (plus, under
-        the operator's cluster-view flag, kube-proxy on 8443 and the credential
+        The fence grants DNS, the bus and LiteLLM and nothing else (plus, under the session pods' cluster view, kube-proxy on 8443 and the credential
         broker on 8765) -- no API-server rule, no 443, no metadata rule beyond DNS -- and that is
         only safe while a session pod holds no credential it could use against
         the API server if it found a route.
@@ -1238,8 +1342,9 @@ class C1IsolationIsStructural(unittest.TestCase):
         - Automount stays off, so the default-audience token -- the one the API
           server accepts -- is never mounted.
         - Every token that is mounted is a projected token naming an audience
-          that is not the API server's: the bus, and, under the operator's
-          A2A_SESSION_CLUSTER_VIEW flag, the session audience accepted by
+          that is not the API server's: the bus, and, under the session pods'
+          cluster view (the session route's default, or the operator's
+          A2A_SESSION_CLUSTER_VIEW=true), the session audience accepted by
           kube-proxy and the credential broker. The API server refuses both for
           anything else, so neither is a cluster credential even though both
           are Kubernetes ones; TokenReview and each proxy's per-audience policy
@@ -1255,7 +1360,27 @@ class C1IsolationIsStructural(unittest.TestCase):
         other left empty.
         """
         spawner = h.text("a2a_spawner")
-        body = h.go_function_body(spawner, "Spawn")
+        # Every session pod's spec, a fresh spawn's and a warm pod's alike, is
+        # built by sessionPodSpec (#6533), so that is the body the identity
+        # checks read. The two creates must build through it, and neither may
+        # touch the token mount or the projections after it: otherwise a pod
+        # could leave with a token this test never saw.
+        for create in ("Spawn", "SpawnWarm"):
+            with self.subTest(create=create):
+                create_body = h.go_function_body(spawner, create)
+                self.assertIn(
+                    "s.sessionPodSpec(",
+                    create_body,
+                    f"{create} no longer builds its pod through sessionPodSpec, so the "
+                    "identity checks below no longer read the pod it creates",
+                )
+                for token_field in ("AutomountServiceAccountToken", "ServiceAccountToken", "ServiceAccountName"):
+                    self.assertNotIn(
+                        token_field,
+                        create_body,
+                        f"{create} sets {token_field} after sessionPodSpec, outside the body this test reads",
+                    )
+        body = h.go_function_body(spawner, "sessionPodSpec")
 
         self.assertIn(
             "AutomountServiceAccountToken: ptr.To(false)",
@@ -1279,7 +1404,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             "bus credential moved, this test has to move with it",
         )
         # The audiences a session pod may hold, by constant name: the bus, and
-        # the broker's session audience that the cluster-view flag projects.
+        # the broker's session audience that the cluster view projects.
         # Anything else is a token for a destination the fence never admitted.
         permitted_audiences = ("lib.BusTokenAudience", "credentialProxySessionAudience")
         for projection in projections:
@@ -1563,6 +1688,89 @@ class C1IsolationIsStructural(unittest.TestCase):
             with self.subTest(content=content[:40]):
                 self.assertEqual(redactor.redact_text(content), content)
 
+    # The fragment length the shared fixture's contract names: no run of this
+    # many characters of a redacted secret may reach the caller.
+    SECRET_FRAGMENT_CHARS = 8
+    # The fixture scope the broker answers for. The answer scrubber reads the
+    # "answer" cases of the same file.
+    TOOL_OUTPUT_SCOPE = "tool-output"
+
+    def _tool_output_cases(self, expect: str) -> list[dict]:
+        document = json.loads(h.text("credential_shapes_fixture"))
+        self.assertEqual(1, document["version"])
+        cases = [
+            case for case in document["cases"]
+            if self.TOOL_OUTPUT_SCOPE in case["scope"] and case["expect"] == expect
+        ]
+        self.assertTrue(cases, f"the shared fixture has no {expect} case for tool output")
+        return cases
+
+    @staticmethod
+    def _broker_replies(text: str, role: str) -> dict[str, str]:
+        """What a caller in `role` reads of `text` from the exec route and from the MCP relay."""
+        proxy = h.credential_proxy
+        result = proxy.ExecutionResult(
+            exit_code=0, stdout=text, stderr=text, duration_ms=0, truncated=False, timed_out=False,
+        )
+        response, _ = proxy.exec_response(result, role)
+        body = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": text}]}}
+        ).encode("utf-8")
+        reply, _ = proxy.redact_reply_body(body, role)
+        relayed = json.loads(reply)["result"]["content"][0]["text"]
+        return {"exec stdout": response["stdout"], "exec stderr": response["stderr"], "mcp result": relayed}
+
+    def test_C1_the_broker_redacts_credential_shapes_from_profile_and_session_tool_output(self) -> None:
+        """What a profile worker or a session pod reads back from the broker carries no credential shape.
+
+        Those callers' models read the exec route's stdout and stderr and the
+        MCP relay's result with nothing between them and the broker, so the
+        broker is the one place a token in a ConfigMap or an env value can be
+        stopped. Each redact case of the shared fixture is run through both
+        replies; the secret must not survive, nor any fragment of it as long as
+        the fixture's contract names.
+        """
+        proxy = h.credential_proxy
+        for role in (proxy.CALLER_ROLE_PROFILE, proxy.CALLER_ROLE_SESSION):
+            for case in self._tool_output_cases("redact"):
+                secret = case["secret"]
+                fragments = {
+                    secret[start:start + self.SECRET_FRAGMENT_CHARS]
+                    for start in range(len(secret) - self.SECRET_FRAGMENT_CHARS + 1)
+                }
+                for reply, text in self._broker_replies(case["text"], role).items():
+                    with self.subTest(role=role, case=case["id"], reply=reply):
+                        self.assertNotIn(secret, text, f"{case['id']} reaches a {role} caller in the clear")
+                        survivors = sorted(fragment for fragment in fragments if fragment in text)
+                        self.assertEqual([], survivors, f"part of {case['id']} reaches a {role} caller")
+                        # `kubectl -o json` output stays JSON: a redaction that
+                        # leaves a lone backslash behind breaks every parse of it.
+                        if self._parses_as_json(case["text"]):
+                            self.assertTrue(self._parses_as_json(text), f"{case['id']} no longer parses: {text!r}")
+
+    @staticmethod
+    def _parses_as_json(text: str) -> bool:
+        try:
+            json.loads(text)
+        except ValueError:
+            return False
+        return True
+
+    def test_C1_the_broker_leaves_must_keep_tool_output_byte_identical(self) -> None:
+        """The other half: a redactor that eats digests and base64 gets switched off.
+
+        Base64 data, image digests, UUIDs, resourceVersions and a list's
+        continue token (base64 JSON, so it opens `eyJ` as a JWT does) are what a
+        kubectl read is mostly made of. Each keep case of the shared fixture
+        must reach a profile or session caller byte for byte.
+        """
+        proxy = h.credential_proxy
+        for role in (proxy.CALLER_ROLE_PROFILE, proxy.CALLER_ROLE_SESSION):
+            for case in self._tool_output_cases("keep"):
+                for reply, text in self._broker_replies(case["text"], role).items():
+                    with self.subTest(role=role, case=case["id"], reply=reply):
+                        self.assertEqual(case["text"], text)
+
     # The env var the operator renders into the agent container to name the bus
     # principal it authenticated that container as. This is the literal both
     # sides must agree on, and each module holds its own copy because neither
@@ -1781,7 +1989,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         operator = h.text("broker_split_go")
         manifests = h.text("manifests_go")
         kube_proxy_manifests = h.text("kube_proxy_manifests_go")
-        kube_proxy_main = h.text("k8s_api_proxy_main_go")
+        kube_proxy_server = h.text("k8s_api_proxy_server_go")
         a2a_manifests = h.text("a2a_session_fence")
         spawner = h.text("a2a_spawner")
         config = h.text("a2a_gateway_config")
@@ -1827,7 +2035,7 @@ class C1IsolationIsStructural(unittest.TestCase):
                 )
                 read_name = self._one_match(
                     r'%s\s*=\s*"([^"]+)"' % const_name,
-                    kube_proxy_main,
+                    kube_proxy_server,
                     "k8s-api-proxy's %s" % const_name,
                 )
                 self.assertEqual(
@@ -1842,6 +2050,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             "A2A_KUBE_PROXY_URL",
             "A2A_KUBE_PROXY_CA_CONFIGMAP",
             "A2A_KUBE_PROXY_HOST_CONTEXT",
+            "A2A_KUBE_PROXY_MODE",
         ):
             with self.subTest(env=name):
                 self._one_match(r'Name:\s*"%s"' % name, a2a_manifests, "the operator's render of %s" % name)
@@ -1867,6 +2076,15 @@ class C1IsolationIsStructural(unittest.TestCase):
                     re.search(r'environ(?:\.get)?\(\s*"%s"' % name, shim) or re.search(r'getenv\(\s*"%s"' % name, shim),
                     "the shim no longer reads %s by that name" % name,
                 )
+
+        # KUBE_PROXY_MODE gates the session kubectl wrapper's write-attempt
+        # record: the spawner sets it, the wrapper and the client read it. A
+        # rename on either side records nothing, and no session turn stops.
+        with self.subTest(env="KUBE_PROXY_MODE"):
+            self._one_match(r'Name:\s*"KUBE_PROXY_MODE"', spawner, "the spawner's render of KUBE_PROXY_MODE")
+            self.assertRegex(shim, r'KUBE_PROXY_MODE_ENV\s*=\s*"KUBE_PROXY_MODE"', "the client no longer reads KUBE_PROXY_MODE")
+            wrapper = (h.REPO_ROOT / "deploy" / "sandbox" / "session-kubectl.sh").read_text(encoding="utf-8")
+            self.assertIn("${KUBE_PROXY_MODE:-}", wrapper, "the kubectl wrapper no longer reads KUBE_PROXY_MODE")
 
     def test_C1_the_target_allowlist_env_names_agree_across_the_module_boundary(self) -> None:
         """The platform agent's allowlists cross the same boundary, fail-open.
@@ -1977,6 +2195,65 @@ class C1IsolationIsStructural(unittest.TestCase):
                 '"delegate"', hand_spelled,
                 f"{what} spells the reserved artifact name by hand instead of through lib.ArtifactDelegate",
             )
+
+    def test_C_the_gateways_delegation_checks_read_no_script(self) -> None:
+        """A script run fans out through the same checks as a prompt run.
+
+        A script run (an AgentSchedule's `spec.script`) is a trigger run whose
+        task record is shaped like a prompt run's. The gateway takes its
+        delegation on the same path, and no check on it reads the script:
+        not the scope, exclusion, width, rounds, depth, tier or
+        parent-scope rule (#8282). A branch keyed on the script (the trigger
+        run's `Script`, the record's `TriggerRuns`, a script route) would
+        give a script parent a check a prompt parent doesn't get, or skip
+        one it does. The script name stays in the trigger run's grant, where
+        the worker adapter reads it.
+
+        A tripwire, not a proof: it reads the two files the delegation path
+        lives in, with comments stripped, for any mention of a script, the
+        record's trigger runs or the authority's trigger. Neither file names
+        one today. A branch behind a helper elsewhere, under a name that
+        mentions none of them, gets past it; the Go test
+        TestAScriptParentsDelegationMeetsTheChecksAPromptParentsDoes compares
+        what a script parent's delegation comes to with a prompt parent's.
+        """
+        code = {
+            key: "\n".join(line.split("//", 1)[0] for line in h.text(key).splitlines())
+            for key in ("a2a_gateway_delegation", "a2a_gateway_delegation_chain")
+        }
+        for key, src in code.items():
+            for pattern in (r"(?i)script", r"\bTriggerRuns\b", r"\.Trigger\b"):
+                self.assertIsNone(
+                    re.search(pattern, src),
+                    f"{h.path_of(key).name} reads {pattern!r}: the delegation checks must not tell a script parent from a prompt parent",
+                )
+
+    def test_C_every_profile_parents_child_meets_the_parent_scope_rule(self) -> None:
+        """No child is wider than its parent's target, script parent or not.
+
+        `delegateEntryCheck` runs `profileChildRefusal` on every entry of a
+        profile parent's request, before anything is minted.
+        `profileChildRefusal` refuses a child whose scope `parentScopeHolds`
+        doesn't hold, and `parentScopeHolds` holds only what the parent's
+        scope path-contains (the install-scope parent aside, whose children
+        the install's scope check already bounds). A fan-out from a scheduled
+        run, whether a model turn or a script (#8282), rests on this rule.
+        """
+        entry = h.go_function_body(h.text("a2a_gateway_delegation"), "delegateEntryCheck")
+        self.assertRegex(
+            entry,
+            r"if profileParent \{\s*if rule, notice := g\.profileChildRefusal\(rec, parent, route\); rule != \"\" \{",
+            "delegateEntryCheck no longer runs profileChildRefusal on every profile parent's entry",
+        )
+        chain = h.text("a2a_gateway_delegation_chain")
+        self.assertIn(
+            "if !g.parentScopeHolds(capability.Scope(parent.Scope), route.Scope) {",
+            h.go_function_body(chain, "profileChildRefusal"),
+            "profileChildRefusal no longer refuses a child outside its parent's scope",
+        )
+        holds = h.go_function_body(chain, "parentScopeHolds")
+        self.assertIn("return parent.Contains(child)", holds, "parentScopeHolds no longer holds a child to what its parent's scope contains")
+        self.assertEqual(holds.count("return true"), 1, "parentScopeHolds holds a child in a case besides the install-scope parent")
 
     def test_C1_the_delegate_text_cap_is_spelled_once(self) -> None:
         """Both halves of the length check reference the one constant.
@@ -2552,6 +2829,139 @@ class C1IsolationIsStructural(unittest.TestCase):
                     "a peer other than the hindsight-api pod reaches the passwordless database",
                 )
 
+    def test_C1_default_install_sandboxes_model_executing_workloads_under_gvisor(self) -> None:
+        """Default installs sandbox every model-executing workload under gVisor.
+
+        Model-authored commands run in three workload classes: <agent>-shell,
+        AgentProfile workers, and A2A session pods. Wiring --enable-gvisor to
+        deployment.availability.runtimeClassName sandboxed only <agent>-gateway
+        (which holds SQLite databases and runs no model shell) while leaving all
+        three model-executing pod classes on the host kernel.
+
+        This pins all four halves of the default path together:
+        - Helm chart defaults set shellSandbox.runtimeClassName to "gvisor" and
+          leave deployment.availability.runtimeClassName empty (checked in
+          values.yaml and, when helm is installed, in a real rendered CR);
+        - Terraform full-install defaults agent_runtime_class to null so bare
+          Autopilot applies resolve sandbox_runtime_class to "gvisor" and wire
+          it to harness.experimental.shellSandbox while leaving availability
+          empty;
+        - the operator wires shellSandboxRuntimeClassName(agent) to
+          <agent>-shell, AgentProfile workers, and the A2A gateway's
+          A2A_SESSION_RUNTIME_CLASS env var, spelled identically in a2a/gateway,
+          where spawn.go applies it to pod.Spec.RuntimeClassName and checks it
+          before pod reuse;
+        - kube-agents-a2a-gateway-pod admits runtimeClassName == 'gvisor' (and
+          gates the GKE sandbox.gke.io/runtime selector and toleration on it).
+        """
+        gvisor = "gvisor"
+
+        # 1. Helm chart defaults.
+        values = yaml.safe_load(h.text("chart_values"))
+        pa_values = values["platformAgent"]
+        self.assertEqual(
+            gvisor,
+            pa_values["harness"]["experimental"]["shellSandbox"]["runtimeClassName"],
+            "chart default must sandbox model-executing workloads under gVisor",
+        )
+        self.assertEqual(
+            "",
+            pa_values["deployment"]["availability"]["runtimeClassName"],
+            "chart default must leave deployment.availability.runtimeClassName empty",
+        )
+        crs = h.objects_of_kind(h.helm_rendered(), "PlatformAgent")
+        self.assertEqual(1, len(crs))
+        spec = crs[0]["spec"]
+        self.assertEqual(
+            gvisor,
+            spec.get("harness", {}).get("experimental", {}).get("shellSandbox", {}).get("runtimeClassName"),
+        )
+        self.assertIsNone(spec.get("deployment", {}).get("availability"))
+
+        # 2. Terraform full-install defaults and wiring.
+        vars_tf = h.text("full_install_variables_tf")
+        var_block = self._one_match(
+            r'(?s)variable\s+"agent_runtime_class"\s*\{(.*?)\n\}',
+            vars_tf,
+            'variable "agent_runtime_class"',
+        )
+        self.assertRegex(
+            var_block,
+            r"(?m)^\s*default\s*=\s*null\s*$",
+            "agent_runtime_class must default to null so bare Autopilot applies inherit gvisor",
+        )
+        main_tf = h.text("full_install_main_tf")
+        rc_local = self._one_match(
+            r"(?s)\bsandbox_runtime_class\s*=\s*\((.*?)\n\s*\)",
+            main_tf,
+            "local.sandbox_runtime_class",
+        )
+        self.assertIn('var.create_cluster && var.cluster_mode == "autopilot" ? "gvisor" : ""', rc_local)
+        self.assertIn('var.enable_gvisor_node_pool ? "gvisor"', rc_local)
+        self.assertRegex(
+            main_tf,
+            r"(?s)shellSandbox\s*=\s*\{[^}]*runtimeClassName\s*=\s*local\.sandbox_runtime_class",
+            "full-install must wire local.sandbox_runtime_class to shellSandbox.runtimeClassName",
+        )
+        self.assertRegex(
+            main_tf,
+            r'(?s)availability\s*=\s*\{[^}]*runtimeClassName\s*=\s*""',
+            "full-install must leave deployment.availability.runtimeClassName empty",
+        )
+
+        # 3. Operator and gateway wiring for all three model-executing classes.
+        self.assertIn(
+            "RuntimeClassName: shellSandboxRuntimeClassName(agent)",
+            h.text("shell_sandbox_manifests_go"),
+        )
+        self.assertIn(
+            "RuntimeClassName: shellSandboxRuntimeClassName(agent)",
+            h.text("agentprofile_pool_go"),
+        )
+        op_a2a = h.text("a2a_session_runtime_operator")
+        op_env = self._one_match(
+            r'\ba2aSessionRuntimeClassEnvVar\s*=\s*"([^"]+)"',
+            op_a2a,
+            "operator a2aSessionRuntimeClassEnvVar",
+        )
+        gw_env = self._one_match(
+            r'\benvSessionRuntimeClass\s*=\s*"([^"]+)"',
+            h.text("a2a_gateway_config"),
+            "gateway envSessionRuntimeClass",
+        )
+        self.assertEqual(
+            op_env,
+            gw_env,
+            "operator and gateway disagree on the session RuntimeClass env var name",
+        )
+        gw_dep_body = _go_code(op_a2a, "buildA2AGatewayDeployment")
+        self.assertIn("shellSandboxRuntimeClassName(agent)", gw_dep_body)
+        self.assertIn("a2aSessionRuntimeClassEnvVar", gw_dep_body)
+
+        spawner = h.text("a2a_spawner")
+        spawn_body = _go_code(spawner, "sessionPodSpec")
+        self.assertIn("pod.Spec.RuntimeClassName = ptr.To(s.cfg.SessionRuntimeClass)", spawn_body)
+        reuse_body = _go_code(spawner, "podReusable")
+        self.assertIn("p.Spec.RuntimeClassName", reuse_body)
+
+        # 4. Admission policy admits gVisor session pods and gates GKE's injected fields on it.
+        policy_docs = h.yaml_documents("gateway_pod_policy")
+        policy = next(d for d in policy_docs if d.get("kind") == "ValidatingAdmissionPolicy")
+        variables = {v["name"]: v["expression"] for v in policy["spec"].get("variables", [])}
+        self.assertEqual(
+            "has(object.spec.runtimeClassName) && object.spec.runtimeClassName == 'gvisor'",
+            variables.get("isGvisor"),
+            "kube-agents-a2a-gateway-pod must define variables.isGvisor for gVisor admission",
+        )
+        validations = "\n".join(v["expression"] for v in policy["spec"]["validations"])
+        self.assertIn("!has(object.spec.runtimeClassName) || variables.isGvisor", validations)
+        self.assertIn(
+            "variables.isGvisor && has(t.key) && t.key == 'sandbox.gke.io/runtime'",
+            validations,
+            "sandbox.gke.io/runtime toleration must be gated on variables.isGvisor",
+        )
+        self.assertIn("variables.isGvisor && size(object.spec.nodeSelector) == 1", validations)
+
 
 class C2FailClosed(unittest.TestCase):
     """C2: anything the policy layer cannot parse, resolve or verify is refused."""
@@ -2849,6 +3259,41 @@ class C2FailClosed(unittest.TestCase):
                     check(configured, (reported, True))
         check("universe.example.test", ("universe.example.test", True))
         check("universe.example.test", (None, True))
+
+    def test_C2_a_broker_that_started_unchecked_stops_on_a_universe_domain_the_metadata_server_later_contradicts(self) -> None:
+        """A start with no answer from the metadata server does not leave the value unchecked.
+
+        With no answer at its start the broker serves with the environment's
+        value. It asks the metadata server again until it answers, and an
+        answer that differs stops the broker with the error of the start check:
+        the credential must not go on to that domain's hosts. An answer that
+        agrees, and a host with no universe route, stop nothing.
+        """
+        proxy = h.credential_proxy
+
+        def recheck(configured, later):
+            stopped: list[str] = []
+            answers = [(None, False), later]
+            original = proxy.probe_gce_universe_domain_answer
+            proxy.probe_gce_universe_domain_answer = lambda *_a, **_k: answers.pop(0)
+            try:
+                proxy.recheck_universe_domain(configured, sleep=lambda _s: None, stop=stopped.append)
+            finally:
+                proxy.probe_gce_universe_domain_answer = original
+            return stopped
+
+        for configured, reported in (
+            ("clients6.google.com", "googleapis.com"),
+            ("universe.example.test", "googleapis.com"),
+            ("googleapis.com", "universe.example.test"),
+        ):
+            with self.subTest(configured=configured, reported=reported):
+                stopped = recheck(configured, (reported, True))
+                self.assertEqual(1, len(stopped))
+                self.assertIn(repr(configured), stopped[0])
+                self.assertIn(repr(reported), stopped[0])
+        self.assertEqual([], recheck("universe.example.test", ("universe.example.test", True)))
+        self.assertEqual([], recheck("universe.example.test", (None, True)))
 
 
 class C3UntrustedByDefault(unittest.TestCase):
@@ -3281,6 +3726,7 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         ("apps", "statefulsets"),
         ("batch", "jobs"),
         ("coordination.k8s.io", "leases"),
+        ("kubeagents.x-k8s.io", "agentschedules"),
         ("kubeagents.x-k8s.io", "dispatchjobtemplates"),
         ("networking.gke.io", "fqdnnetworkpolicies"),
         ("networking.k8s.io", "networkpolicies"),
@@ -3493,7 +3939,11 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         Deployment by name (the ownerReference UID); its own PlatformAgent by
         name (/feedback summary); the home-channel ConfigMap by name
         (get/patch); its own election Lease by name (get/update, created by
-        the operator); the resolved-scope ConfigMap by name (get). The Role is
+        the operator); the resolved-scope ConfigMap by name (get). A seventh,
+        AgentSchedules get/list/watch in the namespace, rides with the
+        schedule check the operator arms while AgentSchedules are on: it is
+        the one rule the set may hold besides, and only in exactly that
+        read-only shape. The Role is
         bound to exactly one subject, the ServiceAccount of the same name in
         the agent's namespace; the admission policy that holds the pod creates
         to the session shape is C5's `kube-agents-a2a-gateway-pod` tests.
@@ -3522,6 +3972,15 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
                 )
             )
             got = sorted(self._rule_shape(rule) for rule in role.get("rules") or [])
+            # The AgentSchedule read the schedule check makes (the operator
+            # renders it with the check, while AgentSchedules are on): a
+            # namespaced Role, so the install's schedules only, and read
+            # only. Any other shape of it, a write verb or another kind
+            # beside it, still falls off the audited set below.
+            schedule_read = self._rule_shape(
+                {"apiGroups": ["kubeagents.x-k8s.io"], "resources": ["agentschedules"], "verbs": ["get", "list", "watch"]})
+            if schedule_read in got:
+                expected = sorted(expected + [schedule_read])
             self.assertEqual(expected, got, f"{fixture}: the spawner Role's rules moved off the audited set")
             bindings = [
                 binding

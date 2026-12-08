@@ -64,6 +64,13 @@ func TestEveryPrincipalMaySubscribeToItsOwnInbox(t *testing.T) {
 			continue
 		}
 		want := "_INBOX." + id.user + ".>"
+		if id.user == a2aSessionRevocationsUser {
+			// Publishes nothing (its allow is held off by a deny of `>`)
+			// and so waits on no reply: its one subscription is the
+			// turn-end subject, pinned in
+			// TestTheSessionRevocationsPrincipalSubscribesToTurnEndsAlone.
+			continue
+		}
 		if !slices.Contains(id.subscribe, want) {
 			t.Errorf("%s: subscribe list lacks %q; every reply it waits on would time out", id.user, want)
 		}
@@ -286,8 +293,13 @@ func TestEveryCalloutPrincipalHasAClientThatCanPresentAToken(t *testing.T) {
 	// the static `worker` credential was retired; and the capability verifier
 	// Deployment, through a2aBusTokenVolumeSource again — asserted directly
 	// rather than only promised, in
-	// TestTheVerifierDeploymentPresentsTheTokenItsGrantsAreKeyedOn.
-	want := []string{"provision", "session", a2aAgentBusUser, "verifier"}
+	// TestTheVerifierDeploymentPresentsTheTokenItsGrantsAreKeyedOn; the
+	// session-state compact Job, through a2aBusTokenVolumeSource
+	// (a2aKVCompactPodSpec); and the broker's revocation process, through
+	// a2aBusTokenVolumeSource on the credential-proxy Deployment while it
+	// verifies session credentials, asserted in
+	// TestTheBrokerPresentsTheTokenTheRevocationPrincipalIsKeyedOn.
+	want := []string{"provision", a2aKVCompactUser, "session", a2aAgentBusUser, "verifier", a2aSessionRevocationsUser}
 	if !slices.Equal(got, want) {
 		t.Errorf("callout principals = %v, want %v.\nA new callout principal needs a rendered workload that mounts an a2a-bus token for its ServiceAccount (a2aBusTokenVolumeSource / a2aBusTokenVolumeMount). Without one the entry authorizes nobody and misreports who authenticates.", got, want)
 	}
@@ -527,6 +539,48 @@ func TestTheCardStopIsOptInThroughTheOperator(t *testing.T) {
 		t.Setenv("A2A_CARD_STOP", near)
 		if got := gatewayEnv()["A2A_CARD_STOP"].Value; got != "false" {
 			t.Errorf("A2A_CARD_STOP=%q armed the card stop: %q", near, got)
+		}
+	}
+}
+
+// The delegation rounds a profile task may use (#6789) render onto the
+// gateway explicitly at 1, the only value supported, whatever the operator
+// carries; any other value on the operator is refused by name, saying rounds
+// above 1 are not supported yet when it is one.
+func TestTheDelegationRoundsRenderAtOneAndAnythingElseIsRefused(t *testing.T) {
+	agent := a2aTestAgent()
+	rounds := func() (corev1.EnvVar, bool) {
+		t.Helper()
+		for _, e := range buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers[0].Env {
+			if e.Name == "A2A_DELEGATION_ROUNDS_MAX" {
+				return e, true
+			}
+		}
+		return corev1.EnvVar{}, false
+	}
+	for _, set := range []string{"", "1", " 1 "} {
+		t.Setenv("A2A_DELEGATION_ROUNDS_MAX", set)
+		if e, ok := rounds(); !ok || e.Value != "1" {
+			t.Errorf("operator %q: gateway renders %+v (%v), want A2A_DELEGATION_ROUNDS_MAX=1", set, e, ok)
+		}
+		if err := ValidateA2ADelegationRoundsMax(); err != nil {
+			t.Errorf("operator %q refused: %v", set, err)
+		}
+	}
+	for _, tc := range []struct{ set, want string }{
+		{"2", "rounds above 1 are not supported yet"},
+		{"16", "rounds above 1 are not supported yet"},
+		{"0", "need an integer"},
+		{"-1", "need an integer"},
+		{"junk", "need an integer"},
+	} {
+		t.Setenv("A2A_DELEGATION_ROUNDS_MAX", tc.set)
+		if e, ok := rounds(); !ok || e.Value != "1" {
+			t.Errorf("operator %q: gateway renders %+v (%v), want 1", tc.set, e, ok)
+		}
+		err := ValidateA2ADelegationRoundsMax()
+		if err == nil || !strings.Contains(err.Error(), "A2A_DELEGATION_ROUNDS_MAX") || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("operator %q: err %v, want one naming the variable and %q", tc.set, err, tc.want)
 		}
 	}
 }

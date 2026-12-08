@@ -42,6 +42,8 @@ human contributors and AI coding agents:
   for.
 - [`docs/testing-map.md`](docs/testing-map.md) says where a new test goes and what runs it.
 - [`docs/contributing-domain-expertise.md`](docs/contributing-domain-expertise.md) covers how domain experts contribute operational scenarios (as lightweight GitHub issues or end-to-end validated pull requests) across the 2x2 autonomy matrix.
+- [`docs/contributing-fix-recipes.md`](docs/contributing-fix-recipes.md) is how to add a fix
+  recipe: a kind of fix kube-agents can open and, once earned, merge unattended.
 - [`docs/designs/live-test-lease.md`](docs/designs/live-test-lease.md) is the lease to take before
   mutating an installation your team shares.
 
@@ -52,3 +54,5 @@ Bug reports, feature requests, and questions:
 here, the [feedback form](https://gke-labs.github.io/kube-agents/feedback/) files one on your
 behalf; the site's [contributing page](https://gke-labs.github.io/kube-agents/contributing/)
 explains when that happens.
+
+A vulnerability is the exception: report it in private, as [`SECURITY.md`](SECURITY.md) describes.

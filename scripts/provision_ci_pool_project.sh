@@ -122,6 +122,10 @@ readonly FORGE_VM_BIND_DELAY_S=10
 # not seen yet. Any other failure stops the step at once.
 readonly FORGE_VM_BIND_RETRY_PATTERN="does not exist"
 readonly FORGE_RECORD_TTL=60
+# The Prow project's `us` repositories this project's build and node identities
+# read: the warm cache image's, and the one for per-commit candidate images.
+# scripts/verify_ci_pool_project.py checks the same two (PROW_READ_REPOSITORIES).
+readonly PROW_READ_REPOSITORIES=(kube-agents kube-agents-candidates)
 # The identity the seeded-fleet reconcile runs as (hack/fleet_reconcile.py, a
 # postsubmit and a daily on main). The IAM step before 1.3 grants it what re-applying
 # bench/tf/fleet needs on the project; step 2 grants it the state bucket.
@@ -343,6 +347,7 @@ if [ "${REGION}" != "us-central1" ]; then
 fi
 
 GITOPS_REPO="gke-agentic/${PROJECT_ID}-infra"
+PROJECT_REPO="gke-agentic/${PROJECT_ID}-project"
 
 # Set by step 1.4 to the App installation this org has for ${APP_ID}, so step 5
 # can link straight to it. Empty means no installation was found, which is a
@@ -354,6 +359,7 @@ echo " Provisioning CI Pool Project: ${PROJECT_ID}"
 echo " Region:       ${REGION}"
 echo " Host cluster: ${HOST_CLUSTER_NAME}"
 echo " GitOps Repo:  ${GITOPS_REPO}"
+echo " Project Repo: ${PROJECT_REPO}"
 echo " GitHub App:   ${APP_ID}"
 echo "================================================================================"
 
@@ -471,6 +477,8 @@ gcloud services enable \
   monitoring.googleapis.com \
   cloudtrace.googleapis.com \
   gkehub.googleapis.com \
+  recommender.googleapis.com \
+  anthosconfigmanagement.googleapis.com \
   iam.googleapis.com \
   cloudkms.googleapis.com \
   dns.googleapis.com \
@@ -516,14 +524,17 @@ gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
 # Cross-project read of the warm cache image. hack/ci-deploy.sh defaults
 # CACHE_IMAGE to us-docker.pkg.dev/kube-agents-prow/kube-agents/platform-agent:latest,
 # which lives in the `us` multi-region repository -- not us-central1.
+# The same read on the repository for per-commit candidate images.
 echo "Granting Artifact Registry reader on kube-agents-prow (location: us)..."
-for member in "${CLOUDBUILD_SA}" "${COMPUTE_SA}"; do
-  gcloud artifacts repositories add-iam-policy-binding kube-agents \
-    --project=kube-agents-prow \
-    --location=us \
-    --member="${member}" \
-    --role="roles/artifactregistry.reader" \
-    --quiet >/dev/null
+for repository in "${PROW_READ_REPOSITORIES[@]}"; do
+  for member in "${CLOUDBUILD_SA}" "${COMPUTE_SA}"; do
+    gcloud artifacts repositories add-iam-policy-binding "${repository}" \
+      --project=kube-agents-prow \
+      --location=us \
+      --member="${member}" \
+      --role="roles/artifactregistry.reader" \
+      --quiet >/dev/null
+  done
 done
 
 # The pull-kube-agents-smoke-test job runs on the build-kube-agents cluster, not
@@ -583,11 +594,24 @@ done
 # compute.loadBalancerAdmin: the stack plants a backend service and a health
 # check on the default pool's instance group (readiness-lb-drain-timeout,
 # defects-b.tf), and the create needs compute.backendServices.*,
-# compute.healthChecks.* and compute.instanceGroups.use.
+# compute.healthChecks.* and compute.instanceGroups.use; the rejected PSC
+# endpoint (psc-rejected-endpoint, main.tf) adds an unmanaged instance group
+# (compute.instanceGroups.create), a regional health check and backend service.
 # compute.networkAdmin: the stack plants a VPC network peered with `default`
 # (declared-mtu-peering, main.tf), and the create needs compute.networks.create,
 # .delete, .addPeering, .removePeering and .updatePeering, which no other role
-# here carries.
+# here carries; the rejected PSC endpoint adds two VPCs and their subnets, a
+# service attachment (compute.serviceAttachments.*, networkAdmin's alone), two
+# forwarding rules (one a PSC endpoint) and an internal address.
+# gkehub.editor: the stack registers seeded-a to the project's fleet and turns
+# on the Config Sync feature for it on a project listed in
+# post_merge_sync_projects (bench/tf/fleet/config-sync.tf), which needs
+# gkehub.memberships.* and gkehub.features.*; editor, not admin, which adds
+# setIamPolicy.
+# iam.roleAdmin and serviceusage.serviceUsageAdmin: for the reconcile's
+# requirements backfill, not the stack (hack/fleet_reconcile.py creates the
+# platform GSA's calendar-mode advice role and enables a required API on a
+# project registered before either was required).
 echo "Granting the seeded-fleet reconciler access to ${PROJECT_ID}..."
 for role in \
   roles/compute.instanceAdmin.v1 \
@@ -597,9 +621,12 @@ for role in \
   roles/compute.storageAdmin \
   roles/compute.viewer \
   roles/container.admin \
+  roles/gkehub.editor \
+  roles/iam.roleAdmin \
   roles/iam.serviceAccountAdmin \
   roles/iam.serviceAccountUser \
   roles/resourcemanager.projectIamAdmin \
+  roles/serviceusage.serviceUsageAdmin \
   roles/serviceusage.serviceUsageConsumer; do
   gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
     --member="${FLEET_RECONCILER_SA}" \
@@ -730,7 +757,7 @@ if [ -n "${INST_JSON}" ]; then
   echo "Found GitHub App installation ID: ${INST_ID}"
   # Adding the repo to the installation is the security review (see
   # terraform/examples/ci-pool-minter/README.md), so it happens in the UI.
-  echo "⚠ ${GITOPS_REPO} must be added to GitHub App ${APP_ID}'s installation by hand."
+  echo "⚠ ${GITOPS_REPO} and ${PROJECT_REPO} must be added to GitHub App ${APP_ID}'s installation by hand."
   echo "  That edit widens where a minted token can write. Do it while this runs:"
   echo "  https://github.com/organizations/gke-agentic/settings/installations/${INST_ID}"
   echo "  Step 5 asks you to confirm it before ${PROJECT_ID} can be marked verified."
@@ -755,6 +782,20 @@ echo "  (reader App ${LEDGER_READER_NUMBER} of ${LEDGER_SHARD_COUNT}: ${LEDGER_R
 echo "  except that until the Prow job mounts this App's key the eval reads through reader App 1, so keep the repository on that installation too)."
 echo "  That edit widens which repositories the App can read issues and pull requests in:"
 echo "  https://github.com/organizations/gke-agentic/settings/installations/${LEDGER_INSTALLATION_ID}"
+
+# ─── Step 1.4a: The project repository and the review cases' seeds ─────────────
+echo -e "\n==> [Step 1.4a] Checking the project repository and its seeds..."
+# The repository the eval install's project review reads (docs/ci-pool-projects.md
+# 5.14). Its own script, so a project onboarded before it can get it by hand
+# without a re-run of this one (section 8).
+"${SCRIPT_DIR}/provision_ci_pool_project_repo.sh" "${PROJECT_ID}" "${GITOPS_REPO}" "${PROJECT_REPO}"
+
+# ─── Step 1.4b: The post-merge sync's repository side ─────────────────────────
+echo -e "\n==> [Step 1.4b] Seeding the post-merge fixture and its read-only deploy key..."
+# The declaration, the budget and the deploy key's secret (docs/ci-pool-projects.md
+# 5.13). A step of its own, after the GitOps repository exists and before Step
+# 2.2's fleet apply, which reads the secret on a project the fleet lists.
+"${SCRIPT_DIR}/provision_ci_pool_post_merge_sync.sh" "${PROJECT_ID}" "${GITOPS_REPO}"
 
 # ─── Step 1.5: The self-managed forges' pieces ────────────────────────────────
 echo -e "\n==> [Step 1.5] Reserving the self-managed forges' zone, addresses, firewall rule and VM identity..."
@@ -942,6 +983,15 @@ if [ "${SKIP_HOST_CLUSTER}" != "true" ]; then
     # granting one leases fine and dies the first night the other draws it.
     # Topic-scoped, so this is publish on one topic rather than a Pub/Sub role
     # on the project.
+    #
+    # enable_calendar_mode_advice binds the one-permission
+    # compute.advice.calendarMode custom role to kubeagents-platform-gsa beside
+    # the read-only set. The nightly's obtainability-window-planning-probe runs
+    # `gcloud beta compute advice calendar-mode`, which no viewer role
+    # authorizes, so without it the agent under test blocks on the permission
+    # and the case fails on a credential rather than on its reasoning (#1833).
+    # verify_ci_pool_project.py expects the role, so a project provisioned
+    # before this line reports it missing with the section 3 hand repair.
     cat > "${TFVARS}" <<EOF
 project_id          = "${PROJECT_ID}"
 cluster_name        = "${HOST_CLUSTER_NAME}"
@@ -950,6 +1000,7 @@ api_server_key      = "$(openssl rand -hex 16)"
 model_provider      = "vertex_ai"
 enable_drift_pubsub = true
 drift_pubsub_topic_publishers = ["${PROW_RUNNER_SA}", "${NIGHTLY_RUNNER_SA}"]
+enable_calendar_mode_advice = true
 EOF
 
     KUBE_AGENTS_STATE_BUCKET="${STATE_BUCKET}" \
@@ -1157,13 +1208,15 @@ if [ "${VERIFY_RC}" -eq 2 ] && [ -t 0 ]; then
   fi
   echo "and check that ${GITOPS_REPO} is listed. To add it: Configure -> Repository"
   echo "access -> leave \"Only select repositories\" selected -> add the repo -> Save."
+  echo "Check ${PROJECT_REPO} the same way; the verifier below doesn't read it, so"
+  echo "this check is the only one it gets."
   echo "Do not switch to \"All repositories\"; that list is what keeps the App off"
   echo "every other repository in the org."
   # Every `read` is `|| ...`: at EOF it returns nonzero, which under `set -e`
   # would kill the run at the prompt, and an unanswered prompt has to land on
   # "unconfirmed" rather than fall through into asserting the opposite.
   REPO_CONFIRMED=""
-  read -r -p "Is it listed? [y/N] " REPO_CONFIRMED || REPO_CONFIRMED=""
+  read -r -p "Are both listed? [y/N] " REPO_CONFIRMED || REPO_CONFIRMED=""
   # "No" is a pause, not a dead end -- the operator is at the keyboard and the
   # fix is a browser tab away, so waiting beats ending the run and making them
   # go and find the verifier's re-run invocation. Ctrl-C here is safe: nothing
@@ -1175,7 +1228,7 @@ if [ "${VERIFY_RC}" -eq 2 ] && [ -t 0 ]; then
       # answered the question it was asking -- the operator confirmed nothing.
       echo "Add it now, then answer again (Ctrl-C to finish later)."
       REPO_CONFIRMED=""
-      read -r -p "Is ${GITOPS_REPO} listed? [y/N] " REPO_CONFIRMED || REPO_CONFIRMED=""
+      read -r -p "Are ${GITOPS_REPO} and ${PROJECT_REPO} listed? [y/N] " REPO_CONFIRMED || REPO_CONFIRMED=""
       case "${REPO_CONFIRMED}" in
         [yY] | [yY][eE][sS]) REPO_CONFIRMED="yes" ;;
         *) REPO_CONFIRMED="" ;;

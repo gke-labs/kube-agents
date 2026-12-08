@@ -50,6 +50,12 @@ NOTIFY_PLATFORM_ENV = "A2A_NOTIFY_PLATFORM"
 NOTIFY_CONVERSATIONS_ENV = "A2A_NOTIFY_CONVERSATIONS"
 # What separates the platform names in either variable.
 PLATFORM_LIST_SEPARATOR = ","
+# The platforms NOTIFY_CONVERSATIONS_ENV may name that serve gateway
+# conversations and never home posts: the eval inject door's, which the
+# operator names only under its eval flag. routed_platforms' every-armed-route
+# fallback leaves them out (kanban_chat_notify.CONVERSATION_ONLY_PLATFORMS
+# spells the same tuple).
+CONVERSATION_ONLY_PLATFORMS = ("inject",)
 # The operator projects the home channel it admitted (the CR field, else the
 # channel the gateway learned) into a ConfigMap mounted as a directory in the
 # agent pod, so a learned channel reaches the pod without a restart. One file
@@ -75,6 +81,10 @@ SLACK_PLATFORM = "slack"
 #: thread's own conversation, or nothing).
 TEAMS_PLATFORM = "teams"
 TEAMS_ID_SEGMENTS = 2
+# What a Teams thread's id carries after its conversation: the post that opened
+# it. A personal or group chat has no threads, and the gateway names the chat
+# itself as where a post there landed.
+TEAMS_THREAD_TOKEN = ";messageid="
 # What `a2a notify` needs to reach the bus (a2a/cmd/a2a/main.go, connect): the
 # bus URL and an identity, A2A_BUS_USER or the older NATS_USER.
 BUS_URL_ENV = "NATS_URL"
@@ -219,7 +229,7 @@ def routed_platforms() -> list[str]:
     The rule reads only those two variables and the projected files, so
     every process computes the same list and a learned channel restarts no pod.
     """
-    return home_platforms() or gateway_platforms()
+    return home_platforms() or [p for p in gateway_platforms() if p not in CONVERSATION_ONLY_PLATFORMS]
 
 
 def in_routed_order(platforms: list[str]) -> list[str]:
@@ -393,6 +403,18 @@ def route_unavailable(returncode: int) -> bool:
 def kept(returncode: int) -> bool:
     """Whether a failed send was kept by the gateway for its digest (nothing posted now; do not re-send)."""
     return returncode == NOTIFY_KEPT
+
+
+def names_thread(platform: str, thread_id: str) -> bool:
+    """Whether ``thread_id`` names a thread a later post can reply into.
+
+    False for an empty id, and for a Teams id with no thread in it: a personal
+    or group chat, where a post "on that thread" is a post of its own in the
+    chat.
+    """
+    if not thread_id:
+        return False
+    return platform != TEAMS_PLATFORM or TEAMS_THREAD_TOKEN in thread_id
 
 
 def thread_from_response(platform: str, response: dict) -> str:

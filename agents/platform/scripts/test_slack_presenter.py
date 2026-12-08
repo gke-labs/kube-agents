@@ -713,6 +713,22 @@ class ButtonsTest(unittest.TestCase):
         self.assertEqual([(b["text"]["text"], b["value"]) for b in buttons], [("Fix it", "Fix it"), ("See all 3", "See all 3")])
         self.assertEqual(buttons[0]["style"], "primary")
 
+    def test_a_reports_choice_with_a_reply_carries_it_as_the_buttons_value(self):
+        # The click handler posts the named line only when the message shows it whole, so
+        # the value brings in no text the reader did not see; a choice with no reply keeps its label.
+        blocks = sp.blocks_report(
+            "h",
+            rows=[{"severity": "critical", "text": "**api** on `prod` — no readiness probe"}],
+            choices=["Fix first issue", "Later"],
+            action_id_prefix="kage",
+            replies={"Fix first issue": "Fix first issue: api on prod — no readiness probe"},
+        )
+        buttons = next(b for b in blocks if b["type"] == "actions")["elements"]
+        self.assertEqual(
+            [(b["text"]["text"], b["value"]) for b in buttons],
+            [("Fix first issue", "Fix first issue: api on prod — no readiness probe"), ("Later", "Later")],
+        )
+
     def test_buttons_wrap_at_five(self):
         rows = sp._actions([sp._button(str(i), f"kage.choice.{i}", value=str(i)) for i in range(7)])
         self.assertEqual([len(b["elements"]) for b in rows], [5, 2])
@@ -1103,6 +1119,30 @@ class BlocksReportTest(unittest.TestCase):
         detail = self._report(detail="**" + "y" * (sp.ROW_TEXT_MAX + 50) + "**")[0]["elements"][1]["elements"][0]["text"]
         self.assertLessEqual(len(detail), sp.ROW_TEXT_MAX)
         self.assertNotIn("*", detail)
+
+    def test_fallback_text_places_detail_between_headline_and_rows(self):
+        text = sp.fallback_text(
+            "Audit: 2 critical findings",
+            detail="Opened 1 fix pull request: #101",
+            rows=[{"severity": "critical", "text": "seeded-a: public"}],
+            links=[("Fix PR #101 ↗", "https://github.com/acme/fleet/pull/101")],
+        )
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "*Audit: 2 critical findings*")
+        self.assertEqual(lines[1], "Opened 1 fix pull request: #101")
+        self.assertEqual(lines[2], "`critical` seeded-a: public")
+        self.assertIn("<https://github.com/acme/fleet/pull/101|Fix PR #101 ↗>", lines[3])
+        # Empty detail leaves fallback text unchanged.
+        self.assertEqual(
+            sp.fallback_text("Audit: 2 critical findings", rows=[{"severity": "critical", "text": "x"}]),
+            sp.fallback_text("Audit: 2 critical findings", detail="", rows=[{"severity": "critical", "text": "x"}]),
+        )
+        # Detail strips markdown, escapes Slack mentions/entities, and clips at ROW_TEXT_MAX.
+        escaped = sp.fallback_text("Audit", detail="**A & B** <!channel> " + "z" * (sp.ROW_TEXT_MAX + 50)).splitlines()[1]
+        self.assertNotIn("**", escaped)
+        self.assertIn("&amp;", escaped)
+        self.assertIn("&lt;!channel&gt;", escaped)
+        self.assertLessEqual(len(sp.fallback_text("Audit", detail="z" * (sp.ROW_TEXT_MAX + 50)).splitlines()[1]), sp.ROW_TEXT_MAX)
 
     def test_names_gap_reads_a_negation_as_no_gap(self):
         self.assertTrue(sp.names_gap("seeded-c could not be scanned"))

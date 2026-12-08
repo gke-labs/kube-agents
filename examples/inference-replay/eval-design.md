@@ -61,9 +61,9 @@ Three properties make this sound for grading:
   kernel, and the others listed there). That includes settings like temperature, max tokens,
   reasoning settings and tool choice; only fields that change how the answer is delivered
   (`stream`) or who is asking (`user`, `metadata`) are left out. A stored answer is a real sample from the model for
-  that exact input. What serving it loses is independence between samples, and under pass-only
-  recordings (below) it is also a sample drawn only from runs that passed, which biases a replayed
-  run towards passing.
+  that exact input. What serving it loses is independence between samples. The shared nightly
+  cache keeps answers from failing runs as well as passing ones (below), so it is not biased
+  towards passing; a pull request's own answers and the merge copy stay pass-only.
 - **Tools still run.** Only model calls are replayed. `kubectl`, `gcloud`, scripts and GitHub
   writes execute live, and the verifiers grade the live state and the delivered report. A tool
   result that differs from the recording changes the next request, which misses, and from there
@@ -92,7 +92,7 @@ in the conversation, because each request embeds the ones before it. Hashing nea
 per-message `timestamp` stripped), as the example proxy does, gave 5–7% token-weighted hits in a two-run measurement on a dev install on 2026-09-04.
 
 The normalizer replaces each identifier with a placeholder numbered by first appearance in the
-request (`⟦TASK_1⟧`, `⟦POD_2⟧`, `⟦AGEm_1⟧`), and the mapping works both ways. A stored answer
+request (`⟦TASK_1⟧`, `⟦POD_2⟧`, `⟦AGEms_1⟧`), and the mapping works both ways. A stored answer
 is kept with placeholders; on a hit the placeholders are filled from the current request's
 values, so a replayed `kanban_show` names this run's card, not the recording's. An answer that
 names a placeholder the current request does not bind is not served.
@@ -121,20 +121,44 @@ The rules that keep this safe:
 
 - **Identifiers only, never state.** Counts, statuses, restart numbers, versions (bar the sandbox
   kernel in the system prompt, below), scores and zones stay literal; they are what the agent reasons about. A crashlooping pod's restart count
-  rises between runs, so cases with a live defect replay less, and that is correct.
-- **Only real ages are treated as ages, and they keep their unit.** `5m` and `3d` get different
-  placeholders, because a pod being minutes old instead of days old can be the whole finding. And
+  rises between runs, so cases with a live defect replay less, and that is correct. A pod name's template
+  hash gets a placeholder of its own, which a `pod-template-hash` label or plain ReplicaSet name
+  (`web-<hash>`) shares once a pod name or label has bound it: later in the request, and anywhere in
+  the same string. A hash the key already kept as written, such as a ReplicaSet named in an earlier
+  message or JSON value than any of its pods, stays as written for the whole request. Still as
+  written: a ReplicaSet named after its pods, or earlier in the same string, as a JSON object key
+  or escaped, shortened or joined by `_`; an all-digit hash, which stays one value with the pod's suffix; and a pod's
+  `generateName`, which keeps `kubectl get pod -o json/yaml` output from matching across builds
+  that change the hash.
+- **Only real ages are treated as ages, and they keep their step.** An age keys as the step of
+  `kubectl`'s own age format its length falls in (under 2m, 10m, 3h, 8h, 2d, 8d, 2y, 8y, or older),
+  with the under-10m step split once more at 5m, the kubelet's CrashLoopBackOff cap, never as its
+  number: `5m` and `9m30s` key alike, and so do `52m` and `78m`, but a pod Pending `4m` and one
+  Pending `78m`, or a last BackOff `3m` ago and one `7m` ago, key apart, because a pod being just
+  created instead of stuck, or still crash-looping instead of stopped, can be the whole finding.
+  An age in words (`2 hours ago`) also keys the unit word it is written in, so `52 minutes ago`
+  and `2 hours ago` stay apart. Which of two ages in the same step is older is not kept. And
   something only counts as an age when it clearly is one: in an `AGE` column, an `age:` or
   `lastSeen` field, or "… ago". Kubernetes writes CPU the same way (`120m` means 0.12 of a core),
   and cases get graded on CPU and memory numbers, so those are never touched. (The prototype
-  swapped any number ending in `m`; this rule replaces that.)
+  swapped any number ending in `m`; this rule replaces that.) One exception: the age after the start
+  time in a card view's prior-attempt heading (`… 2026-12-03 07:38, just now)` or `1m ago)`)
+  becomes one token with no unit, since the start time's token already says how long ago in
+  equal or coarser steps, and an answer repeating it is not saved.
+- **A table is re-padded to its placeholders.** `kubectl` pads each column to its longest value, so
+  an IP or pod name one character longer in one run moves the spacing of the whole table even after
+  both are swapped. Each table outside the model's own messages is re-padded to the cells as the key
+  writes them, and marked as re-padded so it never keys like a table left as written, but only when
+  every row has a value at each of the header's column positions; a table with a blank cell stays as
+  written, since splitting it on its gaps could move a value under the wrong column.
 - **Times and IP addresses keep what they mean.** A timestamp isn't just an ID: whether it's in the
   past or the future can be the whole finding (an expired certificate, a CronJob that hasn't run for
   a month). So timestamps, both dates and epoch seconds, become a token for roughly how far from now
   they are ("minutes ago", "days ago", "in the future", and so on), and an expired certificate never
   matches a valid one. Anything in the last hour is one token and anything in the next hour
   another, so run-to-run timing jitter (a card read 50 or 70 seconds after it was claimed) doesn't change the
-  key. A spelled-out date with no time of day, like the "Conversation started: Thursday, November
+  key. The time on an `ls -la` line for `..` is one fixed token: it is the parent directory's
+  mtime, which tracks how long the install has been up. A spelled-out date with no time of day, like the "Conversation started: Thursday, November
   05, 2026" line Hermes puts in the system prompt, becomes how many calendar days it is from the
   request's own day instead ("today", "yesterday", "days ago", ...), counted in the time zone
   written after it, so a nightly recorded on Wednesday still matches a presubmit on Thursday. A
@@ -146,14 +170,20 @@ The rules that keep this safe:
   the key keeps is read: a time inside a timestamp that is itself turned into a how-far-from-now
   token doesn't count, since that token keeps its hour, and neither does one in a value the key
   drops or replaces with a placeholder. Dotted and compact times (`10.42.01`, `1042Z`) aren't
-  read, since they look like version numbers. An answer that names one of these dates isn't
-  saved, since replayed the next day it would carry the wrong date.
+  read, since they look like version numbers. The one exception is a 14-digit UTC stamp
+  (`20261203083630`, what `date -u +%Y%m%d%H%M%S` prints for a branch name) from the hour before
+  the request: it is this run's, so it gets a numbered placeholder and is put back in answers like
+  an identifier; an older or future one stays as written. An answer that names one of these dates
+  isn't saved, since replayed the next day it would carry the wrong date.
   The answer is read for dates in any common shape (`memory/2026-11-04.md`, `20261104`,
   `11/04/2026`, "4 November", "nov-04"), and today's date also counts without the year or by its
   weekday ("findings for November 04"). In the dev-install trials that was 1 of 153 saved answers. Epoch seconds count only under a key that names a time (`created_at`, `ts`,
   `timestamp`); any other 10-digit number, like `memory: 1717986918`, isn't read as a time. IP
   addresses stay as they are whenever the request mentions a network range (like `10.0.0.0/16`),
-  because then which range an IP falls in can matter.
+  because then which range an IP falls in can matter. Special-purpose addresses always stay as they
+  are: loopback (`127.0.0.0/8`), `0.0.0.0`, link-local (`169.254.0.0/16`, which holds the metadata
+  server) and `255.255.255.255`. Each means the same thing in every run, so a placeholder would only
+  make `127.0.0.1` key like `0.0.0.0`.
 - **Opaque fields are never edited.** Fields named for signatures, `provider_specific_fields`,
   and the `id`/`tool_call_id` of tool calls: LiteLLM embeds Gemini's thought signature in
   tool-call ids (`call_…__thought__<base64>`), and rewriting a digit inside it corrupts the
@@ -205,7 +235,8 @@ The rules that keep this safe:
   key needs it. Thinking blocks are kept, since a client that sends them back keys on them.
 - **An answer that repeats a number we swapped isn't saved.** Some values are swapped in the
   request but can't safely be put back in an answer: bare numbers like a `pid`, a row `id`, a
-  kanban `comment_id`, `resourceVersion` or `generation`, and epoch timestamps, which become an unnumbered
+  kanban `comment_id`, `resourceVersion` or `generation`, the `build-id` label most bench fixtures
+  put on what they plant (the Prow build id), and epoch timestamps, which become an unnumbered
   how-far-from-now time token. If the model's answer repeats one of those values (say it answers
   `kill 4821` after reading `pid 4821`), a later run would get the old number back. So the proxy checks each answer before
   saving it, and if it repeats any of those values, it doesn't save it. That request just goes to
@@ -270,6 +301,16 @@ The rules that keep this safe:
   inventory file exists yet") is still served across runs. In the Nov 12 nightlies none of the 300
   answers that came straight after a not-found result talked about a missing file other than by
   naming it.
+- **The fleet audit's ledger probes are dropped from the key.** When `start`'s label listing for
+  the stream's ledger comes back empty, it reads the ledgers the report store remembers, highest
+  first, until one is open and labelled or a read fails, and logs one
+  `[FLEET-AUDIT] forge issue-view <repo> #<n>` line per read. Which
+  numbers, and how many, come from the install's run history. So the run of those lines straight
+  after a `forge issue-list <repo>` line for the same repository keys the same whatever it holds;
+  what the reads found (the `issue` field, the "left out" warning, a failed read) stays. The
+  comment read of a ledger the listing found, when it comes straight after the listing, is
+  dropped too; its number stays keyed through `issue`. An answer that holds a number only those
+  lines held isn't saved.
 - **The eval pool project is an identifier.** Every Prow build leases its own GCP project,
   `kube-agents-evals` or `kube-agents-evals-<n>`, and its name is in 94% of requests (Nov 7 shadow
   data): the Cluster Agent's profile name (`cluster-kube-agents-evals-31-seeded-a-…`), the front
@@ -284,12 +325,25 @@ The rules that keep this safe:
   (`project_id%3D%22kube-agents-evals-22%22`). In a run in the bare project, an answer that names
   one of those constant names still holds the project's name inside it and isn't saved.
 - **Other per-run names are identifiers too:** a repository's commit, written as
-  `owner/repo@<sha>` or in a forge URL (`/blob/<sha>/`), since each pool project's repository has
-  its own history; the fleet audit's clone directory, `declared-intent-` and eight random
-  characters; and a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type and status stay
-  literal. An answer that quotes a bound commit anywhere is served with this run's commit. One
-  that holds a longer or shorter form of it than the request does (`c99b1ab` for
-  `c99b1ab1fee8…`) isn't saved, since nothing binds that form.
+  `owner/repo@<sha>`, in a forge URL (`/blob/<sha>/`) or as a whole lowercase 40-hex value under
+  any JSON `sha` key (the runbook lookup's GitOps head, and the repository commits the fleet audit,
+  `inspect-repository`, decision memory and the API deprecation scan print) or `revision` key (the
+  version-control verbs' clone head, published commit and remote branch tip), since each pool
+  project's repository has its own history; the fleet audit's clone directory, `declared-intent-`
+  and eight random characters; a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
+  and status stay literal; and a Cloud Monitoring alert policy or condition id
+  (`alertPolicies/<id>/conditions/<id>`, or a Cloud Console link's `/monitoring/alerting/policies/<id>`, which binds to the same placeholder), which the monitoring fixture creates afresh every run. An uppercase or shorter value under either key stays literal, and so does a
+  full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
+  placeholders would lose that one abbreviates the other. A node pool's instance group and its nodes
+  share a hash but get separate placeholders on purpose: nothing infers a node's group or zone from
+  the hash (zones come from node labels, which stay literal, and group-to-pool links from
+  `instanceGroupUrls`). An answer that quotes a bound commit
+  anywhere is served with this run's commit. One that holds a longer or shorter form of it than
+  the request does (`c99b1ab` for `c99b1ab1fee8…`) isn't saved, since nothing binds that form.
+  A container's runtime id (`containerd://<64 hex>`, or `docker://`, `cri-o://`), new at every
+  container start, is bound the same way, numbered by first appearance so whether two reads name the
+  same container stays in the key; a runtime version (`containerd://1.7.34`), an image
+  digest and the restart count stay literal.
 - **An earlier run's proposal in `submit_suggestion`'s notice is bound.** When `prepare` finds that
   a closed or merged proposal last used the branch name, it says so ("… was the source of
   `https://github.com/<owner>/<repo>/pull/1399`, which is closed. That proposal's last revision,
@@ -310,8 +364,9 @@ The rules that keep this safe:
 - **Where a warning line lands doesn't change the key.** The shell tool mixes a command's errors
   and its normal output in whatever order they arrive. So the same `gcloud` command, with the same
   output, put its `WARNING:` line before the JSON in one run and after it in the next, and that one
-  difference cost the obtainability case the rest of its conversation in the replay lane. When a text is one JSON document with `WARNING: ` lines before or after it (each with any indented lines that continue it), the key puts the warnings after the JSON. Any other text keeps its order, because there the order can mean something: `WARNING: disk pressure` then `Pod evicted` is not the same story told backwards. The text the agent sees isn't touched.
+  difference cost the obtainability case the rest of its conversation in the replay lane. When a text is one JSON document with `WARNING: ` lines before or after it (each with any indented lines that continue it), the key puts the warnings after the JSON. Any other text keeps its order, because there the order can mean something: `WARNING: disk pressure` then `Pod evicted` is not the same story told backwards. gcloud's `Fetching server config for <location>` progress line moves the same way, after the JSON documents of a chained command, when nothing else is in the text. The text the agent sees isn't touched.
 - **A skill's file listing doesn't change the key by its order.** Hermes' `skill_view` result lists the skill's `linked_files` (and, for a missing file, `available_files`) in directory order, which differs from pod to pod, so in a tool message answering a `skill_view` call the key sorts each of those lists, also when Hermes has appended a notice after the result, and leaves every other field, and every other tool's output, in its order. A result too large to send whole, which Hermes cuts to a preview, keeps its order.
+- **A file search's listing doesn't change the key by its walk order.** Hermes' `search_files` with `target="files"` (or its alias `"find"`) lists paths in ripgrep's traversal order unless asked for `order="modified"`, and that order differs from install to install, so in a tool message answering such a call left in the default order the key sorts `files`, also when Hermes has appended a notice after the result, but only when the result is `total_count` and exactly that many `files`: a truncated, timed-out or later-page result is a walk-order subset and keeps its order, as does a newest-first listing.
 - **The sandbox's kernel version in the system prompt doesn't change the key.** Hermes ends its
   system prompt with a runtime environment block whose `OS: Linux 6.12.105+` line is the kernel of
   the node the sandbox landed on. Nodes of one pool can run different patch versions: on the Nov 18
@@ -326,12 +381,15 @@ The rules that keep this safe:
   working directory) are the same on every node or already keyed.
 
 Classes the prototype maps: UUID, Hermes session id, ISO timestamp, kanban task id, A2A task id,
-inject message id, GKE node name, pod name with ReplicaSet hash, IP, `pid`/`run_id`/numeric `id`/
+inject message id, GKE node name, pod name with ReplicaSet hash (also in kubelet's `<pod>_<namespace>(<uid>)` form), IP, `pid`/`run_id`/numeric `id`/
 `resourceVersion`/`generation`, scratch file `_<epoch>_<pid>` suffixes, and ages; the eval pool
 project, repository commits, the declared-intent clone directory and GKE operation IDs came later,
 from the Nov 7 shadow data, and the kanban `comment_id` (a row id counting every comment on the
 install's board) from the Nov 10 replay-lane trial, and the spent proposal's number and revision in
-`submit_suggestion`'s notice from the Nov 12 nightlies. Epoch seconds
+`submit_suggestion`'s notice from the Nov 12 nightlies, the hashes in GKE instance group, pod range
+and Autopilot node and auto-provisioned pool names (the cluster and pool kept) from the December replay
+lane, and the compact UTC stamp, the Cloud Monitoring alert policy and condition ids and the
+`build-id` label from the Dec 3 replay lane. Epoch seconds
 become an unnumbered how-far-from-now time token rather than a numbered placeholder, because two
 events in one second would otherwise shift every later number. The measurements found two gaps,
 `ls -l` dates (`Nov  2 04:13`) and Hermes' terminal-output cache file suffixes (`…-89b0.log`); the
@@ -535,8 +593,8 @@ writer be a different account that runs outside the cluster: the nightly uploads
 inside the cluster, the job copies them out while it runs, and only these two can put them in the
 shared cache:
 
-- **The nightly.** It runs `main`'s code as `eval-baseline-recorder` and uploads answers from runs
-  that passed. It streams them out of the cluster as it goes, the way it already streams its
+- **The nightly.** It runs `main`'s code as `eval-baseline-recorder` and uploads the answers its
+  graded runs gave. It streams them out of the cluster as it goes, the way it already streams its
   results, instead of keeping them there until the end. Its eval cluster is a pool project too, so a
   pull request job could reach in and change answers left sitting there for hours.
 - **A copy job that runs when a pull request merges.** It runs as a trusted account and copies the
@@ -579,7 +637,7 @@ is read.
 ```mermaid
 flowchart LR
     subgraph trusted["Trusted writers (outside the eval cluster)"]
-        nightly["Nightly run<br/>(saves passing runs, never replays)"]
+        nightly["Nightly run<br/>(saves graded runs, never replays)"]
         copy["Merge copy job<br/>(copies a merged PR's answers)"]
     end
     pre["Pull request run<br/>(uses the pull request's code)"]
@@ -597,8 +655,8 @@ flowchart LR
 
 Protecting writes isn't enough. The proxy decides when two requests match, so whoever controls it
 controls what gets replayed. If a pull request could change the normalizer, it could make its
-requests match `main`'s passing recordings, by accident or on purpose (say, by swapping every tool
-result for the same placeholder). The old passing answers would be replayed, and a broken pull
+requests match `main`'s recordings, by accident or on purpose (say, by swapping every tool
+result for the same placeholder). The old answers would be replayed, and a broken pull
 request would pass without anything being written to the cache. So:
 
 - the proxy and its normalizer are built from the base branch (`PULL_BASE_SHA`), the same way the
@@ -611,7 +669,8 @@ request would pass without anything being written to the cache. So:
 Shadow mode (rollout step 1) doesn't follow the first rule yet: CI builds its proxy from the commit
 under test. That's acceptable while it serves nothing, since a pull request that changed the proxy
 could only change what gets logged about its own run, never a verdict. Replay can't start until the
-proxy is built from the base branch.
+proxy is built from the base branch. `EVAL_REPLAY_PROXY_FROM_BASE=true` builds it that way; it is
+off by default and changes no mode. No job sets it yet, and the cache fetch and collector still run from the pull request's checkout, so both need the same pinning before replay can start.
 
 Like the scorer's pin, this still relies on review of changes to the deploy scripts that do the
 pinning, since those run from the pull request's code: a root approver's approval (self-approval on
@@ -711,14 +770,21 @@ flowchart TD
     own -- "no" --> model --> save
 ```
 
-### Only save answers from runs that passed
+### Save every real answer from graded runs
 
-A replayed answer leads to the same result as the run it came from. If we saved answers from a run
-that failed by bad luck, every pull request that hit those answers would fail too, until a prompt
-change cleared them. So we only keep answers from runs that passed. That way a pull request that
-doesn't touch a case replays a passing run, and a pull request that does touch it changes the
-requests and runs live. The writers above apply that rule: the nightly uploads only passing runs,
-and the merge copy takes only the merged pull request's last passing presubmit.
+The nightly publishes every answer a graded run got, whether that run passed or failed. Keeping
+only passing runs' answers made a model-driven flaky case look healthier on replay than live: a
+night that passed a case once in three runs left one recording, and every replayed run followed
+it. Serving an answer from a failing run is safe for the same reason serving any answer is: the
+key covers the whole conversation, every tool result included, so an answer from a run that broke
+for an infrastructure reason is served only when the same inputs recur. The merge copy, not built,
+still takes only the merged pull request's last passing presubmit, since there one failed sample
+is the problem.
+
+Only real answers are stored: record mode refuses a non-200 response, a stream cut short, a client
+that went away, an answer with no content and no tool calls, a fallback's answer, and a reply whose
+`finish_reason` names anything but `stop` or `tool_calls` (cut off at the token limit, filtered). A
+reply naming none is stored and served as `stop`; every line logs the raw value.
 
 **Telling the runs in a build apart.** One presubmit build isn't one run. It's about 45 runs (around
 15 cases, three times each) going at the same time on the same install, and a build can pass while
@@ -726,39 +792,40 @@ some of those runs fail. Most requests can be tied to their run after the fact w
 have, and the rest carry a run tag (below). A worker's request names the card it's working on (its first
 message is "work kanban task t\_…"), and a front door's request names the cards it created (what
 its `kanban_create` calls returned). Each run's `results.json` lists the cards its workers worked,
-and whether it passed. So the copy job can match each saved answer to its card, the card to its
-run, and the run to pass or fail, and copy only the passing ones. A front door's first request
+and whether it passed. So the nightly's publisher can match each saved answer to its card and the
+card to a graded run, and copy what graded runs gave. Only bench-gate's grading says which attempt
+of a repetition counted, so an answer waits for its case to be graded, though not for a pass. The
+merge copy, not built, would match the same way and still take only the passing presubmit's. A front door's first request
 names no card at all, only the case's prompt, and the board reads before its first card name none
 either. Those are matched by the run tag instead: on an eval install the agent stamps every model
 request with its run, case and repetition (`X-Kube-Agents-Eval-Run`), the proxy logs it, and the
 harness writes the same tag beside each run's `results.json`. The run part is new on every
 attempt, so a retried attempt's requests never count for the attempt that was graded. A request
 with a card must also agree with its tag; when they name different runs, its answer isn't copied.
-A request with neither a card nor a tag isn't copied at all.
+A request with neither a card nor a tag isn't copied at all, nor is one from traffic no graded run
+owns.
 
-**Every passing answer is kept, and handed out in turn.** Each case runs three times, and the runs
-often answer the same request differently. If the cache kept only the first answer to each request,
-a failing run that happened to answer first would cost the request its passing answers, and every
-replayed run of the case would follow that one recording, so three runs would be one sample
-counted three times. So the cache keeps every distinct answer to a request, each under a name made
-of the request's fingerprint and a hash of the answer exactly as it is stored and served, written
-once like every other object; only those a passing run gave are published, decided answer by
-answer, so two runs that gave the same answer share one file and two that differed in any served
-word or action never do. The replay proxy hands a request's answers out in turn, each as often as
-passing runs gave it: a request whose passing runs answered one way nine times and another way once
-is served the second answer one time in ten, in a fixed order, rather than every other time.
-Identical answers share one file, so without the count a rare answer would be served as often as
-the common one. Once a run is served one answer, its next request holds that answer, so it only
-matches what followed that answer in a recording. Each proxy pod keeps its own count, and two runs that ask at
-once can take turns in either order, so this spreads runs across recordings rather than giving each
-run its own. Giving each run exactly one recording would mean serving by the run tag above, which
-the proxy logs but does not serve by yet.
+**Every answer is kept, and picked by a seeded weighted draw.** Each case runs three times, and the
+runs often answer the same request differently. If the cache kept only the first answer to each
+request, every replayed run of the case would follow that one recording, so three runs would be one
+sample counted three times. So the cache keeps every distinct answer to a request, each under a
+name made of the request's fingerprint and a hash of the answer exactly as it is stored and served,
+written once like every other object, so two runs that gave the same answer share one file and two
+that differed in any served word or action never do. The replay proxy picks among a request's
+answers at random in proportion to how often graded runs gave each, with a seed made from the run
+tag above (run id, case, repetition), the key and how often this pod already looked that pair up. A rotation would spread repetitions more evenly
+than the model does: if one answer leads to failure a third of the time, live runs all take it
+about one run in 27 and the case goes red, which a rotation over three repetitions never does. The
+draw keeps that, and stays reproducible: the same run makes the same picks, and a `/retest` (a new
+run id) draws again, as a live re-run would, and so does a run re-sending the same request. A refused answer falls through to a draw over the rest
+by their weights; the request goes live only when every answer is refused. An untagged request
+seeds from the key and the proxy pod's count of untagged lookups of it.
 
-The lane loads only answers that a passing run of a night inside its 30-hour window produced
-(older-layout answers aside). A
-night's record lists the answers its passing runs gave, so an older object that a later night only
-found already in the bucket never comes in on that night's record. The record also counts how many
-requests from passing runs got each answer, and the lane adds the counts of the nights in its window.
+The lane loads only answers that a graded run of a night inside its 30-hour window produced
+(older-layout answers aside). A night's record lists the answers its graded runs gave, so an older
+object that a later night only found already in the bucket never comes in on that night's record.
+The record also counts how many requests from graded runs got each answer, and the lane adds the
+counts of the nights in its window.
 
 ### Prompts change often
 
@@ -810,10 +877,10 @@ shadow mode or the lane shows that happens often, keeping one run live is the ch
 
 ## What changes for the gate
 
-When runs replay, the three runs of a case are no longer independent. And because we only save
-passing runs, a case a pull request didn't touch will pass on replay. So the "all three runs failed"
-rule can only be triggered by the parts of a run that ran live. That's what we want for a pull
-request that didn't cause the failure. But it raises three things the eval crew needs to decide
+When runs replay, the three runs of a case are no longer independent. The cache keeps failing
+runs' answers too, so a case that is flaky on `main` can go red on replay, as it can live; a case
+`main` passes reliably will pass on replay, and the "all three runs failed" rule is then triggered
+by the parts of a run that ran live or by the model's own odds on `main`. But it raises three things the eval crew needs to decide
 before stage 3 of the rollout (turning replay on):
 
 - **Comparisons with `main` get biased.** Two checks compare a pull request with `main`'s numbers
@@ -822,8 +889,10 @@ before stage 3 of the rollout (turning replay on):
   both. One option is to count only runs that went live before the part of the case that gets
   checked; another is to compare against a `main` baseline that was also replayed. Caching the judge
   (open questions) would make this worse.
-- **Flaky cases look stable.** A case that's flaky on `main` stops showing its flakiness on unrelated
-  pull requests. The nightly still shows it.
+- **Flaky cases look steadier on a pull request's own answers.** The shared nightly cache serves a
+  flaky case's failing answers too, so it stays as flaky on replay as live. A pull request's own
+  answers and the merge copy keep only passing runs' answers, so where those serve, a case flaky on
+  `main` can look steadier than it is. The nightly still shows it.
 - **Token counts look like the model ran.** A replayed answer comes with the token counts from the
   original run. So the eval record's token numbers, and rung 3's check that the run really called a
   model, both act as if the model was called. To show real savings per run, we match the proxy's log
@@ -906,10 +975,11 @@ before stage 3 of the rollout (turning replay on):
    recording night ran. Its results
    don't block anything and aren't written to the evidence store. For this the nightly saves its
    answers, every distinct answer to each fingerprint, as the trusted writer in "Who can write to
-   the cache"; the lane only reads them, and hands a request's answers out in turn ("Only save
-   answers from runs that passed"). For each conversation it records
+   the cache"; the lane only reads them, and picks among a request's answers by a seeded weighted
+   draw ("Save every real answer from graded runs"). For each conversation it records
    how many messages and tokens were replayed before the first miss, what caused that miss (the proxy has the cache, so it logs the closest saved request, which message first differed, and
-   short cleaned-up snippets of both sides), and whether the run's verdict matched the live nightly's. Every miss here is real: a
+   short cleaned-up snippets of both sides), and whether the replayed run passed; each case's
+   replayed verdicts sit beside the newest recording night's on the same commit. Every miss here is real: a
    normalizer gap to fix, or a real difference in the cluster or the code. Because a conversation
    runs live after its first miss, each one tells us its first miss only, which is what replay would
    actually save.
@@ -920,8 +990,8 @@ before stage 3 of the rollout (turning replay on):
    **Built:** the dev-install runs ("Replay lane trials"), the CI wiring
    ([`hack/replay-proxy/README.md`](../../hack/replay-proxy/README.md#record-and-replay-the-replay-lane))
    and the bucket ([`docs/ci-pool-projects.md`](../../docs/ci-pool-projects.md)). A nightly running
-   as `eval-baseline-recorder` records, and uploads the answers whose runs passed to a bucket only
-   that account can write. It works out which run each answer came from using the cards each
+   as `eval-baseline-recorder` records, and uploads the answers graded runs gave, passing or
+   failing, to a bucket only that account can write. It works out which run each answer came from using the cards each
    request and each run's results name, or, for a request with no card, from the run tag the agent
    stamps on it, and a request whose tag and card name different runs is not published ("Telling
    the runs in a build apart"). A periodic at 06:00 UTC replays the previous nights' complete
@@ -930,16 +1000,22 @@ before stage 3 of the rollout (turning replay on):
    it asks: it measures replay on unchanged code, and the drift `main` takes overnight is shadow
    mode's to measure. A regression in the lane's own code is then caught a night later. It reports what was
    served before each first miss, the miss causes, and each case's verdicts beside the newest recording night's on the same commit.
-   Only passing runs' answers are published, so replay could push a flaky case toward passing; the
-   lane's safety cases (`hack/eval/replay-lane-safety-cases.txt`) therefore run live before the
-   cache is seeded and then replayed, and the report sets the two pass rates side by side.
+   It runs every case in `hack/eval/presubmit-cases.txt`, derived from that file, the ones that
+   open a pull request included, so every case stage 3 would replay has been replayed here first.
+   The nightly and the presubmit already open those pull requests live, in the same per-lease test
+   repositories with the same GitHub App, and the lane is where replay bugs on GitHub-writing steps
+   get caught before presubmits replay them.
+   The lane's safety cases (`hack/eval/replay-lane-safety-cases.txt`) run live before the cache is
+   seeded and then replayed, and the report sets the two pass rates side by side, which shows
+   whether replay keeps a flaky case as flaky as live.
    The bucket's grants say who uploaded, not that nothing touched the night. A presubmit leased
    into the same pool project as a running nightly can reach the nightly's proxy, or the LiteLLM
    behind it, with the Prow runner's `roles/container.admin`, and the nightly then publishes what
    they hold ("Who can write to the cache" names this). That doesn't matter while the lane only
    measures. It must be closed before replay gates anything (stage 3), for example by recording
-   only on projects no presubmit can lease. **Not built:** the periodic's Prow job, in
-   `oss-test-infra`; the merge copy job and a pull request's own saved answers. The estimate the decision rests on
+   only on projects no presubmit can lease. The periodic's Prow job, in `oss-test-infra`, runs daily
+   ([`docs/ci-pool-projects.md`](../../docs/ci-pool-projects.md), "The replay lane"). **Not
+   built:** the merge copy job and a pull request's own saved answers. The estimate the decision rests on
    combines both: what replay saves per conversation (this lane) times how often pull request
    conversations start on a saved recording (shadow mode).
 
@@ -976,9 +1052,9 @@ request, so the gate stays fair, and we add cases as each one's lane results hol
 ## Open questions
 
 - **Serving by run, for one recording per run.** Every request already carries its run tag, and
-  the proxy logs it. Serving each of the three runs its own recording means choosing among a key's
-  answers by that tag rather than in turn. Worth doing only if shadow mode shows replay is worth
-  turning on.
+  the proxy seeds its pick among a key's answers with it. Serving each of the three runs its own
+  whole recording (every key from one recorded run) would go further. Worth doing only if shadow
+  mode shows replay is worth turning on.
 - **Should the judge be cached too?** When a whole run is replayed, the judge gets exactly the same
   input as before. The judge takes 11 to 19% of a run's time. The same key rules would apply.
 - **How do we keep a pull request's answers safe until it merges?** See "The tricky part" above. We

@@ -186,6 +186,37 @@ func TestAStoredReportOutlivesARestart(t *testing.T) {
 	}
 }
 
+// A report the inject door's plant route planted is an eval's test plant: it
+// stays in the plant route's own in-memory cache, is never written to the
+// bucket, and is gone after a restart. A report the notify route kept under
+// a planted-shaped root is stored as any other, but a turn naming that root
+// reads the plant cache alone, so the stored row is never attached as a plant.
+func TestAPlantedReportIsNeverStoredAndDoesNotOutliveARestart(t *testing.T) {
+	t.Parallel()
+	r, _ := startRigWithSpawnerCap(t, "platform", 0, nil)
+	const conv = injectKeyPrefix + "eval-plant-durable"
+	const planted = plantRootPrefix + "0a1b2c3d"
+	gatewayConversations{g: r.g}.KeepPlantedReport(conv, planted, "a planted report: np-quartz-7 is at 92%")
+	rec := &SessionRecord{Key: conv}
+	if got, _, ok := r.g.relayedReport(rec, planted); !ok || got.Text != "a planted report: np-quartz-7 is at 92%" {
+		t.Fatalf("the plant before the restart: %+v %v", got, ok)
+	}
+	addr := lib.ReportAddress{ChatID: conv, ThreadID: conv + lib.ReportReplyTaskSep + planted}
+	if row, ok := readReportRow(t, reportKV(t, r), addr.Key()); ok {
+		t.Fatalf("the plant was stored: %+v", row)
+	}
+	const shaped = plantRootPrefix + "notify-kept"
+	r.g.reports.put(conv, shaped, "kept by the notify route")
+
+	r2, _ := restartRig(t, r)
+	if got, _, ok := r2.g.relayedReport(rec, planted); ok {
+		t.Fatalf("the plant outlived the restart: %+v", got)
+	}
+	if got, _, ok := r2.g.relayedReport(rec, shaped); ok {
+		t.Fatalf("a stored report under a planted-shaped root was attached as a plant: %+v", got)
+	}
+}
+
 // fakeReports is a reportBackend in memory, for the pushedReports logic
 // without a bus.
 type fakeReports struct {

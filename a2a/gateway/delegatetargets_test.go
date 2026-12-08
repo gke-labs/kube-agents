@@ -211,8 +211,23 @@ func TestDelegateTargetsHoldEveryoneInTheSession(t *testing.T) {
 	}
 }
 
-// A wake runs without the delegate tool, so its submission carries no list.
+// A wake runs without the delegate tool, so its submission carries no list,
+// unless the gateway let it delegate again (#6861): then it carries the list
+// a human turn by the same requester gets.
 func TestAWakeCarriesNoDelegateTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		wakeDelegate bool
+		overflow     bool
+	}{{"a wake", false, false}, {"a wake the gateway let delegate", true, false},
+		// Its child's steer authors overflowed, so the delegation refuses
+		// every target (delegateEntryCheck): the list offers none.
+		{"a wake the gateway let delegate whose child's steers overflowed", true, true}} {
+		t.Run(tc.name, func(t *testing.T) { wakeDelegateTargets(t, tc.wakeDelegate, tc.overflow) })
+	}
+}
+
+func wakeDelegateTargets(t *testing.T, wakeDelegate, overflow bool) {
 	t.Parallel()
 	r, spawn := startRigWithSpawnerRoute(t, RouteSession)
 	rec := &SessionRecord{Key: "discord:g1/t-wk", ContextID: "ctx-wk", Kind: "group"}
@@ -222,7 +237,7 @@ func TestAWakeCarriesNoDelegateTargets(t *testing.T) {
 	r.awaitTask(t, session)
 	got := waitForRecord(t, r, rec.Key, "the record", func(rec *SessionRecord) bool { return rec.BusSession == session })
 	taskID, ok := r.g.startTaskWith(context.Background(), got, taskStart{Text: "the child came back", Role: taskRoleWake,
-		Requester: TaskRequester{Backend: "discord", Subject: "u1"}})
+		Requester: TaskRequester{Backend: "discord", Subject: "u1"}, WakeDelegate: wakeDelegate, SteerAuthorsOverflow: overflow})
 	if !ok {
 		t.Fatal("the wake wasn't submitted")
 	}
@@ -233,8 +248,90 @@ func TestAWakeCarriesNoDelegateTargets(t *testing.T) {
 		}
 		return wake != nil
 	})
-	if _, found, _ := lib.DelegateTargetsOf(messageParts(t, wake)); found {
-		t.Fatal("a wake carried delegate targets")
+	targets, found, _ := lib.DelegateTargetsOf(messageParts(t, wake))
+	if found != wakeDelegate {
+		t.Fatalf("wake (delegate=%v) carried delegate targets: %v", wakeDelegate, found)
+	}
+	if overflow {
+		if len(targets.Targets) != 0 {
+			t.Fatalf("a wake whose child's steers overflowed offered %v, want none", targetNames(targets))
+		}
+		return
+	}
+	// A wake delegates only to an agent profile (delegateEntryCheck), so a
+	// granted wake's list leaves platform out.
+	if wakeDelegate && slices.Contains(targetNames(targets), targetPlatform) {
+		t.Fatalf("a wake that may delegate carried %v, want platform left out", targetNames(targets))
+	}
+}
+
+// TestAGrantedWakesTargetsCountItsChildsSteerAuthors: a wake carries its
+// child's steer authors (startWake), which the delegation checks, so the list
+// a granted wake is offered leaves out a target whose list doesn't admit
+// them, here u3, who steered the child, off platform's list.
+func TestAGrantedWakesTargetsCountItsChildsSteerAuthors(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawnerRoute(t, RouteSession)
+	rec := &SessionRecord{Key: "discord:g1/t-wk-steer", ContextID: "ctx-wk-steer", Kind: "group"}
+	r.adapter.inbox <- InboundMessage{Conversation: rec.Key, Kind: "group", AuthorID: "1001", MessageID: "wks-1", Text: "hello"}
+	waitFor(t, "the session spawned", func() bool { return len(spawn.calls()) == 1 })
+	session := spawn.calls()[0].Session
+	r.awaitTask(t, session)
+	got := waitForRecord(t, r, rec.Key, "the record", func(rec *SessionRecord) bool { return rec.BusSession == session })
+	// triage admits everyone already in the session and the requester, so
+	// only u3, the child's steerer, can take it out. (A profile, since a
+	// wake's list leaves platform out whoever steered.)
+	listed := map[string]bool{}
+	present, _, _ := delegateAuthors(got, TaskRequester{Backend: "discord", Subject: "u1"})
+	for _, a := range present {
+		listed[a.Subject] = true
+	}
+	r.g.profiles.put("cluster", &lib.AgentCard{Name: "cluster"})
+	r.g.profiles.put("triage", &lib.AgentCard{Name: "triage"})
+	r.g.targetAllowed = map[string]map[string]map[string]bool{"triage": {"discord": listed}}
+	taskID, ok := r.g.startTaskWith(context.Background(), got, taskStart{Text: "the child came back", Role: taskRoleWake,
+		Requester: TaskRequester{Backend: "discord", Subject: "u1"}, WakeDelegate: true,
+		SteerAuthors: []TaskRequester{{Backend: "discord", Subject: "u3"}}})
+	if !ok {
+		t.Fatal("the wake wasn't submitted")
+	}
+	var wake *lib.Envelope
+	waitFor(t, "the wake on the bus", func() bool {
+		for _, e := range streamEnvelopes(t, r.url, lib.TaskInSubject(session, taskID)) {
+			wake = e.env
+		}
+		return wake != nil
+	})
+	targets, found, _ := lib.DelegateTargetsOf(messageParts(t, wake))
+	if names := targetNames(targets); !found || !slices.Equal(names, []string{"cluster"}) {
+		t.Fatalf("a granted wake whose child u3 steered was offered %v (found %v), want cluster alone: triage refuses u3, and a wake never gets platform", names, found)
+	}
+}
+
+// TestAWakeBelowAScheduleKeepsTheMark: a wake has no route, and the schedule
+// mark still goes on its entry, so the gateway reads it as below a schedule
+// and refuses a delegation from it (delegateEntryCheck).
+func TestAWakeBelowAScheduleKeepsTheMark(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawnerRoute(t, RouteSession)
+	rec := &SessionRecord{Key: "discord:g1/t-wk-sched", ContextID: "ctx-wk-sched", Kind: "group"}
+	r.adapter.inbox <- InboundMessage{Conversation: rec.Key, Kind: "group", AuthorID: "1001", MessageID: "wks-1", Text: "hello"}
+	waitFor(t, "the session spawned", func() bool { return len(spawn.calls()) == 1 })
+	session := spawn.calls()[0].Session
+	r.awaitTask(t, session)
+	got := waitForRecord(t, r, rec.Key, "the record", func(rec *SessionRecord) bool { return rec.BusSession == session })
+	taskID, ok := r.g.startTaskWith(context.Background(), got, taskStart{Text: "the child came back", Role: taskRoleWake,
+		Requester: TaskRequester{Backend: "discord", Subject: "u1"}, Scheduled: true})
+	if !ok {
+		t.Fatal("the wake wasn't submitted")
+	}
+	ref, found := got.TaskRefFor(taskID)
+	if !found || !ref.Scheduled || !ref.belowSchedule() {
+		t.Fatalf("the wake's entry = %+v (found %v), want the schedule mark", ref, found)
+	}
+	_, no := r.g.delegateEntryCheck(got, ref, false, lib.DelegateTask{Addressee: targetPlatform}, true)
+	if no == nil || no.rule != ruleDelegationUnattendedChild {
+		t.Fatalf("a delegation from the wake = %+v, want %s", no, ruleDelegationUnattendedChild)
 	}
 }
 
@@ -372,5 +469,79 @@ func TestDelegateTargetsAdvertiseAWidthOverOne(t *testing.T) {
 		if _, err := lib.DelegateTargetsPart(got); err != nil {
 			t.Errorf("width %d: the list doesn't build a part: %v", tc.width, err)
 		}
+	}
+}
+
+// TestAWakesTargetsLeavePlatformOut: a wake's list drops platform and keeps
+// every profile and the width; any other turn's list is unchanged.
+func TestAWakesTargetsLeavePlatformOut(t *testing.T) {
+	d := newProfileDirectory()
+	d.put("cluster", &lib.AgentCard{Name: "cluster"})
+	d.put("triage", &lib.AgentCard{Name: "triage"})
+	r := TaskRequester{Backend: "discord", Subject: "u1"}
+	g := targetsGateway()
+	g.cfg.DelegationWidthMax = 3
+	wake := g.delegateTargetsFor(taskRoleWake, r, nil, false, d)
+	if got := targetNames(wake); !slices.Equal(got, []string{"cluster", "triage"}) {
+		t.Errorf("a wake's targets = %v, want the two profiles", got)
+	}
+	if wake.WidthMax != 3 {
+		t.Errorf("a wake's width = %d, want it kept", wake.WidthMax)
+	}
+	if got := targetNames(g.delegateTargetsFor("", r, nil, false, d)); !slices.Equal(got, []string{targetPlatform, "cluster", "triage"}) {
+		t.Errorf("a human turn's targets = %v, want all three", got)
+	}
+}
+
+// A scriptsOnly profile (#5622) is on no session's or wake's list: its
+// delegation, a model turn, would be refused.
+func TestAScriptsOnlyProfileIsOnNoSessionList(t *testing.T) {
+	d := newProfileDirectory()
+	d.put("cluster", &lib.AgentCard{Name: "cluster"})
+	d.put("helpers", &lib.AgentCard{Name: "helpers", ScriptsOnly: true})
+	r := TaskRequester{Backend: "discord", Subject: "u1"}
+	g := targetsGateway()
+	if got := targetNames(g.delegateTargetsFor(taskRoleWake, r, nil, false, d)); !slices.Equal(got, []string{"cluster"}) {
+		t.Errorf("a wake's targets = %v, want cluster alone", got)
+	}
+	if got := targetNames(g.delegateTargetsFor("", r, nil, false, d)); !slices.Equal(got, []string{targetPlatform, "cluster"}) {
+		t.Errorf("a human turn's targets = %v, want platform and cluster", got)
+	}
+}
+
+// TestAWakeAtTheCapGetsAFullListOfProfiles: platform is left out before the
+// cap, so a wake with more profiles than the cap sees the cap's worth of
+// them, not one fewer because platform took a slot.
+func TestAWakeAtTheCapGetsAFullListOfProfiles(t *testing.T) {
+	d := newProfileDirectory()
+	for i := 0; i < lib.DelegateTargetsMax; i++ {
+		name := "p" + string(rune('a'+i%26)) + string(rune('a'+i/26))
+		d.put(name, &lib.AgentCard{Name: name})
+	}
+	r := TaskRequester{Backend: "discord", Subject: "u1"}
+	got := targetsGateway().delegateTargetsFor(taskRoleWake, r, nil, false, d)
+	if len(got.Targets) != lib.DelegateTargetsMax || got.Truncated || slices.Contains(targetNames(got), targetPlatform) {
+		t.Fatalf("%d targets, truncated=%v, names %v; want all %d profiles, untruncated, no platform", len(got.Targets), got.Truncated, targetNames(got), lib.DelegateTargetsMax)
+	}
+	human := targetsGateway().delegateTargetsFor("", r, nil, false, d)
+	if len(human.Targets) != lib.DelegateTargetsMax || !human.Truncated {
+		t.Fatalf("a human turn: %d targets, truncated=%v; want the cap with platform first, truncated", len(human.Targets), human.Truncated)
+	}
+}
+
+// TestAWakeWithNoListIsToldThereIsNoOne: where no list can be attached, a
+// wake gets an empty one, since the tool's fallback (platform) is a target
+// a wake may not ask; any other turn keeps the fallback.
+func TestAWakeWithNoListIsToldThereIsNoOne(t *testing.T) {
+	got := appendWakeNoTargets(nil, taskRoleWake)
+	if len(got) != 1 {
+		t.Fatalf("a wake got %d parts, want one empty list", len(got))
+	}
+	targets, found, err := lib.DelegateTargetsOf(got)
+	if err != nil || !found || len(targets.Targets) != 0 {
+		t.Fatalf("a wake's part = %+v found=%v err=%v, want an empty list", targets, found, err)
+	}
+	if got := appendWakeNoTargets(nil, ""); len(got) != 0 {
+		t.Errorf("a human turn got %d parts, want none (it keeps the fallback)", len(got))
 	}
 }

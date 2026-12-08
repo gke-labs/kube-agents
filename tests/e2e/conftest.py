@@ -178,19 +178,6 @@ def agent_namespace() -> str:
 
 
 
-
-
-@pytest.fixture(scope="session")
-def fleet_audit_streams() -> str:
-    """Resolves FLEET_AUDIT_STREAMS filter ('all' or specific stream name like 'stockout-prevention')."""
-    val = os.environ.get("FLEET_AUDIT_STREAMS")
-    if val:
-        return str(val).strip().lower()
-    cfg = _get_default_config_env()
-    env_vars = cfg.get("env_vars", {})
-    return str(env_vars.get("FLEET_AUDIT_STREAMS") or "all").strip().lower()
-
-
 def _clean(value: Optional[str]) -> Optional[str]:
     """Trims surrounding whitespace, returning None when no name is left."""
     text = str(value).strip() if value else ""
@@ -444,10 +431,10 @@ _AGENT_CONTAINER = "platform-agent"
 
 # The interpreter the relay runs inside _PROXY_CONTAINER. Named here rather than
 # inherited from TunnelConfig's default, whose help text describes it as the
-# dashboard's: this is a real coupling to the image, and it holds because the
-# credential-proxy stage derives from proxy-tools -> agent-base
-# (deploy/docker/Dockerfile) and start-services.sh launches credential_proxy.py
-# with this same path.
+# dashboard's: this is a real coupling to the image. The credential-proxy image
+# was once built on the Hermes image and this was its interpreter; it is built on
+# the python base now, and its proxy-tools stage (deploy/docker/Dockerfile) keeps
+# this path as a symlink to the interpreter so a run against either image works.
 _PROXY_PYTHON = "/opt/hermes/.venv/bin/python3"
 
 # The credential-proxy / agent-api-auth sidecar's authenticated listener, and

@@ -724,3 +724,45 @@ func TestMarkOnly(t *testing.T) {
 		t.Error("the full example is not mark-only")
 	}
 }
+
+// A button shows what a click sends: a label, reply or link label holding a
+// format character (a zero-width mark, a bidirectional control, a tag) is
+// refused, and ButtonText removes exactly those characters.
+func TestButtonTextHoldsNoFormatCharacter(t *testing.T) {
+	formats := map[string]string{
+		"zero-width space":         "\u200b",
+		"zero-width joiner":        "\u200d",
+		"word joiner":              "\u2060",
+		"right-to-left override":   "\u202e",
+		"left-to-right isolate":    "\u2066",
+		"byte order mark":          "\ufeff",
+		"tag latin small letter a": "\U000E0061",
+	}
+	for name, f := range formats {
+		label := "Raise the" + f + " limit"
+		m := full()
+		m.Choices = []Choice{{Text: label}}
+		if layout, _ := Validate(m, Result); ruleField(layout) != "choices[0].text" {
+			t.Errorf("%s in a choice label: Validate = %v, want a choices[0].text refusal", name, layout)
+		}
+		m = full()
+		m.Choices = []Choice{{Text: "Raise the limit", Reply: "Raise the limit" + f + " to 256Mi"}}
+		if layout, _ := Validate(m, Result); ruleField(layout) != "choices[0].reply" {
+			t.Errorf("%s in a choice reply: Validate = %v, want a choices[0].reply refusal", name, layout)
+		}
+		m = full()
+		m.Links = []Link{{Text: "Ledger" + f, URL: "https://github.com/o/r/issues/1"}}
+		if layout, _ := Validate(m, Result); ruleField(layout) != "links[0].text" {
+			t.Errorf("%s in a link label: Validate = %v, want a links[0].text refusal", name, layout)
+		}
+		if got := ButtonText(label); got != "Raise the limit" {
+			t.Errorf("ButtonText(%s) = %q, want it removed", name, got)
+		}
+	}
+	// What it leaves alone: letters, emoji, punctuation and spacing.
+	for _, s := range []string{"Raise the limit", "Région · Zürich", "🚀 Canary first", "a – b"} {
+		if got := ButtonText(s); got != s {
+			t.Errorf("ButtonText(%q) = %q, want it unchanged", s, got)
+		}
+	}
+}

@@ -24,54 +24,75 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// busStreamsDegradedEdit is what a parked pass does to Degraded for the bus
-// streams (parkBusStreamsDegraded).
+// busStreamsDegradedEdit is what a parked pass does to Degraded for the
+// poller-owned conditions (BusStreamsPresent, SlackConnected and A2ABusServersCurrent).
 type busStreamsDegradedEdit int
 
 const (
 	// busStreamsDegradedKeep leaves Degraded as it stands.
 	busStreamsDegradedKeep busStreamsDegradedEdit = iota
 	// busStreamsDegradedSet writes the condition parkBusStreamsDegraded
-	// returns: True/A2ABusStreamsMissing, or a spec refusal the streams'
-	// reason outranked once that reason goes.
+	// returns: True/A2ABusStreamsMissing, True/SlackConnectionFailed,
+	// True/A2ABusServerOutsideMetaGroup, or a spec refusal the poller reason
+	// outranked once that reason goes.
 	busStreamsDegradedSet
-	// busStreamsDegradedClear removes a Degraded/A2ABusStreamsMissing.
+	// busStreamsDegradedClear removes a Degraded carrying one of the poller
+	// reasons (pollerDegradedReasons).
 	busStreamsDegradedClear
 )
 
 // parkBusStreamsDegraded is the Degraded edit a pass parked in
-// updateStatusDegraded makes for the bus streams, and the condition to write
-// for busStreamsDegradedSet (#5707).
+// updateStatusDegraded makes for the poller-owned conditions
+// (BusStreamsPresent, SlackConnected and A2ABusServersCurrent), and the
+// condition to write for
+// busStreamsDegradedSet (#5707).
 //
 // Degraded's reason is otherwise ranked only by updateStatusReady, which a
-// park returns before. The bus-stream poller keeps writing BusStreamsPresent
-// through a park (a failed provision Job or missing sandbox keys can each
-// last days), and every write wakes a pass through the unfiltered
-// PlatformAgent watch, so the parked pass is where Degraded follows it. It
-// does what updateStatusReady would do for this one reason and leaves every
-// other reason alone:
+// park returns before. Both pollers keep writing their conditions through a
+// park (a failed provision Job or missing sandbox keys can each last days),
+// and every write wakes a pass through the unfiltered PlatformAgent watch, so
+// the parked pass is where Degraded follows them. It does what
+// updateStatusReady would do for the poller reasons (pollerDegradedReasons)
+// and leaves every other reason alone:
 //
-//   - streams missing: Degraded reads A2ABusStreamsMissing with the poller's
-//     message, unless it holds a reason updateStatusReady ranks above the
-//     streams (degradedRanksAboveBusStreams). The park did not evaluate that
-//     one, so it stays, as on any park before this.
-//   - streams not missing: a Degraded/A2ABusStreamsMissing gives way to the
-//     spec refusal it outranked, if one applies (specResourceDegraded), and is
-//     removed otherwise, as updateStatusReady removes a Degraded no reason
-//     holds. Any other reason stays; RBACIncomplete in particular is
-//     reportRBACSkew's to clear.
+//   - a poller condition active: Degraded reads the highest active poller
+//     reason with its condition's message, unless Degraded already holds a
+//     reason outside the pollers' that updateStatusReady ranks above it
+//     (degradedRanksAbove).
+//   - no poller condition active: a Degraded carrying a poller reason gives
+//     way to the spec refusal it
+//     outranked, if one applies (specResourceDegraded), and is removed
+//     otherwise, as updateStatusReady removes a Degraded no reason holds. Any
+//     other reason stays; RBACIncomplete in particular is reportRBACSkew's to
+//     clear.
 func parkBusStreamsDegraded(agent *agentv1alpha1.PlatformAgent) (busStreamsDegradedEdit, *metav1.Condition) {
 	degraded := meta.FindStatusCondition(agent.Status.Conditions, degradedConditionType)
 	streams := busStreamsMissingCondition(agent)
-	if streams == nil {
-		if degraded == nil || degraded.Reason != conditionReasonA2ABusStreamsMissing {
+	slackFailed := slackConnectionFailedCondition(agent)
+	outside := busMetaOutsideCondition(agent)
+
+	var wantReason, wantMsg string
+	switch {
+	case streams != nil:
+		wantReason = conditionReasonA2ABusStreamsMissing
+		wantMsg = streams.Message
+	case slackFailed != nil:
+		wantReason = conditionReasonSlackConnectionFailed
+		wantMsg = slackFailed.Message
+	case outside != nil:
+		wantReason = conditionReasonA2ABusServerOutsideMetaGroup
+		wantMsg = outside.Message
+	}
+
+	if wantReason == "" {
+		if degraded == nil || !slices.Contains(pollerDegradedReasons, degraded.Reason) {
 			return busStreamsDegradedKeep, nil
 		}
-		// The streams' reason goes. A spec refusal it outranked comes back,
-		// as updateStatusReady would show it; it is the one lower reason a
-		// park can read from the CR alone. A2AGatewayWaitingForTasks reads
-		// the gateway's pods and Lease, so it is the unparked pass's to put
-		// back, like the reasons ranked above the streams.
+		// The poller reason goes. A spec refusal it outranked comes back, as
+		// updateStatusReady would show it; it is the one lower reason a park
+		// can read from the CR alone. A2AGatewayWaitingForTasks reads the
+		// gateway's pods and Lease, so it is the unparked pass's to put back,
+		// like the reasons ranked above the streams.
 		if reason, msg := specResourceDegraded(agent); reason != "" {
 			return busStreamsDegradedSet, &metav1.Condition{
 				Type: degradedConditionType, Status: metav1.ConditionTrue,
@@ -81,7 +102,11 @@ func parkBusStreamsDegraded(agent *agentv1alpha1.PlatformAgent) (busStreamsDegra
 		return busStreamsDegradedClear, nil
 	}
 	if degraded != nil && degraded.Status == metav1.ConditionTrue {
-		if degradedRanksAboveBusStreams(degraded.Reason) {
+		// A poller reason that no longer holds doesn't outrank the one that
+		// does (A2ABusStreamsMissing cleared while Slack stays down, say):
+		// wantReason is the highest active poller reason, so only a reason
+		// outside the pollers' can rank above it here.
+		if !slices.Contains(pollerDegradedReasons, degraded.Reason) && degradedRanksAbove(degraded.Reason, wantReason) {
 			return busStreamsDegradedKeep, nil
 		}
 		// Current when the reason and message match, as updateStatusReady
@@ -90,7 +115,7 @@ func parkBusStreamsDegraded(agent *agentv1alpha1.PlatformAgent) (busStreamsDegra
 		// and a park that wrote Ready for a spec edit must not leave Degraded
 		// a generation behind. One write brings both level, so this does not
 		// write on every tick.
-		if degraded.Reason == conditionReasonA2ABusStreamsMissing && degraded.Message == streams.Message &&
+		if degraded.Reason == wantReason && degraded.Message == wantMsg &&
 			degraded.ObservedGeneration == agent.Generation {
 			return busStreamsDegradedKeep, nil
 		}
@@ -98,19 +123,25 @@ func parkBusStreamsDegraded(agent *agentv1alpha1.PlatformAgent) (busStreamsDegra
 	return busStreamsDegradedSet, &metav1.Condition{
 		Type:               degradedConditionType,
 		Status:             metav1.ConditionTrue,
-		Reason:             conditionReasonA2ABusStreamsMissing,
-		Message:            streams.Message,
+		Reason:             wantReason,
+		Message:            wantMsg,
 		ObservedGeneration: agent.Generation,
 	}
 }
 
-// degradedRanksAboveBusStreams reports whether updateStatusReady ranks a
-// Degraded reason above A2ABusStreamsMissing. degradedConditionReasons lists
-// the reasons in that ranking, so the ones before the streams reason are the
-// ones above it.
-func degradedRanksAboveBusStreams(reason string) bool {
-	at := slices.Index(degradedConditionReasons, conditionReasonA2ABusStreamsMissing)
-	return slices.Contains(degradedConditionReasons[:max(at, 0)], reason)
+// pollerDegradedReasons are the Degraded reasons a parked pass follows from
+// the pollers' conditions, in updateStatusReady's order.
+var pollerDegradedReasons = []string{
+	conditionReasonA2ABusStreamsMissing,
+	conditionReasonSlackConnectionFailed,
+	conditionReasonA2ABusServerOutsideMetaGroup,
+}
+
+// degradedRanksAbove reports whether updateStatusReady ranks candidate above
+// target in degradedConditionReasons.
+func degradedRanksAbove(candidate, target string) bool {
+	at := slices.Index(degradedConditionReasons, target)
+	return slices.Contains(degradedConditionReasons[:max(at, 0)], candidate)
 }
 
 // applyParkBusStreamsDegraded makes the edit parkBusStreamsDegraded chose.
@@ -133,8 +164,8 @@ func applyParkBusStreamsDegraded(agent *agentv1alpha1.PlatformAgent, edit busStr
 // resource and exec checks run workloads at the operator's defaults, and
 // InvalidKanbanAdmission keeps rendering the resolved kanban.admission block,
 // so Ready and the phase keep what the workload says. A parked pass reads them
-// too (parkBusStreamsDegraded):
-// they are what Degraded falls back to when the bus streams' reason goes.
+// too (parkBusStreamsDegraded): they are what Degraded falls back to when a
+// poller-owned reason (pollerDegradedReasons) goes.
 func specResourceDegraded(agent *agentv1alpha1.PlatformAgent) (string, string) {
 	if refusal, _ := credentialProxyResourcesRefusal(agent); refusal != "" {
 		return conditionReasonInvalidCredentialProxyResources, fmt.Sprintf(invalidCredentialProxyResourcesMsgFmt, refusal)

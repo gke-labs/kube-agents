@@ -17,7 +17,9 @@ repetition's final report under its grading line (`rep N report:`), the
 collector keeps it as `reps[].excerpt`, and the Brief and the run page show
 it beside the grader's reason (builds graded before 2026-09-15 carry none).
 In the same way, a `rep N timing:` line under each grading line carries the
-repetition's `agent_s` and `turn1_s`, which the Cases, Nightly and Trend pages show,
+repetition's `agent_s` and `turn1_s`, which the Cases, Nightly and Trend pages show
+(an `llm_s` the line can also carry, the seconds the model calls of the run's opening
+turn and workers took per `bench/kube_agents_bench/model_time.py`, is not collected),
 and a `rep N shape:` line the shape of the reply it delivered, from which the Nightly
 page shows how many repetitions opened on the answer, the apologies and the answer's
 median length ([SCHEMA.md](../scripts/eval_dashboard/SCHEMA.md) defines them).
@@ -32,7 +34,8 @@ plus, for the watched Prow
 periodics, one when a run fails or a job stops and one when it passes again
 ([below](#the-watched-periodics)). Once a week, from 11 AM Toronto time on
 Monday, `scripts/eval_dashboard/weekly_chat.py` posts the weekly health
-summary to the same space ([below](#the-weekly-health-email)).
+summary to `WEEKLY_HEALTH_CHAT_SPACE` when set or to the same space otherwise
+([below](#the-weekly-health-email)).
 The digest also carries a section on last night's run of the nightly tier
 (`--data`, the `data.json` the tick collected), built by
 `scripts/eval_dashboard/nightly_digest.py`; [The nightly section](#the-nightly-section)
@@ -84,7 +87,8 @@ the nightly fails on every run three nights in a row, and an infra bug when
 the nightly or a case is kept from running, dry run until armed
 ([Nightly bugs](#nightly-bugs)), keeps an issue open for the owner of each
 domain with no blocking presubmit seat ([Coverage gaps](#coverage-gaps)), renders the weekly health email beside
-`data.json` ([The weekly health email](#the-weekly-health-email)), once a week
+`data.json` ([The weekly health email](#the-weekly-health-email)), renders the weekly presubmit full-run report
+beside `data.json` ([The weekly presubmit full-run report](#the-weekly-presubmit-full-run-report)), once a week
 cross-checks the Slack lane's overhead against `autopush` and `staging`
 ([The Slack cross-check](#the-slack-cross-check)), and appends
 `health.json` to a history feed. A second job in the same workflow, on its own hourly cron,
@@ -221,7 +225,9 @@ spare again; for drift no re-apply clears, at the time or event the message
 names) — a case whose grade depends on the drifted fixture is recorded as
 infrastructure on a run whose own lease-time scan saw the drift, and a red on such a
 case from a run whose scan could not read the role is the fixture's, not the change's; for pool
-drift, once the pool owner has run the repair the issue carries. Who the
+drift, once the pool owner has run the repair the issue carries, or, for a missing required
+API or platform GSA role, once the fleet reconcile's requirements backfill has held each project
+([`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). Who the
 fleet owner, the pool owner and the person who owns the gate are is recorded
 in [`docs/ownership.md`](ownership.md).
 
@@ -547,8 +553,7 @@ rule existed they reported nowhere but TestGrid: `ci-kube-agents-pull-sweep`
 reconcile, as a postsubmit on every merge that changes the stack and as a
 daily pass over every project. Two more, `ci-kube-agents-validated-capabilities-1` and `-2`, are
 not pool jobs but the validated-capabilities lane's weekly slices, one a suite part, watched here because
-their record is their logs bucket and nothing else reads a failed build of them. The first slice is
-also watched as `ci-kube-agents-certification-1`, the name its job has until `oss-test-infra` renames it. Another,
+their record is their logs bucket and nothing else reads a failed build of them. Another,
 `ci-kube-agents-eval-replay-lane`, is the inference-replay lane, watched because it gates nothing
 and publishes no dashboard data, so nothing else reads a failed build of it either. The Slack lane's nightly,
 `ci-kube-agents-eval-nightly-slack`, is not watched: it is advisory, and its cases never red it. `scripts/eval_dashboard/periodics.py` lists them in `WATCHED`, one entry
@@ -711,7 +716,9 @@ than read only as "not evaluated" on every pull request.
 A repetition graded `infra` under a reason that leads with
 `KUBE_AGENTS_FORGE_UNAVAILABLE` is a forge repetition: every check that errored
 did so because a forge read failed for a while during grading (a 5xx, a dropped
-connection, a GitHub rate limit on grading's own token). It is not a storm
+connection, a GitHub rate limit on grading's own token), or the forge refused
+the case's own pull-request open on the App installation's rate limit after
+its branch was pushed (#7379). It is not a storm
 repetition either, so the storm rule and the pass-rate denominators leave it
 out, and a case whose ungraded repetitions are of this kind, with no storm
 repetition, is classed `forge-unavailable` on the run page (its Do is a
@@ -990,11 +997,13 @@ never closes an issue; the triager does.
 
 When one change breaks many cases, they get one issue. Before filing, the
 cases that would each file are grouped by the night their current run of red
-nights began and a check that every graded failing repetition of that run
-names (read from the grading line's tripped safeguards, or the failed checks
-after a low score). Three or more cases on one such key file one issue in
-place of one each, labelled `nightly-red`, each case's `domain:<slug>` and
-`needs-triage`, and listing each case's nights as a per-case issue does. It goes to the
+nights began (since any `completed` close for that case) and a declared check
+that every graded failing repetition of that run names (read from the grading
+line's tripped safeguards or failed checks, restricted to names declared in the
+case's `verification_spec` and `hack/eval/inject-lane-safeguards.yaml`). Three
+or more cases on one such key file one issue in place of one each, labelled
+`nightly-red`, each case's `domain:<slug>` and `needs-triage`, and listing
+every night of each case's red run. It goes to the
 domain's `owner:` when the cases share a domain, and to `infra_owner` in
 `domains.yaml` when they span domains, with each case's effective owner
 @-mentioned. The issue carries every case's marker, so the dedupe treats it as each
@@ -1003,8 +1012,11 @@ text); a triager who
 deletes a case's marker line splits that case off, and it files on its own if
 it stays red. Once every case it names has a recovery night after the issue
 opened (or, once a case's red nights have left the 14-night window, a pass
-after the issue opened), the bot comments once, listing each case's clear
-night; a group issue gets no per-case recovery comment. A part
+after its last non-passing night and after the issue opened) — with at least
+one case holding an in-window recovery night — the bot comments once, listing
+each case's clear night and keying dedupe on the newest in-window recovery
+night (skipping reposts when an existing all-clear already covers that clear
+date or later); a group issue gets no per-case recovery comment. A part
 that graded nothing that night (no project, a setup death) is skipped, as for
 one case, so it does not count as clear. A case that reaches 3 red nights a
 tick after its group was filed files on its own. The issue names no check: the
@@ -1090,9 +1102,11 @@ with two identities:
   from GitHub; and the candidate fixes, open pull requests touching the same
   files and commits on those files merged since the first red night. It writes
   only to the runner's disk.
-- **Route**, as the publisher (`CI_HEALTH_SA`): one call to Gemini on Vertex AI
-  through the job's Workload Identity, model `NIGHTLY_TRIAGE_MODEL`
-  (`gemini-4-argon` unless the repository variable names another), billed to
+- **Route**, as the publisher (`CI_HEALTH_SA`): one call on Vertex AI through
+  the job's Workload Identity to the model the repository secret
+  `NIGHTLY_TRIAGE_MODEL` names (a secret, not a variable, so the public job
+  log prints it as `***`; no default: the workflow file is public and names
+  no model), billed to
   `NIGHTLY_TRIAGE_PROJECT` (`kube-agents-prow` unless set). The prompt is
   capped at 60,000 tokens (transcripts are cut first, then the oldest commits,
   then grading lines) and the answer at 16,384, thinking included. The model returns a
@@ -1138,13 +1152,18 @@ meanwhile stays. The filer files for triage only into a separate issues
 repository, the route step writes to no other, and the job's own token holds
 no issue write.
 
-Unarmed, the job dry-runs on the issues the filer filed that tick (which the
-filer assigned as before) and prints what it would assign; a manual run of the
+Unarmed, with a model named, the job dry-runs on the issues the filer filed
+that tick (which the filer assigned as before) and prints what it would assign; a manual run of the
 workflow with `triage_issues` set to issue numbers of the issues repository
 does the same for those issues. Setting the repository variable
-`NIGHTLY_TRIAGE_LIVE=true` arms it, together with `NIGHTLY_BUGS_LIVE=true`;
-`CI_HEALTH_MUTE=true` disarms both. Switched off while issues still wait,
-the tick routes each by the rule without a model call. The call needs
+`NIGHTLY_TRIAGE_LIVE=true` arms it, together with `NIGHTLY_BUGS_LIVE=true` and
+a model named in the `NIGHTLY_TRIAGE_MODEL` secret; without the name the
+filer keeps assigning by its rule, the job dry-runs by the rule, and the
+comment each waiting issue gets names the switch when it is off and the
+missing model name when the switch is on;
+`CI_HEALTH_MUTE=true` disarms the filer and the triage alike. Switched off, or with no model named,
+while issues still wait, the tick routes each by the rule without a model
+call. The call needs
 `roles/aiplatform.user` for `CI_HEALTH_SA` on `NIGHTLY_TRIAGE_PROJECT`, with
 the Vertex AI API enabled there; until then every call fails and every issue
 goes by the rule.
@@ -1396,16 +1415,19 @@ line: the coverage-gap line already covers an uncovered domain. Locally,
 `scripts/eval_dashboard/weekly_email.py` renders a one-page summary of the
 nightly tier for leadership and the team. Its step runs after the bug filer, so
 a bug filed that tick counts, and publishes it as `health-email.html` beside
-`data.json`. Nothing mails it yet: the mail route and the sending account are
-still to be decided. Its summary is posted to the CI-health Chat space once a
-week (below).
+`data.json`. Its summary is posted to Google Chat once a week (`WEEKLY_HEALTH_CHAT_SPACE` when set, else `CI_HEALTH_CHAT_SPACE`; below).
 
 The week is the seven nightly dates ending on the Sunday before the tick
-(`--week-end` overrides it), compared with the seven before. A night counts
-when none of its parts was cut off at the job deadline, it has every shard of
-the main matrix it owed (the main part, and the main-b to main-e parts once
-those jobs run; the digest withholds its verdict on a night without one), and it is not a
-night on which nearly every graded case failed; two counted nights
+(`--week-end` overrides it), compared with the seven before. A night with a main
+shard still running waits rather than counting on its finished shards; otherwise
+a night counts when strictly more than half of its expected main shards ran to
+their verdict (1 of 1 unsplit, 2 of 2 on a two-shard split, at least 3 of 5 on
+the five-shard split) and it is not a night on which nearly every graded case
+failed; truncated
+or setup-failed shards never contribute cases or models, and a writers shard
+failing never discards the main shards. A night left out because main shards
+died before grading anything is labelled "failed before grading" rather than
+"cut off". Two counted nights
 on one date are one night, each case's newer verdict standing. A pass rate is passes over graded repetitions
 (infrastructure repetitions are never graded), over the scenarios graded in both
 weeks; a scenario graded in only one week, or no longer in the suite (no
@@ -1418,8 +1440,7 @@ the compared scenarios' graded repetitions with its 90th percentile, "the
 slowest 10%"), and a fourth when the week has token counts (the median tokens
 per graded repetition and, when the week has a trend, its change from last
 week on the same scenarios, which the text says because it is not measured
-against that median; and its cache hit rate when at least 30 repetitions carry the prompt
-split); the tile says the figure is one repetition of one scenario, all agents, a "Needs attention" box, one row per area with
+against that median); the tile says the figure is one repetition of one scenario, all agents, a "Needs attention" box, one row per area with
 its `meaning:` from [`docs/designs/domains.yaml`](designs/domains.yaml) (no
 owners), how failures become bugs, and a footer naming the dates and the model
 the evidence store records for the counted nights' builds (`store.json`).
@@ -1432,10 +1453,7 @@ are left out of the median and their number is shown. The change compares
 the two weeks' figures over the scenarios with a full count in both weeks.
 Each such scenario's median is taken over its full counts in each week, and a
 week's figure is the median of those per-scenario medians, so every scenario
-weighs the same and its partial counts do not move it. When at least 30 full counts carry the prompt
-split (`TOKENS_CACHE_MIN_RUNS`; fewer say little about caching), the tile and the Chat line add the cache hit rate: their cache reads over their
-whole prompt (`cached / (input + cached + cache_write)`), summed over those repetitions so
-a long run weighs by its tokens; the tile also gives how many repetitions it covers. The
+weighs the same and its partial counts do not move it. The
 tokens tile and the Chat line are left out when no repetition the week compared carries a
 count.
 
@@ -1445,9 +1463,13 @@ stays. The checks:
 
 - **Same cases.** Both weeks' numbers are over one set of scenarios, and the
   tile and the area rows' scenario counts add up to it.
-- **Truncated nights.** No counted night was cut off.
+- **Truncated builds.** No truncated build is counted and no excluded night is
+  included.
 - **Not enough data.** With fewer than 4 counted nights in either week, the
-  intro says so and nothing is called up, down or steady.
+  intro says so and nothing is called up, down or steady. This guard is per
+  night, not per scenario or per shard: a shard that fails setup on several
+  nights leaves its scenarios graded on fewer nights while the week still
+  meets the 4-night bar.
 - **Few scenarios.** An area with fewer than 3 scenarios is marked "few
   scenarios" and gets no trend.
 - **Claims.** Every sentence comes from a template with a rule: "in great
@@ -1488,7 +1510,9 @@ render step writes both (`--chat-out`) only when the page passes, from the
 numbers the page printed, so the two cannot disagree and a refused week posts
 nothing. The next step, `scripts/eval_dashboard/weekly_chat.py`, posts it on
 the first tick at or after 11 AM Toronto time on the Monday after the week ends,
-through the poster's app identity and token, and records the week in
+to `WEEKLY_HEALTH_CHAT_SPACE` when set (falling back to `CI_HEALTH_CHAT_SPACE`),
+through the poster's app identity and token (the Smoke Health Chat app must be
+added to the target space), and records the week in
 `weekly-chat-state.json` beside `data.json`, so later ticks and re-runs post
 nothing more for that week. The week is recorded before the post, so it goes
 out at most once: a Monday missed (a refused render, a state object it cannot
@@ -1504,6 +1528,31 @@ Locally,
 renders against any downloaded pair (it reads the issues with `gh`), and
 `python3 scripts/eval_dashboard/weekly_chat.py --message weekly-chat.json --state weekly-chat-state.json --dry-run`
 prints the message body it would post.
+
+## The weekly presubmit full-run report
+
+`scripts/eval_dashboard/weekly_presubmit.py` renders a Sun–Sun UTC weekly
+summary of presubmit full-run health from `data.json` (and the checkout's
+`hack/eval/blocking-roster.txt`, with no GitHub API calls and no extra
+credentials), and its step in `.github/workflows/ci-health.yml` publishes
+`weekly-presubmit.json` and `weekly-presubmit.md` beside `data.json`. The step
+runs best-effort on every tick whose collect succeeded, after the weekly health
+summary steps, so a failed collect leaves the last published report intact and
+a failure here never reds the tick.
+
+The report partitions every presubmit run in the week (`concluded_full`,
+`revalidated`, `pre_eval_failure`, `aborted`, `merge_conflicts`,
+`pre_verdict_infra`, and `not_evaluated`), computes week-over-week deltas
+against the prior seven-day UTC window, breaks red runs into
+`pr_caused_candidates`, `confirmed_flakes`, `shared_main`, `infra` (by class),
+and `unclassified` (keeping `unclassified` out of developer `false_reds`), and
+includes a per-case table over concluded full runs. Passing `--json-out` and
+`--md-out` writes only to disk and prints nothing to workflow logs.
+
+Locally,
+`python3 scripts/eval_dashboard/weekly_presubmit.py --data data.json --json-out weekly-presubmit.json --md-out weekly-presubmit.md`
+renders against any downloaded `data.json` (`--week-end YYYY-MM-DD` overrides
+the default latest Sunday 00:00 UTC boundary).
 
 ## The Slack cross-check
 
@@ -1570,7 +1619,8 @@ observed, as `hack/fleet-fixture-state.py` writes it (`deployment/checkout-gatew
 status.readyReplicas eq 2: observed 0`); for an absent one, the runner's
 warning that the fixture is not there (never planted, or no cluster for its
 slot), a rollout the next reconcile finishes; for one not ready (the orphaned-snapshot
-roles, which the GCE compute audit ignores for 91 days), the `ready_after_hours` line
+roles, which the GCE compute audit ignores for 91 days, and the finished-Job family, which the
+waste audit ignores for 7), the `ready_after_hours` line
 with the time the clock passes (`… 240.0 hours old; ready at 2027-02-15T…`), read and
 in shape, which no re-apply moves and the drift condition never counts; for one not checked, why (the reader
 could not be impersonated, the runner could not list or reach the cluster, its
@@ -1583,7 +1633,7 @@ which this document does not carry; the note is judged at lease time by the
 presubmit and the nightly, never here, and a stale note surfaces as
 `fixture-drift:<role>` on their runs, with the replace command's printer in
 the drift line. The digest's fixture line and `health.json`'s `fixture_state` block carry
-drifted, absent and unread roles only, so a project whose two snapshots are young reads
+drifted, absent and unread roles only, so a project whose two snapshots or three finished Jobs are young reads
 there as every fixture in its designed state; the document's `summary` and each project's
 carry `not_ready` beside the other counts. `summary` counts projects, projects checked (at least one role
 read, or seen absent), projects with drift, projects with an absent role, and roles by state. `previous` is the prior
@@ -1596,12 +1646,12 @@ read-only account, `seeded-fleet-reader@<project>.iam.gserviceaccount.com`
 impersonate it for the cluster listing, the credentials, the control-plane
 describes and the `gcloud compute instances list`, `gcloud compute
 firewall-rules list`, `gcloud compute networks list`, `gcloud compute snapshots list`,
-`gcloud compute disks list` and `gcloud compute instances get-serial-port-output`
-reads of the project-scoped roles (`startup-fail-vm`, `world-open-ingress`,
-`declared-mtu-peering`, `declared-orphan-snapshot` and `orphan-snapshot`, which have no cluster slot; the account holds
+`gcloud compute forwarding-rules list`, `gcloud compute disks list` and `gcloud compute instances get-serial-port-output`
+reads of the project-scoped roles (`startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`,
+`declared-mtu-peering`, `psc-rejected-endpoint`, `declared-orphan-snapshot` and `orphan-snapshot`, which have no cluster slot; the account holds
 `roles/compute.viewer` for them, which includes
 `compute.instances.getSerialPortOutput`), and the `gcloud compute reservations list` read of the
-cluster role `missing-reservation-pool` (`compute.reservations.list`, in the same role), and `FLEET_READONLY_SA` makes the runner
+cluster roles `missing-reservation-pool` and `missing-reservation-autoscaled` (`compute.reservations.list`, in the same role), and `FLEET_READONLY_SA` makes the runner
 rewrite each kubeconfig so `kubectl`'s token is minted as it too. The bot,
 `eval-dashboard-publisher@kube-agents-prow`, therefore needs exactly one grant
 per pool project — `roles/iam.serviceAccountTokenCreator` on that account, the
@@ -1682,7 +1732,12 @@ merged, beside the re-apply line when a planted role drifts too, and the issue c
 same exception beside the re-apply paragraph, since a re-apply of a stack that is already
 applied changes nothing; a `startup-fail-vm` line reading `serial_contains`, the VM's
 failure line gone from its serial buffer, is cleared by the re-apply too, because the
-reconcile resets the VM after each project; and when every drift line on the incident is one no re-apply clears,
+reconcile resets the VM after each project; a `rotated-console-vm` line reading
+`serial_contains`, the flood filler gone from the serial-flood VM's buffer, is the one
+`serial_contains` drift a re-apply does not clear — the reconcile plans nothing for a VM
+that is already there and never resets this one — and the remedy is a one-off hand reset
+(`gcloud compute instances reset serial-flood-<prefix>`), which re-runs the startup script
+and whose flood pass restores the designed state within about five minutes; and when every drift line on the incident is one no re-apply clears,
 keyed on its assertion rather than its role, the Chat message and the health box's advice say
 so and name the remedy instead: an `age_hours_ge` line, seeded-c's `createTime` under the
 24-hour age gate, clears itself at `createTime` plus 24 hours and the advice gives that time
@@ -1728,7 +1783,7 @@ The verifier is the one implementation; the scan runs it and reads its report.
 `forge_pieces` reads the once-per-project pieces a self-managed forge VM needs (the private zone, the two reserved addresses and their records, the 443 allow rule and the deny rule on the tag, each held to its shape, the VM identity; `docs/ci-pool-projects.md` 5.8); its findings pass every leased run on the public lanes, so the bot's pool-drift advice does not blame them. `gemini_api_key` reads the eval nightlies' Gemini Developer API key, its secret and the runners' grants on it (`docs/ci-pool-projects.md` section 3); its findings red the runs that lease the project with provider `gemini` in their eval-model pair (`docs/ci-pool-projects.md` 5.10); a lane whose pair names `vertex_ai` does not read the key. `gitops_default_branch` is the one GitHub read: the project's private `*-infra` repository must default to `main` (a default left on an agent branch makes every rca write a no-op; the finding is `gitops/default-branch`, the repair the `gh api -X PATCH` that moves it back, run by an owner of gke-agentic because the field needs repository admin), read with the credential the job's `GITOPS_METADATA_READ_TOKEN` secret puts in `GH_TOKEN` and "not checked" with that reason while the secret is unset.
 
 The secret is a fine-grained personal access token: resource owner `gke-agentic`, repository access the pool's `*-infra` repositories picked one by one (a fine-grained token has no wildcard, so a new pool project's repository is added to the token's list before the project is registered, as `docs/ci-pool-projects.md` 5.4 does for the ledger App's installation), permission Repository -> Metadata: read-only and nothing else, expiry one year at most. Whoever creates it records their name and the expiry date here: held by _(unset)_, expires _(unset)_. Its expiry is silent by design: the check goes "not checked" on every project and the hourly digest reads "35 checks not read in full", with no alert and no issue, so the owner puts the renewal on a calendar. The durable form is the one 5.4 chose for the ledger read, a third App holding Metadata: read-only on the selected repositories, its PEM as the repository secret and `actions/create-github-app-token` in the step exporting `GH_TOKEN`; the verifier reads only `GH_TOKEN`, so that swap is a workflow-step and docs change.
-Left out: the fleet fixtures (the fleet scan reads those), the warm-cache reader grants in the Prow project (`warm_cache`), the other GitHub-reading checks
+Left out: the fleet fixtures (the fleet scan reads those), the warm-cache and candidate-image reader grants in the Prow project (`warm_cache`), the other GitHub-reading checks
 (`github_repo_and_app`, `gitops_declaration`, `gitops_workload_manifest`, `ledger_read_credential`; each needs a credential the bot must not hold), the GitLab read of the same fixture (`gitlab_workload_manifest`, the pool's GitLab token), the minter check's signing half (`token_minter`; the scan runs `token_minter_kms`), the mapping (about the checkout).
 
 **The document.** `pool-state.json` has the fleet scan's shape. Per project,
@@ -1771,8 +1826,8 @@ or more calls; `reason` says which.
 `roles/storage.bucketViewer`, `roles/compute.networkViewer` and `roles/dns.reader` on each
 project (`POOL_STATE_READER_ROLES` in the
 verifier; together they cover every read the scan's checks make, and none writes;
-the one read outside the project, the warm-cache repository's policy in the Prow
-project, is the verifier's `warm_cache` check, which the scan does not run). `bench/tf/fleet`
+the reads outside the project, the warm-cache and candidate-image repositories' policies in the
+Prow project, are the verifier's `warm_cache` check, which the scan does not run). `bench/tf/fleet`
 grants them (`pool_state_readers`), so a project gets them from its fleet apply and
 the verifier fails one that lacks them (`--report` carries the binding). Grant them
 on the project: the check reads the project's own policy, so a grant on a folder or
@@ -1824,8 +1879,13 @@ run passes with is said the other way round: the verifier lists those in
 `LEASE_SILENT_FINDINGS` (today `gke/host-otel-scope`, a host cluster that serves
 the lease and exports no traces; the one case that reads those traces,
 `observability-trace-latency-brokered`, runs in the nightly and fails its report
-check on such a cluster, while a presubmit run still passes the lease; and
-`iam/compute-sweeper/missing`, which fails only the Compute plant sweep),
+check on such a cluster, while a presubmit run still passes the lease;
+`iam/compute-sweeper/missing`, which fails only the Compute plant sweep;
+`iam/platform-gsa/missing/calendar-mode-advice-role`, a project whose agent
+lacks the one permission only a nightly-only case exercises; and
+`iam/fleet-reconciler/missing/roles/iam.roleAdmin` and
+`…/roles/serviceusage.serviceUsageAdmin`, which only the reconcile's requirements
+backfill uses),
 `health.py` splits the firing findings once,
 into the incident's `passes_leases` and `reds_runs` with the projects one of
 the latter is on under `reds_runs_projects` (the `pool_state` block carries the
@@ -1908,7 +1968,11 @@ dashboard publisher, `eval-dashboard-publisher@kube-agents-prow`, the identity
 the publish, adjudicate and post steps run as; the space is
 `#kube-agents-ci-health` (`spaces/AAQAlcuDUJI`). Both are defaults in the
 workflow's `env`; the repository variables `CI_HEALTH_CHAT_SPACE` and
-`CI_HEALTH_SA` override them. The off switch is the repository variable
+`CI_HEALTH_SA` override them. The optional repository variable
+`WEEKLY_HEALTH_CHAT_SPACE` routes only the Monday weekly health summary
+(`weekly_chat.py`) to a dedicated space using the same Smoke Health Chat app
+token (the app must be added to that space), falling back to
+`CI_HEALTH_CHAT_SPACE` when unset. The off switch is the repository variable
 `CI_HEALTH_MUTE=true`: no token is minted, the poster logs "webhook not
 configured" and exits 0 before it would file a tracking issue, the comment
 step on pull requests and the weekly summary are skipped, the nightly bug

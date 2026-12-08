@@ -67,6 +67,16 @@ class FakeBroker:
         self.down: int | None = None
         # Answer every request 302 to this base URL, when set.
         self.redirect_to: str | None = None
+        # False: a broker from before run-start records (#6812), which
+        # answers their route 404 `not_found` as for any route it lacks.
+        self.run_starts = True
+        # False: a broker from before the state and report records (#5619),
+        # which answers their routes 404 `not_found`.
+        self.run_records = True
+        # (audit, key) -> the writer stamp GET latest answers in REPORT_WRITER_HEADER.
+        self.latest_writers: dict[tuple[str, str], str] = {}
+        # (audit, key, stamp) -> the writer stamp GET runs/<stamp> answers.
+        self.run_writers: dict[tuple[str, str, str], str] = {}
         broker = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -92,6 +102,9 @@ class FakeBroker:
                     return
                 status, payload = broker.answer(self.command, self.path, body)
                 self.send_response(status)
+                writer = broker.latest_writer_for(self.command, self.path) if status == 200 else None
+                if writer:
+                    self.send_header(report_status.REPORT_WRITER_HEADER, writer)
                 data = b"" if payload is None else (payload if isinstance(payload, bytes) else json.dumps(payload).encode())
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -108,6 +121,14 @@ class FakeBroker:
         self.server.shutdown()
         self.server.server_close()
 
+    def latest_writer_for(self, method: str, path: str) -> str | None:
+        parts = path[len(PREFIX) + 1:].split("/")
+        if method == "GET" and len(parts) == 3 and parts[2] == "latest":
+            return self.latest_writers.get((parts[0], parts[1]))
+        if method == "GET" and len(parts) == 4 and parts[2] == "runs":
+            return self.run_writers.get((parts[0], parts[1], parts[3]))
+        return None
+
     def stream(self, audit: str, key: str) -> dict:
         return self.streams.setdefault((audit, key), {"latest": None, "runs": {}})
 
@@ -117,8 +138,11 @@ class FakeBroker:
         if path == PREFIX:
             rows = [
                 {"audit_id": audit, "key": key,
-                 "newest_run": max(s["runs"]) if s["runs"] else None, "latest_finished_at": None}
-                for (audit, key), s in sorted(self.streams.items()) if s["runs"] or s["latest"]
+                 "newest_run": max(s["runs"]) if s["runs"] else None, "latest_finished_at": None,
+                 **({"last_run_start": report_status.newest_run_start(
+                     [json.loads(b) for b in s["starts"].values()])} if s.get("starts") else {})}
+                for (audit, key), s in sorted(self.streams.items())
+                if audit != "_records" and (s["runs"] or s["latest"])
             ]
             return 200, rows
         parts = path[len(PREFIX) + 1:].split("/")
@@ -143,6 +167,32 @@ class FakeBroker:
                 return 204, None
         if rest == ["runs"] and method == "GET":
             return 200, sorted((store or {"runs": {}})["runs"], reverse=True)
+        if len(rest) == 2 and rest[0] == "runs" and rest[1].startswith(report_status.RUN_RECORD_PREFIXES):
+            if not self.run_records:
+                return 404, {"status": "not_found"}
+            records = self.streams.setdefault(("_records", audit), {}).setdefault(key, {})
+            if method == "GET":
+                data = records.get(rest[1])
+                return (200, data) if data is not None else (404, {"error": "not found"})
+            if method == "PUT":
+                # As the listener: written once, kept outside the stream's store.
+                if rest[1] in records:
+                    return (204, None) if records[rest[1]] == body else (409, {"error": "written already"})
+                records[rest[1]] = body
+                return 204, None
+        if len(rest) == 2 and rest[0] == "runs" and rest[1].startswith(report_status.RUN_START_PREFIX):
+            if not self.run_starts:
+                return 404, {"status": "not_found"}
+            run_id = rest[1][len(report_status.RUN_START_PREFIX):]
+            if method == "GET":
+                data = ((store or {}).get("starts") or {}).get(run_id)
+                return (200, data) if data is not None else (404, {"error": "not found"})
+            if method == "PUT":
+                # As the listener: a record never creates a store.
+                if store is None:
+                    return 404, {"error": "not found"}
+                store.setdefault("starts", {})[run_id] = body
+                return 204, None
         if len(rest) == 2 and rest[0] == "runs":
             if method == "GET":
                 data = (store or {"runs": {}})["runs"].get(rest[1])
@@ -280,6 +330,10 @@ class TestTheHttpStore(BrokerTestCase):
             self.assertIn(report_status.TASK_CREDENTIAL_HEADER, report_status.task_credential_headers(f"{PREFIX}/a/b/latest"))
             task.write_text(targeted)
             self.assertIn(report_status.TASK_CREDENTIAL_HEADER, report_status.task_credential_headers("/v1/exec"))
+            # A repository-read credential reaches the version-control read
+            # verbs alone, so it never goes out from here.
+            task.write_text(_jwt({"nats": {"repo_read": True}}))
+            self.assertEqual({}, report_status.task_credential_headers(f"{PREFIX}/a/b/latest"))
             task.write_text("not a jwt!")
             with self.assertRaises(report_status.ReportStoreUnavailable):
                 report_status.task_credential_headers(f"{PREFIX}/a/b/latest")
@@ -398,6 +452,217 @@ class TestTheHttpStore(BrokerTestCase):
         self.assertEqual([], self.broker.requests)
 
 
+class TestRunStartRecords(BrokerTestCase):
+    """The run-start record (#6812) through the broker: the run route, a reserved name."""
+
+    def setUp(self):
+        super().setUp()
+        audit_report._RUN_START_LOGGED.clear()
+        self.addCleanup(audit_report._RUN_START_LOGGED.clear)
+
+    def record(self, run_id="task-1", minutes=0, **done):
+        return report_status.run_start_record(run_id, (NOW + timedelta(minutes=minutes)).isoformat(), True, **done)
+
+    def test_a_record_rides_the_run_route_and_stays_out_of_the_ring(self):
+        self.put_remote(0)
+        store = self.store()
+        report_status.write_run_start(store, AUDIT, REPO, self.record())
+        self.assertEqual([("PUT", f"{PREFIX}/{AUDIT}/{KEY}/runs/started-task-1")], self.broker.calls("PUT"))
+        self.assertEqual([stamp_name(NOW)], store.list_runs(AUDIT, REPO))
+        self.assertEqual(self.record(), report_status.read_run_start(store, AUDIT, REPO, "task-1"))
+        self.assertIsNone(report_status.read_run_start(store, AUDIT, REPO, "task-2"))
+        self.assertEqual("task-1", report_status.unfinished_run_of(self.store(), AUDIT, REPO)["run_id"])
+        report_status.write_run_start(
+            store, AUDIT, REPO, self.record(done_at=(NOW + timedelta(minutes=5)).isoformat(), outcome="UPDATED")
+        )
+        self.assertIsNone(report_status.unfinished_run_of(self.store(), AUDIT, REPO))
+
+    def test_a_run_id_that_is_no_label_is_refused_before_any_request(self):
+        self.put_remote(0)
+        self.broker.requests.clear()
+        for bad in ("Task-1", "../latest", "", "a" * 64):
+            with self.subTest(run_id=bad), self.assertRaises(ValueError):
+                report_status.read_run_start(self.store(), AUDIT, REPO, bad)
+        self.assertEqual([], self.broker.requests)
+
+    def test_an_older_broker_refusing_the_name_never_stops_start(self):
+        self.put_remote(0)
+        self.broker.run_starts = False
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            audit_report.record_run_start(AUDIT, REPO, "task-1", True, NOW)
+            audit_report.record_run_start(AUDIT, REPO, "task-2", True, NOW)
+            marked = audit_report.mark_run_done(AUDIT, "task-1", [REPO], "UPDATED", NOW)
+        self.assertFalse(marked)
+        self.assertEqual(1, err.getvalue().count("does not take run-start records yet"), err.getvalue())
+        self.assertNotIn("not marked done", err.getvalue())
+        # Older readers: the stream list carries no record, and nothing is shown.
+        self.assertIsNone(report_status.unfinished_run_of(self.store(), AUDIT, REPO))
+
+    def test_a_first_run_through_the_broker_is_untracked_and_quiet(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            audit_report.record_run_start(AUDIT, REPO, "task-1", True, NOW)
+        self.assertNotIn("run-start", err.getvalue())
+        self.assertEqual({}, self.broker.streams.get((AUDIT, KEY), {}).get("starts") or {})
+
+    def test_finish_marks_its_own_run_by_id_through_the_broker(self):
+        self.put_remote(0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            audit_report.record_run_start(AUDIT, REPO, "task-old", True, NOW)
+            audit_report.record_run_start(AUDIT, REPO, "task-new", True, NOW + timedelta(minutes=30))
+            self.assertTrue(audit_report.mark_run_done(AUDIT, "task-old", [REPO], "UPDATED", NOW))
+            # A run with no record of its own writes no done mark.
+            self.assertFalse(audit_report.mark_run_done(AUDIT, "task-none", [REPO], "UPDATED", NOW))
+        starts = self.broker.stream(AUDIT, KEY)["starts"]
+        self.assertEqual({"task-old", "task-new"}, set(starts))
+        self.assertIn("done_at", json.loads(starts["task-old"]))
+        self.assertNotIn("done_at", json.loads(starts["task-new"]))
+        self.assertEqual("task-new", report_status.unfinished_run_of(self.store(), AUDIT, REPO)["run_id"])
+
+
+class TestRunRecords(BrokerTestCase):
+    """A run's state and report records (#5619): read, written once, and the current one resolved."""
+
+    STREAM = "upgrade-retrospective"
+
+    def record(self, run: str, **extra) -> bytes:
+        return json.dumps({"version": 1, "run_id": run, **extra}, sort_keys=True).encode()
+
+    def test_a_record_round_trips_and_is_written_once(self):
+        store = self.store()
+        for prefix in report_status.RUN_RECORD_PREFIXES:
+            with self.subTest(prefix=prefix):
+                body = self.record("task-1")
+                self.assertIsNone(store.read_run_record(prefix, self.STREAM, REPO, "task-1"))
+                store.write_run_record(prefix, self.STREAM, REPO, "task-1", body)
+                store.write_run_record(prefix, self.STREAM, REPO, "task-1", body)
+                self.assertEqual(body, store.read_run_record(prefix, self.STREAM, REPO, "task-1"))
+                with self.assertRaises(report_status.ReportStoreError):
+                    store.write_run_record(prefix, self.STREAM, REPO, "task-1", self.record("task-1", other=True))
+        self.assertIn(("PUT", f"{PREFIX}/{self.STREAM}/{KEY}/runs/state-task-1"), self.broker.calls("PUT"))
+
+    def test_a_bad_prefix_or_run_id_is_refused_before_any_request(self):
+        store = self.store()
+        for prefix, run in (("declared-", "task-1"), ("state-", "Task-1"), ("state-", "../x"), ("report-", "")):
+            with self.subTest(prefix=prefix, run=run), self.assertRaises(ValueError):
+                store.read_run_record(prefix, self.STREAM, REPO, run)
+        self.assertEqual([], self.broker.calls())
+
+    def publish(self, minute: int, task: str | None, latest: bool = True) -> None:
+        """A ring entry of this stream, stamped as the broker stamps a profile task's (None: the shell's)."""
+        stamp = stamp_name(NOW + timedelta(minutes=minute))[: -len(".json")]
+        stream = self.broker.stream(self.STREAM, KEY)
+        stream["runs"][stamp] = self.envelope(minute)
+        writer = f"builtin-schedule:{self.STREAM}:{task}" if task else "shell"
+        self.broker.run_writers[(self.STREAM, KEY, stamp)] = writer
+        if latest:
+            stream["latest"] = stream["runs"][stamp]
+            self.broker.latest_writers[(self.STREAM, KEY)] = writer
+
+    def current(self):
+        return report_status.current_run_record(self.store(), report_status.STATE_RECORD_PREFIX, self.STREAM, REPO)
+
+    def save(self, run: str):
+        self.store().write_run_record(report_status.STATE_RECORD_PREFIX, self.STREAM, REPO, run, self.record(run))
+
+    def test_the_current_record_is_the_one_of_the_run_latest_came_from(self):
+        self.save("task-1")
+        self.publish(1, "task-1")
+        # task-2 saved a state and died before finish: no ring entry, so latest is still task-1's.
+        self.save("task-2")
+        self.assertEqual(("task-1", self.record("task-1")), self.current())
+
+    def test_latests_record_answers_without_listing_or_reading_the_ring(self):
+        self.save("task-1")
+        self.publish(1, "task-1")
+        self.broker.requests.clear()
+        self.assertEqual(("task-1", self.record("task-1")), self.current())
+        self.assertEqual(
+            [("GET", f"{PREFIX}/{self.STREAM}/{KEY}/latest"), ("GET", f"{PREFIX}/{self.STREAM}/{KEY}/runs/state-task-1")],
+            self.broker.calls(),
+        )
+
+    def test_a_published_run_whose_save_failed_is_passed_over_for_the_one_before(self):
+        self.save("task-1")
+        self.publish(1, "task-1")
+        self.publish(2, "task-2")  # its save was refused; finish still moved latest
+        self.assertEqual(("task-1", self.record("task-1")), self.current())
+
+    def test_the_seed_stands_in_until_a_run_of_this_stream_saves_a_record(self):
+        self.assertIsNone(self.current())
+        self.save(report_status.SEED_RUN)
+        self.assertEqual(("seed", self.record("seed")), self.current())
+        for name, task in (("a shell run", None), ("another stream's stamp is not this stream's", None)):
+            with self.subTest(name):
+                self.publish(1, task)
+                self.assertEqual(("seed", self.record("seed")), self.current())
+        # A run of this stream that saved nothing: the seed still stands in.
+        self.publish(2, "task-9")
+        self.assertEqual(("seed", self.record("seed")), self.current())
+
+    def test_runs_that_published_with_no_record_and_no_seed_fail_closed(self):
+        self.publish(1, "task-1")
+        with self.assertRaises(report_status.ReportStoreError):
+            self.current()
+
+    def test_a_shell_run_alone_is_still_a_first_run(self):
+        self.publish(1, None)
+        self.assertIsNone(self.current())
+
+    def test_a_broker_without_the_routes_fails_closed(self):
+        # A broker older than the records answers their routes 404 `not_found`:
+        # a store that can't be used now, never a first run with no state.
+        self.broker.run_records = False
+        store = self.store()
+        with self.assertRaises(report_status.ReportStoreUnavailable):
+            store.write_run_record(report_status.STATE_RECORD_PREFIX, self.STREAM, REPO, "task-1", self.record("task-1"))
+        with self.assertRaises(report_status.ReportStoreUnavailable):
+            report_status.current_run_record(store, report_status.STATE_RECORD_PREFIX, self.STREAM, REPO)
+
+    def test_the_trigger_stream_is_the_schedules_own(self):
+        token = self.tmp / "task-token"
+        cases = (
+            ("a canary's schedule", {"trigger": {"origin": "builtin", "name": "schedule/upgrade-retrospective-canary"}}, "upgrade-retrospective-canary"),
+            ("the live schedule", {"trigger": {"origin": "builtin", "name": "schedule/upgrade-retrospective"}}, "upgrade-retrospective"),
+            ("a user schedule", {"trigger": {"origin": "user", "name": "schedule/upgrade-retrospective"}}, None),
+            ("not a schedule", {"trigger": {"origin": "builtin", "name": "stall-watch/x"}}, None),
+            ("a malformed stream", {"trigger": {"origin": "builtin", "name": "schedule/Bad_Name"}}, None),
+            ("no trigger", {"profile": "fleet-audit"}, None),
+        )
+        for name, nats, stream in cases:
+            with self.subTest(name), patch.dict(os.environ, {report_status.TASK_TOKEN_FILE_ENV: str(token)}):
+                token.write_text(_jwt({"nats": nats}))
+                self.assertEqual(stream, report_status.task_trigger_stream())
+        with patch.dict(os.environ, {report_status.TASK_TOKEN_FILE_ENV: ""}):
+            self.assertIsNone(report_status.task_trigger_stream())
+
+    def test_the_copies_match_the_listener_and_the_broker(self):
+        import ast
+
+        scripts = Path(__file__).resolve().parents[3] / "scripts"
+        constants = {}
+        for name in ("audit_report_store.py", "credential_proxy.py"):
+            tree = ast.parse((scripts / name).read_text(encoding="utf-8"))
+            for node in tree.body:
+                if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                    try:
+                        constants[(name, node.targets[0].id)] = ast.literal_eval(node.value)
+                    except ValueError:
+                        continue
+        listener, broker = "audit_report_store.py", "credential_proxy.py"
+        self.assertEqual(constants[(listener, "STATE_PREFIX")], report_status.STATE_RECORD_PREFIX)
+        self.assertEqual(constants[(listener, "REPORT_RECORD_PREFIX")], report_status.REPORT_RECORD_PREFIX)
+        self.assertEqual(constants[(broker, "REPORT_SEED_RUN")], report_status.SEED_RUN)
+        self.assertEqual(constants[(broker, "REPORT_WRITER_HEADER")], report_status.REPORT_WRITER_HEADER)
+        self.assertEqual(constants[(broker, "REPORT_WRITER_BUILTIN")], report_status.REPORT_WRITER_BUILTIN)
+        listener_text = (scripts / listener).read_text(encoding="utf-8")
+        self.assertIn(f"\nSTATE_MAX_BYTES = 1 << 20\n", listener_text)
+        self.assertIn(f"\nREPORT_RECORD_MAX_BYTES = 1 << 20\n", listener_text)
+        self.assertEqual(1 << 20, report_status.STATE_MAX_BYTES)
+        self.assertEqual(1 << 20, report_status.REPORT_RECORD_MAX_BYTES)
+
+
 class TestSelection(BrokerTestCase):
     def test_broker_only_with_the_switch(self):
         store, line = report_status.select_report_store()
@@ -486,6 +751,19 @@ class TestWriteSemantics(BrokerTestCase):
             result = audit_report.write_report(AUDIT, json.loads(self.envelope(n)), NOW + timedelta(minutes=n), **kwargs)
         self.err = err.getvalue()
         return result
+
+    def test_the_shells_audits_still_write_through_the_broker_and_only_the_retrospective_keeps_files(self):
+        # The shell sandbox: FLEET_AUDIT_REPORT_STORE=broker and no task
+        # credential (BrokerTestCase's environment). #7647 sends its audits'
+        # reports to the broker store; the retrospective's state records
+        # (#5619) are profile work's alone, so its state stays in its files.
+        import upgrade_retrospective
+
+        self.assertEqual("", os.environ[report_status.TASK_TOKEN_FILE_ENV])
+        self.assertTrue(self.write())
+        self.assertIn(("PUT", f"{PREFIX}/{AUDIT}/{KEY}/latest"), self.broker.calls("PUT"))
+        self.assertIsInstance(report_status.report_store(None), report_status.BrokerReportStore)
+        self.assertIsNone(upgrade_retrospective.broker_state())
 
     def test_the_ring_entry_then_latest_as_its_byte_copy(self):
         self.assertTrue(self.write())
@@ -704,12 +982,15 @@ class TestSeed(BrokerTestCase):
         self.assertNotIn(("PUT", f"{PREFIX}/{AUDIT}/{KEY}/latest"), self.broker.calls("PUT"))
         self.assertIn("latest not copied", self.logged[-1])
 
-    def test_a_stream_the_broker_holds_is_not_seeded(self):
+    def test_a_stream_a_run_wrote_first_still_takes_the_older_history(self):
+        """A run that wrote through the broker before this shell seeded (a
+        profile worker) keeps its latest; the local history goes in under it."""
         directory = self.plant_local()
-        self.put_remote(9)
-        self.store(str(self.local)).read_latest(AUDIT, REPO)
-        self.assertEqual([], self.broker.calls("PUT"))
-        self.assertFalse((directory / report_status.SEED_MARKER_NAME).exists())
+        newer = self.put_remote(9)
+        self.assertEqual(newer, self.store(str(self.local)).read_latest(AUDIT, REPO))
+        self.assertEqual([self.run_put(n) for n in range(3)], self.broker.calls("PUT"))
+        self.assertEqual(newer, self.broker.stream(AUDIT, KEY)["latest"])
+        self.assertTrue((directory / report_status.SEED_MARKER_NAME).exists())
 
     def test_a_refused_stream_is_skipped_and_logged(self):
         directory = self.plant_local()
@@ -719,6 +1000,18 @@ class TestSeed(BrokerTestCase):
         self.assertEqual(1, len(self.broker.calls("PUT")))
         self.assertFalse((directory / report_status.SEED_MARKER_NAME).exists())
         self.assertIn("HTTP 403", self.logged[-1])
+        self.assertIn("not seeding compliance-audit in acme/fleet", self.logged[-1])
+
+    def test_a_stream_refused_with_409_is_left_unmarked(self):
+        """A 409 on a run write is the listener refusing the stream (a symlink,
+        a full directory), not one entry: the seed stops with no marker rather
+        than skipping every entry and marking the history copied."""
+        directory = self.plant_local()
+        self.broker.refuse[("PUT", KEY)] = 409
+        store = self.store(str(self.local))
+        store.read_latest(AUDIT, REPO)
+        self.assertEqual(1, len(self.broker.calls("PUT")))
+        self.assertFalse((directory / report_status.SEED_MARKER_NAME).exists())
         self.assertIn("not seeding compliance-audit in acme/fleet", self.logged[-1])
 
     def test_a_listing_seeds_every_local_stream(self):
@@ -880,6 +1173,121 @@ class TestSeed(BrokerTestCase):
     def remote_runs(self) -> dict:
         return self.broker.stream(AUDIT, KEY)["runs"]
 
+    def run_put(self, n: int) -> tuple[str, str]:
+        return ("PUT", f"{PREFIX}/{AUDIT}/{KEY}/runs/{self.stamp(n)}")
+
+    @staticmethod
+    def stamp(n: int) -> str:
+        return stamp_name(NOW + timedelta(minutes=n))[: -len(".json")]
+
+    def plant_run(self, directory: Path, n: int) -> None:
+        (directory / "runs" / stamp_name(NOW + timedelta(minutes=n))).write_bytes(self.envelope(n))
+
+    def test_a_stranded_seed_copies_the_rest_under_a_newer_run(self):
+        """A seed that stopped part way on a non-transient error, then a run
+        wrote through the broker: the next seed copies what is left, oldest
+        first, leaves that run's latest alone, and marks the stream."""
+        directory = self.plant_local(count=5)
+        for n in (0, 1):
+            self.put_remote(n, latest=False)
+        newer = self.put_remote(9)
+        self.assertEqual(newer, self.store(str(self.local)).read_latest(AUDIT, REPO))
+        self.assertEqual([self.run_put(n) for n in (2, 3, 4)], self.broker.calls("PUT"))
+        self.assertEqual(newer, self.broker.stream(AUDIT, KEY)["latest"])
+        self.assertEqual(sorted(self.stamp(n) for n in (0, 1, 2, 3, 4, 9)), sorted(self.remote_runs()))
+        self.assertTrue((directory / report_status.SEED_MARKER_NAME).exists())
+        self.assertIn("seeded compliance-audit in acme/fleet into the broker", self.logged[-1])
+        self.assertIn("latest not copied", self.logged[-1])
+
+    def test_a_refusal_mid_seed_is_finished_by_the_next_process(self):
+        """A 500 on the second copy: no marker, and the read that started the
+        seed still answers. The process then lands a run of its own (finish),
+        and a fresh client's seed still copies the rest and marks."""
+        directory = self.plant_local()
+        real = self.broker.answer
+        puts = []
+
+        def fail_the_second(method, path, body):
+            if method == "PUT" and "/runs/" in path:
+                puts.append(path)
+                if len(puts) == 2:
+                    return 500, {"error": "internal"}
+            return real(method, path, body)
+
+        self.broker.answer = fail_the_second
+        store = self.store(str(self.local))
+        self.assertIsNone(store.read_latest(AUDIT, REPO))
+        self.assertFalse((directory / report_status.SEED_MARKER_NAME).exists())
+        self.assertIn("stopped after 1 run(s), to be resumed by the next run", self.logged[-1])
+        self.assertEqual([self.stamp(0)], sorted(self.remote_runs()))
+        store.write_run(AUDIT, REPO, stamp_name(NOW + timedelta(minutes=9)), self.envelope(9))
+        store.write_latest(AUDIT, REPO, self.envelope(9))
+        self.broker.answer = real
+        self.broker.requests.clear()
+        self.assertEqual(self.envelope(9), self.store(str(self.local)).read_latest(AUDIT, REPO))
+        self.assertEqual([self.run_put(n) for n in (1, 2)], self.broker.calls("PUT"))
+        self.assertEqual(sorted(self.stamp(n) for n in (0, 1, 2, 9)), sorted(self.remote_runs()))
+        self.assertEqual(self.envelope(9), self.broker.stream(AUDIT, KEY)["latest"])
+        self.assertTrue((directory / report_status.SEED_MARKER_NAME).exists())
+
+    def test_a_newer_run_landing_between_copies_does_not_stop_the_seed(self):
+        """The broker already holds a newer run (a profile worker's), and
+        another lands between two of the seed's copies: the seed still copies
+        every local entry, never writes latest, and marks the stream."""
+        directory = self.plant_local()
+        self.put_remote(8)
+        real = self.broker.answer
+        newest = self.envelope(9)
+
+        def a_run_lands_after_the_first_copy(method, path, body):
+            answer = real(method, path, body)
+            if (method, path) == self.run_put(0):
+                stream = self.broker.stream(AUDIT, KEY)
+                stream["runs"][self.stamp(9)] = newest
+                stream["latest"] = newest
+            return answer
+
+        self.broker.answer = a_run_lands_after_the_first_copy
+        self.assertEqual(newest, self.store(str(self.local)).read_latest(AUDIT, REPO))
+        self.assertEqual([self.run_put(n) for n in range(3)], self.broker.calls("PUT"))
+        self.assertEqual(newest, self.broker.stream(AUDIT, KEY)["latest"])
+        self.assertEqual(sorted(self.stamp(n) for n in (0, 1, 2, 8, 9)), sorted(self.remote_runs()))
+        self.assertTrue((directory / report_status.SEED_MARKER_NAME).exists())
+
+    def test_entries_the_full_ring_would_prune_are_skipped_as_done(self):
+        """With the broker's ring at the listener's size, a local entry older
+        than its oldest would be pruned the moment it landed: skipped, counted
+        as done, and the stream is marked. A newer one still goes in."""
+        directory = self.plant_local(count=3, latest="none")
+        self.plant_run(directory, 40)
+        (directory / "latest.json").write_bytes(self.envelope(40))
+        for n in range(20, 20 + audit_report.REPORT_HISTORY):
+            self.put_remote(n)
+        self.store(str(self.local)).read_latest(AUDIT, REPO)
+        self.assertEqual([self.run_put(40)], self.broker.calls("PUT"))
+        self.assertEqual(audit_report.REPORT_HISTORY, len(self.remote_runs()))
+        self.assertTrue((directory / report_status.SEED_MARKER_NAME).exists())
+        self.assertIn("1 run(s), 3 older than the broker's ring skipped", self.logged[-1])
+
+    def test_a_repeat_seed_over_a_complete_copy_marks_without_a_put(self):
+        """A copy that finished, whose marker is gone, after later runs pushed
+        its oldest entries out of the broker's ring: nothing to copy, marked."""
+        size = audit_report.REPORT_HISTORY
+        directory = self.plant_local(count=size)
+        for n in range(2, size):
+            self.put_remote(n)
+        for n in (size, size + 1):
+            self.put_remote(n)
+        self.store(str(self.local)).read_latest(AUDIT, REPO)
+        self.assertEqual([], self.broker.calls("PUT"))
+        self.assertEqual(self.envelope(size + 1), self.broker.stream(AUDIT, KEY)["latest"])
+        self.assertTrue((directory / report_status.SEED_MARKER_NAME).exists())
+
+    def test_the_ring_size_is_the_listeners(self):
+        self.assertEqual(audit_report.REPORT_HISTORY, report_status.BROKER_RING_SIZE)
+        listener = Path(__file__).resolve().parents[3] / "scripts" / "audit_report_store.py"
+        self.assertIn(f"\nREPORT_HISTORY = {report_status.BROKER_RING_SIZE}\n", listener.read_text())
+
     def test_no_local_store_no_seed(self):
         store = self.store(str(self.tmp / "absent"))
         self.assertIsNone(store.read_latest(AUDIT, REPO))
@@ -894,6 +1302,18 @@ class TestSeed(BrokerTestCase):
         self.assertEqual(4, len(self.remote_runs()))
         self.assertEqual(self.envelope(5), self.broker.stream(AUDIT, KEY)["latest"])
         self.assertIn("seeded compliance-audit in acme/fleet into the broker", err.getvalue())
+
+    def test_a_run_start_record_seeds_first(self):
+        """`start` writes its run-start record before anything else touches the
+        broker, so on the first run after the switch the record seeds the local
+        history in first; otherwise the listener has no store for it yet and the
+        run goes untracked (#6812)."""
+        self.plant_local()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            audit_report.record_run_start(AUDIT, REPO, "task-1", True, NOW + timedelta(minutes=5))
+        self.assertIn("seeded compliance-audit in acme/fleet into the broker", err.getvalue())
+        self.assertEqual({"task-1"}, set(self.broker.stream(AUDIT, KEY)["starts"]))
+        self.assertEqual("task-1", report_status.unfinished_run_of(self.store(str(self.local)), AUDIT, REPO)["run_id"])
 
 
 if __name__ == "__main__":

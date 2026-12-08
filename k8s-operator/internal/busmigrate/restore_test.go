@@ -93,8 +93,22 @@ func TestOneToThreeKeepsTheBus(t *testing.T) {
 		if i > 30 {
 			t.Fatalf("a snapshot changed after the pre-pass: %v, want ErrDigestMismatch", err)
 		}
+		t.Logf("late-tampered restore attempt %d: %v", i, err)
+		// An attempt that failed some other way (a chunk with no responder
+		// under load) leaves the name reserved on a clustered server, and
+		// every later attempt is refused 10130 until it is freed (#8621). As
+		// the migration Job does (cli.go's restoreAllDirected): free the name
+		// on 10130, and after any failed attempt wait out the abandoned
+		// restore, whose cleanup would otherwise remove the next attempt.
+		if isRestoreNameInUse(err) {
+			if derr := request(ctx, nc, fmt.Sprintf(streamDeleteSubject, "TASKS"), nil, nil); derr != nil && !isStreamNotFound(derr) {
+				t.Logf("late-tampered restore: freeing the name: %v", derr)
+			}
+		}
+		if werr := waitOutAbandonedRestore(ctx); werr != nil {
+			t.Fatal(werr)
+		}
 		opens = 0
-		time.Sleep(time.Second)
 	}
 	if _, err := streamInfo(ctx, nc, "TASKS"); err == nil {
 		t.Fatal("a late-tampered snapshot created TASKS")
@@ -228,6 +242,17 @@ func TestARestoredStreamOutsideItsPolicyIsDeleted(t *testing.T) {
 	}
 	defer nc.Close()
 	js, _ := nc.JetStream()
+	// A second stream keeps the server's cleanup out of this test's re-add:
+	// when a delete removes an account's last stream, nats-server removes
+	// the account's then empty streams directory in a goroutine it does not
+	// wait for, and an add that lands in that removal fails with "error
+	// creating store for stream". The test adds TASKS again straight after
+	// its delete. The restore adds nothing after this delete, and after its
+	// one other delete it adds again only inside its retry loop (cli.go's
+	// restoreAllDirected).
+	if _, err := js.AddStream(&nats.StreamConfig{Name: "KEPT", Subjects: []string{"kept.>"}}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := js.AddStream(&nats.StreamConfig{Name: "TASKS", Subjects: []string{"other.>"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -295,5 +320,22 @@ func TestASnapshotConfigOutsideThePolicySendsNothing(t *testing.T) {
 	}
 	if err := RestoreVerified(ctx, nc, meta.Config, meta.State, meta.TakenAt, opener(buf.Bytes()), Digest(buf.Bytes()), policy); err != nil {
 		t.Fatalf("the snapshot's own config, inside the policy: %v", err)
+	}
+}
+
+// A restored stream keeps its max_msg_size: withRenderedLimits starts from the
+// snapshot's own config and replaces only the limits a StreamPolicy renders
+// (max_bytes, max_age, max_consumers). The gateway's KV buckets cap a value
+// with --max-value-size (SCHEDULED_REPORTS at 256KiB, #5618), and StreamPolicy
+// has no field for it, so a migration must carry it over from the snapshot.
+func TestARestoredBucketKeepsItsValueCap(t *testing.T) {
+	snapshot := nats.StreamConfig{Name: "KV_SCHEDULED_REPORTS", MaxMsgSize: 262144, MaxBytes: 1, MaxAge: time.Hour}
+	policy := StreamPolicy{Name: "KV_SCHEDULED_REPORTS", MaxBytes: 268435456, MaxAge: 90 * 24 * time.Hour}
+	got := withRenderedLimits(snapshot, policy)
+	if got.MaxMsgSize != 262144 {
+		t.Fatalf("restored max_msg_size %d, want the snapshot's 262144", got.MaxMsgSize)
+	}
+	if got.MaxBytes != policy.MaxBytes || got.MaxAge != policy.MaxAge {
+		t.Fatalf("restored limits %d/%s, want the policy's %d/%s", got.MaxBytes, got.MaxAge, policy.MaxBytes, policy.MaxAge)
 	}
 }

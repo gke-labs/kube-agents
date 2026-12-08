@@ -69,8 +69,8 @@ const (
 // ApiSession whose connect fails stays on the stateful broker for the rest of
 // the session (credential_proxy_client.py), and CredentialProxyExecReady would
 // flip on each miss. The 2s timeout is ample for a handler that returns a
-// constant. The stateful broker keeps its own probe: it rolls with Recreate,
-// so no other pod could take its traffic.
+// constant. The stateful broker keeps its own 5s/10s/5s/3 probe (under
+// sizingProfile: auto it uses active-standby RollingUpdate on :8766 handoff).
 const (
 	credentialProxyExecTierReadinessPeriodSeconds    int32 = 3
 	credentialProxyExecTierReadinessTimeoutSeconds   int32 = 2
@@ -164,6 +164,7 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	"TOKEN_BROKER_URL":              true,
 	execTierDroppedMinterEnv:        true,
 	"GOOGLE_CHAT_PROJECT_ID":        true,
+	googleChatServiceAccountEnvVar:  true,
 	"GOOGLE_CHAT_SUBSCRIPTION_NAME": true,
 	// The audit-report store's address, token file and profiles
 	// (audit_report_store.go): the store routes are the stateful broker's.
@@ -174,6 +175,13 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	// a subscription change must not roll every exec replica.
 	a2aGoogleChatSubscriptionEnvVar:      true,
 	credentialProxyA2AChatAudienceEnvVar: true,
+	// The Teams inbound receiver's audience: the intake is the stateful
+	// broker's route, so an exec pod confers no teams-inbound role. Its
+	// callers binding stays, holding the receiver's account to its audience.
+	credentialProxyTeamsInboundAudienceEnvVar: true,
+	credentialProxyStandbyEnv:                 true,
+	credentialProxyControlFileEnv:             true,
+	credentialProxyPeerHealthURLEnv:           true,
 	// Not CREDENTIAL_PROXY_A2A_CHAT_CALLERS: the exec tier inherits the
 	// allowed callers, the A2A gateway among them on every install, and
 	// the binding is what holds that account to the a2a-chat audience. The
@@ -184,8 +192,15 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	// binding stays, holding the gateway's account to its own audiences.
 	credentialProxyA2AReportsAudienceEnvVar: true,
 	// The Teams caller word gates the Teams relay routes, which an exec pod
-	// refuses anyway; flipping the Teams switch must not roll every exec replica.
+	// refuses anyway; moving Teams between the gateway and Hermes must not roll
+	// every exec replica.
 	credentialProxyTeamsA2ACallerEnvVar: true,
+	// The broker's revocation process (credential_proxy_session_revocations.go):
+	// start-services.sh runs it in the broker role only, and an exec pod
+	// carries no bus token for it.
+	credentialProxySessionRevocationsEnvVar: true,
+	credentialProxyNATSURLEnvVar:            true,
+	a2aNATSCAFileEnv:                        true,
 }
 
 func credentialProxyExecTierName(agent *agentv1alpha1.PlatformAgent) string {
@@ -301,11 +316,19 @@ func credentialProxyExecTierLimitBytes(size string) string {
 //     ConfigMap;
 //   - cpu, memory and ephemeral-storage fixed at the tier's figures, its own
 //     state and /tmp emptyDir caps (credentialProxyExecTierStateSizeLimit),
-//     and the watermark gate's two limits set to those caps;
+//     the watermark gate's two limits set to those caps, and the slot cap pinned
+//     to credentialProxyMaxConcurrentCommands ("8") so stateful sizing-profile
+//     steps do not roll fixed-2Gi exec pods unnecessarily;
 //   - no Secret: no Secret-backed volume (forge credentials and CA bundles
 //     included) and no env read from one (chat, Teams and plugin credentials),
 //     dropped by source rather than by name so a Secret the broker gains later
-//     does not reach N exec pods; and no forge, relay or workspace settings;
+//     does not reach N exec pods; and no forge, relay or workspace settings.
+//     Two Secret volumes are kept, by name. The outbound proxy's CA bundle
+//     (outboundCAVolumeName): it holds public certificates, the exec pod
+//     keeps the proxy variables, and a brokered command sent through a proxy
+//     that re-signs HTTPS fails on the certificate without it. And the
+//     profile identity map (profileIdentitiesVolumeName), which names
+//     ServiceAccounts and which an exec pod binds profile callers to;
 //   - no github-token-minter token, which is projected rather than a Secret.
 func buildCredentialProxyExecTierDeployment(agent *agentv1alpha1.PlatformAgent, broker *appsv1.Deployment) *appsv1.Deployment {
 	dep := broker.DeepCopy()
@@ -333,13 +356,20 @@ func buildCredentialProxyExecTierDeployment(agent *agentv1alpha1.PlatformAgent, 
 	}
 	dep.Spec.Template.Labels = podLabels
 	delete(dep.Spec.Template.Annotations, secretEnvHashAnnotation)
+	delete(dep.Spec.Template.Annotations, credentialProxyTemplateHashAnnotation)
 
 	// The audit-report store's token goes too: a projected ServiceAccount
 	// token, which the by-source filter keeps, and an exec pod runs brokered
 	// commands and never calls the store.
-	dropped := map[string]bool{brokerMinterVolume: true, auditReportStoreTokenVolume: true}
+	// So do the bus token and CA of the broker's revocation process
+	// (credential_proxy_session_revocations.go): an exec pod runs none.
+	dropped := map[string]bool{brokerMinterVolume: true, auditReportStoreTokenVolume: true,
+		a2aBusTokenVolume: true, a2aNATSCABundleVolumeName: true}
+	// Two Secrets stay: the outbound CA, and the profile identity map, which
+	// names ServiceAccounts and holds no credential, and which an exec pod
+	// verifies a profile caller's task credential against as the broker does.
 	for _, v := range dep.Spec.Template.Spec.Volumes {
-		if volumeHoldsSecret(v) {
+		if volumeHoldsSecret(v) && v.Name != outboundCAVolumeName && v.Name != profileIdentitiesVolumeName {
 			dropped[v.Name] = true
 		}
 	}
@@ -399,12 +429,15 @@ func buildCredentialProxyExecTierDeployment(agent *agentv1alpha1.PlatformAgent, 
 				continue
 			}
 			// The watermark gate measures each scratch volume against the
-			// figure the kubelet evicts it on: the tier's own caps.
+			// figure the kubelet evicts it on: the tier's own caps, and the
+			// slot cap stays at credentialProxyMaxConcurrentCommands ("8") on fixed 2Gi.
 			switch e.Name {
 			case credentialProxyStateLimitEnv:
 				e.Value = credentialProxyExecTierLimitBytes(credentialProxyExecTierStateSizeLimit)
 			case credentialProxyTmpLimitEnv:
 				e.Value = credentialProxyExecTierLimitBytes(credentialProxyExecTierTmpSizeLimit)
+			case credentialProxyMaxConcurrentCommandsEnv:
+				e.Value = credentialProxyMaxConcurrentCommands
 			}
 			env = append(env, e)
 		}
@@ -500,7 +533,7 @@ func buildCredentialProxyExecTierPDB(agent *agentv1alpha1.PlatformAgent) *policy
 }
 
 // buildCredentialProxyExecTierNetworkPolicy admits the tier's callers (§3.3):
-// the sandbox, the session pods under the cluster-view flag, and the profile
+// the sandbox, the session pods under the session pods' cluster view, and the profile
 // namespace while there is a profile caller, on the credentialed port; and the
 // metrics port to Managed Prometheus and, where it is set, the operator. No
 // gateway and no agent pod: neither calls /v1/exec.

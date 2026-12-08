@@ -40,6 +40,11 @@ _PROVIDER_OVERRIDE = "providers_lifecycle_override.tf"
 _SCOPE_OVERRIDE = "scope_resolver_lifecycle_override.tf"
 # How long a Ctrl-C test waits for the stub apply to start, and then to exit.
 _SIGINT_DEADLINE_SECONDS = 10
+# Linux's per-process signal state: the SigIgn line is a hex mask of ignored
+# signals, bit (signal number - 1) set for each.
+_PROC_STATUS = "/proc/{pid}/status"
+_PROC_SIGIGN_KEY = "SigIgn:"
+_HEX = 16
 _SCOPE_RESOLVER_SOURCE_RE = re.compile(r'module "scope_resolver" \{\s*source\s*=\s*"([^"]+)"')
 _OVERRIDE_DATA_RE = re.compile(r'^data "(\w+)" "(\w+)"', re.MULTILINE)
 _OVERRIDE_OUTPUT_RE = re.compile(r'^output "(\w+)"', re.MULTILINE)
@@ -126,6 +131,8 @@ class LifecycleScriptGuardTest(unittest.TestCase):
                    gcloud_kms_error="ERROR: permission denied",
                    gcloud_kms_notice="",
                    tfvar_enable_google_chat="true",
+                   tfvar_chat_project_id='""',
+                   tfvar_chat_manage_project="true",
                    tfvar_chat_sub_name='"platform-agent-chat-events-sub"',
                    tfvar_chat_topic_name='"platform-agent-chat-events"',
                    tfvar_enable_drift_pubsub="false",
@@ -331,6 +338,12 @@ EOF
         exit 0
     elif [[ "$expr" == *"github_minter_kms_key"* ]]; then
         echo '"github-token-minter-key"'
+        exit 0
+    elif [[ "$expr" == *"chat_project_id"* ]]; then
+        echo '{tfvar_chat_project_id}'
+        exit 0
+    elif [[ "$expr" == *"chat_manage_project"* ]]; then
+        echo '{tfvar_chat_manage_project}'
         exit 0
     elif [[ "$expr" == *"project_id"* ]]; then
         echo '"test-project"'
@@ -1294,15 +1307,20 @@ resource "google_service_account" "agent" {
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_guard_pubsub_subscription_refuses_when_differs_from_state(self):
-        proc = self._run_guard(
-            "guard_pubsub_subscription",
-            state_list="module.chat_pubsub[0].google_pubsub_subscription.chat_events",
-            state_show='resource "google_pubsub_subscription" "chat_events" {\n    name = "platform-agent-chat-events-sub"\n}',
-            tfvar_chat_sub_name='"custom-chat-events-sub"',
-        )
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn("chat_subscription_name resolved to 'custom-chat-events-sub', but this state manages Pub/Sub subscription 'platform-agent-chat-events-sub'", proc.stderr)
-        self.assertIn('CHAT_SUB_NAME="platform-agent-chat-events-sub"', proc.stderr)
+        for addr in (
+            "module.chat_pubsub[0].google_pubsub_subscription.chat_events[0]",
+            "module.chat_pubsub[0].google_pubsub_subscription.chat_events",
+        ):
+            with self.subTest(addr=addr):
+                proc = self._run_guard(
+                    "guard_pubsub_subscription",
+                    state_list=addr,
+                    state_show='resource "google_pubsub_subscription" "chat_events" {\n    name = "platform-agent-chat-events-sub"\n}',
+                    tfvar_chat_sub_name='"custom-chat-events-sub"',
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("chat_subscription_name resolved to 'custom-chat-events-sub', but this state manages Pub/Sub subscription 'platform-agent-chat-events-sub'", proc.stderr)
+                self.assertIn('CHAT_SUB_NAME="platform-agent-chat-events-sub"', proc.stderr)
 
     def test_guard_pubsub_subscription_refuses_when_topic_differs_from_state(self):
         proc = self._run_guard(
@@ -1315,6 +1333,50 @@ resource "google_service_account" "agent" {
         self.assertEqual(proc.returncode, 1)
         self.assertIn("chat_topic_name resolved to 'renamed-chat-topic', but this state's Pub/Sub subscription is attached to topic 'platform-agent-chat-events'", proc.stderr)
         self.assertIn('CHAT_TOPIC_NAME="platform-agent-chat-events"', proc.stderr)
+
+    def test_guard_pubsub_subscription_refuses_when_chat_project_or_manage_differs_from_state(self):
+        for addr in (
+            "module.chat_pubsub[0].google_pubsub_subscription.chat_events[0]",
+            "module.chat_pubsub[0].google_pubsub_subscription.chat_events",
+        ):
+            with self.subTest(addr=addr, case="project"):
+                proc = self._run_guard(
+                    "guard_pubsub_subscription",
+                    state_list=addr,
+                    state_show='resource "google_pubsub_subscription" "chat_events" {\n    name = "platform-agent-chat-events-sub"\n    project = "workspace-chat-proj"\n    topic = "projects/workspace-chat-proj/topics/platform-agent-chat-events"\n}',
+                    tfvar_chat_project_id='""',
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(
+                    "Google Chat project resolved to 'test-project', but this state's Pub/Sub subscription lives in project 'workspace-chat-proj'",
+                    proc.stderr,
+                )
+                self.assertIn('CHAT_PROJECT_ID="workspace-chat-proj"', proc.stderr)
+
+            with self.subTest(addr=addr, case="manage_false"):
+                proc = self._run_guard(
+                    "guard_pubsub_subscription",
+                    state_list=addr,
+                    state_show='resource "google_pubsub_subscription" "chat_events" {\n    name = "platform-agent-chat-events-sub"\n    project = "workspace-chat-proj"\n    topic = "projects/workspace-chat-proj/topics/platform-agent-chat-events"\n}',
+                    tfvar_chat_project_id='"workspace-chat-proj"',
+                    tfvar_chat_manage_project="false",
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(
+                    "chat_manage_project resolved to 'false', but this state manages the Google Chat Pub/Sub subscription",
+                    proc.stderr,
+                )
+                self.assertIn("terraform state rm 'module.chat_pubsub[0]' 'google_project_service.chat_project'", proc.stderr)
+
+            with self.subTest(addr=addr, case="matches_custom_chat_project"):
+                proc = self._run_guard(
+                    "guard_pubsub_subscription",
+                    state_list=addr,
+                    state_show='resource "google_pubsub_subscription" "chat_events" {\n    name = "platform-agent-chat-events-sub"\n    project = "workspace-chat-proj"\n    topic = "projects/workspace-chat-proj/topics/platform-agent-chat-events"\n}',
+                    tfvar_chat_project_id='"workspace-chat-proj"',
+                    tfvar_chat_manage_project="true",
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
 
     # The drift and stockout subscriptions are the same resource type with the
     # same ForceNew name and topic, so the guard covers them too. A drift
@@ -3159,12 +3221,59 @@ _OTHER_RESOURCE_SHOW = "\n".join([
 ]) + "\n"
 
 
+# The helm provider's "inconsistent result after apply" diagnostic, in the
+# shape Terraform prints it: inside the box frame, with the release's values as
+# one cty.StringVal of escaped JSON hard-wrapped across many lines, so a secret
+# can sit alone on a continuation line, and a blank box line before the "but
+# now" half. Every value is fake.
+_INCONSISTENT_RESULT = "\n".join([
+    "helm_release.kube_agents[0]: Modifying... [id=kube-agents]",
+    "\u2577",
+    "\u2502 Error: Provider produced inconsistent result after apply",
+    "\u2502 ",
+    "\u2502 When applying changes to helm_release.kube_agents[0], provider",
+    '\u2502 "provider[\\"registry.terraform.io/hashicorp/helm\\"]" produced an unexpected',
+    "\u2502 new value: .metadata.values: was",
+    '\u2502 cty.StringVal("{\\"credentials\\":{\\"data\\":{\\"api_key\\":\\"',
+    f"\u2502 {_FAKE_KEY}\\\",\\\"ssh\\\":\\\"",
+    f"\u2502 {_FAKE_PEM}",
+    '\u2502 \\"}}}"),',
+    "\u2502 ",
+    f'\u2502 but now cty.StringVal("{{\\"credentials\\":{{\\"data\\":{{\\"api_key\\":\\"{_FAKE_KEY}\\"}}}}}}").',
+    "\u2502 ",
+    "\u2502 This is a bug in the provider, which should be reported in the provider's own",
+    "\u2502 issue tracker.",
+    "\u2575",
+    "\u2577",
+    "\u2502 Error: Provider produced inconsistent result after apply",
+    "\u2502 ",
+    "\u2502 When applying changes to helm_release.kube_agents[0], provider",
+    '\u2502 "provider[\\"registry.terraform.io/hashicorp/helm\\"]" produced an unexpected',
+    "\u2502 new value: .metadata.revision: was cty.NumberIntVal(7), but now cty.NumberIntVal(8).",
+    "\u2575",
+    "upgrade.sh: the full apply failed",
+]) + "\n"
+
+
 def _plain(text):
     return re.sub(r"\x1b\[[0-9;]*m", "", text)
 
 
 def _source(call):
     return f'KUBE_AGENTS_SOURCE_ONLY=true source "{_LIFECYCLE_SH}"\n{call}\n'
+
+
+def _ignored_signals(pid):
+    """The signals pid ignores, or None where /proc does not say (macOS)."""
+    try:
+        status = pathlib.Path(_PROC_STATUS.format(pid=pid)).read_text()
+    except OSError:
+        return None
+    for line in status.splitlines():
+        if line.startswith(_PROC_SIGIGN_KEY):
+            mask = int(line.split()[1], _HEX)
+            return {sig for sig in signal.valid_signals() if mask >> (sig - 1) & 1}
+    return None
 
 
 def _read_until(fd, needle, timeout):
@@ -3327,6 +3436,136 @@ class RedactHelmReleaseMetadataTest(unittest.TestCase):
         self.assertEqual(out.count("hidden by lifecycle.sh"), 1, out)
         self.assertIn('+ "enable-oslogin" = "TRUE"', out)
 
+    def test_an_inconsistent_result_diagnostic_hides_the_release_values(self):
+        # The values run over many wrapped lines, and a blank box line sits
+        # between the "was" and "but now" halves, so the hide runs from the
+        # .metadata line to the diagnostic's closing corner.
+        plain = _plain(self._filter(_INCONSISTENT_RESULT))
+        self.assertNotIn(_FAKE_KEY, plain)
+        self.assertNotIn(_FAKE_PEM, plain)
+        self.assertNotIn("cty.StringVal", plain)
+        self.assertNotIn("api_key", plain)
+        lines = plain.splitlines()
+        # What the operator needs to act on stays: the error, the resource, the
+        # frame, and everything after it.
+        self.assertEqual(lines.count("\u2502 Error: Provider produced inconsistent result after apply"), 2, plain)
+        self.assertIn("\u2502 When applying changes to helm_release.kube_agents[0], provider", lines)
+        self.assertEqual(lines.count("\u2575"), 2, plain)
+        self.assertEqual(lines[-1], "upgrade.sh: the full apply failed")
+        self.assertEqual(plain.count("hidden by lifecycle.sh"), 2, plain)
+
+    def test_a_diagnostic_carrying_a_values_string_is_hidden_whatever_its_resource(self):
+        # Fails closed: a quoted JSON object in a diagnostic is treated as
+        # values even when the resource line naming helm_release is missing.
+        no_address = _INCONSISTENT_RESULT.replace("helm_release.kube_agents[0], provider", "the resource, provider")
+        plain = _plain(self._filter(no_address))
+        self.assertNotIn(_FAKE_KEY, plain)
+        self.assertNotIn(_FAKE_PEM, plain)
+
+    def test_another_resource_s_diagnostic_is_left_alone(self):
+        # A diagnostic for anything but a helm_release, with no values string
+        # in it, is not this filter's to touch.
+        other = "\n".join([
+            "\u2577",
+            "\u2502 Error: Provider produced inconsistent result after apply",
+            "\u2502 ",
+            "\u2502 When applying changes to kubernetes_namespace.agents, provider",
+            "\u2502 new value: .metadata[0].labels: was null, but now cty.MapValEmpty(cty.String).",
+            "\u2575",
+        ]) + "\n"
+        self.assertEqual(self._filter(other), other)
+
+    def test_a_coloured_diagnostic_is_hidden_too(self):
+        coloured = _INCONSISTENT_RESULT.replace("\u2502 ", "\x1b[31m\u2502\x1b[0m ")
+        plain = _plain(self._filter(coloured))
+        self.assertNotIn(_FAKE_KEY, plain)
+        self.assertNotIn(_FAKE_PEM, plain)
+
+    def test_a_values_diagnostic_that_never_closes_hides_the_rest_and_says_so(self):
+        # Without its closing corner (output cut short, or printed unframed),
+        # there is no way to tell where the values stop.
+        cut = _INCONSISTENT_RESULT.split("\u2575")[0]
+        plain = _plain(self._filter(cut + "\u2502 more\nPlan: 0 to add\n"))
+        self.assertNotIn(_FAKE_KEY, plain)
+        self.assertNotIn(_FAKE_PEM, plain)
+        self.assertNotIn("Plan: 0 to add", plain)
+        self.assertIn("never closed", plain.splitlines()[-1])
+
+    def test_a_helm_diagnostic_s_non_json_value_is_hidden(self):
+        # Any cty value inside a helm_release diagnostic, not only a JSON one:
+        # values can be a YAML string, and other attributes repeat them too.
+        diag = "\n".join([
+            "\u2577",
+            "\u2502 Error: Provider produced inconsistent result after apply",
+            "\u2502 ",
+            "\u2502 When applying changes to helm_release.kube_agents[0], provider",
+            '\u2502 new value: .values[0]: was cty.StringVal("auth:\\n  token:',
+            f'\u2502 {_FAKE_KEY}\\n"), but now cty.StringVal("").',
+            "\u2575",
+            "after",
+        ]) + "\n"
+        plain = _plain(self._filter(diag))
+        self.assertNotIn(_FAKE_KEY, plain)
+        self.assertIn("after", plain.splitlines())
+
+    def test_a_plan_line_naming_metadata_after_a_helm_header_is_kept(self):
+        # Outside a diagnostic, a plan's own lines pass: a helm_release header
+        # followed by an unrelated line naming .metadata hides nothing.
+        plan = "\n".join([
+            "  # helm_release.kube_agents[0] will be updated in-place",
+            "Changes to Outputs:",
+            '  ~ ns = "kubernetes_namespace.agents.metadata[0].name"',
+            "Plan: 0 to add, 1 to change, 0 to destroy.",
+        ]) + "\n"
+        self.assertEqual(self._filter(plan), plan)
+
+    def test_a_wrapped_line_starting_with_a_corner_does_not_end_the_hide(self):
+        # Only a bare closing corner ends a diagnostic: a value wrapped so that
+        # a line opens with the corner character is still inside it.
+        wrapped = _INCONSISTENT_RESULT.replace(
+            f"\u2502 {_FAKE_PEM}", f"\u2575{_FAKE_PEM}\nsecond line {_FAKE_PEM}", 1)
+        plain = _plain(self._filter(wrapped))
+        self.assertNotIn(_FAKE_PEM, plain)
+
+    def test_an_unframed_helm_diagnostic_hides_the_rest_and_says_so(self):
+        # Printed without the box (-no-color does), a diagnostic has no closing
+        # corner, so from the values on everything is hidden.
+        unframed = "\n".join([
+            "Error: Provider produced inconsistent result after apply",
+            "",
+            "When applying changes to helm_release.kube_agents[0], provider",
+            "new value: .metadata.values: was",
+            f'cty.StringVal("{{\\"api_key\\":\\"{_FAKE_KEY}\\"}}")',
+            "upgrade.sh: the full apply failed",
+        ]) + "\n"
+        plain = _plain(self._filter(unframed))
+        self.assertNotIn(_FAKE_KEY, plain)
+        self.assertIn("Error: Provider produced inconsistent result after apply", plain)
+        self.assertIn("never closed", plain.splitlines()[-1])
+
+    def test_a_second_diagnostic_does_not_end_an_unclosed_one(self):
+        # A new corner line while hiding is not the closing corner: the values
+        # of the first could run on into it.
+        cut = _INCONSISTENT_RESULT.split("\u2575")[0]
+        tail = "\u2577\n\u2502 Error: something else\n" + f"\u2502 {_FAKE_KEY}\n" + "\u2575\n"
+        plain = _plain(self._filter(cut + tail))
+        self.assertNotIn(_FAKE_KEY, plain)
+
+    def test_a_hidden_helm_diagnostic_does_not_carry_into_the_lines_after_it(self):
+        # Once a hidden diagnostic closes, its helm_release flag goes with it:
+        # a later plan line naming .metadata or holding a cty value is not a
+        # diagnostic and hides nothing.
+        after = "\n".join([
+            "Changes to Outputs:",
+            '  ~ ns = "kubernetes_namespace.agents.metadata[0].name"',
+            '  ~ note = "cty.StringVal(x)"',
+            "Plan: 0 to add, 1 to change, 0 to destroy.",
+        ]) + "\n"
+        plain = _plain(self._filter(_INCONSISTENT_RESULT + after))
+        self.assertNotIn(_FAKE_KEY, plain)
+        self.assertTrue(plain.endswith(after), plain)
+        self.assertNotIn("never closed", plain)
+
     def test_a_block_that_never_closes_hides_the_rest_and_says_so(self):
         # Fails closed: a missing closer must not let the values through.
         closer = "        } -> (known after apply)"
@@ -3354,6 +3593,14 @@ class RedactHelmReleaseMetadataTest(unittest.TestCase):
             proc.stdin.write(b"applying\n")
             proc.stdin.flush()
             self.assertIn(b"applying", _read_until(proc.stdout.fileno(), b"applying", 10))
+            # The shell that runs the function must ignore the signals itself,
+            # not only awk: a bash that has forked awk but not yet reached its
+            # wait dies of SIGINT, and whether it has got there by now is timing.
+            # awk has echoed a line, so the function is past the point where it
+            # sets the ignore.
+            ignored = _ignored_signals(proc.pid)
+            if ignored is not None:
+                self.assertLessEqual({signal.SIGINT, signal.SIGTERM}, ignored)
             os.killpg(proc.pid, signal.SIGINT)
             time.sleep(0.5)
             self.assertIsNone(proc.poll(), "the filter died of SIGINT")
@@ -3412,6 +3659,68 @@ class RedactHelmReleaseMetadataTest(unittest.TestCase):
         self.assertGreater(tested, 0, "no awk found to test")
 
 
+class RedactedErrorPathsTest(unittest.TestCase):
+    """The two other places terraform's diagnostics reach the operator.
+
+    disable_deletion_protection discards apply's stdout but not its stderr, and
+    import_resource echoes a failed import's output as a warning. Each goes
+    through the filter, so a helm_release diagnostic's values stay hidden.
+    """
+
+    def _run(self, call, errors=_INCONSISTENT_RESULT):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bin_dir = create_minimal_tools_bin(root)
+            errors_text = errors
+            errors = root / "errors.txt"
+            errors.write_text(errors_text)
+            bash = shutil.which("bash")
+            (bin_dir / "terraform").write_text(
+                f"#!{bash}\n"
+                'case "$1 ${2:-}" in\n'
+                '  "state list") echo "module.gke_cluster.google_container_cluster.autopilot[0]"; exit 0 ;;\n'
+                '  "state show"*) echo "  deletion_protection = true"; exit 0 ;;\n'
+                "esac\n"
+                'case "$1" in\n'
+                f'  apply|import) echo "Acquiring state lock."; cat "{errors}" >&2; exit 1 ;;\n'
+                "esac\n"
+                "exit 0\n"
+            )
+            (bin_dir / "terraform").chmod(0o755)
+            env = get_isolated_test_env()
+            env["PATH"] = str(bin_dir)
+            proc = subprocess.run(
+                [bash, "-c", _source(call)],
+                capture_output=True,
+                text=True,
+                env=env,
+                cwd=str(_LIFECYCLE_SH.parent),
+                timeout=60,
+            )
+            return _plain(proc.stdout + proc.stderr)
+
+    def _assert_hidden(self, out):
+        self.assertNotIn(_FAKE_KEY, out)
+        self.assertNotIn(_FAKE_PEM, out)
+        self.assertIn("Provider produced inconsistent result after apply", out)
+        self.assertIn("hidden by lifecycle.sh", out)
+
+    def test_clearing_deletion_protection_filters_apply_s_errors(self):
+        self._assert_hidden(self._run("disable_deletion_protection || true"))
+
+    def test_a_failed_import_with_no_error_line_is_filtered_too(self):
+        # The fallback, when the output has no "Error" line to start from,
+        # prints the whole output: it goes through the filter as well.
+        no_error = _INCONSISTENT_RESULT.replace("Error: ", "Failure: ")
+        out = self._run("import_resource 'helm_release.kube_agents[0]' kubeagents-system/kube-agents || true",
+                        errors=no_error)
+        self.assertNotIn(_FAKE_KEY, out)
+        self.assertNotIn(_FAKE_PEM, out)
+
+    def test_a_failed_import_s_warning_is_filtered(self):
+        self._assert_hidden(self._run("import_resource 'helm_release.kube_agents[0]' kubeagents-system/kube-agents || true"))
+
+
 class LifecycleSubcommandFilterTest(unittest.TestCase):
     """Each subcommand, run as a command, gets the filter it claims to.
 
@@ -3422,10 +3731,11 @@ class LifecycleSubcommandFilterTest(unittest.TestCase):
     Nothing in the checkout is read or written beyond that copy.
     """
 
-    def _sandbox(self, root, output, tf_rc):
+    def _sandbox(self, root, output, tf_rc, errors=""):
         """A scratch tree with lifecycle.sh, and a PATH of basic tools and stubs.
 
-        terraform prints `output` for plan/apply/destroy and exits `tf_rc`; an
+        terraform prints `output` for plan/apply/destroy, then `errors` on
+        stderr, where terraform writes its diagnostics, and exits `tf_rc`; an
         apply without -auto-approve first asks, as terraform does, and applies
         only on "yes".
         Returns the composition directory, the environment, and the file
@@ -3435,6 +3745,8 @@ class LifecycleSubcommandFilterTest(unittest.TestCase):
         bin_dir = create_minimal_tools_bin(root)
         fixture = root / "terraform-output.txt"
         fixture.write_text(output)
+        errors_fixture = root / "terraform-errors.txt"
+        errors_fixture.write_text(errors)
         calls = root / "calls"
         bash = shutil.which("bash")
         # An empty state, and a console that answers null: every guard and
@@ -3445,10 +3757,11 @@ class LifecycleSubcommandFilterTest(unittest.TestCase):
             'case "$1" in\n'
             "  state) exit 0 ;;\n"
             "  console) read -r _; echo null; exit 0 ;;\n"
-            f'  plan|destroy) cat "{fixture}"; exit {tf_rc} ;;\n'
+            f'  plan|destroy) cat "{fixture}"; cat "{errors_fixture}" >&2; exit {tf_rc} ;;\n'
             f'  apply) cat "{fixture}"\n'
-            f'    case " $* ${{TF_CLI_ARGS_apply:-}} " in *" -auto-approve "*) exit {tf_rc} ;; esac\n'
+            f'    case " $* ${{TF_CLI_ARGS_apply:-}} " in *" -auto-approve "*) cat "{errors_fixture}" >&2; exit {tf_rc} ;; esac\n'
             "    printf '  Enter a value: '; read -r answer\n"
+            f'    cat "{errors_fixture}" >&2\n'
             f'    [ "$answer" = yes ] && exit {tf_rc}; exit 1 ;;\n'
             "esac\n"
             "exit 0\n"
@@ -3461,13 +3774,13 @@ class LifecycleSubcommandFilterTest(unittest.TestCase):
             (bin_dir / stub).chmod(0o755)
         return comp, {"PATH": str(bin_dir), "HOME": str(root)}, calls
 
-    def _run_lifecycle(self, args, output="", tf_rc=0):
+    def _run_lifecycle(self, args, output="", tf_rc=0, errors=""):
         """Run lifecycle.sh with terraform printing `output` for plan/apply/destroy.
 
         Returns the completed process and every stub call, one per line.
         """
         with tempfile.TemporaryDirectory() as tmp:
-            comp, env, calls = self._sandbox(pathlib.Path(tmp), output, tf_rc)
+            comp, env, calls = self._sandbox(pathlib.Path(tmp), output, tf_rc, errors)
             proc = subprocess.run(
                 [shutil.which("bash"), str(comp / "lifecycle.sh"), *args],
                 stdin=subprocess.DEVNULL,
@@ -3532,14 +3845,15 @@ class LifecycleSubcommandFilterTest(unittest.TestCase):
                 for path in stale:
                     self.assertFalse(path.exists(), f"{path.name} survived {args[0]}")
 
-    def _run_with_a_terminal(self, args, stdin_is_terminal=True, answer=None, extra_env=None):
+    def _run_with_a_terminal(self, args, stdin_is_terminal=True, answer=None, extra_env=None, errors="", then_rest=False):
         """Run lifecycle.sh with stdout and stderr on a terminal.
 
-        With `answer`, returns what printed before it was typed; without one,
-        everything printed. Also returns the exit code.
+        With `answer`, returns what printed before it was typed, or with
+        `then_rest` everything printed; without one, everything printed. Also
+        returns the exit code.
         """
         with tempfile.TemporaryDirectory() as tmp:
-            comp, env, _ = self._sandbox(pathlib.Path(tmp), _UPDATE_PLAN, 0)
+            comp, env, _ = self._sandbox(pathlib.Path(tmp), _UPDATE_PLAN, 0, errors)
             env.update(extra_env or {})
             master, slave = pty.openpty()
             proc = None
@@ -3559,6 +3873,8 @@ class LifecycleSubcommandFilterTest(unittest.TestCase):
                 else:
                     out = _read_until(master, b"Enter a value: ", 10)
                     os.write(master, answer.encode() + b"\n")
+                    if then_rest:
+                        out += _read_until(master, b"\0", 30)
                 rc = proc.wait(timeout=30)
             finally:
                 if proc is not None and proc.poll() is None:
@@ -3639,6 +3955,33 @@ class LifecycleSubcommandFilterTest(unittest.TestCase):
         self.assertNotIn(_FAKE_KEY, proc.stdout)
         self.assertNotIn("done. The KMS key rings remain", proc.stdout)
 
+    def test_terraform_s_diagnostics_on_stderr_are_filtered_too(self):
+        # Terraform writes its diagnostics, the inconsistent-result one among
+        # them, to stderr. Each subcommand routes stderr through the filter as
+        # well, on the exit code terraform returned.
+        for args in (["plan"], ["apply", "-auto-approve"], ["destroy", "-auto-approve"]):
+            with self.subTest(args=args):
+                proc, _ = self._run_lifecycle(args, "", tf_rc=1, errors=_INCONSISTENT_RESULT)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                both = _plain(proc.stdout + proc.stderr)
+                self.assertNotIn(_FAKE_KEY, both)
+                self.assertNotIn(_FAKE_PEM, both)
+                self.assertIn("Provider produced inconsistent result after apply", both)
+
+    def test_an_apply_that_asks_at_a_terminal_still_filters_its_errors(self):
+        # The asking apply keeps stdout on the terminal for its prompt; its
+        # diagnostics, on stderr, still go through the filter.
+        # The diff before the prompt stays unfiltered on purpose (see the test
+        # above), so the diagnostic carries a key of its own to look for.
+        own_key = "fake-diagnostic-key-9876543210"
+        errors = _INCONSISTENT_RESULT.replace(_FAKE_KEY, own_key).replace(_FAKE_PEM, own_key)
+        out, rc = self._run_with_a_terminal(["apply"], answer="yes", errors=errors, then_rest=True)
+        self.assertEqual(rc, 0, out)
+        plain = _plain(out)
+        self.assertIn("Enter a value: ", plain)
+        self.assertIn("Provider produced inconsistent result after apply", plain)
+        self.assertNotIn(own_key, plain)
+
     def test_usage_prints_the_whole_header_and_no_code(self):
         # The usage arm prints a fixed line range of this file; the header grew
         # with the redaction paragraph, so the range has to follow it.
@@ -3677,7 +4020,17 @@ class ImportOverrideTest(unittest.TestCase):
     _IMPORT_ERROR_DETAIL = "on ../../modules/kube-agents-scope-resolver/main.tf line 249 (stub)"
     _IMPORT_FAILURE = [*_IMPORT_PREAMBLE, "|", f"| {_IMPORT_ERROR}", "|", f"|   {_IMPORT_ERROR_DETAIL}", "|"]
 
-    def _run(self, func_call, import_rc=0, create_cluster="true", enable_chat="false", import_output=None):
+    def _run(
+        self,
+        func_call,
+        import_rc=0,
+        create_cluster="true",
+        enable_chat="false",
+        chat_project_id='""',
+        chat_manage_project="true",
+        state_lines=(),
+        import_output=None,
+    ):
         """Run one adoption function against stubs that record each import.
 
         Returns the process, one line per `terraform import` with its
@@ -3695,6 +4048,8 @@ class ImportOverrideTest(unittest.TestCase):
             captured = root / "captured-scope-override.tf"
             failure = root / "import-failure.txt"
             failure.write_text("".join(f"{line}\n" for line in (import_output or self._IMPORT_FAILURE)))
+            state_file = root / "state-list.txt"
+            state_file.write_text("".join(f"{line}\n" for line in state_lines))
             provider_override = comp / _PROVIDER_OVERRIDE
             scope_override = (comp / _scope_resolver_source() / _SCOPE_OVERRIDE).resolve()
             # An empty state; a console that enables cluster KMS (two
@@ -3705,7 +4060,7 @@ class ImportOverrideTest(unittest.TestCase):
             (bin_dir / "terraform").write_text(
                 f"#!{bash}\n"
                 'case "$1" in\n'
-                "  state) exit 0 ;;\n"
+                f'  state) cat "{state_file}"; exit 0 ;;\n'
                 "  console) read -r expr\n"
                 '    case "${expr#var.}" in\n'
                 "      project_id) echo '\"test-project\"' ;;\n"
@@ -3715,6 +4070,8 @@ class ImportOverrideTest(unittest.TestCase):
                 "      kms_keyring_name) echo '\"platform-agent-keyring\"' ;;\n"
                 "      kms_key_name) echo '\"k8s-secret-encryption-key\"' ;;\n"
                 f"      enable_google_chat) echo '{enable_chat}' ;;\n"
+                f"      chat_project_id) echo '{chat_project_id}' ;;\n"
+                f"      chat_manage_project) echo '{chat_manage_project}' ;;\n"
                 "      chat_topic_name) echo '\"platform-agent-chat-events\"' ;;\n"
                 "      chat_subscription_name) echo '\"platform-agent-chat-events-sub\"' ;;\n"
                 "      *) echo null ;;\n"
@@ -3863,6 +4220,48 @@ class ImportOverrideTest(unittest.TestCase):
         )
         # Line for line, less the script's comment header: the recipe omits it.
         self.assertEqual(_override_body(body), _override_body(text))
+
+    def test_adopt_pubsub_uses_indexed_addresses_chat_project_id_and_manage_gate(self):
+        proc, seen, _, _ = self._run(
+            "adopt_pubsub",
+            enable_chat="true",
+            chat_project_id='"workspace-chat-proj"',
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(len(seen), 1, seen)
+        self.assertIn(
+            "module.chat_pubsub[0].google_pubsub_topic.chat_events[0] projects/workspace-chat-proj/topics/platform-agent-chat-events",
+            seen[0],
+        )
+
+        for state_lines in (
+            (
+                "module.chat_pubsub[0].google_pubsub_topic.chat_events[0]",
+                "module.chat_pubsub[0].google_pubsub_subscription.chat_events[0]",
+            ),
+            (
+                "module.chat_pubsub[0].google_pubsub_topic.chat_events",
+                "module.chat_pubsub[0].google_pubsub_subscription.chat_events",
+            ),
+        ):
+            with self.subTest(state_lines=state_lines):
+                proc, seen, _, _ = self._run(
+                    "adopt_pubsub",
+                    enable_chat="true",
+                    state_lines=state_lines,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(seen, [])
+                self.assertEqual(proc.stderr, "")
+
+        proc, seen, _, _ = self._run(
+            "adopt_pubsub",
+            enable_chat="true",
+            chat_manage_project="false",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(seen, [])
+        self.assertEqual(proc.stderr, "")
 
 
 if __name__ == "__main__":

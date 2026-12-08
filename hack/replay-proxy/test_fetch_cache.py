@@ -1,5 +1,7 @@
 """The replay lane's download: what recent records confirmed, at this version, and nothing outside the layout."""
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -15,6 +17,8 @@ VERSION = "f246cb61aa625224"
 OTHER_VERSION = "0123456789abcdef"
 NOW = 1_800_000_000.0
 HOUR = 3600
+# A record's runs unless a test says otherwise: a build that graded nothing never sets the night.
+GRADED = ({"case": "a", "rep": 1, "outcome": "pass"},)
 
 
 def fp(n):
@@ -84,7 +88,7 @@ class FetchTest(unittest.TestCase):
 
     NEXT_GITHUB = {"name": "ci-kube-agents-eval-nightly", "mode": "next", "forge": "github"}
 
-    def record(self, build, ms, objects, runs=(), created=NOW, job=NEXT_GITHUB, produced=None, counts=None):
+    def record(self, build, ms, objects, runs=GRADED, created=NOW, job=NEXT_GITHUB, produced=None, counts=None):
         """A publish record; `objects` maps a version to names, or to (name, bytes, target) entries."""
         described = {}
         for version, names in objects.items():
@@ -228,6 +232,120 @@ class FetchTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.dest, "weights")))
         self.assertEqual(result.by_kind, {"alts": 1})
 
+    def weighed_keys(self, keys, extra=()):
+        """`keys` keys of two counted alternates each, plus `extra` names, in one record; the alternates' and weights' cost."""
+        alts = [f"alts/{fp(k)}-{fp(a)}.json" for k in range(1, keys + 1) for a in (7, 8)]
+        self.objects(VERSION, *alts, *extra)
+        counts = {fp(k): {fp(7): 3, fp(8): 1} for k in range(1, keys + 1)}
+        self.record("101", 1, {VERSION: [*alts, *extra]}, produced={VERSION: {k: sorted(c) for k, c in counts.items()}},
+                    counts={VERSION: counts})
+        alts_cost = sum(FC.disk_cost(self.sizes[a]) for a in alts) + keys * FC.DISK_BLOCK_BYTES
+        return alts_cost, sum(FC.weights_cost(c) for c in counts.values())
+
+    def test_weights_are_charged_before_slots_variants_and_messages(self):
+        slot = f"slots/{fp(20)}.json"
+        self.targets[slot] = fp(1)
+        variant = f"variants/{fp(21)}-{'a' * 16}.json"
+        messages = [f"messages/{n:016x}.json" for n in range(1, 6)]
+        alts_cost, weights_cost = self.weighed_keys(3, (slot, variant, *messages))
+        result = self.fetcher(max_bytes=alts_cost + weights_cost).fetch(self.dest)
+        self.assertEqual(result.by_kind, {"alts": 6, "weights": 3})
+        self.assertEqual(result.left_out, {"slots": 1, "variants": 1, "messages": 5})
+        for key in (1, 2, 3):
+            self.assertEqual(self.weights(fp(key)), {fp(7): 3, fp(8): 1})
+        self.assertEqual(result.disk, alts_cost + weights_cost)
+        self.assertEqual(result.left_out_bytes,
+                         {"slots": FC.disk_cost(self.sizes[slot]),
+                          "variants": FC.disk_cost(self.sizes[variant]) + FC.DISK_BLOCK_BYTES,
+                          "messages": sum(FC.disk_cost(self.sizes[m]) for m in messages)})
+
+    def test_the_summary_gives_the_disk_used_and_the_disk_left_out_by_kind(self):
+        import contextlib
+        import io
+        message = f"messages/{'b' * 16}.json"
+        alts_cost, weights_cost = self.weighed_keys(1, (message,))
+        room = alts_cost + weights_cost - 1
+        original = FC.default_run
+        FC.default_run = self.bucket
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION,
+                                  "--max-bytes", str(room)])
+        finally:
+            FC.default_run = original
+        summary = json.loads(out.getvalue())
+        self.assertEqual(status, 0)
+        self.assertEqual(summary[FC.SUMMARY_DISK], alts_cost)
+        self.assertLessEqual(summary[FC.SUMMARY_DISK], room)
+        self.assertEqual(summary[FC.SUMMARY_LEFT_OUT_BYTES],
+                         {"weights": weights_cost, "messages": FC.disk_cost(self.sizes[message])})
+        self.assertEqual(summary["left_out"], {"weights": 1, "messages": 1})
+
+    def test_weights_are_left_out_only_when_the_alternates_leave_no_room_for_them(self):
+        message = f"messages/{'b' * 16}.json"
+        alts_cost, weights_cost = self.weighed_keys(1, (message,))
+        for room, by_kind, left_out in ((weights_cost, {"alts": 2, "weights": 1}, {"messages": 1}),
+                                        (weights_cost - 1, {"alts": 2}, {"weights": 1, "messages": 1})):
+            with self.subTest(room=room):
+                shutil.rmtree(self.dest, ignore_errors=True)
+                result = self.fetcher(max_bytes=alts_cost + room).fetch(self.dest)
+                self.assertEqual((result.by_kind, result.left_out), (by_kind, left_out))
+
+    def test_weights_are_written_before_lower_kinds_when_an_alternate_costs_more_than_planned(self):
+        # Build 100's record confirming fp(7) aged out, so fp(7) is planned at
+        # no size; its real copy then takes the room the message was planned in.
+        a, b, message = f"alts/{fp(1)}-{fp(7)}.json", f"alts/{fp(1)}-{fp(8)}.json", f"messages/{'b' * 16}.json"
+        self.objects(VERSION, a, content="x" * (2 * FC.DISK_BLOCK_BYTES))
+        self.objects(VERSION, b, message)
+        self.record("100", 1, {VERSION: [a]}, created=NOW - 40 * HOUR, produced={VERSION: {fp(1): [fp(7)]}})
+        self.record("100", 2, {VERSION: []}, created=NOW - 10 * HOUR, counts={VERSION: {fp(1): {fp(7): 4}}})
+        self.record("101", 1, {VERSION: [b, message]}, produced={VERSION: {fp(1): [fp(8)]}})
+        weights = FC.weights_cost({fp(7): 4, fp(8): 1})
+        room = FC.disk_cost(self.sizes[a]) + FC.disk_cost(self.sizes[b]) + FC.DISK_BLOCK_BYTES + weights
+        result = self.fetcher(max_bytes=room).fetch(self.dest)
+        self.assertEqual(result.by_kind, {"alts": 2, "weights": 1})
+        self.assertEqual(result.removed, {"messages": 1})
+        self.assertEqual(self.weights(fp(1)), {fp(7): 4, fp(8): 1})
+        self.assertEqual(result.left_out_bytes, {"messages": FC.disk_cost(self.sizes[message])},
+                         "a file removed at download for want of room counts at its real size")
+
+    def test_a_weights_file_the_real_alternates_leave_no_room_for_is_left_out_at_download(self):
+        # fp(7) is planned at no size (its confirming record aged out); its
+        # real copy leaves one byte less than the weights file the plan charged.
+        a, b = f"alts/{fp(1)}-{fp(7)}.json", f"alts/{fp(1)}-{fp(8)}.json"
+        self.objects(VERSION, a, content="x" * (2 * FC.DISK_BLOCK_BYTES))
+        self.objects(VERSION, b)
+        self.record("100", 1, {VERSION: [a]}, created=NOW - 40 * HOUR, produced={VERSION: {fp(1): [fp(7)]}})
+        self.record("100", 2, {VERSION: []}, created=NOW - 10 * HOUR, counts={VERSION: {fp(1): {fp(7): 4}}})
+        self.record("101", 1, {VERSION: [b]}, produced={VERSION: {fp(1): [fp(8)]}})
+        alts = FC.disk_cost(self.sizes[a]) + FC.disk_cost(self.sizes[b]) + FC.DISK_BLOCK_BYTES
+        max_bytes = alts + FC.weights_cost({fp(7): 4, fp(8): 1}) - 1
+        result = self.fetcher(max_bytes=max_bytes).fetch(self.dest)
+        self.assertEqual((result.by_kind, result.left_out), ({"alts": 2}, {"weights": 1}))
+        self.assertFalse(os.path.exists(os.path.join(self.dest, "weights")))
+        self.assertLessEqual(alts, max_bytes)
+
+    def test_a_weights_file_the_plan_had_no_room_for_is_written_when_the_alternates_arrive_smaller(self):
+        a, b = f"alts/{fp(1)}-{fp(7)}.json", f"alts/{fp(1)}-{fp(8)}.json"
+        self.objects(VERSION, a, b)
+        recorded = 3 * FC.DISK_BLOCK_BYTES
+        self.record("101", 1, {VERSION: [(a, recorded, ""), (b, recorded, "")]},
+                    produced={VERSION: {fp(1): [fp(7), fp(8)]}}, counts={VERSION: {fp(1): {fp(7): 3, fp(8): 1}}})
+        planned = 2 * FC.disk_cost(recorded) + FC.DISK_BLOCK_BYTES
+        result = self.fetcher(max_bytes=planned).fetch(self.dest)
+        self.assertEqual((result.by_kind, result.left_out), ({"alts": 2, "weights": 1}, {}))
+        self.assertEqual(self.weights(fp(1)), {fp(7): 3, fp(8): 1})
+
+    def test_a_key_whose_second_alternate_did_not_arrive_counts_no_weights_left_out(self):
+        a, b = f"alts/{fp(1)}-{fp(7)}.json", f"alts/{fp(1)}-{fp(8)}.json"
+        self.objects(VERSION, a)  # b has expired since its record
+        self.record("101", 1, {VERSION: [(a, self.sizes[a], ""), (b, self.sizes[a], "")]},
+                    produced={VERSION: {fp(1): [fp(7), fp(8)]}})
+        planned = 2 * FC.disk_cost(self.sizes[a]) + FC.DISK_BLOCK_BYTES
+        result = self.fetcher(max_bytes=planned).fetch(self.dest)
+        self.assertEqual((result.by_kind, result.left_out), ({"alts": 1}, {}))
+
     def test_produced_counts_outside_their_shape_refuse_the_whole_download(self):
         message = f"messages/{'b' * 16}.json"
         for counts in ([1], {VERSION: [1]}, {VERSION: {"../x": {fp(7): 1}}}, {VERSION: {fp(1): [fp(7)]}},
@@ -330,9 +448,13 @@ class FetchTest(unittest.TestCase):
         slot = f"slots/{fp(10)}.json"
         self.targets[slot] = fp(1)
         self.objects(VERSION, f"answers/{fp(1)}.json", slot)
-        self.record("101", 1, {VERSION: [(f"answers/{fp(1)}.json", 10 ** 9, ""), slot]})
+        too_big = FC.DEFAULT_MAX_BYTES + 1
+        self.record("101", 1, {VERSION: [(f"answers/{fp(1)}.json", too_big, ""), slot]})
         result = self.fetcher().fetch(self.dest)
         self.assertEqual(result.left_out, {"answers": 1, "slots": 1})
+        self.assertEqual(result.left_out_bytes, {"answers": FC.disk_cost(too_big),
+                                                 "slots": FC.disk_cost(self.sizes[slot])})
+        self.assertEqual(result.disk, 0)
         self.assertFalse(os.path.exists(os.path.join(self.dest, "slots")))
 
     def test_a_slot_whose_answer_did_not_arrive_is_removed(self):
@@ -632,6 +754,60 @@ class PrintCommitTest(FetchTest):
                 self.assertEqual((status, out), (1, ""))
                 self.assertIn('"refused"', err)
 
+    def test_a_newer_build_that_graded_nothing_does_not_set_the_night(self):
+        # The Slack nightly records as the lane's mode and forge every morning
+        # with no runs, under a newer commit; the shards' commit still wins.
+        self.record("200", 1, {VERSION: [f"answers/{fp(1)}.json"]}, created=NOW - 7 * HOUR, job=self.job(COMMIT_B))
+        self.record("201", 1, {VERSION: [f"answers/{fp(2)}.json"]}, created=NOW - 6 * HOUR, job=self.job(COMMIT_B))
+        self.record("300", 1, {OTHER_VERSION: [f"answers/{fp(3)}.json"]}, runs=(), created=NOW - 1 * HOUR,
+                    job=self.job(COMMIT_C, name="ci-kube-agents-eval-nightly-slack"))
+        self.record("300", 2, {}, runs=(), created=NOW, job=self.job(COMMIT_C, name="ci-kube-agents-eval-nightly-slack"))
+        night = self.fetcher().night_commit()
+        self.assertEqual((night.commit, night.builds, night.commit_builds), (COMMIT_B, ["200", "201"],
+                                                                             {COMMIT_B: ["200", "201"]}))
+        status, out, _ = self.main()
+        self.assertEqual((status, out), (0, COMMIT_B + "\n"))
+
+    def test_the_night_file_leaves_out_a_build_that_graded_nothing_but_fetches_its_objects(self):
+        self.objects(VERSION, f"answers/{fp(1)}.json", f"answers/{fp(2)}.json")
+        self.record("200", 1, {VERSION: [f"answers/{fp(1)}.json"]}, created=NOW - 7 * HOUR, job=self.job(COMMIT_B))
+        self.record("300", 1, {VERSION: [f"answers/{fp(2)}.json"]}, runs=(), created=NOW - 1 * HOUR,
+                    job=self.job(COMMIT_C, name="ci-kube-agents-eval-nightly-slack"))
+        night_out = os.path.join(os.path.dirname(self.runs_out), FC.NIGHT_FILE)
+        result = self.fetcher().fetch(self.dest, self.runs_out, night_out)
+        with open(night_out) as handle:
+            self.assertEqual(json.load(handle), {"builds": ["200"], "commit_builds": {COMMIT_B: ["200"]}})
+        self.assertEqual(sorted(os.listdir(os.path.join(self.dest, "answers"))), [f"{fp(1)}.json", f"{fp(2)}.json"],
+                         "the ungraded build's objects still come in")
+        with open(self.runs_out) as handle:
+            self.assertEqual(json.load(handle), {"200": list(GRADED)},
+                             "runs as before: a build with none never had an entry")
+        self.assertEqual((result.records, result.builds), (2, ["300", "200"]), "its record still counts")
+
+    def test_a_shard_whose_newest_record_graded_nothing_drops_out_and_its_siblings_set_the_night(self):
+        # Shard 202 started last and has not reached its first verdict yet.
+        self.record("200", 1, {}, created=NOW - 3 * HOUR, job=self.job(COMMIT_B))
+        self.record("201", 1, {}, created=NOW - 2 * HOUR, job=self.job(COMMIT_B))
+        self.record("202", 1, {}, runs=(), created=NOW - 1 * HOUR, job=self.job(COMMIT_C))
+        self.record("202", 2, {}, runs=(), created=NOW, job=self.job(COMMIT_C))
+        night = self.fetcher().night_commit()
+        self.assertEqual((night.commit, night.builds, night.commit_builds), (COMMIT_B, ["200", "201"],
+                                                                             {COMMIT_B: ["200", "201"]}))
+        night_out = os.path.join(os.path.dirname(self.runs_out), FC.NIGHT_FILE)
+        self.fetcher().fetch(self.dest, None, night_out)
+        with open(night_out) as handle:
+            self.assertEqual(json.load(handle), {"builds": ["200", "201"], "commit_builds": {COMMIT_B: ["200", "201"]}})
+
+    def test_no_build_that_graded_anything_prints_nothing_and_exits_1(self):
+        self.record("200", 1, {VERSION: [f"answers/{fp(1)}.json"]}, runs=(), created=NOW - 2 * HOUR,
+                    job=self.job(COMMIT_B))
+        self.record("300", 1, {}, runs=(), created=NOW, job=self.job(COMMIT_C, name="ci-kube-agents-eval-nightly-slack"))
+        night = self.fetcher().night_commit()
+        self.assertEqual((night.commit, night.builds, night.records), ("", [], 2))
+        status, out, err = self.main()
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("stays on main", err)
+
     def test_print_commit_needs_no_dest_and_fetch_still_does(self):
         import contextlib
         import io
@@ -639,6 +815,147 @@ class PrintCommitTest(FetchTest):
             FC.main(["--bucket", BUCKET])
         status, out, _ = self.main("--version", "bad")
         self.assertEqual((status, out), (1, ""), "a bad argument keeps stdout empty too")
+
+
+class AncestorOfTest(unittest.TestCase):
+    """--ancestor-of: the newest night whose commit is the given commit or an ancestor of it."""
+
+    # FetchTest's fixtures without rerunning its tests.
+    NEXT_GITHUB = FetchTest.NEXT_GITHUB
+    setUp = FetchTest.setUp
+    fetcher = FetchTest.fetcher
+    record = FetchTest.record
+    objects = FetchTest.objects
+    job = PrintCommitTest.job
+    main = PrintCommitTest.main
+
+    @classmethod
+    def setUpClass(cls):
+        cls.repo = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.repo, ignore_errors=True)
+
+        def git(*args):
+            return subprocess.run(["git", "-C", cls.repo, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                   *args], check=True, capture_output=True, text=True).stdout.strip()
+
+        def commit(message):
+            git("commit", "--allow-empty", "-q", "-m", message)
+            return git("rev-parse", "HEAD")
+
+        git("init", "-q", "-b", "main")
+        # base -> head on main; side branches off base, so it is no ancestor of head.
+        cls.base = commit("base")
+        cls.head = commit("head")
+        git("switch", "-q", "-c", "side", cls.base)
+        cls.side = commit("side")
+        git("switch", "-q", "main")
+        # Well-formed, but in no object store here (a shallow clone's missing history).
+        cls.absent = "d" * 40
+
+    def ancestry(self, target=None):
+        return FC.GitAncestry.resolve(self.repo, target or self.head)
+
+    def two_nights(self, tonight):
+        """Last night on base, tonight's shards on `tonight`."""
+        self.record("100", 1, {VERSION: [f"answers/{fp(1)}.json"]}, created=NOW - 26 * HOUR, job=self.job(self.base))
+        self.record("200", 1, {VERSION: [f"answers/{fp(2)}.json"]}, created=NOW - 2 * HOUR, job=self.job(tonight))
+        self.record("201", 1, {VERSION: [f"answers/{fp(3)}.json"]}, created=NOW - 1 * HOUR, job=self.job(tonight))
+
+    def test_without_the_option_the_newest_night_wins_as_before(self):
+        self.two_nights(self.side)
+        night = self.fetcher(max_age_hours=30).night_commit()
+        self.assertEqual((night.commit, night.builds), (self.side, ["200", "201"]))
+        status, out, err = self.main("--max-age-hours", "30")
+        self.assertEqual((status, out), (0, self.side + "\n"))
+        self.assertNotIn("ancestor_of", err, "the summary is unchanged without the option")
+
+    def test_a_newest_night_that_is_no_ancestor_gives_way_to_an_older_one(self):
+        self.two_nights(self.side)
+        night = self.fetcher(max_age_hours=30, ancestry=self.ancestry()).night_commit()
+        self.assertEqual((night.commit, night.builds, night.not_ancestor_builds), (self.base, ["100"], 2))
+        status, out, err = self.main("--max-age-hours", "30", "--ancestor-of", self.head, "--repo", self.repo)
+        self.assertEqual((status, out), (0, self.base + "\n"))
+        self.assertIn(f'"ancestor_of": "{self.head}"', err)
+
+    def test_the_commit_itself_counts_as_an_ancestor(self):
+        self.two_nights(self.head)
+        status, out, _ = self.main("--max-age-hours", "30", "--ancestor-of", "HEAD", "--repo", self.repo)
+        self.assertEqual((status, out), (0, self.head + "\n"), "HEAD resolves in --repo")
+
+    def test_no_ancestor_night_prints_nothing_and_exits_1(self):
+        self.record("200", 1, {VERSION: [f"answers/{fp(2)}.json"]}, created=NOW - 1 * HOUR, job=self.job(self.side))
+        self.record("201", 1, {VERSION: [f"answers/{fp(3)}.json"]}, created=NOW, job=dict(self.NEXT_GITHUB))
+        night = self.fetcher(ancestry=self.ancestry()).night_commit()
+        self.assertEqual((night.commit, night.builds, night.not_ancestor_builds, night.unknown_ancestry_builds),
+                         ("", [], 1, 1), "a build naming no commit can't be shown to be an ancestor")
+        status, out, err = self.main("--ancestor-of", self.head, "--repo", self.repo)
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("nothing to anchor on", err)
+
+    def test_the_search_is_bounded_by_the_window_and_says_so(self):
+        # Tonight is on side; the ancestor night on base is 26 hours old.
+        self.two_nights(self.side)
+        for hours, status, commit in ((24, 1, ""), (30, 0, self.base)):
+            with self.subTest(hours=hours):
+                fetcher = self.fetcher(max_age_hours=hours, ancestry=self.ancestry())
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    got = FC.print_commit(fetcher)
+                self.assertEqual((got, out.getvalue().strip()), (status, commit))
+                message = f"with a record in the last {hours} hours ran an ancestor"
+                self.assertEqual(message in err.getvalue(), not commit, err.getvalue())
+                self.assertEqual("wider --max-age-hours" in err.getvalue(), not commit, err.getvalue())
+
+    def test_a_contested_night_is_decided_among_its_ancestors_only(self):
+        # Tonight names side (more answers) and head; only head descends to head.
+        self.record("200", 1, {VERSION: [f"answers/{fp(1)}.json", f"answers/{fp(2)}.json"]},
+                    created=NOW - 2 * HOUR, job=self.job(self.side))
+        self.record("201", 1, {VERSION: [f"answers/{fp(3)}.json"]}, created=NOW - 1 * HOUR, job=self.job(self.head))
+        self.assertEqual(self.fetcher().night_commit().commit, self.side, "without it, the most answers win")
+        night = self.fetcher(ancestry=self.ancestry()).night_commit()
+        self.assertEqual((night.commit, night.builds, night.commit_builds), (self.head, ["201"], {self.head: ["201"]}))
+        # Both ancestors of head: the existing tie-break decides between them.
+        self.bucket.created.clear()
+        self.record("200", 1, {VERSION: [f"answers/{fp(1)}.json", f"answers/{fp(2)}.json"]},
+                    created=NOW - 2 * HOUR, job=self.job(self.base))
+        self.record("201", 1, {VERSION: [f"answers/{fp(3)}.json"]}, created=NOW - 1 * HOUR, job=self.job(self.head))
+        night = self.fetcher(ancestry=self.ancestry()).night_commit()
+        self.assertEqual((night.commit, night.answers), (self.base, {self.base: 2, self.head: 1}))
+
+    def test_a_commit_git_cannot_read_is_unknown_and_never_an_ancestor(self):
+        self.two_nights(self.absent)
+        night = self.fetcher(max_age_hours=30, ancestry=self.ancestry()).night_commit()
+        self.assertEqual((night.commit, night.unknown_ancestry_builds, night.not_ancestor_builds), (self.base, 2, 0))
+        status, out, err = self.main("--max-age-hours", "30", "--ancestor-of", self.head, "--repo", self.repo)
+        self.assertEqual((status, out), (0, self.base + "\n"))
+        self.assertIn('"unknown_ancestry_builds": 2', err)
+
+    def test_an_ancestor_of_that_does_not_resolve_prints_nothing_and_exits_1(self):
+        self.two_nights(self.head)
+        for target in (self.absent, "no-such-ref"):
+            with self.subTest(target):
+                status, out, err = self.main("--ancestor-of", target, "--repo", self.repo)
+                self.assertEqual((status, out), (1, ""))
+                self.assertIn(FC.ANCESTOR_UNRESOLVED, err)
+
+    def test_the_night_out_follows_the_ancestor_anchor(self):
+        self.objects(VERSION, *(f"answers/{fp(i)}.json" for i in (1, 2, 3)))
+        self.two_nights(self.side)
+        night_out = os.path.join(os.path.dirname(self.runs_out), FC.NIGHT_FILE)
+        result = self.fetcher(max_age_hours=30, ancestry=self.ancestry()).fetch(self.dest, self.runs_out, night_out)
+        with open(night_out) as handle:
+            self.assertEqual(json.load(handle), {"builds": ["100"], "commit_builds": {self.base: ["100"]}})
+        self.assertEqual(result.downloaded, 3, "what is fetched does not change: only the night does")
+
+    def test_the_night_out_is_empty_with_no_ancestor_night(self):
+        self.objects(VERSION, *(f"answers/{fp(i)}.json" for i in (2, 3)))
+        self.record("200", 1, {VERSION: [f"answers/{fp(2)}.json"]}, created=NOW - 2 * HOUR, job=self.job(self.side))
+        self.record("201", 1, {VERSION: [f"answers/{fp(3)}.json"]}, created=NOW - 1 * HOUR, job=self.job(self.side))
+        night_out = os.path.join(os.path.dirname(self.runs_out), FC.NIGHT_FILE)
+        result = self.fetcher(max_age_hours=30, ancestry=self.ancestry()).fetch(self.dest, self.runs_out, night_out)
+        with open(night_out) as handle:
+            self.assertEqual(json.load(handle), {"builds": [], "commit_builds": {}})
+        self.assertEqual(result.downloaded, 2, "the fetch goes on: only the night is empty")
 
 
 if __name__ == "__main__":

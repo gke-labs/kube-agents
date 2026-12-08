@@ -779,6 +779,24 @@ class SubmitSuggestionTestCase(unittest.TestCase):
                 self.assertNotIn("has not used", said)
                 self.assertEqual(self.broker.payloads("branch-delete"), [])
 
+    def test_a_read_refused_with_a_code_that_is_not_a_text_is_a_read_that_did_not_finish(self):
+        """The helper looks the refusal's code up in a set, and a list cannot enter one: the
+        lookup raised TypeError. `vcs_client.VcsError` keeps a code only when it is a text, so
+        such a refusal reads as one with no code."""
+        for number, code in enumerate((["FORGE_CALL_FAILED"], {"name": "GIT_FAILED"})):
+            with self.subTest(code=code):
+                branch = f"platform-agent/scale-web-read-odd-{number}"
+                git(self.origin, "checkout", "--quiet", "-b", branch)
+                (self.origin / "app.yaml").write_text(f"replicas: {number + 9}\n")
+                git(self.origin, "commit", "--quiet", "-am", "round one")
+                git(self.origin, "checkout", "--quiet", "main")
+                self.existing_proposal(branch)["state"] = "closed"
+                self.broker.view_fails_with = vcs_client.VcsError("could not read", code=code)
+                with self.assertRaises(ValueError) as caught:
+                    self.prepare(branch)
+                self.assertIn("run prepare again", str(caught.exception))
+                self.assertEqual(self.broker.payloads("branch-delete"), [])
+
     def test_a_broker_without_the_branch_verbs_refuses_the_name_by_code(self):
         branch = "platform-agent/scale-web"
         git(self.origin, "checkout", "--quiet", "-b", branch)
@@ -2022,10 +2040,7 @@ class SubmitSuggestionTestCase(unittest.TestCase):
             submit_suggestion.load_evidence(self.evidence_file({**EVIDENCE, "verify": [{"command": "x", "expect": 3}]}))
         self.assertIn("`verify[0].expect`", str(caught.exception))
 
-    # The headings pdb-remediation-pr's `body_contains` grades. The case adds
-    # them only once main's grader accepts the field: the smoke job grades a
-    # pull request's cases with main's bench/, so one change cannot add the
-    # field and use it.
+    # The headings pdb-remediation-pr's `body_contains` grades.
     BENCH_EVIDENCE_HEADINGS = ("## Evidence", "**Verify after merge:**")
 
     def test_the_bench_case_grades_the_headings_this_renders(self):
@@ -2036,9 +2051,8 @@ class SubmitSuggestionTestCase(unittest.TestCase):
             self.assertIn(phrase, section)
         task = HERE.parents[2] / "bench" / "tasks" / "pdb-remediation-pr" / "task.yaml"
         lines = [line for line in task.read_text().splitlines() if line.strip().startswith("body_contains:")]
-        self.assertLessEqual(len(lines), 1)
-        if lines:
-            self.assertEqual(tuple(json.loads(lines[0].split(":", 1)[1])), self.BENCH_EVIDENCE_HEADINGS)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(tuple(json.loads(lines[0].split(":", 1)[1])), self.BENCH_EVIDENCE_HEADINGS)
 
     def test_evidence_with_keep_description_is_refused(self):
         with self.assertRaises(ValueError) as caught:

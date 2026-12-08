@@ -481,7 +481,8 @@ func TestAFollowedTaskTooLargeToReadIsReadOnce(t *testing.T) {
 	}
 	defer func() { _ = sub.Unsubscribe() }()
 	b := dial(t, url)
-	s := mustServer(t, SendMessageTool(b, NewConversations()))
+	convs := NewConversations()
+	s := mustServer(t, SendMessageTool(b, convs))
 	res := callTool(t, s, ToolSendMessage, map[string]any{"text": "delegate check the rollout", "wait_seconds": 3})
 	if res.IsError {
 		t.Fatalf("send_message failed: %s", res.Content[0].Text)
@@ -492,9 +493,27 @@ func TestAFollowedTaskTooLargeToReadIsReadOnce(t *testing.T) {
 	// The turn leaves that task as the conversation's running one, and the
 	// next message can't wait on a task it can't read: it goes, rather than
 	// the conversation refusing every message from now on.
-	res = callTool(t, s, ToolSendMessage, map[string]any{"text": "delegate check it again", "wait_seconds": 3})
-	if res.IsError || strings.Contains(res.Content[0].Text, "running task") {
-		t.Fatalf("a second message after a too-large task: %s", res.Content[0].Text)
+	token, _, err := convs.ResolveCall("", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := TaskRef{Addressee: "cluster-a", TaskID: "task-deleg1"}
+	if running, ok := convs.runningTask(token); !ok || running != child {
+		t.Fatalf("the conversation's running task is %v (%v); want %s, the task too large to read", running, ok, child)
+	}
+	// Sent through SendTurn, not the tool: a tool call's one wait covers both
+	// reading the running task and following the new turn, which never ends
+	// here, so a wait long enough for the read on a loaded runner would be
+	// spent in full on the follow. SendTurn returns once the gateway has
+	// submitted the turn's task, so its wait bounds the read alone and costs
+	// only what the read takes. At the tool's 3s the read of the task, which
+	// is past the 4 MiB read budget, did not finish under load, and the
+	// conversation answered busy. A busy answer here is the failure: the read
+	// did not find the task too large and let the message through.
+	sent, w, err := b.SendTurn(t.Context(), convs, token, "delegate check it again", TurnAddress{}, time.Minute)
+	defer w.close()
+	if err != nil || sent.Task == nil {
+		t.Fatalf("a second message after a too-large task: sent=%+v err=%v", sent, err)
 	}
 }
 
@@ -513,6 +532,107 @@ func TestATaskPastItsEventCapIsTooLargeToRead(t *testing.T) {
 	err := w.next(context.Background())
 	if !tooLargeToRead(err) {
 		t.Fatalf("a read past %d events returned %v; want it too large to read", maxTaskEvents, err)
+	}
+}
+
+// A wait checks for the task's end when a final status-update arrives, not
+// after an artifact or a progress status: neither can end a task, and a fold
+// parses every payload read so far.
+// Folding after each artifact of a task near readMaxBytes took the gap
+// between pulls past taskConsumerIdle on a loaded runner, and the server
+// reaped the consumer under the read.
+func TestATaskWaitFoldsOnlyAfterAFinalStatus(t *testing.T) {
+	url, js := testBus(t)
+	b := dial(t, url)
+	ref := TaskRef{Addressee: fakeAddressee, TaskID: "task-fold1"}
+	publishRun(t, js, ref.Addressee, ref.TaskID, "", false)
+	w, err := b.watchTask(t.Context(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.close()
+	// readTo reads until the watch holds n events: on the count, not on one
+	// fetch's wait.
+	readTo := func(n int) {
+		t.Helper()
+		for len(w.events) < n {
+			if err := w.next(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	readTo(2)
+	if w.finalUnfolded {
+		t.Error("submitted and working marked the task for a fold; neither is final")
+	}
+	if task, final := w.ended(); final {
+		t.Fatalf("a working task read as ended: %+v", task)
+	}
+	publishResult(t, js, ref.Addressee, ref.TaskID, answerText)
+	readTo(3)
+	if w.finalUnfolded {
+		t.Error("an artifact marked the task for a fold; only a final status-update can end it")
+	}
+	if task, final := w.ended(); final {
+		t.Fatalf("an artifact ended the task: %+v", task)
+	}
+	publishStatus(t, js, ref.Addressee, ref.TaskID, lib.StateCompleted, true)
+	readTo(4)
+	if !w.finalUnfolded {
+		t.Fatal("the completed status was read and no fold is owed")
+	}
+	task, final := w.ended()
+	if !final {
+		t.Fatal("the completed status did not end the task")
+	}
+	if task.State != lib.StateCompleted || task.Artifact(lib.ArtifactResult) == nil {
+		t.Errorf("the ended task is %s with result %v; want completed with the result read before it", task.State, task.Artifact(lib.ArtifactResult))
+	}
+}
+
+// A streamed poll looks at a running task many times a second, and a look
+// folds the task only when the watch has taken an event since the last look:
+// the same events fold to the same task, and a fold parses every payload read
+// so far. Folding a task near readMaxBytes on every look took a streamed
+// poll of TestStreamingStepsFollowedTaskTooLargeToReadIsReadOnceAndSettles
+// one to two seconds a look on a loaded runner, twice per pass.
+func TestAStreamedLookFoldsATaskOnlyWhenItHasNewEvents(t *testing.T) {
+	url, js := testBus(t)
+	b := dial(t, url)
+	ref := TaskRef{Addressee: fakeAddressee, TaskID: "task-foldonchange"}
+	publishRun(t, js, ref.Addressee, ref.TaskID, "", false)
+	w, err := b.watchTask(t.Context(), ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.close()
+	readTo := func(n int) {
+		t.Helper()
+		for len(w.events) < n {
+			if err := w.next(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	readTo(2)
+	first := w.foldOnChange()
+	if first == nil || first.State != lib.StateWorking {
+		t.Fatalf("the first look folded %+v; want the working task", first)
+	}
+	if again := w.foldOnChange(); again != first {
+		t.Error("a look with no new event folded the task again")
+	}
+	publishResult(t, js, ref.Addressee, ref.TaskID, answerText)
+	readTo(3)
+	next := w.foldOnChange()
+	if next == first {
+		t.Fatal("a look after a new event answered the fold from before it")
+	}
+	if next == nil || next.Artifact(lib.ArtifactResult) == nil {
+		t.Fatalf("the look after the result folded %+v; want the result in it", next)
+	}
+	if again := w.foldOnChange(); again != next {
+		t.Error("a second look with no new event folded the task again")
 	}
 }
 
@@ -914,11 +1034,52 @@ func TestASlotWithNothingToReapGoesBackAtOnce(t *testing.T) {
 	if _, err := b.readerSlot(); err != errReadersBusy {
 		t.Errorf("a slot came back before its consumer's reap: err = %v", err)
 	}
-	if consumerMayExist(&jetstream.APIError{Code: 400, ErrorCode: jetstream.JSErrCodeConsumerCreate}) {
-		t.Error("a server refusal counted as a consumer that may exist")
+}
+
+// hangingCreator answers creates from plan in turn: "hang" blocks until the
+// attempt's context ends, as a create placed on a bus server that is down
+// does (#7082); "ok" answers with a consumer.
+type hangingCreator struct {
+	plan  []string
+	calls int
+}
+
+type createdConsumer struct{ jetstream.Consumer }
+
+func (createdConsumer) CachedInfo() *jetstream.ConsumerInfo {
+	return &jetstream.ConsumerInfo{Name: "read-1"}
+}
+
+func (h *hangingCreator) CreateConsumer(ctx context.Context, _ jetstream.ConsumerConfig) (jetstream.Consumer, error) {
+	step := h.plan[min(h.calls, len(h.plan)-1)]
+	h.calls++
+	if step == "ok" {
+		return createdConsumer{}, nil
 	}
-	if !consumerMayExist(context.DeadlineExceeded) {
-		t.Error("a timed-out create counted as one that made nothing")
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A read whose consumer create lands on a bus server that is down retries and
+// answers within its wait. The timed-out attempt keeps its reader slot until
+// the consumer it may have left would be reaped, and a read that can't get a
+// slot for its retry says the readers are busy rather than hanging.
+func TestAReadConsumerPlacedOnADownServerIsRetriedOnItsOwnSlot(t *testing.T) {
+	b := &NATSBus{readers: make(chan struct{}, maxTaskReaders), reapDelay: time.Hour, createAttemptTimeout: 50 * time.Millisecond}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cons, release, err := b.createReadConsumer(ctx, &hangingCreator{plan: []string{"hang", "ok"}}, lib.TasksStream, jetstream.ConsumerConfig{})
+	if err != nil || cons.CachedInfo().Name != "read-1" {
+		t.Fatalf("create = %v, %v; want the retried consumer", cons, err)
+	}
+	if got := len(b.readers); got != 2 {
+		t.Fatalf("%d slots held, want 2: the timed-out attempt's and the consumer's", got)
+	}
+	release(true)
+
+	full := &NATSBus{readers: make(chan struct{}, 1), reapDelay: time.Hour, createAttemptTimeout: 50 * time.Millisecond}
+	if _, _, err := full.createReadConsumer(ctx, &hangingCreator{plan: []string{"hang"}}, lib.TasksStream, jetstream.ConsumerConfig{}); !errors.Is(err, errReadersBusy) {
+		t.Fatalf("a retry with no slot left: err = %v, want errReadersBusy", err)
 	}
 }
 
@@ -1403,8 +1564,15 @@ func TestStreamingStepsFollowedTaskTooLargeToReadIsReadOnceAndSettles(t *testing
 	if err := json.Unmarshal([]byte(res.Content[0].Text), &env); err != nil {
 		t.Fatalf("unmarshal envelope: %v", err)
 	}
-	if strings.HasPrefix(env.Result, StreamingStepContinuePrefix) {
-		// If the first step returned before the child settled, one follow-up poll settles it.
+	// The client polls on while the turn reads as running, as the tool's
+	// answer tells it to. How many polls the read of the 4 MiB child takes is
+	// the runner's speed, not the behavior under test: each poll looks for
+	// one step window (firstStepWaitWindow, nextStepWaitWindow), and on a
+	// loaded runner the read, then the settle after it, outlasted the two
+	// polls this test used to allow. The bound is on the clock; what the
+	// test asserts is that the chain settles and the child was read once.
+	const settleBy = time.Minute
+	for deadline := time.Now().Add(settleBy); strings.HasPrefix(env.Result, StreamingStepContinuePrefix) && time.Now().Before(deadline); {
 		res2 := callTool(t, s, ToolTaskControl, map[string]any{
 			"action":       "get",
 			"task_id":      "platform/task-root1",
@@ -2850,6 +3018,187 @@ func TestAPollOnCachedFinalTasksDoesNotReparseThem(t *testing.T) {
 	// finds them cached.
 	if n := collects.Load(); n > 2 {
 		t.Errorf("the poll parsed the cached tasks' steps %d times, want at most 2", n)
+	}
+}
+
+// A too-large error on the pull a poll's window ended on is the task's answer
+// for good, as on any other pull: the poll closes the watch and records the
+// failure. The window here is over before the first pull of the child (a
+// 1 ns wait, on a watch opened ahead of the poll), so the too-large pull is
+// past it whatever the runner's speed. The mutant this kills: leaving that
+// error for the next poll, whose pull comes back empty with an event still
+// pending, so the watch is dropped as stalled and the child read again.
+func TestATooLargeReadOnThePullAStreamedPollsWindowEndsOnIsKept(t *testing.T) {
+	url, js := bigBus(t)
+	b := dial(t, url)
+	convs := NewConversations().WithEvents(b.Events())
+
+	root := TaskRef{Addressee: fakeAddressee, TaskID: "task-window-root"}
+	child := TaskRef{Addressee: "cluster-a", TaskID: "task-window-child"}
+	var reads atomic.Int32
+	sub, err := js.Conn().Subscribe("$JS.API.CONSUMER.CREATE.>", func(m *nats.Msg) {
+		if strings.Contains(string(m.Data), child.TaskID) {
+			reads.Add(1)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sub.Unsubscribe() }()
+	if err := js.Conn().Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	publishSubmission(t, js, fakeAddressee, root.TaskID, "console:window", "delegate", "")
+	publishRun(t, js, fakeAddressee, root.TaskID, "", false)
+	publishArtifact(t, js, fakeAddressee, root.TaskID, lib.ArtifactDelegate, "cluster-a: inspect")
+	publishStatus(t, js, fakeAddressee, root.TaskID, lib.StateCompleted, true)
+	publishSubmission(t, js, child.Addressee, child.TaskID, "console:window", "inspect", root.TaskID)
+	publishRun(t, js, child.Addressee, child.TaskID, "", false)
+	for range readMaxBytes/(800<<10) + 1 {
+		publishArtifact(t, js, child.Addressee, child.TaskID, lib.ArtifactResult, strings.Repeat("x", 800<<10))
+	}
+
+	st := convs.getOrCreateTaskStepState(root, &turnWatch{stop: make(chan struct{}), followed: []TaskRef{child}})
+	t.Cleanup(st.closeAll)
+	// What a poll before this one left: the root read final and cached, and
+	// the child's watch open with none of it read.
+	st.mu.Lock()
+	rootTask, _, err := b.pollSingleTaskLocked(t.Context(), st, root)
+	if err == nil && (rootTask == nil || !rootTask.Final) {
+		err = fmt.Errorf("the root read as %+v; want it final", rootTask)
+	}
+	var tw *taskWatch
+	if err == nil {
+		tw, err = b.watchTask(t.Context(), child)
+	}
+	if err == nil {
+		st.taskWatches[child] = tw
+	}
+	st.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := b.WaitForTurnStep(t.Context(), convs, nil, root, time.Nanosecond)
+	if err != nil {
+		t.Fatalf("WaitForTurnStep: %v", err)
+	}
+	if !out.StillRunning {
+		t.Fatal("the turn settled inside delegationSettle")
+	}
+	st.mu.Lock()
+	failed, held := st.failedTasks[child], st.taskWatches[child] != nil
+	st.mu.Unlock()
+	if !tooLargeToRead(failed) {
+		t.Errorf("after the poll whose window ended on the too-large pull, the child's recorded failure is %v; want too large to read", failed)
+	}
+	if held {
+		t.Error("the poll kept the watch of a task too large to read")
+	}
+
+	const settleBy = time.Minute
+	for deadline := time.Now().Add(settleBy); out.StillRunning && time.Now().Before(deadline); {
+		if out, err = b.WaitForTurnStep(t.Context(), convs, nil, root, 0); err != nil {
+			t.Fatalf("WaitForTurnStep: %v", err)
+		}
+	}
+	if out.StillRunning {
+		t.Fatalf("the chain did not settle in %s", settleBy)
+	}
+	if f := out.Outcome.Followed; len(f) != 1 || f[0].Ref != child || !tooLargeToRead(f[0].Err) {
+		t.Errorf("the settled chain followed %+v; want %s, too large to read", f, child)
+	}
+	if err := js.Conn().Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if n := reads.Load(); n != 1 {
+		t.Errorf("read the over-budget child task %d times across the polls; want once", n)
+	}
+}
+
+// windowEndSource is a read whose pull ends the poll's window (end) and
+// brings one message, which a reader with no budget left finds too large.
+type windowEndSource struct{ end context.CancelFunc }
+
+func (s windowEndSource) Fetch(int, ...nats.PullOpt) ([]*nats.Msg, error) {
+	s.end()
+	return []*nats.Msg{{Subject: "a2a.tasks.x", Data: []byte("{}")}}, nil
+}
+func (windowEndSource) Unsubscribe() error { return nil }
+
+// A look pulls in two places, events already pending and then the next one,
+// and at each a too-large error on the pull the window ended on is kept: the
+// look closes the watch, records the failure and returns it. The window ends
+// inside the pull itself here. The mutant this kills, at either place:
+// leaving the error for the next poll.
+func TestALookKeepsATooLargeReadFromEitherPullItsWindowEndsOn(t *testing.T) {
+	for name, pending := range map[string]uint64{"events pending": 1, "the next event": 0} {
+		t.Run(name, func(t *testing.T) {
+			ctx, end := context.WithCancel(t.Context())
+			defer end()
+			ref := TaskRef{Addressee: "cluster-a", TaskID: "task-window-end"}
+			closed := 0
+			tw := &taskWatch{ref: ref, r: &budgetReader{sub: windowEndSource{end}, batch: 1, pending: pending}, pending: pending, release: func(bool) { closed++ }}
+			st := &taskStepState{
+				ref:         TaskRef{Addressee: fakeAddressee, TaskID: "task-window-end-root"},
+				taskWatches: map[TaskRef]*taskWatch{ref: tw},
+				finalTasks:  map[TaskRef]*lib.Task{},
+				failedTasks: map[TaskRef]error{},
+			}
+			_, _, err := (&NATSBus{}).pollSingleTaskLocked(ctx, st, ref)
+			if ctx.Err() == nil {
+				t.Fatal("the look made no pull, so its window did not end on one")
+			}
+			if !tooLargeToRead(err) {
+				t.Errorf("the look returned %v; want too large to read", err)
+			}
+			if !tooLargeToRead(st.failedTasks[ref]) {
+				t.Errorf("the look recorded %v for the task; want too large to read", st.failedTasks[ref])
+			}
+			if st.taskWatches[ref] != nil || closed != 1 {
+				t.Errorf("the look kept the watch (held %v, closed %d times); want it closed once and dropped", st.taskWatches[ref] != nil, closed)
+			}
+		})
+	}
+}
+
+// A poll waiting on a running task that takes no new event does not parse
+// its steps again on every look: a look folds the task only on a new event
+// (foldOnChange), so each look's snapshot is the last one again
+// (sameTurnSnapshot). The mutant this kills: folding on every look, which
+// makes a new task of the same events each time.
+func TestAPollOnARunningTaskWithNoNewEventsDoesNotReparseIt(t *testing.T) {
+	url, js := testBus(t)
+	b := dial(t, url)
+	convs := NewConversations().WithEvents(b.Events())
+
+	root := TaskRef{Addressee: fakeAddressee, TaskID: "task-live-root"}
+	publishSubmission(t, js, fakeAddressee, root.TaskID, "console:live", "look", "")
+	publishRun(t, js, fakeAddressee, root.TaskID, "", false)
+
+	st := convs.getOrCreateTaskStepState(root, &turnWatch{stop: make(chan struct{})})
+	t.Cleanup(st.closeAll)
+
+	var collects atomic.Int32
+	collectTurnStepDetails = func(out TurnOutcome) ([]StepDetail, int) {
+		collects.Add(1)
+		return CollectTurnStepDetails(out)
+	}
+	t.Cleanup(func() { collectTurnStepDetails = CollectTurnStepDetails })
+
+	// Ten looks' worth: each look waits stepPollWait for the next event.
+	out, err := b.WaitForTurnStep(t.Context(), convs, nil, root, 10*stepPollWait)
+	if err != nil {
+		t.Fatalf("WaitForTurnStep: %v", err)
+	}
+	if !out.StillRunning || out.Outcome.Task == nil || out.Outcome.Task.Final {
+		t.Fatalf("the poll read %+v (still running %v); want the running task", out.Outcome.Task, out.StillRunning)
+	}
+	// The first look reads the task off the bus; every look after it finds
+	// the watch with nothing new.
+	if n := collects.Load(); n > 2 {
+		t.Errorf("the poll parsed the unchanged running task's steps %d times, want at most 2", n)
 	}
 }
 

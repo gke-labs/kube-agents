@@ -3,6 +3,7 @@ package workeradapter
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -21,6 +22,11 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
+)
+
+const (
+	slowScriptTimeout   = 300 * time.Millisecond
+	slowScriptWallBound = 30 * time.Second
 )
 
 // scriptRoot is a script root in a temp dir, owned by the test's uid,
@@ -216,6 +222,44 @@ func TestAScriptRunsOnlyWithAVerifiedCredentialNamingIt(t *testing.T) {
 	}
 }
 
+// The script check reads the credential with taskcred.Verify and nothing of
+// its target, so it takes each target shape the verifier takes: a cluster,
+// and a project (#6667, docs/designs/profile-reads-with-no-cluster.md row 2),
+// which nothing mints yet, so the case is the shared fixture's hand-signed one.
+func TestTheScriptCheckTakesEachTargetShapeTheVerifierTakes(t *testing.T) {
+	raw, err := os.ReadFile("../taskcred/testdata/credential_proxy_fixtures.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Trusted []string `json:"trusted"`
+		Cases   []struct {
+			Name  string `json:"name"`
+			Token string `json:"token"`
+			Now   int64  `json:"now"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{
+		"a builtin schedule trigger naming a script":                   true,
+		"a project target, a builtin schedule trigger naming a script": true,
+	}
+	for _, c := range file.Cases {
+		if !want[c.Name] {
+			continue
+		}
+		delete(want, c.Name)
+		if err := verifyScriptCredential(c.Token, file.Trusted, time.Unix(c.Now, 0), "task-1", "auditor-read-x7k2p", "compliance-audit"); err != nil {
+			t.Errorf("%s: %v", c.Name, err)
+		}
+	}
+	for name := range want {
+		t.Errorf("the shared fixtures have no case %q", name)
+	}
+}
+
 // A script's environment is the worker's rendered hand-off and the task's
 // parameters as KA_PARAM_<NAME>, nothing else: a parameter named for a
 // loader or search path lands under the prefix, and the worker's other
@@ -301,13 +345,40 @@ func TestAScriptsOutputIsCappedAndItsEndReported(t *testing.T) {
 	}
 	marker := filepath.Join(root, "child-alive")
 	start := time.Now()
-	r := run("slow.sh", "(sleep 3; touch "+marker+") &\nsleep 30\n", 300*time.Millisecond)
-	if !r.timedOut || time.Since(start) > 10*time.Second {
-		t.Fatalf("timedOut %v after %s; want a timeout at its bound", r.timedOut, time.Since(start))
+	r := run("slow.sh", "(sleep 3; touch "+marker+") &\nsleep 30\n", slowScriptTimeout)
+	if !r.timedOut || time.Since(start) > slowScriptWallBound {
+		t.Fatalf("timedOut %v (exit %d, startErr %v) after %s; want a timeout at its bound", r.timedOut, r.exitCode, r.startErr, time.Since(start))
 	}
 	time.Sleep(4 * time.Second)
 	if _, err := os.Stat(marker); err == nil {
 		t.Error("the script's child outlived its timeout: the process group wasn't killed")
+	}
+}
+
+// A script's timeout starts after its process launches, so a sub-millisecond bound still reports a
+// timeout with exit -1 rather than a pre-launch failure, and a script that fails to start reports
+// exit -1 (and stopped when the worker's context has already ended) rather than exit 0.
+func TestAScriptsTimeoutStartsAfterLaunchAndAStartFailureIsNeverExitZero(t *testing.T) {
+	root, _ := scriptRoot(t)
+	p := filepath.Join(root, "slow.sh")
+	writeScript(t, p, "#!/bin/sh\nsleep 30\n", 0o755)
+	for i := range 10 {
+		r := execScript(context.Background(), &scriptRun{name: "slow", path: p, env: []string{"PATH=/usr/bin:/bin"}, timeout: 100 * time.Microsecond}, scriptSignals{})
+		if !r.timedOut || r.exitCode != -1 || r.startErr != nil {
+			t.Fatalf("run %d: timedOut %v exit %d startErr %v; want timedOut with exit -1", i, r.timedOut, r.exitCode, r.startErr)
+		}
+	}
+
+	missing := execScript(context.Background(), &scriptRun{name: "missing", path: filepath.Join(root, "nope.sh"), env: []string{"PATH=/usr/bin:/bin"}, timeout: time.Second}, scriptSignals{})
+	if missing.startErr == nil || missing.exitCode != -1 || missing.timedOut || missing.stopped {
+		t.Errorf("missing script: exit %d startErr %v timedOut %v stopped %v; want startErr with exit -1", missing.exitCode, missing.startErr, missing.timedOut, missing.stopped)
+	}
+
+	stoppedCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	stopped := execScript(stoppedCtx, &scriptRun{name: "stopped", path: p, env: []string{"PATH=/usr/bin:/bin"}, timeout: time.Second}, scriptSignals{})
+	if !stopped.stopped || stopped.exitCode != -1 || stopped.startErr != nil || stopped.timedOut {
+		t.Errorf("stopped context: stopped %v exit %d startErr %v timedOut %v; want stopped with exit -1", stopped.stopped, stopped.exitCode, stopped.startErr, stopped.timedOut)
 	}
 }
 
@@ -387,6 +458,14 @@ func TestAScriptRunTaskRunsItsScriptOrIsRefused(t *testing.T) {
 				}
 				if text := artifactText(got, lib.ArtifactResult); text != "watched prod-east\n" {
 					t.Errorf("result %q, want the script's stdout", text)
+				}
+				// Tool output, not a model answer: no chat layout read off it.
+				if a := got.Artifact(lib.ArtifactResult); a != nil {
+					for _, p := range a.Parts {
+						if p.Kind == "data" {
+							t.Errorf("a script's result carries a data part %s, want its stdout alone", p.Data)
+						}
+					}
 				}
 			default:
 				if err == nil {
@@ -887,6 +966,9 @@ func TestASessionsMembersAreReadFromProcStat(t *testing.T) {
 		"416 sleep S 1 2 3":                      {0, false, false},
 		"417 (sleep) S 1 2":                      {0, false, false},
 		"418 (sleep) S 1 2 three":                {0, false, false},
+
+		// Read from the first ")", this name's fields would be "Z 1 2) S", which don't parse.
+		"419 (a) Z 1 2) S 400 419 77 0": {77, true, true},
 	} {
 		sid, live, ok := statSession(line)
 		if sid != want.sid || live != want.live || ok != want.ok {
@@ -920,6 +1002,45 @@ func TestASessionsMembersAreReadFromProcStat(t *testing.T) {
 	}
 	if got := sessionMembers(filepath.Join(proc, "missing"), 412); got != nil {
 		t.Errorf("no proc tree: %v; want nothing", got)
+	}
+}
+
+// killSessionSelfEnv tells a re-run of this test binary to be the process killSession must spare.
+const killSessionSelfEnv = "WORKER_ADAPTER_TEST_KILL_SESSION_SELF"
+
+// killSessionSweptMarker is what the child prints once its sweep returns.
+const killSessionSweptMarker = "kill-session-swept"
+
+// killSession never signals the worker, even when procRoot lists it in the target session. The
+// sweep runs in a child copy of the test binary, so a sweep that kills itself fails the test
+// rather than ending the run.
+func TestKillSessionSparesTheWorkerListedInTheSession(t *testing.T) {
+	const sid = 4242
+	if proc := os.Getenv(killSessionSelfEnv); proc != "" {
+		self := fmt.Sprint(os.Getpid())
+		if err := os.Mkdir(filepath.Join(proc, self), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stat := fmt.Sprintf("%s (worker) S 1 %d %d 0 -1\n", self, sid, sid)
+		if err := os.WriteFile(filepath.Join(proc, self, "stat"), []byte(stat), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(sessionMembers(proc, sid), os.Getpid()) {
+			t.Fatalf("the worker is not a member of session %d, so the sweep would test nothing", sid)
+		}
+		killSession(proc, sid)
+		fmt.Println(killSessionSweptMarker)
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$") // #nosec G204 -- the test binary itself
+	cmd.Env = append(os.Environ(), killSessionSelfEnv+"="+t.TempDir())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("the child failed (signal: killed means the sweep killed the worker): %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), killSessionSweptMarker) {
+		t.Fatalf("the child never swept the session:\n%s", out)
 	}
 }
 
@@ -1056,6 +1177,10 @@ func TestAScriptsKillAsInitReachesAChildInASessionOfItsOwn(t *testing.T) {
 			t.Cleanup(func() { adapterPID, killEveryoneButMe, reapKilledChildren = prevPID, prevKill, prevReap })
 			if tc.asInit {
 				adapterPID = func() int { return containerInitPID }
+			} else {
+				// The package stands in as init by default (TestMain); this
+				// leg is the adapter as an ordinary process.
+				adapterPID = os.Getpid
 			}
 			killEveryoneButMe = func() {
 				killed++

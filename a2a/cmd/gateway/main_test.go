@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -308,6 +309,77 @@ func TestChatNotifiersArmOnePerBackend(t *testing.T) {
 	}
 }
 
+// TestTheInjectRouteArmsOnlyWithTheInjectDoor holds the gateway half of the
+// inject notify gate: with no inject door (A2A_INJECT_LISTEN and its token
+// unset, which is every install but an eval one) there is no route on
+// chat.notify.inject, so the gateway neither subscribes to nor answers it;
+// with the door armed the route is on that subject and no other.
+func TestTheInjectRouteArmsOnlyWithTheInjectDoor(t *testing.T) {
+	conversations := func(gateway.Adapter) gateway.NotifyConversations { return stubConversations{} }
+	if n := injectNotifier(nil, conversations, slog.Default()); n != nil {
+		t.Fatalf("no inject door, yet a route on %s", n.Subject())
+	}
+	cfg := &gateway.Config{InjectListen: "127.0.0.1:0", InjectToken: "inject-route-test-token"}
+	if !cfg.InjectArmed() {
+		t.Fatal("the test config does not arm the inject door")
+	}
+	door, err := newInjectDoor(cfg, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := injectNotifier(door, conversations, slog.Default())
+	if n == nil {
+		t.Fatal("the inject door is armed, yet it has no route")
+	}
+	if n.Subject() != lib.NotifySubjectInject || n.Subject() == lib.NotifySubjectConsole {
+		t.Fatalf("route subject = %q, want %q", n.Subject(), lib.NotifySubjectInject)
+	}
+	if !n.ServesConversations() {
+		t.Fatal("the inject route does not serve conversations")
+	}
+}
+
+// keepingConversations is stubConversations that also keeps planted
+// reports, as the gateway's own conversations do.
+type keepingConversations struct{ stubConversations }
+
+func (keepingConversations) KeepPlantedReport(string, string, string) {}
+
+// TestThePlantRouteArmsOnlyWithTheInjectDoor holds the gateway half of the
+// plant route's gate: the door's plant route stays refused (404) until
+// realMain hands an armed door the gateway's report keeper, which it does
+// beside the inject notify route. A door built without that hand-over, and
+// every install with no inject door, has no plant route at all.
+func TestThePlantRouteArmsOnlyWithTheInjectDoor(t *testing.T) {
+	cfg := &gateway.Config{InjectListen: "127.0.0.1:0", InjectToken: "inject-plant-test-token"}
+	door, err := newInjectDoor(cfg, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if door.PlantArmed() {
+		t.Fatal("a door nothing armed takes plants")
+	}
+	keeping := func(gateway.Adapter) gateway.NotifyConversations { return keepingConversations{} }
+	if injectNotifier(door, keeping, slog.Default()) == nil || !door.PlantArmed() {
+		t.Fatal("the armed inject door has no plant route")
+	}
+	// Conversations that keep no reports arm no plant: a plant there would
+	// be kept nowhere, and no turn could carry it.
+	bare, err := newInjectDoor(cfg, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub := func(gateway.Adapter) gateway.NotifyConversations { return stubConversations{} }
+	if injectNotifier(bare, stub, slog.Default()); bare.PlantArmed() {
+		t.Fatal("a door whose conversations keep nothing takes plants")
+	}
+	// A production-shaped config arms no inject door, so there is no door to
+	// plant on.
+	if (&gateway.Config{}).InjectArmed() {
+		t.Fatal("a config with no inject listen address arms the inject door")
+	}
+}
+
 // TestComposeAdaptersKeepsTheDoorOnTop builds the stack realMain drives with
 // both doors in it, the case nothing else exercises. The inject door has to
 // sit above the mux: the gateway finds its probe and observers by type
@@ -598,6 +670,97 @@ func TestRealMainWiresMetrics(t *testing.T) {
 	t.Setenv("A2A_SESSION_SERVICE_ACCOUNT", "")
 	t.Setenv("A2A_DEFAULT_ADDRESSEE", "")
 
+	waitForRisingMetric(t, metricsPort, "kubeagents_a2a_gateway_gchat_pulls_total{outcome=\"empty\"} ")
+}
+
+// The Teams backend is handed the same counters: with only the Teams relay
+// armed, its empty pulls rise on the metrics listener. Without the wiring in
+// buildBackendAdapters every Teams series stays flat and nothing else fails.
+func TestRealMainWiresTeamsMetrics(t *testing.T) {
+	s := startJetStreamTestServer(t)
+	url := s.ClientURL()
+	provisionTasksStream(t, url)
+
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/chat/teams/events" && r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"event":null}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(relaySrv.Close)
+
+	tokenFile := filepath.Join(t.TempDir(), "teams-token")
+	if err := os.WriteFile(tokenFile, []byte("test-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	metricsPort := freePort(t)
+
+	t.Setenv("NATS_URL", url)
+	t.Setenv("SESSION_KV_SALT", "test-salt")
+	t.Setenv("A2A_TEAMS_RELAY_URL", relaySrv.URL)
+	t.Setenv("A2A_TEAMS_TOKEN_PATH", tokenFile)
+	t.Setenv("A2A_GCHAT_RELAY_URL", "")
+	t.Setenv("A2A_METRICS_PORT", fmt.Sprintf("%d", metricsPort))
+	t.Setenv("A2A_CHAT_DISPLAY_MODE", "")
+	t.Setenv("DISCORD_TOKEN", "")
+	t.Setenv("SLACK_BOT_TOKEN", "")
+	t.Setenv("SLACK_APP_TOKEN", "")
+	t.Setenv("A2A_SPAWN_SESSIONS", "")
+	t.Setenv("A2A_SESSION_SERVICE_ACCOUNT", "")
+	t.Setenv("A2A_DEFAULT_ADDRESSEE", "")
+
+	waitForRisingMetric(t, metricsPort, "kubeagents_a2a_gateway_teams_pulls_total{outcome=\"empty\"} ")
+}
+
+// The Teams adapter the gateway builds takes the config's message-marks
+// switch: off, a mark adds no reaction through the relay; on, it adds one.
+func TestBuildBackendAdaptersWiresTheTeamsMessageMarksSwitch(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		var calls atomic.Int32
+		relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/chat/teams/api" && r.Method == http.MethodPost {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"response":{}}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		tokenFile := filepath.Join(t.TempDir(), "teams-token")
+		if err := os.WriteFile(tokenFile, []byte("test-token"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := &gateway.Config{TeamsRelayURL: relaySrv.URL, TeamsTokenPath: tokenFile, TeamsAdaptiveCards: true, TeamsMessageMarks: on}
+		adapters, err := buildBackendAdapters(cfg, gateway.NewMetrics(), slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		teams, ok := adapters[gateway.BackendTeams]
+		if !ok {
+			t.Fatalf("no Teams adapter among %v", adapters)
+		}
+		if err := teams.React("teams:19:abc@thread.tacv2", "act-1", "question"); err != nil {
+			t.Fatalf("marks %v: react: %v", on, err)
+		}
+		relaySrv.Close()
+		want := int32(0)
+		if on {
+			want = 1
+		}
+		if got := calls.Load(); got != want {
+			t.Errorf("marks %v: %d reaction calls reached the relay, want %d", on, got, want)
+		}
+	}
+}
+
+// waitForRisingMetric runs realMain under the environment the caller set and
+// waits for the series named by metricPrefix to leave zero on the metrics
+// listener, then cancels and checks realMain returned cleanly.
+func waitForRisingMetric(t *testing.T, metricsPort int, metricPrefix string) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -611,7 +774,6 @@ func TestRealMainWiresMetrics(t *testing.T) {
 
 	deadline := time.Now().Add(10 * time.Second)
 	found := false
-	metricPrefix := "kubeagents_a2a_gateway_gchat_pulls_total{outcome=\"empty\"} "
 	for time.Now().Before(deadline) {
 		select {
 		case err := <-errCh:
@@ -805,18 +967,13 @@ func TestTheChatNotifyRouteArmsWithConversations(t *testing.T) {
 // it every elected leader's doors would fail to listen and the replica
 // would crash-loop.
 func TestALeaderCanBindTheDoorTheStandbyAnsweredOn(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	cfg := &gateway.Config{InjectListen: addr, InjectToken: "t"}
+	cfg := &gateway.Config{InjectListen: "127.0.0.1:0", InjectToken: "t"}
 	standby, err := gateway.StartStandbyDoors(standbyListens(cfg), "kubeagents-system", &gateway.LeaseView{}, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer standby.Stop()
+	addr := standby.Addrs()[0]
 	lead := leadAfterStandby(standby, func(context.Context, gateway.RunOptions) error {
 		door, err := net.Listen("tcp", addr)
 		if err != nil {

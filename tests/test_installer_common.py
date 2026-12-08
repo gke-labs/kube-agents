@@ -268,6 +268,8 @@ class InstallerCommonTest(unittest.TestCase):
                     # And the data volume size and sizing profile, refused when malformed.
                     "PLATFORM_AGENT_STORAGE_SIZE": "",
                     "PLATFORM_AGENT_SIZING_PROFILE": "",
+                    "CHAT_PROJECT_ID": "",
+                    "CHAT_MANAGE_PROJECT": "",
                     **(env or {}),
                 },
                 bin_dir=str(bin_dir),
@@ -479,6 +481,24 @@ class InstallerCommonTest(unittest.TestCase):
                 content = self._drift_tfvars(ENABLE_DRIFT_DETECTOR=value)
                 self.assertNotIn("enable_drift_pubsub", content)
                 self.assertNotIn("enable_drift_detector", content)
+
+    # ── the calendar-mode advice role: always written, off unless asked ──────
+
+    def test_tfvars_writes_the_calendar_mode_advice_key_on_and_off(self):
+        """ENABLE_CALENDAR_MODE_ADVICE reaches enable_calendar_mode_advice the
+        way enable_gke_backup_plan does: always written, so the key absent from
+        install.env reads false and a later apply deletes the role, and every
+        truthy spelling install.env accepts turns it on.
+        """
+        for value in ("true", "True", "yes", "1", "on"):
+            with self.subTest(value=value):
+                content = self._drift_tfvars(ENABLE_CALENDAR_MODE_ADVICE=value)
+                self.assertIn("enable_calendar_mode_advice = true", content)
+        for value in ("false", "no", "0", "off", ""):
+            with self.subTest(value=repr(value)):
+                content = self._drift_tfvars(ENABLE_CALENDAR_MODE_ADVICE=value)
+                self.assertIn("enable_calendar_mode_advice = false", content)
+                self.assertNotIn("enable_calendar_mode_advice = true", content)
 
     def test_tfvars_writes_both_drift_keys_when_nobody_says_anything(self):
         """Saying nothing provisions the trio, which is what flipping
@@ -949,6 +969,49 @@ class InstallerCommonTest(unittest.TestCase):
         )
         self.assertIn("rc=1", proc.stdout, proc.stderr)
         self.assertIn("LITELLM_GSA_NAME", proc.stderr)
+
+    def test_service_account_ownership_covers_the_chat_gsa_in_the_chat_project(self):
+        stub = '[[ "$*" == *"kubeagents-chat-gsa@workspace-chat-proj.iam.gserviceaccount.com"* && "$*" == *"--project workspace-chat-proj"* ]] && exit 0; exit 1'
+        proc = self._run(
+            'check_service_account_ownership; echo "rc=$?"',
+            gcloud_exit=1, sa_describe_stub=stub,
+        )
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        proc = self._run(
+            'check_service_account_ownership; echo "rc=$?"',
+            gcloud_exit=1, sa_describe_stub=stub,
+            env={
+                "GOOGLE_CHAT_ENABLED": "true",
+                "CHAT_PROJECT_ID": "workspace-chat-proj",
+                "CHAT_MANAGE_PROJECT": "false",
+            },
+        )
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        proc = self._run(
+            self._SHOW_REMEDY,
+            gcloud_exit=1, sa_describe_stub=stub,
+            env={
+                "GOOGLE_CHAT_ENABLED": "true",
+                "CHAT_PROJECT_ID": "workspace-chat-proj",
+            },
+        )
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("CHAT_GSA_NAME", proc.stderr)
+        self.assertIn("already exists in project 'workspace-chat-proj'", proc.stderr)
+        self.assertIn("--project workspace-chat-proj", proc.stderr)
+        custom_stub = '[[ "$*" == *"custom-chat-gsa@workspace-chat-proj.iam.gserviceaccount.com"* && "$*" == *"--project workspace-chat-proj"* ]] && exit 0; exit 1'
+        proc = self._run(
+            self._SHOW_REMEDY,
+            gcloud_exit=1, sa_describe_stub=custom_stub,
+            env={
+                "GOOGLE_CHAT_ENABLED": "true",
+                "CHAT_PROJECT_ID": "workspace-chat-proj",
+                "CHAT_GSA_NAME": "custom-chat-gsa",
+            },
+        )
+        self.assertIn("rc=1", proc.stdout, proc.stderr)
+        self.assertIn("custom-chat-gsa", proc.stderr)
+        self.assertIn("CHAT_GSA_NAME", proc.stderr)
 
     # A `service-accounts list` stub that answers only a filter carrying this
     # install's marker, the way the real API applies the --filter: a member
@@ -1927,11 +1990,18 @@ class InstallerCommonTest(unittest.TestCase):
         self.assertIn("keeps the agent sandboxed on Autopilot", proc.stderr)
 
     @staticmethod
-    def _release_state(runtime_class, extra_values=None, quote='"', cluster="autopilot"):
+    def _release_state(runtime_class, extra_values=None, quote='"', cluster="autopilot",
+                       shell_sandbox_runtime_class=None):
         q = quote
-        values = (f'{q}platformAgent{q}:\n  {q}deployment{q}:\n    {q}availability{q}:\n'
-                  f'      {q}runtimeClassName{q}: {q}{runtime_class}{q}\n'
-                  f'{q}harness{q}:\n  {q}enabled{q}: true\n')
+        if shell_sandbox_runtime_class is None:
+            values = (f'{q}platformAgent{q}:\n  {q}deployment{q}:\n    {q}availability{q}:\n'
+                      f'      {q}runtimeClassName{q}: {q}{runtime_class}{q}\n'
+                      f'{q}harness{q}:\n  {q}enabled{q}: true\n')
+        else:
+            values = (f'{q}platformAgent{q}:\n  {q}deployment{q}:\n    {q}availability{q}:\n'
+                      f'      {q}runtimeClassName{q}: {q}{runtime_class}{q}\n'
+                      f'  {q}harness{q}:\n    {q}experimental{q}:\n      {q}shellSandbox{q}:\n'
+                      f'        {q}runtimeClassName{q}: {q}{shell_sandbox_runtime_class}{q}\n')
         return _state_doc([
             {"mode": "managed", "type": "google_container_cluster", "name": cluster,
              "instances": [_cluster_instance()]},
@@ -1940,11 +2010,26 @@ class InstallerCommonTest(unittest.TestCase):
         ])
 
     def test_tfvars_unset_gvisor_reads_only_the_agents_own_runtime_class(self):
-        # extra_helm_values is the second document; a runtimeClassName there
-        # belongs to something else (the shell sandbox), not the agent.
+        # extra_helm_values is the second document; a runtimeClassName placed
+        # there rather than in the composition's own values[0] is ignored.
         extra = '"harness":\n  "experimental":\n    "shellSandbox":\n      "runtimeClassName": "gvisor"\n'
         proc, content = self._tfvars_unset_gvisor("exit 1", autopilot=True,
                                                   state=self._release_state("", extra_values=[extra]))
+        self.assertIn('agent_runtime_class        = ""', content)
+
+    def test_tfvars_unset_gvisor_on_autopilot_reads_shell_sandbox_runtime_class_in_state(self):
+        # Current installs record gvisor under harness.experimental.shellSandbox
+        # in values[0] while leaving deployment.availability.runtimeClassName
+        # empty; upgrades with ENABLE_GVISOR unset must keep gVisor on.
+        state = self._release_state("", shell_sandbox_runtime_class="gvisor")
+        proc, content = self._tfvars_unset_gvisor("exit 1", autopilot=True, state=state)
+        self.assertIn('agent_runtime_class        = "gvisor"', content)
+        self.assertIn("enable_gvisor_node_pool    = false", content)
+        self.assertIn("Terraform state runs the agent sandboxed", proc.stderr)
+
+    def test_tfvars_unset_gvisor_ignores_custom_gvisor_prefixed_runtime_class(self):
+        state = self._release_state("", shell_sandbox_runtime_class="gvisor-custom")
+        proc, content = self._tfvars_unset_gvisor("exit 1", autopilot=True, state=state)
         self.assertIn('agent_runtime_class        = ""', content)
 
     def test_tfvars_unset_gvisor_reads_a_single_quoted_release(self):
@@ -3570,6 +3655,57 @@ class InstallerCommonTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("vertex_manage_serving_project = false", dest.read_text())
 
+    def test_tfvars_generation_carries_chat_project_id_and_chat_manage_project(self):
+        with tempfile.TemporaryDirectory() as out_dir:
+            dest = pathlib.Path(out_dir) / "terraform.tfvars"
+            proc = self._run(
+                f'write_tfvars_from_state "{dest}"; echo "rc=$?"',
+                env={"API_SERVER_KEY": "k"},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            content = dest.read_text()
+            self.assertIn('chat_project_id           = ""', content)
+            self.assertIn("chat_manage_project       = true", content)
+            self.assertNotIn("chat_service_account_id", content)
+
+            proc = self._run(
+                f'write_tfvars_from_state "{dest}"; echo "rc=$?"',
+                env={
+                    "API_SERVER_KEY": "k",
+                    "CHAT_PROJECT_ID": "workspace-chat-proj",
+                    "CHAT_MANAGE_PROJECT": "false",
+                    "CHAT_GSA_NAME": "custom-chat-two-gsa",
+                },
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            content = dest.read_text()
+            self.assertIn('chat_project_id           = "workspace-chat-proj"', content)
+            self.assertIn("chat_manage_project       = false", content)
+            self.assertIn('chat_service_account_id          = "custom-chat-two-gsa"', content)
+
+    def test_tfvars_refuse_a_misspelt_chat_manage_project(self):
+        with tempfile.TemporaryDirectory() as out_dir:
+            dest = pathlib.Path(out_dir) / "terraform.tfvars"
+            for value in ("ture", "flase", "managed"):
+                with self.subTest(value=value):
+                    proc = self._run(
+                        f'rc=0; write_tfvars_from_state "{dest}" || rc=$?; echo "rc=$rc"',
+                        env={"API_SERVER_KEY": "k", "CHAT_MANAGE_PROJECT": value},
+                        describe_stub="printf '\\n'; exit 0",
+                    )
+                    self.assertIn("rc=1", proc.stdout, proc.stderr)
+                    self.assertIn(f"CHAT_MANAGE_PROJECT='{value}'", proc.stderr + proc.stdout)
+                    self.assertIn("is neither true nor false", proc.stderr + proc.stdout)
+                    self.assertFalse(dest.exists(), "no tfvars is written for a misspelt switch")
+            for value, expected in (("False", "false"), ("yes", "true")):
+                with self.subTest(value=value):
+                    proc = self._run(
+                        f'write_tfvars_from_state "{dest}"; echo "rc=$?"',
+                        env={"API_SERVER_KEY": "k", "CHAT_MANAGE_PROJECT": value},
+                    )
+                    self.assertIn("rc=0", proc.stdout, proc.stderr)
+                    self.assertIn(f"chat_manage_project       = {expected}", dest.read_text())
+
 
 class InstallDefaultsFileTest(unittest.TestCase):
     """install.defaults.env holds every default, and only defaults.
@@ -4676,6 +4812,10 @@ class PreApplyScopeCheckTest(unittest.TestCase):
             ("no PlatformAgent", '{"items":[]}'),
             ("a CR without a scope block", '{"items":[{"metadata":{"name":"platform-agent"},"spec":{}}]}'),
             ("a present but empty block", '{"items":[{"metadata":{"name":"platform-agent"},"spec":{"scope":{}}}]}'),
+            # spec.hold is an operator's pause outside spec.scope that the chart
+            # never renders and Helm's patch leaves alone: not part of the declaration.
+            ("a hold alone", '{"items":[{"metadata":{"name":"platform-agent"},"spec":'
+                             '{"hold":{"all":true,"reason":"INC-1"}}}]}'),
         ):
             with self.subTest(case=label):
                 proc = self._run(cr, "norelease")
@@ -4809,6 +4949,10 @@ class PreApplyScopeCheckTest(unittest.TestCase):
         for keys in ({}, {"SCOPE_PROJECTS": "p2-project"}, {"SCOPE_PROJECTS": "p2-project p3-project p4-project"}):
             with self.subTest(keys=keys):
                 self._assert_rc(self._run(_LIVE_SCOPE_CR, record, keys=keys), 0)
+        held = _LIVE_SCOPE_CR.replace('"spec":{"scope":{', '"spec":{"hold":{"clusters":[{"projectId":"p2-project",'
+                                      '"location":"us-central1","clusterName":"c2"}]},"scope":{')
+        self.assertNotEqual(held, _LIVE_SCOPE_CR)
+        self._assert_rc(self._run(held, record), 0)
 
     def test_a_failed_upgrades_values_do_not_make_the_served_scope_a_hand_edit(self):
         # Revision 4 failed with projects [p2]; the CR still holds revision 3's
@@ -6142,9 +6286,9 @@ class NextSlackGatewaySettingsRefusalTest(unittest.TestCase):
 class SlackHomeChannelRuleMatchesTheGatewayTest(unittest.TestCase):
     """The installer refuses a next switch whose SLACK_HOME_CHANNEL the A2A
     gateway would not arm on (#2812). Its regex copies the gateway's
-    slackIsHomeChannelID and the operator's a2aSlackHomeChannel; this keeps
-    the copy from drifting in either direction (docs/README.md lists the
-    rule's three homes)."""
+    slackIsHomeChannelID, which is lib.SlackIsHomeChannelID, and the
+    operator's a2aSlackHomeChannel; this keeps the copy from drifting in
+    either direction (docs/README.md lists the rule's three homes)."""
 
     def _rule(self, path, func, var, min_const):
         """The (prefix letters, minimum length) a Go copy of the rule holds,
@@ -6165,7 +6309,10 @@ class SlackHomeChannelRuleMatchesTheGatewayTest(unittest.TestCase):
         shell = (_REPO_ROOT / "scripts/installer/installer_common.sh").read_text()
         regex = re.search(r"^readonly SLACK_HOME_CHANNEL_ID_RE='([^']+)'$", shell, re.MULTILINE)
         self.assertIsNotNone(regex, "SLACK_HOME_CHANNEL_ID_RE not found")
-        gateway = self._rule("a2a/gateway/slack.go", "slackIsHomeChannelID", "id", "slackMinChannelIDLen")
+        # The gateway's check is the shared one, which holds the rule.
+        self.assertIn("func slackIsHomeChannelID(id string) bool { return lib.SlackIsHomeChannelID(id) }\n",
+                      (_REPO_ROOT / "a2a/gateway/slack.go").read_text())
+        gateway = self._rule("a2a/lib/schedule_destinations.go", "SlackIsHomeChannelID", "id", "slackMinChannelIDLen")
         operator = self._rule("k8s-operator/internal/controller/platformagent_a2a_manifests.go",
                               "slackChannelID", "home", "a2aSlackMinChannelIDLen")
         self.assertEqual(gateway, operator, "the gateway's and the operator's rules differ")
@@ -6176,16 +6323,20 @@ class SlackHomeChannelRuleMatchesTheGatewayTest(unittest.TestCase):
 class GchatHomeChannelRuleMatchesTheGatewayTest(unittest.TestCase):
     """The Google Chat checklist names a GOOGLE_CHAT_HOME_CHANNEL the A2A
     gateway would not arm its notify route on. The installer's check copies
-    the gateway's gchatIsSpaceName and the operator's a2aGchatHomeSpace; this
-    keeps the copy from drifting (docs/README.md lists the rule's three
-    homes)."""
+    the gateway's gchatIsSpaceName, which is lib.GchatIsSpaceName, and the
+    operator's a2aGchatHomeSpace; this keeps the copy from drifting
+    (docs/README.md lists the rule's three homes)."""
 
     def test_the_rule_is_the_gateways_and_the_operators(self):
-        gateway = (_REPO_ROOT / "a2a/gateway/gchat.go").read_text()
-        self.assertRegex(gateway, r'\n\tgchatSpacesToken\s*=\s*"spaces/"\n')
-        self.assertIn("func gchatIsSpaceName(s string) bool {\n"
-                      "\tid, found := strings.CutPrefix(s, gchatSpacesToken)\n"
-                      "\treturn found && id != \"\" && !strings.Contains(id, \"/\")\n}\n", gateway)
+        # The gateway's check is the shared one, which holds the rule.
+        self.assertIn("func gchatIsSpaceName(s string) bool { return lib.GchatIsSpaceName(s) }\n",
+                      (_REPO_ROOT / "a2a/gateway/gchat.go").read_text())
+        gateway = (_REPO_ROOT / "a2a/lib/schedule_destinations.go").read_text()
+        self.assertRegex(gateway, r'\n\tgchatSpacesPrefix\s*=\s*"spaces/"\n')
+        self.assertRegex(gateway, r'\n\tgchatNameSep\s*=\s*"/"\n')
+        self.assertIn("func GchatIsSpaceName(s string) bool {\n"
+                      "\tid, found := strings.CutPrefix(s, gchatSpacesPrefix)\n"
+                      "\treturn found && id != \"\" && !strings.Contains(id, gchatNameSep)\n}\n", gateway)
         operator = (_REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_manifests.go").read_text()
         self.assertRegex(operator, r'\n\ta2aGchatSpacePrefix\s*=\s*"spaces/"\n')
         self.assertIn("\treturn gchatSpaceName(agent.Spec.Integration.GoogleChat.HomeChannel)\n", operator)

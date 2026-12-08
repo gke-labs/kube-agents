@@ -3,14 +3,16 @@
 # first EVAL_REPETITIONS repetitions run live, before the cache is seeded into
 # the proxy (an empty replay cache misses every request, so each goes to the
 # model); the next EVAL_REPETITIONS run replayed. lane_report.py sets the two
-# pass rates side by side, to show whether replay, which only ever serves a
-# passing run's answers, pushes a flaky case toward passing
-# (hack/replay-proxy/README.md, "In CI").
+# pass rates side by side, to show whether replay, which serves passing and
+# failing runs' answers by a seeded weighted draw, keeps a flaky case as flaky
+# as it is live (hack/replay-proxy/README.md, "In CI").
 #
-# Same format and rules as replay-lane-cases.txt, and no case in both:
-# registered, on the inject lane, requesting no pull request
-# (tests/test_replay_lane_roster.py), and running in the fan-out's first phase
-# (no stopped ask, no writes_alone, no scope exclusion), which the script checks.
+# Same format as replay-lane-cases.txt, and no case in both; a presubmit case
+# listed here leaves the lane's main matrix and runs here instead. Each is
+# registered and on the inject lane (tests/test_replay_lane_roster.py), and
+# running in the fan-out's first phase (no pull request, no stopped ask, no
+# writes_alone, no scope exclusion or cluster hold), which the script checks at
+# run time and tests/test_replay_lane_roster.py before merge.
 #
 # Each forked between a passing and a failing run at a published answer in
 # the 2026-11-11..13 records.

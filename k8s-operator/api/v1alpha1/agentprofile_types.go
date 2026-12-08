@@ -92,13 +92,38 @@ type AgentProfileSpec struct {
 	ClusterRef *AgentProfileClusterRef `json:"clusterRef,omitempty"`
 
 	// YieldToPinned hands a task addressed to this profile to the profile
-	// pinned to the task's target cluster (clusterRef), when there is one.
+	// pinned to the task's target cluster (clusterRef), when there is one
+	// that doesn't set scriptsOnly.
 	// Set it on the generic cluster agent, whose pinned profiles are its
 	// per-cluster variants. Leave it unset on a specialist: a task addressed
 	// to one by name keeps its own persona on a pinned cluster. It has no
 	// effect on a pinned profile, or on one that takes no target.
 	// +optional
 	YieldToPinned bool `json:"yieldToPinned,omitempty"`
+
+	// Delegates lets this profile's tasks hand tasks on to other profiles.
+	// With it set, the profile's worker offers each task a delegate tool,
+	// and a task that delegates stays open until its children report back
+	// (or its deadline nears), then answers from their reports. A task that
+	// is itself a delegated child gets no tool. The gateway refuses a
+	// delegation from a task of a profile without it, and a child it starts
+	// is held to the gateway's delegation checks (tier, scope, chain, the
+	// target's allow-lists) whatever this says.
+	// +optional
+	Delegates bool `json:"delegates,omitempty"`
+
+	// RepositoryReads lets this profile's read-tier tasks that name no
+	// cluster read the install's managed repositories. With it set, the
+	// dispatcher mints such a task a repository-read credential: no target,
+	// no permit, and the credential broker admits it to the version-control
+	// read verbs alone (identity, clone, issue list and view, pull request
+	// list and view, branch view). A task that names a cluster, carries a
+	// trigger or runs at another tier is minted as before. Such a task that is
+	// a person's own turn carries the requester on this credential but not
+	// interactive, which it can't carry beside the repository reads. Unset, a
+	// no-cluster task of this profile reaches no version-control verb.
+	// +optional
+	RepositoryReads bool `json:"repositoryReads,omitempty"`
 
 	// Lifecycle bounds one task's wall clock and how long the finished Job
 	// lingers.
@@ -166,6 +191,15 @@ type AgentProfileSpec struct {
 	// +kubebuilder:validation:MaxItems=16
 	// +optional
 	Scripts []AgentProfileScript `json:"scripts,omitempty"`
+
+	// ScriptsOnly, set, makes the profile run script-run tasks alone
+	// (#5622): the gateway refuses any other submission to it, a chat turn,
+	// a delegation or a schedule run with a prompt, and the dispatcher
+	// refuses one that reaches it anyway. It is an opt-in, never inferred
+	// from spec.scripts, so a profile with no scripts listed yet can still
+	// refuse model turns. Absent or false, the profile takes both.
+	// +optional
+	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
 
 	// Resources is the pod resource class.
 	// +required
@@ -262,11 +296,34 @@ type AgentProfileHarness struct {
 	// +optional
 	Model string `json:"model,omitempty"`
 
-	// MaxTurns is the turn budget.
+	// MaxTurns is the turn budget: how many model calls one task's turn may
+	// make. On core-agent the call past it is refused and the task fails
+	// with error_max_turns. Unset or 0 is the worker's default, 20.
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	MaxTurns int32 `json:"maxTurns,omitempty"`
+
+	// Type is the harness the worker image runs. Absent is core-agent, the
+	// harness the worker image carries. The operator passes it to the worker
+	// as A2A_HARNESS, which the worker adapter's harness selector reads to
+	// pick its stream driver, argv and env, and persona adapter. It is passed
+	// only when set. It is pod configuration only: it is not on the profile's
+	// card, and no bus subject or permission depends on it. claude-code is
+	// still accepted so an existing profile validates, but the worker image no
+	// longer carries it, and the operator refuses such a profile with a
+	// condition.
+	// +kubebuilder:validation:Enum=core-agent;claude-code
+	// +optional
+	Type string `json:"type,omitempty"`
 }
+
+// AgentProfileHarnessClaudeCode is the AgentProfile harness type for Claude
+// Code, which the worker image no longer carries.
+const AgentProfileHarnessClaudeCode = "claude-code"
+
+// AgentProfileHarnessCoreAgent is the AgentProfile harness type for
+// core-agent, and what an absent type means.
+const AgentProfileHarnessCoreAgent = "core-agent"
 
 // AgentProfileBus holds the profile's blackboard grants, written without the
 // a2a.topics. prefix.

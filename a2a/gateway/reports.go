@@ -221,7 +221,7 @@ func (p *pushedReports) put(conversation, root, text string) {
 	p.dropMissLocked(addr.Key())
 	p.dropHitLocked(addr.Key())
 	p.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), reportStoreTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), reportRowTimeout)
 	defer cancel()
 	err := p.durable.PutReport(ctx, &lib.ReportRecord{
 		Text: text, Source: lib.ReportSourceRelay, PostedAt: postedAt,
@@ -348,7 +348,7 @@ func (p *pushedReports) stored(conversation, root string, want func(*lib.ReportR
 	p.mu.Lock()
 	through, consumed := p.consumed[conversation]
 	p.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), reportStoreTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), reportRowTimeout)
 	defer cancel()
 	consumed = consumed && honorConsumed
 	for _, addr := range addrs {
@@ -619,6 +619,15 @@ func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string) (lib.PushedR
 		return lib.PushedReport{Text: text}, seq, ok
 	}
 	root, _ := rec.observedAs(replyTo)
+	// A planted root is read from the plant route's own cache alone, so a
+	// report the notify route kept under a planted-shaped root is never
+	// attached as one. That cache stays in memory: a planted report is an
+	// eval's test plant and must not outlive the run, so it is never written
+	// to, or read from, the durable store.
+	if strings.HasPrefix(root, plantRootPrefix) {
+		text, ok := g.planted.byRoot(rec.Key, root)
+		return lib.PushedReport{TaskID: root, Text: text}, 0, ok
+	}
 	text, ok := g.reports.byRootOrStored(rec.Key, root)
 	return lib.PushedReport{TaskID: root, Text: text}, 0, ok
 }

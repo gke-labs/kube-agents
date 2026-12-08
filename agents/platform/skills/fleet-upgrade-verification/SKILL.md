@@ -1,6 +1,6 @@
 ---
 name: fleet-upgrade-verification
-description: Reports every GKE cluster's control-plane and node-pool versions against a target version or each cluster's release-channel default, naming the members that lag and by how many minors, and answers whether one cluster is current for its channel (--cluster); run again during a rollout, it shows which members started, completed or stalled since the previous run; with --readiness, it also grades each member on what would stop the upgrade, naming drain-blocking PodDisruptionBudgets, fail-closed admission webhooks in the upgrade's path or able to refuse the control plane's bootstrap RBAC writes (ClusterRoles and ClusterRoleBindings; Roles and RoleBindings in kube-system and kube-public) with an unreachable backend, maintenance exclusions and windows, node-pool version skew, and what the per-entry rules of the upgrade-failure catalogue find, each a blocker or a risk that does not block (a zonal control plane is one). Scans the linked GitOps repositories' manifests for apiVersions the target removes, with each hit's replacement. Read-only against GCP, the clusters and Git, from gcloud container, kubectl get and repository reads, plus the audit log through gcloud logging read when a registered rule reads it, keeping only its own record of each run and per-member kubeconfig files; the executed counterpart to gke-upgrades' advice.
+description: Reports every GKE cluster's control-plane and node-pool versions against a target version or each cluster's release-channel default, naming the members that lag and by how many minors, and answers whether one cluster is current for its channel (--cluster); run again during a rollout, it shows which members started, completed or stalled since the previous run; with --readiness, it also grades each member on what would stop the upgrade, naming drain-blocking PodDisruptionBudgets, fail-closed admission webhooks with an unreachable backend on upgrade-path, bootstrap RBAC (ClusterRoles/ClusterRoleBindings; Roles/RoleBindings in kube-system or kube-public), or GKE 1.35+ system CRD writes, maintenance exclusions and windows, node-pool version skew, and per-entry upgrade-failure catalogue rules, each a blocker or risk (a zonal control plane is one). Scans linked GitOps repositories for apiVersions the target removes, with replacements. Read-only against GCP, clusters and Git, from gcloud container, kubectl get, repository reads, and gcloud logging read when a rule needs it, keeping only its own run record and per-member kubeconfigs; the executed counterpart to gke-upgrades' advice.
 ---
 
 # Fleet upgrade verification
@@ -13,15 +13,14 @@ fleet is from a release-channel default, whether one cluster's control plane is 
 channel (`--cluster <location>/<name>`), or whether the repositories are ready for a target
 version. Run the version report again during a rollout and it also says, per member, what changed
 since the previous run and which members have stopped moving (see "Track a rollout across runs" and `references/track-a-rollout.md`).
-With `--readiness` it also says, per member, what would stop the upgrade: a PodDisruptionBudget
-that blocks every node drain, a fail-closed admission webhook with an unreachable backend in the
-upgrade's path or able to refuse the control plane's bootstrap RBAC writes (ClusterRoles and
-ClusterRoleBindings; Roles and RoleBindings in kube-system and kube-public), a maintenance
+With `--readiness` it also says, per member, what would stop the upgrade: a drain-blocking
+PodDisruptionBudget, a fail-closed admission webhook with an unreachable backend on upgrade-path,
+bootstrap RBAC (ClusterRoles/ClusterRoleBindings; Roles/RoleBindings in kube-system or kube-public),
+or GKE 1.35+ non-add-on system CRD writes (when running or targeting `>= 1.35`), a maintenance
 exclusion or window, node pools too far below the target, or a blocker one of the per-entry rules
 of the upgrade-failure catalogue files, and, as risks that do not block, what those rules name to
 watch, a zonal control plane among them (see "Check upgrade readiness"). For upgrade plans,
-runbooks and checklists, use the
-`gke-upgrades` skill; it links back here when the question is one these two scripts answer.
+runbooks and checklists, use `gke-upgrades`; it links back here for these scripts. For mesh skew/NACK checks, see `references/mesh-skew-check.md`.
 
 "Version skew" here is the gap between a member's versions and the target. It is not
 configuration drift: the fleet-consistency audit compares a cluster's configuration against its
@@ -100,8 +99,9 @@ The script runs `gcloud container clusters list`, `gcloud container get-server-c
 project whose `clusters list` was refused as API-disabled or whose configured identifier is a
 project number), each with a 60-second timeout, and
 with `--readiness` three `gcloud` list reads per project (`compute backend-services list`,
-`compute instances list`, `container operations list`, each projected to the fields the per-entry
-rules read), one `gcloud container clusters get-credentials` and the `kubectl get`s per
+`compute instances list`, `container operations list`, projected to the fields the rules read),
+one `compute regions describe` per region for surge quota headroom, cached `recommender insights list`
+per `(project, location)` (unless `--skip-diagnosis-insights`), one `gcloud container clusters get-credentials` and the `kubectl get`s per
 member that "Check upgrade readiness" lists (the PDB rule's, the webhook rule's, then one paged
 read per kind the per-entry rules read), plus whatever a registered rule reads through the
 script's own runner under the same cap (the audit-log rule's paged `gcloud logging read`s).
@@ -114,33 +114,30 @@ per kind in the member's note and JSON and set no exit code (see "Check upgrade 
 exit 0 says the version table, the PDB rule and the webhook rule were read on every member, not
 that every later read was. A project whose own Kubernetes
 Engine API is off holds no cluster and is not a failed read; a refusal naming another project,
-such as a quota project, is one. The weekly upgrade audit's collector also runs the script, with
-`--readiness --cluster <location>/<name>`, once per behind cluster: that run writes
+such as a quota project, is one. The weekly upgrade audit runs
+`--readiness --cluster <location>/<name> --skip-diagnosis-insights` per behind cluster (caching
+`DiagnosisInsight` once per `(project, location)`), writing
 `upgrade-readiness_<project>_<location>_<name>.json` under `/opt/data/scratch/`, and a `--cluster` run
 neither reads nor writes the rollout record, so the record above is untouched by it.
 
 ### Reading `get-server-config` by hand
 
-Prefer the script, even for one cluster: the command above with `--cluster <location>/<name>`
-added (and the `collector_args`, as always) answers "is this control plane current for its
-channel?" against the right field. Read the control-plane column for that question: a member's
-status also folds in its node pools. If you do read `gcloud container get-server-config`
-yourself, read it at the cluster's location (`--location`, `--project`). Each entry of
-`channels[]` carries up to three versions, and only one of them is the channel's current version:
+Prefer the script, even for one cluster: `--cluster <location>/<name>` (with `collector_args`)
+answers "is this control plane current for its channel?" against the right field (read the
+control-plane column; status also folds in node pools). If reading
+`gcloud container get-server-config` directly (`--location`, `--project`), each `channels[]` entry
+has up to three versions, and only one is the channel's current version:
 
-- `defaultVersion` is the version the channel offers now, what a new cluster on it gets. A cluster
-  is behind its channel when its `currentMasterVersion` is below this, and the lag in minors is
-  measured against it.
-- `upgradeTargetVersion`, where present, is the version GKE's automatic upgrades currently move
-  clusters on the channel to, and it can trail `defaultVersion` by a minor: on 2026-10-16 REGULAR's
-  was `1.35.8-gke.1439001` while its default was `1.36.4-gke.1391002`. It is not the channel's
-  current version, so a cluster at or above it can still be a minor behind `defaultVersion`.
-- `validVersions` is what the channel currently offers. A running version absent from it can still
-  be served (GKE keeps patching a version a channel has promoted past), so its absence does not
-  mean unsupported.
+- `defaultVersion` is what the channel offers now; a cluster lags when `currentMasterVersion` is
+  below it, and lag in minors is measured against it.
+- `upgradeTargetVersion`, where present, is what GKE auto-upgrades move clusters to, and it can
+  trail `defaultVersion` by a minor: on 2026-10-16 REGULAR's was `1.35.8-gke.1439001` while its
+  default was `1.36.4-gke.1391002`. A cluster at or above it can still be a minor behind
+  `defaultVersion`.
+- `validVersions` is what the channel currently offers; a running version absent from it can still
+  be served and supported.
 
-So "at the automatic-upgrade version" and "current" are different answers. Report the cluster's
-version, the channel's `defaultVersion`, and the gap in minors between them.
+Report the cluster's version, the channel's `defaultVersion`, and the gap in minors between them.
 
 ## Read the table
 
@@ -182,9 +179,11 @@ file and the JSON: `references/track-a-rollout.md`.
 ## Check upgrade readiness
 
 `--readiness` adds a readiness table after the version table, one row per member, graded against
-the same target as the member's version row, and a `readiness` object per member in the JSON
+the same target as the member's version row, a `readiness` object per member in the JSON
 (`members[].readiness`, with a top-level `readiness` block holding the instant evaluated and a
-count per verdict), then the add-on inventory table (`members[].readiness.addons` in the JSON, the
+count per verdict), a per-node-pool readiness table (`members[].readiness.node_pools` in the JSON:
+one row per pool with its version, readiness verdict, skew, attributed rule blockers, risks and
+note), then the add-on inventory table (`members[].readiness.addons` in the JSON, the
 known-issues rule's input). Without the flag nothing changes. The rules below each name the governance
 SOP check they derive from, except the webhook rule, which has no SOP check yet; after them run
 the per-entry rules registered in `upgrade_readiness.EXTRA_RULES` (`scripts/readiness_rules/`, one
@@ -199,8 +198,8 @@ backend, GKE's own URL-backed ones included, as a blocker.
 - **Drain-blocking PDBs** (`obtainability_audit_sop.md` §3.4). For each member the script runs
   `gcloud container clusters get-credentials` into a kubeconfig of its own under
   `${HERMES_HOME:-/opt/data}/.kubeconfigs/` (`kubeconfig_<project>_<cluster>_<location>.yaml`, one file per
-  target so concurrent reads never share a current-context; `--kubeconfig-dir` moves the
-  directory), adding `--dns-endpoint` when the cluster record says its DNS endpoint accepts
+  target so concurrent reads never share a current-context; `$KUBE_AGENTS_KUBECONFIG_DIR`, when set,
+  replaces that default, and `--kubeconfig-dir` moves the directory), adding `--dns-endpoint` when the cluster record says its DNS endpoint accepts
   external traffic, then the PDB read, the first of the member's reads: PodDisruptionBudgets,
   Deployments and StatefulSets, one kind at a time in pages of 500 through `kubectl get --raw`
   (`/apis/policy/v1/poddisruptionbudgets?limit=500`, following `continue`), so no one reply
@@ -249,13 +248,15 @@ backend, GKE's own URL-backed ones included, as a blocker.
   `namespaceSelector` admits `kube-system` or `kube-public` (absent or empty admits every
   namespace; a requirement the reader cannot evaluate counts as admitting; the two namespaces
   are judged on the labels the read returns for them, so an exemption label an operator put on
-  them reads as admission reads it; `CONTROL_PLANE_KUBE_SYSTEM_WRITES`). Its cell names the write and, for the namespaced rows, the
-  namespaces admitted. A ConfigMap gate is
+  them reads as admission reads it; `CONTROL_PLANE_KUBE_SYSTEM_WRITES`). On clusters running or
+  upgrading to GKE `>= 1.35`, non-add-on system CRD writes also block (`system_crd_write_matches`; see
+  `references/webhook-rule-classes.md`). Bootstrap RBAC cells name the write and admitted
+  namespaces. A ConfigMap gate is
   not on that list: the start-up ConfigMap write the Jetstack outage deadlocked on left the
   start-up path in Kubernetes 1.17, and its successor retries. The cell names the
   configuration, the webhook, the reason and what it matches (an outage cell lists the webhook's
   own rules, with their `apiVersions` when a rule pins any); each JSON finding carries
-  `reason`, `upgrade_path` and `rules`, split into `blocking` and `outage`. A fail-closed webhook with a URL backend is counted in the
+  `reason`, `upgrade_path`, `system_crd_matches` and `rules`, split into `blocking` and `outage`; a fail-closed webhook whose backend answered is named under `answered`, by its identity keys alone. A fail-closed webhook with a URL backend is counted in the
   JSON (`url_backends`) and never graded, because nothing read here says whether the URL answers;
   GKE installs two on every cluster. Fail-open webhooks are counted in the JSON (`fail_open`), and so is a fail-closed webhook with no `rules` (`no_rules`): it matches no request, so the server never calls it and a dead backend behind it fails nothing now.
 - **Maintenance** (`security_patch_orchestrator_sop.md` §3.7 and §3.8), evaluated at `--at`, an
@@ -324,7 +325,7 @@ rule said so); `ready` only when every rule was evaluated and none blocks. A ris
 verdict, and neither does an unknown from a rule that declares it can never block, which is
 reported in the note. In the JSON each member carries `readiness.rules` (per rule id: its entry,
 whether it can block, and a count of its blocking, risk, unknown and note entries),
-`rule_blocking`, `risks` and `unknown` (the findings across rules, once: `rule`, `entry`, `text`; an unknown adds `reason` and `can_block`), `notes`, `addons` (the add-on inventory rows), `read_errors` (per kind) and `audit_log` (per read); the top-level
+`rule_blocking`, `risks` and `unknown` (the findings across rules, once: `rule`, `entry`, `text`; an unknown adds `reason` and `can_block`), `notes`, `node_pools` (the per-node-pool readiness rows), `addons` (the add-on inventory rows), `read_errors` (per kind), `audit_log` (per read), `diagnosis_insights` and `diagnosis_insights_limitation`; the top-level
 `readiness` block counts the members with risks (`members_with_risks`). `notes[]` are strings prefixed `<rule id>: <text>`; `rule_blocking[]`, `risks[]` and `unknown[]` are objects with `rule` and `text`. A per-rule question is answered from the JSON per member by [the recipe](references/readiness-rules.md#a-per-rule-answer): a note is an entry unless the question is for a risk or blocker (its finding-only form); `none` where `readiness.rules.<id>` counts nothing. A failed
 `get-credentials`, PDB read or webhook read is listed under the table as a read failure for that
 member and sets exit code 1, like a failed gcloud read. A failed `get-credentials` or PDB read
@@ -343,7 +344,7 @@ found behind, two cron jobs on the Platform Agent's roster run the whole report 
 (`cron/README.md` in the platform profile says how):
 
 - `upgrade-readiness-watch`, daily: for a cluster below a version its release channel offers; the
-  report lands under `upgrade-readiness/reports/<version>/` on the agent's volume with one chat line.
+  report lands under `upgrade-readiness/reports/<version>/` on the agent's volume with a short chat message.
 - `upgrade-readiness-weekly-review`, Saturdays: every cluster in scope, every blocker and risk
   registered on the findings queue; the technical report is `upgrade-readiness/weekly/latest.md`
   on the agent's volume, with a copy at `/opt/data/upgrade-readiness/weekly/latest.md` in the
@@ -370,35 +371,26 @@ share the second, and a name without the run's suffix is a file another card can
 already written.
 
 - `--versions` is the version report's `--output`. The scan's floor is its lowest control-plane
-  minor: the API server is what stops serving a removed version, so node-pool versions do not
-  enter into it. A file from a `--cluster` run (`narrowed_to` set) is refused: its floor is one
-  cluster's, not the fleet's; rerun the report without `--cluster`, or replace `--versions` with
-  `--current-version <version>` (the two flags together are refused before the file is read).
-  `--current-version <version>` replaces the file when there is none.
-  `--target-version` defaults to the file's `target_version` when the report was run with one.
-- Without `--repo` the script scans every repository under `managed_repos`, on every forge, the
-  same list the GitOps skills write to; `--repo` is repeatable and, when given, is the whole scope.
-  A repository on another forge than GitHub is named `host/path`, as the list names it. A `--repo`
-  can also name a `context_repos` entry or a public repository: the broker reads each with the
-  credential its role allows.
-  `--manifests-dir` scans a local tree instead of, or as well as, repositories.
-- It reads one revision of each repository through the credential broker, with no history, into a
-  temporary directory of its own, and deletes it, so it never touches a copy another skill is
-  working in. A tree over the broker's snapshot ceiling is read in the parts that hold manifests; a
-  part it could not read is a `partial` line with the reason, and sets exit code 1. When
-  `CREDENTIAL_PROXY_URL` is not set (a run outside the pod), the script reads a leased checkout of
-  its own instead, for GitHub repositories only; `--lease` names that lease. It runs no `gcloud`
-  and writes to no repository. A repository the broker or git cannot serve is listed under errors
-  and sets exit code 1; the other repositories are still reported.
-- Removal data is `removed_apis.json` beside the script: Kubernetes 1.16 through 1.32, from the
-  upstream Deprecated API Migration Guide, whose URL and `as_of` version the report prints. The
-  script cannot call MCP tools, so when the target is newer than the table (the report says so)
-  confirm removals after it through `mcp-developer_knowledge` and cite what you read; confirm the
-  replacement column the same way before you recommend a migration.
-- It reads `*.yaml`, `*.yml` and `*.json`, every document in a file and the items of a
-  `kind: List`. A file that does not parse (a Helm template, a Kustomize patch the loader
-  refuses) is listed as skipped with the reason and is not scanned; rendering charts and
-  overlays is not this script's job.
+  minor (the API server stops serving removed versions, so node-pool versions do not enter into
+  it). A `--cluster` report (`narrowed_to` set) is refused because its floor is one cluster's;
+  rerun without `--cluster` or pass `--current-version <version>` instead (the two flags together
+  are refused). `--target-version` defaults to the file's `target_version` when present.
+- Without `--repo` the script scans every `managed_repos` repository across all forges (`host/path`
+  outside GitHub); `--repo` is repeatable and, when given, is the whole scope (including
+  `context_repos` or public repositories). `--manifests-dir` scans a local tree instead of, or as
+  well as, repositories.
+- It reads one revision per repository through the credential broker into a temporary directory and
+  deletes it. Trees over the broker's snapshot ceiling are read in manifest-holding parts; an
+  unread part prints a `partial` line and sets exit code 1. Outside the pod (`CREDENTIAL_PROXY_URL`
+  unset), it reads a leased GitHub checkout (`--lease`). It runs no `gcloud` and writes to no
+  repository; an unreachable repository is listed under errors (exit 1) while the rest are
+  reported.
+- Removal data is `removed_apis.json` beside the script (Kubernetes 1.16–1.32, from the upstream
+  Deprecated API Migration Guide, whose URL and `as_of` version the report prints). When the target
+  is newer than the table, confirm removals and replacements through `mcp-developer_knowledge` and
+  cite what you read before recommending a migration.
+- It reads `*.yaml`, `*.yml` and `*.json`, every document in a file and `kind: List` items. Unparsable
+  files (Helm templates, Kustomize patches) are listed as skipped with the reason and not scanned.
 
 ## Read the deprecation report
 
@@ -415,13 +407,10 @@ not read; a clean section with either is clean for what it read, so say that. A 
 the section gives, and never answer for it from a scan file this run did not write or from another
 card's result.
 
-The scan reads what Git declares. Whether a client is still calling a deprecated API on a live
-cluster is a different question, answered by GKE Deprecation Insights from the cluster's audit
-logs: the console page the report's footer links, or
-`gcloud recommender insights list --insight-type=google.container.DiagnosisInsight`, which the
-report quotes for a human to run. That command is not in the agent's gcloud read allowlist, so
-give it to the user rather than running it, and do not present the Git scan as proof that no
-client uses the API.
+The scan reads Git only; live usage is in GKE Deprecation Insights (footer link or
+`gcloud recommender insights list --insight-type=google.container.DiagnosisInsight`), cached by
+`--readiness` in `diagnosis_insights` (or `diagnosis_insights_limitation` without
+`roles/recommender.viewer`, verdict unchanged). Never cite Git as live-client proof.
 
 ## Report
 
@@ -431,7 +420,9 @@ it too and name each `stalled` member with its elapsed time and the previous run
 observation rather than a fault: a member whose wave has not been scheduled yet reads the same
 as one that is stuck, and the elapsed time is what lets the user tell them apart. A first-run
 baseline line means there is nothing to compare yet; say when to run again. When the run printed
-a readiness table, paste it too and name each `blocked` member with what blocks it as the table
+a readiness table, paste it (and the node-pool readiness table when the question asks for per-pool
+readiness or a pool has its own blockers or risks) and name each `blocked` member with what blocks
+it as the table
 states it: the PDB by `namespace/name` with its field and workload, the exclusion by name with
 its scope and end time and that it holds back automatic upgrades only, the webhook as
 `configuration/webhook` with its configuration kind, why its backend is unreachable and what it
@@ -446,15 +437,16 @@ is no, with the outage named; do not re-grade by hand. An exclusion in effect wh
 the target is `yes` whatever the aside says about automatic versus manual upgrades: the table
 graded the member `blocked` on it, and that is the verdict; the automatic-only qualification
 belongs in the prose beside the line, never in the yes/no. Name a webhook by its configuration,
-the part of the table's `configuration/webhook` cell before the slash; the webhook's own name may
+the part of the table's `configuration/webhook` cell before the slash (for one under `answered`,
+its `config`); the webhook's own name may
 follow it after a slash, never stand in for it.
 The per-object lines are for the objects the table and the JSON name, and for no others. Write a
-line for each webhook under `blocking` and `outage`: the report names a fail-closed webhook only
-when its backend is unreachable. A member's `readiness.webhooks.evaluated` counts the fail-closed
-webhooks with a Service backend the run checked; give the ones that answered as a count, that
-number less the two lists, with no line for them, also when the user asks for a line for every
-webhook whose backend was checked: say that the report names only the unreachable ones (where
-`webhooks` is null there is no count: say the webhooks were not graded). For a readiness answer,
+line for each webhook under `blocking` and `outage`, the fail-closed ones whose backend is
+unreachable. The ones whose backend answered are named under a member's
+`readiness.webhooks.answered` (`evaluated` counts the three lists together). When the user asks
+which webhooks the check tested, or for each one's backend, name every one of them from that list,
+with the backend ready; in any other answer give their count, with no line for them
+(where `webhooks` is null there are no names: say the webhooks were not graded). For a readiness answer,
 do not read budgets, webhook configurations, Services or EndpointSlices with `kubectl`, before
 the run or after it, to fill in names, confirm a cell or add detail: that is the hand survey as
 much as one made in the run's place. A run that exits 1 with the tables printed is still the

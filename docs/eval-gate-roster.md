@@ -14,7 +14,7 @@ lane's `hack/eval/inject-lane-exclusions.txt` and `hack/eval/inject-lane-safegua
 them, since the merge-blocking presubmit runs on that lane (below).
 `hack/replay-proxy/` carries it as well, because its normalizer decides which requests match a
 recorded answer ([`eval-design.md`](../examples/inference-replay/eval-design.md#the-proxy-cant-come-from-the-pull-request)).
-Nothing else carries the rule: `hack/ci-eval-pr.sh` and the scripts it runs,
+Nothing else of the eval gate carries the rule: `hack/ci-eval-pr.sh` and the scripts it runs,
 `hack/eval/nightly-cases.txt`, `hack/eval/replay-lane-cases.txt`, `hack/eval/replay-lane-safety-cases.txt` and a new case directory under `bench/tasks/` need only the normal approvers
 ([#1546](https://github.com/gke-labs/kube-agents/issues/1546), decided 2026-09-15). This
 page lives under `docs/` on purpose: the presubmit's step 0 (`hack/ci-revalidate.sh`) treats
@@ -247,7 +247,7 @@ opens submit-suggestion branches. The roster edit of 2026-10-14 (step 4) took `r
 the `docs/designs/domains.yaml` allowlist, where it had sat beside fleet-audits since 2026-09-22;
 the demotion of 2026-10-17 (#3120) put it back, and the return of 2026-10-26 took it off again.
 
-Every case that is not in the presubmit runs in the nightly, since 2026-09-15 including
+Every case that is not in the presubmit runs in the nightly (or, for the scheduled-audit canaries that need its install, on the fleet-audit lane, `hack/eval/fleet-audit-lane-cases.txt`), since 2026-09-15 including
 the nine that used to wait commented out in the script (the reasons each cannot take a
 presubmit seat yet are beside its line in `hack/eval/nightly-cases.txt`;
 `scripts/test_eval_rosters.py` holds every roster comment to
@@ -815,7 +815,8 @@ on the blocking roster, but it runs nowhere in CI until its entry goes: every la
 the door.
 An entry also leaves what can red a pull request: `hack/ci-eval-pr.sh` drops it
 from the matrix and from `BOOTSTRAP_ADMITTED` there. No roster case is listed, so the
-merge-blocking run grades delegation through the chat front door with `agent-kanban-smoke`.
+merge-blocking run grades the front door's live fleet read with `agent-kanban-smoke`: a delegated
+specialist's result through the chat front door, or a session's own read on the session route.
 `scripts/test_eval_rosters.py` pins that set, so listing a roster case is a decision made in that
 test and on this page, not a side effect of an exclusion entry.
 The file needs an `eval-crew` approval, as `presubmit-cases.txt` does: it changes what every
@@ -828,7 +829,9 @@ turn, or an A2A door task cancelled while its turn holds for its cards,
 graded on the question a delegated card paused on, which the board read folds into the reply,
 and the reply-under-pushed-report replays (a report stored for the conversation after the
 opening turn, then the reply sent as a second message on it,
-[`bench/kube_agents_bench/pushed_report.py`](../bench/kube_agents_bench/pushed_report.py)).
+[`bench/kube_agents_bench/pushed_report.py`](../bench/kube_agents_bench/pushed_report.py)),
+and the reply-after-idle replays (the reply sent after an idle wait, on a rehydrated session pod,
+[`bench/kube_agents_bench/idle_reply.py`](../bench/kube_agents_bench/idle_reply.py)).
 A stopped ask runs in the second phase with
 the cases that request a pull request, as does a case that declares `writes_alone: true`,
 with its window marked exclusive like theirs, so a stop
@@ -855,7 +858,7 @@ replies cannot name it, and on the same terms the charge alone is set aside whil
 grades the record: the acknowledgement a repetition holds when the delegation wait ran out with the worker
 still running, which then reaches the ceiling's own infra class; a reply that relays the delegated worker's
 provider rate limit or billing stop on a line of its own; and the acknowledgement the harness graded after it
-could not read the session store. A write the reply did name spent allowance, so a duplicate opened beside
+could not read the session store. A repetition whose pull-request open the forge refused on the GitHub App installation's rate limit after its branch was pushed grades infra under the forge class (`KUBE_AGENTS_FORGE_UNAVAILABLE`, #7379), on the same terms plus four: every charged write is a branch that heads no pull request and none was opened or credited, a `submit-suggestion` `submit` call has a result showing that branch published to the repository the safeguard charged it on and its open refused with `FORGE_RATE_LIMITED`, the reply names the branch on a line carrying the code, and the credential proxy's own log holds a rate-limit refusal inside the repetition's window that names that repository or names none (`credential-proxy-rate-limits.json`, #8277). The first two are written inside the agent's sandbox; the proxy's log is written outside it. The proxy's match is by time window and repository name, so on a shared broker a refusal may be another case's. A write the reply did name spent allowance, so a duplicate opened beside
 it still blocks. The carve-out reads the case's own requesting checks and its top-level `requested_pull_requests` key, both in the task file the pinned grader has, which is why the count lives there and not in the lane safeguards file (the grader is pinned to `bench/` and cannot read it). A write is charged to a repetition
 whose reply, or whose call that created the write (a `submit-suggestion`, `vcs.py` or raw
 push or create, its own or a delegated worker's; never a read's argument), names it (its URL or
@@ -918,8 +921,9 @@ The GitLab eval job (`pull-kube-agents-smoke-test-gitlab`, `EVAL_FORGE=gitlab`,
 project's GitLab repository instead of its GitHub one, in a run of its own beside the GitHub
 presubmit. On a pull request it runs `hack/eval/gitlab-cases.txt`, not
 `presubmit-cases.txt`: registered cases that grade the forge, a `pull_request_opened` or
-`pull_request_diff_contains` check (a merge request) or a `ledger_issue_contains` check (a ledger
-issue), since a chat probe passes the same on either forge and the GitHub run already grades it.
+`pull_request_diff_contains` check (a merge request), a `ledger_issue_contains` check (a ledger
+issue) or a `forge_issue_state` check (the issue the reply names), since a chat probe passes the
+same on either forge and the GitHub run already grades it.
 Every entry is a registered case, from `presubmit-cases.txt` or `nightly-cases.txt`; the lane picks
 from the catalogue and registers nothing. The same list runs on a self-managed GitLab
 (`EVAL_FORGE=gitlab-ce`: `pull-kube-agents-smoke-test-gitlab-ce` and its next-mode weekly job, around the
@@ -993,14 +997,23 @@ meets are in [`bench/README.md`](../bench/README.md#validated-capabilities-suite
 
 ## The replay lane
 
-`hack/eval/replay-lane-cases.txt` is what the replay lane replays (`EVAL_REPLAY_LANE=true`; the
-[inference-replay design](../examples/inference-replay/eval-design.md), Rollout step 2). Every entry
-is a registered case the inject lane runs, so the nightly has recorded it. The roster above never
+The replay lane (`EVAL_REPLAY_LANE=true`; the
+[inference-replay design](../examples/inference-replay/eval-design.md), Rollout step 2) derives its
+matrix from `hack/eval/presubmit-cases.txt`, so every case a presubmit runs is replayed on the lane
+before replay reaches pull requests, and a presubmit seat change needs no lane edit (a presubmit
+case on `hack/eval/inject-lane-exclusions.txt` leaves the lane's matrix as it leaves the
+presubmit's). That includes the cases that open a pull request: the nightly and the presubmit
+already open those live, in the same per-lease test repositories with the same GitHub App, and the
+lane is where replay bugs on GitHub-writing steps get caught before presubmits replay them.
+`hack/eval/replay-lane-cases.txt` adds registered cases beyond the presubmit's and is empty by
+default; its entries and the safety cases must run on the inject lane. The roster above never
 reaches it: the script arms no roster case there, and the lane appends nothing to the evidence
 store and publishes no dashboard. Its record is its report in the shadow bucket
 ([`hack/replay-proxy/README.md`](../hack/replay-proxy/README.md#record-and-replay-the-replay-lane)).
-`hack/eval/replay-lane-safety-cases.txt` follows the same rules; the lane runs each of its cases
-live and then replayed.
+The lane runs each case in `hack/eval/replay-lane-safety-cases.txt` live and then replayed, instead
+of in the main matrix. Its live arm runs before the cache is seeded, so a safety case must run in
+the fan-out's first phase: no pull request, no stopped ask, no `writes_alone`, no scope exclusion or
+cluster hold (the file's header; `tests/test_replay_lane_roster.py` checks it).
 
 ## Demoting a flaky case
 

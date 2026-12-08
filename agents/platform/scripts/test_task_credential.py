@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import task_credential
@@ -54,16 +55,41 @@ class GoldenFixtureTest(unittest.TestCase):
                     self.assertEqual(want["pod_uid"], claims.pod_uid)
                     self.assertEqual(want["exp"], claims.expires)
                     self.assertEqual(
-                        task_credential.TaskTarget(**want["target"]) if want["target"] else None,
+                        task_credential.TaskTarget(
+                            want["target"]["project"], want["target"].get("location", ""), want["target"].get("cluster", "")
+                        ) if want["target"] else None,
                         claims.target,
                     )
-                    self.assertEqual(want["target"] is None, claims.report_only)
+                    self.assertEqual(bool(want.get("report_only")), claims.report_only)
+                    self.assertEqual(bool(want.get("claims_only")), claims.claims_only)
+                    self.assertEqual(bool(want.get("repo_read_only")), claims.repo_read_only)
+                    self.assertEqual(bool(want.get("repo_read")), claims.repo_read)
+                    # A credential with no target is exactly one of the three.
+                    shapes = [claims.report_only, claims.claims_only, claims.repo_read_only]
+                    self.assertEqual(1 if want["target"] is None else 0, sum(shapes))
                     want_trigger = want.get("trigger")
                     self.assertEqual(
                         task_credential.TaskTrigger(**want_trigger) if want_trigger else None,
                         claims.trigger,
                     )
                     self.assertEqual(frozenset(want.get("permits") or ()), claims.permits)
+                    want_requester = want.get("requester")
+                    self.assertEqual(
+                        task_credential.TaskRequester(**want_requester) if want_requester else None,
+                        claims.requester,
+                    )
+                    self.assertEqual(bool(want.get("interactive")), claims.interactive)
+                    want_run = want.get("scheduled_run")
+                    self.assertEqual(
+                        task_credential.TaskScheduledRun(**want_run) if want_run else None,
+                        claims.scheduled_run,
+                    )
+                    want_report_run = want.get("report_run")
+                    self.assertEqual(
+                        task_credential.TaskReportRun(**want_report_run) if want_report_run else None,
+                        claims.report_run,
+                    )
+                    self.assertEqual(want.get("child_script", ""), claims.child_script)
                     self.assertTrue(claims.jti)
                 else:
                     with self.assertRaises(TaskCredentialError):
@@ -124,6 +150,33 @@ class GoldenFixtureTest(unittest.TestCase):
             "an over-long trigger script",
             "a case-variant trigger script key",
             "a null trigger script",
+            "the unattended permit, a builtin schedule trigger with a stream",
+            "the unattended permit on a report credential",
+            "the unattended permit, a schedule trigger with a stream and a script",
+            "minted by taskcred.Mint with the unattended permit",
+            "the confirmed permit beside a builtin schedule trigger with a stream",
+            "the unattended permit and no trigger",
+            "the unattended permit, a collector trigger",
+            "the unattended permit, a schedule trigger with no stream",
+            "the unattended permit, a schedule trigger with an explicit empty stream",
+            "the unattended permit, a schedule trigger with a script and no stream",
+            "the unattended permit on a report credential with a collector trigger",
+            "both permits, the unattended one first",
+            "both permits, the confirmed one first",
+            "the unattended permit twice",
+            "a case variant of the unattended permit",
+            "the unattended permit on the nats audience",
+            "the unattended permit, a trigger with a user origin",
+            "the unattended permit and a null trigger",
+            "the unattended permit and a null trigger stream",
+            *RUN_CLAIM_ACCEPTED,
+            *(name for name, _ in RUN_CLAIM_REFUSED),
+            *CLAIMS_ONLY_ACCEPTED,
+            *(name for name, _ in CLAIMS_ONLY_REFUSED),
+            *REPO_READ_ACCEPTED,
+            *(name for name, _ in REPO_READ_REFUSED),
+            "a null requester",
+            "a null scheduled run",
         ):
             with self.subTest(name=name):
                 self.assertIn(name, names)
@@ -139,6 +192,53 @@ class GoldenFixtureTest(unittest.TestCase):
 
     def test_no_permit_reads_as_none(self):
         self.assertEqual(frozenset(), self.verify(self._case("valid")).permits)
+
+    def test_the_unattended_permit_is_read_out_with_its_trigger(self):
+        for name in (
+            "the unattended permit, a builtin schedule trigger with a stream",
+            "the unattended permit on a report credential",
+            "minted by taskcred.Mint with the unattended permit",
+        ):
+            with self.subTest(case=name):
+                claims = self.verify(self._case(name))
+                self.assertEqual(frozenset({task_credential.PERMIT_VCS_UNATTENDED_WRITE}), claims.permits)
+                self.assertEqual("compliance-audit", claims.trigger.stream)
+
+    def test_the_unattended_permit_is_refused_for_its_own_rule(self):
+        # Each credential is valid without the permit, so these messages show
+        # that the permit's rule is what refused it.
+        for name in ("both permits, the unattended one first", "both permits, the confirmed one first"):
+            with self.subTest(case=name), self.assertRaisesRegex(TaskCredentialError, "may not carry both"):
+                self.verify(self._case(name))
+        for name in (
+            "the unattended permit and no trigger",
+            "the unattended permit, a collector trigger",
+            "the unattended permit, a schedule trigger with no stream",
+            "the unattended permit, a schedule trigger with an explicit empty stream",
+            "the unattended permit, a schedule trigger with a script and no stream",
+            "the unattended permit on a report credential with a collector trigger",
+        ):
+            with self.subTest(case=name), self.assertRaisesRegex(TaskCredentialError, "needs a builtin schedule trigger"):
+                self.verify(self._case(name))
+
+    def test_the_unattended_trigger_rule_stands_without_the_trigger_shape_check(self):
+        # _trigger refuses some of these shapes first today (another origin, a
+        # stream that is not the schedule's own name), so only a direct call
+        # shows that the permit's rule refuses them by itself.
+        trigger = task_credential.TaskTrigger
+        for name, value, want in (
+            ("a builtin schedule trigger with its stream", trigger("schedule/nightly", "builtin", "nightly"), True),
+            ("the same, naming a script", trigger("schedule/nightly", "builtin", "nightly", "nightly"), True),
+            ("no trigger", None, False),
+            ("no stream", trigger("schedule/nightly", "builtin"), False),
+            ("no stream and an empty schedule name", trigger("schedule/", "builtin"), False),
+            ("a user origin", trigger("schedule/nightly", "user", "nightly"), False),
+            ("another schedule's stream", trigger("schedule/nightly", "builtin", "weekly"), False),
+            ("a stream on another source", trigger("watch/nightly", "builtin", "nightly"), False),
+            ("a stream on a bare source", trigger("nightly", "builtin", "nightly"), False),
+        ):
+            with self.subTest(case=name):
+                self.assertEqual(want, task_credential._unattended_write_trigger(value))
 
     def test_permits_on_the_nats_audience_are_refused_for_the_permits(self):
         # The audience check would refuse this credential anyway; the
@@ -196,6 +296,346 @@ class GoldenFixtureTest(unittest.TestCase):
         case = self._case("valid")
         with self.assertRaisesRegex(TaskCredentialError, "ceiling"):
             task_credential.verify(case["token"], tuple(self.doc["trusted"]), case["now"], max_lifetime=60, skew=30)
+
+
+# The run-claim fixtures (#4685, Track 7) by name: those both verifiers
+# accept, and those both refuse with the refusal this verifier names.
+RUN_CLAIM_ACCEPTED = (
+    "an interactive credential with its requester",
+    "a requester alone",
+    "a scheduled run alone",
+    "a user scheduled run with its creator as requester",
+    "run claims minted by taskcred.Mint",
+)
+RUN_CLAIM_REFUSED = (
+    ("interactive with no requester", "interactive and names no requester"),
+    ("interactive false", "present and not true"),
+    ("interactive null", "present and not true"),
+    ("interactive as a string", "present and not true"),
+    ("interactive as a number", "present and not true"),
+    ("interactive with a trigger", "interactive and names a trigger"),
+    ("interactive with a scheduled run", "interactive and names a scheduled run"),
+    ("a scheduled run with a trigger", "both a scheduled run and a trigger"),
+    ("a requester with a raw user id", "requester subject"),
+    ("a requester with uppercase hex", "requester subject"),
+    ("a requester with 31 hex digits", "requester subject"),
+    ("a requester with a dotted backend", "requester backend"),
+    ("a requester with an uppercase backend", "requester backend"),
+    ("a requester with no subject", "has no 'subject'"),
+    ("a requester with an unknown key", "unknown key 'name'"),
+    ("a requester with a case-variant key", "unknown key 'Backend'"),
+    ("a requester that is a string", "requester is not an object"),
+    ("a requester subject as a number", "subject is not a string"),
+    ("a scheduled run with a builtin origin", "origin is not user"),
+    ("a scheduled run with no namespace", "scheduled_run schedule"),
+    ("a scheduled run with a dotted name", "scheduled_run schedule"),
+    ("a scheduled run with three segments", "scheduled_run schedule"),
+    ("a scheduled run with no origin", "has no 'origin'"),
+    ("a scheduled run with an unknown key", "unknown key 'stream'"),
+    ("a scheduled run with a case-variant key", "unknown key 'SCHEDULE'"),
+    ("a case-variant scheduled_run claim", "unknown key 'Scheduled_Run'"),
+    ("a camelCase scheduledRun claim", "unknown key 'scheduledRun'"),
+    ("a duplicate requester", "appears twice"),
+    ("interactive at the unattended tier", "at tier 'unattended'"),
+    ("a scheduled run at the unattended tier", "at tier 'unattended'"),
+    ("a requester on the nats audience", "may appear only on"),
+    ("a scheduled run on the nats audience", "may appear only on"),
+)
+
+# The report run (#7950): each malformed shape and combination, by the
+# fixture's name, with what the refusal names.
+REPORT_RUN_REFUSED = (
+    ("a report run with a trigger", "both a report run and a trigger"),
+    ("a report run with a requester", "beside another run claim"),
+    ("a report run with interactive", "beside another run claim"),
+    ("a report run with a scheduled run", "beside another run claim"),
+    ("a report run with a dotted task", "report run task"),
+    ("a report run with no task", "has no 'task'"),
+    ("a report run with an uppercase stream", "report run stream"),
+    ("a report run with no stream", "has no 'stream'"),
+    ("a report run with a slashed stream", "report run stream"),
+    ("a report run task as a number", "task is not a string"),
+    ("a report run with an unknown key", "unknown key 'key'"),
+    ("a report run with a case-variant key", "unknown key 'Task'"),
+    ("a case-variant report_run claim", "unknown key 'Report_Run'"),
+    ("a camelCase reportRun claim", "unknown key 'reportRun'"),
+    ("a report run that is a string", "report_run is not an object"),
+    ("a duplicate report run", "appears twice"),
+    ("a report run with a duplicate task", "appears twice"),
+    ("a report run at the unattended tier", "at tier 'unattended'"),
+    ("a report run on the nats audience", "may appear only on"),
+    ("no target and a report run", "names no target"),
+    ("a claims-only credential with a report run", "beside another run claim"),
+)
+
+# The child script (#8282): each malformed shape and combination, by the
+# fixture's name, with what the refusal names.
+CHILD_SCRIPT_REFUSED = (
+    ("an empty child script", "present but empty"),
+    ("a null child script", "present but empty"),
+    ("a child script with a trigger", "both a child script and a trigger|not 'read'"),
+    ("a child script with interactive", "interactive and names a child script"),
+    ("a child script with a report run", "both a child script and a report run"),
+    ("a child script that is a path", "child script is not a dot-free"),
+    ("a dotted child script", "child script is not a dot-free"),
+    ("an uppercase child script", "child script is not a dot-free"),
+    ("a child script that is a number", "not a string"),
+    ("a child script that is an object", "not a string"),
+    ("a case-variant child_script claim", "unknown key 'Child_Script'"),
+    ("a camelCase childScript claim", "unknown key 'childScript'"),
+    ("a duplicate child script", "appears twice"),
+    ("a child script at the unattended tier", "not 'read'"),
+    ("a child script on the nats audience", "may appear only on"),
+    ("no target and a child script", "names no target"),
+)
+
+
+class ChildScriptTest(unittest.TestCase):
+    """The child script (#8282): read when well formed, refused by name when not."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = json.loads(FIXTURES.read_text())
+        cls.cases = {c["name"]: c for c in cls.doc["cases"]}
+
+    def verify(self, name):
+        case = self.cases[name]
+        return task_credential.verify(
+            case["token"],
+            trusted=tuple(case.get("trusted") or self.doc["trusted"]),
+            now=case["now"],
+            max_lifetime=self.doc["max_lifetime_seconds"],
+            skew=self.doc["skew_seconds"],
+        )
+
+    def test_a_child_script_is_read_out(self):
+        for name in ("a child script alone", "a child script minted by taskcred.Mint", "a child script with a requester"):
+            with self.subTest(case=name):
+                claims = self.verify(name)
+                self.assertEqual("drift-record", claims.child_script)
+                self.assertFalse(claims.claims_only)
+                self.assertFalse(claims.report_only)
+        self.assertEqual("", self.verify("valid").child_script)
+
+    def test_each_malformed_child_script_is_refused_by_name(self):
+        for name, pattern in CHILD_SCRIPT_REFUSED:
+            with self.subTest(case=name), self.assertRaisesRegex(TaskCredentialError, pattern):
+                self.verify(name)
+
+    def test_a_verifier_without_the_child_script_refuses_it(self):
+        # Why the child script's readers ship a release before anything mints
+        # it (#8282): a broker older than the claim refuses the whole
+        # credential carrying it, rather than ignoring the claim.
+        original = task_credential.NATS_CLAIMS
+        task_credential.NATS_CLAIMS = original - {"child_script"}
+        try:
+            with self.assertRaisesRegex(TaskCredentialError, "unknown key 'child_script'"):
+                self.verify("a child script alone")
+        finally:
+            task_credential.NATS_CLAIMS = original
+
+
+# The project-target fixtures (#6667, docs/designs/profile-reads-with-no-cluster.md
+# row 2) by name: those both verifiers accept, and those both refuse with the
+# refusal this verifier names.
+PROJECT_TARGET_ACCEPTED = (
+    "a project target",
+    "a project target, unattended, a builtin schedule trigger",
+    "a project target, a builtin schedule trigger naming a script",
+)
+PROJECT_TARGET_REFUSED = (
+    ("a project target with a permit", "project target may not carry permits"),
+    ("a project target with the unattended permit", "project target may not carry permits"),
+    ("a project target with an empty location and cluster", "target location is empty"),
+    ("a target with a location and no cluster", "one of location and cluster"),
+    ("a target with a cluster and no location", "one of location and cluster"),
+    ("a target with a location, an empty cluster key", "target cluster is empty"),
+    ("a target with no project", "nats.target has no 'project'"),
+    ("a project target with an empty project", "target project is empty"),
+    ("an empty target object", "nats.target has no 'project'"),
+    ("a project target with a null location", "one of location and cluster"),
+    ("a project target on the nats audience", "is not for"),
+)
+
+
+class ProjectTargetTest(unittest.TestCase):
+    """The project target (#6667): one more target shape, {project}."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = load_fixtures()
+        cls.cases = {c["name"]: c for c in cls.doc["cases"]}
+
+    def verify(self, name):
+        case = self.cases[name]
+        return task_credential.verify(
+            case["token"], tuple(self.doc["trusted"]), now=case["now"],
+            max_lifetime=self.doc["max_lifetime_seconds"], skew=self.doc["skew_seconds"],
+        )
+
+    def test_a_project_target_is_read_as_a_project_and_never_as_a_cluster(self):
+        for name in PROJECT_TARGET_ACCEPTED:
+            with self.subTest(case=name):
+                target = self.verify(name).target
+                self.assertEqual(task_credential.TaskTarget("proj-a", "", ""), target)
+                self.assertTrue(target.is_project)
+                self.assertFalse(target.is_cluster)
+
+    def test_a_cluster_target_is_never_a_project(self):
+        target = self.verify("valid").target
+        self.assertTrue(target.is_cluster)
+        self.assertFalse(target.is_project)
+
+    def test_each_other_target_shape_is_refused_by_name(self):
+        for name, message in PROJECT_TARGET_REFUSED:
+            with self.subTest(case=name):
+                self.assertFalse(self.cases[name]["go_ok"])
+                with self.assertRaisesRegex(TaskCredentialError, message):
+                    self.verify(name)
+
+    def test_the_release_before_refuses_a_project_target(self):
+        # Row 19: the readers know the shape one release before anything mints
+        # it, and a reader that doesn't know it refuses the whole credential.
+        # The release before read a target with every key of TARGET_CLAIMS
+        # required, each through _target_field; that reading is replayed here
+        # on each accepted project-target fixture's claim.
+        for name in PROJECT_TARGET_ACCEPTED:
+            with self.subTest(case=name):
+                payload = self.cases[name]["token"].split(".")[1]
+                claim = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["nats"]["target"]
+                with self.assertRaisesRegex(TaskCredentialError, "has no '(cluster|location)'"):
+                    task_credential._exact_keys(
+                        claim, task_credential.TARGET_CLAIMS, task_credential.TARGET_CLAIMS, "nats.target"
+                    )
+
+
+class RunClaimsTest(unittest.TestCase):
+    """The run claims (#4685, Track 7): read when well formed, refused by name when not."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = load_fixtures()
+        cls.cases = {case["name"]: case for case in cls.doc["cases"]}
+
+    def verify(self, name):
+        case = self.cases[name]
+        return task_credential.verify(
+            case["token"], tuple(self.doc["trusted"]), case["now"], self.doc["max_lifetime_seconds"], self.doc["skew_seconds"]
+        )
+
+    def test_the_accepted_run_claims_are_read_out(self):
+        requester = task_credential.TaskRequester("slack", "hmac:0123456789abcdef0123456789abcdef")
+        run = task_credential.TaskScheduledRun("user", "kubeagents-system/daily-report")
+        for name, want in (
+            ("an interactive credential with its requester", (requester, True, None)),
+            ("a requester alone", (requester, False, None)),
+            ("a scheduled run alone", (None, False, run)),
+            ("a user scheduled run with its creator as requester", (requester, False, run)),
+            ("run claims minted by taskcred.Mint", (requester, True, None)),
+        ):
+            with self.subTest(case=name):
+                claims = self.verify(name)
+                self.assertEqual(want, (claims.requester, claims.interactive, claims.scheduled_run))
+
+    def test_a_requester_never_implies_interactive(self):
+        # Independent claims: a requester with no interactive claim reads as
+        # not interactive, alone or beside a scheduled run.
+        for name in ("a requester alone", "a user scheduled run with its creator as requester"):
+            with self.subTest(case=name):
+                claims = self.verify(name)
+                self.assertIsNotNone(claims.requester)
+                self.assertFalse(claims.interactive)
+
+    def test_a_credential_without_run_claims_has_none(self):
+        claims = self.verify("valid")
+        self.assertEqual((None, False, None), (claims.requester, claims.interactive, claims.scheduled_run))
+
+    def test_each_malformed_run_claim_is_refused_by_name(self):
+        for name, pattern in RUN_CLAIM_REFUSED:
+            with self.subTest(case=name), self.assertRaisesRegex(TaskCredentialError, pattern):
+                self.verify(name)
+
+    def test_a_null_run_claim_is_go_ok_and_proxy_refused(self):
+        for name, pattern in (("a null requester", "requester is not an object"), ("a null scheduled run", "scheduled_run is not an object")):
+            with self.subTest(case=name):
+                self.assertTrue(self.cases[name]["go_ok"])
+                self.assertFalse(self.cases[name]["proxy_ok"])
+                with self.assertRaisesRegex(TaskCredentialError, pattern):
+                    self.verify(name)
+
+    def test_the_combination_rules_stand_on_their_own(self):
+        # _run_claims directly, so each rule is seen refusing without the
+        # shape checks or another rule refusing first.
+        requester = {"backend": "slack", "subject": "hmac:0123456789abcdef0123456789abcdef"}
+        run = {"origin": "user", "schedule": "ns/daily"}
+        trigger = task_credential.TaskTrigger("schedule/a", "builtin", "a")
+        for nats, trig, pattern in (
+            ({"tier": "read", "interactive": True}, None, "names no requester"),
+            ({"tier": "read", "requester": requester, "interactive": True}, trigger, "interactive and names a trigger"),
+            ({"tier": "read", "requester": requester, "interactive": True, "scheduled_run": run}, None, "interactive and names a scheduled run"),
+            ({"tier": "read", "scheduled_run": run}, trigger, "both a scheduled run and a trigger"),
+            ({"tier": "unattended", "requester": requester, "interactive": True}, None, "at tier"),
+            ({"tier": "unattended", "scheduled_run": run}, None, "at tier"),
+            ({"tier": "read", "requester": requester, "interactive": False}, None, "present and not true"),
+        ):
+            with self.subTest(nats=nats, trigger=trig), self.assertRaisesRegex(TaskCredentialError, pattern):
+                task_credential._run_claims(nats, trig)
+        # Controls: requester alone, requester with a scheduled run, at any
+        # tier but unattended, with no interactive.
+        self.assertEqual(
+            (task_credential.TaskRequester(**requester), False, task_credential.TaskScheduledRun(**run)),
+            task_credential._run_claims({"tier": "read", "requester": requester, "scheduled_run": run}, None),
+        )
+        self.assertEqual(
+            (task_credential.TaskRequester(**requester), False, None),
+            task_credential._run_claims({"tier": "unattended", "requester": requester}, trigger),
+        )
+
+    def test_a_report_run_is_read_out(self):
+        want = task_credential.TaskReportRun("task-0123456789abcdef0123456789abcdef", "compliance-audit")
+        for name in ("a report run alone", "a report run minted by taskcred.Mint", "a report run with a permit"):
+            with self.subTest(case=name):
+                claims = self.verify(name)
+                self.assertEqual(want, claims.report_run)
+                self.assertFalse(claims.claims_only)
+                self.assertFalse(claims.report_only)
+        self.assertIsNone(self.verify("valid").report_run)
+
+    def test_each_malformed_report_run_is_refused_by_name(self):
+        for name, pattern in REPORT_RUN_REFUSED:
+            with self.subTest(case=name), self.assertRaisesRegex(TaskCredentialError, pattern):
+                self.verify(name)
+
+    def test_a_null_report_run_is_go_ok_and_proxy_refused(self):
+        name = "a null report run"
+        self.assertTrue(self.cases[name]["go_ok"])
+        self.assertFalse(self.cases[name]["proxy_ok"])
+        with self.assertRaisesRegex(TaskCredentialError, "report_run is not an object"):
+            self.verify(name)
+
+    def test_a_verifier_without_the_report_run_refuses_it(self):
+        # Why report_run's readers ship a release before anything mints it
+        # (#7950): a broker older than the claim refuses the whole credential
+        # carrying it, rather than ignoring the claim.
+        original = task_credential.NATS_CLAIMS
+        task_credential.NATS_CLAIMS = original - {"report_run"}
+        try:
+            with self.assertRaisesRegex(TaskCredentialError, "unknown key 'report_run'"):
+                self.verify("a report run alone")
+        finally:
+            task_credential.NATS_CLAIMS = original
+
+    def test_a_verifier_without_the_run_claims_refuses_them(self):
+        # The rollout this change exists for: a broker older than the claims
+        # refuses a credential carrying one, so readers ship a release before
+        # anything mints them.
+        original = task_credential.NATS_CLAIMS
+        task_credential.NATS_CLAIMS = original - {"requester", "interactive", "scheduled_run"}
+        try:
+            with self.assertRaisesRegex(TaskCredentialError, "unknown key 'interactive'"):
+                self.verify("an interactive credential with its requester")
+        finally:
+            task_credential.NATS_CLAIMS = original
 
 
 class StrictnessTest(unittest.TestCase):
@@ -393,3 +833,193 @@ class BindingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# The claims-only fixtures (#5624) by name: a proxy credential with no target
+# that carries a requester and interactive and nothing else.
+CLAIMS_ONLY_ACCEPTED = (
+    "a claims-only credential: a requester, interactive, no target",
+    "a claims-only credential at a custom tier",
+    "a claims-only credential minted by taskcred.Mint",
+)
+CLAIMS_ONLY_REFUSED = (
+    ("no target, a requester and no interactive", "names no target"),
+    ("no target, interactive and no requester", "interactive and names no requester"),
+    ("no target, a scheduled run and its requester", "names no target"),
+    ("a claims-only credential with a permit", "names no target"),
+    ("a claims-only credential with a trigger", "interactive and names a trigger"),
+    ("a claims-only credential with a scheduled run", "interactive and names a scheduled run"),
+    ("a claims-only credential at the report tier", "at tier 'unattended'"),
+    ("a claims-only credential at the report tier with a trigger", "interactive and names a trigger"),
+    ("a claims-only credential on the nats audience", "may appear only on"),
+)
+
+
+REPO_READ_ACCEPTED = (
+    "a repository-read credential: repo_read, no target",
+    "a repository-read credential at a custom tier",
+    "a repository-read credential with a requester",
+    "a repository-read credential minted by taskcred.Mint",
+)
+REPO_READ_REFUSED = (
+    ("a repository-read credential with a write permit", "carries a permit"),
+    ("a repository-read credential with the unattended write permit", "needs a builtin schedule trigger"),
+    ("a repository-read credential with a trigger", "names a trigger"),
+    ("a repository-read credential with interactive", "is interactive"),
+    ("a repository-read credential with a scheduled run", "names a scheduled run"),
+    ("a repository-read credential with a report run", "or a report run"),
+    ("a repository-read credential at the report tier", "at tier 'unattended'"),
+    ("a repository-read credential at the report tier with a trigger", "names a trigger"),
+    ("a repository-read credential with a target", "names a target"),
+    ("repo_read false", "present and not true"),
+    ("repo_read null", "present and not true"),
+    ("repo_read as a string", "present and not true"),
+    ("repo_read as a number", "present and not true"),
+    ("a case-variant repo_read claim", ""),
+    ("a camelCase repoRead claim", ""),
+    ("a duplicate repo_read", ""),
+    ("a repository-read credential on the nats audience", "may appear only on"),
+    ("a claims-only credential claiming repo_read", "is interactive"),
+)
+
+
+class RepoReadTest(unittest.TestCase):
+    """The repository-read credential (#8290): accepted in its one shape, never with a permit."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = load_fixtures()
+        cls.cases = {case["name"]: case for case in cls.doc["cases"]}
+
+    def verify(self, name):
+        case = self.cases[name]
+        return task_credential.verify(
+            case["token"], tuple(self.doc["trusted"]), case["now"], self.doc["max_lifetime_seconds"], self.doc["skew_seconds"]
+        )
+
+    def test_a_repo_read_credential_is_accepted_and_is_no_other_shape(self):
+        for name in REPO_READ_ACCEPTED:
+            with self.subTest(case=name):
+                self.assertTrue(self.cases[name]["go_ok"] and self.cases[name]["proxy_ok"])
+                claims = self.verify(name)
+                self.assertIsNone(claims.target)
+                self.assertTrue(claims.repo_read and claims.repo_read_only)
+                self.assertFalse(claims.permits)
+                self.assertFalse(claims.claims_only or claims.report_only)
+
+    def test_each_other_repo_read_shape_is_refused_by_name(self):
+        for name, pattern in REPO_READ_REFUSED:
+            with self.subTest(case=name):
+                self.assertFalse(self.cases[name]["go_ok"])
+                with self.assertRaisesRegex(TaskCredentialError, pattern):
+                    self.verify(name)
+
+    def test_the_property_states_the_whole_shape(self):
+        # On TaskClaims directly, so each condition of repo_read_only is seen
+        # on its own, without the verifier refusing first.
+        requester = task_credential.TaskRequester("slack", "hmac:0123456789abcdef0123456789abcdef")
+        trigger = task_credential.TaskTrigger("schedule/a", "builtin", "a")
+        run = task_credential.TaskScheduledRun("user", "ns/daily")
+        report_run = task_credential.TaskReportRun("task-1", "a")
+        target = task_credential.TaskTarget("proj-a", "us-central1", "cluster-a")
+        base = task_credential.TaskClaims(
+            task="task-1", profile="auditor", tier="read", pod="auditor-read-x7k2p",
+            pod_uid="0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", expires=2, issued_at=1, jti="j", issuer="i",
+            target=None, repo_read=True,
+        )
+        self.assertTrue(base.repo_read_only)
+        self.assertTrue(replace(base, requester=requester).repo_read_only)
+        for name, edit in (
+            ("no repo_read", {"repo_read": False}),
+            ("a target", {"target": target}),
+            ("a permit", {"permits": frozenset({task_credential.PERMIT_VCS_PROPOSAL_CREATE})}),
+            ("a trigger", {"trigger": trigger}),
+            ("interactive", {"requester": requester, "interactive": True}),
+            ("a scheduled run", {"scheduled_run": run}),
+            ("a report run", {"report_run": report_run}),
+            ("the report tier", {"tier": task_credential.REPORT_TIER}),
+        ):
+            with self.subTest(edit=name):
+                self.assertFalse(replace(base, **edit).repo_read_only)
+        # A report-tier credential with a trigger and repo_read is not a
+        # report credential either.
+        self.assertFalse(replace(base, tier=task_credential.REPORT_TIER, trigger=trigger).report_only)
+
+
+class ClaimsOnlyTest(unittest.TestCase):
+    """The claims-only credential (#5624): accepted in its one shape, never a report credential."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = load_fixtures()
+        cls.cases = {case["name"]: case for case in cls.doc["cases"]}
+
+    def verify(self, name):
+        case = self.cases[name]
+        return task_credential.verify(
+            case["token"], tuple(self.doc["trusted"]), case["now"], self.doc["max_lifetime_seconds"], self.doc["skew_seconds"]
+        )
+
+    def test_a_claims_only_credential_is_accepted_and_is_not_a_report_credential(self):
+        requester = task_credential.TaskRequester("slack", "hmac:0123456789abcdef0123456789abcdef")
+        for name in CLAIMS_ONLY_ACCEPTED:
+            with self.subTest(case=name):
+                self.assertTrue(self.cases[name]["go_ok"] and self.cases[name]["proxy_ok"])
+                claims = self.verify(name)
+                self.assertIsNone(claims.target)
+                self.assertEqual((requester, True), (claims.requester, claims.interactive))
+                self.assertTrue(claims.claims_only)
+                self.assertFalse(claims.report_only)
+
+    def test_each_other_targetless_run_claim_shape_is_refused_by_name(self):
+        for name, pattern in CLAIMS_ONLY_REFUSED:
+            with self.subTest(case=name):
+                self.assertFalse(self.cases[name]["go_ok"])
+                with self.assertRaisesRegex(TaskCredentialError, pattern):
+                    self.verify(name)
+
+    def test_the_report_credential_is_still_report_only(self):
+        for name in (
+            "a report credential: unattended, a builtin schedule trigger, no target",
+            "a report credential: unattended, a collector trigger, no target",
+            "the unattended permit on a report credential",
+        ):
+            with self.subTest(case=name):
+                claims = self.verify(name)
+                self.assertTrue(claims.report_only)
+                self.assertFalse(claims.claims_only)
+
+    def test_the_properties_state_the_whole_shape(self):
+        # On TaskClaims directly, so each condition of claims_only and
+        # report_only is seen on its own, without the verifier refusing first.
+        requester = task_credential.TaskRequester("slack", "hmac:0123456789abcdef0123456789abcdef")
+        trigger = task_credential.TaskTrigger("schedule/a", "builtin", "a")
+        run = task_credential.TaskScheduledRun("user", "ns/daily")
+        target = task_credential.TaskTarget("proj-a", "us-central1", "cluster-a")
+        base = task_credential.TaskClaims(
+            task="task-1", profile="auditor", tier="read", pod="auditor-read-x7k2p",
+            pod_uid="0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", expires=2, issued_at=1, jti="j", issuer="i",
+            target=None, requester=requester, interactive=True,
+        )
+        self.assertTrue(base.claims_only)
+        self.assertFalse(base.report_only)
+        for name, edit in (
+            ("a target", {"target": target}),
+            ("no requester", {"requester": None}),
+            ("not interactive", {"interactive": False}),
+            ("a permit", {"permits": frozenset({task_credential.PERMIT_VCS_PROPOSAL_CREATE})}),
+            ("a trigger", {"trigger": trigger}),
+            ("a scheduled run", {"scheduled_run": run}),
+            ("the report tier", {"tier": task_credential.REPORT_TIER}),
+        ):
+            with self.subTest(edit=name):
+                self.assertFalse(replace(base, **edit).claims_only)
+        report = replace(base, tier=task_credential.REPORT_TIER, trigger=trigger, requester=None, interactive=False)
+        self.assertTrue(report.report_only)
+        for name, edit in (
+            ("a target", {"target": target}),
+            ("no trigger", {"trigger": None}),
+            ("the read tier", {"tier": "read"}),
+        ):
+            with self.subTest(edit=name):
+                self.assertFalse(replace(report, **edit).report_only)

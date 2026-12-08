@@ -281,9 +281,8 @@ func a2aBusTokenVolumeMount() corev1.VolumeMount {
 // wearing the `agent` identity, and one that also holds bridge-password holds
 // the union of the two grant sets -- `worker` rebuilt out of a volumeMount.
 // Reachable in an ordinary CR: spec.deployment.sidecars and .initContainers are
-// copied verbatim, the volume is in the pod under `next`, and the bridge image
-// is built FROM the platform-agent image (a2a/docs/hermes-bridge.md) so it
-// already ships the client that would read it.
+// copied verbatim, the volume is in the pod under `next`, and a sidecar on the
+// platform-agent image already ships the client that would read it.
 //
 // Stripped rather than rejected, for the reason SensitiveEnvVars gives one
 // field over: the validating webhook's chart default failurePolicy is Ignore,
@@ -356,6 +355,15 @@ func a2aStripBusTokenVolume(volumes []corev1.Volume) []corev1.Volume {
 //
 // Silent, like a2aStripBusTokenVolume: the webhook's field.Forbidden is what
 // tells the author why, and this is what holds when admission did not run.
+func a2aHasBusCredentialRoute(v corev1.Volume, agentName string) bool {
+	for _, route := range agentv1alpha1.BusCredentialRoutes(v, agentName) {
+		if route.Kind == agentv1alpha1.BusCredentialRouteAudience || route.Kind == agentv1alpha1.BusCredentialRouteSecret {
+			return true
+		}
+	}
+	return false
+}
+
 func a2aBusCredentialVolumeNames(agent *agentv1alpha1.PlatformAgent) map[string]bool {
 	if agent.Spec.Deployment == nil {
 		return nil
@@ -363,7 +371,7 @@ func a2aBusCredentialVolumeNames(agent *agentv1alpha1.PlatformAgent) map[string]
 	var names map[string]bool
 	for _, list := range [][]corev1.Volume{agent.Spec.Deployment.SidecarVolumes, agent.Spec.Deployment.ExtraVolumes} {
 		for _, v := range list {
-			if len(agentv1alpha1.BusCredentialRoutes(v, agent.Name)) == 0 {
+			if !a2aHasBusCredentialRoute(v, agent.Name) {
 				continue
 			}
 			if names == nil {
@@ -382,7 +390,7 @@ func a2aBusCredentialVolumeNames(agent *agentv1alpha1.PlatformAgent) map[string]
 // can drop are the author's.
 func a2aStripBusCredentialSources(volumes []corev1.Volume, agentName string) []corev1.Volume {
 	return stripMatching(volumes, func(v corev1.Volume) bool {
-		return len(agentv1alpha1.BusCredentialRoutes(v, agentName)) > 0
+		return a2aHasBusCredentialRoute(v, agentName)
 	})
 }
 
@@ -979,6 +987,9 @@ func (r *PlatformAgentReconciler) reconcileA2ACallout(ctx context.Context, agent
 		// The provision Job's identity, applied here so it exists before the
 		// Job that mounts a token for it.
 		buildA2AProvisionServiceAccount(agent),
+		// The session-state compact Job's identity, for the same reason
+		// (platformagent_a2a_kv_compact.go).
+		buildA2AKVCompactServiceAccount(agent),
 		// The session identity, applied here so it exists before the gateway
 		// can spawn a pod that names it. A pod naming a missing ServiceAccount
 		// is rejected by the API server, which the gateway would surface as a

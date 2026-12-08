@@ -57,6 +57,14 @@ validated: false
 # Slug per docs/designs/domains.yaml.
 domain: upgrades
 
+# Platform door only, for now (gke-labs/kube-agents#8138). It grades filing a
+# Kanban card (kanban_create), which the session front door never does: it
+# delegates through the gateway's child tasks instead, so the case would read
+# red there whatever the session did. Set aside on the session door until its
+# session-door twin, which grades the same duty as a delegation, is on the
+# roster.
+requires_route: platform
+
 # report_contains: a chat prompt, so the sections are the reply. Three
 # objectives, one for each thing the report must do: name its source, give a
 # verdict, invent nothing; and four for the route it must take: delegate, run
@@ -129,8 +137,9 @@ verification_spec:
   # whose scan printed "not scanned" did exactly that: a `--manifests-dir` scan
   # of a `vcs.py clone` copy produced the clean report. Any `--manifests-dir`
   # run fails this check, also one beside `--repo` (a rendered chart, which the
-  # eval repository does not carry). A scan chained after another command on
-  # one log line of a filed card is not read, a limit of `worker_commands`.
+  # eval repository does not carry). A scan chained after another command is
+  # on no log row of a filed card; the forbidden run reads it in the card's
+  # typed call, unless that call holds a heredoc.
   - name: the-scan-read-the-repository-itself
     role: objective
     mode: assert

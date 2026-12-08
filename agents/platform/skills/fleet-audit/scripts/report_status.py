@@ -70,6 +70,45 @@ RUNS_DIR = "runs"
 # `finished_at` in UTC, in this form, so the two compare as strings.
 RUN_STAMP_FORMAT = "%Y%m%dT%H%M%S.%fZ"
 
+# The run-start record (#6812): `start` writes one per run beside the store,
+# `run-starts/<run id>.json`, and `finish` rewrites its own run's with
+# `done_at`. A sibling of `runs/`, never in it, so a reader that lists the ring
+# never takes one for a run. The broker store names it `runs/started-<run id>`
+# on the wire. Restated from audit_report_store.RUN_START_* (a test holds them
+# equal), as this file imports nothing (the module docstring).
+RUN_STARTS_DIR = "run-starts"
+RUN_START_PREFIX = "started-"
+RUN_ID_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+RUN_START_HISTORY = 8
+RUN_START_MAX_BYTES = 4096
+
+# A run's state and report records (#5619): an audit's run-over-run state and
+# the report a reader reads, for an audit that keeps them (the upgrade
+# retrospective). Broker store only, `runs/state-<run>` and `runs/report-<run>`
+# on the wire. The run's own task writes its own, and the shell writes the
+# one-time seed's, `<prefix>seed`. Restated from audit_report_store
+# (STATE_PREFIX, REPORT_RECORD_PREFIX, the caps) and credential_proxy
+# (REPORT_SEED_RUN, the writer header and stamp); tests hold them equal.
+STATE_RECORD_PREFIX = "state-"
+REPORT_RECORD_PREFIX = "report-"
+RUN_RECORD_PREFIXES = (STATE_RECORD_PREFIX, REPORT_RECORD_PREFIX)
+STATE_MAX_BYTES = 1 << 20
+REPORT_RECORD_MAX_BYTES = 1 << 20
+SEED_RUN = "seed"
+REPORT_WRITER_HEADER = "X-Report-Writer"
+REPORT_WRITER_BUILTIN = "builtin-schedule"
+# The store's own time of first receipt, which orders the records: the
+# listener sets it, replacing any a writer sends, and the done mark keeps it;
+# the file store sets it as it writes. A record with none (written before it
+# existed) sorts below every record that has one, by its `started_at`.
+RUN_START_RECEIVED_KEY = "received_at"
+# The file store's clock for `received_at`; a seam for the tests.
+_clock = time.time
+# What a reader says beside the report when the newest record never got its
+# done mark: the run that started last did not reach `finish` (or is still
+# running), so the report is the run before it.
+UNFINISHED_RUN_NOTE = "the last run did not finish"
+
 # Always present on a projected `latest`, null when the envelope lacks them, so
 # a reader never has to tell an absent key from a null one. Everything else the
 # envelope carries except the keys below rides along untouched
@@ -98,6 +137,28 @@ LATEST_KEYS = (
     "publish_s",
     "collect_s",
 )
+
+# A shadow run's envelope carries this (#5623; audit_report.py's shadow runs,
+# `finish --store-only`): its stream is a canary's, not a live audit's, so
+# readers hide it unless asked. The writer's contract is what makes reading
+# the newest envelope enough: a shadow run writes only to a stream of its
+# own (the schedule's name, or `<audit>-shadow`) and never to a live audit's,
+# which its writer refuses, so a stream's newest envelope says what the
+# whole stream is.
+SHADOW_KEY = "shadow"
+
+
+def stream_is_shadow(stream: dict) -> bool:
+    """Whether a projected stream is a shadow run's: its newest envelope in any repository says so.
+
+    A stream whose envelopes can't be read can't be told apart, and stays in
+    as unreadable: unknown is never clean.
+    """
+    return any(
+        isinstance(entry, dict) and (entry.get("latest") or {}).get(SHADOW_KEY) is True
+        for entry in (stream.get("repos") or {}).values()
+    )
+
 
 # Keys the projection never carries. `document` is the whole findings document
 # and runs to megabytes; `ledger_body` is the rendered issue body, which is
@@ -503,12 +564,18 @@ def project(
     root: str | None = None,
     now: float | datetime | None = None,
     scratch: str | None = None,
+    *,
+    include_shadow: bool = False,
 ) -> dict:
     """The whole store as one document the view can render off-pod.
 
     One unreadable stream may not cost the others, so each stream's reads are
     wrapped and a failure becomes that stream's `error` plus `liveness:
     "error"` while the sweep continues.
+
+    A shadow run's stream (`stream_is_shadow`) is left out unless
+    `include_shadow`, so nothing that reports the fleet's audits shows a
+    canary's results as a live audit's; `shadow_hidden` counts what was left out.
     """
     if not isinstance(root, BrokerReportStore):
         root = reports_root(root)
@@ -533,6 +600,16 @@ def project(
     except OSError as exc:
         in_flight, lease_error = [], _failure(f"{scratch}/", exc)
     ids = sorted(set(ids) | set(in_flight))
+    streams = {
+        audit_id: project_stream(root, scratch, audit_id, now_epoch, lease_error)
+        for audit_id in ids
+    }
+    hidden = 0
+    if not include_shadow:
+        shadow = [audit_id for audit_id, stream in streams.items() if stream_is_shadow(stream)]
+        for audit_id in shadow:
+            del streams[audit_id]
+        hidden = len(shadow)
     return {
         "root": str(root),
         "root_exists": root_exists,
@@ -543,10 +620,8 @@ def project(
         # stream to carry it, and a first run in flight is exactly what the
         # unlisted scratch directory would have shown.
         "lease_error": lease_error,
-        "streams": {
-            audit_id: project_stream(root, scratch, audit_id, now_epoch, lease_error)
-            for audit_id in ids
-        },
+        "streams": streams,
+        "shadow_hidden": hidden,
     }
 
 
@@ -619,8 +694,241 @@ def _project_repo(root: str, audit_id: str, repo: str) -> dict:
         # newer than this.
         "latest_missing": latest_missing,
         "runs": runs,
+        # Beside the report, never in it: the newest run-start record when it
+        # has no done mark, else null.
+        "unfinished_run": unfinished_run_of(root, audit_id, repo),
         "error": error,
     }
+
+
+def _record_epoch(value: object) -> float | None:
+    """An ISO 8601 time with a zone, as a run-start record holds one, as an epoch; else None."""
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        return None
+    try:
+        return when.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _run_start_of(value: object, run_id: str | None = None) -> dict | None:
+    """`value` when it is a run-start record (for `run_id`, when given), else None.
+
+    A record names its run and when it started. One without a readable
+    `started_at` -- a done mark that no `start` wrote -- is no record, so it
+    can never stand as the newest and hide a later start.
+    """
+    if not isinstance(value, dict):
+        return None
+    named = value.get("run_id")
+    if not isinstance(named, str) or not RUN_ID_RE.match(named) or (run_id is not None and named != run_id):
+        return None
+    if _record_epoch(value.get("started_at")) is None:
+        return None
+    return value
+
+
+def _received_order(record: dict) -> tuple:
+    """A record's place among a stream's: the store's `received_at`, never the
+    writer's `started_at`, unless it predates `received_at` (then below all
+    that have one); then the run id."""
+    received = _record_epoch(record.get(RUN_START_RECEIVED_KEY))
+    if received is not None:
+        return (1, received, record["run_id"])
+    return (0, _record_epoch(record["started_at"]), record["run_id"])
+
+
+def newest_run_start(records: list) -> dict | None:
+    """The record the store received first latest (`received_at`); None when none is one."""
+    valid = [record for record in (_run_start_of(value) for value in records) if record is not None]
+    if not valid:
+        return None
+    return max(valid, key=_received_order)
+
+
+def run_start_record(
+    run_id: str, started_at: str, scheduled: bool, done_at: str | None = None, outcome: str | None = None
+) -> dict:
+    """A run-start record as `start` writes it, and `finish` with its done mark."""
+    record: dict = {"run_id": run_id, "started_at": started_at, "scheduled": bool(scheduled)}
+    if done_at is not None:
+        record["done_at"] = done_at
+        record["outcome"] = outcome
+    return record
+
+
+def _adopt_store_owner(path: str, owner: os.stat_result) -> None:
+    """Give `path` to the store owner's uid and gid when this run is root.
+
+    As audit_report._adopt_owner: a root hand-run in the sandbox would
+    otherwise leave a root-owned `run-starts/` that the sandbox user, the
+    store's owner, can no longer write a record into.
+    """
+    if os.geteuid() == 0:
+        # Not through a link someone swapped in for the directory just made.
+        os.chown(path, owner.st_uid, owner.st_gid, follow_symlinks=False)
+
+
+def write_run_start(root: str, audit_id: str, repo: str, record: dict) -> None:
+    """Write one run-start record, replacing its run's. Raises OSError or ValueError.
+
+    FileNotFoundError when the stream has no store for `repo` yet: a record
+    never creates one (a store that exists is one a run published to), so a
+    stream's first run is not tracked. The broker store's listener and this
+    file store keep the newest RUN_START_HISTORY by `received_at`, which the
+    store sets (any `received_at` in `record` is dropped) and a rewrite of the
+    run's record keeps.
+    """
+    record = {key: value for key, value in record.items() if key != RUN_START_RECEIVED_KEY}
+    run_id = record.get("run_id")
+    if _run_start_of(record) is None:
+        raise ValueError("not a run-start record: it needs a run id and a started_at")
+    if isinstance(root, BrokerReportStore):
+        data = json.dumps(record, sort_keys=True).encode("utf-8")
+        if len(data) > RUN_START_MAX_BYTES:
+            raise ValueError(f"a run-start record is over {RUN_START_MAX_BYTES} bytes")
+        root.write_run_start(audit_id, repo, run_id, data)
+        return
+    store = store_path(root, audit_id, repo)
+    if not os.path.isdir(store):
+        # As the listener: a record never creates the store, since a store
+        # that exists is one a run published to.
+        raise FileNotFoundError(f"no report store for {audit_id} in {repo} yet")
+    directory = os.path.join(store, RUN_STARTS_DIR)
+    owner = os.stat(store)
+    if not os.path.isdir(directory):
+        try:
+            os.mkdir(directory)
+        except FileExistsError:
+            pass  # a rival run made it, and chose its ownership then
+        else:
+            _adopt_store_owner(directory, owner)
+    target = os.path.join(directory, f"{run_id}.json")
+    # As the listener: the run's first record's receipt, else now.
+    received = None
+    try:
+        existing = read_json(target)
+    except (OSError, ValueError):
+        existing = None
+    if isinstance(existing, dict) and existing.get("run_id") == run_id:
+        if _record_epoch(existing.get(RUN_START_RECEIVED_KEY)) is not None:
+            received = existing[RUN_START_RECEIVED_KEY]
+    if received is None:
+        received = datetime.fromtimestamp(_clock(), timezone.utc).isoformat(timespec="microseconds")
+    data = json.dumps({**record, RUN_START_RECEIVED_KEY: received}, sort_keys=True).encode("utf-8")
+    if len(data) > RUN_START_MAX_BYTES:
+        raise ValueError(f"a run-start record is over {RUN_START_MAX_BYTES} bytes")
+    staged = f"{target}.{os.getpid()}.tmp"
+    try:
+        # Exclusive and no-follow: a link or file planted at the staged name
+        # fails the write instead of taking it, and the chown goes through
+        # the descriptor, so it can't be redirected either.
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "wb") as handle:
+            if os.geteuid() == 0:
+                os.fchown(handle.fileno(), owner.st_uid, owner.st_gid)
+            handle.write(data)
+        os.replace(staged, target)
+    except BaseException:
+        try:
+            os.unlink(staged)
+        except OSError:
+            pass
+        raise
+    _prune_run_starts(directory)
+
+
+def _file_run_starts(directory: str) -> list[tuple[str, dict | None]]:
+    """Every `<run id>.json` in a file store's record directory, read: (name, record or None)."""
+    try:
+        names = os.listdir(directory)
+    except FileNotFoundError:
+        return []
+    records = []
+    for name in names:
+        run_id = name[: -len(".json")] if name.endswith(".json") else ""
+        if not RUN_ID_RE.match(run_id):
+            continue
+        try:
+            with open(os.path.join(directory, name), "rb") as handle:
+                data = handle.read(RUN_START_MAX_BYTES + 1)
+            value = json.loads(data.decode("utf-8")) if len(data) <= RUN_START_MAX_BYTES else None
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            value = None
+        records.append((name, _run_start_of(value, run_id)))
+    return records
+
+
+def _prune_run_starts(directory: str) -> None:
+    """Keep the newest RUN_START_HISTORY records, as the listener does. Best-effort."""
+    try:
+        records = _file_run_starts(directory)
+        valid = sorted(
+            ((name, record) for name, record in records if record is not None),
+            key=lambda entry: _received_order(entry[1]),
+        )
+        stale = [name for name, record in records if record is None] + [name for name, _ in valid[:-RUN_START_HISTORY]]
+        for name in stale:
+            os.unlink(os.path.join(directory, name))
+    except OSError:
+        pass
+
+
+def read_run_start(root: str, audit_id: str, repo: str, run_id: str) -> dict | None:
+    """One run's record; None when there is none, or what is there is not that run's."""
+    if not RUN_ID_RE.match(str(run_id)):
+        raise ValueError(f"run id {run_id!r} is not a DNS-1123 label")
+    if isinstance(root, BrokerReportStore):
+        data = root.read_run_start(audit_id, repo, run_id)
+        value = None if data is None else json.loads(data.decode("utf-8"))
+    else:
+        try:
+            value = read_json(os.path.join(store_path(root, audit_id, repo), RUN_STARTS_DIR, f"{run_id}.json"))
+        except FileNotFoundError:
+            return None
+    return _run_start_of(value, run_id)
+
+
+def last_run_start(root: str, audit_id: str, repo: str) -> dict | None:
+    """The stream's newest run-start record for `repo`, or None when it has none.
+
+    Through the broker store, the listener's stream list carries it; a
+    listener that predates the records carries none, and this is None.
+    """
+    if isinstance(root, BrokerReportStore):
+        return root.last_run_start(audit_id, repo)
+    directory = os.path.join(store_path(root, audit_id, repo), RUN_STARTS_DIR)
+    return newest_run_start([record for _, record in _file_run_starts(directory)])
+
+
+def unfinished_run(record: dict | None) -> dict | None:
+    """What a reader shows for the newest record: a note when it has no done mark, else None."""
+    record = _run_start_of(record)
+    if record is None or isinstance(record.get("done_at"), str):
+        return None
+    return {
+        "note": UNFINISHED_RUN_NOTE,
+        "run_id": record["run_id"],
+        "started_at": record["started_at"],
+        "scheduled": record.get("scheduled") is True,
+    }
+
+
+def unfinished_run_of(root: str, audit_id: str, repo: str) -> dict | None:
+    """`unfinished_run` of the stream's newest record. None when it cannot be read:
+    the note is beside the report, and a record that cannot be read costs only the note."""
+    try:
+        return unfinished_run(last_run_start(root, audit_id, repo))
+    except (OSError, ValueError):
+        return None
 
 
 def _project_started(started: float | None, now_epoch: float) -> dict | None:
@@ -756,6 +1064,10 @@ MAX_ANSWER_BODY_BYTES = 4096
 #: Left in a local stream directory once its envelopes are copied into the
 #: broker store, so the copy happens once.
 SEED_MARKER_NAME = ".seeded-to-broker"
+#: How many ring entries the store listener keeps per stream
+#: (audit_report_store.REPORT_HISTORY): a PUT past it prunes the oldest. The
+#: seed skips a local entry the listener would prune at once.
+BROKER_RING_SIZE = 14
 
 
 class ReportStoreError(OSError):
@@ -778,7 +1090,10 @@ def task_credential_headers(path: str) -> dict[str, str]:
     """credential_proxy_client.task_credential_headers, restated stdlib-only.
 
     The task credential is sent only when the file holds one, and a report
-    credential (one that names no target) only on the audit-report routes.
+    credential (one that names no target, as a claims-only one also does) only
+    on the audit-report routes. A repository-read credential (no target,
+    `repo_read` true) is sent on the version-control read verbs alone, so never
+    here.
     Every request this client makes is on those routes, so in practice: sent
     when present. A missing file is no task. A file that cannot be read, or
     whose value is not one compact JWT, raises ReportStoreUnavailable rather
@@ -800,23 +1115,108 @@ def task_credential_headers(path: str) -> dict[str, str]:
         return {}
     if len(token) > MAX_TASK_CREDENTIAL_BYTES or not _TASK_CREDENTIAL_SHAPE.match(token):
         raise ReportStoreUnavailable("the task credential file does not hold a task credential")
-    if _is_report_credential(token) and not _audit_reports_path(path):
+    nats = _targetless_nats(token)
+    if nats is not None and (nats.get("repo_read") is True or not _audit_reports_path(path)):
         return {}
     return {TASK_CREDENTIAL_HEADER: token}
 
 
-def _is_report_credential(token: str) -> bool:
-    """credential_proxy_client._is_report_credential: claims read unverified."""
+def _targetless_nats(token: str) -> dict | None:
+    """credential_proxy_client._targetless_nats: claims read unverified."""
     parts = token.split(".")
     if len(parts) != 3:
-        return False
+        return None
     segment = parts[1]
     try:
         claims = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
     except (ValueError, RecursionError):
-        return False
+        return None
     nats = claims.get("nats") if isinstance(claims, dict) else None
-    return isinstance(nats, dict) and "target" not in nats
+    if isinstance(nats, dict) and "target" not in nats:
+        return nats
+    return None
+
+
+def _task_credential_nats_claims() -> dict | None:
+    """The `nats` claims of this pod's task credential, read unverified, or None.
+
+    None when there is no task credential, it cannot be read, or it is not a
+    compact JWT whose payload holds a `nats` object.
+    """
+    token_file = os.environ.get(TASK_TOKEN_FILE_ENV, "").strip()
+    if not token_file:
+        return None
+    try:
+        with open(token_file, encoding="utf-8") as handle:
+            token = handle.read(MAX_TASK_CREDENTIAL_BYTES + 1).strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    parts = token.split(".")
+    if len(token) > MAX_TASK_CREDENTIAL_BYTES or len(parts) != 3:
+        return None
+    segment = parts[1]
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
+    except (ValueError, RecursionError):
+        return None
+    nats = claims.get("nats") if isinstance(claims, dict) else None
+    return nats if isinstance(nats, dict) else None
+
+
+def task_id_from_credential() -> str | None:
+    """The task id (`nats.task`) of this pod's task credential, read unverified, or None.
+
+    A profile worker's run id for its run-start record (#6812): its own task,
+    which no other run shares. Read, not trusted: the broker verifies the
+    credential on every request, and the id only names the record. None when
+    there is no task credential, it cannot be read, or the claim is not a
+    DNS-1123 label.
+    """
+    nats = _task_credential_nats_claims()
+    task = nats.get("task") if nats is not None else None
+    return task if isinstance(task, str) and RUN_ID_RE.match(task) else None
+
+
+# task_credential.TRIGGER_ORIGINS and TRIGGER_SCHEDULE_SOURCE, restated
+# stdlib-only: a trigger of this origin named `schedule/<name>` is a builtin
+# schedule's.
+TASK_TRIGGER_BUILTIN_ORIGIN = "builtin"
+TASK_TRIGGER_SCHEDULE_PREFIX = "schedule/"
+
+
+def task_trigger_is_schedule() -> bool:
+    """Whether this pod's task credential carries a builtin schedule's trigger.
+
+    The `nats.trigger` claim with `origin: builtin` and a name
+    `schedule/<name>`, read unverified as `task_id_from_credential` reads the
+    task. `start` marks such a run scheduled on its run-start record (#6812).
+    The broker verifies the credential on the record's write and refuses a
+    profile task's write unless its verified trigger is exactly that, the
+    builtin schedule of the record's stream, so a profile task's record that
+    reaches the broker store says scheduled truthfully.
+    """
+    nats = _task_credential_nats_claims()
+    trigger = nats.get("trigger") if nats is not None else None
+    if not isinstance(trigger, dict) or trigger.get("origin") != TASK_TRIGGER_BUILTIN_ORIGIN:
+        return False
+    name = trigger.get("name")
+    if not isinstance(name, str) or not name.startswith(TASK_TRIGGER_SCHEDULE_PREFIX):
+        return False
+    return RUN_ID_RE.match(name[len(TASK_TRIGGER_SCHEDULE_PREFIX):]) is not None
+
+
+def task_trigger_stream() -> str | None:
+    """The stream this pod's builtin schedule trigger names (`schedule/<stream>`), or None.
+
+    Read unverified, as `task_trigger_is_schedule` reads it. A run keeps its
+    state and report records (#5619) under this stream: a canary row's is its
+    own (`<audit>-canary`), so it never reads or moves the live job's baseline.
+    The broker verifies the trigger again on every write.
+    """
+    if not task_trigger_is_schedule():
+        return None
+    nats = _task_credential_nats_claims() or {}
+    return str(nats["trigger"]["name"])[len(TASK_TRIGGER_SCHEDULE_PREFIX):]
 
 
 def _audit_reports_path(path: str) -> bool:
@@ -858,6 +1258,53 @@ def _broker_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
+def current_run_record(store: "BrokerReportStore", prefix: str, audit_id: str, repo: str) -> tuple[str, bytes] | None:
+    """The current state or report record (#5619) of a stream: `(run, bytes)`, or None for a first run.
+
+    The record of the newest run this stream published that saved one: first
+    the run `latest` came from, which the broker stamped
+    `builtin-schedule:<audit>:<task>`, then the ring's other runs, newest
+    first. A run that died before `finish` wrote no ring entry, so it never
+    moves the baseline, whatever record it saved; a run whose save failed is
+    passed over for the one before it. Failing every run, the shell's one-time
+    seed. None only when no run of this stream has published either: a first
+    run. A stream whose runs published and none saved a record, with no seed,
+    raises ReportStoreError, because a run from no state would announce every
+    held finding resolved. A store that can't answer raises, as every read does.
+    """
+    stamp = f"{REPORT_WRITER_BUILTIN}:{audit_id}:"
+
+    def own_run(writer: str | None) -> str | None:
+        return writer[len(stamp):] if writer and writer.startswith(stamp) else None
+
+    def candidates():
+        # Lazily: the ring is listed, and its entries read, only when
+        # `latest`'s run saved no record.
+        yield own_run(store.latest_writer(audit_id, repo))
+        for name in reversed(store.list_runs(audit_id, repo)):
+            yield own_run(store.run_writer(audit_id, repo, name))
+
+    published = False
+    seen: set[str] = set()
+    for run in candidates():
+        if run is None or run in seen:
+            continue
+        seen.add(run)
+        published = True
+        data = store.read_run_record(prefix, audit_id, repo, run)
+        if data is not None:
+            return run, data
+    data = store.read_run_record(prefix, audit_id, repo, SEED_RUN)
+    if data is not None:
+        return SEED_RUN, data
+    if published:
+        raise ReportStoreError(
+            f"{audit_id}'s runs published and none saved a {prefix}record, and there is no seed: "
+            "nothing to start from but an empty state, which would read every held finding as resolved"
+        )
+    return None
+
+
 class BrokerReportStore(str):
     """The report store, read and written through the broker's /v1/audit-reports.
 
@@ -872,9 +1319,9 @@ class BrokerReportStore(str):
     `latest` that is not a byte copy of a ring entry.
 
     `local_root` is a file store on this pod, if there is one (the shell
-    sandbox's, from before the switch). A stream it holds that the broker
-    store does not is copied in once, the first time this client touches that
-    stream (`_maybe_seed`).
+    sandbox's, from before the switch). The entries of a stream it holds that
+    the broker store lacks are copied in once, the first time this client
+    touches that stream (`_maybe_seed`).
     """
 
     url: str
@@ -893,6 +1340,10 @@ class BrokerReportStore(str):
 
     def _request(self, method: str, path: str, body: bytes | None = None) -> bytes:
         """One request; the body of a 2xx answer. Raises as the class says."""
+        return self._exchange(method, path, body)[0]
+
+    def _exchange(self, method: str, path: str, body: bytes | None = None) -> tuple[bytes, dict[str, str]]:
+        """One request; the body and headers of a 2xx answer. Raises as the class says."""
         if not self.url:
             raise ReportStoreUnavailable(f"the report store is unavailable: {BROKER_URL_ENV} is unset")
         if urllib.parse.urlsplit(self.url).scheme not in ("http", "https"):
@@ -903,7 +1354,7 @@ class BrokerReportStore(str):
         request = urllib.request.Request(self.url + path, data=body, method=method, headers=headers)
         try:
             with _broker_opener().open(request, timeout=BROKER_TIMEOUT_S) as response:
-                return response.read()
+                return response.read(), {k.lower(): v for k, v in response.headers.items()}
         except urllib.error.HTTPError as exc:
             status = exc.code
             answer = _answer_body(exc)
@@ -1004,6 +1455,72 @@ class BrokerReportStore(str):
         self._request("PUT", self._stream_path(audit_id, repo, "runs", self._stamp(name)), data)
         self._streams = None
 
+    def write_run_start(self, audit_id: str, repo: str, run_id: str, data: bytes) -> None:
+        """PUT one run-start record (`runs/started-<run id>`). Seeded first, as
+        every other touch is: `start` writes its record before anything else
+        reaches the broker, and the listener takes a record only into a store
+        that exists, so on the first run after the switch only the seed has
+        made it."""
+        self._maybe_seed(audit_id, repo)
+        self._request("PUT", self._stream_path(audit_id, repo, "runs", self._run_start_name(run_id)), data)
+        self._streams = None
+
+    def read_run_start(self, audit_id: str, repo: str, run_id: str) -> bytes | None:
+        """One run-start record's bytes; None when the store holds none for that run."""
+        try:
+            return self._request("GET", self._stream_path(audit_id, repo, "runs", self._run_start_name(run_id)))
+        except FileNotFoundError:
+            return None
+
+    def last_run_start(self, audit_id: str, repo: str) -> dict | None:
+        """The newest record the stream list carries for this stream (`last_run_start`)."""
+        key = broker_store_key(repo)
+        for row in self.streams():
+            if row.get("audit_id") == audit_id and row.get("key") == key:
+                return _run_start_of(row.get("last_run_start"))
+        return None
+
+    @staticmethod
+    def _run_start_name(run_id: str) -> str:
+        if not RUN_ID_RE.match(str(run_id)):
+            raise ValueError(f"run id {run_id!r} is not a DNS-1123 label")
+        return RUN_START_PREFIX + run_id
+
+    def latest_writer(self, audit_id: str, repo: str) -> str | None:
+        """Who wrote `latest`, as the broker stamped it (REPORT_WRITER_HEADER); None when unstamped or absent."""
+        try:
+            _, headers = self._exchange("GET", self._stream_path(audit_id, repo, "latest"))
+        except FileNotFoundError:
+            return None
+        return headers.get(REPORT_WRITER_HEADER.lower())
+
+    def run_writer(self, audit_id: str, repo: str, name: str) -> str | None:
+        """Who wrote one ring entry, as the broker stamped it (REPORT_WRITER_HEADER); None when unstamped or gone."""
+        try:
+            _, headers = self._exchange("GET", self._stream_path(audit_id, repo, "runs", self._stamp(name)))
+        except FileNotFoundError:
+            return None
+        return headers.get(REPORT_WRITER_HEADER.lower())
+
+    @staticmethod
+    def _run_record_name(prefix: str, run_id: str) -> str:
+        if prefix not in RUN_RECORD_PREFIXES:
+            raise ValueError(f"{prefix!r} is not a run record's prefix")
+        if not RUN_ID_RE.match(str(run_id)):
+            raise ValueError(f"run id {run_id!r} is not a DNS-1123 label")
+        return prefix + run_id
+
+    def read_run_record(self, prefix: str, audit_id: str, repo: str, run_id: str) -> bytes | None:
+        """One run's state or report record (#5619); None when the store holds none for that run."""
+        try:
+            return self._request("GET", self._stream_path(audit_id, repo, "runs", self._run_record_name(prefix, run_id)))
+        except FileNotFoundError:
+            return None
+
+    def write_run_record(self, prefix: str, audit_id: str, repo: str, run_id: str, data: bytes) -> None:
+        """PUT one run's state or report record (#5619). Written once: the same bytes again is a retry."""
+        self._request("PUT", self._stream_path(audit_id, repo, "runs", self._run_record_name(prefix, run_id)), data)
+
     def write_latest(self, audit_id: str, repo: str, data: bytes) -> None:
         self._maybe_seed(audit_id, repo)
         self._request("PUT", self._stream_path(audit_id, repo, "latest"), data)
@@ -1041,14 +1558,17 @@ class BrokerReportStore(str):
         Only when there is a local file store holding the stream and it
         carries no SEED_MARKER_NAME. Under an flock on the local stream
         directory, so two seeds on this pod (and a `finish` here, whose writes
-        seed first) take turns. Then, by what the broker's ring holds:
-
-        - nothing, or only stamps the local ring holds (a seed that stopped
-          part way): the local entries it lacks, newer than its newest, go
-          oldest first, then `latest.json` (`_seed_latest`), then the marker;
-        - stamps the local ring does not hold (a run wrote there since): when
-          every local entry is already in it, the marker alone, so later runs
-          skip the reads; otherwise nothing is copied and nothing marked.
+        seed first) take turns. Each attempt copies every local ring entry the
+        broker's ring lacks, oldest first, whatever other stamps the broker
+        holds (a run that wrote there since: a profile worker, or this shell's
+        own `finish`). The one exception is an entry the listener would prune
+        at once: with the broker's ring at BROKER_RING_SIZE, one older than its
+        oldest is skipped and counted as done. Then `latest.json`
+        (`_seed_latest`, which never rolls the broker's `latest` back), then
+        the marker, once every local entry is on the broker or skipped,
+        including when there was nothing to copy. A PUT of a stamp the broker
+        already holds rewrites the same bytes, so a copy repeated after a lost
+        answer is harmless.
 
         Never deletes or changes a local envelope. A stream whose writes the
         broker refuses (403: a repository the install does not register) is
@@ -1056,11 +1576,11 @@ class BrokerReportStore(str):
         seed it. A broker that cannot be used now (ReportStoreUnavailable)
         raises out of here, and the stream is not counted as checked: the read
         or write that touched it fails as an outage, rather than read a stream
-        part copied as a first run or land a run on it (which would leave the
-        broker's ring with a stamp the local one lacks, and nothing left
-        copied ever after), and the next touch in this process tries again.
-        Any other failure is logged and left for the next run, which resumes
-        where this one stopped.
+        part copied as a first run, and the next touch in this process tries
+        again. Any other failure (a refusal other than the per-entry 400 or
+        413, a local file that cannot be read) is logged with no marker, and
+        the touch goes on; the next process's seed resumes and finishes it,
+        whatever the broker was written in between.
         """
         try:
             key = (audit_id, broker_store_key(repo))
@@ -1116,20 +1636,23 @@ class BrokerReportStore(str):
         if not runs and latest is None:
             return
         copied = 0
+        pruned = 0
         try:
             remote = self._ring(audit_id, repo)
-            if not set(remote) <= set(runs):
-                # A run wrote this stream through the broker since: its ring is
-                # not a partial copy of the local one, so nothing is resumed.
-                if set(runs) <= set(remote):
-                    self._leave_marker(local, label, {"seeded_to": self.url, "runs": 0, "latest": False})
-                return
             if not remote and self._get_latest(audit_id, repo) is not None:
                 # A `latest` with no ring is no state the listener writes;
                 # leave it to a run rather than guess.
                 return
-            missing = [name for name in runs if name not in remote and (not remote or name > remote[-1])]
-            for name in missing:
+            # The broker's ring as each PUT leaves it: the listener keeps the
+            # newest BROKER_RING_SIZE entries.
+            ring = list(remote)
+            for name in runs:
+                if name in ring:
+                    continue
+                if len(ring) >= BROKER_RING_SIZE and name < ring[0]:
+                    # Pruned the moment it landed: as good as copied.
+                    pruned += 1
+                    continue
                 with open(os.path.join(local, RUNS_DIR, name), "rb") as handle:
                     data = handle.read()
                 try:
@@ -1141,13 +1664,21 @@ class BrokerReportStore(str):
                             f"(HTTP 403: a repository this install does not register)"
                         )
                         return
-                    if exc.status in (400, 409, 413) and not isinstance(exc, ReportStoreUnavailable):
-                        # This one entry: not JSON, too large, or stamped in
-                        # the future. The rest of the ring still copies.
+                    if exc.status == 409 and not isinstance(exc, ReportStoreUnavailable):
+                        # The listener's 409 on a run write is about the whole
+                        # stream (a symlink on its path, a full directory, an
+                        # oversized stored entry), not this entry: stop with no
+                        # marker, so a seed after the store is fixed copies it.
+                        self._log(f"report store: not seeding {label} into the broker: it refused runs/{name} ({exc})")
+                        return
+                    if exc.status in (400, 413) and not isinstance(exc, ReportStoreUnavailable):
+                        # This one entry: not JSON, stamped in the future (400),
+                        # or too large (413). The rest of the ring still copies.
                         self._log(f"report store: seeding {label}: skipped runs/{name} ({exc})")
                         continue
                     raise
                 copied += 1
+                ring = sorted({*ring, name})[-BROKER_RING_SIZE:]
             latest_copied = self._seed_latest(audit_id, repo, local, runs, latest)
         except ReportStoreUnavailable as exc:
             self._log(
@@ -1162,10 +1693,13 @@ class BrokerReportStore(str):
             )
             return
         self._streams = None
-        self._leave_marker(local, label, {"seeded_to": self.url, "runs": copied, "latest": latest_copied})
+        self._leave_marker(
+            local, label, {"seeded_to": self.url, "runs": copied, "pruned": pruned, "latest": latest_copied}
+        )
         self._log(
             f"report store: seeded {label} into the broker from {local}: {copied} run(s), "
-            f"latest {'copied' if latest_copied else 'not copied'}"
+            + (f"{pruned} older than the broker's ring skipped, " if pruned else "")
+            + f"latest {'copied' if latest_copied else 'not copied'}"
         )
 
     def _get_latest(self, audit_id: str, repo: str) -> bytes | None:
@@ -1176,12 +1710,13 @@ class BrokerReportStore(str):
 
     def _seed_latest(self, audit_id: str, repo: str, local: str, runs: list[str], latest: bytes | None) -> bool:
         """PUT the local `latest.json` when it is a byte copy of the newest local
-        entry and the broker has nothing newer; whether it was written.
+        entry, the broker's newest ring entry is that same run, and the broker
+        has no `latest`; whether the broker's `latest` is now this one.
 
-        Checked again just before the write: a run that landed through the
-        broker since (a ring entry newer than the newest local one, or a
-        `latest` that is not this one) keeps its own, so a seed never rolls
-        `latest` back.
+        Checked just before the write: a run that landed through the broker
+        (a ring entry newer than the newest local one, or a `latest` that is
+        not this one), whether before this seed began or while it copied,
+        keeps its own, so a seed never rolls `latest` back.
         """
         if latest is None or not runs:
             return False
@@ -1267,10 +1802,20 @@ def main(argv: list[str] | None = None) -> int:
         "--scratch",
         help=f"in-flight note directory (default: $FLEET_AUDIT_SCRATCH_DIR or {SCRATCH_DIR})",
     )
+    parser.add_argument(
+        "--include-shadow",
+        action="store_true",
+        help="also project shadow runs' streams (a canary's, not a live audit's)",
+    )
     args = parser.parse_args(argv)
     # Exit 0 even with no store: `root_exists: false` is the answer, and the
     # view decides what a missing store costs.
-    print(json.dumps(project(report_store(args.root), scratch=args.scratch), sort_keys=True))
+    print(
+        json.dumps(
+            project(report_store(args.root), scratch=args.scratch, include_shadow=args.include_shadow),
+            sort_keys=True,
+        )
+    )
     return 0
 
 

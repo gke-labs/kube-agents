@@ -133,6 +133,10 @@ What a one-per-cluster design would have bought, and where it lives instead:
   a handful of CRs, not one per cluster. A pinned profile stands in for the generic cluster
   agent, which opts in with `yieldToPinned`, not for a specialist such as `tse`: a task
   addressed to a specialist by name keeps that specialist's persona on a pinned cluster.
+- **A bound to a team's namespaces:** proposed in
+  [`profile-namespace-bound.md`](profile-namespace-bound.md): one namespace in the signed
+  target of a task's credential, which `kube-proxy` would hold the task to, and a binding that
+  gives a team its namespaces. One profile serves each team.
 
 ## Scale rules
 
@@ -179,8 +183,9 @@ its budget function; until it exists, a fixed conservative default behind a knob
 3. **Fan-out with a wait.** A profile can start several child tasks and wait on their
    results. **Each child gets a fresh root grant, minted by the gateway** for the child's
    profile. It is not an attenuated copy of the parent's grant. The gateway enforces the
-   narrowing when it mints: the child's tier equals the parent's (and the child's profile must
-   allow it), and the child's scope must lie inside the parent's. The gateway stays the only
+   narrowing when it mints: the child's tier equals the parent's, or is `read` with no trigger below an `unattended`
+   parent, whose child's profile must also list `unattended` (#6744) (and the child's profile must
+   allow its tier), and the child's scope must lie inside the parent's. The gateway stays the only
    publisher of submissions. Depth is capped (as `A2A_DELEGATION_DEPTH_MAX` caps delegation today), and the
    ancestor-chain rule in [Scale rules](#scale-rules) applies (only a chain's head nests its own
    profile, once; no profile repeats otherwise). Entries a broker adds to a grant chain never change
@@ -253,10 +258,10 @@ Gaps on main that the build closes (#3659):
 2. A client names a profile and, for cluster work, a target cluster.
 3. The gateway resolves the address:
    1. for cluster work, a task addressed to a profile that sets `yieldToPinned` (the generic
-      cluster agent) goes to a pinned profile whose `clusterRef` matches the target, otherwise
-      to the addressed profile; a task addressed to a profile that takes a target and doesn't
-      set it (a specialist) stays with that profile; a pinned profile addressed for any other
-      cluster is refused;
+      cluster agent) goes to a pinned profile whose `clusterRef` matches the target and that
+      doesn't set `scriptsOnly`, otherwise to the addressed profile; a task addressed to a
+      profile that takes a target and doesn't set it (a specialist) stays with that profile;
+      a pinned profile addressed for any other cluster is refused;
    2. it checks that the target is in scope (`spec.scope`, including `exclude.clusters`);
    3. it mints the task's grant against the **resolved** profile, with the requester's tier
       and the target cluster in the grant's scope;
@@ -376,30 +381,76 @@ leave open:
   `proxyToken` (audience `credential-proxy`) carries the cluster the verifier checked at
   admission. When an unattended trigger submitted the
   task, `proxyToken` also carries that `trigger` (`{name, origin, stream, script}`), which the verifier
-  found equal to the grant's at admission (added 11/11, #4685). A `script` must also be one
+  found equal to the grant's at admission (added 11/11, #4685). The submission's run claims
+  (`requester`, `interactive`, `scheduledRun` in the authority block's `runClaims` object, which the
+  gateway writes behind its default-off `A2A_MINT_RUN_CLAIMS`, beside
+  `trigger` and apart from the block's own top-level `requester`, read as strictly) go to the verifier the same way, and `proxyToken` carries them (as `requester`,
+  `interactive`, `scheduled_run`) only when the verifier's answer says it compared them with the
+  grant's (`runClaimsChecked`). Past an older verifier the task runs without them, as before the
+  claims, and is never refused for it. A dispatcher from before the claims forwards none, and the
+  verifier allows a request carrying no run claims at all against a grant binding some, but without
+  `runClaimsChecked`, so that task runs without them too (#7733): an install that skips or rolls
+  back past the release that forwards them keeps running claimed tasks, with less authority, never
+  more. A request carrying some claims that differ from the grant's is still refused, and so is a
+  claimless one against a grant binding a scheduled run, which restricts rather than grants; a task that gets no `proxyToken` drops them, logged by
+  field name (#5624). A `script` must also be one
   the profile allowlists in `spec.scripts`, which the operator renders into the dispatch config with
   each script's path and timeout. A script-run task's path comes from that render, never from the
   task. Every path lies under `/opt/kube-agents/scripts/`, the one place helper scripts ship in the
   worker image. The CRD and the dispatcher's config check both hold paths to it, and
   `deploy/docker/test_script_root_ownership.py` keeps what a Dockerfile puts there root-owned and not
   group- or world-writable (#5622). A task that names no cluster gets
-  no `proxyToken`, except an `unattended` task a trigger started: it gets a report credential, a
+  no `proxyToken`, except an `unattended` task a trigger started (and a claims-only or
+  repository-read one, below): it gets a report credential, a
   `proxyToken` with no cluster that carries the trigger. The broker admits a report credential to
   the audit-report routes only and refuses it on every other route, `/v1/exec` included (#5619). The worker sends a report credential
   only on the audit-report routes, so its other calls go as a task with no `proxyToken`'s do.
+  Both verifiers, the broker and the kube-proxy gate also read one more `proxyToken` with no
+  cluster, a claims-only credential: `requester` and `interactive`, no permit, trigger or
+  scheduled run, never at `unattended`. The dispatcher mints it for a top-level task that names no
+  cluster and no trigger when the verifier checked its claims and they are interactive, never for
+  a child (#5624). The broker binds it to the pod,
+  UID, profile and tier as any other and then treats it as no task, the audit-report routes
+  included; the kube-proxy gate refuses it for naming no cluster (#5624).
+  They read a third `proxyToken` with no cluster too, a repository-read credential: `repo_read`
+  true, no permit, trigger, `interactive`, scheduled run or report run, never at `unattended`; a
+  `requester` may come with it (#8290). The broker binds it as any other and then admits it to
+  seven version-control read verbs alone (`identity`, `clone`, `issue-list`, `issue-view`,
+  `proposal-list`, `proposal-view`, `branch-view`), refusing it on every other route; the worker
+  sends it on those verbs alone, and the kube-proxy gate refuses it for naming no cluster. The
+  dispatcher mints it for a task at the built-in `read` tier that names no cluster and no trigger,
+  a child included, when its profile sets `spec.repositoryReads`. It carries the checked
+  `requester`, if any, and logs a dropped `interactive` by name: a person's turn of such a profile
+  gets this credential in place of a claims-only one. A task that names a cluster, carries a
+  trigger or runs at another tier is minted as before, and a profile without the opt-in mints none.
+  A person's own turn on a session pod will get the same claims-only shape, signed with the
+  session-signing key (`<agent>-a2a-session-signing-key`), a keypair separate from the
+  task-signing key whose seed the gateway mounts. The broker trusts its public half
+  (`A2A_SESSION_SIGNING_PUBLIC_KEYS`) for the session role alone: it verifies a session caller's
+  credential against that key only, requires the claims-only shape, binds it to the pod and UID
+  the TokenReview attests and to the session profile, and then admits the caller as the session
+  role without one. The task-signing key never verifies a session caller's credential, and the
+  session-signing key never verifies a profile worker's, the callout's or the kube-proxy gate's.
+  The gateway mints with it, behind `A2A_MINT_RUN_CLAIMS` (off by default), for a person's own
+  session turn ([spec-a2a-payloads.md](spec-a2a-payloads.md), "Session turn credential").
+  The [unattended write permit](unattended-write-permit.md) design proposes named version-control
+  routes on both lists for a run that holds its permit; the lists are as stated here until then.
   Any other task with a trigger and no cluster gets no `proxyToken`, and the dispatcher logs the
   trigger as dropped. The tier must be `unattended` exactly, because that's the only tier a grant
   binds a trigger at. When the submission's
   `taskParameters.changeRequested` is true, the `proxyToken` also carries
   `permits: ["vcs:proposal-create"]`, which admits the worker's version-control writes at the
   broker (#3993). A permit-carrying task runs in its own one-pod Job, never on a pool pod, at
-  whatever tier it was admitted at and of either kind (a confirmed chain's children and wakes
-  inherit the flag, so each of them runs on a Job too): one whose tier has no Job runner is
+  whatever tier it was admitted at and of either kind: one whose tier has no Job runner is
   refused at admission (`change-needs-job`), and the permit is minted only for a task on a Job
-  (#5646). Under Job mode every profile has a Job template at each of its live tiers for
-  this, so the refusal is what an install without Job mode, or a profile without a
-  template, gets. Otherwise it carries no `permits` key at all, never an empty list, so its
-  claims are those of a token minted before the claim existed. The `taskCredential` never
+  (#5646). Every profile task below a confirmed turn inherits the flag at any depth, wakes
+  included, except a wake's children and every task below them (`childChangeRequested` in
+  `a2a/gateway/delegation.go`), so each one that names a cluster and runs on a Job is minted
+  the permit, whatever its profile or persona. Under Job mode every profile has a Job template
+  at each of its live tiers for this, so the refusal is what an install without Job mode, or a
+  profile without a template, gets. When the flag is false the `proxyToken` carries no
+  `permits` key at all, never an empty list, so its claims are those of a token minted before
+  the claim existed. The `taskCredential` never
   carries one, and the callout refuses one that does. Both name the task, its profile and
   tier, the pod, and the pod's UID as the pool saw it at the offer. Both expire at the
   offer's deadline plus the callout's 30s clock skew, and never later than
@@ -427,7 +478,11 @@ leave open:
 
   The script runs with no shell and a cleared environment. It gets the worker's `PATH`, `HOME` and three
   broker hand-off variables (`CREDENTIAL_PROXY_URL`, `CREDENTIAL_PROXY_TOKEN_FILE`,
-  `CREDENTIAL_PROXY_TASK_TOKEN_FILE`), plus the task's parameters as `KA_PARAM_<NAME>`. Its bound is
+  `CREDENTIAL_PROXY_TASK_TOKEN_FILE`), plus the task's parameters as `KA_PARAM_<NAME>`. (A model
+  turn's harness, unlike a script, also gets a triggered task's stream and origin as
+  `PROFILE_TRIGGER_STREAM` and `PROFILE_TRIGGER_ORIGIN`, read from the submission's authority block,
+  which the dispatcher held to the grant; the broker still decides any report write from the signed
+  credential's trigger.) Its bound is
   its `timeoutSeconds` within the task's deadline. It starts in a session of its own, and its kill (at
   the bound, on a cancel, abandon or SIGTERM, and once more after it exits) SIGKILLs its process group
   and every process `/proc` lists in its session; where the worker is the container's pid 1, as the
@@ -441,6 +496,34 @@ leave open:
   submission's authority block can't be read: a script task never runs as a model turn. A cancel on the task's `.in` kills the script and ends it `canceled`, and other messages there are
   refused. An abandon kills it and publishes nothing, since the dispatcher writes that terminal. A
   SIGTERM ends it as `worker-evicted`.
+
+- **Write refusals.** A model-turn task's worker stops at the first write refusal the broker
+  marked definitive, and reads no tool output to find it. The broker marks its 403 body
+  `write_refusal: true` when a policy rule refuses a mutating kubectl verb that is not a local
+  render: the `kubernetes.read-only` rule, or the profile caller's flag rule
+  (`caller.kubectl-flag`), which reads a profile write's flags first. A busy, rate or timeout
+  answer is never marked, and neither is a version-control refusal: the version-control skill's
+  answer to a missing permit is the patch, which the task still gives. On such a refusal the in-pod broker client
+  appends one JSON record (task, rule, verb, route, time) to the file the worker names in
+  `CREDENTIAL_PROXY_REFUSAL_FILE`: `write-refusals` on the task token's tmpfs, made empty before
+  the harness starts and removed after. The client opens it append-only, without following a
+  symlink and without creating it, and a missing or unwritable file is a line on stderr. After
+  each tool-result line the worker reads the file. At the first record it stops the harness
+  (closed stdin, SIGTERM to its process group, SIGKILL after the kill grace) and ends the task
+  `failed` (work ran first, so not `rejected`) with `reason: write-refused`, whose detail names
+  the record's verb, and its rule where the reason names one, and carries no other output. Only a record naming one of those two
+  rules, or the kubectl wrapper's `kube-proxy.write-attempt` (recorded on a worker pod the operator
+  routes through `<agent>-kube-proxy`, which is given a `KUBE_PROXY_MODE`), with a verb of one or two lowercase words, counts.
+  The gateway shows that detail in chat
+  after the failed notice. A session pod's turn stops the same way at its first kubectl write
+  attempt ([the subagent spec](spec-subagent-profiles.md), "Stopped at a write refusal"). A `gcp.read-only` refusal, a refused read spelling, a local render, an
+  MCP relay refusal and an API 403 don't stop the task. The broker refuses the write whether or
+  not the task stops, so a lost record only lets the task run on. Every route a definitive write
+  refusal can take to the model runs through the client: `kubectl` and `gcloud` on a profile
+  worker are the broker shim. The
+  routes that don't (the MCP relay, the stock kubectl binary run directly, a direct HTTP call to
+  the broker or the cluster API, local git, the harness's file and web tools) carry no definitive
+  write refusal; `a2a/worker-adapter/refusal.go` lists them.
 
 - **Holding.** The submission stays unacknowledged for the task's whole life. This replaces
   the subagent spec's ack after Job create. The worker renews on its `.lease` subject every
@@ -520,8 +603,42 @@ leave open:
   so the ceiling above measures that entry and cuts on the dispatch config's budget alone.
 - **Terminal notice.** A task the dispatcher ends gets a final status on its `.supervisor`
   subject (`lib.TaskSupervisorSubject`, or the six-token `lib.ProfileSupervisorSubject` when
-  the dispatch config's `profileSupervisorForm` is `profile`; readers read both; contract
-  addendum 6, #5301), never its `.events`, which stays
+  the dispatch config's `profileSupervisorForm` is `profile`; readers read both, until a reader
+  given `A2A_PROFILE_SUPERVISOR_CUTOFF` stops taking the five-token form as a profile task's
+  terminal when the server stored it after that time; contract addendum 6, #5301). The operator
+  renders that env on the gateway and the MCP server once the `ProfileSupervisorForm` condition
+  has latched True, as the condition's `lastTransitionTime` plus ten minutes, in RFC3339 UTC (on
+  an install that latched earlier, that time may already be in the past at the upgrade); an
+  unlatched install renders none, so its readers take both forms and nothing rolls. The gate
+  holds against the gateway, whose grant still reaches the five-token form, so both its inputs
+  are the operator's: which addressees are profiles comes only from the profile names file it
+  renders beside the env (`A2A_PROFILE_NAMES_FILE`, the `<agent>-a2a-profile-names` ConfigMap:
+  the admitted and draining profiles, the same names nats.conf denies the gateway the
+  supervisor subjects of), never from the gateway's session record, `.in` traffic, the
+  console's status lines or the directory. The gateway's Role writes no ConfigMap but its
+  home-channel record and cannot write its own Deployment, and the MCP server has no API
+  access. A reader whose names file has never been read takes every addressee as a profile;
+  the file is re-read every 30 seconds, and a later read that fails keeps the names last read.
+  The gateway's relay doesn't settle a refusal it made before the names were read, since the
+  names may take it: it gives the event back to the stream for 30 seconds, up to 20 times, then
+  settles it with an Error and counts the drop once. The 20 counts only these holds, by stream
+  sequence in the gateway's memory, not the message's deliveries: a give-back after a failed
+  KV write, a rollout's give-back or a lapsed ack wait doesn't spend it. A held event the names then take renders
+  when it comes back, so it can render after later events of the same task; that ordering
+  effect is known and accepted.
+  The stored time is the server's, and only where the server alone writes it: a consumer
+  delivery's metadata, or the API's JSON reply to a message get on a stream without
+  `allow_direct`. Never a direct get's headers: the server appends its `Nats-Time-Stamp` after
+  the publisher's own header block, and a blank line inside that block ends it for the
+  client's parse, hiding the server's stamp behind a forged one. A direct get therefore gives
+  no time; the gateway's busy count and empty read re-read a profile task's five-token subject
+  on a short `DeliverLastPerSubject` consumer for its time, and a time that can't be read is
+  unknown and refused where it would decide. The replay's horizon is the stream's last
+  sequence from `STREAM.INFO`, never a direct get's `Nats-Sequence`, which sits in the same
+  header block. A cutoff that doesn't parse is taken as the Unix
+  epoch, so every five-token terminal on a profile task is refused; it is logged at Error and
+  shown on the gateway's `profile_supervisor_cutoff_timestamp_seconds` series and the MCP
+  server's `/healthz`. The terminal never goes on `.events`, which stays
   the executor's alone: `rejected` when it is refused at admission (nothing ran), `failed`
   once a worker had it. The message is `reason: <code> - <detail>`, the executors' form, and
   the gateway's relay and the MCP server's task reader read `.supervisor` beside `.events`,
@@ -531,16 +648,59 @@ leave open:
   `no-worker` (an unattended task with no runner, under Job mode below),
   `change-needs-job` (a confirmed change whose tier has no Job runner), `verifier-refused`, `parameters-invalid`,
   `queue-timeout`, `script-not-allowed` (the trigger names a script its profile's `spec.scripts` doesn't list, or one
-  where the profile has no Job mode at an unattended tier, #5622), and for a child of an AgentProfile task
+  where the profile has no Job mode at an unattended tier, #5622), `scripts-only` (the submission names no script
+  and its profile sets `spec.scriptsOnly`, #5622; the gateway refuses the same from the card first), and for a child of an AgentProfile task
   `parent-unchecked`, `parent-cycle` and `outside-parent-scope` (the dispatcher's re-check of the
   gateway's chain and scope rules, from the parent's chain and scope in the child's `via`) at
   admission, and `lease-expired`
   and `deadline-exceeded` while it holds, and on a `canceled` terminal `stopped` (the
   conversation's stop) and `tier-ended` (an administrator ended its tier's drain, #5850). A terminal is retried until it lands, except for a
-  profile that has left the install config: its `.supervisor` grant goes at the next reconnect,
+  profile that has left the install config, and on a latched install a refused terminal (below). A dropped profile's `.supervisor` grant goes at the next reconnect,
   so after `DroppedTerminalGiveUp` (fifteen minutes, well past a brief drop from the config) the
   task is settled without one: its slot is freed, the terminal is lost, and the loss is logged as
   an error (#5074).
+  On a latched install (`profileSupervisorForm: profile`) a refused six-token terminal is never
+  written on the five-token form instead: readers past the cutoff don't take that form as a
+  profile task's terminal, so it would free the slot while the requester never saw the end. The
+  terminal is retried, a refusal at admission as well as a held task's. Only a permission refusal
+  counts toward the bound: an attempt during which the server refused the six-token publish for
+  the connection's permissions (nats.go's async `Permissions Violation for Publish to` that
+  subject). Any other failure, such as a disconnect, no responders, a timeout with no refusal or a
+  JetStream API error, restarts the bound, so a NATS or `TASKS` outage of any length is retried and
+  the terminal lands after it. Once refusals have run for `DroppedTerminalGiveUp`, the task is
+  settled without one: tombstoned, its slot freed,
+  its submission settled, an error logged under the reason `terminal-unpublished`, and the
+  dispatcher health line's `supervisorGiveUps` counted. The error is an alert line: it starts
+  `ALERT dispatcher_terminal_unpublished` and names the profile, tier and task, so a log-based
+  alert matches it (on GKE: `resource.type="k8s_container"
+resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_terminal_unpublished"`)
+  (#6884). The give-up has no carrier to the gateway, since the refused publish is that channel;
+  a Kubernetes Event, a `PlatformAgent` condition or a metric would each need a new grant or
+  network path the dispatcher doesn't have. The alert is meant for a missing grant. One expected case reaches
+  it too: a refusal or stop terminal still owed for a profile removed from the install config
+  inside the window, since that path (`endUnstarted`) has no dropped-profile case of its own. The
+  dropped-profile give-up of a held task logs its own line and doesn't alert, because removing a
+  profile is an operator's action, not a fault; its requester likewise sees no end until a stop.
+  The dispatcher logs JSON on stderr, so Cloud Logging files every line at ERROR severity by
+  stream: match on `jsonPayload.msg`, not on severity. The requester sees no terminal: the
+  gateway ends a task with no events as never started, and holds one with executor events until
+  the user's stop. A refusal needs a grant that never reached the dispatcher's connection; the
+  regrant normally clears that in seconds, well inside the bound. A profile that has left the
+  install config keeps its own give-up and log line above, not `terminal-unpublished`. An
+  unlatched install keeps retrying, as before.
+  On the five-token form a terminal's envelope id is fixed per task, so a retry after a lost ack
+  is a duplicate the stream drops. The duplicate window is keyed on the id alone, whatever the
+  subject, so a fixed id is one another writer could store a message under first. On the
+  six-token form the id is therefore 128 random bits from crypto/rand, kept in the dispatcher's
+  memory while sends succeed and drawn again after any that fails (#6883): no other writer can
+  predict it, or plant one it saw on a send that reached subscribers without being stored, so a
+  duplicate ack is always the terminal's own earlier send. There is no read-back and no grant for
+  one. The cost: a send stored but whose ack was lost, or a dispatcher that restarts between the
+  publish and the settle of a held task, writes the terminal again under a new id, so the subject
+  can hold two identical final statuses. Every reader takes the first final status as the task's
+  end; a later one is a post-final drop (`PostFinalDropped`), counted and logged on each read. The
+  five-token form keeps the fixed id, and with it the planting gap this closes on the six-token
+  form: on an unlatched install readers take any supervisor terminal anyway.
 - **Breaker (#3655 PR 6a).** A run of `breakerThreshold` lease expiries in a row on one
   (profile, tier), default 3, opens its breaker. A Job that never starts counts too. While it
   is open, for
@@ -565,7 +725,16 @@ leave open:
   the dispatcher launches it, waits up to `jobStartSeconds` (default 300) for its pod to be
   Ready, and offers that pod the task once, with the same offer, accept and confirm as a warm
   worker. The Job's pod is the warm worker's pod in one-shot mode (`PROFILE_WORKER_ONE_SHOT`):
-  it serves that one task and exits. A Job that never comes up, fails or doesn't take the task
+  it serves that one task and exits. Each (profile, tier) in Job mode has a PodDisruptionBudget
+  that selects only that tier's Job pods (its profile and tier labels plus the Job controller's
+  `batch.kubernetes.io/job-name`) with an integer `minAvailable` no install's pods reach
+  (`MaxProfileCeiling`), so a cluster-autoscaler scale-down or a node drain doesn't end a
+  one-shot task with nothing to retry it (#8135); a pod that isn't Ready may still be evicted
+  (`unhealthyPodEvictionPolicy: AlwaysAllow`). Warm-pool pods aren't held. The budget is named
+  by its profile and tier alone (`kube-agents-dispatch-job-tier-<profile>.<tier>`), and it goes
+  once the tier has left Job mode and its last Job pod has finished. A budget, not the autoscaler's `safe-to-evict` annotation: on
+  GKE Autopilot that annotation makes the pod an extended-duration pod, whose mutation the Job
+  admission policy refuses. A Job that never comes up, fails or doesn't take the task
   is deleted, and the task fails `no-worker`. Jobs count against the same caps. The Job is
   deleted when the task's outcome is settled, never when the dispatcher stops, so a restart
   re-adopts the task; the lease record says the task ran on a Job (`onJob`), so the Job of a
@@ -629,7 +798,8 @@ leave open:
   pods live in a dedicated profile namespace with its own quota, rendered there by the
   operator, so profile work can never take `/session` slots (the session quota counts every
   pod in its namespace). The operator also renders the bus credentials, tier RBAC and the
-  NetworkPolicy that lets that namespace reach NATS, LiteLLM and the credential proxy.
+  NetworkPolicy that lets that namespace reach NATS, LiteLLM and the credential proxy (and
+  `<agent>-kube-proxy` once it admits profile workers).
 
 ### Results and stop
 
@@ -639,8 +809,7 @@ leave open:
   tells warm workers to abandon the task (and resets them) or deletes the Job. It learns of the
   stop from a stop record the gateway writes beside each profile task's cancel
   (`a2a.stop.<profile>.<task>` on `DISPATCH_STOPS`), so a task it still holds queued is dropped
-  rather than admitted later. The gateway writes the record today, and the stream and the
-  dispatcher's reader are still to be built.
+  rather than admitted later.
 
 ### What this spec leaves to the build
 

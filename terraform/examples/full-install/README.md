@@ -28,7 +28,10 @@ install without the interview.
 - The agent's GCP identity ([`kube-agents-iam`](../../modules/kube-agents-iam)
   module): a service account (`kubeagents-platform-gsa` by default; a second
   install in the same project sets `agent_service_account_id` — see
-  [Remote state](#remote-state)), its read-only project roles, and the Workload
+  [Remote state](#remote-state)), its read-only project roles, optionally
+  (`enable_calendar_mode_advice = true`) a project custom role carrying
+  `compute.advice.calendarMode` alone for the capacity-obtainability skill's
+  future-window probe, and the Workload
   Identity binding to the agent KSA (`agent_ksa_name`,
   `kubeagents-platform-agent` by default; see
   [IAM roles](#iam-roles-permission_set-and-project_roles) below), and, when
@@ -37,7 +40,37 @@ install without the interview.
   module resolves them to at plan time.
 - Optionally (`enable_google_chat = true`) the Google Chat backend
   ([`chat-pubsub`](../../modules/chat-pubsub) module): Pub/Sub topic,
-  subscription, and Chat integration wiring.
+  subscription, and Chat integration wiring. By default these live in
+  `project_id`. When the Google Workspace organization and its Chat app live in
+  a separate GCP project or organization from the GKE cluster, set
+  `chat_project_id`: the composition enables `chat.googleapis.com`,
+  `gsuiteaddons.googleapis.com`, and `pubsub.googleapis.com` in
+  `chat_project_id`, creates a dedicated service account
+  (`kubeagents-chat-gsa@<chat_project_id>.iam.gserviceaccount.com`) there,
+  grants the Platform Agent GSA `roles/iam.serviceAccountTokenCreator` on that
+  service account as a resource, binds `roles/pubsub.subscriber` and
+  `roles/pubsub.viewer` on the subscription to the Chat service account, and
+  wires `googleChat.projectId` and `googleChat.serviceAccountEmail` into the
+  Helm chart so the credential broker impersonates the Chat service account for
+  Chat API calls and Pub/Sub pulls without hitting Domain Restricted Sharing on
+  the Pub/Sub subscription. When the applying identity cannot administer
+  `chat_project_id`, set `chat_manage_project = false` and have a project admin
+  in `chat_project_id` enable the three APIs, register the Chat and Workspace
+  Add-ons service identities, create `kubeagents-chat-gsa` with the
+  `roles/iam.serviceAccountTokenCreator` binding for the Platform Agent GSA,
+  and create the topic and subscription with their publisher and subscriber IAM
+  bindings (see [`scripts/installer/print_instructions_gchat.sh`](../../../scripts/installer/print_instructions_gchat.sh)
+  or the [ChatOps guide](../../../docs/site/src/content/docs/concepts/chatops.md)).
+  Decide `chat_manage_project = false` at the first apply: turning it off later on an
+  install whose earlier apply created the Chat project resources destroys the topic,
+  subscription, `kubeagents-chat-gsa` service account, and IAM bindings on the next
+  apply unless you remove them from state first:
+
+  ```bash
+  terraform state rm 'module.chat_pubsub[0]' \
+    'google_project_service.chat_project'
+  ```
+
 - Optionally (`enable_github_minter = true`) the GitHub token minter backend
   ([`github-minter`](../../modules/github-minter) module): minter service
   account plus a KMS key ring and signing key.
@@ -126,7 +159,10 @@ install without the interview.
   slug (its driver's variables; `model_default_name` is then required and the
   plan fails without it) and an `openai_compatible` gateway behind OAuth2
   client credentials (`OPENAI_COMPATIBLE_OAUTH_TOKEN_URL`, `_CLIENT_ID`,
-  `_CLIENT_SECRET`) get their credentials.
+  `_CLIENT_SECRET`) get their credentials. With `model_provider = "vertex_ai"`
+  it carries a custom endpoint host under `VERTEXAI_API_BASE`, beside
+  `vertex_project_id` and `vertex_location`:
+  [Vertex AI and Model Garden](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#vertex-ai-and-model-garden).
 - Optionally (`model_provider = "vertex_ai"`) the Vertex AI / Model Garden path:
   a second [`kube-agents-iam`](../../modules/kube-agents-iam) instantiation for
   the gateway's service account, `roles/aiplatform.user` on
@@ -153,9 +189,11 @@ install without the interview.
 > themselves — but not in `helm_release.kube_agents`'s `metadata` attribute,
 > which repeats every chart value and which the helm provider does not mark
 > sensitive. `lifecycle.sh` hides that block from `plan`, `apply` and
-> `destroy`, except for an `apply` that will ask for approval at a terminal, so
+> `destroy`, and from `install.sh --dry-run`'s plan, except for an `apply` that
+> will ask for approval at a terminal, so
 > that its prompt shows; a raw `terraform plan`, `apply`, `destroy` or `show`
-> prints it.
+> prints it. It also hides the release values quoted in the helm provider's
+> error diagnostics (on stderr), including that asking `apply`'s.
 > Like every secret passed through Terraform, they are also stored **in
 > plaintext in the Terraform state**.
 > The two generated `SESSION_KV_*` values live in state for the same reason.
@@ -238,11 +276,11 @@ plans the whole composition as new and reads as total drift. A gitignored
 installs in one project keep separate state. State is only half of the
 second-install story: every service account the composition creates has one
 fixed default name per project, so the second install must name its own —
-`agent_service_account_id`, and `github_minter_service_account_id` or
-`litellm_service_account_id` when it enables the minter or serves from Vertex —
+`agent_service_account_id`, and `github_minter_service_account_id`,
+`litellm_service_account_id` or `chat_service_account_id` when it enables the minter, serves from Vertex or shares a cross-project Google Chat project —
 or its first apply stops on the account the first install owns. Through the
 installer front doors that means `PLATFORM_AGENT_GSA_NAME`,
-`GITHUB_MINTER_GSA_NAME` and `LITELLM_GSA_NAME` in `install.env`, which every
+`GITHUB_MINTER_GSA_NAME`, `LITELLM_GSA_NAME` and `CHAT_GSA_NAME` in `install.env`, which every
 front door regenerates `terraform.tfvars` from; every front door that applies
 (`install.sh`, its Day-2 menu, `upgrade.sh`) checks for the collision first and
 names the key to set. The minter's KSA (`github_minter_ksa_name`,
@@ -382,10 +420,16 @@ front door: it renders the tfvars an upgrade would apply and then calls this.
 
 ### Recovering from an interrupted apply
 
-An apply killed part-way — Ctrl-C, a dropped connection, a laptop lid — leaves
-state locked, and the next command fails with `Error acquiring the state lock`.
-`terraform force-unlock` is the release, and it works here; what trips people up
-is which identifier it wants. On the `gcs` backend the lock ID is the **GCS
+An apply that stops before Terraform can shut down — a second Ctrl-C, a dropped
+SSH session, a `kill -9`, a lost machine — leaves remote state locked, and the
+next command fails with `Error acquiring the state lock`.
+
+One Ctrl-C at `lifecycle.sh apply`, run directly or through `install.sh` or
+`upgrade.sh`, is a graceful stop: Terraform shuts down in order, saves state and
+releases the lock, which can take minutes, so wait for it.
+
+For a lock that was left, `terraform force-unlock` is the release, and it works
+here; what trips people up is which identifier it wants. On the `gcs` backend the lock ID is the **GCS
 generation number** of the lock object, not a UUID, and it is the `ID:` in the
 error Terraform just printed:
 
@@ -561,6 +605,8 @@ It exists because the chart is installed from this checkout, and a checkout's `C
 carries an `appVersion` placeholder that never matches a published image tag — so the
 chart's usual tag defaulting cannot work here (see the [chart README](../../../charts/kube-agents/README.md)).
 For production, always pin a validated numeric SemVer release tag or full commit SHA.
+`latest` is the newest release, not the tip of `main`: from a `main` checkout, set `image_tag` to
+a commit whose images your registry holds.
 
 ### Installing the charts from a separate pipeline (`install_helm_releases`)
 
@@ -719,6 +765,11 @@ equivalent set exists). Deliberately no admin list is pre-staged in
 `terraform.tfvars.example` — widening access should be an explicit, reviewed
 choice.
 
+`enable_calendar_mode_advice = true` adds one grant beside either set rather
+than widening it: a project custom role carrying `compute.advice.calendarMode`
+alone, bound to the agent, for the capacity-obtainability skill's
+future-window probe. Off by default.
+
 ### Projects, folders, organisations and selectors in scope (`scope`)
 
 `scope` is the `PlatformAgent`'s `spec.scope`, declared once and reaching both halves of the
@@ -775,7 +826,7 @@ Monitoring API for a scope's monitored projects, Resource Manager to name each o
 Monitoring API returns by number), made with the google provider's own token so they are answered
 for the identity that applies, and hands the members to the IAM module, which binds the allowlist
 in every project resolved and in each scoping project, and `roles/compute.viewer` alone in a host
-not otherwise in scope, which is all the reconcile's lookup of its service projects reads. The resolver is a module of its own, called without a `depends_on`, because the IAM
+not otherwise in scope, which is all the reconcile's lookup of its service projects and the networking audit's Compute reads need. The resolver is a module of its own, called without a `depends_on`, because the IAM
 module's module-level `depends_on` would defer a read inside it to apply time and fail the plan on
 a first install. A read that identity cannot make fails the plan before anything is applied,
 naming the selector and the API's answer: it needs
@@ -896,9 +947,12 @@ not covered by master-authorized-networks.
 ### Google Chat, Slack, and GitHub integrations
 
 With `enable_google_chat = true` the composition provisions the GCP backend
-(topic, subscription, IAM) **and** enables the CR's `googleChat` integration
-with the created topic/subscription — restrict access with
-`google_chat_allowed_users` (empty = everyone).
+(topic, subscription, IAM, and, when `chat_project_id` differs from
+`project_id`, the `kubeagents-chat-gsa` service account and token-creator grant
+unless `chat_manage_project = false`) **and** enables the CR's `googleChat`
+integration with the created topic, subscription, `projectId`, and
+`serviceAccountEmail` — restrict access with `google_chat_allowed_users`
+(empty = everyone).
 
 With `enable_github_minter = true`, set `github_repo` to your primary GitOps repository (in `owner/repo` or GitHub URL format). Additional GitOps repositories within the same organization can also be registered in the ConfigMap by cluster administrators.
 
@@ -922,7 +976,33 @@ purely configuration — the Slack app itself is a manual step (below).
   (`stockout_pubsub_topic`), pull subscription (`stockout_pubsub_subscription`),
   and Log Router sink (`stockout_pubsub_sink`), and deploys the
   `AgentPlugin/gkestockoutinvestigator` resource targeting the `platform` profile
-  with tuned execution limits. Requires `enable_pubsub_platform = true`.
+  with tuned execution limits. The composition mints the project's Logging service
+  agent up front, waits (`stockout_pubsub_logging_identity_propagation_duration`,
+  `60s` by default), grants `roles/pubsub.publisher` on the topic from the derived
+  identity (`stockout_pubsub_sink_writer_identity_override` to override), waits on
+  destroy (`stockout_pubsub_sink_drain_duration`, `120s` by default), and creates
+  the sink last so Cloud Logging avoids exporting to an ungranted or deleted topic
+  during apply and normal teardown propagation. `data.google_project.stockout`
+  deliberately omits `depends_on = [google_project_service.required]` so
+  unrelated API changes never defer the project-number read until apply and plan
+  a `ForceNew` replacement of `stockout_sink_writer` while the sink stays live
+  (existing GKE projects normally already have `cloudresourcemanager.googleapis.com`
+  active; callers on a blank project without Resource Manager enabled rely on
+  the caller's ADC quota project or enabling Resource Manager before running
+  Terraform). Like the drift ingress in
+  [`drift-pubsub`](../../modules/drift-pubsub/README.md#why-the-sink-is-created-last-and-destroyed-first)
+  and [Drift audit-log ingress](#drift-audit-log-ingress), these timers narrow the
+  window rather than bounding unbounded Log Router propagation, and `gke_cluster`
+  takes the drain, grant, and topic in `create_after` so the cluster stops emitting
+  before they are destroyed. Raising `TF_VAR_stockout_pubsub_sink_drain_duration`
+  also requires an apply (`upgrade.sh` or `lifecycle.sh apply`) before teardown so
+  `time_sleep` records the new `destroy_duration` in state. Because `install.sh` and
+  `upgrade.sh` regenerate `terraform.tfvars` wholesale, set
+  `TF_VAR_stockout_pubsub_sink_writer_identity_override`,
+  `TF_VAR_stockout_pubsub_sink_drain_duration`, or
+  `TF_VAR_stockout_pubsub_logging_identity_propagation_duration` in `install.env`
+  rather than editing `terraform.tfvars` directly. Automatically enables the
+  `pubsub-platform` adapter (`AgentPlugin/pubsubplatform`) for alert ingress.
 
 If a plugin was previously installed using the standalone `agentplugins/*/install.sh` scripts,
 uninstall its standalone release before setting these variables (`helm uninstall pubsubplatform -n <namespace>`,

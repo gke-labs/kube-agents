@@ -74,7 +74,7 @@ def is_bare(path: Path | str) -> bool:
     return (Path(path) / "HEAD").is_file() and (Path(path) / "refs").is_dir()
 
 
-def git(cwd: Path | str, *args: str, check: bool = True):
+def git(cwd: Path | str, *args: str, check: bool = True, env_override: dict[str, str] | None = None):
     # A bare repository is named, as `safe.bareRepository=explicit` asks.
     named = [vcs_broker.GIT_DIR_IS_CWD] if is_bare(cwd) else []
     return subprocess.run(
@@ -83,7 +83,7 @@ def git(cwd: Path | str, *args: str, check: bool = True):
         capture_output=True,
         text=True,
         check=check,
-        env={**os.environ, **GIT_ENV},
+        env={**os.environ, **GIT_ENV, **(env_override or {})},
     )
 
 
@@ -2473,12 +2473,25 @@ class CollaborationTest(unittest.TestCase):
         broker, recorder = self.broker(self.CLAIM_STATUS, self._claim_node())
         answer = broker.proposal_claim(dict(self.CLAIM))
         self.assertEqual(
-            {"url": "https://github.com/acme/infra/pull/7", "number": 7, "title": "Bump replicas"}, answer
+            {"url": "https://github.com/acme/infra/pull/7", "number": 7, "title": "Bump replicas", "state": "open"},
+            answer,
         )
         self.assertEqual(recorder.calls[0][1:3], ["auth", "status"])
         self.assertEqual(recorder.path, "repos/acme/infra/pulls/7")
         self.assertIn("proposal-claim", vcs_broker.VCS_VERBS)
         self.assertNotIn("proposal-claim", vcs_broker.WRITE_VERBS)
+
+    def test_proposal_claim_confirms_a_proposal_already_merged(self):
+        # A repository's auto-merge workflow can merge the fix before the hook
+        # presents the token; refusing it left the fix without a post-merge
+        # record (#6947).
+        merged = (datetime.now(timezone.utc) - timedelta(seconds=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        broker, _ = self.broker(self.CLAIM_STATUS, self._claim_node(state="closed", merged_at=merged))
+        answer = broker.proposal_claim(dict(self.CLAIM))
+        self.assertEqual(
+            {"url": "https://github.com/acme/infra/pull/7", "number": 7, "title": "Bump replicas", "state": "merged"},
+            answer,
+        )
 
     def test_write_mode_reads_the_two_tier_values_and_fails_closed(self):
         env = vcs_broker.WRITE_MODE_ENV
@@ -2683,7 +2696,6 @@ class CollaborationTest(unittest.TestCase):
         ahead = (datetime.now(timezone.utc) + timedelta(seconds=vcs_broker.CLAIM_CLOCK_SKEW_SECONDS + 120))
         for case, node in (
             ("closed", self._claim_node(state="closed")),
-            ("merged", self._claim_node(state="closed", merged_at="2026-11-03T00:00:00Z")),
             ("too old", self._claim_node(created_at=old.strftime("%Y-%m-%dT%H:%M:%SZ"))),
             ("from the future", self._claim_node(created_at=ahead.strftime("%Y-%m-%dT%H:%M:%SZ"))),
             ("no created time", self._claim_node(created_at="")),
@@ -3621,12 +3633,42 @@ class CollaborationTest(unittest.TestCase):
         self.assertIn("order=desc", asked)
 
     def test_a_diff_is_asked_for_by_media_type_and_returned_raw(self):
-        broker, recorder = self.broker({"number": 9}, "diff --git a/x b/x\n")
+        broker, recorder = self.broker({"number": 9}, "diff --git a/x b/x\n", {"number": 9})
         answer = broker.proposal_view(
             {"repository": "acme/infra", "number": 9, "diff": True}
         )
         self.assertTrue(answer["diff"].startswith("diff --git"))
         self.assertIn("Accept: application/vnd.github.v3.diff", recorder.calls[-1])
+        # gh 2.106 refuses a raw body with ESC or a C1 character unless told
+        # to print it; a diff can hold either.
+        self.assertIn("--allow-escape-sequences", recorder.calls[-1])
+        broker.proposal_view({"repository": "acme/infra", "number": 9})
+        self.assertNotIn("--allow-escape-sequences", recorder.calls[-1])
+
+    def test_the_diff_read_alone_lets_gh_print_escape_sequences(self):
+        # `gh api` refuses a raw body that holds a terminal escape sequence
+        # unless told otherwise, and a diff holds one whenever a changed file
+        # does. The flag goes on the raw read and on no JSON read beside it.
+        diff = "diff --git a/x b/x\n+\x1b[31mred\x1b[0m\n"
+        broker, recorder = self.broker({"number": 9}, diff)
+        answer = broker.proposal_view(
+            {"repository": "acme/infra", "number": 9, "diff": True}
+        )
+        self.assertEqual(answer["diff"], diff)
+        api_calls = [call for call in recorder.calls if call[:2] == ["gh", "api"]]
+        flagged = [call for call in api_calls if "--allow-escape-sequences" in call]
+        self.assertEqual(flagged, [api_calls[-1]])
+        self.assertIn("Accept: application/vnd.github.v3.diff", flagged[0])
+        self.assertEqual(flagged[0].count("--allow-escape-sequences"), 1)
+
+    def test_no_json_verb_passes_the_escape_sequence_flag(self):
+        broker, recorder = self.broker({"number": 9}, {"items": []}, {"number": 3})
+        broker.proposal_view({"repository": "acme/infra", "number": 9})
+        broker.issue_list({"repository": "acme/infra", "query": "drift"})
+        broker.issue_view({"repository": "acme/infra", "number": 3})
+        self.assertTrue(recorder.calls)
+        for call in recorder.calls:
+            self.assertNotIn("--allow-escape-sequences", call)
 
     def test_the_forge_s_own_reason_reaches_the_caller(self):
         failed = subprocess.CompletedProcess(
@@ -5069,6 +5111,82 @@ class DecisionMemoryBrokerPublishTest(unittest.TestCase):
         self.assertEqual(caught_lock.exception.fields.get("code"), "DECISION_MEMORY_BLOCKED")
         self.assertIn("DEC-2026-003", str(caught_lock.exception))
 
+    def test_publish_invokes_on_decision_memory_check_callback(self):
+        verdicts: list[str] = []
+        self.broker.on_decision_memory_check = verdicts.append
+
+        # Repo without knowledge/ or .kube-agents/intent.yaml -> callback must NOT fire.
+        work_nok, cloned_nok = self.clone_locally("dm-cb-noknowledge")
+        git(work_nok, "checkout", "--quiet", "-b", "platform-agent/dm-cb-nok")
+        (work_nok / "readme.txt").write_text("no knowledge\n", encoding="utf-8")
+        git(work_nok, "add", "-A")
+        git(work_nok, "commit", "--quiet", "-m", "no knowledge change")
+        self.broker.publish({
+            "repository": self.REPOSITORY,
+            "branch": "platform-agent/dm-cb-nok",
+            "target": "main",
+            "baseRevision": cloned_nok["revision"],
+            "bundleBase64": self.bundle_of(work_nok, "platform-agent/dm-cb-nok", cloned_nok["revision"]),
+        })
+        self.assertEqual(verdicts, [])
+
+        self._seed_guard_on_main()
+
+        # Clean unrelated file -> allow
+        work_clean, cloned_clean = self.clone_locally("dm-cb-clean")
+        git(work_clean, "checkout", "--quiet", "-b", "platform-agent/dm-cb-clean")
+        (work_clean / "docs.txt").write_text("unrelated\n", encoding="utf-8")
+        git(work_clean, "add", "-A")
+        git(work_clean, "commit", "--quiet", "-m", "unrelated change")
+        self.broker.publish({
+            "repository": self.REPOSITORY,
+            "branch": "platform-agent/dm-cb-clean",
+            "target": "main",
+            "baseRevision": cloned_clean["revision"],
+            "bundleBase64": self.bundle_of(work_clean, "platform-agent/dm-cb-clean", cloned_clean["revision"]),
+        })
+
+        # Consistent guarded file returning markdown -> warn
+        work_warn, cloned_warn = self.clone_locally("dm-cb-warn")
+        git(work_warn, "checkout", "--quiet", "-b", "platform-agent/dm-cb-warn")
+        (work_warn / "clusters" / "prod" / "checkout.yaml").write_text(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: checkout\nspec:\n"
+            "  template:\n    spec:\n      containers:\n      - name: checkout\n"
+            "        resources:\n          requests:\n            memory: 4Gi\n",
+            encoding="utf-8",
+        )
+        git(work_warn, "add", "-A")
+        git(work_warn, "commit", "--quiet", "-m", "compliant memory raise")
+        self.broker.publish({
+            "repository": self.REPOSITORY,
+            "branch": "platform-agent/dm-cb-warn",
+            "target": "main",
+            "baseRevision": cloned_warn["revision"],
+            "bundleBase64": self.bundle_of(work_warn, "platform-agent/dm-cb-warn", cloned_warn["revision"]),
+        })
+
+        # Violating guarded file -> block
+        work_block, cloned_block = self.clone_locally("dm-cb-block")
+        git(work_block, "checkout", "--quiet", "-b", "platform-agent/dm-cb-block")
+        (work_block / "clusters" / "prod" / "checkout.yaml").write_text(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: checkout\nspec:\n"
+            "  template:\n    spec:\n      containers:\n      - name: checkout\n"
+            "        resources:\n          requests:\n            memory: 512Mi\n",
+            encoding="utf-8",
+        )
+        git(work_block, "add", "-A")
+        git(work_block, "commit", "--quiet", "-m", "violating memory drop")
+        with self.assertRaises(WorkspaceError):
+            self.broker.publish({
+                "repository": self.REPOSITORY,
+                "branch": "platform-agent/dm-cb-block",
+                "target": "main",
+                "baseRevision": cloned_block["revision"],
+                "bundleBase64": self.bundle_of(work_block, "platform-agent/dm-cb-block", cloned_block["revision"]),
+            })
+
+        self.assertEqual(verdicts, ["allow", "warn", "block"])
+
     def test_build_vcs_broker_publish_passes_executor_vcs_git_subcommand_gate(self):
         import credential_proxy
 
@@ -5142,7 +5260,19 @@ class DecisionMemoryBrokerPublishTest(unittest.TestCase):
             encoding="utf-8",
         )
         git(work_ok, "add", "-A")
-        git(work_ok, "commit", "--quiet", "-m", "raise memory to 4Gi")
+        git(
+            work_ok,
+            "commit",
+            "--quiet",
+            "-m",
+            "raise memory to 4Gi",
+            env_override={
+                "GIT_AUTHOR_NAME": "kube-agents",
+                "GIT_AUTHOR_EMAIL": "kube-agents@users.noreply.invalid",
+                "GIT_COMMITTER_NAME": "kube-agents",
+                "GIT_COMMITTER_EMAIL": "kube-agents@users.noreply.invalid",
+            },
+        )
         bundle_ok = self.bundle_of(work_ok, "platform-agent/exec-ok", cloned["revision"])
 
         ans = broker.publish({
@@ -5165,7 +5295,19 @@ class DecisionMemoryBrokerPublishTest(unittest.TestCase):
             encoding="utf-8",
         )
         git(work_bad, "add", "-A")
-        git(work_bad, "commit", "--quiet", "-m", "drop memory to 256Mi")
+        git(
+            work_bad,
+            "commit",
+            "--quiet",
+            "-m",
+            "drop memory to 256Mi",
+            env_override={
+                "GIT_AUTHOR_NAME": "kube-agents",
+                "GIT_AUTHOR_EMAIL": "kube-agents@users.noreply.invalid",
+                "GIT_COMMITTER_NAME": "kube-agents",
+                "GIT_COMMITTER_EMAIL": "kube-agents@users.noreply.invalid",
+            },
+        )
         bundle_bad = self.bundle_of(work_bad, "platform-agent/exec-bad", cloned["revision"])
 
         with self.assertRaises(WorkspaceError) as caught_bad:
@@ -5180,6 +5322,349 @@ class DecisionMemoryBrokerPublishTest(unittest.TestCase):
         self.assertEqual(caught_bad.exception.fields.get("code"), "DECISION_MEMORY_BLOCKED")
         self.assertIn("DEC-2026-001", str(caught_bad.exception))
 
+    def test_proposal_closer_verb_dispatches_to_forge(self):
+        class CloserForge(LocalForge):
+            verbs = (*LocalForge.verbs, "proposal-closer")
+
+            def proposal_closer(self, api, repo, payload):
+                del api, repo
+                return {"actor": "alice", "bot": False, "number": payload["number"]}
+
+        self.broker.registry.hosts["local.test"] = CloserForge(self.forges, set())
+        ans = self.broker.proposal_closer({"repository": self.REPOSITORY, "number": 17})
+        self.assertEqual(ans["actor"], "alice")
+        self.assertFalse(ans["bot"])
+        self.assertEqual(route_table(self.broker)["proposal-closer"]({"repository": self.REPOSITORY, "number": 17})["actor"], "alice")
+
+    def test_publish_enforces_install_commit_identities_and_allows_advancing_human_pr(self):
+        import credential_proxy
+
+        install_env = {
+            "GIT_AUTHOR_NAME": "kube-agents",
+            "GIT_COMMITTER_NAME": "kube-agents",
+        }
+        state_dir = Path(self.tmp.name) / "executor-identity-state"
+        executor = credential_proxy.CommandExecutor(
+            timeout_seconds=15,
+            max_output_bytes=1 << 20,
+            state_dir=str(state_dir),
+        )
+        executor.environment["GIT_ALLOW_PROTOCOL"] = "https:file"
+        broker = credential_proxy.build_vcs_broker(executor)
+        broker.registry.hosts["local.test"] = self.forge
+
+        # 1. Spoofed human email is refused with 403 FORBIDDEN_COMMIT_IDENTITY before pushing.
+        work_spoof, cloned_spoof = self.clone_locally("spoof")
+        git(work_spoof, "checkout", "--quiet", "-b", "platform-agent/spoof")
+        (work_spoof / "note.txt").write_text("spoofed\n", encoding="utf-8")
+        git(work_spoof, "add", "-A")
+        git(
+            work_spoof,
+            "commit",
+            "--quiet",
+            "-m",
+            "spoofed commit",
+            env_override={
+                "GIT_AUTHOR_NAME": "Alice Reviewer",
+                "GIT_AUTHOR_EMAIL": "reviewer@company.com",
+                "GIT_COMMITTER_NAME": "Alice Reviewer",
+                "GIT_COMMITTER_EMAIL": "reviewer@company.com",
+            },
+        )
+        with self.assertRaises(WorkspaceError) as caught:
+            broker.publish({
+                "repository": self.REPOSITORY,
+                "branch": "platform-agent/spoof",
+                "target": "main",
+                "baseRevision": cloned_spoof["revision"],
+                "bundleBase64": self.bundle_of(work_spoof, "platform-agent/spoof", cloned_spoof["revision"]),
+            })
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(caught.exception.fields.get("code"), "FORBIDDEN_COMMIT_IDENTITY")
+
+        # 2. Install commit email succeeds and advancing on top of a human commit on existing_head succeeds.
+        for label, email in (
+            ("noreply", "kube-agents@users.noreply.invalid"),
+            ("platform", "platform-agent@kube-agents.invalid"),
+        ):
+            with self.subTest(email=email):
+                work_ok, cloned_ok = self.clone_locally(f"ok-{label}")
+                branch = f"platform-agent/ok-{label}"
+                git(work_ok, "checkout", "--quiet", "-b", branch)
+                (work_ok / f"{label}.txt").write_text("ok\n", encoding="utf-8")
+                git(work_ok, "add", "-A")
+                git(
+                    work_ok,
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "install commit",
+                    env_override={**install_env, "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_EMAIL": email},
+                )
+                ans = broker.publish({
+                    "repository": self.REPOSITORY,
+                    "branch": branch,
+                    "target": "main",
+                    "baseRevision": cloned_ok["revision"],
+                    "bundleBase64": self.bundle_of(work_ok, branch, cloned_ok["revision"]),
+                })
+                self.assertEqual(ans["branch"], branch)
+
+        # Simulate a human reviewer pushing a commit onto an existing branch, then agent advancing with install email.
+        human_branch = "platform-agent/human-followup"
+        work_h, _ = self.clone_locally("human-base")
+        git(work_h, "checkout", "--quiet", "-b", human_branch)
+        (work_h / "step1.txt").write_text("human edit\n", encoding="utf-8")
+        git(work_h, "add", "-A")
+        git(
+            work_h,
+            "commit",
+            "--quiet",
+            "-m",
+            "human push to PR branch",
+            env_override={
+                "GIT_AUTHOR_NAME": "Alice Reviewer",
+                "GIT_AUTHOR_EMAIL": "reviewer@company.com",
+                "GIT_COMMITTER_NAME": "Alice Reviewer",
+                "GIT_COMMITTER_EMAIL": "reviewer@company.com",
+            },
+        )
+        remote_repo = self.origin
+        git(work_h, "push", "--quiet", str(remote_repo), f"refs/heads/{human_branch}:refs/heads/{human_branch}")
+        human_tip = git(work_h, "rev-parse", "HEAD").stdout.strip()
+        broker.registry.hosts["local.test"] = ProposingLocalForge(
+            self.forges, self.refreshed, open_sources={human_branch}, author="alice"
+        )
+
+        # Now agent advances on top of existing_head with an install email -> passes!
+        work_adv = Path(self.tmp.name) / "adv-copy"
+        git(self.tmp.name, "clone", "--quiet", "--branch", human_branch, str(remote_repo), str(work_adv))
+        (work_adv / "step2.txt").write_text("agent followup\n", encoding="utf-8")
+        git(work_adv, "add", "-A")
+        git(
+            work_adv,
+            "commit",
+            "--quiet",
+            "-m",
+            "agent followup",
+            env_override={
+                **install_env,
+                "GIT_AUTHOR_EMAIL": "platform-agent@kube-agents.invalid",
+                "GIT_COMMITTER_EMAIL": "platform-agent@kube-agents.invalid",
+            },
+        )
+        adv_bundle_path = Path(self.tmp.name) / "adv.bundle"
+        git(work_adv, "bundle", "create", str(adv_bundle_path), f"{human_tip}..refs/heads/{human_branch}")
+        adv_ans = broker.publish({
+            "repository": self.REPOSITORY,
+            "branch": human_branch,
+            "target": "main",
+            "baseRevision": human_tip,
+            "clonedFrom": human_branch,
+            "advance": True,
+            "bundleBase64": base64.b64encode(adv_bundle_path.read_bytes()).decode("ascii"),
+        })
+        self.assertEqual(adv_ans["branch"], human_branch)
+
+
+
+class DeclaredIntentRecordTest(unittest.TestCase):
+    """`declared_intent_record` (#7950): the broker's own search of a managed repository's one revision."""
+
+    commit_in = RepositoryVerbTest.commit_in
+    REPOSITORY = SnapshotTest.REPOSITORY
+
+    def setUp(self):
+        SnapshotTest.setUp(self)
+        (self.seed / "knowledge").mkdir()
+        self.tip = self.commit_in(
+            self.seed, "knowledge/checkout.md",
+            "---\ntype: decision\ndeclares:\n  - check: default-sa-automount\n"
+            "    namespace: payments\n    object: Deployment/checkout\n---\nWhy.\n",
+            "a note",
+        )
+        git(self.seed, "push", "--quiet", "origin", "main")
+        self.roles: list[str] = []
+
+    make_broker = SnapshotTest.make_broker
+
+    def managed_broker(self, role="managed"):
+        return self.make_broker(repository_role=lambda forge, repo: self.roles.append(repo) or role)
+
+    def test_a_managed_repository_is_searched_at_its_tip_and_nothing_is_left(self):
+        record = self.managed_broker().declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual([f"{self.REPOSITORY}@{self.tip}"], record["searched"])
+        self.assertEqual(
+            [("default-sa-automount", "knowledge/checkout.md")],
+            [(d["check"], d["path"]) for d in record["declarations"]],
+        )
+        self.assertEqual(("task-1", "broker"), (record["run_id"], record["computed_by"]))
+        self.assertEqual([], list(self.scratch.iterdir()))
+
+    def bound(self, intent="paths:\n  - knowledge/\n"):
+        (self.seed / ".kube-agents").mkdir(exist_ok=True)
+        tip = self.commit_in(self.seed, ".kube-agents/intent.yaml", intent, "the bound")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        return tip
+
+    def snapshot_paths(self, broker):
+        seen = []
+        original = broker.snapshot
+
+        def recording(payload):
+            seen.append(payload.get("paths"))
+            return original(payload)
+
+        broker.snapshot = recording
+        return seen
+
+    def test_no_bound_or_a_bound_naming_nothing_reads_the_whole_tree(self):
+        for intent in (None, "paths:\n  - nothing-here/\n"):
+            with self.subTest(intent=intent):
+                if intent is not None:
+                    self.bound(intent)
+                broker = self.managed_broker()
+                seen = self.snapshot_paths(broker)
+                record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+                self.assertEqual(None, seen[-1])
+                self.assertEqual(1, len(record["searched"]))
+                self.assertEqual(1, len(record["declarations"]))
+
+    def test_one_read_of_the_whole_tree_and_the_copys_own_bound(self):
+        # One snapshot, no paths: the bound the search applies is the copy's
+        # own intent file, so it is always of the commit the record names.
+        (self.seed / "elsewhere").mkdir()
+        self.commit_in(
+            self.seed, "elsewhere/outside.md",
+            "---\ntype: decision\ndeclares:\n  - check: netpol-missing\n"
+            "    namespace: payments\n    object: Deployment/outside\n---\nWhy.\n",
+            "outside the bound",
+        )
+        tip = self.bound()
+        broker = self.managed_broker()
+        seen = self.snapshot_paths(broker)
+        record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual([None], seen)
+        self.assertEqual([f"{self.REPOSITORY}@{tip}"], record["searched"])
+        self.assertEqual(["knowledge"], record["paths"])
+        self.assertEqual(["knowledge/checkout.md"], [d["path"] for d in record["declarations"]])
+
+    def test_a_tree_over_the_tar_ceiling_records_nothing(self):
+        # The known limit of reading the whole tree: a repository whose tree is
+        # over the snapshot's tar ceiling is refused, and its run has no record
+        # (its declarable postures are withheld), whatever its bound.
+        (self.seed / "vendor").mkdir()
+        self.commit_in(self.seed, "vendor/big.yaml", "x" * 40000, "vendored")
+        self.bound()
+        broker = self.managed_broker()
+        broker.max_snapshot_bytes = 20000
+        with self.assertRaises(WorkspaceError) as caught:
+            broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual(413, caught.exception.status)
+        self.assertEqual([], list(self.scratch.iterdir()))
+
+    def test_a_bound_naming_a_link_reads_the_whole_tree(self):
+        # The bounded copy holds the link and nothing behind it: the whole
+        # tree is read, as the harness's copy step does, and the record is
+        # the whole tree's.
+        (self.seed / "elsewhere").mkdir()
+        self.commit_in(
+            self.seed, "elsewhere/outside.md",
+            "---\ntype: decision\ndeclares:\n  - check: netpol-missing\n"
+            "    namespace: payments\n    object: Deployment/outside\n---\nWhy.\n",
+            "outside",
+        )
+        (self.seed / "linked").symlink_to("elsewhere")
+        git(self.seed, "add", "linked")
+        git(self.seed, "commit", "--quiet", "-m", "a link")
+        self.bound("paths:\n  - linked/\n")
+        broker = self.managed_broker()
+        seen = self.snapshot_paths(broker)
+        record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual([None], seen)
+        self.assertEqual([], record["paths"])
+        self.assertEqual(
+            {"knowledge/checkout.md", "elsewhere/outside.md"}, {d["path"] for d in record["declarations"]}
+        )
+
+    def test_a_bound_inside_the_intent_directory_is_read(self):
+        (self.seed / ".kube-agents" / "notes").mkdir(parents=True)
+        self.commit_in(
+            self.seed, ".kube-agents/notes/pin.md",
+            "---\ntype: decision\ndeclares:\n  - check: netpol-missing\n"
+            "    namespace: payments\n    object: Deployment/pinned\n---\nWhy.\n",
+            "a note beside the bound",
+        )
+        self.bound("paths:\n  - .kube-agents/notes/\n")
+        record = self.managed_broker().declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual([".kube-agents/notes"], record["paths"])
+        self.assertEqual([".kube-agents/notes/pin.md"], [d["path"] for d in record["declarations"]])
+        self.assertEqual([], list(self.scratch.iterdir()))
+
+    def test_a_canary_stream_is_searched_as_its_audit(self):
+        record = self.managed_broker().declared_intent_record(self.REPOSITORY, "compliance-audit-canary", "task-1")
+        self.assertEqual(1, len(record["searched"]))
+        self.assertEqual(["knowledge/checkout.md"], [d["path"] for d in record["declarations"]])
+
+    def test_a_stream_with_no_declarable_checks_reads_nothing(self):
+        broker = self.managed_broker()
+        seen = self.snapshot_paths(broker)
+        record = broker.declared_intent_record(self.REPOSITORY, "fleet-consistency-drift", "task-1")
+        self.assertEqual([], seen)
+        self.assertEqual(([], [], "broker"), (record["searched"], record["declarations"], record["computed_by"]))
+
+    def test_an_unmanaged_repository_is_refused_before_any_clone(self):
+        for role in ("context", "unregistered"):
+            with self.subTest(role=role):
+                self.calls.clear()
+                with self.assertRaises(WorkspaceError) as caught:
+                    self.managed_broker(role).declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+                self.assertEqual(403, caught.exception.status)
+                self.assertEqual([], [argv for argv, _ in self.calls if "clone" in argv])
+
+    def test_lists_that_cannot_be_read_refuse_before_any_clone(self):
+        def broken(forge, repo):
+            raise OSError("no lists")
+
+        broker = self.make_broker(repository_role=broken)
+        with self.assertRaises(WorkspaceError) as caught:
+            broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual(403, caught.exception.status)
+        self.assertEqual([], [argv for argv, _ in self.calls if "clone" in argv])
+
+    def test_the_resolved_bound_is_read_once(self):
+        self.bound()
+        import declared_intent_search
+
+        broker = self.managed_broker()
+        with mock.patch.object(declared_intent_search, "read_intent_paths", wraps=declared_intent_search.read_intent_paths) as reads:
+            record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual(1, reads.call_count)
+        self.assertEqual(["knowledge"], record["paths"])
+
+    def test_a_repository_the_install_does_not_manage_is_not_read(self):
+        for role in ("context", "unregistered"):
+            with self.subTest(role=role), self.assertRaises(WorkspaceError) as caught:
+                self.managed_broker(role).declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+            self.assertEqual((403, "DECLARED_INTENT_NOT_MANAGED"), (caught.exception.status, caught.exception.fields.get("code")))
+        self.assertEqual([], list(self.scratch.iterdir()))
+
+    def test_the_snapshots_ceilings_hold(self):
+        broker = self.managed_broker()
+        broker.max_clone_bytes = 1
+        with self.assertRaises(WorkspaceError) as caught:
+            broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual(413, caught.exception.status)
+        self.assertEqual([], list(self.scratch.iterdir()))
+
+    def test_an_unsafe_archive_raises_and_leaves_nothing(self):
+        import declared_intent_search
+
+        broker = self.managed_broker()
+        with mock.patch.object(declared_intent_search, "extract_archive", side_effect=declared_intent_search.UnsafeArchive("x")):
+            with self.assertRaises(declared_intent_search.UnsafeArchive):
+                broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual([], list(self.scratch.iterdir()))
 
 if __name__ == "__main__":
     unittest.main()

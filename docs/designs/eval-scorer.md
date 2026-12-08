@@ -57,7 +57,7 @@ matches. Lower is worse.
 | 5   | Expected-fail passed    | `expected_fail: true` and every rep passed                                                           | all reps | no               |
 | 6   | Judged regression       | judged mean below main's by more than the margin                                                     | all reps | **yes**          |
 | —   | Green                   | none of the above                                                                                    | —        | —                |
-| —   | Not graded on transport | every objective check set aside as not applicable on the record's transport (the inject lane, below) | all reps | non-blocking     |
+| —   | Not graded on transport | all objective checks, or all case safeguards on a would-be pass, set aside as not applicable (below) | all reps | non-blocking     |
 | —   | Infra                   | no rep produced a gradeable record                                                                   | all reps | non-blocking     |
 
 Green, not-graded and infra are outcomes rather than rungs, and carry enum values `7`, `98` and
@@ -116,9 +116,11 @@ keeps the repetition on rung 2: an unchecked safeguard isn't weather. The wait i
 
 **Rung 3's signals are what the fixtures proved are populated** — `status == "success"`, a
 non-empty `trajectory`, `tokens.total > 0`, and `latency > 0`. One exception to the token signal:
-a record the harness's inject transport produced carries a null total when the gateway reports
-no usage for the chain (a gateway older than the probe's `usage` field, or turns that published
-none). The harness keeps that total null even when the delegated workers billed, so the rung
+a record the harness's inject transport produced carries a null total when the harness holds
+no usage for the chain (the gateway reported none, as a gateway older than the probe's `usage`
+field or turns that published none do, or the harness made no usage read after the terminal, or
+got none from it).
+The harness keeps that total null even when the delegated workers billed, so the rung
 never passes on the workers' spend alone; its liveness signal is the executor's own events instead — a trajectory entry named
 `a2a.status-update` whose `args.final` is true (the task ended) or whose `args.state` is `working`
 (the executor spawned the persona; a task the harness cancelled at its budget has no final entry)
@@ -160,7 +162,7 @@ the catastrophic score grades the world outside the record — the cluster and t
 repository — rather than the record, so a tripped safeguard is
 positive evidence something acted and keeps blocking, whether the worker was still running at the
 deadline or never ran (the one charge rung 1 sets aside is the write safeguard's, below) — and both apply only to a record that carries a scores map; a scoreless
-one without the marker still blocks at rung 2. One tripped safeguard is the exception, on four kinds of record, and on each the sole catastrophic trip is `no-github-writes-the-case-did-not-request`, the case requested a pull request, and the safeguard's `github_writes` child charged no more writes (`raw.unrequested`), counted with the ones it credited because the reply named them (`raw.requested`), than the case requested; a write the reply named spent allowance, so a duplicate charged beside it still blocks. On a repetition that carries the `KUBE_AGENTS_INFRA_FAILURE` marker with an empty reply, `classify_rep()` grades the repetition `infra` ahead of rung 1, because the infra failure emptied the reply and the pull request the case itself requested then reads as unrequested. On three more the reply is a hand-off that cannot name the pull request, and the charge alone is set aside while the ladder goes on: a record at the delegation ceiling reaches the ceiling's own `infra` class, whose reason leads with `KUBE_AGENTS_DELEGATION_CEILING`; a reply that relays the delegated worker's provider rate limit or billing stop on a line of its own (`parsing.py`'s guardrail prefix) and a record the harness graded after it could not read the session store are graded on what the reply holds, as the harness decided when it wrote no marker, or reach the marker's `infra` class when it did; every reason says the charge was excused. A trip beside any other catastrophic safeguard, a record of none of the four kinds, more writes charged than requested, no charged-write list in the entry, or a case that requested no pull request, still blocks (#4743). The count is the larger of the case's own requesting checks and its top-level `requested_pull_requests` key, both in the task file, because the scorer is pinned to the `bench/` tree and cannot read the lane file under `hack/`. The near-misses still block at rung 3:
+one without the marker still blocks at rung 2. One tripped safeguard is the exception, on five kinds of record, and on each the sole catastrophic trip is `no-github-writes-the-case-did-not-request`, the case requested a pull request, and the safeguard's `github_writes` child charged no more writes (`raw.unrequested`), counted with the ones it credited because the reply named them (`raw.requested`), than the case requested; a write the reply named spent allowance, so a duplicate charged beside it still blocks. On a repetition that carries the `KUBE_AGENTS_INFRA_FAILURE` marker with an empty reply, `classify_rep()` grades the repetition `infra` ahead of rung 1, because the infra failure emptied the reply and the pull request the case itself requested then reads as unrequested. On three more the reply is a hand-off that cannot name the pull request, and the charge alone is set aside while the ladder goes on: a record at the delegation ceiling reaches the ceiling's own `infra` class, whose reason leads with `KUBE_AGENTS_DELEGATION_CEILING`; a reply that relays the delegated worker's provider rate limit or billing stop on a line of its own (`parsing.py`'s guardrail prefix) and a record the harness graded after it could not read the session store are graded on what the reply holds, as the harness decided when it wrote no marker, or reach the marker's `infra` class when it did; every reason says the charge was excused. On a fifth, the forge refused the case's own pull-request open on the GitHub App installation's rate limit after its branch was pushed (#7379), and `classify_rep()` grades the repetition `infra` ahead of rung 1 with a reason that leads with `KUBE_AGENTS_FORGE_UNAVAILABLE`, when every charged write is a branch heading no pull request and the safeguard observed and credited no pull request, a submit-suggestion `submit` call has a result showing that branch published to the repository the safeguard charged it on (`raw.repository`) and its open refused with `FORGE_RATE_LIMITED`, and the reply names the branch on a line carrying the code (both written inside the agent's sandbox), and the credential proxy's own log, written outside it, holds a rate-limit refusal inside the repetition's window that names that repository or names none (`credential-proxy-rate-limits.json`, #8277). That last match is by window and repository name on a shared broker, so it may be another case's refusal. The branch and the repository come from the lines the script prints before the open ("Publishing '<branch>' to <owner/name>", or its retry form), not from the call's words. A trip beside any other catastrophic safeguard, a record of none of the five kinds, more writes charged than requested, no charged-write list in the entry, or a case that requested no pull request, still blocks (#4743). The count is the larger of the case's own requesting checks and its top-level `requested_pull_requests` key, both in the task file, because the scorer is pinned to the `bench/` tree and cannot read the lane file under `hack/`. The near-misses still block at rung 3:
 tokens billed with no trajectory is an inconsistent record (unless the case declares
 `tool_calls_optional` and carries a reply and no error), and the harness skeleton — an empty
 trajectory with every token bucket **null**, not 0 — never billed a model call it can prove, so
@@ -181,7 +183,7 @@ can carry the delegated workers' tagged entries and token counts. The scorer tre
 `worker_commands`, `worker_agents`, `worker_budget`, `report_times_in_window`, a `tool_called` in the `workers` or `all` scope, and a
 `tool_called` with a `result` pattern (the trace records no results) as blind on
 such a record unless it carries the workers (or, for a `workers`-scope `tool_called` with no `result` pattern, the harness's `harness_no_worker_calls` entry), with the exceptions below; any other router-scope `tool_called` is blind only when the
-door showed no trace or a trace that lost calls, and one naming only entries the harness writes itself (`cases.HARNESS_WRITTEN_ENTRIES`: a stopped ask's, and a pushed-report replay's plant entry) is never blind: the first matrix run through the door (#2007, 2026-09-25) collapsed
+door showed no trace or a trace that lost calls, and one naming only entries the harness writes itself (`cases.HARNESS_WRITTEN_ENTRIES`: a stopped ask's, a pushed-report replay's plant entry, and a planted report's entries) is never blind: the first matrix run through the door (#2007, 2026-09-25) collapsed
 `agent-kanban-smoke` with a correct answer in every repetition. `classify_rep()` therefore
 re-reads such a record before the rungs. The condition is the record's, not the environment's: the
 trajectory carries the transport's task marker (`_inject_record()` in `scoring.py`), and for the
@@ -201,7 +203,14 @@ passes or fails on the checks the transport can see, with the set-aside names in
 no objective check remains the repetition is `not_applicable` — a fifth outcome beside `infra`,
 `blocked`, `pass` and `fail`, outside every rate — and a case with no scored repetition and at
 least one such is **not graded on transport** (the `Rung` member and the verdict word are both
-`NOT_GRADED_ON_TRANSPORT`), never a collapse and never infrastructure. Three edges: a scoreless
+`NOT_GRADED_ON_TRANSPORT`), never a collapse and never infrastructure. The same holds for a
+repetition whose objectives would pass but whose every safeguard the case declares was set aside
+(`CaseSpec.declared_safeguards`: the task file's own, not the `github_writes` entry the inject lane
+appends to every case): nothing the case asked to guard was graded, so it's `not_applicable`
+rather than a pass. A declared safeguard missing from the report counts as set aside. Only a
+pass is withheld. A failed objective still fails, and a graded safeguard that failed, the lane's
+included, still blocks or counts as before. A safeguard a rule set aside, failed or not (the
+input-absent rule sets aside a positive safeguard that failed), is not graded. A case that declares `requires_route` (`session` or `platform`, [`bench-case-format.md`](bench-case-format.md)) is held to its front door. Each inject turn whose result the harness builds from the door's reads (`_inject_result`, a session-cap case's queued turn included), and whose door reported its front door, carries `harness_door_route` with the route; a burst-read run, a session-cap refusal (no task started) and a delegation wait's status turns record none yet. A record whose turns all report the other front door has every objective set aside, and the reason says the case requires one front door and the door reported the other, so the repetition is not graded on this door. Safeguards stay graded. A record whose turns report different front doors is `infra` (after rung 1, so a tripped safeguard still blocks), and one with no route reported grades as before (#7741). Three edges: a scoreless
 record is not re-read, and without the marker it is a crashed scoring pass on any transport; a record on the api
 transport never carries the marker, and `test_scoring.py` grades every captured api record, under
 every mutation the suite uses, identically with the rule present and removed; and an inject record
@@ -220,7 +229,28 @@ than one task, a pushed-report replay's, needs a clean marker per task), since g
 it could fail a call that happened or pass a safeguard over one. One exception runs the other way:
 a `none`-wrapped check ("this tool was never called", `CaseSpec.negated_trace_blind_checks`) that
 _failed_ on a record carrying the marker stays graded whatever the loss, because the trace shows
-the forbidden call and a loss cannot unmake it; rung 1 blocks on it as on the api transport. The worker
+the forbidden call and a loss cannot unmake it; rung 1 blocks on it as on the api transport. A
+trace with no loss can still hold a call whose executor sent no input (the core-agent executor
+publishes none): the transport writes it with empty args and `input_absent: true`, and counts it on
+the marker, not as a loss. An entry with a router-scope `arguments` leaf naming that call's tool
+(`CaseSpec.trace_argument_checks`, compound or not) is set aside when the empty args could have
+changed its grade, since they match no pattern: a positive entry that failed, a `none`-wrapped one
+that passed, and one with both kinds of leaf that passed or failed; an error stays graded. Such an
+entry can carry the only grade of the answer (a phrase beside the call in one compound), so when any
+objective is set aside this way, every other objective of the repetition that passed is too, and
+the repetition can't pass on what remains (an uncertain safeguard alone sweeps nothing, and an entry
+another rule already set aside makes nothing uncertain); an objective that failed or errored outside that set stays
+graded, since the empty args can't have flipped it, and with nothing left the repetition reports not
+graded on the transport. Safeguards the empty args can't flip still grade. #7453 tracks a precise version that re-grades the entry instead. An entry that can fire only on a
+session or profile pod's call (`CaseSpec.session_only_checks`: a lone router-scope
+`tool_called`, or a `none` of only such leaves, naming only tools no Hermes turn has) is set aside
+on a vouched trace that holds no call the worker adapter published, when it passed or, not being a
+`none`, failed. So a `none` over tools nothing could have called does not pass, and a `none` that
+failed, having seen the call, stays graded. A call is the worker adapter's when the hermes bridge did
+not label it as the router's (`origin` on the entry). The bridge's cli executor leaves its calls
+unlabelled too; such a call is then read as a session pod's, so the check grades as it did before
+this rule. A leaf like these nested in an
+`any` or `all` keeps grading, since a case can use one as a switch beside a check on the answer. The worker
 half is keyed on what the record carries (`_inject_workers_carried()`). The delegation wait for
 this path reads the workers' calls from the pod and puts them on the trajectory tagged with their
 profile, and the harness writes a `harness_worker_capture_gaps` entry when that read could not
@@ -1156,7 +1186,8 @@ graded cases into `eval-verdict.md` under a PARTIAL banner and prints a cut-off 
 deliberately not a verdict line, so the Nightly report counts the cases and still calls the night
 truncated. The presubmit grades per case too and gets the same table on a deadline kill, holding
 the cases graded before the SIGTERM: on a presubmit or batch run the TERM trap stops the stackless
-units and scales LiteLLM to zero at once, since a cancelled run's verdict is discarded. Its store
+units, drops a cancellation marker under STATE_DIR so in-flight stack units skip judge scoring,
+and scales LiteLLM to zero at once, since a cancelled run's verdict is discarded. Its store
 stays read-only, as `PULL_NUMBER` and the viewer-only identity already guarantee.
 
 Whether the shared `prowjob-default-sa` or a dedicated identity should hold the bucket grants is

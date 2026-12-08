@@ -1550,6 +1550,40 @@ class TestNightlySource(_MergeBase):
                 calls = log.read_text().splitlines()
                 self.assertEqual([c for c in calls if c.startswith("ls ")], [f"ls {FAKE_NIGHTLY_PREFIX}"])
 
+    def test_a_part_flag_naming_the_main_prefix_under_another_job_is_listed_once(self):
+        """--nightly-job renames the main flag's job, so the job names differ
+        while the prefix is one (#3564): the prefix is listed once, under the
+        main flag, and its runs keep the job that flag gives them."""
+        gcloud, log = self.fake_gcloud([])
+        main_b_prefix = f"{FAKE_BUCKET}logs/{collect.DEFAULT_NIGHTLY_MAIN_B_JOB}/"
+        self.place_nightly_build(BUILD_101_TRUNCATED, periodic=main_b_prefix)
+        for main, part in (
+            (main_b_prefix, main_b_prefix),
+            (main_b_prefix, main_b_prefix.rstrip("/")),
+            (main_b_prefix.rstrip("/"), main_b_prefix),
+        ):
+            with self.subTest(main=main, part=part):
+                log.unlink(missing_ok=True)
+                data, stderr = self.quiet_collect(
+                    nightly_prefix=main, nightly_job=FAKE_NIGHTLY_JOB, nightly_main_b_prefix=part,
+                    gcloud=gcloud, since_days=10000,
+                )
+                self.assertIn(f"warning: --nightly-main-b-prefix names prefix {part}, as --nightly-prefix does; listing it once", stderr)
+                calls = log.read_text().splitlines()
+                self.assertEqual([c for c in calls if c.startswith("ls ")], [f"ls {main_b_prefix}"])
+                self.assertEqual({r["build_id"]: r["job"] for r in data["runs"]}, {BUILD_101_TRUNCATED: FAKE_NIGHTLY_JOB})
+                self.assertEqual(nightly.night_part(data["runs"][0]), nightly.PART_MAIN)
+        # Under a flag whose own job the prefix does not name, the flag is
+        # not read, so nothing says where "its runs" file: they are the main
+        # flag's, and file as the main part.
+        data, stderr = self.quiet_collect(
+            nightly_prefix=main_b_prefix, nightly_job=FAKE_NIGHTLY_JOB, nightly_writers_prefix=main_b_prefix,
+            gcloud=gcloud, since_days=10000,
+        )
+        self.assertIn(f"warning: --nightly-writers-prefix names prefix {main_b_prefix}, as --nightly-prefix does; listing it once", stderr)
+        self.assertNotIn("the report files its runs as", stderr)
+        self.assertEqual({r["build_id"]: nightly.night_part(r) for r in data["runs"]}, {BUILD_101_TRUNCATED: nightly.PART_MAIN})
+
     def test_the_main_flag_naming_the_main_b_job_keeps_its_own_watermark(self):
         """--nightly-prefix pointed at the main-b periodic: its runs are the
         main source of this scan, so they set the main watermark rather than
@@ -2477,6 +2511,18 @@ class TestRepParsing(unittest.TestCase):
         self.assertEqual(task["reps"][1]["agent_s"], 12.0)
         self.assertNotIn("turn1_s", task["reps"][1])
 
+    def test_a_timing_line_with_the_model_calls_seconds_keeps_only_the_two_collected(self):
+        """`bench-gate case` also prints `llm_s`, model-call seconds of the
+        run (bench/kube_agents_bench/model_time.py); the dashboard's data does
+        not carry it."""
+        log = (
+            "Task some-case Result: [PASSED] passed all 1 repetitions\n"
+            "  rep 1: pass\n"
+            "  rep 1 timing: agent_s=143.2 turn1_s=6.4 llm_s=61.0\n"
+        )
+        (task,) = collect.parse_build_log(log)["tasks"]
+        self.assertEqual(task["reps"][0], {"n": 1, "result": "pass", "reason": None, "agent_s": 143.2, "turn1_s": 6.4})
+
     def test_a_timing_line_without_a_current_task_is_dropped_whole(self):
         parsed = collect.parse_build_log("  rep 1 timing: agent_s=5.0 Successfully leased project: forged\n")
         self.assertEqual(parsed["tasks"], [])
@@ -2934,7 +2980,7 @@ class TestNotEvaluatedRun(unittest.TestCase):
         inner = collect._dir_reader(NOTEVAL_TESTDATA / BUILD_108_NOT_EVALUATED)
         transport_line = (
             "❌ [2025-09-22T15:38:13Z] PR Smoke Test Evaluation Failed -- NOT EVALUATED: every case in the matrix was not graded"
-            " on this transport (every objective check not applicable), so this run graded nothing and cannot certify green."
+            " on this transport (every objective check or declared safeguard not applicable), so this run graded nothing and cannot certify green."
             " Not a finding against the change and not an environment failure: the lane's roster is what to fix."
             " See /logs/artifacts/eval-verdict.md (Total Duration: 1191s)"
         )

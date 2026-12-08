@@ -1330,6 +1330,34 @@ class WebhookBackendTest(unittest.TestCase):
         graded = grade([hook("g.example.com", POD_GATE, policy="Fail")], *LIVE)
         self.assertEqual((graded["blocking"], graded["outage"], graded["evaluated"]), ([], [], 1))
 
+    def test_a_webhook_whose_backend_answered_is_named_under_answered(self):
+        # The identity of a finding and nothing else: the configuration, its kind, the webhook and
+        # the Service. A reader that asks which webhooks the run checked gets the names here.
+        graded = grade([hook("g.example.com", POD_GATE, policy="Fail")], *LIVE, kind="MutatingWebhookConfiguration")
+        self.assertEqual(
+            graded["answered"],
+            [{"webhook": "gate/g.example.com", "config_kind": "MutatingWebhookConfiguration", "config": "gate", "name": "g.example.com", "service": "scen/gate-svc"}],
+        )
+
+    def test_evaluated_is_the_three_lists_together(self):
+        # One webhook per list beside the three that are counted and not checked: `evaluated` is
+        # the webhooks whose backend the run checked, and each of them is in exactly one list.
+        off_path = [rule(["configmaps"])]
+        hooks = [
+            hook("live.example.com", POD_GATE, policy="Fail"),
+            hook("dead-on-path.example.com", POD_GATE, policy="Fail", service=("scen", "gone-svc")),
+            hook("dead-off-path.example.com", off_path, policy="Fail", service=("scen", "gone-svc")),
+            hook("open.example.com", POD_GATE, policy="Ignore"),
+            hook("url.example.com", POD_GATE, policy="Fail", service=None, url="https://localhost:5443/v"),
+            hook("empty.example.com", [], policy="Fail"),
+        ]
+        graded = grade(hooks, *LIVE)
+        self.assertEqual([f["name"] for f in graded["answered"]], ["live.example.com"])
+        self.assertEqual([f["name"] for f in graded["blocking"]], ["dead-on-path.example.com"])
+        self.assertEqual([f["name"] for f in graded["outage"]], ["dead-off-path.example.com"])
+        self.assertEqual(graded["evaluated"], len(graded["answered"]) + len(graded["blocking"]) + len(graded["outage"]))
+        self.assertEqual((graded["fail_open"], graded["url_backends"], graded["no_rules"]), (1, 1, 1))
+
     def test_endpoint_without_a_ready_condition_counts_as_ready(self):
         graded = grade([hook("g.example.com", POD_GATE, policy="Fail")], [service("scen", "gate-svc")], [endpoint_slice("scen", "gate-svc", [None])])
         self.assertEqual(graded["blocking"], [])
@@ -1411,7 +1439,7 @@ class WebhookBackendTest(unittest.TestCase):
 
     def test_fail_open_and_url_backends_are_counted_not_graded(self):
         graded = grade([hook("a.example.com", POD_GATE, policy="Ignore"), hook("e.example.com", POD_GATE, policy="Fail", service=None, url="https://localhost:5443/v")])
-        self.assertEqual((graded["blocking"], graded["outage"]), ([], []))
+        self.assertEqual((graded["blocking"], graded["outage"], graded["answered"]), ([], [], []))
         self.assertEqual((graded["fail_open"], graded["url_backends"], graded["evaluated"]), (1, 1, 0))
 
 
@@ -1968,6 +1996,466 @@ class WebhookScopeTest(unittest.TestCase):
         items = [webhook_config("ValidatingWebhookConfiguration", "v", []), webhook_config("MutatingWebhookConfiguration", "m", []), service("scen", "s"), endpoint_slice("scen", "s", [True]), namespace("kube-system"), {"kind": "PodDisruptionBudget"}, "junk"]
         configs, services, slices, namespaces = r.split_webhook_items(items)
         self.assertEqual(([c["metadata"]["name"] for c in configs], len(services), len(slices), [n["metadata"]["name"] for n in namespaces]), (["v", "m"], 1, 1, ["kube-system"]))
+
+
+class SystemCrdWebhookTest(unittest.TestCase):
+    """GKE 1.35+ system CRD webhook checks: capacitybuffers.autoscaling.x-k8s.io
+    and apiextensions.k8s.io customresourcedefinitions."""
+
+    def _seeded_crd_gate(self):
+        h = hook(
+            "crd-gate.seeded.invalid",
+            [rule(["capacitybuffers"], operations=("CREATE", "UPDATE"), groups=("autoscaling.x-k8s.io",), scope="Namespaced", versions=("*",))],
+            policy="Fail",
+            service=("seeded-upgrade", "nonexistent-crd-gate"),
+        )
+        h["objectSelector"] = {"matchLabels": {"managed-by": "kube-agents-seeded-fleet"}}
+        return webhook_config("ValidatingWebhookConfiguration", "seeded-crd-gate", [h])
+
+    def test_gke_system_crd_applies_thresholds(self):
+        self.assertTrue(r.gke_system_crd_applies((1, 35, 0, 0), None))
+        self.assertTrue(r.gke_system_crd_applies((1, 36, 4, 100), (1, 36, 4, 200)))
+        self.assertTrue(r.gke_system_crd_applies((1, 34, 9, 100), (1, 35, 2, 100)))
+        self.assertFalse(r.gke_system_crd_applies((1, 34, 9, 100), (1, 34, 12, 100)))
+        self.assertFalse(r.gke_system_crd_applies((1, 34, 9, 100), None))
+        self.assertFalse(r.gke_system_crd_applies(None, None))
+
+    def test_crd_is_established(self):
+        self.assertTrue(r.crd_is_established({"status": {"conditions": [{"type": "Established", "status": "True"}]}}))
+        self.assertFalse(r.crd_is_established({"status": {"conditions": [{"type": "Established", "status": "False"}]}}))
+        self.assertFalse(r.crd_is_established({"status": {"conditions": [{"type": "NamesAccepted", "status": "True"}]}}))
+        self.assertFalse(r.crd_is_established(None))
+
+    def test_seeded_crd_gate_blocks_on_1_35_and_stays_outage_below_1_35(self):
+        cfg = self._seeded_crd_gate()
+        on_135 = r.grade_webhooks([cfg], [], [], system_crd_applies=True)
+        self.assertEqual([f["webhook"] for f in on_135["blocking"]], ["seeded-crd-gate/crd-gate.seeded.invalid"])
+        self.assertEqual(on_135["outage"], [])
+        self.assertEqual(
+            on_135["blocking"][0]["system_crd_matches"],
+            ["CREATE capacitybuffers in autoscaling.x-k8s.io", "UPDATE capacitybuffers in autoscaling.x-k8s.io"],
+        )
+        below_135 = r.grade_webhooks([cfg], [], [], system_crd_applies=False)
+        self.assertEqual(below_135["blocking"], [])
+        self.assertEqual([f["webhook"] for f in below_135["outage"]], ["seeded-crd-gate/crd-gate.seeded.invalid"])
+
+    def test_grade_system_crd_webhooks_flags_seeded_crd_gate_critical_even_when_crd_established(self):
+        cfg = self._seeded_crd_gate()
+        findings = r.grade_system_crd_webhooks([cfg], [], [], crd_established=True, crd_present=True)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["object"], "ValidatingWebhookConfiguration/seeded-crd-gate")
+        self.assertEqual(findings[0]["severity"], "critical")
+        self.assertTrue(findings[0]["backend_unreachable"])
+        self.assertIn("nonexistent-crd-gate", findings[0]["excerpt"])
+        self.assertIn("capacitybuffers in autoscaling.x-k8s.io", findings[0]["excerpt"])
+
+    def test_apiextensions_crd_write_blocks_even_with_kube_system_namespace_exemption(self):
+        exempt = {"matchExpressions": [{"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": ["kube-system"]}]}
+        h = scoped(
+            hook("crd-policy.example.com", [rule(["customresourcedefinitions"], operations=("CREATE", "UPDATE"), groups=("apiextensions.k8s.io",), scope="Cluster", versions=("v1",))], policy="Fail"),
+            exempt,
+        )
+        cfg = webhook_config("ValidatingWebhookConfiguration", "crd-policy", [h])
+        live_findings = r.grade_system_crd_webhooks([cfg], *LIVE, crd_established=True, crd_present=True)
+        self.assertEqual(len(live_findings), 1)
+        self.assertEqual(live_findings[0]["severity"], "major")
+        self.assertIn("CREATE customresourcedefinitions in apiextensions.k8s.io", live_findings[0]["excerpt"])
+        unestablished = r.grade_system_crd_webhooks([cfg], *LIVE, crd_established=False, crd_present=True)
+        self.assertEqual(unestablished[0]["severity"], "critical")
+        self.assertIn("not Established", unestablished[0]["excerpt"])
+
+    def test_wildcard_gatekeeper_rule_and_kube_system_exemption(self):
+        wildcard_h = hook("gatekeeper.sh", [rule(["*"], operations=("CREATE", "UPDATE"), groups=("*",), scope="*")], policy="Fail")
+        cfg = webhook_config("ValidatingWebhookConfiguration", "gatekeeper-validating-webhook-configuration", [wildcard_h])
+        findings = r.grade_system_crd_webhooks([cfg], *LIVE, crd_established=True, crd_present=True)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["severity"], "major")
+        self.assertIn("customresourcedefinitions in apiextensions.k8s.io", findings[0]["excerpt"])
+        self.assertIn("capacitybuffers in autoscaling.x-k8s.io", findings[0]["excerpt"])
+
+        exempt = {"matchExpressions": [{"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": ["kube-system"]}]}
+        namespaced_h = scoped(
+            hook("gatekeeper.sh", [rule(["*"], operations=("CREATE", "UPDATE"), groups=("*",), scope="Namespaced")], policy="Fail"),
+            exempt,
+        )
+        cfg_safe = webhook_config("ValidatingWebhookConfiguration", "gatekeeper-namespaced", [namespaced_h])
+        self.assertEqual(r.grade_system_crd_webhooks([cfg_safe], *LIVE, crd_established=True, crd_present=True), [])
+
+    def test_gke_io_and_xk8s_io_group_matching_and_exemptions(self):
+        gke_h = hook("gke-gate.example.com", [rule(["managedcertificates"], operations=("CREATE",), groups=("networking.gke.io",))], policy="Fail")
+        gke_cfg = webhook_config("MutatingWebhookConfiguration", "gke-gate", [gke_h])
+        findings = r.grade_system_crd_webhooks([gke_cfg], *LIVE, crd_established=True)
+        self.assertEqual([f["object"] for f in findings], ["MutatingWebhookConfiguration/gke-gate"])
+
+        # GKE-managed addon is skipped by label OR by components.gke.io/component-name annotation.
+        gke_cfg["metadata"]["labels"] = {"addonmanager.kubernetes.io/mode": "Reconcile"}
+        self.assertEqual(r.grade_system_crd_webhooks([gke_cfg], *LIVE, crd_established=True), [])
+
+        gke_ann_cfg = webhook_config("MutatingWebhookConfiguration", "gke-ann-gate", [gke_h])
+        gke_ann_cfg["metadata"]["annotations"] = {"components.gke.io/component-name": "gmp-operator"}
+        self.assertTrue(r.is_gke_managed_webhook(gke_ann_cfg))
+        self.assertEqual(r.grade_system_crd_webhooks([gke_ann_cfg], *LIVE, crd_established=True), [])
+        # Even a dead GKE-managed add-on webhook does not enter grade_webhooks blocking via system CRD rules.
+        graded_addon = r.grade_webhooks([gke_ann_cfg], [], [], system_crd_applies=True)
+        self.assertEqual(graded_addon["blocking"], [])
+        self.assertEqual([f["webhook"] for f in graded_addon["outage"]], ["gke-ann-gate/gke-gate.example.com"])
+
+        # Explicit apiVersions: v1beta1 matches capacitybuffers, v1alpha1 does not.
+        v1beta1_h = hook("cb-beta.example.com", [rule(["capacitybuffers"], operations=("CREATE",), groups=("autoscaling.x-k8s.io",), versions=("v1beta1",))], policy="Fail")
+        v1alpha1_h = hook("cb-alpha.example.com", [rule(["capacitybuffers"], operations=("CREATE",), groups=("autoscaling.x-k8s.io",), versions=("v1alpha1",))], policy="Fail")
+        self.assertEqual(r.system_crd_write_matches(v1beta1_h), ["CREATE capacitybuffers in autoscaling.x-k8s.io"])
+        self.assertEqual(r.system_crd_write_matches(v1alpha1_h), [])
+
+        # Specific third-party *.x-k8s.io resource (like kubeagents.x-k8s.io/platformagents) is NOT flagged.
+        own_op = webhook_config(
+            "ValidatingWebhookConfiguration",
+            "kube-agents-webhook",
+            [hook("vplatformagent.kb.io", [rule(["platformagents"], operations=("CREATE", "UPDATE"), groups=("kubeagents.x-k8s.io",), versions=("v1alpha1",))], policy="Fail")],
+        )
+        self.assertEqual(r.grade_system_crd_webhooks([own_op], *LIVE, crd_established=True), [])
+
+        # Wildcard resource on *.x-k8s.io IS flagged when admitting kube-system.
+        wild_xk8s = webhook_config(
+            "ValidatingWebhookConfiguration",
+            "wild-xk8s",
+            [hook("wild.example.com", [rule(["*"], operations=("CREATE",), groups=("cluster.x-k8s.io",))], policy="Fail")],
+        )
+        self.assertEqual([f["object"] for f in r.grade_system_crd_webhooks([wild_xk8s], *LIVE, crd_established=True)], ["ValidatingWebhookConfiguration/wild-xk8s"])
+
+    def test_fail_open_url_backend_and_unrelated_webhooks_are_not_flagged(self):
+        configs = [
+            webhook_config("ValidatingWebhookConfiguration", "fail-open", [hook("a", [rule(["capacitybuffers"], groups=("autoscaling.x-k8s.io",))], policy="Ignore")]),
+            webhook_config("ValidatingWebhookConfiguration", "warden", [hook("w", [rule(["*"], groups=("*",))], policy="Fail", service=None, url="https://localhost:5443/v")]),
+            webhook_config("ValidatingWebhookConfiguration", "seeded-fail-closed-gate", [hook("g", [rule(["configmaps"], groups=("",))], policy="Fail")]),
+        ]
+        self.assertEqual(r.grade_system_crd_webhooks(configs, [], [], crd_established=True, crd_present=True), [])
+
+    def test_unestablished_capacitybuffers_crd_with_no_offending_webhook_is_flagged_critical(self):
+        findings = r.grade_system_crd_webhooks([], [], [], crd_established=False, crd_present=True)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["object"], "CustomResourceDefinition/capacitybuffers.autoscaling.x-k8s.io")
+        self.assertEqual(findings[0]["severity"], "critical")
+
+    def test_multi_hook_configuration_folds_into_one_critical_finding_naming_both_hooks(self):
+        live_hook = hook(
+            "live-crd.example.com",
+            [rule(["customresourcedefinitions"], operations=("CREATE",), groups=("apiextensions.k8s.io",))],
+            policy="Fail",
+            service=("scen", "gate-svc"),
+        )
+        dead_hook = hook(
+            "dead-cb.example.com",
+            [rule(["capacitybuffers"], operations=("CREATE", "UPDATE"), groups=("autoscaling.x-k8s.io",))],
+            policy="Fail",
+            service=("scen", "missing-svc"),
+        )
+        cfg = webhook_config("ValidatingWebhookConfiguration", "multi-crd-gate", [live_hook, dead_hook])
+        findings = r.grade_system_crd_webhooks([cfg], *LIVE, crd_established=True, crd_present=True)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["object"], "ValidatingWebhookConfiguration/multi-crd-gate")
+        self.assertEqual(findings[0]["severity"], "critical")
+        self.assertEqual([h["name"] for h in findings[0]["hooks"]], ["live-crd.example.com", "dead-cb.example.com"])
+        self.assertTrue(findings[0]["backend_unreachable"])
+        self.assertIn("live-crd.example.com", findings[0]["excerpt"])
+        self.assertIn("dead-cb.example.com", findings[0]["excerpt"])
+
+
+class DiagnosisInsightTest(unittest.TestCase):
+    LOCATION = "us-central1-a"
+    CLUSTER = "prod-a"
+    OTHER_CLUSTER = "other-b"
+    WEBHOOK_INSIGHT_NAME = "projects/123/locations/us-central1-a/insightTypes/google.container.DiagnosisInsight/insights/ins-webhook"
+    DEPRECATION_INSIGHT_NAME = "projects/123/locations/us-central1-a/insightTypes/google.container.DiagnosisInsight/insights/ins-dep"
+    NODEPOOL_INSIGHT_NAME = "projects/123/locations/us-central1-a/insightTypes/google.container.DiagnosisInsight/insights/ins-np"
+    COST_INSIGHT_NAME = "projects/123/locations/us-central1-a/insightTypes/google.container.DiagnosisInsight/insights/ins-cost"
+    REC_NAME = "projects/123/locations/us-central1-a/recommenders/google.container.DiagnosisRecommender/recommendations/rec-1"
+
+    def _insight(self, name, subtype, *, state="ACTIVE", cluster=None, location=None, content=None, recs=None):
+        loc = location or self.LOCATION
+        cl = cluster or self.CLUSTER
+        doc = {
+            "name": name,
+            "insightSubtype": subtype,
+            "severity": "HIGH",
+            "description": f"Insight for {subtype}",
+            "stateInfo": {"state": state},
+            "targetResources": [f"//container.googleapis.com/projects/123/locations/{loc}/clusters/{cl}"],
+            "content": content or {},
+        }
+        if recs:
+            doc["associatedRecommendations"] = [{"recommendation": rec} for rec in recs]
+        return doc
+
+    def test_classifies_only_active_webhook_deprecated_api_and_node_pool_insights(self):
+        self.assertEqual(
+            r.classify_diagnosis_insight_category(self._insight(self.WEBHOOK_INSIGHT_NAME, "K8S_ADMISSION_WEBHOOK_UNAVAILABLE")),
+            r.DIAGNOSIS_INSIGHT_CATEGORY_WEBHOOK,
+        )
+        self.assertEqual(
+            r.classify_diagnosis_insight_category(self._insight(self.WEBHOOK_INSIGHT_NAME, "OTHER", content={r.DIAGNOSIS_WEBHOOK_CONTENT_KEY: {}})),
+            r.DIAGNOSIS_INSIGHT_CATEGORY_WEBHOOK,
+        )
+        self.assertEqual(
+            r.classify_diagnosis_insight_category(self._insight(self.DEPRECATION_INSIGHT_NAME, "K8S_API_DEPRECATION")),
+            r.DIAGNOSIS_INSIGHT_CATEGORY_DEPRECATED_API,
+        )
+        self.assertEqual(
+            r.classify_diagnosis_insight_category(self._insight(self.NODEPOOL_INSIGHT_NAME, "NODE_POOL_UPGRADE_BLOCKED")),
+            r.DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL,
+        )
+        self.assertEqual(
+            r.classify_diagnosis_insight_category(self._insight(self.NODEPOOL_INSIGHT_NAME, "NODE_IMAGE_DEPRECATED")),
+            r.DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL,
+        )
+        self.assertEqual(
+            r.classify_diagnosis_insight_category(self._insight(self.NODEPOOL_INSIGHT_NAME, "NODE_POOL_DEPRECATED")),
+            r.DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL,
+        )
+        self.assertEqual(
+            r.classify_diagnosis_insight_category(
+                self._insight(self.DEPRECATION_INSIGHT_NAME, "NODE_IMAGE_DEPRECATED", content={r.DIAGNOSIS_DEPRECATED_API_CONTENT_KEY: {}})
+            ),
+            r.DIAGNOSIS_INSIGHT_CATEGORY_DEPRECATED_API,
+        )
+        self.assertIsNone(
+            r.classify_diagnosis_insight_category(self._insight(self.WEBHOOK_INSIGHT_NAME, "K8S_ADMISSION_WEBHOOK_UNAVAILABLE", state="DISMISSED"))
+        )
+        self.assertIsNone(
+            r.classify_diagnosis_insight_category(self._insight(self.COST_INSIGHT_NAME, "WORKLOAD_OVERPROVISIONED"))
+        )
+
+    def test_extracts_deduped_cluster_insights_and_formats_note(self):
+        raw = [
+            self._insight(self.WEBHOOK_INSIGHT_NAME, "K8S_ADMISSION_WEBHOOK_UNAVAILABLE", recs=[self.REC_NAME]),
+            self._insight(self.WEBHOOK_INSIGHT_NAME, "K8S_ADMISSION_WEBHOOK_UNAVAILABLE"),
+            self._insight(self.DEPRECATION_INSIGHT_NAME, "K8S_API_DEPRECATION"),
+            self._insight(self.NODEPOOL_INSIGHT_NAME, "NODE_IMAGE_DEPRECATED", cluster=self.OTHER_CLUSTER),
+            self._insight(self.COST_INSIGHT_NAME, "WORKLOAD_OVERPROVISIONED"),
+        ]
+        extracted = r.extract_cluster_diagnosis_insights(raw, self.LOCATION, self.CLUSTER)
+        self.assertEqual([item["insight"] for item in extracted], [self.DEPRECATION_INSIGHT_NAME, self.WEBHOOK_INSIGHT_NAME])
+        self.assertEqual(extracted[1]["associated_recommendations"], [self.REC_NAME])
+        note = r.format_diagnosis_insight_note(extracted)
+        self.assertIsNotNone(note)
+        self.assertTrue(note.startswith(r.DIAGNOSIS_INSIGHT_NOTE_PREFIX))
+        self.assertIn("K8S_ADMISSION_WEBHOOK_UNAVAILABLE", note)
+        self.assertIsNone(r.format_diagnosis_insight_note([]))
+
+    def test_zonal_cluster_uri_matches_cluster(self):
+        zonal = {
+            "name": self.WEBHOOK_INSIGHT_NAME,
+            "insightSubtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE",
+            "severity": "HIGH",
+            "description": "Zonal cluster webhook down",
+            "stateInfo": {"state": "ACTIVE"},
+            "targetResources": [f"//container.googleapis.com/projects/123/zones/{self.LOCATION}/clusters/{self.CLUSTER}"],
+            "content": {},
+        }
+        extracted = r.extract_cluster_diagnosis_insights([zonal], self.LOCATION, self.CLUSTER)
+        self.assertEqual([item["insight"] for item in extracted], [self.WEBHOOK_INSIGHT_NAME])
+
+    def test_extracts_node_pool_targets_and_ignores_malformed_shapes(self):
+        pool_insight = {
+            "name": self.NODEPOOL_INSIGHT_NAME,
+            "insightSubtype": "NODE_POOL_UPGRADE_BLOCKED",
+            "severity": "HIGH",
+            "description": "Pool blocked",
+            "stateInfo": {"state": "ACTIVE"},
+            "targetResources": [
+                f"//container.googleapis.com/projects/123/locations/{self.LOCATION}/clusters/{self.CLUSTER}/nodePools/gpu-pool"
+            ],
+            "content": {},
+        }
+        malformed = {
+            "name": "projects/123/locations/us-central1-a/insightTypes/google.container.DiagnosisInsight/insights/bad",
+            "insightSubtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE",
+            "stateInfo": "ACTIVE",
+            "targetResources": "not-a-list",
+            "content": [],
+        }
+        extracted = r.extract_cluster_diagnosis_insights([malformed, pool_insight], self.LOCATION, self.CLUSTER)
+        self.assertEqual(len(extracted), 1)
+        self.assertEqual(extracted[0]["node_pools"], ["gpu-pool"])
+
+
+class NodePoolReadinessTest(unittest.TestCase):
+    def test_evaluate_node_pool_readiness_attributes_structured_and_text_findings_per_pool(self):
+        pools = [
+            {"name": "pool-1", "version": "1.34.13-gke.1051000", "parsed": (1, 34, 13, 1051000)},
+            {"name": "pool-10", "version": "1.32.1-gke.1000", "parsed": (1, 32, 1, 1000)},
+            {"name": "gpu-pool", "version": "1.35.8-gke.1796000", "parsed": (1, 35, 8, 1796000)},
+            {"name": "ccc-pool", "version": "1.34.13-gke.1051000", "parsed": (1, 34, 13, 1051000)},
+        ]
+        target = (1, 35, 8, 1796000)
+        skew = r.evaluate_skew(target, pools, autopilot=False)
+        rules = {
+            "blocking": [
+                {
+                    "rule": "gpu-driver",
+                    "entry": 18,
+                    "pool": "pool gpu-pool",
+                    "text": "Deployment ml/trainer: CUDA 12.4 above pool gpu-pool target driver",
+                },
+                {
+                    "rule": "surge-capacity",
+                    "entry": 2,
+                    "pools": [{"pool": "pool-1", "max_surge": 1}],
+                    "text": "regional CPUS short on pool-1",
+                },
+            ],
+            "risks": [
+                {
+                    "rule": "compute-class-pool-taint",
+                    "entry": 12,
+                    "pool": "ccc-pool",
+                    "text": "pool ccc-pool (1.34 -> 1.35): carries label cloud.google.com/compute-class=general-ccc",
+                },
+                {
+                    "rule": "removed-node-label",
+                    "entry": 12,
+                    "pools_crossing": ["pool-10"],
+                    "text": "Deployment app/w: selects on label dropped on pool-10",
+                },
+            ],
+            "unknown": [
+                {
+                    "rule": "cgroup-v2-runtime",
+                    "entry": 14,
+                    "can_block": False,
+                    "reason": "pool-10 carries no effectiveCgroupMode",
+                    "text": "cgroup-v2-runtime: pool-10 carries no effectiveCgroupMode",
+                }
+            ],
+            "notes": [
+                "cgroup-v2-runtime: pool-10 already on cgroup v2",
+            ],
+        }
+        rows = r.evaluate_node_pool_readiness(pools, skew, rules)
+        by_name = {row["name"]: row for row in rows}
+        self.assertEqual(list(by_name), ["pool-1", "pool-10", "gpu-pool", "ccc-pool"])
+
+        # pool-1 gets its surge-capacity blocker and does NOT match pool-10's text notes/unknowns.
+        self.assertEqual(by_name["pool-1"]["status"], r.READINESS_BLOCKED)
+        self.assertEqual([b["rule"] for b in by_name["pool-1"]["blocking"]], ["surge-capacity"])
+        self.assertEqual(by_name["pool-1"]["risks"], [])
+        self.assertEqual(by_name["pool-1"]["notes"], [])
+
+        # pool-10 is 3 minors behind 1.35 (skew blocks), gets removed-node-label risk, and token-bounded pool-10 note/unknown.
+        self.assertEqual(by_name["pool-10"]["status"], r.READINESS_BLOCKED)
+        self.assertEqual(by_name["pool-10"]["skew"]["verdict"], r.SKEW_BLOCKS)
+        self.assertEqual([ri["rule"] for ri in by_name["pool-10"]["risks"]], ["removed-node-label"])
+        self.assertEqual(len(by_name["pool-10"]["unknown"]), 1)
+        self.assertEqual(by_name["pool-10"]["notes"], ["cgroup-v2-runtime: pool-10 already on cgroup v2"])
+        self.assertIn("cgroup-v2-runtime: pool-10 carries no effectiveCgroupMode", by_name["pool-10"]["note"])
+
+        # gpu-pool normalizes "pool gpu-pool" -> "gpu-pool" and is blocked.
+        self.assertEqual(by_name["gpu-pool"]["status"], r.READINESS_BLOCKED)
+        self.assertEqual([b["rule"] for b in by_name["gpu-pool"]["blocking"]], ["gpu-driver"])
+
+        # ccc-pool has only a risk and is ready.
+        self.assertEqual(by_name["ccc-pool"]["status"], r.READINESS_READY)
+        self.assertEqual([ri["rule"] for ri in by_name["ccc-pool"]["risks"]], ["compute-class-pool-taint"])
+
+    def test_unhyphenated_pool_names_do_not_match_common_english_words_in_cluster_notes(self):
+        pools = [
+            {"name": "default", "version": "1.35.8-gke.1796000", "parsed": (1, 35, 8, 1796000)},
+            {"name": "nodes", "version": "1.35.8-gke.1796000", "parsed": (1, 35, 8, 1796000)},
+            {"name": "v2", "version": "1.35.8-gke.1796000", "parsed": (1, 35, 8, 1796000)},
+        ]
+        target = (1, 35, 8, 1796000)
+        skew = r.evaluate_skew(target, pools, autopilot=False)
+        rules = {
+            "blocking": [],
+            "risks": [],
+            "unknown": [
+                {
+                    "rule": "orphan-node-objects",
+                    "entry": 22,
+                    "can_block": True,
+                    "reason": "the nodes read failed (forbidden), so no Node could be checked",
+                    "text": "orphan-node-objects: the nodes read failed (forbidden), so no Node could be checked",
+                }
+            ],
+            "notes": [
+                "changed-defaults: gitRepo volume is disabled by default in 1.33",
+                "orphan-node-objects: 0 orphan Node(s) (3 nodes, 3 instances in the project)",
+                "cgroup-v2-runtime: every pool already on cgroup v2",
+                "container-runtime: pool default (cos_containerd) runs containerd 2",
+            ],
+        }
+        rows = {row["name"]: row for row in r.evaluate_node_pool_readiness(pools, skew, rules)}
+        self.assertEqual(rows["nodes"]["status"], r.READINESS_READY)
+        self.assertEqual(rows["nodes"]["unknown"], [])
+        self.assertEqual(rows["nodes"]["notes"], [])
+        self.assertEqual(rows["v2"]["notes"], [])
+        # Pool "default" matches only the note that explicitly says "pool default", not "disabled by default".
+        self.assertEqual(rows["default"]["notes"], ["container-runtime: pool default (cos_containerd) runs containerd 2"])
+
+    def test_multi_pool_lists_match_every_unhyphenated_pool_and_explicit_none_pool_stays_cluster_scoped(self):
+        pools = [
+            {"name": "alpha", "version": "1.34.13-gke.1051000", "parsed": (1, 34, 13, 1051000)},
+            {"name": "beta", "version": "1.34.13-gke.1051000", "parsed": (1, 34, 13, 1051000)},
+            {"name": "default-pool", "version": "1.34.13-gke.1051000", "parsed": (1, 34, 13, 1051000)},
+        ]
+        target = (1, 35, 8, 1796000)
+        skew = r.evaluate_skew(target, pools, autopilot=False)
+        rules = {
+            "blocking": [
+                {
+                    "rule": "cluster-status-age",
+                    "entry": 23,
+                    "pool": None,
+                    "text": "cluster prod is DEGRADED with no RUNNING operation (newest operation: op-1 (UPGRADE_NODES on default-pool, DONE, started 2026-09-14T14:00:00Z))",
+                },
+                {
+                    "rule": "lb-connection-draining",
+                    "entry": 25,
+                    "pools": [],
+                    "text": "backendService bs-1 (connectionDraining.drainingTimeoutSec=0) backs NEG neg-1 of Service prod/default-pool",
+                },
+            ],
+            "risks": [
+                {
+                    "rule": "retired-registry",
+                    "entry": 11,
+                    "pools_below_target": [],
+                    "text": "Deployment prod/default-pool pulls k8s.gcr.io/pause:3.6",
+                },
+            ],
+            "unknown": [
+                {
+                    "rule": "surge-capacity",
+                    "entry": 2,
+                    "can_block": True,
+                    "reason": "pod range headroom for the surge node(s) of pool(s) alpha (maxSurge 1), beta (maxSurge 2): nodes not read (timeout), so the free blocks were not counted",
+                    "text": "surge-capacity: pod range headroom for the surge node(s) of pool(s) alpha (maxSurge 1), beta (maxSurge 2): nodes not read (timeout), so the free blocks were not counted",
+                },
+                {
+                    "rule": "removed-node-label",
+                    "entry": 12,
+                    "can_block": True,
+                    "reason": "Deployment app/w: selects on beta.kubernetes.io/os=linux (nodeSelector), dropped at 1.24; the version of pool(s) alpha, beta did not parse, so whether they cross the drop in this upgrade is unknown",
+                    "text": "removed-node-label: Deployment app/w: selects on beta.kubernetes.io/os=linux (nodeSelector), dropped at 1.24; the version of pool(s) alpha, beta did not parse, so whether they cross the drop in this upgrade is unknown",
+                },
+            ],
+            "notes": [
+                "node-image-coupled-agent: DaemonSet kube-system/agent: pool(s) alpha, beta are below the target and get a new node image in this upgrade",
+            ],
+        }
+        rows = {row["name"]: row for row in r.evaluate_node_pool_readiness(pools, skew, rules)}
+        for name in ("alpha", "beta"):
+            self.assertEqual(rows[name]["status"], r.READINESS_UNKNOWN)
+            self.assertEqual([u["rule"] for u in rows[name]["unknown"]], ["surge-capacity", "removed-node-label"])
+            self.assertEqual(len(rows[name]["notes"]), 1)
+        # Cluster-scoped findings with `"pool": None` or an empty structured pool list (`"pools": []`, `"pools_below_target": []`) are not attributed to default-pool despite its name appearing in `text`.
+        self.assertEqual(rows["default-pool"]["status"], r.READINESS_READY)
+        self.assertEqual(rows["default-pool"]["blocking"], [])
+        self.assertEqual(rows["default-pool"]["risks"], [])
+
+    def test_check_compute_class_pool_taint_is_exported_and_registered(self):
+        self.assertIs(r.check_compute_class_pool_taint, r.compute_class_pool_taint.check_compute_class_pool_taint)
+        self.assertIn(r.compute_class_pool_taint, r.EXTRA_RULES)
+
 
 if __name__ == "__main__":
     unittest.main()

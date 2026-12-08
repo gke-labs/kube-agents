@@ -1,4 +1,25 @@
 apiVersion: v1
+data:
+  hold.json: |
+    {}
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: kube-agents
+  name: platformagent-hold
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+---
+apiVersion: v1
 kind: ServiceAccount
 metadata:
   labels:
@@ -42,7 +63,6 @@ rules:
       - limitranges
       - configmaps
       - serviceaccounts
-      - secrets
     verbs:
       - get
       - list
@@ -374,6 +394,8 @@ data:
         enabled: false
         extra:
           adaptive_cards: true
+    security:
+      allow_lazy_installs: false
     sessions:
       auto_prune: true
       retention_days: 90
@@ -654,6 +676,78 @@ subjects:
     name: kubeagents-platform-agent
     namespace: kubeagents-system
 ---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: kube-agents
+  name: platformagent-credential-proxy-pod-read
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: kube-agents
+  name: platformagent-credential-proxy-pod-read
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: platformagent-credential-proxy-pod-read
+subjects:
+  - kind: ServiceAccount
+    name: kubeagents-platform-agent
+    namespace: kubeagents-system
+---
+apiVersion: v1
+data:
+  identities.json: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: kube-agents
+  name: platformagent-profile-identities
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+type: Opaque
+---
 apiVersion: v1
 data:
   ca.crt: PFJFREFDVEVEX0ZPUl9URVNUUz4=
@@ -696,6 +790,57 @@ metadata:
       kind: PlatformAgent
       name: platformagent
       uid: ""
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: kube-agents
+  name: platformagent-kube-proxy-pod-read
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - pods
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: kube-agents
+  name: platformagent-kube-proxy-pod-read
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: platformagent-kube-proxy-pod-read
+subjects:
+  - kind: ServiceAccount
+    name: kubeagents-platform-agent
+    namespace: kubeagents-system
 ---
 apiVersion: v1
 kind: Service
@@ -798,6 +943,8 @@ spec:
               value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
             - name: CREDENTIAL_PROXY_KUBE_TOKEN_FILE
               value: /var/run/secrets/kubernetes.io/serviceaccount/token
+            - name: KUBE_DEFAULT_NAMESPACE
+              value: kubeagents-system
             - name: OTEL_SERVICE_NAME
               value: platformagent-kube-proxy
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
@@ -808,6 +955,8 @@ spec:
               value: service.namespace=kubeagents-system,k8s.namespace.name=kubeagents-system,kubeagents.agent_type=platform,kubeagents.agent_name=platformagent
             - name: KUBE_PROXY_SCOPE_FILE
               value: /etc/kube-agents/scope/scope.json
+            - name: KUBE_PROXY_HOLD_FILE
+              value: /etc/kube-agents/hold/hold.json
             - name: KUBE_PROXY_EXCLUDE_HOST_CLUSTER_ID
               value: gke_example-project_us-central1-a_cluster-a
           image: ghcr.io/gke-labs/kube-agents/kube-proxy:latest
@@ -856,6 +1005,12 @@ spec:
             - mountPath: /etc/kube-agents/scope
               name: platform-agent-scope-vol
               readOnly: true
+            - mountPath: /etc/kube-agents/hold
+              name: platform-agent-hold-vol
+              readOnly: true
+            - mountPath: /var/run/secrets/kubeagents/profile-identities
+              name: profile-identities
+              readOnly: true
       dnsConfig:
         options:
           - name: ndots
@@ -886,6 +1041,22 @@ spec:
             name: platformagent-config
             optional: true
           name: platform-agent-scope-vol
+        - configMap:
+            defaultMode: 292
+            items:
+              - key: hold.json
+                path: hold.json
+            name: platformagent-hold
+            optional: true
+          name: platform-agent-hold-vol
+        - name: profile-identities
+          secret:
+            defaultMode: 288
+            items:
+              - key: identities.json
+                path: identities.json
+            optional: true
+            secretName: platformagent-profile-identities
         - name: kube-proxy-tls
           secret:
             defaultMode: 288
@@ -1079,6 +1250,8 @@ spec:
               value: https://platformagent-kube-proxy.kubeagents-system.svc.cluster.local:8443
             - name: KUBE_PROXY_CA_FILE
               value: /var/run/secrets/kubeagents/kube-proxy-ca/ca.crt
+            - name: FLEET_AUDIT_REPORT_STORE
+              value: broker
             - name: GKE_PROJECT_ID
               value: example-project
             - name: GKE_CLUSTER_NAME
@@ -1404,6 +1577,7 @@ spec:
     metadata:
       annotations:
         kubeagents.x-k8s.io/proxy-policy-hash: <SHA256_FOR_TESTS>
+        kubeagents.x-k8s.io/proxy-template-hash: <SHA256_FOR_TESTS>
       labels:
         app: platformagent-credential-proxy
         app.kubernetes.io/instance: kubeagents-system-platformagent
@@ -1480,6 +1654,8 @@ spec:
               value: system:serviceaccount:kubeagents-system:platformagent-a2a-mcp
             - name: CREDENTIAL_PROXY_SCOPE_FILE
               value: /etc/kube-agents/scope/scope.json
+            - name: CREDENTIAL_PROXY_HOLD_FILE
+              value: /etc/kube-agents/hold/hold.json
             - name: CREDENTIAL_PROXY_A2A_REPORTS_AUDIENCE
               value: kubeagents-credential-proxy-a2a-reports
             - name: CREDENTIAL_PROXY_A2A_REPORTS_CALLERS
@@ -1570,6 +1746,12 @@ spec:
             - mountPath: /etc/kube-agents/scope
               name: platform-agent-scope-vol
               readOnly: true
+            - mountPath: /etc/kube-agents/hold
+              name: platform-agent-hold-vol
+              readOnly: true
+            - mountPath: /var/run/secrets/kubeagents/profile-identities
+              name: profile-identities
+              readOnly: true
             - mountPath: /var/run/secrets/kubeagents/audit-report-store
               name: audit-report-store-ksa
               readOnly: true
@@ -1644,6 +1826,22 @@ spec:
             name: platformagent-config
             optional: true
           name: platform-agent-scope-vol
+        - configMap:
+            defaultMode: 292
+            items:
+              - key: hold.json
+                path: hold.json
+            name: platformagent-hold
+            optional: true
+          name: platform-agent-hold-vol
+        - name: profile-identities
+          secret:
+            defaultMode: 256
+            items:
+              - key: identities.json
+                path: identities.json
+            optional: true
+            secretName: platformagent-profile-identities
         - name: audit-report-store-ksa
           projected:
             defaultMode: 256
@@ -1920,6 +2118,8 @@ spec:
               value: owner
             - name: API_SERVER_MODEL_NAME
               value: model-default
+            - name: KUBE_AGENTS_BUILTIN_SCHEDULES
+              value: '{"suspendAll":false,"overrides":{}}'
             - name: HERMES_GATEWAY_PROFILE
             - name: CHAT_METRICS_PORT
               value: "9097"
@@ -2075,7 +2275,7 @@ spec:
         - args:
             - -c
             - /fluent-bit/etc/fluent-bit.conf
-          image: fluent/fluent-bit:5.1.5
+          image: fluent/fluent-bit:5.2.1
           name: fluent-bit
           resources:
             limits:
@@ -2197,6 +2397,8 @@ spec:
               value: multiuser_memory
             - name: API_SERVER_MODEL_NAME
               value: model-default
+            - name: KUBE_AGENTS_BUILTIN_SCHEDULES
+              value: '{"suspendAll":false,"overrides":{}}'
             - name: HERMES_GATEWAY_PROFILE
             - name: CHAT_METRICS_PORT
               value: "9097"
@@ -2942,6 +3144,28 @@ metadata:
 ---
 apiVersion: v1
 data:
+  session-signing-public: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
+  session-signing-seed: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: a2a-next
+    kubeagents.x-k8s.io/a2a-component: session-signing-key
+  name: platformagent-a2a-session-signing-key
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+---
+apiVersion: v1
+data:
   ca.crt: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
   ca.key: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
 kind: Secret
@@ -3036,7 +3260,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "c825e0fa8fe7db93",
+      "version": "14901edb7cb87ae5",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3065,6 +3289,8 @@ data:
               "$JS.API.STREAM.CREATE.KV_PROFILE_LEASES",
               "$JS.API.STREAM.CREATE.PROFILE_SUBMITS",
               "$JS.API.STREAM.CREATE.DISPATCH_STOPS",
+              "$JS.API.STREAM.CREATE.KV_SCHEDULED_REPORTS",
+              "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -3077,6 +3303,8 @@ data:
               "$JS.API.STREAM.INFO.KV_PROFILE_LEASES",
               "$JS.API.STREAM.INFO.PROFILE_SUBMITS",
               "$JS.API.STREAM.INFO.DISPATCH_STOPS",
+              "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
+              "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -3088,6 +3316,24 @@ data:
             "subscribe": [
               "a2a.topics.>",
               "_INBOX.provision.>"
+            ]
+          }
+        },
+        {
+          "serviceAccount": "system:serviceaccount:kubeagents-system:platformagent-a2a-kv-compact",
+          "user": "kv-compact",
+          "account": "TRUSTED",
+          "grants": {
+            "publish": [
+              "$JS.API.STREAM.INFO.KV_session-state",
+              "$JS.API.CONSUMER.CREATE.KV_session-state.*.$KV.session-state.>",
+              "$JS.API.CONSUMER.DELETE.KV_session-state.*",
+              "$JS.FC.KV_session-state.>",
+              "$JS.API.STREAM.PURGE.KV_session-state",
+              "_INBOX.kv-compact.>"
+            ],
+            "subscribe": [
+              "_INBOX.kv-compact.>"
             ]
           }
         },
@@ -3147,6 +3393,22 @@ data:
           }
         },
         {
+          "serviceAccount": "system:serviceaccount:kubeagents-system:kubeagents-platform-agent",
+          "user": "session-revocations",
+          "account": "TRUSTED",
+          "grants": {
+            "publish": [
+              "_INBOX.session-revocations.>"
+            ],
+            "subscribe": [
+              "credential.session.turnend"
+            ],
+            "denyPublish": [
+              ">"
+            ]
+          }
+        },
+        {
           "serviceAccount": "system:serviceaccount:kubeagents-system:platformagent-a2a-gateway",
           "user": "gateway",
           "account": "TRUSTED",
@@ -3159,11 +3421,15 @@ data:
               "$KV.session-state.>",
               "$KV.feedback.>",
               "$KV.people.>",
+              "$KV.SCHEDULED_REPORTS.>",
+              "$KV.SCHEDULE_THREADS.>",
               "chat.console.*.out",
               "chat.notify.reply.agent.>",
               "$KV.cap.root.*",
               "chat.board",
               "a2a.trigger.reply.>",
+              "chat.incident",
+              "credential.session.turnend",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.CONSUMER.CREATE.TASKS.>",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -3181,6 +3447,10 @@ data:
               "$JS.API.DIRECT.GET.KV_people.>",
               "$JS.API.CONSUMER.CREATE.KV_people.>",
               "$JS.API.CONSUMER.DELETE.KV_people.*",
+              "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
+              "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
+              "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+              "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
               "$JS.ACK.TASKS.>",
@@ -3206,6 +3476,7 @@ data:
               "a2a.trigger.*.submit",
               "a2a.trigger.*.status",
               "a2a.trigger.*.stop",
+              "chat.incident.reply.gateway.>",
               "_INBOX.gateway.>"
             ],
             "denyPublish": [
@@ -3259,7 +3530,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: c825e0fa8fe7db93
+    kubeagents.x-k8s.io/a2a-authmap-version: 14901edb7cb87ae5
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -3305,6 +3576,25 @@ metadata:
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: provision
   name: platformagent-a2a-provision
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: a2a-next
+    kubeagents.x-k8s.io/a2a-component: kv-compact
+  name: platformagent-a2a-kv-compact
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -3823,6 +4113,7 @@ stringData:
           { stream: "a2a.cap.reply.>", accounts: [ APP ] }
           { stream: "chat.notify.reply.agent.>", accounts: [ APP ] }
           { stream: "chat.board", accounts: [ APP ] }
+          { stream: "chat.incident", accounts: [ APP ] }
           { stream: "_INBOX.bridge.>", accounts: [ APP ] }
           { stream: "_INBOX.web.>", accounts: [ APP ] }
           { stream: "chat.console.*.out", accounts: [ CONSOLE ] }
@@ -3840,6 +4131,7 @@ stringData:
           { stream: { account: APP, subject: "chat.notify.teams" } }
           { stream: { account: APP, subject: "chat.notify.console" } }
           { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
+          { stream: { account: APP, subject: "chat.incident.reply.gateway.>" } }
         ]
         users [
           # task requester, chat-session supervisor, session-registry owner.
@@ -3853,7 +4145,9 @@ stringData:
           # (#1666): INFO, CONSUMER.CREATE, CONSUMER.MSG.NEXT and DIRECT.GET on
           # TASKS, and INFO, DIRECT.GET and consumer create/delete on
           # KV_session-state, its own registry, on KV_feedback, the kept
-          # answer ratings, and on KV_people, one hashed key per chat person.
+          # answer ratings, and on KV_people, one hashed key per chat person;
+          # INFO and DIRECT.GET on KV_SCHEDULED_REPORTS, a schedule's runs,
+          # and on KV_SCHEDULE_THREADS, a schedule's thread for the day.
           # So no STREAM.DELETE, PURGE,
           # UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here
           # used to destroy every task's history and the five consumers on it -
@@ -3873,11 +4167,15 @@ stringData:
                   "$KV.session-state.>",
                   "$KV.feedback.>",
                   "$KV.people.>",
+                  "$KV.SCHEDULED_REPORTS.>",
+                  "$KV.SCHEDULE_THREADS.>",
                   "chat.console.*.out",
                   "chat.notify.reply.agent.>",
                   "$KV.cap.root.*",
                   "chat.board",
                   "a2a.trigger.reply.>",
+                  "chat.incident",
+                  "credential.session.turnend",
                   "$JS.API.STREAM.INFO.TASKS",
                   "$JS.API.CONSUMER.CREATE.TASKS.>",
                   "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -3895,6 +4193,10 @@ stringData:
                   "$JS.API.DIRECT.GET.KV_people.>",
                   "$JS.API.CONSUMER.CREATE.KV_people.>",
                   "$JS.API.CONSUMER.DELETE.KV_people.*",
+                  "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
+                  "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
+                  "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+                  "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
                   "$JS.API.STREAM.INFO.DIRECTORY",
                   "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
                   "$JS.ACK.TASKS.>",
@@ -3936,6 +4238,7 @@ stringData:
                   "a2a.trigger.*.submit",
                   "a2a.trigger.*.status",
                   "a2a.trigger.*.stop",
+                  "chat.incident.reply.gateway.>",
                   "_INBOX.gateway.>"
                 ]
                 deny = [
@@ -3995,6 +4298,10 @@ stringData:
                   "$JS.API.STREAM.INFO.PROFILE_SUBMITS",
                   "$JS.API.STREAM.CREATE.DISPATCH_STOPS",
                   "$JS.API.STREAM.INFO.DISPATCH_STOPS",
+                  "$JS.API.STREAM.CREATE.KV_SCHEDULED_REPORTS",
+                  "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
+                  "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
+                  "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
                   "_INBOX.seed.>"
                 ]
               }
@@ -4158,6 +4465,7 @@ stringData:
           { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
           { stream: "chat.notify.console", accounts: [ TRUSTED ] }
           { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
+          { stream: "chat.incident.reply.gateway.>", accounts: [ TRUSTED ] }
         ]
         imports [
           { service: { account: TRUSTED, subject: "$JS.API.INFO" } }
@@ -4184,6 +4492,7 @@ stringData:
           { stream: { account: TRUSTED, subject: "a2a.cap.reply.>" } }
           { stream: { account: TRUSTED, subject: "chat.notify.reply.agent.>" } }
           { stream: { account: TRUSTED, subject: "chat.board" } }
+          { stream: { account: TRUSTED, subject: "chat.incident" } }
           { stream: { account: TRUSTED, subject: "_INBOX.bridge.>" } }
           { stream: { account: TRUSTED, subject: "_INBOX.web.>" } }
         ]
@@ -4217,7 +4526,8 @@ stringData:
                   "$JS.FC.>",
                   "_INBOX.bridge.>",
                   "a2a.cap.verify.platform",
-                  "chat.board.reply.gateway.>"
+                  "chat.board.reply.gateway.>",
+                  "chat.incident.reply.gateway.>"
                 ]
                 deny = [
                   "$JS.API.*.*.KV_cap",
@@ -4240,6 +4550,7 @@ stringData:
                   "$KV.runtime-state.>",
                   "a2a.cap.reply.platform.>",
                   "chat.board",
+                  "chat.incident",
                   "_INBOX.bridge.>"
                 ]
                 deny = [
@@ -4437,7 +4748,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-          image: nats:2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927
+          image: nats:2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e
           lifecycle:
             preStop:
               exec:
@@ -4937,8 +5248,16 @@ spec:
               app.kubernetes.io/part-of: a2a-next
         - podSelector:
             matchLabels:
+              app: platformagent-credential-proxy
+              kubeagents.x-k8s.io/component: credential-proxy
+        - podSelector:
+            matchLabels:
               app.kubernetes.io/part-of: a2a-next
               kubeagents.x-k8s.io/a2a-component: provision
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: a2a-next
+              kubeagents.x-k8s.io/a2a-component: kv-compact
         - podSelector:
             matchLabels:
               app.kubernetes.io/part-of: a2a-next
@@ -5574,7 +5893,7 @@ metadata:
       uid: ""
 spec:
   hard:
-    pods: "40"
+    pods: "41"
 status: {}
 ---
 apiVersion: v1
@@ -5892,6 +6211,14 @@ rules:
       - get
       - update
   - apiGroups:
+      - kubeagents.x-k8s.io
+    resources:
+      - agentschedules
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
       - ""
     resourceNames:
       - platformagent-resolved-scope
@@ -5959,6 +6286,27 @@ metadata:
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: gateway
   name: platformagent-chat-home
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+---
+apiVersion: v1
+data:
+  destinations.json: "{}"
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: a2a-next
+    kubeagents.x-k8s.io/a2a-component: gateway
+  name: platformagent-schedule-destinations
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1

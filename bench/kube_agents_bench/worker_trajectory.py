@@ -37,7 +37,10 @@ Agent's card is found this way, and its session store is
 Each tool call becomes one devops-bench trajectory entry in the same shape
 ``parsing.parse_response`` emits (``name`` / ``args`` / ``result`` /
 ``status``) plus four tags: ``agent`` (the profile that made the call),
-``task`` (the card it was working), ``session`` and ``at`` (epoch seconds).
+``task`` (the card it was working), ``session`` and ``at`` (epoch seconds),
+and ``exit_code`` (integer exit code extracted from the result or recorded directly).
+A ``tool_call`` wrapper's entry also carries ``wrapped``, the tool names its
+arguments held before they were clipped (:func:`wrapped_tool_names`).
 Results and arguments are scrubbed and clipped inside the pod, in that order,
 so nothing credential-shaped leaves it and a chatty worker cannot make the exec
 output unbounded. The rules are the shared transcript reader's
@@ -76,13 +79,20 @@ and adds them to the run's totals once the front door's own row is in
 (``harness._fold_worker_tokens``) -- a delegated run's ``tokens.total`` was
 the router's spend alone before this, the smallest part of the run.
 
-Two readers change with this. The record's ``trajectory`` is what devops-bench
+The read also times each worker session's model calls from the profile's span
+store (:mod:`model_time`), as the session's ``model_time`` entry: ``calls``,
+``ms`` and ``whole``, whether those are all of the session's calls and the
+worker has stopped, or ``None`` when no call of the run's is summed for
+it. The harness adds them to the front door's for the run's ``llm_s``.
+
+Two readers change with the capture. The record's ``trajectory`` is what devops-bench
 hands its judged metrics as the execution trace, so the judge now sees the
 worker's steps beside the router's ``kanban_create`` -- which is what the
 record is for; the gated judged rung compares ``OutcomeValidity`` only, which
 reads the answer, not the trace. And ``metadata["worker_trajectory"]`` on the
-``AgentResult`` carries the card-to-session map the read used, for the harness
-log and the tests: devops-bench does not copy ``metadata`` into
+``AgentResult`` carries the card-to-session map the read used, which the
+harness reads (the workers' model time among it) and the tests check:
+devops-bench does not copy ``metadata`` into
 ``results.json``, so on disk the entries themselves are the record. A read
 problem is a harness-log warning, and a gap (:func:`gaps`) is also recorded on
 the trajectory as :data:`GAP_ENTRY`, so the scorer can tell an incomplete
@@ -101,10 +111,11 @@ import json
 import logging
 import re
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+from kube_agents_bench import model_time
 from kube_agents_bench.parsing import _call_args
 
 __all__ = ["WorkerCapture", "capture", "TOOL_CALL_WRAPPER", "wrapped_tool_names"]
@@ -118,12 +129,24 @@ CAPTURE_PRESENT = "__WORKER_TRAJECTORY__"
 
 # Dispatch wrapper name Hermes uses when recording MCP tool calls
 TOOL_CALL_WRAPPER = "tool_call"
+# The key of a worker's wrapper entry that holds the tool names the pod read
+# from its arguments before clipping them.
+WRAPPED_NAMES_KEY = "wrapped"
 
 
 def wrapped_tool_names(entry: dict[str, Any]) -> set[str]:
-    """Tool names a ``tool_call`` wrapper entry invoked; empty for any other."""
+    """Tool names a ``tool_call`` wrapper entry invoked; empty for any other.
+
+    A worker's entry carries them under :data:`WRAPPED_NAMES_KEY`, read in the
+    pod before the arguments were clipped, so a wrapper too long to parse
+    still names its tool. An entry without the key -- the router's own, or a
+    worker's whose arguments were not a JSON object -- is read from ``args``.
+    """
     if entry.get("name") != TOOL_CALL_WRAPPER:
         return set()
+    recorded = entry.get(WRAPPED_NAMES_KEY)
+    if isinstance(recorded, list):
+        return {str(name) for name in recorded if name}
     args = entry.get("args")
     if not isinstance(args, dict):
         return set()
@@ -177,12 +200,20 @@ SUPPLEMENT_PATH = "/opt/defaults/scripts/worker_transcript.py"
 # come last (a fleet-audit ``finish`` prints its store-write warning at the
 # end of a 10 KB output), so a head-only cut hid the one line a red needed.
 # Arguments stay head-only; their readers close a cut value at the marker.
+# Code-executing tools (:data:`CODE_TOOLS`) get :data:`MAX_CODE_ARGS_CHARS`
+# instead of :data:`MAX_ARGS_CHARS`: multi-section shell scripts and inline
+# Python helpers routinely run past 2,000 characters, and clipping ``command``
+# or ``code`` leaves a ``none`` safeguard honestly unable to decide what the
+# cut tail ran (#5808). Non-code tools (``write_file``, ``kanban_complete``)
+# keep :data:`MAX_ARGS_CHARS`, with short keys moved ahead of long ones.
 # Clipping follows scrubbing, so a cut never lands inside a Secret block the
 # scrubber then cannot see.
+CODE_TOOLS = frozenset({"terminal", "execute_code"})
 MAX_CARDS = 32
 MAX_CALLS = 2000
 MAX_RESULT_CHARS = 2000
 MAX_ARGS_CHARS = 2000
+MAX_CODE_ARGS_CHARS = 16000
 RESULT_TAIL_CHARS = 1000
 # What ``gaps`` reports for a read the pod clipped, by the cap that fired: past
 # ``MAX_CARDS`` later cards were never read, and past ``MAX_CALLS`` the walk
@@ -211,6 +242,31 @@ WITHHELD_ENTRIES_GAP = "the workers' entries were withheld: the door showed no t
 # What ``_settle`` records under it when the turn delegated and the read
 # itself did not complete (``capture`` returned ``None``).
 UNREAD_CAPTURE_GAP = "the worker read did not complete"
+# The gaps that cost no session its entry in the card-to-session map: the
+# inject wait's withholding keeps tool calls off the trajectory, and past
+# ``MAX_CALLS`` the walk drops tool calls and still visits every session.
+# What reads the map per session (the model time) is whole under either.
+GAPS_WITH_EVERY_SESSION = frozenset({WITHHELD_ENTRIES_GAP, CALL_CAP_GAP})
+# The outcomes of a worker's own hand-off (hermes' ``kanban_db``): complete,
+# block, ask for a review, hand back with changes, schedule. The first four
+# have a kanban tool; a schedule comes from ``hermes kanban schedule``, and
+# a block also from the worker's CLI, its goal loop or its rate-limit exit.
+# Every other outcome closes an attempt that ended with no hand-off. hermes
+# writes one over a worker it stopped or lost (``timed_out``, ``stale``,
+# ``reclaimed``, ``crashed``), one that exited at a quota wall
+# (``rate_limited``) or one that never started (``spawn_failed``). A
+# worker's own process writes one as a charge against its attempt: out of
+# its turn budget (``timed_out``) and, in the image's
+# ``deploy/docker/patches/kanban_guardrail_exit.py``, after a turn that
+# ended with no hand-off (``timed_out``) or after a failed turn or an exit
+# before any turn (``crashed``). An attempt whose spawn failure or charge
+# trips the failure breaker reads ``gave_up`` instead. A worker out of its
+# turn budget has no call cut, and is counted with the rest all the same.
+# An attempt with no outcome has not ended. A worker is not the only writer
+# of ``completed`` and ``blocked``: the image stops a worker and closes its
+# attempt under one of the two on the routes :mod:`model_time` lists under
+# what is not counted, and the outcome does not tell those from a worker's.
+OUTCOMES_A_WORKER_GIVES = frozenset({"completed", "blocked", "review_requested", "changes_requested", "scheduled"})
 # What the in-pod script puts in place of every result and argument when the
 # redactor will not load (a store without the shared rules module reads no
 # session at all). Named here too so a verifier can tell an unreadable capture
@@ -233,18 +289,23 @@ WITHHELD_READ_RESULT = "[REDACTED_RESULT: the call read a credential; its output
 #
 # Kept as one string rather than a file the harness would have to ship into
 # the pod: ``_agent_shell`` runs ``sh -c``, and a quoted ``python3 -c``
-# argument is the whole transport. Positional arguments carry everything the
-# harness side also knows -- the data root, the sentinel, the caps -- and then
-# the card ids, so no literal is spelled twice.
-_IN_POD_SCRIPT = r"""
+# argument is the transport, after the floor's ``export``
+# (``model_time.with_floor``). Positional arguments carry what the harness
+# side also knows -- the data root, the sentinel, the caps -- and then the
+# card ids; ``model_time.IN_POD_FUNCTION`` has its names formatted in (the
+# key a session's model time is filed under among them) and reads the run's
+# floor from the environment, so no name it adds is spelled twice.
+# ``session_model_time`` first (:mod:`model_time`), so a worker session's model
+# calls are counted by the same rule as the front door's; the read-only open,
+# its busy timeout and the LIKE escape the script uses come with it.
+_IN_POD_SCRIPT = model_time.IN_POD_FUNCTION + r"""
 import importlib.util, json, os, sqlite3, sys
 
 ROOT, SENTINEL, REDACTOR, SUPPLEMENT = sys.argv[1:5]
-MAX_CARDS, MAX_CALLS, MAX_RESULT, MAX_ARGS, RESULT_TAIL = [int(a) for a in sys.argv[5:10]]
-roots = [a for a in sys.argv[10:] if a]
-# Seconds a read waits on a locked store before reporting the card unread. A
-# hermes writer holds a WAL lock for milliseconds; anything longer is stuck.
-SQLITE_BUSY_TIMEOUT = 10
+MAX_CARDS, MAX_CALLS, MAX_RESULT, MAX_ARGS, RESULT_TAIL, MAX_CODE_ARGS = [
+    int(a) for a in sys.argv[5:11]
+]
+roots = [a for a in sys.argv[11:] if a]
 # The reply is written in flushed pieces no larger than this. Under GKE Sandbox
 # (gVisor) a single write of more than 64 KiB to an exec session's stdout is
 # cut at 64 KiB (measured 2026-10-09: one print of 200,000 bytes arrived as
@@ -273,6 +334,25 @@ JSON_PREFIX = "\x00json:"
 WITHHELD = "[WITHHELD: redactor unavailable in the pod]"
 WITHHELD_READ_RESULT = "[REDACTED_RESULT: the call read a credential; its output is not recorded]"
 TOOL_ERROR_PREFIX = "Error executing tool"
+# The envelope hermes puts round a result it does not trust -- an MCP tool's,
+# reached through the ``tool_call`` wrapper or by name -- when the result is
+# 32 characters or longer (``agent/tool_dispatch_helpers._maybe_wrap_untrusted``):
+# the opening tag naming the tool, one paragraph of notice, a blank line, the
+# result, the closing tag.
+ENVELOPE_OPEN = "<untrusted_tool_result "
+ENVELOPE_CLOSE = "</untrusted_tool_result>"
+ENVELOPE_NOTICE_END = "\n\n"
+# The key hermes' MCP handlers answer a tool's text under: ``{"result": text}``.
+MCP_RESULT_KEY = "result"
+# hermes' dispatch wrapper, and the keys of its arguments that name the tools
+# it invokes (``tools/tool_search_validation.normalize_tool_call_entries``):
+# one tool under ``name``, or a batch under ``calls``, each with its ``name``.
+WRAPPER = "tool_call"
+WRAPPED_NAME = "name"
+WRAPPED_CALLS = "calls"
+# Worker tools whose arguments carry executable shell commands or code, kept
+# under MAX_CODE_ARGS so multi-section commands are not clipped mid-body.
+CODE_TOOLS = ("terminal", "execute_code")
 # hermes' usage columns, on the ``sessions`` row as aggregates and, in a
 # hermes that attributes usage per model, on ``session_model_usage`` rows.
 TOKEN_COLUMNS = (
@@ -335,9 +415,46 @@ def scrub(value, kind):
     return wt.scrub_step_text(redactor, kind, text, WITHHELD)
 
 
+# What hermes' untrusted-result envelope holds, or None for a result that is
+# not one. The notice is hermes' own fixed text and has no blank line in it,
+# so the first blank line ends it.
+def enveloped(result):
+    text = result.strip()
+    if not (text.startswith(ENVELOPE_OPEN) and text.endswith(ENVELOPE_CLOSE)):
+        return None
+    _, notice_end, body = text[:-len(ENVELOPE_CLOSE)].partition(ENVELOPE_NOTICE_END)
+    return body if notice_end else None
+
+
 def failed(result):
-    # parsing._output_failed, on the result before it is clipped: a clipped
-    # JSON failure no longer parses, so the verdict has to be taken here.
+    # The verdict is taken here, on the result before it is clipped: a clipped
+    # JSON failure no longer parses. A result in hermes' untrusted-result
+    # envelope is judged on what the envelope holds, and an MCP answer there,
+    # ``{"result": ...}``, on the tool's own text or object as well: read as it
+    # stands the envelope starts with ``<``, and every refused call through it
+    # was recorded as completed. The answer is the JSON value the body opens
+    # with: hermes may append a note of its own after it, inside the envelope.
+    # A result of several text parts is one envelope per part, joined: only the
+    # first part's answer is read.
+    if failure(result):
+        return True
+    body = enveloped(result) if isinstance(result, str) else None
+    if body is None:
+        return False
+    try:
+        if failure(body):
+            return True
+        answer, _ = json.JSONDecoder().raw_decode(body.strip())
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(answer, dict):
+        return False
+    inner = answer.get(MCP_RESULT_KEY)
+    return failure(answer) or (isinstance(inner, (str, dict)) and failure(inner))
+
+
+def failure(result):
+    # parsing._output_failed.
     if isinstance(result, str):
         if result.startswith(TOOL_ERROR_PREFIX):
             return True
@@ -355,6 +472,53 @@ def failed(result):
     return bool(result.get("error")) and not (
         result.get("content") or result.get("result") or result.get("structuredContent")
     )
+
+
+def exit_code(result):
+    if isinstance(result, str):
+        try:
+            result = json.loads(result.strip())
+        except ValueError:
+            return None
+    if not isinstance(result, dict):
+        return None
+    code = result.get("exit_code", result.get("returncode"))
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code
+    return None
+
+
+# The tools a ``tool_call`` wrapper names, read from its arguments before they
+# are clipped: a clipped wrapper no longer parses, and its tool was then
+# invisible by name. None for any other call and for arguments that are not a
+# JSON object, which hermes refuses to run. hermes runs ``calls`` when the
+# wrapper carries one, as an array or as one object, and ``name`` only when it
+# does not, and strips each name. Every name is scrubbed as the arguments are,
+# so a withheld capture withholds these too, and names that together run past
+# the arguments' own cap are not recorded: the entry is then read as it was
+# before the names were, from its clipped arguments.
+def wrapped_names(name, arguments):
+    if name != WRAPPER:
+        return None
+    try:
+        args = json.loads(arguments) if isinstance(arguments, str) else arguments
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(args, dict):
+        return None
+    calls = args.get(WRAPPED_CALLS)
+    if calls is None:
+        found = [args.get(WRAPPED_NAME)]
+    else:
+        batch = [calls] if isinstance(calls, dict) else calls if isinstance(calls, list) else []
+        found = [c.get(WRAPPED_NAME) for c in batch if isinstance(c, dict)]
+    names = []
+    for raw in found:
+        text = str(raw).strip() if raw else ""
+        if text and text not in names:
+            names.append(text)
+    names = [scrub(n, CALL_KIND) for n in names]
+    return names if sum(len(n) for n in names) <= MAX_ARGS else None
 
 
 def clip(text, limit, tail=0):
@@ -411,17 +575,16 @@ def decode(content):
 
 
 def ro(path):
-    conn = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=SQLITE_BUSY_TIMEOUT)
+    # ``read_only`` and its busy timeout come with ``session_model_time``,
+    # from the text this script is prepended with; a read that waits out
+    # the timeout reports the card unread.
+    conn = read_only(path)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def state_db(profile):
     return str(wt.profile_state_db_path(ROOT, profile))
-
-
-def like_escape(value):
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def session_tokens(conn, profile, sid):
@@ -495,12 +658,16 @@ def read_session(conn, card, profile, sid):
                 if len(out["calls"]) >= MAX_CALLS:
                     stopped_at("calls")
                     return count
+                name = str(fn.get("name") or "")
                 arguments = fn.get("arguments")
+                args_limit = MAX_CODE_ARGS if name in CODE_TOOLS else MAX_ARGS
                 entry = {
-                    "name": str(fn.get("name") or ""),
-                    "args": clip_args(scrub(arguments, CALL_KIND), MAX_ARGS) if arguments is not None else None,
+                    "name": name,
+                    "args": clip_args(scrub(arguments, CALL_KIND), args_limit) if arguments is not None else None,
+                    "wrapped": wrapped_names(name, arguments),
                     "result": None,
                     "failed": None,
+                    "exit_code": None,
                     "agent": profile,
                     "task": card,
                     "session": sid,
@@ -535,6 +702,7 @@ def read_session(conn, card, profile, sid):
             pending.remove(target)
             result = decode(row["content"])
             target["failed"] = failed(result)
+            target["exit_code"] = exit_code(result)
             # Without a redactor nothing is readable; the read placeholder
             # would say this one result was recorded in a capture that is not.
             if target["_withhold"] and result is not None and redactor is not None:
@@ -676,8 +844,31 @@ while kb is not None and queue:
             out["errors"].append("session %s of %s: token counts: %s" % (sid, profile, exc))
             tokens = None
         conn.close()
+        # The model calls' time, from the span store beside the session store.
+        # A worker's session is whole only once hermes has stamped it ended:
+        # the card can close while its worker is still in a model call.
+        # Whatever the read raises costs the session only this entry: the
+        # spans are another writer's rows, and the capture is not theirs to end.
+        try:
+            took = session_model_time(
+                os.path.join(os.path.dirname(state_db(profile)), SPAN_STORE_NAME),
+                state_db(profile),
+                sid,
+                run_floor_ns(),
+                True,
+            )
+        except Exception as exc:
+            out["errors"].append("session %s of %s: model time: %s" % (sid, profile, exc))
+            took = None
         card["sessions"].append(
-            {"id": sid, "agent": profile, "match": match, "calls": calls, "tokens": tokens}
+            {
+                "id": sid,
+                "agent": profile,
+                "match": match,
+                "calls": calls,
+                "tokens": tokens,
+                ENTRY_FIELD: session_entry(took),
+            }
         )
     # Without the rules module `sessions_for` has already said no store was
     # opened; "no session found" would send a reader to the store.
@@ -708,7 +899,8 @@ class WorkerCapture:
         summary: The card-to-session map and any per-card read problems --
             no session found, a profile's store missing, the read clipped.
             Kept on the ``AgentResult``'s ``metadata["worker_trajectory"]``
-            for the harness log and the tests; devops-bench does not write
+            for the harness (its log, and the workers' model time) and the
+            tests; devops-bench does not write
             ``metadata`` to the record, so it is not in ``results.json``.
         tokens: Each profile's token counts summed over the sessions it
             worked in, keyed by profile and then by hermes' column name
@@ -744,6 +936,42 @@ def gaps(summary: dict[str, Any] | None) -> list[str] | None:
     problems = [str(e) for e in summary.get("unread") or []]
     problems += [CLIP_GAPS[c] for c in summary.get("clipped") or [] if c in CLIP_GAPS]
     return problems
+
+
+def lost_a_session(trajectory: Iterable[Any]) -> bool:
+    """Whether a :data:`GAP_ENTRY` on ``trajectory`` names a gap that can cost a session its entry.
+
+    Every gap but those in :data:`GAPS_WITH_EVERY_SESSION` can: a card or
+    a session the pod could not open, the cards cap, a read that did not
+    complete. An entry that names no gap is taken as one that can.
+    """
+    for entry in trajectory:
+        if not isinstance(entry, dict) or entry.get("name") != GAP_ENTRY:
+            continue
+        args = entry.get("args")
+        named = args.get("gaps") if isinstance(args, dict) else None
+        if not isinstance(named, list) or not named or any(g not in GAPS_WITH_EVERY_SESSION for g in named):
+            return True
+    return False
+
+
+def stopped_a_worker(summary: dict[str, Any] | None) -> bool:
+    """Whether an attempt in the capture has not ended, or ended on an outcome outside the hand-offs.
+
+    True when an attempt's ``outcome`` is not one of
+    :data:`OUTCOMES_A_WORKER_GIVES`, whose comment says who writes the
+    others, or is missing: the attempt has not ended. A worker hermes
+    stopped may have been inside a model call, which then leaves no span
+    while the session can still carry its end stamp. False for a capture
+    that did not run or holds no attempt, and for an attempt the image
+    closed as ``completed`` or ``blocked`` over a worker it stopped: the
+    outcome is all this reads.
+    """
+    for run in runs(summary) or []:
+        outcome = run.get("outcome")
+        if not isinstance(outcome, str) or outcome not in OUTCOMES_A_WORKER_GIVES:
+            return True
+    return False
 
 
 def gap_entry(problems: list[str]) -> dict[str, Any]:
@@ -785,7 +1013,7 @@ def runs(summary: dict[str, Any] | None) -> list[dict[str, Any]] | None:
     ``None`` when the read did not run. Each row is the card's ``run_outcomes``
     entry (``profile``, ``status``, ``outcome``, ``error``) plus ``task``; a
     summary without card records yields an empty list. ``worker_budget`` reads the rows for the
-    turn budget a worker ran out of.
+    turn budget a worker ran out of, beside the checkpoint notice in the calls' results.
     """
     if not isinstance(summary, dict):
         return None
@@ -798,6 +1026,20 @@ def runs(summary: dict[str, Any] | None) -> list[dict[str, Any]] | None:
                 rows.append({"task": str(card.get("task") or ""), **run})
     return rows
 
+
+
+def extract_exit_code(result: Any) -> int | None:
+    if isinstance(result, str):
+        try:
+            result = json.loads(result.strip())
+        except ValueError:
+            return None
+    if not isinstance(result, dict):
+        return None
+    code = result.get("exit_code", result.get("returncode"))
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code
+    return None
 
 
 def _entry(call: dict[str, Any]) -> dict[str, Any]:
@@ -815,16 +1057,25 @@ def _entry(call: dict[str, Any]) -> dict[str, Any]:
         status = "error"
     else:
         status = "completed"
-    return {
+    code = call.get("exit_code")
+    if code is None and isinstance(result, str):
+        code = extract_exit_code(result)
+    entry = {
         "name": str(call.get("name") or ""),
         "args": _call_args(call.get("args")),
         "result": result,
         "status": status,
+        "exit_code": code,
         "agent": str(call.get("agent") or ""),
         "task": str(call.get("task") or ""),
         "session": str(call.get("session") or ""),
         "at": call.get("at"),
     }
+    # Only a `tool_call` wrapper carries the key, so every other entry keeps its shape.
+    wrapped = call.get(WRAPPED_NAMES_KEY)
+    if isinstance(wrapped, list):
+        entry[WRAPPED_NAMES_KEY] = [str(name) for name in wrapped]
+    return entry
 
 
 def command(task_ids: list[str]) -> str:
@@ -846,6 +1097,7 @@ def command(task_ids: list[str]) -> str:
             str(MAX_RESULT_CHARS),
             str(MAX_ARGS_CHARS),
             str(RESULT_TAIL_CHARS),
+            str(MAX_CODE_ARGS_CHARS),
             *task_ids,
         ]
     )
@@ -869,6 +1121,8 @@ def capture(
     in-pod script did not run to completion. An empty ``entries`` with a
     populated ``summary`` means the read ran and the workers made no tool call
     the stores know of; ``summary["errors"]`` says what could not be read.
+    A ``shell`` that exports the run's floor (``model_time.with_floor``) lets
+    the model-time entries test each span store against it.
     """
     if not task_ids:
         return None

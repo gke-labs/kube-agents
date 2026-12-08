@@ -1335,7 +1335,7 @@ def captured_post(fail=None):
             raise fail
         return contextlib.nullcontext()
 
-    with mock.patch("kanban_notifier.urllib.request.urlopen", _urlopen):
+    with mock.patch("kanban_notifier.urllib.request.OpenerDirector.open", side_effect=_urlopen):
         yield posted
 
 
@@ -1719,7 +1719,7 @@ class CompletionTextTest(unittest.TestCase):
             self.assertFalse(chat_ux_on("google_chat"), "the flag governs Google Chat as it governs Slack")
 
     def test_chat_ux_is_on_for_teams_only_where_the_gateway_serves_it(self):
-        # The gateway's Teams backend (A2A_TEAMS_BACKEND) renders a card's report as an
+        # The gateway's Teams backend (the default) renders a card's report as an
         # Adaptive Card, so the completion leads with the report, as on Slack and Google
         # Chat; the Hermes Teams adapter takes text and keeps upstream's head line.
         _SlackUxFlag(self, True)

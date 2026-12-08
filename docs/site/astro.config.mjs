@@ -1,6 +1,7 @@
 // @ts-check
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
+import upgradePending from './plugins/upgrade-pending.mjs';
 
 const BASE = '/kube-agents';
 const FEEDBACK_FORM_URL =
@@ -107,9 +108,11 @@ export default defineConfig({
           items: [
             { label: 'Prerequisites', link: '/install/prerequisites/' },
             { label: 'Quick start (GKE)', link: '/install/quickstart-gke/' },
+            { label: 'Enterprise Helm & GitOps', link: '/install/enterprise-gitops/' },
             { label: 'First prompts', link: '/install/first-prompts/' },
             { label: 'Using kube-agents over MCP', link: '/install/mcp/' },
             { label: 'Slack app setup', link: '/install/slack-app/' },
+            { label: 'Microsoft Teams app setup', link: '/install/teams-app/' },
             { label: 'Manual install', link: '/install/manual/' },
             { label: 'Helm and Kind', link: '/install/helm-and-kind/' },
             { label: 'GitLab as the GitOps forge', link: '/install/gitlab/' },
@@ -145,5 +148,8 @@ export default defineConfig({
         },
       ],
     }),
+    // The upgrade table's pending rows: one per docs/upgrade-pending/ fragment,
+    // put on the upgrade page at build time (plugins/upgrade-pending.mjs).
+    upgradePending(),
   ],
 });

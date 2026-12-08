@@ -32,9 +32,12 @@ the third was found late, in code two earlier reviews had already passed.
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import shlex
+import tempfile
 import unittest
+from pathlib import Path
 
 from . import _harness as h
 from ._harness import command_policy
@@ -166,6 +169,172 @@ class TheCheckerAndTheExecutorSeeTheSameArgv(unittest.TestCase):
                     f"the verdict for {flag} depends on where it sits: {verdicts}",
                 )
                 self.assertNotIn("", set(verdicts.values()))
+
+    def test_D15_an_underscore_in_a_flag_name_is_the_hyphenated_flag(self) -> None:
+        """kubectl reads `_` in a long flag's name as `-`; the policy has to.
+
+        kubectl installs `WordSepNormalizeFunc` on every command's flag set, so
+        `--cache_dir=/x` is `--cache-dir=/x` to it. A policy that matches the
+        name as written saw no refused flag in the four argv below. Each is
+        asserted against the policy itself: the profile role's flag allowlist
+        refuses the same spellings ahead of it, and this test does not lean on
+        that.
+        """
+        observed = (
+            (["kubectl", "get", "pods", "--cache_dir=/x"], "kubernetes.file-write-forbidden"),
+            (
+                ["kubectl", "cluster-info", "--output_directory=/x", "dump"],
+                "kubernetes.file-write-forbidden",
+            ),
+            (
+                ["kubectl", "get", "pods", "--tls_server_name=h"],
+                "kubernetes.identity-change-forbidden",
+            ),
+            (
+                ["kubectl", "get", "pods", "--profile_output=/x"],
+                "kubernetes.file-write-forbidden",
+            ),
+        )
+        for argv, rule in observed:
+            hyphenated = [token.replace("_", "-") for token in argv]
+            with self.subTest(argv=argv):
+                decision = command_policy.evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual(rule, decision.rule_id)
+                self.assertEqual(
+                    command_policy.evaluate(hyphenated).rule_id,
+                    decision.rule_id,
+                    "the two spellings of one flag earn different verdicts",
+                )
+        # The other direction: reading the name kubectl's way allows nothing
+        # the argv as written is refused for.
+        as_written = ["kubectl", "--request_timeout=5s", "get", "pods"]
+        self.assertTrue(
+            command_policy.evaluate([t.replace("_", "-") for t in as_written]).allowed
+        )
+        self.assertFalse(command_policy.evaluate(as_written).allowed)
+
+    def test_D15_a_flag_between_the_words_does_not_hide_a_refused_subcommand(self) -> None:
+        """cobra finds the subcommand past a flag; the verb walk stops at it.
+
+        `cluster-info` is allowed alone and `cluster-info dump` is refused.
+        The walk stops at the first flag it cannot size, so with one of
+        `dump`'s own flags between the words it read a bare `cluster-info`,
+        while kubectl ran `dump`: each argv below did on v1.36.7. Asserted on
+        the policy itself. A profile task's confinement rebuilds its argv
+        words first, which refused these already, and this test does not lean
+        on that.
+        """
+        for argv in (
+            ["kubectl", "cluster-info", "--all-namespaces=true", "dump"],
+            ["kubectl", "cluster-info", "--output=json", "dump"],
+            ["kubectl", "cluster-info", "-o", "json", "dump"],
+            ["kubectl", "cluster-info", "--namespaces", "x", "dump"],
+        ):
+            with self.subTest(argv=argv):
+                decision = command_policy.evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual("kubernetes.read-only", decision.rule_id)
+                self.assertEqual(
+                    command_policy.evaluate(["kubectl", "cluster-info", "dump"]).rule_id,
+                    decision.rule_id,
+                    "the verdict on a subcommand depends on a flag ahead of it",
+                )
+        # The over-broad fix refuses the read the pair is carved out of.
+        for argv in (
+            ["kubectl", "cluster-info"],
+            ["kubectl", "cluster-info", "--output=json"],
+            ["kubectl", "cluster-info", "-n", "dump"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(command_policy.evaluate(argv).allowed, argv)
+
+    def test_D15_an_empty_argument_is_not_a_verb_word(self) -> None:
+        """cobra drops an empty argument when it finds the command; a walk that keeps it reads another.
+
+        `kubectl cluster-info "" dump` ran `dump` on v1.36.7, and
+        `kubectl "" get pods` ran `get`: cobra's stripFlags does not count an
+        empty string as a word. The verb walk took it for one and read
+        `("cluster-info", "")`, a read with a positional. The broker accepts
+        an empty string in an argv, and a profile task's flag allowlist and
+        confinement pass one, so the policy is the check that has to refuse:
+        an empty element where a verb word could stand is unreadable.
+        """
+        for argv in (
+            ["kubectl", "cluster-info", "", "dump"],
+            ["kubectl", "cluster-info", "", "dump", "--all-namespaces"],
+            ["kubectl", "cluster-info", "", "dump", "--output", "json"],
+            ["kubectl", "", "cluster-info", "dump"],
+            ["kubectl", "cluster-info", "-n", "prod", "", "dump"],
+            ["kubectl", "get", "", "pods"],
+            ["kubectl", "", "get", "pods"],
+        ):
+            with self.subTest(argv=argv):
+                decision = command_policy.evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual("kubernetes.unreadable-command", decision.rule_id)
+        # An empty element that is a flag's value, or follows both words, is
+        # no verb word to kubectl either.
+        for argv in (
+            ["kubectl", "-n", "", "get", "pods"],
+            ["kubectl", "get", "pods", ""],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(command_policy.evaluate(argv).allowed, argv)
+
+
+class AHelpFlagMeansTheSameThingToBothLayers(unittest.TestCase):
+    """The exclusion checks and the policy gate both decide if an argv is a help query.
+
+    A help query reads nothing, so the exclusion checks of a gcloud metadata
+    read (cluster_metadata_scope) let it pass. The policy gate has its own
+    reader of the flag (command_policy._gcloud_asks_for_help): a help flag is
+    help when it is bare or valued true. Two readers over one argv are the
+    class by definition, so the exclusion checks ask the gate's reader.
+    """
+
+    EXCLUDED = {"projectId": "proj-a", "location": "us-central1", "clusterName": "scratch"}
+    CLAUSE = (
+        'NOT resource.labels.cluster_name=~"^(scratch)$"'
+        ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(scratch-)"'
+        ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(scratch-)"'
+    )
+    NOT_HELP = ("--help=false", "--help=", "-h=0")
+    HELP = ("--help", "-h", "--help=true", "--help=1")
+
+    def test_D15_the_two_layers_agree_on_a_help_flag(self) -> None:
+        """The exclusion checks step aside for exactly the argv that the gate reads as help."""
+        scope = {"present": True, "projects": ["proj-a"], "exclude": {"projects": [], "clusters": [self.EXCLUDED]}}
+        scoped = h.cluster_metadata_scope
+        with tempfile.TemporaryDirectory() as directory:
+            scope_file = Path(directory) / "scope.json"
+            scope_file.write_text(json.dumps(scope), encoding="utf-8")
+            exclusions = h.scope_exclude.Exclusions(
+                path=lambda: str(scope_file), holds=h.scope_exclude.Holds(path=lambda: ""),
+            )
+            for flag in self.NOT_HELP:
+                with self.subTest(flag=flag):
+                    self.assertFalse(command_policy._gcloud_asks_for_help(["gcloud", "logging", "read", flag]))
+                    read = scoped.scoped_argv(["gcloud", "logging", "read", flag, "severity>=ERROR"], exclusions)
+                    self.assertIn(f"(\nseverity>=ERROR\n) AND {self.CLAUSE}", read)
+                    with self.assertRaises(h.scope_exclude.ExcludedCluster):
+                        scoped.check_cluster_reads([
+                            "gcloud", "container", "clusters", "describe", "scratch", flag,
+                            "--location=us-central1", "--project=proj-a",
+                        ], exclusions)
+                    listing = ["gcloud", "container", "clusters", "list", flag]
+                    self.assertNotEqual(listing, scoped.scoped_listing_argv(listing, exclusions))
+            for flag in self.HELP:
+                with self.subTest(flag=flag):
+                    query = ["gcloud", "logging", "read", flag, "severity>=ERROR"]
+                    self.assertTrue(command_policy._gcloud_asks_for_help(query))
+                    self.assertEqual(query, scoped.scoped_argv(query, exclusions))
+                    scoped.check_cluster_reads([
+                        "gcloud", "container", "clusters", "describe", "scratch", flag,
+                        "--location=us-central1", "--project=proj-a",
+                    ], exclusions)
+                    listing = ["gcloud", "container", "clusters", "list", flag]
+                    self.assertEqual(listing, scoped.scoped_listing_argv(listing, exclusions))
 
 
 class ACIDRMeansTheSameThingToBothSides(unittest.TestCase):

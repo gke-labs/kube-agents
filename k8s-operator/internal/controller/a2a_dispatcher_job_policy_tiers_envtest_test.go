@@ -12,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -81,6 +82,29 @@ func waitAdmitted(ctx context.Context, t *testing.T, dispatcher client.Client, n
 	}
 }
 
+// waitEnforced creates, as the dispatcher, a Job running as an account no
+// template runs as until the policy refuses it. A Job is admitted before the
+// API server enforces a policy it just stored as readily as an allowed one
+// after, so an admitted Job says nothing about enforcement; only the policy's
+// own refusal does (#8605). Any other refusal (RBAC before the dispatcher's
+// RoleBinding is seen) is waited out, not taken for enforcement.
+func waitEnforced(ctx context.Context, t *testing.T, dispatcher client.Client, tmpl *corev1.PodTemplateSpec) {
+	t.Helper()
+	probe := tmpl.DeepCopy()
+	probe.Spec.ServiceAccountName = "agentprofile-not-rendered"
+	deadline := time.Now().Add(2 * gatewayPodPolicyActivation)
+	for n := 0; ; n++ {
+		err := dispatcher.Create(ctx, dispatcherJob(fmt.Sprintf("enforced-%d", n), probe, nil))
+		if (apierrors.IsForbidden(err) || apierrors.IsInvalid(err)) && strings.Contains(err.Error(), dispatcherJobPolicyName) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the policy was not enforced within %s (last create: %v)", 2*gatewayPodPolicyActivation, err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
 // The policy is unchanged by per-tier templates (#5646): it holds a Job to
 // the template of the ServiceAccount it runs as, and ServiceAccounts are
 // unique per (profile, tier). So a read-tier Job is admitted exactly as its
@@ -97,9 +121,11 @@ func TestTheJobPolicyHoldsAReadTierJobToItsOwnTemplate(t *testing.T) {
 	if read == nil || unattended == nil {
 		t.Fatalf("rendered %v, want both tiers", paramsOf(templates["tse"]))
 	}
+	waitEnforced(ctx, t, dispatcher, read)
 	waitAdmitted(ctx, t, dispatcher, "read", read)
 	waitAdmitted(ctx, t, dispatcher, "unattended", unattended)
 
+	n := 0
 	for name, c := range map[string]struct {
 		tmpl func() *corev1.PodTemplateSpec
 		rule string
@@ -120,13 +146,89 @@ func TestTheJobPolicyHoldsAReadTierJobToItsOwnTemplate(t *testing.T) {
 			return t
 		}, "must run as a profile ServiceAccount the operator rendered"},
 	} {
-		err := dispatcher.Create(ctx, dispatcherJob("borrow", c.tmpl(), nil))
+		// A name per case: one wrongly admitted Job mustn't fail the others
+		// on a name collision.
+		n++
+		err := dispatcher.Create(ctx, dispatcherJob(fmt.Sprintf("borrow-%d", n), c.tmpl(), nil))
 		if !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) {
 			t.Errorf("%s: admitted (%v)", name, err)
 			continue
 		}
 		if !strings.Contains(err.Error(), c.rule) {
 			t.Errorf("%s: refused for %q, want the rule %q", name, err, c.rule)
+		}
+	}
+}
+
+// A Job template that carries its tier's inference gateway key is the
+// template the policy compares a Job with: the operator writes the reference
+// into the one rendering the param and the dispatch config share
+// (withTierInferenceKeys), so a Job copied from it, reference and all, is
+// admitted, while a Job of the read tier carrying the unattended tier's key,
+// or the right key under an extra Secret reference, is not.
+func TestTheJobPolicyAdmitsATemplateCarryingItsTiersKey(t *testing.T) {
+	withDispatcher(t)
+	t.Setenv(a2aDispatcherJobPolicyEnvVar, "true")
+	ctx, admin, dispatcher, agent := envtestJobPolicySetup(t)
+	profiles := []agentv1alpha1.AgentProfile{unattendedProfile(agent, "tse")}
+	templates := dispatchJobTemplates(agent, profiles, false, "")
+	callers := inferenceKeyCallers{secrets: map[string]types.NamespacedName{}}
+	for _, tier := range []string{agentv1alpha1.AgentProfileTierRead, agentv1alpha1.AgentProfileTierUnattended} {
+		c := tierInferenceKeyClass(agent, tier)
+		callers.secrets[c.name] = c.secret
+	}
+	withTierInferenceKeys(templates, callers)
+	r := &PlatformAgentReconciler{Client: admin}
+	for _, set := range templates {
+		hash := dispatchJobTemplatesHash(set)
+		for name, tmpl := range set {
+			defaulted, err := r.defaultedJobTemplate(ctx, profileNamespaceName(agent), name, tmpl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			param, err := buildDispatchJobTemplate(agent, name, hash, defaulted)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustCreate(ctx, t, admin, param)
+		}
+	}
+	mustCreate(ctx, t, admin, buildDispatchJobIndex(agent, templates))
+	read := templates["tse"][dispatchJobTierTemplatePrefix+"tse.read"]
+	unattended := templates["tse"][dispatchJobTemplatePrefix+"tse"]
+	waitEnforced(ctx, t, dispatcher, read)
+	waitAdmitted(ctx, t, dispatcher, "read-with-key", read)
+	waitAdmitted(ctx, t, dispatcher, "unattended-with-key", unattended)
+
+	keyRef := func(tmpl *corev1.PodTemplateSpec) *corev1.EnvVar {
+		for i, e := range tmpl.Spec.Containers[0].Env {
+			if e.Name == workerInferenceKeyEnv {
+				return &tmpl.Spec.Containers[0].Env[i]
+			}
+		}
+		t.Fatalf("template carries no %s", workerInferenceKeyEnv)
+		return nil
+	}
+	keyCase := 0
+	for name, mutate := range map[string]func(*corev1.PodTemplateSpec){
+		"the read tier carrying the unattended tier's key": func(tmpl *corev1.PodTemplateSpec) {
+			keyRef(tmpl).ValueFrom.SecretKeyRef.Name = tierInferenceKeyClass(agent, agentv1alpha1.AgentProfileTierUnattended).secret.Name
+		},
+		"an extra Secret reference beside the key": func(tmpl *corev1.PodTemplateSpec) {
+			tmpl.Spec.Containers[0].Env = append(tmpl.Spec.Containers[0].Env, corev1.EnvVar{Name: "EXTRA", ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "platform-agent-secrets"}, Key: "API_SERVER_KEY"}}})
+		},
+	} {
+		tmpl := read.DeepCopy()
+		mutate(tmpl)
+		keyCase++
+		err := dispatcher.Create(ctx, dispatcherJob(fmt.Sprintf("borrow-key-%d", keyCase), tmpl, nil))
+		if !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) {
+			t.Errorf("%s: admitted (%v)", name, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), "must have exactly the pod spec") {
+			t.Errorf("%s: refused for %q, want the template equality rule", name, err)
 		}
 	}
 }

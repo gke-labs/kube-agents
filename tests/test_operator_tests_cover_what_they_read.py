@@ -28,6 +28,8 @@ _COVERED_READS = {
     "a2a/authcallout/testdata": "a2a/authcallout/testdata/**",
     "a2a/lib/testdata": "a2a/lib/testdata/**",
     "a2a/dispatch/testdata": "a2a/dispatch/testdata/**",
+    "kube-proxy/testdata": "kube-proxy/testdata/**",
+    "images.json": "images.json",
 }
 
 # Directories operator tests read today that the filter does not cover.

@@ -1,0 +1,918 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	authorizationv1 "k8s.io/api/authorization/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+const builtinTestNS = "kubeagents-system"
+
+func builtinTestAgent(overrides ...agentv1alpha1.AgentScheduleOverride) *agentv1alpha1.PlatformAgent {
+	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: builtinTestNS, UID: "agent-uid", Generation: 3}}
+	if len(overrides) > 0 {
+		agent.Spec.Schedules = &agentv1alpha1.PlatformAgentSchedulesSpec{Overrides: overrides}
+	}
+	return agent
+}
+
+func builtinTestRow(name string, mutate func(*builtinSchedule)) builtinSchedule {
+	row := builtinSchedule{Name: name, Spec: agentv1alpha1.AgentScheduleSpec{
+		Schedule:   "0 6 * * *",
+		ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "fleet-audit"},
+		Prompt:     "Run " + name + ".",
+		Delivery:   agentv1alpha1.AgentScheduleDelivery{Mode: "chat"},
+	}}
+	if mutate != nil {
+		mutate(&row)
+	}
+	return row
+}
+
+type builtinRig struct {
+	c     client.Client
+	r     *PlatformAgentReconciler
+	agent *agentv1alpha1.PlatformAgent
+	rec   *record.FakeRecorder
+}
+
+func newBuiltinRig(t *testing.T, agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, objs ...client.Object) *builtinRig {
+	t.Helper()
+	// The profiles the rows run on are installed: a row whose profile isn't is not rendered
+	// (installedProfileRows), which TestABuiltinWhoseProfileIsNotInstalledIsNotRendered covers.
+	base := []client.Object{agent}
+	seen := map[string]bool{}
+	for _, row := range rows {
+		if name := row.Spec.ProfileRef.Name; name != "" && !seen[name] {
+			seen[name] = true
+			base = append(base, &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace}})
+		}
+	}
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(append(base, objs...)...).Build()
+	rec := record.NewFakeRecorder(16)
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), Recorder: rec,
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return rows }}
+	return &builtinRig{c: c, r: r, agent: agent, rec: rec}
+}
+
+func (g *builtinRig) pass(t *testing.T) (*metav1.Condition, time.Duration) {
+	t.Helper()
+	cond, requeue, err := g.r.reconcileBuiltinSchedules(context.Background(), g.agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cond, requeue
+}
+
+func (g *builtinRig) get(t *testing.T, name string) (*agentv1alpha1.AgentSchedule, bool) {
+	t.Helper()
+	var s agentv1alpha1.AgentSchedule
+	if err := g.c.Get(context.Background(), types.NamespacedName{Namespace: builtinTestNS, Name: name}, &s); err != nil {
+		return nil, false
+	}
+	return &s, true
+}
+
+// userSchedule is a schedule the operator didn't render: no controller
+// reference and no origin label.
+func userSchedule(name string) *agentv1alpha1.AgentSchedule {
+	return &agentv1alpha1.AgentSchedule{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: builtinTestNS},
+		Spec: agentv1alpha1.AgentScheduleSpec{Schedule: "*/5 * * * *",
+			ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "cluster"}, Prompt: "mine"},
+	}
+}
+
+// A row is rendered with the operator's marks: controlled by the
+// PlatformAgent, named by kind, and labelled builtin, so the schedule
+// reconciler reads it as built-in.
+func TestABuiltinRowIsRenderedWithTheOperatorsMarks(t *testing.T) {
+	agent := builtinTestAgent()
+	g := newBuiltinRig(t, agent, []builtinSchedule{builtinTestRow("compliance-audit", nil)})
+	if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
+		t.Fatalf("condition = %+v, requeue = %v", cond, requeue)
+	}
+	s, ok := g.get(t, "compliance-audit")
+	if !ok {
+		t.Fatal("the built-in wasn't created")
+	}
+	if !ownedBuiltinSchedule(s, agent) || agentScheduleOrigin(s, agent, []string{"compliance-audit"}) != agentv1alpha1.AgentScheduleOriginBuiltin {
+		t.Fatalf("the rendered schedule doesn't carry the operator's marks: %+v", s.ObjectMeta)
+	}
+	if s.Spec.Prompt != "Run compliance-audit." || s.Spec.Delivery.Mode != "chat" || s.Spec.Suspend {
+		t.Fatalf("spec = %+v", s.Spec)
+	}
+}
+
+// A canary row always delivers locally and carries the dry-run parameter,
+// whatever its spec says.
+func TestACanaryRowIsLocalAndDryRun(t *testing.T) {
+	agent := builtinTestAgent()
+	g := newBuiltinRig(t, agent, []builtinSchedule{builtinTestRow("compliance-audit"+builtinCanarySuffix, func(r *builtinSchedule) {
+		r.Canary = true
+		r.Spec.Parameters = map[string]string{"scope": "all"}
+	})})
+	g.pass(t)
+	s, ok := g.get(t, "compliance-audit-canary")
+	if !ok {
+		t.Fatal("the canary wasn't created")
+	}
+	if s.Spec.Delivery.Mode != "local" || s.Spec.Parameters[builtinDryRunParameter] != "true" || s.Spec.Parameters["scope"] != "all" {
+		t.Fatalf("canary spec = %+v", s.Spec)
+	}
+}
+
+// Every canary row in the shipped table is named <name>-canary, and every
+// row name is unique, so the reserved set means what the docs say.
+func TestTheShippedTablesNamesAreWellFormed(t *testing.T) {
+	seen := map[string]bool{}
+	for _, row := range builtinSchedules(builtinTestAgent()) {
+		if seen[row.Name] {
+			t.Errorf("row %s appears twice", row.Name)
+		}
+		seen[row.Name] = true
+		if row.Canary != strings.HasSuffix(row.Name, builtinCanarySuffix) {
+			t.Errorf("row %s: Canary = %v, but its name says otherwise", row.Name, row.Canary)
+		}
+	}
+}
+
+// A schedule on an exact reserved name that the operator didn't render is
+// deleted, reported, and created again as the built-in on the next pass:
+// never adopted with its content kept.
+func TestAnUnownedScheduleOnAReservedNameIsReplacedAndReported(t *testing.T) {
+	agent := builtinTestAgent()
+	squatter := userSchedule("compliance-audit")
+	g := newBuiltinRig(t, agent, []builtinSchedule{builtinTestRow("compliance-audit", nil)}, squatter)
+	cond, requeue := g.pass(t)
+	if requeue != builtinSchedulesPendingRequeue || cond == nil || cond.Reason != builtinSchedulesReasonReplaced || !strings.Contains(cond.Message, "compliance-audit") {
+		t.Fatalf("condition = %+v, requeue = %v", cond, requeue)
+	}
+	if _, ok := g.get(t, "compliance-audit"); ok {
+		t.Fatal("the squatter is still there after the first pass")
+	}
+	select {
+	case e := <-g.rec.Events:
+		if !strings.Contains(e, builtinSchedulesReasonReplaced) || !strings.Contains(e, "compliance-audit") {
+			t.Fatalf("event = %q", e)
+		}
+	default:
+		t.Fatal("no Event for the replacement")
+	}
+	if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
+		t.Fatalf("second pass: condition = %+v, requeue = %v", cond, requeue)
+	}
+	s, ok := g.get(t, "compliance-audit")
+	if !ok || !ownedBuiltinSchedule(s, agent) || s.Spec.Prompt != "Run compliance-audit." {
+		t.Fatalf("the built-in wasn't created in the squatter's place: %+v", s)
+	}
+}
+
+// A schedule whose name isn't in the built-in set is never touched, however
+// close its name is to one, and whatever it carries.
+func TestANearMissNameIsLeftAlone(t *testing.T) {
+	agent := builtinTestAgent()
+	near := []*agentv1alpha1.AgentSchedule{
+		userSchedule("compliance-audit-2"),
+		userSchedule("compliance-audit-canary"), // the canary of a row that isn't in this table
+		userSchedule("Compliance-audit"),
+	}
+	objs := []client.Object{}
+	for _, s := range near {
+		objs = append(objs, s)
+	}
+	g := newBuiltinRig(t, agent, []builtinSchedule{builtinTestRow("compliance-audit", nil)}, objs...)
+	g.pass(t)
+	for _, want := range near {
+		got, ok := g.get(t, want.Name)
+		if !ok || got.Spec.Prompt != "mine" || len(got.OwnerReferences) != 0 {
+			t.Errorf("%s was touched: %+v", want.Name, got)
+		}
+	}
+}
+
+// A schedule the operator rendered whose row is gone is deleted, and with
+// schedules off every rendered one goes. A user's schedule stays.
+func TestARetiredBuiltinIsDeletedAndUserSchedulesStay(t *testing.T) {
+	agent := builtinTestAgent()
+	g := newBuiltinRig(t, agent, []builtinSchedule{builtinTestRow("compliance-audit", nil)}, userSchedule("nightly-mine"))
+	g.pass(t)
+	if _, ok := g.get(t, "compliance-audit"); !ok {
+		t.Fatal("the built-in wasn't created")
+	}
+	g.r.BuiltinSchedules = func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return nil }
+	g.pass(t)
+	if _, ok := g.get(t, "compliance-audit"); ok {
+		t.Fatal("a built-in whose row is gone is still there")
+	}
+	if _, ok := g.get(t, "nightly-mine"); !ok {
+		t.Fatal("a user's schedule was deleted")
+	}
+}
+
+// An edit to a built-in's spec is put back. A suspend someone set on it
+// stands while no override names it; an override decides it when one does.
+func TestABuiltinsSpecIsPutBackAndItsSuspendFollowsTheOverride(t *testing.T) {
+	agent := builtinTestAgent()
+	g := newBuiltinRig(t, agent, []builtinSchedule{builtinTestRow("compliance-audit", nil)})
+	g.pass(t)
+	s, _ := g.get(t, "compliance-audit")
+	s.Spec.Prompt = "something else"
+	s.Spec.Suspend = true
+	if err := g.c.Update(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	g.pass(t)
+	if s, _ = g.get(t, "compliance-audit"); s.Spec.Prompt != "Run compliance-audit." || !s.Spec.Suspend {
+		t.Fatalf("after an edit: spec = %+v; want the prompt put back and the suspend kept", s.Spec)
+	}
+	agent.Spec.Schedules = &agentv1alpha1.PlatformAgentSchedulesSpec{Overrides: []agentv1alpha1.AgentScheduleOverride{{Name: "compliance-audit", Suspend: false}}}
+	g.pass(t)
+	if s, _ = g.get(t, "compliance-audit"); s.Spec.Suspend {
+		t.Fatal("an override of suspend: false didn't unsuspend a scheduled built-in")
+	}
+}
+
+// suspendAll suspends every row no override names, a directly unsuspended one included; an
+// override of suspend: false turns one back on; and clearing suspendAll returns a row to its
+// default.
+func TestSuspendAllSuspendsEveryRowButAnOverriddenOne(t *testing.T) {
+	agent := builtinTestAgent(agentv1alpha1.AgentScheduleOverride{Name: "stockout-prevention", Suspend: false})
+	rows := []builtinSchedule{builtinTestRow("compliance-audit", nil), builtinTestRow("stockout-prevention", nil)}
+	g := newBuiltinRig(t, agent, rows)
+	g.pass(t)
+	agent.Spec.Schedules.SuspendAll = true
+	if cond, _ := g.pass(t); cond != nil {
+		t.Fatalf("condition = %+v", cond)
+	}
+	if s, _ := g.get(t, "compliance-audit"); !s.Spec.Suspend {
+		t.Fatal("suspendAll left a row with no override running")
+	}
+	if s, _ := g.get(t, "stockout-prevention"); s.Spec.Suspend {
+		t.Fatal("suspendAll suspended a row whose override says suspend: false")
+	}
+	s, _ := g.get(t, "compliance-audit")
+	s.Spec.Suspend = false
+	if err := g.c.Update(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	g.pass(t)
+	if s, _ = g.get(t, "compliance-audit"); !s.Spec.Suspend {
+		t.Fatal("a suspend set directly on the schedule outranked suspendAll")
+	}
+	agent.Spec.Schedules.SuspendAll = false
+	g.pass(t)
+	if s, _ = g.get(t, "compliance-audit"); s.Spec.Suspend {
+		t.Fatal("clearing suspendAll left the row suspended")
+	}
+}
+
+// suspendAll leaves a run-now-only row to its override: it doesn't stop the run-now.
+func TestSuspendAllDoesNotStopARunNowOnlyRow(t *testing.T) {
+	row := builtinTestRow("onboarding", func(r *builtinSchedule) { r.RunNowOnly = true })
+	agent := builtinTestAgent()
+	agent.Spec.Schedules = &agentv1alpha1.PlatformAgentSchedulesSpec{SuspendAll: true}
+	if builtinRunNowSuspended(agent, row) {
+		t.Fatal("suspendAll stopped a run-now-only row's run-now")
+	}
+}
+
+// An override naming a job in the image's cron roster names something, so it isn't reported;
+// one naming neither a row nor a roster job still is.
+func TestAnOverrideNamingAnImageCronJobIsNotReported(t *testing.T) {
+	agent := builtinTestAgent(
+		agentv1alpha1.AgentScheduleOverride{Name: "stall-watch", Suspend: true},
+		agentv1alpha1.AgentScheduleOverride{Name: "stall-wach", Suspend: true},
+	)
+	g := newBuiltinRig(t, agent, []builtinSchedule{builtinTestRow("compliance-audit", nil)})
+	cond, _ := g.pass(t)
+	if cond == nil || cond.Reason != builtinSchedulesReasonOverrideUnknown || strings.Contains(cond.Message, "stall-watch") || !strings.Contains(cond.Message, "stall-wach") {
+		t.Fatalf("condition = %+v", cond)
+	}
+}
+
+// A run-now-only row renders suspended whatever an override says: suspend:
+// true is taken (and stops the operator setting its run-now), suspend: false
+// is refused and reported, since it would put the row on its nominal cron.
+func TestARunNowOnlyRowTakesOnlyASuspendingOverride(t *testing.T) {
+	row := builtinTestRow("onboarding", func(r *builtinSchedule) { r.RunNowOnly = true })
+	agent := builtinTestAgent(agentv1alpha1.AgentScheduleOverride{Name: "onboarding", Suspend: false})
+	g := newBuiltinRig(t, agent, []builtinSchedule{row})
+	cond, _ := g.pass(t)
+	if cond == nil || cond.Reason != builtinSchedulesReasonOverrideRefused || !strings.Contains(cond.Message, "onboarding") {
+		t.Fatalf("condition = %+v", cond)
+	}
+	if s, ok := g.get(t, "onboarding"); !ok || !s.Spec.Suspend {
+		t.Fatalf("a run-now-only row was rendered unsuspended: %+v", s)
+	}
+	if builtinRunNowSuspended(agent, row) {
+		t.Fatal("a refused override stopped the run-now")
+	}
+	agent.Spec.Schedules.Overrides[0].Suspend = true
+	if cond, _ := g.pass(t); cond != nil {
+		t.Fatalf("an accepted override still reported: %+v", cond)
+	}
+	if !builtinRunNowSuspended(agent, row) {
+		t.Fatal("suspend: true on a run-now-only row didn't stop its run-now")
+	}
+}
+
+// An override naming no built-in is reported and changes nothing. Overrides
+// key on the rendered name: the canary's entry doesn't reach the live row.
+func TestAnOverrideNamingNoBuiltinIsReported(t *testing.T) {
+	agent := builtinTestAgent(agentv1alpha1.AgentScheduleOverride{Name: "compliance-audit-canary", Suspend: true})
+	g := newBuiltinRig(t, agent, []builtinSchedule{builtinTestRow("compliance-audit", nil)})
+	cond, _ := g.pass(t)
+	if cond == nil || cond.Reason != builtinSchedulesReasonOverrideUnknown || !strings.Contains(cond.Message, "compliance-audit-canary") {
+		t.Fatalf("condition = %+v", cond)
+	}
+	if s, _ := g.get(t, "compliance-audit"); s.Spec.Suspend {
+		t.Fatal("the canary's override reached the live row")
+	}
+}
+
+// The schedule reconciler's built-in set is the table's names, so nothing
+// outside the table reads as built-in.
+func TestTheBuiltinNameSetIsTheTables(t *testing.T) {
+	t.Setenv(AgentSchedulesEnvVar, "true")
+	got := agentScheduleBuiltinNames(builtinTestAgent())
+	want := builtinScheduleNames(builtinSchedules(builtinTestAgent()))
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("names = %v, want %v", got, want)
+	}
+	t.Setenv(AgentSchedulesEnvVar, "false")
+	if got := agentScheduleBuiltinNames(builtinTestAgent()); len(got) != 0 {
+		t.Fatalf("names with schedules off = %v", got)
+	}
+}
+
+// A role that refuses the renderer's writes, as an operator image ahead of
+// its RBAC would have, is reported on the condition and doesn't fail
+// the PlatformAgent's reconcile.
+func TestARefusedBuiltinWriteIsReportedNotFatal(t *testing.T) {
+	agent := builtinTestAgent()
+	profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit", Namespace: agent.Namespace}}
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, profile).
+		WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*agentv1alpha1.AgentSchedule); ok {
+				return apierrors.NewForbidden(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, obj.GetName(), errors.New("no create"))
+			}
+			return cl.Create(ctx, obj, opts...)
+		}}).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(),
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule {
+			return []builtinSchedule{builtinTestRow("compliance-audit", nil)}
+		}}
+	cond, _, err := r.reconcileBuiltinSchedules(context.Background(), agent)
+	if err != nil {
+		t.Fatalf("a refused write failed the reconcile: %v", err)
+	}
+	if cond == nil || cond.Reason != builtinSchedulesReasonForbidden || !strings.Contains(cond.Message, "create compliance-audit") ||
+		!strings.Contains(cond.Message, "no create") {
+		t.Fatalf("condition = %+v", cond)
+	}
+}
+
+// Removing an override resumes what the row says, and a release changing a
+// row's default reaches an existing schedule, since the operator records the
+// value it applied. A suspend someone set directly still stands.
+func TestASuspendTheOperatorAppliedFollowsTheRowOnceTheOverrideGoes(t *testing.T) {
+	row := builtinTestRow("compliance-audit", nil)
+	agent := builtinTestAgent(agentv1alpha1.AgentScheduleOverride{Name: "compliance-audit", Suspend: true})
+	g := newBuiltinRig(t, agent, []builtinSchedule{row})
+	g.r.BuiltinSchedules = func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return []builtinSchedule{row} }
+	g.pass(t)
+	if s, _ := g.get(t, "compliance-audit"); !s.Spec.Suspend {
+		t.Fatal("the override's suspend wasn't applied")
+	}
+	agent.Spec.Schedules = nil
+	g.pass(t)
+	if s, _ := g.get(t, "compliance-audit"); s.Spec.Suspend {
+		t.Fatal("removing the override didn't resume the schedule")
+	}
+	// A release flips the row's default.
+	row.Spec.Suspend = true
+	g.pass(t)
+	if s, _ := g.get(t, "compliance-audit"); !s.Spec.Suspend {
+		t.Fatal("a new row default didn't reach the existing schedule")
+	}
+	// Someone unsuspends it directly: that stands while no override names it.
+	s, _ := g.get(t, "compliance-audit")
+	s.Spec.Suspend = false
+	if err := g.c.Update(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	g.pass(t)
+	if s, _ := g.get(t, "compliance-audit"); s.Spec.Suspend {
+		t.Fatal("a suspend set directly was overwritten with no override")
+	}
+}
+
+// A squatter whose deletion something else holds isn't deleted again, and
+// the next look comes at the slower interval.
+func TestAHeldSquatterIsNotHammered(t *testing.T) {
+	agent := builtinTestAgent()
+	squatter := userSchedule("compliance-audit")
+	now := metav1.Now()
+	squatter.DeletionTimestamp = &now
+	squatter.Finalizers = []string{"example.com/hold"}
+	deletes := 0
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, squatter, builtinTestProfile(agent)).
+		WithInterceptorFuncs(interceptor.Funcs{Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			deletes++
+			return cl.Delete(ctx, obj, opts...)
+		}}).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(),
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule {
+			return []builtinSchedule{builtinTestRow("compliance-audit", nil)}
+		}}
+	cond, requeue, err := r.reconcileBuiltinSchedules(context.Background(), agent)
+	if err != nil || deletes != 0 || requeue != builtinSchedulesTerminatingRequeue || cond == nil || cond.Reason != builtinSchedulesReasonReplaced {
+		t.Fatalf("err = %v, deletes = %d, requeue = %v, condition = %+v", err, deletes, requeue, cond)
+	}
+}
+
+// A refused delete of a squatter creates nothing in its place, and a
+// conflicting update (the schedule reconciler wrote status since the read)
+// asks for another pass rather than failing this one.
+func TestARefusedSquatterDeleteCreatesNothingAndAConflictRequeues(t *testing.T) {
+	agent := builtinTestAgent()
+	creates := 0
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, userSchedule("compliance-audit"), builtinTestProfile(agent)).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				return apierrors.NewForbidden(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, obj.GetName(), errors.New("no delete"))
+			},
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				creates++
+				return cl.Create(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(),
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule {
+			return []builtinSchedule{builtinTestRow("compliance-audit", nil)}
+		}}
+	cond, _, err := r.reconcileBuiltinSchedules(context.Background(), agent)
+	if err != nil || creates != 0 || cond == nil || cond.Reason != builtinSchedulesReasonForbidden || !strings.Contains(cond.Message, "delete compliance-audit") {
+		t.Fatalf("err = %v, creates = %d, condition = %+v", err, creates, cond)
+	}
+
+	owned := builtinTestAgent()
+	g := newBuiltinRig(t, owned, []builtinSchedule{builtinTestRow("compliance-audit", nil)})
+	g.pass(t)
+	conflicting := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(owned, builtinTestProfile(owned)).
+		WithInterceptorFuncs(interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			return apierrors.NewConflict(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, obj.GetName(), errors.New("stale"))
+		}}).Build()
+	s, _ := g.get(t, "compliance-audit")
+	s.ResourceVersion = ""
+	s.Spec.Prompt = "drifted"
+	if err := conflicting.Create(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	r2 := &PlatformAgentReconciler{Client: conflicting, Scheme: conflicting.Scheme(), BuiltinSchedules: g.r.BuiltinSchedules}
+	if _, requeue, err := r2.reconcileBuiltinSchedules(context.Background(), owned); err != nil || requeue != builtinSchedulesPendingRequeue {
+		t.Fatalf("a conflicting update: err = %v, requeue = %v", err, requeue)
+	}
+}
+
+// With the CRD missing or the role unable to read schedules, the renderer
+// reads and writes nothing.
+func TestAnUnreadableScheduleKindRendersNothing(t *testing.T) {
+	agent := builtinTestAgent()
+	r := unreadableBuiltinReconciler(t, agent, builtinTestRow("compliance-audit", nil))
+	if cond, requeue, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil || cond != nil || requeue != 0 {
+		t.Fatalf("cond = %+v, requeue = %v, err = %v", cond, requeue, err)
+	}
+}
+
+// An override naming a row of the table is not reported while that row can't be rendered: it
+// applies once the kind is readable. The row's name is no roster job, so only the table can
+// vouch for it; a name in neither is still reported.
+func TestAnOverrideNamingATableRowIsNotReportedWhileSchedulesAreUnreadable(t *testing.T) {
+	agent := builtinTestAgent(
+		agentv1alpha1.AgentScheduleOverride{Name: "fleet-digest", Suspend: true},
+		agentv1alpha1.AgentScheduleOverride{Name: "fleet-digset", Suspend: true},
+	)
+	r := unreadableBuiltinReconciler(t, agent, builtinTestRow("fleet-digest", nil))
+	cond, _, err := r.reconcileBuiltinSchedules(context.Background(), agent)
+	if err != nil || cond == nil || cond.Reason != builtinSchedulesReasonOverrideUnknown {
+		t.Fatalf("cond = %+v, err = %v", cond, err)
+	}
+	if strings.Contains(cond.Message, "fleet-digest") || !strings.Contains(cond.Message, "fleet-digset") {
+		t.Fatalf("message = %q; want only the name in neither the table nor the roster", cond.Message)
+	}
+}
+
+// unreadableBuiltinReconciler is a reconciler that can't read schedules, and
+// fails the test if it lists or writes anything.
+func unreadableBuiltinReconciler(t *testing.T, agent *agentv1alpha1.PlatformAgent, rows ...builtinSchedule) *PlatformAgentReconciler {
+	t.Helper()
+	touched := func(verb string) error {
+		t.Errorf("the renderer %s a schedule it can't read", verb)
+		return nil
+	}
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+				return touched("listed")
+			},
+			Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+				return touched("created")
+			},
+			Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+				return touched("updated")
+			},
+			Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
+				return touched("deleted")
+			},
+		}).Build()
+	return &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), schedulesUnreadable: true,
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return rows }}
+}
+
+// With schedules off (A2A_AGENT_SCHEDULES=false), an override naming neither a
+// roster job nor a shipped built-in can never apply, and is reported. One
+// naming a roster job applies in the agent pod, and isn't.
+func TestAnOverrideNamingNothingIsReportedWhileSchedulesAreOff(t *testing.T) {
+	t.Setenv(AgentSchedulesEnvVar, "false")
+	agent := builtinTestAgent(
+		agentv1alpha1.AgentScheduleOverride{Name: "compliance-audit", Suspend: true},
+		agentv1alpha1.AgentScheduleOverride{Name: "complaince-audit", Suspend: true},
+	)
+	// The shipped table and the env switch, with no test table in the way.
+	g := newBuiltinRig(t, agent, nil)
+	g.r.BuiltinSchedules = nil
+	cond, requeue := g.pass(t)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != builtinSchedulesReasonOverrideUnknown ||
+		!strings.Contains(cond.Message, "complaince-audit") || strings.Contains(cond.Message, "compliance-audit") {
+		t.Fatalf("condition with schedules off = %+v", cond)
+	}
+	if requeue != 0 {
+		t.Fatalf("requeue = %v", requeue)
+	}
+	agent.Spec.Schedules.Overrides = agent.Spec.Schedules.Overrides[:1]
+	if cond, _ := g.pass(t); cond != nil {
+		t.Fatalf("the report outlived the mistyped entry: %+v", cond)
+	}
+}
+
+// With schedules off, an override naming a shipped built-in names something:
+// it applies once schedules are on. It isn't reported as naming nothing, and
+// with nothing rendered a run-now-only row's suspend: false isn't refused.
+func TestAnOverrideNamingAShippedBuiltinIsNotReportedWhileSchedulesAreOff(t *testing.T) {
+	agent := builtinTestAgent(
+		agentv1alpha1.AgentScheduleOverride{Name: "compliance-audit-canary", Suspend: true},
+		agentv1alpha1.AgentScheduleOverride{Name: "onboarding", Suspend: false},
+	)
+	shipped := []string{"compliance-audit-canary", "onboarding"}
+	if cond := builtinSchedulesCondition(agent, nil, nil, nil, shipped); cond != nil {
+		t.Fatalf("condition for shipped names with schedules off = %+v", cond)
+	}
+	agent.Spec.Schedules.Overrides = append(agent.Spec.Schedules.Overrides,
+		agentv1alpha1.AgentScheduleOverride{Name: "onbording", Suspend: true})
+	cond := builtinSchedulesCondition(agent, nil, nil, nil, shipped)
+	if cond == nil || cond.Reason != builtinSchedulesReasonOverrideUnknown ||
+		!strings.Contains(cond.Message, "onbording") || strings.Contains(cond.Message, "onboarding") ||
+		strings.Contains(cond.Message, "compliance-audit-canary") {
+		t.Fatalf("condition = %+v", cond)
+	}
+}
+
+// With the CRD missing or the role unable to read schedules, an override
+// naming nothing is still reported, from the PlatformAgent's spec alone: the
+// renderer reads and writes no schedule. A roster job's entry isn't reported.
+func TestAnOverrideNamingNothingIsReportedWhileSchedulesAreUnreadable(t *testing.T) {
+	for _, env := range []string{"false", "", "true"} {
+		t.Run("A2A_AGENT_SCHEDULES="+env, func(t *testing.T) {
+			t.Setenv(AgentSchedulesEnvVar, env)
+			agent := builtinTestAgent(
+				agentv1alpha1.AgentScheduleOverride{Name: "stall-watch", Suspend: true},
+				agentv1alpha1.AgentScheduleOverride{Name: "stall-wach", Suspend: true},
+			)
+			r := unreadableBuiltinReconciler(t, agent)
+			r.BuiltinSchedules = nil
+			cond, requeue, err := r.reconcileBuiltinSchedules(context.Background(), agent)
+			if err != nil || requeue != 0 {
+				t.Fatalf("requeue = %v, err = %v", requeue, err)
+			}
+			if cond == nil || cond.Reason != builtinSchedulesReasonOverrideUnknown ||
+				!strings.Contains(cond.Message, "stall-wach") || strings.Contains(cond.Message, "stall-watch") {
+				t.Fatalf("condition = %+v", cond)
+			}
+		})
+	}
+}
+
+// The reasons other than OverrideUnknown are as they were: a refused
+// run-now-only override outranks a mistyped name, and both are in the
+// message; a replaced squatter and a refused write outrank both.
+func TestTheOtherReasonsOutrankAnOverrideNamingNothing(t *testing.T) {
+	row := builtinTestRow("onboarding", func(r *builtinSchedule) { r.RunNowOnly = true })
+	agent := builtinTestAgent(
+		agentv1alpha1.AgentScheduleOverride{Name: "onboarding", Suspend: false},
+		agentv1alpha1.AgentScheduleOverride{Name: "onbording", Suspend: true},
+	)
+	rows := []builtinSchedule{row}
+	shipped := builtinScheduleNames(rows)
+	cond := builtinSchedulesCondition(agent, rows, nil, nil, shipped)
+	if cond == nil || cond.Reason != builtinSchedulesReasonOverrideRefused ||
+		!strings.Contains(cond.Message, "run-now-only schedule(s) onboarding") || !strings.Contains(cond.Message, "onbording") {
+		t.Fatalf("condition = %+v", cond)
+	}
+	if cond := builtinSchedulesCondition(agent, rows, []string{"onboarding"}, nil, shipped); cond == nil || cond.Reason != builtinSchedulesReasonReplaced {
+		t.Fatalf("condition with a replaced squatter = %+v", cond)
+	}
+	if cond := builtinSchedulesCondition(agent, rows, []string{"onboarding"}, []string{"create onboarding (refused)"}, shipped); cond == nil || cond.Reason != builtinSchedulesReasonForbidden {
+		t.Fatalf("condition with a refused write = %+v", cond)
+	}
+}
+
+// The schedule controller's denials count reads and the status write only:
+// a role with no create, update or delete on agentschedules (an image ahead
+// of its RBAC) keeps the controller running, and one without list
+// doesn't.
+func TestAgentScheduleAccessDeniedIgnoresTheRenderersWrites(t *testing.T) {
+	writes := NewRBACChecker((&fakeAuthorizer{deny: func(a *authorizationv1.ResourceAttributes) bool {
+		return a.Resource == "agentschedules" && a.Subresource == "" && slices.Contains(agentScheduleWriteVerbs, a.Verb)
+	}}).reviews(), "")
+	if _, err := writes.Probe(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := AgentScheduleAccessDenied(writes); len(got) != 0 {
+		t.Fatalf("write denials disable the schedule controller: %v", got)
+	}
+	reads := NewRBACChecker((&fakeAuthorizer{deny: func(a *authorizationv1.ResourceAttributes) bool {
+		return a.Resource == "agentschedules" && a.Verb == "list"
+	}}).reviews(), "")
+	if _, err := reads.Probe(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := AgentScheduleAccessDenied(reads); len(got) != 1 {
+		t.Fatalf("a list denial = %v, want it", got)
+	}
+}
+
+// The dry-run parameter is a name the gateway accepts: a task parameter's
+// name is a2a/lib's TaskParameterNameRE, ^[a-z][a-z0-9_]{0,62}$, and an
+// undeclared or ill-formed one refuses the run. (dryRun, the first spelling,
+// would have refused every canary run.)
+func TestTheDryRunParameterIsANameTheGatewayAccepts(t *testing.T) {
+	if !regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`).MatchString(builtinDryRunParameter) {
+		t.Fatalf("%q isn't a task parameter name the gateway accepts", builtinDryRunParameter)
+	}
+}
+
+// An older Role without the renderer's writes doesn't degrade the agent: the
+// renderer reports the refusal as WritesForbidden, and the rest of the
+// reconcile runs. Other namespaced denials still degrade it.
+func TestScheduleWriteDenialsDoNotDegradeTheAgent(t *testing.T) {
+	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "team-a"}}
+	cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).Build()
+	writes := NewRBACChecker((&fakeAuthorizer{deny: func(a *authorizationv1.ResourceAttributes) bool {
+		return a.Resource == "agentschedules" && a.Subresource == "" && slices.Contains(agentScheduleWriteVerbs, a.Verb)
+	}}).reviews(), builtinTestNS)
+	if _, err := writes.Probe(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r := &PlatformAgentReconciler{Client: cl, Scheme: cl.Scheme(), RBAC: writes}
+	degraded, err := r.reportRBACSkew(context.Background(), agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if degraded {
+		t.Fatalf("schedule write denials degraded the agent: %v", agent.Status.Conditions)
+	}
+	others := NewRBACChecker((&fakeAuthorizer{deny: func(a *authorizationv1.ResourceAttributes) bool {
+		return a.Resource == "configmaps" && a.Verb == "create"
+	}}).reviews(), builtinTestNS)
+	if _, err := others.Probe(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r.RBAC = others
+	if degraded, err = r.reportRBACSkew(context.Background(), agent); err != nil || !degraded {
+		t.Fatalf("a configmaps create denial: degraded=%v err=%v, want degraded", degraded, err)
+	}
+}
+
+// Once the API server has applied the CRD's defaults, a schedule that matches
+// its row isn't written again: the comparison is against the defaulted row.
+func TestADefaultedBuiltinIsNotRewritten(t *testing.T) {
+	agent := builtinTestAgent()
+	row := builtinTestRow("compliance-audit", func(r *builtinSchedule) { r.Spec.Delivery = agentv1alpha1.AgentScheduleDelivery{} })
+	updates := 0
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if s, ok := obj.(*agentv1alpha1.AgentSchedule); ok {
+					// What the API server does with the CRD's defaults.
+					if s.Spec.ConcurrencyPolicy == "" {
+						s.Spec.ConcurrencyPolicy = agentv1alpha1.AgentScheduleConcurrencyForbid
+					}
+					if s.Spec.StartingDeadlineSeconds == nil {
+						d := int64(900)
+						s.Spec.StartingDeadlineSeconds = &d
+					}
+					if s.Spec.Delivery.Mode == "" {
+						s.Spec.Delivery.Mode = agentv1alpha1.AgentScheduleDeliveryChat
+					}
+				}
+				return cl.Create(ctx, obj, opts...)
+			},
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, ok := obj.(*agentv1alpha1.AgentSchedule); ok {
+					updates++
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		}).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(),
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return []builtinSchedule{row} }}
+	for range 3 {
+		if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if updates != 0 {
+		t.Fatalf("a defaulted schedule matching its row was rewritten %d times", updates)
+	}
+}
+
+// A built-in missing the applied-suspend annotation (stripped by a GitOps
+// tool, say) follows its row and gets the annotation back; it isn't read as
+// a suspend someone set directly.
+func TestABuiltinWithoutTheAppliedAnnotationFollowsItsRow(t *testing.T) {
+	agent := builtinTestAgent()
+	g := newBuiltinRig(t, agent, []builtinSchedule{builtinTestRow("compliance-audit", nil)})
+	g.pass(t)
+	s, _ := g.get(t, "compliance-audit")
+	delete(s.Annotations, builtinAppliedSuspendAnnotation)
+	s.Spec.Suspend = true
+	if err := g.c.Update(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	g.pass(t)
+	s, _ = g.get(t, "compliance-audit")
+	if s.Spec.Suspend || s.Annotations[builtinAppliedSuspendAnnotation] != "false" {
+		t.Fatalf("suspend=%v annotations=%v; want the row's suspend and the annotation back", s.Spec.Suspend, s.Annotations)
+	}
+}
+
+// A built-in renders only where the AgentProfile it runs on is installed: with the profile
+// absent (the chart's fleet-audit profile is off by default) no schedule is created, and an
+// existing one is deleted when the profile goes.
+func TestABuiltinWhoseProfileIsNotInstalledIsNotRendered(t *testing.T) {
+	agent := builtinTestAgent()
+	row := builtinTestRow("compliance-audit-canary", func(r *builtinSchedule) { r.Canary = true })
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(),
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return []builtinSchedule{row} }}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	var list agentv1alpha1.AgentScheduleList
+	if err := c.List(context.Background(), &list, client.InNamespace(agent.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("with no %s profile, schedules %v were rendered", row.Spec.ProfileRef.Name, list.Items)
+	}
+	// Installed, it renders; removed again, the schedule goes with it.
+	profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: row.Spec.ProfileRef.Name, Namespace: agent.Namespace}}
+	if err := c.Create(context.Background(), profile); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	var sched agentv1alpha1.AgentSchedule
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: row.Name}, &sched); err != nil {
+		t.Fatalf("with the profile installed, the built-in wasn't rendered: %v", err)
+	}
+	if err := c.Delete(context.Background(), profile); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: row.Name}, &sched); !apierrors.IsNotFound(err) {
+		t.Errorf("with the profile removed, the built-in reads %v, want deleted", err)
+	}
+}
+
+// The shipped table holds the fleet-audit canaries: each a shadow run on the fleet-audit
+// profile, local delivery and dry_run=true forced, at its Hermes job's time
+// (agents/platform/cron/jobs.json).
+func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
+	want := map[string]string{
+		"compliance-audit-canary":        "20 6 * * *",
+		"fleet-consistency-drift-canary": "20 8 * * 1",
+	}
+	rows := builtinSchedules(builtinTestAgent())
+	if len(rows) != len(want) {
+		t.Fatalf("shipped rows %d, want %d", len(rows), len(want))
+	}
+	for _, row := range rows {
+		schedule, ok := want[row.Name]
+		if !ok || !row.Canary || row.RunNowOnly {
+			t.Errorf("row %+v, want one of the fleet-audit canaries, not run-now-only", row)
+			continue
+		}
+		if row.Spec.ProfileRef.Name != "fleet-audit" || row.Spec.Schedule != schedule {
+			t.Errorf("%s runs %q at %q, want fleet-audit at the Hermes job's %s", row.Name, row.Spec.ProfileRef.Name, row.Spec.Schedule, schedule)
+		}
+		spec, _ := desiredBuiltinSpec(builtinTestAgent(), row, nil)
+		if spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || spec.Parameters["dry_run"] != "true" {
+			t.Errorf("%s rendered delivery %q and dry_run %q, want local and true", row.Name, spec.Delivery.Mode, spec.Parameters["dry_run"])
+		}
+	}
+}
+
+// The drift canary's prompt names the two collector modes the split runs on, and a collector
+// path the worker image carries.
+func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {
+	for _, part := range []string{"--cluster-record", "--vote-records", "=<that child's file>", "FLEET_DRIFT_RECORD", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/fleet_drift.py"} {
+		if !strings.Contains(fleetDriftCanaryPrompt, part) {
+			t.Errorf("the drift canary's prompt doesn't name %q", part)
+		}
+	}
+}
+
+// An operator role that can't read AgentProfiles renders no built-in and fails nothing.
+func TestABuiltinIsNotRenderedWhenProfilesAreUnreadable(t *testing.T) {
+	agent := builtinTestAgent()
+	row := builtinTestRow("compliance-audit-canary", func(r *builtinSchedule) { r.Canary = true })
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).
+		WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*agentv1alpha1.AgentProfile); ok {
+				return apierrors.NewForbidden(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentprofiles"}, key.Name, errors.New("no get"))
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		}}).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(),
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return []builtinSchedule{row} }}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatalf("unreadable profiles failed the reconcile: %v", err)
+	}
+	var list agentv1alpha1.AgentScheduleList
+	if err := c.List(context.Background(), &list, client.InNamespace(agent.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 0 {
+		t.Errorf("with profiles unreadable, schedules %v were rendered", list.Items)
+	}
+}
+
+// With the role's AgentProfile read off (the controller skipped that watch), no read is made at
+// all: a cached read would start an informer that never syncs.
+func TestABuiltinIsNotRenderedAndNothingIsReadWhenProfilesAreMarkedUnreadable(t *testing.T) {
+	agent := builtinTestAgent()
+	row := builtinTestRow("compliance-audit-canary", func(r *builtinSchedule) { r.Canary = true })
+	profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit", Namespace: agent.Namespace}}
+	reads := 0
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, profile).
+		WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*agentv1alpha1.AgentProfile); ok {
+				reads++
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		}}).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), agentProfilesUnreadable: true,
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return []builtinSchedule{row} }}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	if reads != 0 {
+		t.Errorf("%d AgentProfile reads with profiles marked unreadable, want none", reads)
+	}
+	var list agentv1alpha1.AgentScheduleList
+	if err := c.List(context.Background(), &list, client.InNamespace(agent.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 0 {
+		t.Errorf("schedules %v rendered with profiles marked unreadable", list.Items)
+	}
+}
+
+// builtinTestProfile is the fleet-audit AgentProfile builtinTestRow's rows run on, for a test
+// that builds its own client: a row renders only where its profile is installed.
+func builtinTestProfile(agent *agentv1alpha1.PlatformAgent) *agentv1alpha1.AgentProfile {
+	return &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit", Namespace: agent.Namespace}}
+}

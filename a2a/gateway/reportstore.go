@@ -43,9 +43,9 @@ const (
 	// only (RunWith), and reportPrunePassTimeout bounds one pass.
 	reportPruneInterval    = 10 * time.Minute
 	reportPrunePassTimeout = time.Minute
-	// reportStoreTimeout bounds one row read or write on a turn's or a
+	// reportRowTimeout bounds one row read or write on a turn's or a
 	// post's path: the relay is a help, not a condition of either.
-	reportStoreTimeout = 2 * time.Second
+	reportRowTimeout = 2 * time.Second
 )
 
 // errReportForeign is a write refused because the row at the address was

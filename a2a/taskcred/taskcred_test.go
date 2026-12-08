@@ -364,8 +364,9 @@ func TestATargetIsForTheCredentialProxyAlone(t *testing.T) {
 		t.Errorf("target = %+v, want %+v", got.Target, target)
 	}
 
-	// With no target it is a report credential or nothing (#5619): see
-	// TestATargetlessProxyCredentialIsAReportCredentialAlone.
+	// With no target it is a report credential, a claims-only one, or
+	// nothing (#5619, #5624): see
+	// TestATargetlessProxyCredentialIsAReportOrClaimsOnlyCredential.
 	c.Target = nil
 	if _, err := Mint(kp, c); err == nil {
 		t.Error("Mint made a read-tier proxy credential with no target and no trigger")
@@ -374,8 +375,9 @@ func TestATargetIsForTheCredentialProxyAlone(t *testing.T) {
 
 // A proxy credential with no target confines nothing, so Go holds it to the
 // Python verifier's rule (#5619): only a ReportTier task with a trigger may
-// omit the target, at Mint and at Verify both.
-func TestATargetlessProxyCredentialIsAReportCredentialAlone(t *testing.T) {
+// omit the target, at Mint and at Verify both, beside the claims-only shape
+// (#5624), which TestAClaimsOnlyCredential covers.
+func TestATargetlessProxyCredentialIsAReportOrClaimsOnlyCredential(t *testing.T) {
 	kp, pub := signingKey(t)
 	now := time.Now()
 	trig := Trigger{Name: "schedule/compliance-audit", Origin: "builtin", Stream: "compliance-audit"}
@@ -384,6 +386,9 @@ func TestATargetlessProxyCredentialIsAReportCredentialAlone(t *testing.T) {
 	got, err := Verify(mint(t, kp, report), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew)
 	if err != nil || got.Target != nil || got.Trigger == nil || *got.Trigger != trig || got.Tier != ReportTier {
 		t.Fatalf("a report credential: %+v, %v", got, err)
+	}
+	if !got.ReportOnly() || got.ClaimsOnly() {
+		t.Errorf("a report credential: ReportOnly %v, ClaimsOnly %v; want true, false", got.ReportOnly(), got.ClaimsOnly())
 	}
 
 	for name, edit := range map[string]func(*Claims){
@@ -688,6 +693,199 @@ func TestNoPermitOmitsTheClaim(t *testing.T) {
 		slices.Sort(got)
 		if !slices.Equal(got, want) {
 			t.Errorf("%s permits: nats keys = %v, want exactly %v", name, got, want)
+		}
+	}
+}
+
+// The unattended write permit rides only on a builtin schedule trigger that
+// binds its stream, and never beside the confirmed permit
+// (docs/designs/unattended-write-permit.md, rows 1 and 2). Mint and Verify
+// share the check, so Mint refuses each shape as well; the parity fixtures
+// hold Verify and the Python verifier to the same verdicts.
+func TestTheUnattendedWritePermitNeedsAScheduleTriggerWithItsStream(t *testing.T) {
+	kp, pub := signingKey(t)
+	now := time.Now()
+	proxy := func(permits []Permit, trigger *Trigger) Claims {
+		c := validClaims(now)
+		c.Audience = AudienceCredentialProxy
+		c.Target = &Target{Project: "p", Location: "l", Cluster: "c"}
+		c.Permits, c.Trigger = permits, trigger
+		return c
+	}
+	schedule := &Trigger{Name: "schedule/nightly", Origin: TriggerOriginBuiltin, Stream: "nightly"}
+	only := []Permit{PermitVCSUnattendedWrite}
+
+	report := proxy(only, schedule)
+	report.Tier, report.Target = ReportTier, nil
+	scripted := *schedule
+	scripted.Script = "nightly"
+	for name, c := range map[string]Claims{
+		"a cluster target":           proxy(only, schedule),
+		"a report credential":        report,
+		"a trigger naming a script":  proxy(only, &scripted),
+		"the confirmed permit alone": proxy([]Permit{PermitVCSProposalCreate}, schedule),
+	} {
+		got, err := Verify(mint(t, kp, c), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew)
+		if err != nil {
+			t.Errorf("%s: refused: %v", name, err)
+			continue
+		}
+		if !slices.Equal(got.Permits, c.Permits) || got.Trigger == nil || *got.Trigger != *c.Trigger {
+			t.Errorf("%s: permits = %v, trigger = %+v, want %v and %+v", name, got.Permits, got.Trigger, c.Permits, *c.Trigger)
+		}
+	}
+
+	collectorReport := proxy(only, &Trigger{Name: "stall-watch", Origin: TriggerOriginBuiltin})
+	collectorReport.Tier, collectorReport.Target = ReportTier, nil
+	for name, c := range map[string]Claims{
+		"no trigger":                                     proxy(only, nil),
+		"a collector trigger":                            proxy(only, &Trigger{Name: "stall-watch", Origin: TriggerOriginBuiltin}),
+		"a schedule trigger with no stream":              proxy(only, &Trigger{Name: "schedule/nightly", Origin: TriggerOriginBuiltin}),
+		"a schedule trigger with a script and no stream": proxy(only, &Trigger{Name: "schedule/nightly", Origin: TriggerOriginBuiltin, Script: "nightly"}),
+		"a report credential with a collector trigger":   collectorReport,
+		"both permits, the unattended one first":         proxy([]Permit{PermitVCSUnattendedWrite, PermitVCSProposalCreate}, schedule),
+		"both permits, the confirmed one first":          proxy([]Permit{PermitVCSProposalCreate, PermitVCSUnattendedWrite}, schedule),
+		"the permit twice":                               proxy([]Permit{PermitVCSUnattendedWrite, PermitVCSUnattendedWrite}, schedule),
+	} {
+		if _, err := Mint(kp, c); err == nil {
+			t.Errorf("Mint accepted the unattended permit with %s", name)
+		}
+	}
+}
+
+// unattendedWriteTrigger states the permit's rule whole. Trigger.validate
+// refuses some of these shapes first today (another origin, a stream that is
+// not the schedule's own name), so only a direct call shows that the permit's
+// rule refuses them by itself.
+func TestTheUnattendedWriteTriggerRuleStandsWithoutTheTriggerShapeCheck(t *testing.T) {
+	for name, tc := range map[string]struct {
+		trigger *Trigger
+		want    bool
+	}{
+		"a builtin schedule trigger with its stream": {&Trigger{Name: "schedule/nightly", Origin: TriggerOriginBuiltin, Stream: "nightly"}, true},
+		"the same, naming a script":                  {&Trigger{Name: "schedule/nightly", Origin: TriggerOriginBuiltin, Stream: "nightly", Script: "nightly"}, true},
+		"no trigger":                                 {nil, false},
+		"no stream":                                  {&Trigger{Name: "schedule/nightly", Origin: TriggerOriginBuiltin}, false},
+		"no stream and an empty schedule name":       {&Trigger{Name: "schedule/", Origin: TriggerOriginBuiltin}, false},
+		"a user origin":                              {&Trigger{Name: "schedule/nightly", Origin: "user", Stream: "nightly"}, false},
+		"another schedule's stream":                  {&Trigger{Name: "schedule/nightly", Origin: TriggerOriginBuiltin, Stream: "weekly"}, false},
+		"a stream on another source":                 {&Trigger{Name: "watch/nightly", Origin: TriggerOriginBuiltin, Stream: "nightly"}, false},
+		"a stream on a bare source":                  {&Trigger{Name: "nightly", Origin: TriggerOriginBuiltin, Stream: "nightly"}, false},
+	} {
+		if got := unattendedWriteTrigger(tc.trigger); got != tc.want {
+			t.Errorf("%s: unattendedWriteTrigger = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+// TestIsCluster: a target names a cluster only with a location and a cluster
+// beside its project; one that names a project alone (#6667) names none.
+func TestIsCluster(t *testing.T) {
+	for _, c := range []struct {
+		target Target
+		want   bool
+	}{
+		{Target{Project: "proj", Location: "us-central1", Cluster: "alpha"}, true},
+		{Target{Project: "proj"}, false},
+		{Target{Project: "proj", Location: "us-central1"}, false},
+		{Target{Project: "proj", Cluster: "alpha"}, false},
+	} {
+		if got := c.target.IsCluster(); got != c.want {
+			t.Errorf("%+v.IsCluster() = %v, want %v", c.target, got, c.want)
+		}
+	}
+}
+
+// TestIsProject: a project target names a project and neither a location nor
+// a cluster (#6667); a cluster target is never one, nor is a partial target.
+func TestIsProject(t *testing.T) {
+	for _, c := range []struct {
+		target Target
+		want   bool
+	}{
+		{Target{Project: "proj"}, true},
+		{Target{Project: "proj", Location: "us-central1", Cluster: "alpha"}, false},
+		{Target{Project: "proj", Location: "us-central1"}, false},
+		{Target{Project: "proj", Cluster: "alpha"}, false},
+		{Target{}, false},
+	} {
+		if got := c.target.IsProject(); got != c.want {
+			t.Errorf("%+v.IsProject() = %v, want %v", c.target, got, c.want)
+		}
+	}
+}
+
+// Mint refuses a project target in the release whose verifiers first read
+// one (#6667, row 19), while validate, which Verify shares, admits it and
+// holds its rules: no partial target, no permit beside it. A project target
+// encodes as {"project": ...} alone, the spelling Verify requires.
+func TestMintRefusesAProjectTargetThatValidateAdmits(t *testing.T) {
+	kp, err := NewSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := Claims{Task: "task-1", Profile: "auditor", Tier: "read", Pod: "auditor-read-x7k2p",
+		PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: AudienceCredentialProxy, Expires: time.Now().Add(10 * time.Minute)}
+
+	c := base
+	c.Target = &Target{Project: "proj-a"}
+	if err := c.validate(); err != nil {
+		t.Fatalf("validate refuses a project target: %v", err)
+	}
+	if _, err := Mint(kp, c); err == nil || !strings.Contains(err.Error(), "not minted yet") {
+		t.Fatalf("Mint of a project target = %v; want the not-minted-yet refusal", err)
+	}
+	encoded, err := json.Marshal(c.Target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != `{"project":"proj-a"}` {
+		t.Errorf("a project target encodes as %s, want {\"project\":\"proj-a\"}", encoded)
+	}
+	cluster := base
+	cluster.Target = &Target{Project: "proj-a", Location: "us-central1", Cluster: "cluster-a"}
+	if _, err := Mint(kp, cluster); err != nil {
+		t.Fatalf("Mint of a cluster target: %v", err)
+	}
+
+	for name, edit := range map[string]func(*Claims){
+		"a permit":                  func(c *Claims) { c.Permits = []Permit{PermitVCSProposalCreate} },
+		"a location and no cluster": func(c *Claims) { c.Target.Location = "us-central1" },
+		"a cluster and no location": func(c *Claims) { c.Target.Cluster = "cluster-a" },
+		"no project":                func(c *Claims) { c.Target.Project = "" },
+		"the nats audience":         func(c *Claims) { c.Audience = AudienceNATS },
+	} {
+		c := base
+		c.Target = &Target{Project: "proj-a"}
+		edit(&c)
+		if err := c.validate(); err == nil {
+			t.Errorf("%s beside a project target: validate admits it; want a refusal", name)
+		}
+	}
+}
+
+// checkTargetKeys holds the raw target claim to its two key sets on its own,
+// whatever validate would also refuse after it.
+func TestCheckTargetKeys(t *testing.T) {
+	for name, c := range map[string]struct {
+		target any
+		ok     bool
+	}{
+		"a cluster target":              {map[string]any{"project": "p", "location": "l", "cluster": "c"}, true},
+		"a project target":              {map[string]any{"project": "p"}, true},
+		"no target object":              {nil, true},
+		"no project":                    {map[string]any{"location": "l", "cluster": "c"}, false},
+		"a location and no cluster":     {map[string]any{"project": "p", "location": "l"}, false},
+		"a cluster and no location":     {map[string]any{"project": "p", "cluster": "c"}, false},
+		"an empty location and cluster": {map[string]any{"project": "p", "location": "", "cluster": ""}, false},
+		"a null cluster":                {map[string]any{"project": "p", "location": "l", "cluster": nil}, false},
+	} {
+		nats := map[string]interface{}{}
+		if c.target != nil {
+			nats["target"] = c.target
+		}
+		if err := checkTargetKeys(nats); (err == nil) != c.ok {
+			t.Errorf("%s: checkTargetKeys = %v, want ok=%v", name, err, c.ok)
 		}
 	}
 }

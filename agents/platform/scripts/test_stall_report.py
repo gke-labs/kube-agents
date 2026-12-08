@@ -336,6 +336,22 @@ class ScaledToZero(unittest.TestCase):
         listings = {**gateway_class("eg", ENVOY), **envoy_proxy(0)}
         self.assertEqual(analyze([off_gateway()], listings=listings), [])
 
+    def test_a_class_name_that_is_not_an_object_name_is_never_read(self):
+        for class_name in ("-o=json", "--kubeconfig=/x", "Eg", "e g", "eg.", 7):
+            with self.subTest(class_name=class_name):
+                reader = FakeReader({**gateway_class("eg", ENVOY), **envoy_proxy(0)})
+                scale = stall_report.ScaleResolver(reader=reader)
+                rows = stall_report.analyze([off_gateway(class_name=class_name)], [], FakeResolver({}), NOW, None, scale)
+                self.assertEqual(reader.calls, [])
+                # Read as a Gateway whose class couldn't be found: its row stays.
+                self.assertEqual([r["detail"] for r in rows], ["Programmed=False NoResources"])
+
+    def test_gateway_class_names(self):
+        for value in ("eg", "istio", "gke-l7-global-external-managed", "a.b-c.d"):
+            self.assertTrue(stall_report.GATEWAY_CLASS_NAME_RE.fullmatch(value), value)
+        for value in ("", "-eg", "eg-", "Eg", "a..b", "a" * 254):
+            self.assertFalse(stall_report.GATEWAY_CLASS_NAME_RE.fullmatch(value), value)
+
     def test_the_programmed_row_stays_when_the_envoy_proxy_runs(self):
         listings = {**gateway_class("eg", ENVOY), **envoy_proxy(1)}
         rows = analyze([off_gateway()], listings=listings)
@@ -628,6 +644,29 @@ class Helpers(unittest.TestCase):
                     self.assertIs(stall_report.kubectl_names("secrets", NAMESPACE), stall_report.REFUSED, "refused for good: REFUSED")
         resolver = stall_report.NameResolver(lister=lambda resource, ns: stall_report.REFUSED)
         self.assertIsNone(resolver.exists("Secret", NAMESPACE, "tls"), "a refused kind is unresolvable, as an unreadable one is")
+
+    def test_a_forbidden_secrets_listing_names_the_setting(self):
+        forbidden = "Error from server (Forbidden): secrets is forbidden: User cannot list resource"
+        with patch.object(stall_report, "run_kubectl", return_value=(1, "", forbidden)):
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertIs(stall_report.kubectl_names("secrets", NAMESPACE), stall_report.REFUSED)
+        message = err.getvalue()
+        self.assertIn("spec.security.disallowSecretsRead: false", message)
+        self.assertIn("dangling Secret reference check", message)
+        self.assertIn("needs Secret list access", message)
+        self.assertIn("fleet clusters grant no Secret access", message)
+        self.assertIn(forbidden, message)
+        self.assertNotIn("cannot list secrets", message)
+        # Any other failure, or a Forbidden listing of another kind, keeps the generic warning.
+        for resource, stderr in (
+            ("secrets", "Error from server (ServiceUnavailable): the server is currently unable to handle the request"),
+            ("configmaps", "Error from server (Forbidden): configmaps is forbidden"),
+        ):
+            with patch.object(stall_report, "run_kubectl", return_value=(1, "", stderr)):
+                with redirect_stderr(io.StringIO()) as err:
+                    stall_report.kubectl_names(resource, NAMESPACE)
+            self.assertIn(f"cannot list {resource} in {NAMESPACE}", err.getvalue())
+            self.assertNotIn("disallowSecretsRead", err.getvalue())
 
 
 class Exempt(unittest.TestCase):

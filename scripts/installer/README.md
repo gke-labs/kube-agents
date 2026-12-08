@@ -27,6 +27,7 @@ their own copies:
 | `DEFAULT_PLATFORM_AGENT_SIZING_PROFILE`                                   | The runtime sizing preset (`auto`), wired to `spec.deployment.sizingProfile`                                                                           |
 | `DEFAULT_VERTEX_LOCATION`                                                 | Vertex AI serving location (`global`)                                                                                                                  |
 | `DEFAULT_VERTEX_MANAGE_SERVING_PROJECT`                                   | Enable the API and grant the gateway's role in the serving project (`true`)                                                                            |
+| `DEFAULT_CHAT_MANAGE_PROJECT`                                             | Enable the Chat/Workspace Add-ons/Pub/Sub APIs and provision the Pub/Sub topic, subscription, and Chat service account in the Chat project (`true`)    |
 | `DEFAULT_MODEL_PROVIDER`                                                  | Model provider (`gemini`)                                                                                                                              |
 | `DEFAULT_MODEL_GEMINI` / `_OPENAI` / `_ANTHROPIC`                         | The model each provider serves by default; the chart's `_helpers.tpl` mirrors them                                                                     |
 | `DEFAULT_MODEL_MAX_TOKENS`                                                | Output tokens the gateway asks for on a request that names none (`0`: no `max_tokens`)                                                                 |
@@ -38,9 +39,11 @@ their own copies:
 | `DEFAULT_GITHUB_MINTER_GSA_NAME`                                          | Existing installs' minter GSA (`kubeagents-github-minter-gsa`); see below                                                                              |
 | `DEFAULT_GITHUB_MINTER_KSA_NAME`                                          | Existing installs' minter KSA (`kubeagents-github-minter`); see below                                                                                  |
 | `DEFAULT_LITELLM_GSA_NAME`                                                | The gateway's Vertex AI service account id (`kubeagents-litellm-gsa`); one per project                                                                 |
+| `DEFAULT_CHAT_GSA_NAME`                                                   | The cross-project Google Chat service account id (`kubeagents-chat-gsa`); one per Chat project                                                         |
 | `DEFAULT_GKE_DB_KMS_KEYRING`                                              | Cloud KMS key ring for GKE database encryption (`platform-agent-keyring`)                                                                              |
 | `DEFAULT_GKE_DB_KMS_KEY`                                                  | Cloud KMS key for GKE database encryption (`k8s-secret-encryption-key`)                                                                                |
 | `DEFAULT_ENABLE_PUBSUB_PLATFORM` / `DEFAULT_ENABLE_STOCKOUT_INVESTIGATOR` | The optional AgentPlugins (`false`; interactive `install.sh` prompts for the stockout investigator and defaults `y` with an enabled chat home channel) |
+| `DEFAULT_ENABLE_CALENDAR_MODE_ADVICE`                                     | The one-permission `compute.advice.calendarMode` custom role (`false`)                                                                                 |
 | `DEFAULT_ENABLE_DRIFT_DETECTOR`                                           | Out-of-band change detection: the audit-log ingress and its consumer (`true`)                                                                          |
 | `DEFAULT_KUBE_AGENTS_STATE_BUCKET`                                        | The `KUBE_AGENTS_STATE_BUCKET` sentinel (`auto`) that derives the state bucket                                                                         |
 | `DEFAULT_TF_STATE_BUCKET_SUFFIX` / `DEFAULT_TF_STATE_PREFIX_ROOT`         | The derived bucket `<PROJECT_ID><suffix>` and prefix `<root>/<CLUSTER_NAME>`                                                                           |
@@ -254,7 +257,8 @@ refuses an apply that would destroy a gVisor pool unless `KUBEAGENTS_ALLOW_NODE_
 `write_tfvars_from_state` finds a live Hindsight deployment (`hindsight-postgresql` or
 `hindsight-api`) on the target cluster, in which case `kube_agents_memory` is preserved
 (`--memory=file` or `MEMORY=file` is required to tear it down);
-`ENABLE_GKE_BACKUP_PLAN` absent destroys the backup plan; `ENABLE_STOCKOUT_INVESTIGATOR`
+`ENABLE_GKE_BACKUP_PLAN` absent destroys the backup plan; `ENABLE_CALENDAR_MODE_ADVICE` absent
+deletes the calendar-mode advice custom role and its binding; `ENABLE_STOCKOUT_INVESTIGATOR`
 absent destroys the stockout log sink, its alerts topic and subscription, and their IAM
 grants; `ENABLE_PUBSUB_PLATFORM` absent removes
 the adapter plugin from the release (the
@@ -278,10 +282,10 @@ provisions rather than destroys. Two things have to hold for that, and most keys
 them: `write_tfvars_from_state` has to resolve the key against `install.defaults.env` rather
 than against a literal `false`, and the default there has to be `true`. `ENABLE_GVISOR` is
 outside the rule: it reads the live install instead of any default (above). `ENABLE_GKE_BACKUP_PLAN`,
-`ENABLE_PUBSUB_PLATFORM` and `ENABLE_STOCKOUT_INVESTIGATOR` clear the first and fail the
-second (`install.sh` still warns when a run passes `--enable-stockout-investigator` or answers the interactive prompt with `ENABLE_STOCKOUT_INVESTIGATOR=true` over an `install.env` that omits or disagrees with it). `VERTEX_MANAGE_SERVING_PROJECT` is the only other key where both hold: absent, it
+`ENABLE_PUBSUB_PLATFORM`, `ENABLE_STOCKOUT_INVESTIGATOR` and `ENABLE_CALENDAR_MODE_ADVICE` clear the first and fail the
+second (`install.sh` still warns when a run passes `--enable-stockout-investigator` or answers the interactive prompt with `ENABLE_STOCKOUT_INVESTIGATOR=true` over an `install.env` that omits or disagrees with it). `VERTEX_MANAGE_SERVING_PROJECT` and `CHAT_MANAGE_PROJECT` are the only other keys where both hold: absent, `VERTEX_MANAGE_SERVING_PROJECT`
 re-enables `aiplatform.googleapis.com` and re-grants `roles/aiplatform.user` in the serving
-project. A full
+project, and `CHAT_MANAGE_PROJECT` (when `GOOGLE_CHAT_ENABLED` is `true`) enables the Chat, Workspace Add-ons and Pub/Sub APIs and provisions the Pub/Sub topic, subscription and (when `CHAT_PROJECT_ID` differs from `PROJECT_ID`) the dedicated Chat service account in the Chat project. A full
 upgrade over an `install.env` written before the key existed adds the Log Router sink,
 Pub/Sub topic and subscription that carry the project's, and each scoped project's, GKE audit records, and starts the
 detector that reads them. That is intended — running an installer is the consent — but it
@@ -327,7 +331,7 @@ describe` and `KMS_LOCATION` from `derive_kms_location`. `create_cluster` and th
 **effective** `CLUSTER_MODE` come from `write_tfvars_from_state`'s own probe of the live
 cluster. `NO_CONFIRM` describes an invocation, not an install, and comes from
 `-y`/`--non-interactive`. The identity keys (`PLATFORM_AGENT_GSA_NAME`,
-`GITHUB_MINTER_GSA_NAME`, `LITELLM_GSA_NAME`, `GKE_DB_KMS_KEYRING`, `GKE_DB_KMS_KEY`) are
+`GITHUB_MINTER_GSA_NAME`, `LITELLM_GSA_NAME`, `CHAT_GSA_NAME`, `GKE_DB_KMS_KEYRING`, `GKE_DB_KMS_KEY`) are
 written into a new `install.env` only when the run set them — a default copied in
 would freeze at that release, and a custom name that went missing would replace the
 account — and `NAMESPACE` is never copied in from the environment.
@@ -510,7 +514,7 @@ when Terraform plans (the `kube-agents-scope-resolver` module), with the same re
 makes each run (the Compute API for a host's service projects, the Monitoring API for a scope's
 monitored projects, Resource Manager to name each of those by ID) made with the google provider's
 own token, and the IAM module binds the read roles in each and in the scoping project, and
-`roles/compute.viewer` alone in a host not otherwise in scope, which the reconcile's lookups read. A
+`roles/compute.viewer` alone in a host not otherwise in scope, which the reconcile's lookups and the networking audit's Compute reads use. A
 read that identity cannot make fails
 the plan, before anything is applied, naming the selector, the status and the API's message: it
 needs `compute.projects.get` on a host, to read the Metrics Scope in its scoping project with the
@@ -764,8 +768,12 @@ keys in a new `install.env`, empty included. No flag sets them. `uninstall.sh` b
 value cannot stop a teardown. Only `install.sh`, the Day-2 menu and `upgrade.sh --upgrade-mode=full`
 apply these keys. The operator and harness modes of `upgrade.sh` use the values that the release
 recorded. But each `upgrade.sh` run calls the generator before it selects the mode, so a bad value
-stops the run in every mode. The [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling)
-gives the buckets, the defaults, and what happens to entries added to the CR by hand.
+stops the run in every mode. The closing summary of an `install.sh` run that applies prints the
+ceilings as `install.env` sets them. For an empty key it
+prints a copy of the image default that `install.sh` holds for this text only;
+`tests/test_install_script.py` holds the three copies equal to `session_kv_server.py`. The [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling)
+gives the buckets, the defaults, when the summary leaves the `GitOpsDrift` ceiling out, and what
+happens to entries added to the CR by hand.
 
 ### The gateway's spend ceiling
 
@@ -865,5 +873,18 @@ is a hand-authored dotenv and a hand may well write `export`.
   **[print_instructions_slack.sh](print_instructions_slack.sh)**: post-install manual-step
   instructions, printed by `install.sh` after every apply that leaves the integration on,
   `--menu`'s Save & Apply included.
+- **[check_teams_endpoint.sh](check_teams_endpoint.sh)**: `check_teams_endpoint.sh <hostname>`,
+  run by hand from outside the cluster once the Microsoft Teams receiver has a public
+  address. It checks that the name resolves to a public address, that the certificate
+  chains to a root the machine trusts (a private or inspection CA in its store also passes)
+  and is more than 14 days from its end, and that the events route is answered by the
+  receiver itself. It prints a PASS, FAIL or SKIP line for each; a check that cannot run
+  because an earlier one failed prints SKIP. With a public DNS answer the other checks
+  connect to its first address, which the Certificate and Route lines name; with a proxy
+  variable set and used, the proxy picks the address. A name that resolves only to a
+  non-public address fails. It sources nothing, reads no install state and no credential,
+  and no front door runs it. The site's
+  [Teams page](../../docs/site/src/content/docs/install/teams-app.md#check-the-address)
+  describes its use.
 - **[../dev/dev_rebuild_agent.sh](../dev/dev_rebuild_agent.sh)**: fast local development utility
   that builds, pushes, and redeploys agent container images.

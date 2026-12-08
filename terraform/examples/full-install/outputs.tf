@@ -182,7 +182,7 @@ output "scope_container_roles" {
 }
 
 output "scope_shared_vpc_hosts" {
-  description = "The Shared VPC host projects scope.shared_vpc_hosts named; each was resolved at plan time to its service projects (scope_selector_members) and, unless otherwise in scope or project_id itself, is bound with roles/compute.viewer alone for the reconcile's lookup (scope_lookup_only_hosts)."
+  description = "The Shared VPC host projects scope.shared_vpc_hosts named; each was resolved at plan time to its service projects (scope_selector_members) and, unless otherwise in scope or project_id itself, is bound with roles/compute.viewer alone for the reconcile's lookup and the networking audit's Compute reads (scope_lookup_only_hosts)."
   value       = module.kube_agents_iam.scope_shared_vpc_hosts
 }
 
@@ -202,8 +202,13 @@ output "scope_bound_projects" {
 }
 
 output "scope_lookup_only_hosts" {
-  description = "The Shared VPC hosts bound with roles/compute.viewer alone, for the reconcile's lookup of their service projects: every declared host that is neither project_id nor otherwise in scope."
+  description = "The Shared VPC hosts bound with roles/compute.viewer alone, for the reconcile's lookup of their service projects and the networking audit's Compute reads: every declared host that is neither project_id nor otherwise in scope."
   value       = module.kube_agents_iam.scope_lookup_only_hosts
+}
+
+output "calendar_mode_advice_role" {
+  description = "The calendar-mode advice custom role bound to the agent's service account, or null when enable_calendar_mode_advice is false."
+  value       = module.kube_agents_iam.calendar_mode_advice_role
 }
 
 output "kube_agents_helm_release" {

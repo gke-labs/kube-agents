@@ -204,40 +204,52 @@ func taskDelegateSocket(base string) (string, error) {
 	return filepath.Join(filepath.Dir(base), name), nil
 }
 
-// withDelegateSocket tells one turn's harness its delegate socket: in the
-// environment, and in the delegate MCP server's own env inside the
-// --mcp-config argument, which is where the harness passes it on to the
-// server (cmd/worker-adapter builds that argument once, with the configured
-// path). An argv with no such entry (an A2A_HARNESS_CMD override) is left as
-// it is, and rewrote reports whether the delegate server's entry was found.
-// Neither input is modified.
-func withDelegateSocket(argv, env []string, socket string) (out, outEnv []string, rewrote bool) {
+// withDelegateSocketEnv is env with this turn's delegate socket added, for
+// the harness to pass on to the delegate server it starts (the server's own
+// env, in the turn's envelope, carries it too).
+func withDelegateSocketEnv(env []string, socket string) []string {
 	if env == nil {
 		env = os.Environ()
 	}
-	outEnv = append(slices.Clone(env), EnvDelegateSocket+"="+socket)
-	out, rewrote = withDelegateServerEnv(argv, EnvDelegateSocket, socket)
-	return out, outEnv, rewrote
+	return append(slices.Clone(env), EnvDelegateSocket+"="+socket)
 }
 
-// withDelegateTargets hands one turn's delegateTargets part to the delegate
-// MCP server, as JSON in its env inside --mcp-config. A submission with no
-// part, or one that doesn't parse, leaves argv as it is, and the server names
-// platform only. It reports whether the server's entry was found.
-func withDelegateTargets(argv []string, origin *lib.Envelope) ([]string, bool) {
+// delegateScopeJSON is the submission's scopeClusters part as the JSON the
+// delegate server reads from EnvScopeClusters, and false when it has none or
+// one that doesn't parse (the targets still go).
+func delegateScopeJSON(origin *lib.Envelope) (string, bool) {
 	var m lib.Message
 	if err := json.Unmarshal(origin.Payload, &m); err != nil {
-		return argv, false
+		return "", false
+	}
+	scope, ok, err := lib.ScopeClustersOf(m.Parts)
+	if !ok || err != nil {
+		return "", false
+	}
+	raw, err := json.Marshal(scope)
+	if err != nil {
+		return "", false
+	}
+	return string(raw), true
+}
+
+// delegateTargetsJSON is the submission's delegateTargets part as the JSON
+// the delegate server reads from EnvDelegateTargets, and false when it has no
+// part or one that doesn't parse (the server then names platform only).
+func delegateTargetsJSON(origin *lib.Envelope) (string, bool) {
+	var m lib.Message
+	if err := json.Unmarshal(origin.Payload, &m); err != nil {
+		return "", false
 	}
 	targets, ok, err := lib.DelegateTargetsOf(m.Parts)
 	if !ok || err != nil {
-		return argv, false
+		return "", false
 	}
 	raw, err := json.Marshal(targets)
 	if err != nil {
-		return argv, false
+		return "", false
 	}
-	return withDelegateServerEnv(argv, EnvDelegateTargets, string(raw))
+	return string(raw), true
 }
 
 // delegateWidthOf is the batch width the submission's delegateTargets part
@@ -255,33 +267,17 @@ func delegateWidthOf(origin *lib.Envelope) int {
 	return targets.Width()
 }
 
-// withDelegateServerEnv sets key to value in the delegate MCP server's env
-// inside the --mcp-config argument, reporting whether the server's entry was
-// found. argv is not modified.
-func withDelegateServerEnv(argv []string, key, value string) (out []string, rewrote bool) {
-	out = slices.Clone(argv)
-	for i := 1; i < len(out); i++ {
-		if out[i-1] != MCPConfigFlag {
-			continue
-		}
-		var cfg map[string]map[string]map[string]any
-		if err := json.Unmarshal([]byte(out[i]), &cfg); err != nil {
-			continue
-		}
-		srv, ok := cfg[MCPServersKey][DelegateMCPServer]
-		if !ok {
-			continue
-		}
-		srvEnv, _ := srv[MCPEnvKey].(map[string]any)
-		if srvEnv == nil {
-			srvEnv = map[string]any{}
-		}
-		srvEnv[key] = value
-		srv[MCPEnvKey] = srvEnv
-		if b, err := json.Marshal(cfg); err == nil {
-			out[i] = string(b)
-			rewrote = true
-		}
+// delegateRoundsOf is the delegation rounds the submission's delegateTargets
+// part advertises (lib.DelegateTargets.Rounds), or one when it has no part or
+// one that doesn't parse: one request a task, which every gateway takes.
+func delegateRoundsOf(origin *lib.Envelope) int {
+	var m lib.Message
+	if err := json.Unmarshal(origin.Payload, &m); err != nil {
+		return 1
 	}
-	return out, rewrote
+	targets, ok, err := lib.DelegateTargetsOf(m.Parts)
+	if !ok || err != nil {
+		return 1
+	}
+	return targets.Rounds()
 }

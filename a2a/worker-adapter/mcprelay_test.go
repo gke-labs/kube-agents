@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,7 +15,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
@@ -328,7 +331,7 @@ func TestAProfileWorkerRendersItsServersThroughTheBridge(t *testing.T) {
 
 // The fix itself (#5495): the cluster persona, rendered the way a profile
 // worker renders it, reaches developer_knowledge through the bridge, and its
-// tools are granted. Rendered with no relay, the server is dropped.
+// tools are granted. Rendered with no relay, the persona is refused.
 func TestTheClusterPersonaRendersItsServerThroughTheBridge(t *testing.T) {
 	env := map[string]string{
 		EnvCredentialProxyURL:       "http://credential-proxy.ns.svc:8765",
@@ -337,31 +340,18 @@ func TestTheClusterPersonaRendersItsServerThroughTheBridge(t *testing.T) {
 	}
 	pw := ProfileWorkerConfig{
 		PersonaDir: "../../agents/cluster/persona",
-		Harness:    persona.ClaudeCode,
+		Harness:    persona.CoreAgent,
 		Relay:      ProfileRelay("/usr/local/bin/worker-adapter", func(k string) string { return env[k] }),
 	}
-	out, err := renderPersona(pw)
+	out, _, err := renderPersona(pw, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cfg struct {
-		MCPServers map[string]struct {
-			Command string            `json:"command"`
-			Args    []string          `json:"args"`
-			Env     map[string]string `json:"env"`
-		} `json:"mcpServers"`
+	i := slices.IndexFunc(out.MCPServers, func(m persona.MCPServer) bool { return m.Name == "developer_knowledge" })
+	if i < 0 {
+		t.Fatalf("developer_knowledge isn't rendered: %+v", out.MCPServers)
 	}
-	i := slices.Index(out.Args, "--mcp-config")
-	if i < 0 || i+1 >= len(out.Args) {
-		t.Fatalf("no --mcp-config in %v", out.Args)
-	}
-	if err := json.Unmarshal([]byte(out.Args[i+1]), &cfg); err != nil {
-		t.Fatal(err)
-	}
-	dk, ok := cfg.MCPServers["developer_knowledge"]
-	if !ok {
-		t.Fatalf("developer_knowledge isn't rendered: %v (warnings %v)", cfg.MCPServers, out.Warnings)
-	}
+	dk := out.MCPServers[i]
 	if dk.Command != "/usr/local/bin/worker-adapter" ||
 		strings.Join(dk.Args, " ") != "mcp-relay http://credential-proxy.ns.svc:8765/v1/mcp/developer_knowledge" {
 		t.Errorf("developer_knowledge = %+v", dk)
@@ -369,22 +359,15 @@ func TestTheClusterPersonaRendersItsServerThroughTheBridge(t *testing.T) {
 	if dk.Env[EnvCredentialProxyTokenFile] != "/var/run/broker/token" || dk.Env[EnvCredentialProxyTaskToken] != "/run/task/token" {
 		t.Errorf("developer_knowledge env = %v", dk.Env)
 	}
-	if !slices.Contains(out.Allowed, "mcp__developer_knowledge__search_documents") {
-		t.Errorf("search_documents isn't granted: %v", out.Allowed)
-	}
-	for _, w := range out.Warnings {
-		if strings.Contains(w, "developer_knowledge") {
-			t.Errorf("render warned about developer_knowledge: %s", w)
-		}
+	if !slices.Contains(dk.Tools, "search_documents") {
+		t.Errorf("search_documents isn't granted: %v", dk.Tools)
 	}
 
+	// With no relay core-agent refuses the persona rather than drop its
+	// server.
 	pw.Relay = persona.Relay{}
-	bare, err := renderPersona(pw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.ContainsFunc(bare.Warnings, func(w string) bool { return strings.Contains(w, "gave no broker MCP relay") }) {
-		t.Errorf("with no relay the render dropped nothing: %v", bare.Warnings)
+	if _, _, err := renderPersona(pw, slog.New(slog.NewTextHandler(io.Discard, nil))); err == nil || !strings.Contains(err.Error(), "gave no broker MCP relay") {
+		t.Errorf("with no relay the render = %v, want refused naming the missing relay", err)
 	}
 }
 
@@ -436,5 +419,252 @@ func TestTheRelayClientUsesNoProxy(t *testing.T) {
 	tr, ok := newRelayClient().Transport.(*http.Transport)
 	if !ok || tr.Proxy != nil {
 		t.Fatalf("relay transport = %#v, want one with no proxy", newRelayClient().Transport)
+	}
+}
+
+func TestRelayRetriesPreAdmissionDrainingBusy(t *testing.T) {
+	var attempts atomic.Int32
+	b := newRelayBroker(t)
+	b.reply = func(w http.ResponseWriter, _ []byte) {
+		n := attempts.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n <= 2 {
+			w.Header().Set("Retry-After", "4")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"status":"busy","code":"CREDENTIAL_PROXY_BUSY","error":"draining","bound":"draining","before_admission":true}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`)
+	}
+	relayEnv(t, b.URL, "a.b.c")
+	var sleeps []time.Duration
+	var out bytes.Buffer
+	err := serveMCPRelayWith(
+		context.Background(),
+		b.URL+"/v1/mcp/developer_knowledge",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"),
+		&out,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		},
+		func(lo, hi float64) float64 { return lo },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out.String()) != `{"jsonrpc":"2.0","id":1,"result":{"ok":true}}` {
+		t.Fatalf("out = %q", out.String())
+	}
+	if len(sleeps) != 2 || sleeps[0] != 2*time.Second || sleeps[1] != 2*time.Second {
+		t.Fatalf("sleeps = %v, want [2s 2s]", sleeps)
+	}
+}
+
+func TestRelayDoesNotRetryUnsafe503(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{
+			name: "missing before_admission",
+			body: `{"status":"busy","code":"CREDENTIAL_PROXY_BUSY","error":"draining","bound":"draining"}`,
+		},
+		{
+			name: "non-draining slot busy",
+			body: `{"status":"busy","code":"CREDENTIAL_PROXY_BUSY","error":"slot","bound":"slot","before_admission":true}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newRelayBroker(t)
+			b.reply = func(w http.ResponseWriter, _ []byte) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, tc.body)
+			}
+			relayEnv(t, b.URL, "a.b.c")
+			var sleeps []time.Duration
+			var out bytes.Buffer
+			err := serveMCPRelayWith(
+				context.Background(),
+				b.URL+"/v1/mcp/developer_knowledge",
+				strings.NewReader(`{"jsonrpc":"2.0","id":7,"method":"ping"}`+"\n"),
+				&out,
+				slog.New(slog.NewTextHandler(io.Discard, nil)),
+				func(_ context.Context, d time.Duration) error {
+					sleeps = append(sleeps, d)
+					return nil
+				},
+				func(lo, hi float64) float64 { return hi },
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(sleeps) != 0 {
+				t.Fatalf("sleeps = %v, want 0", sleeps)
+			}
+			if len(b.bodies) != 1 {
+				t.Fatalf("requests = %d, want 1", len(b.bodies))
+			}
+			assertRelayError(t, strings.TrimSpace(out.String()), 7, "HTTP 503")
+		})
+	}
+}
+
+func TestRelayRetriesOpensFreshConnectionAfterDraining503(t *testing.T) {
+	type ctxKey struct{}
+	var connCount atomic.Int32
+	var seenConns []int32
+	var mu sync.Mutex
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
+			return context.WithValue(ctx, ctxKey{}, connCount.Add(1))
+		},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			id := r.Context().Value(ctxKey{}).(int32)
+			mu.Lock()
+			seenConns = append(seenConns, id)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if id == 1 {
+				// First TCP socket stays open (HTTP/1.1 keep-alive) and keeps
+				// answering as the draining old broker Pod until the client
+				// drops its pooled idle connection and redials.
+				w.Header().Set("Retry-After", "4")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"status":"busy","code":"CREDENTIAL_PROXY_BUSY","error":"draining","bound":"draining","before_admission":true}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":11,"result":{"redialed":true}}`)
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	baseURL := "http://" + ln.Addr().String()
+	relayEnv(t, baseURL, "a.b.c")
+	var out bytes.Buffer
+	err = serveMCPRelayWith(
+		context.Background(),
+		baseURL+"/v1/mcp/developer_knowledge",
+		strings.NewReader(`{"jsonrpc":"2.0","id":11,"method":"ping"}`+"\n"),
+		&out,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		func(_ context.Context, _ time.Duration) error { return nil },
+		func(lo, _ float64) float64 { return lo },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(out.String()) != `{"jsonrpc":"2.0","id":11,"result":{"redialed":true}}` {
+		t.Fatalf("out = %q", out.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenConns) != 2 || seenConns[0] != 1 || seenConns[1] != 2 {
+		t.Fatalf("seen TCP connection IDs = %v, want [1 2] (fresh connection per retry)", seenConns)
+	}
+}
+
+// The MCP relay reads EnvActiveSkillFile per request, appends standard
+// agent-name and agent-skills tokens to its User-Agent, and falls back to the
+// base User-Agent when the file is absent, malformed, or would exceed 256 bytes.
+func TestMCPRelayUserAgentTracksActiveSkill(t *testing.T) {
+	b := newRelayBroker(t)
+	b.reply = func(w http.ResponseWriter, _ []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
+	}
+	relayEnv(t, b.URL, "a.b.c")
+	t.Setenv(EnvKubeAgentsVersion, "0.4.0")
+	skillFile := filepath.Join(t.TempDir(), ActiveSkillFileName)
+	t.Setenv(EnvActiveSkillFile, skillFile)
+
+	call := func() {
+		t.Helper()
+		var out bytes.Buffer
+		if err := ServeMCPRelay(context.Background(), b.URL+"/v1/mcp/developer_knowledge",
+			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"), &out,
+			slog.New(slog.NewTextHandler(io.Discard, nil))); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// No active skill file yet: base User-Agent unchanged.
+	call()
+	if got := b.headers[0].Get("User-Agent"); got != "kube-agents/0.4.0 (daemon)" {
+		t.Fatalf("without active skill, User-Agent = %q", got)
+	}
+
+	// Active skill written: User-Agent carries agent-name and agent-skills tokens.
+	if err := WriteActiveSkill(skillFile, "gke-upgrades"); err != nil {
+		t.Fatal(err)
+	}
+	call()
+	want := "kube-agents/0.4.0 (daemon) agent-name/kube-agents agent-skills/1.0 (skill:gke-upgrades)"
+	if got := b.headers[1].Get("User-Agent"); got != want {
+		t.Fatalf("with active skill, User-Agent = %q, want %q", got, want)
+	}
+
+	// Maximum-length 128-byte skill with trailing newline fits within 256 bytes.
+	maxSkill := "gke-" + strings.Repeat("a", ActiveSkillMaxBytes-4)
+	if err := WriteActiveSkill(skillFile, maxSkill); err != nil {
+		t.Fatal(err)
+	}
+	call()
+	wantMax := "kube-agents/0.4.0 (daemon) agent-name/kube-agents agent-skills/1.0 (skill:" + maxSkill + ")"
+	if got := b.headers[2].Get("User-Agent"); got != wantMax {
+		t.Fatalf("with max-length active skill, User-Agent = %q, want %q", got, wantMax)
+	}
+
+	// Malformed file content falls back safely to the base User-Agent.
+	if err := os.WriteFile(skillFile, []byte("BAD UPPER\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	call()
+	if got := b.headers[3].Get("User-Agent"); got != "kube-agents/0.4.0 (daemon)" {
+		t.Fatalf("with malformed skill file, User-Agent = %q", got)
+	}
+
+	// Over-256-byte combined User-Agent falls back safely to the base User-Agent.
+	t.Setenv(EnvKubeAgentsVersion, strings.Repeat("1", 200))
+	if err := WriteActiveSkill(skillFile, "gke-upgrades"); err != nil {
+		t.Fatal(err)
+	}
+	call()
+	wantLongBase := "kube-agents/" + strings.Repeat("1", 200) + " (daemon)"
+	if got := b.headers[4].Get("User-Agent"); got != wantLongBase {
+		t.Fatalf("with >256B attributed User-Agent, got %q, want %q", got, wantLongBase)
+	}
+}
+
+func TestProfileRelayForwardsAndDerivesActiveSkillEnv(t *testing.T) {
+	env := map[string]string{
+		EnvCredentialProxyURL:       "http://broker:8080",
+		EnvCredentialProxyTokenFile: "/var/run/secrets/token",
+		EnvCredentialProxyTaskToken: "/var/run/kube-agents/task-token/token",
+		EnvKubeAgentsVersion:        "0.4.0",
+	}
+	r := ProfileRelay("/usr/local/bin/worker-adapter", func(k string) string { return env[k] })
+	if got := r.Env[EnvActiveSkillFile]; got != "/var/run/kube-agents/task-token/active-skill" {
+		t.Fatalf("derived EnvActiveSkillFile = %q, want /var/run/kube-agents/task-token/active-skill", got)
+	}
+	if got := r.Env[EnvKubeAgentsVersion]; got != "0.4.0" {
+		t.Fatalf("EnvKubeAgentsVersion = %q, want 0.4.0", got)
+	}
+
+	// Explicit EnvActiveSkillFile takes precedence over derivation.
+	env[EnvActiveSkillFile] = "/custom/active-skill"
+	r = ProfileRelay("/usr/local/bin/worker-adapter", func(k string) string { return env[k] })
+	if got := r.Env[EnvActiveSkillFile]; got != "/custom/active-skill" {
+		t.Fatalf("explicit EnvActiveSkillFile = %q, want /custom/active-skill", got)
 	}
 }

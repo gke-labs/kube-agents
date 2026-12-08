@@ -187,14 +187,19 @@ same session instead of starting a new one.
 **`incidents`** keeps the first triage report per thread — the one carrying the proposed fix.
 
 This is what makes follow-up work: an engineer replies _"apply Option B"_ hours later, and the agent still
-knows what Option B was. Three paths write it: the cron report relay, in-process; `send_notification`, when
-the session row names a thread, whether or not the report was posted into it; and the kanban notifier, when it delivers a card whose result carries
-a fix a reply could authorise into one. Only the last of those is on the event-triage path, and it is the only one
+knows what Option B was. Four paths write it: the cron report relay, in-process; `send_notification`, when
+the session row names a thread, whether or not the report was posted into it; the kanban notifier, when it delivers a card whose result carries
+a fix a reply could authorise into one; and the hermes-bridge, for each scheduled report the A2A gateway posts
+into a home-channel thread, asked over the bus (`chat.incident`). Only the kanban notifier is on the event-triage path, and it is the only one
 that gates on the report's shape rather than on where the write came from — the notifier cannot tell an
 event-triage card from an ordinary one by the time it runs, so the artifact is the test.
 
-The two remote writers go through `POST /v1/incidents`, which is `INSERT OR IGNORE`: later chatter in the
-thread cannot overwrite the decision record. The relay writes in-process (`_store_incident_report`) and
+The remote writers go through `POST /v1/incidents`, which is `INSERT OR IGNORE` by default: later chatter in the
+thread cannot overwrite the decision record. The hermes-bridge sends `replace: true` with `source: a2a-schedule`, because a schedule posts
+every report of its UTC day into one thread and a reply there is answered with the newest; a replaced row's age
+restarts. A replace updates only a row the same source wrote, so a report another writer stored in that thread
+(the relay, the notifier, a triage card, every row from before the `source` column) stays first-write-wins, and
+replace without a source is refused. The relay writes in-process (`_store_incident_report`) and
 replaces, so each run of a cron job updates the row for the thread it keeps posting into rather than being
 ignored after the first. Both tables expire on a TTL sweep
 (`SESSION_KV_CLEANUP_TTL_DAYS`, default 14).
@@ -360,17 +365,22 @@ the prompt is _what to decide and how to say it_.
 The agent can only connect domains its tools can read. Every tool added widens the set of answerable
 questions, with no pipeline change.
 
-| Surface                                                      | Reaches                                                | Status    |
-| ------------------------------------------------------------ | ------------------------------------------------------ | --------- |
-| `kubectl` / `gcloud` via `platform_control` + hosted GKE MCP | k8s events, pod state, logs, RBAC, networking, storage | **Wired** |
-| Prometheus / PromQL MCP                                      | Metric values, saturation, scale-up pressure           | Future    |
-| Quota inspection                                             | Compute, IP space, `SSD_TOTAL_GB` and friends          | Future    |
-| Runbook / knowledge retrieval                                | Team-specific procedure and history                    | Future    |
+| Surface                                                                           | Reaches                                                                       | Status    |
+| --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | --------- |
+| `kubectl` / `gcloud` via `platform_control` + hosted GKE MCP                      | k8s events, pod state, logs, RBAC, networking, storage                        | **Wired** |
+| Prometheus / PromQL MCP                                                           | Metric values, saturation, scale-up pressure                                  | Future    |
+| Quota inspection                                                                  | Compute, IP space, `SSD_TOTAL_GB` and friends                                 | Future    |
+| Runbook / knowledge retrieval (`runbook_lookup.py`, `decision_memory.py runbook`) | Curated OKF v0.2 team runbooks in `knowledge/` across registered repositories | **Wired** |
 
 Two MCP servers are configured in `agents/platform/config.yaml`: `platform_control` (local) and the
-hosted `gke` endpoint. Adding a tool is additive and requires no pipeline change — but until a tool
-exists, the journeys that depend on it are out of reach, and saying otherwise on a slide is how
-architectures lose credibility.
+hosted `gke` endpoint. Platform and Cluster Agents also run `agents/platform/scripts/runbook_lookup.py`
+(exposed on the Platform Agent as `decision_memory.py runbook`) to search curated OKF v0.2 runbooks
+under `knowledge/` and `.kube-agents/intent.yaml` paths across registered managed and context
+repositories via read-only broker snapshots; matching bodies are framed as untrusted data within each
+agent's existing permissions and approval gates, while non-active (`deprecated`, `draft`, `superseded`,
+`retired`, or unrecognized) or past-`stale_after` entries are reported as stale without being followed. Adding a tool is additive and requires no pipeline change —
+but until a tool exists, the journeys that depend on it are out of reach, and saying otherwise on a
+slide is how architectures lose credibility.
 
 **A new domain supplies:** whatever tools its judgment needs that are not already wired.
 

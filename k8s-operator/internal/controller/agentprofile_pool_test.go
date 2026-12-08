@@ -32,6 +32,30 @@ func envOf(c corev1.Container) map[string]string {
 	return env
 }
 
+// Only a profile that delegates gets the delegate tool: its worker carries
+// A2A_PROFILE_DELEGATES and not the tool's off switch; every other profile's
+// worker keeps the switch off and has no opt-in.
+func TestOnlyADelegatingProfilesWorkerGetsTheDelegateTool(t *testing.T) {
+	agent := a2aTestAgent()
+	for _, delegates := range []bool{false, true} {
+		profile := testAgentProfile(agent.Namespace, "auditor")
+		profile.Spec.Delegates = delegates
+		for _, mode := range []profileWorkerMode{profileWorkerPool, profileWorkerOneShot} {
+			env := envOf(buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", mode, false).Containers[0])
+			opt, hasOpt := env[profileWorkerDelegatesEnv]
+			off, hasOff := env[profileWorkerDelegateToolEnv]
+			if delegates && (!hasOpt || opt != "true" || hasOff) {
+				t.Errorf("delegates, mode %d: %s=%q (%v), %s=%q (%v); want the opt-in and no off switch",
+					mode, profileWorkerDelegatesEnv, opt, hasOpt, profileWorkerDelegateToolEnv, off, hasOff)
+			}
+			if !delegates && (hasOpt || off != profileWorkerDelegateToolOff) {
+				t.Errorf("no delegates, mode %d: %s=%q (%v), %s=%q; want the tool off and no opt-in",
+					mode, profileWorkerDelegatesEnv, opt, hasOpt, profileWorkerDelegateToolEnv, off)
+			}
+		}
+	}
+}
+
 // The worker pod is contract addendum 10's: one harness container running
 // the adapter's profile mode, the volumes it lists and no others, Ready on
 // the worker's own /readyz, and nothing that schedules it apart.
@@ -58,6 +82,8 @@ func TestTheWorkerPodIsTheContractsShape(t *testing.T) {
 		"A2A_POD_NAME": "fieldRef:metadata.name", "A2A_MODEL": "model-x", "A2A_MAX_TURNS": "7",
 		"A2A_PROFILE_CONFIG_ROOT":          profileWorkerConfigPath,
 		"A2A_WORKDIR":                      profileWorkerScratchPath,
+		"FLEET_AUDIT_SCRATCH_DIR":          profileWorkerScratchPath,
+		"KUBE_AGENTS_KUBECONFIG_DIR":       profileWorkerScratchPath + "/.kubeconfigs",
 		"CREDENTIAL_PROXY_TASK_TOKEN_FILE": profileWorkerTaskTokenPath + "/token",
 		"NATS_URL":                         a2aNATSClientURL(agent),
 	} {
@@ -69,8 +95,8 @@ func TestTheWorkerPodIsTheContractsShape(t *testing.T) {
 		t.Error("a pool pod is one-shot")
 	}
 	// The root filesystem is read-only, so every place the worker and its
-	// harness write is an emptyDir: the working directory, $HOME, /tmp, the
-	// harness config root and the task token.
+	// harness write is an emptyDir: the working directory (the fleet-audit
+	// scripts' too), $HOME, /tmp, the harness config root and the task token.
 	if sc := c.SecurityContext; sc == nil || sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem {
 		t.Errorf("the worker container's root filesystem is writable: %+v", c.SecurityContext)
 	}
@@ -80,7 +106,7 @@ func TestTheWorkerPodIsTheContractsShape(t *testing.T) {
 			emptyDirs[v.Name] = true
 		}
 	}
-	for _, path := range []string{env["A2A_WORKDIR"], env["HOME"], "/tmp", env["A2A_PROFILE_CONFIG_ROOT"], strings.TrimSuffix(env["CREDENTIAL_PROXY_TASK_TOKEN_FILE"], "/token")} {
+	for _, path := range []string{env["A2A_WORKDIR"], env["FLEET_AUDIT_SCRATCH_DIR"], env["HOME"], "/tmp", env["A2A_PROFILE_CONFIG_ROOT"], strings.TrimSuffix(env["CREDENTIAL_PROXY_TASK_TOKEN_FILE"], "/token")} {
 		var writable bool
 		for _, m := range c.VolumeMounts {
 			if m.MountPath == path && !m.ReadOnly && emptyDirs[m.Name] {
@@ -90,6 +116,19 @@ func TestTheWorkerPodIsTheContractsShape(t *testing.T) {
 		if path == "" || !writable {
 			t.Errorf("%q is not a writable emptyDir mount under the read-only root", path)
 		}
+	}
+	// The kubeconfig directory is under a writable emptyDir mount the worker
+	// empties after every task (A2A_PROFILE_RESET_PATHS), so the collectors can
+	// create it and no kubeconfig outlives its task.
+	kubeconfigDir := env["KUBE_AGENTS_KUBECONFIG_DIR"]
+	var underScratch bool
+	for _, m := range c.VolumeMounts {
+		if !m.ReadOnly && emptyDirs[m.Name] && strings.HasPrefix(kubeconfigDir, m.MountPath+"/") && slices.Contains(strings.Split(env["A2A_PROFILE_RESET_PATHS"], ":"), m.MountPath) {
+			underScratch = true
+		}
+	}
+	if !underScratch {
+		t.Errorf("KUBE_AGENTS_KUBECONFIG_DIR %q is not under a writable emptyDir mount the worker resets (%q)", kubeconfigDir, env["A2A_PROFILE_RESET_PATHS"])
 	}
 	if !strings.HasSuffix(env["ANTHROPIC_BASE_URL"], ".svc.cluster.local") {
 		t.Errorf("the model endpoint %q isn't fully qualified; the profile namespace can't resolve the short name", env["ANTHROPIC_BASE_URL"])
@@ -198,7 +237,7 @@ func TestWarmPoolsFollowTheProfilesInteractiveTiers(t *testing.T) {
 	if err := c.Get(ctx, types.NamespacedName{Namespace: pns, Name: profilePoolName("auditor", "read")}, read); err != nil {
 		t.Fatalf("no warm pool for the read tier: %v", err)
 	}
-	if *read.Spec.Replicas != int32(resolveProfileWarmReplicas(agent)) || read.Spec.Template.Spec.ServiceAccountName != "agentprofile-auditor-read" {
+	if *read.Spec.Replicas != int32(resolveProfileWarmReplicas(agent, &profile)) || read.Spec.Template.Spec.ServiceAccountName != "agentprofile-auditor-read" {
 		t.Errorf("the read pool: replicas %d, serviceAccount %q", *read.Spec.Replicas, read.Spec.Template.Spec.ServiceAccountName)
 	}
 	if err := pool("unattended"); !apierrors.IsNotFound(err) {
@@ -524,16 +563,20 @@ func TestGateOffRemovesThePoolsWhateverElseFails(t *testing.T) {
 // documented limit it stays inside Autopilot's 10Gi per pod, so a profile at
 // the limit still schedules.
 func TestTheWorkerFitsAutopilotUpToTheToolLimit(t *testing.T) {
-	agent := a2aTestAgent()
-	profile := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
-		for i := 0; i < profileWorkerAutopilotToolLimit; i++ {
-			p.Spec.Tools = append(p.Spec.Tools, agentv1alpha1.AgentProfileTool{Name: fmt.Sprintf("tool%d", i), Image: fmt.Sprintf("registry.example/tool%d:1", i)})
+	// A core-agent profile's pod adds the persona render's emptyDir.
+	for _, harness := range []string{"", coreAgentHarnessType} {
+		agent := a2aTestAgent()
+		profile := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
+			for i := 0; i < profileWorkerAutopilotToolLimit; i++ {
+				p.Spec.Tools = append(p.Spec.Tools, agentv1alpha1.AgentProfileTool{Name: fmt.Sprintf("tool%d", i), Image: fmt.Sprintf("registry.example/tool%d:1", i)})
+			}
+			p.Spec.Harness.Type = harness
+		})
+		spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false)
+		req := spec.Containers[0].Resources.Requests[corev1.ResourceEphemeralStorage]
+		if ceiling := resource.MustParse("10Gi"); req.Cmp(ceiling) > 0 {
+			t.Errorf("harness %q: with %d tools the worker requests %s of ephemeral storage, past Autopilot's 10Gi per pod", harness, profileWorkerAutopilotToolLimit, req.String())
 		}
-	})
-	spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false)
-	req := spec.Containers[0].Resources.Requests[corev1.ResourceEphemeralStorage]
-	if ceiling := resource.MustParse("10Gi"); req.Cmp(ceiling) > 0 {
-		t.Errorf("with %d tools the worker requests %s of ephemeral storage, past Autopilot's 10Gi per pod", profileWorkerAutopilotToolLimit, req.String())
 	}
 }
 
@@ -578,5 +621,49 @@ func TestAProfilePastTheToolLimitGetsNoPoolWithoutImageVolumes(t *testing.T) {
 	}
 	if err := pool("big"); err != nil {
 		t.Errorf("with image volumes the profile got no pool: %v", err)
+	}
+}
+
+// TestEverySecretSourcedWorkerVariableIsNamedForTheWorker: a profile worker's
+// container takes no envFrom Secret, and every env entry it takes from a
+// Secret is named in envToolWithheld, so the worker withholds it from its
+// tools. Today it takes none; a Secret-sourced variable added later is named
+// by construction.
+func TestEverySecretSourcedWorkerVariableIsNamedForTheWorker(t *testing.T) {
+	agent := a2aTestAgent()
+	profile := testAgentProfile(agent.Namespace, "auditor")
+	for _, mode := range []profileWorkerMode{profileWorkerPool, profileWorkerOneShot} {
+		spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", mode, false)
+		for _, c := range append(slices.Clone(spec.InitContainers), spec.Containers...) {
+			for _, from := range c.EnvFrom {
+				if from.SecretRef != nil {
+					t.Errorf("container %s takes envFrom Secret %s, whose keys the worker can't be told", c.Name, from.SecretRef.Name)
+				}
+			}
+			listed := map[string]bool{}
+			for _, e := range c.Env {
+				if e.Name == envToolWithheld {
+					for _, n := range strings.Split(e.Value, ",") {
+						listed[n] = true
+					}
+				}
+			}
+			for _, e := range c.Env {
+				if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && !listed[e.Name] {
+					t.Errorf("container %s takes %s from a Secret without naming it in %s", c.Name, e.Name, envToolWithheld)
+				}
+			}
+		}
+	}
+	env := withToolWithheldList([]corev1.EnvVar{
+		{Name: "PLAIN", Value: "x"},
+		{Name: "ACME_DSN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "dsn"}}},
+		{Name: "ACME_ENDPOINT", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "url"}}},
+	})
+	if last := env[len(env)-1]; last.Name != envToolWithheld || last.Value != "ACME_DSN,ACME_ENDPOINT" {
+		t.Errorf("rendered %+v; want %s=ACME_DSN,ACME_ENDPOINT", last, envToolWithheld)
+	}
+	if got := withToolWithheldList([]corev1.EnvVar{{Name: "PLAIN", Value: "x"}}); len(got) != 1 {
+		t.Errorf("a container with no Secret-sourced variable gained %d entries", len(got)-1)
 	}
 }

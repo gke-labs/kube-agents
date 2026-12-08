@@ -33,10 +33,12 @@ const (
 	// stream, so a session that breaks off later is recorded as forwarded.
 	OutcomeAborted Outcome = "aborted"
 	// OutcomeCanceled is a request the caller gave up on, by closing the connection or
-	// stopping a watch, before the response was complete.
+	// stopping a watch, before the response was complete, or a long-running request
+	// Streams.Close ended (Err is ErrStreamClosed).
 	OutcomeCanceled Outcome = "canceled"
 	// OutcomeThrottled is a request answered 429 because MaxInFlight requests were already
-	// in flight.
+	// in flight, or because its caller was at a limit of its own (Config.CallerLimits);
+	// Reason is set only for the caller's limit, and says which.
 	OutcomeThrottled Outcome = "throttled"
 )
 
@@ -61,9 +63,13 @@ const (
 	auditKeyUsername    = "caller_username"
 	auditKeyUID         = "caller_uid"
 	auditKeyGroups      = "caller_groups"
-	auditKeyUserAgent   = "user_agent"
-	auditKeyError       = "error"
-	auditKeyCache       = "cache"
+	auditKeyPartition   = "caller_partition"
+	// auditKeyAuthenticator says which authenticator admitted the caller. No credential is
+	// held under it.
+	auditKeyAuthenticator = "caller_authenticator"
+	auditKeyUserAgent     = "user_agent"
+	auditKeyError         = "error"
+	auditKeyCache         = "cache"
 )
 
 // AuditEvent describes one request the handler finished. The handler puts no request or
@@ -96,7 +102,7 @@ type AuditEvent struct {
 	// how long the stream stayed open.
 	Duration time.Duration
 	// Err is why authentication or the upstream failed, or the panic, as the authenticator or
-	// transport returned it. It can name the upstream endpoint or carry the outgoing URL, query
+	// transport returned it, or ErrStreamClosed for a stream Streams.Close ended. It can name the upstream endpoint or carry the outgoing URL, query
 	// included, so it goes to the operator's log and never to the caller.
 	Err error
 }
@@ -112,7 +118,7 @@ type slogAuditSink struct {
 }
 
 // NewSlogAuditSink returns an AuditSink that writes each event as one record to logger:
-// refusals and requests over the in-flight cap at warn, upstream errors, aborted responses and
+// refusals and requests over the in-flight cap or a caller's limit at warn, upstream errors, aborted responses and
 // panics at error, the rest at info.
 func NewSlogAuditSink(logger *slog.Logger) AuditSink {
 	if logger == nil {
@@ -157,6 +163,12 @@ func (s slogAuditSink) Record(ctx context.Context, e AuditEvent) {
 		}
 		if len(e.Caller.Groups) > 0 {
 			attrs = append(attrs, slog.Any(auditKeyGroups, e.Caller.Groups))
+		}
+		if e.Caller.Partition != "" {
+			attrs = append(attrs, slog.String(auditKeyPartition, e.Caller.Partition))
+		}
+		if e.Caller.Authenticator != "" {
+			attrs = append(attrs, slog.String(auditKeyAuthenticator, e.Caller.Authenticator))
 		}
 	}
 	if e.Err != nil {

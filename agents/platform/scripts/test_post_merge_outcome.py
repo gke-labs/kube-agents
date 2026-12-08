@@ -5,7 +5,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -393,8 +393,9 @@ class CronRunTest(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with tempfile.TemporaryDirectory() as tmp:
             db = str(Path(tmp) / "kv.db")
-            with sqlite3.connect(db) as conn:
-                conn.execute(schema())
+            with closing(sqlite3.connect(db)) as conn:
+                with conn:
+                    conn.execute(schema())
             env = {"KUBEAGENTS_POST_MERGE_CHECK": switch, "SESSION_KV_DB_PATH": db, "PLATFORM_AGENT_HOME": tmp}
             with mock.patch.dict("os.environ", env), \
                     mock.patch.object(kubeagents_switches, "MANAGED_DOTENV_PATH", Path(tmp) / "no-env"), \
@@ -479,6 +480,55 @@ class LockedDatabaseTest(unittest.TestCase):
         with self.assertLogs("post_merge_check", level="WARNING"):
             seen = post_merge_outcome.decide_outcomes(Locked(), clean, NOW + timedelta(minutes=10))
         self.assertEqual((seen["deferred"], seen["errors"]), ([URL], []))
+
+
+class RiskOutcomeTest(unittest.TestCase):
+    def _record(self, **overrides):
+        base = {
+            "url": f"{REPO}/pull/50",
+            "repo": REPO,
+            "number": 50,
+            "kind": "risk:REPLICA_COUNT_CHANGE",
+            "project": "p",
+            "location": "us-central1",
+            "cluster": "dev-c",
+            "namespace": "shop",
+            "object": "Deployment/web",
+            "merged_at": (NOW - timedelta(minutes=15)).isoformat(),
+            "merge_checked_at": (NOW - timedelta(minutes=15)).isoformat(),
+            "merge_commit": "abc1234",
+            "applied_at": (NOW - timedelta(minutes=10)).isoformat(),
+            "sync_state": "applied: synced",
+            "health_result": "passed",
+            "health_detail": "rolled out, every pod Ready, no restarts (2 readings)",
+            "health_at": (NOW - timedelta(minutes=2)).isoformat(),
+            "health_checked_at": (NOW - timedelta(minutes=2)).isoformat(),
+        }
+        base.update(overrides)
+        return base
+
+    def test_risk_kind_reaches_verified_healthy_without_recheck(self):
+        called = []
+
+        def recheck(rec):
+            called.append(rec)
+            raise AssertionError("recheck must not run for risk: kinds")
+
+        outcome = post_merge_outcome.decide(self._record(), NOW, recheck, None)
+        self.assertIsNotNone(outcome)
+        self.assertEqual(outcome[0], post_merge_outcome.VERIFIED_HEALTHY)
+        self.assertEqual(called, [])
+
+    def test_risk_kind_reaches_still_broken_when_health_failed(self):
+        outcome = post_merge_outcome.decide(
+            self._record(health_result="failed", health_detail="container app in pod web-1 restarted"),
+            NOW,
+            lambda rec: (_ for _ in ()).throw(AssertionError("recheck must not run")),
+            None,
+        )
+        self.assertIsNotNone(outcome)
+        self.assertEqual(outcome[0], post_merge_outcome.STILL_BROKEN)
+        self.assertIn("restarted", outcome[1])
 
 
 if __name__ == "__main__":

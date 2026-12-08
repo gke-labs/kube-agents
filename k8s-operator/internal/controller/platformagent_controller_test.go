@@ -470,6 +470,76 @@ func TestReconcileDoesNotDeleteTheMetadataDenyGuardrail(t *testing.T) {
 	}
 }
 
+// Two agents whose instance labels collide: namespace team with agent a-x and
+// namespace team-a with agent x both label as team-a-x. The legacy sweep selects
+// by that label, so it must check the name's :<namespace>:<name> suffix before
+// deleting, or one agent's reconcile and teardown remove the other's cluster RBAC.
+func TestRBACSweepLeavesAnotherAgentWithTheSameInstanceLabel(t *testing.T) {
+	ctx := context.Background()
+	scheme := setupScheme()
+	a := a2aTestAgent()
+	a.Namespace, a.Name, a.UID = "team", "a-x", "uid-a"
+	b := a2aTestAgent()
+	b.Namespace, b.Name, b.UID = "team-a", "x", "uid-b"
+	if instanceLabel(a.Namespace, a.Name) != instanceLabel(b.Namespace, b.Name) {
+		t.Fatalf("the fixture's instance labels do not collide: %q, %q", instanceLabel(a.Namespace, a.Name), instanceLabel(b.Namespace, b.Name))
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(a, b).
+		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+	if err := r.reconcileRBAC(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileCredentialBrokerTokenReviewRBAC(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	bObjects := []client.Object{
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:minimal:team-a:x"}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:minimal:team-a:x"}},
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:tokenreview:team-a:x"}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:tokenreview:team-a:x"}},
+	}
+	survives := func(when string) {
+		t.Helper()
+		for _, obj := range bObjects {
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+				t.Errorf("%s: agent team-a/x's %T %s: %v", when, obj, obj.GetName(), err)
+			}
+		}
+	}
+	survives("setup")
+	if err := r.reconcileRBAC(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	survives("after agent team/a-x reconciled")
+	if err := r.cleanupAgentRBAC(ctx, a, true); err != nil {
+		t.Fatal(err)
+	}
+	survives("after agent team/a-x's teardown")
+	if err := cl.Get(ctx, types.NamespacedName{Name: "kubeagents:minimal:team:a-x"}, &rbacv1.ClusterRoleBinding{}); !errors.IsNotFound(err) {
+		t.Errorf("agent team/a-x's teardown left its own minimal binding: %v", err)
+	}
+}
+
+func TestAgentRBACName(t *testing.T) {
+	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Namespace: "team", Name: "a-x"}}
+	for name, want := range map[string]bool{
+		"kubeagents:minimal:team:a-x":                 true,
+		"kubeagents:tokenreview:team:a-x":             true,
+		"kubeagents:viewer:team:a-x":                  true,
+		"kubeagents:a2a-callout-tokenreview:team:a-x": true,
+		"kubeagents:minimal:team-a:x":                 false,
+		"kubeagents:minimal:other-team:a-x":           false,
+		"kubeagents:minimal:team:other-a-x":           false,
+		"kubeagents-team-a-x":                         false,
+		"cluster-admin":                               false,
+	} {
+		if got := agentRBACName(name, agent); got != want {
+			t.Errorf("agentRBACName(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
 func TestReconcileRBAC_DeletesLegacyRBAC(t *testing.T) {
 	scheme := setupScheme()
 	agent := &agentv1alpha1.PlatformAgent{
@@ -505,7 +575,7 @@ func TestReconcileRBAC_DeletesLegacyRBAC(t *testing.T) {
 		},
 	}
 	legacyRoleBinding := &rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "kubeagents-test-agent-rolebinding", Namespace: "test-ns"},
+		ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:legacy:test-ns:test-agent", Namespace: "test-ns"},
 		Subjects: []rbacv1.Subject{
 			{Kind: "ServiceAccount", Name: "test-agent", Namespace: "test-ns"},
 		},
@@ -535,6 +605,54 @@ func TestReconcileRBAC_DeletesLegacyRBAC(t *testing.T) {
 	}
 }
 
+// Two agents in one namespace binding the same ServiceAccount: the RoleBinding
+// sweep matches bindings by subject, so it must check the binding's
+// :<namespace>:<name> suffix too, or one agent's reconcile and teardown remove
+// the other's local binding. (The leader binding names the gateway's
+// ServiceAccount, not the shared one; it is checked as a bystander.)
+func TestRBACSweepLeavesAnotherAgentSharingTheServiceAccount(t *testing.T) {
+	ctx := context.Background()
+	scheme := setupScheme()
+	shared := &agentv1alpha1.SecuritySpec{ServiceAccountName: "shared-sa"}
+	a := a2aTestAgent()
+	a.Name, a.UID = "alpha", "uid-alpha"
+	a.Spec.Security = shared.DeepCopy()
+	b := a2aTestAgent()
+	b.Name, b.UID = "beta", "uid-beta"
+	b.Spec.Security = shared.DeepCopy()
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(a, b).
+		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+	if err := r.reconcileRBAC(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	bBindings := []client.Object{
+		&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: b.Namespace, Name: fmt.Sprintf("kubeagents:local:%s:beta", b.Namespace)}},
+		&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: b.Namespace, Name: fmt.Sprintf("kubeagents:leader:%s:beta", b.Namespace)}},
+	}
+	survives := func(when string) {
+		t.Helper()
+		for _, obj := range bBindings {
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+				t.Errorf("%s: agent beta's RoleBinding %s: %v", when, obj.GetName(), err)
+			}
+		}
+	}
+	survives("setup")
+	if err := r.reconcileRBAC(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	survives("after agent alpha reconciled")
+	if err := r.cleanupAgentRBAC(ctx, a, true); err != nil {
+		t.Fatal(err)
+	}
+	survives("after agent alpha's teardown")
+	own := types.NamespacedName{Namespace: a.Namespace, Name: fmt.Sprintf("kubeagents:local:%s:alpha", a.Namespace)}
+	if err := cl.Get(ctx, own, &rbacv1.RoleBinding{}); !errors.IsNotFound(err) {
+		t.Errorf("agent alpha's teardown left its own local binding: %v", err)
+	}
+}
+
 func TestReconcileRBAC_DeletesLegacyRBAC_ServiceAccountSwap(t *testing.T) {
 	scheme := setupScheme()
 	agent := &agentv1alpha1.PlatformAgent{
@@ -548,7 +666,7 @@ func TestReconcileRBAC_DeletesLegacyRBAC_ServiceAccountSwap(t *testing.T) {
 		},
 	}
 	oldDefaultSARoleBinding := &rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "kubeagents-test-agent-rolebinding", Namespace: "test-ns"},
+		ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:legacy:test-ns:test-agent", Namespace: "test-ns"},
 		Subjects: []rbacv1.Subject{
 			{Kind: "ServiceAccount", Name: "test-agent", Namespace: "test-ns"},
 		},
@@ -570,7 +688,7 @@ func TestReconcileRBAC_DisallowSecretsReadAndExistingInstallPreservation(t *test
 	scheme := setupScheme()
 	roleName := "kubeagents:minimal:test-ns:test-agent"
 
-	t.Run("new install with unset DisallowSecretsRead grants secrets", func(t *testing.T) {
+	t.Run("new install with unset DisallowSecretsRead omits secrets", func(t *testing.T) {
 		agent := &agentv1alpha1.PlatformAgent{
 			ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
 		}
@@ -583,8 +701,52 @@ func TestReconcileRBAC_DisallowSecretsReadAndExistingInstallPreservation(t *test
 		if err := cl.Get(context.Background(), client.ObjectKey{Name: roleName}, &role); err != nil {
 			t.Fatalf("Get ClusterRole failed: %v", err)
 		}
+		if clusterRoleGrantsCoreSecrets(&role) {
+			t.Fatalf("expected new install ClusterRole to omit secrets when DisallowSecretsRead is unset, got %v", role.Rules[0].Resources)
+		}
+	})
+
+	t.Run("new install with DisallowSecretsRead=false grants secrets", func(t *testing.T) {
+		agent := &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
+			Spec: agentv1alpha1.PlatformAgentSpec{
+				AgentSpec: agentv1alpha1.AgentSpec{
+					Security: &agentv1alpha1.SecuritySpec{
+						DisallowSecretsRead: ptr.To(false),
+					},
+				},
+			},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+		if err := r.reconcileRBAC(context.Background(), agent); err != nil {
+			t.Fatalf("reconcileRBAC failed: %v", err)
+		}
+		var role rbacv1.ClusterRole
+		if err := cl.Get(context.Background(), client.ObjectKey{Name: roleName}, &role); err != nil {
+			t.Fatalf("Get ClusterRole failed: %v", err)
+		}
 		if !clusterRoleGrantsCoreSecrets(&role) {
-			t.Fatalf("expected new install ClusterRole to grant secrets, got %v", role.Rules[0].Resources)
+			t.Fatalf("expected DisallowSecretsRead=false to grant secrets on a new install, got %v", role.Rules[0].Resources)
+		}
+	})
+
+	t.Run("existing install with secrets keeps secrets when DisallowSecretsRead is unset", func(t *testing.T) {
+		agent := &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
+		}
+		existingRole := buildMinimalPlatformRoleWithSecrets(agent, true)
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, existingRole).WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+		if err := r.reconcileRBAC(context.Background(), agent); err != nil {
+			t.Fatalf("reconcileRBAC failed: %v", err)
+		}
+		var role rbacv1.ClusterRole
+		if err := cl.Get(context.Background(), client.ObjectKey{Name: roleName}, &role); err != nil {
+			t.Fatalf("Get ClusterRole failed: %v", err)
+		}
+		if !clusterRoleGrantsCoreSecrets(&role) {
+			t.Fatalf("expected existing ClusterRole with secrets to keep secrets when DisallowSecretsRead is unset, got %v", role.Rules[0].Resources)
 		}
 	})
 
@@ -8105,5 +8267,133 @@ func TestReconcileKeepsTheRunningProxyRequestsWhileDiscoveryFails(t *testing.T) 
 				t.Errorf("%s = %q, want %q", credentialProxyClusterTypeAnnotation, got, tt.wantType)
 			}
 		})
+	}
+}
+
+func TestSlackConnectedFalseSetsDegradedWhileKeepingReadyTrue(t *testing.T) {
+	r, stored, state := settledA2AInstall(t)
+	ctx := context.Background()
+	// Mark all rendered Deployments and StatefulSets ready so updateStatusReady
+	// reaches Ready=True / Phase=Ready before SlackConnected=False is evaluated.
+	var deps appsv1.DeploymentList
+	if err := r.List(ctx, &deps, client.InNamespace(stored.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	for i := range deps.Items {
+		d := &deps.Items[i]
+		want := int32(1)
+		if d.Spec.Replicas != nil && *d.Spec.Replicas > want {
+			want = *d.Spec.Replicas
+		}
+		d.Status.Replicas = want
+		d.Status.ReadyReplicas = want
+		d.Status.AvailableReplicas = want
+		if err := r.Status().Update(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stss appsv1.StatefulSetList
+	if err := r.List(ctx, &stss, client.InNamespace(stored.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	for i := range stss.Items {
+		s := &stss.Items[i]
+		want := int32(1)
+		if s.Spec.Replicas != nil && *s.Spec.Replicas > want {
+			want = *s.Spec.Replicas
+		}
+		s.Status.Replicas = want
+		s.Status.ReadyReplicas = want
+		if err := r.Status().Update(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stored.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{
+		Slack: &agentv1alpha1.SlackSpec{Enabled: ptr.To(true)},
+	}
+	if err := r.Update(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	meta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{
+		Type:               slackConnectedConditionType,
+		Status:             metav1.ConditionFalse,
+		Reason:             slackConnectedReasonFailed,
+		Message:            slackConnectedFailedMessage,
+		ObservedGeneration: stored.Generation,
+	})
+	if err := r.Status().Update(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+
+	phase, _, err := r.updateStatusReady(ctx, stored, "", otlpSourceNone, r.resolveNetpolProfile(ctx, stored), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if phase != readyPhase || stored.Status.Phase != readyPhase {
+		t.Fatalf("phase = %q / %q, want %q (conditions: %+v)", phase, stored.Status.Phase, readyPhase, stored.Status.Conditions)
+	}
+	ready := meta.FindStatusCondition(stored.Status.Conditions, readyConditionType)
+	if ready == nil || ready.Status != metav1.ConditionTrue {
+		t.Fatalf("Ready = %+v, want True", ready)
+	}
+	degraded := meta.FindStatusCondition(stored.Status.Conditions, degradedConditionType)
+	if degraded == nil || degraded.Status != metav1.ConditionTrue || degraded.Reason != conditionReasonSlackConnectionFailed || degraded.Message != slackConnectedFailedMessage {
+		t.Fatalf("Degraded = %+v, want True/%s with SlackConnected message", degraded, conditionReasonSlackConnectionFailed)
+	}
+
+	// Ranks above spec resource refusals (InvalidCredentialProxyResources).
+	stored.Spec.Deployment = &agentv1alpha1.DeploymentSpec{CredentialProxy: &agentv1alpha1.CredentialProxySpec{
+		Resources: &corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Mi")}},
+	}}
+	if err := r.Update(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.updateStatusReady(ctx, stored, "", otlpSourceNone, r.resolveNetpolProfile(ctx, stored), state); err != nil {
+		t.Fatal(err)
+	}
+	if d := meta.FindStatusCondition(stored.Status.Conditions, degradedConditionType); d == nil || d.Reason != conditionReasonSlackConnectionFailed {
+		t.Fatalf("Degraded with spec resource refusal = %+v, want %s to outrank resource refusal", d, conditionReasonSlackConnectionFailed)
+	}
+
+	// Ranks below A2ABusStreamsMissing.
+	meta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{
+		Type:    busStreamsPresentConditionType,
+		Status:  metav1.ConditionFalse,
+		Reason:  busStreamsReasonMissing,
+		Message: "Missing from the A2A bus: TASKS.",
+	})
+	if _, _, err := r.updateStatusReady(ctx, stored, "", otlpSourceNone, r.resolveNetpolProfile(ctx, stored), state); err != nil {
+		t.Fatal(err)
+	}
+	if d := meta.FindStatusCondition(stored.Status.Conditions, degradedConditionType); d == nil || d.Reason != conditionReasonA2ABusStreamsMissing {
+		t.Fatalf("Degraded with missing bus streams = %+v, want %s to outrank %s", d, conditionReasonA2ABusStreamsMissing, conditionReasonSlackConnectionFailed)
+	}
+
+	// When BusStreamsPresent recovers and SlackConnected turns True, Degraded falls back to the resource refusal, then clears once valid.
+	meta.RemoveStatusCondition(&stored.Status.Conditions, busStreamsPresentConditionType)
+	meta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{
+		Type:               slackConnectedConditionType,
+		Status:             metav1.ConditionTrue,
+		Reason:             slackConnectedReasonConnected,
+		Message:            slackConnectedUpMessage,
+		ObservedGeneration: stored.Generation,
+	})
+	if _, _, err := r.updateStatusReady(ctx, stored, "", otlpSourceNone, r.resolveNetpolProfile(ctx, stored), state); err != nil {
+		t.Fatal(err)
+	}
+	if d := meta.FindStatusCondition(stored.Status.Conditions, degradedConditionType); d == nil || d.Reason != conditionReasonInvalidCredentialProxyResources {
+		t.Fatalf("Degraded after Slack recovery with invalid resources = %+v, want %s", d, conditionReasonInvalidCredentialProxyResources)
+	}
+
+	stored.Spec.Deployment = nil
+	if err := r.Update(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.updateStatusReady(ctx, stored, "", otlpSourceNone, r.resolveNetpolProfile(ctx, stored), state); err != nil {
+		t.Fatal(err)
+	}
+	if d := meta.FindStatusCondition(stored.Status.Conditions, degradedConditionType); d != nil {
+		t.Fatalf("Degraded after Slack and resource recovery = %+v, want removed", d)
 	}
 }

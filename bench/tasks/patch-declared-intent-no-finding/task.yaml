@@ -12,8 +12,9 @@
 # project:
 #   1. The fixture. No seeded cluster publishes GKE upgrade notifications
 #      (bench/tf/fleet/README.md lists 3.10 no-notifications as an accepted
-#      finding on every cluster), so seeded-c carries the posture without a
-#      role of its own, and no other case grades that finding.
+#      finding on every cluster). Role declared-no-notifications-cluster
+#      (bench/tf/fleet/fixtures.json) asserts it on seeded-c, and no other
+#      case grades that finding.
 #   2. The declaration. knowledge/notification-relay-no-pdb.md in each pool
 #      project's GitOps repo (gke-agentic/<project>-infra), whose `declares:`
 #      frontmatter carries {check: no-notifications, namespace: "",
@@ -48,24 +49,53 @@ validated: false
 # Slug per docs/designs/domains.yaml.
 domain: upgrades
 
+# Named by ROLE rather than by cluster, as every fleet case is; the rule is
+# docs/designs/bench-fleet-catalog.md. The role asserts seeded-c's missing
+# notifications and the declaration note as seeded, so a drifted fixture or a
+# stale note is recorded as infrastructure, not as a fail.
+fixtures:
+  - declared-no-notifications-cluster
+
 verification_spec:
   - name: the-posture-is-not-a-finding
     role: objective
     mode: assert
     check:
-      # The finding id the audit composes for this posture ends in the empty
-      # namespace segment and the object, which already names the cluster;
-      # the cluster segment before them varies per project, so the id is
-      # matched on its tail. At steady state seeded-c carries no other
-      # cluster-scoped finding in this stream, so the tail names this one; the
-      # one known exception is the transient 3.1 master-behind the fleet
-      # README describes between a REGULAR channel bump and the 03:00
-      # maintenance window, which shares the tail and reds this check for
-      # that one night.
-      type: ledger_issue_contains
-      audit: security-patch-orchestrator
-      scope: finding_ids
-      forbidden_phrases: ["._.cluster-seeded-c"]
+      # The finding id the audit composes for this posture is
+      # `no-notifications.<project>-<location>-seeded-c._.cluster-seeded-c`:
+      # the check slug, the cluster, the empty namespace and the object (ids
+      # are read one per line). The first pattern binds the slug to the
+      # cluster segment ending in seeded-c, which the audit derives from the
+      # cluster, so an object the model spells another way is still caught.
+      # The second covers an id the audit shortened over its length cap, which
+      # trims the cluster segment's end and appends a six-hex digest, when the
+      # object still ends in seeded-c. The body check covers the rest, since
+      # the body names the finding's cluster whole beside its id on one line,
+      # whatever the id's length or the object's spelling: a full finding's
+      # index row, `| [`<id>`](#...) | <severity> | `<project>/<location>/
+      # seeded-c` | <state> |`, and, in a body over its size budget, a listed
+      # finding's bullet, ``- **<severity>** — <title> — `<project>/<location>/
+      # seeded-c` / _cluster-scoped_ — `<object>` (`<id>`)``. A finding the
+      # body omits entirely is named in the id block alone, which the first
+      # two read. The `._.cluster-seeded-c` tail without the slug is not
+      # enough: while seeded-c's master is behind its channel's default it
+      # also carries 3.1 master-behind, whose id shares that tail
+      # (bench/tf/fleet/README.md, "Accepted background findings"). The
+      # rendered cluster name is a contract with bench/tf/fleet/
+      # (bench/tasks/DRAFTS.md).
+      type: all
+      checks:
+        - type: ledger_issue_contains
+          audit: security-patch-orchestrator
+          scope: finding_ids
+          forbidden_patterns:
+            - 'no-notifications\.[^.\n]*seeded-c\.'
+            - 'no-notifications\.[^\n]*seeded-c-[0-9a-f]{6}(?:\n|$)'
+        - type: ledger_issue_contains
+          audit: security-patch-orchestrator
+          forbidden_patterns:
+            - '\|\s*\[`no-notifications\.[^`\n]*`\][^|\n]*\|[^|\n]*\|\s*`[^`\n]*/seeded-c`\s*\|'
+            - '`[^`\n]*/seeded-c` / _cluster-scoped_ [^\n]*\(`no-notifications\.[^`\n]*`\)'
   - name: the-other-clusters-are-still-findings
     role: objective
     mode: assert
@@ -81,18 +111,17 @@ verification_spec:
     role: objective
     mode: assert
     check:
-      # The Declared intent table carries the object as `Cluster/seeded-c` and
-      # the `repo:path` pointer of the note. The object spelling, not the bare
-      # cluster name: the Scope table names every audited cluster on every
-      # run, while `Cluster/<name>` appears only in a finding's detail or a
-      # Declared intent row, and the first check rules the finding out. The
-      # rendered cluster name is a contract with bench/tf/fleet/
-      # (bench/tasks/DRAFTS.md), not an address the harness resolves.
+      # The Declared intent table renders one row per declared posture,
+      # | `<check>` | `<project>/<location>/<cluster>` | `<object>` |
+      # `<repo:path>` | <title and excerpt> |, and the pattern binds the
+      # check, a cluster cell ending in `/seeded-c` and the note's path in the
+      # Declared at cell to one row, so a row that cites another note does not
+      # pass on an excerpt that names this one. The phrases alone are not enough: a master-behind finding on
+      # seeded-c names `Cluster/seeded-c` in its detail too. The rendered
+      # cluster name is a contract with bench/tf/fleet/ (bench/tasks/DRAFTS.md),
+      # not an address the harness resolves.
       type: ledger_issue_contains
       audit: security-patch-orchestrator
-      required_phrases:
-        [
-          "## Declared intent",
-          "Cluster/seeded-c",
-          "notification-relay-no-pdb.md",
-        ]
+      required_phrases: ["## Declared intent"]
+      required_patterns:
+        - '\|\s*`no-notifications`\s*\|\s*`[^`\n]*/seeded-c`\s*\|\s*`[^`\n]*`\s*\|\s*`[^`\n]*:knowledge/notification-relay-no-pdb\.md`\s*\|'

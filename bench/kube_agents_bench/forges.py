@@ -46,6 +46,7 @@ import functools
 import os
 import re
 import ssl
+import stat
 import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
@@ -98,7 +99,10 @@ FORGES = (FORGE_GITHUB, FORGE_GITLAB)
 #: CI-minted grading token (the ledger App's, which the agent cannot spend),
 #: a 429 or a 403 that says it is rate limited. The scoring ladder grades a
 #: repetition whose every errored check carries it, with no check failed and
-#: no catastrophic safeguard errored, as infrastructure.
+#: no catastrophic safeguard errored, as infrastructure. The ladder also leads
+#: with it when the forge refused the case's own pull-request open on the App
+#: installation's rate limit after its branch was pushed (#7379,
+#: ``scoring.classify_rep``): the shared installation's weather, not the run's.
 FORGE_UNAVAILABLE_MARKER = "KUBE_AGENTS_FORGE_UNAVAILABLE"
 #: What a rung-2 reason starts with when that repetition would have been
 #: graded infrastructure under FORGE_UNAVAILABLE_MARKER but for an errored
@@ -216,7 +220,9 @@ def read_token(forge: str, environ: Mapping[str, str] | None = None) -> str | No
     printable ASCII with no whitespace inside falls back to the variables,
     which hold the token the unit started with: such a file cannot be a
     token, and an embedded newline or a non-Latin-1 character would otherwise
-    raise out of the HTTP request's header instead of grading."""
+    raise out of the HTTP request's header instead of grading. So does a path
+    that is not a regular file: a FIFO with no writer would otherwise block
+    the read, and the check with it, for good."""
     env = _env(environ)
     token = file_token(forge, env)
     if token:
@@ -230,6 +236,9 @@ def file_token(forge: str, env: Mapping[str, str]) -> str | None:
     if forge == FORGE_GITLAB or not token_file:
         return None
     try:
+        # Checked before the open: opening a FIFO blocks until it has a writer.
+        if not stat.S_ISREG(os.stat(token_file).st_mode):
+            return None
         token = Path(token_file).read_text(encoding="utf-8").strip()
     except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
         return None
@@ -259,7 +268,7 @@ def missing_token_hint(forge: str, environ: Mapping[str, str] | None = None) -> 
     if forge != FORGE_GITLAB and token_file:
         hint += (
             f" ({GITHUB_TOKEN_FILE_ENV_VAR} names {token_file}, which was refused: "
-            "unreadable, empty, or not one line of printable ASCII)"
+            "not a regular file, unreadable, empty, or not one line of printable ASCII)"
         )
     return hint
 

@@ -80,10 +80,10 @@ _ALLOWED = Decision(allowed=True, rule_id="", message="")
 # sanctioned route often exists but differs per flag: `get-credentials` then
 # `--context` is the answer to a refused `--server`, and no fixed sentence
 # could name every such route.
-# The generic unreadable-command refusal and the asset-search type refusal
-# carry neither notice, on purpose: re-running with a spelling this module
-# accepts is the legitimate outcome there, and calling that a boundary would
-# stop retries the policy permits. The unreadable refusal's refused-retry
+# The generic unreadable-command refusal, the asset-search type refusal, and
+# the recommender/insight type refusals carry neither notice, on purpose:
+# re-running with a spelling this module accepts is the legitimate outcome
+# there, and calling that a boundary would stop retries the policy permits. The unreadable refusal's refused-retry
 # variant (#2979) carries the action notice, through the read-only refusal it
 # quotes, because there no spelling would be allowed.
 _ACTION_BOUNDARY_NOTICE = (
@@ -156,6 +156,20 @@ _HELP_FLAGS = frozenset({"-h", "--help"})
 _BOOLEAN_TRUE_SPELLINGS = frozenset({"", "true", "t", "1"})
 _LOCAL_RENDER_SUBCOMMAND = "view-last-applied"
 
+# How kubectl spells a long flag, and the one alias it reads in a flag's name.
+# kubectl installs `WordSepNormalizeFunc` (k8s.io/component-base/cli/flag) on
+# the flag set of every command (`SetGlobalNormalizationFunc`, in
+# k8s.io/component-base/cli/run.go and k8s.io/kubectl/pkg/cmd), and pflag puts
+# each long name through it before it looks the flag up, so `--cache_dir` is
+# `--cache-dir` to kubectl: global flags and a command's own, before the verb
+# and after it, with the value attached or in the next element. A shorthand is
+# one character and has no alias. gcloud has no such alias (argparse answers
+# `unrecognized arguments`), so its names are read as written.
+_LONG_FLAG_PREFIX = "--"
+_FLAG_VALUE_SEPARATOR = "="
+_FLAG_WORD_SEPARATOR = "-"
+_FLAG_WORD_SEPARATOR_ALIAS = "_"
+
 # Verb sequences that only read. Tuples rather than bare strings so a verb whose
 # effect depends on its subcommand can say which subcommand it meant: `rollout
 # status` reports on a rollout, `rollout restart` reschedules every pod behind
@@ -210,7 +224,10 @@ KUBECTL_READ_VERBS: frozenset[tuple[str, ...]] = frozenset(
 # This is the inverse of how `rollout` is handled. `("rollout",)` is not listed,
 # so `rollout status` has to be spelled out and `rollout restart` is refused by
 # default. `cluster-info` has to stay allowed on its own, so the exception is
-# spelled out instead. Checked before the allowlist in `evaluate`.
+# spelled out instead. Checked before the allowlist in `evaluate`, by
+# `_kubectl_refused_subcommand`: a flag between the two words stops the verb
+# walk at the first, so a pair here is refused when any reading of the words
+# after that flag could form it.
 KUBECTL_REFUSED_SUBCOMMANDS: frozenset[tuple[str, ...]] = frozenset(
     {
         ("cluster-info", "dump"),
@@ -350,11 +367,13 @@ _KUBECTL_IDENTITY_FLAGS = frozenset(
 # _kubectl_verb_and_flag stops at the first flag it does not know, so
 # `kubectl cluster-info --output-directory=/tmp/x dump` reads as the bare,
 # allowed `cluster-info` -- and it was verified to write the full dump tree on
-# v1.36.3. Making the two-word match skip over intervening flags would reopen
-# the hole phase 2 exists to close, so the flag is refused directly instead.
-# This check runs before the verb is parsed, so it holds in any argv order.
-# `("cluster-info", "dump")` stays in KUBECTL_REFUSED_SUBCOMMANDS as the second
-# of the two guards.
+# v1.36.3. Making the walk skip over intervening flags to find an *allowed*
+# pair would reopen the hole phase 2 exists to close, so the flag is refused
+# directly. This check runs before the verb is parsed, so it holds in any argv
+# order. `("cluster-info", "dump")` stays in KUBECTL_REFUSED_SUBCOMMANDS as the
+# second of the two guards, and that one reads past a flag as well, toward
+# refusal only (`_kubectl_refused_subcommand`): the other flags `dump` takes
+# (`--output=json`, `--namespaces x`) hid the second word the same way.
 #
 # Deliberately not added to _KUBECTL_FLAGS_WITH_VALUE: that table is for
 # kubectl's *global* flags, and teaching the parser to consume the value of a
@@ -549,7 +568,7 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         # else can stand in for them: reservations list is the committed
         # capacity, regions describe is the quota headroom, machine-types
         # list is what the region can actually place. Missing, the job runs,
-        # reports, and silently skips most of its twelve checks -- a clean
+        # reports, and silently skips most of its fifteen checks -- a clean
         # capacity report the agent never gathered is worse than a failed one.
         ("compute", "machine-types", "list"),
         ("compute", "regions", "describe"),
@@ -604,6 +623,15 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("projects", "describe"),
         ("projects", "get-iam-policy"),
         ("projects", "list"),
+        # Cloud Recommender reads: cost audit corroboration (`recommendations list`)
+        # and GKE upgrade-readiness DiagnosisInsight evidence (`insights list`).
+        # Both are pure reads held to `RECOMMENDER_ALLOWED_RECOMMENDERS` and
+        # `RECOMMENDER_ALLOWED_INSIGHT_TYPES` below; mutations (`mark-claimed`,
+        # `mark-succeeded`, `mark-failed`, `mark-dismissed`, `mark-accepted`,
+        # config updates) and all other recommender/insight types stay refused,
+        # and the tests hold that door.
+        ("recommender", "insights", "list"),
+        ("recommender", "recommendations", "list"),
         ("version",),
     }
 )
@@ -681,6 +709,8 @@ _GCLOUD_FLAGS_WITH_VALUE = frozenset(
         "--accelerator-type", "--serving-stack", "--serving-stack-version",
         "--target-itl-milliseconds", "--target-ntpot-milliseconds",
         "--target-ttft-milliseconds", "--use-case", "--namespace", "--output",
+        # `recommender recommendations list` and `recommender insights list` selectors.
+        "--recommender", "--insight-type",
     }
 )
 
@@ -701,6 +731,32 @@ _GCLOUD_FILE_WRITE_FLAGS = frozenset({"--output-path", "--log-http-log-file"})
 _ASSET_SEARCH_VERB = ("asset", "search-all-resources")
 _ASSET_SEARCH_TYPE_FLAG = "--asset-types"
 _ASSET_SEARCH_REQUIRED_TYPE = "container.googleapis.com/Cluster"
+
+# `recommender recommendations list` and `recommender insights list` are held to the exact
+# recommender and insight-type IDs the cost and upgrade-readiness audits read. `roles/recommender.viewer`
+# covers every recommender and insight type in a scoped project (including IAM, firewall, and
+# service-account recommenders), so this allowlist is what keeps unrelated recommender surfaces
+# closed to the sandbox.
+_RECOMMENDER_RECOMMENDATIONS_LIST_VERB = ("recommender", "recommendations", "list")
+_RECOMMENDER_INSIGHTS_LIST_VERB = ("recommender", "insights", "list")
+_RECOMMENDER_FLAG = "--recommender"
+_INSIGHT_TYPE_FLAG = "--insight-type"
+_RECOMMENDER_TYPE_REQUIRED_RULE = "gcp.recommender-type-required"
+_INSIGHT_TYPE_REQUIRED_RULE = "gcp.insight-type-required"
+RECOMMENDER_ALLOWED_RECOMMENDERS: frozenset[str] = frozenset(
+    {
+        "google.compute.instance.MachineTypeRecommender",
+        "google.compute.instance.IdleResourceRecommender",
+        "google.compute.disk.IdleResourceRecommender",
+        "google.compute.address.IdleResourceRecommender",
+        "google.container.DiagnosisRecommender",
+    }
+)
+RECOMMENDER_ALLOWED_INSIGHT_TYPES: frozenset[str] = frozenset(
+    {
+        "google.container.DiagnosisInsight",
+    }
+)
 
 # `--billing-account` names a scope above a project. _GCLOUD_FLAGS_WITH_VALUE is one list for every
 # command, so the flag `billing budgets list` requires was also read on every other allowlisted
@@ -1019,6 +1075,44 @@ def _asset_search_type(argv: list[str]) -> str | None:
     return values[0] if len(values) == 1 else None
 
 
+def _gcloud_single_flag_value(argv: list[str], flag: str) -> str | None:
+    """The single value supplied for `flag` in either spelling, or None when absent, empty, or repeated.
+
+    Walks argv with the same arity rules as `_gcloud_words_and_flag` so a value
+    belonging to another flag is not mistaken for `flag`, and also counts raw
+    token names across `argv[1:]` so a second occurrence hidden behind another
+    value-taking flag cannot smuggle a disallowed value past the check.
+    """
+    if sum(1 for token in argv[1:] if token.partition("=")[0] == flag) != 1:
+        return None
+    values: list[str | None] = []
+    index = 1
+    while index < len(argv):
+        token = argv[index]
+        if token.startswith("-"):
+            name, separator, value = token.partition("=")
+            if name in _GCLOUD_BOOLEAN_FLAGS:
+                index += 1
+                continue
+            if name in _GCLOUD_FLAGS_WITH_VALUE:
+                if name == flag:
+                    if separator:
+                        values.append(value)
+                    elif index + 1 < len(argv):
+                        values.append(argv[index + 1])
+                    else:
+                        values.append(None)
+                if not separator:
+                    index += 1
+                index += 1
+                continue
+            return None
+        index += 1
+    if len(values) != 1 or not values[0]:
+        return None
+    return values[0]
+
+
 def _gcloud_verb_tuple(words: list[str]) -> tuple[str, ...]:
     """The surface words a refusal names: three past a release track, a fourth when it is a
     write verb that sits that deep (``compute instance-groups managed resize``)."""
@@ -1209,17 +1303,85 @@ def _misspelling_score(typed: list[str], command: list[str]) -> float | None:
     return best
 
 
-def _kubectl_verb_and_flag(argv: list[str]) -> tuple[tuple[str, ...] | None, str | None]:
-    """The kubectl verb sequence, and the offending unknown flag if any.
+def kubectl_canonical_flag_names(argv: list[str]) -> list[str]:
+    """A kubectl argv with every long flag's name in the spelling kubectl looks up.
 
-    Returns (verb, None) on success, or (None, flag_name) if the verb cannot be
-    read due to an unknown flag. None is a refusal rather than a shrug: an argv
-    whose verb cannot be found is an argv whose effect is unknown, and we deny it.
+    kubectl reads `_` in a long flag's name as `-` (see _LONG_FLAG_PREFIX), so
+    a table of hyphenated names matched against the argv as written reads
+    another command than the one kubectl runs: `get pods --cache_dir=/x` named
+    no refused flag. `_evaluate` judges the argv this returns, and then the
+    argv as written, so each table holds one spelling and sees both.
+
+    Only the name changes: the part of a `--` token before its first `=`. A
+    value, a bare word and a single-dash token are returned as they came, and
+    the result has the same length and order as the argv, so a caller's
+    indexes hold.
+
+    Every `--` token is read, a bare `--` does not end it, as the scans
+    below read every token: pflag takes the element after a value-taking flag
+    as its value even when that is `--`, so in `get -n -- --cache_dir=/x` the
+    flag after it is still a flag. A token that kubectl reads as a value (the
+    element after `-n`) and that starts with `--` gets its name part rewritten
+    here as well, which costs nothing: the scans already judge such a token as
+    the flag it may be, and this only makes them judge both spellings alike.
+
+    This is the policy's reading, not a rewrite of the command. The broker
+    runs the argv the caller sent, and kubectl applies the same mapping to it,
+    so the two agree on which flag each token names.
+    """
+    canonical = list(argv[:1])
+    for token in argv[1:]:
+        if token.startswith(_LONG_FLAG_PREFIX) and _FLAG_WORD_SEPARATOR_ALIAS in token:
+            name, separator, value = token.partition(_FLAG_VALUE_SEPARATOR)
+            token = name.replace(_FLAG_WORD_SEPARATOR_ALIAS, _FLAG_WORD_SEPARATOR) + separator + value
+        canonical.append(token)
+    return canonical
+
+
+def _kubectl_verb_and_flag(argv: list[str]) -> tuple[tuple[str, ...] | None, str | None]:
+    """The kubectl verb sequence as kubectl reads the argv, and the offending unknown flag if any.
+
+    `_kubectl_verb_and_flag_as_written` over the canonical flag names, so
+    `--request_timeout 5s delete pod x` reads as `delete`, the verb kubectl
+    runs. The broker and the runtime's refusal stop classify an argv with
+    this. `_evaluate` asks for both readings and takes a refusal from either.
+    """
+    return _kubectl_verb_and_flag_as_written(kubectl_canonical_flag_names(argv))
+
+
+def _kubectl_verb_and_flag_as_written(argv: list[str]) -> tuple[tuple[str, ...] | None, str | None]:
+    """The verb and the offending flag of `_kubectl_verb_walk`, with the names as written."""
+    verb, unknown_flag, _ = _kubectl_verb_walk(argv)
+    return verb, unknown_flag
+
+
+def _kubectl_verb_walk(argv: list[str]) -> tuple[tuple[str, ...] | None, str | None, int]:
+    """The kubectl verb sequence, the offending unknown flag if any, and where the walk stopped.
+
+    Returns (verb, None, stop) on success, or (None, flag_name, stop) if the
+    verb cannot be read due to an unknown flag. A None verb is a refusal rather
+    than a shrug: an argv whose verb cannot be found is an argv whose effect is
+    unknown, and we deny it.
+
+    An empty element where a verb word could stand also makes the verb
+    unreadable, (None, None, stop). cobra's stripFlags drops an empty argument
+    when it looks for the subcommand, so `cluster-info "" dump` ran `dump` and
+    `"" get pods` ran `get` on v1.36.7, while a walk that took the empty
+    string as a word read `("cluster-info", "")`. No command needs one there,
+    so it is refused, not skipped. An empty element that is a known flag's
+    value (`-n ""`) is that flag's value to both.
 
     This function applies the strict unknown-flag rule only to global flags
     (which come before the verb). Command-specific flags (which come after)
     cannot hide the verb, so we stop at the first one rather than skipping
     over it. This avoids false refusals for common commands like `kubectl logs -f`.
+
+    The third element, stop, is the index of the flag that stopped the search
+    for a second word, or len(argv) when nothing stopped it (a second word was
+    read, or the argv ended); with a None verb it is the index of the token
+    that made it unreadable. A one-word verb with a stop inside the argv has a
+    second word that is unknown, not absent: kubectl may still find one past
+    the flag. `_kubectl_refused_subcommand` reads the rest for that reason.
     """
     # Phase 1: Skip global flags until we find the first bare word (the verb).
     # Unknown flags are rejected; they could hide the verb.
@@ -1232,18 +1394,20 @@ def _kubectl_verb_and_flag(argv: list[str]) -> tuple[tuple[str, ...] | None, str
             # silently bypass this gate. A flag we don't recognize could be
             # anything; claim the verb is unreadable.
             if name not in _KUBECTL_FLAGS_WITH_VALUE and name not in _KUBECTL_BOOLEAN_FLAGS:
-                return None, name
+                return None, name, index
             if name in _KUBECTL_FLAGS_WITH_VALUE and not separator:
                 index += 1
             index += 1
             continue
+        if not token:
+            return None, None, index
         # Found the first bare word (the verb).
         word1 = token
         index += 1
         break
     else:
         # Reached end of argv without finding a bare word.
-        return None, None
+        return None, None, len(argv)
 
     # Phase 2: Look for a second bare word. Skip flags of known arity (we can
     # correctly consume their values), but stop dead on anything unrecognized.
@@ -1264,11 +1428,46 @@ def _kubectl_verb_and_flag(argv: list[str]) -> tuple[tuple[str, ...] | None, str
                 index += 1
             index += 1
             continue
+        if not token:
+            return None, None, index
         # Found a bare word (the subcommand).
         word2 = token
-        return (word1, word2), None
+        return (word1, word2), None, len(argv)
 
-    return (word1,), None
+    # Either the argv ran out (a detached value may have stepped past its end)
+    # or the loop broke on a flag it could not size, at `index`.
+    return (word1,), None, min(index, len(argv))
+
+
+def _kubectl_refused_subcommand(argv: list[str]) -> tuple[str, ...] | None:
+    """The KUBECTL_REFUSED_SUBCOMMANDS pair an argv may run, or None.
+
+    The pair the walk read, when it read both words. Otherwise the walk
+    stopped at a flag it cannot size before it found a second word, and the
+    first word alone says nothing about the second: kubectl resolves the
+    subcommand past such a flag. `cluster-info --output=json dump`,
+    `cluster-info -o json dump` and `cluster-info --namespaces x dump` each
+    ran `dump` on v1.36.7 while the walk read a bare, allowed `cluster-info`.
+    Which of the tokens after the flag kubectl takes as its value depends on
+    an arity this module does not know, so every one of them is a candidate,
+    and a refused pair that any reading could form is refused. A token the
+    walk did size (`cluster-info -n dump`, a namespace) is no candidate.
+
+    This is for a first word that is allowed on its own. A first word that is
+    not (`rollout`, `auth`, `config`) is refused when the walk stops, since
+    its one-word verb is on no list.
+    """
+    verb, _, stopped_at = _kubectl_verb_walk(argv)
+    if verb is None:
+        return None
+    if verb in KUBECTL_REFUSED_SUBCOMMANDS:
+        return verb
+    if len(verb) > 1:
+        return None
+    for token in argv[stopped_at:]:
+        if (verb[0], token) in KUBECTL_REFUSED_SUBCOMMANDS:
+            return (verb[0], token)
+    return None
 
 
 def _refuses_impersonation(argv: list[str]) -> str | None:
@@ -1624,6 +1823,7 @@ def local_render(argv: list[str]) -> bool:
     here; the policy refuses the write either way, the runtime appends
     guidance instead of halting.
     """
+    argv = kubectl_canonical_flag_names(argv)
     own = argv[: argv.index("--")] if "--" in argv else argv
     dry_runs = [t for t in own if t == "--dry-run" or t.startswith("--dry-run=")]
     if dry_runs and dry_runs[-1].partition("=")[2].lower() not in _DRY_RUN_WRITE_VALUES:
@@ -1635,6 +1835,118 @@ def local_render(argv: list[str]) -> bool:
     verb, _ = _kubectl_verb_and_flag(argv)
     return verb is not None and verb[:2] == ("apply", _LOCAL_RENDER_SUBCOMMAND)
 
+
+# The kubectl verbs that change state (``debug`` starts a pod or container), and
+# the verbs whose second word decides. A ``kubernetes.read-only`` refusal of one
+# of these, not a local render, is a definitive write refusal: the broker marks
+# its refusal body so (credential_proxy.read_only_refusal, ``write_refusal``),
+# and a profile worker stops its task on the in-pod client's record of it. The
+# Hermes runtime's text stop holds the same two tables
+# (deploy/docker/patches/permission_refusal_stop.py MUTATING_VERBS and
+# MUTATING_SUBVERBS); test_permission_refusal_stop holds them equal.
+KUBECTL_MUTATING_VERBS = frozenset({
+    "scale", "patch", "edit", "apply", "replace", "autoscale", "annotate", "label", "create",
+    "delete", "set", "run", "expose", "cordon", "uncordon", "drain", "taint", "debug",
+})
+KUBECTL_MUTATING_SUBVERBS: dict[str, frozenset[str]] = {
+    "rollout": frozenset({"restart", "undo", "pause", "resume"}),
+    "auth": frozenset({"reconcile"}),
+    "certificate": frozenset({"approve", "deny"}),
+}
+
+
+def _short_help_cluster(token: str) -> bool:
+    """Whether ``token`` is a short-flag cluster carrying the help letter (`-hv=9`).
+
+    Plain string parsing: one dash, then ASCII letters up to an optional `=`.
+    """
+    if not token.startswith("-") or token.startswith("--"):
+        return False
+    letters = token[1:].split("=", 1)[0]
+    return letters.isascii() and letters.isalpha() and "h" in letters
+
+
+def kubectl_definitive_write(argv: list[str]) -> tuple[str, ...] | None:
+    """The verb words of a kubectl ``argv`` that tries a change, or None.
+
+    A mutating verb as the policy resolves it, that is not a local render.
+    The verb words alone (one, or two for a verb whose second word decides),
+    never the object they name. A policy rule that refuses such an argv has
+    refused a write outright, whichever rule it is.
+    """
+    if not argv or argv[0] != "kubectl" or local_render(argv):
+        return None
+    own = argv[: argv.index("--")] if "--" in argv else argv
+    # The verb parser stops at the first flag it can't size, so `apply -f m.yaml
+    # view-last-applied` reads as `apply`, though kubectl skips the flag and
+    # runs the read. A help flag inside a short cluster (`-hv=9`) also only
+    # prints help. Neither is marked: a missed mark only lets the task run on.
+    if _LOCAL_RENDER_SUBCOMMAND in own[1:] or any(_short_help_cluster(t) for t in own[1:]):
+        return None
+    verb, _ = _kubectl_verb_and_flag(argv)
+    if not kubectl_verb_is_mutating(verb):
+        return None
+    return verb[:2] if verb[0] in KUBECTL_MUTATING_SUBVERBS else verb[:1]
+
+
+def kubectl_verb_is_mutating(verb_words) -> bool:
+    """Whether the kubectl verb the policy resolved (``Decision.verb_tuple``) changes state."""
+    if not verb_words:
+        return False
+    head = verb_words[0]
+    if head in KUBECTL_MUTATING_SUBVERBS:
+        return len(verb_words) > 1 and verb_words[1] in KUBECTL_MUTATING_SUBVERBS[head]
+    return head in KUBECTL_MUTATING_VERBS
+
+
+# The kube-proxy modes under which a session pod's mutating kubectl call can
+# only fail (k8s-api-proxy/pkg/k8sapiproxy/policy.go). Under read-only-dry-run
+# kube-proxy lets a server-side dry run through only for create, update and
+# patch (`dryRunVerbs`), and on the status and scale subresources, so only a
+# kubectl verb that sends one of those is not an attempted change when it dry
+# runs on the server.
+KUBE_PROXY_MODE_READ_ONLY = "read-only"
+KUBE_PROXY_MODE_READ_ONLY_DRY_RUN = "read-only-dry-run"
+_SERVER_DRY_RUN = "server"
+# The kubectl verbs whose server-side dry run kube-proxy lets through under
+# read-only-dry-run: each sends a create, an update or a patch, or writes the
+# scale subresource. Not here, so still an attempted change when it dry runs:
+# `delete` (a DELETE), `drain` (a create on pods/eviction), `debug` (the
+# ephemeralcontainers subresource) and `certificate approve|deny` (the approval
+# subresource), which kube-proxy refuses in that mode as in read-only.
+_KUBECTL_SERVER_DRY_RUN_PASSES = frozenset({
+    "scale", "patch", "edit", "apply", "replace", "autoscale", "annotate", "label", "create",
+    "set", "run", "expose", "cordon", "uncordon", "taint", "rollout", "auth",
+})
+
+
+def kubectl_write_attempt(argv: list[str], proxy_mode: str) -> tuple[str, ...] | None:
+    """The verb of a kubectl ``argv`` that tries a change ``proxy_mode`` refuses, or None.
+
+    Reads the argv alone, never what the command printed. A definitive write
+    as ``kubectl_definitive_write`` has it (a mutating verb, not a local
+    render or a misread read); under ``read-only-dry-run`` a server-side dry
+    run of a verb kube-proxy lets through in that mode (create, update, patch,
+    or the scale subresource) is not one, and any other verb's still is. Any mode but the two read-only
+    ones answers None, so a proxy that allows writes never makes a failed
+    write look refused.
+    """
+    if proxy_mode not in (KUBE_PROXY_MODE_READ_ONLY, KUBE_PROXY_MODE_READ_ONLY_DRY_RUN):
+        return None
+    verb = kubectl_definitive_write(argv)
+    if verb is None:
+        return None
+    if proxy_mode == KUBE_PROXY_MODE_READ_ONLY_DRY_RUN:
+        argv = kubectl_canonical_flag_names(argv)
+        own = argv[: argv.index("--")] if "--" in argv else argv
+        dry_runs = [t for t in own if t == "--dry-run" or t.startswith("--dry-run=")]
+        if (
+            dry_runs
+            and dry_runs[-1].partition("=")[2].lower() == _SERVER_DRY_RUN
+            and verb[0] in _KUBECTL_SERVER_DRY_RUN_PASSES
+        ):
+            return None
+    return verb
 
 def _refused_flags(tool: str) -> frozenset[str]:
     """Every flag the policy refuses by name for `tool`, whatever the command."""
@@ -1834,13 +2146,30 @@ def evaluate(argv: list[str]) -> Decision:
     return _evaluate(argv)
 
 
-def _evaluate(argv: list[str], readings: bool = True) -> Decision:
+def _evaluate(argv: list[str], readings: bool = True, as_written: bool = False) -> Decision:
     """Allow or refuse a command on read-only grounds.
 
-    Never raises. Anything unrecognised is refused.
+    Never raises. Anything unrecognised is refused. `as_written` judges a
+    kubectl argv's flag names as they are spelled, with no second reading;
+    only this function passes it, for the two readings it compares.
     """
     if not argv or argv[0] not in _GOVERNED_TOOLS:
         return _ALLOWED
+
+    if argv[0] == "kubectl" and not as_written:
+        # Before the first check that reads a flag name, the impersonation
+        # one included. The checks below match names as they find them, so
+        # they are run on kubectl's reading of the argv first (`--as_group`
+        # is `--as-group`), and then, only if that is allowed, on the argv as
+        # written. A refusal of either refuses the command: nothing is allowed
+        # in an underscore spelling that is refused in the hyphenated one, and
+        # nothing refused as written (`--request_timeout` ahead of the verb,
+        # a flag the verb walk cannot size) is allowed by the other reading.
+        canonical = kubectl_canonical_flag_names(argv)
+        decision = _evaluate(canonical, readings, as_written=True)
+        if decision.allowed and canonical != argv:
+            return _evaluate(argv, readings, as_written=True)
+        return decision
 
     impersonation_flag = _refuses_impersonation(argv)
     if impersonation_flag:
@@ -1894,7 +2223,7 @@ def _evaluate(argv: list[str], readings: bool = True) -> Decision:
                 file_write_flag,
             )
 
-        verb, unknown_flag = _kubectl_verb_and_flag(argv)
+        verb, unknown_flag = _kubectl_verb_and_flag_as_written(argv)
         if verb is None:
             return Decision(
                 allowed=False,
@@ -1902,12 +2231,15 @@ def _evaluate(argv: list[str], readings: bool = True) -> Decision:
                 message="Could not identify a kubectl verb, so the command was refused.",
                 offending_flag=unknown_flag,
             )
-        if verb in KUBECTL_REFUSED_SUBCOMMANDS:
+        # Not `verb in KUBECTL_REFUSED_SUBCOMMANDS`: a flag between the two
+        # words stops the walk at the first, and kubectl runs the second.
+        refused_subcommand = _kubectl_refused_subcommand(argv)
+        if refused_subcommand is not None:
             return Decision(
                 allowed=False,
                 rule_id=KUBERNETES_READ_ONLY_RULE,
                 message=_KUBECTL_READ_ONLY_MESSAGE,
-                verb_tuple=verb,
+                verb_tuple=refused_subcommand,
             )
         if verb in KUBECTL_READ_VERBS or verb[:1] in KUBECTL_READ_VERBS:
             # A read verb's `--raw` is the one target the verb table cannot
@@ -2033,6 +2365,38 @@ def _evaluate(argv: list[str], readings: bool = True) -> Decision:
                     "index stays closed to the sandbox."
                 ),
                 offending_flag=_ASSET_SEARCH_TYPE_FLAG,
+            )
+
+        if (
+            tuple(words[: len(_RECOMMENDER_RECOMMENDATIONS_LIST_VERB)]) == _RECOMMENDER_RECOMMENDATIONS_LIST_VERB
+            and _gcloud_single_flag_value(argv, _RECOMMENDER_FLAG) not in RECOMMENDER_ALLOWED_RECOMMENDERS
+        ):
+            allowed = ", ".join(sorted(RECOMMENDER_ALLOWED_RECOMMENDERS))
+            return Decision(
+                allowed=False,
+                rule_id=_RECOMMENDER_TYPE_REQUIRED_RULE,
+                message=(
+                    "recommender recommendations list is restricted to the audit recommenders: pass "
+                    f"one {_RECOMMENDER_FLAG} value from {{{allowed}}}. Every other recommender stays "
+                    "closed to the sandbox."
+                ),
+                offending_flag=_RECOMMENDER_FLAG,
+            )
+
+        if (
+            tuple(words[: len(_RECOMMENDER_INSIGHTS_LIST_VERB)]) == _RECOMMENDER_INSIGHTS_LIST_VERB
+            and _gcloud_single_flag_value(argv, _INSIGHT_TYPE_FLAG) not in RECOMMENDER_ALLOWED_INSIGHT_TYPES
+        ):
+            allowed = ", ".join(sorted(RECOMMENDER_ALLOWED_INSIGHT_TYPES))
+            return Decision(
+                allowed=False,
+                rule_id=_INSIGHT_TYPE_REQUIRED_RULE,
+                message=(
+                    "recommender insights list is restricted to the upgrade-readiness insight type: pass "
+                    f"one {_INSIGHT_TYPE_FLAG} value from {{{allowed}}}. Every other insight type stays "
+                    "closed to the sandbox."
+                ),
+                offending_flag=_INSIGHT_TYPE_FLAG,
             )
 
         if not _gcloud_is_read_only(words):

@@ -39,6 +39,20 @@ from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
+# What a pool project must have for the agent under test, in a module of its
+# own because the fleet reconcile's requirements backfill applies it to every
+# registered project (hack/fleet_reconcile.py) and an eval-crew approver gates
+# that module (scripts/OWNERS). The names are this script's as before.
+from pool_requirements import (  # noqa: E402,F401
+    PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
+    PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
+    PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE,
+    PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE,
+    PLATFORM_GSA_MEMBER_TEMPLATE,
+    PLATFORM_GSA_ROLES,
+    REQUIRED_APIS,
+    ROLE_STAGE_LIVE,
+)
 from gitops_seed_files import (  # noqa: E402
     GITOPS_INTENT_NOTE_CONTENT,
     GITOPS_INTENT_NOTE_MESSAGE,
@@ -152,8 +166,8 @@ CHECK_CODEBASE_MAPPING = "codebase_mapping"
 CHECK_PROJECT_AND_APIS = "project_and_apis"
 CHECK_IAM = "iam"
 CHECK_ARTIFACT_REGISTRY = "artifact_registry"
-# The one read outside the project: this project's build identities' reader
-# grant on the warm cache repository in WARM_CACHE_REPOSITORY_PROJECT. Its own
+# The reads outside the project: this project's build identities' reader
+# grants on PROW_READ_REPOSITORIES in WARM_CACHE_REPOSITORY_PROJECT. Its own
 # check so that a caller holding nothing there -- every caller but the Prow
 # runner -- gets an unread check rather than an IAM check with a warning.
 CHECK_WARM_CACHE = "warm_cache"
@@ -174,6 +188,7 @@ CHECK_LEDGER_READ_CREDENTIAL = "ledger_read_credential"
 # The eval nightlies' Gemini Developer API key, its secret and the secret's
 # grants (scripts/provision_ci_pool_gemini_key.sh), read as metadata and IAM.
 CHECK_GEMINI_KEY = "gemini_api_key"
+CHECK_POST_MERGE_SYNC = "post_merge_sync"
 CHECK_TOKEN_MINTER = "token_minter"
 # The KMS half of the minter check alone: the key, its versions, its shape,
 # the minter GSA's signing right and its Workload Identity binding, read with
@@ -197,6 +212,7 @@ CHECK_IDS = (
     CHECK_GITLAB_WORKLOAD_MANIFEST,
     CHECK_LEDGER_READ_CREDENTIAL,
     CHECK_GEMINI_KEY,
+    CHECK_POST_MERGE_SYNC,
     CHECK_TOKEN_MINTER,
     CHECK_TOKEN_MINTER_KMS,
 )
@@ -208,7 +224,11 @@ CHECK_IDS = (
 # is onboarded after provisioning (docs/ci-pool-projects.md 5.6, 8), so a
 # default run during provisioning would fail or go unverified over a project
 # nobody has created yet.
-DEFAULT_CHECKS = tuple(c for c in CHECK_IDS if c not in (CHECK_TOKEN_MINTER_KMS, CHECK_GITLAB_WORKLOAD_MANIFEST))
+# The post-merge sync's check is opt-in (`--checks post_merge_sync`) until the
+# fleet stack lists the pool's projects in post_merge_sync_projects: before
+# then nothing reads its secret or syncs its seeds, so a default run must not
+# fail a project that has not had the step yet.
+DEFAULT_CHECKS = tuple(c for c in CHECK_IDS if c not in (CHECK_TOKEN_MINTER_KMS, CHECK_GITLAB_WORKLOAD_MANIFEST, CHECK_POST_MERGE_SYNC))
 # The console name each check reports under, for a result written on its
 # behalf before it ran (a deadline that passed, a blocked toolchain).
 CHECK_DISPLAY_NAMES = {
@@ -227,6 +247,7 @@ CHECK_DISPLAY_NAMES = {
     CHECK_GITLAB_WORKLOAD_MANIFEST: "GitLab Workload Declaration",
     CHECK_LEDGER_READ_CREDENTIAL: "Ledger Read Credential",
     CHECK_GEMINI_KEY: "Gemini Developer API Key",
+    CHECK_POST_MERGE_SYNC: "Post-merge Sync Deploy Key & Seeds",
     CHECK_TOKEN_MINTER: "Token Minter KMS & GSA",
     CHECK_TOKEN_MINTER_KMS: "Token Minter KMS & GSA",
 }
@@ -234,7 +255,7 @@ CHECK_DISPLAY_NAMES = {
 # these is selected, so a run without it -- the pool-state scan, or a hand
 # run of the minter or ledger checks, which read GitHub over urllib and KMS
 # over gcloud -- is not stopped at the door for a tool no selected check uses.
-GITHUB_CHECKS = frozenset({CHECK_GITHUB_REPO_AND_APP, CHECK_GITOPS_DECLARATION, CHECK_GITOPS_WORKLOAD_MANIFEST})
+GITHUB_CHECKS = frozenset({CHECK_GITHUB_REPO_AND_APP, CHECK_GITOPS_DECLARATION, CHECK_GITOPS_WORKLOAD_MANIFEST, CHECK_POST_MERGE_SYNC})
 # The GitLab lane's twin of the workload check reads gitlab.com over HTTPS
 # with a token (GITLAB_VERIFY_TOKEN, else the pool's ledger token from Secret
 # Manager), no `gh` and no project-level `gcloud` read, so it sits in neither
@@ -248,7 +269,9 @@ GITLAB_CHECKS = frozenset({CHECK_GITLAB_WORKLOAD_MANIFEST})
 # every check but the mapping, which reads the checkout and the remote ref,
 # the default-branch read, and the GitHub checks in GITHUB_CHECKS, whose reads
 # are all `gh`.
-GCP_CHECKS = frozenset(CHECK_IDS) - {CHECK_CODEBASE_MAPPING, CHECK_GITOPS_DEFAULT_BRANCH} - GITHUB_CHECKS - GITLAB_CHECKS
+# The post-merge sync check reads both: the secret over gcloud, the seeded
+# files over gh.
+GCP_CHECKS = (frozenset(CHECK_IDS) - {CHECK_CODEBASE_MAPPING, CHECK_GITOPS_DEFAULT_BRANCH} - GITHUB_CHECKS - GITLAB_CHECKS) | {CHECK_POST_MERGE_SYNC}
 # What the hourly pool-state scan runs: every read-only check on the project.
 # Not the fleet fixtures (the seeded-fleet scan already runs those), not the
 # GitHub-reading checks that need a credential the health bot must not hold
@@ -256,7 +279,7 @@ GCP_CHECKS = frozenset(CHECK_IDS) - {CHECK_CODEBASE_MAPPING, CHECK_GITOPS_DEFAUL
 # gitops_workload_manifest, the ledger App's key for ledger_read_credential), not the minter's signing half
 # (token_minter; the scan runs token_minter_kms), not the mapping (that is
 # about the checkout, not the project), and not the warm-cache check, whose
-# read is in another project the bot holds nothing on. The Gemini key check
+# reads are in another project the bot holds nothing on. The Gemini key check
 # is in: securityReviewer carries its reads (GCLOUD_SURFACE_READ_ROLES). The
 # GitOps default-branch read is in: one metadata call the job makes with whatever GitHub credential it
 # carries (GITOPS_READ_TOKEN_ENV), and records as not checked when it carries
@@ -303,14 +326,51 @@ REPAIR_FLEET_APPLY = "apply bench/tf/fleet to {project_id} from a main checkout:
 # composition's; the LiteLLM GSA has a hand repair in the runbook.
 REPAIR_PLATFORM_GSA = "docs/ci-pool-projects.md section 3: the full-install composition creates kubeagents-platform-gsa; re-create it against the project's existing full-install state (not scripts/provision_ci_pool_project.sh on a registered project: section 8)"
 REPAIR_LITELLM_GSA = "the hand repair in docs/ci-pool-projects.md section 3 (gcloud iam service-accounts create kubeagents-litellm-gsa, roles/aiplatform.user, and its Workload Identity binding)"
+# The calendar-mode advice role on a project provisioned before the composition
+# created it: the role, then the binding, as docs/ci-pool-projects.md section 3
+# spells out. Two commands rather than _project_binding's one because the role
+# has to exist before it can be bound, and idempotent like the rest of the
+# repairs: the finding reads the project policy alone, so it fires the same
+# for a role that exists unbound, and a bare `roles create` would then exit
+# non-zero on the existing id. The describe guard skips the create in that
+# case and the binding runs either way.
+# The leading undelete converges the third state, a role soft-deleted and
+# unbound (what turning the switch off on a Terraform-provisioned project
+# leaves for seven days): describe exits 0 on a soft-deleted role, so the
+# guard alone would skip the create and bind a dead role. On a live or absent
+# role the undelete is an error the `;` swallows. The update before the
+# binding sets what the role grants and its stage whatever state it was in: the
+# finding reads only the policy, so an unbound role is never described, and an
+# undeleted or existing role keeps whatever its last update gave it. On a role
+# the create just made it changes nothing.
+REPAIR_CALENDAR_MODE_ROLE = (
+    "gcloud iam roles undelete {role_id} --project={project_id} >/dev/null 2>&1; "
+    "gcloud iam roles describe {role_id} --project={project_id} >/dev/null 2>&1 "
+    "|| gcloud iam roles create {role_id} --project={project_id} "
+    '--title="{title}" --permissions={permission} --stage=GA; '
+    "gcloud iam roles update {role_id} --project={project_id} --stage=GA --permissions={permission} >/dev/null; "
+    'gcloud projects add-iam-policy-binding {project_id} --member="{member}" --role={role} '
+    "# docs/ci-pool-projects.md section 3"
+)
 REPAIR_MINTER = "docs/ci-pool-projects.md section 5.2 (the ci-pool-minter composition owns the key)"
 REPAIR_MINTER_ROTATION = "import the version the chart pins, or bump githubMinter.kms.keyVersion in charts/kube-agents/values.yaml to an ENABLED one (docs/site/src/content/docs/deploy/token-minter.md)"
 # The one version state `kms keys versions enable` takes; a scheduled or done
 # destruction and a failed or pending import need the rotation repair.
 KMS_VERSION_DISABLED = "DISABLED"
-# hack/ci-deploy.sh's warm cache image lives in the Prow project's `us` repository.
+# Where the repositories of PROW_READ_REPOSITORIES are: the Prow project, at `us`.
 WARM_CACHE_REPOSITORY_PROJECT = "kube-agents-prow"
 WARM_CACHE_REPOSITORY_LOCATION = "us"
+# The repositories there a pool project's Cloud Build and Compute SAs read, each
+# with what it holds (for the messages) and the finding-id segment its missing
+# grants report under: the warm cache, and the repository for per-commit
+# candidate images. scripts/provision_ci_pool_project.sh grants reader on both
+# (its PROW_READ_REPOSITORIES, held equal by scripts/test_verify_ci_pool_project.py).
+WARM_CACHE_REPOSITORY = "kube-agents"
+CANDIDATE_IMAGES_REPOSITORY = "kube-agents-candidates"
+PROW_READ_REPOSITORIES = (
+    (WARM_CACHE_REPOSITORY, "the warm cache image", "reader"),
+    (CANDIDATE_IMAGES_REPOSITORY, "the per-commit candidate images", "candidates-reader"),
+)
 
 # The summary hack/fleet-kubeconfigs.sh prints to stderr on its way out. It is
 # the only place the counts appear, and the script exits 0 whether it wrote
@@ -322,6 +382,9 @@ _FLEET_SUMMARY = re.compile(
     r"Seeded-fleet kubeconfigs: (?P<written>\d+) role\(s\) written to \S+, "
     r"(?P<unresolved>\d+) on clusters that could not be resolved or reached, "
     r"(?P<unplanted>\d+) whose fixtures were not present"
+    # A role the fleet stack plants only on listed projects (`projects_var` in
+    # fixtures.json) is not expected on an unlisted one.
+    r"(?:, (?P<gated>\d+) not planted on this project by design)?"
 )
 
 # Three get-credentials calls and a kubectl probe per fixture object, against
@@ -339,7 +402,8 @@ _FLEET_STATE = _ROOT / "hack" / "fleet-fixture-state.py"
 # carried into this check's advice rather than read as an unread role.
 FLEET_STATE_UNASSERTED_MARK = "was not asserted"
 # The fourth count: a role that is not yet ready is planted and in shape, and
-# its audit's age gate (the orphaned-snapshot roles' 91 days) has not passed;
+# its audit's age gate (the orphaned-snapshot roles' 91 days, the finished-Job
+# family's 7) has not passed;
 # it fails nothing here.
 _FLEET_STATE_SUMMARY = re.compile(
     r"Seeded-fleet fixture state: (?P<converged>\d+) role\(s\) in their designed state, "
@@ -381,36 +445,6 @@ _RUN_DEADLINE: Optional[float] = None
 # timeout the call sites already read as "unverified", not enough to overrun.
 NET_TIMEOUT_FLOOR_SECONDS = 1.0
 
-REQUIRED_APIS = {
-    # bench/tf/fleet declares google_compute_disk (the planted orphan-pd-* the
-    # cost audit looks for), so the fleet stack depends on Compute directly and
-    # not only transitively through GKE.
-    "compute.googleapis.com",
-    "container.googleapis.com",
-    # The private zone eval.internal that resolves the self-managed forges'
-    # hosts for the host cluster (section 5.8).
-    "dns.googleapis.com",
-    "cloudbuild.googleapis.com",
-    "artifactregistry.googleapis.com",
-    "aiplatform.googleapis.com",
-    "logging.googleapis.com",
-    "monitoring.googleapis.com",
-    # The observability nightly case reads the install's traces through the
-    # broker's relay; the composition enables this for the same reason.
-    "cloudtrace.googleapis.com",
-    # The readiness report's rollout-sequence precheck lists the fleet host
-    # project's RolloutSequences through the GKE Hub API; the composition
-    # enables it for the same reason.
-    "gkehub.googleapis.com",
-    "iam.googleapis.com",
-    "cloudkms.googleapis.com",
-    # The eval nightlies' Gemini Developer API key (check_gemini_api_key): the
-    # key, the secret that holds its string, and the API the key calls.
-    "apikeys.googleapis.com",
-    "secretmanager.googleapis.com",
-    "generativelanguage.googleapis.com",
-}
-
 HOST_CLUSTER = "platform-agent-host"
 # seeded-d is deliberately absent. Pool projects applied before bench/tf/fleet
 # grew slot d do not have it, so listing it would make the hourly pool-state
@@ -450,6 +484,37 @@ FINDING_HOST_OTEL_SCOPE = "gke/host-otel-scope"
 # A missing Compute plant sweeper grant fails the hourly sweep, not a leased
 # run: the sweeper holds nothing an eval run uses.
 FINDING_COMPUTE_SWEEPER_MISSING = "iam/compute-sweeper/missing"
+# The platform GSA's calendar-mode advice role missing (the constants it is
+# built from are beside PLATFORM_GSA_ROLES in scripts/pool_requirements.py). One id for every project,
+# unlike the other platform-gsa/missing ids, which carry the role name: this
+# role's full name embeds the project id, and the pool-state scan groups
+# findings by id to tell "the pool drifted" from "one project is odd".
+FINDING_PLATFORM_CALENDAR_MODE_ROLE = "iam/platform-gsa/missing/calendar-mode-advice-role"
+# The same role held but carrying other permissions than the one it exists
+# for. A predefined role's contents are fixed; a project custom role's are
+# whatever iam.roles.update last made them, and on a registered pool project
+# the role is outside Terraform state, so this read is the only thing that
+# would notice. Not lease-silent: a widened role is the agent under test
+# grading with authority the closed set exists to exclude, like an extra
+# predefined role.
+FINDING_PLATFORM_CALENDAR_MODE_ROLE_PERMISSIONS = "iam/platform-gsa/calendar-mode-advice-role/permissions"
+REPAIR_CALENDAR_MODE_ROLE_PERMISSIONS = (
+    "gcloud iam roles update {role_id} --project={project_id} --permissions={permission} "
+    "# docs/ci-pool-projects.md section 3"
+)
+# A disabled role is bound and grants nothing, like a soft-deleted one. Both
+# repairs re-activate the role with the one permission in the same paste, so
+# a role that was also widened comes back narrow rather than live as it was.
+ROLE_STAGE_DISABLED = "DISABLED"
+REPAIR_CALENDAR_MODE_ROLE_UNDELETE = (
+    "gcloud iam roles undelete {role_id} --project={project_id}; "
+    "gcloud iam roles update {role_id} --project={project_id} --stage=" + ROLE_STAGE_LIVE + " --permissions={permission} "
+    "# docs/ci-pool-projects.md section 3"
+)
+REPAIR_CALENDAR_MODE_ROLE_ENABLE = (
+    "gcloud iam roles update {role_id} --project={project_id} --stage=" + ROLE_STAGE_LIVE + " --permissions={permission} "
+    "# docs/ci-pool-projects.md section 3"
+)
 # Findings a leased run passes with. Every other finding reds the run that
 # leases the project -- a missing grant, API, key or cluster is a 403 or a
 # missing resource in the agent's transcript -- and the health bot's pool-drift
@@ -466,7 +531,19 @@ FINDING_COMPUTE_SWEEPER_MISSING = "iam/compute-sweeper/missing"
 # red of that case on a project with only this finding is the case's record
 # and not a reason to reclassify.
 # A missing Compute plant sweeper grant is here too: it fails only the sweep.
-LEASE_SILENT_FINDINGS = frozenset({FINDING_HOST_OTEL_SCOPE, FINDING_COMPUTE_SWEEPER_MISSING})
+# So is a project without the calendar-mode advice role, which serves the
+# presubmit in full: no case on the blocking roster runs `gcloud beta compute
+# advice calendar-mode`, and the one case that does
+# (obtainability-window-planning-probe) is nightly-only, so the finding is the
+# nightly's to read and not a pull request's. test_verify_ci_pool_project.py
+# trips on a seated case that names the probe by any of its spellings; a case
+# that reaches it through the skill's own trigger without naming it is for
+# whoever seats it to weigh, and moves this finding out of the set.
+LEASE_SILENT_FINDINGS = frozenset({
+    FINDING_HOST_OTEL_SCOPE,
+    FINDING_COMPUTE_SWEEPER_MISSING,
+    FINDING_PLATFORM_CALENDAR_MODE_ROLE,
+})
 
 # ─── The self-managed forges' once-per-project pieces (docs 5.8) ─────────────
 # hack/ci-forge.sh creates a forge VM per run and reads these; it never writes
@@ -526,6 +603,23 @@ FORGE_FINDINGS = frozenset(
 # position as the pieces: nothing on the public lanes resolves eval.internal.
 FINDING_DNS_API = "apis/dns.googleapis.com"
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | FORGE_FINDINGS | {FINDING_DNS_API}
+# The seeded fleet's Config Sync (bench/tf/fleet/config-sync.tf) needs these on
+# a project listed in post_merge_sync_projects, and only the reconcile reads
+# them: a leased run uses neither the Config Management API nor the
+# reconciler's gkehub grant, so a project missing them is not the pool's
+# reason for a red, and the health bot's pool-drift advice must not say it is.
+FINDING_CONFIG_MANAGEMENT_API = "apis/anthosconfigmanagement.googleapis.com"
+FINDING_FLEET_RECONCILER_GKEHUB = "iam/fleet-reconciler/missing/roles/gkehub.editor"
+LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CONFIG_MANAGEMENT_API, FINDING_FLEET_RECONCILER_GKEHUB}
+# The two roles the reconciler holds for its requirements backfill and not for
+# the stack (hack/fleet_reconcile.py `backfill_requirements`): creating the
+# platform GSA's calendar-mode advice role and enabling a required API. Like
+# the gkehub grant, only the reconcile uses them, so a leased run passes
+# without them; unlike it, the fleet's re-apply does too, and only the
+# backfill warns.
+FLEET_RECONCILER_BACKFILL_ROLES = frozenset({"roles/iam.roleAdmin", "roles/serviceusage.serviceUsageAdmin"})
+FINDING_FLEET_RECONCILER_MISSING_TEMPLATE = "iam/fleet-reconciler/missing/{role}"
+LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role) for role in FLEET_RECONCILER_BACKFILL_ROLES}
 
 # ─── The eval nightlies' Gemini Developer API key ────────────────────────────
 # scripts/provision_ci_pool_gemini_key.sh mints the key and keeps its string as
@@ -542,6 +636,17 @@ GEMINI_KEY_ACCESSOR_ROLE = "roles/secretmanager.secretAccessor"
 GEMINI_KEY_ERR_EXCERPT = 200
 # The state of a secret version the nightly's `versions access latest` reads.
 GEMINI_KEY_VERSION_ENABLED = "ENABLED"
+# The post-merge sync's repository side (scripts/provision_ci_pool_post_merge_sync.sh,
+# docs/ci-pool-projects.md 5.13): the deploy key's secret, the fleet
+# reconciler's accessor grant on it, and the two files Config Sync syncs into
+# seeded-post-merge. A test pins these to the script.
+POST_MERGE_SYNC_SCRIPT = "scripts/provision_ci_pool_post_merge_sync.sh"
+POST_MERGE_SYNC_SECRET = "kube-agents-eval-gitops-deploy-key"
+POST_MERGE_SYNC_ACCESSOR_ROLE = "roles/secretmanager.secretAccessor"
+POST_MERGE_SYNC_SEEDED_PATHS = (
+    "clusters/seeded-a/seeded-post-merge/order-ledger.yaml",
+    "clusters/seeded-a/seeded-post-merge/order-ledger-pdb.yaml",
+)
 # Client restrictions on an API key: a key that carries any of them accepts
 # calls only from that browser, server address or app, so the agent pod's
 # calls are refused.
@@ -978,7 +1083,7 @@ CI_HEALTH_BOT_MEMBER = "serviceAccount:eval-dashboard-publisher@kube-agents-prow
 # (scripts/eval_dashboard/pool_state.py, which runs POOL_STATE_CHECKS as the
 # bot). Together they cover every read those checks make, and none writes;
 # securityReviewer alone lacks projects.get and the three describes (role
-# definitions read 2026-09-25). The one cross-project read is CHECK_WARM_CACHE,
+# definitions read 2026-09-25). The cross-project reads are CHECK_WARM_CACHE's,
 # which the scan does not run. Granted by bench/tf/fleet
 # (`pool_state_readers`), kept equal by test, checked below.
 POOL_STATE_READER_ROLES = {
@@ -1091,6 +1196,8 @@ FLEET_RECONCILER_ROLES = {
     # loadBalancerAdmin: the stack plants a backend service and a health check on the
     # default pool's instance group (`drain_timeout`, defects-b.tf), and the create needs
     # compute.backendServices.*, compute.healthChecks.* and compute.instanceGroups.use.
+    # The rejected PSC endpoint's producer (psc-rejected-endpoint, main.tf) adds an
+    # unmanaged instance group and a regional health check and backend service.
     "roles/compute.loadBalancerAdmin",
     # securityAdmin: the stack plants VPC firewall rules (`world_open` and
     # `world_open_deny_remote`, main.tf), and the create needs compute.firewalls.* and
@@ -1099,14 +1206,26 @@ FLEET_RECONCILER_ROLES = {
     # networkAdmin: the stack plants a VPC network and peers it with `default`
     # (`mtu_peer_declared`, main.tf), and the create needs compute.networks.create,
     # .delete, .addPeering, .removePeering and .updatePeering, which no other role
-    # here carries.
+    # here carries. The rejected PSC endpoint (`psc_*`, main.tf) adds two VPCs and
+    # their subnets, a service attachment (compute.serviceAttachments.*, this role's
+    # alone), two forwarding rules (one a PSC endpoint) and an internal address.
     "roles/compute.networkAdmin",
     "roles/compute.storageAdmin",
     "roles/compute.viewer",
     "roles/container.admin",
+    # gkehub.editor: the stack registers seeded-a to the fleet and turns on Config
+    # Sync for it (config-sync.tf): gkehub.memberships.* and gkehub.features.*.
+    "roles/gkehub.editor",
+    # iam.roleAdmin and serviceusage.serviceUsageAdmin
+    # (FLEET_RECONCILER_BACKFILL_ROLES): not the stack's. The reconcile's
+    # requirements backfill creates the platform GSA's calendar-mode advice
+    # role and enables a REQUIRED_APIS entry a registered project lacks;
+    # projectIamAdmin binds, and does neither.
+    "roles/iam.roleAdmin",
     "roles/iam.serviceAccountAdmin",
     "roles/iam.serviceAccountUser",
     "roles/resourcemanager.projectIamAdmin",
+    "roles/serviceusage.serviceUsageAdmin",
     "roles/serviceusage.serviceUsageConsumer",
 }
 # On gs://<project>-tf-state, where the fleet's state lives beside the host
@@ -1117,19 +1236,6 @@ FLEET_RECONCILER_ROLES = {
 FLEET_RECONCILER_BUCKET_LIST_ROLE = "roles/storage.legacyBucketReader"
 FLEET_RECONCILER_BUCKET_ROLE = "roles/storage.objectAdmin"
 FLEET_RECONCILER_STATE_PREFIX = "seeded-fleet/"
-
-# The agent's own identity, checked in both directions -- a missing role fails
-# and so does an extra one, unlike the Prow runner above. That account is
-# infrastructure and a superset is harmless; this one is the subject under test,
-# where an extra role means a case passed on the grant rather than on the agent.
-# Boskos leases at random, so one over-privileged project flakes whichever pull
-# request happens to draw it.
-#
-# This duplicates `local.read_only_roles` in terraform/examples/full-install,
-# which is what the install passes to the IAM module. A test asserts the two are
-# equal, and that the module's own default matches, so narrowing either fails in
-# CI here rather than failing correctly-provisioned projects weeks later.
-PLATFORM_GSA_MEMBER_TEMPLATE = "serviceAccount:kubeagents-platform-gsa@{project_id}.iam.gserviceaccount.com"
 
 # The LiteLLM gateway's identity holds exactly this set and nothing else --
 # it is a network-exposed proxy forwarding attacker-influenceable prompt
@@ -1144,20 +1250,6 @@ LITELLM_GSA_ROLES = {"roles/aiplatform.user"}
 # Neither belongs on a pool project at all. Called out separately because the
 # two checks above scan for one literal member each and would not see these.
 _PUBLIC_MEMBERS = {"allUsers", "allAuthenticatedUsers"}
-
-PLATFORM_GSA_ROLES = {
-    "roles/container.clusterViewer",
-    "roles/container.viewer",
-    "roles/compute.viewer",
-    "roles/monitoring.viewer",
-    "roles/logging.viewer",
-    "roles/gkehub.viewer",
-    "roles/cloudtrace.user",
-    "roles/iam.serviceAccountUser",
-    "roles/iam.securityReviewer",
-    "roles/mcp.toolUser",
-    "roles/serviceusage.serviceUsageConsumer",
-}
 
 
 class Finding:
@@ -1887,6 +1979,10 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
     # organization with no folder between), and a binding whose member is a group
     # holding the GSA. Both make the extra-role check below a floor rather than
     # the closed set it reads as.
+    # Named before the read so the role's own read below can ask whether the
+    # policy held it when the policy read itself failed.
+    calendar_mode_role = PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE.format(project_id=project_id)
+    platform_held = set()
     rc, out, err = run_cmd(["gcloud", "projects", "get-iam-policy", project_id, "--format=json"])
     if rc != 0:
         if not _record_unreadable(
@@ -1966,14 +2062,18 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
                 details.append(
                     f"The seeded-fleet reconciler ({FLEET_RECONCILER_MEMBER.split(':', 1)[1]}) is missing "
                     f"{len(reconciler_missing)} role(s) on {project_id}: {', '.join(sorted(reconciler_missing))}. "
-                    "Its scheduled re-apply of bench/tf/fleet fails here, so the fixtures drift unrepaired; "
-                    f"the grant loop is in docs/ci-pool-projects.md section 3, with {FLEET_RECONCILER_BUCKET_LIST_ROLE} "
+                    + (
+                        "Its requirements backfill cannot enable a required API or create the calendar-mode advice role here; "
+                        if reconciler_missing <= FLEET_RECONCILER_BACKFILL_ROLES
+                        else "Its scheduled re-apply of bench/tf/fleet fails here, so the fixtures drift unrepaired; "
+                    )
+                    + f"the grant loop is in docs/ci-pool-projects.md section 3, with {FLEET_RECONCILER_BUCKET_LIST_ROLE} "
                     f"on the state bucket and {FLEET_RECONCILER_BUCKET_ROLE} under its {FLEET_RECONCILER_STATE_PREFIX} "
                     "prefix, which this check does not read"
                 )
                 for role in sorted(reconciler_missing):
                     findings.append(Finding(
-                        f"iam/fleet-reconciler/missing/{role}",
+                        FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role),
                         f"The seeded-fleet reconciler is missing {role} on {project_id}",
                         _project_binding(project_id, FLEET_RECONCILER_MEMBER, role),
                     ))
@@ -1994,21 +2094,47 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
                     _compute_sweep_repair(project_id),
                 )
 
-            platform_missing = PLATFORM_GSA_ROLES - platform_held
-            platform_extra = platform_held - PLATFORM_GSA_ROLES
+            platform_expected = PLATFORM_GSA_ROLES | {calendar_mode_role}
+            platform_missing = platform_expected - platform_held
+            platform_extra = platform_held - platform_expected
             if platform_missing and not platform_absent:
                 passed = False
-                details.append(
-                    f"The platform agent GSA is missing {len(platform_missing)} role(s) on "
-                    f"{project_id}: {', '.join(sorted(platform_missing))}. The agent under test "
-                    "authenticates as this account, so eval cases on this project fail on a "
-                    "credential the agent lacks rather than on the agent's reasoning"
-                )
+                predefined_missing = platform_missing - {calendar_mode_role}
+                if predefined_missing:
+                    details.append(
+                        f"The platform agent GSA is missing {len(predefined_missing)} role(s) on "
+                        f"{project_id}: {', '.join(sorted(predefined_missing))}. The agent under test "
+                        "authenticates as this account, so eval cases on this project fail on a "
+                        "credential the agent lacks rather than on the agent's reasoning"
+                    )
+                if calendar_mode_role in platform_missing:
+                    # Its own sentence: the role reds one nightly case and no
+                    # presubmit lease (LEASE_SILENT_FINDINGS), so the sentence
+                    # above, written for roles whose absence reds every lease,
+                    # would misattribute it.
+                    details.append(
+                        f"The platform agent GSA is missing {calendar_mode_role} on {project_id}. "
+                        "No presubmit case needs it; the nightly's obtainability-window-planning-probe "
+                        "fails on this project for want of it rather than on the agent's reasoning"
+                    )
                 for role in sorted(platform_missing):
+                    if role == calendar_mode_role:
+                        finding_id = FINDING_PLATFORM_CALENDAR_MODE_ROLE
+                        repair = REPAIR_CALENDAR_MODE_ROLE.format(
+                            title=PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE,
+                            role_id=PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
+                            project_id=project_id,
+                            permission=PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
+                            member=platform_member,
+                            role=role,
+                        )
+                    else:
+                        finding_id = f"iam/platform-gsa/missing/{role}"
+                        repair = _project_binding(project_id, platform_member, role)
                     findings.append(Finding(
-                        f"iam/platform-gsa/missing/{role}",
+                        finding_id,
                         f"The platform agent GSA is missing {role} on {project_id}",
-                        _project_binding(project_id, platform_member, role),
+                        repair,
                     ))
             if platform_extra:
                 passed = False
@@ -2148,12 +2274,114 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
             passed = False
             details.append(f"Failed parsing policy for {fleet_reader_email}: {exc}")
 
+    # The calendar-mode advice role is admitted to the closed set by name, and
+    # a custom role's name says nothing about its contents: read them. Only
+    # when the policy holds it -- absent, the missing finding above already
+    # carries the repair, and a role that does not exist has no permissions to
+    # read.
+    # True while there is nothing to read: the policy was read and did not
+    # hold the role, so the missing finding above is the whole answer. An
+    # unread policy leaves this unchecked too, since nothing is known.
+    calendar_mode_role_checked = roles_checked and calendar_mode_role not in platform_held
+    if roles_checked and calendar_mode_role in platform_held:
+        rc, out, err = run_cmd([
+            "gcloud", "iam", "roles", "describe", PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
+            f"--project={project_id}", "--format=json",
+        ])
+        if rc != 0:
+            # A refused or transient read is a warning naming what went
+            # unchecked, like every other read here; any other exit (a
+            # NOT_FOUND on a role the policy still binds) is the role absent,
+            # which is the missing finding with its create-then-bind repair.
+            if not _record_unreadable(
+                err,
+                f"The platform agent GSA is bound to {calendar_mode_role} on {project_id}, but the role could not be read "
+                f"({err.strip()}), so the binding grants nothing",
+                f"Could not read {calendar_mode_role} on {project_id}, so its permissions were not checked",
+                details,
+                warnings,
+            ):
+                passed = False
+                findings.append(Finding(
+                    FINDING_PLATFORM_CALENDAR_MODE_ROLE,
+                    f"{calendar_mode_role} on {project_id} is bound but cannot be read",
+                    REPAIR_CALENDAR_MODE_ROLE.format(
+                        title=PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE,
+                        role_id=PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
+                        project_id=project_id,
+                        permission=PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
+                        member=platform_member,
+                        role=calendar_mode_role,
+                    ),
+                ))
+        else:
+            try:
+                role_doc = _load_json(out)
+                calendar_mode_role_checked = True
+                granted = set(role_doc.get("includedPermissions") or [])
+                expected_permissions = {PLATFORM_GSA_CALENDAR_MODE_PERMISSION}
+                # The state (deleted, disabled) and the contents are read
+                # independently: a dead role that is also widened is both
+                # findings, so the paste that revives it does not revive the
+                # extra permissions with it.
+                if role_doc.get("deleted"):
+                    passed = False
+                    details.append(
+                        f"{calendar_mode_role} on {project_id} is soft-deleted, so the binding grants nothing. "
+                        "The nightly's obtainability-window-planning-probe fails on this project for want of it"
+                    )
+                    findings.append(Finding(
+                        FINDING_PLATFORM_CALENDAR_MODE_ROLE,
+                        f"{calendar_mode_role} on {project_id} is soft-deleted",
+                        REPAIR_CALENDAR_MODE_ROLE_UNDELETE.format(
+                            role_id=PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
+                            project_id=project_id,
+                            permission=PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
+                        ),
+                    ))
+                elif role_doc.get("stage") == ROLE_STAGE_DISABLED:
+                    passed = False
+                    details.append(
+                        f"{calendar_mode_role} on {project_id} is disabled (stage {ROLE_STAGE_DISABLED}), so the binding grants nothing. "
+                        "The nightly's obtainability-window-planning-probe fails on this project for want of it"
+                    )
+                    findings.append(Finding(
+                        FINDING_PLATFORM_CALENDAR_MODE_ROLE,
+                        f"{calendar_mode_role} on {project_id} is disabled",
+                        REPAIR_CALENDAR_MODE_ROLE_ENABLE.format(
+                            role_id=PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
+                            project_id=project_id,
+                            permission=PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
+                        ),
+                    ))
+                if granted != expected_permissions:
+                    passed = False
+                    details.append(
+                        f"{calendar_mode_role} on {project_id} carries {', '.join(sorted(granted)) or 'no permissions'} "
+                        f"instead of {PLATFORM_GSA_CALENDAR_MODE_PERMISSION} alone. The agent under test holds "
+                        "whatever the role carries, and the set is closed for the same reason the predefined roles are"
+                    )
+                    findings.append(Finding(
+                        FINDING_PLATFORM_CALENDAR_MODE_ROLE_PERMISSIONS,
+                        f"{calendar_mode_role} on {project_id} carries {', '.join(sorted(granted)) or 'no permissions'}",
+                        REPAIR_CALENDAR_MODE_ROLE_PERMISSIONS.format(
+                            role_id=PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
+                            project_id=project_id,
+                            permission=PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
+                        ),
+                    ))
+            except Exception as exc:  # like the sibling reads: a parse failure is a failed check, not a traceback before the report
+                passed = False
+                calendar_mode_role_checked = False
+                details.append(f"Failed parsing {calendar_mode_role} on {project_id}: {exc}")
+
     # The summary must not assert an item a warning above retracts.
     partial = _partial_summary(
         [
             ("the Workload Identity binding", wi_checked),
             ("the LiteLLM gateway's Workload Identity binding", litellm_checked),
             ("the runners' and platform GSA project roles", roles_checked),
+            ("the calendar-mode advice role's permissions", calendar_mode_role_checked),
             ("the fleet reader's token-creator binding", fleet_reader_checked),
         ]
     )
@@ -2180,72 +2408,76 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
 
 
 def check_warm_cache_readers(project_id: str, project_number: str) -> CheckResult:
-    """Verify this project's Cloud Build and Compute SAs hold reader on the warm cache repository in WARM_CACHE_REPOSITORY_PROJECT."""
+    """Verify this project's Cloud Build and Compute SAs hold reader on each of PROW_READ_REPOSITORIES in WARM_CACHE_REPOSITORY_PROJECT."""
     details: List[str] = []
     warnings: List[str] = []
     findings: List[Finding] = []
     passed = True
-    prow_checked = False
-    # The warm cache image hack/ci-deploy.sh defaults CACHE_IMAGE to lives in the
-    # `us` multi-region repository of kube-agents-prow, not in us-central1.
-    rc, out, err = run_cmd([
-        "gcloud", "artifacts", "repositories", "get-iam-policy",
-        "kube-agents",
-        f"--project={WARM_CACHE_REPOSITORY_PROJECT}",
-        f"--location={WARM_CACHE_REPOSITORY_LOCATION}",
-        "--format=json",
-    ])
-    if rc != 0:
-        # A cross-project read. The pool project can be perfectly configured
-        # while the caller simply holds nothing on kube-agents-prow, which is
-        # the common case for anyone who is not the Prow service account.
-        if not _record_unreadable(
-            err,
-            f"Failed reading IAM policy for kube-agents-prow repository: {err.strip()}",
-            "Could not read the IAM policy on kube-agents-prow's kube-agents repository, so this "
-            "project's Cloud Build and Compute SAs were not checked for reader on the warm cache image",
-            details,
-            warnings,
-        ):
-            passed = False
-    else:
-        prow_checked = True
+    repositories_read = 0
+    cb_sa = f"serviceAccount:{project_number}@cloudbuild.gserviceaccount.com"
+    compute_sa = f"serviceAccount:{project_number}-compute@developer.gserviceaccount.com"
+    # Both live in the `us` multi-region location of kube-agents-prow, not in
+    # us-central1: the warm cache image hack/ci-deploy.sh defaults CACHE_IMAGE
+    # to, and the candidate images.
+    for repository, holds, finding_segment in PROW_READ_REPOSITORIES:
+        rc, out, err = run_cmd([
+            "gcloud", "artifacts", "repositories", "get-iam-policy",
+            repository,
+            f"--project={WARM_CACHE_REPOSITORY_PROJECT}",
+            f"--location={WARM_CACHE_REPOSITORY_LOCATION}",
+            "--format=json",
+        ])
+        if rc != 0:
+            # A cross-project read. The pool project can be perfectly configured
+            # while the caller simply holds nothing on kube-agents-prow, which is
+            # the common case for anyone who is not the Prow service account.
+            if not _record_unreadable(
+                err,
+                f"Failed reading IAM policy for kube-agents-prow repository {repository}: {err.strip()}",
+                f"Could not read the IAM policy on kube-agents-prow's {repository} repository, so this "
+                f"project's Cloud Build and Compute SAs were not checked for reader on {holds}",
+                details,
+                warnings,
+            ):
+                passed = False
+            continue
+        repositories_read += 1
         try:
             policy = _load_json(out)
-            cb_sa = f"serviceAccount:{project_number}@cloudbuild.gserviceaccount.com"
-            compute_sa = f"serviceAccount:{project_number}-compute@developer.gserviceaccount.com"
             readers = set()
             for b in policy.get("bindings", []):
                 if b.get("role") == "roles/artifactregistry.reader":
                     readers.update(b.get("members", []))
-            warm_cache_grant = (
-                f"gcloud artifacts repositories add-iam-policy-binding kube-agents --project={WARM_CACHE_REPOSITORY_PROJECT} "
+            grant = (
+                f"gcloud artifacts repositories add-iam-policy-binding {repository} --project={WARM_CACHE_REPOSITORY_PROJECT} "
                 f'--location={WARM_CACHE_REPOSITORY_LOCATION} --member="{{member}}" --role=roles/artifactregistry.reader'
             )
             if cb_sa not in readers:
                 passed = False
                 _drift(
-                    details, findings, "warm_cache/reader/cloudbuild",
-                    f"Cloud Build SA ({cb_sa}) missing roles/artifactregistry.reader on kube-agents-prow",
-                    warm_cache_grant.format(member=cb_sa),
+                    details, findings, f"warm_cache/{finding_segment}/cloudbuild",
+                    f"Cloud Build SA ({cb_sa}) missing roles/artifactregistry.reader on kube-agents-prow's {repository} repository",
+                    grant.format(member=cb_sa),
                 )
             if compute_sa not in readers:
                 passed = False
                 _drift(
-                    details, findings, "warm_cache/reader/compute",
-                    f"Compute SA ({compute_sa}) missing roles/artifactregistry.reader on kube-agents-prow",
-                    warm_cache_grant.format(member=compute_sa),
+                    details, findings, f"warm_cache/{finding_segment}/compute",
+                    f"Compute SA ({compute_sa}) missing roles/artifactregistry.reader on kube-agents-prow's {repository} repository",
+                    grant.format(member=compute_sa),
                 )
         except Exception as exc:
             passed = False
-            details.append(f"Failed parsing kube-agents-prow AR policy: {exc}")
+            details.append(f"Failed parsing kube-agents-prow AR policy for {repository}: {exc}")
 
     if not passed:
-        message = "Warm cache reader grants missing"
-    elif not prow_checked:
-        message = "Not checked: the warm cache repository's policy could not be read"
+        message = "Warm cache or candidate image reader grants missing"
+    elif repositories_read == 0:
+        message = "Not checked: the Prow project's repository policies could not be read"
+    elif repositories_read < len(PROW_READ_REPOSITORIES):
+        message = "Reader held on the repository whose policy was read; the other could not be read"
     else:
-        message = "Cloud Build and Compute SAs hold reader on the warm cache repository"
+        message = "Cloud Build and Compute SAs hold reader on the warm cache and candidate image repositories"
     return CheckResult(
         "Warm Cache Readers",
         passed,
@@ -2253,7 +2485,7 @@ def check_warm_cache_readers(project_id: str, project_number: str) -> CheckResul
         details=details,
         warnings=warnings,
         findings=findings,
-        read=prow_checked,
+        read=repositories_read > 0,
     )
 
 
@@ -2884,6 +3116,7 @@ def _fleet_presence_result(
     written = int(match.group("written"))
     unresolved = int(match.group("unresolved"))
     unplanted = int(match.group("unplanted"))
+    expected -= int(match.group("gated") or 0)
     if written == expected and not unresolved and not unplanted:
         return CheckResult(name, True, f"All {expected} fixture roles planted and reachable")
 
@@ -4668,6 +4901,99 @@ def check_gemini_api_key(project_id: str) -> CheckResult:
     return CheckResult(name, passed, message, details, warnings, findings, read=True)
 
 
+def check_post_merge_sync(project_id: str) -> CheckResult:
+    """The post-merge sync's repository side: an enabled latest version of the
+    deploy key's secret, the fleet reconciler's accessor grant on it, and the
+    order-ledger declaration and budget in the GitOps repository. Metadata and
+    presence only: no read returns the key or a file's body. A read that is
+    refused or times out leaves its part unverified, as check_gemini_api_key
+    does, and a check that read some parts and not others passes with warnings.
+    """
+    name = CHECK_DISPLAY_NAMES[CHECK_POST_MERGE_SYNC]
+    repair = f"{POST_MERGE_SYNC_SCRIPT} {project_id}"
+    secret = POST_MERGE_SYNC_SECRET
+    details: List[str] = []
+    warnings: List[str] = []
+    problems: List[str] = []
+    read_any = False
+
+    def gcloud_json(cmd: List[str], what: str) -> Tuple[Optional[object], bool]:
+        """(parsed JSON, read): None with read True when the resource is absent."""
+        nonlocal read_any
+        rc, out, err = run_cmd(cmd)
+        if rc != 0:
+            # The absent line is not recorded here: the caller's problem says it once.
+            if _record_unreadable(err, "", f"Could not read {what} in {project_id}", [], warnings):
+                return None, False
+            read_any = True
+            return None, True
+        try:
+            parsed = json.loads(out or "null")
+        except ValueError as exc:
+            warnings.append(Unread(f"Could not read {what} in {project_id}: gcloud printed no JSON ({exc})"))
+            return None, False
+        read_any = True
+        return parsed, True
+
+    versions, versions_read = gcloud_json(
+        ["gcloud", "secrets", "versions", "list", secret, f"--project={project_id}", "--limit=1", "--format=json"],
+        f"the latest version of secret {secret}",
+    )
+    secret_exists = versions_read and versions is not None
+    if versions_read:
+        latest = (versions or [{}])[0].get("state", "") if versions is not None else ""
+        if latest == GEMINI_KEY_VERSION_ENABLED:
+            details.append(f"✓ Secret {secret} has an enabled latest version")
+        else:
+            problems.append(f"secret {secret} has no enabled latest version ({latest or 'absent'})")
+    # As check_gemini_api_key: the grant is read when the secret exists or its
+    # versions could not be read, and a policy that does not come back is unread.
+    if secret_exists or not versions_read:
+        policy, policy_read = gcloud_json(
+            ["gcloud", "secrets", "get-iam-policy", secret, f"--project={project_id}", "--format=json"],
+            f"the IAM policy of secret {secret}",
+        )
+        if policy_read and policy is None:
+            warnings.append(Unread(f"Could not read the IAM policy of secret {secret} in {project_id}, so the reconciler's grant is unverified"))
+        elif policy_read:
+            held = {
+                member
+                for binding in (policy or {}).get("bindings", [])
+                if binding.get("role") == POST_MERGE_SYNC_ACCESSOR_ROLE
+                for member in binding.get("members", [])
+            }
+            if FLEET_RECONCILER_MEMBER in held:
+                details.append(f"✓ the fleet reconciler holds {POST_MERGE_SYNC_ACCESSOR_ROLE} on {secret}")
+            else:
+                problems.append(f"the fleet reconciler lacks {POST_MERGE_SYNC_ACCESSOR_ROLE} on secret {secret}")
+    repo_slug = _gitops_repo_slug(project_id)
+    for path in POST_MERGE_SYNC_SEEDED_PATHS:
+        state, out = _gitops_path_state(repo_slug, path)
+        if state == GITHUB_PATH_PRESENT:
+            read_any = True
+            details.append(f"✓ {repo_slug} carries {path}")
+        elif state == GITHUB_PATH_ABSENT:
+            # gh answers 404 for an absent file and for a repository the token
+            # cannot see; both readings are named, as the sibling checks do.
+            read_any = True
+            problems.append(
+                f"{repo_slug} has no {path}, or this token cannot read the repository "
+                "(gh answers 404 to both; the github_repo_and_app check says which)"
+            )
+        elif state == GITHUB_PATH_FAILED:
+            read_any = True
+            problems.append(f"could not read {path} in {repo_slug}: {out}")
+        else:
+            warnings.append(Unread(f"Not checked: {path} in {repo_slug} could not be read: {out}"))
+    if problems:
+        details.extend(problems)
+        return CheckResult(name, False, f"{'; '.join(problems)} (run {repair})", details, warnings, read=read_any)
+    if not read_any:
+        return CheckResult(name, True, "Not checked", details, warnings, read=False)
+    message = "Partly unverified" if warnings else "Deploy key secret, reconciler grant, declaration and budget in place"
+    return CheckResult(name, True, message, details, warnings, read=True)
+
+
 def _probe_github_app_identity(
     project_id: str, location: str, version: str, app_id: int, timeout: int = 15
 ) -> Tuple[str, str]:
@@ -5249,6 +5575,7 @@ def run_checks(
     run(CHECK_GITLAB_WORKLOAD_MANIFEST, lambda: check_gitlab_workload_manifest(project_id))
     run(CHECK_LEDGER_READ_CREDENTIAL, lambda: check_ledger_read_credential(project_id))
     run(CHECK_GEMINI_KEY, lambda: check_gemini_api_key(project_id))
+    run(CHECK_POST_MERGE_SYNC, lambda: check_post_merge_sync(project_id))
     if CHECK_TOKEN_MINTER in wanted:
         run(CHECK_TOKEN_MINTER, lambda: check_token_minter(project_id, app_id, location))
     elif CHECK_TOKEN_MINTER_KMS in wanted:
@@ -5530,7 +5857,7 @@ def main() -> int:
         action="store_true",
         help=(
             "Record that you have opened the GitHub App's installation settings page on github.com and "
-            "seen gke-agentic/<project>-infra in its repository list. This script cannot read that list "
+            "seen gke-agentic/<project>-infra, and gke-agentic/<project>-project beside it, in its repository list. This script cannot read that list "
             "itself -- doing so needs a token authorized to the App, which an operator PAT cannot be -- so "
             "without this flag that one item reports as unverified and the run exits 2. Pass it only after "
             "actually looking; the URL is printed in the warning. The summary still marks the item "

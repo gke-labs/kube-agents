@@ -82,6 +82,7 @@ export_identity_names() {
   export PLATFORM_AGENT_GSA_NAME="${PLATFORM_AGENT_GSA_NAME:-$DEFAULT_PLATFORM_AGENT_GSA_NAME}"
   export GITHUB_MINTER_GSA_NAME="${GITHUB_MINTER_GSA_NAME:-$DEFAULT_GITHUB_MINTER_GSA_NAME}"
   export LITELLM_GSA_NAME="${LITELLM_GSA_NAME:-$DEFAULT_LITELLM_GSA_NAME}"
+  export CHAT_GSA_NAME="${CHAT_GSA_NAME:-$DEFAULT_CHAT_GSA_NAME}"
   export GITHUB_MINTER_KSA_NAME="${GITHUB_MINTER_KSA_NAME:-$DEFAULT_GITHUB_MINTER_KSA_NAME}"
   export PLATFORM_AGENT_KSA_NAME="$PLATFORM_AGENT_KSA_NAME_FIXED"
   export CONTROLLER_KSA_NAME="$CONTROLLER_KSA_NAME_FIXED"
@@ -242,7 +243,7 @@ init_var_image_tag() {
     else
       local default_tag="$IMAGE_TAG_FALLBACK"
       echo -e "  ${C_CYAN}The base image tag is used for all images built from the kube-agents repo.${C_RESET}"
-      echo -ne "  ${C_CYAN}Enter Base Image Tag (a commit SHA; 'latest' = latest commit on main) [${C_WHITE}${default_tag}${C_CYAN}]: ${C_RESET}"
+      echo -ne "  ${C_CYAN}Enter Base Image Tag (a release version or commit SHA; 'latest' = the newest release) [${C_WHITE}${default_tag}${C_CYAN}]: ${C_RESET}"
       read -r input_tag
       export IMAGE_TAG="${input_tag:-$default_tag}"
     fi

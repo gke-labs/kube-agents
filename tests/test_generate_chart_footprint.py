@@ -511,18 +511,18 @@ class A2AStackFootprintTest(unittest.TestCase):
         ):
             self.assertIn(key, self.following)
         self.assertEqual(
-            set(self.following["agentPod"]), {"base", "dashboard", "hermesBridge", "hermesBridgeCli"}
+            set(self.following["agentPod"]), {"base", "dashboard", "hermesBridge", "hermesBridgeOverrideFloor"}
         )
 
-    def test_the_cli_bridge_is_the_agent_containers_size(self):
-        """Under A2A_BRIDGE_EXECUTOR=cli the operator copies the agent container's resources."""
+    def test_the_overridden_bridges_floor_is_the_agent_containers_size(self):
+        """The preflight's stand-in for a bridge whose A2A_BRIDGE_RESOURCES it cannot read."""
         (agent,) = [
             c for c in _gateway_pod_spec(self.docs)["containers"] if c["name"] == "platform-agent"
         ]
-        cli = self.following["agentPod"]["hermesBridgeCli"]
-        self.assertEqual(cli["pods"], 0)
-        self.assertEqual(cli["cpuMillisRequest"], gcf.parse_cpu_millis(agent["resources"]["requests"]["cpu"]))
-        self.assertEqual(cli["memoryBytesLimit"], gcf.parse_bytes(agent["resources"]["limits"]["memory"]))
+        floor = self.following["agentPod"]["hermesBridgeOverrideFloor"]
+        self.assertEqual(floor["pods"], 0)
+        self.assertEqual(floor["cpuMillisRequest"], gcf.parse_cpu_millis(agent["resources"]["requests"]["cpu"]))
+        self.assertEqual(floor["memoryBytesLimit"], gcf.parse_bytes(agent["resources"]["limits"]["memory"]))
 
     def test_each_workload_is_its_golden_containers_times_its_replicas(self):
         for key, (kind, name, names) in gcf._A2A_WORKLOADS.items():
@@ -586,10 +586,13 @@ class A2AStackFootprintTest(unittest.TestCase):
         self.assertEqual(storage["dataClaims"], 2)
 
     def test_the_standing_delta_is_the_documented_figure(self):
-        """The A2A stack's standing requests, provisioning Job aside: 1680m and 3024Mi,
+        """The A2A stack's standing requests, the provisioning and session-state compact
+        Jobs aside: 1680m and 3024Mi,
         with the default three NATS servers, each with the JetStream metrics exporter
         beside it (#4477), the MCP server and the profile dispatcher (1060m and 1776Mi with one server)."""
-        standing = [k for k in self.following if k.startswith("a2a") and k != "a2aProvision"]
+        standing = [
+            k for k in self.following if k.startswith("a2a") and k not in ("a2aProvision", "a2aKvCompact")
+        ]
         bridge = self.following["agentPod"]["hermesBridge"]
         cpu = sum(self.following[k]["cpuMillisRequest"] for k in standing) + bridge["cpuMillisRequest"]
         memory = sum(self.following[k]["memoryBytesRequest"] for k in standing) + bridge["memoryBytesRequest"]
@@ -942,6 +945,51 @@ def _a2a_gateway_env(docs):
     raise AssertionError("the A2A gateway container is not in the golden")
 
 
+class TeamsInboundFootprintTest(unittest.TestCase):
+    """One Teams inbound receiver pod, read from the operator's fixed resource constants,
+    the source the operator itself renders the pod from."""
+
+    _GO = """package controller
+
+const (
+	teamsInboundCPURequest    = "{cpu_req}"
+	teamsInboundMemoryRequest = "64Mi"
+	teamsInboundCPULimit      = "200m"
+	teamsInboundMemoryLimit   = "128Mi"
+)
+"""
+
+    def test_the_entry_is_the_operators_constants(self):
+        data = gcf.extract_footprint()
+        self.assertNotIn("teamsInboundReceiver", data["operatorRendered"])
+        entry = data["operatorRenderedPerReplica"]["teamsInboundReceiver"]
+        text = gcf._TEAMS_INBOUND_SOURCE.read_text()
+        for (section, key), name in gcf._TEAMS_INBOUND_CONSTANTS.items():
+            match = re.search(name + r'\s*=\s*"([^"]+)"', text)
+            self.assertIsNotNone(match, name)
+            self.assertEqual(entry[section][key], match.group(1), name)
+        self.assertEqual(entry["pods"], 1)
+        self.assertEqual(entry["cpuMillisRequest"], gcf.parse_cpu_millis(entry["requests"]["cpu"]))
+        self.assertEqual(entry["memoryBytesLimit"], gcf.parse_bytes(entry["limits"]["memory"]))
+        self.assertEqual(entry["ephemeralStorageBytesRequest"], 0)
+        self.assertEqual(entry["ephemeralStorageBytesLimit"], 0)
+
+    def test_a_changed_constant_moves_the_entry(self):
+        """The entry follows the source, not a copy of today's numbers."""
+        with tempfile.TemporaryDirectory() as tmp:
+            source = pathlib.Path(tmp) / "platformagent_teams_inbound.go"
+            source.write_text(self._GO.format(cpu_req="75m"))
+            self.assertEqual(gcf._teams_inbound_entry(source)["cpuMillisRequest"], 75)
+
+    def test_a_missing_constant_fails_rather_than_counting_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = pathlib.Path(tmp) / "platformagent_teams_inbound.go"
+            source.write_text("package controller\n")
+            with self.assertRaises(ValueError) as caught:
+                gcf._teams_inbound_entry(source)
+            self.assertIn("teamsInboundCPURequest", str(caught.exception))
+
+
 class SessionPodFootprintTest(unittest.TestCase):
     """#6028: one session pod, read from the session env the operator renders on the
     A2A gateway, the source the gateway itself sizes the pods from."""
@@ -996,6 +1044,21 @@ class SessionPodFootprintTest(unittest.TestCase):
             (api / "a.go").write_text("package v1alpha1\n")
             with self.assertRaises(ValueError):
                 gcf._session_ephemeral_storage(api)
+
+    def test_the_fleet_memory_limit_is_read_from_its_constant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = pathlib.Path(tmp)
+            (api / "a.go").write_text('package v1alpha1\n\nconst DefaultSessionMemoryLimitFleet = "6Gi"\n')
+            self.assertEqual(gcf._session_fleet_memory_limit(api), "6Gi")
+            (api / "a.go").write_text("package v1alpha1\n")
+            with self.assertRaises(ValueError) as caught:
+                gcf._session_fleet_memory_limit(api)
+            self.assertIn("DefaultSessionMemoryLimitFleet", str(caught.exception))
+
+    def test_the_session_pod_carries_the_fleet_memory_limit(self):
+        entry = gcf.extract_footprint()["operatorRenderedPerReplica"]["sessionPod"]
+        self.assertEqual(entry["memoryBytesLimitFleet"], gcf.parse_bytes(gcf._session_fleet_memory_limit()))
+        self.assertGreater(entry["memoryBytesLimitFleet"], entry["memoryBytesLimit"])
 
     def test_the_ephemeral_constant_matches_the_gateways(self):
         """The gateway still sets the pod's ephemeral storage from its own constant."""
