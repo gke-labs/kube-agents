@@ -866,7 +866,7 @@ func TestTheRetrospectiveCanaryRunsSlicesReviewsAndTheMerge(t *testing.T) {
 // hand and ran the merge again, which a sealed record refuses anyway and the write-once state
 // record refuses as a second save.
 func TestTheRetrospectiveCanaryMergesOnceAndNeverEditsAReview(t *testing.T) {
-	for _, part := range []string{"Run that merge once.", "that cluster is not reviewed", "never edit a review file or run the merge again", "Saved verbatim to <path>", "Never copy a child's quoted text into a file yourself.", "has no `Saved verbatim to` line, or no report, is not reviewed"} {
+	for _, part := range []string{"Run that merge once.", "that cluster is not reviewed", "never edit a review file or run the merge again", "Saved verbatim to <path>", "Never copy a child's quoted text into a file yourself.", "has no `Saved verbatim to` line, or no report, is not reviewed", "Finish once, after the merge: run no other collector pass and no finish before it"} {
 		if !strings.Contains(upgradeRetroCanaryPrompt, part) {
 			t.Errorf("the retrospective canary's prompt doesn't say %q", part)
 		}

@@ -293,6 +293,13 @@ REPORT_INDEX_REVIEW_KEYS = ("cluster", "gate")
 BASELINE_NOT_SAVED_TEXT = "baseline not saved: {error}"
 # The canary row's stream (`<audit>-canary`, the built-in table's convention).
 CANARY_STREAM_SUFFIX = "-canary"
+# A plain pass on the canary's profile work: its parent reaches no cluster, and
+# the pass would take the run's one state record before the merge (#8367).
+CANARY_PLAIN_PASS_TEXT = (
+    "This is the retrospective canary's run, and its parent reviews no cluster itself: run --slices, "
+    "delegate one cluster task per slice, then --merge-reviews over the children's saved results, "
+    "and finish once, after the merge. Nothing written."
+)
 BROKER_KEY_UNREADABLE_TEXT = "the install's report-store key could not be read: {error}. Nothing written."
 BROKER_STATE_UNREADABLE_TEXT = "the audit-report store's state for {stream} could not be read: {error}. Nothing written."
 BROKER_STATE_SHAPE_TEXT = "the audit-report store's state record {run} for {stream} is not a version-{version} state: {error}. Nothing written."
@@ -8259,6 +8266,11 @@ def main(argv: list[str] | None = None) -> int:
         # Profile work has no store volume to lock: the schedule's concurrency
         # policy keeps two scheduled runs apart, and a scoped run writes nothing.
         args.broker_state = broker_state()
+        if merging is None and args.broker_state is not None and args.broker_state.stream == AUDIT_ID + CANARY_STREAM_SUFFIX:
+            # The run's state record is written once: a plain pass here would
+            # save an empty baseline and the merge's state would be refused.
+            print(CANARY_PLAIN_PASS_TEXT + exit_tail, file=sys.stderr)
+            return EXIT_USAGE
         if not args.dry_run and args.broker_state is None:
             lock_path = data_dir() / LOCK_FILENAME
             lock = acquire_lock(lock_path)

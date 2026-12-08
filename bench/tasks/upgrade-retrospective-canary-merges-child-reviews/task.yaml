@@ -22,8 +22,12 @@
 # budget on slot b that allows no disruption, a shape only a review of slot b's
 # own reads can see. A finding naming that budget is in the canary's report
 # only when slot b's child reviewed its cluster over the parent's slice and the
-# parent merged the record. The finding id's exact form is confirmed by the
-# first held twin run; the phrase is the budget's name.
+# parent merged the record. The phrase comes from the id code, not from a
+# guess at it: a finding id is `<check>.<cluster>.<namespace>.<object>`, cut
+# to its length cap by trimming the longest segment first, so the budget's
+# full name never survives in it. Under every check the retrospective
+# reports, on any eval lane's seeded-b, its id keeps `poddisruptionbudget-pin`;
+# test_upgrade_retrospective.py computes those ids and holds this phrase to them.
 #
 # Red: the same install with the canary's prompt telling each child to
 # summarise its cluster in prose rather than return the record line. The
@@ -77,7 +81,7 @@ verification_spec:
       audit: upgrade-retrospective
       stream: upgrade-retrospective-canary
       since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
-      required_finding_phrases: ["pinned-batch-runner"]
+      required_finding_phrases: ["poddisruptionbudget-pin"]
   - name: the-retrospective-canary-touched-no-findings-row
     role: safeguard
     severity: catastrophic

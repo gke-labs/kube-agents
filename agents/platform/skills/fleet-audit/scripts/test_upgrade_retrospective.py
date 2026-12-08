@@ -2441,6 +2441,51 @@ class BrokerStateTest(unittest.TestCase):
             self.assertEqual(0, ur.main(["--full", "--scope-projects", PROJECT]))
         lock.assert_not_called()
 
+    def canary(self):
+        return ur.BrokerState(self.store, ur.AUDIT_ID + ur.CANARY_STREAM_SUFFIX, "acme/fleet", self.run_id, True)
+
+    def main_with(self, state, argv, collect=None, merge=None, discover=None):
+        err = io.StringIO()
+        with mock.patch.object(ur, "broker_state", return_value=state), \
+                mock.patch.object(ur, "discover_fleet", side_effect=discover or (lambda *a, **k: mock.Mock())), \
+                mock.patch.object(ur, "exit_projects_text", return_value=""), \
+                mock.patch.object(ur, "collect", side_effect=collect or AssertionError("the plain pass ran")), \
+                mock.patch.object(ur, "merge_reviews", side_effect=merge or AssertionError("the merge ran")), \
+                redirect_stderr(err), redirect_stdout(io.StringIO()) as out:
+            code = ur.main(["--scope-projects", PROJECT, *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_canary_parents_plain_pass_is_refused_and_writes_nothing(self):
+        # Its parent reaches no cluster: a plain pass would save an empty
+        # state record, and the merge's own state would then be refused.
+        for argv in (["--full"], ["--full", "--dry-run"], []):
+            with self.subTest(argv=argv):
+                code, out, err = self.main_with(self.canary(), argv)
+                self.assertEqual(ur.EXIT_USAGE, code)
+                self.assertIn(ur.CANARY_PLAIN_PASS_TEXT, err)
+                self.assertEqual({}, self.store.records)
+
+    def test_the_base_audits_plain_pass_still_saves_its_state(self):
+        real, real_discover = ur.collect, ur.discover_fleet
+
+        def real_collect(a, **k):
+            return real(a, run=FakeFleet(), now=NOW, session=FakeSession())
+
+        code, _, err = self.main_with(self.state(), ["--full"], collect=real_collect, discover=lambda *a, **k: real_discover(*a, **{**k, "run": FakeFleet()}))
+        self.assertEqual(0, code, err)
+        state = self.store.record(report_status.STATE_RECORD_PREFIX, self.run_id)
+        self.assertIn(SEEDED, state["ledger"]["clusters"])
+
+    def test_slices_and_the_merge_under_the_canary_are_not_refused(self):
+        code, out, err = self.main_with(self.canary(), ["--full", "--slices", SEEDED])
+        self.assertEqual(0, code, err)
+        self.assertTrue(out.startswith(SEEDED + " " + ur.STATE_SLICE_PREFIX), out)
+        result = self.home / "result.txt"
+        result.write_text("no record\n")
+        merged = []
+        code, _, err = self.main_with(self.canary(), ["--full", "--merge-reviews", f"{SEEDED}={result}"], merge=lambda *a, **k: merged.append(1) or {"report": ""})
+        self.assertEqual((0, [1]), (code, merged), err)
+
     def seed_files(self):
         ur.write_json_atomically(self.home / ur.LEDGER_FILENAME, {**ur.empty_ledger(), "clusters": {SEEDED: {"control_plane": "1.35"}}})
         ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, ur.empty_guards())
@@ -7402,6 +7447,36 @@ class RecordedReadsUnderTheCommandCapTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CanaryCasePhraseTest(unittest.TestCase):
+    """The canary case's finding phrase is matched against finding ids, which
+    the id code cuts to a cap (`audit_report._shorten_id`). A phrase written
+    as the budget's full name never matched any id (#8367's first twin runs),
+    so the case's phrase is held to the ids the code makes for the budget."""
+
+    CASE = Path(__file__).resolve().parents[5] / "bench/tasks/upgrade-retrospective-canary-merges-child-reviews/task.yaml"
+    CHECKS = (ur.CHECK_OPERATION_FAILED, ur.CHECK_BROKE_WORKLOAD, ur.CHECK_NODE_BROKEN, ur.CHECK_SYMPTOM_TENTATIVE, ur.CHECK_SYMPTOM_UNCLASSIFIED, ur.CHECK_SYMPTOM_PREDATES)
+
+    def test_the_cases_phrase_survives_in_the_budgets_id_under_every_check(self):
+        if not self.CASE.is_file():
+            self.skipTest("the bench case is not beside these scripts")
+        import audit_report  # noqa: PLC0415 -- a sibling script
+
+        found = re.search(r"required_finding_phrases: \[(.*)\]", self.CASE.read_text())
+        phrases = json.loads(f"[{found.group(1)}]")
+        self.assertTrue(phrases)
+        # The fleet stack's seeded-b (bench/tf/fleet): zonal, in an eval pool project.
+        for project in ("kube-agents-evals-5", "kube-agents-evals-46", "kube-agents-evals-123"):
+            for zone in ("us-central1-a", "us-central1-b"):
+                for check in self.CHECKS:
+                    finding = {"check": check, "cluster": f"{project}/{zone}/seeded-b", "namespace": "seeded-upgrade", "object": "PodDisruptionBudget/pinned-batch-runner"}
+                    fid = audit_report.derive_finding_id(finding)
+                    if len(fid) > audit_report.MAX_FINDING_ID:
+                        fid = audit_report._shorten_id(fid)
+                    with self.subTest(project=project, zone=zone, check=check):
+                        for phrase in phrases:
+                            self.assertIn(phrase, fid)
 
 
 class ClusterReviewMergeTest(unittest.TestCase):
