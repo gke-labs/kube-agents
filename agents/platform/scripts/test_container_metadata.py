@@ -413,6 +413,32 @@ class McpReplyTest(unittest.TestCase):
         out, count = redact_output(DESCRIBE + ["--format=json"], repeated, False)
         self.assertNotIn(PLANTED, out)
 
+    def test_a_string_that_quotes_metadata_any_way_loses_it(self):
+        inner = json.dumps({"nodeConfig": {"metadata": {"k": PLANTED}}})
+        for value in (
+            json.dumps(inner),
+            json.dumps(json.dumps(inner)),
+            json.dumps([json.loads(inner)]),
+            f"failed: {inner}",
+            json.dumps(inner).replace("{", "\\u007b"),
+        ):
+            with self.subTest(value=value[:30]):
+                out, count = redact_tree({"detail": value})
+                self.assertGreaterEqual(count, 1)
+                self.assertNotIn(PLANTED, json.dumps(out))
+        for result in (
+            {"structuredContent": {"cluster": json.dumps(inner)}},
+            {"structuredContent": {"detail": f"at {inner}"}},
+            {"content": [{"type": "text", "text": json.dumps(inner)}]},
+            {"content": [{"type": "text", "text": "{}", "annotations": {"note": inner}}]},
+        ):
+            with self.subTest(result=str(result)[:40]):
+                out = redact_mcp_reply(json.dumps({"result": result}).encode())
+                self.assertIsNotNone(out)
+                self.assertNotIn(PLANTED.encode(), out[0])
+        # Free text with no object in it passes.
+        self.assertEqual(({"detail": "a [b] c"}, 0), redact_tree({"detail": "a [b] c"}))
+
     def test_a_lone_surrogate_is_written_back_escaped(self):
         body = b'{"result":{"content":[{"type":"text","text":"{\\"metadata\\":{\\"k\\":\\"\\ud800x\\"}}"}]}}'
         out, count = redact_mcp_reply(body)

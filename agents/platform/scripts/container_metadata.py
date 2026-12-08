@@ -367,26 +367,35 @@ def redact_tree(value: Any) -> tuple[Any, int]:
             out_list.append(redacted)
             count += item_count
         return out_list, count
-    if isinstance(value, str) and value.lstrip()[:1] in ("{", "["):
-        try:
-            json.loads(value)
-        except ValueError:
-            return value, 0
-        try:
-            decoded = json.loads(value, object_pairs_hook=_unique_keys)
-        except ValueError:
-            # JSON with a repeated key: another reader may keep the copy
-            # this one drops, so the string goes whole.
-            return REDACTED, 1
-        redacted, count = redact_tree(decoded)
-        return (json.dumps(redacted, separators=(",", ":"), ensure_ascii=False), count) if count else (value, 0)
+    if isinstance(value, str):
+        return _redact_string(value)
     return value, 0
+
+
+def _redact_string(value: str) -> tuple[str, int]:
+    """A string that holds JSON (an object, a list, or a string literal
+    wrapping either) read, redacted and written back. One that holds a `{`
+    but isn't JSON this walk can read, or that has a repeated key, goes whole
+    as REDACTED, counted as one: free text can quote an object."""
+    if "{" not in value and value.lstrip()[:1] not in ('"', "["):
+        return value, 0
+    try:
+        decoded = json.loads(value, object_pairs_hook=_unique_keys)
+    except ValueError:
+        return (REDACTED, 1) if "{" in value else (value, 0)
+    if isinstance(decoded, str):
+        inner, count = _redact_string(decoded)
+        return (json.dumps(inner, ensure_ascii=False), count) if count else (value, 0)
+    if not isinstance(decoded, (dict, list)):
+        return value, 0
+    redacted, count = redact_tree(decoded)
+    return (json.dumps(redacted, separators=(",", ":"), ensure_ascii=False), count) if count else (value, 0)
 
 
 def _decoded(value: Any) -> Any:
     if isinstance(value, str) and value.lstrip()[:1] == "{":
         try:
-            return json.loads(value)
+            return json.loads(value, object_pairs_hook=_unique_keys)
         except ValueError:
             return value
     return value
@@ -437,30 +446,6 @@ MCP_WITHHELD_ENTRY = {
 }
 
 
-def _withheld_unread(value: Any, count: int) -> tuple[Any, int]:
-    """value, from an error reply after redact_tree, with every string that
-    holds a `{` but doesn't parse as JSON replaced by the withheld note's
-    text, and count raised by one for each: an error's free text can quote an
-    object the walk can't read."""
-    if isinstance(value, dict):
-        out = {}
-        for key, item in value.items():
-            out[key], count = _withheld_unread(item, count)
-        return out, count
-    if isinstance(value, list):
-        out_list = []
-        for item in value:
-            redacted, count = _withheld_unread(item, count)
-            out_list.append(redacted)
-        return out_list, count
-    if isinstance(value, str) and "{" in value:
-        try:
-            json.loads(value)
-        except ValueError:
-            return MCP_WITHHELD_ENTRY["text"], count + 1
-    return value, count
-
-
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """A JSON object's dict, or ValueError for one with a repeated key, which
     a reader other than this one may resolve differently."""
@@ -492,7 +477,8 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
     walked whole. A repeated key anywhere makes the reply unreadable. An error
     result (`isError` true), or a JSON-RPC error, is walked where it parses
     and is never refused: an entry of it that isn't text, or whose text holds
-    an object that doesn't parse, is replaced by MCP_WITHHELD_ENTRY."""
+    an object that doesn't parse, is replaced by MCP_WITHHELD_ENTRY. Anywhere
+    else, a string holding an object the walk can't read goes as REDACTED."""
     try:
         message = json.loads(body, object_pairs_hook=_unique_keys)
     except ValueError:
@@ -501,9 +487,9 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
         return None
     result = message.get("result")
     if result is None:
-        # A JSON-RPC error: its data is walked, and nothing is refused; a
-        # string in it that holds an object the walk can't read is withheld.
-        redacted, total = _withheld_unread(*redact_tree(message))
+        # A JSON-RPC error: it is walked, and nothing is refused; a string in
+        # it that holds an object the walk can't read goes whole.
+        redacted, total = redact_tree(message)
         if not total:
             return body, 0
         return json.dumps(redacted, separators=(",", ":")).encode(), total
@@ -536,12 +522,13 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
             if count:
                 entry["text"] = json.dumps(redacted, separators=(",", ":"), ensure_ascii=False)
                 total += count
+            # The entry's other fields (annotations, _meta) are walked too.
+            for field in [name for name in entry if name not in ("type", "text")]:
+                entry[field], count = redact_tree(entry[field])
+                total += count
     # structuredContent, and any other result field, is walked whole.
     for field in [name for name in result if name != MCP_CONTENT]:
-        redacted, count = redact_tree(result[field])
-        if failed:
-            redacted, count = _withheld_unread(redacted, count)
-        result[field] = redacted
+        result[field], count = redact_tree(result[field])
         total += count
     if not total:
         return body, 0

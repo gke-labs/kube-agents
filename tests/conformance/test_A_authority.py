@@ -4984,6 +4984,17 @@ class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
         repeated = '{"metadata":{"k":"%s"},"metadata":null}' % self.VALUE
         self.assertIsNone(cm.redact_mcp_reply(json.dumps({"result": {
             "content": [{"type": "text", "text": repeated}]}}).encode()))
+        # A node config quoted in free text, encoded twice, or in a text
+        # entry's other fields.
+        quoted = json.dumps(self.CLUSTER)
+        for result in ({"structuredContent": {"detail": "at " + quoted}},
+                       {"structuredContent": {"cluster": json.dumps(quoted)}},
+                       {"content": [{"type": "text", "text": json.dumps(quoted)}]},
+                       {"content": [{"type": "text", "text": "{}", "annotations": {"note": quoted}}]}):
+            with self.subTest(quoted=str(result)[:40]):
+                out = cm.redact_mcp_reply(json.dumps({"result": result}).encode())
+                self.assertIsNotNone(out)
+                self.assertNotIn(self.VALUE.encode(), out[0])
         # An error result is never refused, and what it can't read is withheld.
         out, _ = cm.redact_mcp_reply(json.dumps({"result": {"isError": True, "content": [
             {"type": "text", "text": "failed: " + json.dumps(self.CLUSTER)},
