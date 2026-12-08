@@ -429,6 +429,22 @@ func TestCardStopTimeoutFromTheEnvironment(t *testing.T) {
 	}
 }
 
+// The daemon turns the destinations table on: every bridge test sets the
+// path on its own Config, so without this one a dropped line in configFromEnv
+// leaves the incident route reading no table, with no log line and no red.
+func TestTheDaemonReadsTheScheduleDestinationsTableAtTheOperatorsMount(t *testing.T) {
+	t.Setenv("NATS_URL", unreachableNATSURL)
+	// The key the daemon requires (bridgeExecutor); this test is about the table.
+	t.Setenv(apiServerKeyEnv, "loopback-key")
+	cfg, err := configFromEnv(slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("configFromEnv: %v", err)
+	}
+	if cfg.IncidentDestinationsFile != hermesbridge.DefaultIncidentDestinationsFile {
+		t.Errorf("IncidentDestinationsFile = %q, want %q", cfg.IncidentDestinationsFile, hermesbridge.DefaultIncidentDestinationsFile)
+	}
+}
+
 // The process applies the limit, not just the helper: realMain has to reach
 // applyMemoryLimit before anything that can fail. An empty NATS_URL stops the
 // run right after it with errUsage, and the runtime's limit and the startup

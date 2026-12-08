@@ -12,7 +12,7 @@ The Kubernetes Agentic Harness (`kube-agents`): agent configurations, personas a
   - `cluster/`: The Cluster Agent profile _template_ (persona, scoped config, runtime-debugging skills), which the Platform Agent scaffolds into per-cluster Hermes profiles at runtime; not deployed directly.
   - `contributor/`: The contributor-agent protocol: the claim/PR/review/escalation loop for external bots (e.g. Kyber, Codebot Robot) coordinating over GitHub alone. Not a runtime blueprint; not shipped.
 - `.agents/skills/`: Repository-level skills, not shipped in the agent images: review skills (adversarial, security, docs-drift, chat UX, skill quality) run against pull requests and clusters, `review-preflight` runs the pre-PR set in a context that did not write the change, the `install-`/`uninstall-`/`upgrade-kube-agents` lifecycle skills drive the installer scripts, and `edit-mirrored-skill` edits mirrored `gke-*` skills.
-- `.agents/rules/`: Repository-level rules, one file per family: code (`core_engineering.md`), workflows (`github_actions.md`), pre-PR passes (`pre_pr_review.md`), eval-driven development (`eval_driven_development.md`), docs (`documentation.md`), chat UX (`chat_ux.md`), public posts (`public_surfaces.md`).
+- `.agents/rules/`: Repository-level rules, one file per family: code (`core_engineering.md`), workflows (`github_actions.md`), pre-PR passes (`pre_pr_review.md`), eval-driven development (`eval_driven_development.md`), docs (`documentation.md`), chat UX (`chat_ux.md`), public posts (`public_surfaces.md`), new pins (`dependency_pins.md`).
 - `a2a/`: bus Go module: wire library, `a2a` topics CLI (`docs/designs/spec-a2a-payloads.md`), gateway, auth-callout, `memory/` (OKF Curator), `persona/` (bus content), `lib/persona/` (persona format).
 - `kube-proxy/`: `kube-proxy` image binary.
 - `charts/`: Canonical Helm chart (`kube-agents`) deploying the operator and profiles.
@@ -35,27 +35,27 @@ Tests live in many places. **Decide by whether a model call is in the loop:**
 
 - **No** — it is a test and runs on every pull request. Put it beside the module it covers; in
   `tests/` when nothing is there to sit beside (shell scripts, rendered manifests); in
-  `tests/integration/` when it spans two components ([`tests/integration/README.md`](tests/integration/README.md));
+  `tests/integration/` when it spans two components ([its README](tests/integration/README.md));
   in `bench/tests/` when one component is the bench harness. Carve-out: **security and permissions
   invariants** go in `tests/conformance/`.
 - **Yes, and you plant the defect it has to find** — it is an eval in
-  `bench/tasks/<name>/task.yaml` and runs in CI. [`docs/designs/bench-case-format.md`](docs/designs/bench-case-format.md)
+  `bench/tasks/<name>/task.yaml` and runs in CI. [`bench-case-format.md`](docs/designs/bench-case-format.md)
   is the contract (`make bench-case-check`, `scripts/test_task_registration.py`). **A change to
   agent behaviour starts from one:** red, implement, three greens, registered, or exempt:
-  [`.agents/rules/eval_driven_development.md`](.agents/rules/eval_driven_development.md).
+  [`eval_driven_development.md`](.agents/rules/eval_driven_development.md).
 - **Yes, and it checks an install you already have** — it is a critical user journey in
-  `bench/cuj/` ([`bench/cuj/README.md`](bench/cuj/README.md)). Manual by design: it grades a live
+  `bench/cuj/` ([its README](bench/cuj/README.md)). Manual by design: it grades a live
   deployment, plants nothing, and CI does not run it.
 - **Yes, and it is the release gate** — `tests/e2e/`, run on a schedule by the release pipeline.
 
 A new Python test directory only runs if a `PYTHON_TEST_DIRS` glob in the `Makefile` reaches it
 (`tests/conformance/` excepted); add the glob in the same change. Full map:
-[`docs/testing-map.md`](docs/testing-map.md).
+[`testing-map.md`](docs/testing-map.md).
 
 ## Agent Setup & Integration
 
 Follow [INSTALL.md](INSTALL.md) to set up and register the Platform Agent;
-[docs/site/src/content/docs/](docs/site/src/content/docs/) has the architecture, concepts and
+[the site docs](docs/site/src/content/docs/) have the architecture, concepts and
 operational guides.
 
 ## Before Starting a Task
@@ -92,9 +92,9 @@ and report to the user (skip only when the user named the issue/PR or asked for 
 - **Nothing matches.** Say so in a line and carry on.
 
 Record the result in the PR's **Context** section (`Closes #<number>`, or the related open PR and
-how yours differs) per [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md).
+how yours differs) per [the template](.github/PULL_REQUEST_TEMPLATE.md).
 `status:` labels belong to the runtime claim loop in
-[`agents/platform/skills/github-issue-resolver/SKILL.md`](agents/platform/skills/github-issue-resolver/SKILL.md), not here.
+[`github-issue-resolver`](agents/platform/skills/github-issue-resolver/SKILL.md), not here.
 
 ## Skills Guidelines
 
@@ -109,10 +109,12 @@ Read the matching file in [`.agents/rules/`](.agents/rules/) before writing:
 - **No magic constants.** Declare every hardcoded value (number, string, duration, path, limit) as a
   named constant at the top of the file, after imports and before the first function, on lines you
   write or touch in Go, Python, and Bash (exempt: `0`, `1`, `-1`, `""`, a literal that is the
-  subject of its line, and test files): [`.agents/rules/core_engineering.md`](.agents/rules/core_engineering.md).
+  subject of its line, and test files): [`core_engineering.md`](.agents/rules/core_engineering.md).
 - **Name it for what it holds.** CodeQL treats `secret` or `trusted` in an identifier as a
   credential; word lists in the same file.
 - **Chat text: answer first, stay quiet:** [`chat_ux.md`](.agents/rules/chat_ux.md).
+- **A pin you add is current:** a version a PR introduces is the latest stable release, or says why
+  not; `make new-pins` lists them: [`dependency_pins.md`](.agents/rules/dependency_pins.md).
 
 ## Documentation Guidelines
 
@@ -135,7 +137,7 @@ Every fact has one home; check for the topic's owner before adding prose:
 | Agent rules, by family                         | `.agents/rules/`                     |
 | Who to ask about an area or a running service  | `docs/ownership.md`                  |
 
-Rules (see also [`.agents/rules/documentation.md`](.agents/rules/documentation.md)):
+Rules (see also [`documentation.md`](.agents/rules/documentation.md)):
 
 - **Do not hand-write a table that mirrors a machine-readable file.** Edit the source and run
   `make docs-generate` to refresh `<!-- BEGIN GENERATED -->` regions.
@@ -174,7 +176,7 @@ user" clauses here. Agents with a user in the loop follow this file.
 - **Pin every third-party GitHub Action to a full commit SHA with a version comment**
   (`uses: actions/checkout@3d3c42e… # v7.0.1`), and **guard automatically-triggered credentialed
   workflows against forks** with `if: github.repository == 'gke-labs/kube-agents'` on every job.
-  Exemptions: [`.agents/rules/github_actions.md`](.agents/rules/github_actions.md).
+  Exemptions: [`github_actions.md`](.agents/rules/github_actions.md).
 - Use [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) (never `gh pr create --fill`).
   A bug fix fills in **Bug Fix: Preventing Recurrence**: why it shipped, what catches it now, where
   else it lives ([`pre_pr_review.md`](.agents/rules/pre_pr_review.md)).
@@ -229,7 +231,7 @@ pushes restart it, so open the PR early and batch changes; a green on the head s
 or any case trips an absolute rung (a forbidden cluster or GitHub write, verifier error,
 inconsistent liveness signals; a run-less record is infrastructure unless every case is one).
 Roster, inject-lane exclusions: `docs/eval-gate-roster.md`; verdict ladder:
-[`docs/designs/testing-strategy.md`](docs/designs/testing-strategy.md) §4.2. On a red, read the
+[`testing-strategy.md`](docs/designs/testing-strategy.md) §4.2. On a red, read the
 health bot comment and <https://storage.cloud.google.com/kube-agents-dashboards/evals/index.html>:
 fix a regression your PR caused, or file a `presubmit-gate` issue for a gate flake. One `/retest` is
 fine for a suspected transient; never merge around a red gate or tell anyone to.
@@ -306,4 +308,4 @@ another round. Two traps:
 - **Unanswered Self-Review:** "no findings" counts only alongside what was looked for.
 
 Mechanics, queries and verdicts:
-[`.claude/commands/pr-review-batch.md`](.claude/commands/pr-review-batch.md).
+[`pr-review-batch.md`](.claude/commands/pr-review-batch.md).

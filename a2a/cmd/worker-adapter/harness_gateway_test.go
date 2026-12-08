@@ -126,7 +126,7 @@ func TestACoreAgentWorkerCallsTheGatewayThroughOneProxy(t *testing.T) {
 		started++
 		return workeradapter.StartGatewayProxy(gateway, log)
 	}
-	env, closer, err := startHarnessGateway(persona.CoreAgent, coreAgentBuilder{}.env(podEnv, nil), func(k string) string { return pod[k] }, start, quietLog())
+	env, closer, err := startHarnessGateway(persona.CoreAgent, coreAgentBuilder{}.env(podEnv), func(k string) string { return pod[k] }, start, quietLog())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestCoreAgentsEnvWithholdsEveryModelRoute(t *testing.T) {
 	base := []string{"HOME=/h", "A2A_MODEL=m", "GOOGLE_API_KEY=k", "GOOGLE_GEMINI_BASE_URL=http://x", "GEMINI_API_KEY=g",
 		"GOOGLE_GENAI_USE_VERTEXAI=1", "CLOUD_ML_REGION=r", "ANTHROPIC_BASE_URL=http://g", "AICORE_CLIENT_SECRET=s",
 		"NOT_GOOGLE_X=kept", "GOOGLEX=kept", "GOOGLE_CLOUD_UNIVERSE_DOMAIN=example.com", "PATH=/bin"}
-	got := coreAgentBuilder{}.env(slices.Clone(base), nil)
+	got := coreAgentBuilder{}.env(slices.Clone(base))
 	want := []string{"HOME=/h", "A2A_MODEL=m", "NOT_GOOGLE_X=kept", "GOOGLEX=kept", "GOOGLE_CLOUD_UNIVERSE_DOMAIN=example.com", "PATH=/bin"}
 	if !slices.Equal(got, want) {
 		t.Errorf("env %q, want %q", got, want)

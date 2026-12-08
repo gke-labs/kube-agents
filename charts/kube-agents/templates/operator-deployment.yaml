@@ -222,7 +222,8 @@ spec:
             {{- end }}
             {{- /* The NATS versions a bus upgrade steps through, as version=image
                    pairs (kube-agents.a2aBusHopImages), mirrored like the four
-                   above. Nothing reads it yet (#8031). */}}
+                   above. The operator walks the bus through them to the nats
+                   pin (#8031). */}}
             - name: A2A_NATS_HOP_IMAGES
               value: {{ include "kube-agents.a2aBusHopImages" $ | quote }}
             {{- /* The pull identity for those same pods. Redundant for the CR
@@ -235,7 +236,8 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- /* Operator flags set by first-class values (operator.mcpServer.enabled,
-                   operator.profileDispatcher.enabled, operator.slackTestUsers). */}}
+                   operator.profileDispatcher.enabled, operator.agentSchedules.enabled,
+                   operator.slackTestUsers). */}}
             {{- with (include "kube-agents.operatorFlagEnv" .) }}
             {{- . | nindent 12 }}
             {{- end }}

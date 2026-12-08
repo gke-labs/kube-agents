@@ -500,7 +500,7 @@ tells an operator whether anything of theirs would be refused.
 
 ## 7. Tests
 
-**Per class, at the door** (unit tests against a fake upstream, in `test_credential_proxy.py`):
+**Per class, at the door** (unit tests against a fake upstream, in `test_credential_proxy_api.py`):
 
 - For each class, iterate every route and method in §3.4, including the `/p/{profile}` mirrors.
 - Assert that exactly the harness routes the class's operations map to reach the upstream, door-handled routes such as `GET /api/scope` are answered locally only for classes granted `scope` (never forwarded upstream), and every other request gets the door's refusal, never the upstream's answer.

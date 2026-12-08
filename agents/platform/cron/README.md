@@ -1238,6 +1238,21 @@ SOP itself, and `make docs-check` runs the generator's `--check`, so an edit
 that skips regenerating fails there rather than at 06:20 in production. Run
 `make docs-generate` after touching anything in `../governance/`.
 
+A prompt whose SOP many pull requests edit holds two placeholders in place of
+the numbers, `{sop-line-count}` and `{section-line-range}`: two branches that
+each add a line to the SOP then change no byte of `jobs.json`, and merge with
+no conflict there. `deploy/docker/Dockerfile` copies the roster and the SOPs
+into the image and runs the generator with `--fill` on that copy, so the agent
+gets the numbers of the SOP that the image ships. The build stops if a
+placeholder would stay, the generator's `--check` refuses a placeholder that
+the fill does not reach or that has another spelling, and the test above grades
+the filled text. `PLACEHOLDER_JOBS` in `scripts/test_generate_sop_geography.py`
+names the prompts in this form, and a test there fails when one of them states
+numbers again. A reader of the committed file that gives a prompt to an agent
+outside the image needs the fill before a prompt of this form: the manual
+install does it by hand (its page has the command), and
+`hack/eval/unstructured-reasoning-replay/build_fixture.py` reads another job.
+
 No prompt is quoted here on purpose. A copy in prose is one more place for the
 same numbers to go stale, and the test above checks the roster against the SOPs
 — not this file against the roster.
