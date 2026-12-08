@@ -122,7 +122,7 @@ func TestKubeProxyRedactSecretsIsAlwaysTrue(t *testing.T) {
 }
 
 // A live Deployment's gate variables carried over a failed profile read are
-// the gate's four names only, so a KUBE_PROXY_REDACT_SECRETS entry on the
+// the gate's names only, so a KUBE_PROXY_REDACT_SECRETS entry on the
 // live object is not carried into the render.
 func TestKubeProxyLiveGateEnvCarriesOnlyGateVariables(t *testing.T) {
 	live := buildKubeProxyDeployment(shellSandboxTestAgent(), "", true, "")
