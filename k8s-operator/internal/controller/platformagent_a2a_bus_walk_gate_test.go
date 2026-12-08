@@ -72,9 +72,7 @@ func newBusWalkRig(t *testing.T, replicas int, version string) *busWalkRig {
 		}
 		return s, nil
 	}
-	if replicas == 1 {
-		rig.setStreamsPresent(metav1.ConditionTrue)
-	}
+	rig.setStreamsPresent(metav1.ConditionTrue)
 	return rig
 }
 
@@ -169,6 +167,28 @@ func TestTheGateOnAOneServerBusNeedsItsStreamsPresent(t *testing.T) {
 	if g := rig.gate("2.11.17"); !g.Pass {
 		t.Fatalf("gate = %+v, want a pass", g)
 	}
+	rig.setStreamsPresent(metav1.ConditionFalse)
+	if g := rig.gate("2.11.17"); g.Pass || !strings.Contains(g.Failed, busStreamsPresentConditionType) {
+		t.Fatalf("gate = %+v, want a failure naming %s", g, busStreamsPresentConditionType)
+	}
+}
+
+// On a bus of more than one server, a read that decodes no streams at all
+// (a renamed /jsz field, say) is no evidence the replicas are current: the
+// gate fails closed (#8571).
+func TestTheGateFailsWhenNoStreamIsSeen(t *testing.T) {
+	rig := newBusWalkRig(t, 3, "2.11.17")
+	for pod := range rig.streams {
+		rig.streams[pod] = map[string]a2aBusStreamCluster{}
+	}
+	if g := rig.gate("2.11.17"); g.Pass || !strings.Contains(g.Failed, "no stream") {
+		t.Fatalf("gate = %+v, want a failure saying no stream was seen", g)
+	}
+}
+
+// And it needs the provisioned streams present, as the one-server path does.
+func TestTheGateOnAMultiServerBusNeedsItsStreamsPresent(t *testing.T) {
+	rig := newBusWalkRig(t, 3, "2.11.17")
 	rig.setStreamsPresent(metav1.ConditionFalse)
 	if g := rig.gate("2.11.17"); g.Pass || !strings.Contains(g.Failed, busStreamsPresentConditionType) {
 		t.Fatalf("gate = %+v, want a failure naming %s", g, busStreamsPresentConditionType)

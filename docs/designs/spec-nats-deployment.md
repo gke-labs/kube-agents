@@ -64,7 +64,8 @@ is a rolling restart, recorded before it starts as the guard records any newer v
 next is rendered only once the bus is current on the last: the StatefulSet settled, no
 provision Job running, every server's `/varz` reporting the hop, the meta group led by an
 agreed leader that lists every server as current, and every stream's replicas current by its
-own leader's report. A one-server bus needs its server at the hop and `BusStreamsPresent`. It
+own leader's report, with at least one stream seen; every bus needs `BusStreamsPresent`, and a
+one-server bus is judged by its server alone. It
 has to hold for 4 reads at least 15 seconds apart, and the reconcile requeues every 15 seconds
 while walking. The gate reads servers only, never a client operation: an ephemeral consumer
 create can hang with a server down before 2.14.8 (#7104), which says nothing about the hop.
