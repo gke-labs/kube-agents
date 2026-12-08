@@ -672,6 +672,9 @@ type a2aDispatchProfile struct {
 	QueueTimeoutSeconds   int                `json:"queueTimeoutSeconds"`
 	ActiveDeadlineSeconds int                `json:"activeDeadlineSeconds"`
 	Parameters            []a2aCardParameter `json:"parameters,omitempty"`
+	// Pinned is lib.DispatchProfile's: the profile has spec.clusterRef
+	// (#6667). Omitted when false.
+	Pinned bool `json:"pinned,omitempty"`
 	// Scripts is lib.DispatchProfile's: the profile's spec.scripts (#5622).
 	Scripts []a2aDispatchScript `json:"scripts,omitempty"`
 	// RepositoryReads is lib.DispatchProfile's: the profile's
@@ -855,6 +858,7 @@ func dispatchProfileEntry(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.A
 		JobTemplateRef:        dispatchJobTemplateRef(p.Name, jobTemplates),
 		RepositoryReads:       p.Spec.RepositoryReads,
 		ScriptsOnly:           p.Spec.ScriptsOnly,
+		Pinned:                p.Spec.ClusterRef != nil,
 	}
 	for _, param := range p.Spec.Parameters {
 		dp.Parameters = append(dp.Parameters, a2aCardParameter{Name: param.Name, Required: param.Required})

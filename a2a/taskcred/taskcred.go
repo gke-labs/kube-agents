@@ -339,8 +339,9 @@ type ScheduledRun struct {
 
 // ReportRun is the scheduled built-in run a task below it belongs to (#7950):
 // Task is that run's own task id and Stream the report stream its trigger
-// binds. The broker admits one write to it, the run's declared-intent record
-// (declared-<Task> under Stream), and nothing else. Only
+// binds. Nothing issues it and the broker grants nothing on it: the run's
+// declared-intent record is computed by the broker on the run's own request
+// (#7950), and this reader goes once nothing minted can carry it. Only
 // AudienceCredentialProxy carries one.
 type ReportRun struct {
 	Task   string `json:"task"`

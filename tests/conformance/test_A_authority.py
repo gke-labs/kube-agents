@@ -734,6 +734,76 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
         )
 
 
+class A3AProjectTaskReachesNoCluster(unittest.TestCase):
+    """A3: a task whose target names a project alone reaches no cluster (#6667).
+
+    A `project/<id>` scope contains the scope of each cluster of that project
+    (`Scope.Contains` is a segment prefix rule), so four rules keep a project
+    grant from becoming a cluster credential
+    (docs/designs/profile-reads-with-no-cluster.md rows 3 and 10): the
+    verifier admits profile.run under it on that exact scope alone; the
+    dispatcher refuses a cluster for a profile shaped to read a project; it
+    refuses every child of a project task; and the write permit needs a
+    cluster target.
+    """
+
+    _code = A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn._code
+
+    def test_A3_a_project_scope_is_two_segments_naming_a_project(self) -> None:
+        self.assertEqual(
+            self._code(h.text("a2a_capability_entry"), "(s Scope) IsProject"),
+            'func (s Scope) IsProject() bool { segs := strings.Split(string(s), "/") '
+            'return len(segs) == 2 && segs[0] == "project" && segs[1] != "" }',
+            "Scope.IsProject no longer means exactly project/<id>, so the rules that read it "
+            "either miss a project grant or catch a cluster one",
+        )
+
+    def test_A3_profile_run_under_a_project_grant_admits_that_scope_alone(self) -> None:
+        code = self._code(h.text("a2a_capability_verb"), "PermitsProfile")
+        self.assertIn(
+            "if e.Scope.IsProject() && r != e.Scope { return false, refuse(",
+            code,
+            "PermitsProfile no longer refuses a target other than a project grant's own scope, "
+            "so a cluster credential can be minted under a project's grant",
+        )
+
+    def test_A3_the_dispatcher_refuses_a_cluster_for_a_project_shaped_profile(self) -> None:
+        source = h.text("a2a_dispatch_admission")
+        self.assertIn(
+            'if takesProjectTarget(prof) && (hasLocation || hasCluster) { return "", nil, false,',
+            self._code(source, "taskTarget"),
+            "taskTarget no longer refuses a location or cluster for a profile that declares "
+            "project alone, so a project-shaped profile can be asked about a cluster",
+        )
+        self.assertEqual(
+            self._code(source, "takesProjectTarget"),
+            "func takesProjectTarget(prof lib.DispatchProfile) bool { if prof.Pinned { return false } "
+            "var project, other bool "
+            "for _, p := range prof.Parameters { switch p.Name { case paramProject: project = true "
+            "case paramLocation, paramCluster: other = true } } return project && !other }",
+            "takesProjectTarget no longer means: unpinned, and declares project and neither location nor cluster",
+        )
+
+    def test_A3_a_project_task_runs_no_child(self) -> None:
+        code = self._code(h.text("a2a_dispatch_admission"), "profileParentRefusal")
+        guard = code.find("if via.Scope.IsProject() { return &refusal{")
+        self.assertNotEqual(-1, guard, "profileParentRefusal no longer refuses every child of a project task")
+        self.assertLess(
+            guard,
+            code.find("via.Scope.Contains(target)"),
+            "the project-parent refusal runs after the containment check, which a project scope passes for its clusters",
+        )
+
+    def test_A3_a_project_target_never_carries_a_permit(self) -> None:
+        self.assertEqual(
+            self._code(h.text("a2a_dispatch_admission"), "carriesPermit"),
+            "func carriesPermit(changeRequested bool, cluster *taskcred.Target) bool { "
+            "return changeRequested && cluster != nil && cluster.IsCluster() }",
+            "carriesPermit no longer requires a cluster target, so a project task's credential "
+            "can carry the write permit",
+        )
+
+
 class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
     """A3: a profile worker's cluster and project come from its signed task credential.
 
@@ -2261,6 +2331,78 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                             self.assertEqual([], received)
                     # Every reader with the read scope reads every run's record.
                     self.assertEqual([200], handle("GET", f"{stream}/runs/{prefix}task-7f3b", worker))
+
+    def test_A3_only_the_run_asks_for_its_own_declared_intent_record_with_no_body(self) -> None:
+        # A run's declared-intent record (#7950) moves posture findings to
+        # `declared`, so no task's words may shape it: the broker computes it
+        # (VcsBroker.declared_intent_record). Only the scheduled run itself,
+        # holding its stream's builtin trigger on the install's key, asks for
+        # its own `declared-<task id>`, and a request with a body is refused
+        # with nothing relayed.
+        cp = h.credential_proxy
+        received: list = []
+        searched: list = []
+
+        class Store:
+            def relay(self, method, path, body, writer=None):
+                received.append((method, path, body))
+                return (404, b'{"status":"not_found"}', None) if method == "GET" else (204, b"", None)
+
+        class Search:
+            def declared_intent_record(self, repository, audit_id, run_id):
+                searched.append((repository, audit_id, run_id))
+                return {"run_id": run_id, "repo": repository, "searched": [], "declarations": []}
+
+        publish = "acme%2Fgitops"
+        stream = f"/v1/audit-reports/compliance-audit/{publish}"
+        grant = types.SimpleNamespace(name="schedule/compliance-audit", origin="builtin", stream="compliance-audit")
+        run = cp.Principal(workload="worker", uid="u", role=cp.CALLER_ROLE_PROFILE,
+                           task=types.SimpleNamespace(task="task-7f3a", profile="fleet-audit", trigger=grant))
+        on_demand = cp.Principal(workload="worker", uid="u", role=cp.CALLER_ROLE_PROFILE,
+                                 task=types.SimpleNamespace(task="task-7f3a", profile="fleet-audit", trigger=None))
+        shell = cp.Principal(workload="shell", uid="u", role=cp.CALLER_ROLE_SHELL)
+        a2a_reports = cp.Principal(workload="gateway", uid="u", role=cp.CALLER_ROLE_A2A_REPORTS)
+
+        def handle(path: str, principal, body: bytes = b"") -> list:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.command, handler.path = "PUT", path
+            handler.headers = email.message.Message()
+            handler.principal = principal
+            handler.report_store = Store()
+            handler.report_profiles = frozenset({"fleet-audit"})
+            handler.vcs = Search()
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload.get("code")))
+            handler._refuse_audit_report = lambda status, payload: replies.append((int(status), payload.get("rule")))
+            handler._read_audit_report_body = lambda: body
+            handler._write_audit_report_answer = lambda status, payload, writer=None: replies.append(int(status))
+            handler._handle_audit_reports()
+            return replies
+
+        with mock.patch.object(cp, "report_install_store_keys", return_value=(publish, frozenset({publish}))), \
+                mock.patch.object(cp, "report_publish_repository", return_value="acme/gitops"):
+            own = f"{stream}/runs/declared-task-7f3a"
+            # The run's own empty request reaches the broker's search, and the
+            # record it computed is what is stored.
+            self.assertEqual([200], handle(own, run))
+            self.assertEqual([("acme/gitops", "compliance-audit", "task-7f3a")], searched)
+            self.assertEqual([("GET", own), ("PUT", own)], [(m, p) for m, p, _ in received])
+            for principal, path, rule in (
+                (run, f"{stream}/runs/declared-task-7f3b", cp.RULE_REPORT_DECLARED_RUN),
+                (shell, own, cp.RULE_REPORT_DECLARED_ROLE),
+                (a2a_reports, own, cp.RULE_REPORT_DECLARED_ROLE),
+                (on_demand, own, cp.RULE_REPORT_NO_TRIGGER),
+            ):
+                with self.subTest(path=path, role=principal.role):
+                    received.clear()
+                    searched.clear()
+                    self.assertEqual([(403, rule)], handle(path, principal))
+                    self.assertEqual(([], []), (received, searched))
+            # A body is refused before anything is read or searched.
+            received.clear()
+            searched.clear()
+            self.assertEqual([(400, "DECLARED_INTENT_BODY_REFUSED")], handle(own, run, b"{}"))
+            self.assertEqual(([], []), (received, searched))
 
     def test_A3_a_profile_worker_reaches_no_cluster_through_mcp(self) -> None:
         # The relay has no per-task target check, so a profile worker reaches
