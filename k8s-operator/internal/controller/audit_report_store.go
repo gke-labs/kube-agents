@@ -36,7 +36,7 @@ package controller
 //     ServiceAccount read the JWKS;
 //   - on the broker, a projected token bound to auditReportStoreAudience,
 //     which it presents to the listener, the listener's address, and the
-//     profiles whose tasks may use the store (auditReportProfilesEnv). The
+//     reports allowlist (auditReportProfilesEnv). The
 //     broker's /v1/audit-reports routes read all three;
 //   - the Service <agent>-report-store;
 //   - in <agent>-gateway-netpol, one more ingress rule: the broker's pods to
@@ -101,10 +101,12 @@ const (
 	// On the broker: where the listener is, and the token it presents.
 	auditReportStoreURLEnv       = "AUDIT_REPORT_STORE_URL"
 	auditReportStoreTokenFileEnv = "AUDIT_REPORT_STORE_TOKEN_FILE" // #nosec G101 -- Environment variable name, not a credential
-	// And the AgentProfiles whose tasks may use the store through the broker
-	// (credential_proxy.REPORT_PROFILES_ENV): a task's profile must be named
-	// here to read, and to write with its schedule's trigger. Unset means no
-	// profile task reaches the store.
+	// And the reports allowlist the broker reads
+	// (credential_proxy.REPORT_PROFILES_ENV): a task whose profile is named
+	// here reads every stream, and writes with its schedule's trigger; with
+	// it set, a task of any other profile reads and writes only the stream
+	// its builtin schedule's trigger names. Unset means no profile
+	// task reaches the store.
 	auditReportProfilesEnv = "CREDENTIAL_PROXY_REPORT_PROFILES"
 	// The fleet-audit profile the builtin audits run on, and the platform
 	// specialist (docs/designs/scheduling-on-profiles.md §1 item 4).

@@ -60,8 +60,8 @@ type Health struct {
 	// StopStream is why the dispatcher can't read the stop stream, or ""
 	// (stop.go): while it is set, a stop counts only if heard live.
 	StopStream string
-	// JobAdmission is the last refusal of a Job by the dispatcher Job
-	// admission policy, or "" (job.go).
+	// JobAdmission is the latest refusal of a Job by the dispatcher Job
+	// admission policy for a task still queued, or "" (job.go).
 	JobAdmission string
 }
 
@@ -97,6 +97,7 @@ func (d *Dispatcher) clearWaiting(hk holdKey) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	delete(d.waiting, hk)
+	delete(d.jobRefusals, hk)
 }
 
 // Health reports the current state.
@@ -145,7 +146,7 @@ func (d *Dispatcher) Health() Health {
 	sort.Strings(h.Stalled)
 	h.OpenBreakers, h.HalfOpenBreakers = d.breakers.open(now)
 	h.StopStream = d.stopStreamReport()
-	h.JobAdmission = d.jobAdmissionErr
+	h.JobAdmission = d.jobAdmissionLocked(offering)
 	return h
 }
 

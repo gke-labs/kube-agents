@@ -182,14 +182,21 @@ func TestCollectToolResultTracksAValueWrappedAcrossManyLines(t *testing.T) {
 // alone so the other rules' cost cannot hide the growth: a wrapped head
 // followed by many lone joiner lines (one long value), and many heads whose
 // chain is broken by a line that is not one run (each read and dropped).
-// From n to sizeRatio*n lines the time must grow near linearly; a per-line
-// scan of the text's tail (a quadratic) grows by about sizeRatio squared.
+// From n to sizeRatio*n lines the cost must grow near linearly; a per-line
+// scan of the text's tail, or a value joined by copying, grows by about
+// sizeRatio squared. Read the way TestALongLineOfSchemeWordsScrubsInLinearTime
+// reads it (#8606): CPU time, not wall time, so time spent waiting for a core
+// on a shared runner doesn't count; the short input read on both sides of
+// the long one; and a growth just over the bound read again, since
+// contention only ever adds time.
 func TestScrubAManyLineWrapInLinearTime(t *testing.T) {
 	const (
-		shortLines = 16000
-		sizeRatio  = 4
-		maxGrowth  = 7
-		maxRounds  = 5
+		shortLines  = 16000
+		sizeRatio   = 4
+		maxGrowth   = 8
+		retryGrowth = 12
+		maxRounds   = 3
+		minReading  = 200 * time.Millisecond
 	)
 	inputs := map[string]func(n int) string{
 		"one value over many lines": func(n int) string {
@@ -209,29 +216,39 @@ func TestScrubAManyLineWrapInLinearTime(t *testing.T) {
 			return b.String()
 		},
 	}
-	// The lowest of maxRounds readings, after one warm-up: contention only
-	// adds time.
-	reading := func(in string) time.Duration {
-		scrubWrappedTokens(in, nil)
-		best := time.Duration(1<<63 - 1)
-		for r := 0; r < maxRounds; r++ {
-			start := time.Now()
+	// The CPU time of one scrubWrappedTokens(in), averaged over runs that add
+	// up to minReading.
+	cost := func(t *testing.T, in string) time.Duration {
+		start := processCPUTime(t)
+		for runs := 1; ; runs++ {
 			scrubWrappedTokens(in, nil)
-			if d := time.Since(start); d < best {
-				best = d
+			if spent := processCPUTime(t) - start; spent >= minReading {
+				return spent / time.Duration(runs)
 			}
 		}
-		return best
 	}
 	for name, build := range inputs {
 		t.Run(name, func(t *testing.T) {
 			short, long := build(shortLines), build(shortLines*sizeRatio)
-			a, b := reading(short), reading(long)
-			if a <= 0 {
-				a = time.Microsecond
+			scrubWrappedTokens(short, nil)
+			var shortCost, longCost time.Duration
+			growth := 0.0
+			for round := 1; round <= maxRounds; round++ {
+				shortBefore := cost(t, short)
+				longRead := cost(t, long)
+				shortRead := min(shortBefore, cost(t, short))
+				if round == 1 {
+					shortCost, longCost = shortRead, longRead
+				}
+				shortCost, longCost = min(shortCost, shortRead), min(longCost, longRead)
+				growth = float64(longCost) / float64(shortCost)
+				t.Logf("round %d: %s for %d lines, %s for %d; lowest %s and %s, growth %.1fx", round, shortRead, shortLines, longRead, shortLines*sizeRatio, shortCost, longCost, growth)
+				if growth <= maxGrowth || growth > retryGrowth {
+					break
+				}
 			}
-			if growth := float64(b) / float64(a); growth > maxGrowth {
-				t.Errorf("%d to %d lines: %v to %v, growth %.1fx (linear is %dx)", shortLines, shortLines*sizeRatio, a, b, growth, sizeRatio)
+			if growth > maxGrowth {
+				t.Errorf("%d to %d lines cost %.1fx the CPU time (%s, then %s, each the lowest reading): linear is %dx, quadratic %dx, the bound %dx", shortLines, shortLines*sizeRatio, growth, shortCost, longCost, sizeRatio, sizeRatio*sizeRatio, maxGrowth)
 			}
 		})
 	}

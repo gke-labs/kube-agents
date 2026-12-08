@@ -17,6 +17,16 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 _TOOL_DIR = REPO_ROOT / "hack" / "licenses"
 _PIN = re.compile(r"^\s*github\.com/google/go-licenses/v2\s+(v\S+)", re.MULTILINE)
+# The lowest version of each module the go-licenses binary may link: govulncheck
+# reported GO-2026-5970 (golang.org/x/text, reachable) and module-level
+# vulnerabilities in golang.org/x/net and golang.org/x/mod below these. A later
+# dependency update may raise a requirement and must not lower one.
+_VULNERABILITY_FLOORS = {
+    "golang.org/x/mod": (0, 43, 0),
+    "golang.org/x/net": (0, 63, 0),
+    "golang.org/x/text": (0, 44, 0),
+}
+_REQUIREMENT = re.compile(r"^\s*(\S+)\s+v(\d+)\.(\d+)\.(\d+)(?:\s|$)", re.MULTILINE)
 _ARG_VERSION = re.compile(r"^ARG GO_LICENSES_VERSION=(\S+)\s*$", re.MULTILINE)
 _ARG_ALLOWED = re.compile(r"^ARG GO_LICENSES_ALLOWED=(\S+)\s*$", re.MULTILINE)
 _INSTALL = "go install github.com/google/go-licenses/v2@${GO_LICENSES_VERSION}"
@@ -64,6 +74,10 @@ def _pinned_version() -> str:
     return match.group(1)
 
 
+def _required_versions(go_mod: str) -> dict[str, tuple[int, ...]]:
+    return {name: tuple(int(part) for part in parts) for name, *parts in _REQUIREMENT.findall(go_mod)}
+
+
 def _allowed() -> str:
     lines = (_TOOL_DIR / "allowed-licenses.txt").read_text().splitlines()
     return ",".join(line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#"))
@@ -98,6 +112,13 @@ class LicenseNoticesTest(unittest.TestCase):
                 for name, pattern in (("check", _CHECKED), ("save", _SAVED)):
                     named = {pkg for match in pattern.findall(text) for pkg in match.split()}
                     self.assertEqual(named, built, f"go-licenses {name} names other packages than the image builds")
+
+    def test_the_tool_module_stays_at_or_above_the_fixed_versions(self):
+        required = _required_versions((_TOOL_DIR / "go.mod").read_text())
+        for module, floor in _VULNERABILITY_FLOORS.items():
+            with self.subTest(module=module):
+                self.assertIn(module, required, f"hack/licenses/go.mod does not require {module}")
+                self.assertGreaterEqual(required[module], floor, f"{module} is below the version that has the fix")
 
     def test_license_copies_match_the_root_license(self):
         root = (REPO_ROOT / "LICENSE").read_bytes()
