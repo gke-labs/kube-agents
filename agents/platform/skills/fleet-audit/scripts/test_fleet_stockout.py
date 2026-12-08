@@ -2580,21 +2580,26 @@ def listed_cluster(location, *machine_types, **extra):
 
 
 class PoolFamiliesByRegionTest(unittest.TestCase):
-    def test_families_with_their_own_quota_are_kept_per_region(self):
+    def test_families_with_a_per_family_bucket_are_kept_per_region(self):
         clusters = [
             listed_cluster("us-central1-a", "n4-standard-8", "c4-highcpu-4"),
             listed_cluster("us-central1", "n4d-standard-2"),
-            listed_cluster("us-east4", "n2-standard-4"),
+            listed_cluster("us-east4", "c3d-standard-8", "n2-standard-4"),
         ]
         self.assertEqual(
             fs.pool_families_by_region(clusters),
-            {"us-central1": {"n4", "c4", "n4d"}, "us-east4": {"n2"}},
+            {"us-central1": {"n4", "c4", "n4d"}, "us-east4": {"c3d"}},
         )
 
-    def test_families_drawing_on_cpus_or_tpu_quota_are_left_out(self):
-        clusters = [listed_cluster("us-central1", "e2-standard-4", "n1-standard-2", "custom-4-8192",
-                                   "g1-small", "ct5lp-hightpu-4t")]
-        self.assertEqual(fs.pool_families_by_region(clusters), {})
+    def test_families_with_no_per_family_bucket_are_left_out(self):
+        """`CPUS` (n1, e2), an older family's own metric (n2), Autopilot's
+        `ek`, the GPU-bound families and the TPU hosts have no bucket under
+        `cpus_per_vm_family`, so there is no unmeasured limit to note."""
+        for machine_type in ("e2-standard-4", "n1-standard-2", "custom-4-8192", "g1-small", "n2-standard-4",
+                             "ek-standard-8", "g2-standard-8", "a3-highgpu-8g", "a4-highgpu-8g",
+                             "ct5lp-hightpu-4t"):
+            with self.subTest(machine_type=machine_type):
+                self.assertEqual(fs.pool_families_by_region([listed_cluster("us-central1", machine_type)]), {})
 
     def test_a_listing_without_pools_adds_nothing(self):
         for cluster in ({"name": "c1", "location": "us-central1"},
@@ -4875,20 +4880,23 @@ class CollectProjectTest(unittest.TestCase):
             return run_of(0, "")
         return run
 
-    def test_a_family_the_read_does_not_list_is_named_as_unmeasured(self):
+    def test_a_family_the_read_does_not_list_is_noted_as_unmeasured(self):
         """`regions describe` has no `N4_CPUS` or `C4_CPUS`; with no line
-        saying so, a fleet of n4 pools read as one with headroom."""
+        saying so, a fleet of n4 pools read as one with headroom. A note, not a
+        limitation: the read will never list them, and a limitation would make
+        every such run partial."""
         run = self.quota_run({"us-central1": [{"metric": "CPUS", "limit": 24, "usage": 4},
                                               {"metric": "N2_CPUS", "limit": 24, "usage": 0}]})
         entry = fs.collect_project("acme", {"us-central1"}, run=run,
                                    pool_families={"us-central1": {"n4", "c4", "n2"}})
+        self.assertNotIn("limitations", entry)
         self.assertEqual(
-            entry["limitations"],
+            entry["notes"],
             "quota-exhaustion-risk did not measure the per-family CPU quota of C4, N4 in us-central1: "
             "`gcloud compute regions describe` lists no C4_CPUS, N4_CPUS metric there, and the Service Usage "
             "read that holds those limits (`compute.googleapis.com/cpus_per_vm_family`) reports no usage",
         )
-        # A note, not a failed read: the metrics the region does list were checked.
+        # Not a failed read either: the metrics the region does list were checked.
         self.assertNotIn("checks_unevaluated", entry)
         self.assertEqual([c["check"] for c in entry["commands"]], ["reservation-mismatch-risk", "quota-exhaustion-risk"])
 
@@ -4899,6 +4907,7 @@ class CollectProjectTest(unittest.TestCase):
             with self.subTest(families=families):
                 entry = fs.collect_project("acme", {"us-central1"}, run=run, pool_families=families)
                 self.assertNotIn("limitations", entry)
+                self.assertNotIn("notes", entry)
 
     def test_a_region_whose_read_failed_is_not_also_called_unmeasured_by_family(self):
         run = self.quota_run({"us-central1": [{"metric": "N2_CPUS", "limit": 24, "usage": 0}]})
@@ -4906,6 +4915,7 @@ class CollectProjectTest(unittest.TestCase):
                                    pool_families={"us-central1": {"n2"}, "us-east4": {"n4"}})
         self.assertIn("could not read these regions: us-east4", entry["limitations"])
         self.assertNotIn("per-family", entry["limitations"])
+        self.assertNotIn("notes", entry)
 
     def test_the_sweep_hands_each_project_its_pools_families(self):
         def cluster_list(project):
@@ -4916,7 +4926,8 @@ class CollectProjectTest(unittest.TestCase):
             with patch.object(fs, "KUBECONFIG_DIR", Path(tmp)):
                 manifest = fs.collect_fleet("acme", run=fleet_run({}, projects="acme\n", cluster_list=cluster_list))
         project = next(c for c in manifest["clusters"] if c["name"] == "project/acme")
-        self.assertIn("per-family CPU quota of N4 in us-central1", project["limitations"])
+        self.assertIn("per-family CPU quota of N4 in us-central1", project["notes"])
+        self.assertNotIn("limitations", project)
 
     def test_no_data_is_unevaluated_not_absent(self):
         """Both reads failing used to drop the project entry, which reads as

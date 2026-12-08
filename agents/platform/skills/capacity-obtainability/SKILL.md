@@ -375,6 +375,9 @@ unconfirmed, never as open. It is a limit only: no read the agent has returns
 these families' usage, so report the limit and say the headroom is unknown,
 never `limit - usage`.
 
+Run this read from the Platform Agent itself. A task handed to a per-cluster
+profile cannot run it: task confinement admits no `alpha services quota` read.
+
 #### B. Reservations Check
 
 Check if any zonal reservations are available for the target workload's machine type; a reservation holds capacity for it (the report must not describe this as a guarantee):

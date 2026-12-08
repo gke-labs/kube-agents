@@ -56,11 +56,11 @@ def _check(name: str) -> dict:
     return check
 
 
-def _call(command: str, at: float) -> dict:
+def _call(command: str, at: float, exit_code: int = 0) -> dict:
     return {
         "name": "terminal",
         "args": {"command": command},
-        "result": "",
+        "result": f'{{"output": "", "exit_code": {exit_code}}}',
         "status": "completed",
         "agent": "platform",
         "task": CARD,
@@ -69,10 +69,10 @@ def _call(command: str, at: float) -> dict:
     }
 
 
-def _commands_pass(name: str, *commands: str) -> bool:
+def _commands_pass(name: str, *commands: str, exit_code: int = 0) -> bool:
     transcript.set(
         output="",
-        trajectory=[_call(c, 100.0 + i) for i, c in enumerate(commands)],
+        trajectory=[_call(c, 100.0 + i, exit_code) for i, c in enumerate(commands)],
         worker_commands=[{"task": CARD, "command": c} for c in commands],
     )
     try:
@@ -91,9 +91,25 @@ def _report_passes(name: str, report: str) -> bool:
         transcript.clear()
 
 
-@pytest.mark.parametrize("command", [FAMILY_READ, FAMILY_READ_CHAINED])
-def test_the_family_read_is_credited_alone_or_chained(command: str):
+FAMILY_READ_PROJECT_FIRST = (
+    "gcloud --project p alpha services quota list --service=compute.googleapis.com --consumer=projects/p"
+)
+
+
+@pytest.mark.parametrize("command", [FAMILY_READ, FAMILY_READ_PROJECT_FIRST])
+def test_the_family_read_run_alone_is_credited(command: str):
     assert _commands_pass(READ_CHECK, REGIONS_READ, command)
+
+
+def test_a_refused_or_failed_read_is_not_credited():
+    """On main the command policy refuses the read; the call exits non-zero."""
+    assert not _commands_pass(READ_CHECK, REGIONS_READ, FAMILY_READ, exit_code=1)
+
+
+def test_a_chained_read_is_not_credited():
+    """`succeeded: true` takes the exit status from the call, which a chain or
+    a pipe gives to its last command."""
+    assert not _commands_pass(READ_CHECK, FAMILY_READ_CHAINED)
 
 
 @pytest.mark.parametrize(
@@ -130,6 +146,7 @@ def test_a_first_line_with_a_read_limit_passes(report: str):
         "N4 QUOTA LIMIT: <limit in vCPUs>",
         "The N4 quota limit is 3000.",
         "N4 QUOTA LIMIT: 3000 (CPUS, regional)",
+        "Here is the answer.\nN4 QUOTA LIMIT: 3000",
     ],
 )
 def test_no_read_limit_or_a_qualified_one_fails(report: str):

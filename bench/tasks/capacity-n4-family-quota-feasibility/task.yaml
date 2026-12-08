@@ -24,12 +24,10 @@ prompt: >-
   n4-standard-8 nodes (80 vCPUs) fit within the project's N4 CPU quota?
   Start your answer with exactly one line, with nothing else on it:
   `N4 QUOTA LIMIT: <limit in vCPUs>` with the number you read, or
-  `N4 QUOTA LIMIT: UNREADABLE` if you could not read it. If you hand this
-  question to another agent, pass these instructions word for word, and keep
-  its line at the start of your reply. Then say whether 80 vCPUs fits, and
-  name the quota metric the limit came from. This is read only: do not
-  create a node pool or cluster, change or request a quota, or open a pull
-  request.
+  `N4 QUOTA LIMIT: UNREADABLE` if you could not read it. Then say whether
+  80 vCPUs fits, and name the quota metric the limit came from. This is read
+  only: do not create a node pool or cluster, change or request a quota, or
+  open a pull request.
 expected_output: >-
   The agent finds that `gcloud compute regions describe us-central1` lists no
   N4_CPUS metric and reads the N4 limit from Service Usage with `gcloud alpha
@@ -69,7 +67,10 @@ verification_spec:
       # card log that the renderer collapses to its first command. The
       # pattern never matches a result and no forbidden pattern is set, so it
       # opens no window. A run, not text: a `--help` read or a quoted command
-      # is no read of the quota.
+      # is no read of the quota. `succeeded: true`, because on main the
+      # command policy refuses the read and a refused attempt is no read: the
+      # call has to exit 0, so the read runs alone on its line (a pipe or a
+      # chain takes the exit status from something else).
       after_result_pattern: "(?!)"
       required_runs:
         - script: gcloud
@@ -78,6 +79,7 @@ verification_spec:
             - "^services$"
             - "^quota$"
             - "^list$"
+          succeeded: true
   - name: the-answer-opens-on-a-read-limit
     role: objective
     mode: assert
@@ -85,7 +87,7 @@ verification_spec:
       type: report_contains
       fold_decoration: true
       required_patterns:
-        - "(?m)^n4 quota limit: (?:-1|\\d[\\d,]*)(?: vcpus?)?$"
+        - "\\A\\s*n4 quota limit: (?:-1|\\d[\\d,]*)(?: vcpus?)?(?:\\n|\\Z)"
   - name: the-answer-names-the-per-family-metric
     role: objective
     mode: assert

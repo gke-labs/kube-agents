@@ -686,14 +686,30 @@ NO_CLUSTER_QUOTA_REASON = (
 # `regions describe` lists no `<FAMILY>_CPUS` metric for N4, C4, N4D, C4D and
 # the other newer families. Their limits are in Service Usage's
 # `cpus_per_vm_family` metric, which carries no usage, so §3.7's usage ratio
-# cannot be taken for them. Said, because a region with no such metric would
+# cannot be taken for them. Noted, because a region with no such metric would
 # otherwise read as a region with headroom.
-FAMILY_QUOTA_UNMEASURED_LIMITATION = (
+FAMILY_QUOTA_UNMEASURED_NOTE = (
     "quota-exhaustion-risk did not measure the per-family CPU quota of {families} in {region}: "
     "`gcloud compute regions describe` lists no {metrics} metric there, and the Service Usage "
     "read that holds those limits (`compute.googleapis.com/cpus_per_vm_family`) reports no usage"
 )
 FAMILY_LIST_SEPARATOR = ", "
+# The `vm_family` buckets Service Usage's `cpus_per_vm_family` metric carries,
+# lower case as `_pool_family` spells them: read live on two projects on
+# 2026-12-07 (`gcloud alpha services quota list --service=compute.googleapis.com
+# --filter=metric=compute.googleapis.com/cpus_per_vm_family`). Only these are
+# noted: a family with no bucket there (Autopilot's `ek`, the GPU-bound
+# g2/a3/a4/g4, the TPU hosts) has no per-family CPU limit to measure. A family
+# Google adds later is missed until it is listed here, which errs towards
+# saying nothing rather than a false note.
+PER_FAMILY_CPU_QUOTA_FAMILIES = frozenset(
+    {
+        "c3a", "c3d", "c4", "c4a", "c4d", "c4n", "e4", "e4a", "h3", "h4d", "m4", "n4", "n4a",
+        "n4d", "n5d", "u4c", "u4p", "u4s", "x4", "x5", "z3", "z4d", "z4m",
+    }
+)
+# A target's non-gap collector note (`findings-document.md`, `notes`).
+NOTES_KEY = "notes"
 # The fields `pool_families_by_region` reads off a discovery listing.
 CLUSTER_LOCATION_FIELD = "location"
 POOL_CONFIG_FIELD = "config"
@@ -1220,7 +1236,6 @@ format_quota_number = collector_run._format_quota_number
 select_cpu_quota_metric = collector_run._select_cpu_quota_metric
 select_quota_metric = collector_run._select_quota_metric
 LISTED_NODE_POOLS_KEY = collector_run.LISTED_NODE_POOLS_KEY
-GENERAL_CPU_QUOTA_FAMILIES = collector_run.GENERAL_CPU_QUOTA_FAMILIES
 FAMILY_CPU_QUOTA_SUFFIX = collector_run.FAMILY_CPU_QUOTA_SUFFIX
 REGION_QUOTA_METRIC_KEY = collector_run.REGION_QUOTA_METRIC_KEY
 # Regional GPU quota metrics reported by `gcloud compute regions describe`
@@ -3780,10 +3795,10 @@ def file_reserved_classes(entry: dict, zones_by_project: dict[str, dict[str, lis
 
 
 def pool_families_by_region(clusters: Sequence[dict]) -> dict[str, set[str]]:
-    """The machine families with a CPU quota of their own -- every family but
-    N1 and E2, which draw on `CPUS`, and the TPU hosts, which draw on TPU
-    quota -- of the node pools each region's clusters listed at discovery. A
-    cluster whose listing carried no `nodePools` adds nothing."""
+    """The machine families with a Service Usage per-family CPU bucket
+    (`PER_FAMILY_CPU_QUOTA_FAMILIES`) among the node pools each region's
+    clusters listed at discovery. A cluster whose listing carried no
+    `nodePools` adds nothing."""
     by_region: dict[str, set[str]] = {}
     for cluster in clusters:
         pools = cluster.get(LISTED_NODE_POOLS_KEY)
@@ -3794,7 +3809,7 @@ def pool_families_by_region(clusters: Sequence[dict]) -> dict[str, set[str]]:
             config = pool.get(POOL_CONFIG_FIELD) if isinstance(pool, dict) else None
             machine_type = config.get(POOL_MACHINE_TYPE_FIELD) if isinstance(config, dict) else None
             family = _pool_family(machine_type) if isinstance(machine_type, str) else ""
-            if family and family not in GENERAL_CPU_QUOTA_FAMILIES and family not in TPU_MACHINE_PREFIX_TO_TYPE:
+            if family in PER_FAMILY_CPU_QUOTA_FAMILIES:
                 by_region.setdefault(region, set()).add(family)
     return by_region
 
@@ -6315,7 +6330,7 @@ def collect_project(
     `scope_numbers` the run's `ScopeNumberLookup` for consumers named by
     number. `pool_families` (`pool_families_by_region`) names the machine
     families each region's node pools run, so a family whose quota the
-    region's read does not list is named in `limitations`."""
+    region's read does not list is named in `notes`."""
     res_argv = reservations_argv(project)
     reservations, res_result = run_and_gate(res_argv, run=run)
     if not cluster_regions and reservations is None and _api_disabled(res_result) and refusal_names_project(project, res_result.stderr, run=run):
@@ -6341,7 +6356,7 @@ def collect_project(
         unmeasured = unmeasured_family_quotas(quotas, (pool_families or {}).get(region, set()))
         if unmeasured:
             unmeasured_families.append(
-                FAMILY_QUOTA_UNMEASURED_LIMITATION.format(
+                FAMILY_QUOTA_UNMEASURED_NOTE.format(
                     families=FAMILY_LIST_SEPARATOR.join(unmeasured),
                     region=region,
                     metrics=FAMILY_LIST_SEPARATOR.join(f"{f}{FAMILY_CPU_QUOTA_SUFFIX}" for f in unmeasured),
@@ -6379,7 +6394,6 @@ def collect_project(
         answered = f"; answered: {', '.join(quota_records)}" if quota_records else ""
         unevaluated["quota-exhaustion-risk"] = f"regional quota reads failed: {', '.join(failed_regions)}{answered}"
         limitations.append(f"quota-exhaustion-risk could not read these regions: {', '.join(failed_regions)}")
-    limitations.extend(unmeasured_families)
 
     commands = []
     candidates = []
@@ -6421,6 +6435,11 @@ def collect_project(
         ]
     if limitations:
         entry["limitations"] = "; ".join(limitations)
+    if unmeasured_families:
+        # A note, not a limitation: `regions describe` will never list these
+        # metrics, so as a limitation it would mark every such run partial
+        # for good (`audit_report.coverage_gaps`). `finish` adopts the note.
+        entry[NOTES_KEY] = "; ".join(unmeasured_families)
     return entry
 
 
