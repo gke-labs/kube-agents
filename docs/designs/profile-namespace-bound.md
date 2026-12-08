@@ -643,8 +643,9 @@ of row 2, the rule id `caller.task-namespace`, the kind `TeamBinding`, and the t
 
 ### Answers of the build
 
-The list has no answer now. Proposed: the change that an item names records its answer here,
-in one line. The first three items are the three checks of "Done when" 9.
+The third item has its answer; the other items have none now. Proposed: the change that an item
+names records its answer here, in one line. The first three items are the three checks of "Done
+when" 9.
 
 - The API requests of `kubectl describe` and `kubectl top pod` for a namespace, against the
   table of [The request rule](#the-request-rule). The change with the handler tests of the gate
@@ -655,6 +656,9 @@ in one line. The first three items are the three checks of "Done when" 9.
 - What the worker adapter of today does with a target key that it does not know. This is also
   the result of the state "The worker adapter is below A" of row 6. The change with the fixture
   of a namespace target records the answer.
+  The answer: the routing drops the key and routes by the cluster of the other three keys, with
+  no refusal for the key and no namespace bound of its own, and the script check refuses the
+  whole credential, so a script run is closed.
 - Each case for which the design has no line. Proposed: the change that meets the case adds
   the line at its row as a proposal, and names it here. The approver decides the line, as for
   each row. Three cases are known. A bound profile has a tier that is a Tier of the mode

@@ -908,6 +908,19 @@ func TestTheTargetContextComesFromTheCredentialsClaims(t *testing.T) {
 		claimsCredential(`{"nats":{"target":{"project":"proj"}}}`):                                       {"", true},
 		claimsCredential(`{"nats":{"target":{"project":"proj","location":"","cluster":""}}}`):            {"", true},
 		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":""}}}`): {"", true},
+		// The routing's half of the state "The worker adapter is below A" of
+		// docs/designs/profile-namespace-bound.md (#3009): a target with the
+		// key namespace. taskcred.UnverifiedTarget is a plain json.Unmarshal
+		// into Target, which has no such field: the key is dropped in any
+		// case, with any value and when it comes twice, and the context is
+		// the one the other three keys name. With no location and cluster
+		// the target is not a cluster, as a project's.
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":"alpha","namespace":"team-a"}}}`):                      {"gke_proj_us-central1_alpha", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","namespace":"team-a"}}}`):                                                                 {"", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":"alpha","namespace":""}}}`):                            {"gke_proj_us-central1_alpha", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":"alpha","namespace":null}}}`):                          {"gke_proj_us-central1_alpha", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":"alpha","Namespace":"team-a"}}}`):                      {"gke_proj_us-central1_alpha", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":"alpha","namespace":"team-b","namespace":"team-a"}}}`): {"gke_proj_us-central1_alpha", true},
 	} {
 		if context, targeted := taskTargetContext(credential); context != want.context || targeted != want.targeted {
 			t.Errorf("taskTargetContext(%q) = %q, %v; want %q, %v", credential, context, targeted, want.context, want.targeted)

@@ -175,6 +175,7 @@ class GoldenFixtureTest(unittest.TestCase):
             *(name for name, _ in CLAIMS_ONLY_REFUSED),
             *REPO_READ_ACCEPTED,
             *(name for name, _ in REPO_READ_REFUSED),
+            *(name for name, _ in NAMESPACE_TARGET_REFUSED),
             "a null requester",
             "a null scheduled run",
         ):
@@ -506,6 +507,44 @@ class ProjectTargetTest(unittest.TestCase):
                 with self.assertRaisesRegex(TaskCredentialError, "has no '(cluster|location)'"):
                     task_credential._exact_keys(
                         claim, task_credential.TARGET_CLAIMS, task_credential.TARGET_CLAIMS, "nats.target"
+                    )
+
+
+# The fixtures of a namespace target (#3009,
+# docs/designs/profile-namespace-bound.md) by name: both verifiers refuse each,
+# this one with the refusal named here.
+NAMESPACE_TARGET_REFUSED = (
+    ("a namespace target", "unknown key 'namespace'"),
+    ("a namespace target with no location and no cluster", "unknown key 'namespace'"),
+    ("a namespace target with an empty namespace", "unknown key 'namespace'"),
+    ("a namespace target with a null namespace", "unknown key 'namespace'"),
+    ("a namespace target with a case-variant namespace key", "unknown key 'Namespace'"),
+    ("a namespace target with a duplicate namespace key", "key 'namespace' appears twice"),
+    ("a namespace target, a builtin schedule trigger naming a script", "unknown key 'namespace'"),
+)
+
+
+class NamespaceTargetTest(unittest.TestCase):
+    """A namespace target (#3009): no target key this verifier knows.
+
+    This verifier's half of the state "The proxy or the broker is below A, and
+    a bound credential exists" of docs/designs/profile-namespace-bound.md.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = load_fixtures()
+        cls.cases = {c["name"]: c for c in cls.doc["cases"]}
+
+    def test_each_target_with_a_namespace_key_is_refused_by_name(self):
+        for name, message in NAMESPACE_TARGET_REFUSED:
+            with self.subTest(case=name):
+                case = self.cases[name]
+                self.assertFalse(case["go_ok"])
+                with self.assertRaisesRegex(TaskCredentialError, message):
+                    task_credential.verify(
+                        case["token"], tuple(self.doc["trusted"]), now=case["now"],
+                        max_lifetime=self.doc["max_lifetime_seconds"], skew=self.doc["skew_seconds"],
                     )
 
 
