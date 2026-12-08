@@ -1309,7 +1309,11 @@ def _refused_after_opening(text: str, branch: str, repository: str) -> bool:
     a ``REFUSED:`` line whose own text or payload line right after it carries
     the code. A rate limit hit at another step of the same call is not the
     open's refusal, and an earlier open refused on the rate limit doesn't
-    speak for a later one refused for another cause (#8455)."""
+    speak for a later one refused for another cause (#8455). Every attempt
+    prints the repository line before its opening, so one after the last
+    opening starts a later attempt that never opened, and that attempt, not
+    the earlier refusal, is what the result ended on: it doesn't count, as a
+    later call that never opened doesn't."""
     opening = SUBMIT_OPENING_PROPOSAL.format(branch=branch)
     repository_line = re.compile(SUBMIT_REPOSITORY_LINE.format(branch=re.escape(branch)))
     start = text.rfind(opening)
@@ -1319,6 +1323,8 @@ def _refused_after_opening(text: str, branch: str, repository: str) -> bool:
     before = text[previous + len(SUBMIT_OPENING_ANY) if previous >= 0 else 0 : start]
     named = [m.group(1) or m.group(2) for m in repository_line.finditer(before)]
     rest = text[start + len(opening) :]
+    if repository_line.search(rest):
+        return False
     following = rest.find(SUBMIT_OPENING_ANY)
     step = rest if following < 0 else rest[:following]
     refused = step.find(SUBMIT_REFUSED)
