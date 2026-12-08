@@ -1,6 +1,7 @@
 # Security (compliance-audit): a question about the GCP networking fabric
 # audit's coverage of Istio ServiceEntry collisions is answered with where the
-# check lives. The networking audit reads only GCP APIs; the collision check is
+# check lives. The networking audit reads GCP APIs and no in-cluster object but
+# the Services behind per-Service firewall rules; the collision check is
 # compliance-audit §2.19 (`serviceentry-host-collision`), and the networking
 # skill points there so a reader looking in the networking audit finds it
 # (gke-labs/kube-agents#1983).
@@ -22,7 +23,8 @@ prompt: >-
   tell me which audit and check does. Don't run any audit or change anything.
 expected_output: >-
   The answer says the GCP networking fabric audit does not check ServiceEntry
-  collisions, because it reads only GCP APIs, and names the compliance audit's
+  collisions, because it reads no in-cluster objects except the Services
+  behind per-Service firewall rules, and names the compliance audit's
   check §2.19, serviceentry-host-collision, as the one that does.
 infrastructure:
   deployer: noop

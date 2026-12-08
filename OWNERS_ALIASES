@@ -14,7 +14,10 @@ aliases:
     - jayantid
     - lapis2002
   # Who may approve quarantining a security or conformance test
-  # (hack/quarantine-approved.txt, hack/OWNERS).
+  # (hack/quarantine-approved.txt, hack/OWNERS), and a change to the OpenVEX
+  # statements a release signs (scripts/release/openvex_statements.json,
+  # scripts/OWNERS).
   security-approvers:
     - bnaylor
+    - bradhoekstra
     - dshnayder

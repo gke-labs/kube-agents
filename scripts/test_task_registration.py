@@ -75,8 +75,8 @@ class TestEveryTaskIsRegistered(unittest.TestCase):
         registered = validator.registered_cases()
         self.assertIsNotNone(
             registered,
-            "Could not read hack/eval/presubmit-cases.txt and nightly-cases.txt "
-            "as case lists -- a file is missing or holds a malformed line.",
+            "Could not read hack/eval/presubmit-cases.txt, nightly-cases.txt and "
+            "fleet-audit-lane-cases.txt as case lists -- a file is missing or holds a malformed line.",
         )
         excluded = set(validator.KNOWN_UNREGISTERED) | set(validator.FIXTURE_NOT_READY)
         orphans = sorted(
@@ -94,14 +94,16 @@ class TestEveryTaskIsRegistered(unittest.TestCase):
         )
 
     def test_every_task_is_in_exactly_one_place(self):
-        # Presubmit, nightly, the validated-capabilities suite line, FIXTURE_NOT_READY
-        # and KNOWN_UNREGISTERED are five answers to one question; a case with
+        # Presubmit, nightly, the fleet-audit lane (#7832), the validated-capabilities
+        # suite line, FIXTURE_NOT_READY and KNOWN_UNREGISTERED are six answers to
+        # one question; a case with
         # two of them has a stale one. The shell rejects the presubmit/nightly overlap itself (it
         # would run the case twice a night); the allowlist overlaps are the
         # validator's stale sweep, asserted here as one set rule.
         homes = {
             "presubmit-cases.txt": set(eval_rosters.presubmit_cases()),
             "nightly-cases.txt": set(eval_rosters.nightly_cases()),
+            "fleet-audit-lane-cases.txt": set(eval_rosters.fleet_audit_lane_cases()),
             "suite: validated-capabilities (task files)": set(eval_rosters.validated_capabilities_cases()),
             "FIXTURE_NOT_READY": set(validator.FIXTURE_NOT_READY),
             "KNOWN_UNREGISTERED": set(validator.KNOWN_UNREGISTERED),
