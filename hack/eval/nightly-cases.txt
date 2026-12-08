@@ -1936,7 +1936,6 @@
 # profile per run (delegating_profile, #7191). Needs the inject door and the
 # AgentProfile dispatcher with profiles.cluster, which every CI eval install
 # runs.
-./tasks/profile-delegates-a-read-and-uses-it/task.yaml
 
 # A change request whose fix lives in a repository the agent reads and does
 # not write (#4905, defect 4 of #2597): the worker follows the HelmRelease

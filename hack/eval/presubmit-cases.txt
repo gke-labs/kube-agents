@@ -286,6 +286,8 @@
 # ledger). This line took fleet-audits off the
 # docs/designs/domains.yaml allowlist.
 ./tasks/compliance-rbac-overgrant/task.yaml
+# TWIN ONLY (#7904 live validation, never merged): one smoke run of the delegating profile case.
+./tasks/profile-delegates-a-read-and-uses-it/task.yaml
 
 # ── Held out: seated here without a roster line ──────────────────────────────
 # The documented exception to the 2026-09-22 rule above, one case per
