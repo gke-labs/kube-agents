@@ -1772,6 +1772,9 @@ SHELL_KUBECTL_REFUSAL_HINT = (
     "and the operator's AGENT_SANDBOX_IMAGE."
 )
 RULE_CALLER_KUBECTL_FLAG = "caller.kubectl-flag"
+# A project task (#6667) names no cluster, so it is given no kubeconfig, and a
+# request for one is refused rather than ignored.
+RULE_PROJECT_TASK_KUBECONFIG = "project-task-kubeconfig"
 RULE_CALLER_VCS_VERB = "caller.vcs-verb-role"
 # A profile caller at the version-control routes without a task credential,
 # or at a write verb without the permit its credential must carry (#3993).
@@ -20176,14 +20179,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         # rather than ignored.
                         LOGGER.warning(
                             "command outside the task's target request_id=%s principal=%s rule=%s",
-                            request_id, principal_label, "project-task-kubeconfig",
-                            extra=audit(AUDIT_STATUS_BLOCKED, rule="project-task-kubeconfig"),
+                            request_id, principal_label, RULE_PROJECT_TASK_KUBECONFIG,
+                            extra=audit(AUDIT_STATUS_BLOCKED, rule=RULE_PROJECT_TASK_KUBECONFIG),
                         )
                         count(TOOL_STATUS_BLOCKED)
                         self._json(HTTPStatus.FORBIDDEN, {
                             "status": "blocked",
                             "code": "SECURITY_POLICY_BLOCKED",
-                            "rule": "project-task-kubeconfig",
+                            "rule": RULE_PROJECT_TASK_KUBECONFIG,
                             "message": (
                                 f"this profile task's target is project {target.project} and no cluster, "
                                 "so it gets no kubeconfig."

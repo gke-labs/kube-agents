@@ -1095,7 +1095,7 @@ class ProfileRouteTest(unittest.TestCase):
         # names no cluster to build one for.
         status, body = self.post({"argv": ["gcloud", "compute", "instances", "list"], "wantsKubeconfig": True}, token=project)
         self.assertEqual(403, status, body)
-        self.assertEqual("project-task-kubeconfig", body["rule"])
+        self.assertEqual(credential_proxy.RULE_PROJECT_TASK_KUBECONFIG, body["rule"])
         self.assertEqual([], self.executor.calls)
 
     def test_a_refused_credential_is_refused_even_for_a_local_command(self):
