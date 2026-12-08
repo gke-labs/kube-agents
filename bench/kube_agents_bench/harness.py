@@ -1570,8 +1570,9 @@ def _session_child_fold(fold: inject.Fold) -> tuple[list[str], set[int]]:
     and the posts each was read from.
 
     On the session front door a turn delegates through the gateway's child
-    tasks, not Kanban cards, so :func:`_append_delivered` finds nothing. The
-    door's chain read lists each child with what it returned
+    tasks, not Kanban cards, so :func:`_append_delivered` finds nothing of
+    the session's own (a card a child filed is waited on after this fold, by
+    the caller). The door's chain read lists each child with what it returned
     (``inject.Fold.children``), and this builds the same sections from it, so
     a check that reads them grades a session the way it grades the platform
     door.
@@ -6664,29 +6665,38 @@ class KubeAgentsHarness(AgentHarness):
             # executor), falls through to the wait below.
             # A session-routed turn delegates through child tasks, which the
             # door's chain read lists; their sections are folded from that,
-            # only where the room showed them, and there are no cards to wait
-            # on (#8119). A door older than the list reports none, and the
-            # turn falls through as before.
+            # only where the room showed them (#8119). The session itself
+            # files no card, but a child addressed to the platform agent can:
+            # it files its cards and ends its turn on an acknowledgement, the
+            # session answers that the work is still running, and its task
+            # goes terminal with the cards still moving (#6539). The child
+            # ran under the conversation's contextId, so its cards are in the
+            # same Hermes session the platform door's turn would have filed
+            # them in, and the wait below finds them there. A turn whose
+            # children filed none is graded on the fold alone, with no status
+            # turn, as before. A door older than the list reports no child,
+            # and the turn falls through.
             sections, lifted = _session_child_fold(exchange.fold)
             if sections:
                 posts = exchange.fold.shown_posts
                 result.output = _fold_sections(_lift_posts(result.output, posts, lifted), sections)
                 final = str(result.metadata.get("final_message") or "")
                 result.metadata["final_message"] = _fold_sections(_lift_posts(final, posts, lifted), sections)
-                return result
             context_id = exchange.probe.context_id if exchange.probe else ""
             session_id = board.api_session_id(context_id) if context_id else ""
+            covered = False
             if session_id:
                 try:
-                    if self._await_delegated_cards(
+                    covered = self._await_delegated_cards(
                         result,
                         session_id,
                         delegation_timeout=delegation_timeout,
                         poll_interval=poll_interval,
-                    ):
-                        return result
+                    )
                 except _DelegationTransportExhausted as exc:
                     return _infra_failure(str(exc))
+            if sections or covered:
+                return result
             turns = 0
 
             def _status_turn(poll: str, turn_timeout: float) -> tuple[AgentResult, str]:
@@ -6905,8 +6915,10 @@ class KubeAgentsHarness(AgentHarness):
         ``final_message`` and everything after are what the other waits
         produce. A card still moving at the ceiling is read back with nothing:
         it delivers no text, is recorded at the ceiling, and is only archived
-        and purged. Like the other waits this one follows the cards the front
-        agent filed, not their workers' children (:mod:`worker_trajectory`
+        and purged. Like the other waits this one follows the cards filed in
+        the conversation's session (by the front agent, or on the session
+        front door by a child addressed to the platform agent), not their
+        workers' children (:mod:`worker_trajectory`
         reads those), caps them pending-first (:func:`_pending_first`) at
         :data:`_MAX_AWAITED_TASKS`, and lets a card the session files later
         join the wait. A card the board has no row for on
@@ -6919,9 +6931,10 @@ class KubeAgentsHarness(AgentHarness):
         running. Returns ``False``, having changed nothing else, when the store
         holds no card for the session -- an install whose turns do not run
         there, or a turn that did not delegate -- and the caller waits the way
-        it always has. A first read that never succeeds falls back the same
-        way, with a line on ``errors`` saying a delegated answer may be graded
-        on the acknowledgement: ``errors`` is kept in the record, ``metadata``
+        it always has (after a session-door fold there is no other wait, and
+        the caller grades the fold alone). A first read that never succeeds
+        returns the same way, with a line on ``errors`` saying a delegated
+        answer may be graded on the acknowledgement: ``errors`` is kept in the record, ``metadata``
         is not. After the first read, the same exhaustion makes the run
         infrastructure, as a status turn's transport failures do.
 

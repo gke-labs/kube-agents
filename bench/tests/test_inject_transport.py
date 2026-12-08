@@ -3441,6 +3441,170 @@ def test_a_platform_routed_turn_folds_no_children(
     assert final == result.output
 
 
+PLATFORM_CHILD_ACK = "checking all 3 clusters."
+STILL_RUNNING = "Platform has started the checks; the results will post here when its cards finish."
+CARD_REPORT = "seeded-a: ready\nseeded-b: ready\nseeded-c: 1 blocker"
+
+
+def _session_turn_whose_child_filed_a_card(stub: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A session-routed turn as the nightly lane recorded it (#6539): the
+    session delegated to the platform agent, which filed its cards and ended
+    its turn on an acknowledgement; the relay posted that, the session
+    answered that the work is still running, and its task went terminal."""
+    stub.entries = [
+        entry(1, inject.ENTRY_TASK, taskId=stub.task_id),
+        entry(2, inject.ENTRY_POST, text=PLACEHOLDER, messageId=PLACEHOLDER_ID),
+        entry(3, inject.ENTRY_POST, text=PLATFORM_CHILD_ACK, messageId="inj-child-1"),
+        entry(4, inject.ENTRY_POST, text=STILL_RUNNING, messageId=RESULT_ID),
+        entry(5, inject.ENTRY_EDIT, text="✅ **completed**", messageId=PLACEHOLDER_ID),
+        entry(6, inject.ENTRY_TERMINAL, taskId=stub.task_id, state="completed", source=inject.TERMINAL_SOURCE_EXECUTOR),
+    ]
+    stub.probe_route = inject.ROUTE_SESSION
+    # The child ran under the conversation's contextId, so its cards are in
+    # the Hermes session named after it.
+    stub.probe_context_id = CONTEXT_ID
+    stub.probe_children = [
+        {"taskId": "kid-1", "addressee": "platform", "executorState": "completed", "final": True, "result": PLATFORM_CHILD_ACK},
+    ]
+    monkeypatch.setenv("AGENT_DELEGATION_POLL_INTERVAL", "0")
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "30")
+
+
+def test_a_session_turn_waits_for_the_cards_its_platform_child_filed(
+    stub_gateway: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The session's task is terminal about 40 s in, with the platform child's
+    cards still moving. Graded there, the answer is the session's "still
+    running" and every check on the report fails, which the platform door
+    never shows because its turn's cards are waited on. The cards are waited
+    on here too, and their results go under their headers after the child's."""
+    _session_turn_whose_child_filed_a_card(stub_gateway, monkeypatch)
+    build_session_store(tmp_path, created=[CARD_A])
+    moves = {2: "running", 3: "done"}
+
+    def advance(n: int) -> None:
+        if n in moves:
+            set_card(tmp_path, CARD_A, moves[n], result=CARD_REPORT if moves[n] == "done" else None)
+
+    monkeypatch.setattr(harness, "_agent_shell", local_shell(tmp_path, monkeypatch, advance))
+
+    result = KubeAgentsHarness().run("check upgrade readiness on every cluster")
+
+    assert not result.errors, result.errors
+    final = result.metadata["final_message"]
+    # The session's words lead, then the child's section, then the card's.
+    assert final.startswith(STILL_RUNNING)
+    child = f"Result of delegated task kid-1:\n{PLATFORM_CHILD_ACK}"
+    card = f"Result of delegated task {CARD_A}:\n{CARD_REPORT}"
+    assert final.index(STILL_RUNNING) < final.index(child) < final.index(card)
+    assert final.endswith(card)
+    assert final.count(PLATFORM_CHILD_ACK) == 1 and final.count(CARD_REPORT) == 1
+    assert result.output == final
+    assert result.metadata["delegated_cards"] == {CARD_A: "done"}
+    assert result.metadata["delegated_cards_source"] == f"state.db ({API_SESSION})"
+    # Off the board, as on the platform door: no status turn through the model.
+    assert len(stub_gateway.submissions) == 1
+
+
+def test_a_session_turn_whose_children_filed_no_card_is_graded_as_it_ended(
+    stub_gateway: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child that answered in its own turn filed nothing: one read of the
+    session's store says so, and the turn is graded on the fold alone."""
+    _session_turn_whose_child_filed_a_card(stub_gateway, monkeypatch)
+    build_session_store(tmp_path, created=[])
+    shell = local_shell(tmp_path, monkeypatch)
+    monkeypatch.setattr(harness, "_agent_shell", shell)
+
+    result = KubeAgentsHarness().run("check upgrade readiness on every cluster")
+
+    assert not result.errors, result.errors
+    assert result.metadata["final_message"] == f"{STILL_RUNNING}\n\nResult of delegated task kid-1:\n{PLATFORM_CHILD_ACK}"
+    assert "delegated_cards" not in result.metadata
+    assert len(shell.reads) == 1
+
+
+def test_a_session_turn_whose_session_is_not_in_the_store_is_graded_on_the_fold(
+    stub_gateway: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An install whose turns do not run in the conversation's session (the
+    cli executor) has no cards to find there: the fold is graded unchanged."""
+    _session_turn_whose_child_filed_a_card(stub_gateway, monkeypatch)
+    build_session_store(tmp_path, session="a2a-some-other-conversation", created=[CARD_A])
+    monkeypatch.setattr(harness, "_agent_shell", local_shell(tmp_path, monkeypatch))
+
+    result = KubeAgentsHarness().run("check upgrade readiness on every cluster")
+
+    assert not result.errors, result.errors
+    assert result.metadata["final_message"] == f"{STILL_RUNNING}\n\nResult of delegated task kid-1:\n{PLATFORM_CHILD_ACK}"
+    assert "delegated_cards" not in result.metadata
+    assert len(stub_gateway.submissions) == 1
+
+
+def test_a_session_turn_whose_first_board_read_never_succeeds_is_graded_on_the_fold_and_says_so(
+    stub_gateway: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whether the child filed a card is unknown, so the fold is graded and
+    the record says a delegated answer may be missing; it is not
+    infrastructure, as on the platform door."""
+    _session_turn_whose_child_filed_a_card(stub_gateway, monkeypatch)
+    build_session_store(tmp_path, created=[CARD_A])
+    shell = local_shell(tmp_path, monkeypatch)
+    monkeypatch.setattr(harness, "_agent_shell", _failing_first(shell, 99))
+
+    result = KubeAgentsHarness().run("check upgrade readiness on every cluster")
+
+    assert result.metadata["final_message"] == f"{STILL_RUNNING}\n\nResult of delegated task kid-1:\n{PLATFORM_CHILD_ACK}"
+    assert len(result.errors) == 1 and harness.DELEGATION_FALLBACK_NOTE in result.errors[0]
+    assert not infra(result)
+    assert len(stub_gateway.submissions) == 1
+
+
+def test_a_session_turn_whose_child_s_card_runs_to_the_ceiling_says_so(
+    stub_gateway: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A card still moving at the delegation ceiling delivers nothing and is
+    recorded at the ceiling, as on the platform door."""
+    _session_turn_whose_child_filed_a_card(stub_gateway, monkeypatch)
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0.2")
+    build_session_store(tmp_path, created=[CARD_A])
+    set_card(tmp_path, CARD_A, "running")
+    monkeypatch.setattr(harness, "_agent_shell", local_shell(tmp_path, monkeypatch))
+
+    result = KubeAgentsHarness().run("check upgrade readiness on every cluster")
+
+    final = result.metadata["final_message"]
+    assert final.startswith(f"{STILL_RUNNING}\n\nResult of delegated task kid-1:\n{PLATFORM_CHILD_ACK}")
+    assert CARD_REPORT not in final
+    assert result.metadata["delegated_cards"] == {CARD_A: "running"}
+    assert any(CARD_A in line for line in result.errors), result.errors
+
+
+def test_a_session_turn_whose_board_read_is_lost_mid_wait_is_infrastructure(
+    stub_gateway: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After the first read found the child's card, a board that cannot be
+    read is the install's failure, not an answer to grade."""
+    _session_turn_whose_child_filed_a_card(stub_gateway, monkeypatch)
+    build_session_store(tmp_path, created=[CARD_A])
+    set_card(tmp_path, CARD_A, "running")
+    monkeypatch.setattr(harness, "_agent_shell", local_shell(tmp_path, monkeypatch))
+    real_read = board.read_session_cards
+    calls = {"n": 0}
+
+    def failing_read(*args: Any, **kwargs: Any) -> Any:
+        calls["n"] += 1
+        return real_read(*args, **kwargs) if calls["n"] == 1 else None
+
+    monkeypatch.setattr(board, "read_session_cards", failing_read)
+
+    result = KubeAgentsHarness().run("check upgrade readiness on every cluster")
+
+    assert result.has_errors()
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert f"still waiting on: {CARD_A}" in result.errors[0]
+
+
 def test_a_delegated_card_is_graded_on_its_result_not_the_acknowledgement(
     api_executor: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
