@@ -36,6 +36,9 @@ _CLAUDE_FILE = re.compile(
 )
 _URL = re.compile(r"(https?://|\$\{?\w)", re.IGNORECASE)
 # install(1)'s options that take the next word as their value.
+# The options that take a file name, not a URL: curl's output (its -O takes
+# no value: it names the file after the URL), and wget's output and log.
+_OUTPUT_FLAGS = {"curl": {"-o", "--output"}, "wget": {"-O", "--output-document", "-o", "--output-file"}}
 _INSTALL_VALUE_FLAGS = {"-m", "-o", "-g", "-t", "-S", "--mode", "--owner", "--group", "--target-directory", "--suffix"}
 # Words before a command that run it: sudo, env and its NAME=value words.
 _COMMAND_PREFIXES = {"sudo", "env", "exec", "command"}
@@ -73,8 +76,9 @@ def _instructions(text: str) -> list[str]:
 def _words(rest: str) -> list[str]:
     """An instruction's arguments: the JSON-array form's strings, or the shell
     form's words with quotes removed and shell operators as words of their own."""
-    if rest.lstrip().startswith("["):
-        return re.findall(r'"((?:[^"\\]|\\.)*)"', rest)
+    head = re.match(r"\s*((?:--\S+\s+)*)", rest)
+    if rest[head.end():].startswith("["):
+        return head.group(1).split() + re.findall(r'"((?:[^"\\]|\\.)*)"', rest[head.end():])
     lex = shlex.shlex(rest, posix=True, punctuation_chars=";&|()")
     lex.whitespace_split = True
     try:
@@ -108,6 +112,24 @@ def _commands(words: list[str]) -> list[list[str]]:
     return out
 
 
+def _fetched(name: str, args: list[str]) -> list[str]:
+    """curl's or wget's arguments less the file names its options take
+    (_OUTPUT_FLAGS), attached, bundled (-fsSLo) or the next word."""
+    flags = _OUTPUT_FLAGS[name]
+    letters = "".join(f[1] for f in flags if len(f) == 2)
+    out, skip = [], False
+    for w in args:
+        if skip:
+            skip = False
+        elif w in flags or (re.fullmatch(r"-[A-Za-z]+", w) and w[-1] in letters):
+            skip = True
+        elif w.split("=", 1)[0] in flags or re.fullmatch(rf"-[A-Za-z]*[{letters}]\S+", w):
+            continue
+        else:
+            out.append(w)
+    return out
+
+
 def _install_sources(args: list[str]) -> list[str]:
     """install(1)'s source operands: the words that aren't options or their
     values, less the destination (the last word, unless -t names it)."""
@@ -116,11 +138,19 @@ def _install_sources(args: list[str]) -> list[str]:
         if skip:
             skip = False
             continue
-        if w in _INSTALL_VALUE_FLAGS:
-            skip, target_dir = True, target_dir or w in ("-t", "--target-directory")
-        elif w.startswith("--target-directory="):
-            target_dir = True
-        elif not w.startswith("-"):
+        if w.startswith("--"):
+            name = w.split("=", 1)[0]
+            target_dir = target_dir or name == "--target-directory"
+            skip = name in _INSTALL_VALUE_FLAGS and "=" not in w
+        elif w.startswith("-") and len(w) > 1:
+            # Short options bundle (-Dt, -Dm755): a value-taking letter takes
+            # the rest of the word, or the next word when it ends the bundle.
+            for i, letter in enumerate(w[1:], 1):
+                if "-" + letter in _INSTALL_VALUE_FLAGS:
+                    target_dir = target_dir or letter == "t"
+                    skip = i == len(w) - 1
+                    break
+        else:
             operands.append(w)
     return operands if target_dir else operands[:-1]
 
@@ -142,9 +172,12 @@ def _installs_claude(text: str) -> bool:
         elif verb == "RUN":
             if _CLAUDE_PACKAGE.search(rest):
                 return True
-            for cmd in _commands(_words(rest)):
+            words = _words(rest)
+            while words and words[0].startswith("--"):
+                words = words[1:]
+            for cmd in _commands(words):
                 name, args = cmd[0], cmd[1:]
-                if name in ("curl", "wget") and any(_URL.match(w) and _is_claude_file(w) for w in args):
+                if name in ("curl", "wget") and any(_URL.match(w) and _is_claude_file(w) for w in _fetched(name, args)):
                     return True
                 if name == "install" and not any(w == "-d" or w.startswith("--directory") for w in args):
                     if any(_is_claude_file(w) for w in _install_sources(args)):
@@ -218,6 +251,13 @@ class TheInstallCheckReadsTheFormsAnImageWouldUse(unittest.TestCase):
         "RUN env X=1 /usr/bin/curl -fsSL https://x/claude -o cc",
         "RUN curl -fsSL -o cc HTTPS://x/claude",
         "RUN npm i -g claude@1.0.0",
+        "RUN install -Dt /usr/local/bin /tmp/claude",
+        "RUN install -t/usr/local/bin /tmp/claude",
+        "RUN --mount=type=cache,target=/root/.cache curl -fsSL https://x/claude -o cc",
+        'COPY --from=dl ["/out/claude", "/usr/local/bin/cc"]',
+        'ADD --chmod=755 ["https://x/claude", "/usr/local/bin/cc"]',
+        "RUN curl -fsSLo cc https://x/claude",
+        "RUN curl -fsSLO https://x/claude",
     )
     _PASSED = (
         "RUN curl -fsSL https://x/core-agent-harness -o /usr/local/bin/core-agent-harness",
@@ -244,6 +284,11 @@ class TheInstallCheckReadsTheFormsAnImageWouldUse(unittest.TestCase):
         "RUN curl -fsSL https://x/claude/ -o v",
         "RUN npm install --prefix /opt/claude express",
         "RUN npm install -g claude-cli-docs",
+        'RUN curl -fsSL -o "$DEST/claude" https://x/core-agent',
+        'RUN wget -O "${PREFIX}/bin/claude" https://x/core-agent',
+        'RUN curl -fsSL --output="${PREFIX}/claude" https://x/core-agent',
+        "RUN install -Dt /usr/local/bin /tmp/core",
+        "RUN install -Dm755 -o claude /tmp/x /opt/x",
     )
 
     def test_each_install_form_is_caught(self) -> None:
