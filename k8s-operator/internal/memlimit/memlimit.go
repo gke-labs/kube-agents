@@ -20,10 +20,12 @@ limitations under the License.
 // The operator's manifests hand each process its container's limits.memory
 // through the Downward API, as a byte count in an environment variable of
 // the process's own (the manager's OPERATOR_MEMORY_LIMIT_BYTES, the event
-// watcher's EVENT_WATCHER_MEMORY_LIMIT_BYTES), so the soft limit follows
+// watcher's EVENT_WATCHER_MEMORY_LIMIT_BYTES, the drift detector's
+// DRIFT_DETECTOR_MEMORY_LIMIT_BYTES), so the soft limit follows
 // whatever limit the cluster admitted, an Autopilot clamp included, with no
 // second number to keep in step. Each process takes a share of it: the
-// manager most of its container, the watcher half of one it shares. A soft
+// manager most of its container; the watcher half and the drift detector a
+// quarter of the one they share. A soft
 // limit makes the collector work harder as the heap approaches it; it does
 // not cap live heap, so a process that genuinely needs more is still
 // OOM-killed, later and after more collection.

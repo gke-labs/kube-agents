@@ -6798,7 +6798,7 @@ func TestCredentialProxyNamesTheOwnReleaseFromTheHelmAnnotations(t *testing.T) {
 // harness triple under five more names on every credential proxy in the fleet
 // for a process that is not started.
 //
-// The CR supplies all seven here to make the second half a real assertion rather
+// The CR supplies all eight here to make the second half a real assertion rather
 // than an observation about a fixture: the names are reserved in
 // mergeCredentialProxyEnv whether or not the operator writes them, so an entry
 // the operator skips has to be dropped, not passed through.
@@ -6813,6 +6813,7 @@ func TestCredentialProxyDisablesTheDriftDetectorWhenUnconfigured(t *testing.T) {
 			{Name: "DRIFT_DETECTOR_SUBSCRIPTION", Value: "cr-supplied"},
 			{Name: "DRIFT_DETECTOR_GITOPS_MANAGERS", Value: "cr-supplied"},
 			{Name: "DRIFT_DETECTOR_OWN_RELEASE", Value: "cr-supplied"},
+			{Name: "DRIFT_DETECTOR_MEMORY_LIMIT_BYTES", Value: "1"},
 		},
 	}
 
@@ -6837,7 +6838,7 @@ func TestCredentialProxyDisablesTheDriftDetectorWhenUnconfigured(t *testing.T) {
 // Same property as the watcher's switch, and the same failure mode if it breaks:
 // `containers[].env` is a listType=map keyed on name, so a duplicate makes the
 // Deployment unappliable and the operator stops reconciling altogether. The
-// operator appends these seven after mergeCredentialProxyEnv runs, so the only
+// operator appends these eight after mergeCredentialProxyEnv runs, so the only
 // thing standing between a CR naming one of them and a frozen reconcile is the
 // reserved list.
 func TestDeploymentEnvCannotOverrideTheDriftDetectorEnvironment(t *testing.T) {
@@ -6849,6 +6850,7 @@ func TestDeploymentEnvCannotOverrideTheDriftDetectorEnvironment(t *testing.T) {
 		"DRIFT_DETECTOR_SUBSCRIPTION",
 		"DRIFT_DETECTOR_GITOPS_MANAGERS",
 		"DRIFT_DETECTOR_OWN_RELEASE",
+		"DRIFT_DETECTOR_MEMORY_LIMIT_BYTES",
 	}
 
 	agent := agentWithDriftDetector(&agentv1alpha1.DriftDetectorSpec{Enabled: ptr.To(true)})
@@ -8584,5 +8586,33 @@ func TestAPluginMountedUnderTheHomeHasItsParentMadeFirst(t *testing.T) {
 		if len(cleanup.Args) != 1 || strings.Contains(cleanup.Args[0], "mkdir") {
 			t.Errorf("%s: the cleanup container makes a folder: %q", name, cleanup.Args)
 		}
+	}
+}
+
+// TestDriftDetectorMemoryLimitIsTheContainersOwn: an enabled detector reads its
+// GOMEMLIMIT from DRIFT_DETECTOR_MEMORY_LIMIT_BYTES (#1934), a Downward API ref
+// on this container's limits.memory, exactly once, so a limits.memory override
+// moves it and a CR entry of the same name cannot sit beside it.
+func TestDriftDetectorMemoryLimitIsTheContainersOwn(t *testing.T) {
+	agent := agentWithDriftDetector(&agentv1alpha1.DriftDetectorSpec{Enabled: ptr.To(true)})
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
+		Env: []corev1.EnvVar{{Name: "DRIFT_DETECTOR_MEMORY_LIMIT_BYTES", Value: "1"}},
+	}
+	var found []corev1.EnvVar
+	for _, e := range buildAgentAPIAuthSidecar(agent, "/opt/data").Env {
+		if e.Name == "DRIFT_DETECTOR_MEMORY_LIMIT_BYTES" {
+			found = append(found, e)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("DRIFT_DETECTOR_MEMORY_LIMIT_BYTES appears %d times, want exactly once: %+v", len(found), found)
+	}
+	ref := found[0].ValueFrom
+	if found[0].Value != "" || ref == nil || ref.ResourceFieldRef == nil {
+		t.Fatalf("DRIFT_DETECTOR_MEMORY_LIMIT_BYTES is not a Downward API resource ref: %+v", found[0])
+	}
+	if ref.ResourceFieldRef.ContainerName != agentAPIAuthContainerName || ref.ResourceFieldRef.Resource != "limits.memory" {
+		t.Errorf("DRIFT_DETECTOR_MEMORY_LIMIT_BYTES reads %s of %q, want limits.memory of %q",
+			ref.ResourceFieldRef.Resource, ref.ResourceFieldRef.ContainerName, agentAPIAuthContainerName)
 	}
 }
