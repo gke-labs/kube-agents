@@ -1,6 +1,7 @@
 """The normalizer's rules, one test per rule, with the cases each rule must leave alone."""
 
 import calendar
+import dataclasses
 import json
 import unittest
 from datetime import datetime, timezone
@@ -189,6 +190,44 @@ class PodAnswerTest(unittest.TestCase):
         for answer in ("restart web-8b9f7c6d5d-x2k9p", "restart web-7d4b9c8f6d-q8rtz"):
             self.assertTrue(mapping.has_identifier(mapping.apply_to_answer(answer)), answer)
         self.assertFalse(mapping.has_identifier(mapping.apply_to_answer("restart web-5c65f5fdf7-q8rtz")))
+
+
+    def test_a_label_naming_a_hash_the_key_kept_literal_is_saved(self):
+        mapping = normalizer.normalize_request(request("ReplicaSet web-7d4b9c8f6d stalled", "web-7d4b9c8f6d-x2k9p"), NOW).mapping
+        stored = mapping.apply_to_answer("kubectl get pods -l pod-template-hash=7d4b9c8f6d")
+        self.assertEqual(stored, "kubectl get pods -l pod-template-hash=7d4b9c8f6d")
+        self.assertFalse(mapping.has_identifier(stored))
+        self.assertFalse(mapping.identifier_left_literal(stored))
+        self.assertTrue(mapping.has_identifier(mapping.apply_to_answer("kubectl get pods -l pod-template-hash=8b9f7c6d5d")))
+
+    def test_a_pods_suffix_is_swapped_only_after_its_hash(self):
+        # A 5-digit suffix is also a port; bare, it stays as written and is put back nowhere.
+        recorded = normalizer.normalize_request(request("pod web-7d4b9c8f6d-52478 crashed"), NOW).mapping
+        stored = recorded.apply_to_answer("restart web-7d4b9c8f6d-52478; it listens on port 52478")
+        self.assertEqual(stored, "restart web-⟦PODHASH_1⟧-⟦POD_1⟧; it listens on port 52478")
+        self.assertFalse(recorded.identifier_left_literal(stored))
+        self.assertFalse(recorded.has_identifier(stored))
+        current = normalizer.normalize_request(request("pod web-5c65f5fdf7-x2k9p crashed"), NOW).mapping
+        self.assertEqual(current.restore(stored), ("restart web-5c65f5fdf7-x2k9p; it listens on port 52478", []))
+
+
+class MappingCopyTest(unittest.TestCase):
+    def test_a_copy_holds_each_field_by_name_in_containers_of_its_own(self):
+        original = normalizer.Mapping()
+        for number, f in enumerate(dataclasses.fields(original)):
+            value = getattr(original, f.name)
+            # A distinct value per field, so a copy that moved one field's value into another fails.
+            if isinstance(value, dict):
+                setattr(original, f.name, {f.name: str(number)})
+            elif isinstance(value, (set, list)):
+                setattr(original, f.name, type(value)([f.name]))
+            elif isinstance(value, bool):
+                setattr(original, f.name, not value)
+        copied = original.copy()
+        for f in dataclasses.fields(original):
+            self.assertEqual(getattr(copied, f.name), getattr(original, f.name), f.name)
+            if isinstance(getattr(original, f.name), (dict, set, list)):
+                self.assertIsNot(getattr(copied, f.name), getattr(original, f.name), f.name)
 
 
 class TemplateHashTest(unittest.TestCase):

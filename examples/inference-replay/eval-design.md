@@ -122,11 +122,14 @@ The rules that keep this safe:
 - **Identifiers only, never state.** Counts, statuses, restart numbers, versions (bar the sandbox
   kernel in the system prompt, below), scores and zones stay literal; they are what the agent reasons about. A crashlooping pod's restart count
   rises between runs, so cases with a live defect replay less, and that is correct. A pod name's template
-  hash gets a placeholder of its own, which a later `pod-template-hash` label or plain ReplicaSet
-  name (`web-<hash>`) shares once a pod name or label has bound it, and a hash the key
-  already kept as written, such as a ReplicaSet named before any of its pods, stays as written for the whole request.
-  A ReplicaSet named after its pods as a JSON object key, or escaped, shortened or joined by `_`,
-  still stays as written beside the pod's placeholder.
+  hash gets a placeholder of its own, which a `pod-template-hash` label or plain ReplicaSet name
+  (`web-<hash>`) shares once a pod name or label has bound it: later in the request, and anywhere in
+  the same string. A hash the key already kept as written, such as a ReplicaSet named in an earlier
+  message or JSON value than any of its pods, stays as written for the whole request. Still as
+  written: a ReplicaSet named after its pods as a JSON object key, or escaped, shortened or joined
+  by `_`; an all-digit hash, which stays one value with the pod's suffix; and a pod's
+  `generateName`, which keeps `kubectl get pod -o json/yaml` output from matching across builds
+  that change the hash.
 - **Only real ages are treated as ages, and they keep their unit.** `5m` and `3d` get different
   placeholders, because a pod being minutes old instead of days old can be the whole finding. And
   something only counts as an age when it clearly is one: in an `AGE` column, an `age:` or

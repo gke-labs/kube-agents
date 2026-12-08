@@ -19,7 +19,7 @@ import calendar
 import hashlib
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path, PurePosixPath
@@ -409,11 +409,12 @@ POD_KUBELET_NS_AFTER = r"(?=_[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\()"
 # `<workload>-<template hash>`, and the pod carries `pod-template-hash=<hash>`.
 # The hash and the 5 random characters get placeholders of their own
 # (TEMPLATE_HASH_CLASS, POD). Once a pod name or label has bound a hash, the
-# same placeholder replaces it wherever a later string, or the rest of the same
-# one, holds it as a whole token, as a ReplicaSet's name does
-# (template_hash_refs). So pods of one rollout key alike across runs.
-# A hash the key already kept literal (a ReplicaSet named in an earlier string
-# than any pod of it: in text, a JSON key, an escaped or a shortened name)
+# same placeholder replaces it wherever a later string, or the whole of the
+# same string (text before the pod too), holds it as a whole token, as a
+# ReplicaSet's name does (template_hash_refs). So pods of one rollout key alike
+# across runs. A hash the key already kept literal (a ReplicaSet named in an
+# earlier message or JSON value than any pod of it: in text, a JSON key, an
+# escaped or a shortened name)
 # stays literal for the whole request (Mapping.hash_kept_literal): bound
 # later, the earlier literal would no longer say whether the pods are that
 # ReplicaSet's. Binding follows walk order only, so a message's key never
@@ -421,7 +422,12 @@ POD_KUBELET_NS_AFTER = r"(?=_[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\()"
 # pod has bound the hash, a ReplicaSet named as a JSON object key, escaped
 # (`web\u002d<hash>`), shortened (`web-<hash start>…`) or joined by `_`
 # (`web-<hash>_shop`) stays literal beside the pod's placeholder, as the
-# whole ReplicaSet name did before the hash had its own class.
+# whole ReplicaSet name did before the hash had its own class. Two more stay
+# as before: an all-digit hash (JOB_POD_RE) is one POD value with its suffix,
+# untied to its label and controller; and a pod's `generateName: <workload>-
+# <hash>-` is no whole token, so it keeps the hash literal beside the pod's
+# placeholder, or, as a parsed JSON value read first, keeps the pod's hash
+# literal (lost hits across builds, never a wrong answer).
 TEMPLATE_HASH_CLASS = "PODHASH"
 POD_CLASS = "POD"
 POD_NAME_START = r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-"
@@ -431,7 +437,8 @@ POD_NAME_END = r"(?:\b|" + POD_KUBELET_NS_AFTER + r")"
 # A Job's pod, `<cronjob>-<scheduled minute>-<5 random>`, has digits where a
 # ReplicaSet's has its hash. The two stay one POD value, as before the hash had
 # its own class: the minute is no hash, and bound alone it would be swapped
-# wherever the same number stood as a token (`wrote 29945678 bytes`).
+# wherever the same number stood as a token (`wrote 29945678 bytes`). A
+# ReplicaSet whose hash happens to be all digits takes this path too.
 K8S_SAFE_DIGITS = "".join(c for c in K8S_SAFE if c.isdigit())
 JOB_POD_RE = re.compile(POD_NAME_START + r"([" + K8S_SAFE_DIGITS + r"]{6,10}-" + POD_SUFFIX + r")" + POD_NAME_END)
 TEMPLATE_HASH_RE = re.compile(POD_NAME_START + r"(" + TEMPLATE_HASH + r")(?=-" + POD_SUFFIX + POD_NAME_END + r")")
@@ -1299,6 +1306,15 @@ class Mapping:
             return m.group(0)
         return m.group(0)[: m.start(2) - m.start(0)] + token + m.group(0)[m.end(2) - m.start(0) :]
 
+    @staticmethod
+    def bare_pod_suffix(token: str, value: str) -> bool:
+        """Whether a bound value is a pod's 5 characters alone, swapped only after its hash (pod_swap)."""
+        return token_class(token) == POD_CLASS and "-" not in value
+
+    def hash_held_literal(self, value: str) -> bool:
+        """Whether a template hash appears whole in a run the key kept literal (an answer may repeat it)."""
+        return any(value in run for run in self.literal_hash_runs)
+
     def hash_kept_literal(self, value: str) -> bool:
         """Whether a template hash lies inside a run the key kept literal, or such a run lies inside it."""
         return any(value in run or run in value for run in self.literal_hash_runs)
@@ -1327,12 +1343,9 @@ class Mapping:
         return self.to_placeholder[key]
 
     def copy(self) -> "Mapping":
-        return Mapping(dict(self.to_placeholder), dict(self.to_value), dict(self.counts), set(self.bare_numbers),
-                       set(self.comment_numbers), set(self.dates), set(self.today_dates), list(self.time_occurrences), set(self.ages),
-                       set(self.dropped_counts), set(self.dropped_count_keys), set(self.dropped_hex),
-                       set(self.proposal_numbers), set(self.dropped_files), self.create_queued,
-                       set(self.dropped_ledger_numbers),
-                       set(self.literal_stamps), set(self.literal_hash_runs), set(self.pod_pairs))
+        """A copy with each container copied, field by field by name."""
+        return Mapping(**{f.name: (type(value)(value) if isinstance(value, (dict, set, list)) else value)
+                          for f in fields(self) for value in (getattr(self, f.name),)})
 
     def swappable_values(self) -> Dict[str, str]:
         """Values an answer may be rewritten with: not opaque, not bare numbers."""
@@ -1406,7 +1419,7 @@ class Mapping:
     def swap_whole_tokens(self, text: str) -> str:
         """Swap each bound value where it is a whole token, longest first; a suffix class's may follow `-` or `_`."""
         for value, token in sorted(self.swappable_values().items(), key=lambda kv: len(kv[0]), reverse=True):
-            if value not in text:
+            if value not in text or self.bare_pod_suffix(token, value):
                 continue
             suffix = token[len(OPEN):].rsplit("_", 1)[0] in SUFFIX_CLASSES
             before = (SUFFIX_TOKEN_BEFORE if suffix else TOKEN_BEFORE) if value[0].isalnum() else ""
@@ -1468,6 +1481,11 @@ class Mapping:
                     return True
             if value not in text:
                 continue
+            if self.bare_pod_suffix(token, value):
+                # Literal only as a pod's suffix: `port 52478` is not the pod `web-…-52478`.
+                if any(m.group(2) == value for m in POD_RE.finditer(text)):
+                    return True
+                continue
             if token_class(token) != IP_CLASS or re.search(IP_LITERAL_BEFORE + re.escape(value) + IP_LITERAL_AFTER, text):
                 return True
         return False
@@ -1485,6 +1503,11 @@ class Mapping:
         counts unless the key left the same stamp literal (literal_stamps).
         """
         for cls, pattern, _ in ID_CLASSES:
+            if pattern is TEMPLATE_HASH_LABEL_RE:
+                # A label naming a hash the key kept literal is as safe as the ReplicaSet name it shares.
+                if any(not self.hash_held_literal(m.group(1)) for m in pattern.finditer(text)):
+                    return True
+                continue
             if cls != STAMP_CLASS and pattern.search(text):
                 return True
         if any(m.group(1) not in self.literal_stamps for m in STAMP_RE.finditer(text)):
