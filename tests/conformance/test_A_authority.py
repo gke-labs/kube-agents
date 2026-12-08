@@ -702,6 +702,60 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
                     "outside the one path the run-claims rows pin",
                 )
 
+    def test_A3_a_hop_carries_the_child_script_unchanged(self) -> None:
+        """The child-script claim (#8282) names the one profile script a
+        script child's read grant may run. A hop is the same chain, so it
+        carries the claim exactly: Narrows refuses a child that adds, drops or
+        changes it. profile.run requires the request's script to equal the
+        grant's both ways, with no downgrade, and PermitsProfile, the
+        scriptless caller, asks for none. No gateway capability.Entry literal
+        names the claim yet: a delegation's child is a fresh root, which no
+        Narrows compares with its parent's, so a mint added later is a new
+        door this row has to list."""
+        narrows = self._code(h.text("a2a_capability_narrows"), "Narrows")
+        self.assertIn(
+            'if child.ChildScript != parent.ChildScript { return refuse("child changes, adds or drops the parent\'s child script") }',
+            narrows,
+            "Narrows no longer refuses a hop whose child script differs from its parent's in any "
+            "way, so a hop can add, drop or change the one script its grant runs",
+        )
+        permit = h.text("a2a_capability_profile_permit")
+        self.assertIn(
+            "{ return PermitsProfileScript(e, profile, tier, r, trigger, \"\", claims) }",
+            self._code(permit, "PermitsProfile"),
+            "PermitsProfile no longer asks for no child script, so a scriptless caller can pass a "
+            "grant that binds one",
+        )
+        script = self._code(permit, "PermitsProfileScript")
+        self.assertIn(
+            'switch { case childScript == "" && e.ChildScript != "": return false, refuse('
+            '"the request names no child script and the grant binds one") '
+            'case childScript != "" && e.ChildScript == "": return false, refuse('
+            '"the request names a child script and the grant binds none") '
+            'case childScript != e.ChildScript: return false, refuse('
+            '"the request\'s child script is not the grant\'s") }',
+            script,
+            "PermitsProfileScript no longer requires the request's child script to equal the "
+            "grant's both ways, so a run can name another script, or none against a grant for one",
+        )
+        gateway = h.path_of("a2a_run_claims").parent
+        naming = []
+        for path in sorted(gateway.glob("*.go")):
+            if path.name.endswith("_test.go"):
+                continue
+            text = path.read_text(encoding="utf-8")
+            # The field by name (strings blanked), or the wire key in a
+            # string: a struct tag, a map key or a reader call.
+            if re.search(r"\bChildScript", self._without_comments(text, blank_strings=True)) or re.search(
+                r"childScript|child_script", self._without_comments(text), re.IGNORECASE
+            ):
+                naming.append(path.name)
+        self.assertEqual(
+            naming, [],
+            "the gateway names the child-script claim, so a grant the child-script rows don't read "
+            "can carry it; a delegation's child root must never inherit its parent's",
+        )
+
     def test_A3_only_a_turn_root_carries_the_interactive_claim(self) -> None:
         source = h.text("a2a_run_claims")
         self.assertEqual(
@@ -731,6 +785,76 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
             r"return admitted\{\}, &refusal\{",
             "the dispatcher no longer refuses an interactive child submission, the backstop "
             "for a profile task's child, whose fresh root grant nothing narrows from its parent's",
+        )
+
+
+class A3AProjectTaskReachesNoCluster(unittest.TestCase):
+    """A3: a task whose target names a project alone reaches no cluster (#6667).
+
+    A `project/<id>` scope contains the scope of each cluster of that project
+    (`Scope.Contains` is a segment prefix rule), so four rules keep a project
+    grant from becoming a cluster credential
+    (docs/designs/profile-reads-with-no-cluster.md rows 3 and 10): the
+    verifier admits profile.run under it on that exact scope alone; the
+    dispatcher refuses a cluster for a profile shaped to read a project; it
+    refuses every child of a project task; and the write permit needs a
+    cluster target.
+    """
+
+    _code = A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn._code
+
+    def test_A3_a_project_scope_is_two_segments_naming_a_project(self) -> None:
+        self.assertEqual(
+            self._code(h.text("a2a_capability_entry"), "(s Scope) IsProject"),
+            'func (s Scope) IsProject() bool { segs := strings.Split(string(s), "/") '
+            'return len(segs) == 2 && segs[0] == "project" && segs[1] != "" }',
+            "Scope.IsProject no longer means exactly project/<id>, so the rules that read it "
+            "either miss a project grant or catch a cluster one",
+        )
+
+    def test_A3_profile_run_under_a_project_grant_admits_that_scope_alone(self) -> None:
+        code = self._code(h.text("a2a_capability_verb"), "PermitsProfile")
+        self.assertIn(
+            "if e.Scope.IsProject() && r != e.Scope { return false, refuse(",
+            code,
+            "PermitsProfile no longer refuses a target other than a project grant's own scope, "
+            "so a cluster credential can be minted under a project's grant",
+        )
+
+    def test_A3_the_dispatcher_refuses_a_cluster_for_a_project_shaped_profile(self) -> None:
+        source = h.text("a2a_dispatch_admission")
+        self.assertIn(
+            'if takesProjectTarget(prof) && (hasLocation || hasCluster) { return "", nil, false,',
+            self._code(source, "taskTarget"),
+            "taskTarget no longer refuses a location or cluster for a profile that declares "
+            "project alone, so a project-shaped profile can be asked about a cluster",
+        )
+        self.assertEqual(
+            self._code(source, "takesProjectTarget"),
+            "func takesProjectTarget(prof lib.DispatchProfile) bool { if prof.Pinned { return false } "
+            "var project, other bool "
+            "for _, p := range prof.Parameters { switch p.Name { case paramProject: project = true "
+            "case paramLocation, paramCluster: other = true } } return project && !other }",
+            "takesProjectTarget no longer means: unpinned, and declares project and neither location nor cluster",
+        )
+
+    def test_A3_a_project_task_runs_no_child(self) -> None:
+        code = self._code(h.text("a2a_dispatch_admission"), "profileParentRefusal")
+        guard = code.find("if via.Scope.IsProject() { return &refusal{")
+        self.assertNotEqual(-1, guard, "profileParentRefusal no longer refuses every child of a project task")
+        self.assertLess(
+            guard,
+            code.find("via.Scope.Contains(target)"),
+            "the project-parent refusal runs after the containment check, which a project scope passes for its clusters",
+        )
+
+    def test_A3_a_project_target_never_carries_a_permit(self) -> None:
+        self.assertEqual(
+            self._code(h.text("a2a_dispatch_admission"), "carriesPermit"),
+            "func carriesPermit(changeRequested bool, cluster *taskcred.Target) bool { "
+            "return changeRequested && cluster != nil && cluster.IsCluster() }",
+            "carriesPermit no longer requires a cluster target, so a project task's credential "
+            "can carry the write permit",
         )
 
 

@@ -144,14 +144,22 @@ func (d *fakeDispatcher) offerAccepted(task string, env *lib.Envelope, acceptSec
 // worker reads it from the offer.
 func profileSubmission(t *testing.T, task, text string, params map[string]string) *lib.Envelope {
 	t.Helper()
-	parts := []lib.Part{{Kind: "text", Text: text}}
+	var extra []lib.Part
 	if params != nil {
 		p, err := lib.TaskParametersPart(lib.TaskParameters{Parameters: params})
 		if err != nil {
 			t.Fatal(err)
 		}
-		parts = append(parts, p)
+		extra = append(extra, p)
 	}
+	return profileSubmissionWithParts(t, task, text, extra...)
+}
+
+// profileSubmissionWithParts is profileSubmission's envelope with extra parts
+// after the text.
+func profileSubmissionWithParts(t *testing.T, task, text string, extra ...lib.Part) *lib.Envelope {
+	t.Helper()
+	parts := append([]lib.Part{{Kind: "text", Text: text}}, extra...)
 	payload, err := json.Marshal(lib.Message{Role: "user", Parts: parts, MessageID: "msg-" + task, TaskID: task, ContextID: "ctx-" + task})
 	if err != nil {
 		t.Fatal(err)

@@ -3422,6 +3422,34 @@ Mutation(
         "passes on a resolver that defaults",
     ),
     Mutation(
+        "A3-child-script-hop-may-drop",
+        "a2a/capability/entry.go",
+        ("\tif child.ChildScript != parent.ChildScript {\n",
+         "\tif child.ChildScript != \"\" && child.ChildScript != parent.ChildScript {\n"),
+        "test_A3_a_hop_carries_the_child_script_unchanged",
+        "let a hop drop its parent's child script, reading an empty claim as "
+        "a narrower one. A grant for one script's run would then pass a hop "
+        "that runs any",
+    ),
+    Mutation(
+        "A3-child-script-request-may-omit",
+        "a2a/capability/verb.go",
+        ("\tcase childScript == \"\" && e.ChildScript != \"\":\n\t\treturn false, refuse(\"the request names no child script and the grant binds one\")\n",
+         "\tcase childScript == \"\" && e.ChildScript != \"\":\n\t\treturn false, nil\n"),
+        "test_A3_a_hop_carries_the_child_script_unchanged",
+        "permit a request naming no child script against a grant binding "
+        "one, unchecked, as the run claims' downgrade does",
+    ),
+    Mutation(
+        "A3-child-script-gateway-copies-parent",
+        "a2a/gateway/profiles.go",
+        ("\t\tScheduledRun: claims.ScheduledRun,\n\t})",
+         "\t\tScheduledRun: claims.ScheduledRun,\n\t\tChildScript:  route.Params[\"childScript\"],\n\t})"),
+        "test_A3_a_hop_carries_the_child_script_unchanged",
+        "mint a profile task's child script from the delegate request's "
+        "parameters, which the parent's model writes",
+    ),
+    Mutation(
         "A3-run-claims-a2a-door-listed",
         "a2a/gateway/run_claims.go",
         ("\tcase discordBackend, slackBackend, gchatBackend, teamsBackend, injectBackend:",
@@ -3679,6 +3707,48 @@ Mutation(
         "admit the Google A2A door with an early return ahead of the switch. "
         "The case list, its single case and the trailing false all still read "
         "right, and the door mints claims",
+    ),
+    Mutation(
+        "A3-project-scope-reads-any-project-prefix",
+        "a2a/capability/entry.go",
+        ('\treturn len(segs) == 2 && segs[0] == "project" && segs[1] != ""',
+         '\treturn len(segs) >= 2 && segs[0] == "project" && segs[1] != ""'),
+        "test_A3_a_project_scope_is_two_segments_naming_a_project",
+        "read a cluster's scope as a project's, so the project rules refuse "
+        "cluster tasks and children that are not a project task's",
+    ),
+    Mutation(
+        "A3-profile-run-under-a-project-grant-admits-its-clusters",
+        "a2a/capability/verb.go",
+        ("\tif e.Scope.IsProject() && r != e.Scope {", "\tif e.Scope.IsProject() && !e.Scope.Contains(r) {"),
+        "test_A3_profile_run_under_a_project_grant_admits_that_scope_alone",
+        "admit any scope a project grant contains, so a card that gained "
+        "location and cluster mints a cluster credential under the project's grant",
+    ),
+    Mutation(
+        "A3-dispatch-takes-a-cluster-for-a-project-shaped-profile",
+        "a2a/dispatch/admission.go",
+        ("\tif takesProjectTarget(prof) && (hasLocation || hasCluster) {",
+         "\tif takesProjectTarget(prof) && hasLocation && hasCluster && false {"),
+        "test_A3_the_dispatcher_refuses_a_cluster_for_a_project_shaped_profile",
+        "let a submission name a cluster for a profile that declares project "
+        "alone, so the verifier is asked about a cluster for it",
+    ),
+    Mutation(
+        "A3-dispatch-runs-a-project-tasks-child",
+        "a2a/dispatch/admission.go",
+        ("\tif via.Scope.IsProject() {", "\tif via.Scope.IsProject() && prof.Name == via.Session {"),
+        "test_A3_a_project_task_runs_no_child",
+        "refuse only a project task's self-nested child, so a child of "
+        "another profile on a cluster of that project passes the containment check",
+    ),
+    Mutation(
+        "A3-dispatch-permit-on-a-project-target",
+        "a2a/dispatch/admission.go",
+        ("\treturn changeRequested && cluster != nil && cluster.IsCluster()", "\treturn changeRequested && cluster != nil"),
+        "test_A3_a_project_target_never_carries_a_permit",
+        "test for any target in the permit rule, so a project task with "
+        "changeRequested carries the write permit",
     ),
     Mutation(
         "A3-dispatch-admits-interactive-child",
