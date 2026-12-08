@@ -557,6 +557,11 @@ type adapter struct {
 	// task framed into its opening prompt, "" when it framed none, handed
 	// to the session loop on the outcome.
 	reportFramed string
+	// harnessResult is whether the harness wrote a result for any turn of
+	// this task. A turn the adapter ended first (a delegation, a cancel)
+	// wrote none, and a harness that keeps only completed turns
+	// (completedTurnsOnly) never kept it, nor the report framed into it.
+	harnessResult bool
 
 	// delegateWidth is how many children one delegate call from this turn
 	// may ask for, as the gateway advertised it on the submission's
@@ -879,6 +884,10 @@ type turnOutcome struct {
 	// opening prompt, "" for none: the session loop notes it as in the
 	// session once the harness reported one (framedReports).
 	reportFramed string
+	// harnessResult is adapter.harnessResult: whether the harness wrote a
+	// result for any of the task's turns. The session loop notes a framed
+	// report for a harness that keeps only completed turns only then.
+	harnessResult bool
 	// podBroken is a turn refused after working and before its harness ran,
 	// for a reason in the pod's own state (the per-turn socket, the user
 	// settings file, the listener, the harness binary), or a later process
@@ -1196,7 +1205,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 	res, err := a.supervise(ctx, proc, steerCh, cancelCh, delegateCh, respawn)
 	// A later process that couldn't be prepared or started is the pod's
 	// fault, as it is before the first process: the pod ends (podBroken).
-	return turnOutcome{res: res, err: err, launched: true, harnessSession: a.harnessSession, turnCommitted: a.turnCommitted, podBroken: a.respawnRefused, reportFramed: a.reportFramed}
+	return turnOutcome{res: res, err: err, launched: true, harnessSession: a.harnessSession, turnCommitted: a.turnCommitted, podBroken: a.respawnRefused, reportFramed: a.reportFramed, harnessResult: a.harnessResult}
 }
 
 // respawner is a one-turn-per-process driver's next process: prepare runs
@@ -1664,6 +1673,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						a.cfg.Trajectory.Record(a.taskID, ev.Tool, ev.Input, nil, time.Now())
 						a.publishActivity(ctx, ev)
 					case EventResult:
+						a.harnessResult = true
 						a.flushProgressTail(ctx)
 						// What the turn cost goes out first, whatever the turn
 						// decided: a delegating turn, a steered one and an errored

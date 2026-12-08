@@ -196,9 +196,16 @@ func sessionLoop(ctx context.Context, cfg Config, b *busConns, w *taskWatcher, f
 			case out.harnessSession != "":
 				// The primer went into a harness session that said it
 				// exists, so every later run resumes it instead. So did
-				// the report the run framed, if any.
+				// the report the run framed, if any: but a harness that
+				// keeps only completed turns kept it only if one of the
+				// task's turns wrote a result. A turn the adapter ended
+				// first (a delegation ends the turn and the task completes)
+				// left nothing, so the next reply under the report frames
+				// it again.
 				resume, primer = out.harnessSession, ""
-				framed.add(out.reportFramed)
+				if out.harnessResult || !keepsOnlyCompletedTurns(cfg.driver()) {
+					framed.add(out.reportFramed)
+				}
 			case resume != "" && out.res.State == lib.StateCanceled:
 				log.Warn("the turn was stopped before the harness reported its session; keeping the one it was resuming",
 					"task", out.lastTask(cfg), "session", resume)

@@ -355,3 +355,63 @@ func TestPushedReport_FramedReportsKeysAndBound(t *testing.T) {
 		t.Fatalf("an earlier report framed again is not the latest alone: %d held", len(f.keys))
 	}
 }
+
+// On a harness whose conversation keeps only completed turns (core-agent), a
+// turn that delegates is ended before the harness writes its result, so the
+// conversation never keeps it, nor the report framed into it. The report is
+// not noted as framed, and the next reply under the same report frames it
+// again.
+func TestPushedReport_ATurnThatDelegatedBeforeItsResultLeavesTheReportUnframed(t *testing.T) {
+	dir := t.TempDir()
+	for name, body := range map[string]string{"mode": "delegate", "steer-sent": "1"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	url := startServer(t)
+	c := testClient(t, url)
+	const session = "chat-heron-deleg1"
+	const report = "np-quartz-7 is at 92%"
+	targets, err := lib.DelegateTargetsPart(lib.DelegateTargets{Targets: []lib.DelegateTarget{{Name: "platform"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	submitParts(t, c, session, "task-deleg-1", "and the other pool?", reportPart(t, lib.PushedReport{Text: report}), targets)
+	// The turn's delegate socket is its own, beside the pod's: the wrapper
+	// records where this run's harness was told to dial.
+	inner := toyRespawnStub(t, dir, "task-deleg-1")
+	harness := stub(t, fmt.Sprintf("echo \"$%s\" > %q\nexec %s %q \"$@\"\n", EnvDelegateSocket, filepath.Join(dir, "sock"), inner[0], inner[1]))
+	cfg := reuseConfig(url, "task-deleg-1", session, harness)
+	_, d := useToyRespawn(t, &cfg)
+	cfg.Driver = completedOnlyToy{d}
+	sock := delegateSock(t)
+	cfg.DelegateSocket = sock
+	cfg.KillGrace = 5 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := runAdapter(ctx, cfg)
+
+	waitFileFor(t, filepath.Join(dir, "mid-turn"), 10*time.Second)
+	turnSock := strings.TrimSpace(waitFileFor(t, filepath.Join(dir, "sock"), 10*time.Second))
+	if reply := askDelegate(t, turnSock, lib.DelegateRequest{Addressee: "platform", Text: "which pool?"}); !reply.OK {
+		t.Fatalf("delegation refused: %+v", reply)
+	}
+	waitState(t, c, session, "task-deleg-1", lib.StateCompleted)
+	// The toy harness records its first line: a framed prompt opens with the
+	// frame's notice, a bare one with the person's words.
+	const frameOpen = "[SECURITY NOTICE:"
+	if p := readRunIfAny(dir, "prompt", 1); !strings.Contains(p, frameOpen) {
+		t.Fatalf("run 1's prompt %q does not frame the report", p)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "mode"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	submitParts(t, c, session, "task-deleg-2", "and after that?", reportPart(t, lib.PushedReport{Text: report}))
+	waitState(t, c, session, "task-deleg-2", lib.StateCompleted)
+	if p := readRunIfAny(dir, "prompt", 2); !strings.Contains(p, frameOpen) {
+		t.Errorf("run 2's prompt %q runs on the person's words alone; the delegated turn never kept the report", p)
+	}
+	cancel()
+	waitOutcome(t, done, 30*time.Second)
+}
