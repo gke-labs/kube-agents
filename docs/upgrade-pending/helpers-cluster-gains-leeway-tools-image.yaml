@@ -1,0 +1,2 @@
+change: "the helpers-cluster AgentProfile gains a leeway tools image"
+meets: "Every install's release set gains one image, `tools-leeway`, which a mirror needs to copy. Only `AgentProfile/helpers-cluster` mounts it, so nothing pulls it unless you set `profiles.helpersCluster.enabled=true`. Rolling back to a release without it drops the `spec.tools` entry from the profile."
