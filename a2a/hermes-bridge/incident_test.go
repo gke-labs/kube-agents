@@ -621,11 +621,11 @@ func TestAPI_AReplyThatIsNotAnApplyIsNotRecorded(t *testing.T) {
 	}
 }
 
-// Under a report the gateway relayed, the incident is named by the first
-// address session-kv holds one at; one with no incident is skipped.
-func TestAPI_AnApplyUnderARelayedReportIsRecordedAtTheIncidentsAddress(t *testing.T) {
+// Under a report the gateway relayed, the apply is recorded at the thread
+// the key names, the incident's row, with no read of the report first.
+func TestAPI_AnApplyUnderARelayedReportIsRecordedAtTheThread(t *testing.T) {
 	_, url := startServer(t)
-	store := newIncidentStore(t, map[[2]string]string{{"a2a-ctx-rap", "slack:C0HOME/1712.0001"}: "stored"})
+	store := newIncidentStore(t, map[[2]string]string{{"C0HOME", "1712.0001"}: "stored"})
 	stub := newAPIStub(t, nil)
 	startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
 	c := gatewayClient(t, url)
@@ -639,8 +639,8 @@ func TestAPI_AnApplyUnderARelayedReportIsRecordedAtTheIncidentsAddress(t *testin
 		t.Fatalf("state = %s, want completed", task.State)
 	}
 	got := store.applied()
-	if len(got) != 2 || got[0]["chat_id"] != "C0HOME" || got[1]["chat_id"] != "a2a-ctx-rap" {
-		t.Fatalf("applies = %+v, want the thread tried, then the session's row recorded", got)
+	if len(got) != 1 || got[0]["chat_id"] != "C0HOME" || got[0]["thread_id"] != "1712.0001" || got[0]["card_chat_id"] != "a2a-ctx-rap" {
+		t.Fatalf("applies = %+v, want one at the thread naming the session's card", got)
 	}
 	if gets := store.seen(); len(gets) != 0 {
 		t.Fatalf("lookups = %+v, want none: the relayed report needs no read", gets)
@@ -664,6 +664,27 @@ func TestAPI_AFailedApplyRecordLeavesTheTurnAlone(t *testing.T) {
 		t.Fatalf("prompt = %+v, want the report framed ahead of the reply", calls)
 	}
 	if got := store.applied(); len(got) != 1 {
-		t.Fatalf("applies = %+v, want the one attempt, not retried down the addresses", got)
+		t.Fatalf("applies = %+v, want the one attempt", got)
+	}
+}
+
+// A card's report stored by session in a conversation of its own is not an
+// alert's incident: the hold never reads applies there, so none is written.
+func TestAPI_AnApplyUnderASessionKeyedReportIsNotRecorded(t *testing.T) {
+	_, url := startServer(t)
+	store := newIncidentStore(t, map[[2]string]string{{"a2a-ctx-sk", "console:tab-1"}: incidentApplyReport})
+	stub := newAPIStub(t, nil)
+	startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	c := gatewayClient(t, url)
+
+	submitFrom(t, c, "task-sk", "ctx-sk", "console:tab-1", "apply Option B")
+	if task := waitTerminal(t, c, "task-sk"); task.State != lib.StateCompleted {
+		t.Fatalf("state = %s, want completed", task.State)
+	}
+	if got := store.applied(); len(got) != 0 {
+		t.Fatalf("applies = %+v, want none", got)
+	}
+	if calls := stub.seen(); len(calls) != 1 || calls[0].prompt != incidentReply(incidentApplyReport, "apply Option B") {
+		t.Fatalf("prompt = %+v, want the report framed ahead of the reply", calls)
 	}
 }

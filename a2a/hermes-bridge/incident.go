@@ -197,14 +197,14 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		b.cfg.Logger.Info("pushed report attached from the gateway's relay",
 			"task", env.TaskID, "session", sessionID, "conversation", key, "reportTask", report.TaskID, "bytes", len(report.Text))
 		if lib.IsIncidentApply(prompt, report.Text) {
-			b.recordIncidentApply(ctx, env, sessionID, key, addrs)
+			b.recordIncidentApply(ctx, env, sessionID, key)
 		}
 		return incidentReply(report.Text, prompt)
 	}
 	if b.cfg.RouteURL == "" || strings.TrimSpace(b.cfg.RouteKey) == "" {
 		return prompt
 	}
-	for i, addr := range addrs {
+	for _, addr := range addrs {
 		report, err := b.getIncident(ctx, addr)
 		if errors.Is(err, errNoIncident) {
 			continue
@@ -217,7 +217,7 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 		b.cfg.Logger.Info("pushed report attached to the reply under it",
 			"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID, "bytes", len(report))
 		if lib.IsIncidentApply(prompt, report) {
-			b.recordIncidentApply(ctx, env, sessionID, key, addrs[i:])
+			b.recordIncidentApply(ctx, env, sessionID, key)
 		}
 		return incidentReply(report, prompt)
 	}
@@ -253,31 +253,36 @@ func (b *Bridge) incidentReplyTo(env *lib.Envelope, parts []lib.Part) string {
 
 // recordIncidentApply records a human's `apply` of the report the reply is
 // under, so the recurrence hold counts the fix card the turn files (#4381):
-// the hook's _post(APPLY_PATH, ...), which this path never runs. It names
-// the incident by the first of addrs session-kv holds one at, and the card
-// by the address a card filed in this session carries, (session, key)
+// the hook's _post(APPLY_PATH, ...), which this path never runs.
+//
+// Only at the home-channel thread key names (incidentThread): that is where
+// the alert's incident row is, and the hold reads applies at the incident
+// session's own thread, so a row at a session-keyed address would be read by
+// nothing. The card is named by the address a card filed in this session
+// carries on a Slack, Google Chat or Teams conversation, (session, key)
 // (kanban_event_routing._conversation_route), since that, not the
-// incident's thread, is the subscription the hold has to find. Best
-// effort, as the hook's is: a failure is logged and the turn goes on.
-func (b *Bridge) recordIncidentApply(ctx context.Context, env *lib.Envelope, sessionID, key string, addrs []incidentAddress) {
+// incident's thread, is the subscription the hold has to find. Best effort,
+// as the hook's is: a failure is logged and the turn goes on.
+func (b *Bridge) recordIncidentApply(ctx context.Context, env *lib.Envelope, sessionID, key string) {
 	if b.cfg.RouteURL == "" || strings.TrimSpace(b.cfg.RouteKey) == "" {
 		return
 	}
-	for _, addr := range addrs {
-		err := b.postIncidentApply(ctx, addr, sessionID, key)
-		if errors.Is(err, errNoIncident) {
-			continue
-		}
-		if err != nil {
-			b.cfg.Logger.Warn("apply not recorded; a recurrence while its fix is in review will be triaged again",
-				"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID, "err", err)
-			return
-		}
-		b.cfg.Logger.Info("apply recorded for the recurrence hold",
-			"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID)
+	addr, ok := incidentThread(key)
+	if !ok {
 		return
 	}
-	b.cfg.Logger.Info("apply not recorded: no incident at the reply's addresses", "task", env.TaskID, "session", sessionID)
+	err := b.postIncidentApply(ctx, addr, sessionID, key)
+	switch {
+	case errors.Is(err, errNoIncident):
+		b.cfg.Logger.Info("apply not recorded: no incident in the reply's thread",
+			"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID)
+	case err != nil:
+		b.cfg.Logger.Warn("apply not recorded; a recurrence while its fix is in review will be triaged again",
+			"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID, "err", err)
+	default:
+		b.cfg.Logger.Info("apply recorded for the recurrence hold",
+			"task", env.TaskID, "session", sessionID, "chat", addr.chatID, "thread", addr.threadID)
+	}
 }
 
 // postIncidentApply records one apply at addr, or errNoIncident.

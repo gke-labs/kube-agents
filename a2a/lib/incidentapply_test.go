@@ -41,6 +41,13 @@ func TestIsIncidentApply(t *testing.T) {
 		"Option A: Raise the memory limit to 128Mi — apply Option A",
 		"Raise the memory limit to… — apply Option A",
 		"Scale & wait — apply",
+		// The button shape with a label that is no option: read as typed.
+		"yes — apply",
+		"ok — apply Option B",
+		// Leads RE2 needed spelling out for.
+		"@bot\u00a0apply",
+		"ok<@U1>apply",
+		"yes:+1: apply",
 	}
 	for _, text := range applies {
 		if !IsIncidentApply(text, incidentApplyReport) {

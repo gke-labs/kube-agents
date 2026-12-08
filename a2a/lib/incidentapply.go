@@ -25,10 +25,11 @@ import (
 //
 // One form is this gateway's own: an option button's reply,
 // "<label> — apply Option B" (chat_message.TRIAGE_REPLY), counts when its
-// label is one of report's options, as the colon form's text does.
+// label is one of report's options, as the colon form's text does. Text of
+// that shape whose label is not ("yes — apply") is read as typed.
 func IsIncidentApply(text, report string) bool {
-	if label, ok := triageButtonLabel(text); ok {
-		return label != "" && strings.Contains(incidentOptionText(report), label)
+	if label, ok := triageButtonLabel(text); ok && label != "" && strings.Contains(incidentOptionText(report), label) {
+		return true
 	}
 	cleaned := stripIncidentMarkup(stripStruck(text))
 	lead := incidentApplyLead.FindStringIndex(cleaned)
@@ -70,12 +71,14 @@ const (
 )
 
 var (
-	// incidentApplyLead is the hook's _APPLY_LEAD. RE2 has no Unicode \w,
-	// so word and space are spelled as classes, and `\b` after the courtesy
-	// words consumes the non-word character it would have looked at, which
-	// the lead's own alternatives consume next anyway.
+	// incidentApplyLead is the hook's _APPLY_LEAD. RE2 has no Unicode \w
+	// and no lookahead, so word and space are spelled as classes (\w is
+	// letters, numbers and `_`, as Python's is), and `\b` after a courtesy
+	// word is spelled as what may follow it: the end, or the next lead token,
+	// which is consumed with it. That token is never `apply`, so nothing the
+	// apply pattern needs is eaten.
 	incidentApplyLead = regexp.MustCompile(
-		`(?i)^(?:[\s\p{Z}]+|<@[UWB][A-Z0-9]+>|@\S+|&gt;|:[\p{L}\p{N}_+-]+:|[^\p{L}\p{N}_\s\p{Z}]|(?:yes|ok|okay|sure|please)(?:$|[^\p{L}\p{N}_]))*`)
+		`(?i)^(?:` + incidentLeadToken + `|(?:yes|ok|okay|sure|please)(?:$|` + incidentLeadToken + `))*`)
 	// incidentApplyRe is the hook's _APPLY_RE, anchored for fullmatch.
 	incidentApplyRe = regexp.MustCompile(
 		`(?is)^apply(?:[\s\p{Z}]+(?:option[\s\p{Z}]+)?[A-Z]\b)?(?::(.*)|[,.!]*(?:[\s\p{Z}]*(?:please|thanks|thank[\s\p{Z}]+you|ty)[.!]*)?[\s\p{Z}]*)$`)
@@ -83,8 +86,12 @@ var (
 	triageButtonAction = regexp.MustCompile(`^apply(?: Option [A-Z])?$`)
 	// incidentApplyEscapes are the hook's _APPLY_ESCAPES.
 	incidentApplyEscapes = strings.NewReplacer("&lt;", "<", "&gt;", ">", "&amp;", "&")
-	incidentFold         = cases.Fold()
 )
+
+// incidentLeadToken is one token of the hook's lead other than a courtesy
+// word: space, a mention, a blockquote, an emoji code, or one character that
+// is neither a word character nor space.
+const incidentLeadToken = `[\s\p{Z}]+|<@[UWB][A-Z0-9]+>|@[^\s\p{Z}]+|&gt;|:[\p{L}\p{N}_+-]+:|[^\p{L}\p{N}_\s\p{Z}]`
 
 // triageButtonLabel is the label of an option button's reply, compared as
 // option text with a clipped label's mark removed, and whether text is one.
@@ -101,7 +108,8 @@ func triageButtonLabel(text string) (string, bool) {
 // markup dropped, whitespace collapsed, case folded.
 func incidentOptionText(text string) string {
 	text = stripIncidentMarkup(incidentApplyEscapes.Replace(text))
-	return incidentFold.String(strings.Join(strings.Fields(text), " "))
+	// A Caser is not to be shared between goroutines, so one per call.
+	return cases.Fold().String(strings.Join(strings.Fields(text), " "))
 }
 
 func stripIncidentMarkup(text string) string {
@@ -175,6 +183,7 @@ func struckClose(text string, i int) (int, bool) {
 	return 0, false
 }
 
+// isWordRune is Python's \w for str: letters, numbers and `_`.
 func isWordRune(r rune) bool {
-	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.Is(unicode.Mn, r)
+	return r == '_' || unicode.IsLetter(r) || unicode.IsNumber(r)
 }
