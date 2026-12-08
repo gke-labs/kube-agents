@@ -1158,7 +1158,29 @@ WINDOWS_IMAGE_PREFIX = "WINDOWS"
 OS_WINDOWS = "windows"
 OS_LINUX = "linux"
 ARCH_AMD64_VALUE = "amd64"
-ARM_MACHINE_FAMILIES = frozenset({"t2a", "c4a"})
+# Arm machine families (Ampere Altra, Axion, NVIDIA Grace); any other family is amd64.
+ARM_MACHINE_FAMILIES = frozenset({"t2a", "c4a", "a4x"})
+OS_DISTRIBUTION_LABEL = "cloud.google.com/gke-os-distribution"
+# `config.imageType` prefix -> the OS distribution label GKE sets.
+OS_DISTRIBUTION_BY_IMAGE_PREFIX = (("COS", "cos"), ("UBUNTU", "ubuntu"))
+METADATA_SERVER_LABEL = "iam.gke.io/gke-metadata-server-enabled"
+WORKLOAD_METADATA_FIELD = "workloadMetadataConfig"
+WORKLOAD_METADATA_MODE_FIELD = "mode"
+WORKLOAD_METADATA_GKE_MODE = "GKE_METADATA"
+SPOT_FIELD = "spot"
+PREEMPTIBLE_FIELD = "preemptible"
+ACCELERATORS_FIELD = "accelerators"
+ACCELERATOR_TYPE_FIELD = "acceleratorType"
+NODE_AFFINITY_FIELD = "nodeAffinity"
+REQUIRED_NODE_AFFINITY_FIELD = "requiredDuringSchedulingIgnoredDuringExecution"
+NODE_SELECTOR_TERMS_FIELD = "nodeSelectorTerms"
+MATCH_EXPRESSIONS_FIELD = "matchExpressions"
+# The keys `_pool_listed_label_sets` decides for every pool, present or absent.
+LISTING_DECIDED_LABEL_KEYS = frozenset(
+    {NODE_POOL_LABEL, MACHINE_FAMILY_LABEL, SPOT_LABEL, PREEMPTIBLE_LABEL, ACCELERATOR_LABEL,
+     OS_DISTRIBUTION_LABEL, METADATA_SERVER_LABEL,
+     *OS_LABEL_KEYS, *ARCH_LABEL_KEYS, *INSTANCE_TYPE_LABEL_KEYS, *ZONE_LABEL_KEYS}
+)
 MACHINE_FAMILY_SEPARATOR = "-"
 LABEL_TRUE = "true"
 PID_POOL_TEMPLATE = "{name} ({machine})"
@@ -8850,11 +8872,16 @@ def _pool_listed_label_sets(pool: dict) -> list[dict]:
     if machine:
         for key in INSTANCE_TYPE_LABEL_KEYS:
             labels[key] = machine
-    if config.get("spot"):
+    for prefix, distribution in OS_DISTRIBUTION_BY_IMAGE_PREFIX:
+        if image.startswith(prefix):
+            labels[OS_DISTRIBUTION_LABEL] = distribution
+    if (config.get(WORKLOAD_METADATA_FIELD) or {}).get(WORKLOAD_METADATA_MODE_FIELD) == WORKLOAD_METADATA_GKE_MODE:
+        labels[METADATA_SERVER_LABEL] = LABEL_TRUE
+    if config.get(SPOT_FIELD):
         labels[SPOT_LABEL] = LABEL_TRUE
-    if config.get("preemptible"):
+    if config.get(PREEMPTIBLE_FIELD):
         labels[PREEMPTIBLE_LABEL] = LABEL_TRUE
-    accelerators = [a.get("acceleratorType") for a in config.get("accelerators") or [] if isinstance(a, dict)]
+    accelerators = [a.get(ACCELERATOR_TYPE_FIELD) for a in config.get(ACCELERATORS_FIELD) or [] if isinstance(a, dict)]
     if accelerators and accelerators[0]:
         labels[ACCELERATOR_LABEL] = accelerators[0]
     labels.update(config.get("labels") or {})
@@ -8864,21 +8891,12 @@ def _pool_listed_label_sets(pool: dict) -> list[dict]:
     return [{**labels, **{key: zone for key in ZONE_LABEL_KEYS}} for zone in zones]
 
 
-# The keys `_pool_listed_label_sets` decides for every pool, present or absent.
-LISTING_DECIDED_LABEL_KEYS = frozenset(
-    {NODE_POOL_LABEL, MACHINE_FAMILY_LABEL, SPOT_LABEL, PREEMPTIBLE_LABEL, ACCELERATOR_LABEL,
-     *OS_LABEL_KEYS, *ARCH_LABEL_KEYS, *INSTANCE_TYPE_LABEL_KEYS, *ZONE_LABEL_KEYS}
-)
-
-
 def _template_selector_keys(template: dict) -> set[str]:
     """Every key the template's node selector and required node affinity name."""
     keys = set(template.get("nodeSelector") or {})
-    required = ((template.get("affinity") or {}).get("nodeAffinity") or {}).get(
-        "requiredDuringSchedulingIgnoredDuringExecution"
-    ) or {}
-    for term in required.get("nodeSelectorTerms") or []:
-        keys.update(e.get("key") for e in term.get("matchExpressions") or [] if e.get("key"))
+    required = ((template.get("affinity") or {}).get(NODE_AFFINITY_FIELD) or {}).get(REQUIRED_NODE_AFFINITY_FIELD) or {}
+    for term in required.get(NODE_SELECTOR_TERMS_FIELD) or []:
+        keys.update(e.get("key") for e in term.get(MATCH_EXPRESSIONS_FIELD) or [] if e.get("key"))
     return keys
 
 

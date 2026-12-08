@@ -20794,6 +20794,30 @@ class TestPidExhaustion(unittest.TestCase):
         amd64 = forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector={"kubernetes.io/arch": "amd64"})
         self.assertEqual(self._hits(amd64, pools=[open_arm, limited_amd]), [])
 
+    def test_the_other_derived_labels_read_their_pool_fields(self):
+        pool = {"name": "p", "locations": ["us-central1-a"], "config": {
+            "machineType": "n2-standard-8", "imageType": "COS_CONTAINERD", "preemptible": True,
+            "workloadMetadataConfig": {"mode": "GKE_METADATA"}}}
+        windows = {"name": "w", "config": {"machineType": "n2-standard-8", "imageType": "WINDOWS_LTSC_CONTAINERD"}}
+        grace = {"name": "g", "config": {"machineType": "a4x-highgpu-4g"}}
+        cases = (
+            ({"cloud.google.com/machine-family": "n2"}, [pool], 1),
+            ({"cloud.google.com/machine-family": "e2"}, [pool], 0),
+            ({"node.kubernetes.io/instance-type": "n2-standard-4"}, [pool], 0),
+            ({"cloud.google.com/gke-preemptible": "true"}, [pool], 1),
+            ({"cloud.google.com/gke-os-distribution": "cos"}, [pool], 1),
+            ({"cloud.google.com/gke-os-distribution": "ubuntu"}, [pool], 0),
+            ({"iam.gke.io/gke-metadata-server-enabled": "true"}, [pool], 1),
+            ({"kubernetes.io/os": "windows"}, [windows], 1),
+            ({"kubernetes.io/os": "linux"}, [windows], 0),
+            ({"kubernetes.io/arch": "arm64"}, [grace], 1),
+            ({"kubernetes.io/arch": "amd64"}, [grace], 0),
+        )
+        for selector, pools, expected in cases:
+            with self.subTest(selector=selector, pool=pools[0]["name"]):
+                hits = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector=selector), pools=pools)
+                self.assertEqual(len(hits), expected)
+
     def test_a_selector_key_the_listing_does_not_decide_names_nothing(self):
         not_in = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
             {"matchExpressions": [{"key": "example.com/rack", "operator": "NotIn", "values": ["r1"]}]}
