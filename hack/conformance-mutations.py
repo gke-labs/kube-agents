@@ -2826,6 +2826,15 @@ Mutation(
         "the profile worker's model reads it",
     ),
     Mutation(
+        "C1-broker-mcp-reply-in-a-content-coding-relayed",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            upstream.body\n            and upstream.content_coding\n            and principal is not None\n",
+         "            upstream.body\n            and False\n            and principal is not None\n"),
+        "test_C1_the_mcp_relay_sends_a_profile_caller_no_reply_in_a_content_coding",
+        "answer a profile caller's reply with a body in a content coding as a "
+        "reply with no coding, where the relay asks for none and decodes none",
+    ),
+    Mutation(
         "C1-broker-json-escape-boundary-dropped",
         "agents/platform/scripts/credential_shapes.py",
         ("        source = JSON_ESCAPE_BOUNDARY + source[len(_WORD_BOUNDARY):]\n",
