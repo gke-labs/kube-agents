@@ -121,7 +121,15 @@ The rules that keep this safe:
 
 - **Identifiers only, never state.** Counts, statuses, restart numbers, versions (bar the sandbox
   kernel in the system prompt, below), scores and zones stay literal; they are what the agent reasons about. A crashlooping pod's restart count
-  rises between runs, so cases with a live defect replay less, and that is correct.
+  rises between runs, so cases with a live defect replay less, and that is correct. A pod name's template
+  hash gets a placeholder of its own, which a `pod-template-hash` label or plain ReplicaSet name
+  (`web-<hash>`) shares once a pod name or label has bound it: later in the request, and anywhere in
+  the same string. A hash the key already kept as written, such as a ReplicaSet named in an earlier
+  message or JSON value than any of its pods, stays as written for the whole request. Still as
+  written: a ReplicaSet named after its pods, or earlier in the same string, as a JSON object key
+  or escaped, shortened or joined by `_`; an all-digit hash, which stays one value with the pod's suffix; and a pod's
+  `generateName`, which keeps `kubectl get pod -o json/yaml` output from matching across builds
+  that change the hash.
 - **Only real ages are treated as ages, and they keep their step.** An age keys as the step of
   `kubectl`'s own age format its length falls in (under 2m, 10m, 3h, 8h, 2d, 8d, 2y, 8y, or older),
   with the under-10m step split once more at 5m, the kubelet's CrashLoopBackOff cap, never as its
