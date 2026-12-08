@@ -22,6 +22,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
+	"github.com/gke-labs/kube-agents/a2a/memory"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -279,6 +280,11 @@ type Gateway struct {
 	// resolvedScope reads the scope publisher's ConfigMap (SetResolvedScope);
 	// nil when none is configured.
 	resolvedScope resolvedScopeSource
+	// projectQueryFn and managedReposFn stand in for the curator round trip
+	// and the managed list in tests (project_recall.go); nil uses the bus and
+	// /etc/gitops/managed_repos.
+	projectQueryFn func(context.Context, memory.ProjectQueryRequest) (memory.MemoryQueryResponse, error)
+	managedReposFn func() ([]string, error)
 	// schedules is the AgentSchedule watch the schedule check reads
 	// (SetScheduleSource, Config.ScheduleCheck); nil until armed, which
 	// answers every schedule submission unavailable while the check is on.
@@ -4129,6 +4135,13 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 				threadReportRead = seq
 			}
 		}
+	}
+	// A task to the project planner carries the project records its
+	// question recalls, kept to those whose sources its asker could already
+	// see (project_recall.go). Only a profile task the gateway holds a grant
+	// for qualifies; every miss attaches nothing.
+	if ts.Route != nil {
+		extra = append(extra, g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Text, capRef != nil)...)
 	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {
