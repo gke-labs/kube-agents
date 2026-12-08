@@ -204,6 +204,55 @@ AGE_WORDS_AGO_RE = re.compile(
     r"(?<![\w.])(\d+)(\s+)(seconds?|minutes?|hours?|days?|weeks?|months?|years?)(?=\s+ago\b)"
 )
 AGE_WORD_UNITS = {"second": "s", "minute": "m", "hour": "h", "day": "d", "week": "w", "month": "mo", "year": "y"}
+# An age in words (`2 hours ago`) keys by its step and by the unit word it is
+# written in, `⟦AGEmWh_1⟧`: a tool writes `52 minutes` and `2 hours` in different
+# words for a reason (relative-time libraries pick the unit from the length), so
+# two word ages in different units stay apart even inside one step. The mark is
+# upper case, which no step name (AGE_BUCKET_EDGES) is.
+AGE_WORD_CLASS_MARK = "W"
+# One number and its unit letter in an age (`4m50s` is two).
+AGE_PART_RE = re.compile(r"(\d+)([smhdy])")
+SECONDS_PER_MINUTE = 60
+SECONDS_PER_HOUR = 3600
+SECONDS_PER_DAY = 86400
+DAYS_PER_WEEK = 7
+# Also the timestamp buckets' month and year (TIME_BUCKETS). kubectl counts a
+# year as 365 days; a month, which only a sentence names, is 30.
+DAYS_PER_MONTH_BUCKET = 30
+DAYS_PER_YEAR_BUCKET = 365
+AGE_UNIT_SECONDS = {
+    "s": 1, "m": SECONDS_PER_MINUTE, "h": SECONDS_PER_HOUR, "d": SECONDS_PER_DAY,
+    "w": DAYS_PER_WEEK * SECONDS_PER_DAY, "mo": DAYS_PER_MONTH_BUCKET * SECONDS_PER_DAY,
+    "y": DAYS_PER_YEAR_BUCKET * SECONDS_PER_DAY,
+}
+# The kubelet's CrashLoopBackOff delay doubles up to a cap of 5 minutes (its
+# MaxContainerBackOff, 300 s by default), so a container still
+# crash-looping shows a last BackOff under 5m ago, and one seen 5m or more ago
+# has stopped.
+KUBELET_MAX_BACKOFF_SECONDS = 5 * SECONDS_PER_MINUTE
+# An age keys as the step of kubectl's own formatting its length falls in
+# (k8s.io/apimachinery pkg/util/duration HumanDuration), named for the units
+# kubectl writes in that step: under 2m `45s`, under 10m `4m50s`, under 3h `52m`,
+# under 8h `3h15m`, under 2d `20h`, under 8d `2d3h`, under 2y `40d`, under 8y
+# `2y10d`, then `9y`. The `4m50s` step is split once more at the kubelet's backoff
+# cap (`ms5` from 5m). The number is never keyed, but crossing an edge is: a last
+# BackOff 3m ago and one 7m ago, or a pod Pending 4m and one Pending 78m, key
+# apart, while 5m and 5m30s, or 52m and 78m, key alike. Every other edge is where
+# HumanDuration changes format, so the bucket reads the same from `5m` as from
+# `5m0s`, and a compact age another tool writes (`2h`) lands where kubectl's
+# `120m` would. An age in words also keys its unit word (AGE_WORD_CLASS_MARK).
+AGE_BUCKET_EDGES = (
+    (2 * SECONDS_PER_MINUTE, "s"),
+    (KUBELET_MAX_BACKOFF_SECONDS, "ms"),
+    (10 * SECONDS_PER_MINUTE, "ms5"),
+    (3 * SECONDS_PER_HOUR, "m"),
+    (8 * SECONDS_PER_HOUR, "hm"),
+    (48 * SECONDS_PER_HOUR, "h"),
+    (8 * SECONDS_PER_DAY, "dh"),
+    (2 * AGE_UNIT_SECONDS["y"], "d"),
+    (8 * AGE_UNIT_SECONDS["y"], "yd"),
+)
+AGE_BUCKET_LAST = "y"
 # A card view's prior-attempt heading (Hermes kanban_db `_ctx_prior_attempts`):
 # `### Attempt 2 — completed (<profile>, 2026-12-03 07:38, just now)`. The age
 # after the start time is a reading of the clock when the card was polled
@@ -264,11 +313,6 @@ TIME_CLASS = "TIME"
 # buckets at the same positions, so a position names the same field in both.
 TIME_LITERAL_CLASS = "TIMEVAL"
 TIME_POSITION_SEPARATOR = "."
-SECONDS_PER_MINUTE = 60
-SECONDS_PER_HOUR = 3600
-SECONDS_PER_DAY = 86400
-DAYS_PER_MONTH_BUCKET = 30
-DAYS_PER_YEAR_BUCKET = 365
 TIME_BUCKETS = (
     (SECONDS_PER_DAY, "hours"),
     (SECONDS_PER_DAY * DAYS_PER_MONTH_BUCKET, "days"),
@@ -765,7 +809,6 @@ SUFFIX_TOKEN_BEFORE = r"(?<![A-Za-z0-9+/=])"
 # `--replicas=-1` is not the number 1, but in `generation is 1.` it is.
 NUMBER_BEFORE = r"(?<![\w.-])"
 NUMBER_AFTER = r"(?!\w|\.\d)"
-DIGIT_RE = re.compile(r"\d")
 # Joins a mapping key's class scope and its value.
 MAPPING_KEY_SEPARATOR = "\0"
 # Classes keyed apart and never swapped into an answer by value: opaque fields,
@@ -1503,8 +1546,14 @@ class Mapping:
         return False
 
 
-def age_unit(value: str) -> str:
-    return DIGIT_RE.sub("", value)[:1]
+def age_bucket(seconds: int) -> str:
+    """The AGE_BUCKET_EDGES step an age `seconds` long falls in."""
+    return next((name for edge, name in AGE_BUCKET_EDGES if seconds < edge), AGE_BUCKET_LAST)
+
+
+def age_seconds(value: str) -> int:
+    """How long a kubectl age (`4m50s`, `2d3h`) is, in seconds."""
+    return sum(int(number) * AGE_UNIT_SECONDS[unit] for number, unit in AGE_PART_RE.findall(value))
 
 
 class Normalizer:
@@ -1858,7 +1907,7 @@ class Normalizer:
         return self.mapping.placeholder(OPAQUE_CLASS, whole)
 
     def age(self, value: str) -> str:
-        return self.mapping.placeholder(AGE_CLASS + age_unit(value), value)
+        return self.mapping.placeholder(AGE_CLASS + age_bucket(age_seconds(value)), value)
 
     # -- text --------------------------------------------------------------
 
@@ -2001,7 +2050,8 @@ class Normalizer:
     def age_words(self, m: "re.Match[str]") -> str:
         unit = AGE_WORD_UNITS[m.group(3).rstrip("s")]
         value = m.group(1) + m.group(2) + m.group(3)
-        return self.mapping.placeholder(AGE_CLASS + unit, value)
+        bucket = age_bucket(int(m.group(1)) * AGE_UNIT_SECONDS[unit])
+        return self.mapping.placeholder(AGE_CLASS + bucket + AGE_WORD_CLASS_MARK + unit, value)
 
     def ip(self, m: "re.Match[str]") -> str:
         value = m.group(0)

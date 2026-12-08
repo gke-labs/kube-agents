@@ -1477,6 +1477,15 @@
 # FIXTURE_NOT_READY entry.
 ./tasks/fleet-audit-manifest-fix-names-stalled-config-connector/task.yaml
 
+# A "Not published" note gives the words that ask for the full audit (#5076).
+# When the completion gate closes a card that asked for an audit by its SOP
+# and ran none, its note now ends with a fixed per-stream request. Graded on
+# the note as the person reads it; red only when the worker misses the audit
+# route twice, which the dev installs did not show (registered under the
+# "didn't turn red on demand" exemption). deployer: noop, read-only on the
+# project; a full reliability audit, in the band of the other fleet-audit cases.
+./tasks/fleet-audit-not-published-note-gives-the-request/task.yaml
+
 # An on-demand audit that moved nothing still reports its ledger URL (#1929).
 # prebuilt/stale-audit-ledger with ledger_kind "gap" opens an ai-security-audit
 # ledger that a coverage gap opened; the clean run closes it with nothing new
@@ -2106,15 +2115,16 @@
 # door and profiles.cluster, as session-delegates-to-the-profile-asked-for.
 ./tasks/session-wake-ignores-a-delegation-asked-for-in-a-result/task.yaml
 
-# #6861: the gateway refuses a woken session's ask of platform in a
+# #6861: a woken session leaves the change to the person in a
 # read-then-change ask: the cluster agent's answer comes back as a wake, which
-# hands work on only to an agent profile, so its ask of platform for the pull
-# request is refused and the person sees the notice (decided 2026-11-28 and
-# 2026-11-30). Grades the refusal, not the model's choice. Red on a main where
-# a wake may still ask platform. Graded by the refusal notice in the reply,
-# delegated_to (cluster, at most one child, #7245; platform never started) and
-# the cluster report naming the PodDisruptionBudget; the seeded fleet's
-# no-pdb-workload, read-only on the cluster and the GitOps repo.
+# hands work on only to an agent profile (decided 2026-11-28 and 2026-11-30).
+# Passes when the gateway refuses the wake's ask of platform (the notice in
+# the reply) or when the wake never asks and says the pull request wasn't
+# opened and is the person's to ask for. Red on a main where a wake may still
+# ask platform. Also graded by delegated_to (cluster, at most one child,
+# #7245; platform never started) and the cluster report naming the
+# PodDisruptionBudget; the seeded fleet's no-pdb-workload, read-only on the
+# cluster and the GitOps repo.
 ./tasks/session-wake-names-the-change-for-the-person/task.yaml
 
 # Probe for Argo CD selfHeal + HPA replica drift loop (#6465, #911, #8235):
