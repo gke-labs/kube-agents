@@ -240,7 +240,7 @@ func TestSubscribeDurable_WaitForStreamSurvivesARebuild(t *testing.T) {
 	capture := &logCapture{}
 	ctx := testCtx(t)
 	c, err := Connect(ctx, clientURL(s1), WithName("relay"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(1)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -478,7 +478,7 @@ func TestSubscribeDurable_WaitForStreamOutlastsAnOutageLongerThanTheWindow(t *te
 	capture := &logCapture{}
 	ctx := testCtx(t)
 	c, err := Connect(ctx, clientURL(s1), WithName("relay"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(1)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}

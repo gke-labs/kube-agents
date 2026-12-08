@@ -23,21 +23,18 @@ func CoreAgentWirePolicy(p toolgrant.Policy, workdir string) (coreagentwire.Poli
 // PersonaToolPolicy is a profile worker's tool grant, read from its
 // persona's core-agent rendering (coreagent.Adapter): the manifest's tools
 // as Output.Allowed passes them, and Output.MCPServers for the tools each
-// server may expose. It grants what the Claude Code rendering of the same
-// persona grants, mapped to core-agent, and nothing wider:
+// server may expose. It grants what the persona declares, and nothing wider:
 //   - read_file: the read tools; inside the workspace unless the persona
 //     also grants the shell, whose turn runs in a mode that drops the path
-//     scope (Claude Code's Read isn't scoped, and the shell reads anywhere
-//     it can reach anyway);
-//   - shell: any command, compound ones included, as Claude Code's Bash
+//     scope (the shell reads anywhere it can reach anyway);
+//   - shell: any command, compound ones included
 //     (toolgrant.Policy.Shell, coreagentwire.Policy.AnyShellCommand);
-//   - web_search: Gemini's server-side Google Search, as WebSearch is
-//     server-side on Claude Code;
+//   - web_search: Gemini's server-side Google Search;
 //   - an MCP server or one of its tools: the tools its MCPServers entry
-//     lists, as Claude Code's allowlist names them.
+//     lists.
 //
-// No file-write tool is granted, as Claude Code's denylist refuses Write and
-// Edit (a granted shell can still write, on both).
+// No file-write tool is granted: no persona built-in names one (a granted
+// shell can still write).
 // Anything the two don't agree on is an error, never a guess: a tool with no
 // mapping, a server that is started but not granted or granted but not
 // started, a server tool outside its grant, and the delegate server's

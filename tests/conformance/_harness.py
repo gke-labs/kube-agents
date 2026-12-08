@@ -225,6 +225,18 @@ SOURCES: dict[str, Source] = {
         "kube-proxy/taskgate/logrule.go",
         ("func checkLogRead(", "PlatformNamespaceEnv", "ReasonProfileLogRead"),
     ),
+    # A3 holds each rule the broker applies to a profile caller's kubectl to an
+    # entry of this file: its kube-proxy counterpart, an exemption or a gap.
+    # The row derives the broker's side from the three policy modules; the
+    # counterpart files are named by the fixture, and the row requires each.
+    "profile_kubectl_rules_fixture": Source(
+        "tests/conformance/fixtures/profile-kubectl-rules.json",
+        ('"version": 1', '"rules"', '"outside"', '"gap": true'),
+    ),
+    "task_confinement": Source(
+        "agents/platform/scripts/task_confinement.py",
+        ("RULE_TASK_TARGET", "RULE_PROFILE_LOG_READ", "def confine(", "class ConfinementRefusal("),
+    ),
     "k8s_api_proxy_server_go": Source(
         "k8s-api-proxy/pkg/proxyserver/server.go",
         ("sessionAudienceEnv", "sessionCallersEnv", "func parseSessionAudienceCallers("),
@@ -456,7 +468,18 @@ SOURCES: dict[str, Source] = {
     # submission: the backstop to isTurnRoot.
     "a2a_dispatch_admission": Source(
         "a2a/dispatch/admission.go",
-        ("func (d *Dispatcher) admit", "case claims.Interactive && hk.kind == lib.SubmitKindChild"),
+        ("func (d *Dispatcher) admit", "case claims.Interactive && hk.kind == lib.SubmitKindChild",
+         "func carriesPermit(", "func profileParentRefusal(", "func taskTarget(", "func takesProjectTarget("),
+    ),
+    # The capability verifier's profile.run answer and the scope kinds it
+    # reads: under a project's grant, that project's own scope alone (#6667).
+    "a2a_capability_verb": Source(
+        "a2a/capability/verb.go",
+        ("func PermitsProfile(", "func Permits("),
+    ),
+    "a2a_capability_entry": Source(
+        "a2a/capability/entry.go",
+        ("func (s Scope) IsProject() bool", "func (s Scope) Contains("),
     ),
     # The operator-rendered Hermes bridge: built from the agent container, so
     # what it drops from that copy is the whole of what keeps it a separate

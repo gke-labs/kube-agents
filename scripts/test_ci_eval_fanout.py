@@ -253,6 +253,7 @@ class DelegationCeilingTest(unittest.TestCase):
             "networking-shared-vpc-host-read",
             "networking-orphaned-cluster-firewall-rule",
             "networking-service-owned-firewall-rules",
+            "networking-orphaned-service-firewall-rule",
             "stockout-shared-reservation-consumers",
             "stockout-shared-reservation-owner-reference",
             "obtainability-pdb-kustomize-overlay",
@@ -766,12 +767,16 @@ EXEMPT_CASES = (
     "oobe-first-run-audits",
     "autoops-warning-event-no-action-triage",
     "fleet-audit-scheduled-run-files-the-finding",
+    "fleet-audit-scheduled-drift-run-files-the-finding",
 )
 # The two waits of an exempt stack's apply, by name. audit-chat-report waits
 # for a run already going and then for the one it fired, and takes both as
 # variables, which the case may set.
 EXEMPT_STACK_WAITS = ("own_wait", "chain_wait")
-EXEMPT_STACK_WAITS_BY_CASE = {"fleet-audit-scheduled-run-files-the-finding": ("own_wait", "run_wait")}
+EXEMPT_STACK_WAITS_BY_CASE = {
+    "fleet-audit-scheduled-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-drift-run-files-the-finding": ("own_wait", "run_wait"),
+}
 
 
 def task_stack(case: str) -> str:
@@ -1004,6 +1009,11 @@ class StateLockTest(unittest.TestCase):
         self.assertEqual(self.stack_variable(case, "own_wait"), "3600")
         self.assertEqual(self.stack_variable(case, "audit_job"), "compliance-audit")
         self.assertIsNone(self.stack_variable(case, "no_such_variable"))
+        # The drift case sets the job it fires, which the stream test reads.
+        self.assertEqual(
+            self.stack_variable("fleet-audit-scheduled-drift-run-files-the-finding", "audit_job"),
+            "fleet-consistency-drift",
+        )
 
     def test_an_exempt_stack_that_fires_an_audit_job_holds_that_audits_stream(self):
         # Off the infra lock, the stream lock is what keeps a stack that sets
