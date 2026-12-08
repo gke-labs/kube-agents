@@ -24,6 +24,8 @@ module "chat_pubsub" {
 }
 ```
 
+The module reads `project_id`'s number to name the Workspace Add-ons service agent it grants publish on the topic. A caller that gives the module a `depends_on` should read the number outside it and pass it as `project_number`, as full-install does: a module-level `depends_on` defers the module's own read whenever a target has a planned change, and the grant's `member`, unknown until apply, forces the grant to be replaced while Google Chat keeps publishing to the topic.
+
 ### Cross-project and cross-organization Google Chat
 
 When the Google Chat app and its Pub/Sub topic live in a different GCP project or organization from the GKE cluster, pass `chat_service_account_id`:

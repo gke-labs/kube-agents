@@ -24,7 +24,7 @@ variables {
 }
 
 override_data {
-  target = data.google_project.this
+  target = data.google_project.this[0]
   values = {
     number = "123456789012"
   }
@@ -545,4 +545,45 @@ run "a_source_sink_name_over_the_cap_is_refused_before_the_api_sees_it" {
   }
 
   expect_failures = [google_logging_project_sink.source_drift_audit["drift-project-2"]]
+}
+
+# A caller that passes the numbers (full-install, which reads them outside its
+# depends_on on this module) gets grants named from them and no read of its
+# own; a source project it gives no number for is still read here.
+# project_number_reads.tftest.hcl in full-install pins the reason.
+run "passed_numbers_name_the_grants_and_replace_the_modules_own_reads" {
+  command = plan
+
+  variables {
+    project_number         = "555555555555"
+    source_projects        = ["drift-project-2", "drift-project-3"]
+    source_project_numbers = { "drift-project-2" = "666666666666" }
+  }
+
+  override_data {
+    target = data.google_project.source["drift-project-3"]
+    values = {
+      number = "777777777777"
+    }
+  }
+
+  assert {
+    condition     = google_pubsub_topic_iam_member.sink_writer.member == "serviceAccount:service-555555555555@gcp-sa-logging.iam.gserviceaccount.com" && output.sink_writer_member == google_pubsub_topic_iam_member.sink_writer.member
+    error_message = "a passed project_number must name the host grant: ${google_pubsub_topic_iam_member.sink_writer.member}"
+  }
+
+  assert {
+    condition     = length(data.google_project.this) == 0
+    error_message = "with project_number passed the module must not read the number itself; a read under the caller's depends_on is what defers the member"
+  }
+
+  assert {
+    condition     = google_pubsub_topic_iam_member.source_sink_writer["drift-project-2"].member == "serviceAccount:service-666666666666@gcp-sa-logging.iam.gserviceaccount.com" && google_pubsub_topic_iam_member.source_sink_writer["drift-project-3"].member == "serviceAccount:service-777777777777@gcp-sa-logging.iam.gserviceaccount.com"
+    error_message = "a passed source number must name that project's grant, and a project without one must fall back to the module's read: ${jsonencode(output.source_sink_writer_members)}"
+  }
+
+  assert {
+    condition     = keys(data.google_project.source) == ["drift-project-3"]
+    error_message = "only a source project without a passed number may be read in the module: ${jsonencode(keys(data.google_project.source))}"
+  }
 }
