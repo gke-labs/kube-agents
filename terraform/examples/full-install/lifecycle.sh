@@ -91,10 +91,10 @@
 # no state bucket creation, no adoption imports. Pass -detailed-exitcode to get
 # 0 for "in sync" and 2 for "there are changes".
 #
-# `plan`, `apply` and `destroy` hide helm_release's `metadata` block, which
-# may contain secrets, from Terraform's output; an `apply` that will ask for
-# approval at a terminal is left as is, so its prompt shows. A raw
-# `terraform` run on this composition prints the block.
+# `plan`, `apply` and `destroy` hide helm_release's `metadata` block, and the
+# release values in the helm provider's error diagnostics, which may contain
+# secrets, from Terraform's output; an asking `apply` at a terminal keeps its
+# prompt (its diagnostics are still filtered). A raw `terraform` run prints them.
 #
 # Remote state (opt-in): set KUBE_AGENTS_STATE_BUCKET to a GCS bucket name, or
 # to "auto" for <project_id>-kube-agents-tfstate. On `apply` and `destroy` the
@@ -646,8 +646,8 @@ import_resource() { # <address> <id>
   fi
   warn "could not import $1 ($2); the apply will fail with a 409"
   warn "terraform import said:"
-  errors=$(awk '/Error/ { found = 1 } found' <<<"$output")
-  [[ -n "$errors" ]] || errors="$output"
+  errors=$(awk '/Error/ { found = 1 } found' <<<"$output" | redact_helm_release_metadata)
+  [[ -n "$errors" ]] || errors=$(redact_helm_release_metadata <<<"$output")
   while IFS= read -r line; do printf '     %s\n' "$line"; done <<<"$errors" >&2
   return 1
 }
@@ -1694,7 +1694,9 @@ CLUSTER_CONTEXT=""
 # the prompt is there to run it again; adopt_kms untaints for that re-run.
 run_apply() {
   if [[ -t 0 && -t 1 && " $* ${TF_CLI_ARGS_apply:-} " != *auto-approve* ]]; then
-    terraform apply "$@"
+    # stdout stays on the terminal, for the prompt; stderr, where terraform
+    # writes its diagnostics, still goes through the filter.
+    { terraform apply "$@" 2>&1 1>&3 3>&- | redact_helm_release_metadata >&2 3>&-; } 3>&1
     return
   fi
   local attempt=1 status copy_status
@@ -1973,8 +1975,9 @@ disable_deletion_protection() {
 
   log "clearing deletion_protection so the cluster can be destroyed"
   state_changed
-  terraform apply -input=false -auto-approve \
-    -var="deletion_protection=false" -target="$address" >/dev/null
+  { terraform apply -input=false -auto-approve \
+    -var="deletion_protection=false" -target="$address" 2>&1 >/dev/null |
+    redact_helm_release_metadata >&2; }
 }
 
 # Terraform cannot delete a KMS key ring or key, but destroying the crypto key
@@ -2020,8 +2023,23 @@ forget_kms() {
 # matching; every line that passes through is printed as received.
 # Machine-readable output (`-json`) is not this filter's to parse.
 #
-# It fails closed: a block whose closing bracket never comes hides the rest of
-# the output, and says so at the end, rather than guess where the values stop.
+# Terraform's diagnostics carry the values too. When the helm provider reports
+# an "inconsistent result after apply", the diagnostic quotes the release's
+# old and new metadata as cty.StringVal JSON, hard-wrapped over many lines, a
+# secret possibly alone on one of them. So inside a diagnostic (the box Terraform
+# draws from a bare corner line to a bare closing corner line, or, printed
+# unframed, everything from its "Error:" or "Warning:" line on), from the first
+# line of a helm_release diagnostic naming .metadata or carrying any cty value,
+# or the first line anywhere holding a quoted JSON cty.StringVal, every line up
+# to the closing corner is replaced by one line saying it was hidden. The error
+# itself, the resource it names, and the frame stay. Diagnostics go to stderr,
+# so every caller filters stderr too: run_redacted filters both streams for
+# plan and destroy; an apply that asks at a terminal filters stderr only, so
+# its prompt shows.
+#
+# It fails closed: a block whose closing bracket never comes, or a diagnostic
+# whose closing corner never comes, hides the rest of the output, and says so
+# at the end, rather than guess where the values stop.
 #
 # Three properties the callers rely on, each easy to lose:
 #
@@ -2067,6 +2085,41 @@ redact_helm_release_metadata() {
         }
         next
       }
+      if (diag_skipping) {
+        if (p ~ /^ *╵ *$/) {
+          diag_skipping = 0
+          in_diag = 0
+          helm_diag = 0
+          print
+          fflush()
+        }
+        next
+      }
+      # A diagnostic runs from a bare corner line to a bare closing corner, or,
+      # printed unframed, from its "Error:" or "Warning:" line on. The box
+      # characters are written as themselves, not as octal byte escapes: an awk
+      # that reads UTF-8 (macOS awk, gawk) takes each as one character, which a
+      # byte escape never matches; a byte-oriented awk sees the same bytes.
+      if (p ~ /^ *╷ *$/) {
+        in_diag = 1
+        helm_diag = 0
+      } else if (p ~ /^ *╵ *$/) {
+        in_diag = 0
+        helm_diag = 0
+      } else if (!in_diag && p ~ /^ *(│ *)?(Error|Warning): /) {
+        in_diag = 1
+        helm_diag = 0
+      }
+      if (in_diag && p ~ /helm_release[.]/) {
+        helm_diag = 1
+      }
+      if ((in_diag && helm_diag && p ~ /[.]metadata|cty[.][A-Za-z]+Val[(]/) || p ~ /cty[.]StringVal[(]"[{[]/) {
+        frame = (p ~ /^ *│/) ? "│ " : ""
+        print frame "(a helm_release value hidden by lifecycle.sh: it repeats every chart value, credentials included)"
+        fflush()
+        diag_skipping = 1
+        next
+      }
       if (p ~ /(resource|data) "/) {
         in_helm = (p ~ /resource "helm_release"/)
       }
@@ -2085,8 +2138,21 @@ redact_helm_release_metadata() {
       if (skipping) {
         print "lifecycle.sh: a helm_release metadata block never closed; the rest of this output was hidden with it"
       }
+      if (diag_skipping) {
+        print "lifecycle.sh: a diagnostic carrying helm_release values never closed; the rest of this output was hidden with it"
+      }
     }
   '
+}
+
+# run_redacted runs a command with its stdout and its stderr each through
+# redact_helm_release_metadata, kept on their own streams. Terraform prints its
+# diagnostics on stderr, and the helm provider's "inconsistent result after
+# apply" diagnostic carries the release's values, so filtering stdout alone
+# would let them through. The exit status is the command's own: each filter
+# exits 0, and pipefail reports the command's code.
+run_redacted() {
+  { "$@" 2>&1 1>&3 3>&- | redact_helm_release_metadata >&2 3>&-; } 3>&1 | redact_helm_release_metadata
 }
 
 if [[ "${KUBE_AGENTS_SOURCE_ONLY:-false}" == "true" ]]; then
@@ -2128,7 +2194,7 @@ case "${1:-}" in
     # to treat 2 as a report should ask for it.
     ensure_init readonly
     log "terraform plan"
-    terraform plan -lock=false -input=false "$@" | redact_helm_release_metadata
+    run_redacted terraform plan -lock=false -input=false "$@"
     ;;
   apply)
     shift
@@ -2195,7 +2261,7 @@ case "${1:-}" in
     # deletion_protection is passed again because destroy re-evaluates the config,
     # and the variable's default would otherwise reinstate the guard. Filtered,
     # since destroy prints every release value going to null.
-    terraform destroy -var="deletion_protection=false" "$@" | redact_helm_release_metadata
+    run_redacted terraform destroy -var="deletion_protection=false" "$@"
     log "done. The KMS key rings remain in the project by design — GCP cannot"
     log "delete them — and so does the cluster key's grant to the GKE service"
     log "agent when this install made it, which other installs that use the key"

@@ -544,6 +544,26 @@ func TestClusterViewPassesTheKubectlCostTier(t *testing.T) {
 			if got != tc.want || set != (tc.want != "") {
 				t.Errorf("KUBEAGENTS_KUBECTL_COST_TIER = %q (set %v), want %q", got, set, tc.want)
 			}
+			// The pod's own memory limit rides with the tier (#8100), from
+			// the Downward API, so the admission charges against it under
+			// gVisor too.
+			var limit *corev1.EnvVar
+			for i, e := range pod.Spec.Containers[0].Env {
+				if e.Name == "SANDBOX_MEMORY_LIMIT_BYTES" {
+					limit = &pod.Spec.Containers[0].Env[i]
+				}
+			}
+			if (limit != nil) != (tc.want != "") {
+				t.Fatalf("SANDBOX_MEMORY_LIMIT_BYTES set %v, want %v", limit != nil, tc.want != "")
+			}
+			if limit != nil {
+				ref := limit.ValueFrom
+				if limit.Value != "" || ref == nil || ref.ResourceFieldRef == nil ||
+					ref.ResourceFieldRef.Resource != "limits.memory" ||
+					ref.ResourceFieldRef.ContainerName != pod.Spec.Containers[0].Name {
+					t.Errorf("SANDBOX_MEMORY_LIMIT_BYTES = %+v, want the container's limits.memory from the Downward API", *limit)
+				}
+			}
 		})
 	}
 }

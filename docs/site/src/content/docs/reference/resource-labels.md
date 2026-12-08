@@ -78,8 +78,8 @@ reconciles from one a human applied with `kustomize` or one Helm rendered.
 ## What is not labelled
 
 Objects the Platform Agent authors at runtime through its skills are user workloads, not project
-infrastructure, and do not get these labels. Those carry the
-`kubeagents.x-k8s.io/requested-by` annotation instead — see
+infrastructure, and do not get these labels. No requester annotation is set on them today: the
+`attribution.kubeagents.x-k8s.io/requested-by` annotation is a planned runtime follow-up. See
 [User attribution](/kube-agents/reference/attribution/) for why per-requester identity belongs in
 an annotation rather than a label.
 

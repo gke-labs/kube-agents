@@ -307,6 +307,12 @@ refuses a ref that is not `main`.
 [`scripts/image_pin_tracking.py`](../scripts/image_pin_tracking.py) holds the rules and the text of
 the issue.
 
+**New pins.** A change that introduces a version (a dependency, a tool, an image, a GitHub Action)
+runs `make new-pins LATEST=1` and pastes what it prints under **Testing**.
+[`dependency_pins.md`](../.agents/rules/dependency_pins.md) owns the rule, the exceptions and what
+the report cannot read. `BASE=<ref>` names another base than `upstream/main`, and
+`GITHUB_TOKEN="$(gh auth token)"` raises the request limit of the GitHub Actions lookups.
+
 **CodeQL alerts.** CodeQL runs here through
 [`codeql.yml`](../.github/workflows/codeql.yml): on every pull request that touches Python, Go,
 JavaScript or workflow files, pull requests from forks included, on pushes to `main` and
@@ -762,7 +768,8 @@ The two labels are the two people:
   `bench/tasks/` fall through to the root approvers (#1546). What the fleet reconcile's requirements backfill grants every pool project
   is fenced the same way, to `eval-crew` alone with `no_parent_owners`: the requirement lists in `scripts/pool_requirements.py`
   ([`scripts/OWNERS`](../scripts/OWNERS)) and `hack/fleet_reconcile.py`, which applies them (`hack/OWNERS`;
-  [`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). The rest of `scripts/`, the pool verifier included, falls through to the root approvers. An approver's
+  [`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). By the same file, a change to `scripts/release/openvex_statements.json`, the source of the OpenVEX statements a release signs, needs an approver from the
+  `security-approvers` alias; the rule and the alias themselves change with a root approver's approval, as the `eval-crew` ones do. The rest of `scripts/`, the pool verifier and the rest of `scripts/release/` included, falls through to the root approvers. An approver's
   "Approve" review sets both labels at once, which is why most pull requests here need exactly one
   review from one person (#1070). An approver's own pull request counts as self-approved, so a
   change from someone in `OWNERS` starts with the `approved` half already satisfied and waits only
@@ -1004,7 +1011,7 @@ the run's page or with `gh run rerun <run-id> --failed`. Either re-run is also a
 of the checks it watches every fifteen minutes, and when a run's latest attempt passed on the same
 commit an earlier attempt failed on, it opens a `ci:flaky` issue per failing test class
 (or Go test, or pytest file) the failed attempts' logs name, falling back to one per failing job and
-step when they name none or name more than a handful, or adds a row to the issue that class already
+step when they name none or name more than a handful (a join job beside its failed shards gets none), or adds a row to the issue that class already
 has. The tree did not change
 between the attempts, so the code was not the cause; the issue is where the occurrences accumulate
 until someone
@@ -1155,11 +1162,14 @@ leave the draw. A change that needs only `lgtm`, with everyone it routes to away
 default reviewers who are here. Where nobody here on the roster can approve a file, or nobody on it
 is here at all, the script asks the person back soonest, at random among those back the same day,
 in place of nobody; a file someone here can approve still gets that person. A request already
-made stays with its reviewer. A maintainer sets the list, and each set replaces all of it. Keep the
-value on one line: GitHub masks a secret in the log one line at a time.
+made stays with its reviewer. Time away starts at 17:00 Toronto time on the last weekday before
+`from`: someone out on a Monday is not asked on the Friday evening or over the weekend. The script
+knows no public holidays. When the weekday before the first day away is a holiday, give that
+holiday as `from`. A maintainer sets the list, and each set replaces all of it. Keep the value on
+one line: GitHub masks a secret in the log one line at a time.
 
 ```bash
-# `back` is the first day the person reviews again; `from` is optional. Dates are UTC.
+# `back` is the first day the person reviews again; `from` is optional. Dates are Toronto time.
 gh secret set REVIEWERS_AWAY --repo gke-labs/kube-agents \
   --body '[{"login":"<login>","from":"2026-12-21","back":"2027-01-05"}]'
 # Nobody away: delete it. A list that is empty or does not parse also reads as nobody away.

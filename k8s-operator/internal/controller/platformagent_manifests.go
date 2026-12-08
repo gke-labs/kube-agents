@@ -1490,6 +1490,20 @@ const defaultMemoryProvider = "multiuser_memory"
 // `hindsight` plugin. An install opts into it; nothing defaults to it.
 const kubeAgentsMemoryProvider = "kube_agents_memory"
 
+// hindsightAPIURLEnv names the Hindsight endpoint in a container's env: the
+// platform pod's memory plugin reads it, and so does the A2A gateway, which
+// recalls and retains per-user memory for the session route.
+const hindsightAPIURLEnv = "HINDSIGHT_API_URL"
+
+// hindsightAPIURLFormat is the in-cluster hindsight-api Service URL, by
+// namespace (the chart's hindsight.yaml Service, port 8888).
+const hindsightAPIURLFormat = "http://hindsight-api.%s.svc.cluster.local:8888"
+
+// hindsightAPIURL is the agent namespace's Hindsight endpoint.
+func hindsightAPIURL(agent *agentv1alpha1.PlatformAgent) string {
+	return fmt.Sprintf(hindsightAPIURLFormat, agent.Namespace)
+}
+
 // memoryProviderNone is how the CR spells "no external memory provider — leave the
 // harness with its built-in store".
 //
@@ -3780,8 +3794,8 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// Kanban workers are subprocesses of this container, so their platform profile
 	// inherits it and needs no second copy.
 	envVars = append(envVars, corev1.EnvVar{
-		Name:  "HINDSIGHT_API_URL",
-		Value: fmt.Sprintf("http://hindsight-api.%s.svc.cluster.local:8888", agent.Namespace),
+		Name:  hindsightAPIURLEnv,
+		Value: hindsightAPIURL(agent),
 	})
 
 	// The effective memory provider, for the entrypoint rather than for Hermes —
@@ -5065,10 +5079,10 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 		// broker refuses to start without it: one audience would confer no
 		// caller role.
 		corev1.EnvVar{Name: "CREDENTIAL_PROXY_CHAT_AUDIENCE", Value: credentialProxyChatAudience},
-		// The profile workers' ServiceAccounts join the list only with a
-		// profile caller to confer the role on; the broker holds each to the
-		// profile audience by the identity map rendered below.
-		corev1.EnvVar{Name: "CREDENTIAL_PROXY_ALLOWED_CALLERS", Value: strings.Join(append([]string{allowedBrokerCallers(agent, owned)}, profiles.callers()...), ",")},
+		// No profile worker: the broker takes the profile audience's callers
+		// from the identity map's keys alone (a caller table per audience),
+		// so a binding changes the map and not this list.
+		corev1.EnvVar{Name: "CREDENTIAL_PROXY_ALLOWED_CALLERS", Value: allowedBrokerCallers(agent, owned)},
 		// The watchers' audience, in both modes: agent-api-auth always runs
 		// them.
 		corev1.EnvVar{Name: "CREDENTIAL_PROXY_WATCHER_AUDIENCE", Value: credentialProxyWatcherAudience},
@@ -5383,15 +5397,19 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		credentialProxyCuratorCallersEnvVar,
 		a2aMCPBrokerURLEnvVar,
 		a2aMCPBrokerTokenFileEnvVar,
-		// The profile role's four, by name because each is rendered only
-		// with a profile caller. One that could set the audience or the
-		// identity map would decide who holds the profile role and as which
-		// (profile, tier); one that could set the signing keys would choose
-		// whose task credentials the broker trusts, and so which cluster a
-		// profile task's calls are confined to; one that could set the
-		// lifetime would choose how long a credential lives.
+		// The profile role's variables, by name because each is rendered
+		// only with a profile caller. One that could set the audience or the
+		// identity map (or the file it is read from, which also turns the
+		// environment's map off) would decide who holds the profile role and
+		// as which (profile, tier); one that could set the signing keys would
+		// choose whose task credentials the broker trusts, and so which
+		// cluster a profile task's calls are confined to; one that could set
+		// the lifetime would choose how long a credential lives. The map's
+		// hash rolls the broker on a binding, and is reserved with it.
 		credentialProxyProfileAudienceEnvVar,
 		credentialProxyProfileIdentitiesEnvVar,
+		credentialProxyProfileIdentitiesFileEnvVar,
+		credentialProxyProfileIdentitiesSHA256EnvVar,
 		credentialProxyTaskSigningKeysEnvVar,
 		credentialProxyTaskCredentialMaxLifetimeEnvVar,
 		// The dispatcher's seed path, which no broker-side container
@@ -5654,8 +5672,9 @@ func safeSandboxEnvOverrides(custom []corev1.EnvVar) []corev1.EnvVar {
 	//     thread, the thread's cards show as one plan message, and Slack shows
 	//     a session status and title on the thread.
 	//   - Harness messages: the harness's own Slack messages (the
-	//     scheduled-report wrapper, the heartbeat, restart and shutdown
-	//     notices, command and system replies) are reworded or left out.
+	//     scheduled-report wrapper, the heartbeat's tool trace, the
+	//     back-online notices, and the steer and provider-auth failure
+	//     replies) are reworded or left out.
 	//   - Finished answers: a completed card's answer posts as its first
 	//     sentence in bold with the rest in a collapsed "why" fold and a
 	//     closing question below it, in the same thread, with the same text.
@@ -5803,8 +5822,8 @@ func safeSandboxEnvOverrides(custom []corev1.EnvVar) []corev1.EnvVar {
 		// one run reads and adds no job, path, destination or credential.
 		"POST_MERGE_READS_PER_TICK": {},
 	}
-	// KAGE_SLACK_UX also gates Slack's agent-view manifest text and the
-	// default suggested prompts (`apply_slack_agent_view.py`), under the same
+	// KAGE_SLACK_UX also gates Slack's agent-view manifest text
+	// (`apply_slack_agent_view.py`), under the same
 	// bound: fixed strings in the image, chosen by the flag and nothing else.
 	var result []corev1.EnvVar
 	for _, env := range custom {

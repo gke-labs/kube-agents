@@ -198,7 +198,8 @@ writes each event as one `slog` record, and the reverse proxy's own errors go to
 
 The policy has three modes. `read-only` permits `get`, `list` and `watch` and the discovery
 paths. `read-only-dry-run`, the default and the mode kube-agents runs, also permits `create`,
-`update` and `patch` carrying `dryRun=All`. `read-write` permits writes. Every mode refuses
+`update` and `patch` carrying `dryRun=All`. `read-write` permits writes. A `get`, `list` or
+`watch` request must use `GET` or `HEAD` in every mode. Every mode refuses
 stream upgrades (`exec`, `attach`, `portforward`, `proxy`; `read-write` can opt in),
 credential minting, assigning pods to nodes, and the token and access review APIs. With Secret
 redaction on, Secret subresources and Secret `update` and `patch` are refused in every mode,
@@ -384,6 +385,26 @@ others. The two per-caller flags stay the limits of a caller it does not answer 
 `MaxInFlight` or `MaxLongRunning` it returns as zero takes the flag's value, and a negative one is
 no limit for that caller whatever the flag says. Its key and group fields are used as returned.
 
+`Options.Streams` is `Config.Streams`: a `k8sapiproxy.Streams` the embedder creates with
+`NewStreams` and keeps. The handler registers every long-running request it forwards in it, by
+caller: a `watch`, any pod log read, and the `exec`, `attach`, `port-forward` and `proxy`
+subresources. A caller is authenticated once, when its request arrives, so a stream opened before
+the caller lost access otherwise runs until it ends by itself. `Streams.Close(match)` ends every
+tracked stream whose caller `match` reports true. A watch or log follow stops at the upstream, and
+an upgraded connection is closed. The audit event records the stream as `canceled`, with
+`k8sapiproxy.ErrStreamClosed` as its error. A `Close` also reaches a request that was already
+authenticated but not yet tracked when it ran: that request is refused with a 401 before it reaches
+the upstream, audited as `unauthenticated` with the same error. So a caller the embedder revokes and
+then closes keeps no stream, however its request raced the revocation. A tracked stream that a
+`Close` ends before the upstream has answered gets the same 401, audited as `canceled`. `match`
+runs under the `Streams` lock and must not call back into it. A `match` that panics fails the `Close` and each pending request it is then called for, and no other request: the lock is released, and streams the `Close` had already matched are still ended. Requests that aren't long-running are never tracked.
+Nil tracks nothing, which is what the stock binary does.
+
+`Options.Collectors` are the embedder's own Prometheus collectors, registered on the metrics
+endpoint beside the server's (`Metrics.Register`). A collector the registry refuses stops `Run`:
+one reusing a metric name the server exports, or an unchecked one whose `Describe` sends nothing,
+since a clash it hid would fail every scrape, the server's own metrics included.
+
 `Options.AudienceCallers` maps a TokenReview audience to the caller usernames admitted for it, and
 adds those entries to the audiences the flags and the environment configure. A caller admitted this
 way is held to its pod like any other TokenReview caller, so the proxy's ServiceAccount needs `get`
@@ -410,7 +431,8 @@ on `pods` in the caller's namespace. The audiences themselves are fixed at start
 Breaking any of these is an `*AudienceCallersError` at startup. Because a set can change, the rule
 that a caller is admitted for one audience is checked on every request instead of at startup: a
 caller that `--allowed-callers`, the session callers, `Options.AudienceCallers` or another
-reloadable set admits is refused for a reloadable audience. An empty set admits no one.
+reloadable set admits is refused for a reloadable audience. An empty set admits no one. So does one
+set bound to two reloadable audiences: each audience's check finds the caller in the other's set.
 
 `proxyserver.NewHandler` returns the handler `Run` would serve for the same arguments and options,
 with the flags registered on a `flag.FlagSet` the caller passes and nothing started. It is for a
@@ -735,6 +757,6 @@ go get github.com/gke-labs/kube-agents/k8s-api-proxy@latest  # or @vX.Y.Z
 
 The module is v0: `Config`, `Policy` and its modes, `CallerAuthenticator`, `CallerIdentity`,
 `AuthorizeAttributes`, `AuthorizeError`, `CallerLimits`, `UpstreamTransport`, `AuditSink`, `CacheStore`,
-`AuditEvent`, `ValidateCallerHeaderNames`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError`, `tokenreview.CallerSet`, `tokenreview.CallerList` and `pkg/mtlsauth` may change in any release. The version moves with every
+`AuditEvent`, `ValidateCallerHeaderNames`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError`, `tokenreview.CallerSet`, `tokenreview.CallerList`, `k8sapiproxy.Streams`, `Metrics.Register` and `pkg/mtlsauth` may change in any release. The version moves with every
 kube-agents release, whether or not this module changed; a release at `1.0.0` or later tags no
 module until the module's own versioning is decided.

@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/client-go/rest"
 
@@ -161,8 +162,9 @@ type Options struct {
 	// rules as AudienceCallers keys: one audience name each, none the server or
 	// AudienceCallers already accepts, and token-review in --auth-mode. A caller another
 	// audience admits is refused for a reloadable one on every request rather than at start,
-	// since the set can change. A nil set stops Run with an *AudienceCallersError; an empty
-	// one admits no one.
+	// since the set can change. A nil set, including a nil *tokenreview.CallerList, stops Run
+	// with an *AudienceCallersError; an empty one admits no one, and so does one set bound to
+	// two audiences, since each audience's check finds the caller in the other's set.
 	ReloadableAudienceCallers map[string]tokenreview.CallerSet
 	// CallerLimits is k8sapiproxy.Config.CallerLimits, for an embedder that limits some
 	// callers and not others; nil leaves the limits to --max-in-flight-per-caller and
@@ -172,6 +174,14 @@ type Options struct {
 	// whatever the flag says. Its Key and its group fields are the handler's as returned;
 	// no flag sets them.
 	CallerLimits func(*k8sapiproxy.CallerIdentity) k8sapiproxy.CallerLimits
+	// Streams is k8sapiproxy.Config.Streams: the embedder keeps it, and calls its Close to
+	// end the long-running requests of a caller it revokes. Nil tracks none, as the stock
+	// binary does.
+	Streams *k8sapiproxy.Streams
+	// Collectors are the embedder's own Prometheus collectors, registered on the metrics
+	// endpoint beside the server's (k8sapiproxy.Metrics.Register). A collector the registry
+	// refuses, such as one reusing a metric name the server already exports, stops Run.
+	Collectors []prometheus.Collector
 }
 
 type proxyConfig struct {
@@ -521,7 +531,7 @@ func validateReloadableAudienceCallers(reloadable map[string]tokenreview.CallerS
 		if owner, ok := taken[aud]; ok {
 			return audienceCallersErrorf("Options.ReloadableAudienceCallers audience %q is already configured by %s; an embedder's audience must be one the server does not otherwise accept", aud, owner)
 		}
-		if reloadable[aud] == nil {
+		if tokenreview.IsNilCallerSet(reloadable[aud]) {
 			return audienceCallersErrorf("Options.ReloadableAudienceCallers audience %q has no caller set", aud)
 		}
 	}
@@ -764,9 +774,15 @@ func buildHandler(
 		TracerProvider:   tp,
 		MaxInFlight:      cfg.maxInFlight,
 		CallerLimits:     callerLimits,
+		Streams:          cfg.embedder.Streams,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize k8s-api-proxy handler: %w", err)
+	}
+	for _, c := range cfg.embedder.Collectors {
+		if err := metrics.Register(c); err != nil {
+			return nil, fmt.Errorf("failed to register an embedder's metrics collector: %w", err)
+		}
 	}
 	return handler, nil
 }

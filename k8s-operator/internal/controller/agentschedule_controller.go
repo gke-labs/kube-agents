@@ -50,10 +50,11 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// AgentSchedulesEnvVar turns the AgentSchedule reconciler on. Off by default
-// until the profile dispatcher runs by default and the trigger ingress lands
-// (gke-labs/kube-agents#5617): with it off, an AgentSchedule is stored and
-// nothing fires.
+// AgentSchedulesEnvVar turns the AgentSchedule reconciler off. On by default
+// (gke-labs/kube-agents#5617): the profile dispatcher runs by default and the
+// trigger ingress has landed. "false" turns it off (the chart's
+// operator.agentSchedules.enabled=false): an AgentSchedule is then stored and
+// nothing fires, and the operator holds no trigger grant.
 const AgentSchedulesEnvVar = "A2A_AGENT_SCHEDULES"
 
 // a2aScheduleCheckEnvVar arms the gateway's schedule check
@@ -61,9 +62,11 @@ const AgentSchedulesEnvVar = "A2A_AGENT_SCHEDULES"
 // AgentSchedules read, whenever AgentSchedulesEnabled.
 const a2aScheduleCheckEnvVar = "A2A_SCHEDULE_CHECK"
 
-// AgentSchedulesEnabled reports whether the operator runs schedules.
+// AgentSchedulesEnabled reports whether the operator runs schedules: unless
+// A2A_AGENT_SCHEDULES is "false" (any case). Any other value, unset included,
+// is on.
 func AgentSchedulesEnabled() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv(AgentSchedulesEnvVar)), "true")
+	return !strings.EqualFold(strings.TrimSpace(os.Getenv(AgentSchedulesEnvVar)), "false")
 }
 
 // The Accepted condition's reasons.
@@ -113,6 +116,11 @@ const (
 	// script to the profile accepts the schedule (the profile watch
 	// re-queues it).
 	agentScheduleReasonProfileScriptUnknown = "ProfileScriptUnknown"
+	// agentScheduleReasonProfileScriptsOnly: the schedule asks a prompt of
+	// a profile whose spec.scriptsOnly takes script runs alone (#5622). The
+	// gateway would refuse every run, so none is submitted; a user schedule
+	// can't name a script, so one on such a profile never runs.
+	agentScheduleReasonProfileScriptsOnly = "ProfileScriptsOnly"
 )
 
 // The Submitted condition's reasons.
@@ -577,6 +585,9 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	}):
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileScriptUnknown
 		cond.Message = fmt.Sprintf("spec.script names helper script %q, which AgentProfile %q's spec.scripts does not list", sched.Spec.Script, profile.Name)
+	case sched.Spec.Script == "" && profile.Spec.ScriptsOnly:
+		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileScriptsOnly
+		cond.Message = scriptsOnlyPromptMessage(profile.Name)
 	default:
 		cond.Status, cond.Reason = metav1.ConditionTrue, agentScheduleReasonValid
 		cond.Message = "the schedule parses and its profile allows the unattended tier"
@@ -600,17 +611,14 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 
 // unappliedRunLimits is the note an accepted schedule's condition carries for
 // a run limit it sets that its runs don't get: spec.activeDeadlineSeconds
-// other than the profile's applied deadline, and spec.maxTurns. The gateway
-// validates both and passes neither to the run (#8276), so the run has the
-// profile's. Said, not refused: refusing would stop a schedule that runs
-// today, and the run is the same either way.
+// other than the profile's applied deadline, which the gateway validates and
+// doesn't pass to the run (#8276), so the run has the profile's. Said, not
+// refused: refusing would stop a schedule that runs today, and the run is
+// the same either way. spec.maxTurns is applied (#8121) and isn't noted.
 func unappliedRunLimits(sched *agentv1alpha1.AgentSchedule, applied time.Duration) string {
 	var notes []string
 	if d := sched.Spec.ActiveDeadlineSeconds; d != nil && time.Duration(*d)*time.Second != applied {
 		notes = append(notes, fmt.Sprintf("spec.activeDeadlineSeconds %d is not applied: runs have the profile's %d", *d, int64(applied/time.Second)))
-	}
-	if t := sched.Spec.MaxTurns; t != nil {
-		notes = append(notes, fmt.Sprintf("spec.maxTurns %d is not applied: runs have the profile's turn limit or the worker's default", *t))
 	}
 	if len(notes) == 0 {
 		return ""
@@ -1280,6 +1288,9 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 		return agentScheduleReasonProfileNotFound, fmt.Sprintf("AgentProfile %q does not exist in this namespace", sched.Spec.ProfileRef.Name), nil
 	case err != nil:
 		return "", "", err
+	case profile.Spec.ScriptsOnly:
+		// A user schedule always asks a prompt (agentScheduleScriptProblem).
+		return agentScheduleReasonProfileScriptsOnly, scriptsOnlyPromptMessage(profile.Name), nil
 	}
 	// The creator admission policy next, since only it keeps anyone but the
 	// schedule tool from naming a creator: without it in place no user
@@ -1314,6 +1325,12 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 		return agentScheduleReasonUserLimitExceeded, fmt.Sprintf("beyond the install's %d oldest user schedules", maxUserSchedules), nil
 	}
 	return agentScheduleReasonUserDeferred, "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the operator submits them (Track 7, #5624)", nil
+}
+
+// scriptsOnlyPromptMessage is the Accepted message for a prompt schedule on
+// a scriptsOnly profile.
+func scriptsOnlyPromptMessage(profile string) string {
+	return fmt.Sprintf("AgentProfile %q takes script runs alone (spec.scriptsOnly), and this schedule asks a prompt; the gateway would refuse every run", profile)
 }
 
 // creatorWrittenUnder is whether sched's creator provenance names policyUID,
@@ -1398,9 +1415,11 @@ func (r *AgentScheduleReconciler) beyondUserScheduleCap(ctx context.Context, sch
 	if err := r.List(ctx, &profiles, client.InNamespace(sched.Namespace)); err != nil {
 		return false, err
 	}
+	// A scriptsOnly profile runs no user schedule (each asks a prompt), so
+	// one naming it takes no place.
 	known := make(map[string]bool, len(profiles.Items))
 	for i := range profiles.Items {
-		known[profiles.Items[i].Name] = true
+		known[profiles.Items[i].Name] = !profiles.Items[i].Spec.ScriptsOnly
 	}
 	builtins := r.builtinNames(agent)
 	now := r.now()
@@ -1421,7 +1440,8 @@ func (r *AgentScheduleReconciler) beyondUserScheduleCap(ctx context.Context, sch
 // userScheduleAdmissible is whether o would be admitted but for the cap: a
 // user schedule, not being deleted, whose name the trigger can carry, whose
 // prompt or script is valid for a user schedule, that matches a date, has a
-// creator, keeps the floor, and whose profile exists. accept's own checks,
+// creator, keeps the floor, and whose profile exists and isn't scriptsOnly
+// (profiles maps a name to that). accept's own checks,
 // in the same terms, so the cap counts exactly the schedules that run.
 func userScheduleAdmissible(o *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent, builtins []string, profiles map[string]bool, now time.Time) bool {
 	if o.DeletionTimestamp != nil ||
