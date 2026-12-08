@@ -19,9 +19,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import check_docs_prose as prose
 
@@ -497,6 +499,32 @@ class FragmentTest(SiteFixture):
     def test_cell_ceiling_is_left_to_the_upgrade_check(self):
         fragment = self.write_fragment("a change", words(prose.CELL_WORD_LIMIT + 1))
         self.assertEqual(prose.fragment_findings(fragment, fragment.read_text(encoding="utf-8")), [])
+
+    def test_duplicate_key_finding_points_at_the_last_one(self):
+        """safe_load keeps the last of a duplicated key, so the finding names its line."""
+        self.fragments.mkdir()
+        fragment = self.fragments / "twice.yaml"
+        fragment.write_text('change: "a change"\nmeets: "Clean."\nmeets: "It simply restarts."\n', encoding="utf-8")
+        findings = prose.fragment_findings(fragment, fragment.read_text(encoding="utf-8"))
+        self.assertEqual([(f.kind, f.line) for f in findings], [(prose.KIND_BANNED_WORD, 3)])
+
+    def test_non_utf8_fragment_is_a_finding_and_page_findings_still_print(self):
+        self.write_page("It simply works.\n")
+        self.fragments.mkdir()
+        (self.fragments / "latin1.yaml").write_bytes('change: "caf\u00e9"\n'.encode("latin-1"))
+        code, out = self.run_main()
+        self.assertEqual(code, 1, out)
+        self.assertIn("latin1.yaml: not UTF-8", out)
+        self.assertIn(f"page.md: {prose.KIND_BANNED_WORD} 1 > ceiling 0", out)
+
+    def test_missing_pyyaml_fails_only_with_fragments_present(self):
+        with mock.patch.dict(sys.modules, {"yaml": None}):
+            code, out = self.run_main()
+            self.assertEqual(code, 0, out)
+            self.write_fragment("a change", "Every install.")
+            code, out = self.run_main()
+        self.assertEqual(code, 1, out)
+        self.assertIn("PyYAML is not installed", out)
 
     def test_readme_and_malformed_fragments_are_not_read(self):
         self.fragments.mkdir()

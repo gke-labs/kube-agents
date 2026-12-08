@@ -279,6 +279,7 @@ FRAGMENT_MESSAGE = (
     + RULE
     + "):"
 )
+NOT_UTF8_MESSAGE = "{path}: not UTF-8 -- an upgrade-table fragment is UTF-8 text"
 NO_YAML_ERROR = "{root} holds upgrade-table fragments and PyYAML is not installed, so their text is unchecked"
 
 
@@ -569,9 +570,12 @@ def fragment_paths(root: Path = FRAGMENT_ROOT) -> list[Path]:
 
 
 def key_line(text: str, key: str) -> int:
-    """The 1-based line ``key:`` opens on in a fragment, or 1 when it cannot be found."""
-    match = re.search(rf"^{re.escape(key)}\s*:", text, re.MULTILINE)
-    return text[: match.start()].count("\n") + 1 if match else 1
+    """The 1-based line the last ``key:`` opens on in a fragment, or 1 when none is found.
+
+    The last, since a YAML loader keeps the last of a duplicated key.
+    """
+    matches = list(re.finditer(rf"^{re.escape(key)}\s*:", text, re.MULTILINE))
+    return text[: matches[-1].start()].count("\n") + 1 if matches else 1
 
 
 def fragment_findings(path: Path, text: str) -> list[Finding]:
@@ -618,7 +622,12 @@ def fragment_report(root: Path = FRAGMENT_ROOT) -> list[str]:
         return [f"ERROR: {NO_YAML_ERROR.format(root=display_path(root))}"]
     report: list[str] = []
     for path in paths:
-        findings = fragment_findings(path, path.read_text(encoding="utf-8"))
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            report.append(NOT_UTF8_MESSAGE.format(path=display_path(path)))
+            continue
+        findings = fragment_findings(path, text)
         for kind, count in counts_of(findings).items():
             report.append(FRAGMENT_MESSAGE.format(path=display_path(path), kind=kind, count=count))
             for finding in findings:
@@ -774,10 +783,15 @@ def check(root: Path = SITE_ROOT, ratchet_path: Path = RATCHET, fragment_root: P
     if recorded is None:
         return 1
     findings_by_page = scan(root)
-    report = compare(findings_by_page, recorded, root, ratchet_path) + fragment_report(fragment_root)
-    if report:
-        for line in report:
-            print(line)
+    # The pages' report prints before the fragments are read, so nothing a
+    # fragment does can hide it.
+    report = compare(findings_by_page, recorded, root, ratchet_path)
+    for line in report:
+        print(line)
+    fragment_lines = fragment_report(fragment_root)
+    for line in fragment_lines:
+        print(line)
+    if report or fragment_lines:
         return 1
     fragments = len(fragment_paths(fragment_root))
     print(CLEAN_MESSAGE.format(pages=len(findings_by_page), ratchet=display_path(ratchet_path), fragments=fragments))

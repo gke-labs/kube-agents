@@ -265,7 +265,7 @@ After an upgrade whose row says the A2A bus rolls or restarts, check that every 
 To move from release A to release B, read every row from B down to the first release after A, and the `pending` rows too if you run a build of `main`.
 
 <!-- For contributors: a breaking change that has not shipped goes in a fragment under docs/upgrade-pending/
-(format: docs/upgrade-pending/README.md), not in this table. Pull requests don't edit the table: the site build
+(format: docs/upgrade-pending/README.md), not in this table. Pull requests don't add rows to the table: the site build
 shows each fragment as a `pending` row on top, and the release relabel moves it into the table. (#8356) -->
 <!-- prettier-ignore -->
 | Release | Change                                                                     | What an existing install meets                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |

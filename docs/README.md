@@ -230,24 +230,26 @@ CI enforcement: `make docs-check` runs the same checks as
 - `docs-check-upgrade-releases` — `scripts/check_upgrade_table_releases.py`;
   once a release is tagged, every row of the upgrade page's breaking-changes
   table labelled with it must come from a commit the tag contains (or sit in the
-  tag's own copy of the table). A pull request with a breaking change does not
-  edit the table: it adds a fragment, `docs/upgrade-pending/<slug>.yaml`, with
+  tag's own copy of the table). A pull request with a breaking change adds no
+  row to the table: it adds a fragment, `docs/upgrade-pending/<slug>.yaml`, with
   the row's `change` and `meets` cells and no `origin`
   ([format](upgrade-pending/README.md)). The site build shows each fragment as
   a `pending` row on top of the table. Once a release is tagged, the release
   job opens a pull request that moves the fragments it contains into the table
-  under that release (`scripts/release/open_upgrade_relabel_pr.sh`). A
+  under that release and relabels any `pending` table rows it contains
+  (`scripts/release/open_upgrade_relabel_pr.sh`). A
   fragment or `pending` row a release contains fails; while that release is
   under 48 hours old, a push to `main` or a local run with no base prints it as
   a warning, and fails it after. For a
   reworded shipped row or a row added after its release was tagged,
   `docs/upgrade-table-traces.txt` names the commit that shipped the change,
   and the tag must contain that commit instead. A pull request or merge group
-  that removes the text of a `pending` row a release already contains fails: a
-  reword needs the new row labelled with that release and a trace entry, and a
-  removal needs a relabel first; while an open release candidate (a
-  `staging_*` tag no release contains yet) holds the row, the text stays until
-  the release is tagged. A wrong label fails a push to
+  fails if it removes the text of a fragment or `pending` row that a release, or
+  an open release candidate (a `staging_*` tag no release contains yet),
+  already contains. Once a release holds it, a reword needs the new row
+  labelled with that release and a trace entry, and a removal needs a relabel
+  first; while only a candidate holds it, the text stays until the release is
+  tagged. A wrong label fails a push to
   `main` (after the grace above, for a `pending` row) and a pull request that
   adds or relabels the row or edits its entry; on any other pull request it is
   a warning. It reads the history and the
