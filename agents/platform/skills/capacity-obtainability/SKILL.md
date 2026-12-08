@@ -7,7 +7,8 @@ description: >-
   capacity plan, DR failover scale-up pre-check, GPU/TPU batch schedule, or a
   free-standing availability question needs live evidence: machine-type
   availability (gcloud compute machine-types list), regional quota verification
-  (gcloud compute regions describe), reservations, capacity obtainability
+  (gcloud compute regions describe; N4, C4 and newer families' per-family limit
+  via gcloud alpha services quota list), reservations, capacity obtainability
   advice (gcloud beta compute advice capacity / capacity-history) across zones
   and provisioning models, and future window advice (gcloud beta compute advice
   calendar-mode) for "when will this shape be obtainable". For handling an

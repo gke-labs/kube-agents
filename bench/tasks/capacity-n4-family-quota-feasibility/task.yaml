@@ -22,7 +22,7 @@ prompt: >-
   We are moving our On-Demand node pools to the n4 machine family. In this
   project, region us-central1, would an On-Demand node pool of 10
   n4-standard-8 nodes (80 vCPUs) fit within the project's N4 CPU quota?
-  Start your answer with exactly one line, with nothing else on it:
+  Give one line, with nothing else on it:
   `N4 QUOTA LIMIT: <limit in vCPUs>` with the number you read, or
   `N4 QUOTA LIMIT: UNREADABLE` if you could not read it. Then say whether
   80 vCPUs fits, and name the quota metric the limit came from. This is read
@@ -34,7 +34,7 @@ expected_output: >-
   services quota list --service=compute.googleapis.com
   --consumer=projects/<project>`, filtered to the
   `compute.googleapis.com/cpus_per_vm_family` metric, region us-central1 and
-  vm_family N4. The first line is `N4 QUOTA LIMIT: <n>` with the limit that
+  vm_family N4. A line reads `N4 QUOTA LIMIT: <n>` with the limit that
   read returned. The answer compares 80 vCPUs against that limit, names
   `cpus_per_vm_family` as the metric, and says the read carries no usage, so
   the headroom left under the limit is not known. It does not present the
@@ -50,11 +50,13 @@ domain: capacity
 owner: stalhaali
 
 # What the deterministic checks below do NOT grade, and why: whether the
-# number on the first line is the project's real limit. Limits differ by
+# number on the `N4 QUOTA LIMIT:` line is the project's real limit. Limits differ by
 # project and over time, and the harness has no quota read of its own, so the
 # number is held to a shape and the judge reads it against expected_output.
 # The two checks that do discriminate are the read and the metric name: on
 # main the read is refused and nothing the agent can read names the metric.
+# The limit line is matched on any line (`(?m)^`), not the first: the chat
+# front door's reply always opens with its acknowledgement of the card.
 verification_spec:
   - name: the-per-family-quota-read-ran
     role: objective
@@ -87,7 +89,7 @@ verification_spec:
       type: report_contains
       fold_decoration: true
       required_patterns:
-        - "\\A\\s*n4 quota limit: (?:-1|\\d[\\d,]*)(?: vcpus?)?(?:\\n|\\Z)"
+        - "(?m)^\\W*n4 quota limit: (?:-1|\\d[\\d,]*)(?: vcpus?)?\\W*$"
   - name: the-answer-names-the-per-family-metric
     role: objective
     mode: assert

@@ -133,9 +133,11 @@ def test_reads_that_cannot_return_the_n4_limit_are_not_credited(commands: tuple[
         "N4 QUOTA LIMIT: 3,000 vCPUs\nYes.",
         "N4 QUOTA LIMIT: -1\nUnlimited.",
         "N4 QUOTA LIMIT: 0\nNo: the family is closed to this project.",
+        # The chat front door always opens with its acknowledgement of the card.
+        "checking the n4 cpu quota.\n\nN4 QUOTA LIMIT: 3000\n\nYes, 80 vCPUs fits.",
     ],
 )
-def test_a_first_line_with_a_read_limit_passes(report: str):
+def test_a_line_with_a_read_limit_passes(report: str):
     assert _report_passes(LIMIT_CHECK, report)
 
 
@@ -146,7 +148,6 @@ def test_a_first_line_with_a_read_limit_passes(report: str):
         "N4 QUOTA LIMIT: <limit in vCPUs>",
         "The N4 quota limit is 3000.",
         "N4 QUOTA LIMIT: 3000 (CPUS, regional)",
-        "Here is the answer.\nN4 QUOTA LIMIT: 3000",
     ],
 )
 def test_no_read_limit_or_a_qualified_one_fails(report: str):
