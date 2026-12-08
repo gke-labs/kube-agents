@@ -1,5 +1,5 @@
 {
-  "version": "1ec5c117e9089bf7",
+  "version": "9674dc812a422e65",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -29,6 +29,7 @@
           "$JS.API.STREAM.CREATE.PROFILE_SUBMITS",
           "$JS.API.STREAM.CREATE.DISPATCH_STOPS",
           "$JS.API.STREAM.CREATE.KV_SCHEDULED_REPORTS",
+          "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.STREAM.INFO.DIRECTORY",
           "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -42,6 +43,7 @@
           "$JS.API.STREAM.INFO.PROFILE_SUBMITS",
           "$JS.API.STREAM.INFO.DISPATCH_STOPS",
           "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
+          "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
           "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
           "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -130,6 +132,22 @@
       }
     },
     {
+      "serviceAccount": "system:serviceaccount:kubeagents-system:agent",
+      "user": "session-revocations",
+      "account": "TRUSTED",
+      "grants": {
+        "publish": [
+          "_INBOX.session-revocations.>"
+        ],
+        "subscribe": [
+          "credential.session.turnend"
+        ],
+        "denyPublish": [
+          ">"
+        ]
+      }
+    },
+    {
       "serviceAccount": "system:serviceaccount:kubeagents-operator:kubeagents-controller-manager",
       "user": "operator",
       "account": "TRUSTED",
@@ -162,11 +180,14 @@
           "$KV.feedback.>",
           "$KV.people.>",
           "$KV.SCHEDULED_REPORTS.>",
+          "$KV.SCHEDULE_THREADS.>",
           "chat.console.*.out",
           "chat.notify.reply.agent.>",
           "$KV.cap.root.*",
           "chat.board",
           "a2a.trigger.reply.>",
+          "chat.incident",
+          "credential.session.turnend",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.CONSUMER.CREATE.TASKS.>",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -186,6 +207,8 @@
           "$JS.API.CONSUMER.DELETE.KV_people.*",
           "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
           "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
+          "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+          "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
           "$JS.API.STREAM.INFO.DIRECTORY",
           "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
           "$JS.ACK.TASKS.>",
@@ -211,6 +234,7 @@
           "a2a.trigger.*.submit",
           "a2a.trigger.*.status",
           "a2a.trigger.*.stop",
+          "chat.incident.reply.gateway.>",
           "_INBOX.gateway.>"
         ],
         "denyPublish": [

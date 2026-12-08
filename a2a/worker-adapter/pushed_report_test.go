@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 )
 
 // pushedReportWarn is the line a malformed part is logged with.
@@ -45,8 +46,8 @@ func submitParts(t *testing.T, c *lib.Client, addressee, taskID, text string, ex
 }
 
 // openingPromptOf runs one session turn with extra parts beside text and
-// returns the opening prompt the harness read on stdin, decoded from its
-// stream-json line, and what the adapter logged.
+// returns the opening prompt the harness read on stdin, the message of its
+// core-agent envelope, and what the adapter logged.
 func openingPromptOf(t *testing.T, taskID, text string, extra ...lib.Part) (string, string) {
 	t.Helper()
 	url := startServer(t)
@@ -56,10 +57,10 @@ func openingPromptOf(t *testing.T, taskID, text string, extra ...lib.Part) (stri
 
 	seen := filepath.Join(t.TempDir(), "stdin.txt")
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"stub-1"}'
 IFS= read -r first || exit 1
 printf '%s' "$first" > '`+seen+`'
-echo '{"type":"result","subtype":"success","result":"ok"}'
+echo '{"type":"init","session":"stub-1","model":"m"}'
+echo '{"type":"result","text":"ok"}'
 `)
 	cfg := adapterConfig(url, taskID, session, harness)
 	var logged lockedBuffer
@@ -72,11 +73,11 @@ echo '{"type":"result","subtype":"success","result":"ok"}'
 	if err != nil {
 		t.Fatal(err)
 	}
-	var line userMessage
-	if err := json.Unmarshal(raw, &line); err != nil {
-		t.Fatalf("opening line %q: %v", raw, err)
+	var env coreagentwire.Envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("opening envelope %q: %v", raw, err)
 	}
-	return line.Message.Content, logged.String()
+	return env.Message, logged.String()
 }
 
 func reportPart(t *testing.T, r lib.PushedReport) lib.Part {
@@ -224,30 +225,31 @@ func TestPushedReport_InjectedInstructionsStayInsideTheFrame(t *testing.T) {
 	}
 }
 
-// rawRecordingStub is recordingStub reading the opening line raw (read -r),
-// so the escapes a framed report's newlines encode as reach the file whole.
+// rawRecordingStub is a core-agent harness that reads its envelope raw
+// (read -r), so the escapes a framed report's newlines encode as reach the
+// file whole, reports session sess-<n>, and answers "answer <n>".
 func rawRecordingStub(t *testing.T, dir string) []string {
 	t.Helper()
 	return stub(t, fmt.Sprintf(`
 dir=%q
 n=$(( $(cat "$dir/n" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$dir/n"
-echo '{"type":"system","subtype":"init","session_id":"sess-'"$n"'"}'
 IFS= read -r first || exit 1
 printf '%%s' "$first" > "$dir/prompt.$n"
-echo '{"type":"result","subtype":"success","result":"answer '"$n"'"}'
+echo '{"type":"init","session":"sess-'"$n"'","model":"m"}'
+echo '{"type":"result","text":"answer '"$n"'"}'
 `, dir))
 }
 
-// promptOfRun is the opening prompt harness run n read, decoded from the
-// stream-json line rawRecordingStub wrote.
+// promptOfRun is the opening prompt harness run n read: the message of the
+// core-agent envelope rawRecordingStub wrote.
 func promptOfRun(t *testing.T, dir string, n int) string {
 	t.Helper()
-	var line userMessage
-	if err := json.Unmarshal([]byte(readRun(t, dir, "prompt", n)), &line); err != nil {
-		t.Fatalf("run %d's opening line: %v", n, err)
+	var env coreagentwire.Envelope
+	if err := json.Unmarshal([]byte(readRun(t, dir, "prompt", n)), &env); err != nil {
+		t.Fatalf("run %d's envelope doesn't parse: %v", n, err)
 	}
-	return line.Message.Content
+	return env.Message
 }
 
 // The gateway attaches a session-routed thread's report to every opening

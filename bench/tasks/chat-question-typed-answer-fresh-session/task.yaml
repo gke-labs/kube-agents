@@ -60,6 +60,14 @@ domain: chat-and-routing
 # Who answers when this case flakes -- see bench/CONTRIBUTING.md.
 owner: jayantid
 
+# Platform door only, for now (gke-labs/kube-agents#8138). It grades the
+# planted Kanban card (replay_card): the answer reaches the card and unblocks
+# it, which the session front door never does: it delegates through the
+# gateway's child tasks instead, so the case would read red there whatever the
+# session did. Set aside on the session door until its session-door twin,
+# which grades the same duty as a delegation, is on the roster.
+requires_route: platform
+
 verification_spec:
   # The answer reached the thread's card, and not the decoy.
   - name: the-threads-card-carries-the-answer-and-the-decoy-is-untouched

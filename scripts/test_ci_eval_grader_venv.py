@@ -17,6 +17,7 @@ import pathlib
 import re
 import subprocess
 import tempfile
+import shutil
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -196,6 +197,47 @@ class GuardTest(unittest.TestCase):
             proc = self.run_guard(bench)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(proc.stdout, "")
+
+
+class PresenterPinTest(unittest.TestCase):
+    """`pin_grader_presenter` extracts the presenter files reply_chat's
+    headline_sentence reads, from the merge target's commit, beside the grader."""
+
+    def _run(self, files: dict[str, str]) -> tuple[subprocess.CompletedProcess, pathlib.Path]:
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo = tmp / "repo"
+        for rel, text in files.items():
+            (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (repo / rel).write_text(text)
+        in_repo(repo, "init", "-q")
+        in_repo(repo, "add", "-A")
+        in_repo(repo, "commit", "-q", "-m", "presenter")
+        sha = in_repo(repo, "rev-parse", "HEAD")
+        out = tmp / "scratch"
+        out.mkdir()
+        prelude = "\n".join([lifted_constant("EVAL_GRADER_PRESENTER_FILES"), lifted("pin_grader_presenter")])
+        proc = subprocess.run(
+            ["bash", "-c", "set -uo pipefail\n" + prelude + f'\npin_grader_presenter "{repo}" "{sha}" "{out}"'],
+            capture_output=True, text=True, check=False,
+            env={"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", "/tmp"), **GIT_IDENTITY},
+        )
+        return proc, out
+
+    def test_the_two_files_come_out_flat_and_the_directory_is_printed(self):
+        proc, out = self._run({
+            "agents/platform/scripts/slack_presenter.py": "P = 1\n",
+            "agents/platform/scripts/slack_moments.py": "M = 1\n",
+            "agents/platform/scripts/other.py": "X = 1\n",
+        })
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), str(out / "presenter"))
+        self.assertEqual(sorted(p.name for p in (out / "presenter").iterdir()), ["slack_moments.py", "slack_presenter.py"])
+        self.assertEqual((out / "presenter" / "slack_presenter.py").read_text(), "P = 1\n")
+
+    def test_a_commit_without_the_presenter_fails(self):
+        proc, _ = self._run({"agents/platform/scripts/slack_presenter.py": "P = 1\n"})
+        self.assertNotEqual(proc.returncode, 0)
 
 
 if __name__ == "__main__":

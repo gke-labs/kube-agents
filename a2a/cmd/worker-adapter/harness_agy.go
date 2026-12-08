@@ -70,9 +70,9 @@ func agyPrintTimeout(budget time.Duration) time.Duration {
 	return agyMinPrintTimeout
 }
 
-// env passes the pod environment through: none of Claude Code's model-key
-// placeholder or CLAUDE_CODE_* switches, which mean nothing to agy.
-func (agyBuilder) env(env []string, _ func(string) bool) []string { return env }
+// env passes the pod environment through: agy reads no model-key
+// placeholder or switch from the worker.
+func (agyBuilder) env(env []string) []string { return env }
 
 // userSettings: none. agy's settings live under its HOME (see the type's
 // comment), which #6710 makes per task and resets.

@@ -53,7 +53,7 @@ const (
 
 var (
 	// activityCallID is the shape of a call id the activity entry carries. The
-	// id is the harness's (ADK's "adk-<uuid>", Claude Code's "toolu_..."), not
+	// id is the harness's (ADK's "adk-<uuid>"), not
 	// the model's, but it rides on a published artifact, so anything outside a
 	// short token alphabet is left off rather than scrubbed: the entry then has
 	// no callId, as from a harness that gives none.
@@ -170,7 +170,7 @@ type Config struct {
 	OriginSeqStated bool
 
 	// Driver is the harness's headless contract (driver.go). Nil means
-	// Claude Code, the harness every argv below is built for.
+	// core-agent, set by applyDefaults.
 	Driver Driver
 	// PersonaMCP are the persona's MCP servers, for a harness that takes
 	// them in-process (core-agent): each turn's are built from these, with
@@ -187,7 +187,7 @@ type Config struct {
 	// the delegate tool, added only on a turn that gets DelegateMCP.
 	DelegateInstructions []string
 	// HarnessCommand is the full argv of the harness. Tests point it at a
-	// stub; the pod default is the native binary with the stream-json flags.
+	// stub; the pod's is the harness binary and its flags (cmd/worker-adapter).
 	HarnessCommand []string
 	// HarnessCommandNoDelegate is the argv for a task whose delegate tool
 	// is off (delegateOffForTask). Nil means HarnessCommand, which is right
@@ -195,8 +195,8 @@ type Config struct {
 	HarnessCommandNoDelegate []string
 	// HarnessEnv is the complete environment for the harness subprocess.
 	HarnessEnv []string
-	// HarnessUserSettings is the harness's user settings file
-	// ($CLAUDE_CONFIG_DIR/settings.json). The image ships none, and under
+	// HarnessUserSettings is the harness's user settings file, "" when it
+	// reads none (core-agent). The image ships none, and under
 	// SessionReuse every turn removes it before the harness starts: the
 	// config dir outlives a turn whose model had Write, and a settings file
 	// left there (hooks, env, a helper command) would run in the next turn's
@@ -264,6 +264,16 @@ type Config struct {
 	// rendered without the mount: the adapter then touches no file.
 	TurnCredentialFile string
 
+	// ActiveSkillFile is the per-task (profile worker) or per-session (session
+	// pod) file where core-agent-harness synchronously records the most
+	// recently loaded persona skill so mcp-relay and credential_proxy_client
+	// can attach standard agent-skills attribution (activeskill.go). Sits
+	// beside TaskTokenFile or TurnCredentialFile on the task-token tmpfs off
+	// /scratch (same-UID tool children can read/write it, which is harmless
+	// because attribution is metrics-only); empty disables active-skill
+	// propagation.
+	ActiveSkillFile string
+
 	// TaskDeadline bounds the harness wall clock below the pod's own
 	// activeDeadlineSeconds so the failure is ours to report, not the
 	// enforcer's.
@@ -278,6 +288,11 @@ type Config struct {
 	// the adapter on (the `worker-adapter mcp` subcommand dials it). Empty
 	// disables the listener, and the harness has no way to delegate.
 	DelegateSocket string
+
+	// DelegationResultDir is where a dispatched task's delegated results
+	// are also written as files when its wait settles (#8359): one per
+	// child, named in the delivery turn. Empty writes none.
+	DelegationResultDir string
 
 	// TaskStem names the consumers of a profile worker's task connection
 	// (lib.TaskConsumerStem), which the callout grants instead of the pod's.
@@ -380,6 +395,11 @@ func (c Config) validate() error {
 }
 
 func (c *Config) applyDefaults() {
+	// Unset is core-agent, as DriverFor reads an unset harness, and set once
+	// here so every turn of the run shares the driver's conversation history.
+	if c.Driver == nil {
+		c.Driver = newCoreAgentDriver()
+	}
 	if c.TaskDeadline <= 0 {
 		c.TaskDeadline = defaultTaskDeadline
 	}
@@ -545,14 +565,6 @@ type adapter struct {
 	// goes in front of the next piece, or out on its own at the turn's next
 	// tool call or result, or the stream's end (flushProgressTail).
 	progressTail string
-	// costSeen is the last result line's total_cost_usd, and costKnown
-	// whether one has been read: the harness reports a running total for
-	// the process, so a turn's cost is the difference from the line before
-	// (turnCost). resumedSession says this process resumed an earlier
-	// session, whose spend the first line's total also carries.
-	costSeen       float64
-	costKnown      bool
-	resumedSession bool
 	// reportFramed is the key (framedReports.key) of the pushed report this
 	// task framed into its opening prompt, "" when it framed none, handed
 	// to the session loop on the outcome.
@@ -626,39 +638,6 @@ func (a *adapter) abandoned() bool {
 	}
 }
 
-// turnCostFrom is one result line's cost from the harness's running total,
-// and the baseline to keep once the line's part is published: the
-// difference from the baseline, or the total itself on the first line of a
-// fresh process. A resumed session's first line prices against the baseline
-// the previous run in this pod handed on (turnPlan); only a resumed session
-// with no baseline is unknown, since the harness restores the session's
-// spend into the total and nothing on the line says how much is this
-// turn's. A total that went down (a harness that reset it) is unknown and
-// rebases; a total below zero is unknown and leaves the baseline alone.
-func (a *adapter) turnCostFrom(total float64) (cost, seen float64, known bool) {
-	prev, had := a.costSeen, a.costKnown
-	switch {
-	case total < 0:
-		return 0, prev, had
-	case !had && a.resumedSession:
-		return 0, total, true
-	case !had:
-		return total, total, true
-	case total < prev:
-		return 0, total, true
-	}
-	return total - prev, total, true
-}
-
-// turnCost is turnCostFrom with the baseline advanced, for a line whose part
-// is published; publishUsage advances it only then, so a refused part does
-// not consume its turn's cost.
-func (a *adapter) turnCost(total float64) float64 {
-	cost, seen, known := a.turnCostFrom(total)
-	a.costSeen, a.costKnown = seen, known
-	return cost
-}
-
 // Run executes the adapter's whole lifecycle and returns the terminal state of
 // the last task it ran. Context cancellation is the eviction path: SIGTERM
 // from the kubelet lands here, and the contract is flush, publish terminal
@@ -683,6 +662,8 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	// A file an earlier process of this pod left goes before anything waits
 	// or runs.
 	removeTurnCredential(cfg.TurnCredentialFile, cfg.Logger)
+	ClearActiveSkill(cfg.ActiveSkillFile)
+	defer ClearActiveSkill(cfg.ActiveSkillFile)
 	if cfg.Warm {
 		return runWarm(ctx, cfg, b)
 	}
@@ -840,15 +821,6 @@ func newTaskAdapter(cfg Config, b *busConns) *adapter {
 type turnPlan struct {
 	primer string
 	resume string
-	// costSeen and costKnown are the harness's running total as the
-	// previous run in this pod last read it, so a resumed session's first
-	// result line prices its own turn rather than the whole session.
-	costSeen  float64
-	costKnown bool
-	// setupErr is a pod-side setup failure from before the run (the
-	// dispatched worker's persona config). The run publishes a failed
-	// terminal for it and runs nothing.
-	setupErr error
 	// script is the helper script a script-run task runs in place of the
 	// harness, cleared by prepareScript (#5622). scriptRefusal, set
 	// instead, is why it can't run: the task is rejected and nothing runs.
@@ -874,10 +846,6 @@ type turnOutcome struct {
 	// process of the same task ran (adapter.turnCommitted), so the
 	// conversation holds it even if the task itself didn't complete.
 	turnCommitted bool
-	// costSeen and costKnown are the running total as this run last read
-	// it, handed to the next run's turnPlan.
-	costSeen  float64
-	costKnown bool
 	// task is the task this outcome is for, set by the session loop.
 	task string
 	// reportFramed is the key of the pushed report the run framed into its
@@ -896,11 +864,8 @@ type turnOutcome struct {
 	podBroken bool
 }
 
-// execute runs one task from its submission to its terminal state, seeded
-// with the cost baseline the previous run in this pod left and handing its
-// own on.
+// execute runs one task from its submission to its terminal state.
 func (a *adapter) execute(ctx context.Context, origin *lib.Envelope, originSeq uint64, plan turnPlan) turnOutcome {
-	a.costSeen, a.costKnown = plan.costSeen, plan.costKnown
 	// Removed after the run however it ends, a panic included: a later turn
 	// or a wake never sees this one's credential.
 	defer a.beginTurnCredential(origin)()
@@ -910,7 +875,6 @@ func (a *adapter) execute(ctx context.Context, origin *lib.Envelope, originSeq u
 	}); perr != nil {
 		out = a.failPanicked(perr)
 	}
-	out.costSeen, out.costKnown = a.costSeen, a.costKnown
 	return out
 }
 
@@ -959,12 +923,6 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		if err := exec.PublishStatus(ctx, lib.StateSubmitted, false); err != nil {
 			return done(Result{}, fmt.Errorf("publish submitted: %w", err))
 		}
-	}
-
-	if plan.setupErr != nil {
-		state := lib.StateFailed
-		ferr := a.finalize(state, "reason: harness-config-failed - "+plan.setupErr.Error(), "")
-		return broken(Result{State: state}, ferr)
 	}
 
 	// Authorization comes before content. The capability the gateway minted
@@ -1056,7 +1014,6 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 	}
 	drv := cfg.driver()
 	argv = drv.WithResume(argv, plan.resume)
-	a.resumedSession = plan.resume != ""
 	env := cfg.HarnessEnv
 	if delegate && cfg.SessionReuse {
 		// A reused pod runs every turn of its conversation, and two turns
@@ -1070,15 +1027,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 			ferr := a.finalize(state, "reason: delegate-socket-failed - "+err.Error(), "")
 			return broken(Result{State: state}, ferr)
 		}
-		var rewrote bool
-		argv, env, rewrote = withDelegateSocketFor(drv, argv, env, socket)
-		if !rewrote && drv.ConfiguresMCP(argv) {
-			// The harness is configured for MCP but not by the shape the pod
-			// builds, so its delegate server may still name the configured
-			// path, where nothing listens in a reused pod.
-			log.Warn("the harness's --mcp-config has no delegate server entry to point at this turn's socket; the delegate tool may not reach it",
-				"socket", socket)
-		}
+		env = withDelegateSocketEnv(env, socket)
 	}
 
 	// A harness that takes its MCP servers in-process gets this turn's in its
@@ -1104,7 +1053,6 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		// The agents this turn's requester may delegate to, as the gateway
 		// listed them on the submission: per turn, so a reused pod's tool
 		// keeps up with profiles added and removed.
-		argv, _ = withDelegateTargetsFor(drv, argv, origin)
 		a.delegateWidth = delegateWidthOf(origin)
 		a.delegateRounds = delegateRoundsOf(origin)
 	}
@@ -1133,6 +1081,14 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 			}
 			env = append(slices.Clone(base), EnvWriteRefusalFile+"="+path, EnvWriteRefusalTask+"="+a.taskID)
 		}
+	}
+
+	if cfg.ActiveSkillFile != "" {
+		base := env
+		if base == nil {
+			base = os.Environ()
+		}
+		env = append(slices.Clone(base), EnvActiveSkillFile+"="+cfg.ActiveSkillFile)
 	}
 
 	// The listener is up before the harness starts, so the tool can never
@@ -1521,6 +1477,9 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		if why != "deadline-reserve" {
 			left = roundsLeft()
 		}
+		for _, err := range wait.saveResults(a.cfg.DelegationResultDir, a.scrub) {
+			log.Warn("a delegated result's file not written; its report goes without a path", "task", a.taskID, "err", err)
+		}
 		return wait.childDelivery(a.scrub, left)
 	}
 	// deliveryUnread is whether the settled wait's delivery has yet to reach
@@ -1636,9 +1595,6 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						a.harnessSession = ev.Session
 						a.harnessModel = ev.Model
 						log.Info("harness session started", "harnessSession", ev.Session, "model", a.harnessModel)
-						if ev.ModelDropped {
-							log.Warn("the init line's model is not a string; the usage parts carry no model", "task", a.taskID)
-						}
 					case EventThinking:
 						// Scrubbed as the answer is before it's published: the
 						// debug and audit views read it from TASKS.
@@ -2148,7 +2104,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		return a.completeWith(resultText)
 	case sawResult:
 		state := lib.StateFailed
-		// The token is the driver's: Claude's is a subtype word, but a driver may
+		// The token is the driver's: a reason word, but a driver may
 		// carry error detail here (PrepareTurn), so it is scrubbed like the rest.
 		return Result{State: state}, a.finalize(state,
 			fmt.Sprintf("reason: %s", a.scrub(resultErr)), resultText)
@@ -2200,12 +2156,12 @@ func (a *adapter) completeWithLayout(resultText string, layout bool) (Result, er
 	return Result{State: state}, a.finalize(state, "", "")
 }
 
-// publishUsage publishes one result line's cost as a part on the usage
-// artifact: the model from init, the prompt tokens as input, the wall time,
-// and this turn's share of the harness's running total (turnCost). A line
-// with no figure publishes nothing, so a reader sees absence rather than
-// zeroes. Best-effort, like the other stream telemetry: the deliverable and
-// the terminal are the load-bearing publishes.
+// publishUsage publishes one result line's figures as a part on the usage
+// artifact: the model from init, the turn's token counts and, where the
+// driver reads one, its duration. A line with no figure publishes nothing,
+// so a reader sees absence rather than zeroes. Best-effort, like the other
+// stream telemetry: the deliverable and the terminal are the load-bearing
+// publishes.
 func (a *adapter) publishUsage(ctx context.Context, t resultTelemetry) {
 	t.usage.Model = a.harnessModel
 	if len(t.dropped) > 0 {
@@ -2215,21 +2171,14 @@ func (a *adapter) publishUsage(ctx context.Context, t resultTelemetry) {
 			"task", a.taskID, "fields", t.dropped)
 	}
 	u := t.usage
-	seen, known := a.costSeen, a.costKnown
-	if t.hasTotal {
-		u.CostUsd, seen, known = a.turnCostFrom(t.total)
-	}
 	part, err := lib.UsagePart(u)
 	if err != nil {
 		if u != (lib.Usage{Model: u.Model}) {
-			// A figure was there and the part was refused: say so, and
-			// leave the baseline where it was, so the turn's cost lands
-			// in the next line's difference rather than nowhere.
+			// A figure was there and the part was refused: say so.
 			a.log.Warn("usage part refused; the turn's figures are not on the bus", "task", a.taskID, "err", err)
 		}
 		return
 	}
-	a.costSeen, a.costKnown = seen, known
 	a.publishArtifactChunk(ctx, lib.ArtifactUsage, part, false)
 }
 
@@ -2443,20 +2392,13 @@ func (a *adapter) publishResult(text string, layout bool) error {
 		return errPanicked
 	}
 	a.seam(seamResult, a.taskID)
+	// The scrub and the layout are CPU only, so they run before the publish
+	// window opens, as the Hermes bridge folds its answer before its window
+	// (finalizeLocked): on an answer near the cap under load they would
+	// otherwise spend the time the chunks' publishes need.
+	shown, chat := a.resultParts(text, layout)
 	ctx, cancel := context.WithTimeout(context.Background(), terminalPublishTimeout)
 	defer cancel()
-	scrubbed := a.scrub(text)
-	shown := scrubbed
-	var chat []lib.Part
-	if layout {
-		if part, ok := chatanswer.ResultPart(scrubbed); ok {
-			chat = []lib.Part{part}
-		}
-		// The text a person reads carries no step line: the step is the chat
-		// message's button, and a backend that shows the text alone shows no
-		// bracketed line either (the Hermes bridge's rule, chatanswer.VisibleOr).
-		shown = chatanswer.VisibleOr(scrubbed)
-	}
 	chunks := chunkString(shown, resultChunkSize)
 	for i, chunk := range chunks {
 		last := i == len(chunks)-1
@@ -2477,6 +2419,23 @@ func (a *adapter) publishResult(text string, layout bool) error {
 		}
 	}
 	return nil
+}
+
+// resultParts is the result's text as a person reads it and, with layout,
+// its kube-agents.chat/v1 message: both read off the scrubbed answer. The
+// text carries no step line: the step is the chat message's button, and a
+// backend that shows the text alone shows no bracketed line either (the
+// Hermes bridge's rule, chatanswer.VisibleOr).
+func (a *adapter) resultParts(text string, layout bool) (string, []lib.Part) {
+	scrubbed := a.scrub(text)
+	if !layout {
+		return scrubbed, nil
+	}
+	var chat []lib.Part
+	if part, ok := chatanswer.ResultPart(scrubbed); ok {
+		chat = []lib.Part{part}
+	}
+	return chatanswer.VisibleOr(scrubbed), chat
 }
 
 // publishSteerRefusal answers one steer that arrived too late to absorb with
@@ -3350,10 +3309,10 @@ func chunkString(s string, size int) []string {
 
 // activityTitle is a tool call's title for the activity artifact, with none
 // of its arguments: a shell command's program and subcommand, a single-file
-// tool's file name, otherwise the tool's name. Claude Code's tools and
-// core-agent's get the same rules under their own names (Bash and bash, Read
-// and read_file); a tool whose argument is a pattern or a list, such as
-// Glob, Grep, glob or grep, keeps its name alone. It goes through the
+// tool's file name, otherwise the tool's name (the shell, bash, and
+// read_file; older tool names, Bash and Read, get the same rules); a tool
+// whose argument is a pattern or a list, such as glob or grep, keeps its
+// name alone. It goes through the
 // scrub's shape rules here, and the caller scrubs it again with the task's
 // seen values, so a seen value that looks like a bare word is redacted too.
 func activityTitle(tool string, input json.RawMessage) string {

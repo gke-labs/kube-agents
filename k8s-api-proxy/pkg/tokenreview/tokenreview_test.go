@@ -486,3 +486,160 @@ func TestTokenReviewAuthenticatorMultipleAudiences(t *testing.T) {
 		t.Errorf("expected caller %q bound to two audiences to be rejected", sessionUsername)
 	}
 }
+
+// A reloadable audience's callers are read on every request: the same token, whose review
+// the cache keeps, is admitted, refused once its caller leaves the set, and admitted again
+// once it is back, with no further TokenReview.
+func TestReloadableAudienceCallersAreCheckedOnEveryRequest(t *testing.T) {
+	const (
+		profileAudience = "kubeagents-credential-proxy-profile"
+		profileUsername = "system:serviceaccount:agents-profile-sre:sre-worker"
+	)
+	fake := &fakeTokenReviewServer{
+		status: authenticationv1.TokenReviewStatus{
+			Authenticated: true,
+			Audiences:     []string{profileAudience},
+			User:          authenticationv1.UserInfo{Username: profileUsername, UID: "uid-p", Extra: podExtra("sre-worker-0", "uid-pod-p")},
+		},
+		pods: map[string]*corev1.Pod{
+			"agents-profile-sre/sre-worker-0": testPod("agents-profile-sre", "sre-worker-0", "uid-pod-p", corev1.PodRunning, shellPodIP),
+		},
+	}
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+	workers := NewCallerList(profileUsername)
+	a, err := NewAuthenticator(Config{
+		Kubernetes:                &rest.Config{Host: srv.URL, BearerToken: testReviewerToken, ContentConfig: jsonContent},
+		Audience:                  testAudience,
+		AllowedCallers:            []string{shellUsername},
+		ReloadableAudienceCallers: map[string]CallerSet{profileAudience: workers},
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	if _, err := a.AuthenticateRequest(bearerRequest("profile-token")); err != nil {
+		t.Fatalf("a caller on the reloadable set is refused: %v", err)
+	}
+	if got := fake.reviews[0].Spec.Audiences; !slices.Contains(got, profileAudience) {
+		t.Errorf("review audiences %v leave out the reloadable audience", got)
+	}
+	workers.Store(nil)
+	if _, err := a.AuthenticateRequest(bearerRequest("profile-token")); err == nil {
+		t.Error("a caller taken off the reloadable set is still admitted")
+	}
+	workers.Store([]string{" " + profileUsername + " "})
+	if _, err := a.AuthenticateRequest(bearerRequest("profile-token")); err != nil {
+		t.Errorf("a caller put back on the reloadable set is refused: %v", err)
+	}
+	if got := fake.calls(); got != 1 {
+		t.Errorf("%d TokenReviews, want 1: the set is read per request, the review is cached", got)
+	}
+}
+
+// A caller another audience admits is never admitted for a reloadable audience, whatever the
+// set says: a fixed caller, or one a second reloadable set also holds.
+func TestReloadableAudienceCallersAdmitACallerForOneAudience(t *testing.T) {
+	const (
+		profileAudience = "kubeagents-credential-proxy-profile"
+		otherAudience   = "another-reloadable-audience"
+		profileUsername = "system:serviceaccount:agents-profile-sre:sre-worker"
+	)
+	for name, tc := range map[string]struct {
+		username string
+		other    []string
+	}{
+		"a caller --allowed-callers admits":   {username: shellUsername},
+		"a caller two reloadable sets hold":   {username: profileUsername, other: []string{profileUsername}},
+		"a caller only the profile set holds": {username: profileUsername},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// The token's pod is in the caller's own namespace and at the request's
+			// address, so the pod check admits it and only the audience check decides.
+			namespace := strings.Split(tc.username, ":")[2]
+			fake := &fakeTokenReviewServer{
+				status: authenticationv1.TokenReviewStatus{
+					Authenticated: true,
+					Audiences:     []string{profileAudience},
+					User:          authenticationv1.UserInfo{Username: tc.username, UID: "uid-p", Extra: podExtra("caller-0", "uid-pod-p")},
+				},
+				pods: map[string]*corev1.Pod{
+					namespace + "/caller-0": testPod(namespace, "caller-0", "uid-pod-p", corev1.PodRunning, shellPodIP),
+				},
+			}
+			srv := httptest.NewServer(fake)
+			t.Cleanup(srv.Close)
+			a, err := NewAuthenticator(Config{
+				Kubernetes:     &rest.Config{Host: srv.URL, BearerToken: testReviewerToken, ContentConfig: jsonContent},
+				Audience:       testAudience,
+				AllowedCallers: []string{shellUsername},
+				ReloadableAudienceCallers: map[string]CallerSet{
+					profileAudience: NewCallerList(shellUsername, profileUsername),
+					otherAudience:   NewCallerList(tc.other...),
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewAuthenticator: %v", err)
+			}
+			_, err = a.AuthenticateRequest(bearerRequest("profile-token"))
+			if wantAdmitted := tc.username == profileUsername && len(tc.other) == 0; wantAdmitted != (err == nil) {
+				t.Errorf("admitted = %v, want %v (err %v)", err == nil, wantAdmitted, err)
+			}
+		})
+	}
+}
+
+func TestReloadableAudienceCallersConfig(t *testing.T) {
+	base := func() Config {
+		return Config{
+			Kubernetes:      &rest.Config{Host: "https://127.0.0.1"},
+			Audience:        testAudience,
+			AllowedCallers:  []string{shellUsername},
+			AudienceCallers: map[string][]string{"session-audience": {"system:serviceaccount:agents:session"}},
+		}
+	}
+	ok := base()
+	ok.ReloadableAudienceCallers = map[string]CallerSet{"profile-audience": &CallerList{}}
+	if _, err := NewAuthenticator(ok); err != nil {
+		t.Fatalf("an empty reloadable set is refused: %v", err)
+	}
+	only := Config{Kubernetes: &rest.Config{Host: "https://127.0.0.1"}, ReloadableAudienceCallers: map[string]CallerSet{"profile-audience": &CallerList{}}}
+	if _, err := NewAuthenticator(only); err != nil {
+		t.Errorf("a reloadable audience alone is refused: %v", err)
+	}
+	for name, sets := range map[string]map[string]CallerSet{
+		"the server's own audience":   {testAudience: &CallerList{}},
+		"an AudienceCallers audience": {"session-audience": &CallerList{}},
+		"a comma-separated key":       {"a,b": &CallerList{}},
+		"a padded key":                {" profile-audience": &CallerList{}},
+		"an empty key":                {"": &CallerList{}},
+		"a nil set":                   {"profile-audience": nil},
+		"a typed-nil set":             {"profile-audience": (*CallerList)(nil)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := base()
+			cfg.ReloadableAudienceCallers = sets
+			if _, err := NewAuthenticator(cfg); err == nil {
+				t.Error("NewAuthenticator accepted the config")
+			}
+		})
+	}
+}
+
+func TestCallerList(t *testing.T) {
+	var zero CallerList
+	if zero.Has("anyone") || zero.List() != nil {
+		t.Error("the zero CallerList admits someone")
+	}
+	var none *CallerList
+	if none.Has("anyone") || none.List() != nil {
+		t.Error("a nil *CallerList admits someone")
+	}
+	l := NewCallerList(" b ", "", "a", "b")
+	if got := l.List(); !slices.Equal(got, []string{"a", "b"}) {
+		t.Errorf("List = %v, want [a b]", got)
+	}
+	l.Store([]string{"c"})
+	if l.Has("a") || !l.Has("c") {
+		t.Errorf("after Store([c]) the list is %v", l.List())
+	}
+}

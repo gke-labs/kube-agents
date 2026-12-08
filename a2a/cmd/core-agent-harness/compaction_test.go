@@ -150,9 +150,9 @@ func TestAShortConversationIsNotCompacted(t *testing.T) {
 }
 
 // The turn after a compaction starts from the summary the adapter kept, and
-// the model gets it framed as a handover, as in the compacting turn itself:
-// core-agent frames a summary only when an event comes before it, so the
-// harness seeds one.
+// the model gets it framed as a handover, as in the compacting turn itself.
+// The history starts with the summary, and core-agent frames a summary at the
+// start of a session (go-steer/core-agent#1601).
 func TestTheTurnAfterACompactionGetsTheSummaryFramed(t *testing.T) {
 	m := &bigModel{}
 	withModel(t, m)

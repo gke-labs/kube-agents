@@ -76,6 +76,7 @@ func reusedPod(t *testing.T, ctx context.Context, h *harness, firstTask string, 
 	done := make(chan outcome, 1)
 	go func() {
 		res, err := workeradapter.Run(runCtx, workeradapter.Config{
+			Driver:       stubCoreAgentDriver(),
 			NATSURL:      h.url,
 			BusTokenFile: tokenFile(t, tokenPodA),
 			PodName:      podA,
@@ -86,9 +87,9 @@ func reusedPod(t *testing.T, ctx context.Context, h *harness, firstTask string, 
 			OriginSeq:    firstSeq,
 			SessionReuse: true,
 			HarnessCommand: harnessStub(t, `
-echo '{"type":"system","subtype":"init","session_id":"sess-reuse"}'
+echo '{"type":"init","session":"sess-reuse","model":"m"}'
 read first || exit 1
-echo '{"type":"result","subtype":"success","result":"answered"}'
+echo '{"type":"result","text":"answered"}'
 `),
 			HarnessEnv:   os.Environ(),
 			TaskDeadline: 30 * time.Second,
