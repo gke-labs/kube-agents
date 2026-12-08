@@ -2532,21 +2532,23 @@ class ReservationAffinityTest(unittest.TestCase):
 
 
 class QuotaTest(unittest.TestCase):
+    # `N2_CPUS`, not `N4_CPUS`: `regions describe` lists the first and has no
+    # metric for N4 at all (us-central1 and us-east4, measured 2026-12-07).
     def test_flags_over_90_percent(self):
-        hit = fs.check_quota({"metric": "N4_CPUS", "limit": 100, "usage": 92}, "us-central1")
+        hit = fs.check_quota({"metric": "N2_CPUS", "limit": 100, "usage": 92}, "us-central1")
         self.assertIsNotNone(hit)
 
     def test_does_not_flag_under_90_percent(self):
-        self.assertIsNone(fs.check_quota({"metric": "N4_CPUS", "limit": 100, "usage": 70}, "us-central1"))
+        self.assertIsNone(fs.check_quota({"metric": "N2_CPUS", "limit": 100, "usage": 70}, "us-central1"))
 
     def test_zero_limit_is_not_a_crash(self):
-        self.assertIsNone(fs.check_quota({"metric": "N4_CPUS", "limit": 0, "usage": 0}, "us-central1"))
+        self.assertIsNone(fs.check_quota({"metric": "N2_CPUS", "limit": 0, "usage": 0}, "us-central1"))
 
     def test_only_node_capacity_metrics_count(self):
         """§3.7 is "GPU/TPU/CPU limits". A region describe returns every
         Compute quota there is -- 164 on `us-east4` -- and without a filter a
         project at 92% of `BACKEND_BUCKETS` publishes a `critical` stockout."""
-        for metric in ("CPUS", "CPUS_ALL_REGIONS", "N4_CPUS", "PREEMPTIBLE_CPUS",
+        for metric in ("CPUS", "CPUS_ALL_REGIONS", "N2_CPUS", "C3_CPUS", "PREEMPTIBLE_CPUS",
                        "NVIDIA_L4_GPUS", "TPU_V5_LITEPOD_SLICES"):
             with self.subTest(metric=metric, capacity=True):
                 self.assertIsNotNone(fs.check_quota({"metric": metric, "limit": 100, "usage": 95}, "us-central1"))
@@ -2563,7 +2565,44 @@ class QuotaTest(unittest.TestCase):
                 self.assertIsNone(fs.check_quota({"metric": metric, "limit": 100, "usage": 100}, "us-central1"))
 
     def test_absent_usage_is_not_a_crash(self):
-        self.assertIsNone(fs.check_quota({"metric": "N4_CPUS", "limit": 100}, "us-central1"))
+        self.assertIsNone(fs.check_quota({"metric": "N2_CPUS", "limit": 100}, "us-central1"))
+
+
+def listed_cluster(location, *machine_types, **extra):
+    """A running cluster as `enumerate_clusters` keeps it, with the node pools
+    its discovery listing carried."""
+    return {
+        "name": "c1",
+        "location": location,
+        fs.LISTED_NODE_POOLS_KEY: [{"name": f"p{i}", "config": {"machineType": t}} for i, t in enumerate(machine_types)],
+        **extra,
+    }
+
+
+class PoolFamiliesByRegionTest(unittest.TestCase):
+    def test_families_with_their_own_quota_are_kept_per_region(self):
+        clusters = [
+            listed_cluster("us-central1-a", "n4-standard-8", "c4-highcpu-4"),
+            listed_cluster("us-central1", "n4d-standard-2"),
+            listed_cluster("us-east4", "n2-standard-4"),
+        ]
+        self.assertEqual(
+            fs.pool_families_by_region(clusters),
+            {"us-central1": {"n4", "c4", "n4d"}, "us-east4": {"n2"}},
+        )
+
+    def test_families_drawing_on_cpus_or_tpu_quota_are_left_out(self):
+        clusters = [listed_cluster("us-central1", "e2-standard-4", "n1-standard-2", "custom-4-8192",
+                                   "g1-small", "ct5lp-hightpu-4t")]
+        self.assertEqual(fs.pool_families_by_region(clusters), {})
+
+    def test_a_listing_without_pools_adds_nothing(self):
+        for cluster in ({"name": "c1", "location": "us-central1"},
+                        {"name": "c1", "location": "us-central1", fs.LISTED_NODE_POOLS_KEY: None},
+                        {"name": "c1", "location": "us-central1", fs.LISTED_NODE_POOLS_KEY: [{"name": "p"}, "x"]},
+                        listed_cluster("", "n4-standard-8")):
+            with self.subTest(cluster=cluster):
+                self.assertEqual(fs.pool_families_by_region([cluster]), {})
 
 
 class AutoscalerVisibilityTest(unittest.TestCase):
@@ -4818,13 +4857,66 @@ class CollectProjectTest(unittest.TestCase):
             if argv[:3] == ["gcloud", "compute", "reservations"]:
                 return run_of(0, json.dumps([{"name": "r1", "specificReservation": {"count": 10, "inUseCount": 1}}]))
             if argv[:3] == ["gcloud", "compute", "regions"]:
-                return run_of(0, json.dumps({"quotas": [{"metric": "N4_CPUS", "limit": 100, "usage": 95}]}))
+                return run_of(0, json.dumps({"quotas": [{"metric": "N2_CPUS", "limit": 100, "usage": 95}]}))
             return run_of(0, "")
 
         entry = fs.collect_project("acme", {"us-central1"}, run=run)
         slugs = {c["check"] for c in entry["candidates"]}
         self.assertIn("reservation-mismatch-risk", slugs)
         self.assertIn("quota-exhaustion-risk", slugs)
+
+    def quota_run(self, quotas_by_region):
+        def run(argv, **kwargs):
+            if argv[:3] == ["gcloud", "compute", "reservations"]:
+                return run_of(0, "[]")
+            if argv[:4] == ["gcloud", "compute", "regions", "describe"]:
+                quotas = quotas_by_region.get(argv[4])
+                return run_of(0, json.dumps({"quotas": quotas})) if quotas is not None else run_of(1, "", "PERMISSION_DENIED")
+            return run_of(0, "")
+        return run
+
+    def test_a_family_the_read_does_not_list_is_named_as_unmeasured(self):
+        """`regions describe` has no `N4_CPUS` or `C4_CPUS`; with no line
+        saying so, a fleet of n4 pools read as one with headroom."""
+        run = self.quota_run({"us-central1": [{"metric": "CPUS", "limit": 24, "usage": 4},
+                                              {"metric": "N2_CPUS", "limit": 24, "usage": 0}]})
+        entry = fs.collect_project("acme", {"us-central1"}, run=run,
+                                   pool_families={"us-central1": {"n4", "c4", "n2"}})
+        self.assertEqual(
+            entry["limitations"],
+            "quota-exhaustion-risk did not measure the per-family CPU quota of C4, N4 in us-central1: "
+            "`gcloud compute regions describe` lists no C4_CPUS, N4_CPUS metric there, and the Service Usage "
+            "read that holds those limits (`compute.googleapis.com/cpus_per_vm_family`) reports no usage",
+        )
+        # A note, not a failed read: the metrics the region does list were checked.
+        self.assertNotIn("checks_unevaluated", entry)
+        self.assertEqual([c["check"] for c in entry["commands"]], ["reservation-mismatch-risk", "quota-exhaustion-risk"])
+
+    def test_families_the_read_lists_add_no_note(self):
+        run = self.quota_run({"us-central1": [{"metric": "N2_CPUS", "limit": 24, "usage": 0},
+                                              {"metric": "C3_CPUS", "limit": 24, "usage": 0}]})
+        for families in ({"us-central1": {"n2", "c3"}}, {"us-east4": {"n4"}}, {}, None):
+            with self.subTest(families=families):
+                entry = fs.collect_project("acme", {"us-central1"}, run=run, pool_families=families)
+                self.assertNotIn("limitations", entry)
+
+    def test_a_region_whose_read_failed_is_not_also_called_unmeasured_by_family(self):
+        run = self.quota_run({"us-central1": [{"metric": "N2_CPUS", "limit": 24, "usage": 0}]})
+        entry = fs.collect_project("acme", {"us-central1", "us-east4"}, run=run,
+                                   pool_families={"us-central1": {"n2"}, "us-east4": {"n4"}})
+        self.assertIn("could not read these regions: us-east4", entry["limitations"])
+        self.assertNotIn("per-family", entry["limitations"])
+
+    def test_the_sweep_hands_each_project_its_pools_families(self):
+        def cluster_list(project):
+            return run_of(0, json.dumps([{"name": "c1", "location": "us-central1", "status": "RUNNING",
+                                          "nodePools": [{"name": "p", "config": {"machineType": "n4-standard-8"}}]}]))
+
+        with TemporaryDirectory() as tmp:
+            with patch.object(fs, "KUBECONFIG_DIR", Path(tmp)):
+                manifest = fs.collect_fleet("acme", run=fleet_run({}, projects="acme\n", cluster_list=cluster_list))
+        project = next(c for c in manifest["clusters"] if c["name"] == "project/acme")
+        self.assertIn("per-family CPU quota of N4 in us-central1", project["limitations"])
 
     def test_no_data_is_unevaluated_not_absent(self):
         """Both reads failing used to drop the project entry, which reads as

@@ -683,6 +683,21 @@ NO_CLUSTER_QUOTA_REASON = (
     "project {project!r} holds no cluster, so there is no region whose quota a cluster "
     "could exhaust"
 )
+# `regions describe` lists no `<FAMILY>_CPUS` metric for N4, C4, N4D, C4D and
+# the other newer families. Their limits are in Service Usage's
+# `cpus_per_vm_family` metric, which carries no usage, so §3.7's usage ratio
+# cannot be taken for them. Said, because a region with no such metric would
+# otherwise read as a region with headroom.
+FAMILY_QUOTA_UNMEASURED_LIMITATION = (
+    "quota-exhaustion-risk did not measure the per-family CPU quota of {families} in {region}: "
+    "`gcloud compute regions describe` lists no {metrics} metric there, and the Service Usage "
+    "read that holds those limits (`compute.googleapis.com/cpus_per_vm_family`) reports no usage"
+)
+FAMILY_LIST_SEPARATOR = ", "
+# The fields `pool_families_by_region` reads off a discovery listing.
+CLUSTER_LOCATION_FIELD = "location"
+POOL_CONFIG_FIELD = "config"
+POOL_MACHINE_TYPE_FIELD = "machineType"
 NOTHING_COLLECTED_ERROR = (
     "nothing collected: none of the {count} project(s) in scope yielded a target -- each failed "
     "its cluster listing, went unread past the deadline, reached none of its clusters, or has "
@@ -1204,6 +1219,10 @@ machine_type_vcpus = collector_run.machine_type_vcpus
 format_quota_number = collector_run._format_quota_number
 select_cpu_quota_metric = collector_run._select_cpu_quota_metric
 select_quota_metric = collector_run._select_quota_metric
+LISTED_NODE_POOLS_KEY = collector_run.LISTED_NODE_POOLS_KEY
+GENERAL_CPU_QUOTA_FAMILIES = collector_run.GENERAL_CPU_QUOTA_FAMILIES
+FAMILY_CPU_QUOTA_SUFFIX = collector_run.FAMILY_CPU_QUOTA_SUFFIX
+REGION_QUOTA_METRIC_KEY = collector_run.REGION_QUOTA_METRIC_KEY
 # Regional GPU quota metrics reported by `gcloud compute regions describe`
 # (extends the shared table in `collector_run.GPU_QUOTA_METRICS`).
 DR_ACCELERATOR_QUOTA_METRICS = {
@@ -3760,6 +3779,33 @@ def file_reserved_classes(entry: dict, zones_by_project: dict[str, dict[str, lis
 # --------------------------------------------------------------------------- #
 
 
+def pool_families_by_region(clusters: Sequence[dict]) -> dict[str, set[str]]:
+    """The machine families with a CPU quota of their own -- every family but
+    N1 and E2, which draw on `CPUS`, and the TPU hosts, which draw on TPU
+    quota -- of the node pools each region's clusters listed at discovery. A
+    cluster whose listing carried no `nodePools` adds nothing."""
+    by_region: dict[str, set[str]] = {}
+    for cluster in clusters:
+        pools = cluster.get(LISTED_NODE_POOLS_KEY)
+        region = region_of(str(cluster.get(CLUSTER_LOCATION_FIELD) or ""))
+        if not isinstance(pools, list) or not region:
+            continue
+        for pool in pools:
+            config = pool.get(POOL_CONFIG_FIELD) if isinstance(pool, dict) else None
+            machine_type = config.get(POOL_MACHINE_TYPE_FIELD) if isinstance(config, dict) else None
+            family = _pool_family(machine_type) if isinstance(machine_type, str) else ""
+            if family and family not in GENERAL_CPU_QUOTA_FAMILIES and family not in TPU_MACHINE_PREFIX_TO_TYPE:
+                by_region.setdefault(region, set()).add(family)
+    return by_region
+
+
+def unmeasured_family_quotas(quotas: Sequence[dict], families: set[str]) -> list[str]:
+    """The families, upper case and sorted, whose `<FAMILY>_CPUS` metric a
+    region's `regions describe` quotas do not list."""
+    listed = {str(q.get(REGION_QUOTA_METRIC_KEY) or "") for q in quotas if isinstance(q, dict)}
+    return sorted(f.upper() for f in families if f"{f.upper()}{FAMILY_CPU_QUOTA_SUFFIX}" not in listed)
+
+
 def check_quota(quota: dict, region: str) -> dict | None:
     metric = str(quota.get("metric") or "")
     if not _CAPACITY_QUOTA_RE.search(metric) or metric.startswith(_COMMITMENT_QUOTA_PREFIX):
@@ -6261,12 +6307,15 @@ def collect_project(
     run: RunFn,
     scope_projects: frozenset[str] | None = None,
     scope_numbers: Callable[[frozenset[str]], ScopeNumbers] | None = None,
+    pool_families: dict[str, set[str]] | None = None,
 ) -> dict | None:
     """One project's own reads: its reservations and its regional quotas.
     `scope_projects` is the install's declared scope (`shared_reservation_scope`),
     which a shared reservation's consumers are split against, and
     `scope_numbers` the run's `ScopeNumberLookup` for consumers named by
-    number."""
+    number. `pool_families` (`pool_families_by_region`) names the machine
+    families each region's node pools run, so a family whose quota the
+    region's read does not list is named in `limitations`."""
     res_argv = reservations_argv(project)
     reservations, res_result = run_and_gate(res_argv, run=run)
     if not cluster_regions and reservations is None and _api_disabled(res_result) and refusal_names_project(project, res_result.stderr, run=run):
@@ -6279,6 +6328,7 @@ def collect_project(
     quota_records: dict[str, dict] = {}
     quota_candidates: list[dict] = []
     failed_regions: list[str] = []
+    unmeasured_families: list[str] = []
     # Sorted so the recorded command, and the order of any limitation, is the
     # same on every run.
     for region in sorted(cluster_regions):
@@ -6288,6 +6338,15 @@ def collect_project(
             failed_regions.append(f"{region} (rc={result.rc}: {failure_detail})")
             continue
         quota_records[region] = _record(shlex.join(q_argv), result)
+        unmeasured = unmeasured_family_quotas(quotas, (pool_families or {}).get(region, set()))
+        if unmeasured:
+            unmeasured_families.append(
+                FAMILY_QUOTA_UNMEASURED_LIMITATION.format(
+                    families=FAMILY_LIST_SEPARATOR.join(unmeasured),
+                    region=region,
+                    metrics=FAMILY_LIST_SEPARATOR.join(f"{f}{FAMILY_CPU_QUOTA_SUFFIX}" for f in unmeasured),
+                )
+            )
         for quota in quotas:
             for hit in [check_quota(quota, region)]:
                 if hit:
@@ -6320,6 +6379,7 @@ def collect_project(
         answered = f"; answered: {', '.join(quota_records)}" if quota_records else ""
         unevaluated["quota-exhaustion-risk"] = f"regional quota reads failed: {', '.join(failed_regions)}{answered}"
         limitations.append(f"quota-exhaustion-risk could not read these regions: {', '.join(failed_regions)}")
+    limitations.extend(unmeasured_families)
 
     commands = []
     candidates = []
@@ -6516,7 +6576,16 @@ def collect_fleet(
         # whose only cluster is not running does not hold "no cluster".
         regions = {region_of(c["location"]) for c in (*enumerated[p][0], *enumerated[p][1]) if c.get("location")}
         try:
-            return (collect_project(p, regions, run=run, scope_projects=consumer_scope, scope_numbers=consumer_numbers),)
+            return (
+                collect_project(
+                    p,
+                    regions,
+                    run=run,
+                    scope_projects=consumer_scope,
+                    scope_numbers=consumer_numbers,
+                    pool_families=pool_families_by_region(enumerated[p][0]),
+                ),
+            )
         except Exception as exc:  # noqa: BLE001 — see crashed_project_error
             return crashed_project_error(p, exc)
 
