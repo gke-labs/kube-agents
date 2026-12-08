@@ -14,7 +14,8 @@ continuation lines joined, and hold three things:
   entry points;
 - `mcp-remote-builder` exists, and `agent-base` takes only `/opt/mcp-remote`
   from it;
-- no instruction in `agent-base` runs npm, npx or corepack.
+- no `RUN` in `agent-base` or `platform` runs npm, npx or corepack, and
+  neither copies files from any stage but those it is known to.
 
 Each check also runs against a changed copy of the Dockerfile that breaks it,
 so a reader that matches nothing cannot pass.
@@ -35,7 +36,19 @@ _EXCLUDES = (
     "./usr/local/bin/npx",
     "./usr/local/bin/corepack",
 )
-_NPM_COMMAND = re.compile(r"(?:^|[\s;&|(])(?:npm|npx|corepack)(?=\s)")
+_NPM_COMMAND = re.compile(r"(?:^|[\s;&|(/])(?:npm|npx|corepack|npm-cli\.js)(?=[\s;&|)]|$)")
+
+# The stages the platform-agent image is built from, and what they may copy out
+# of other stages. A copy from anywhere else could bring npm back.
+_SHIPPED = ("agent-base", "platform")
+_COPY_SOURCES = {
+    "hermes-pruned": [["/out/", "/"]],
+    "mcp-remote-builder": [["/opt/mcp-remote", "/opt/mcp-remote"]],
+}
+_BINARY_BUILDERS = frozenset({"a2a-builder", "watcher-builder"})
+
+_BUILDER_COPY = "COPY --from=mcp-remote-builder /opt/mcp-remote /opt/mcp-remote\n"
+_PLATFORM = "FROM agent-base AS platform\n"
 
 
 def _instructions(text: str) -> list[str]:
@@ -44,15 +57,12 @@ def _instructions(text: str) -> list[str]:
     current = ""
     for raw in text.splitlines():
         line = raw.strip()
-        if not current and (not line or line.startswith("#")):
-            continue
-        if current and line.startswith("#"):
+        if line.startswith("#") or (not current and not line):
             continue
         if line.endswith("\\"):
             current += line[:-1] + " "
             continue
-        current += line
-        out.append(current)
+        out.append(current + line)
         current = ""
     if current:
         out.append(current)
@@ -63,9 +73,7 @@ def _stages(text: str) -> dict[str, list[str]]:
     stages: dict[str, list[str]] = {}
     name = ""
     for instruction in _instructions(text):
-        match = re.match(
-            r"FROM\s+\S+(?:\s+\S+)*?\s+AS\s+(\S+)$", instruction, re.IGNORECASE
-        )
+        match = re.match(r"FROM\s+.*\s+AS\s+(\S+)$", instruction, re.IGNORECASE)
         if match:
             name = match.group(1)
             stages[name] = [instruction]
@@ -74,30 +82,44 @@ def _stages(text: str) -> dict[str, list[str]]:
     return stages
 
 
+def _runs_npm(instruction: str) -> bool:
+    # `command -v npm`, `find -name npm` and the guard's `for program in npm
+    # npx corepack` ask whether npm is there; they do not run it.
+    body = re.sub(r"(?:command -v|-name) \S+", "", instruction[3:])
+    body = body.replace("for program in npm npx corepack;", "")
+    return bool(_NPM_COMMAND.search(body))
+
+
 def problems(text: str) -> list[str]:
     found: list[str] = []
     stages = _stages(text)
 
-    pruned = " ".join(stages.get("hermes-pruned", []))
+    pruned = " ".join(stages.get("hermes-pruned", [])) + " "
     for path in _EXCLUDES:
-        if f"--exclude={path} " not in pruned + " ":
+        if f"--exclude={path} " not in pruned:
             found.append(f"hermes-pruned does not exclude {path}")
 
-    builder = stages.get("mcp-remote-builder")
-    if not builder:
+    if "mcp-remote-builder" not in stages:
         found.append("there is no mcp-remote-builder stage")
 
-    base = stages.get("agent-base", [])
-    copies = [i for i in base if re.match(r"COPY\s+--from=mcp-remote-builder\s", i)]
-    if [c.split()[2:] for c in copies] != [["/opt/mcp-remote", "/opt/mcp-remote"]]:
-        found.append(
-            "agent-base does not copy exactly /opt/mcp-remote from mcp-remote-builder"
-        )
-    for instruction in base:
-        # `command -v npm` asks whether npm is there; it does not run it.
-        body = re.sub(r"command -v \S+", "", instruction[3:])
-        if instruction.startswith("RUN") and _NPM_COMMAND.search(body):
-            found.append(f"agent-base runs npm, npx or corepack: {instruction[:100]}")
+    builder_copies = 0
+    for stage in _SHIPPED:
+        for instruction in stages.get(stage, []):
+            copy = re.match(r"COPY\s+(.*?)--from=(\S+)\s+(.*)$", instruction)
+            if copy:
+                source = copy.group(2)
+                args = [a for a in copy.group(3).split() if not a.startswith("--")]
+                if source == "mcp-remote-builder":
+                    builder_copies += 1
+                if source in _COPY_SOURCES:
+                    if args not in _COPY_SOURCES[source]:
+                        found.append(f"{stage} copies {args} from {source}")
+                elif source not in _BINARY_BUILDERS:
+                    found.append(f"{stage} copies from an unexpected stage: {source}")
+            if instruction.startswith("RUN") and _runs_npm(instruction):
+                found.append(f"{stage} runs npm, npx or corepack: {instruction[:100]}")
+    if builder_copies != 1:
+        found.append("agent-base does not copy /opt/mcp-remote from mcp-remote-builder once")
     return found
 
 
@@ -105,39 +127,56 @@ class AgentImageNpmLayersTest(unittest.TestCase):
     def setUp(self) -> None:
         self.text = _DOCKERFILE.read_text()
 
+    def _changed(self, old: str, new: str) -> str:
+        changed = self.text.replace(old, new, 1)
+        self.assertNotEqual(changed, self.text, old)
+        return changed
+
     def test_the_dockerfile_keeps_npm_out_of_every_shipped_layer(self) -> None:
         self.assertEqual([], problems(self.text))
 
     def test_a_dropped_exclude_is_caught(self) -> None:
         for path in _EXCLUDES:
             with self.subTest(path=path):
-                changed = self.text.replace(f" --exclude={path} ", " ", 1)
-                self.assertNotEqual(changed, self.text)
-                self.assertIn(
-                    f"hermes-pruned does not exclude {path}", problems(changed)
-                )
+                changed = self._changed(f" --exclude={path} ", " ")
+                self.assertIn(f"hermes-pruned does not exclude {path}", problems(changed))
 
     def test_building_mcp_remote_in_agent_base_again_is_caught(self) -> None:
-        changed = self.text.replace(
-            "COPY --from=mcp-remote-builder /opt/mcp-remote /opt/mcp-remote\n",
-            "RUN cd /opt/mcp-remote && \\\n    npm install && npm run build\n",
-            1,
+        changed = self._changed(
+            _BUILDER_COPY, "RUN cd /opt/mcp-remote && \\\n    npm install && npm run build\n"
         )
-        self.assertNotEqual(changed, self.text)
         found = problems(changed)
-        self.assertIn(
-            "agent-base does not copy exactly /opt/mcp-remote from mcp-remote-builder",
-            found,
-        )
+        self.assertIn("agent-base does not copy /opt/mcp-remote from mcp-remote-builder once", found)
         self.assertTrue(any(p.startswith("agent-base runs npm") for p in found), found)
 
     def test_a_missing_builder_stage_is_caught(self) -> None:
-        changed = self.text.replace("AS mcp-remote-builder", "AS mcp-remote-built", 1)
+        changed = self._changed("AS mcp-remote-builder", "AS mcp-remote-built")
         self.assertIn("there is no mcp-remote-builder stage", problems(changed))
 
-    def test_npm_in_a_comment_is_not_a_command(self) -> None:
-        marker = "FROM scratch AS agent-base\n"
-        changed = self.text.replace(marker, marker + "# npm install would go here\n", 1)
+    def test_npm_by_path_or_at_the_end_of_a_run_is_caught(self) -> None:
+        for run in (
+            "RUN /usr/local/bin/npm install -g x",
+            "RUN true; npm",
+            "RUN node /x/npm-cli.js i",
+            "RUN corepack enable",
+        ):
+            with self.subTest(run=run):
+                changed = self._changed(_PLATFORM, _PLATFORM + run + "\n")
+                self.assertTrue(any(p.startswith("platform runs npm") for p in problems(changed)), run)
+
+    def test_a_copy_from_another_stage_is_caught(self) -> None:
+        changed = self._changed(_PLATFORM, _PLATFORM + "COPY --from=hermes-cleaned /usr/local /usr/local\n")
+        self.assertIn("platform copies from an unexpected stage: hermes-cleaned", problems(changed))
+
+    def test_a_wider_copy_from_the_builder_is_caught(self) -> None:
+        changed = self._changed(_BUILDER_COPY, "COPY --from=mcp-remote-builder / /\n")
+        self.assertIn("agent-base copies ['/', '/'] from mcp-remote-builder", problems(changed))
+
+    def test_npm_in_a_comment_or_an_absence_check_is_not_a_command(self) -> None:
+        changed = self._changed(
+            _PLATFORM,
+            _PLATFORM + "# npm install would go here\nRUN ! command -v npm\n",
+        )
         self.assertEqual([], problems(changed))
 
 

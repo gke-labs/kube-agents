@@ -296,19 +296,19 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # start through uvx). npm is build-only: the mcp-remote-builder stage builds
 # mcp-remote with it, and hermes-pruned leaves npm, npx and corepack out of the
 # copy agent-base starts from, so no shipped layer holds them and a configured
-# MCP server cannot start through npx. Each still moves to a pinned release for the build: uv
-# from its release archive, checked against the digest below, and npm to a
-# pinned 11.x release, which Hermes' package.json allows. Each pin is a floor:
-# a Hermes that already ships that release or a newer one keeps its own. The
-# Python packages are the ones in python-security-overrides.txt; that file
+# MCP server cannot start through npx. Each still moves to a pinned release for
+# the build: uv from its release archive, checked against the digest below, and
+# npm to a pinned 11.x release, which Hermes' package.json allows. Each pin is a
+# floor: a Hermes that already ships that release or a newer one keeps its own.
+# The Python packages are the ones in python-security-overrides.txt; that file
 # says how it is read and which of them Hermes pins, and
-# patches/apply_python_overrides.py holds the rules, each with its tests. A
-# line names a package Hermes' venv holds and is only ever an upgrade: a name
-# the venv does not hold fails the build, and so does a line Hermes has
-# reached or passed, so a Hermes bump cannot be moved back to an older package
-# by a line nobody dropped. Versions are compared as Python versions, not as
-# text. The install may move the file's packages and no other; a dependency it
-# would pull forward needs a line of its own. No line at all installs nothing.
+# patches/apply_python_overrides.py holds the rules, each with its tests. A line
+# names a package Hermes' venv holds and is only ever an upgrade: a name the
+# venv does not hold fails the build, and so does a line Hermes has reached or
+# passed, so a Hermes bump cannot be moved back to an older package by a line
+# nobody dropped. Versions are compared as Python versions, not as text. The
+# install may move the file's packages and no other; a dependency it would pull
+# forward needs a line of its own. No line at all installs nothing.
 #
 # Hermes also compares what is installed with exact pins in its own source:
 # tools/lazy_deps.py decides from them whether a feature such as
@@ -426,7 +426,7 @@ RUN --mount=type=bind,from=hermes-cleaned,source=/,target=/mnt \
     test -z "$(find /out \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
     test -x /out/usr/bin/python3 && \
     test -x /out/usr/local/bin/node && \
-    for program in npm npx corepack; do test ! -e "/out/usr/local/bin/${program}" && test ! -L "/out/usr/local/bin/${program}"; done && \
+    for program in npm npx corepack; do { test ! -e "/out/usr/local/bin/${program}" && test ! -L "/out/usr/local/bin/${program}"; } || exit 1; done && \
     test -z "$(find /out -type d \( -path '*/node_modules/npm' -o -path '*/node_modules/corepack' \) -print -quit)" && \
     test ! -e /out/opt/hermes/.playwright && \
     test -z "$(find /out/opt/hermes /out/root -type d -name node_modules -print -quit)" && \
@@ -716,11 +716,11 @@ COPY --chmod=0644 deploy/docker/patches/cron_run_scope.py \
 # own directory first on sys.path, and nothing else puts /tmp there, so an
 # applier resolves `import patchlib` only against a copy in its OWN directory.
 # Hence this copy for the appliers staged flat in /tmp (this block, which
-# removes it; mcp-remote's appliers mount their own in mcp-remote-builder), and a further copy inside each of the
-# per-patch staging directories below. Those directories exist to keep a block
-# to one COPY instead of one per file: the layer budget at the top of this file
-# is what pays for the duplication, and it is bytes in a discarded build stage
-# rather than layers in the image.
+# removes it; mcp-remote's appliers mount their own in mcp-remote-builder), and
+# a further copy inside each of the per-patch staging directories below. Those
+# directories exist to keep a block to one COPY instead of one per file: the
+# layer budget at the top of this file is what pays for the duplication, and it
+# is bytes in a discarded build stage rather than layers in the image.
 COPY deploy/docker/patches/patchlib.py \
      deploy/docker/patches/apply_cron_run_scope.py \
      deploy/docker/patches/verify_cron_run_scope.py \
@@ -3129,8 +3129,8 @@ RUN set -eu; \
 # copy of the template's config.yaml, so Hermes writes nothing into the template.
 #
 # The RUN also fails the build if npm, npx or corepack is back on PATH or an npm
-# tree is back anywhere: agent-base removes them after building mcp-remote, and
-# a later install could bring them back.
+# tree is back anywhere: hermes-pruned leaves them out of the copy agent-base
+# starts from, and a later install could bring them back.
 #
 # The same --build-check also reads the terminal tool's default call timeout out
 # of this Hermes (TERMINAL_TIMEOUT in tools/terminal_tool.py) and fails the build
@@ -3151,7 +3151,7 @@ RUN set -eu; \
     test ! -e /opt/hermes/.playwright; \
     test ! -e /root/.cache; test ! -e /root/.npm; \
     for program in npm npx corepack; do \
-      if command -v "${program}" >/dev/null 2>&1; then echo "removed in agent-base and back in the image: ${program}" >&2; exit 1; fi; \
+      if command -v "${program}" >/dev/null 2>&1; then echo "left out of agent-base and back in the image: ${program}" >&2; exit 1; fi; \
     done; \
     test -z "$(find / -xdev -path /proc -prune -o -type d -name npm -path '*/node_modules/npm' -print -quit)"; \
     test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)"; \
