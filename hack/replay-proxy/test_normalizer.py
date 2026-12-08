@@ -181,6 +181,16 @@ class IdentifierTest(unittest.TestCase):
         self.assertEqual(norm(text), text)
 
 
+class PodAnswerTest(unittest.TestCase):
+    """An answer naming a pod the request never held is refused, whatever placeholders its parts have."""
+
+    def test_an_answer_pairing_a_bound_suffix_with_another_hash_is_refused(self):
+        mapping = normalizer.normalize_request(request("pods web-7d4b9c8f6d-x2k9p and web-5c65f5fdf7-q8rtz"), NOW).mapping
+        for answer in ("restart web-8b9f7c6d5d-x2k9p", "restart web-7d4b9c8f6d-q8rtz"):
+            self.assertTrue(mapping.has_identifier(mapping.apply_to_answer(answer)), answer)
+        self.assertFalse(mapping.has_identifier(mapping.apply_to_answer("restart web-5c65f5fdf7-q8rtz")))
+
+
 class TemplateHashTest(unittest.TestCase):
     """A pod's template hash keys as its ReplicaSet's and label's, apart from its 5 random characters."""
 
@@ -275,6 +285,14 @@ class TemplateHashTest(unittest.TestCase):
         number = json.dumps({"replicas": 24567898})
         self.assertNotEqual(fp(request(number, "pod-template-hash=24567898")),
                             fp(request(number, "pod-template-hash=98765422")))
+
+    def test_an_earlier_run_counts_from_six_characters(self):
+        # HASH_ALPHABET_RUN_MIN: `7d4b9` (5) is too short to keep the pod's hash literal, `7d4b9c` (6) is not.
+        pod = "pod web-7d4b9c8f6d-x2k9p"
+        self.assertEqual(normalizer.normalize_request(request("RS web-7d4b9\u2026", pod), NOW).messages[1]["content"],
+                         "pod web-⟦PODHASH_1⟧-⟦POD_1⟧")
+        self.assertEqual(normalizer.normalize_request(request("RS web-7d4b9c\u2026", pod), NOW).messages[1]["content"],
+                         "pod web-7d4b9c8f6d-⟦POD_1⟧")
 
     def test_a_json_key_names_the_replicaset_its_own_pods_sit_under(self):
         def tree(h):

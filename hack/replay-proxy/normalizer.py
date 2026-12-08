@@ -411,15 +411,19 @@ POD_KUBELET_NS_AFTER = r"(?=_[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\()"
 # (TEMPLATE_HASH_CLASS, POD). Once a pod name or label has bound a hash, the
 # same placeholder replaces it wherever a later string, or the rest of the same
 # one, holds it as a whole token, as a ReplicaSet's name does
-# (template_hash_refs). So pods of one rollout key alike across runs, while a
-# pod from another ReplicaSet than the one the request names keys differently.
-# A hash the key already kept literal anywhere (a ReplicaSet named in an
-# earlier string than any pod of it, in text, a JSON key, an escaped or a
-# shortened name) stays literal for the whole request
-# (Mapping.hash_kept_literal): bound later, the earlier literal would no
-# longer say whether the pods are that ReplicaSet's. Binding follows walk
-# order only, so a message's key never depends on the messages after it.
+# (template_hash_refs). So pods of one rollout key alike across runs.
+# A hash the key already kept literal (a ReplicaSet named in an earlier string
+# than any pod of it: in text, a JSON key, an escaped or a shortened name)
+# stays literal for the whole request (Mapping.hash_kept_literal): bound
+# later, the earlier literal would no longer say whether the pods are that
+# ReplicaSet's. Binding follows walk order only, so a message's key never
+# depends on the messages after it. The reverse order is not covered: after a
+# pod has bound the hash, a ReplicaSet named as a JSON object key, escaped
+# (`web\u002d<hash>`), shortened (`web-<hash start>…`) or joined by `_`
+# (`web-<hash>_shop`) stays literal beside the pod's placeholder, as the
+# whole ReplicaSet name did before the hash had its own class.
 TEMPLATE_HASH_CLASS = "PODHASH"
+POD_CLASS = "POD"
 POD_NAME_START = r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-"
 TEMPLATE_HASH = r"[" + K8S_SAFE + r"]{6,10}"
 POD_SUFFIX = r"[" + K8S_SAFE + r"]{5}"
@@ -431,6 +435,13 @@ POD_NAME_END = r"(?:\b|" + POD_KUBELET_NS_AFTER + r")"
 K8S_SAFE_DIGITS = "".join(c for c in K8S_SAFE if c.isdigit())
 JOB_POD_RE = re.compile(POD_NAME_START + r"([" + K8S_SAFE_DIGITS + r"]{6,10}-" + POD_SUFFIX + r")" + POD_NAME_END)
 TEMPLATE_HASH_RE = re.compile(POD_NAME_START + r"(" + TEMPLATE_HASH + r")(?=-" + POD_SUFFIX + POD_NAME_END + r")")
+# The 5 characters after a hash or its placeholder (group 1), as group 2. The
+# pair is what names one pod: an answer's suffix is swapped only where the
+# request held it after the same hash (Mapping.pod_pairs), so `web-<other
+# hash>-<bound suffix>` stays literal and is refused, as when the two were
+# one value.
+POD_RE = re.compile(POD_NAME_START + r"(" + TEMPLATE_HASH + r"|" + re.escape(OPEN) + TEMPLATE_HASH_CLASS
+                    + r"_\d+" + re.escape(CLOSE) + r")-(" + POD_SUFFIX + r")" + POD_NAME_END)
 # The label's key in a parsed JSON object, whose value is the bare hash.
 TEMPLATE_HASH_LABEL_KEY = "pod-template-hash"
 TEMPLATE_HASH_FULL_RE = re.compile(TEMPLATE_HASH)
@@ -652,11 +663,10 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     # The hash first, then the 5 characters after it or after its placeholder.
     # Kubelet text joins the namespace with `_` (POD_KUBELET_NS_AFTER), which
     # `\b` does not end at.
-    ("POD", JOB_POD_RE, 1),
+    (POD_CLASS, JOB_POD_RE, 1),
     (TEMPLATE_HASH_CLASS, TEMPLATE_HASH_RE, 1),
     (TEMPLATE_HASH_CLASS, TEMPLATE_HASH_LABEL_RE, 1),
-    ("POD", re.compile(POD_NAME_START + r"(?:" + TEMPLATE_HASH + r"|" + re.escape(OPEN) + TEMPLATE_HASH_CLASS
-                       + r"_\d+" + re.escape(CLOSE) + r")-(" + POD_SUFFIX + r")" + POD_NAME_END), 1),
+    (POD_CLASS, POD_RE, 2),
 ]
 
 # The identifier classes, whose values a stored answer must never keep literal
@@ -1277,6 +1287,17 @@ class Mapping:
     # (HASH_ALPHABET_RUN_RE), which a pod name or label met later must not bind
     # a hash inside or a start of (hash_kept_literal).
     literal_hash_runs: set = field(default_factory=set)
+    # (template hash, suffix) of each pod POD_RE bound, the hash as written
+    # (pod_swap).
+    pod_pairs: set = field(default_factory=set)
+
+    def pod_swap(self, m: "re.Match[str]") -> str:
+        """A POD_RE match with its suffix swapped for its placeholder, if the request held this hash with it."""
+        hash_value = self.to_value.get(m.group(1), m.group(1))
+        token = self.bound(m.group(2))
+        if token is None or token_class(token) != POD_CLASS or (hash_value, m.group(2)) not in self.pod_pairs:
+            return m.group(0)
+        return m.group(0)[: m.start(2) - m.start(0)] + token + m.group(0)[m.end(2) - m.start(0) :]
 
     def hash_kept_literal(self, value: str) -> bool:
         """Whether a template hash lies inside a run the key kept literal, or such a run lies inside it."""
@@ -1311,7 +1332,7 @@ class Mapping:
                        set(self.dropped_counts), set(self.dropped_count_keys), set(self.dropped_hex),
                        set(self.proposal_numbers), set(self.dropped_files), self.create_queued,
                        set(self.dropped_ledger_numbers),
-                       set(self.literal_stamps), set(self.literal_hash_runs))
+                       set(self.literal_stamps), set(self.literal_hash_runs), set(self.pod_pairs))
 
     def swappable_values(self) -> Dict[str, str]:
         """Values an answer may be rewritten with: not opaque, not bare numbers."""
@@ -1368,6 +1389,9 @@ class Mapping:
             swapped = self.apply_to_parsed(parsed)
             return json.dumps(swapped, ensure_ascii=False) if swapped != parsed else text
         for cls, pattern, group in ID_CLASSES:
+            if pattern is POD_RE:
+                text = POD_RE.sub(self.pod_swap, text)
+                continue
             text = Normalizer.sub_group(pattern, group, lambda v: self.bound(v) or v, text)
         text = IPV4_RE.sub(lambda m: self.bound(m.group(0)) or m.group(0), text)
         text = self.swap_bare_commits(text)
@@ -1760,6 +1784,12 @@ class Normalizer:
             return value
         return self.mapping.placeholder(cls, value)
 
+    def pod_bind(self, m: "re.Match[str]") -> str:
+        """Bind a POD_RE match's suffix and note it with its hash (Mapping.pod_pairs)."""
+        self.mapping.pod_pairs.add((self.mapping.to_value.get(m.group(1), m.group(1)), m.group(2)))
+        token = self.id_placeholder(POD_CLASS, POD_RE, m.group(2))
+        return m.group(0)[: m.start(2) - m.start(0)] + token + m.group(0)[m.end(2) - m.start(0) :]
+
     def template_hash_refs(self, text: str) -> str:
         """Replace a bound template hash where it is a whole token, as in a ReplicaSet's `<workload>-<hash>`.
 
@@ -2033,9 +2063,15 @@ class Normalizer:
             # (looked up, never bound here), then the bare-commit and whole-token
             # swaps, so a commit equal to one segment of a bound uuid never splits it.
             for cls, pattern, group in ID_CLASSES:
+                if pattern is POD_RE:
+                    text = POD_RE.sub(self.mapping.pod_swap, text)
+                    continue
                 text = self.sub_group(pattern, group, lambda v: self.mapping.bound(v) or v, text)
             text = self.mapping.swap_whole_tokens(self.mapping.swap_bare_commits(text))
         for cls, pattern, group in ID_CLASSES:
+            if pattern is POD_RE:
+                text = POD_RE.sub(self.pod_bind, text)
+                continue
             text = self.sub_group(pattern, group, lambda v, c=cls, p=pattern: self.id_placeholder(c, p, v), text)
         text = self.template_hash_refs(text)
         text = ATTEMPT_HEADING_AGE_RE.sub(self.attempt_age, text)
