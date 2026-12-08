@@ -1,0 +1,9 @@
+{
+  "commands": [
+    {
+      "script": "/opt/kube-agents/scripts/fleet-audit/fleet_drift.py",
+      "flag": "--cluster-record",
+      "prefix": "FLEET_DRIFT_RECORD "
+    }
+  ]
+}

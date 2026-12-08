@@ -1771,6 +1771,58 @@ class C1IsolationIsStructural(unittest.TestCase):
                     with self.subTest(role=role, case=case["id"], reply=reply):
                         self.assertEqual(case["text"], text)
 
+    def test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub(self) -> None:
+        """A collector record a child's worker returns verbatim is scrubbed on both sides.
+
+        A delegated child's worker takes an allowlisted collector's record from
+        the tool's own stdout, not from the model's reply (verbatimresult.go).
+        That stdout can carry a credential shape the collector printed, and
+        it's the text a parent saves as a file. So the record must take the
+        same road as any child's result:
+
+        - the child: its composed result goes out only as the task's result
+          (completeWith), whose publish reads the text through the answer
+          scrub before anything is chunked;
+        - the parent: the file it saves holds the scrubbed text, and an end
+          the scrub changed gets no file at all;
+        - and the capture itself publishes and writes nothing.
+        """
+        verbatim = re.sub(r"//[^\n]*", "", h.text("a2a_worker_adapter_verbatim"))
+        for forbidden in ("publish", "Publish(", "os.WriteFile", "os.Create", "os.OpenFile", "writeDelegationFile"):
+            with self.subTest(capture_writes=forbidden):
+                self.assertNotIn(forbidden, verbatim, "the verbatim capture publishes or writes on its own")
+
+        adapter = h.text("a2a_worker_adapter")
+        code = re.sub(r"//[^\n]*", "", adapter)
+        self.assertEqual(
+            re.findall(r"[^\n]*\bverbatim\.compose\([^\n]*", code),
+            ["\t\treturn a.completeWith(a.verbatim.compose(resultText))"],
+            "the composed result is used somewhere other than the task's result",
+        )
+        uses = [" ".join(line.split()) for line in code.splitlines() if "a.verbatim" in line or "verbatim:" in line]
+        self.assertEqual(
+            uses,
+            [
+                "verbatim: newVerbatimCapture(cfg.VerbatimResults),",
+                "a.verbatim.ended(ev)",
+                "a.verbatim.started(ev)",
+                "return a.completeWith(a.verbatim.compose(resultText))",
+            ],
+            "the adapter reads the capture somewhere other than its event hooks and the task's result",
+        )
+        self.assertIn("a.publishResult(resultText, layout)", _go_code(adapter, "completeWithLayout"))
+        publish = _go_code(adapter, "publishResult")
+        self.assertIn("shown, chat := a.resultParts(text, layout)", publish)
+        self.assertIn("chunkString(shown, resultChunkSize)", publish)
+        parts = _go_code(adapter, "resultParts")
+        self.assertIn("scrubbed := a.scrub(text)", parts)
+        self.assertNotRegex(parts, r"return\s+text\b", "the result's text goes out unscrubbed")
+
+        files = _go_code(h.text("a2a_worker_adapter_delegationfiles"), "saveResults")
+        self.assertIn("text := scrub(cut)", files)
+        self.assertRegex(files, r"case text != cut:\s*why = unsavedScrubbed", "an end the scrub changed is saved anyway")
+        self.assertIn("writeDelegationFile(dirfd, dir, c.ChildTaskID, text)", files)
+
     # The env var the operator renders into the agent container to name the bus
     # principal it authenticated that container as. This is the literal both
     # sides must agree on, and each module holds its own copy because neither
