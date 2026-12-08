@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -193,6 +194,54 @@ func TestAnOptionClickBehindAParkedTurnIsRefused(t *testing.T) {
 	origin := r.awaitTask(t, session)
 	if steersInto(t, r, session, origin) {
 		t.Fatal("the option click reached the task the parked turn started")
+	}
+}
+
+// An option click waits at the session cap. A stop and then a typed message
+// are on the inbox when the line puts the click's retry there. The stop takes
+// the click out of the line and the typed message starts a task, so the retry
+// meets a running task: it is dropped as a retry whose waiter has left the
+// line, and the conversation is not told that the click was not started.
+func TestAStaleRetryOfAParkedOptionClickIsDroppedWithNoRefusal(t *testing.T) {
+	t.Parallel()
+	r, spawn, free := queueRig(t, 1)
+	r.g.capPollOverride.Store(int64(time.Hour))
+	r.g.kickCapQueue()
+	const conv = "discord:g1/t-option-click-retry"
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-click", Text: clickTestReply, Click: true, Clicked: "1699.1"}
+	waitFor(t, "the queue notice", noticeReads(r, conv, sessionQueuedNext))
+
+	pending := func(n int) func() bool {
+		return func() bool {
+			r.g.inbox.mu.Lock()
+			defer r.g.inbox.mu.Unlock()
+			return len(r.g.inbox.m[conv]) == n
+		}
+	}
+	release := holdInbox(t, r, conv, InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-stop", Text: "stop"})
+	say(r, conv, "m-typed", "check the fleet")
+	waitFor(t, "the typed message on the inbox", pending(1))
+	free()
+	waitRetrying(t, r, conv)
+	waitFor(t, "the retry on the inbox behind the typed message", pending(2))
+	release()
+
+	waitFor(t, "the notice closed on stopped", noticeReads(r, conv, sessionQueuedStopped))
+	waitFor(t, "the spawn of the typed turn", func() bool { return len(spawn.calls()) == 1 })
+	waitFor(t, "the inbox worker ran the retry", func() bool {
+		r.g.inbox.mu.Lock()
+		defer r.g.inbox.mu.Unlock()
+		_, running := r.g.inbox.m[conv]
+		return !running
+	})
+	if postedContaining(r, noticeTurnNotStarted+noticeOptionClickWhileRunning)() {
+		t.Fatal("the conversation was told that the click was not started; the stop had taken it out of the line")
+	}
+	if !strings.Contains(r.logs.String(), "dropped a queued turn's retry") {
+		t.Fatal("the retry was not dropped as one whose waiter has left the line")
+	}
+	if n := len(spawn.calls()); n != 1 {
+		t.Fatalf("%d spawns, want the typed turn alone", n)
 	}
 }
 

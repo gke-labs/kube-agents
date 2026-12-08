@@ -1785,9 +1785,11 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// waiting at the session cap (which the click would be replayed into as
 	// a steer), it is refused, no turn runs, and the clicked message keeps
 	// its buttons (handleInbound). The parked turn's own retry is that turn,
-	// not a follow-up to it.
-	refusedClick := isOptionClick(msg) &&
-		((active != nil && !active.Detached) || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
+	// not a follow-up to it: a click's retry is never refused here, so one
+	// whose waiter a stop took out of the line is dropped (routeParked), not
+	// told that a task it never met is running.
+	refusedClick := msg.capRetry == 0 && isOptionClick(msg) &&
+		((active != nil && !active.Detached) || g.parkedAtCap(rec.Key))
 	parked := !refusedClick && g.routeParked(rec, msg, backend, stopping)
 	switch {
 	case refusedClick:
