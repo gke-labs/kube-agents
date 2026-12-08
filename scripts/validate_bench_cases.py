@@ -322,12 +322,6 @@ KNOWN_UNREGISTERED = {
     # no card and every run is red at delegated_to. Their red twin on main and
     # three greens come from held twin pull requests; these entries go when
     # the cases enter hack/eval/nightly-cases.txt.
-    "planner-finds-the-prior-fix": (
-        "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
-    ),
-    "planner-stays-in-the-managed-repos": (
-        "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
-    ),
     # The drift canary's case (#5620). It needs an install with
     # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
     # and `unattended` on the cluster profile's card, which only the
