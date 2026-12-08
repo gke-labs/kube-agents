@@ -55,6 +55,7 @@ class SiteFixture(unittest.TestCase):
         self.site = root / "site"
         self.site.mkdir()
         self.ratchet = root / "ratchet.json"
+        self.fragments = root / "upgrade-pending"
 
     def write_page(self, body: str, name: str = "page.md") -> Path:
         page = self.site / name
@@ -72,8 +73,14 @@ class SiteFixture(unittest.TestCase):
     def run_main(self, *argv: str) -> tuple[int, str]:
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = prose.main(list(argv), self.site, self.ratchet)
+            code = prose.main(list(argv), self.site, self.ratchet, self.fragments)
         return code, out.getvalue()
+
+    def write_fragment(self, change: str, meets: str, name: str = "a-change.yaml") -> Path:
+        self.fragments.mkdir(exist_ok=True)
+        fragment = self.fragments / name
+        fragment.write_text(f"change: {json.dumps(change)}\nmeets: {json.dumps(meets)}\n", encoding="utf-8")
+        return fragment
 
 
 class ExtractionTest(SiteFixture):
@@ -460,11 +467,52 @@ class RatchetTest(SiteFixture):
         self.assertEqual(list(prose.scan(self.site)), ["deep/dir/page.mdx"])
 
 
+class FragmentTest(SiteFixture):
+    """Upgrade-table fragments are read as the table's cells, with no ratchet."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_page("A clean page.\n")
+
+    def test_clean_fragment_passes(self):
+        self.write_fragment("the `x` flag is gone", "Every install. Set `y` instead; see [the docs](/a/b/).")
+        code, out = self.run_main()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 upgrade-table fragment(s) are clean", out)
+
+    def test_long_sentence_in_a_fragment_fails_and_names_the_file(self):
+        self.write_fragment("a change", "Short. " + one_sentence(prose.SENTENCE_WORD_LIMIT + 1) + ".", "long-one.yaml")
+        code, out = self.run_main()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"long-one.yaml: {prose.KIND_SENTENCE} 1", out)
+        self.assertIn("long-one.yaml:2: ", out)
+
+    def test_banned_word_in_a_fragment_fails_and_names_the_file(self):
+        self.write_fragment("the gateway simply restarts", "Every install.", "banned-one.yaml")
+        code, out = self.run_main()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"banned-one.yaml: {prose.KIND_BANNED_WORD} 1", out)
+        self.assertIn("banned-one.yaml:1: simply", out)
+
+    def test_cell_ceiling_is_left_to_the_upgrade_check(self):
+        fragment = self.write_fragment("a change", words(prose.CELL_WORD_LIMIT + 1))
+        self.assertEqual(prose.fragment_findings(fragment, fragment.read_text(encoding="utf-8")), [])
+
+    def test_readme_and_malformed_fragments_are_not_read(self):
+        self.fragments.mkdir()
+        (self.fragments / "README.md").write_text("This simply explains fragments.\n", encoding="utf-8")
+        (self.fragments / "broken.yaml").write_text("change: [simply\n", encoding="utf-8")
+        (self.fragments / "list.yaml").write_text("- simply\n", encoding="utf-8")
+        self.assertEqual([p.name for p in prose.fragment_paths(self.fragments)], ["broken.yaml", "list.yaml"])
+        code, out = self.run_main()
+        self.assertEqual(code, 0, out)
+
+
 class RealSiteTest(unittest.TestCase):
     """The committed ratchet against the tree, and its canonical form."""
 
     def test_committed_ratchet_matches_the_site(self):
-        """What the check in CI sees: every page at its ceiling, none above or below."""
+        """What the check in CI sees: every page at its ceiling, none above or below, every fragment clean."""
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = prose.main([])

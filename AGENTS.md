@@ -152,8 +152,9 @@ Rules (see also [`.agents/rules/documentation.md`](.agents/rules/documentation.m
   `robust`, `seamless`), "not X, but Y", and filler sections; prefer prose to `**Bold term:**`
   lists (`SKILL.md` excepted per `.agents/skills/skill-review/SKILL.md`).
 
-Run `make docs-check` before pushing: generated regions, links/anchors/reachability, terminology,
-site audience and prose, the context budget, PR template sections, upgrade-table labels.
+Run `make docs-check` before pushing: generated regions, links and anchors, terminology,
+site audience and prose, the context budget, PR template, upgrade table. A breaking change adds a
+`docs/upgrade-pending/` fragment, not a table row.
 
 ## Contributing as an agent
 

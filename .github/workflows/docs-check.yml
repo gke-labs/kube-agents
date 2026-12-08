@@ -73,6 +73,8 @@ jobs:
       # Site prose stays within its recorded per-page ceilings for banned
       # filler words, "is not a X, it is Y" epigrams, and paragraph, table-cell
       # and sentence lengths (.agents/rules/documentation.md, "Write it straight").
+      # The cells of each docs/upgrade-pending/ fragment are read as table cells
+      # and must be clean.
       - name: Site prose stays within its ratchet
         run: make docs-check-prose
 
