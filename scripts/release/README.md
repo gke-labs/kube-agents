@@ -459,8 +459,8 @@ docstring, and nothing reads the file yet.
 or a hang there leaves the release and the relabel pull request alone. It logs in as
 `github-actions@kube-agents-prow`, the lane bucket's reader.
 
-A read that fails in any way, a lane build that has not finished (its case files are written as
-each case ends), a lane with no build, builds of one release that name two commits, more than 20
+A read that fails in any way, a lane build that did not run to its end (no `finished.json`, or a result other than `SUCCESS` or `FAILURE`; its case files are written as
+each case ends), a lane build of a higher release than the lane's newest build, a lane with no build, builds of one release that name two commits, more than 20
 lane builds to read for one job, or a graded release more than 14 GA releases behind (the lane has
 stopped) leave the release without the asset and show a warning annotation. A patch on an older line gets none. The asset
 is attached after the checksums are signed, so `checksums.txt` and its Cosign bundle do not

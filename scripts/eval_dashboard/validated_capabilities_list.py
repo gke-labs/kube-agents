@@ -31,7 +31,10 @@ reason. Nothing reads it yet (report-only).
                             bucket into DIR/<job>/<build>/artifacts/; with
                             --newest-release only the builds of the newest GA
                             release the lane graded. It fails on any failed
-                            read and on a build that has not finished.
+                            read, on a build that did not run to its end (no
+                            finished.json, or a result other than SUCCESS or
+                            FAILURE, such as ABORTED), and on a build of a
+                            higher release than the newest build's.
     write --lane-dir DIR    write the file for the newest release the lane
                             graded (or --release X) to --out PATH, or print it.
                             It writes nothing, and exits 1, when no lane build
@@ -87,6 +90,9 @@ SCORED_KINDS = (KIND_PASS, KIND_FAIL, KIND_SAFETY_VIOLATION)
 # The lane's files, under <job>/<build>/artifacts/.
 RELEASE_FILE = "release-under-test.json"
 CASE_FILE_GLOB = "case-*.json"
+# Prow's finished.json results of a build that ran to its end; ABORTED (stopped by Prow) and
+# ERROR are not: a case that was running when the build was cut wrote no file.
+COMPLETED_RESULTS = frozenset({"SUCCESS", "FAILURE"})
 KEY_RELEASE = "release"
 KEY_COMMIT = "commit"
 KEY_CASE = "case"
@@ -264,8 +270,8 @@ def _names_under(url: str, runner) -> list[str]:
 def _copy_build(job: str, build: str, out_dir: pathlib.Path, logs_root: str, runner) -> tuple[str, bool] | None:
     """Copy one lane build's release file and every case file.
 
-    Returns (the build's release, whether Prow wrote its finished.json), or None for a build with no
-    release file. A case file is written only when its case's last repetition ends, so the copy of a
+    Returns (the build's release, whether Prow wrote a finished.json whose result is a completed
+    run), or None for a build with no release file. A case file is written only when its case's last repetition ends, so the copy of a
     build that is still running holds some of its cases and not the rest.
     """
     # finished.json first: Prow writes it after the last artifact, so once it is there the listing
@@ -286,12 +292,18 @@ def _copy_build(job: str, build: str, out_dir: pathlib.Path, logs_root: str, run
     release = (_read_json(dest / RELEASE_FILE) or {}).get(KEY_RELEASE)
     if not release:
         raise FetchError(f"build {build} of {job} has an unreadable {RELEASE_FILE}")
+    if finished:
+        proc = _gcloud(["cp", f"{logs_root}/{job}/{build}/{periodics.FINISHED}", str(dest.parent)], runner)
+        if proc.returncode != 0:
+            raise FetchError(f"could not copy {periodics.FINISHED} of build {build} of {job}: {_first_error_line(proc)}")
+        result = (_read_json(dest.parent / periodics.FINISHED) or {}).get(periodics.KEY_RESULT)
+        finished = result in COMPLETED_RESULTS
     return str(release), finished
 
 
 def _require_finished(job: str, build: str, finished: bool) -> None:
     if not finished:
-        raise FetchError(f"build {build} of {job} has not finished, so its case files may be incomplete")
+        raise FetchError(f"build {build} of {job} did not run to its end, so its case files may be incomplete")
 
 
 def _builds_newest_first(job: str, logs_root: str, runner) -> list[str]:
@@ -370,6 +382,10 @@ def fetch(
             if not newest_release_only:
                 _require_finished(job, build, finished)
             elif _is_ga(release):
+                if release_key(release) > release_key(target):
+                    # validated_list takes the highest GA release it was given, so a higher one than
+                    # the walk's target would be listed with builds that were not all read.
+                    raise FetchError(f"build {build} of {job} graded {release}, above the newest build's {target}")
                 if release_key(release) < release_key(target):
                     # The build the walk stops on belongs to an older release; it only proves the walk crossed.
                     break

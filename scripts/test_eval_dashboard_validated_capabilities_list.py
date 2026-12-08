@@ -241,10 +241,14 @@ class FakeBucket:
         if any(s in self.fail_cp or s.rsplit("/", 1)[0] in self.fail_cp for s in sources):
             return self._done(sources, 1, err="ERROR: copy timed out")
         for src in sources:
-            job, build, _, name = src[len(LOGS) + 1 :].split("/")
-            release, cases, _ = self.builds[job][build]
+            job, build, *rest = src[len(LOGS) + 1 :].split("/")
+            name = rest[-1]
+            release, cases, finished = self.builds[job][build]
             dest.mkdir(parents=True, exist_ok=True)
-            if name == "release-under-test.json":
+            if name == "finished.json":
+                # finished is True for a build that ended well, or the result Prow wrote ("ABORTED").
+                (dest / name).write_text(json.dumps({"result": "SUCCESS" if finished is True else finished}))
+            elif name == "release-under-test.json":
                 (dest / name).write_text(json.dumps({"release": release, "commit": COMMIT}))
             else:
                 case = name[len("case-") : -len(".json")]
@@ -327,7 +331,7 @@ class FetchTest(unittest.TestCase):
         # safety violation in a case still running would be missed.
         self.bucket.add(JOB, 12, "0.47.0", {"a": passes(3)})
         self.bucket.add(JOB, 13, "0.47.0", {"a": passes(3)}, finished=False)
-        with self.assertRaisesRegex(vcl.FetchError, "build 13 of .* has not finished"):
+        with self.assertRaisesRegex(vcl.FetchError, "build 13 of .* did not run to its end"):
             self.fetch(newest_release_only=True)
 
     def test_an_older_release_build_the_walk_stops_on_need_not_have_finished(self):
@@ -369,6 +373,30 @@ class FetchTest(unittest.TestCase):
         with self.assertRaises(vcl.FetchError):
             self.fetch(newest_release_only=True)
 
+    def test_a_build_prow_stopped_is_not_a_finished_build(self):
+        # A case that was running when the build was cut wrote no file, so the copy is partial.
+        for result in ("ABORTED", "ERROR"):
+            with self.subTest(result):
+                self.bucket.builds.clear()
+                self.bucket.add(JOB, 11, "0.47.0", {"a": passes(3)})
+                self.bucket.add(JOB, 12, "0.47.0", {"a": passes(3)}, finished=result)
+                with self.assertRaisesRegex(vcl.FetchError, "build 12 of .* did not run to its end"):
+                    self.fetch(newest_release_only=True)
+
+    def test_a_failed_job_that_ran_to_its_end_is_a_finished_build(self):
+        self.bucket.add(JOB, 11, "0.47.0", {"a": passes(3)}, finished="FAILURE")
+        self.fetch(newest_release_only=True)
+        self.assertEqual(self.copied(JOB), ["11"])
+
+    def test_a_build_of_a_higher_release_behind_the_newest_build_is_an_error(self):
+        # Newest first: 0.51.0, 0.52.0, 0.50.0. validated_list would take 0.52.0 and name builds
+        # the walk never read (the 0.52.0 builds below the 0.50.0 one).
+        self.bucket.add(JOB, 13, "0.51.0", {"a": passes(3)})
+        self.bucket.add(JOB, 12, "0.52.0", {"a": passes(3)})
+        self.bucket.add(JOB, 11, "0.50.0", {"a": passes(3)})
+        with self.assertRaisesRegex(vcl.FetchError, "build 12 of .* graded 0.52.0, above the newest build's 0.51.0"):
+            self.fetch(newest_release_only=True)
+
     def test_an_unfinished_second_build_of_the_target_release_is_an_error(self):
         self.bucket.add(JOB, 11, "0.47.0", {"a": passes(3)}, finished=False)
         self.bucket.add(JOB, 12, "0.47.0", {"a": passes(3)})
@@ -389,7 +417,7 @@ class FetchTest(unittest.TestCase):
 
     def test_an_unfinished_build_is_an_error_in_a_full_fetch_too(self):
         self.bucket.add(JOB, 11, "0.47.0", {"a": passes(3)}, finished=False)
-        with self.assertRaisesRegex(vcl.FetchError, "has not finished"):
+        with self.assertRaisesRegex(vcl.FetchError, "did not run to its end"):
             self.fetch()
 
     def test_the_cli_reports_a_failed_read_and_exits_nonzero(self):

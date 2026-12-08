@@ -98,7 +98,7 @@ class WriteValidatedListTest(unittest.TestCase):
         artifacts = self.bucket / job / str(build) / "artifacts"
         artifacts.mkdir(parents=True)
         if finished:
-            (artifacts.parent / "finished.json").write_text("{}")
+            (artifacts.parent / "finished.json").write_text(json.dumps({"result": "SUCCESS"}))
         (artifacts / "release-under-test.json").write_text(json.dumps({"release": release, "commit": _COMMIT}))
         for case, reps in cases.items():
             (artifacts / f"case-{case}.json").write_text(json.dumps({"case": case, "expected_fail": False, "reps": reps}))
