@@ -1,31 +1,33 @@
-# The Hermes bridge sidecar image: the platform-agent image plus the one static
-# hermes-bridge binary (a2a/docs/hermes-bridge.md, "Where it runs").
+# The Hermes bridge sidecar image: the one static hermes-bridge binary on the
+# distroless base the other Go services use (a2a/docs/hermes-bridge.md, "Where
+# it runs"). No shell, no interpreter and no Hermes install.
+#
+# It used to be the platform-agent image plus the binary, because the bridge
+# ran Hermes itself: a `hermes chat` child per task under the cli executor, and
+# the agent image's Python for the card wait's read of kanban.db. Both are
+# gone. The bridge runs every task through the agent container's API server
+# and reads the board through its session-kv server, over loopback, so the
+# agent container beside it is the only one that needs the Hermes filesystem.
 #
 # Release surface: .github/workflows/docker-publish-ghcr.yml builds it as
-# hermes-bridge beside the other first-party images, FROM the platform-agent
-# image the same run pushed under the same commit tag, and images.json carries
-# it. deploy/docker/cloudbuild-ci.yaml builds the presubmit's own in its
-# `a2a-bridge` step on the same rule, FROM that build's
-# platform-agent image. scripts/dev/dev_rebuild_agent.sh builds a dev install's
-# own, FROM the agent image it just built, and the root Makefile's
-# `docker-build-hermes-bridge` builds a local one FROM the platform-agent image
-# of the same `make` run. In each case the sidecar and the agent container it
-# shares a pod with are one build.
-#
-# PLATFORM_AGENT_IMAGE has no default on purpose. A registry default would let
-# a build quietly pair a bridge with some other run's agent image; with none,
-# `docker build` without the arg fails at the FROM line.
+# hermes-bridge beside the other first-party images under the same commit tag,
+# and images.json carries it. deploy/docker/cloudbuild-ci.yaml builds the
+# presubmit's own in its `a2a-bridge` step, scripts/dev/dev_rebuild_agent.sh a
+# dev install's, and the root Makefile's `docker-build-hermes-bridge` a local
+# one. None of them passes an agent image any more: the build needs only the
+# a2a/ module.
 #
 # Build from the a2a/ module root:
-#   docker build -f Dockerfile.hermes-bridge \
-#     --build-arg PLATFORM_AGENT_IMAGE=<registry>/platform-agent:<tag> \
-#     -t <registry>/hermes-bridge:<tag> .
+#   docker build -f Dockerfile.hermes-bridge -t <registry>/hermes-bridge:<tag> .
 
-# The builder base comes from images.json, spelled the way a2a/Dockerfile.gateway
-# spells it so `make mirror-images` and the pinning there cover this build too.
+# Bases come from images.json, spelled the way a2a/Dockerfile.gateway spells
+# them so `make mirror-images` and the pinning there cover this build too. Note
+# the distroless repository: images.json pins gcr.io/distroless/static, not
+# static-debian12, which is a different repository and therefore a different pin.
 ARG GOLANG_IMAGE=golang
 ARG GOLANG_VERSION=1.27-alpine
-ARG PLATFORM_AGENT_IMAGE
+ARG DISTROLESS_IMAGE=gcr.io/distroless/static
+ARG DISTROLESS_VERSION=nonroot
 
 FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS build
 # Refuse to download a toolchain the pin above does not name: without this, a
@@ -33,21 +35,57 @@ FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS build
 # fetches a newer one instead of failing the build (#1138).
 ENV GOTOOLCHAIN=local
 WORKDIR /src
+# go-licenses for the image's license notices, at the version hack/licenses/go.mod
+# pins, and the licenses its dependencies may carry, hack/licenses/allowed-licenses.txt's
+# (tests/test_license_notices.py holds both equal). Ahead of the module so its
+# layer caches.
+ARG GO_LICENSES_VERSION=v2.0.1
+ARG GO_LICENSES_ALLOWED=Apache-2.0,BSD-2-Clause,BSD-3-Clause,ISC,MIT
+RUN GOBIN=/usr/local/bin go install github.com/google/go-licenses/v2@${GO_LICENSES_VERSION}
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -o /out/hermes-bridge ./cmd/hermes-bridge
+# The build fails on a dependency whose license is not allowed; then the
+# license and NOTICE of each Go module in the image's binaries, Go's own, and
+# this repository's LICENSE (a2a/LICENSE, a copy of the root one that
+# tests/test_license_notices.py holds identical), as hack/licenses/notices.sh
+# writes them for the images built from the repository root.
+RUN CGO_ENABLED=0 GOOS=linux go-licenses check ./cmd/hermes-bridge \
+      --allowed_licenses="$GO_LICENSES_ALLOWED" --ignore github.com/gke-labs/kube-agents/ \
+ && CGO_ENABLED=0 GOOS=linux go-licenses save ./cmd/hermes-bridge \
+      --ignore github.com/gke-labs/kube-agents/ --save_path /out/licenses/third_party \
+ && mkdir -p /out/licenses/third_party/go \
+ && cp "$(go env GOROOT)/LICENSE" "$(go env GOROOT)/PATENTS" /out/licenses/third_party/go/ \
+ && cp LICENSE /out/licenses/LICENSE \
+ && printf '%s\n' \
+      "Licenses for the software in this image built from https://github.com/gke-labs/kube-agents." \
+      "" \
+      "LICENSE: kube-agents, Apache License 2.0." \
+      "third_party/: the license of each Go module compiled into hermes-bridge" \
+      "(by module path), with its NOTICE file where it has one; third_party/go/ is the Go" \
+      "standard library and runtime, linked into each of them." \
+      "" \
+      "Operating system packages, their licenses and their source: https://gke-labs.github.io/kube-agents/reference/third-party-software/" \
+      > /out/licenses/README
 
-# Everything else -- the hermes CLI at /opt/hermes/.venv/bin, the agent
-# entrypoint, the runtime user -- is the platform-agent image's. The ENTRYPOINT
-# stays the agent entrypoint: with AGENT_SHARED_STATE_SETUP=skip on the sidecar
-# it runs upstream's container-local init, waits for the owner's config.yaml,
-# enters $HERMES_HOME and execs the bridge, exactly as it does for the dashboard
-# container (deploy/shared/docker-entrypoint.sh, step 1.5).
-FROM ${PLATFORM_AGENT_IMAGE}
+FROM ${DISTROLESS_IMAGE}:${DISTROLESS_VERSION}
+# At the path the image has always had it, so a sidecar a CR declares with a
+# `command` of its own still finds it. Nothing else of the old image is here
+# to run: no shell and no agent entrypoint script.
 COPY --from=build /out/hermes-bridge /usr/local/bin/hermes-bridge
-# The platform-agent image's own runtime user, restated: the base already ends
-# on it, and the pod imposes the same uid, but a Dockerfile scanner reads this
-# file alone.
-USER 10000:10000
-CMD ["/usr/local/bin/hermes-bridge"]
+COPY --from=build /out/licenses/ /usr/share/licenses/kube-agents/
+# The base's WORKDIR is /home/nonroot, mode 0700 and owned by 65532. The pod
+# runs every container of the agent Deployment as the agent's uid (10000), and
+# the operator renders the bridge with no workingDir, so the container would
+# fail to start on a directory it cannot enter. The bridge reads and writes
+# absolute paths only, so the root is as good a directory as any.
+WORKDIR /
+# Numeric, so a pod with runAsNonRoot and no runAsUser can verify it. The
+# operator's pod imposes its own uid over this one.
+USER 65532:65532
+# ENTRYPOINT, not CMD on top of the agent image's entrypoint script as before:
+# there is no shell to run one. The operator renders the bridge with no
+# command, as it always has, so an operator from before this image starts the
+# binary just the same, and so does a sidecar the CR declares for itself.
+ENTRYPOINT ["/usr/local/bin/hermes-bridge"]

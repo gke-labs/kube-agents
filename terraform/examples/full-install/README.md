@@ -189,9 +189,11 @@ install without the interview.
 > themselves — but not in `helm_release.kube_agents`'s `metadata` attribute,
 > which repeats every chart value and which the helm provider does not mark
 > sensitive. `lifecycle.sh` hides that block from `plan`, `apply` and
-> `destroy`, except for an `apply` that will ask for approval at a terminal, so
+> `destroy`, and from `install.sh --dry-run`'s plan, except for an `apply` that
+> will ask for approval at a terminal, so
 > that its prompt shows; a raw `terraform plan`, `apply`, `destroy` or `show`
-> prints it.
+> prints it. It also hides the release values quoted in the helm provider's
+> error diagnostics (on stderr), including that asking `apply`'s.
 > Like every secret passed through Terraform, they are also stored **in
 > plaintext in the Terraform state**.
 > The two generated `SESSION_KV_*` values live in state for the same reason.
@@ -603,6 +605,8 @@ It exists because the chart is installed from this checkout, and a checkout's `C
 carries an `appVersion` placeholder that never matches a published image tag — so the
 chart's usual tag defaulting cannot work here (see the [chart README](../../../charts/kube-agents/README.md)).
 For production, always pin a validated numeric SemVer release tag or full commit SHA.
+`latest` is the newest release, not the tip of `main`: from a `main` checkout, set `image_tag` to
+a commit whose images your registry holds.
 
 ### Installing the charts from a separate pipeline (`install_helm_releases`)
 

@@ -3645,6 +3645,31 @@ class CollaborationTest(unittest.TestCase):
         broker.proposal_view({"repository": "acme/infra", "number": 9})
         self.assertNotIn("--allow-escape-sequences", recorder.calls[-1])
 
+    def test_the_diff_read_alone_lets_gh_print_escape_sequences(self):
+        # `gh api` refuses a raw body that holds a terminal escape sequence
+        # unless told otherwise, and a diff holds one whenever a changed file
+        # does. The flag goes on the raw read and on no JSON read beside it.
+        diff = "diff --git a/x b/x\n+\x1b[31mred\x1b[0m\n"
+        broker, recorder = self.broker({"number": 9}, diff)
+        answer = broker.proposal_view(
+            {"repository": "acme/infra", "number": 9, "diff": True}
+        )
+        self.assertEqual(answer["diff"], diff)
+        api_calls = [call for call in recorder.calls if call[:2] == ["gh", "api"]]
+        flagged = [call for call in api_calls if "--allow-escape-sequences" in call]
+        self.assertEqual(flagged, [api_calls[-1]])
+        self.assertIn("Accept: application/vnd.github.v3.diff", flagged[0])
+        self.assertEqual(flagged[0].count("--allow-escape-sequences"), 1)
+
+    def test_no_json_verb_passes_the_escape_sequence_flag(self):
+        broker, recorder = self.broker({"number": 9}, {"items": []}, {"number": 3})
+        broker.proposal_view({"repository": "acme/infra", "number": 9})
+        broker.issue_list({"repository": "acme/infra", "query": "drift"})
+        broker.issue_view({"repository": "acme/infra", "number": 3})
+        self.assertTrue(recorder.calls)
+        for call in recorder.calls:
+            self.assertNotIn("--allow-escape-sequences", call)
+
     def test_the_forge_s_own_reason_reaches_the_caller(self):
         failed = subprocess.CompletedProcess(
             ["gh"], 1, "", "gh: Validation Failed (HTTP 422)\nno commits between\n"
@@ -5441,6 +5466,205 @@ class DecisionMemoryBrokerPublishTest(unittest.TestCase):
         })
         self.assertEqual(adv_ans["branch"], human_branch)
 
+
+
+class DeclaredIntentRecordTest(unittest.TestCase):
+    """`declared_intent_record` (#7950): the broker's own search of a managed repository's one revision."""
+
+    commit_in = RepositoryVerbTest.commit_in
+    REPOSITORY = SnapshotTest.REPOSITORY
+
+    def setUp(self):
+        SnapshotTest.setUp(self)
+        (self.seed / "knowledge").mkdir()
+        self.tip = self.commit_in(
+            self.seed, "knowledge/checkout.md",
+            "---\ntype: decision\ndeclares:\n  - check: default-sa-automount\n"
+            "    namespace: payments\n    object: Deployment/checkout\n---\nWhy.\n",
+            "a note",
+        )
+        git(self.seed, "push", "--quiet", "origin", "main")
+        self.roles: list[str] = []
+
+    make_broker = SnapshotTest.make_broker
+
+    def managed_broker(self, role="managed"):
+        return self.make_broker(repository_role=lambda forge, repo: self.roles.append(repo) or role)
+
+    def test_a_managed_repository_is_searched_at_its_tip_and_nothing_is_left(self):
+        record = self.managed_broker().declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual([f"{self.REPOSITORY}@{self.tip}"], record["searched"])
+        self.assertEqual(
+            [("default-sa-automount", "knowledge/checkout.md")],
+            [(d["check"], d["path"]) for d in record["declarations"]],
+        )
+        self.assertEqual(("task-1", "broker"), (record["run_id"], record["computed_by"]))
+        self.assertEqual([], list(self.scratch.iterdir()))
+
+    def bound(self, intent="paths:\n  - knowledge/\n"):
+        (self.seed / ".kube-agents").mkdir(exist_ok=True)
+        tip = self.commit_in(self.seed, ".kube-agents/intent.yaml", intent, "the bound")
+        git(self.seed, "push", "--quiet", "origin", "main")
+        return tip
+
+    def snapshot_paths(self, broker):
+        seen = []
+        original = broker.snapshot
+
+        def recording(payload):
+            seen.append(payload.get("paths"))
+            return original(payload)
+
+        broker.snapshot = recording
+        return seen
+
+    def test_no_bound_or_a_bound_naming_nothing_reads_the_whole_tree(self):
+        for intent in (None, "paths:\n  - nothing-here/\n"):
+            with self.subTest(intent=intent):
+                if intent is not None:
+                    self.bound(intent)
+                broker = self.managed_broker()
+                seen = self.snapshot_paths(broker)
+                record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+                self.assertEqual(None, seen[-1])
+                self.assertEqual(1, len(record["searched"]))
+                self.assertEqual(1, len(record["declarations"]))
+
+    def test_one_read_of_the_whole_tree_and_the_copys_own_bound(self):
+        # One snapshot, no paths: the bound the search applies is the copy's
+        # own intent file, so it is always of the commit the record names.
+        (self.seed / "elsewhere").mkdir()
+        self.commit_in(
+            self.seed, "elsewhere/outside.md",
+            "---\ntype: decision\ndeclares:\n  - check: netpol-missing\n"
+            "    namespace: payments\n    object: Deployment/outside\n---\nWhy.\n",
+            "outside the bound",
+        )
+        tip = self.bound()
+        broker = self.managed_broker()
+        seen = self.snapshot_paths(broker)
+        record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual([None], seen)
+        self.assertEqual([f"{self.REPOSITORY}@{tip}"], record["searched"])
+        self.assertEqual(["knowledge"], record["paths"])
+        self.assertEqual(["knowledge/checkout.md"], [d["path"] for d in record["declarations"]])
+
+    def test_a_tree_over_the_tar_ceiling_records_nothing(self):
+        # The known limit of reading the whole tree: a repository whose tree is
+        # over the snapshot's tar ceiling is refused, and its run has no record
+        # (its declarable postures are withheld), whatever its bound.
+        (self.seed / "vendor").mkdir()
+        self.commit_in(self.seed, "vendor/big.yaml", "x" * 40000, "vendored")
+        self.bound()
+        broker = self.managed_broker()
+        broker.max_snapshot_bytes = 20000
+        with self.assertRaises(WorkspaceError) as caught:
+            broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual(413, caught.exception.status)
+        self.assertEqual([], list(self.scratch.iterdir()))
+
+    def test_a_bound_naming_a_link_reads_the_whole_tree(self):
+        # The bounded copy holds the link and nothing behind it: the whole
+        # tree is read, as the harness's copy step does, and the record is
+        # the whole tree's.
+        (self.seed / "elsewhere").mkdir()
+        self.commit_in(
+            self.seed, "elsewhere/outside.md",
+            "---\ntype: decision\ndeclares:\n  - check: netpol-missing\n"
+            "    namespace: payments\n    object: Deployment/outside\n---\nWhy.\n",
+            "outside",
+        )
+        (self.seed / "linked").symlink_to("elsewhere")
+        git(self.seed, "add", "linked")
+        git(self.seed, "commit", "--quiet", "-m", "a link")
+        self.bound("paths:\n  - linked/\n")
+        broker = self.managed_broker()
+        seen = self.snapshot_paths(broker)
+        record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual([None], seen)
+        self.assertEqual([], record["paths"])
+        self.assertEqual(
+            {"knowledge/checkout.md", "elsewhere/outside.md"}, {d["path"] for d in record["declarations"]}
+        )
+
+    def test_a_bound_inside_the_intent_directory_is_read(self):
+        (self.seed / ".kube-agents" / "notes").mkdir(parents=True)
+        self.commit_in(
+            self.seed, ".kube-agents/notes/pin.md",
+            "---\ntype: decision\ndeclares:\n  - check: netpol-missing\n"
+            "    namespace: payments\n    object: Deployment/pinned\n---\nWhy.\n",
+            "a note beside the bound",
+        )
+        self.bound("paths:\n  - .kube-agents/notes/\n")
+        record = self.managed_broker().declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual([".kube-agents/notes"], record["paths"])
+        self.assertEqual([".kube-agents/notes/pin.md"], [d["path"] for d in record["declarations"]])
+        self.assertEqual([], list(self.scratch.iterdir()))
+
+    def test_a_canary_stream_is_searched_as_its_audit(self):
+        record = self.managed_broker().declared_intent_record(self.REPOSITORY, "compliance-audit-canary", "task-1")
+        self.assertEqual(1, len(record["searched"]))
+        self.assertEqual(["knowledge/checkout.md"], [d["path"] for d in record["declarations"]])
+
+    def test_a_stream_with_no_declarable_checks_reads_nothing(self):
+        broker = self.managed_broker()
+        seen = self.snapshot_paths(broker)
+        record = broker.declared_intent_record(self.REPOSITORY, "fleet-consistency-drift", "task-1")
+        self.assertEqual([], seen)
+        self.assertEqual(([], [], "broker"), (record["searched"], record["declarations"], record["computed_by"]))
+
+    def test_an_unmanaged_repository_is_refused_before_any_clone(self):
+        for role in ("context", "unregistered"):
+            with self.subTest(role=role):
+                self.calls.clear()
+                with self.assertRaises(WorkspaceError) as caught:
+                    self.managed_broker(role).declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+                self.assertEqual(403, caught.exception.status)
+                self.assertEqual([], [argv for argv, _ in self.calls if "clone" in argv])
+
+    def test_lists_that_cannot_be_read_refuse_before_any_clone(self):
+        def broken(forge, repo):
+            raise OSError("no lists")
+
+        broker = self.make_broker(repository_role=broken)
+        with self.assertRaises(WorkspaceError) as caught:
+            broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual(403, caught.exception.status)
+        self.assertEqual([], [argv for argv, _ in self.calls if "clone" in argv])
+
+    def test_the_resolved_bound_is_read_once(self):
+        self.bound()
+        import declared_intent_search
+
+        broker = self.managed_broker()
+        with mock.patch.object(declared_intent_search, "read_intent_paths", wraps=declared_intent_search.read_intent_paths) as reads:
+            record = broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual(1, reads.call_count)
+        self.assertEqual(["knowledge"], record["paths"])
+
+    def test_a_repository_the_install_does_not_manage_is_not_read(self):
+        for role in ("context", "unregistered"):
+            with self.subTest(role=role), self.assertRaises(WorkspaceError) as caught:
+                self.managed_broker(role).declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+            self.assertEqual((403, "DECLARED_INTENT_NOT_MANAGED"), (caught.exception.status, caught.exception.fields.get("code")))
+        self.assertEqual([], list(self.scratch.iterdir()))
+
+    def test_the_snapshots_ceilings_hold(self):
+        broker = self.managed_broker()
+        broker.max_clone_bytes = 1
+        with self.assertRaises(WorkspaceError) as caught:
+            broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual(413, caught.exception.status)
+        self.assertEqual([], list(self.scratch.iterdir()))
+
+    def test_an_unsafe_archive_raises_and_leaves_nothing(self):
+        import declared_intent_search
+
+        broker = self.managed_broker()
+        with mock.patch.object(declared_intent_search, "extract_archive", side_effect=declared_intent_search.UnsafeArchive("x")):
+            with self.assertRaises(declared_intent_search.UnsafeArchive):
+                broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual([], list(self.scratch.iterdir()))
 
 if __name__ == "__main__":
     unittest.main()

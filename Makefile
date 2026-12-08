@@ -20,19 +20,19 @@ BAD_SKILLS := $(wildcard agents/*/defaults/skills/*)
 ifneq ($(filter environment%,$(origin GOLANG_VERSION)),)
 override GOLANG_VERSION :=
 endif
-BASE_IMAGE_VARS := HERMES_AGENT_IMAGE ENVOY_IMAGE GOLANG_IMAGE GOLANG_VERSION
+BASE_IMAGE_VARS := HERMES_AGENT_IMAGE ENVOY_IMAGE GOLANG_IMAGE GOLANG_VERSION PYTHON_IMAGE DEBIAN_SNAPSHOT_URL DEBIAN_SNAPSHOT
 BASE_IMAGE_ARGS := $(foreach v,$(BASE_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
-# The sandbox image is built from a different Dockerfile and shares none of
-# those bases, so it takes its own list. Passing the union to both would make
-# every build warn about build args the Dockerfile never declares.
+# The sandbox image is built from a different Dockerfile and shares only the
+# python base with those, so it takes its own list. Passing the union to both
+# would make every build warn about build args the Dockerfile never declares.
 SANDBOX_IMAGE_VARS := PYTHON_IMAGE
 SANDBOX_IMAGE_ARGS := $(foreach v,$(SANDBOX_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
 KUBE_PROXY_IMAGE_VARS := GOLANG_IMAGE GOLANG_VERSION DISTROLESS_IMAGE
 KUBE_PROXY_IMAGE_ARGS := $(foreach v,$(KUBE_PROXY_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
-HERMES_BRIDGE_IMAGE_VARS := GOLANG_IMAGE GOLANG_VERSION
+HERMES_BRIDGE_IMAGE_VARS := GOLANG_IMAGE GOLANG_VERSION DISTROLESS_IMAGE
 HERMES_BRIDGE_IMAGE_ARGS := $(foreach v,$(HERMES_BRIDGE_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
 # What the image reports as its own version. Hermes interpolates it into the
@@ -45,7 +45,7 @@ HERMES_BRIDGE_IMAGE_ARGS := $(foreach v,$(HERMES_BRIDGE_IMAGE_VARS),$(if $($(v))
 KUBE_AGENTS_VERSION ?= dev
 VERSION_ARG := --build-arg KUBE_AGENTS_VERSION=$(KUBE_AGENTS_VERSION)
 
-.PHONY: default help gosec docker-build docker-build-agents docker-build-credential-proxy docker-build-hermes-bridge docker-build-kube-proxy docker-build-k8s-api-proxy docker-build-sandbox docker-smoke-sandbox dev-rebuild-agent mirror-images images-check prettier-check prettier-write shellcheck lint-python test-python test-python-deps test-bench test-bench-deps bench-case-check recipe-new recipe-check e2e-tests test-e2e-deps validate prompt-check skills-sync skills-continue skills-import skills-refresh skills-generate skills-check skills-status skills-verify-upstream docs-generate docs-check docs-check-generated docs-check-links docs-check-terminology docs-check-audience docs-check-prose docs-check-context-budget docs-check-pr-template docs-check-upgrade-releases docs-check-cron-inventory chart-sync chart-check iac-parity-check cluster-reads-check concurrency-check sqlite-plan-check tfvar-check terraform-test tf-apply tf-destroy fleet-audit-view coverage coverage-merge coverage-check test-integration conformance persona-manifests
+.PHONY: default help gosec docker-build docker-build-agents docker-build-credential-proxy docker-build-hermes-bridge docker-build-kube-proxy docker-build-k8s-api-proxy docker-build-sandbox docker-smoke-sandbox dev-rebuild-agent mirror-images images-check new-pins prettier-check prettier-write shellcheck lint-python test-python test-python-deps test-bench test-bench-deps bench-case-check recipe-new recipe-check e2e-tests test-e2e-deps validate prompt-check skills-sync skills-continue skills-import skills-refresh skills-generate skills-check skills-status skills-verify-upstream docs-generate docs-check docs-check-generated docs-check-links docs-check-terminology docs-check-audience docs-check-prose docs-check-context-budget docs-check-pr-template docs-check-upgrade-releases docs-check-cron-inventory chart-sync chart-check iac-parity-check cluster-reads-check concurrency-check sqlite-plan-check tfvar-check terraform-test tf-apply tf-destroy fleet-audit-view coverage coverage-merge coverage-check test-integration conformance persona-manifests python-test-durations-refresh python-test-durations-compare
 
 # The agent images this repository builds -- one per `--target` stage in
 # deploy/docker/Dockerfile, which is not the same thing as one per directory
@@ -80,11 +80,13 @@ docker-build-credential-proxy: ## Build the credential-proxy sidecar image.
 	docker build --platform linux/amd64 $(BASE_IMAGE_ARGS) $(VERSION_ARG) --build-arg HERMES_AGENT_TAG=$(HERMES_AGENT_TAG) --target credential-proxy -t $(REPO)/credential-proxy:latest -f deploy/docker/Dockerfile .
 
 # The operator takes the bridge sidecar's image from a `platform-agent` image:
-# the same registry path and tag, with the name `hermes-bridge`. So the bridge
-# is built FROM the agent image that this run tagged, and the agent build is its
-# prerequisite. The context is the a2a module, as a2a/Dockerfile.hermes-bridge says.
-docker-build-hermes-bridge: docker-build-platform ## Build the Hermes bridge sidecar image from this run's platform-agent image.
-	docker build --platform linux/amd64 $(HERMES_BRIDGE_IMAGE_ARGS) --build-arg PLATFORM_AGENT_IMAGE=$(REPO)/platform-agent:latest -t $(REPO)/hermes-bridge:latest -f a2a/Dockerfile.hermes-bridge a2a
+# the same registry path and tag, with the name `hermes-bridge`. So
+# `docker-build` gives the tag it builds the agent under a bridge too. The
+# bridge image is one Go binary on a distroless base and is not built from the
+# agent image, so this target stands alone. The context is the a2a module, as
+# a2a/Dockerfile.hermes-bridge says.
+docker-build-hermes-bridge: ## Build the Hermes bridge sidecar image.
+	docker build --platform linux/amd64 $(HERMES_BRIDGE_IMAGE_ARGS) -t $(REPO)/hermes-bridge:latest -f a2a/Dockerfile.hermes-bridge a2a
 
 docker-build-kube-proxy: ## Build the kube-proxy image.
 	docker build --platform linux/amd64 $(KUBE_PROXY_IMAGE_ARGS) $(VERSION_ARG) -t $(REPO)/kube-proxy:latest -f deploy/kube-proxy/Dockerfile .
@@ -116,8 +118,17 @@ dev-rebuild-agent: ## Fast local iteration: rebuild and redeploy an agent image 
 mirror-images: ## Mirror the images in images.json into MIRROR_PREFIX (e.g. make mirror-images MIRROR_PREFIX=registry.example.com/kube-agents).
 	@./scripts/mirror_images.sh $(ARGS)
 
-images-check: ## Verify images.json still matches every pin it mirrors, that the Go builder pin matches k8s-operator/go.mod, that the chart renders nothing off a public registry when mirrored, and that cert_manager_version matches the cert-manager pins (CI runs this).
+images-check: ## Verify images.json still matches every pin it mirrors, that the Go builder pin matches k8s-operator/go.mod, that the chart renders nothing off a public registry when mirrored, that cert_manager_version matches the cert-manager pins, and that each Dockerfile takes its base images from images.json and checks each curl -o or wget -O download with sha256sum, but for the lines and files that the script names (CI runs this).
 	@./hack/check-image-inventory.sh
+	@python3 scripts/check_dockerfile_sources.py
+
+# A report and not a check: it exits 0 whatever the pins are, 2 when git cannot
+# read the range, and CI does not run it (.agents/rules/dependency_pins.md).
+# BASE is the ref the change merges into; without it the script reads
+# upstream/main, then origin/main. Only LATEST=1 asks the registries.
+NEW_PINS_LATEST_ON := 1
+new-pins: ## List the version pins this change introduces (BASE=<ref>, default upstream/main); LATEST=1 also asks each registry for the latest stable release.
+	@python3 scripts/check_new_pins.py $(if $(BASE),--base $(BASE)) $(if $(filter $(NEW_PINS_LATEST_ON),$(LATEST)),--latest)
 
 # Prefer an installed `prettier` over `npx prettier`, falling back to npx where
 # there is none (CI installs a pinned version first). npx re-resolves the
@@ -279,73 +290,33 @@ endif
 # runs in structural too, which is the other half of measuring the same suite.
 PYTHON_TEST_PATH := $(CURDIR):$(CURDIR)/agentplugins/lib:$(CURDIR)/agentplugins/pubsub-platform
 
-# The files the sweep hands out first. xargs feeds the workers in list order,
-# and the globs above sort by path, so a long file that sorts late started
-# late: on 2026-10-14 (run 38592675526) every other file had finished at
-# 16:01:24 and one 182 s file (since deleted), sorted
-# into the last tenth of the list, ran alone until 16:03:32 with three of four
-# workers idle.
-# Longest-first is the schedule that closes that gap, and the simulation over
-# that run's per-file times puts the sweep at its floor, the total divided by
-# the worker count, instead of two minutes above it. These are the files that
-# took over 30 s on 2026-11-02 (run 41513724822, the sweep on the agent
-# image's Python), longest first; the rest of the sweep is a long tail that
-# no order can move by much. A file named here that no glob reaches
-# fails tests/test_python_test_sweep.py, which is what keeps the list honest
-# when a test moves or is deleted. A file that grows heavy later costs the
-# tail again until someone adds it; the per-file blocks the sweep prints carry
-# the `Ran N tests in S s` line to find it by.
-PYTHON_TEST_HEAVY_FILES := \
-	agents/platform/scripts/test_credential_proxy.py \
-	tests/test_fleet_fixture_state.py \
-	scripts/test_eval_dashboard_pages.py \
-	scripts/test_ci_eval_nightly.py \
-	tests/test_python_test_sweep.py \
-	tests/integration/test_seam_injector_kv.py \
-	tests/test_bootstrap_discovery_plant.py \
-	agents/platform/skills/fleet-audit/scripts/test_audit_report.py \
-	tests/test_install_script.py \
-	scripts/test_eval_dashboard_nightly.py \
-	scripts/test_skill_overlay.py \
-	tests/test_gitops_fix_cycle_scripts.py \
-	scripts/test_eval_dashboard_fixture_state.py \
-	scripts/test_eval_dashboard_trend.py \
-	scripts/test_task_registration.py \
-	tests/test_installer_common.py \
-	tests/test_bootstrap_ranking_plant.py \
-	scripts/test_ci_pause_scheduled_audits.py \
-	agents/platform/scripts/test_credential_proxy_metrics.py \
-	scripts/test_ci_env_agent_pod_diagnostics.py \
-	scripts/test_ci_eval_lane_safeguards.py \
-	tests/test_ci_eval_revalidation.py \
-	scripts/test_eval_dashboard_publish.py \
-	agents/platform/scripts/test_cluster_preflight.py \
-	agents/platform/scripts/test_providers_github_enterprise.py \
-	agents/platform/scripts/test_session_kv_server.py
-
-# The order the workers take files in: the heavy files above that are in
-# PYTHON_TEST_FILES, in that order, then every other file in PYTHON_TEST_FILES
-# order. Filtered both ways so it is a permutation of PYTHON_TEST_FILES and
-# nothing more -- a run narrowed with PYTHON_TEST_FILES="..." runs the files
-# it names, not those plus the heavy list. The heavy names are the patterns in
-# both filters and PYTHON_TEST_FILES is only ever the text, because make reads
-# `%` in a pattern word as a wildcard: with the caller's list as the pattern, a
-# typed PYTHON_TEST_FILES='tests/%' pulled every heavy file under tests/ into
-# the feed, where the output loop below, which walks PYTHON_TEST_FILES, would
-# print none of their blocks and read none of their verdicts. This way that
-# word reaches the worker as the literal it is and fails its regular-file
-# check, the same as on any other path that is not a file. Only the feed to
-# xargs reads this; the captured output is still printed in PYTHON_TEST_FILES
-# order, so the blocks read in path order whatever order the files ran in.
-PYTHON_TEST_RUN_ORDER = $(foreach heavy,$(PYTHON_TEST_HEAVY_FILES),$(filter $(heavy),$(PYTHON_TEST_FILES))) $(filter-out $(PYTHON_TEST_HEAVY_FILES),$(PYTHON_TEST_FILES))
+# The seconds each long test file takes in CI, and the script that orders the
+# sweep and splits it into shards from them. xargs feeds the workers in list
+# order, and the globs above sort by path, so a long file that sorts late
+# started late: on 2026-10-14 (run 38592675526) every other file had finished
+# at 16:01:24 and one 182 s file, sorted into the last tenth of the list, ran
+# alone until 16:03:32 with three of four workers idle. Longest first closes
+# that gap. The order came from a list of heavy files kept here by hand, which
+# was a month old on 2026-12-04: the longest file but one sat fifteenth in it,
+# and a 120 s file was absent. The durations file is written from the shard
+# jobs' logs instead (`make python-test-durations-refresh`, below). A file
+# with no entry gets a default weight, and an entry for a file the sweep does
+# not hold is not read, so a new, moved or deleted test needs no edit there.
+# Both are named from this Makefile's own directory, not $(CURDIR): a wrapper
+# makefile can include this one from another working directory (`make -I`),
+# and the sweep then takes files relative to that directory.
+PYTHON_TEST_MAKEFILE_DIR := $(dir $(lastword $(filter %Makefile,$(MAKEFILE_LIST))))
+PYTHON_TEST_DURATIONS ?= $(PYTHON_TEST_MAKEFILE_DIR)scripts/python_test_durations.tsv
+PYTHON_TEST_SHARDS_SCRIPT := $(PYTHON_TEST_MAKEFILE_DIR)scripts/python_test_shards.py
 
 # Which part of the sweep this run takes, as `<k>/<n>`: the k-th of n shards.
-# CI runs the required job as three shards on three runners and joins their
-# coverage after (python-tests.yml), because one runner spent about 18 minutes
-# on a suite whose single longest file takes five. A shard takes every n-th
-# file of PYTHON_TEST_RUN_ORDER starting at the k-th, so the heavy files at the
-# front spread one to a shard and shard 1 holds the heaviest of each n. The
-# default, 1/1, is the whole sweep, unchanged.
+# CI runs the required job as five shards on five runners and joins their
+# coverage after (python-tests.yml). The script packs the files into n shards,
+# longest first, each into the shard with the least time so far, so the shards
+# take about the same time and each file is in exactly one. Five is where the
+# longest single file (about 320 s) becomes the slowest shard's whole sweep; a
+# sixth shard gains nothing until that file is shorter. The default, 1/1, is
+# the whole sweep.
 PYTHON_TEST_SHARD ?= 1/1
 # Kept out of the environment of the tests the sweep runs, or a test that
 # drives the Makefile itself (tests/test_python_test_sweep.py) would shard its
@@ -353,14 +324,22 @@ PYTHON_TEST_SHARD ?= 1/1
 # make's command line it would also travel in MAKEFLAGS, which `unexport`
 # does not cover and tests/_run_make.py drops.
 unexport PYTHON_TEST_SHARD
-PYTHON_TEST_SHARD_INDEX = $(word 1,$(subst /, ,$(PYTHON_TEST_SHARD)))
-PYTHON_TEST_SHARD_COUNT = $(word 2,$(subst /, ,$(PYTHON_TEST_SHARD)))
-# The files this shard runs, in run order. A malformed PYTHON_TEST_SHARD, or a
-# shard that would get no file, expands to the word below, which the worker
-# refuses as a path that is not a file, so the shard fails rather than reading
-# green having run nothing.
+# The word a malformed PYTHON_TEST_SHARD, or a shard that would get no file,
+# expands to: BAD_SHARD_WORD of the script. The worker refuses it as a path
+# that is not a file, so the shard fails rather than reading green having run
+# nothing. A script that cannot run prints it too.
 PYTHON_TEST_SHARD_BAD := invalid-PYTHON_TEST_SHARD
-PYTHON_TEST_SHARD_ORDER = $(shell printf '%s\n' $(PYTHON_TEST_RUN_ORDER) | awk -v s='$(PYTHON_TEST_SHARD)' -v k='$(PYTHON_TEST_SHARD_INDEX)' -v n='$(PYTHON_TEST_SHARD_COUNT)' -v bad='$(PYTHON_TEST_SHARD_BAD)' 'BEGIN { if (s !~ /^[1-9][0-9]*\/[1-9][0-9]*$$/ || k + 0 > n + 0) { print bad; done = 1; exit } } (NR - 1) % n == k - 1 { print; c++ } END { if (!c && !done) print bad }')
+# $(1) is `<k>/<n>`. PYTHON_TEST_FILES reaches the script as words on its
+# stdin and never as a make pattern, so a typed PYTHON_TEST_FILES='tests/%' is
+# the literal word, which fails the worker's regular-file check. The script
+# prints the files it was given and no others, so a run narrowed with
+# PYTHON_TEST_FILES="..." runs the files it names.
+python_test_shard_files = $(shell printf '%s\n' $(PYTHON_TEST_FILES) | python3 $(PYTHON_TEST_SHARDS_SCRIPT) assign $(PYTHON_TEST_DURATIONS) '$(1)' || echo $(PYTHON_TEST_SHARD_BAD))
+# The files this shard runs, in the order the workers take them: longest
+# first. Only the feed to xargs reads the order; the captured output is still
+# printed in PYTHON_TEST_FILES order, so the blocks read in path order
+# whatever order the files ran in.
+PYTHON_TEST_SHARD_ORDER = $(call python_test_shard_files,$(PYTHON_TEST_SHARD))
 
 # How many of those files `test-python` and `coverage` run at once. They are
 # separate `python3` processes that share nothing -- each cd's into its own
@@ -370,7 +349,7 @@ PYTHON_TEST_SHARD_ORDER = $(shell printf '%s\n' $(PYTHON_TEST_RUN_ORDER) | awk -
 # tests/ alone took ten of the job's twelve minutes while the other three sat
 # idle. Per file, the files spread across the workers and the sweep costs
 # about the total divided by this number, down to the slowest single file,
-# provided the long files start first (PYTHON_TEST_RUN_ORDER above).
+# provided the long files start first (PYTHON_TEST_SHARD_ORDER above).
 #
 # Set it to 1 to serialise. That is for reproducing a failure you suspect is
 # concurrency's doing, or for a machine you need the cores back on -- not for
@@ -401,7 +380,7 @@ PYTHON_TEST_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 # a variable assigned in a subprocess cannot come back to the parent. And each
 # file's output still arrives as a labelled block, because it is captured to
 # its own file and printed afterwards in PYTHON_TEST_FILES order, whatever
-# order PYTHON_TEST_RUN_ORDER ran them in -- concurrent
+# order PYTHON_TEST_SHARD_ORDER ran them in -- concurrent
 # writers to one stream interleave mid-line and the "==> file" headers stop
 # meaning anything. What that costs is progress, and a run killed mid-sweep (a
 # CI cancellation, a step timeout) loses the captured output entirely, so each
@@ -527,6 +506,35 @@ test-python-deps: ## Install the third-party imports `make test-python` needs.
 
 e2e-tests: ## Run the live E2E promotion test suite against the target GKE cluster.
 	@./scripts/release/execute_e2e_tests.sh
+
+# Re-recording the durations file the shards are split by (PYTHON_TEST_DURATIONS
+# above). The first target downloads the shard jobs' logs of the last
+# PYTHON_TEST_DURATIONS_RUNS green push runs of python-tests.yml on main, with
+# gh, and writes the file from them; a file's entry is the median of those
+# runs. Five, not one: the durations of two single runs of one tree put the
+# slowest shard up to 13 percent apart (REFRESH_MARGIN_PERCENT has the
+# measure). The second says whether the result is worth a pull request: it prints
+# each shard's predicted seconds for the split the file at
+# PYTHON_TEST_DURATIONS_REF gives and for the split the working tree's file
+# gives, and `refresh=true` when the slowest shard of the first is more than
+# REFRESH_MARGIN_PERCENT of scripts/python_test_shards.py longer than the
+# slowest shard of the second. The first target fails, and writes nothing,
+# when fewer runs than asked for have one green job for each shard. The two scripts'
+# docstrings have the rules. PYTHON_TEST_CI_SHARDS is the number of shards
+# python-tests.yml runs: a run with another number is not read, and
+# tests/test_python_test_durations_refresh.py holds it to the workflow's
+# matrix.
+PYTHON_TEST_CI_SHARDS ?= 5
+PYTHON_TEST_DURATIONS_RUNS ?= 5
+PYTHON_TEST_DURATIONS_REF ?= HEAD
+PYTHON_TEST_DURATIONS_REFRESH_SCRIPT := $(PYTHON_TEST_MAKEFILE_DIR)scripts/python_test_durations_refresh.py
+
+python-test-durations-refresh: ## Re-record the Python test durations file from the shard logs of the last PYTHON_TEST_DURATIONS_RUNS green runs on main (needs gh).
+	@python3 $(PYTHON_TEST_DURATIONS_REFRESH_SCRIPT) record $(PYTHON_TEST_DURATIONS) '$(PYTHON_TEST_DURATIONS_RUNS)' '$(PYTHON_TEST_CI_SHARDS)'
+	@echo "Wrote $(PYTHON_TEST_DURATIONS); 'make python-test-durations-compare' prints what it changes."
+
+python-test-durations-compare: ## Print each shard's predicted time before and after a re-record of the durations file, and whether the change is past the margin.
+	@printf '%s\n' $(PYTHON_TEST_FILES) | python3 $(PYTHON_TEST_DURATIONS_REFRESH_SCRIPT) compare '$(PYTHON_TEST_DURATIONS_REF)' $(PYTHON_TEST_DURATIONS) '$(PYTHON_TEST_CI_SHARDS)'
 
 test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 	@python3 -m pip install -r tests/e2e/requirements.txt
@@ -824,7 +832,8 @@ coverage-check: ## Fail if total Python coverage is below COVERAGE_FLOOR. Run `m
 # bench does that before any of this package is imported). One test reads the
 # specs directly -- the roster-collision sweep in tests/test_verifiers.py,
 # which has to see every task's phrases at once -- so the parser belongs with
-# the test runner. Keep in step with bench/pyproject.toml's `dev` group.
+# the test runner. pytest-xdist is what `test-bench` spreads the suite over
+# the cores with. Keep in step with bench/pyproject.toml's `dev` group.
 #
 # The install is retried because the devops-bench pin is a git clone from
 # github.com, and pip retries its HTTP downloads but not that clone: one
@@ -846,7 +855,7 @@ BENCH_DEPS_INSTALL_ATTEMPTS ?= 3
 BENCH_DEPS_RETRY_DELAY_SECONDS ?= 5
 BENCH_PIP ?= python3 -m pip
 
-test-bench-deps: ## Install what `make test-bench` needs: bench/ editable plus pytest and pyyaml. Resolves devops-bench from the git SHA pinned in bench/pyproject.toml, so the first run needs network; the install is retried up to BENCH_DEPS_INSTALL_ATTEMPTS times.
+test-bench-deps: ## Install what `make test-bench` needs: bench/ editable plus pytest, pytest-xdist and pyyaml. Resolves devops-bench from the git SHA pinned in bench/pyproject.toml, so the first run needs network; the install is retried up to BENCH_DEPS_INSTALL_ATTEMPTS times.
 	@attempts="$(BENCH_DEPS_INSTALL_ATTEMPTS)"; \
 	delay="$(BENCH_DEPS_RETRY_DELAY_SECONDS)"; \
 	bad=0; \
@@ -858,7 +867,7 @@ test-bench-deps: ## Install what `make test-bench` needs: bench/ editable plus p
 	fi; \
 	attempt=1; \
 	while :; do \
-		if $(BENCH_PIP) install -e bench/ pytest pyyaml; then \
+		if $(BENCH_PIP) install -e bench/ pytest pytest-xdist pyyaml; then \
 			exit 0; \
 		fi; \
 		if [ "$$attempt" -ge "$$attempts" ]; then \
@@ -870,8 +879,18 @@ test-bench-deps: ## Install what `make test-bench` needs: bench/ editable plus p
 		attempt=$$((attempt + 1)); \
 	done
 
-test-bench: ## Run the bench harness tests under pytest.
-	@python3 -m pytest bench/tests/
+# How many pytest-xdist workers `test-bench` runs, each a `python3` of its own
+# that takes the next test when it is free. In one process the suite took 12
+# to 15 minutes of the required check, on one of the runner's four cores.
+# tests/test_bench_test_workers.py holds the recipe's `-n`. The default is the count the sweep above uses, not xdist's `auto`,
+# which counts physical cores where psutil is installed. Set it to 0 to run in
+# one process, in file order, to reproduce a failure you suspect the workers
+# or the order of:
+#   make test-bench BENCH_TEST_JOBS=0
+BENCH_TEST_JOBS ?= $(PYTHON_TEST_JOBS)
+
+test-bench: ## Run the bench harness tests under pytest, on BENCH_TEST_JOBS pytest-xdist workers.
+	@python3 -m pytest -n $(BENCH_TEST_JOBS) bench/tests/
 
 # The harness-scale measurement (docs/designs/agent-harness-bottlenecks.md). SCALE_CONFIG is a plan
 # file; the target project and clusters come from it and from SCALE_* in the environment
@@ -1024,7 +1043,7 @@ docs-check-prose: ## Fail when a published site page's prose is out of step with
 docs-check-context-budget:
 	@python3 scripts/check_context_budget.py
 
-docs-check-upgrade-releases: ## Fail when an upgrade-table row names a tagged release that does not contain the commit that added it (or the one scripts/upgrade_table_traces.txt names), or says pending after a release contains it, or sits out of newest-first order (needs the full history and the release tags).
+docs-check-upgrade-releases: ## Fail when an upgrade-table row names a tagged release that does not contain the commit that added it (or the one docs/upgrade-table-traces.txt names), or says pending after a release contains it, or sits out of newest-first order (needs the full history and the release tags).
 	@python3 scripts/check_upgrade_table_releases.py
 
 docs-check-pr-template: ## Fail when a section of .github/PULL_REQUEST_TEMPLATE.md tells the author to delete it, opens with a condition and names no one-line answer for the rest, or holds a comment the description readers split on (why: .agents/rules/pre_pr_review.md).

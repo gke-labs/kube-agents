@@ -68,7 +68,7 @@ class WeightsTest(unittest.TestCase):
 class NormalizeRestoreTest(unittest.TestCase):
     def test_round_trip_puts_the_current_values_in(self):
         saved = replay_cache.normalize_answer(ANSWER, mapping_for("task t_11111111 pod web-7d4b9c8f6d-x2k9p"))
-        self.assertEqual(saved["content"], "Checking ⟦TASK_1⟧ on web-⟦POD_1⟧")
+        self.assertEqual(saved["content"], "Checking ⟦TASK_1⟧ on web-⟦PODHASH_1⟧-⟦POD_1⟧")
         restored, missing = replay_cache.restore_answer(saved, mapping_for("task t_22222222 pod web-5f6c7d8b9c-q8rtz"))
         self.assertEqual(missing, [])
         self.assertEqual(restored["content"], "Checking t_22222222 on web-5f6c7d8b9c-q8rtz")

@@ -83,22 +83,22 @@ func panickyStub(t *testing.T, dir string, holdSeconds int) []string {
 dir=%q
 n=$(( $(cat "$dir/n" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$dir/n"
-echo '{"type":"system","subtype":"init","session_id":"sess-'"$n"'"}'
 read first || exit 1
+echo '{"type":"init","session":"sess-'"$n"'","model":"m"}'
 case "$first" in
 *%s*)
   echo $$ > "$dir/pid"
   perl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", $ARGV[0]); print $f $$; close $f; sleep %d' "$dir/holder" &
   while [ ! -s "$dir/holder" ]; do sleep 0.05; done
-  echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"%s","input":{}}]}}'
+  echo '{"type":"tool_call","tool":"%s","input":{}}'
   i=0
-  while [ $i -lt 300 ]; do echo '{"type":"assistant","message":{"content":[{"type":"text","text":"after the panic"}]}}'; i=$((i+1)); done
+  while [ $i -lt 300 ]; do echo '{"type":"text","text":"after the panic"}'; i=$((i+1)); done
   : > "$dir/flooded"
   sleep 60
-  echo '{"type":"result","subtype":"success","result":"the late answer"}'
+  echo '{"type":"result","text":"the late answer"}'
   ;;
 *)
-  echo '{"type":"result","subtype":"success","result":"answer '"$n"'"}'
+  echo '{"type":"result","text":"answer '"$n"'"}'
   ;;
 esac
 `, dir, panicMarker, holdSeconds, panicMarker))
@@ -232,9 +232,9 @@ func TestPanic_ResultPublishPublishesNoResult(t *testing.T) {
 	const session, taskID = "chat-panic-r1", "task-pr-1"
 	submit(t, c, session, taskID, "a question")
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"stub-pr"}'
+echo '{"type":"init","session":"stub-pr","model":"m"}'
 read first || exit 1
-echo '{"type":"result","subtype":"success","result":"the secret answer"}'
+echo '{"type":"result","text":"the secret answer"}'
 `)
 	cfg := adapterConfig(url, taskID, session, harness)
 	cfg.panicSeam = panicOn(seamResult, taskID)
@@ -256,9 +256,9 @@ func TestPanic_InsideFinalizeAfterTheClaimWritesTheFallbackOnce(t *testing.T) {
 	const session, taskID = "chat-panic-f1", "task-pf-1"
 	submit(t, c, session, taskID, "a question")
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"stub-pf"}'
+echo '{"type":"init","session":"stub-pf","model":"m"}'
 read first || exit 1
-echo '{"type":"result","subtype":"error_max_turns","is_error":true,"result":"secret partial output"}'
+echo '{"type":"result","failed":true,"reason":"max_turns","error":"the turn used its model calls (20)","text":"secret partial output"}'
 `)
 	cfg := adapterConfig(url, taskID, session, harness)
 	cfg.panicSeam = panicOn(seamFinalize, taskID)
@@ -283,10 +283,10 @@ func TestPanic_FallbackTerminalCarriesNothingTheClaimGathered(t *testing.T) {
 	submit(t, c, session, taskID, "a question")
 	const partial, tail = "evidence-partial-7d1f", "evidence-stderr-9c2e"
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"stub-pf2"}'
+echo '{"type":"init","session":"stub-pf2","model":"m"}'
 read first || exit 1
 echo '`+tail+`' >&2
-echo '{"type":"result","subtype":"error_max_turns","is_error":true,"result":"`+partial+`"}'
+echo '{"type":"result","failed":true,"reason":"max_turns","error":"the turn used its model calls (20)","text":"`+partial+`"}'
 `)
 	cfg := adapterConfig(url, taskID, session, harness)
 	cfg.panicSeam = panicOn(seamFinalize, taskID)

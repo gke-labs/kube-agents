@@ -9,17 +9,17 @@ The kube-agents container images are built on third-party base images: Debian an
 
 ## Where each image lists its packages
 
-| Images                                                                                                                                                 | Base                                                                      | Package list in the image | License of each package              |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------- | ------------------------- | ------------------------------------ |
-| `a2a-worker`, `agent-sandbox`, `replay-proxy`, `persona-cluster`, `persona-tse`, `persona-fleet-audit`, `pubsub-platform`, `gke-stockout-investigator` | Debian (directly, or through `node` or `python` slim images)              | `/var/lib/dpkg/status`    | `/usr/share/doc/<package>/copyright` |
-| `platform-agent`, `credential-proxy`, `hermes-bridge`                                                                                                  | Debian, through the Hermes agent base image (`nousresearch/hermes-agent`) | `/var/lib/dpkg/status`    | `/usr/share/doc/<package>/copyright` |
-| `a2a-gateway`, `a2a-dispatcher`, `a2a-console`, `a2a-verifier`, `a2a-authcallout`, `a2a-teams-inbound`, `web-console`, `k8s-operator`, `kube-proxy`    | distroless static (`gcr.io/distroless/static`)                            | `/var/lib/dpkg/status.d/` | `/usr/share/doc/<package>/copyright` |
+| Images                                                                                                                                                                                        | Base                                                                      | Package list in the image | License of each package              |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ------------------------- | ------------------------------------ |
+| `a2a-worker`, `agent-sandbox`, `replay-proxy`, `persona-cluster`, `persona-tse`, `persona-fleet-audit`, `persona-helpers`, `pubsub-platform`, `gke-stockout-investigator`, `credential-proxy` | Debian (directly, or through `node` or `python` slim images)              | `/var/lib/dpkg/status`    | `/usr/share/doc/<package>/copyright` |
+| `platform-agent`                                                                                                                                                                              | Debian, through the Hermes agent base image (`nousresearch/hermes-agent`) | `/var/lib/dpkg/status`    | `/usr/share/doc/<package>/copyright` |
+| `a2a-gateway`, `a2a-dispatcher`, `a2a-console`, `a2a-verifier`, `a2a-authcallout`, `a2a-teams-inbound`, `web-console`, `hermes-bridge`, `k8s-operator`, `kube-proxy`, `k8s-api-proxy`         | distroless static (`gcr.io/distroless/static`)                            | `/var/lib/dpkg/status.d/` | `/usr/share/doc/<package>/copyright` |
 
 Each image names its Debian release in `/usr/lib/os-release`.
 
-The rows for `platform-agent`, `credential-proxy` and `hermes-bridge` describe images built on the Hermes agent base image.
+The row for `platform-agent` describes an image built on the Hermes agent base image.
 
-`credential-proxy` also has packages from outside Debian: `google-cloud-cli`, `google-cloud-cli-gke-gcloud-auth-plugin` and `kubectl` from the Google Cloud package repository (packages.cloud.google.com), and `gh` from its project's releases. They appear in its package list with their own maintainers.
+`credential-proxy` also has software from outside Debian. `google-cloud-cli` and `google-cloud-cli-gke-gcloud-auth-plugin` come from the Google Cloud package repository (packages.cloud.google.com), and `gh` comes from its project's releases as a package; these three appear in its package list with their own maintainers. `kubectl` is the release binary from dl.k8s.io at `/usr/local/bin/kubectl` and is not in the package list. Its Python packages are in `/usr/local/lib/python3.14/site-packages`, each with its own license metadata.
 
 ## Where the source code is
 

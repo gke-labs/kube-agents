@@ -2789,6 +2789,18 @@ class DeclaredScopeFromTheToolTest(unittest.TestCase):
             self.assertEqual(cf.get_target_projects("123456789012", notes, run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("nothing may be read"))), [])
         self.assertIn("got no collector_args", notes[0])
 
+    def test_a_profile_task_runs_the_project_it_names_and_refuses_to_discover_one(self):
+        # A profile worker pod says "profile-task": the task's one project, named, runs as
+        # given (the broker confines it); a run naming none refuses and lists nothing.
+        notes: list[str] = []
+        with mock.patch.dict(os.environ, {**self.ENV, "KUBEAGENTS_SCOPE_DECLARED": "profile-task"}):
+            cf.declared_scope.set(None, None)
+            self.assertEqual(cf.get_target_projects("payments-prod", notes, run=lambda *a, **k: run_of(1)), ["payments-prod"])
+            self.assertFalse(any("profile task" in n or "collector_args" in n for n in notes), notes)
+            self.assertEqual(cf.get_target_projects(None, notes, run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("nothing may be listed"))), [])
+        self.assertTrue(any("this is a profile task" in n for n in notes), notes)
+        self.assertFalse(any("fleet_scope" in n for n in notes), notes)
+
     def test_a_project_number_whose_describe_fails_is_reported_as_unresolved_not_outside(self):
         notes: list[str] = []
         cf.declared_scope.set("ops-mgmt", None)

@@ -128,6 +128,9 @@ func (t *Transport) discover(ctx context.Context, c gkeCluster) (endpoint, error
 	if err != nil {
 		return endpoint{}, err
 	}
+	if t.userAgent != "" {
+		req.Header.Set(userAgentHeader, t.userAgent)
+	}
 	resp, err := t.discovery.Do(req)
 	if err != nil {
 		return endpoint{}, fmt.Errorf("describe: %w", err)
