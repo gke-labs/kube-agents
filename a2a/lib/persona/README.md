@@ -164,8 +164,8 @@ persona adapter yet.
     a persona's shell runs any command, so the list tells the model where the
     scripts are rather than limiting what the shell runs.
   - A profile worker's core-agent tool grant is read from this rendering
-    (`workeradapter.PersonaToolPolicy`) and grants what the Claude Code
-    rendering does: `read_file` the read tools, `shell` any command
+    (`workeradapter.PersonaToolPolicy`). It grants
+    `read_file` the read tools, `shell` any command
     (compound ones included, as Claude Code's Bash), `web_search` Gemini's
     server-side Google Search, and each MCP server's listed tools; no
     file-write tool. A turn whose persona grants the shell runs in

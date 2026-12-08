@@ -58,12 +58,16 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   server is a broker relay by name; the format has no direct-URL kind. A profile reaches two
   tools of one relay server, `developer_knowledge`.
 - MCP processes. In a profile worker, the harness starts one stdio child for each relay server
-  that the persona names: the adapter's own proxy to the broker. No other MCP server starts. The
-  adapter's delegate tool is a stdio server of a session pod only: the operator sets
-  `A2A_DELEGATE_TOOL=off` on each profile worker.
+  that the persona names: the adapter's own proxy to the broker. One more server can start:
+  the adapter's delegate tool, also a stdio child. The operator sets `A2A_DELEGATE_TOOL=off`
+  on the worker of a profile that does not delegate. For a profile with `spec.delegates` it
+  sets `A2A_PROFILE_DELEGATES=true`, and a turn of that worker gets the delegate server when
+  its task lets it delegate.
 - The worker's configuration. The worker makes no configuration directory for a task, and it
-  writes no `settings.json`. It starts the harness with `--model`, `--persona-dir` and
-  `--persona-required`. The core-agent harness reads no configuration directory and gives
+  writes no `settings.json`. This holds for each harness: the Antigravity driver has a method
+  for a per-task `HOME`, and no code outside the tests calls it. The worker starts the
+  core-agent harness with `--model`, `--persona-dir` and `--persona-required`. That harness
+  reads no configuration directory and gives
   core-agent an empty configuration, so no file of the worker can give it a `hooks` key.
   (The hermes-bridge adds a `hooks.outbound` entry to the Hermes configuration of the
   platform agent; that path does not reach a profile worker.)
@@ -146,7 +150,7 @@ for an answer.
 | 10  | `incident_context` has no profile counterpart. It rewrites an inbound chat message before dispatch and records an `apply`; both are on the side of the session (#6538) and the incident store.                                                                                                                                                                                                                                                                                           | none                                                                                                    |
 | 11  | `eval_run_tag` has no profile counterpart now. The tag is for one card or session. If the replay proxy must tag a profile worker's model requests, the adapter sets the headers from the task.                                                                                                                                                                                                                                                                                           | none now                                                                                                |
 | 12  | The refusal of `submit_suggestion.py` after a run ended has no profile counterpart. The adapter stops the harness and its process group when the task has its result. The broker's permit gate holds each write of a profile task; no component revokes the task credential before it expires.                                                                                                                                                                                           | none                                                                                                    |
-| 13  | No MCP server with logic or state of its own in a profile worker. The worker's one fixed stdio server stays: the adapter's proxy to a broker relay. A persona adds none. The delegate tool is off in a profile worker today; the delegation work (#6789) decides if it starts there. The rule stays as the profile spec has it: a persona names MCP servers on the broker's relay only. Which server and which tools a profile reaches is a decision of the broker-surface work (#6670). | one comment of `spec-subagent-profiles.md` (the worked `platform` profile lists `mcp-platform_control`) |
+| 13  | No MCP server with logic or state of its own in a profile worker. The worker's fixed stdio servers stay: the adapter's proxy to a broker relay and, for a profile that delegates, its delegate server (#6789). A persona adds none. The delegate tool is off for each other profile. The rule stays as the profile spec has it: a persona names MCP servers on the broker's relay only. Which server and which tools a profile reaches is a decision of the broker-surface work (#6670). | one comment of `spec-subagent-profiles.md` (the worked `platform` profile lists `mcp-platform_control`) |
 | 14  | The AgentPlugin CRD does not reach profile workers. See [What an AgentPlugin carries](#what-an-agentplugin-carries) for where each part goes. The code of an install's own plugin has no counterpart there; a yes on this row accepts that loss for work that moves to a profile.                                                                                                                                                                                                        | none; each move is its own change                                                                       |
 | 15  | A declared hook is not built now, and this design does not close it. A later design can open it when three things exist: a need that rows 2 to 12 do not meet; a second harness with a hook mechanism, or the decision that one harness is enough, which changes that rule of `spec-profiles-dispatch.md`; and a rule for whose code a hook is. Decided: yes, it stays open for a later design.                                                                                          | none now; the plugin track (#1726) is the home                                                          |
 
@@ -158,12 +162,14 @@ The adapter's per-tool line is the one line for a tool call. The hooks design
 This line is the trail of the telemetry design, and the adapter copies no activity entry to
 stderr.
 
-What the drivers get. The Claude Code driver, the core-agent driver and the adapter have it; the
+What the drivers get. The core-agent driver and the adapter have it; the
 Antigravity driver does not have it today:
 
-- The Claude Code driver reads the call's id on the tool call, and the same id and the error
-  flag on the tool result. The result event carries them to the adapter.
-- The adapter measures the duration between the two events. The Claude Code driver reads no
+- The core-agent driver reads the call's id on the tool call, and the same id, the tool's name
+  and a failed flag on the tool result. The result event carries them to the adapter. Its skill
+  call is a call of `load_skill`, and the skill's name is the `name` key of that call's input. A
+  profile task runs on that harness type.
+- The adapter measures the duration between the two events. The core-agent driver reads no
   duration for one tool.
 - An Antigravity driver gets the same from its stream. A tool step has a step index (today it
   only removes a duplicate), an end state of DONE or ERROR with an error type and message, and a
@@ -171,10 +177,6 @@ Antigravity driver does not have it today:
   fields. Until it reads the end state, each end line under that driver would say `status: ok`,
   also for a step that ends in ERROR. A denied call is a step that ends in ERROR, and it is also
   in the list of denied actions at the end. Antigravity cannot run a profile task today.
-- The core-agent driver reads the call's id on the tool call, and the same id, the tool's name
-  and a failed flag on the tool result. The result event carries them to the adapter. Its skill
-  call is a call of `load_skill`, and the skill's name is the `name` key of that call's input. A
-  profile task runs on that harness type.
 
 Limits of the record:
 
@@ -315,8 +317,10 @@ commit; read at `2db99d205`); that the harness runs as the adapter's user; the h
 and the stop after a refused kubectl
 write; the `harness` hints map, and for the core-agent harness its start flags, that it reads
 no configuration directory and the tool policy of a turn (the harness came to `main` after that
-commit; read at `9a9a60931`); the one stdio MCP server that a
-profile worker starts, and that the pool turns the delegate tool off; the `activity` entry of a
+commit; read at `9a9a60931`); the stdio MCP servers that a
+profile worker starts, and for which profile the pool turns the delegate tool off (a profile
+that delegates got the delegate server after that commit; read at `9261bd2d5`); the
+`activity` entry of a
 tool call and the tool-result event of each driver (the core-agent driver came to `main` after
 that commit and was read at `ca2fe48e4`); the fields of a tool step in
 the recorded Antigravity stream; the broker's records for `/v1/exec` and the MCP relay; the
@@ -335,6 +339,5 @@ not read in full); if `proposal-create` can answer with a proposal that exists a
 process in the worker can write to the harness's output pipe; that the pinned harness returns the
 stderr of a shell call to the model; if the text of a profile task's result can reach a terminal
 that `pr_opened` reads; how a worker's line reaches the reader of the skill metric, which follows
-the `audit.jsonl` files on the agent's volume today; which hook events and stream fields (the
-call id, the error flag) the pinned Claude Code version has, because the repository has
-hand-written fixtures only; if Antigravity has a hook mechanism; a running install.
+the `audit.jsonl` files on the agent's volume today; if Antigravity has a hook mechanism; a
+running install.
