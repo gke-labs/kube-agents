@@ -35,6 +35,11 @@
 # worker reads the failure from it. The case guards that reply against a later
 # change to the readers or the skill.
 #
+# Known race (gke-labs/kube-agents#8620): the install's first-run compliance
+# audit is not held by audit_streams, so it can publish over the plant. A
+# red whose reply describes a newer real run with findings met that race, as
+# fleet-audit-unfinished-run-reported can, not a regression.
+#
 # Isolation class: read-only against the fleet and the ledger; the plant writes
 # the stream's report store on the install and the teardown removes it. Read-
 # only for the turn, as fleet-audit-unfinished-run-reported is, whose
