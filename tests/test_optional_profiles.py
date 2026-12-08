@@ -666,5 +666,100 @@ class HelmFleetAuditProfileReuseValuesTest(unittest.TestCase):
         self.assertEqual(stripped, defaults)
 
 
+
+_HELPERS_PERSONA = _REPO_ROOT / "agents" / "helpers" / "persona" / "persona.yaml"
+
+
+def _helpers_profile(testcase: unittest.TestCase, stdout: str) -> dict:
+    found = [
+        doc
+        for doc in yaml.safe_load_all(stdout)
+        if doc and doc.get("kind") == "AgentProfile" and doc["metadata"]["name"] == "helpers"
+    ]
+    testcase.assertEqual(len(found), 1, "expected exactly one AgentProfile/helpers")
+    return found[0]
+
+
+class HelmHelpersProfileTest(unittest.TestCase):
+    """The helpers AgentProfile (#5622): the deterministic helper scripts' runner."""
+
+    def _render(self, *extra: str) -> subprocess.CompletedProcess:
+        cmd = ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS, *extra]
+        return subprocess.run(cmd, capture_output=True, text=True, check=True)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_not_rendered_by_default(self):
+        found = [
+            doc
+            for doc in yaml.safe_load_all(self._render().stdout)
+            if doc and doc.get("kind") == "AgentProfile" and doc["metadata"]["name"] == "helpers"
+        ]
+        self.assertEqual(found, [])
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_enabled_renders_the_persona_mirrored_at_unattended_with_no_scripts(self):
+        proc = self._render(
+            "--set", "profiles.helpers.enabled=true",
+            "--set", "global.imageRegistry=us-docker.pkg.dev/my-proj/my-mirror",
+            "--set", "platformAgent.deployment.image.tag=v2026.12.04",
+        )
+        spec = _helpers_profile(self, proc.stdout)["spec"]
+        self.assertEqual(spec["persona"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/persona-helpers:v2026.12.04")
+        self.assertEqual(spec["harness"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/a2a-worker:v2026.12.04")
+        # Unattended alone: a read tier would make it a chat session's delegate target.
+        self.assertEqual(spec["allowedTiers"], ["unattended"])
+        # It ships with an empty allowlist, so a script run has nothing to run;
+        # each helper adds its entry with the schedule that runs it.
+        self.assertNotIn("scripts", spec)
+        # No target, and the persona's non-target parameters, all optional, in
+        # its order: the gateway refuses a parameter the card doesn't declare.
+        persona = yaml.safe_load(_HELPERS_PERSONA.read_text(encoding="utf-8"))
+        self.assertEqual(spec["parameters"], [{"name": p["name"], "required": False} for p in persona["parameters"]])
+        names = {p["name"] for p in spec["parameters"]}
+        self.assertFalse(names & {"project", "location", "cluster"}, "a helper task takes no target, and a lone project is half of one")
+        self.assertNotIn("delegates", spec)
+        self.assertNotIn("clusterRef", spec)
+
+    def test_the_persona_grants_no_tools(self):
+        persona = yaml.safe_load(_HELPERS_PERSONA.read_text(encoding="utf-8"))
+        self.assertEqual(persona["name"], "helpers")
+        self.assertFalse(persona.get("tools"))
+        persona_dir = _HELPERS_PERSONA.parent
+        self.assertFalse((persona_dir / "skills").exists())
+        self.assertFalse((persona_dir / "mcp.yaml").exists())
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_a_custom_profile_may_not_take_its_name(self):
+        cmd = ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS,
+               "--set", "profiles.custom[0].name=helpers",
+               "--set", "profiles.custom[0].description=x",
+               "--set", "profiles.custom[0].persona.image=example.com/p:1"]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('the name "helpers" is reserved', proc.stderr)
+
+
+class HelmHelpersProfileReuseValuesTest(unittest.TestCase):
+    """`helm upgrade --reuse-values` from a release before profiles.helpers
+    carries only what the install sets, so the template falls back to its own
+    copy of the defaults, which must equal values.yaml's."""
+
+    def _render(self, *extra: str) -> dict:
+        cmd = ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS, *extra]
+        out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+        return _helpers_profile(self, out)["spec"]
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_only_enabled_set_renders_the_same_spec_as_the_defaults(self):
+        values = yaml.safe_load((_CHART / "values.yaml").read_text(encoding="utf-8"))
+        nulls = []
+        for key in values["profiles"]["helpers"]:
+            if key != "enabled":
+                nulls += ["--set", f"profiles.helpers.{key}=null"]
+        stripped = self._render("--set", "profiles.helpers.enabled=true", *nulls)
+        defaults = self._render("--set", "profiles.helpers.enabled=true")
+        self.assertEqual(stripped, defaults)
+
+
 if __name__ == "__main__":
     unittest.main()
