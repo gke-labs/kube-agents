@@ -142,8 +142,8 @@ func TestTheRestorePodWidensForwardAndNotOnTheWayBack(t *testing.T) {
 			s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)
 			s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
 			s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
-			// Registered at once, so a setup failure below still frees the
-			// fixed ports for the cluster tests after it.
+			// Registered at once, so a setup failure below still stops the
+			// cluster before the next case starts its own.
 			t.Cleanup(func() { shutdown(s2, s1, s0) })
 			nc, err := nats.Connect(s1.ClientURL())
 			if err != nil {
@@ -254,8 +254,8 @@ func TestTheDriftWarningIsOfTheRestoredWidth(t *testing.T) {
 				s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)
 				s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
 				s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
-				// Registered at once, so a setup failure below still frees the
-				// fixed ports for the cluster tests after it.
+				// Registered at once, so a setup failure below still stops the
+				// cluster before the next case starts its own.
 				t.Cleanup(func() { shutdown(s2, s1, s0) })
 				conn, err := nats.Connect(s1.ClientURL())
 				if err != nil {

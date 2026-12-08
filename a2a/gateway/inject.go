@@ -119,10 +119,11 @@ const (
 	// costs, so it gets a turn's bound.
 	probeParam   = "probe"
 	probeTimeout = turnTimeout
-	// usageParam=usageChain asks a probed read for the front door's usage
-	// (ConversationState.Usage). The per-poll probe leaves it out because
-	// summing a delegation chain reads one stream per link; a caller asks
-	// once, after the terminal.
+	// usageParam=usageChain asks a probed read for the chain read: the front
+	// door's usage (ConversationState.Usage) and, from the same stream
+	// reads, each child's state and text (ConversationState.Children). The
+	// per-poll probe leaves it out because the chain read reads one stream
+	// per link; a caller asks once, after the terminal.
 	usageParam = "usage"
 	usageChain = "chain"
 
@@ -598,6 +599,18 @@ type probeReport struct {
 	// chat surface, the console or the A2A door reports a pod name.
 	Route      string  `json:"route,omitempty"`
 	SessionPod *string `json:"sessionPod"`
+	// Children is each child task the chain delegated, in the order
+	// delegated, as its stream read at the probe (ConversationState.
+	// Children): its id and addressee, its state, and the result it
+	// returned or the question it paused on. Present only on a read that
+	// asked for the chain's usage (usageParam), which reads those streams
+	// anyway: [] when the chain delegated nothing, and absent on every
+	// other read, on a read of a task that is not a chain's root, and on a
+	// door older than the field. A pointer for the same reason as
+	// Activity. A harness folds a child's text into what it grades only
+	// where the room was shown it; this field says what the child returned,
+	// not what anyone saw.
+	Children *[]probeChild `json:"children,omitempty"`
 	// LastPost is the newest post entry on this conversation, if any: the
 	// last thing the relay said, for a caller deciding what a stalled task
 	// was doing.
@@ -607,6 +620,22 @@ type probeReport struct {
 	// fields are then whatever was learned before the failure and must not
 	// be read as "nothing there".
 	Error string `json:"error,omitempty"`
+}
+
+// probeChild is one delegated child on the probe's wire (probeReport.Children,
+// ChildState). Each text is bounded like an entry, as the root's Result is.
+type probeChild struct {
+	TaskID        string `json:"taskId"`
+	Addressee     string `json:"addressee,omitempty"`
+	ExecutorState string `json:"executorState,omitempty"`
+	Final         bool   `json:"final,omitempty"`
+	Unread        bool   `json:"unread,omitempty"`
+	Result        string `json:"result,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	Question      string `json:"question,omitempty"`
+	// TerminalSource is whose word a final child's end is, "executor" or
+	// "supervisor" (ChildState.TerminalSource); absent until it is final.
+	TerminalSource string `json:"terminalSource,omitempty"`
 }
 
 // injectSubmission is one accepted POST, kept by its backend message id so
@@ -2271,6 +2300,23 @@ func (a *InjectAdapter) runProbe(ctx context.Context, key, taskID string, chainU
 		ChildCount:      state.ChildCount,
 		Route:           state.Route,
 		SessionPod:      state.SessionPod,
+	}
+	if state.Children != nil {
+		kids := make([]probeChild, 0, len(state.Children))
+		for _, c := range state.Children {
+			kids = append(kids, probeChild{
+				TaskID:         c.TaskID,
+				Addressee:      c.Addressee,
+				ExecutorState:  string(c.State),
+				Final:          c.Final,
+				Unread:         c.Unread,
+				Result:         truncateRunes(c.Result, injectMaxEntryBytes),
+				Reason:         truncateRunes(c.Reason, injectMaxEntryBytes),
+				Question:       truncateRunes(c.Question, injectMaxEntryBytes),
+				TerminalSource: string(c.TerminalSource),
+			})
+		}
+		report.Children = &kids
 	}
 	// Non-nil is the fact that the stream was read (ConversationState.
 	// Activity), and the pointer carries that fact onto the wire.

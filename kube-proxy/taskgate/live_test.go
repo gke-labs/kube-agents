@@ -163,6 +163,60 @@ func TestFileIdentitiesChangedEntryIsRevokedNotRemoved(t *testing.T) {
 	}
 }
 
+// Two different bad files that fail with the same error are two failures, as in the broker:
+// a failure is keyed on the bytes and the error, not the error alone.
+func TestFileIdentitiesSameErrorDifferentBytesCountsTwice(t *testing.T) {
+	path := identityFile(t, entryFor(testWorker))
+	f := NewFileIdentities(path, time.Hour, slog.New(slog.DiscardHandler))
+	writeIdentityFile(t, path, "")
+	f.check()
+	f.check()
+	if _, failures := gateMetrics(t, f); failures != 1 {
+		t.Fatalf("failures = %v, want 1 for one blank file checked twice", failures)
+	}
+	writeIdentityFile(t, path, "  \n")
+	f.check()
+	if _, failures := gateMetrics(t, f); failures != 2 {
+		t.Errorf("failures = %v, want 2: a second, different blank file fails with the same error but is a new failure", failures)
+	}
+}
+
+// A stat failure that clears with the file unchanged (a symlink restored to the same
+// target) re-arms the failure count, so the next outage is counted again.
+func TestFileIdentitiesRecoveryToTheSameFileRearmsTheFailureCount(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.json")
+	writeIdentityFile(t, target, entryFor(testWorker))
+	link := filepath.Join(dir, "identities.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	f := NewFileIdentities(link, time.Hour, slog.New(slog.DiscardHandler))
+	if !f.Callers().Has(testWorker) {
+		t.Fatal("the map behind the link did not load")
+	}
+	outage := func(want float64) {
+		t.Helper()
+		if err := os.Remove(link); err != nil {
+			t.Fatalf("remove link: %v", err)
+		}
+		f.check()
+		f.check()
+		if _, failures := gateMetrics(t, f); failures != want {
+			t.Errorf("failures = %v, want %v", failures, want)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("restore link: %v", err)
+		}
+		f.check()
+	}
+	outage(1)
+	outage(2)
+	if !f.Callers().Has(testWorker) {
+		t.Error("the worker is gone after the link came back")
+	}
+}
+
 // A file that can't be parsed keeps the last good map and its generation, and is counted
 // once however often it is checked; the next good file loads.
 func TestFileIdentitiesBadFileKeepsTheLastGoodMap(t *testing.T) {
@@ -313,6 +367,10 @@ func TestLoadFileConfig(t *testing.T) {
 	}
 	if cfg == nil || cfg.Live != live || cfg.ProfileAudience != testAudience || cfg.Identities != nil {
 		t.Fatalf("cfg = %+v, want the gate on with live and no env map", cfg)
+	}
+	// The log read rule needs the platform namespace in file mode too.
+	if cfg, err := LoadFileConfig(envOf(map[string]string{ProfileAudienceEnv: testAudience, PlatformNamespaceEnv: testPlatformNamespace}), live); err != nil || cfg.PlatformNamespace != testPlatformNamespace {
+		t.Errorf("with %s set: cfg %+v err %v, want the platform namespace %q", PlatformNamespaceEnv, cfg, err, testPlatformNamespace)
 	}
 	// A file with no audience admits no worker: ErrNoProfileAudience, for the binary to report.
 	if cfg, err := LoadFileConfig(envOf(map[string]string{IdentitiesEnv: testIdentityMap}), live); cfg != nil || !errors.Is(err, ErrNoProfileAudience) || !strings.Contains(err.Error(), IdentitiesFileEnv) {

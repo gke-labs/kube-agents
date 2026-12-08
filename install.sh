@@ -68,6 +68,18 @@ readonly NETWORK_POLICY_ENFORCEMENT_ANNOTATION="kubeagents.x-k8s.io/network-poli
 readonly NP_ENFORCEMENT_ENFORCED="enforced"
 readonly NP_ENFORCEMENT_ENABLED_BY_INSTALL="enabled-by-install"
 readonly NP_ENFORCEMENT_ABSENT_ACCEPTED="absent-accepted"
+# The image defaults of the three daily alert ceilings that count alerts, for
+# the closing summary only: no apply reads them. session_kv_server.py is their
+# home, and tests/test_install_script.py holds these equal to it. The Info
+# bucket counts nothing, so the summary leaves it to the docs page.
+readonly ALERT_DAILY_LIMIT_DEFAULT_CRITICAL=10
+readonly ALERT_DAILY_LIMIT_DEFAULT_WARNING=5
+readonly ALERT_DAILY_LIMIT_DEFAULT_DRIFT=20
+readonly ALERT_DAILY_LIMIT_DOCS_URL="https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling"
+# spec.harness.eventWatcher.enabled of the install's PlatformAgent, and what
+# live_event_watcher_enabled prints when it cannot read the field.
+readonly EVENT_WATCHER_ENABLED_JSONPATH='{.items[0].spec.harness.eventWatcher.enabled}'
+readonly EVENT_WATCHER_STATE_UNREAD="unread"
 # Where read_recorded_install_env_values parks what one evaluation of
 # install.env found, mangled onto the key. A key the file can assign is a shell
 # name, so the mangled slot is one too.
@@ -1650,6 +1662,52 @@ print_web_console_access() {
   echo -e "  • ${C_CYAN}Web Console:${C_RESET} ${C_GREEN}Enabled${C_RESET}"
   echo -e "    ${C_YELLOW}Workstation Access Command:${C_RESET} kubectl port-forward svc/${WEB_CONSOLE_SERVICE} -n ${namespace} ${WEB_CONSOLE_PORT}:${WEB_CONSOLE_PORT}"
   echo -e "    ${C_YELLOW}Browser URL:${C_RESET} ${C_UNDERLINE}http://localhost:${WEB_CONSOLE_PORT}${C_RESET}"
+}
+
+# spec.harness.eventWatcher.enabled on the live PlatformAgent: "false", "true",
+# nothing when the field is absent (the watcher then runs), or
+# EVENT_WATCHER_STATE_UNREAD when the read failed. $1 namespace, $2 context.
+live_event_watcher_enabled() {
+  local value
+  if value="$( (trap - ERR; kubectl --context "$2" --request-timeout="$KUBECTL_PROBE_REQUEST_TIMEOUT" \
+    get "$PLATFORM_AGENT_CRD_NAME" -n "$1" -o "jsonpath=${EVENT_WATCHER_ENABLED_JSONPATH}" 2>/dev/null) )"; then
+    printf '%s' "$value"
+  else
+    printf '%s' "$EVENT_WATCHER_STATE_UNREAD"
+  fi
+}
+
+# One ceiling for the closing summary: the install.env key $1 of this run, or
+# the image default $2 when the key is empty. 0 removes the cap.
+alert_daily_limit_summary() {
+  local key=$1 value
+  value="${!key:-}"
+  if [ -z "$value" ]; then
+    printf '%s (default)' "$2"
+  elif [ "$((10#$value))" -eq 0 ]; then
+    printf 'no cap'
+  else
+    printf '%s' "$((10#$value))"
+  fi
+}
+
+# The closing summary's lines on alerts: whether the event watcher runs, and
+# the daily alert ceilings as install.env sets them, with the keys that change
+# them. $1 is live_event_watcher_enabled's answer: only "false" stops the
+# watcher. The ceilings are not read from the PlatformAgent, so an entry that
+# reached its spec.deployment.env another way is not in this text.
+print_event_watcher_summary() {
+  case "${1:-}" in
+    false)
+      echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} Off (spec.harness.eventWatcher.enabled is false on the PlatformAgent, so no cluster event raises an alert)" ;;
+    "$EVENT_WATCHER_STATE_UNREAD")
+      echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} On by default (this run could not read its state from the PlatformAgent)" ;;
+    *)
+      echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} ${C_GREEN}On${C_RESET} (Warning and Critical events in every watched cluster raise alerts)" ;;
+  esac
+  echo -e "  • ${C_CYAN}Daily Alert Ceiling (install.env):${C_RESET} Critical $(alert_daily_limit_summary ALERT_DAILY_LIMIT_CRITICAL "$ALERT_DAILY_LIMIT_DEFAULT_CRITICAL"), Warning $(alert_daily_limit_summary ALERT_DAILY_LIMIT_WARNING "$ALERT_DAILY_LIMIT_DEFAULT_WARNING"), GitOpsDrift $(alert_daily_limit_summary ALERT_DAILY_LIMIT_DRIFT "$ALERT_DAILY_LIMIT_DEFAULT_DRIFT") alerts a day, counted across all clusters"
+  echo -e "    An alert past its ceiling does not go to chat, and no triage starts. The count resets at 00:00 UTC."
+  echo -e "    Change a ceiling with ${C_BOLD}ALERT_DAILY_LIMIT_CRITICAL${C_RESET}, ${C_BOLD}ALERT_DAILY_LIMIT_WARNING${C_RESET} or ${C_BOLD}ALERT_DAILY_LIMIT_DRIFT${C_RESET} in install.env: ${C_UNDERLINE}${ALERT_DAILY_LIMIT_DOCS_URL}${C_RESET}"
 }
 
 # How GKE writes the shape. bash 3.2, still macOS's /bin/bash, has no ${var^}.
@@ -9697,6 +9755,7 @@ main() {
   if is_truthy "${PARAM_ENABLE_WEB_CONSOLE:-${WEB_CONSOLE_ENABLED:-$DEFAULT_ENABLE_WEB_CONSOLE}}"; then
     print_web_console_access "$namespace"
   fi
+  print_event_watcher_summary "$(live_event_watcher_enabled "$namespace" "$expected_ctx")"
   if is_truthy "${PARAM_ENABLE_STOCKOUT_INVESTIGATOR:-$DEFAULT_ENABLE_STOCKOUT_INVESTIGATOR}"; then
     echo -e "  • ${C_CYAN}GKE Stockout Investigator:${C_RESET} ${C_GREEN}Enabled${C_RESET} (monitoring cluster-autoscaler noScaleUp events)"
   else

@@ -297,6 +297,12 @@ func NewHandler(cfg Config) (http.Handler, error) {
 				ev := eventFrom(req)
 				ev.Err = err
 				switch {
+				case errors.Is(context.Cause(req.Context()), ErrStreamClosed) && !isHijacked(w):
+					// Streams.Close ended the stream before the upstream answered: the caller
+					// gets what a stream Close reached before it was tracked gets.
+					ev.Outcome = OutcomeCanceled
+					writeStatus(w, http.StatusUnauthorized, metav1.StatusReasonUnauthorized, authFailedMessage)
+					return
 				case req.Context().Err() != nil:
 					ev.Outcome = OutcomeCanceled
 				case isHijacked(w):
@@ -337,6 +343,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// the event is recorded before the panic carries on to the server.
 		p := recover()
 		switch {
+		case p == nil && ev.Outcome == OutcomeForwarded && errors.Is(ev.Err, ErrStreamClosed):
+			// The reverse proxy ends an upgraded session Streams.Close closed without the
+			// abort panic: canceled too, not a forwarded request that failed.
+			ev.Outcome = OutcomeCanceled
 		case p == nil:
 		case p == http.ErrAbortHandler && (r.Context().Err() != nil || errors.Is(ev.Err, ErrStreamClosed)):
 			// A stream Streams.Close ended aborts the copy too; it is canceled, not an
