@@ -86,6 +86,9 @@ class PinsMatchTheSandboxImage(unittest.TestCase):
     def test_scale_nightly_installs_through_the_script(self):
         text = _SCALE_NIGHTLY.read_text()
         self.assertIn('TOFU_INSTALLER="$REPO/hack/install-opentofu.sh"', text)
+        # Run through bash, so a lost executable bit cannot break it, and a failed
+        # install is a setup failure (2), not a red run (1).
+        self.assertIn('bash "$TOFU_INSTALLER" >/dev/null || exit "$EXIT_SETUP"', text)
         self.assertNotIn("get.opentofu.org", text)
 
 
@@ -152,7 +155,8 @@ class InstallRuns(unittest.TestCase):
 
     def test_retries_outlast_the_release_cdn_floor(self):
         """curl's backoff for DOWNLOAD_RETRIES meets the image builds' floor."""
-        waited = curl_retry_seconds(f"--retry {self.retries} --retry-all-errors")
+        max_time = _script_value("RETRY_MAX_TIME_SECONDS", self.text)
+        waited = curl_retry_seconds(f"--retry {self.retries} --retry-all-errors --retry-max-time {max_time}")
         self.assertGreaterEqual(waited, GITHUB_RELEASE_RETRY_FLOOR_SECONDS)
 
     def test_checksum_mismatch_installs_nothing(self):

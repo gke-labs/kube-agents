@@ -43,7 +43,11 @@ TARGET_ARCH="${OPENTOFU_ARCH:-}"
 readonly DOWNLOAD_RETRIES=8
 readonly CONNECT_TIMEOUT_SECONDS=20
 # Seconds one transfer attempt may take.
-readonly DOWNLOAD_TIMEOUT_SECONDS=300
+readonly DOWNLOAD_TIMEOUT_SECONDS=120
+# Seconds after which curl starts no further retry: above the 255 s of backoff,
+# so a stalled CDN, whose attempts each run to the timeout, ends the install in
+# about this plus one attempt rather than nine attempts' worth.
+readonly RETRY_MAX_TIME_SECONDS=600
 readonly BINARY_NAME="tofu"
 readonly BINARY_MODE="0755"
 
@@ -100,7 +104,7 @@ main() {
   # The URL stays on the curl line, where tests/test_third_party_download_retry.py
   # reads it to hold the retry flags.
   if ! curl --proto '=https' --tlsv1.2 -fsSL \
-    --retry "$DOWNLOAD_RETRIES" --retry-all-errors \
+    --retry "$DOWNLOAD_RETRIES" --retry-all-errors --retry-max-time "$RETRY_MAX_TIME_SECONDS" \
     --connect-timeout "$CONNECT_TIMEOUT_SECONDS" --max-time "$DOWNLOAD_TIMEOUT_SECONDS" \
     -o "${work}/${archive}" \
     "https://github.com/opentofu/opentofu/releases/download/v${OPENTOFU_VERSION}/${archive}"; then

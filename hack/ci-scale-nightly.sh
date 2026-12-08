@@ -34,6 +34,9 @@
 #
 #   SCALE_PROJECT_ID=<project> SCALE_FLEET_SIZE=S hack/ci-scale-nightly.sh
 #
+# hack/install-opentofu.sh installs Linux builds only, into /usr/local/bin: on a
+# Mac, or without root, put `tofu` on PATH first.
+#
 # Exit: the run's own, 0 green and 1 red; 2 is a step before the run that could not run
 # (sweep, install, up); 143 is a signal.
 set -euo pipefail
@@ -67,7 +70,7 @@ log() { printf '%s ci-scale-nightly: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 ensure_tools() {
   if ! command -v tofu >/dev/null; then
     log "installing OpenTofu"
-    "$TOFU_INSTALLER" >/dev/null
+    bash "$TOFU_INSTALLER" >/dev/null || exit "$EXIT_SETUP"
   fi
   if ! command -v helm >/dev/null; then
     log "installing Helm"
