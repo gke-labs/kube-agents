@@ -24,7 +24,7 @@ export default defineConfig({
     starlight({
       title: 'kube-agents',
       description:
-        'An autonomous agentic harness for Kubernetes. Proactive fleet audits, declarative GitOps remediation, and ChatOps in one place.',
+        'An open-source GKE operations teammate in the gke-labs organization: read-only fleet audits, upgrade readiness, and reviewed GitOps pull requests.',
       logo: undefined,
       social: [
         {
@@ -37,18 +37,9 @@ export default defineConfig({
         baseUrl:
           'https://github.com/gke-labs/kube-agents/edit/main/docs/site/',
       },
-      // Pin dark theme before first paint. Belt-and-braces with the
-      // theme.css overrides that already apply under both
-      // [data-theme='light'] and [data-theme='dark'].
+      // Client-side Mermaid renderer (light & dark theme aware). Upgrades
+      // ```mermaid code blocks to SVG diagrams. See public/mermaid-render.js.
       head: [
-        {
-          tag: 'script',
-          attrs: { 'is:inline': true },
-          content: "document.documentElement.dataset.theme = 'dark';",
-        },
-        // Client-side Mermaid renderer. Upgrades ```mermaid code blocks
-        // to SVG diagrams and tucks the source in a <details> block.
-        // See public/mermaid-render.js.
         {
           tag: 'script',
           attrs: {
@@ -57,38 +48,15 @@ export default defineConfig({
           },
         },
       ],
-      // Palette + typography live in one file so the whole visual
-      // system is swappable.
+      // Dual-theme palette (light default with dark slate toggle) and splash
+      // landing page layout.
       customCss: ['./src/styles/theme.css'],
-      // Night Owl is the closest bundled syntax theme to the sampled
-      // terminal palette (navy ground; cyan / violet / coral / amber
-      // tokens). Surfaces are pinned to this site's own navy so a code
-      // block reads as an inset buffer rather than a foreign panel.
       expressiveCode: {
-        themes: ['night-owl'],
-        styleOverrides: {
-          codeBackground: '#0b1322',
-          borderColor: '#2b3650',
-          // Expressive Code already gives an overflowing block a
-          // permanent scrollbar rather than an overlay one; these only
-          // move it off Night Owl's blue (#084d8180) onto the site's
-          // teal, so it reads as part of the block's frame. The table
-          // rule in theme.css matches these two values.
-          scrollbarThumbColor: '#2090af80',
-          scrollbarThumbHoverColor: '#2acacacc',
-          frames: {
-            editorTabBarBackground: '#0a1120',
-            editorActiveTabBackground: '#0b1322',
-            terminalBackground: '#0b1322',
-            terminalTitlebarBackground: '#0a1120',
-          },
-        },
+        themes: ['github-light', 'github-dark-default'],
       },
-      // Empty component override drops the theme toggle from the
-      // navbar: the palette is a single dark terminal scheme, so
-      // there is no second theme to switch to.
+      // ThemeProvider defaults new visitors to light mode while keeping
+      // Starlight's native ThemeSelect toggle active in the navbar.
       components: {
-        ThemeSelect: './src/components/ThemeSelect.astro',
         ThemeProvider: './src/components/ThemeProvider.astro',
         Hero: './src/components/Hero.astro',
       },
@@ -97,49 +65,80 @@ export default defineConfig({
           label: 'Overview',
           items: [
             { label: 'Introduction', link: '/' },
-            { label: 'What is kube-agents', link: '/overview/what-is-kube-agents/' },
-            { label: 'Proactive autonomy', link: '/overview/proactive-autonomy/' },
+            { label: 'Why kube-agents', link: '/overview/what-is-kube-agents/' },
+            { label: 'Models, cost, and BYOT', link: '/overview/models-and-cost/' },
+            { label: 'Trust, security, and autonomy', link: '/overview/trust-and-autonomy/' },
             { label: 'A day with kube-agents', link: '/overview/day-in-the-life/' },
+            { label: 'Proactive autonomy', link: '/overview/proactive-autonomy/' },
             { label: 'Architecture', link: '/overview/architecture/' },
           ],
         },
         {
           label: 'Install',
           items: [
-            { label: 'Prerequisites', link: '/install/prerequisites/' },
             { label: 'Quick start (GKE)', link: '/install/quickstart-gke/' },
+            { label: 'Prerequisites', link: '/install/prerequisites/' },
             { label: 'Enterprise Helm & GitOps', link: '/install/enterprise-gitops/' },
             { label: 'First prompts', link: '/install/first-prompts/' },
             { label: 'Using kube-agents over MCP', link: '/install/mcp/' },
             { label: 'Slack app setup', link: '/install/slack-app/' },
             { label: 'Microsoft Teams app setup', link: '/install/teams-app/' },
-            { label: 'Manual install', link: '/install/manual/' },
-            { label: 'Helm and Kind', link: '/install/helm-and-kind/' },
-            { label: 'GitLab as the GitOps forge', link: '/install/gitlab/' },
-            { label: 'Bitbucket as the GitOps forge', link: '/install/bitbucket/' },
-            { label: 'Gitea as the GitOps forge', link: '/install/gitea/' },
             { label: 'Upgrade', link: '/install/upgrade/' },
-            { label: 'Uninstall', link: '/install/uninstall/' },
+            {
+              label: 'More install & forge guides',
+              collapsed: true,
+              items: [
+                { label: 'Manual install', link: '/install/manual/' },
+                { label: 'Helm and Kind', link: '/install/helm-and-kind/' },
+                { label: 'GitLab as the GitOps forge', link: '/install/gitlab/' },
+                { label: 'Bitbucket as the GitOps forge', link: '/install/bitbucket/' },
+                { label: 'Gitea as the GitOps forge', link: '/install/gitea/' },
+                { label: 'Uninstall', link: '/install/uninstall/' },
+              ],
+            },
           ],
-        },
-        {
-          label: 'Concepts',
-          items: [{ autogenerate: { directory: 'concepts' } }],
         },
         {
           label: 'Skill catalog',
           link: '/skills/',
         },
         {
-          label: 'Operator',
-          items: [{ autogenerate: { directory: 'operator' } }],
+          label: 'Concepts',
+          collapsed: true,
+          items: [{ autogenerate: { directory: 'concepts' } }],
         },
         {
-          label: 'Deploy',
+          label: 'Deploy & Operate',
+          collapsed: true,
           items: [{ autogenerate: { directory: 'deploy' } }],
         },
         {
+          label: 'Operator & CRDs',
+          collapsed: true,
+          items: [
+            { label: 'Operator overview', link: '/operator/' },
+            { label: 'PlatformAgent CRD', link: '/operator/platformagent-crd/' },
+            { label: 'AgentProfile CRD', link: '/operator/agentprofile-crd/' },
+            { label: 'AgentPlugin CRD', link: '/operator/agentplugin-crd/' },
+            { label: 'AgentPlugin custom MCP', link: '/operator/agentplugin-custom-mcp/' },
+            { label: 'AgentSchedule CRD', link: '/operator/agentschedule-crd/' },
+            { label: 'Tier CRD', link: '/operator/tier-crd/' },
+            {
+              label: 'CRD Field Schemas (generated)',
+              collapsed: true,
+              items: [
+                { label: 'PlatformAgent fields', link: '/operator/platformagent-fields/' },
+                { label: 'AgentProfile fields', link: '/operator/agentprofile-fields/' },
+                { label: 'AgentPlugin fields', link: '/operator/agentplugin-fields/' },
+                { label: 'AgentSchedule fields', link: '/operator/agentschedule-fields/' },
+                { label: 'Tier fields', link: '/operator/tier-fields/' },
+              ],
+            },
+          ],
+        },
+        {
           label: 'Reference',
+          collapsed: true,
           items: [{ autogenerate: { directory: 'reference' } }],
         },
         {
