@@ -3896,9 +3896,10 @@ func buildA2ASessionNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsCluster
 //     (planA2ABusReload) and for each server's running version
 //     (readA2ABusRunningVersions);
 //   - /jsz by pod IP, for the meta-group checks (checkA2ABusMeta before the
-//     provision Job, pollBusMeta after it);
+//     provision Job, pollBusMeta after it) and the version walk's gate
+//     (readA2ABusWalkGate);
 //   - /jsz?streams=true by pod IP, for each server's stream replicas
-//     (repairBusMeta);
+//     (repairBusMeta, readA2ABusWalkGate);
 //   - /jsz?streams=true&config=true by the Service name, for the bus
 //     migration, a reshape and the session cap (a2aBusStreamState).
 //
