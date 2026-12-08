@@ -9831,6 +9831,36 @@ class GcloudRegionQuotaHintTest(unittest.TestCase):
         self.assertEqual(1, result.exit_code)
         self.assertEqual(stderr, result.stderr)
 
+    def test_a_describe_with_no_quotas_list_is_unchanged(self):
+        # Collectors read these as failed reads and quote stderr as the reason.
+        for stdout in (
+            '{"quotas": null}\n',
+            '{"quotas": {"metric": "CPUS"}}\n',
+            "quotas: not-a-list\n",
+            '{"quotas": [\n',
+            "garbage quotas ][ {\n",
+            "[]\n",
+        ):
+            with self.subTest(stdout=stdout):
+                executor = self.executor(stdout=stdout)
+                result = executor.execute(list(self.DESCRIBE))
+                self.assertEqual(stdout, result.stdout)
+                self.assertEqual("", result.stderr)
+
+    def test_a_describe_that_lists_an_n4_or_c4_row_is_unchanged(self):
+        for metric in ("N4_CPUS", "C4_CPUS"):
+            with self.subTest(metric=metric):
+                stdout = json.dumps({"quotas": [{"limit": 24.0, "metric": metric, "usage": 0.0}]})
+                executor = self.executor(stdout=stdout)
+                result = executor.execute(list(self.DESCRIBE))
+                self.assertEqual(stdout, result.stdout)
+                self.assertEqual("", result.stderr)
+
+    def test_the_line_says_how_to_read_the_value(self):
+        hint = self.hint()
+        self.assertIn("-1 is unlimited", hint)
+        self.assertIn("an empty value is unconfirmed (it may be 0), not open", hint)
+
     def test_a_describe_without_quotas_in_its_output_is_unchanged(self):
         executor = self.executor(stdout='{"name": "us-central1"}\n')
 
@@ -9923,6 +9953,19 @@ class GcloudRegionQuotaHintTest(unittest.TestCase):
             )
         )
         self.assertEqual(documented_argv, suggested_argv)
+
+    def test_the_suggested_read_matches_the_stockout_sop(self):
+        # The SOP's Remediation Feasibility Gate carries the third copy, with
+        # every value a placeholder.
+        sop = (
+            Path(__file__).resolve().parent.parent / "governance" / "stockout_prevention_sop.md"
+        ).read_text(encoding="utf-8")
+        documented = re.findall(r"`(gcloud alpha services quota list [^`]*)`", sop)
+        self.assertEqual(1, len(documented), documented)
+        self.assertEqual(
+            shlex.split(documented[0]),
+            shlex.split(self.suggested_command(self.hint(project="<project>", region="<region>"))),
+        )
 
     def test_the_line_is_never_read_as_a_refusal_or_a_halt(self):
         import importlib.util

@@ -229,7 +229,13 @@ KUBECTL_HOST_HINT_UNNAMED = (
 # Remediation Feasibility Gate give; keep the three in step. Profile callers
 # never get the line: task confinement admits no `alpha services quota` read.
 GCLOUD_REGION_QUOTA_HINT_WORDS = ("compute", "regions", "describe")
-GCLOUD_REGION_QUOTA_HINT_STDOUT_MARKER = "quotas"
+# The field the describe's output must carry as a list, in `-o json` or the
+# default YAML. Collectors read an exit-0 describe without one as a failed read
+# and quote its stderr as the reason, so it gets no line.
+GCLOUD_REGION_QUOTA_HINT_QUOTAS_FIELD = "quotas"
+# A describe whose output already lists one of these named a per-family row the
+# line would deny.
+GCLOUD_REGION_QUOTA_HINT_LISTED_METRICS = ("N4_CPUS", "C4_CPUS")
 GCLOUD_REGION_QUOTA_HINT_PROJECT_FLAG = "--project"
 # Only a plain region or project id is copied into the command; anything else
 # keeps its placeholder rather than carrying caller text into the line.
@@ -250,6 +256,8 @@ GCLOUD_REGION_QUOTA_HINT = (
     "gcloud compute regions describe lists no per-family CPU quota row for N4, C4 and the newer families"
     " (no N4_CPUS or C4_CPUS), and a missing row is not a limit of 0. Their limit is in"
     " Service Usage, as a limit only with no usage, so the headroom under it is not measured."
+    " The value is the limit in vCPUs: -1 is unlimited, and an empty value is unconfirmed"
+    " (it may be 0), not open."
     " Read it as its own command, not piped or chained, with " + GCLOUD_FAMILY_QUOTA_PLACEHOLDER
     + " in upper case (N4, C4): " + GCLOUD_FAMILY_QUOTA_READ
 )
@@ -11483,19 +11491,39 @@ def _is_get_credentials(argv: list[str]) -> bool:
     return words[:3] == ["container", "clusters", "get-credentials"]
 
 
+def _describe_printed_a_quotas_list(stdout: str) -> bool:
+    """Whether a describe's stdout parses, as JSON or YAML, to an object with a `quotas` list.
+
+    stdout is already held to the executor's output cap, and an unparsable
+    document is simply no list.
+    """
+    try:
+        parsed = json.loads(stdout)
+    except ValueError:
+        try:
+            import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
+
+            parsed = yaml.safe_load(stdout)
+        except Exception:  # yaml.YAMLError, or pyyaml absent
+            return False
+    return isinstance(parsed, dict) and isinstance(parsed.get(GCLOUD_REGION_QUOTA_HINT_QUOTAS_FIELD), list)
+
+
 def _with_region_quota_hint(argv: list[str], result: ExecutionResult) -> ExecutionResult:
     """`result`, plus the per-family quota read after a describe that printed its quotas.
 
     See GCLOUD_REGION_QUOTA_HINT_WORDS. Only `gcloud compute regions describe`
-    (any release track) that exited 0, was not cut, timed out or abandoned, and
-    printed `quotas` on stdout. stdout and the exit code are returned as they
-    came.
+    (any release track) that exited 0, was not cut, timed out or abandoned,
+    printed a `quotas` list on stdout and listed no N4_CPUS or C4_CPUS row.
+    stdout and the exit code are returned as they came.
     """
     if not argv or argv[0] != GCLOUD_EXECUTABLE:
         return result
     if result.exit_code != 0 or result.truncated or result.timed_out or result.abandoned:
         return result
-    if GCLOUD_REGION_QUOTA_HINT_STDOUT_MARKER not in result.stdout:
+    if GCLOUD_REGION_QUOTA_HINT_QUOTAS_FIELD not in result.stdout:
+        return result
+    if any(metric in result.stdout for metric in GCLOUD_REGION_QUOTA_HINT_LISTED_METRICS):
         return result
     words, _ = command_policy._gcloud_words_and_flag(argv)
     if not words:
@@ -11504,6 +11532,8 @@ def _with_region_quota_hint(argv: list[str], result: ExecutionResult) -> Executi
         words = words[1:]
     surface_length = len(GCLOUD_REGION_QUOTA_HINT_WORDS)
     if tuple(words[:surface_length]) != GCLOUD_REGION_QUOTA_HINT_WORDS:
+        return result
+    if not _describe_printed_a_quotas_list(result.stdout):
         return result
     region = words[surface_length] if len(words) > surface_length else ""
     if not GCLOUD_REGION_QUOTA_HINT_REGION_RE.match(region):
