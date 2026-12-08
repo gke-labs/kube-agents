@@ -522,6 +522,22 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         # tests assert it.
         ("compute", "instance-groups", "managed", "describe"),
         ("compute", "instance-groups", "managed", "list"),
+        # The networking SOP's 2.9 (firewall-orphaned-cluster-rule) blind
+        # spot: a managed instance group scaled to zero whose template carries
+        # a dead cluster's node tag. The collector's excerpt names
+        # `instance-templates list --filter=properties.tags.items=<tag>` as
+        # the read that checks it before the rule is deleted. A template's
+        # `properties.metadata` (`startup-script`, `ssh-keys`, a GKE node
+        # pool's `kube-env`) is handled like `instances list`'s: the read is on
+        # instance_metadata.METADATA_READS, so the broker runs it with its own
+        # JSON projection (name, creation time, machine type, tags and the
+        # metadata keys), replaces every metadata value in the answer, and
+        # refuses `--sort-by`, `--flatten` and any `--filter` but a test of the
+        # template's network tags. roles/compute.viewer already grants
+        # compute.instanceTemplates.list to the install's identity. `list`
+        # only: no SOP names a single-template `describe`, which stays refused
+        # with `create` and `delete`, and the tests assert it.
+        ("compute", "instance-templates", "list"),
         ("compute", "sole-tenancy", "node-groups", "list"),
         ("compute", "sole-tenancy", "node-groups", "list-nodes"),
         # The daily `gcp-networking-fabric-audit` cron executes

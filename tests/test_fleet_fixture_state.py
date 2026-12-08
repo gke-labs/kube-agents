@@ -797,6 +797,7 @@ def _healthy_world() -> dict:
                 }}},
                 "status": {"desiredNumberScheduled": 2, "numberReady": 2},
             },
+            "configmap/ci-settings": {"data": {"token": "github_pat_11SYNTHETIC0123456789_abcdefghijklmnopQRSTUV", "branch": "main", "pipeline": "seeded-nightly-rebuild-7f3a"}},
             # seeded-scaled-zero: a switched-off environment, nothing running,
             # and the Gateway status no controller would otherwise write.
             "deployment/storefront": {"spec": {"replicas": 0}},
@@ -3499,6 +3500,7 @@ class ReportTest(_Harness):
                 "stale-client-skew": "converged",
                 "stalled-controller": "converged",
                 "state-sync-controller": "converged",
+                "synthetic-token-configmap": "converged",
                 "volume-mount-agent": "converged",
                 "startup-fail-vm": "converged",
                 "rotated-console-vm": "converged",
