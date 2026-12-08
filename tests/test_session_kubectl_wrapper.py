@@ -122,7 +122,26 @@ class SessionKubectlWrapperTest(unittest.TestCase):
         self.assertIn("does not exist", result.stderr)
         self.assertIn("unset KUBECONFIG", result.stderr)
         self.assertFalse(self.kubectl_log.exists(), "kubectl never ran")
-        self.assertEqual([], self.client_calls(), "a refusal records no write attempt: nothing reached kube-proxy")
+        # The client is asked, as for any failed call under a read-only proxy;
+        # it records only an argv that tried a change, and this one reads.
+        self.assertEqual(["--record-kubectl-write-attempt 1 get --raw /api/v1/pods?limit=500"], self.client_calls())
+
+    def test_a_refused_write_under_a_read_only_proxy_is_still_recorded(self):
+        # A write argv refused for a missing KUBECONFIG is a failure before
+        # kubectl reached kube-proxy, which the record counts the same
+        # (#6816), so it still stops the turn; without the read-only mode or
+        # the record file, nothing is recorded.
+        missing = str(self.tmp / "absent.yaml")
+        done = self.run_wrapper("apply", "-f", "x.yaml", **self.session_env(KUBECONFIG=missing))
+        self.assertEqual(1, done.returncode)
+        self.assertFalse(self.kubectl_log.exists(), "kubectl never ran")
+        self.assertEqual(["--record-kubectl-write-attempt 1 apply -f x.yaml"], self.client_calls())
+        for name, env in (("a writable proxy", self.session_env(KUBECONFIG=missing, KUBE_PROXY_MODE="read-write")),
+                          ("no record file", self.session_env(KUBECONFIG=missing, CREDENTIAL_PROXY_REFUSAL_FILE=""))):
+            with self.subTest(name):
+                self.client_log.unlink(missing_ok=True)
+                self.assertEqual(1, self.run_wrapper("apply", "-f", "x.yaml", **env).returncode)
+                self.assertEqual([], self.client_calls())
 
     def test_a_missing_kubeconfig_leaves_what_names_its_own_cluster_or_none(self):
         missing = str(self.tmp / "absent.yaml")

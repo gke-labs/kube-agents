@@ -217,6 +217,18 @@ if [ -n "${KUBE_PROXY_URL:-}" ]; then
         done
         if [ -n "$refuse" ]; then
           printf '%s\n' "kubectl: KUBECONFIG names $KUBECONFIG, which does not exist, so no cluster is configured for this command. Fetch the cluster's credentials into it first (gcloud container clusters get-credentials), or unset KUBECONFIG and name the cluster with --context." >&2
+          # A refusal is a failure before kubectl reached kube-proxy, which
+          # the write-attempt record below counts the same (#6816): under a
+          # read-only proxy with a record file, a write argv refused here
+          # still stops the turn. The client records only an argv that tried
+          # a change.
+          case "${KUBE_PROXY_MODE:-}" in
+          read-only | read-only-dry-run)
+            if [ -n "${CREDENTIAL_PROXY_REFUSAL_FILE:-}" ]; then
+              PYTHONDONTWRITEBYTECODE=1 python3 -I "$CLIENT" --record-kubectl-write-attempt 1 "$@" </dev/null || true
+            fi
+            ;;
+          esac
           exit 1
         fi
       fi
