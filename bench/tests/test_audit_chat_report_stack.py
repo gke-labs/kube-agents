@@ -47,13 +47,16 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _STACK = _REPO_ROOT / "bench" / "tf" / "prebuilt" / "audit-chat-report"
 _ARM = _STACK / "arm.py"
 _STORE = _STACK / "store.sh"
-# Every case whose task names this stack, read from the task files, so a new
-# one is held to the checks below without an edit here.
+# Every scheduled-run case whose task names this stack, read from the task files
+# and picked by its check type, so a new one is held to the checks below without
+# an edit here, and one that leaves out `since_state_file` fails them. The chat
+# case on this stack uses another check type.
+_SCHEDULED_RUN_CHECK = "type: audit_report_stored"
 _CASES = tuple(
     task
     for task in sorted((_REPO_ROOT / "bench" / "tasks").glob("*/task.yaml"))
     if re.search(r'^\s+stack:\s*"?prebuilt/audit-chat-report"?\s*$', task.read_text(encoding="utf-8"), re.M)
-    and "since_state_file:" in task.read_text(encoding="utf-8")
+    and _SCHEDULED_RUN_CHECK in task.read_text(encoding="utf-8")
 )
 _AGENT_HOME = "/opt/data"
 _MOVED = ".bench-moved"
