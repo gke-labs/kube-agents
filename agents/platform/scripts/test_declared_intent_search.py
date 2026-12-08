@@ -158,6 +158,8 @@ class LinearRedactSecretsTest(unittest.TestCase):
         "user:pass@host with no scheme",
     )
     RUNS = LinearJwtTokenShapeTest.RUNS + (
+        # A scheme could start at every word boundary: the run the scheme-anchored pattern read again from each.
+        "a-" * (2 * 1024 * 1024),
         "a://" * (1024 * 1024),
         "://a:" + "b" * (4 * 1024 * 1024),
         "x://a:b" * (600 * 1024),
@@ -170,6 +172,11 @@ class LinearRedactSecretsTest(unittest.TestCase):
                     self.SCHEME_ANCHORED.sub(rf"\1{search.REDACTED}\2", text),
                     search._URL_CREDENTIAL_RE.sub(rf"\1{search.REDACTED}\2", text),
                 )
+
+    def test_redacts_a_credential_after_a_missing_or_malformed_scheme(self):
+        for text in ("://u:hunter2@h", "1a://u:hunter2@h", "_https://u:hunter2@h"):
+            with self.subTest(text=text):
+                self.assertNotIn("hunter2", search.redact_secrets(text))
 
     def test_many_starts_are_read_in_linear_time(self):
         for text in self.RUNS:
