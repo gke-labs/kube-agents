@@ -530,7 +530,12 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 			// A canceled task whose turn finished anyway won the race:
 			// completed wins, per the payload spec's cancel mapping, as on
 			// the subprocess path.
-			if routeLost {
+			// The note speaks of work still running, so it needs a card. A
+			// chat turn never clears cardsFiled, so it holds for a card any
+			// turn of this task filed. A console or A2A door turn clears it
+			// when the turn starts and when the wait settles its cards, so
+			// here it equals carriedCards: cards the last wait left running.
+			if routeLost && act.cardsFiled.Load() {
 				// Above a declared step's line, which has to stay last.
 				text = chatanswer.WithNote(text, routeLostNote)
 			}

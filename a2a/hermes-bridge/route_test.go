@@ -8,8 +8,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -104,7 +106,7 @@ func (s *routeStore) seenOrigins() []originPut {
 
 // submitFrom is submitIn with the gateway's audience: the conversation the
 // task came from, as the gateway's authority block names it.
-func submitFrom(t *testing.T, c *lib.Client, taskID, contextID, conversation, prompt string) {
+func submitFrom(t *testing.T, c *lib.Client, taskID, contextID, conversation, prompt string) *lib.Envelope {
 	t.Helper()
 	var auth map[string]any
 	if err := json.Unmarshal(authorityFor(t, mintFor(t, c, taskID, "platform")), &auth); err != nil {
@@ -123,6 +125,7 @@ func submitFrom(t *testing.T, c *lib.Client, taskID, contextID, conversation, pr
 	if err := c.Publish(testCtx(t), lib.TaskInSubject("platform", taskID), env); err != nil {
 		t.Fatalf("submission publish: %v", err)
 	}
+	return env
 }
 
 // Before the turn, the bridge records the conversation its session answers:
@@ -351,14 +354,37 @@ func TestAPI_SharedCredentialDoorsDoNotRecordUserRoute(t *testing.T) {
 	}
 }
 
-// A route the store refuses is said in the answer: a turn that ends
-// "completed" and then nothing, while the card's answer goes nowhere, is the
-// failure this exists to end.
+// cardFilingStub is an API server that, on each turn whose number is in
+// files (1-based), marks a card filed as a kanban_create delivery does
+// (activity.go) before it answers. A turn waits on hold when hold names it.
+func cardFilingStub(t *testing.T, b **Bridge, hold map[int]<-chan struct{}, files ...int) *apiStub {
+	t.Helper()
+	var turns atomic.Int32
+	return newAPIStub(t, func(w http.ResponseWriter, _ *http.Request, c apiCall) {
+		turn := int(turns.Add(1))
+		if ch := hold[turn]; ch != nil {
+			<-ch
+		}
+		if slices.Contains(files, turn) {
+			taskID, _, _ := strings.Cut(c.idempotency, "/")
+			(*b).mu.Lock()
+			run := (*b).tasks[taskID]
+			(*b).mu.Unlock()
+			run.act.Load().cardsFiled.Store(true)
+		}
+		writeCompletion(w, c.sessionID, "answer to "+c.prompt)
+	})
+}
+
+// A route the store refuses is said in the answer of a task that filed a
+// card: a turn that ends "completed" and then nothing, while the card's
+// answer goes nowhere, is the failure this exists to end.
 func TestAPI_ARouteThatCannotBeRecordedIsSaidInTheAnswer(t *testing.T) {
 	_, url := startServer(t)
 	store := newRouteStore(t, http.StatusInternalServerError)
-	stub := newAPIStub(t, nil)
-	startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	var b *Bridge
+	stub := cardFilingStub(t, &b, nil, 1)
+	b = startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
 	c := gatewayClient(t, url)
 
 	submitFrom(t, c, "task-lost", "ctx-lost", "gchat:spaces/A/threads/B", "how many pods")
@@ -368,6 +394,52 @@ func TestAPI_ARouteThatCannotBeRecordedIsSaidInTheAnswer(t *testing.T) {
 	}
 	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; !strings.HasSuffix(got, routeLostNote) {
 		t.Fatalf("answer = %q, want it to end with the route-lost note", got)
+	}
+}
+
+// A lost route costs a task that filed no card nothing, so its answer (a
+// greeting) carries no note about work it never started (#7441).
+func TestAPI_ALostRouteIsNotSaidWhenNoCardWasFiled(t *testing.T) {
+	_, url := startServer(t)
+	store := newRouteStore(t, http.StatusInternalServerError)
+	var b *Bridge
+	stub := cardFilingStub(t, &b, nil)
+	b = startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	c := gatewayClient(t, url)
+
+	submitFrom(t, c, "task-hello", "ctx-hello", "gchat:spaces/A/threads/C", "hello")
+	task := waitTerminal(t, c, "task-hello")
+	if task.State != lib.StateCompleted {
+		t.Fatalf("state = %s, want completed", task.State)
+	}
+	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; got != "answer to hello" {
+		t.Fatalf("answer = %q, want %q with no route-lost note: no card was filed", got, "answer to hello")
+	}
+}
+
+// A chat task whose card was filed on an earlier turn still has that card
+// running when a follow-up turn that files none ends it, so the final answer
+// carries the note.
+func TestAPI_ALostRouteIsSaidWhenAnEarlierTurnFiledTheCard(t *testing.T) {
+	_, url := startServer(t)
+	store := newRouteStore(t, http.StatusInternalServerError)
+	var b *Bridge
+	release := make(chan struct{})
+	stub := cardFilingStub(t, &b, map[int]<-chan struct{}{1: release}, 1)
+	b = startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	c := gatewayClient(t, url)
+
+	origin := submitFrom(t, c, "task-earlier", "ctx-earlier", "gchat:spaces/A/threads/D", "check the fleet")
+	waitFor(t, 10*time.Second, "turn 1 in flight", func() bool { return len(stub.seen()) == 1 })
+	sendSteer(t, c, origin, "thanks")
+	waitFor(t, 10*time.Second, "queued", func() bool { return len(steerNotices(t, url, origin.TaskID)) == 1 })
+	close(release)
+	task := waitTerminal(t, c, origin.TaskID)
+	if task.State != lib.StateCompleted || len(stub.seen()) != 2 {
+		t.Fatalf("state %s, %d requests; want completed after two turns", task.State, len(stub.seen()))
+	}
+	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; got != "answer to thanks"+routeLostNote {
+		t.Fatalf("answer = %q, want the follow-up's answer and the route-lost note", got)
 	}
 }
 

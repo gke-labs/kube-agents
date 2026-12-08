@@ -50,9 +50,10 @@ const (
 	// PUT refreshes it, so a day leaves a wide margin.
 	routeMemoryTTL = 24 * time.Hour
 	// routeLostNote follows a completed answer whose route could not be
-	// recorded, so the user is told rather than left waiting for a card's
-	// answer that cannot arrive. A chat turn ends at its acknowledgement and
-	// most file no card, hence "any"; a console turn waits on its cards
+	// recorded, when the task filed a card, so the user is told rather than
+	// left waiting for a card's answer that cannot arrive. A chat turn ends
+	// at its acknowledgement and the task may have filed several cards,
+	// hence "any"; a console turn waits on its cards
 	// (waitsForCardsInTurn), so only one still running is lost, hence "still
 	// running". It is user text (.agents/rules/chat_ux.md): it names no card
 	// or route, and its next step needs no route, since a later turn answers
