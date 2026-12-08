@@ -32,7 +32,8 @@ Eight checks, all offline and standard library only:
     ``description`` is non-empty and at most ``MAX_SKILL_DESCRIPTION_BYTES``
     (1,024 UTF-8 bytes, matching ``a2a/lib/persona/load.go``; pre-existing
     exceptions are pinned in monotonic ratchet
-    ``LEGACY_LONG_DESCRIPTION_SKILLS``).
+    ``LEGACY_LONG_DESCRIPTION_SKILLS``). It reads every skill tree in
+    ``MANIFEST_TREE_GLOBS``: the shipped trees and ``.agents/skills``.
 ``cluster-skill-kubeconfig``
     Every instruction file under ``agents/cluster/skills/`` relies on the
     cluster profile's pinned kubeconfig instead of instructing the agent to run
@@ -111,6 +112,17 @@ from pathlib import Path
 from types import MappingProxyType
 
 REPO = Path(__file__).resolve().parents[1]
+# skill_documents.py lives in deploy/docker rather than here.
+SKILL_DOCUMENTS_DIR = REPO / "deploy" / "docker"
+sys.path.insert(0, str(SKILL_DOCUMENTS_DIR))
+
+from skill_documents import SKILL_ROOT_GLOBS  # noqa: E402
+
+# The skill trees the skill-manifest rule reads: every shipped tree, plus the
+# repository's own skills, which do not ship but which coding agents choose by
+# the same `name` and `description` frontmatter.
+CONTRIBUTOR_SKILL_TREE = ".agents/skills"
+MANIFEST_TREE_GLOBS = (*SKILL_ROOT_GLOBS, CONTRIBUTOR_SKILL_TREE)
 
 # The profile source trees. `chat` is the Chat Agent (the `default` profile),
 # `cluster` is the per-cluster template the Platform Agent scaffolds at runtime,
@@ -1216,6 +1228,26 @@ def skill_directories() -> dict[str, dict[str, Path]]:
     return skills
 
 
+def manifest_skill_directories() -> dict[str, dict[str, Path]]:
+    """Every skill bundle the skill-manifest rule reads, grouped by its tree.
+
+    Wider than skill_directories(), which holds only the profile trees the
+    skill-ref rule resolves names in. Each tree is read one level deep, as
+    `a2a/lib/persona/load.go` reads a persona's skills, so a directory without
+    a SKILL.md is reported rather than skipped; that is why it does not use
+    skill_documents.skill_dirs(), which finds a skill at any depth.
+    """
+    skills: dict[str, dict[str, Path]] = {}
+    for pattern in MANIFEST_TREE_GLOBS:
+        for home in sorted(REPO.glob(pattern)):
+            if not home.is_dir():
+                continue
+            skills[home.relative_to(REPO).as_posix()] = {
+                child.name: child for child in sorted(home.iterdir()) if child.is_dir()
+            }
+    return skills
+
+
 def check_asset_paths(files: list[Path]) -> list[Finding]:
     findings = []
     for path in files:
@@ -1293,7 +1325,7 @@ def check_skill_manifests(
     skills: dict[str, dict[str, Path]],
     legacy_long_descriptions: Mapping[str, int] | None = None,
 ) -> list[Finding]:
-    """Every bundle in every profile, including same-named siblings.
+    """Every bundle in every tree, including same-named siblings.
 
     The pairs matter: agents/platform/skills/gke-storage and
     agents/cluster/skills/gke-storage are different bundles that drift
@@ -1306,8 +1338,8 @@ def check_skill_manifests(
     seen_manifests: set[str] = set()
     for name, directory in (
         (name, directory)
-        for profile in sorted(skills)
-        for name, directory in sorted(skills[profile].items())
+        for tree in sorted(skills)
+        for name, directory in sorted(skills[tree].items())
     ):
         manifest = directory / "SKILL.md"
         rel = manifest.relative_to(REPO)
@@ -1807,10 +1839,11 @@ def main(argv: list[str] | None = None) -> int:
 
     files = instruction_files()
     skills = skill_directories()
+    manifests = manifest_skill_directories()
     findings = (
         check_asset_paths(files)
         + check_skill_refs(files, skills)
-        + check_skill_manifests(skills)
+        + check_skill_manifests(manifests)
         + check_cluster_skill_kubeconfig(files)
         + check_cron_assets()
         + check_cron_delivery()
@@ -1844,6 +1877,8 @@ def main(argv: list[str] | None = None) -> int:
         f"Prompt assets OK: {len(files)} instruction files, "
         f"{sum(len(b) for b in skills.values())} skill bundles "
         f"({', '.join(f'{p} {len(b)}' for p, b in sorted(skills.items()))}), "
+        f"{sum(len(b) for b in manifests.values())} skill manifests in "
+        f"{len(manifests)} trees, "
         f"{sum(len(jobs) for _, jobs in rosters)} cron jobs in {len(rosters)} "
         "rosters, all references resolve."
     )

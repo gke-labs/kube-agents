@@ -4,8 +4,8 @@
 # obtainability 3.26 (`ingress-gateway-healthcheck-mismatch`,
 # gke-labs/kube-agents#2576 item 3). Obtainability 3.17 flags a named
 # targetPort no container declares and 3.16 an empty endpoint set; a numeric
-# mismatch passes both, and the networking audit reads the VPC fabric with no
-# cluster read at all. Check 3.26 cross-checks HTTPRoute and Ingress
+# mismatch passes both, and the networking audit reads the VPC fabric and no
+# in-cluster objects except the Services behind per-Service firewall rules. Check 3.26 cross-checks HTTPRoute and Ingress
 # backendRefs, Service numeric targetPorts, and BackendConfig /
 # HealthCheckPolicy probe ports against the ports and probes the backing pods
 # declare in cluster without requiring an accepted parent Gateway or a live GCP

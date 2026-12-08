@@ -105,6 +105,14 @@ type Config struct {
 	// Content-Length, Transfer-Encoding, Connection and Upgrade is an error: net/http and
 	// the handler manage those themselves.
 	ExtraCallerHeaders []string
+	// UserAgentSuffix, when non-empty, is appended (space-separated) to the outbound
+	// User-Agent header of every forwarded request after caller header sanitization, or set
+	// as the outbound User-Agent when the caller sent none. Preserving the caller's leading
+	// product token keeps API server client-skew checks and audit-log classifiers working.
+	// AuditEvent.UserAgent continues to record the caller's incoming User-Agent. An invalid
+	// value (control characters, leading/trailing spaces, or over 128 bytes) is an error
+	// from NewHandler. Empty leaves outbound User-Agent unchanged.
+	UserAgentSuffix string
 	// CallerPartition names the upstream credential an authenticated caller's requests use,
 	// for an Upstream that chooses a credential per caller or tenant. Its value is part of
 	// the cache key and the in-flight coalescing key, so requests share a cached response or
@@ -183,6 +191,7 @@ type handler struct {
 	holds            *Holds
 	authorize        func(AuthorizeAttributes) error
 	extraHeaders     map[string]struct{}
+	userAgentSuffix  string
 	policy           Policy
 	defaultClusterID string
 	audit            AuditSink
@@ -224,6 +233,9 @@ func NewHandler(cfg Config) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := ValidateUserAgentSuffix(cfg.UserAgentSuffix); err != nil {
+		return nil, fmt.Errorf("k8sapiproxy: Config.UserAgentSuffix %w", err)
+	}
 	var slots chan struct{}
 	if cfg.MaxInFlight > 0 {
 		slots = make(chan struct{}, cfg.MaxInFlight)
@@ -263,6 +275,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 		holds:            cfg.Holds,
 		authorize:        cfg.Authorize,
 		extraHeaders:     extraCallerHeaders,
+		userAgentSuffix:  cfg.UserAgentSuffix,
 		policy:           cfg.Policy,
 		defaultClusterID: cfg.DefaultClusterID,
 		audit:            audit,
@@ -297,6 +310,12 @@ func NewHandler(cfg Config) (http.Handler, error) {
 				ev := eventFrom(req)
 				ev.Err = err
 				switch {
+				case errors.Is(context.Cause(req.Context()), ErrStreamClosed) && !isHijacked(w):
+					// Streams.Close ended the stream before the upstream answered: the caller
+					// gets what a stream Close reached before it was tracked gets.
+					ev.Outcome = OutcomeCanceled
+					writeStatus(w, http.StatusUnauthorized, metav1.StatusReasonUnauthorized, authFailedMessage)
+					return
 				case req.Context().Err() != nil:
 					ev.Outcome = OutcomeCanceled
 				case isHijacked(w):
@@ -444,6 +463,9 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, ev *AuditEvent, 
 	}
 
 	out := r.Clone(r.Context())
+	if out.Header == nil {
+		out.Header = make(http.Header)
+	}
 	out.URL.Path = apiPath
 	out.URL.RawPath = ""
 
@@ -520,6 +542,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, ev *AuditEvent, 
 	}
 
 	sanitizeRequestHeaders(out.Header, h.extraHeaders, h.policy.permitsUpgrade(info))
+	appendUserAgentSuffix(out.Header, h.userAgentSuffix)
 	ev.Outcome = OutcomeForwarded
 	ctx := context.WithValue(out.Context(), auditEventKey{}, ev)
 	if h.partition != nil {
