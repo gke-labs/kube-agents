@@ -9,7 +9,6 @@ its arguments.
 """
 
 import json
-import os
 import pathlib
 import shutil
 import stat
@@ -21,7 +20,6 @@ from tests.testing.common import create_minimal_tools_bin, get_isolated_test_env
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _SCRIPT = _REPO_ROOT / "scripts" / "release" / "write_validated_list.sh"
-_LOGS_ROOT = "gs://kube-agents-evals-nightly-logs/logs/"
 _JOBS = ("ci-kube-agents-validated-capabilities-1", "ci-kube-agents-validated-capabilities-2")
 _COMMIT = "6d63ce74a94acc04ad0606c71a96d2679a62d0c9"
 _LIST_FILE = "validated-capabilities.json"
