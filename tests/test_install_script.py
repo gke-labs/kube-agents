@@ -14794,11 +14794,11 @@ class EventWatcherSummaryTest(unittest.TestCase):
         self.assertNotIn("(default)", out)
 
     def test_only_an_explicit_false_reads_off(self):
-        off = self._summary("my-agent|false|||||||")
+        off = self._summary("my-agent|false||||||")
         # The line names the PlatformAgent that the run read.
         self.assertIn("Event Watcher: Off (spec.harness.eventWatcher.enabled is false on the PlatformAgent my-agent,", off)
-        self.assertIn("Event Watcher: On (PlatformAgent my-agent: ", self._summary("my-agent|true|||||||"))
-        self.assertIn("Event Watcher: On (PlatformAgent my-agent: ", self._summary("my-agent||||||||"))
+        self.assertIn("Event Watcher: On (PlatformAgent my-agent: ", self._summary("my-agent|true||||||"))
+        self.assertIn("Event Watcher: On (PlatformAgent my-agent: ", self._summary("my-agent|||||||"))
         unread = self._summary("unread")
         self.assertIn("Event Watcher: On by default (this run could not read its state", unread)
         # The Critical and Warning ceilings do not depend on the read of the watcher.
@@ -14831,14 +14831,17 @@ class EventWatcherSummaryTest(unittest.TestCase):
                 self.assertIn("Critical 10 (default), Warning 5 (default) alerts a day, counted across all clusters", out)
                 self.assertNotIn("GitOpsDrift 7", out)
                 self.assertIn(
-                    f"{no_detector} on the PlatformAgent platform-agent, so no alert counts against a GitOpsDrift ceiling.",
+                    f"{no_detector} on the PlatformAgent platform-agent, so no alert counts against a GitOpsDrift ceiling. "
+                    "The operator starts it when spec.harness.driftDetector.enabled is true and spec.harness has a "
+                    "project ID that is not a number, a location and a cluster name.",
                     out,
                 )
                 # The key hint does not name the key of a ceiling that counts nothing.
                 self.assertIn("Change a ceiling with ALERT_DAILY_LIMIT_CRITICAL or ALERT_DAILY_LIMIT_WARNING in install.env:", out)
                 self.assertNotIn("ALERT_DAILY_LIMIT_DRIFT", out)
         # A failed read says nothing about the detector, so the ceiling and its key stay.
-        for state in (self._DRIFT_ON, "platform-agent||true|my-project-123|us-central1|my-cluster||", "unread"):
+        for state in (self._DRIFT_ON, "platform-agent||true|my-project-123|us-central1|my-cluster||",
+                      "platform-agent||true|123abc|us-central1|my-cluster||", "unread"):
             with self.subTest(state=state):
                 out = self._summary(state, ceilings={"ALERT_DAILY_LIMIT_DRIFT": "7"})
                 self.assertIn("Warning 5 (default), GitOpsDrift 7 alerts a day", out)
@@ -14846,18 +14849,21 @@ class EventWatcherSummaryTest(unittest.TestCase):
                 self.assertIn("ALERT_DAILY_LIMIT_WARNING or ALERT_DAILY_LIMIT_DRIFT in install.env:", out)
 
     def test_the_drift_rule_is_the_operators(self):
-        """drift_detector_runs copies driftDetectorEnabled; this holds the copy against that function."""
+        """drift_detector_runs copies driftDetectorEnabled. This holds the lines of that function that
+        the copy follows: a change of one of them, or one more return, turns this red. It does not see a
+        change in a caller of the function."""
         source = self._OPERATOR_MANIFESTS.read_text(encoding="utf-8")
         body = source[source.index("\nfunc driftDetectorEnabled("):]
         body = body[:body.index("\n}\n")]
         for line in (
+            "harness := agent.Spec.Harness",
             "if harness == nil || harness.DriftDetector == nil || harness.DriftDetector.Enabled == nil {",
             "if !*harness.DriftDetector.Enabled {",
             "if isProjectNumber(harness.ProjectID) {",
             'return harness.ProjectID != "" && harness.Location != "" && harness.ClusterName != ""',
         ):
             self.assertIn(line, body)
-        # The four conditions above are all of the function: a new one must reach the copy too.
+        # The function has these four returns and no other.
         self.assertEqual(body.count("return "), 4, body)
         number = source[source.index("\nfunc isProjectNumber("):]
         self.assertIn(
@@ -14899,9 +14905,9 @@ class EventWatcherSummaryTest(unittest.TestCase):
         rules = '[{"namespace":"load-test"}]'
         with_rules = "platform-agent||true|my-project|us-central1|my-cluster|WATCHER_ALERT_EXCLUDE|" + rules
         cases = (
-            ("printf 'platform-agent|false|||||||'", "platform-agent|false|||||||"),
+            ("printf 'platform-agent|false||||||'", "platform-agent|false||||||"),
             (f"printf '%s' {shlex.quote(with_rules)}", with_rules),
-            ("printf 'platform-agent||||||||'", "platform-agent||||||||"),
+            ("printf 'platform-agent|||||||'", "platform-agent|||||||"),
             (":", ""),
             ("return 1", "unread"),
         )

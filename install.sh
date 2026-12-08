@@ -1706,9 +1706,9 @@ alert_daily_limit_summary() {
 # it: spec.harness.driftDetector.enabled is true, the project id is set and is
 # not a number, and the location and the cluster name are set
 # (driftDetectorEnabled in k8s-operator/internal/controller/
-# platformagent_manifests.go; tests/test_install_script.py holds this copy
-# against that function). $1 drift field, $2 project id, $3 location,
-# $4 cluster name.
+# platformagent_manifests.go; tests/test_install_script.py holds the lines of
+# that function that this copy follows). $1 drift field, $2 project id,
+# $3 location, $4 cluster name.
 drift_detector_runs() {
   if [ "${1:-}" != "true" ] || [ -z "${2:-}" ] || [ -z "${3:-}" ] || [ -z "${4:-}" ]; then
     return 1
@@ -1756,7 +1756,7 @@ print_event_watcher_summary() {
   fi
   echo -e "  • ${C_CYAN}Daily Alert Ceiling (install.env):${C_RESET} Critical $(alert_daily_limit_summary ALERT_DAILY_LIMIT_CRITICAL "$ALERT_DAILY_LIMIT_DEFAULT_CRITICAL"), Warning $(alert_daily_limit_summary ALERT_DAILY_LIMIT_WARNING "$ALERT_DAILY_LIMIT_DEFAULT_WARNING")${drift_ceiling} alerts a day, counted across all clusters"
   if [ -z "$drift_ceiling" ]; then
-    echo -e "    The drift detector does not run on the PlatformAgent ${agent}, so no alert counts against a GitOpsDrift ceiling. The operator starts it when spec.harness.driftDetector.enabled is true and spec.harness has a project id that is not a number, a location and a cluster name."
+    echo -e "    The drift detector does not run on the PlatformAgent ${agent}, so no alert counts against a GitOpsDrift ceiling. The operator starts it when spec.harness.driftDetector.enabled is true and spec.harness has a project ID that is not a number, a location and a cluster name."
   fi
   echo -e "    An alert past its ceiling does not go to chat, and no triage starts. The count resets at 00:00 UTC."
   echo -e "    Change a ceiling with ${ceiling_keys} in install.env: ${C_UNDERLINE}${ALERT_DAILY_LIMIT_DOCS_URL}${C_RESET}"
