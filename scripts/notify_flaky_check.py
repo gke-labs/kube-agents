@@ -349,6 +349,7 @@ WATCHED_WORKFLOWS = (
     "Installer Cross-OS Validation Matrix",
     "Installer tests on bash 3.2",
     "License Check",
+    "Mock GitHub Tests",
     "Operator Tests",
     "Prettier Check",
     "Python Unit Tests",
