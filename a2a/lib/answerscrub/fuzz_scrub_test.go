@@ -23,6 +23,13 @@ var scrubFuzzSeeds = []string{
 	"| password |`\t\t`|",
 	"password=synthetic-pass-0001 --token synthetic-token-0002",
 	`{"stdout":"API_KEY=synthetic-pass-0001\n","stderr":"","exit_code":0}`,
+	// Secret objects after other lines (embeddedJSON): a line then a
+	// manifest, two in a row, a List, a cut one, and braces that open none.
+	"Warning: x\n{\"kind\":\"Secret\",\"data\":{\"password\":\"c3ludGhldGljLWV2ZXJ5LTAwMTE=\"}}\n",
+	"a\n{\"kind\":\"Secret\",\"data\":{\"k\":\"eA==\"}}\n{\"kind\":\"Secret\",\"data\":{\"k\":\"eQ==\"}}",
+	"list:\n{\"kind\":\"List\",\"items\":[{\"kind\":\"Secret\",\"data\":{\"k\":\"eA==\"}}]}",
+	"cut:\n{\"data\":{\"k\":\"eA==\"},\"kind\":\"Secret\",\"metadata\":{",
+	"Secret\n{\n[\n{ [ {\n]}\n",
 	"",
 	Redacted,
 }

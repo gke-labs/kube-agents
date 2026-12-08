@@ -561,11 +561,73 @@ func (c *toolResultCollector) text(t string, depth int) {
 		if strings.Contains(trimmed, "Secret") {
 			c.jsonSecretScan(trimmed)
 		}
+	} else if depth < toolResultNestDepth && strings.Contains(scan, "Secret") {
+		c.embeddedJSON(capBytes(t, toolResultParseCap), depth)
 	}
 	if strings.Contains(scan, "Secret") && yamlAnySecretKindPattern.MatchString(scan) {
 		c.yamlSecrets(scan)
 	}
 	c.shapeScan(scan)
+}
+
+// toolResultEmbeddedStarts bounds how many lines embeddedJSON tries to
+// decode from: each try reads at most the rest of the text once.
+const toolResultEmbeddedStarts = 64
+
+// embeddedJSON reads the JSON values in t that start on a line of their own
+// after other text (a warning line, a step's echo, a second command's output
+// before a kubectl -o json): each line that opens with { or [ is decoded
+// from there, a value and any that follow it on the same run, and a Secret
+// among them is read as one read whole would be. A line inside a value
+// already read is not tried again. At the first line that doesn't decode
+// (cut short, or a brace that opens no JSON), the rest of t from there is
+// scanned as cut-short JSON (jsonSecretScan) and nothing after it is tried,
+// so the work stays linear in t.
+func (c *toolResultCollector) embeddedJSON(t string, depth int) {
+	tries := 0
+	for off := 0; off < len(t) && tries < toolResultEmbeddedStarts; {
+		nl := strings.IndexByte(t[off:], '\n')
+		lineEnd := len(t)
+		if nl >= 0 {
+			lineEnd = off + nl
+		}
+		start := off
+		for start < lineEnd && (t[start] == ' ' || t[start] == '\t') {
+			start++
+		}
+		if start == lineEnd || (t[start] != '{' && t[start] != '[') {
+			off = lineEnd + 1
+			continue
+		}
+		tries++
+		dec := json.NewDecoder(strings.NewReader(t[start:]))
+		read := false
+		for {
+			var v any
+			if err := dec.Decode(&v); err != nil {
+				break
+			}
+			read = true
+			c.value(v, depth+1)
+			rest := strings.TrimLeft(t[start+int(dec.InputOffset()):], " \t\r\n")
+			if rest == "" || (rest[0] != '{' && rest[0] != '[') {
+				break
+			}
+		}
+		if !read {
+			// The scan reads the rest whole, Secrets after this point
+			// included, so no later line is tried: each byte of t is
+			// decoded at most twice.
+			c.jsonSecretScan(t[start:])
+			return
+		}
+		next := start + int(dec.InputOffset())
+		if i := strings.IndexByte(t[next:], '\n'); i >= 0 {
+			off = next + i + 1
+		} else {
+			off = len(t)
+		}
+	}
 }
 
 // blankMultilineJSONStrings is JSON text t for the shape rules that pair

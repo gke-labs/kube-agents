@@ -1,0 +1,127 @@
+package answerscrub
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Synthetic values only.
+const (
+	synthEveryA = "synthetic-every-0011"
+	synthEveryB = "synthetic-every-0012"
+	synthEveryC = "synthetic-every-0013"
+)
+
+// stdoutResult is a core-agent bash result: the tool's function response.
+func stdoutResult(t *testing.T, stdout string) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{"exit_code": 0, "stdout": stdout, "stderr": ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func secretListJSON(t *testing.T, listKind string, itemKind bool, values ...string) string {
+	t.Helper()
+	var items []any
+	for i, v := range values {
+		item := map[string]any{
+			"metadata": map[string]any{"name": "app-" + string(rune('a'+i)), "namespace": "prod"},
+			"type":     "Opaque",
+			"data":     map[string]string{"password": b64(v)},
+		}
+		if itemKind {
+			item["apiVersion"], item["kind"] = "v1", "Secret"
+		}
+		items = append(items, item)
+	}
+	raw, err := json.MarshalIndent(map[string]any{"apiVersion": "v1", "kind": listKind, "items": items}, "", "    ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func secretYAML(name, value string) string {
+	return "apiVersion: v1\nkind: Secret\nmetadata:\n  name: " + name + "\n  namespace: prod\ntype: Opaque\ndata:\n  password: " + b64(value) + "\n"
+}
+
+// Every Secret object a tool printed is read, wherever in its output it
+// starts and however many there are: alone, before or after other lines,
+// several in a row, a List of them, and YAML documents after a separator.
+func TestEverySecretObjectInAToolsOutputIsRead(t *testing.T) {
+	one := func(v string) string { return secretJSON(t, "Opaque", map[string]string{"password": v}) }
+	for name, tc := range map[string]struct {
+		stdout string
+		want   []string
+	}{
+		"a manifest alone":                     {one(synthEveryA), []string{synthEveryA}},
+		"a manifest, then a line":              {one(synthEveryA) + "\nsecret/app-db fetched\n", []string{synthEveryA}},
+		"a line, then a manifest":              {"Warning: v1 Secret is read\n" + one(synthEveryA), []string{synthEveryA}},
+		"lines, then a manifest, then a line":  {"step 1\nstep 2\n" + one(synthEveryA) + "\ndone\n", []string{synthEveryA}},
+		"a line, then two manifests":           {"two of them:\n" + one(synthEveryA) + "\n" + one(synthEveryB), []string{synthEveryA, synthEveryB}},
+		"manifests between lines":              {"first\n" + one(synthEveryA) + "\nsecond\n" + one(synthEveryB) + "\nend\n", []string{synthEveryA, synthEveryB}},
+		"a line, then a List of Secrets":       {"listing:\n" + secretListJSON(t, "List", true, synthEveryA, synthEveryB), []string{synthEveryA, synthEveryB}},
+		"a line, then the API's SecretList":    {"raw:\n" + secretListJSON(t, "SecretList", false, synthEveryA, synthEveryB), []string{synthEveryA, synthEveryB}},
+		"a line, then a manifest cut short":    {"cut:\n" + one(synthEveryA)[:strings.Index(one(synthEveryA), `"metadata"`)], []string{synthEveryA}},
+		"a line, then a YAML Secret":           {"Warning: something\n" + secretYAML("app-a", synthEveryA), []string{synthEveryA}},
+		"YAML documents after separators":      {"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n---\n" + secretYAML("app-a", synthEveryA) + "---\n" + secretYAML("app-b", synthEveryB), []string{synthEveryA, synthEveryB}},
+		"a line, then YAML documents":          {"exported:\n---\n" + secretYAML("app-a", synthEveryA) + "---\n" + secretYAML("app-b", synthEveryB) + "---\n" + secretYAML("app-c", synthEveryC), []string{synthEveryA, synthEveryB, synthEveryC}},
+		"a JSON manifest, then a YAML Secret":  {one(synthEveryA) + "\n---\n" + secretYAML("app-b", synthEveryB), []string{synthEveryA, synthEveryB}},
+		"a line, then a JSON array of Secrets": {"array:\n[" + one(synthEveryA) + "," + one(synthEveryB) + "]", []string{synthEveryA, synthEveryB}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var s Seen
+			s.CollectToolResult(stdoutResult(t, tc.stdout))
+			for _, v := range tc.want {
+				if !s.Has(v) {
+					t.Errorf("%q is not tracked from:\n%s", v, tc.stdout)
+				}
+				if got := Scrub("the value is "+v+".", &s); strings.Contains(got, v) {
+					t.Errorf("an answer repeating %q kept it: %q", v, got)
+				}
+			}
+		})
+	}
+}
+
+// What isn't a Secret stays out: a ConfigMap's data after a line, and a
+// line that only opens a brace.
+func TestOtherObjectsAfterALineAreNotReadAsSecrets(t *testing.T) {
+	cm, err := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "data": map[string]string{"setting": b64(synthEveryC)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, stdout := range map[string]string{
+		"a ConfigMap after a line":   "a Secret? no:\n" + string(cm),
+		"a brace that opens nothing": "Secret {\nnot json\n{ also not",
+	} {
+		var s Seen
+		s.CollectToolResult(stdoutResult(t, stdout))
+		if s.Has(b64(synthEveryC)) || s.Has(synthEveryC) {
+			t.Errorf("%s: a value that is no Secret's data is tracked", name)
+		}
+	}
+}
+
+// Reading objects after other lines stays linear: many lines that open a
+// brace and decode to nothing, then a long one that never closes.
+func TestEmbeddedObjectsAreReadInLinearTime(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("Secret listing\n")
+	for i := 0; i < 20000; i++ {
+		b.WriteString("{ not json\n[1]\n")
+	}
+	b.WriteString(strings.Repeat("[", 1<<20))
+	start := time.Now()
+	var s Seen
+	s.CollectToolResult(stdoutResult(t, b.String()))
+	// About two seconds, the same as the scan before embedded objects were
+	// read: the read decodes each byte at most twice.
+	if d := time.Since(start); d > 30*time.Second {
+		t.Errorf("a %d-byte result took %v", b.Len(), d)
+	}
+}
