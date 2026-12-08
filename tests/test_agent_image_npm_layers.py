@@ -12,6 +12,8 @@ continuation lines joined, and hold three things:
 
 - `hermes-pruned`'s copy excludes npm's and corepack's trees and their three
   entry points;
+- `agent-base` starts `FROM scratch` and copies `hermes-pruned` in once, and
+  `platform` starts `FROM agent-base`, so no other base brings npm in;
 - `mcp-remote-builder` exists, and `agent-base` takes only `/opt/mcp-remote`
   from it;
 - no `RUN` in `agent-base` or `platform` runs npm, npx or corepack, and
@@ -52,6 +54,13 @@ _BINARY_BUILDERS = frozenset({"a2a-builder", "watcher-builder"})
 # holds two text files, Hermes' env and workdir, that agent-base compares.
 _MOUNT_SOURCES = frozenset({"hermes-upstream-config"})
 
+# A shipped stage built on any other base would inherit that base's layers.
+_BASES = {
+    "agent-base": "FROM scratch AS agent-base",
+    "platform": "FROM agent-base AS platform",
+}
+
+_PRUNED_COPY = "COPY --from=hermes-pruned /out/ /\n"
 _BUILDER_COPY = "COPY --from=mcp-remote-builder /opt/mcp-remote /opt/mcp-remote\n"
 _PLATFORM = "FROM agent-base AS platform\n"
 
@@ -108,7 +117,13 @@ def problems(text: str) -> list[str]:
     if "mcp-remote-builder" not in stages:
         found.append("there is no mcp-remote-builder stage")
 
+    for stage, base in _BASES.items():
+        start = stages.get(stage, ["<missing>"])[0]
+        if start != base:
+            found.append(f"{stage} does not start with {base!r}: {start!r}")
+
     builder_copies = 0
+    pruned_copies = 0
     for stage in _SHIPPED:
         for instruction in stages.get(stage, []):
             copy = re.match(r"COPY\s+(.*?)--from=(\S+)\s+(.*)$", instruction)
@@ -117,6 +132,8 @@ def problems(text: str) -> list[str]:
                 args = [a for a in copy.group(3).split() if not a.startswith("--")]
                 if source == "mcp-remote-builder" and stage == "agent-base":
                     builder_copies += 1
+                if source == "hermes-pruned" and stage == "agent-base":
+                    pruned_copies += 1
                 if source in _COPY_SOURCES:
                     if args not in _COPY_SOURCES[source]:
                         found.append(f"{stage} copies {args} from {source}")
@@ -130,6 +147,8 @@ def problems(text: str) -> list[str]:
                     found.append(
                         f"{stage} runs npm, npx or corepack: {instruction[:100]}"
                     )
+    if pruned_copies != 1:
+        found.append("agent-base does not copy /out/ from hermes-pruned once")
     if builder_copies != 1:
         found.append(
             "agent-base does not copy /opt/mcp-remote from mcp-remote-builder once"
@@ -225,6 +244,28 @@ class AgentImageNpmLayersTest(unittest.TestCase):
             "agent-base does not copy /opt/mcp-remote from mcp-remote-builder once",
             problems(changed),
         )
+
+    def test_another_base_for_a_shipped_stage_is_caught(self) -> None:
+        for old, new, problem in (
+            (
+                "FROM scratch AS agent-base\n",
+                "FROM hermes-cleaned AS agent-base\n",
+                "agent-base does not start with 'FROM scratch AS agent-base'",
+            ),
+            (
+                _PLATFORM,
+                "FROM hermes-cleaned AS platform\n",
+                "platform does not start with 'FROM agent-base AS platform'",
+            ),
+            (
+                "FROM scratch AS agent-base\n" + _PRUNED_COPY,
+                "FROM hermes-upstream AS agent-base\n",
+                "agent-base does not copy /out/ from hermes-pruned once",
+            ),
+        ):
+            with self.subTest(new=new):
+                found = problems(self._changed(old, new))
+                self.assertTrue(any(p.startswith(problem) for p in found), found)
 
     def test_npm_in_a_comment_or_an_absence_check_is_not_a_command(self) -> None:
         changed = self._changed(
