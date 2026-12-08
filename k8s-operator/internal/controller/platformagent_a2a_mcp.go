@@ -64,7 +64,8 @@ const (
 	// a2aMCPNetpolComponent labels the MCP pod's deny-all NetworkPolicy.
 	a2aMCPNetpolComponent = a2aMCPComponent + "-netpol"
 
-	// The binary ships in the console image; the pod runs it by command.
+	// The binary ships in the tools image (a2aToolsImage); the pod runs it by
+	// command.
 	a2aMCPCommand = "/mcp"
 
 	a2aMCPPort       = 8089
@@ -123,6 +124,19 @@ const (
 func a2aMCPGoMemLimit() string {
 	limit := resource.MustParse(a2aMCPMemoryLimit)
 	return strconv.FormatInt(limit.Value()*a2aMCPGoMemLimitPercent/100, 10)
+}
+
+// The tools image (a2a/Dockerfile.tools) carries /mcp and /curator, and the
+// MCP server and curator pods run it with one of them as their command.
+const (
+	// Release surface, resolved by a2aReleaseImage like the gateway, the
+	// worker and the callout (the comment on a2aGatewayImageName says how).
+	a2aToolsImageName   = "a2a-tools"
+	a2aToolsImageEnvVar = "A2A_TOOLS_IMAGE"
+)
+
+func a2aToolsImage() string {
+	return a2aReleaseImage(a2aToolsImageEnvVar, a2aToolsImageName)
 }
 
 // a2aMCPFenceIndex and a2aMCPTokenIndex are the fence's and the token's
@@ -247,7 +261,7 @@ func buildA2AMCPDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deploymen
 					}, a2aNATSCABundleVolume(agent)},
 					Containers: []corev1.Container{{
 						Name:    a2aMCPContainer,
-						Image:   a2aConsoleImage(),
+						Image:   a2aToolsImage(),
 						Command: []string{a2aMCPCommand},
 						// Distroless, run as 1000: see buildA2AConsoleDeployment.
 						WorkingDir: "/",

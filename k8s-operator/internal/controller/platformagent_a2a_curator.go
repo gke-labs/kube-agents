@@ -50,7 +50,7 @@ const (
 	a2aCuratorNetpolSuffix    = "-curator-netpol"
 	a2aCuratorNetpolComponent = a2aCuratorComponent + "-netpol"
 
-	// The curator binary ships in the console image alongside /console and /mcp.
+	// The curator binary ships in the tools image (a2aToolsImage) alongside /mcp.
 	a2aCuratorCommand = "/curator"
 
 	a2aCuratorStatusPort = 8080
@@ -234,7 +234,7 @@ func buildA2ACuratorDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 					},
 					Containers: []corev1.Container{{
 						Name:       a2aCuratorContainer,
-						Image:      a2aConsoleImage(),
+						Image:      a2aToolsImage(),
 						Command:    []string{a2aCuratorCommand, "daemon", "--repo", a2aCuratorRepoDir},
 						WorkingDir: "/",
 						Env: []corev1.EnvVar{

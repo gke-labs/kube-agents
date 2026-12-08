@@ -8,7 +8,7 @@ It answers `connection_status`, `read_topics` and `inspect_pr`, the turn tools `
 
 The server runs by default beside the console server:
 
-- `<agent>-a2a-mcp`: a Deployment running `/mcp` from the `a2a-console` image, and a ClusterIP Service on port 8089;
+- `<agent>-a2a-mcp`: a Deployment running `/mcp` from the `a2a-tools` image, and a ClusterIP Service on port 8089;
 - `<agent>-a2a-mcp-netpol`: deny-all ingress on that pod, so the only way in is `kubectl port-forward`;
 - `<agent>-a2a-mcp-token`: the bearer token callers present, minted once by the operator.
 

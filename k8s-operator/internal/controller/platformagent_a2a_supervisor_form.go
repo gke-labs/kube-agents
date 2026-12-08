@@ -248,7 +248,7 @@ func a2aProfileSupervisorReaders(agent *agentv1alpha1.PlatformAgent) []a2aSuperv
 			rendered: a2aBridgeImage(resolveAgentImage(agent.Spec.Deployment, defaultPlatformAgentImage()))},
 	}
 	if a2aMCPDoorEnabled() {
-		readers = append(readers, a2aSupervisorReader{name: a2aMCPName(agent), image: a2aConsoleImage(), rendered: a2aConsoleImage(), optional: true})
+		readers = append(readers, a2aSupervisorReader{name: a2aMCPName(agent), image: a2aToolsImage(), rendered: a2aToolsImage(), optional: true})
 	}
 	return readers
 }
