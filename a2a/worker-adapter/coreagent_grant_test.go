@@ -239,7 +239,7 @@ func TestAPersonaGrantThatDoesntMatchItsRenderingIsRefused(t *testing.T) {
 	if _, err := coreAgentProfileDriver(NewCoreAgentDriver(coreagentwire.Policy{}, nil), persona.Output{Allowed: []string{"shell"}}, "scratch"); err == nil {
 		t.Error("a relative workdir rendered")
 	}
-	if _, err := coreAgentProfileDriver(claudeDriver{}, persona.Output{Allowed: []string{"shell"}}, "/scratch"); err == nil {
+	if _, err := coreAgentProfileDriver(agyDriver{}, persona.Output{Allowed: []string{"shell"}}, "/scratch"); err == nil {
 		t.Error("a driver without a policy took one")
 	}
 }
