@@ -312,6 +312,40 @@ SOURCES: dict[str, Source] = {
             "POSTGRES_HOST_AUTH_METHOD",
         ),
     ),
+    # C1 holds the web console to its port-forward-only default and, with
+    # webConsole.gateway set, to the peers and hosts that setting names. The
+    # chart half is read rendered (helm_rendered); the template is registered so
+    # the self-check names it when the setting's guard or the label moves. The
+    # binary half is read as text: this suite runs no Go, and
+    # a2a/cmd/web-console/gateway_test.go holds the behaviour.
+    "chart_web_console": Source(
+        "charts/kube-agents/templates/web-console.yaml",
+        (
+            "{{- $gateway := .Values.webConsole.gateway }}",
+            "kubeagents.x-k8s.io/console-ingress",
+            "- name: GATEWAY_HOSTS",
+            "ingress: []",
+        ),
+    ),
+    "web_console_main_go": Source(
+        "a2a/cmd/web-console/main.go",
+        (
+            "func (s *server) requireLocalHost(",
+            "func (s *server) routes() http.Handler",
+            "loopbackHosts = map[string]bool{",
+            "cfg.GatewayHosts = gatewayHosts",
+        ),
+    ),
+    "web_console_gateway_go": Source(
+        "a2a/cmd/web-console/gateway.go",
+        (
+            "func (s *server) serveGateway(",
+            "func (s *server) listedHost(",
+            "func loopbackPeer(",
+            "func parseGatewayHosts(",
+            "envGatewayHosts",
+        ),
+    ),
     # --- rendered output the operator is asserted against -----------------
     "shell_sandbox_manifests_go": Source(
         "k8s-operator/internal/controller/shell_sandbox_manifests.go",

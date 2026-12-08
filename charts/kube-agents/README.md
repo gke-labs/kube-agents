@@ -710,7 +710,21 @@ deny-all ingress NetworkPolicy. `enabled` defaults to `false`;
 `install.sh --enable-web-console` turns it on, and the render fails if it is set
 without `platformAgent.enabled`. The Service type is not configurable,
 because the console holds the agent's API key and has no login of its own:
-`kubectl port-forward` is the only way in. When `litellm.enabled`, the chart
+by default `kubectl port-forward` is the only way in. `webConsole.gateway` is
+the one other way: it opens the console to an ingress gateway the install runs.
+The block takes `hosts` (the names the console answers through the ingress
+gateway, four at most), `ingressFrom` (the namespaces the ingress gateway's
+pods run in, four at most) and `gatewayAuthenticates: true`, all required, and
+an optional `identityToken`. With it the NetworkPolicy admits pods in the named
+namespaces that carry the label `kubeagents.x-k8s.io/console-ingress: "true"`
+on port 8080, the Deployment carries the hosts as `GATEWAY_HOSTS` and the
+`identityToken` block as `GATEWAY_IDENTITY_TOKEN`, its strategy is `Recreate`,
+and its readiness probe reads `/healthz/gateway`. The render refuses a loopback
+name or an IP address in `hosts` and the release's own namespace in
+`ingressFrom`. Unset, the render is the port-forward-only one. The ingress
+gateway must sign every person in; the Web console page linked below opens its
+section on the setting with what the ingress gateway owes. When
+`litellm.enabled`, the chart
 also renders a headless Service, `<release>-web-console-litellm-peers`, that
 selects the LiteLLM pods so the console can read each replica's token and spend
 counters. `webConsole.agentIdentity.gcpServiceAccount` and `.roles` record the

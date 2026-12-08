@@ -1661,10 +1661,11 @@ require_creatable_cluster_mode() {
   fi
 }
 
-# How to open the web console. It is reached only by port-forward: its Service
-# is ClusterIP behind a deny-all NetworkPolicy, and it answers only on
-# localhost. The console pod is not sandboxed, so port-forward reaches it even
-# when the agent runs under gVisor.
+# How to open the web console. Unless the install's Helm values set
+# webConsole.gateway, it is reached only by port-forward: its Service is
+# ClusterIP behind a deny-all NetworkPolicy, and it answers only on localhost.
+# The console pod is not sandboxed, so port-forward reaches it even when the
+# agent runs under gVisor.
 print_web_console_access() {
   local namespace=$1
   echo -e "  • ${C_CYAN}Web Console:${C_RESET} ${C_GREEN}Enabled${C_RESET}"
