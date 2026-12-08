@@ -75,7 +75,7 @@ const (
 )
 
 var (
-	// verbatimFlag, verbatimPrefix and verbatimPython are an entry's shapes.
+	// verbatimFlag and verbatimPrefix are an entry's shapes.
 	verbatimFlag   = regexp.MustCompile(`^--[a-z][a-z0-9-]*$`)
 	verbatimPrefix = regexp.MustCompile(`^[A-Z][A-Z0-9_]{3,63} $`)
 	// verbatimToken is an argument that the shell takes as itself: no quote,
@@ -232,8 +232,10 @@ func (c *verbatimCapture) started(ev Event) {
 }
 
 // ended takes the record from an allowlisted call's result: its stdout's one
-// line that starts with the entry's prefix, when the command exited 0, its
-// output wasn't cut, and exactly one such line is there. Any other result of
+// line that starts with the entry's prefix, when the call reported an exit
+// code (any: a collector prints a record naming its own read error and exits
+// 1) and didn't time out, its output wasn't cut, and exactly one such line
+// is there. Any other result of
 // an allowlisted call leaves no record, so the last run decides.
 func (c *verbatimCapture) ended(ev Event) {
 	if c == nil {
@@ -288,11 +290,12 @@ func (c *verbatimCapture) compose(modelText string) string {
 		return modelText
 	}
 	// Split and trimmed as the collectors read a result (Python's
-	// splitlines and strip), and past markdown quoting, so no line the
-	// model wrote reads as a record there.
+	// splitlines and strip, whose whitespace is Go's plus U+001C-U+001F),
+	// and past markdown quoting, so no line the model wrote reads as a
+	// record there.
 	lines := pySplitLines(modelText)
 	for i, l := range lines {
-		t := strings.TrimLeftFunc(l, func(r rune) bool { return unicode.IsSpace(r) || strings.ContainsRune(">`*-", r) })
+		t := strings.TrimLeftFunc(l, func(r rune) bool { return pyStripSpace(r) || strings.ContainsRune(">`*-", r) })
 		for _, p := range c.allow.prefixes() {
 			if strings.HasPrefix(t, strings.TrimSuffix(p, " ")) {
 				lines[i] = verbatimDropped
@@ -342,4 +345,10 @@ func pySplitLines(s string) []string {
 		}
 	}
 	return append(out, string(cur))
+}
+
+// pyStripSpace is a rune Python's str.strip() removes: Go's unicode.IsSpace
+// plus the four separators U+001C-U+001F, which Python counts as whitespace.
+func pyStripSpace(r rune) bool {
+	return unicode.IsSpace(r) || (r >= '\x1c' && r <= '\x1f')
 }

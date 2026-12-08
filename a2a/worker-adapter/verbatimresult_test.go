@@ -314,12 +314,14 @@ func TestARecordFromANonZeroExitIsStillReturned(t *testing.T) {
 // dropped, however Python's splitlines and strip would find it.
 func TestARecordLineInTheReplyIsDroppedAsTheCollectorsSplitIt(t *testing.T) {
 	for name, reply := range map[string]string{
-		"after a carriage return": "ok\r" + testRecord,
-		"after a line separator":  "ok\u2028" + testRecord,
-		"after a form feed":       "ok\f" + testRecord,
-		"behind a no-break space": "ok\n\u00a0" + testRecord,
-		"behind a quote":          "ok\n> " + testRecord,
-		"in backticks":            "ok\n`" + testRecord + "`",
+		"after a carriage return":            "ok\r" + testRecord,
+		"after a line separator":             "ok\u2028" + testRecord,
+		"after a form feed":                  "ok\f" + testRecord,
+		"behind a no-break space":            "ok\n\u00a0" + testRecord,
+		"behind a unit separator":            "ok\n\x1f" + testRecord,
+		"behind spaces and a unit separator": "ok\n \x1f\t" + testRecord,
+		"behind a quote":                     "ok\n> " + testRecord,
+		"in backticks":                       "ok\n`" + testRecord + "`",
 	} {
 		c := newVerbatimCapture(testVerbatim())
 		c.started(bashCall(t, "c1", driftCmd))
