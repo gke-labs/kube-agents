@@ -104,6 +104,15 @@ MUTATIONS: list[Mutation] = [
         "there with no binding to hold it",
     ),
     Mutation(
+        "A3-exec-tier-keeps-a-third-secret-volume",
+        "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
+        ("v.Name != outboundCAVolumeName && v.Name != profileIdentitiesVolumeName {",
+         "v.Name != outboundCAVolumeName && v.Name != profileIdentitiesVolumeName && v.Name != a2aBusTokenVolume {"),
+        "test_A3_the_exec_tier_keeps_only_two_secret_volumes",
+        "keep one more Secret volume by name on the exec tier, since its "
+        "Go tests read the same filter -- every exec pod then mounts that Secret",
+    ),
+    Mutation(
         "A3-a2a-chat-callers-env-renamed",
         "agents/platform/scripts/credential_proxy.py",
         ('A2A_CHAT_CALLERS_ENV = "CREDENTIAL_PROXY_A2A_CHAT_CALLERS"\n',
