@@ -1596,7 +1596,7 @@ func TestStreamingStepsFollowedTaskTooLargeToReadIsReadOnceAndSettles(t *testing
 }
 
 // When a streamed delegated turn has aliased step state under root R and
-// followed children C1, C2 while running[token] points to C1, a follow-up
+// followed children C1, C2 while running[token] points to C2 (the last unfinished), a follow-up
 // send_message's awaitRunningTurn waits for the children once without
 // multiplying readers, marks the aliased step state superseded (left for its
 // streaming client, no longer the conversation's running turn), and does not
