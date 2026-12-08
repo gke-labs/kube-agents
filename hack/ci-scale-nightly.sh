@@ -38,7 +38,7 @@
 # Mac, or without root, put `tofu` on PATH first.
 #
 # Exit: the run's own, 0 green and 1 red; 2 is a step before the run that could not run
-# (sweep, install, up); 143 is a signal.
+# (the OpenTofu install, sweep, install, up); 143 is a signal.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

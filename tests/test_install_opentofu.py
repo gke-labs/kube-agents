@@ -87,7 +87,7 @@ class PinsMatchTheSandboxImage(unittest.TestCase):
         text = _SCALE_NIGHTLY.read_text()
         self.assertIn('TOFU_INSTALLER="$REPO/hack/install-opentofu.sh"', text)
         # Run through bash, so a lost executable bit cannot break it, and a failed
-        # install is a setup failure (2), not a red run (1).
+        # OpenTofu install is a setup failure (2), not a red run (1).
         self.assertIn('bash "$TOFU_INSTALLER" >/dev/null || exit "$EXIT_SETUP"', text)
         self.assertNotIn("get.opentofu.org", text)
 
@@ -152,6 +152,10 @@ class InstallRuns(unittest.TestCase):
         (call,) = self._calls()
         self.assertTrue(call.endswith(f" {want}"), call)
         self.assertIn(f"--retry {self.retries} --retry-all-errors", call)
+        # The retry window and the stall cut-off bound a stalled CDN.
+        self.assertIn("--retry-max-time %s" % _script_value("RETRY_MAX_TIME_SECONDS", self.text), call)
+        self.assertIn("--speed-limit %s" % _script_value("STALL_BYTES_PER_SECOND", self.text), call)
+        self.assertIn("--speed-time %s" % _script_value("STALL_SECONDS", self.text), call)
 
     def test_retries_outlast_the_release_cdn_floor(self):
         """curl's backoff for DOWNLOAD_RETRIES meets the image builds' floor."""
@@ -168,7 +172,7 @@ class InstallRuns(unittest.TestCase):
     def test_exhausted_retries_install_nothing(self):
         result = self._run(self._script_pinned_to_fixture(), fail=True)
         self.assertEqual(result.returncode, 1)
-        self.assertIn(f"after {self.retries} retries", result.stderr)
+        self.assertIn("curl gave up retrying", result.stderr)
         self.assertEqual(len(self._calls()), 1)
         self.assertFalse((self.install_dir / "tofu").exists())
 

@@ -24,8 +24,9 @@
 #   hack/install-opentofu.sh
 #   OPENTOFU_INSTALL_DIR="$HOME/.local/bin" hack/install-opentofu.sh   # without root
 #
-# Exit: 0 installed; 1 an unsupported platform, a download that failed through
-# every retry, or a checksum mismatch, with nothing installed.
+# Exit: 0 installed; 1 an unsupported platform, a download curl gave up on
+# (retries spent or the retry window passed), or a checksum mismatch, with
+# nothing installed.
 set -euo pipefail
 
 readonly OPENTOFU_VERSION="1.13.11"
@@ -42,11 +43,15 @@ TARGET_ARCH="${OPENTOFU_ARCH:-}"
 # for minutes (tests/test_third_party_download_retry.py, the 240 s floor).
 readonly DOWNLOAD_RETRIES=8
 readonly CONNECT_TIMEOUT_SECONDS=20
-# Seconds one transfer attempt may take.
-readonly DOWNLOAD_TIMEOUT_SECONDS=120
-# Seconds after which curl starts no further retry: above the 255 s of backoff,
-# so a stalled CDN, whose attempts each run to the timeout, ends the install in
-# about this plus one attempt rather than nine attempts' worth.
+# Seconds one transfer attempt may take: the ~35 MB archive at ~120 KB/s.
+readonly DOWNLOAD_TIMEOUT_SECONDS=300
+# An attempt slower than this many bytes a second for STALL_SECONDS is a stall
+# and is ended (then retried); a slow transfer that is still moving is not.
+readonly STALL_BYTES_PER_SECOND=10240
+readonly STALL_SECONDS=30
+# Seconds, counted from the first attempt and including the attempts, after
+# which curl starts no further retry. Fast failures fit all 8 retries and their
+# 255 s of backoff inside it; slow ones stop it after about this plus one attempt.
 readonly RETRY_MAX_TIME_SECONDS=600
 readonly BINARY_NAME="tofu"
 readonly BINARY_MODE="0755"
@@ -106,9 +111,10 @@ main() {
   if ! curl --proto '=https' --tlsv1.2 -fsSL \
     --retry "$DOWNLOAD_RETRIES" --retry-all-errors --retry-max-time "$RETRY_MAX_TIME_SECONDS" \
     --connect-timeout "$CONNECT_TIMEOUT_SECONDS" --max-time "$DOWNLOAD_TIMEOUT_SECONDS" \
+    --speed-limit "$STALL_BYTES_PER_SECOND" --speed-time "$STALL_SECONDS" \
     -o "${work}/${archive}" \
     "https://github.com/opentofu/opentofu/releases/download/v${OPENTOFU_VERSION}/${archive}"; then
-    die "could not download ${archive} after ${DOWNLOAD_RETRIES} retries; nothing installed"
+    die "could not download ${archive}: curl gave up retrying; nothing installed"
   fi
   got="$(file_sha256 "${work}/${archive}")"
   if [[ "$got" != "$want" ]]; then
