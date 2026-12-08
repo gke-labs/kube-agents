@@ -142,7 +142,9 @@ func TestTheGateReadsARealServerAtItsVersion(t *testing.T) {
 		t.Fatalf("gate at the binary's own version %s = %+v, want a pass", version, g)
 	}
 	// The pass has to rest on the stream: its leader's report, as decoded,
-	// names all three servers, each current.
+	// names all three servers, each current. The key is account/stream, and
+	// decodeA2ABusServerStreams keys every account's streams the same way, so
+	// "$G/TASKS" here stands for the production account's streams.
 	streamsMu.Lock()
 	var leaderView *a2aBusStreamCluster
 	for pod, streams := range decoded {
@@ -176,7 +178,11 @@ func TestTheGateReadsARealServerAtItsVersion(t *testing.T) {
 }
 
 // realBusGet is the operator's monitor read (a2aBusJszClient, its timeout
-// and size cap) at a URL the test names.
+// and size cap) at a URL the test names. It mirrors the HTTP half of
+// readA2ABusServerView and readA2ABusServerStreams, the /jsz counterparts of
+// a2aBusReadVarzAt: the no-proxy, no-redirect client, a2aBusVarzTimeout and
+// a2aBusJszMaxBytes. Those reads build their own pod-IP URL, so the test
+// can't call them; keep this in step if they change.
 func realBusGet(ctx context.Context, url string) (*http.Response, error) {
 	ctx, cancel := context.WithTimeout(ctx, a2aBusVarzTimeout)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
