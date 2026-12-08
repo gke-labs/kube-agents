@@ -843,11 +843,25 @@ class RunNameTest(AnalyzeCase):
         self.assertEqual(line["unstorable"], ["bound_value_left_literal"])
 
     def test_names_that_are_no_pool_project_are_served_as_recorded(self):
-        said = "Opened by kube-agents-evals-token-minter[bot] against gke-agentic/kube-agents-evals-large-gitops."
+        said = "Opened against gke-agentic/kube-agents-evals-large-gitops."
         self.assertEqual(self.recorded(self.body("project kube-agents-evals-31"),
                                        {"role": "assistant", "content": said})["unstorable"], [])
         hit, _ = self.proxy().lookup(self.body("project kube-agents-evals-29"), time.time())
         self.assertEqual(hit[0]["content"], said)
+
+    def test_the_minter_app_is_served_with_this_runs_app(self):
+        # Pool projects are spread over several minter Apps (hack/eval/minter-apps.txt).
+        shown, said = "pull request by {}[bot]", "Opened by {}[bot]."
+        old, new = "kube-agents-evals-token-minter-4", "kube-agents-evals-token-minter"
+        self.assertEqual(self.recorded(self.body(shown.format(old)),
+                                       {"role": "assistant", "content": said.format(old)})["unstorable"], [])
+        hit, _ = self.proxy().lookup(self.body(shown.format(new)), time.time())
+        self.assertEqual(hit[0]["content"], said.format(new))
+
+    def test_a_minter_app_the_request_never_named_is_not_stored(self):
+        line = self.recorded(self.body("project kube-agents-evals-31"),
+                             {"role": "assistant", "content": "Opened by kube-agents-evals-token-minter[bot]."})
+        self.assertEqual(line["unstorable"], ["unbound_identifier"])
 
     def test_a_node_name_that_holds_the_pool_project_is_served_with_this_runs_node(self):
         shown = "node {} is NotReady"
