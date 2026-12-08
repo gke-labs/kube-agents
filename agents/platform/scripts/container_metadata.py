@@ -12,17 +12,19 @@ reads return those values, for every caller, unless the broker takes them out:
 The keys stay, so a read can still tell which keys are set. For the gcloud
 reads the broker:
 
-  - passes a JSON format (`json`, or `json(<keys>)`) as the caller wrote it,
-    then parses the output and replaces the value of every entry of every map
-    under a `metadata` key, at any depth (redact_output). Output it can't
+  - passes a JSON format (`json`, or `json(<keys>)` with plain keys, below)
+    as the caller wrote it, then parses the output and replaces the value of
+    every entry of every map under a `metadata` key, at any depth, booleans
+    and nulls kept (redact_output). Output it can't
     parse, or that the output cap or a timeout cut, is withheld whole.
   - rewrites a YAML format (`yaml`, `yaml(<keys>)`), and describe's default
     output, which is YAML, to the same JSON format (forced_json), so the
     output can be read.
   - passes a `value`, `table` or `csv` format whose keys provably miss
     metadata, unchanged, and refuses one with a key that equals a metadata
-    path, is an ancestor of one (`config`, `nodePools`) or a descendant
-    (check_argv). A key is a plain dotted name with `[]` or `[<n>]` indexes
+    path, is an ancestor of one (`config`, `nodePools`) or a descendant, or
+    has a `metadata` word anywhere (check_argv). A bare `value`, `table` or
+    `csv` is refused. A key is a plain dotted name with `[]` or `[<n>]` indexes
     and nothing else; any other format, attribute, transform or key is
     refused. A list's default table passes: its columns carry no metadata.
   - holds every key of a `--filter`, `--sort-by` or `--flatten` to the same
@@ -338,9 +340,9 @@ def _redact_map(value: Any) -> tuple[Any, int]:
 
 
 def redact_tree(value: Any) -> tuple[Any, int]:
-    """value with every map under a `metadata` key redacted, at any depth, and
-    how many values went. A string that holds a JSON object or list is read,
-    redacted and written back the same way."""
+    """value with every map under a `metadata` key redacted, at any depth
+    (booleans and nulls kept), and how many values went. A string that holds
+    a JSON object or list is read, redacted and written back the same way."""
     if isinstance(value, dict):
         out, count = {}, 0
         for key, item in value.items():
@@ -409,8 +411,8 @@ def redact_stderr(argv: list[str], stderr: str) -> tuple[str, int]:
 
 # The gke MCP server's tools whose reply carries a cluster or a node pool, and
 # so node metadata. Its other read tools (mcp_policy.GKE_READ_TOOLS) answer
-# with operations, Kubernetes objects, versions or auth state, and no node
-# config.
+# with operations, Kubernetes objects, logs and events, cluster info, API
+# lists, versions or auth state, and no node config.
 MCP_SERVER = "gke"
 MCP_CONTENT = "content"
 MCP_TOOLS = frozenset({"get_cluster", "list_clusters", "get_node_pool", "list_node_pools"})
@@ -430,9 +432,9 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
     """A gke JSON-RPC reply with every node metadata value replaced, and how
     many went; None when the reply isn't a shape the broker can read, which
     the caller refuses. Both carriers are redacted: each `content[]` text
-    entry, a JSON document, and `structuredContent`. A text entry that isn't
-    JSON is unreadable. Every other result field is walked whole. An error
-    result passes as it is."""
+    entry, a JSON document, and `structuredContent`. Any content entry that
+    isn't a JSON text document is unreadable. Every other result field is
+    walked whole. An error result, or a JSON-RPC error, passes as it is."""
     try:
         message = json.loads(body)
     except ValueError:

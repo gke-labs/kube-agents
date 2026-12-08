@@ -20278,8 +20278,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             except scope_exclude.ExcludedCluster as exc:
                 self._refuse_excluded_cluster(exc, request_id, audit, count)
                 return
-        # Every caller's `logging read` leaves out Compute Engine audit
-        # entries other than the kept methods, whose requests carry no
+        # Every caller's `logging read` leaves out Compute Engine and GKE
+        # audit entries other than the kept methods, whose requests carry no
         # metadata (instance_metadata.without_compute_audit_entries).
         try:
             argv = instance_metadata.without_compute_audit_entries(argv)
@@ -21277,7 +21277,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # logging read` does (withhold_own_logs), whether or not the install
             # excludes a cluster; a filter the clause can't go on is refused.
             try:
-                # ... and Compute Engine audit entries other than the kept
+                # ... and Compute Engine and GKE audit entries other than the kept
                 # methods (instance_metadata), as its `gcloud logging read` does.
                 parsed[api_policy.LOGGING_FILTER] = instance_metadata.with_compute_audit_clause(
                     cluster_metadata_scope.filter_without_namespace_logs(
@@ -21309,7 +21309,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         elif rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE:
             # The same clauses `gcloud logging read` gets: an excluded
             # cluster's entries never come back (cluster_metadata_scope), and
-            # neither do Compute Engine audit entries other than the kept
+            # neither do Compute Engine and GKE audit entries other than the kept
             # methods (instance_metadata), for every caller.
             caller_filter = parsed.get(api_policy.LOGGING_FILTER, "")
             scoped_filter = caller_filter
@@ -21489,9 +21489,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             and container_metadata.mcp_tool(server_name, message) is not None
             and upstream.status < HTTPStatus.MULTIPLE_CHOICES
         ):
-            # A gke reply that carries a cluster or a node pool loses its node
-            # metadata values, for every caller; one the broker can't read is
-            # refused rather than relayed whole (container_metadata).
+            # A gke 2xx reply that carries a cluster or a node pool loses its
+            # node metadata values, for every caller; one the broker can't read
+            # is refused rather than relayed whole (container_metadata). An
+            # error status is relayed unparsed, as before.
             node_redacted = container_metadata.redact_mcp_reply(reply_body)
             if node_redacted is None:
                 refused = ("UPSTREAM_UNREADABLE", "the upstream cluster or node-pool reply could not be read")

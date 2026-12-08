@@ -5521,7 +5521,7 @@ Mutation(
         'relay a gke cluster or node-pool reply whole',
     ),
     Mutation(
-        'A3-node-metadata-mcp-route-chat-only',
+        'A3-node-metadata-mcp-route-profile-only',
         'agents/platform/scripts/credential_proxy.py',
         ('            and container_metadata.mcp_tool(server_name, message) is not None\n',
          '            and container_metadata.mcp_tool(server_name, message) is not None\n            and principal is not None and principal.role == CALLER_ROLE_PROFILE\n'),

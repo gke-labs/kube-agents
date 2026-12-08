@@ -35,7 +35,8 @@ A `--help` query reads nothing and passes.
 
 Every caller's `logging read`, and every Logging read through the broker's
 relay, also gets COMPUTE_AUDIT_CLAUSE: Compute Engine audit entries come back
-only for KEPT_COMPUTE_METHODS, whose requests carry no metadata
+only for KEPT_COMPUTE_METHODS, and GKE audit entries only for
+KEPT_CONTAINER_METHODS, whose requests carry no metadata
 (without_compute_audit_entries, filter_without_compute_audit_entries,
 with_compute_audit_clause). A filter the clause can't go on safely is refused
 with RULE_METADATA_LOG_READ. Every other command is unchanged.
@@ -414,17 +415,18 @@ def _container_audit_clause(kept: tuple[str, ...]) -> str:
     return f'NOT ({CONTAINER_SERVICE_TERM} AND NOT protoPayload.methodName=~"[.]({methods})$")'
 
 
-# Both services' clauses, ANDed: what every logging read gets.
+# Both services' clauses, ANDed: what every logging read gets. The name is
+# the one #8496 gave it, kept for its callers; it covers GKE too.
 COMPUTE_AUDIT_CLAUSE = (
     f"{_compute_audit_clause(KEPT_COMPUTE_METHODS)} AND {_container_audit_clause(KEPT_CONTAINER_METHODS)}"
 )
 UNREADABLE_LOG_COMMAND = (
-    "a logging read leaves out Compute Engine audit entries other than"
+    "a logging read leaves out Compute Engine and GKE audit entries other than"
     " a short list of methods whose request carries no metadata, and the broker can't read this command's flags to"
     " add that clause"
 )
 UNREADABLE_LOG_FILTER = (
-    "a logging read leaves out Compute Engine audit entries other than"
+    "a logging read leaves out Compute Engine and GKE audit entries other than"
     " a short list of methods whose request carries no metadata, and the broker can't add that clause to this filter"
     " safely (an open string, a single quote, a -- comment, unbalanced parentheses or a second filter);"
     " fix the filter"
