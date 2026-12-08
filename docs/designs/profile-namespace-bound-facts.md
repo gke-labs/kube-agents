@@ -446,6 +446,8 @@ namespaces, for a cluster-scoped read, for a read of a namespace object and for 
 path; what the worker adapter does with a target key that it does not know, past its routing;
 what the delegation code does with a scope of eight segments; the proxy's server wiring from
 its environment to its policy.
+The build checked the item of the worker adapter later; the third item of
+[Answers of the build](profile-namespace-bound.md#answers-of-the-build) has the answer.
 
 Not checked: the behaviour of `gcloud` and `kubectl` for a kubeconfig with no default
 namespace; what each confined `gcloud` command returns; what the API server answers to a field
