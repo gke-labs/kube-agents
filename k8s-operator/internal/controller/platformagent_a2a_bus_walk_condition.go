@@ -169,8 +169,10 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 			// an image that isn't it (another version, or one whose tag says
 			// none): stepping from the record could start a server lines
 			// away from the stores. The bus is held, as the guard holds it on
-			// a record it can't use.
-			return a2aBusWalkStep{decision: a2aBusImageDecision{Refused: a2aBusRecordAhead, Live: live}}
+			// a record it can't use. A seeded record (a server newer than the
+			// record has run) is still written: that server has written the
+			// stores, which is remembered even if it is put back.
+			return a2aBusWalkStep{decision: a2aBusImageDecision{Refused: a2aBusRecordAhead, Live: live, Record: seeded}}
 		}
 		// No bus runs (the StatefulSet is gone, the volumes kept), or every
 		// server runs the recorded version from an image the operator can't

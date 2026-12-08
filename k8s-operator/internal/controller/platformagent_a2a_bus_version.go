@@ -494,8 +494,13 @@ func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersi
 		if liveV, ok := a2aBusImageVersion(d.Live); ok {
 			runs = "NATS server " + liveV.String()
 			if rec.Version.Less(liveV) {
-				return fmt.Sprintf("%s: the %s annotation says the bus has run NATS server %s, but the bus runs %s from %s, which isn't this operator's image, so neither can be stepped from. Fix the annotation to the version the bus runs; the operator then steps it on from there, one version at a time. Removing the annotation clears this guard, for a bus whose data you can lose.",
-					kept, a2aBusVersionAnnotation, rec.Version, runs, d.Live)
+				// Not every server runs the StatefulSet's version (the walk
+				// would have taken it up otherwise), so recording it would
+				// let the operator's image roll over servers further behind.
+				// The safe advice is an image at the recorded version, the
+				// newest a server has run.
+				return fmt.Sprintf("%s: the bus StatefulSet names %s from %s, which isn't this operator's image, and not every bus server runs it. The %s annotation records NATS server %s as the newest version the bus has run, and no image this operator knows is that version, so the bus can't be stepped from it. To go on, set the bus image to one that is NATS server %s; once every server runs it, the operator steps the bus on from there, one version at a time. Don't record a version no server has run: the operator's image would then roll over servers further behind. Removing the annotation clears this guard, for a bus whose data you can lose.",
+					kept, runs, d.Live, a2aBusVersionAnnotation, rec.Version, rec.Version)
 			}
 		}
 		return fmt.Sprintf("%s: the %s annotation says the bus has run NATS server %s, but the bus runs %s and no image this operator knows is %s, so it can't take the next step from there. Fix the annotation to the version the bus has run, or remove it to clear this guard; remove it only for a bus whose data you can lose.",

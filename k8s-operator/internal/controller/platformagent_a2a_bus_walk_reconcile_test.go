@@ -775,3 +775,28 @@ func TestTheOperatorsImageSetByHandBelowTheFirstStepTakesOneStep(t *testing.T) {
 		t.Fatalf("guard = %+v, record %s; want the 2.11.17 step", g, rig.record())
 	}
 }
+
+// A server on a version that is no step, newer than the record, under a
+// foreign image newer still, has written the stores at that version: the
+// hold records it, so it isn't forgotten if that server is put back (#8568).
+func TestAHeldBusRecordsTheNewestServerItCantStepFrom(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.10.29", "mirror.example/x/nats:2.14.10-alpine", recJSON("2.10.29"))
+	rig.version["test-agent-a2a-nats-2"] = "2.13.4"
+	g := rig.reconcile()
+	if g.image != "" || rig.record() != "2.13.4" {
+		t.Fatalf("guard = %+v, record %s; want the bus held with the record at 2.13.4", g, rig.record())
+	}
+}
+
+// That hold's advice doesn't name the StatefulSet's tag as the version to
+// record: no server runs it, and recording it would let the operator's image
+// roll over servers several versions behind. It names the newest version a
+// server has run as the image to set (#8568).
+func TestAHeldBusUnderAForeignNewerImageAdvisesTheNewestServersVersion(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.10.29", "mirror.example/x/nats:2.14.10-alpine", recJSON("2.10.29"))
+	rig.version["test-agent-a2a-nats-2"] = "2.13.4"
+	g := rig.reconcile()
+	if strings.Contains(g.message, "Fix the annotation to the version the bus runs") || !strings.Contains(g.message, "set the bus image to one that is NATS server 2.13.4") {
+		t.Fatalf("message = %q; want advice to set the image to 2.13.4, not to record the StatefulSet's tag", g.message)
+	}
+}
