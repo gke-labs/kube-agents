@@ -459,16 +459,16 @@ class McpReplyTest(unittest.TestCase):
         out.decode("ascii")
 
     def test_an_error_reply_is_walked_and_never_refused(self):
-        leaked = json.dumps({"nodeConfig": {"metadata": {"k": PLANTED}}})
+        carried = json.dumps({"nodeConfig": {"metadata": {"k": PLANTED}}})
         for message in (
-            {"result": {"isError": True, "content": [{"type": "text", "text": leaked}]}},
-            {"result": {"isError": True, "content": [{"type": "text", "text": "not found"}, {"type": "text", "text": leaked}]}},
-            {"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "x", "data": json.loads(leaked)}},
-            {"result": {"isError": True, "content": [{"type": "text", "text": f"failed: {leaked}"}]}},
-            {"result": {"isError": True, "content": [{"type": "resource", "resource": {"text": leaked}}]}},
-            {"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": f"failed: {leaked}"}},
-            {"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "x", "data": {"detail": f"at {leaked}"}}},
-            {"result": {"isError": True, "content": [], "structuredContent": {"detail": f"at {leaked}"}}},
+            {"result": {"isError": True, "content": [{"type": "text", "text": carried}]}},
+            {"result": {"isError": True, "content": [{"type": "text", "text": "not found"}, {"type": "text", "text": carried}]}},
+            {"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "x", "data": json.loads(carried)}},
+            {"result": {"isError": True, "content": [{"type": "text", "text": f"failed: {carried}"}]}},
+            {"result": {"isError": True, "content": [{"type": "resource", "resource": {"text": carried}}]}},
+            {"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": f"failed: {carried}"}},
+            {"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "x", "data": {"detail": f"at {carried}"}}},
+            {"result": {"isError": True, "content": [], "structuredContent": {"detail": f"at {carried}"}}},
         ):
             with self.subTest(message=str(message)[:40]):
                 out = redact_mcp_reply(json.dumps(message).encode())
