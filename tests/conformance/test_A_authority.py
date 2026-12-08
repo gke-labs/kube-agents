@@ -813,11 +813,13 @@ class A3AProjectTaskReachesNoCluster(unittest.TestCase):
         )
 
     def test_A3_profile_run_under_a_project_grant_admits_that_scope_alone(self) -> None:
-        code = self._code(h.text("a2a_capability_verb"), "PermitsProfile")
+        # PermitsProfile is the scriptless caller of PermitsProfileScript
+        # (#8357), so the check lives in the latter for both.
+        code = self._code(h.text("a2a_capability_verb"), "PermitsProfileScript")
         self.assertIn(
             "if e.Scope.IsProject() && r != e.Scope { return false, refuse(",
             code,
-            "PermitsProfile no longer refuses a target other than a project grant's own scope, "
+            "PermitsProfileScript no longer refuses a target other than a project grant's own scope, "
             "so a cluster credential can be minted under a project's grant",
         )
 
