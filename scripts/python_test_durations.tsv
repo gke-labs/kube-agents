@@ -12,9 +12,12 @@
 15	agents/platform/scripts/test_cluster_metadata_scope_route.py
 51	agents/platform/scripts/test_cluster_preflight.py
 6	agents/platform/scripts/test_collector_run.py
-360	agents/platform/scripts/test_credential_proxy.py
+83	agents/platform/scripts/test_credential_proxy.py
+98	agents/platform/scripts/test_credential_proxy_api.py
 14	agents/platform/scripts/test_credential_proxy_audit_json.py
 50	agents/platform/scripts/test_credential_proxy_client.py
+97	agents/platform/scripts/test_credential_proxy_exec_route.py
+82	agents/platform/scripts/test_credential_proxy_executor.py
 44	agents/platform/scripts/test_credential_proxy_metrics.py
 8	agents/platform/scripts/test_credential_proxy_pod_binding.py
 88	agents/platform/scripts/test_credential_proxy_profile.py

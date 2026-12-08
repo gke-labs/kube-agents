@@ -356,7 +356,7 @@ func TestTheBuiltinNameSetIsTheTables(t *testing.T) {
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("names = %v, want %v", got, want)
 	}
-	t.Setenv(AgentSchedulesEnvVar, "")
+	t.Setenv(AgentSchedulesEnvVar, "false")
 	if got := agentScheduleBuiltinNames(builtinTestAgent()); len(got) != 0 {
 		t.Fatalf("names with schedules off = %v", got)
 	}
@@ -547,11 +547,11 @@ func unreadableBuiltinReconciler(t *testing.T, agent *agentv1alpha1.PlatformAgen
 		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return rows }}
 }
 
-// With schedules off, which is the default, an override naming neither a
+// With schedules off (A2A_AGENT_SCHEDULES=false), an override naming neither a
 // roster job nor a shipped built-in can never apply, and is reported. One
 // naming a roster job applies in the agent pod, and isn't.
 func TestAnOverrideNamingNothingIsReportedWhileSchedulesAreOff(t *testing.T) {
-	t.Setenv(AgentSchedulesEnvVar, "")
+	t.Setenv(AgentSchedulesEnvVar, "false")
 	agent := builtinTestAgent(
 		agentv1alpha1.AgentScheduleOverride{Name: "compliance-audit", Suspend: true},
 		agentv1alpha1.AgentScheduleOverride{Name: "complaince-audit", Suspend: true},
@@ -599,7 +599,7 @@ func TestAnOverrideNamingAShippedBuiltinIsNotReportedWhileSchedulesAreOff(t *tes
 // naming nothing is still reported, from the PlatformAgent's spec alone: the
 // renderer reads and writes no schedule. A roster job's entry isn't reported.
 func TestAnOverrideNamingNothingIsReportedWhileSchedulesAreUnreadable(t *testing.T) {
-	for _, env := range []string{"", "true"} {
+	for _, env := range []string{"false", "", "true"} {
 		t.Run("A2A_AGENT_SCHEDULES="+env, func(t *testing.T) {
 			t.Setenv(AgentSchedulesEnvVar, env)
 			agent := builtinTestAgent(
@@ -817,23 +817,41 @@ func TestABuiltinWhoseProfileIsNotInstalledIsNotRendered(t *testing.T) {
 	}
 }
 
-// The shipped table holds one row, the compliance-audit canary: a shadow run on the fleet-audit
-// profile, local delivery and dry_run=true forced, at the Hermes job's time.
-func TestTheShippedTableIsTheComplianceAuditCanary(t *testing.T) {
+// The shipped table holds the fleet-audit canaries: each a shadow run on the fleet-audit
+// profile, local delivery and dry_run=true forced, at its Hermes job's time
+// (agents/platform/cron/jobs.json).
+func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
+	want := map[string]string{
+		"compliance-audit-canary":        "20 6 * * *",
+		"fleet-consistency-drift-canary": "20 8 * * 1",
+	}
 	rows := builtinSchedules(builtinTestAgent())
-	if len(rows) != 1 {
-		t.Fatalf("shipped rows %d, want 1", len(rows))
+	if len(rows) != len(want) {
+		t.Fatalf("shipped rows %d, want %d", len(rows), len(want))
 	}
-	row := rows[0]
-	if row.Name != "compliance-audit-canary" || !row.Canary || row.RunNowOnly {
-		t.Errorf("row %+v, want the compliance-audit canary, not run-now-only", row)
+	for _, row := range rows {
+		schedule, ok := want[row.Name]
+		if !ok || !row.Canary || row.RunNowOnly {
+			t.Errorf("row %+v, want one of the fleet-audit canaries, not run-now-only", row)
+			continue
+		}
+		if row.Spec.ProfileRef.Name != "fleet-audit" || row.Spec.Schedule != schedule {
+			t.Errorf("%s runs %q at %q, want fleet-audit at the Hermes job's %s", row.Name, row.Spec.ProfileRef.Name, row.Spec.Schedule, schedule)
+		}
+		spec, _ := desiredBuiltinSpec(builtinTestAgent(), row, nil)
+		if spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || spec.Parameters["dry_run"] != "true" {
+			t.Errorf("%s rendered delivery %q and dry_run %q, want local and true", row.Name, spec.Delivery.Mode, spec.Parameters["dry_run"])
+		}
 	}
-	if row.Spec.ProfileRef.Name != "fleet-audit" || row.Spec.Schedule != "20 6 * * *" {
-		t.Errorf("row runs %q at %q, want fleet-audit at the Hermes job's 20 6 * * *", row.Spec.ProfileRef.Name, row.Spec.Schedule)
-	}
-	spec, _ := desiredBuiltinSpec(builtinTestAgent(), row, nil)
-	if spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || spec.Parameters["dry_run"] != "true" {
-		t.Errorf("rendered delivery %q and dry_run %q, want local and true", spec.Delivery.Mode, spec.Parameters["dry_run"])
+}
+
+// The drift canary's prompt names the two collector modes the split runs on, and a collector
+// path the worker image carries.
+func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {
+	for _, part := range []string{"--cluster-record", "--vote-records", "=<that child's file>", "FLEET_DRIFT_RECORD", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/fleet_drift.py"} {
+		if !strings.Contains(fleetDriftCanaryPrompt, part) {
+			t.Errorf("the drift canary's prompt doesn't name %q", part)
+		}
 	}
 }
 

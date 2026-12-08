@@ -62,7 +62,8 @@ Which sweeps need a read of a project with no cluster:
   such a project can have no cluster.
 - The networking fabric audit and the fleet health sweep need no cluster target: each reads
   `container clusters list` and project reads for each project. Two checks of the networking
-  audit (subnet usage, the firewall check) join the reads of all projects.
+  audit (subnet usage, the firewall check) join the reads of all projects. Its per-Service rule
+  check also reads the Services of each cluster such a rule targets, with `kubectl --context`.
 - `sa-role-watch` reads the IAM policy of each project in the scope. It also reads the
   PlatformAgent and one ServiceAccount of the management cluster with `kubectl`.
 - The waste audit, the stockout audit, the patch-readiness audit, the upgrade retrospective and
@@ -278,8 +279,8 @@ For #6667:
    sweep that reads a project with no cluster runs as a profile task on a nightly lane, and its
    pair passes in 3 consecutive nightly runs. Not there today: a profile that takes a project
    target and lists `read` and `unattended`; the `fleet-audit` profile is off by default
-   (it sets `spec.delegates` since #5620); the built-in table holds only the shadow compliance-audit canary; no lane sets
-   `A2A_AGENT_SCHEDULES`.
+   (it sets `spec.delegates` since #5620); the built-in table holds only the shadow compliance-audit
+   and fleet drift canaries.
 5. These state the project target: `spec-subagent-profiles.md`, `spec-profiles-dispatch.md`,
    `multi-project-scope.md`, `09-capability-envelope.md` (the scope of a grant), the conformance
    README, the security page and the credential-isolation page of the site, and the AgentProfile

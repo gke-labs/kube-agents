@@ -1780,7 +1780,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             handler.headers = email.message.Message()
             replies: list = []
             handler._json = lambda status, body: replies.append(int(status))
-            handler._refuse_audit_report = lambda status, body: replies.append((int(status), body.get("rule")))
+            # A refusal reads as its rule, or as its code where it names none.
+            handler._refuse_audit_report = lambda status, body: replies.append((int(status), body.get("rule") or body.get("code")))
             handler._write_audit_report_answer = lambda status, payload, writer=None: replies.append(int(status))
             handler._log_audit_report = lambda status, outcome: None
             handler._handle_audit_reports()
@@ -1800,7 +1801,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertEqual([(403, rule)], handle(method, path))
             self.assertEqual([("GET", f"{own}/latest"), ("GET", f"{own}/runs/state-task-0a1b")], relayed)
         with mock.patch.object(cp, "report_install_store_keys", side_effect=cp.ReportStoreUnavailable("unreadable")):
-            self.assertEqual([(503, None)], handle("GET", f"{own}/latest"))
+            self.assertEqual([(503, "GITOPS_REPO_UNAVAILABLE")], handle("GET", f"{own}/latest"))
 
     def test_A3_the_a2a_report_reader_reads_one_publish_key_report_as_the_gateway(self) -> None:
         # The A2A gateway's report reader (#5618) holds the a2a-reports role.
@@ -2260,6 +2261,78 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                             self.assertEqual([], received)
                     # Every reader with the read scope reads every run's record.
                     self.assertEqual([200], handle("GET", f"{stream}/runs/{prefix}task-7f3b", worker))
+
+    def test_A3_only_the_run_asks_for_its_own_declared_intent_record_with_no_body(self) -> None:
+        # A run's declared-intent record (#7950) moves posture findings to
+        # `declared`, so no task's words may shape it: the broker computes it
+        # (VcsBroker.declared_intent_record). Only the scheduled run itself,
+        # holding its stream's builtin trigger on the install's key, asks for
+        # its own `declared-<task id>`, and a request with a body is refused
+        # with nothing relayed.
+        cp = h.credential_proxy
+        received: list = []
+        searched: list = []
+
+        class Store:
+            def relay(self, method, path, body, writer=None):
+                received.append((method, path, body))
+                return (404, b'{"status":"not_found"}', None) if method == "GET" else (204, b"", None)
+
+        class Search:
+            def declared_intent_record(self, repository, audit_id, run_id):
+                searched.append((repository, audit_id, run_id))
+                return {"run_id": run_id, "repo": repository, "searched": [], "declarations": []}
+
+        publish = "acme%2Fgitops"
+        stream = f"/v1/audit-reports/compliance-audit/{publish}"
+        grant = types.SimpleNamespace(name="schedule/compliance-audit", origin="builtin", stream="compliance-audit")
+        run = cp.Principal(workload="worker", uid="u", role=cp.CALLER_ROLE_PROFILE,
+                           task=types.SimpleNamespace(task="task-7f3a", profile="fleet-audit", trigger=grant))
+        on_demand = cp.Principal(workload="worker", uid="u", role=cp.CALLER_ROLE_PROFILE,
+                                 task=types.SimpleNamespace(task="task-7f3a", profile="fleet-audit", trigger=None))
+        shell = cp.Principal(workload="shell", uid="u", role=cp.CALLER_ROLE_SHELL)
+        a2a_reports = cp.Principal(workload="gateway", uid="u", role=cp.CALLER_ROLE_A2A_REPORTS)
+
+        def handle(path: str, principal, body: bytes = b"") -> list:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.command, handler.path = "PUT", path
+            handler.headers = email.message.Message()
+            handler.principal = principal
+            handler.report_store = Store()
+            handler.report_profiles = frozenset({"fleet-audit"})
+            handler.vcs = Search()
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload.get("code")))
+            handler._refuse_audit_report = lambda status, payload: replies.append((int(status), payload.get("rule")))
+            handler._read_audit_report_body = lambda: body
+            handler._write_audit_report_answer = lambda status, payload, writer=None: replies.append(int(status))
+            handler._handle_audit_reports()
+            return replies
+
+        with mock.patch.object(cp, "report_install_store_keys", return_value=(publish, frozenset({publish}))), \
+                mock.patch.object(cp, "report_publish_repository", return_value="acme/gitops"):
+            own = f"{stream}/runs/declared-task-7f3a"
+            # The run's own empty request reaches the broker's search, and the
+            # record it computed is what is stored.
+            self.assertEqual([200], handle(own, run))
+            self.assertEqual([("acme/gitops", "compliance-audit", "task-7f3a")], searched)
+            self.assertEqual([("GET", own), ("PUT", own)], [(m, p) for m, p, _ in received])
+            for principal, path, rule in (
+                (run, f"{stream}/runs/declared-task-7f3b", cp.RULE_REPORT_DECLARED_RUN),
+                (shell, own, cp.RULE_REPORT_DECLARED_ROLE),
+                (a2a_reports, own, cp.RULE_REPORT_DECLARED_ROLE),
+                (on_demand, own, cp.RULE_REPORT_NO_TRIGGER),
+            ):
+                with self.subTest(path=path, role=principal.role):
+                    received.clear()
+                    searched.clear()
+                    self.assertEqual([(403, rule)], handle(path, principal))
+                    self.assertEqual(([], []), (received, searched))
+            # A body is refused before anything is read or searched.
+            received.clear()
+            searched.clear()
+            self.assertEqual([(400, "DECLARED_INTENT_BODY_REFUSED")], handle(own, run, b"{}"))
+            self.assertEqual(([], []), (received, searched))
 
     def test_A3_a_profile_worker_reaches_no_cluster_through_mcp(self) -> None:
         # The relay has no per-task target check, so a profile worker reaches

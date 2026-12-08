@@ -5150,6 +5150,9 @@ unit_cost_hint() {
     # FIXTURE_NOT_READY until its fixture is on the pool, and unmeasured.
     networking-orphaned-cluster-firewall-rule) echo 900 ;;
     networking-service-owned-firewall-rules) echo 900 ;;
+    # The same full audit over the orphaned-service-rule role in a Shared VPC
+    # host, parked (#1865) and unmeasured.
+    networking-orphaned-service-firewall-rule) echo 900 ;;
     # Full stockout audits over a hand-planted shared reservation, parked
     # (#1865) and unmeasured: the audit band.
     stockout-shared-reservation-consumers) echo 900 ;;
@@ -5437,6 +5440,7 @@ unit_delegation_timeout() {
     networking-shared-vpc-host-read) echo 3000 ;;
     networking-orphaned-cluster-firewall-rule) echo 3000 ;;
     networking-service-owned-firewall-rules) echo 3000 ;;
+    networking-orphaned-service-firewall-rule) echo 3000 ;;
     stockout-shared-reservation-consumers) echo 3000 ;;
     stockout-shared-reservation-owner-reference) echo 3000 ;;
     obtainability-pdb-kustomize-overlay) echo 3000 ;;
