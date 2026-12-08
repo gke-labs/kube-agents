@@ -72,7 +72,11 @@ worker issued a ``start`` command (a ``START REFUSED`` included), is read as
 above. Known limits of the match, which lets such cards through unrefused: a
 run request split across sentences ("Run the audit. Follow the X SOP."), one
 in another language, and one phrased as a question or a request ("can you
-run ..."). The card is read from the board (``connect``); a failed read lets the
+run ..."). A sentence that really ends at "e.g." or "i.e." runs on into the
+next (:data:`NOT_A_SENTENCE_END`). The other way, a card whose verb's object
+is other work on the audit is refused unless a noun in
+:data:`NOT_AFTER_AN_AUDIT` follows "audit" ("Run the audit cleanup, following
+the X SOP" is). The card is read from the board (``connect``); a failed read lets the
 completion through. Only this card's session is read, as above: a run card
 is never handed to a child card, because the skill makes the worker that
 holds it the audit worker ("Run an audit", form 1; ``on-demand.md`` form 1),
@@ -241,13 +245,14 @@ NOT_IN_AN_AUDIT_NAME = (
 AUDIT_NAME_MAX_WORDS = 10
 _NAME_WORD = r"(?!(?:" + "|".join(NOT_IN_AN_AUDIT_NAME) + r")(?![\w&/.'-]))[\w&/.'-]+"
 #: Nouns that, right after "audit", make it a modifier: the verb's object is
-#: the remediation, review or fix, not the audit ("Run the audit remediation
-#: from last week"). A scope after the audit ("across every cluster", "now")
-#: is not one of them.
+#: other work on the audit, not the audit ("Run the audit remediation from
+#: last week"). A scope after the audit ("across every cluster", "now") is
+#: not one of them, and neither is the audit's own output ("the audit
+#: report", "results", "findings"): a run request may name what it wants
+#: back, and a missed run costs more than an extra refusal.
 NOT_AFTER_AN_AUDIT = (
-    "remediations?", "reviews?", "fix(?:es)?", "findings?", "results?",
-    "issues?", "reports?", "follow-?ups?", "backlog", "trail", "logs?",
-    "summary", "tickets?",
+    "remediations?", "reviews?", "fix(?:es)?", "follow-?ups?", "backlog",
+    "trail", "logs?", "tickets?",
 )
 #: The text before :data:`SOP_RUN_RE`'s match in a sentence that asks for a
 #: run, whose verb's direct object is the audit: a list marker, a blockquote

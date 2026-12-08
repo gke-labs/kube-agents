@@ -1016,6 +1016,9 @@ class TestRequestedAudit(unittest.TestCase):
             "Run the compliance audit again per the compliance-audit SOP.",
             "Run the compliance audit for prod per the compliance-audit SOP.",
             "Run the compliance audit, report the findings per the compliance-audit SOP.",
+            # The audit's own output, named as what the run should return.
+            "Run the compliance audit report per the compliance-audit SOP.",
+            "Run the compliance audit findings per the compliance-audit SOP.",
         ):
             with self.subTest(body=body):
                 self.assertEqual(kal.requested_audit("", body), "compliance-audit")
