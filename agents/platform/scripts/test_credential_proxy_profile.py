@@ -3157,7 +3157,8 @@ REPO_READ_WITH_A_PERMIT = CASES["a repository-read credential with a write permi
 class RepoReadCredentialTest(unittest.TestCase):
     """A repository-read credential (#8290): no target, the version-control read verbs alone.
 
-    Nothing mints it yet; the broker reads it a release ahead.
+    The dispatcher mints it for a read-tier task naming no cluster of a profile
+    that sets spec.repositoryReads.
     """
 
     _restore = staticmethod(ProfileRouteTest._restore)
@@ -3183,6 +3184,20 @@ class RepoReadCredentialTest(unittest.TestCase):
         self.assertIsNone(principal.task.target)
         self.assertIsNone(principal.task_target)
         self.assertEqual(frozenset(), principal.task.permits)
+
+    def test_an_opted_in_persons_turn_gives_up_nothing_for_repo_reads(self):
+        # An opted-in profile's interactive turn is minted a repository-read
+        # credential in place of a claims-only one. The claims-only one is no
+        # task: the gate hands back the principal unchanged, exactly what no
+        # credential gets, so it reaches no route the turn now loses. The
+        # repository-read one keeps the requester and adds the read verbs.
+        gate = CredentialProxyHandler.profile_gate
+        self.assertEqual(gate.admit(self.principal, None), gate.admit(self.principal, CLAIMS_ONLY["token"]))
+        with_requester = CASES["a repository-read credential with a requester"]
+        principal = gate.admit(self.principal, with_requester["token"])
+        self.assertTrue(principal.task.repo_read_only)
+        self.assertIsNotNone(principal.task.requester)
+        self.assertFalse(principal.task.interactive)
 
     def test_the_gate_still_binds_a_repo_read_credential_to_its_pod_and_tier(self):
         for identities in (

@@ -400,8 +400,8 @@ leave open:
   worker image. The CRD and the dispatcher's config check both hold paths to it, and
   `deploy/docker/test_script_root_ownership.py` keeps what a Dockerfile puts there root-owned and not
   group- or world-writable (#5622). A task that names no cluster gets
-  no `proxyToken`, except an `unattended` task a trigger started (and a claims-only one,
-  below): it gets a report credential, a
+  no `proxyToken`, except an `unattended` task a trigger started (and a claims-only or
+  repository-read one, below): it gets a report credential, a
   `proxyToken` with no cluster that carries the trigger. The broker admits a report credential to
   the audit-report routes only and refuses it on every other route, `/v1/exec` included (#5619). The worker sends a report credential
   only on the audit-report routes, so its other calls go as a task with no `proxyToken`'s do.
@@ -417,8 +417,12 @@ leave open:
   `requester` may come with it (#8290). The broker binds it as any other and then admits it to
   seven version-control read verbs alone (`identity`, `clone`, `issue-list`, `issue-view`,
   `proposal-list`, `proposal-view`, `branch-view`), refusing it on every other route; the worker
-  sends it on those verbs alone, and the kube-proxy gate refuses it for naming no cluster. Nothing
-  mints it yet: the readers ship a release ahead of the dispatcher's mint.
+  sends it on those verbs alone, and the kube-proxy gate refuses it for naming no cluster. The
+  dispatcher mints it for a task at the built-in `read` tier that names no cluster and no trigger,
+  a child included, when its profile sets `spec.repositoryReads`. It carries the checked
+  `requester`, if any, and logs a dropped `interactive` by name: a person's turn of such a profile
+  gets this credential in place of a claims-only one. A task that names a cluster, carries a
+  trigger or runs at another tier is minted as before, and a profile without the opt-in mints none.
   A person's own turn on a session pod will get the same claims-only shape, signed with the
   session-signing key (`<agent>-a2a-session-signing-key`), a keypair separate from the
   task-signing key whose seed the gateway mounts. The broker trusts its public half
