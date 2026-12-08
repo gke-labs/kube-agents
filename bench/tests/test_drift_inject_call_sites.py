@@ -93,6 +93,7 @@ class EveryStackPassesWhatItsCaseNeeds(unittest.TestCase):
         "gitops-drift-deleted-policy",
         "gitops-drift-load-bearing",
         "gitops-drift-unmanaged-object",
+        "gitops-drift-client-side",
     )
 
     def test_every_call_has_the_arity_the_builder_requires(self):
@@ -127,6 +128,7 @@ class EveryStackPassesWhatItsCaseNeeds(unittest.TestCase):
             "gitops-drift-load-bearing": ("patch", "deployments", "apps"),
             # The core group is empty on the record, as the detector maps it.
             "gitops-drift-unmanaged-object": ("patch", "namespaces", ""),
+            "gitops-drift-client-side": ("patch", "configmaps", ""),
         }
         for stack, (verb, resource, group) in expected.items():
             with self.subTest(stack=stack):
@@ -148,7 +150,7 @@ class EveryStackPassesWhatItsCaseNeeds(unittest.TestCase):
         self.assertEqual(fields["join"], "no_object")
         self.assertEqual(owners, [], "a delete must pass no owner spec")
 
-        for stack in ("gitops-drift", "gitops-drift-load-bearing"):
+        for stack in ("gitops-drift", "gitops-drift-load-bearing", "gitops-drift-client-side"):
             with self.subTest(stack=stack):
                 fields, owners = named(stack)
                 self.assertEqual(fields["join"], "enriched")
@@ -218,6 +220,13 @@ class EveryStackPassesWhatItsCaseNeeds(unittest.TestCase):
                 "principal": "TF_var.drift_principal",
                 "namespace": "",
                 "name": "TF_local.ns",
+            },
+            "gitops-drift-client-side": {
+                "cluster": "TF_var.host_cluster_name",
+                "location": "TF_var.host_cluster_location",
+                "principal": "TF_var.drift_principal",
+                "namespace": "TF_local.ns",
+                "name": "TF_local.config",
             },
         }
         for stack, fields_expected in expected.items():
