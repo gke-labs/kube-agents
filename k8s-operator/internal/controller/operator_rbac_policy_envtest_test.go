@@ -140,8 +140,8 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 	mustCreate(ctx, t, admin, legacyRole)
 	mustCreate(ctx, t, admin, legacyBinding)
 	// A legacy kubeagents- binding with the agent's labels and no managed-by
-	// label, which the finalizer's sweep removes: its delete must pass, or the
-	// finalizer never completes on an upgraded install.
+	// label, which the sweep removes on every reconcile and in the finalizer:
+	// its delete must pass, or an upgraded install's reconcile fails on it.
 	legacyHyphenBinding := &rbacv1.ClusterRoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: "kubeagents-legacy-" + agent.Name, Labels: map[string]string{
 			"kubeagents.x-k8s.io/agent-name": agent.Name, "kubeagents.x-k8s.io/agent-namespace": agent.Namespace,
@@ -165,8 +165,8 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 			}
 		}
 	}
-	for _, obj := range []client.Object{legacyRole, legacyBinding} {
-		if err := admin.Get(ctx, client.ObjectKeyFromObject(obj), obj); !apierrors.IsNotFound(err) {
+	for _, obj := range []client.Object{legacyRole, legacyBinding, legacyHyphenBinding} {
+		if err := admin.Get(ctx, client.ObjectKeyFromObject(obj), obj.DeepCopyObject().(client.Object)); !apierrors.IsNotFound(err) {
 			t.Errorf("the reconcile sweep left the legacy %T %s: %v", obj, obj.GetName(), err)
 		}
 	}
@@ -439,7 +439,11 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 
 	// Every object it rendered, deleted by the operator: the finalizer's sweep
 	// for the cluster-scoped ones and the agent namespace's, and the
-	// profile namespace's by name.
+	// profile namespace's by name. A legacy kubeagents- binding made after the
+	// last reconcile is the finalizer's to remove.
+	legacyHyphenBinding.ResourceVersion, legacyHyphenBinding.UID, legacyHyphenBinding.CreationTimestamp = "", "", metav1.Time{}
+	legacyHyphenBinding.ManagedFields = nil
+	mustCreate(ctx, t, admin, legacyHyphenBinding)
 	if err := r.cleanupAgentRBAC(ctx, agent, true); err != nil {
 		t.Errorf("cleanupAgentRBAC(deleteAll): %v", err)
 	}

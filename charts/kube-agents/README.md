@@ -1535,7 +1535,9 @@ label (or, for a delete, a legacy `kubeagents-` ClusterRoleBinding with the agen
 labels). A binding it writes may refer only to its own role of the same name (a Role,
 or a `kubeagents:` ClusterRole) or to `system:auth-delegator`, and may name
 ServiceAccounts only. A ClusterRole it writes may not aggregate, or carry a
-label but the operator's own with the value it sets. Everything it writes has a
+label but the operator's own with the value it sets; on update, a label it
+already had with the same value also passes, unless it's an `aggregate-to-`
+label. Everything it writes has a
 name it renders: `kubeagents:` for cluster-scoped objects, and for a Role or
 RoleBinding that or the agent's name with an A2A component suffix. The operator holds no
 write access to admission policies, so it can't change this one. On Kubernetes

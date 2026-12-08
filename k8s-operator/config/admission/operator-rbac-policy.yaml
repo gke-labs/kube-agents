@@ -21,10 +21,11 @@
 #   2. An updated or deleted object was already the operator's: its name starts with `kubeagents:`
 #      (every cluster-scoped name the operator has written, and its local and leader bindings,
 #      current or legacy), or it carries that label. A delete also passes for a legacy
-#      ClusterRoleBinding the finalizer's sweep removes (cleanupAgentRBAC): a `kubeagents-` name,
-#      the agent-name and agent-namespace labels, and a `kubeagents:` role. So an upgraded
-#      install's finalizer isn't held on one, and no other `kubeagents-` object is reachable. A ClusterRole or binding that someone else wrote is
-#      refused.
+#      ClusterRoleBinding the operator's sweep removes (cleanupAgentRBAC, on every reconcile and in
+#      the finalizer): a `kubeagents-` name, the agent-name and agent-namespace labels, and a
+#      `kubeagents:` role. So an upgraded install's reconcile and finalizer aren't held on one, and
+#      no other `kubeagents-` object is reachable. A ClusterRole or binding that someone else wrote
+#      is refused.
 #   3. A created or updated binding refers to the operator's own role of the same name: a
 #      RoleBinding to the Role of its own name in its namespace, a ClusterRoleBinding to the
 #      `kubeagents:` ClusterRole of its own name. A ClusterRoleBinding may instead refer to the
@@ -41,6 +42,10 @@
 #      and `admin`, or any label a custom aggregating role names), so another label could merge the
 #      operator's rules into a role it does not manage, and an aggregationRule could pull another
 #      role's rules into one it does, past checks 2 and 3. No role the operator renders aggregates.
+#      On update, a label the object already had, with the same value, also passes, unless it is an
+#      `aggregate-to-` label: server-side apply keeps labels other managers set, and refusing them
+#      would fail the agent's reconcile on every pass. A custom aggregating role that selects on
+#      such a label merges the operator's rules; whoever added the label can write ClusterRoles.
 #   6. A created or updated object has a name the operator renders: `kubeagents:` for every
 #      ClusterRole and ClusterRoleBinding (the system:auth-delegator binding included), and for
 #      a Role or RoleBinding either that or the agent's name with one of its A2A component
