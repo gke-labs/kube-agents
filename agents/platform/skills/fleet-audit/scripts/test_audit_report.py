@@ -36902,22 +36902,27 @@ class TestShadowRun(BaseTestCase):
                 with patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: stream}):
                     self.assertEqual(want, audit_report.search_is_delegated(shadow))
 
-    def test_a_scheduled_shadow_start_delegates_without_the_flag(self):
+    def test_a_delegated_start_on_an_install_with_no_repository_asks_nothing(self):
+        # Nothing to search, so nothing is owed: no request the broker would
+        # only refuse, and a log line that says so, not "withheld".
         store = self.delegated_store()
-        with patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: f"{AUDIT}-canary"}), \
-                patch.object(audit_report, "discover_declarations") as discover:
-            out = self.start(audit_report.STORE_ONLY_FLAG)
-        discover.assert_not_called()
-        self.assertTrue(out[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
-        store.request_declared.assert_called_once_with(f"{AUDIT}-canary", "acme/gitops", "task-1")
+        self.patch_attr("shadow_store_repo", lambda audit_id: audit_report.NO_FORGE_REPO)
+        lines: list[str] = []
+        real_log = audit_report.log
+        with patch.object(audit_report, "log", side_effect=lambda msg: (lines.append(msg), real_log(msg))), \
+                patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: f"{AUDIT}-canary"}):
+            self.assertFalse(audit_report.request_delegated_search(AUDIT))
+        store.request_declared.assert_not_called()
+        self.assertTrue(any("no repository to search" in line for line in lines), lines)
+        self.assertFalse(any("withheld" in line for line in lines), lines)
 
-    def test_a_start_without_the_flag_asks_no_broker(self):
+    def test_a_hand_started_shadow_start_asks_no_broker(self):
         store = self.delegated_store()
         with patch.object(audit_report, "discover_declarations", return_value=([], [], [])):
             self.start(audit_report.STORE_ONLY_FLAG)
         store.request_declared.assert_not_called()
 
-    def test_a_start_without_the_flag_still_searches(self):
+    def test_a_hand_started_shadow_start_still_searches(self):
         with patch.object(audit_report, "discover_declarations", return_value=([], [], [])) as discover:
             out = self.start(audit_report.STORE_ONLY_FLAG)
         discover.assert_called_once()

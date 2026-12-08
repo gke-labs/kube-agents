@@ -20095,13 +20095,22 @@ def request_delegated_search(audit_id: str) -> bool:
     or a failed search leaves no record, and `finish` then withholds every
     declarable posture, as it does for a search of its own that failed.
     """
+    # An install with no repository has nothing to search, so the step owes
+    # nothing and nothing is withheld; the broker would only refuse (409).
+    try:
+        store_repo = shadow_store_repo(audit_id)
+    except Exception:  # noqa: BLE001 - a list that can't be read is no request
+        store_repo = None
+    if store_repo == NO_FORGE_REPO:
+        log("Declared intent: the install has no repository to search; nothing is asked or owed.")
+        return False
     store = _report_store_client()
     run_id = _report_status().task_id_from_credential()
-    if store is None or run_id is None:
-        log("Declared intent: the search is delegated, but no report store or task id is available; withheld.")
+    if store is None or run_id is None or store_repo is None:
+        log("Declared intent: the search is delegated, but no report store, task id or store key is available; withheld.")
         return False
     try:
-        store.request_declared(shadow_stream(audit_id), shadow_store_repo(audit_id), run_id)
+        store.request_declared(shadow_stream(audit_id), store_repo, run_id)
     except Exception as exc:  # noqa: BLE001 - no record is the one answer
         log(f"Declared intent: the broker computed no record for this run ({exc}); withheld.")
         return False
