@@ -333,6 +333,27 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 		// "<ns>/<name>x" carrying "<ns>-<name>" would pass for agent <name>.
 		// Check 6 alone: four colon parts, so the instance label matches the
 		// name, but not a kubeagents: name.
+		// The legacy kubeagents- delete reaches the sweep's bindings only: not
+		// a kustomize install's kubeagents-manager-role, and not a binding
+		// without the agent's labels.
+		"deleting a kubeagents- ClusterRole that isn't the operator's": func() error {
+			cr := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents-manager-role"}}
+			if err := admin.Create(ctx, cr); err != nil && !apierrors.IsAlreadyExists(err) {
+				return err
+			}
+			return operator.Delete(ctx, cr)
+		},
+		"deleting a kubeagents- binding without the agent's labels": func() error {
+			b := &rbacv1.ClusterRoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "kubeagents-manager-rolebinding"},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "kubeagents-manager-role"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "kubeagents-controller", Namespace: "kubeagents-system"}},
+			}
+			if err := admin.Create(ctx, b); err != nil && !apierrors.IsAlreadyExists(err) {
+				return err
+			}
+			return operator.Delete(ctx, b)
+		},
 		"a labelled ClusterRole under a four-part name that isn't kubeagents:": func() error {
 			role := buildCredentialBrokerTokenReviewRole(agent)
 			role.Name = "customer:tokenreview:" + agent.Namespace + ":" + agent.Name

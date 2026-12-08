@@ -20,9 +20,10 @@
 #      the label applyManaged stamps on everything the operator writes (commonLabels).
 #   2. An updated or deleted object was already the operator's: its name starts with `kubeagents:`
 #      (every cluster-scoped name the operator has written, and its local and leader bindings,
-#      current or legacy), or it carries that label. A delete also passes for a `kubeagents-` name,
-#      the legacy bindings the finalizer's sweep removes (cleanupAgentRBAC), so an upgraded
-#      install's finalizer isn't held on one. A ClusterRole or binding that someone else wrote is
+#      current or legacy), or it carries that label. A delete also passes for a legacy
+#      ClusterRoleBinding the finalizer's sweep removes (cleanupAgentRBAC): a `kubeagents-` name,
+#      the agent-name and agent-namespace labels, and a `kubeagents:` role. So an upgraded
+#      install's finalizer isn't held on one, and no other `kubeagents-` object is reachable. A ClusterRole or binding that someone else wrote is
 #      refused.
 #   3. A created or updated binding refers to the operator's own role of the same name: a
 #      RoleBinding to the Role of its own name in its namespace, a ClusterRoleBinding to the
@@ -99,7 +100,11 @@ spec:
     - expression: >-
         request.operation == 'CREATE' ||
         oldObject.metadata.name.startsWith('kubeagents:') ||
-        (request.operation == 'DELETE' && oldObject.metadata.name.startsWith('kubeagents-')) ||
+        (request.operation == 'DELETE' && request.resource.resource == 'clusterrolebindings' &&
+          oldObject.metadata.name.startsWith('kubeagents-') && has(oldObject.metadata.labels) &&
+          'kubeagents.x-k8s.io/agent-name' in oldObject.metadata.labels &&
+          'kubeagents.x-k8s.io/agent-namespace' in oldObject.metadata.labels &&
+          oldObject.roleRef.name.startsWith('kubeagents:')) ||
         (has(oldObject.metadata.labels) && 'app.kubernetes.io/managed-by' in oldObject.metadata.labels &&
           oldObject.metadata.labels['app.kubernetes.io/managed-by'] == variables.managedBy)
       message: "the operator may change or delete only RBAC objects it manages (a kubeagents: name, or its managed-by label)"
