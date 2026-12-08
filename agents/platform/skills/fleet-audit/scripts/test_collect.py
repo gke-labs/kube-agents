@@ -7927,6 +7927,7 @@ class TestCollectCluster(unittest.TestCase):
             "untargeted-compute-class-workload",
             "ingress-gateway-healthcheck-mismatch",
             "boot-disk-log-throughput",
+            "pid-exhaustion",
         }
         dump_slugs = {c["check"] for c in result["commands"] if c["check"] not in extra_read_slugs}
         self.assertEqual({spec.slug for spec in collect.OBTAINABILITY_CHECKS} - extra_read_slugs, dump_slugs)
@@ -20597,6 +20598,184 @@ class KubeletLogTimeBoundTest(unittest.TestCase):
     def test_a_pool_read_of_another_cluster_keeps_the_filter_as_it_was(self):
         pool_filter = self.cluster_filter("prod") + ' AND resource.labels.node_name:"gke-prod-pool-1-"'
         self.assertEqual(self.issued_filter("prod", pool_filter), pool_filter)
+
+
+# The planted shape of the fleet role `multi-process-container` (bench/tf/fleet/fixtures.json):
+# a shell supervisor that starts two workers in the background, on the default pool.
+PID_SUPERVISOR_COMMAND = ["sh", "-c", "sleep infinity & sleep infinity & wait"]
+PID_OPEN_POOL = {"name": "default-pool", "status": "RUNNING", "config": {"machineType": "e2-standard-4"}}
+PID_LIMITED_POOL = {
+    "name": "limited",
+    "status": "RUNNING",
+    "config": {"machineType": "e2-highmem-8", "kubeletConfig": {"podPidsLimit": "4096"}},
+}
+PID_TAINTED_POOL = {
+    "name": "batch",
+    "status": "RUNNING",
+    "config": {"machineType": "n2-standard-8", "taints": [{"key": "dedicated", "value": "batch", "effect": "NO_SCHEDULE"}]},
+}
+
+
+def forking_worker(command=None, args=None, *, name="multi-process-worker", pool=None, init=False):
+    container = {"name": "supervisor", "resources": {"limits": {"memory": "32Mi"}}}
+    if command is not None:
+        container["command"] = command
+    if args is not None:
+        container["args"] = args
+    spec = {"containers": [{"name": "app", "resources": {}}]}
+    spec["initContainers" if init else "containers"] = [container]
+    if pool:
+        spec["nodeSelector"] = {"cloud.google.com/gke-nodepool": pool}
+    return deployment(name, ns="seeded-shapes", **{"spec.template": {"spec": spec}})
+
+
+class TestPidExhaustion(unittest.TestCase):
+    """§3.35 (`pid-exhaustion`): a container whose command starts other
+    processes, on a pool it can run on that sets no pod PID limit."""
+
+    SLUG = "pid-exhaustion"
+
+    def _hits(self, *items, pools=(PID_OPEN_POOL,)):
+        dump = dump_of(*items)
+        workloads = collect.normalize_workloads(dump)
+        context = collect.build_context(dump, workloads)
+        context[collect.PID_POOLS_KEY] = list(pools)
+        return [h for w in workloads if (h := collect.check_pid_exhaustion(w, context)) is not None]
+
+    def test_planted_shape_is_flagged_with_the_pool_and_its_machine_type(self):
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND))
+        self.assertEqual(hit["object"], "Deployment/multi-process-worker")
+        self.assertNotIn("severity", hit)
+        self.assertIn("supervisor: a shell script that starts background jobs", hit["excerpt"])
+        self.assertIn("default-pool (e2-standard-4)", hit["excerpt"])
+        self.assertIn("could exhaust the node's process IDs", hit["excerpt"])
+        self.assertIn("not a measured leak", hit["excerpt"])
+
+    def test_the_check_is_on_the_roster_at_minor_with_its_impact(self):
+        spec = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == self.SLUG)
+        self.assertEqual((spec.kind, spec.severity, spec.autopilot_severity), ("workload", "minor", None))
+        self.assertIn("PIDPressure", spec.impact)
+
+    def test_a_pool_with_a_pod_pid_limit_is_not_flagged(self):
+        for limit in ("4096", 4096, "1"):
+            with self.subTest(limit=limit):
+                pool = {**PID_OPEN_POOL, "config": {"machineType": "e2-standard-4", "kubeletConfig": {"podPidsLimit": limit}}}
+                self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=[pool]), [])
+
+    def test_an_unset_zero_or_unreadable_limit_is_no_limit(self):
+        for kubelet in ({}, {"podPidsLimit": "0"}, {"podPidsLimit": "-1"}, {"podPidsLimit": "many"}, {"cpuManagerPolicy": "static"}):
+            with self.subTest(kubelet=kubelet):
+                pool = {**PID_OPEN_POOL, "config": {"machineType": "e2-standard-4", "kubeletConfig": kubelet}}
+                self.assertEqual(len(self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=[pool])), 1)
+
+    def test_shell_scripts_that_start_background_jobs_are_flagged(self):
+        for command, args in (
+            (["sh", "-c", "worker & exec server"], None),
+            (["/bin/bash", "-c"], ["sleep 1 &\nwait"]),
+            (["sh"], ["-c", "a & b"]),
+            (["ash", "-ec", "x"], None),
+        ):
+            with self.subTest(command=command, args=args):
+                hits = self._hits(forking_worker(command, args))
+                if "-ec" in command:
+                    # `-ec` is not the bare `-c` flag: the script is not read.
+                    self.assertEqual(hits, [])
+                else:
+                    self.assertEqual(len(hits), 1)
+
+    def test_and_lists_and_redirections_are_not_background_jobs(self):
+        for script in ("a && b", "run 2>&1", "run &> /dev/null", "run >& log", "run <&3", "a |& b", "exec server"):
+            with self.subTest(script=script):
+                self.assertEqual(self._hits(forking_worker(["sh", "-c", script])), [])
+
+    def test_a_process_supervisor_is_flagged_by_its_program_name(self):
+        for program in ("supervisord", "/usr/bin/supervisord", "s6-svscan", "runsvdir"):
+            with self.subTest(program=program):
+                (hit,) = self._hits(forking_worker([program, "-n"]))
+                self.assertIn(os.path.basename(program), hit["excerpt"])
+
+    def test_a_container_with_no_command_or_a_plain_program_is_not_flagged(self):
+        self.assertEqual(self._hits(forking_worker()), [])
+        self.assertEqual(self._hits(forking_worker(["server", "--port", "8080", "&"])), [])
+
+    def test_an_init_container_is_read(self):
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, init=True))
+        self.assertIn("supervisor:", hit["excerpt"])
+
+    def test_a_pool_selector_decides_which_pool_is_read(self):
+        both = [PID_OPEN_POOL, PID_LIMITED_POOL]
+        self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, pool="limited"), pools=both), [])
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, pool="default-pool"), pools=both)
+        self.assertIn("default-pool (e2-standard-4)", hit["excerpt"])
+        self.assertNotIn("limited", hit["excerpt"])
+        self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, pool="gone"), pools=both), [])
+
+    def test_with_no_selector_every_untainted_pool_is_read_and_tainted_ones_are_not(self):
+        self.assertEqual(
+            self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=[PID_LIMITED_POOL, PID_TAINTED_POOL]),
+            [],
+        )
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=[PID_OPEN_POOL, PID_LIMITED_POOL, PID_TAINTED_POOL])
+        self.assertIn("default-pool (e2-standard-4)", hit["excerpt"])
+        self.assertNotIn("batch", hit["excerpt"])
+        two_open = [PID_OPEN_POOL, {"name": "spare", "config": {}}]
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=two_open)
+        self.assertIn("default-pool (e2-standard-4), spare (machine type not listed)", hit["excerpt"])
+
+    def test_no_pool_read_names_nothing(self):
+        self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=[]), [])
+
+
+class TestPidExhaustionCollection(unittest.TestCase):
+    """The pool read behind §3.35: taken from the discovery listing or `node-pools list`,
+    not applicable on Autopilot, not evaluated when the read fails."""
+
+    SLUG = "pid-exhaustion"
+    CLUSTER = {"name": "prod-usc1", "project": "acme", "location": "us-central1", "autopilot": False}
+
+    def collect(self, pools_reply, cluster=None):
+        def run(argv, **kwargs):
+            if "get-credentials" in argv:
+                return Run(argv, 0, "", "", 0.1)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 0, json.dumps(dump_of(forking_worker(PID_SUPERVISOR_COMMAND))), "", 0.2)
+            if argv[:3] == ["gcloud", "container", "node-pools"] and "list" in argv:
+                return pools_reply(argv)
+            return Run(argv, 0, "", "", 0.01)
+
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), redirect_stderr(io.StringIO()):
+            return collect.collect_cluster(cluster or self.CLUSTER, "obtainability-audit", collect.OBTAINABILITY_CHECKS, run=run)
+
+    def candidates(self, result):
+        return [c for c in result.get("candidates") or [] if c["check"] == self.SLUG]
+
+    def test_an_open_pool_from_node_pools_list_yields_one_minor_candidate(self):
+        result = self.collect(lambda argv: Run(argv, 0, json.dumps([PID_OPEN_POOL]), "", 0.01))
+        self.assertEqual(result["outcome"], "collected", result.get("error"))
+        (found,) = self.candidates(result)
+        self.assertEqual((found["object"], found["severity"]), ("Deployment/multi-process-worker", "minor"))
+        self.assertIn(self.SLUG, {c["check"] for c in result["commands"]})
+
+    def test_the_listing_pools_are_used_without_a_read_of_their_own(self):
+        cluster = {**self.CLUSTER, "listing_argv": ["gcloud", "container", "clusters", "list"], "listed_node_pools": [PID_LIMITED_POOL]}
+        refused = lambda argv: self.fail(f"read node pools again: {argv}")  # noqa: E731
+        self.assertEqual(self.candidates(self.collect(refused, cluster=cluster)), [])
+
+    def test_a_failed_pool_read_leaves_this_check_not_evaluated(self):
+        result = self.collect(lambda argv: Run(argv, 1, "", "PERMISSION_DENIED", 0.01))
+        self.assertEqual(result["outcome"], "collected", result.get("error"))
+        reasons = {e["check"]: e["reason"] for e in result.get("checks_unevaluated") or []}
+        self.assertIn("node-pools list", reasons[self.SLUG])
+        self.assertTrue(reasons[self.SLUG].startswith(collect.UNDETERMINED_PREFIX))
+        self.assertNotIn(self.SLUG, {c["check"] for c in result["commands"]})
+        self.assertEqual(self.candidates(result), [])
+
+    def test_autopilot_is_not_applicable(self):
+        result = self.collect(lambda argv: Run(argv, 0, json.dumps([PID_OPEN_POOL]), "", 0.01), cluster={**self.CLUSTER, "autopilot": True})
+        reasons = {e["check"]: e["reason"] for e in result.get("checks_not_applicable") or []}
+        self.assertEqual(reasons[self.SLUG], collect.PID_EXHAUSTION_AUTOPILOT_NA_REASON)
+        self.assertNotIn(self.SLUG, {c["check"] for c in result["commands"]})
+        self.assertEqual(self.candidates(result), [])
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ docs/designs/fleet-audit-collector-manifest.md, which `audit_report.py finish
 --manifest-file` cross-checks the published document against.
 
 **Scope: three streams' check tables in full.** `obtainability-audit`'s
-thirty-four-check roster (§3.1–§3.34 of `governance/obtainability_audit_sop.md`),
+thirty-five-check roster (§3.1–§3.35 of `governance/obtainability_audit_sop.md`),
 `compliance-audit`'s twenty-two-check roster (§2.1–§2.22 of
 `governance/compliance_audit_sop.md`), and `ai-security-audit`'s six-check
 roster (§3.1–§3.6 of `governance/ai_security_audit_sop.md`). Every check the
@@ -1107,6 +1107,54 @@ _IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER = (
     "While it holds a file or working directory inside one of them, the "
     "kubelet cannot unmount that volume: the deleted pod stays Terminating and "
     "its persistent disk stays attached to the node until the container lets go."
+)
+
+# §3.35 `pid-exhaustion`: a container whose own command starts other processes
+# (a shell script that puts a job in the background with `&`, or a process
+# supervisor) on a node pool whose kubelet configuration sets no pod PID limit
+# (`config.kubeletConfig.podPidsLimit` unset, GKE's default). Every process
+# takes one of the node's process IDs; with no pod limit, a container that
+# leaks child processes is held back only by its node. A live test recorded in
+# the case node-pid-pressure-fork-exhaustion took a node to PIDPressure that
+# way, with evictions of unrelated pods, and a pod PID limit on the pool held
+# the same leak inside its pod. `minor`: the template shows a container that
+# can start processes, not a leak, and the excerpt says so. The image's own
+# entrypoint is not read: a container that forks from an entrypoint the
+# template does not override is not named. Autopilot is not applicable, as for
+# §3.31: the cluster owner manages no node pool there.
+PID_EXHAUSTION_SLUG = "pid-exhaustion"
+PID_POOLS_KEY = "pid_node_pools"
+POD_PIDS_LIMIT_FIELD = "podPidsLimit"
+KUBELET_CONFIG_FIELD = "kubeletConfig"
+MACHINE_TYPE_FIELD = "machineType"
+MACHINE_TYPE_UNKNOWN = "machine type not listed"
+SHELL_BASENAMES = frozenset({"sh", "bash", "ash", "dash", "zsh", "ksh"})
+SHELL_SCRIPT_FLAG = "-c"
+PROCESS_SUPERVISOR_BASENAMES = frozenset({"supervisord", "s6-svscan", "runsvdir"})
+# A lone `&`: not `&&`, and not part of a redirection (`2>&1`, `&>`, `<&`, `|&`).
+SHELL_BACKGROUND_JOB_RE = re.compile(r"(?<![&>|<])&(?![&>])")
+PID_FORK_SHELL_TEXT = "a shell script that starts background jobs"
+PID_FORK_SUPERVISOR_TEXT = "the process supervisor {name}"
+PID_POOL_TEMPLATE = "{name} ({machine})"
+PID_POOL_JOIN = ", "
+PID_HIT_JOIN = "; "
+PID_CONTAINER_HIT_TEMPLATE = "{container}: {how}"
+PID_EXHAUSTION_EXCERPT_TEMPLATE = (
+    "{hits}, on node pool {pools} with no pod PID limit: a process leak here "
+    "could exhaust the node's process IDs (read from the pod template and the "
+    "pool's kubelet configuration; not a measured leak)"
+)
+PID_EXHAUSTION_AUTOPILOT_NA_REASON = (
+    "Autopilot clusters do not expose user-managed node pools, so there is no "
+    "pool pod PID limit for the cluster owner to set."
+)
+PID_EXHAUSTION_POOLS_UNREAD_REASON = "{prefix} {error}. This check cleared nothing on this cluster."
+_IMPACT_PID_EXHAUSTION = (
+    "Each process in this container takes one of its node's process IDs, and "
+    "the pool sets no pod PID limit to stop one pod from taking them all. A "
+    "leak of child processes could use up the node's process IDs: the kubelet "
+    "then marks the node PIDPressure, evicts pods (other workloads' included) "
+    "and refuses new ones until the leak stops."
 )
 
 
@@ -8743,6 +8791,67 @@ def check_hostpath_mount_propagation(workload: dict, context: dict) -> dict | No
         ),
     }
 
+
+def _forking_command(container: dict) -> str | None:
+    """How a container's own command starts other processes, or None: a shell
+    `-c` script holding a background job, or a process supervisor."""
+    argv = [str(a) for a in (container.get("command") or []) + (container.get("args") or [])]
+    if not argv:
+        return None
+    program = posixpath.basename(argv[0])
+    if program in PROCESS_SUPERVISOR_BASENAMES:
+        return PID_FORK_SUPERVISOR_TEXT.format(name=program)
+    if program in SHELL_BASENAMES and SHELL_SCRIPT_FLAG in argv:
+        script = " ".join(argv[argv.index(SHELL_SCRIPT_FLAG) + 1:])
+        if SHELL_BACKGROUND_JOB_RE.search(script):
+            return PID_FORK_SHELL_TEXT
+    return None
+
+
+def _pool_pod_pids_limited(pool: dict) -> bool:
+    """Whether a node pool's kubelet configuration sets a pod PID limit."""
+    raw = ((pool.get("config") or {}).get(KUBELET_CONFIG_FIELD) or {}).get(POD_PIDS_LIMIT_FIELD)
+    try:
+        return int(raw or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def check_pid_exhaustion(workload: dict, context: dict) -> dict | None:
+    """§3.35 -- a container or init container whose command starts other
+    processes (`_forking_command`), where the pools the workload can run on set
+    no pod PID limit: the pool its `cloud.google.com/gke-nodepool` node selector
+    names, or else every pool without a workload taint."""
+    pools = context.get(PID_POOLS_KEY) or []
+    template = workload["template"]
+    containers = (template.get("containers") or []) + (template.get("initContainers") or [])
+    hits = [
+        PID_CONTAINER_HIT_TEMPLATE.format(container=c.get("name") or MOUNT_PROPAGATION_CONTAINER_DEFAULT_NAME, how=how)
+        for c in containers
+        if isinstance(c, dict) and (how := _forking_command(c))
+    ]
+    if not hits or not pools:
+        return None
+    selected = (template.get("nodeSelector") or {}).get(NODE_POOL_LABEL)
+    if selected:
+        reachable = [p for p in pools if p.get("name") == selected]
+    else:
+        reachable = [p for p in pools if not _pool_has_workload_taints(p)]
+    open_pools = [p for p in reachable if not _pool_pod_pids_limited(p)]
+    if not open_pools:
+        return None
+    named = PID_POOL_JOIN.join(
+        PID_POOL_TEMPLATE.format(
+            name=p.get("name") or "",
+            machine=(p.get("config") or {}).get(MACHINE_TYPE_FIELD) or MACHINE_TYPE_UNKNOWN,
+        )
+        for p in open_pools
+    )
+    return {
+        "object": f"{workload['kind']}/{workload['name']}",
+        "excerpt": PID_EXHAUSTION_EXCERPT_TEMPLATE.format(hits=PID_HIT_JOIN.join(hits), pools=named),
+    }
+
 # --------------------------------------------------------------------------- #
 # obtainability-audit §3.31 (`boot-disk-log-throughput`): node-pool boot-disk
 # sizing against measured log/disk write throughput, kubelet log-rotation
@@ -12295,6 +12404,14 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         None,
         _IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER,
     ),
+    CheckSpec(
+        PID_EXHAUSTION_SLUG,
+        CHECK_KIND_WORKLOAD,
+        check_pid_exhaustion,
+        SEVERITY_MINOR,
+        None,
+        _IMPACT_PID_EXHAUSTION,
+    ),
 )
 
 def _condition(item: dict, condition_type: str) -> dict | None:
@@ -13649,6 +13766,9 @@ def _collect_obtainability(
             context.setdefault("not_applicable", {})[BOOT_DISK_LOG_THROUGHPUT_SLUG] = (
                 AUTOPILOT_BOOT_DISK_NOT_APPLICABLE_REASON
             )
+        if PID_EXHAUSTION_SLUG in commands:
+            commands.pop(PID_EXHAUSTION_SLUG, None)
+            context.setdefault("not_applicable", {})[PID_EXHAUSTION_SLUG] = PID_EXHAUSTION_AUTOPILOT_NA_REASON
         return CollectedContext(context, workloads, commands)
 
     np_state: dict[str, object] = {"done": False, "ok": False, "pools": [], "cmd": "", "err": None}
@@ -13772,6 +13892,16 @@ def _collect_obtainability(
             monitoring_session=monitoring_session,
             boot_disk_cache=boot_disk_cache,
         )
+
+    if PID_EXHAUSTION_SLUG in commands:
+        pools_listed, pid_pools, _, np_err = _ensure_node_pools()
+        if pools_listed:
+            context[PID_POOLS_KEY] = pid_pools
+        else:
+            commands.pop(PID_EXHAUSTION_SLUG, None)
+            context.setdefault("unevaluated", {})[PID_EXHAUSTION_SLUG] = PID_EXHAUSTION_POOLS_UNREAD_REASON.format(
+                prefix=UNDETERMINED_PREFIX, error=np_err
+            )
 
     return CollectedContext(context, workloads, commands)
 

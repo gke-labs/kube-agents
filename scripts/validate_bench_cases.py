@@ -568,20 +568,6 @@ FIXTURE_NOT_READY = {
         "regional family quota; a zero-node pool surges nothing, and a populated one costs about "
         "$9 an hour standing or about $7 a run on a per-run cluster"
     ),
-    # #2581 holds the check (its owner's answer of 2026-11-23). The shape that
-    # the case reads, the fleet's multi-process workload on a pool with no pod
-    # PID limit, is not shown as the fault in live tests and is a setting at
-    # the platform's default, which fixture rule 9 does not take as a fixture.
-    # A fixture for the node's own PIDPressure needs a node of its own and a
-    # privileged pod that lowers kernel.pid_max. In one test each, a Deployment
-    # of that pod made hundreds of refused pods an hour, and one pod with no
-    # controller made none. It is not on the fleet. #5410 owns the gap.
-    "node-pid-pressure-fork-exhaustion": (
-        "#5410: the check is on hold under #2581; the shape that the case reads is the platform's "
-        "default (fixture rule 9); a fixture for the node's PIDPressure needs a node of its own "
-        "and a privileged pod that lowers kernel.pid_max, which is not on the fleet and which no "
-        "issue plans"
-    ),
     # A check that reads a command for --chunk-size=0 names a shape that live
     # tests do not show as the fault: a lister with a pause did little or no
     # harm in five runs, with pages or with none, and a flood slowed a second
