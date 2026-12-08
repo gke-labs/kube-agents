@@ -19,16 +19,15 @@ import (
 // causes. Nothing else in either template may follow a binding: not an
 // argument, a volume, an annotation or another variable.
 //
-// #8155's design empties both lists: the identity map moves into a file the
-// proxies re-read, and the broker stops listing the profile ServiceAccounts on
-// CREDENTIAL_PROXY_ALLOWED_CALLERS, admitting the profile audience from the
-// map's keys instead.
+// The identity map is in a Secret the proxies mount and re-read
+// (profile_identities_secret.go), and the broker admits the profile audience
+// from the map's keys, so CREDENTIAL_PROXY_ALLOWED_CALLERS no longer follows
+// a binding. What is left is the map's hash, which rolls each proxy on a
+// binding until each replica's loaded generation is confirmed instead; #8155
+// then empties both lists.
 var bindingTemplateChanges = map[string][]string{
-	"kube-proxy": {credentialProxyProfileIdentitiesEnvVar},
-	"credential broker": {
-		credentialProxyProfileIdentitiesEnvVar,
-		"CREDENTIAL_PROXY_ALLOWED_CALLERS",
-	},
+	"kube-proxy":        {credentialProxyProfileIdentitiesSHA256EnvVar},
+	"credential broker": {credentialProxyProfileIdentitiesSHA256EnvVar},
 }
 
 // bindingTemplateAnnotations are the pod-template annotations that follow
@@ -70,7 +69,7 @@ func TestBindingAnotherProfileChangesOnlyTheListedProxyTemplateVariables(t *test
 	settle()
 	before := templates()
 	for name, template := range before {
-		if _, ok := brokerEnvValue(template.Spec.Containers[0].Env, credentialProxyProfileIdentitiesEnvVar); !ok {
+		if _, ok := brokerEnvValue(template.Spec.Containers[0].Env, credentialProxyProfileIdentitiesFileEnvVar); !ok {
 			t.Fatalf("the %s renders no identity map for the first bound profile, so this test compares nothing", name)
 		}
 	}
