@@ -92,10 +92,9 @@ run for a repository is not tracked.
 
 A run's declared-intent record (#7950) is another name on the run routes
 that is not a stamp: `declared-<run>`, with <run> the id of a scheduled
-built-in run, holding the result of the declared-intent search a task below
-that run ran for it. The broker lets only a task whose credential names that
-run and stream write it (credential_proxy.report_declared_permitted), and
-`finish` reads it back. It is kept outside every stream's store, under
+built-in run, holding the result of the declared-intent search the broker ran
+itself for that run when the run asked for it with an empty PUT
+(credential_proxy.report_declared_permitted), and `finish` reads it back. It is kept outside every stream's store, under
 `_declared/<audit>/<owner>/<name>/<run>.json`: `_` is no audit id, so the
 stream list never reads it, and a run that publishes nothing (a shadow run's
 preview) still has its record. So a PUT creates the directories it needs. A

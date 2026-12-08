@@ -183,7 +183,7 @@ const (
 	// A bump changes this string, images.json and the docs table together,
 	// and rolls every running bus once.
 	a2aNATSImageEnvVar      = "A2A_NATS_IMAGE"
-	defaultA2ANATSImage     = "nats:2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"
+	defaultA2ANATSImage     = "nats:2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
 	a2aProvisionImageEnvVar = "A2A_PROVISION_IMAGE"
 	// nats-box carries the nats CLI the provisioning script drives.
 	defaultA2AProvisionImage = "natsio/nats-box:0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
@@ -1487,8 +1487,9 @@ const (
 // (a2aNATSExporterContainer), where it serves the bus's JetStream stream and
 // storage series in Prometheus format. Its own port, so the managed-Prometheus
 // collector is admitted to the exporter and not to the server: the exporter
-// reads the monitor port over the pod's loopback, and the monitor port keeps
-// no pod-network peer. One constant for the container port, the exporter's
+// reads the monitor port over the pod's loopback, and the monitor port's one
+// pod-network peer is the operator's own pod (buildA2ANATSNetworkPolicy). One
+// constant for the container port, the exporter's
 // -port flag, and the collector's ingress rule in buildA2ANATSNetworkPolicy;
 // the chart's PodMonitoring scrapes it by number, held to this one by
 // tests/test_chart_platform_agent_monitoring.py. 7777 is the exporter's own
@@ -3056,6 +3057,7 @@ accounts {
       { stream: "a2a.cap.reply.>", accounts: [ APP ] }
       { stream: "chat.notify.reply.agent.>", accounts: [ APP ] }
       { stream: "chat.board", accounts: [ APP ] }
+      { stream: "chat.incident", accounts: [ APP ] }
       { stream: "_INBOX.bridge.>", accounts: [ APP ] }
       { stream: "_INBOX.web.>", accounts: [ APP ] }
       { stream: "chat.console.*.out", accounts: [ CONSOLE ] }
@@ -3073,6 +3075,7 @@ accounts {
       { stream: { account: APP, subject: "chat.notify.teams" } }
       { stream: { account: APP, subject: "chat.notify.console" } }
 ` + a2aInjectNotifyImportLines() + `      { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
+      { stream: { account: APP, subject: "chat.incident.reply.gateway.>" } }
     ]
     users [
 ` + renderA2AStaticUsers(agent, pw, a2aAccountControl, profiles) + `    ]
@@ -3111,6 +3114,7 @@ accounts {
       { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
       { stream: "chat.notify.console", accounts: [ TRUSTED ] }
 ` + a2aInjectNotifyExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
+      { stream: "chat.incident.reply.gateway.>", accounts: [ TRUSTED ] }
     ]
     imports [
       { service: { account: TRUSTED, subject: "$JS.API.INFO" } }
@@ -3132,6 +3136,7 @@ accounts {
       { stream: { account: TRUSTED, subject: "a2a.cap.reply.>" } }
       { stream: { account: TRUSTED, subject: "chat.notify.reply.agent.>" } }
       { stream: { account: TRUSTED, subject: "chat.board" } }
+      { stream: { account: TRUSTED, subject: "chat.incident" } }
       { stream: { account: TRUSTED, subject: "_INBOX.bridge.>" } }
       { stream: { account: TRUSTED, subject: "_INBOX.web.>" } }
     ]
@@ -3368,6 +3373,10 @@ const a2aConfigHashAnnotation = "kubeagents.x-k8s.io/a2a-config-hash"
 
 const a2aNATSDataClaim = "data"
 
+// a2aNATSServerContainer is the bus pod's server container, the one the
+// version guard reads and sets the image of.
+const a2aNATSServerContainer = "nats"
+
 // a2aNATSStoreDir is where the bus's claim is mounted and JetStream keeps its
 // store (nats.conf's store_dir).
 const a2aNATSStoreDir = "/data"
@@ -3591,7 +3600,7 @@ func buildA2ANATSStatefulSet(agent *agentv1alpha1.PlatformAgent, confHash string
 					TopologySpreadConstraints:     a2aNATSTopologySpread(selector, replicas),
 					InitContainers:                a2aNATSInitContainers(name, replicas),
 					Containers: a2aNATSContainers(corev1.Container{
-						Name:    "nats",
+						Name:    a2aNATSServerContainer,
 						Image:   a2aNATSImage(),
 						Command: []string{"/bin/sh", "-c", a2aNATSStartupScript},
 						// server_name in nats.conf is $POD_NAME: every server
@@ -3893,16 +3902,29 @@ func buildA2ASessionNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsCluster
 // managed-Prometheus collector's namespace and the operator's own pod (the
 // bus-stream check), nothing else.
 //
-// 8222 (monitor) gets one peer, the operator's own pod, which reads
-// config_load_time there to confirm a config reload (planA2ABusReload). It's
-// the same peer 4222 admits, and nothing else on the pod network reaches the
-// port. The kubelet's readiness probe enters from the node, which
+// 8222 (monitor) gets one peer, the operator's own pod, which reads it for
+// more than reloads:
+//   - /varz by pod IP, for config_load_time to confirm a config reload
+//     (planA2ABusReload) and for each server's running version
+//     (readA2ABusRunningVersions);
+//   - /jsz by pod IP, for the meta-group checks (checkA2ABusMeta before the
+//     provision Job, pollBusMeta after it) and the version walk's gate
+//     (readA2ABusWalkGate);
+//   - /jsz?streams=true by pod IP, for each server's stream replicas
+//     (repairBusMeta, readA2ABusWalkGate);
+//   - /jsz?streams=true&config=true by the Service name, for the bus
+//     migration, a reshape and the session cap (a2aBusStreamState).
+//
+// The deployment spec covers the port in its "Transport encryption" section.
+// It's the same peer 4222 admits, and nothing else on the pod network reaches
+// the port. The kubelet's readiness probe enters from the node, which
 // NetworkPolicy does not govern (Dataplane V2 exempts host-local traffic),
 // and the exporter sidecar (a2aNATSExporterContainer) reads it over the
 // pod's loopback. A scrape reaches the exporter's port instead, which serves
 // the derived series and nothing of the monitor's own endpoints. With no
-// operator peer (a2aOperatorNATSPeers) there is no 8222 rule, a reload can't
-// be confirmed, and the operator restarts the bus pod instead.
+// operator peer (a2aOperatorNATSPeers) there is no 8222 rule, and none of
+// those reads can reach the port; for a reload, that means the operator
+// restarts the bus pod instead of confirming it.
 //
 // 9222 (ws) gets one peer, the console server. The browser reaches the console
 // server through a port-forward and the server proxies the page's websocket to
@@ -4045,7 +4067,8 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 				// operator's own pod (below).
 				// The exporter reads 8222 over loopback, so this rule is
 				// what the scrape needs, and the collector gets nothing on
-				// 8222, whose one peer is the operator's (planA2ABusReload).
+				// 8222, whose one peer is the operator's
+				// (buildA2ANATSNetworkPolicy lists what it reads there).
 				// The operator's own pod is the other peer here: the
 				// bus-stream check reads the stream list on this port
 				// (BusStreamPoller).
@@ -4736,7 +4759,7 @@ fi
 ` + bridgeNote + `  echo "Provisioning does not change this limit on an existing stream, and it could not be" >&2
   echo "edited anyway: nats-server refuses a max_consumers change on a stream that exists," >&2
   echo "  \"stream configuration update can not change MaxConsumers\"" >&2
-  echo "and the bus this operator renders is pinned to nats:2.10, where that refusal holds." >&2
+  echo "and the bus this operator renders is pinned to nats:2.11, where that refusal holds." >&2
 ` + fitsInRefusal + workersFit + `  if [ "${fits}" -ge 1 ]; then
     echo "So either lower spec.harness.tuning.maxSessions to at most ${fits} - the most a" >&2
     echo "  stream holding ${live_consumers} consumers has room for, with ` + reserve + ` of them reserved and" >&2
@@ -6052,6 +6075,11 @@ func (r *PlatformAgentReconciler) resolveA2ABusReplicas(ctx context.Context, age
 		// a bus whose streams are there.
 		logf.FromContext(ctx).Info("a busReplicas change waits for the A2A bus's provisioning after the last migration",
 			"want", want, "running", running)
+	} else if running != 0 && want != running && r.a2aBusWalking(agent) {
+		// The bus is stepping its NATS server version (#8031): a migration
+		// restores at the running version and rolls the bus itself, so it
+		// starts once the walk has reached the operator's version.
+		r.noteBusMigrationWaitsForWalk(agent, want, running)
 	} else if running != 0 && want != running {
 		// A change between the counts starts a migration; the bus keeps the
 		// count it runs until the migration's phases convert it. Not
@@ -6542,9 +6570,11 @@ func a2aBridgeConcurrency(agent *agentv1alpha1.PlatformAgent) int {
 // posts: a sidecar whose env sets BRIDGE_CONCURRENCY (the rule
 // a2aBridgeWorkers uses), whose executor resolves to api the way the
 // bridge's bridgeExecutor resolves it, and whose BRIDGE_ACTIVITY_LISTEN
-// receives 127.0.0.1:8651. A cli bridge, declared or reached by the
-// missing-key fallback, gives each task its own hook and drops the pod-wide
-// one's deliveries; a door closed ("off") or on another port would take a
+// receives 127.0.0.1:8651. A declared sidecar that names another executor or
+// carries no key is not an api bridge: the current bridge refuses to start
+// that way, and one pinned to an image from before it did runs the cli
+// executor, which gives each task its own hook and drops the pod-wide one's
+// deliveries. A door closed ("off") or on another port would take a
 // failed POST per tool call. The activity hook (a2aActivityHook) is rendered
 // only for a sidecar this can read: a BRIDGE_EXECUTOR or
 // BRIDGE_ACTIVITY_LISTEN supplied through valueFrom, or an executor key left
@@ -6569,7 +6599,8 @@ func a2aBridgeDoorDeclared(agent *agentv1alpha1.PlatformAgent) bool {
 
 // a2aBridgeRunsAPIExecutor is bridgeExecutor read from c's env: a non-empty
 // BRIDGE_EXECUTOR decides, and unset or empty it is api exactly when
-// API_SERVER_KEY is present and not blank. A key supplied through valueFrom
+// API_SERVER_KEY is present and not blank (without it the bridge does not
+// start). A key supplied through valueFrom
 // counts as present, since a secretKeyRef to a missing key fails the pod
 // rather than starting it keyless; an executor supplied through valueFrom
 // cannot be read here and is not api.
@@ -7190,6 +7221,20 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 			Resources:     []string{"leases"},
 			ResourceNames: []string{a2aGatewayLeaseName(agent)},
 			Verbs:         []string{"get", "update"},
+		})
+	}
+	// AgentSchedules in its own namespace, read only: the trigger ingress
+	// holds a schedule's submission to the AgentSchedule it names (its
+	// origin, profile, script and parameters) from a watch of them
+	// (a2a/gateway/schedule_check.go), so a run is one its schedule
+	// describes. Rendered with the
+	// reconciler that submits them (AgentSchedulesEnabled), so the grant
+	// never outlives its caller. A Role, so no other namespace's schedules.
+	if AgentSchedulesEnabled() {
+		role.Rules = append(role.Rules, rbacv1.PolicyRule{
+			APIGroups: []string{agentv1alpha1.GroupVersion.Group},
+			Resources: []string{"agentschedules"},
+			Verbs:     []string{"get", "list", "watch"},
 		})
 	}
 	// The resolved scope under mode next, one named ConfigMap, read only:
@@ -8112,12 +8157,24 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	if scopePublisherRendered(agent) {
 		env = append(env, corev1.EnvVar{Name: a2aResolvedScopeConfigMapEnvVar, Value: scopeResolvedConfigMapName(agent)})
 	}
+	// The schedule check (a2a/gateway/schedule_check.go), with the
+	// AgentSchedules read its Role carries under the same switch: the trigger
+	// ingress holds a schedule's submission to the AgentSchedule it names.
+	if AgentSchedulesEnabled() {
+		env = append(env, corev1.EnvVar{Name: a2aScheduleCheckEnvVar, Value: "true"})
+	}
 	// The session worker's harness (spec.harness.sessionWorker.type), only
 	// when set: an install that leaves it out renders the gateway it had,
 	// so an operator upgrade doesn't roll the gateway for it. The gateway
 	// reads unset as core-agent, the worker image's harness.
 	if t := a2aSessionHarness(agent); t != "" {
 		env = append(env, corev1.EnvVar{Name: a2aSessionHarnessEnvVar, Value: t})
+	}
+	// The run claims' mint (spec.harness.tuning.runClaims), only while the
+	// field is on and runClaimsDecide allows it: absent otherwise, so an
+	// install that leaves it off renders the gateway it had.
+	if runClaimsDecide(agent).on {
+		env = append(env, corev1.EnvVar{Name: a2aMintRunClaimsEnvVar, Value: "true"})
 	}
 	// The session pod's RuntimeClass (spec.harness.experimental.shellSandbox.runtimeClassName),
 	// only when set: an install that leaves it out renders the gateway it had,
@@ -8302,6 +8359,14 @@ type a2aProvisionState struct {
 	// such a rollout, and the status writers carry it as
 	// a2aCalloutStalledConditionType so the wedged rollout is visible.
 	calloutStalled string
+	// busImageHeld is the A2ABusImageHeld message while the bus version guard
+	// renders the recorded image instead of the operator's own
+	// (guardA2ABusImage), "" otherwise.
+	busImageHeld string
+	// busVersion is the A2ABusServerVersion condition the version walk calls
+	// for, and busWalkRequeue how soon it reads its gate again (#8031).
+	busVersion     a2aBusVersionState
+	busWalkRequeue time.Duration
 	// provisionRetrying is the A2AProvisionRetrying message while the
 	// current provision Job has failed pods and has neither completed nor
 	// given up, "" otherwise. The Job retries up to its backoffLimit before
@@ -8729,7 +8794,17 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// removed or done draining reaches every bus server by a reload
 	// (planA2ABusReload) rather than a restart or a roll.
 	profileNames, _ := dispatcherGrantNames(agent, profiles, draining)
-	sts := buildA2ANATSStatefulSet(agent, a2aConfigRolloutHash(agent, creds, calloutKeys, natsTLS.ServingFingerprint))
+	// The version guard: the bus never runs an older server than it has,
+	// and a newer one is recorded before the roll that starts it.
+	confHash := a2aConfigRolloutHash(agent, creds, calloutKeys, natsTLS.ServingFingerprint)
+	guard, err := r.guardA2ABusVersion(ctx, agent, confHash)
+	if err != nil {
+		return state, err
+	}
+	state.busImageHeld = guard.message
+	state.busVersion, state.busWalkRequeue = guard.version, guard.requeue
+	sts := buildA2ANATSStatefulSet(agent, confHash)
+	setA2ABusServerImage(sts, guard.image)
 	busHeld, err := r.a2aBusWaitsForCallout(ctx, agent, sts, calloutGeneration)
 	if err != nil {
 		return state, err
@@ -8760,17 +8835,21 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 			r.recordEvent(agent, corev1.EventTypeWarning, a2aNATSExporterOmittedReason,
 				"the A2A bus runs without its metrics exporter: "+a2aNATSImageEnvVar+" is set and "+a2aNATSExporterImageEnvVar+" is not; set it to the mirrored prometheus-nats-exporter image")
 		}
-		if err := ctrl.SetControllerReference(agent, sts, r.Scheme); err != nil {
-			return state, err
-		}
-		if err := r.applyManaged(ctx, agent, sts); err != nil {
-			return state, fmt.Errorf("failed to apply A2A NATS StatefulSet: %w", err)
-		}
 		state.busReloadRequeue = reload.requeue
-		// A pod that never became Ready on an earlier template blocks the
-		// rolling update this apply starts (replaceStuckA2ANATSPod).
-		if state.busPodRequeue, err = r.replaceStuckA2ANATSPod(ctx, agent, sts, time.Now()); err != nil {
-			return state, err
+		// The version guard holds the StatefulSet when it would start an
+		// older server and none runs to keep (guardA2ABusVersion).
+		if guard.image != "" {
+			if err := ctrl.SetControllerReference(agent, sts, r.Scheme); err != nil {
+				return state, err
+			}
+			if err := r.applyManaged(ctx, agent, sts); err != nil {
+				return state, fmt.Errorf("failed to apply A2A NATS StatefulSet: %w", err)
+			}
+			// A pod that never became Ready on an earlier template blocks the
+			// rolling update this apply starts (replaceStuckA2ANATSPod).
+			if state.busPodRequeue, err = r.replaceStuckA2ANATSPod(ctx, agent, sts, time.Now()); err != nil {
+				return state, err
+			}
 		}
 	}
 	// The apply's response: the generation the provision Job's bus gate
@@ -9091,7 +9170,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 				// a different MaxConsumers comes back "stream
 				// configuration update can not change MaxConsumers",
 				// and the bus this operator renders is pinned to
-				// nats:2.10, where that holds. What is left is
+				// nats:2.11, where that holds. What is left is
 				// lowering maxSessions until the budget fits the
 				// stream — or, where the CR declares a bridge sidecar
 				// with more workers than the bridge's default, its

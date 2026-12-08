@@ -17,7 +17,7 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().with_name("check_upgrade_table_releases.py")
 PAGE = "docs/site/src/content/docs/install/upgrade.md"
-TRACES = "scripts/upgrade_table_traces.txt"
+TRACES = "docs/upgrade-table-traces.txt"
 HEADING = "### Breaking changes in recent releases\n\n"
 # A tag time inside and outside the check's 48-hour grace window for a freshly shipped `pending` row.
 FRESH_TAG_AGE = 3600
@@ -271,7 +271,7 @@ class CheckUpgradeTableReleasesTest(unittest.TestCase):
         self.repo.commit("docs: reword r", code=False)
         code, err = self.repo.check(GITHUB_EVENT_NAME="push")
         self.assertEqual(code, 1)
-        self.assertIn("upgrade_table_traces.txt", err)
+        self.assertIn("upgrade-table-traces.txt", err)
         self.repo.trace(f"{first}  change r, reworded")
         self.assertEqual(self.repo.check(GITHUB_EVENT_NAME="push"), (0, ""))
 
@@ -367,7 +367,7 @@ class CheckUpgradeTableReleasesTest(unittest.TestCase):
         self.repo.commit("feat: a local change")
         code, err = self.repo.check()
         self.assertEqual(code, 0)
-        self.assertIn("warning: scripts/upgrade_table_traces.txt:3", err)
+        self.assertIn("warning: docs/upgrade-table-traces.txt:3", err)
 
     def test_a_pull_request_that_edits_only_a_trace_fails_on_the_row(self):
         shipped = self.repo.commit("feat: l")

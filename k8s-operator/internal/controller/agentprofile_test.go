@@ -540,6 +540,10 @@ func TestTheOperatorsBusIdentityIsTheDirectoryAndNothingElse(t *testing.T) {
 	// With the dispatcher off: on, the operator also syncs the profiles'
 	// durables, which the dispatcher's tests hold.
 	t.Setenv(a2aProfileDispatcherEnvVar, "false")
+	// And with schedules off: on, the operator is also the schedule source
+	// on trigger ingress, which TestTheTriggerGrantsFollowTheScheduleSwitch
+	// holds.
+	t.Setenv(AgentSchedulesEnvVar, "false")
 	agent := a2aTestAgent()
 	e, ok := renderedMapEntries(t, agent, nil)[a2aOperatorBusUser]
 	if !ok {
@@ -626,12 +630,16 @@ func checkFixture(t *testing.T, path, rendered string) {
 // holds its hand-built envelope to the protocol.
 func TestTheAgentCardFixtureIsWhatTheOperatorRenders(t *testing.T) {
 	at := time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC)
-	// With declared parameters, yieldToPinned and delegates, so the a2a
-	// contract test can hold the routing fields' names to lib.AgentCard's.
+	// With declared parameters, yieldToPinned, delegates, scriptsOnly and
+	// scripts, so the a2a contract test can hold the routing fields' names
+	// to lib.AgentCard's.
 	card := desiredAgentCard(ptr.To(testAgentProfile("ns", "auditor", func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "project", Required: true}, {Name: "location", Required: true}, {Name: "cluster", Required: true}}
 		p.Spec.YieldToPinned = true
 		p.Spec.Delegates = true
+		p.Spec.ScriptsOnly = true
+		p.Spec.Lifecycle.ActiveDeadlineSeconds = 600
+		p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{{Name: "stall-scan", Path: "/opt/kube-agents/scripts/stall_scan.py", TimeoutSeconds: 300}}
 	})))
 	body, err := renderDirectoryEnvelope("auditor", &card, at, "000000000000000000000000")
 	if err != nil {
@@ -643,6 +651,40 @@ func TestTheAgentCardFixtureIsWhatTheOperatorRenders(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkFixture(t, agentClosedFixturePath, string(body))
+}
+
+// The card names a profile's scripts and carries nothing else of them: the
+// gateway holds a script child's ref to these names, and a path or a timeout
+// is the dispatcher's alone. A profile with no scripts has no scripts key.
+func TestTheCardCarriesTheScriptsNamesAndNothingElseOfThem(t *testing.T) {
+	p := testAgentProfile("ns", "helpers-cluster", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.Lifecycle.ActiveDeadlineSeconds = 600
+		p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{
+			{Name: "stall-scan", Path: "/opt/kube-agents/scripts/stall_scan.py", TimeoutSeconds: 300},
+			{Name: "leeway-scan", Path: "/opt/kube-agents/scripts/leeway_scan.py", TimeoutSeconds: 120},
+		}
+	})
+	card := desiredAgentCard(&p)
+	if want := []string{"stall-scan", "leeway-scan"}; !slices.Equal(card.Scripts, want) {
+		t.Errorf("scripts = %v, want the names in spec order %v", card.Scripts, want)
+	}
+	raw, err := json.Marshal(card)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{"/opt/kube-agents", "stall_scan.py", "timeoutSeconds", "path"} {
+		if strings.Contains(string(raw), leak) {
+			t.Errorf("the card carries %q of a script entry: %s", leak, raw)
+		}
+	}
+	none := testAgentProfile("ns", "auditor")
+	raw, err = json.Marshal(desiredAgentCard(&none))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"scripts"`) {
+		t.Errorf("a profile with no scripts has a scripts key: %s", raw)
+	}
 }
 
 func TestADirectoryEntryIsCurrentOnlyWhenItIsTheSameCard(t *testing.T) {
@@ -676,6 +718,38 @@ func TestADirectoryEntryIsCurrentOnlyWhenItIsTheSameCard(t *testing.T) {
 	}
 	if (directoryEntry{}).current(want) {
 		t.Error("an absent entry reads as current")
+	}
+}
+
+// A profile with scripts: the card it publishes reads back as current, so a
+// reconcile doesn't republish it, and a card without them (an operator from
+// before the field) is stale, so the upgraded operator republishes it with
+// the names the gateway checks a script child against.
+func TestACardWithScriptsIsCurrentOnlyWithThem(t *testing.T) {
+	p := testAgentProfile("ns", "helpers-cluster", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.Lifecycle.ActiveDeadlineSeconds = 600
+		p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{
+			{Name: "stall-scan", Path: "/opt/kube-agents/scripts/stall_scan.py", TimeoutSeconds: 300},
+			{Name: "leeway-scan", Path: "/opt/kube-agents/scripts/leeway_scan.py", TimeoutSeconds: 120},
+		}
+	})
+	want := desiredAgentCard(&p)
+	at := time.Now()
+	cardBytes, _ := renderDirectoryEnvelope("helpers-cluster", &want, at, "a")
+	noScripts := want
+	noScripts.Scripts = nil
+	noScriptsBytes, _ := renderDirectoryEnvelope("helpers-cluster", &noScripts, at, "b")
+	for name, tc := range map[string]struct {
+		raw  []byte
+		want bool
+	}{"card with the scripts": {cardBytes, true}, "card without scripts": {noScriptsBytes, false}} {
+		entry, err := parseDirectoryEntry(tc.raw)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := entry.current(want); got != tc.want {
+			t.Errorf("%s: current = %v, want %v", name, got, tc.want)
+		}
 	}
 }
 
@@ -1602,6 +1676,13 @@ func TestTheCardCarriesWhatTheGatewayRoutesOn(t *testing.T) {
 	}
 	if desiredAgentCard(ptr.To(testAgentProfile("ns", "plain"))).Delegates {
 		t.Error("a profile without spec.delegates has a card that delegates")
+	}
+	if card.ScriptsOnly || desiredAgentCard(ptr.To(testAgentProfile("ns", "plain"))).ScriptsOnly {
+		t.Error("a profile without spec.scriptsOnly has a card that says scriptsOnly")
+	}
+	scriptsOnly := testAgentProfile("ns", "helpers", func(p *agentv1alpha1.AgentProfile) { p.Spec.ScriptsOnly = true })
+	if !desiredAgentCard(&scriptsOnly).ScriptsOnly {
+		t.Error("scriptsOnly didn't reach the card")
 	}
 	if !slices.Equal(card.Tiers, []string{"read", "unattended"}) {
 		t.Errorf("tiers = %v", card.Tiers)

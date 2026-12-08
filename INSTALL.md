@@ -1578,7 +1578,7 @@ make uninstall
 
 ### 4. Agent Pod Crashlooping, or CLIs Reporting `credential proxy unavailable`
 
-- `gcloud`/`kubectl` in the shell sandbox are wrappers around the credential proxy, which runs in a Pod of its own, so a failed proxy looks like broken tooling rather than a failed container. Read the proxy's log first:
+- `gcloud` in the shell sandbox is a wrapper around the credential proxy, which runs in a Pod of its own, so a failed proxy looks like broken tooling rather than a failed container (`kubectl` there does not use it: it goes to the `platform-agent-kube-proxy` Deployment). Read the proxy's log first:
   ```bash
   kubectl logs -n kubeagents-system deploy/platform-agent-credential-proxy
   ```

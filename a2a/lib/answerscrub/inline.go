@@ -437,7 +437,9 @@ func isAllDigits(s string) bool {
 // of it names a credential outright (keyClearlyNamesSecret, a password,
 // passphrase, token or api key noun) or the rule's own shape is a
 // credential's (a token prefix, a URL's password, a password flag, an
-// Authorization header pair), so the seen-values set can track what a
+// Authorization header pair; a wrapped token, as its head, as the token
+// joined without its line breaks, and as each of its lines that is a whole
+// token by its own shape), so the seen-values set can track what a
 // tool's result held; nil drops them. The other rules hand it nothing: a
 // value caught after an auth scheme word, a pgpass line, a YAML data block
 // or a weak or ambiguous key may be an ordinary word, which the set would
@@ -489,6 +491,9 @@ var inlineScrubRules = []inlineScrubRule{
 		s = redactSubmatch(pemPrivateKeyBlockPattern, s, 0, nil)
 		return redactSubmatch(pemPrivateKeyOpenPattern, s, 0, nil)
 	}},
+	// Before every rule that reads a value within one line, so none of them
+	// redacts a wrapped value's head and leaves its rest behind.
+	{"token-wrapped", scrubWrappedTokens},
 	{"yaml-secret-block", func(s string, _ secretSink) string { return scrubYAMLSecretBlocks(s) }},
 	{"token-prefix", func(s string, sink secretSink) string {
 		return redactSubmatchTo(inlineTokenValuePattern, s, 0, nil, sink)
@@ -510,6 +515,198 @@ var inlineScrubRules = []inlineScrubRule{
 	{"env-name-value", scrubEnvNameValuePairs},
 	{"markdown-table", scrubMarkdownTables},
 	{"key-value", scrubInlineKVSecrets},
+}
+
+// wrappedTokenPattern is a token-shaped value, a line break, the next line's
+// indent, and the run that starts that line (#8092): a value an answer
+// wrapped. The whole match, line break included, becomes one marker, but
+// only where wrappedTokenRedacted says the run is the value's rest.
+var wrappedTokenPattern = regexp.MustCompile(`(` + inlineTokenValuePattern.String() + `)\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)`)
+
+// wrappedRestProsePattern is proseSecretPattern anchored at the run's
+// start, the noun led by no word but one joined to it ("db.password",
+// "x-token"): a run read as a wrapped token's rest that holds a prose
+// secret's noun, with its verb on the line below, is a label, not the
+// token's rest, and taking it would hide the noun from the prose rule,
+// which reads across line breaks. A word on its own line before the noun
+// ("db", then "password is ..." on the next line) is still the rest: the
+// prose rule reads the noun either way. The check reads as far as the
+// prose rule would; it ends within the line the value is on (a quoted
+// value never crosses a line break), so the spans of two candidates do not
+// overlap and a long answer stays linear.
+var wrappedRestProsePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]*?(?:` + proseSecretAtNoun() + `)`)
+
+// proseSecretAtNoun is proseSecretPattern without the words it allows
+// before the noun.
+func proseSecretAtNoun() string {
+	const lead = `(?:the\s+)?(?:[A-Za-z0-9_.-]+\s+)?`
+	p := proseSecretPattern.String()
+	if strings.Count(p, lead) != 1 {
+		panic("answerscrub: proseSecretPattern lost the lead words wrappedRestProsePattern drops")
+	}
+	return strings.Replace(p, lead, "", 1)
+}
+
+// wrappedTokenJoiners are the characters a wrapped token's head may end in:
+// the ones a token's own alphabet holds besides letters and digits.
+const wrappedTokenJoiners = "-_."
+
+// wrappedTokenEnds is what may follow a wrapped value's rest on its line,
+// besides the line's end: a closing bracket. Not a quote, backtick or
+// emphasis mark: those also close a key whose opening mark is missing or on
+// the line before (`password": ...`), and taking that key as the rest would
+// hide its value from the key rules. A wrapped value inside quotes therefore
+// keeps its rest, as before this rule. Not a comma: "Afterwards, restart"
+// starts a sentence.
+const wrappedTokenEnds = ")]}>"
+
+// wrappedTokenRedacted says whether a match is a wrapped value: its head
+// ends in a joiner, and its run is the whole of what its line holds up to
+// the line's end or a closing bracket (wrappedTokenEnds). A whole token
+// may end in a joiner itself (a base64url value does about one time in
+// 32), so a run followed by anything else is the answer's own next line and
+// is not taken: a key with its separator after it, close, spaced or past a
+// closing mark ("client_secret = ...", `password": ...`), whose value the
+// key rules then judge; a quoted or emphasised value's rest; a sentence;
+// a command; a URL; a list item. A value wrapped in the middle of a
+// sentence or inside quotes keeps its rest, as before this rule.
+func wrappedTokenRedacted(s string, m []int) bool {
+	if m[3] <= m[2] || strings.IndexByte(wrappedTokenJoiners, s[m[3]-1]) < 0 {
+		return false
+	}
+	return wrappedRestTaken(s, m[4], m[5])
+}
+
+// wrappedRestTaken says whether the run s[start:end], read as a wrapped
+// value's rest, is one: it holds no prose secret's noun with its verb on a
+// later line (wrappedRestProsePattern), and it is the whole of what its line
+// holds up to the line's end or a closing bracket (wrappedTokenEnds) that is
+// not a key's.
+func wrappedRestTaken(s string, start, end int) bool {
+	if wrappedRestProsePattern.MatchString(s[start:]) {
+		return false
+	}
+	rest := s[end:]
+	// Spaces or tabs trailing the run before its line's end are still the
+	// line's end: the line holds nothing but the value's rest.
+	if eol := strings.TrimLeft(rest, " \t"); eol == "" || eol[0] == '\n' || eol[0] == '\r' {
+		return true
+	}
+	if strings.IndexByte(wrappedTokenEnds, rest[0]) < 0 {
+		return false
+	}
+	// A bracket then a separator is a key, not a value's rest: taking the
+	// run would hide the value from the key rules.
+	after := strings.TrimLeft(rest, wrappedTokenEnds)
+	after = strings.TrimLeft(after, " \t")
+	return after == "" || (after[0] != ':' && after[0] != '=')
+}
+
+// wrappedContinuationPattern reads the next line's run after a wrapped
+// value's rest that ends in a joiner alone on its line (wrappedTokenNextLine).
+var wrappedContinuationPattern = regexp.MustCompile(`\A\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)`)
+
+// wrappedTokenNextLine extends a wrapped value past its rest when the value
+// was wrapped more than once: the rest, ending at end, ends in a joiner and
+// is alone on its line (no closing bracket after it), and the next line's
+// run is a rest by the same rule (wrappedRestTaken). It returns where the
+// next run starts and ends, or -1 when the value stops here. There is no
+// cap: a value wrapped across any number of lines, each line one run ending
+// in a joiner, is read whole.
+//
+// What this may swallow: after a wrapped credential, a line that is a single
+// word ending in a joiner and nothing else ("pre-", "foo_", "v1.") is read
+// as more of the value, and so is the line after it by the same rule, up to
+// the first line that is not one run alone or does not end in a joiner. That
+// line, if it is a lone run (a word, "Thanks", a bare key such as
+// "client_secret" whose separator is on the line after), is taken as the
+// value's last part. A whole token that happens to end in a joiner (a
+// base64url value does about one time in 32) starts such a chain too. Prose rarely
+// stacks words ending in a hyphen one per line, and a false positive redacts
+// text rather than leaking a secret.
+//
+// What this does not join: a value folded at a fixed width (base64 wrapped
+// at 64 or 76 characters) breaks wherever the width falls, usually not after
+// a joiner, so its lines after the first are not read as its rest. That is a
+// documented limit, not a rule this follows.
+func wrappedTokenNextLine(s string, end int) (int, int) {
+	if end <= 0 || strings.IndexByte(wrappedTokenJoiners, s[end-1]) < 0 {
+		return -1, -1
+	}
+	nl := end + len(s[end:]) - len(strings.TrimLeft(s[end:], " \t"))
+	m := wrappedContinuationPattern.FindStringSubmatchIndex(s[nl:])
+	if m == nil {
+		return -1, -1
+	}
+	start, stop := nl+m[2], nl+m[3]
+	if !wrappedRestTaken(s, start, stop) {
+		return -1, -1
+	}
+	return start, stop
+}
+
+// scrubWrappedTokens redacts each wrapped token (wrappedTokenPattern) whole,
+// and hands sink the token's head and the token joined without its break.
+// A match that is no wrap (wrappedTokenRedacted) is not taken, and the
+// search resumes at the end of its head, not of the match: the run it read
+// as a continuation may start the next token, wrapped too.
+func scrubWrappedTokens(s string, sink secretSink) string {
+	var sb strings.Builder
+	last, pos := 0, 0
+	for pos < len(s) {
+		m := wrappedTokenPattern.FindStringSubmatchIndex(s[pos:])
+		if m == nil {
+			break
+		}
+		for i := range m {
+			if m[i] >= 0 {
+				m[i] += pos
+			}
+		}
+		if !wrappedTokenRedacted(s, m) {
+			pos = m[3]
+			continue
+		}
+		sb.WriteString(s[last:m[0]])
+		sb.WriteString(Redacted)
+		var joined strings.Builder
+		joined.WriteString(s[m[2]:m[3]])
+		joined.WriteString(s[m[4]:m[5]])
+		// A line that is a whole token by its own shape is tracked on its own
+		// too, not only inside the joined value: the first continuation line
+		// here, each later one in the loop below.
+		emitWholeTokenLine(sink, s[m[4]:m[5]])
+		end := m[1]
+		// A value wrapped more than once: each further line that is one run
+		// alone on its line, after a rest ending in a joiner, is more of it.
+		// A builder, not string concatenation: a value over many lines would
+		// otherwise copy itself once per line.
+		for {
+			start, stop := wrappedTokenNextLine(s, end)
+			if start < 0 {
+				break
+			}
+			joined.WriteString(s[start:stop])
+			emitWholeTokenLine(sink, s[start:stop])
+			end = stop
+		}
+		sink.emit(s[m[2]:m[3]])
+		sink.emit(joined.String())
+		last, pos = end, end
+	}
+	if last == 0 {
+		return s
+	}
+	sb.WriteString(s[last:])
+	return sb.String()
+}
+
+// emitWholeTokenLine tracks one line of a wrapped value on its own when the
+// line is a whole token by its own shape (#8321).
+func emitWholeTokenLine(sink secretSink, run string) {
+	if inlineTokenValuePattern.FindString(run) == run {
+		sink.emit(run)
+	}
 }
 
 // ScrubInline is the defence in depth on the text an executor
@@ -659,6 +856,11 @@ func authSchemeCredentialRedacted(s string, m []int) bool {
 		tail = tail[i+1:]
 	}
 	if authHeaderKVLeadPattern.MatchString(tail) {
+		return false
+	}
+	// A rule that ran first (a wrapped token) left its placeholder here;
+	// the value stops before its "]", so taking it would leave a stray one.
+	if s[m[4]:m[5]] == Redacted[:len(Redacted)-1] && strings.HasPrefix(s[m[5]:], "]") {
 		return false
 	}
 	cred := trimValueEdges(s[m[4]:m[5]])
@@ -837,6 +1039,11 @@ func scrubProseSecrets(s string, sink secretSink) string {
 	return scrubNormalized(s, sink, func(n string, code [][2]int, rec func(lo, hi int, named bool)) {
 		for _, m := range proseSecretPattern.FindAllStringSubmatchIndex(n, -1) {
 			lo, hi := m[4], m[5]
+			if strings.HasPrefix(n[lo:], Redacted) {
+				// An earlier rule's marker: the value class stops before
+				// "]", so it would read "[redacted" as a value (#8092).
+				continue
+			}
 			if end, ok := codeSpanEnd(code, lo); ok && n[lo:end] != Redacted && proseValueRedacted(n[lo:end]) {
 				hi = end // a code-spanned value ends at its closing backtick
 			}

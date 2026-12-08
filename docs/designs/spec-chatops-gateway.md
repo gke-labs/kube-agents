@@ -504,11 +504,11 @@ one (`widthMax`, from `A2A_DELEGATION_WIDTH_MAX`), so a pod talking to a gateway
 batches sees the single-child tool unchanged, and the adapter refuses a batch longer than the width
 it was told before anything is published. A batch is still one call, one artifact and the end of
 the turn. The worker adapter serves it to the harness as one MCP tool, `mcp__a2a__delegate`,
-over a stdio server the harness is started with via `--mcp-config` (every harness argv, with the
-tool or without it, also carries `--strict-mcp-config` and `--setting-sources user`, so no turn
-loads MCP servers or project settings from the scratch directory, which an earlier turn in a
-reused pod could have written; a reused pod also removes the harness's user settings file before
-each turn); calling it is what ends the
+over a stdio server that the adapter names in the envelope of each turn that can delegate (the
+core-agent harness takes its MCP servers only from that envelope and loads nothing on its own, a
+rule that the test `TestTheHarnessCallsNoDiscovery` holds, so no core-agent turn loads MCP
+servers or project settings from the scratch directory, which an earlier turn in a reused pod
+could have written); calling it is what ends the
 turn - the turn's own result is the one line `delegated to platform` - before the gateway has
 even seen the request. `A2A_DELEGATE_TOOL=off` is the tool's own switch, read wherever the tool
 is advertised or served, and it governs the tool even over an explicit `A2A_ALLOWED_TOOLS`
@@ -859,10 +859,10 @@ leaves the record as it was:
    `project`, `location` and `cluster` parameters takes a cluster target. A profile pinned to a
    cluster (`clusterRef`) takes only that cluster, and gets its own cluster's parameters when it
    is addressed with none; a profile that takes a target and whose card sets `yieldToPinned`
-   (the generic cluster agent) yields to the one profile pinned to it, and one that doesn't (a
-   specialist) keeps the task; two profiles pinned to one cluster is refused rather than
-   guessed between; a profile
-   that takes no target refuses one.
+   (the generic cluster agent) yields to the one profile pinned to it that doesn't set
+   `scriptsOnly`, and one that doesn't (a specialist) keeps the task; two such profiles pinned
+   to one cluster is refused rather than guessed between; a profile that takes no target
+   refuses one.
 2. **Scope.** The target is checked against the install's `spec.scope`, from the `scope.json`
    the operator mounts into the gateway pod (`A2A_SCOPE_FILE`), read per task. An exclusion
    refuses, and `exclude.projects` matches as the reconcile does: an ID or a shell-style glob
@@ -1001,7 +1001,7 @@ tasks and not instructions, and quotes each end line by line under a line giving
 task, addressee and state. Each end is cut to 64 KiB and scrubbed with the task's seen secret values
 and the shape rules, and none of its text is added to the seen set. The scrub redacts secrets; the
 framing is the defence against an instruction in a child's text, and one that gets through can do
-at most what the parent's own grant allows. The harness's next result after the last delivery (one whose turn starts no new round) is the task's deliverable,
+at most what the parent's own grant allows. On a profile worker each started child's end is also written, as the turn quotes it before the `> ` prefixes, to `/scratch/delegations/<child task id>.txt` (#8359): only an id of the gateway's `task-` and lowercase hex shape names a file; the directory is reached without following a symlink at any component and must be the worker's own and private (created so when absent); the file is created fresh (`O_EXCL`) and read-only through the directory's descriptor; and the turn names it on a `Saved verbatim to <path>` line under that end's header. A second end naming a child already written gets no file of its own. An end the 64 KiB cut or the scrub changed gets no file either, since the quote is then not the child's exact text: its header carries a `Not saved to a file: <reason>` line instead, and the log names the child and the reason. A report with no such line has no file, as on a worker that predates the change. The file lets a parent pass a record to a collector without retyping it; it adds nothing the turn doesn't carry, and the collector still checks the record's seal. The harness's next result after the last delivery (one whose turn starts no new round) is the task's deliverable,
 held to the same checks as any other answer (one that opens with unstructured reasoning is
 withheld), and the task's final status is what cancels any child still running. An open parent
 holds its worker pod, its task consumer and its dispatch lease for the whole fan-out. A delegating
@@ -1514,7 +1514,8 @@ later. What the gateway builds now is the substrate those need:
 - **A DM-switch primitive.** The adapter interface includes `openDirect(requester)`, so
   a reply can be routed to the asker privately with a notice left in the room. The
   gateway ships the primitive; the classifier that decides to use it comes later. Until
-  then everything posts to the room it came from.
+  then everything posts to the room it came from, but for one Microsoft Teams notice, to a
+  person who clicks the message action in a chat the bot is not in (`noticeBotNotInChat`).
 
 One property worth stating because it falls out of the session model: a group session's
 context is labeled for the room. Everyone in the thread shares the pod, so anything the
@@ -1678,7 +1679,7 @@ not be silent about it.
   root final carries all of it; and `children`, each child task the chain delegated, in the
   order delegated, as the same reads found its stream: `taskId`, `addressee`, `executorState`,
   `final`, the result artifact's text (`result`), the terminal message's (`reason`), the ask of a
-  child paused input-required (`question`), and `unread` when its stream could not be read; `[]`
+  child paused input-required (`question`), whose word a final child's end is (`terminalSource`: `executor`, from its events subject, which includes an executor that failed on its own account, or `supervisor`, from its supervisor subject, where the gateway or the dispatcher wrote the end, as for an expired lease, a pod that exited without a terminal, or a stop the supervisor completed; read it with `executorState`), and `unread` when its stream could not be read; `[]`
   when nothing was delegated, absent on a read of a task that is not a chain's root; the texts are
   the executor's as published, so what a child returned rather than what the room was shown, and
   are bounded like an entry;
@@ -2437,8 +2438,8 @@ session keeps what that turn was shown, and the next turn is as likely to be abo
 or the alert the thread hangs under, as about this one; the bridge's own lookup serves it, as it did
 before); a turn naming none anywhere else carries nothing. The turn's submission gets it as a
 `pushedReport` part (`spec-a2a-payloads.md`), which the hermes-bridge frames ahead of the words on
-the platform route, the install's default; the a2a-worker, which runs session pods and profile
-tasks, reads text parts only and does not frame it yet. Process memory: a restart forgets every report, and a reply then falls back to the
+the platform route, the install's default, and the a2a-worker frames the same way on the session
+route (`lib.FrameReport`). Process memory: a restart forgets every report, and a reply then falls back to the
 executor's own lookup (`a2a/docs/hermes-bridge.md`).
 
 A notify is not a task. It mints no capability, starts no executor, opens no session and
@@ -3389,7 +3390,8 @@ owns): it verifies Bot Framework's JWT against Microsoft's published keys, pins 
 posts the activity to the broker's intake under a role that reaches that one route by POST
 (`teams-inbound`). It answers each activity the broker queues "accepted", except a message
 action's click, which it answers with the dialog Teams waits for ("The message shortcut"). The authority block still names what the gateway itself checked
-(`teams-relay+allowlist`); the JWT was verified a pod earlier, by the receiver.
+(`teams-relay+allowlist`); the JWT was verified a pod earlier, by the receiver. A second delivery
+method for the receiver, Microsoft's socket mode, is proposed in [teams-socket-mode.md](teams-socket-mode.md).
 
 Identity is Chat's rule with one allowance: the Entra object id Bot Framework asserts
 (`from.aadObjectId`, immutable; never the display name or UPN) is the principal, gated by
@@ -3479,10 +3481,12 @@ up to five minutes old.
 shared channel or a group chat of the install's tenant can hold members of other tenants. An
 `allowedUsers` list refuses such a sender as it refuses any unlisted one; under `allowAllUsers`
 nothing else would. So with a tenant pinned and every user allowed, in any conversation but a
-personal chat, the adapter reads the sender's member record before it reads the activity as a
+personal chat (the personal type with an id of the personal form), the adapter reads the sender's
+member record before it reads the activity as a
 message, a press or a message action's click (`senderTenantRefused`): a `GET` on `v3/conversations/<id>/members/<member>`
 (Bot Framework's Get Conversation Member), the passthrough's other `GET`, with the channel's id
-for a thread and the activity's `from.id`. The broker returns the member's two ids and, when the
+for a thread (the thread suffix cut in any spelling of its marker) and the activity's `from.id`.
+The broker returns the member's two ids and, when the
 record names a tenant, `sameTenant`, whether its `tenantId` equals the install's without regard
 to case; the tenant id stays in the broker, a record that names no tenant carries no flag
 (unknown is not another tenant), and an install with no tenant configured is refused the read. A
@@ -3493,13 +3497,30 @@ turn and is told once per conversation, on a typed message or a choice press, in
 an object id, the refusal, the id and that an admin can add it to the allowed Teams users, as
 Slack's notice to another workspace's member does; with a Bot Framework id alone, the refusal
 and no id. A Stop, a rating and a board press are passed by in silence, and so is a message
-action's click, which the receiver has already answered. A read that fails, takes
+action's click, which the receiver has already answered. One click is told: where the read is
+refused because the bot is not in the conversation (the broker carries Bot Framework's
+`BotNotInConversationRoster` under `teams.code`), the adapter opens the clicker's personal chat
+(`OpenDirect`) and posts a one-line notice there, once per clicked message, quoting up to 100
+characters of the picked message as inert words and saying to add the bot or paste the message
+there (`noticeBotNotInChat`). What is remembered is the conversation, the clicker and the
+message's id, so a second click on the same message, or a redelivered one, adds no notice and a
+click on another message gets its own; a click that names no message is remembered by the
+conversation and the clicker alone. That memory holds 2048 entries and is emptied whole at the
+cap. Nothing caps the notices one clicker can draw: each distinct message they click costs one
+read, one open and one post, all to their own personal chat. No turn starts, and the notice names neither the tenant nor the install,
+since the clicker's tenant is unknown. Any other read that fails, takes
 over 5 seconds or carries no flag (a record that names no tenant, or an older broker, which
 refuses the read) refuses the sender with a warning in the log and no notice. Both answers are kept
 for five minutes per sender and conversation (2048 entries, the oldest evicted); a failed read is
 not kept. The read runs on the pull loop, so a sender's first message holds the next activity for
 as long as the read takes. Microsoft's schema gives the member record a `tenantId`; no captured
 record of a shared channel's external member has confirmed it yet.
+
+With `backend: hermes`, the Planning Agent's adapter makes the same check on each message
+(`_sender_tenant_refused` in `agents/platform/scripts/teams_relay_patch.py`): the same read, the
+same answers kept for the same time, the same notice text. It reads no presses, so it has none
+to pass by, and it posts the notice on its event loop, as it posts its allowlist refusal, with a
+5-second timeout on the post's request. The broker admits the read from either consumer's role.
 
 `OpenDirect` opens the personal chat between the bot and
 one person through Bot Framework's Create Conversation, which the passthrough admits in one
@@ -3510,7 +3531,9 @@ tenant configured, so the adapter sends the member's id and nothing else. The ca
 global service URL, since no activity has named a regional one for the person. Microsoft documents
 a 403 for a person the app is not installed for. Like Slack's and Google Chat's, it does not
 consult `allowedUsers`: the list gates who the bot answers, not who the gateway may open a chat
-with. As on the other backends, the gateway ships the primitive and nothing calls it yet.
+with. The Teams adapter has one caller, `noticeBotNotInChat`, the notice to a message action's
+clicker in a chat the bot is not in; on the other backends the gateway ships the primitive and
+nothing calls it yet.
 
 A running task's line carries a Stop button on its card (`teams_press.go`): one Adaptive Card
 `Action.Submit` whose data names the task. Teams delivers its press as a message activity with no

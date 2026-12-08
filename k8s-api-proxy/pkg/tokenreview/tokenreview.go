@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -61,6 +62,19 @@ type Config struct {
 	// AudienceCallers binds additional audiences to their own allowed caller usernames, so a
 	// caller admitted for one audience cannot authenticate with another audience's token.
 	AudienceCallers map[string][]string
+	// ReloadableAudienceCallers binds additional audiences to caller sets whose members may
+	// change while the authenticator runs (CallerSet): each request is checked against the
+	// set as it is then. The audiences themselves are fixed at construction. A caller that
+	// AllowedCallers, AudienceCallers or another reloadable set admits is refused for a
+	// reloadable audience, checked per request, since a set that changes can't be checked
+	// once: a caller is admitted for one audience. An empty set admits no one, and so does
+	// one set bound to two audiences, since each audience's check finds the caller in the
+	// other's set. A key is one audience, not a comma-separated list, and must not repeat an
+	// audience Audience, Audiences or AudienceCallers binds to callers. A nil set, including a
+	// nil *CallerList, is refused at construction. The check is made when a request is
+	// authenticated, so a long-running request (a watch, an exec stream) admitted before
+	// its caller left the set runs on until it ends; closing those is the set owner's job.
+	ReloadableAudienceCallers map[string]CallerSet
 	// CacheTTL is how long a review is reused; defaultTokenReviewCacheTTL when zero. A
 	// caller pod's addresses are reused for the same time, at most maxPodLookupTTL.
 	CacheTTL time.Duration
@@ -72,8 +86,12 @@ type Config struct {
 type tokenReviewAuthenticator struct {
 	audiences         authenticator.Audiences
 	allowedByAudience map[string]sets.Set[string]
-	bearer            authenticator.Request
-	pods              *podBinder
+	// fixedCallers is every caller allowedByAudience admits, for the reloadable sets'
+	// one-audience check.
+	fixedCallers sets.Set[string]
+	reloadable   map[string]CallerSet
+	bearer       authenticator.Request
+	pods         *podBinder
 }
 
 // NewAuthenticator returns a k8sapiproxy.CallerAuthenticator that accepts a bearer token in
@@ -164,6 +182,22 @@ func NewAuthenticator(cfg Config) (k8sapiproxy.CallerAuthenticator, error) {
 			callerPrimaryAudience[c] = groupAudiences[0]
 		}
 	}
+	reloadable := make(map[string]CallerSet, len(cfg.ReloadableAudienceCallers))
+	for _, aud := range slices.Sorted(maps.Keys(cfg.ReloadableAudienceCallers)) {
+		if aud == "" || aud != strings.TrimSpace(aud) || strings.Contains(aud, ",") {
+			return nil, fmt.Errorf("tokenreview: ReloadableAudienceCallers audience %q is not one audience name", aud)
+		}
+		if seenAudiences.Has(aud) {
+			return nil, fmt.Errorf("tokenreview: ReloadableAudienceCallers audience %q duplicates an already configured audience", aud)
+		}
+		set := cfg.ReloadableAudienceCallers[aud]
+		if IsNilCallerSet(set) {
+			return nil, fmt.Errorf("tokenreview: ReloadableAudienceCallers audience %q has no caller set", aud)
+		}
+		seenAudiences.Insert(aud)
+		audiences = append(audiences, aud)
+		reloadable[aud] = set
+	}
 	if len(audiences) == 0 {
 		hasAudience := strings.TrimSpace(cfg.Audience) != ""
 		for _, a := range cfg.Audiences {
@@ -200,6 +234,8 @@ func NewAuthenticator(cfg Config) (k8sapiproxy.CallerAuthenticator, error) {
 	return &tokenReviewAuthenticator{
 		audiences:         audiences,
 		allowedByAudience: allowedByAudience,
+		fixedCallers:      sets.KeySet(callerPrimaryAudience),
+		reloadable:        reloadable,
 		bearer:            bearertoken.New(cache.New(review, false, ttl, ttl)),
 		pods:              newPodBinder(pods, ttl, cfg.Logger),
 	}, nil
@@ -215,14 +251,7 @@ func (a *tokenReviewAuthenticator) AuthenticateRequest(r *http.Request) (*k8sapi
 		return nil, errNotAuthenticated
 	}
 	name := resp.User.GetName()
-	allowed := false
-	for _, aud := range resp.Audiences {
-		if callers, ok := a.allowedByAudience[aud]; ok && callers.Has(name) {
-			allowed = true
-			break
-		}
-	}
-	if !allowed {
+	if !a.admits(resp.Audiences, name) {
 		return nil, fmt.Errorf("caller %q is not allowed", name)
 	}
 	// Refused like an unknown token, a 401, whatever the cause: an API error here must not
@@ -238,6 +267,34 @@ func (a *tokenReviewAuthenticator) AuthenticateRequest(r *http.Request) (*k8sapi
 		Groups: slices.Clone(resp.User.GetGroups()),
 		Extra:  copyExtra(resp.User.GetExtra()),
 	}, nil
+}
+
+// admits reports whether name is admitted for one of the audiences its token was accepted
+// for. A reloadable audience admits name only when its set has it and no other audience
+// admits it, fixed or reloadable.
+func (a *tokenReviewAuthenticator) admits(audiences authenticator.Audiences, name string) bool {
+	for _, aud := range audiences {
+		if callers, ok := a.allowedByAudience[aud]; ok && callers.Has(name) {
+			return true
+		}
+	}
+	for _, aud := range audiences {
+		set, ok := a.reloadable[aud]
+		if !ok || !set.Has(name) || a.fixedCallers.Has(name) {
+			continue
+		}
+		elsewhere := false
+		for other, otherSet := range a.reloadable {
+			if other != aud && otherSet.Has(name) {
+				elsewhere = true
+				break
+			}
+		}
+		if !elsewhere {
+			return true
+		}
+	}
+	return false
 }
 
 // copyExtra returns a copy of a user's extra attributes that shares nothing with in; nil

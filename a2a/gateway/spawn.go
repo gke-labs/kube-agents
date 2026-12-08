@@ -798,6 +798,15 @@ func (s *podSpawner) sessionPodSpec(rec *SessionRecord, taskID, primer string, o
 				tier = defaultKubectlCostTier
 			}
 			c.Env = append(c.Env, corev1.EnvVar{Name: envKubectlCostTier, Value: tier})
+			// The container's own memory limit, for the admission to charge
+			// against (#8100). Under gVisor the guard can't read it from the
+			// cgroup (its v1 limit is the sandbox's whole memory), and without
+			// it the admission held every read to a fail-closed figure below
+			// the pod's real limit. The Downward API gives the figure the pod
+			// actually runs with, an override or an Autopilot rewrite included.
+			c.Env = append(c.Env, corev1.EnvVar{Name: envSandboxMemoryLimitBytes, ValueFrom: &corev1.EnvVarSource{
+				ResourceFieldRef: &corev1.ResourceFieldSelector{ContainerName: c.Name, Resource: string(corev1.ResourceLimitsMemory)},
+			}})
 		}
 		if s.cfg.KubeProxyCAConfigMap != "" {
 			c.Env = append(c.Env, corev1.EnvVar{Name: "KUBE_PROXY_CA_FILE", Value: kubeProxyCAMountPath + "/" + kubeProxyCAFile})
@@ -1473,9 +1482,12 @@ func isTaskNotFound(err error) bool {
 func (g *Gateway) sweepOnce(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, sweepPassTimeout)
 	defer cancel()
-	// The untracked pass and the warm claim drop run whatever the orphan
-	// list does: each lists for itself, and an API blip there must not hold
-	// up the others.
+	// The untracked pass, the warm claim drop and, with no pool, the warm
+	// pod sweep run whatever the orphan list does: each lists for itself,
+	// and an API blip there must not hold up the others. Deferred calls run
+	// last first, so the pool-off sweep, which reads TASKS once per warm pod,
+	// runs after the other two and can't spend the pass's time before them.
+	defer g.sweepWarmPoolOff(ctx)
 	defer g.sweepUntracked(ctx)
 	defer g.sweepWarmClaims(ctx)
 	orphans, err := g.spawner.TerminalOrphans(ctx)

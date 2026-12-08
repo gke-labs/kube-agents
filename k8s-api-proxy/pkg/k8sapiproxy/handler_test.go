@@ -130,6 +130,7 @@ func TestNewHandlerValidatesConfig(t *testing.T) {
 		"unknown mode":     func(c *Config) { c.Policy.Mode = "READ-ONLY" },
 		"negative cap":     func(c *Config) { c.MaxInFlight = -1 },
 		"bad default ID":   func(c *Config) { c.DefaultClusterID = "bad$id" },
+		"bad UA suffix":    func(c *Config) { c.UserAgentSuffix = "bad\r\nsuffix" },
 	} {
 		cfg := ok
 		mutate(&cfg)
@@ -279,6 +280,8 @@ func TestHandlerRefusals(t *testing.T) {
 		{"non-discovery path", http.MethodGet, "/clusters/in-cluster/debug/pprof", http.StatusForbidden, metav1.StatusReasonForbidden},
 		{"POST to /metrics", http.MethodPost, "/clusters/in-cluster/metrics", http.StatusForbidden, metav1.StatusReasonForbidden},
 		{"unclassifiable path", http.MethodGet, "/clusters/in-cluster/api/v1/watch", http.StatusBadRequest, metav1.StatusReasonBadRequest},
+		{"read verb with DELETE", http.MethodDelete, "/clusters/in-cluster/api/v1/watch/namespaces/default/pods", http.StatusForbidden, metav1.StatusReasonForbidden},
+		{"read verb with POST", http.MethodPost, "/clusters/in-cluster/apis/example.com/v1/watch/namespaces/default/widgets", http.StatusForbidden, metav1.StatusReasonForbidden},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -742,5 +745,147 @@ func TestHandlerReverseProxyBufferPoolPreservesStreamingAndCopySemantics(t *test
 			}()
 		}
 		wg.Wait()
+	})
+}
+
+func TestValidateUserAgentSuffix(t *testing.T) {
+	for _, valid := range []string{
+		"",
+		"my-proxy/0.53.0",
+		"my-proxy/dev (daemon)",
+		strings.Repeat("a", maxUserAgentSuffixBytes),
+	} {
+		if err := ValidateUserAgentSuffix(valid); err != nil {
+			t.Errorf("ValidateUserAgentSuffix(%q) = %v, want nil", valid, err)
+		}
+	}
+	for _, invalid := range []string{
+		" leading-space",
+		"trailing-space ",
+		"bad\r\nheader",
+		"bad\nline",
+		"bad\ttab",
+		"bad\x00nul",
+		"bad\x7fdel",
+		"non-ascii-\u00e9",
+		strings.Repeat("a", maxUserAgentSuffixBytes+1),
+	} {
+		if err := ValidateUserAgentSuffix(invalid); err == nil {
+			t.Errorf("ValidateUserAgentSuffix(%q) = nil, want an error", invalid)
+		}
+	}
+}
+
+func TestHandlerUserAgentSuffix(t *testing.T) {
+	const (
+		kubectlUA = "kubectl/v1.36.4 (linux/amd64) kubernetes/bb826b1"
+		suffix    = "my-proxy/1.2.3"
+	)
+
+	t.Run("unset leaves caller User-Agent unchanged", func(t *testing.T) {
+		h, upstream := newTestHandler(t, Config{})
+		req := httptest.NewRequest(http.MethodGet, "/clusters/in-cluster/api/v1/pods", nil)
+		req.Header.Set("User-Agent", kubectlUA)
+		if rec := serve(h, req); rec.Code != http.StatusOK {
+			t.Fatalf("code = %d: %s", rec.Code, rec.Body.String())
+		}
+		if got := upstream.req.Header.Get("User-Agent"); got != kubectlUA {
+			t.Errorf("upstream User-Agent = %q, want %q", got, kubectlUA)
+		}
+	})
+
+	t.Run("appends suffix preserving leading kubectl token and incoming audit User-Agent", func(t *testing.T) {
+		audit := &recordingSink{}
+		h, upstream := newTestHandler(t, Config{UserAgentSuffix: suffix, Audit: audit})
+		req := httptest.NewRequest(http.MethodGet, "/clusters/in-cluster/api/v1/pods", nil)
+		req.Header.Set("User-Agent", kubectlUA)
+		if rec := serve(h, req); rec.Code != http.StatusOK {
+			t.Fatalf("code = %d: %s", rec.Code, rec.Body.String())
+		}
+		want := kubectlUA + " " + suffix
+		if got := upstream.req.Header.Get("User-Agent"); got != want {
+			t.Errorf("upstream User-Agent = %q, want %q", got, want)
+		}
+		if len(audit.events) != 1 || audit.events[0].UserAgent != kubectlUA {
+			t.Errorf("audit UserAgent = %+v, want incoming %q", audit.events, kubectlUA)
+		}
+	})
+
+	t.Run("sets suffix when caller omits or blanks User-Agent or strips it via Connection", func(t *testing.T) {
+		h, upstream := newTestHandler(t, Config{UserAgentSuffix: suffix})
+		for name, mutate := range map[string]func(*http.Request){
+			"absent":         func(r *http.Request) { r.Header.Del("User-Agent") },
+			"nil header map": func(r *http.Request) { r.Header = nil },
+			"whitespace":     func(r *http.Request) { r.Header.Set("User-Agent", "   ") },
+			"connection strip": func(r *http.Request) {
+				r.Header.Set("User-Agent", kubectlUA)
+				r.Header.Set("Connection", "User-Agent")
+			},
+		} {
+			req := httptest.NewRequest(http.MethodGet, "/clusters/in-cluster/api/v1/pods", nil)
+			mutate(req)
+			if rec := serve(h, req); rec.Code != http.StatusOK {
+				t.Fatalf("%s: code = %d: %s", name, rec.Code, rec.Body.String())
+			}
+			if got := upstream.req.Header.Get("User-Agent"); got != suffix {
+				t.Errorf("%s: upstream User-Agent = %q, want %q", name, got, suffix)
+			}
+		}
+	})
+
+	t.Run("avoids duplicating exact segment while appending on partial substring match", func(t *testing.T) {
+		h, upstream := newTestHandler(t, Config{UserAgentSuffix: suffix})
+		for _, tc := range []struct {
+			name, in, want string
+		}{
+			{"already present at end", kubectlUA + " " + suffix, kubectlUA + " " + suffix},
+			{"already present in middle", kubectlUA + " " + suffix + " extra/1.0", kubectlUA + " " + suffix + " extra/1.0"},
+			{"exact match", suffix, suffix},
+			{"prefix substring only", "other-" + suffix, "other-" + suffix + " " + suffix},
+			{"suffix substring only", suffix + "-beta", suffix + "-beta " + suffix},
+		} {
+			req := httptest.NewRequest(http.MethodGet, "/clusters/in-cluster/api/v1/pods", nil)
+			req.Header.Set("User-Agent", tc.in)
+			if rec := serve(h, req); rec.Code != http.StatusOK {
+				t.Fatalf("%s: code = %d: %s", tc.name, rec.Code, rec.Body.String())
+			}
+			if got := upstream.req.Header.Get("User-Agent"); got != tc.want {
+				t.Errorf("%s: upstream User-Agent = %q, want %q", tc.name, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("handles non-canonical User-Agent header keys deterministically", func(t *testing.T) {
+		h, upstream := newTestHandler(t, Config{UserAgentSuffix: suffix})
+		req := httptest.NewRequest(http.MethodGet, "/clusters/in-cluster/api/v1/pods", nil)
+		req.Header["user-agent"] = []string{kubectlUA}
+		if rec := serve(h, req); rec.Code != http.StatusOK {
+			t.Fatalf("code = %d: %s", rec.Code, rec.Body.String())
+		}
+		want := kubectlUA + " " + suffix
+		if got := upstream.req.Header.Values("User-Agent"); len(got) != 1 || got[0] != want {
+			t.Errorf("upstream User-Agent values = %q, want [%q]", got, want)
+		}
+		if _, hasLower := upstream.req.Header["user-agent"]; hasLower {
+			t.Errorf("non-canonical user-agent key remained in upstream headers: %v", upstream.req.Header)
+		}
+	})
+
+	t.Run("stamps suffix on opted-in upgrade requests", func(t *testing.T) {
+		h, upstream := newTestHandler(t, Config{
+			Policy:          Policy{Mode: ModeReadWrite, AllowUpgradeSubresources: true},
+			UserAgentSuffix: suffix,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/clusters/in-cluster/api/v1/namespaces/default/pods/p/exec?command=sh", nil)
+		req.Header.Set("Upgrade", "SPDY/3.1")
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("User-Agent", kubectlUA)
+		if rec := serve(h, req); rec.Code != http.StatusOK {
+			t.Fatalf("code = %d: %s", rec.Code, rec.Body.String())
+		}
+		want := kubectlUA + " " + suffix
+		if got := upstream.req.Header.Get("User-Agent"); got != want {
+			t.Errorf("upstream upgrade User-Agent = %q, want %q", got, want)
+		}
 	})
 }

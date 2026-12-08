@@ -22,6 +22,7 @@ import contextlib
 import io
 import json
 import re
+import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -219,7 +220,7 @@ class ProfileFixture:
             return (
                 cpa.check_asset_paths(files)
                 + cpa.check_skill_refs(files, skills)
-                + cpa.check_skill_manifests(skills)
+                + cpa.check_skill_manifests(cpa.manifest_skill_directories())
                 + cpa.check_cluster_skill_kubeconfig(files)
                 + cpa.check_cron_assets()
                 + cpa.check_cron_delivery()
@@ -779,6 +780,50 @@ class SyntheticProfileTests(unittest.TestCase):
         )
         self.assertEqual([], self.fixture.rules())
 
+    def test_every_skill_tree_gets_the_manifest_rule(self):
+        """Each tree outside the profile homes, shown failing on a bad manifest."""
+        trees = (
+            ".agents/skills",
+            "agents/cluster/persona/skills",
+            "a2a/persona/platform/skills",
+            "agentplugins/some-plugin/files/skills",
+        )
+        for tree in trees:
+            with self.subTest(tree=tree):
+                fixture = ProfileFixture(Path(self._tmp.name) / tree.replace("/", "_"))
+                manifest = f"{tree}/odd-skill/SKILL.md"
+                fixture.write(
+                    manifest,
+                    "---\nname: other-name\ndescription: use: when asked\n---\n\n# x\n",
+                )
+                findings = fixture.run()
+                self.assertEqual(["skill-manifest"] * 2, [f.rule for f in findings])
+                self.assertEqual({manifest}, {f.where for f in findings})
+
+    def test_a_directory_without_a_manifest_in_a_skill_tree_is_reported(self):
+        (self.fixture.root / ".agents/skills/half-made").mkdir(parents=True)
+        findings = self.fixture.run()
+        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
+        self.assertEqual(".agents/skills/half-made", findings[0].where)
+        self.assertIn("has no SKILL.md", findings[0].message)
+
+    def test_a_bad_contributor_skill_fails_the_run_through_main(self):
+        """`make prompt-check` runs main(), so the wider scope has to reach it."""
+        self.fixture.write(
+            ".agents/skills/odd-skill/SKILL.md",
+            "---\nname: odd-skill\ndescription: use: when asked\n---\n",
+        )
+        errors = io.StringIO()
+        with (
+            mock.patch.object(cpa, "REPO", self.fixture.root),
+            mock.patch.object(cpa, "LEGACY_LONG_DESCRIPTION_SKILLS", {}),
+            mock.patch.object(cpa, "LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS", {}),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(errors),
+        ):
+            self.assertEqual(cpa.main(["--no-annotate"]), 1)
+        self.assertIn(".agents/skills/odd-skill/SKILL.md", errors.getvalue())
+
     def test_long_description_monotonic_ratchet(self):
         """Pinned legacy ceilings pass at exact bytes; growth, shrink, fix, missing, or YAML error fail."""
         ceiling = cpa.MAX_SKILL_DESCRIPTION_BYTES + 20
@@ -903,8 +948,7 @@ class SyntheticProfileTests(unittest.TestCase):
         """Every committed ratchet entry is live on the real tree, with zero unpinned findings."""
         with mock.patch.object(cpa, "REPO", REPO):
             files = cpa.instruction_files()
-            skills = cpa.skill_directories()
-            self.assertEqual([], cpa.check_skill_manifests(skills))
+            self.assertEqual([], cpa.check_skill_manifests(cpa.manifest_skill_directories()))
             self.assertEqual([], cpa.check_cluster_skill_kubeconfig(files))
 
     def test_a_cron_prompt_resolves_through_the_profile_home_model(self):
@@ -1234,8 +1278,8 @@ class ResolutionModelTests(unittest.TestCase):
         than a layer of it and has no profile homes, so counting its COPY lines
         would put a second `scripts` entry in the model for a directory the
         entrypoint never sees. The fixture branches the two off a shared
-        agent-base, which is what the real file does: a parser that keyed on the
-        base image rather than on the stage graph would read them as one image.
+        agent-base, which is what the real file once did: a parser that keyed on
+        the base image rather than on the stage graph would read them as one image.
         """
         with TemporaryDirectory() as directory:
             dockerfile = Path(directory) / "Dockerfile"
@@ -1303,8 +1347,8 @@ class ResolutionModelTests(unittest.TestCase):
         credential_proxy.py runs from there, imports gke_endpoint from beside
         it and execs github_token_refresh.py, and the sidecar has no other copy
         of any of them. While it built FROM platform the two directories were
-        the same directory and could not disagree. It builds FROM agent-base
-        now and fills its own, so the only thing holding them together is that
+        the same directory and could not disagree. It builds FROM the python
+        base now and fills its own, so the only thing holding them together is that
         both COPY lists name the same sources -- which is a convention until
         something checks it.
 
@@ -1335,7 +1379,8 @@ class ResolutionModelTests(unittest.TestCase):
     def test_the_sidecar_leaves_opt_defaults_traversable(self):
         """/opt/defaults must be traversable by a uid other than hermes.
 
-        agent-base leaves it 0700 hermes:hermes. Co-located with the shell
+        Built on agent-base the directory arrived 0700 hermes:hermes, and the
+        proxy-tools stage now makes it itself. Co-located with the shell
         sandbox the sidecar runs as uid 1000, the sandbox login, so that the two
         containers can share a working tree -- and 0700 there makes every script
         under it unreachable however permissive the scripts' own modes are.
@@ -1350,8 +1395,7 @@ class ResolutionModelTests(unittest.TestCase):
         order and the last one to decide the bit is the one asserted on. A test
         that only asked whether some line widened the directory would pass on a
         chain that widened it and then narrowed it again -- which is exactly the
-        regression it is here to catch, since the stages below already carry
-        three chmods of this one path.
+        regression it is here to catch.
         """
         dockerfile = REPO / "deploy/docker/Dockerfile"
         traversable = None
@@ -1635,7 +1679,7 @@ class RepositoryTests(unittest.TestCase):
             findings = (
                 cpa.check_asset_paths(files)
                 + cpa.check_skill_refs(files, skills)
-                + cpa.check_skill_manifests(skills)
+                + cpa.check_skill_manifests(cpa.manifest_skill_directories())
                 + cpa.check_cluster_skill_kubeconfig(files)
                 + cpa.check_cron_assets()
                 + cpa.check_cron_risk()
@@ -1665,6 +1709,33 @@ class RepositoryTests(unittest.TestCase):
         }
         self.assertEqual(on_disk - found, set(), "bundles the checker never opens")
         self.assertEqual(found - on_disk, set(), "bundles the checker invented")
+
+    def test_every_tracked_skill_manifest_is_read(self):
+        """The manifest rule's scope, diffed against git rather than a list I keep.
+
+        Two kinds of tracked SKILL.md are out of scope: the upstream copy the
+        `gke-*` skills are generated from, and loader test fixtures.
+        """
+        out_of_scope = ("third_party/", "/testdata/")
+        tracked = subprocess.run(
+            ["git", "ls-files", "*SKILL.md"],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+        expected = {
+            rel for rel in tracked if not any(part in f"/{rel}" for part in out_of_scope)
+        }
+        self.assertTrue(expected)
+        with mock.patch.object(cpa, "REPO", REPO):
+            discovered = cpa.manifest_skill_directories()
+        found = {
+            (bundle / "SKILL.md").relative_to(REPO).as_posix()
+            for tree in discovered.values()
+            for bundle in tree.values()
+        }
+        self.assertEqual(expected - found, set(), "manifests the checker never opens")
 
     def test_the_same_name_in_two_profiles_is_two_bundles(self):
         """The specific collision that hid six manifests.

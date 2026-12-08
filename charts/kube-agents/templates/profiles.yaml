@@ -114,10 +114,10 @@ scheduled audits and of onboarding's first inventory. Its persona is
 agents/fleet-audit/persona, published as the persona-fleet-audit image; its
 report scripts are in the worker image (/opt/kube-agents/scripts/fleet-audit). It takes no
 target: it runs fleet-wide, and each cluster's checks run as a delegated
-cluster task. Its one parameter, dry_run, marks a shadow run. Off by default: no schedule runs on it until the
-onboarding PR renders one. Delegation from a profile task will need the
-profile's opt-in (spec.delegates, #6789), set by whichever of #6789 and the
-onboarding PR lands second.
+cluster task, which its delegates opt-in (spec.delegates, #6789) allows. Its
+one parameter, dry_run, marks a shadow run. Off by default. While it is off,
+the operator renders no built-in schedule on it: the compliance-audit canary
+(#5620) renders only where this profile exists.
 */}}
 {{- define "kube-agents.fleetAuditProfileDefaults" -}}
 description: >-
@@ -137,6 +137,7 @@ harness:
   maxTurns: 120
 allowedTiers:
   - unattended
+delegates: true
 lifecycle:
   activeDeadlineSeconds: 3600
   ttlSecondsAfterFinished: 600
@@ -179,6 +180,13 @@ spec:
   identity: {}
   allowedTiers:
     {{- toYaml $fa.allowedTiers | nindent 4 }}
+  {{- /* helm upgrade doesn't apply crds/, so an AgentProfile CRD from before
+  spec.delegates would prune it silently and the canary's run could delegate
+  nothing. Only true needs the guard: dropping false changes nothing. */}}
+  {{- if $fa.delegates }}
+  {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.fleetAudit.enabled" "field" "delegates") }}
+  {{- end }}
+  delegates: {{ $fa.delegates }}
   {{- /* The persona's own parameters (agents/fleet-audit/persona/persona.yaml),
   as for the cluster profile above: dry_run marks a shadow run. */}}
   parameters:
@@ -190,6 +198,103 @@ spec:
   concurrency: {{ $fa.concurrency }}
   resources:
     {{- toYaml $fa.resources | nindent 4 }}
+{{- end }}
+{{- /*
+The helpers profile (#5622): runs the install's deterministic helper scripts
+as script-run tasks, one script from spec.scripts per task, with no model turn.
+Its persona is agents/helpers/persona, published as the persona-helpers image,
+which grants no tools; the scripts are in the worker image under
+/opt/kube-agents/scripts. It ships with no scripts, so a task on it has nothing
+to run: each helper adds its entry with the schedule that runs it. It takes no
+target; its parameters are the persona's non-target set. Off by default.
+*/}}
+{{- define "kube-agents.helpersProfileDefaults" -}}
+description: >-
+  Deterministic helper-script runner: each task runs one script from the
+  profile's allowlist, with no model turn.
+persona:
+  image:
+    repository: ghcr.io/gke-labs/kube-agents/persona-helpers
+    tag: ""
+harness:
+  image:
+    repository: ghcr.io/gke-labs/kube-agents/a2a-worker
+    tag: ""
+  model: model-default
+  maxTurns: 1
+allowedTiers:
+  - unattended
+lifecycle:
+  activeDeadlineSeconds: 3000
+  ttlSecondsAfterFinished: 600
+concurrency: 1
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+{{- end }}
+{{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpers .Values.profiles.helpers.enabled }}
+{{- /* values.yaml's profiles.helpers block, under what the install sets: a
+`helm upgrade --reuse-values` from a release before this key carries only the
+keys someone set (enabled, say), never the chart's defaults.
+tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. */}}
+{{- $hp := mergeOverwrite (include "kube-agents.helpersProfileDefaults" . | fromYaml) (deepCopy .Values.profiles.helpers) -}}
+{{- $defaultTag := (.Values.platformAgent.deployment.image.tag | default .Chart.AppVersion) | toString -}}
+{{- $personaRepo := include "kube-agents.imageRepository" (dict "repository" $hp.persona.image.repository "registry" (include "kube-agents.imageRegistry" .)) -}}
+{{- $personaTag := ($hp.persona.image.tag | default $defaultTag) | toString -}}
+{{- $harnessRepo := include "kube-agents.imageRepository" (dict "repository" $hp.harness.image.repository "registry" (include "kube-agents.imageRegistry" .)) -}}
+{{- $harnessTag := ($hp.harness.image.tag | default $defaultTag) | toString }}
+---
+apiVersion: kubeagents.x-k8s.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: {{ "helpers" | quote }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kube-agents.labels" . | nindent 4 }}
+spec:
+  description: {{ $hp.description | quote }}
+  persona:
+    image: {{ printf "%s:%s" $personaRepo $personaTag | quote }}
+  harness:
+    image: {{ printf "%s:%s" $harnessRepo $harnessTag | quote }}
+    model: {{ $hp.harness.model | quote }}
+    maxTurns: {{ $hp.harness.maxTurns }}
+  identity: {}
+  allowedTiers:
+    {{- toYaml $hp.allowedTiers | nindent 4 }}
+  {{- /* The persona's own parameters (agents/helpers/persona/persona.yaml), in
+  its order: the non-target set helper schedules pass. The gateway refuses a
+  parameter the card doesn't declare, and the worker refuses a list that
+  differs from the persona's. */}}
+  parameters:
+    - name: dry_run
+      required: false
+    - name: namespace
+      required: false
+    - name: management_project
+      required: false
+    - name: min_age_minutes
+      required: false
+    - name: refresh_days
+      required: false
+    - name: min_severity
+      required: false
+    - name: min_drift
+      required: false
+    - name: min_max_domain_share
+      required: false
+    - name: min_excess_over_floor
+      required: false
+  lifecycle:
+    activeDeadlineSeconds: {{ $hp.lifecycle.activeDeadlineSeconds }}
+    ttlSecondsAfterFinished: {{ $hp.lifecycle.ttlSecondsAfterFinished }}
+  concurrency: {{ $hp.concurrency }}
+  resources:
+    {{- toYaml $hp.resources | nindent 4 }}
 {{- end }}
 {{- /*
 Profiles of the install's own (profiles.custom): one AgentProfile per entry,
@@ -225,7 +330,7 @@ resources:
 {{- end }}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.custom }}
 {{- $root := . -}}
-{{- $reserved := list "tse" "cluster" "fleet-audit" "platform" "session" -}}
+{{- $reserved := list "tse" "cluster" "fleet-audit" "helpers" "platform" "session" -}}
 {{- $defaultTag := (.Values.platformAgent.deployment.image.tag | default .Chart.AppVersion) | toString -}}
 {{- $seen := dict -}}
 {{- range $entry := .Values.profiles.custom }}

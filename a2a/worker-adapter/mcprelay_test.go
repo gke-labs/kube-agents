@@ -200,6 +200,9 @@ func TestTheRelaySendsNoReportCredential(t *testing.T) {
 	}{
 		{"report", report, ""},
 		{"targeted", targeted, targeted},
+		// A project target (#6667) is a task's target, not a report's: it is
+		// sent, and the broker decides which MCP reads it admits.
+		{"a project target", sharedFixtureToken(t, "a project target"), sharedFixtureToken(t, "a project target")},
 		{"unreadable claims", "a.b.c", "a.b.c"},
 		{"no nats claim", "eyJ0eXAiOiJKV1QifQ.eyJqdGkiOiJKIn0.c2ln", "eyJ0eXAiOiJKV1QifQ.eyJqdGkiOiJKIn0.c2ln"},
 	} {
@@ -331,7 +334,7 @@ func TestAProfileWorkerRendersItsServersThroughTheBridge(t *testing.T) {
 
 // The fix itself (#5495): the cluster persona, rendered the way a profile
 // worker renders it, reaches developer_knowledge through the bridge, and its
-// tools are granted. Rendered with no relay, the server is dropped.
+// tools are granted. Rendered with no relay, the persona is refused.
 func TestTheClusterPersonaRendersItsServerThroughTheBridge(t *testing.T) {
 	env := map[string]string{
 		EnvCredentialProxyURL:       "http://credential-proxy.ns.svc:8765",
@@ -340,31 +343,18 @@ func TestTheClusterPersonaRendersItsServerThroughTheBridge(t *testing.T) {
 	}
 	pw := ProfileWorkerConfig{
 		PersonaDir: "../../agents/cluster/persona",
-		Harness:    persona.ClaudeCode,
+		Harness:    persona.CoreAgent,
 		Relay:      ProfileRelay("/usr/local/bin/worker-adapter", func(k string) string { return env[k] }),
 	}
-	out, _, err := renderPersona(pw, persona.Delegate{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	out, _, err := renderPersona(pw, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cfg struct {
-		MCPServers map[string]struct {
-			Command string            `json:"command"`
-			Args    []string          `json:"args"`
-			Env     map[string]string `json:"env"`
-		} `json:"mcpServers"`
+	i := slices.IndexFunc(out.MCPServers, func(m persona.MCPServer) bool { return m.Name == "developer_knowledge" })
+	if i < 0 {
+		t.Fatalf("developer_knowledge isn't rendered: %+v", out.MCPServers)
 	}
-	i := slices.Index(out.Args, "--mcp-config")
-	if i < 0 || i+1 >= len(out.Args) {
-		t.Fatalf("no --mcp-config in %v", out.Args)
-	}
-	if err := json.Unmarshal([]byte(out.Args[i+1]), &cfg); err != nil {
-		t.Fatal(err)
-	}
-	dk, ok := cfg.MCPServers["developer_knowledge"]
-	if !ok {
-		t.Fatalf("developer_knowledge isn't rendered: %v (warnings %v)", cfg.MCPServers, out.Warnings)
-	}
+	dk := out.MCPServers[i]
 	if dk.Command != "/usr/local/bin/worker-adapter" ||
 		strings.Join(dk.Args, " ") != "mcp-relay http://credential-proxy.ns.svc:8765/v1/mcp/developer_knowledge" {
 		t.Errorf("developer_knowledge = %+v", dk)
@@ -372,22 +362,15 @@ func TestTheClusterPersonaRendersItsServerThroughTheBridge(t *testing.T) {
 	if dk.Env[EnvCredentialProxyTokenFile] != "/var/run/broker/token" || dk.Env[EnvCredentialProxyTaskToken] != "/run/task/token" {
 		t.Errorf("developer_knowledge env = %v", dk.Env)
 	}
-	if !slices.Contains(out.Allowed, "mcp__developer_knowledge__search_documents") {
-		t.Errorf("search_documents isn't granted: %v", out.Allowed)
-	}
-	for _, w := range out.Warnings {
-		if strings.Contains(w, "developer_knowledge") {
-			t.Errorf("render warned about developer_knowledge: %s", w)
-		}
+	if !slices.Contains(dk.Tools, "search_documents") {
+		t.Errorf("search_documents isn't granted: %v", dk.Tools)
 	}
 
+	// With no relay core-agent refuses the persona rather than drop its
+	// server.
 	pw.Relay = persona.Relay{}
-	bare, _, err := renderPersona(pw, persona.Delegate{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.ContainsFunc(bare.Warnings, func(w string) bool { return strings.Contains(w, "gave no broker MCP relay") }) {
-		t.Errorf("with no relay the render dropped nothing: %v", bare.Warnings)
+	if _, _, err := renderPersona(pw, slog.New(slog.NewTextHandler(io.Discard, nil))); err == nil || !strings.Contains(err.Error(), "gave no broker MCP relay") {
+		t.Errorf("with no relay the render = %v, want refused naming the missing relay", err)
 	}
 }
 

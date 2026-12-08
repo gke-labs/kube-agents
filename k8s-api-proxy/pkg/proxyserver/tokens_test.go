@@ -258,6 +258,7 @@ func TestScopedPoolTransportRefusesUnmappedClusterAndMintsPerProjectToken(t *tes
 		gcpSrv.Client(),
 		inCluster,
 		gcpSrv.URL,
+		"",
 	)
 	if err != nil {
 		t.Fatalf("newScopedPoolTransport: %v", err)
@@ -376,5 +377,127 @@ func TestEnvInt64AndDurationOrDefaultLogWarnings(t *testing.T) {
 	t.Setenv("KUBE_PROXY_CACHE_RESOURCE_TTL", "15s")
 	if got := envDurationOrDefault("KUBE_PROXY_CACHE_RESOURCE_TTL", 10*time.Second); got != 15*time.Second {
 		t.Fatalf("envDurationOrDefault(15s) = %s, want 15s", got)
+	}
+}
+
+func TestWIFAndScopedPoolSendUserAgent(t *testing.T) {
+	const wantUA = "test-proxy/9.9.9"
+	jwtFile := t.TempDir() + "/token"
+	if err := os.WriteFile(jwtFile, []byte("projected-jwt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stsUA, iamUA string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/token":
+			stsUA = r.Header.Get("User-Agent")
+			_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "sts-tok"})
+		case strings.HasSuffix(r.URL.Path, ":generateAccessToken"):
+			iamUA = r.Header.Get("User-Agent")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"accessToken": "iam-tok",
+				"expireTime":  time.Now().Add(time.Hour).Format(time.RFC3339),
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	ts := newGCPTokenSource(gcpTokenConfig{
+		WIFAudience:       "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/k",
+		WIFServiceAccount: "sa@proj.iam.gserviceaccount.com",
+		WIFTokenFile:      jwtFile,
+		STSURL:            srv.URL + "/v1/token",
+		IAMCredentialsURL: srv.URL + "/v1",
+		UserAgent:         wantUA,
+		HTTPClient:        srv.Client(),
+	})
+	tok, err := ts.Token()
+	if err != nil {
+		t.Fatalf("Token(): %v", err)
+	}
+	if tok.AccessToken != "iam-tok" {
+		t.Fatalf("AccessToken = %q, want iam-tok", tok.AccessToken)
+	}
+	if stsUA != wantUA {
+		t.Errorf("STS User-Agent = %q, want %q", stsUA, wantUA)
+	}
+	if iamUA != wantUA {
+		t.Errorf("IAMCredentials User-Agent = %q, want %q", iamUA, wantUA)
+	}
+
+	// Also verify newScopedPoolTransport stamps wantUA on both the per-project
+	// IAMCredentials :generateAccessToken call (newImpersonatedTokenSource) and
+	// the Container API cluster-discovery GET (upstream.Config.UserAgent).
+	k8sSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"kind":"PodList","apiVersion":"v1","items":[]}`))
+	}))
+	t.Cleanup(k8sSrv.Close)
+	k8sCAPEM := serverCertPEM(k8sSrv)
+	k8sEndpoint := strings.TrimPrefix(k8sSrv.URL, "https://")
+
+	var scopedIAMUA, discoveryUA string
+	scopedGCP := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/projects/-/serviceAccounts/ka-mapped@host-proj.iam.gserviceaccount.com:generateAccessToken":
+			scopedIAMUA = r.Header.Get("User-Agent")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"accessToken": "scoped-tok",
+				"expireTime":  time.Now().Add(time.Hour).Format(time.RFC3339),
+			})
+		case "/v1/projects/mapped-proj/locations/us-central1/clusters/cluster-a":
+			discoveryUA = r.Header.Get("User-Agent")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"endpoint": k8sEndpoint,
+				"masterAuth": map[string]any{
+					"clusterCaCertificate": base64.StdEncoding.EncodeToString(k8sCAPEM),
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(scopedGCP.Close)
+
+	origTransport := http.DefaultTransport
+	http.DefaultTransport = scopedGCP.Client().Transport
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+	inCluster := &rest.Config{
+		Host:            k8sSrv.URL,
+		BearerToken:     "in-cluster-token",
+		TLSClientConfig: rest.TLSClientConfig{CAData: k8sCAPEM},
+	}
+	tr, err := newScopedPoolTransport(
+		context.Background(),
+		map[string]string{"mapped-proj": "ka-mapped@host-proj.iam.gserviceaccount.com"},
+		oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "base-tok"}),
+		scopedGCP.URL+"/v1",
+		scopedGCP.Client(),
+		inCluster,
+		scopedGCP.URL,
+		wantUA,
+	)
+	if err != nil {
+		t.Fatalf("newScopedPoolTransport: %v", err)
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://proxy/api/v1/pods", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := tr.RoundTripCluster(context.Background(), "gke_mapped-proj_us-central1_cluster-a", req)
+	if err != nil {
+		t.Fatalf("RoundTripCluster: %v", err)
+	}
+	_ = resp.Body.Close()
+	if scopedIAMUA != wantUA {
+		t.Errorf("scoped pool IAMCredentials User-Agent = %q, want %q", scopedIAMUA, wantUA)
+	}
+	if discoveryUA != wantUA {
+		t.Errorf("scoped pool Container API discovery User-Agent = %q, want %q", discoveryUA, wantUA)
 	}
 }

@@ -29,6 +29,96 @@ const triggerSubmitFixturePath = "../../../a2a/lib/testdata/rendered-trigger-sub
 // script run.
 const triggerSubmitScriptFixturePath = "../../../a2a/lib/testdata/rendered-trigger-submit-script.json"
 
+// triggerSubmitUserFixturePath is the same for a user schedule's run
+// (#5624), which names its creator.
+const triggerSubmitUserFixturePath = "../../../a2a/lib/testdata/rendered-trigger-submit-user.json"
+
+// userSubmission is a user schedule's run: no builtin origin, the operator's
+// trigger name, and a creator in the gateway's form.
+func userSubmission() ScheduleSubmission {
+	sched := submitterSchedule()
+	sched.Name = "morning-check"
+	sched.Annotations = map[string]string{
+		agentv1alpha1.AgentScheduleCreatedByBackendAnnotation: "gchat",
+		agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation: "hmac:0123456789abcdef0123456789abcdef",
+	}
+	return ScheduleSubmission{
+		IdempotencyKey: "schedule/kubeagents-system/morning-check/1763100000",
+		TriggerName:    "schedule/morning-check",
+		Origin:         agentv1alpha1.AgentScheduleOriginUser,
+		SlotTime:       time.Unix(1763100000, 0),
+		Schedule:       sched,
+	}
+}
+
+// The AgentSchedule each submission fixture was rendered from, as the API
+// server serves it to the gateway's watch, for the gateway's schedule check
+// to hold the submission to (a2a/gateway TestTheOperatorsSubmissionsPassTheScheduleCheck).
+// A built-in carries the origin label and the PlatformAgent as controller,
+// as the PlatformAgent reconciler renders it.
+const (
+	triggerScheduleFixturePath       = "../../../a2a/lib/testdata/rendered-trigger-schedule.json"
+	triggerScheduleScriptFixturePath = "../../../a2a/lib/testdata/rendered-trigger-schedule-script.json"
+	triggerScheduleUserFixturePath   = "../../../a2a/lib/testdata/rendered-trigger-schedule-user.json"
+)
+
+func TestTheTriggerScheduleFixturesAreTheSubmissionsSchedules(t *testing.T) {
+	builtin := func(sched *agentv1alpha1.AgentSchedule) *agentv1alpha1.AgentSchedule {
+		sched.Labels = map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginBuiltin}
+		sched.OwnerReferences = []metav1.OwnerReference{{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent",
+			Name: "platform-agent", UID: "00000000-0000-0000-0000-000000000001", Controller: ptr.To(true)}}
+		return sched
+	}
+	user := userSubmission().Schedule
+	user.Labels = map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginUser}
+	for path, sched := range map[string]*agentv1alpha1.AgentSchedule{
+		triggerScheduleFixturePath:       builtin(submitterSubmission().Schedule),
+		triggerScheduleScriptFixturePath: builtin(scriptSubmission().Schedule),
+		triggerScheduleUserFixturePath:   user,
+	} {
+		sched.TypeMeta = metav1.TypeMeta{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "AgentSchedule"}
+		body, err := json.MarshalIndent(sched, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkFixture(t, path, string(body)+"\n")
+	}
+}
+
+// TestTheUserTriggerSubmitFixtureIsWhatTheOperatorSends writes the bytes the
+// operator sends for a user schedule's run, for a2a/lib to decode strictly
+// and validate as a user schedule's submission.
+func TestTheUserTriggerSubmitFixtureIsWhatTheOperatorSends(t *testing.T) {
+	body, err := json.MarshalIndent(triggerSubmitFor(userSubmission()), "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkFixture(t, triggerSubmitUserFixturePath, string(body)+"\n")
+}
+
+// A user schedule's submission names its creator from the annotations, and a
+// built-in one's names none; nor does a user schedule with no creator in the
+// gateway's form, which the reconciler never submits.
+func TestOnlyAUserSchedulesSubmissionNamesItsCreator(t *testing.T) {
+	w := triggerSubmitFor(userSubmission())
+	if w.Creator == nil || *w.Creator != (triggerCreatorWire{Backend: "gchat", Subject: "hmac:0123456789abcdef0123456789abcdef"}) {
+		t.Fatalf("a user schedule's creator = %+v", w.Creator)
+	}
+	if w.Trigger.Origin != agentv1alpha1.AgentScheduleOriginUser || w.Trigger.Stream != "" {
+		t.Errorf("a user schedule's trigger = %+v", w.Trigger)
+	}
+	builtin := userSubmission()
+	builtin.Origin = agentv1alpha1.AgentScheduleOriginBuiltin
+	if got := triggerSubmitFor(builtin).Creator; got != nil {
+		t.Errorf("a built-in schedule's submission names creator %+v", got)
+	}
+	bad := userSubmission()
+	bad.Schedule.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "U012ABC"
+	if got := triggerSubmitFor(bad).Creator; got != nil {
+		t.Errorf("a malformed creator was sent: %+v", got)
+	}
+}
+
 // scriptSubmission is submitterSubmission's schedule turned into a script
 // run: a script in place of its prompt, and no skills or maxTurns, which
 // shape a model run (the CRD refuses them beside a script).
@@ -206,6 +296,8 @@ func TestTheSubmitterMapsTheGatewaysAnswers(t *testing.T) {
 		{"rate limited", triggerSubmitReplyWire{Refused: &triggerRefusalWire{Reason: "rate_limited"}}, ErrScheduleRateLimited, ""},
 		{"unavailable", triggerSubmitReplyWire{Refused: &triggerRefusalWire{Reason: "unavailable"}}, ErrScheduleGatewayUnavailable, ""},
 		{"invalid", triggerSubmitReplyWire{Refused: &triggerRefusalWire{Reason: "invalid"}}, errTriggerRefused, ""},
+		{"creator unauthorized", triggerSubmitReplyWire{Refused: &triggerRefusalWire{Reason: "creator_unauthorized"}}, ErrScheduleCreatorUnauthorized, ""},
+		{"run claims off", triggerSubmitReplyWire{Refused: &triggerRefusalWire{Reason: "run_claims_off"}}, ErrScheduleRunClaimsOff, ""},
 		{"no task id", triggerSubmitReplyWire{}, ErrScheduleGatewayUnavailable, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -280,28 +372,34 @@ func TestTheSubmitterNeedsExactlyOnePlatformAgent(t *testing.T) {
 // The schedule source's grants (#5617, six approved): with schedules on, the
 // operator publishes the schedule source's submit and status subjects and
 // reads its reply namespace; the gateway reads every source's two subjects
-// and answers in the reply namespace. With schedules off the operator holds
-// none of them.
+// and answers in the reply namespace. With schedules off
+// (A2A_AGENT_SCHEDULES=false) the operator holds none of them; unset, the
+// default, is on.
 func TestTheTriggerGrantsFollowTheScheduleSwitch(t *testing.T) {
 	withOperatorBusPrincipal(t)
-	id, ok := operatorIdentity()
-	if !ok {
-		t.Fatal("no operator identity")
-	}
-	for _, g := range append(append([]string(nil), id.publish...), id.subscribe...) {
-		if strings.HasPrefix(g, "a2a.trigger.") {
-			t.Errorf("with schedules off the operator holds %q", g)
+	for _, off := range []string{"false", "FALSE", " false "} {
+		t.Setenv(AgentSchedulesEnvVar, off)
+		id, ok := operatorIdentity()
+		if !ok {
+			t.Fatal("no operator identity")
+		}
+		for _, g := range append(append([]string(nil), id.publish...), id.subscribe...) {
+			if strings.HasPrefix(g, "a2a.trigger.") {
+				t.Errorf("with A2A_AGENT_SCHEDULES=%q the operator holds %q", off, g)
+			}
 		}
 	}
-	t.Setenv(AgentSchedulesEnvVar, "true")
-	id, _ = operatorIdentity()
-	for _, want := range []string{triggerSubmitSubject, triggerStatusSubject, triggerStopSubject} {
-		if !slices.Contains(id.publish, want) {
-			t.Errorf("operator publish lacks %q", want)
+	for _, on := range []string{"", "true", "yes"} {
+		t.Setenv(AgentSchedulesEnvVar, on)
+		id, _ := operatorIdentity()
+		for _, want := range []string{triggerSubmitSubject, triggerStatusSubject, triggerStopSubject} {
+			if !slices.Contains(id.publish, want) {
+				t.Errorf("with A2A_AGENT_SCHEDULES=%q operator publish lacks %q", on, want)
+			}
 		}
-	}
-	if !slices.Contains(id.subscribe, triggerReplyPrefix+">") {
-		t.Errorf("operator subscribe lacks %q", triggerReplyPrefix+">")
+		if !slices.Contains(id.subscribe, triggerReplyPrefix+">") {
+			t.Errorf("with A2A_AGENT_SCHEDULES=%q operator subscribe lacks %q", on, triggerReplyPrefix+">")
+		}
 	}
 	gw := gatewayIdentity(a2aTestAgent(), "kubeagents-system")
 	for _, want := range []string{"a2a.trigger.*.submit", "a2a.trigger.*.status", "a2a.trigger.*.stop"} {

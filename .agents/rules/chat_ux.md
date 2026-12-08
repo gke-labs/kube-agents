@@ -175,7 +175,10 @@ nobody else. The home-channel notices are `homeLearnedLine` (`a2a/gateway/slack_
 `gchatHomeLearnedLine` (`a2a/gateway/gchat_home_channel.go`), `homePickedLine` and `homeMovedLine`
 (`a2a/gateway/slack_home_pick.go`), and `refusedDigestHead` (`a2a/gateway/notify_refused.go`). The
 line naming who asked is `slackShortcutCredit` (`a2a/gateway/slack_shortcut.go`,
-`a2a/gateway/teams_shortcut.go`).
+`a2a/gateway/teams_shortcut.go`). Where the sender's tenant is read, a click on the Microsoft Teams
+message action in a chat the bot is not in gets that clicker's failure line, posted once per picked
+message in their personal chat with that message quoted (`noticeBotNotInChat` in
+`a2a/gateway/teams_tenant.go`): the bot can post nothing in the chat itself.
 
 ## A destructive action needs the asker's confirm
 

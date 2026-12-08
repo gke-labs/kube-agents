@@ -105,6 +105,45 @@ const (
 	AgentScheduleReportPostUnknown  = "post_unknown"
 )
 
+// Why a run's report was not posted (post_failed) or may not have been
+// (post_unknown), as the gateway classes the failure: its fixed reason
+// tokens (the bus library's ScheduleReport* reasons), never an error's text.
+const (
+	// AgentScheduleReportReasonChannelRefused: the channel was refused. The
+	// chat platform refused the post (the bot is not a member, or the
+	// channel is archived or not found), or the gateway's own check of the
+	// channel did before posting (a channel shared outside the workspace, a
+	// direct message, a malformed id).
+	AgentScheduleReportReasonChannelRefused = "channel_refused"
+	// AgentScheduleReportReasonCredentialRefused: the chat platform refused
+	// the gateway's credential. Check the bot token or app credential: it is
+	// invalid, revoked, expired or lacks the scope to post.
+	AgentScheduleReportReasonCredentialRefused = "credential_refused" // #nosec G101 -- a reason token, not a credential
+	// AgentScheduleReportReasonRateLimited: the chat platform rate-limited
+	// the post.
+	AgentScheduleReportReasonRateLimited = "rate_limited"
+	// AgentScheduleReportReasonPlatformUnavailable: the chat platform could
+	// not be reached, timed out, or answered with a server error.
+	AgentScheduleReportReasonPlatformUnavailable = "platform_unavailable"
+	// AgentScheduleReportReasonRouteUnavailable: the gateway's own notify
+	// route did not take the post.
+	AgentScheduleReportReasonRouteUnavailable = "route_unavailable"
+	// AgentScheduleReportReasonNoAnswer: the post was started and no answer
+	// came back in time.
+	AgentScheduleReportReasonNoAnswer = "no_answer"
+	// AgentScheduleReportReasonOutcomeLost: a post started and its outcome
+	// was never recorded, as when the gateway stopped mid-post.
+	AgentScheduleReportReasonOutcomeLost = "outcome_lost"
+	// AgentScheduleReportReasonNoTime: the gateway had no time left to post
+	// and could not try again later.
+	AgentScheduleReportReasonNoTime = "no_time"
+	// AgentScheduleReportReasonRecordUnavailable: the gateway could not read
+	// or write the report's record.
+	AgentScheduleReportReasonRecordUnavailable = "record_unavailable"
+	// AgentScheduleReportReasonOther: a failure in none of the classes above.
+	AgentScheduleReportReasonOther = "other"
+)
+
 // AgentScheduleProfileRef names the AgentProfile a schedule's runs go to.
 type AgentScheduleProfileRef struct {
 	// Name is the AgentProfile's name, in the schedule's namespace.
@@ -154,8 +193,8 @@ type AgentScheduleSpec struct {
 	Suspend bool `json:"suspend,omitempty"`
 
 	// ProfileRef is the AgentProfile the runs go to. A built-in schedule's
-	// must allow the unattended tier; a user schedule's need only exist,
-	// since its runs go at its creator's tier.
+	// must allow the unattended tier. A user schedule's must exist and not
+	// set scriptsOnly: its runs go at its creator's tier and ask a prompt.
 	// +required
 	ProfileRef AgentScheduleProfileRef `json:"profileRef"`
 
@@ -214,17 +253,29 @@ type AgentScheduleSpec struct {
 	// +optional
 	StartingDeadlineSeconds *int64 `json:"startingDeadlineSeconds,omitempty"`
 
-	// ActiveDeadlineSeconds bounds a run. Past it, plus a grace, a run that
-	// never reported a terminal is recorded Lost and the schedule moves on.
-	// Unset, it is the profile's lifecycle.activeDeadlineSeconds, the
-	// ceiling its Job runs under.
+	// ActiveDeadlineSeconds is a deadline for each run that isn't applied
+	// yet: the gateway validates it and doesn't pass it to the run, so a run
+	// is bounded by the profile's lifecycle.activeDeadlineSeconds (capped by
+	// the install's maxTaskDeadlineSeconds), counted from when the run
+	// starts. A run that reported no terminal past the profile's queue
+	// timeout, its Job's start, that deadline and a grace is recorded Lost. A
+	// value other than the deadline runs get is noted on the Accepted
+	// condition. Set a helper script's own bound
+	// with the profile's spec.scripts[].timeoutSeconds.
 	// +kubebuilder:validation:Minimum=60
 	// +kubebuilder:validation:Maximum=86400
 	// +optional
 	ActiveDeadlineSeconds *int64 `json:"activeDeadlineSeconds,omitempty"`
 
-	// MaxTurns caps the run's model turns. A script run takes none: set it
-	// only with prompt.
+	// MaxTurns caps how many model calls each turn of the run may make, as
+	// its profile's turn budget (spec.harness.maxTurns, else the worker's
+	// default of 20) does; a turn that resumes the run (a later message, the
+	// answer after a delegation) counts again from zero. The run's turns get
+	// the lower of the two: a schedule can lower the profile's cap, not raise
+	// it, and a value above it leaves the profile's cap, which the Accepted
+	// condition notes and the worker logs. A task the run delegates to keeps
+	// its own profile's cap. A script run takes none: set it only with
+	// prompt.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1000
 	// +optional
@@ -260,6 +311,15 @@ type AgentScheduleSkipCounts struct {
 	GatewayUnavailable int64 `json:"gatewayUnavailable"`
 	// RateLimited: the gateway refused the run under the trigger's cap.
 	RateLimited int64 `json:"rateLimited"`
+	// CreatorUnauthorized: the gateway refused a user schedule's run because
+	// its creator isn't accepted: the install no longer has an identity for
+	// them, or the target profile's allowlist excludes them.
+	// +optional
+	CreatorUnauthorized int64 `json:"creatorUnauthorized,omitempty"`
+	// RunClaimsOff: the gateway refused a user schedule's run because it
+	// mints no run claims; user schedules need run claims on.
+	// +optional
+	RunClaimsOff int64 `json:"runClaimsOff,omitempty"`
 }
 
 // AgentScheduleRun is one run in the recent-runs ring.
@@ -282,6 +342,27 @@ type AgentScheduleRun struct {
 	// +kubebuilder:validation:Enum=no_delivery;local;silent;stored_no_home;posted;post_failed;post_unknown
 	// +optional
 	Delivery string `json:"delivery,omitempty"`
+	// DeliveryReason is why the report was not posted, beside a Delivery of
+	// post_failed or post_unknown: one of the gateway's fixed tokens, and
+	// never the chat platform's error text, which stays in the gateway's log
+	// and its record of the report. channel_refused: the channel was refused,
+	// by the platform (the bot is not a member, or the channel is archived
+	// or not found) or by the gateway's own check before posting (a channel
+	// shared outside the workspace, a direct message, a malformed id).
+	// credential_refused: the platform refused the gateway's credential;
+	// check the bot token or app credential (invalid, revoked, expired or
+	// lacking the scope to post). rate_limited: the platform rate-limited the post.
+	// platform_unavailable: the platform could not be reached, timed out or
+	// answered with a server error. route_unavailable: the gateway's notify
+	// route did not take the post. no_answer: the post was started and no
+	// answer came back in time. outcome_lost: a post started and its outcome
+	// was never recorded. no_time: the gateway had no time left to post and
+	// could not try again later. record_unavailable: the gateway could not read or
+	// write the report's record. other: none of these. Empty on any other
+	// Delivery, and when the gateway sends none.
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9_]{0,63}$`
+	// +optional
+	DeliveryReason string `json:"deliveryReason,omitempty"`
 	// Reason is why the run's task ended, as the gateway names it: the
 	// bare token of the executor's terminal reason, for example
 	// deadline-exceeded, script-timeout or canceled-by-request, and never
@@ -345,8 +426,9 @@ type AgentScheduleStatus struct {
 	// SkipCounts counts slots that did not run.
 	// +optional
 	SkipCounts AgentScheduleSkipCounts `json:"skipCounts,omitempty"`
-	// PostFailed counts runs whose report the gateway couldn't post to chat
-	// after its redeliveries (Delivery post_failed).
+	// PostFailed counts runs whose report the gateway couldn't post to chat,
+	// after its redeliveries or with no time left to try (Delivery
+	// post_failed).
 	// +optional
 	PostFailed int64 `json:"postFailed,omitempty"`
 	// PostUnknown counts runs whose report post started or timed out with no
