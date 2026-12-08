@@ -894,6 +894,10 @@ func TestTheTargetContextComesFromTheCredentialsClaims(t *testing.T) {
 		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":"a\nb"}}}`):          {"", true},
 		claimsCredential(`{"nats":{"target":{"project":"","location":"us-central1","cluster":"alpha"}}}`):             {"", true},
 		claimsCredential(`{"nats":{"target":{"project":"example.com:proj","location":"us-central1","cluster":"a"}}}`): {"", true},
+		// A target that names a project alone (#6667) addresses no cluster.
+		claimsCredential(`{"nats":{"target":{"project":"proj"}}}`):                                       {"", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"","cluster":""}}}`):            {"", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":""}}}`): {"", true},
 	} {
 		if context, targeted := taskTargetContext(credential); context != want.context || targeted != want.targeted {
 			t.Errorf("taskTargetContext(%q) = %q, %v; want %q, %v", credential, context, targeted, want.context, want.targeted)
@@ -1343,7 +1347,8 @@ func TestATasksConnectionsEndBeforeItsOutcomeIsReported(t *testing.T) {
 	}
 	harness := stub(t, `
 read first || exit 1
-printf '{"type":"result","subtype":"success","result":"done"}\n'
+printf '{"type":"init","session":"s-stub","model":"m"}\n'
+printf '{"type":"result","text":"done"}\n'
 `)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1363,4 +1368,7 @@ printf '{"type":"result","subtype":"success","result":"done"}\n'
 	if _, final := drainLeases(d, task, testWait); !final {
 		t.Fatal("no final renewal after the task ended")
 	}
+	// The ordering is the completed task's: a stub whose result the decoder
+	// dropped would end the task failed and still pass the checks above.
+	waitState(t, testClient(t, url), pwProfile, task, lib.StateCompleted)
 }

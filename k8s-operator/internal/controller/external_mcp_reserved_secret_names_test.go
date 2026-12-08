@@ -44,6 +44,7 @@ func TestTheCredentialsRefRuleRefusesTheSecretNamesTheOperatorBuilds(t *testing.
 			"an inference gateway caller key":            inferenceKeySecretName(agent, "agent"),
 			"the caller key map":                         callerKeysSecretName,
 			"the Secret of a bus migration run":          busMigrationRunSecret(agent, "20261207t0101"),
+			"the Secret with the profile identity map":   profileIdentitiesSecretName(agent),
 		}
 		for i, name := range agentv1alpha1.A2ACredentialSecretNames(agentName) {
 			names["bus credential Secret "+string(rune('a'+i))] = name

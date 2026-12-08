@@ -9569,6 +9569,31 @@ class TestReadOnlyActivityFeed(unittest.TestCase):
         self.assertEqual(len(detail["comments"]), 1)
         self.assertEqual(self.client.get("/v1/tasks/no-such-task").status_code, 404)
 
+    def test_kanban_task_feeds_carry_the_cards_origin_stamp(self):
+        import sqlite3
+
+        self._create_kanban_schema()
+        with sqlite3.connect(self.kanban_path) as conn:
+            for task_id, created in (("t_1", 100.0), ("t_2", 110.0)):
+                conn.execute(
+                    "INSERT INTO tasks (id, title, assignee, status, session_id, created_at) "
+                    "VALUES (?, 'card', 'platform', 'done', 'k8s-evt-1', ?)",
+                    (task_id, created),
+                )
+        # A board with no stamp table yet: every card's origin is null, not a 503.
+        feed = self.client.get("/v1/tasks").json()
+        self.assertEqual({t["id"]: t["origin"] for t in feed["tasks"]}, {"t_1": None, "t_2": None})
+        self.assertIsNone(self.client.get("/v1/tasks/t_1").json()["task"]["origin"])
+
+        with sqlite3.connect(self.kanban_path) as conn:
+            conn.execute(session_kv_server.KANBAN_TASK_ORIGINS_SCHEMA)
+            conn.execute("INSERT INTO kanban_task_origins (task_id, origin, origin_platform) VALUES ('t_1', 'event', '')")
+        feed = self.client.get("/v1/tasks").json()
+        self.assertEqual({t["id"]: t["origin"] for t in feed["tasks"]}, {"t_1": "event", "t_2": None})
+        sess = self.client.get("/v1/sessions/k8s-evt-1/tasks").json()
+        self.assertEqual([(t["id"], t["origin"]) for t in sess["tasks"]], [("t_1", "event"), ("t_2", None)])
+        self.assertEqual(self.client.get("/v1/tasks/t_1").json()["task"]["origin"], "event")
+
     def test_init_db_adds_changed_paths_to_an_existing_post_merge_records(self):
         import sqlite3
 

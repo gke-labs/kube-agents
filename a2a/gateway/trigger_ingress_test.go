@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,17 +45,24 @@ type triggerRig struct {
 
 func startTriggerRig(t *testing.T, tweak func(*Config)) *triggerRig {
 	t.Helper()
+	return startTriggerRigWithLogger(t, tweak, nil)
+}
+
+// startTriggerRigWithLogger is startTriggerRig with the gateway's logger
+// supplied, for the cases that assert on what it logs.
+func startTriggerRigWithLogger(t *testing.T, tweak func(*Config), logger *slog.Logger) *triggerRig {
+	t.Helper()
 	scope := filepath.Join(t.TempDir(), "scope.json")
 	if err := os.WriteFile(scope, []byte(`{"present":true,"projects":["p1"]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r := startRigWith(t, func(c *Config) {
+	r := startRigWithLogger(t, func(c *Config) {
 		c.Namespace = "kubeagents-system"
 		c.ScopeFile = scope
 		if tweak != nil {
 			tweak(c)
 		}
-	})
+	}, logger)
 	// fleet-audit delegates (spec.delegates, #6789), so a scheduled run of it
 	// may fan out (#6744).
 	r.g.profiles.put("fleet-audit", &lib.AgentCard{Name: "fleet-audit", Tiers: []string{"read", "unattended"}, Delegates: true})
@@ -301,6 +309,74 @@ func TestAPendingTriggerRunIsPublishedWithItsMintedTrigger(t *testing.T) {
 	if entry := readCapEntry(t, tr.url, ref); entry.Trigger == nil || *entry.Trigger != *claimed {
 		t.Errorf("grant trigger %+v, authority %+v: they must be equal", entry.Trigger, *claimed)
 	}
+}
+
+// markPending flips a recorded run back to not yet published, the state a
+// failed publish or a gateway restart leaves it in.
+func markPending(t *testing.T, tr *triggerRig, key string) {
+	t.Helper()
+	ctx := context.Background()
+	rec, err := tr.g.reg.Get(ctx, key)
+	if err != nil || rec == nil || len(rec.TriggerRuns) == 0 {
+		t.Fatalf("record %s: %+v, %v", key, rec, err)
+	}
+	rec.TriggerRuns[0].Published = false
+	if err := tr.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A scriptsOnly profile holds a pending run's retry to the script its
+// trigger was minted with, not the retry's. A prompt run left pending
+// before the card gained scriptsOnly is refused as invalid when it is
+// retried, even if the retry names a script: publishing it would deliver a
+// prompt to a profile that takes scripts only.
+func TestAPendingPromptRunOfAProfileThatTurnedScriptsOnlyIsRefused(t *testing.T) {
+	tr := startTriggerRig(t, nil)
+	tr.g.profiles.put("helpers", &lib.AgentCard{Name: "helpers", Tiers: []string{"unattended"}})
+	s := goodScheduleSubmit()
+	s.Profile, s.Skills = "helpers", nil
+	if first := tr.submit(t, "schedule", s); first.Refused != nil || first.TaskID == "" {
+		t.Fatalf("the prompt run: %+v", first)
+	}
+	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+	markPending(t, tr, "trigger:schedule/kubeagents-system/compliance-audit")
+
+	tr.g.profiles.put("helpers", &lib.AgentCard{Name: "helpers", Tiers: []string{"unattended"}, ScriptsOnly: true})
+	retry := s
+	retry.Trigger.Script = "compliance-audit"
+	again := tr.submit(t, "schedule", retry)
+	if again.Refused == nil || again.Refused.Reason != lib.TriggerRefusedInvalid || !strings.Contains(again.Refused.Detail, "accepts scripts only") {
+		t.Fatalf("the pending prompt run's retry naming a script: %+v; want refused %s", again, lib.TriggerRefusedInvalid)
+	}
+	if got := len(tr.submissions()); got != 1 {
+		t.Errorf("the refused retry published: %d submission(s), want the first only", got)
+	}
+}
+
+// The other direction: a pending script run of a scriptsOnly profile is
+// published again when its retry names no script, since the run is the one
+// its trigger was minted with.
+func TestAPendingScriptRunOfAScriptsOnlyProfileIsPublishedAgain(t *testing.T) {
+	tr := startTriggerRig(t, nil)
+	tr.g.profiles.put("helpers", &lib.AgentCard{Name: "helpers", Tiers: []string{"unattended"}, ScriptsOnly: true})
+	s := goodScheduleSubmit()
+	s.Profile, s.Skills = "helpers", nil
+	s.Trigger.Script = "compliance-audit"
+	first := tr.submit(t, "schedule", s)
+	if first.Refused != nil || first.TaskID == "" {
+		t.Fatalf("the script run: %+v", first)
+	}
+	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+	markPending(t, tr, "trigger:schedule/kubeagents-system/compliance-audit")
+
+	retry := s
+	retry.Trigger.Script = ""
+	again := tr.submit(t, "schedule", retry)
+	if again.Refused != nil || again.TaskID != first.TaskID {
+		t.Fatalf("the pending script run's retry with no script: %+v; want task %s", again, first.TaskID)
+	}
+	waitFor(t, "the run published again", func() bool { return len(tr.submissions()) == 2 })
 }
 
 // A script that is a path, not a name, is refused before anything is minted.
