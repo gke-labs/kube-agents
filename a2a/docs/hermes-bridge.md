@@ -894,7 +894,11 @@ a status message is the bridge's own text. There are two passes:
    base64 wrapped at 64 or 76 characters, breaks wherever the width falls, usually not after a
    joiner, so its lines after the first are not joined. And after a wrapped value (or a whole
    token that happens to end in a joiner), lines that are each one word ending in a joiner, alone,
-   are read as more of the value, and so is the lone word after them.
+   are read as more of the value, and so is the lone word after them. A credential after an auth
+   scheme word (`Bearer`, `Basic` and the others the scheme-word rule names) is joined the same
+   way (`scrubWrappedAuthSchemeCredentials`): after an authorization key, whatever its shape, as the
+   key's own rule takes it; elsewhere judged joined as the scheme-word rule judges one, with plain
+   words after `Bearer` or `Basic` read as prose.
 
 The bridge sees a tool's result only through the activity door. Hermes's `post_tool_call`
 delivery carries the tool's whole result (`extra.result`). Under `cli` that comes from the

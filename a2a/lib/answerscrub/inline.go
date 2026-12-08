@@ -494,6 +494,7 @@ var inlineScrubRules = []inlineScrubRule{
 	// Before every rule that reads a value within one line, so none of them
 	// redacts a wrapped value's head and leaves its rest behind.
 	{"token-wrapped", scrubWrappedTokens},
+	{"auth-scheme-wrapped", scrubWrappedAuthSchemeCredentials},
 	{"yaml-secret-block", func(s string, _ secretSink) string { return scrubYAMLSecretBlocks(s) }},
 	{"token-prefix", func(s string, sink secretSink) string {
 		return redactSubmatchTo(inlineTokenValuePattern, s, 0, nil, sink)
@@ -836,6 +837,78 @@ func backtickRuns(s string) int {
 	return runs
 }
 
+// scrubWrappedAuthSchemeCredentials redacts a credential after an auth
+// scheme word that was wrapped past its line (#8409), whole, under the
+// wrapped-value rule: it ends in a joiner alone on its line, and each line
+// after it is a rest (wrappedTokenNextLine) until one doesn't end in a
+// joiner, with no cap on the lines. It runs before the rules that read a
+// value within one line (a key's, the scheme word's own), which would take
+// the first line and leave the rest; they then find the marker and pass
+// over it. A credential after a scheme word needn't be token-shaped, so the
+// token-wrapped rule doesn't take it. After an authorization key (the
+// key/value rule redacts what follows the scheme word whatever its shape)
+// the joined credential is taken as it is; elsewhere it is judged as the
+// scheme word's rule judges one (authSchemeCredentialLooksReal), and after
+// Bearer or Basic, pieces that are each a plain word are prose ("Basic
+// auth-" then "entication"). One that isn't wrapped is left to the other
+// rules. A joined credential that is token-shaped goes to sink, as the
+// token-wrapped rule hands over the values it joins, and so does a prefixed
+// token in its first piece.
+func scrubWrappedAuthSchemeCredentials(s string, sink secretSink) string {
+	ms := authSchemeCredentialPattern.FindAllStringSubmatchIndex(s, -1)
+	if ms == nil {
+		return s
+	}
+	var sb strings.Builder
+	last := 0
+	for _, m := range ms {
+		lo, hi := m[4], m[5]
+		if lo < last || hi <= lo {
+			continue
+		}
+		var joined strings.Builder
+		joined.WriteString(s[lo:hi])
+		plain := isPlainWord(strings.TrimRight(s[lo:hi], wrappedTokenJoiners))
+		end := hi
+		for {
+			start, stop := wrappedTokenNextLine(s, end)
+			if start < 0 {
+				break
+			}
+			joined.WriteString(s[start:stop])
+			plain = plain && isPlainWord(strings.TrimRight(s[start:stop], wrappedTokenJoiners))
+			end = stop
+		}
+		if end == hi {
+			continue
+		}
+		cred := joined.String()
+		if !afterAuthorizationKey(s, m[0]) {
+			scheme := strings.ToLower(s[m[2]:m[3]])
+			if (scheme == "bearer" || scheme == "basic") && plain {
+				continue
+			}
+			if !authSchemeCredentialLooksReal(scheme, cred) {
+				continue
+			}
+		}
+		sb.WriteString(s[last:lo])
+		sb.WriteString(Redacted)
+		if valueTokenShaped(trimValueEdges(cred)) {
+			sink.emit(cred)
+		}
+		// A prefixed token in the first piece goes to sink on its own, as the
+		// token-prefix rule, which no longer sees it, would hand it over.
+		sink.emit(inlineTokenValuePattern.FindString(s[lo:hi]))
+		last = end
+	}
+	if last == 0 {
+		return s
+	}
+	sb.WriteString(s[last:])
+	return sb.String()
+}
+
 // authSchemeCredentialRedacted says whether a credential after a scheme
 // word is redacted here: not where an Authorization key leads it on its
 // line (the key=value rule takes the whole value there, a Digest's
@@ -847,15 +920,7 @@ func backtickRuns(s string) int {
 // other scheme words, which are ordinary English too (a token, a digest),
 // only a token-shaped one.
 func authSchemeCredentialRedacted(s string, m []int) bool {
-	// The lead pattern ends at the match and is short ("authorization", an
-	// optional quote, a separator, spaces), so only a bounded tail of the
-	// line is read: reading back to the line's start for every match made a
-	// long single line (minified JSON) cost the square of its length.
-	tail := s[max(0, m[0]-authHeaderLeadWindow):m[0]]
-	if i := strings.LastIndexByte(tail, '\n'); i >= 0 {
-		tail = tail[i+1:]
-	}
-	if authHeaderKVLeadPattern.MatchString(tail) {
+	if afterAuthorizationKey(s, m[0]) {
 		return false
 	}
 	// A rule that ran first (a wrapped token) left its placeholder here;
@@ -863,8 +928,27 @@ func authSchemeCredentialRedacted(s string, m []int) bool {
 	if s[m[4]:m[5]] == Redacted[:len(Redacted)-1] && strings.HasPrefix(s[m[5]:], "]") {
 		return false
 	}
-	cred := trimValueEdges(s[m[4]:m[5]])
-	switch strings.ToLower(s[m[2]:m[3]]) {
+	return authSchemeCredentialLooksReal(s[m[2]:m[3]], s[m[4]:m[5]])
+}
+
+// afterAuthorizationKey says whether an authorization key and its separator
+// lead the scheme word at s[at:] on its line (authHeaderKVLeadPattern). Only
+// a bounded tail of the line is read: reading back to the line's start for
+// every match made a long single line (minified JSON) cost the square of its
+// length.
+func afterAuthorizationKey(s string, at int) bool {
+	tail := s[max(0, at-authHeaderLeadWindow):at]
+	if i := strings.LastIndexByte(tail, '\n'); i >= 0 {
+		tail = tail[i+1:]
+	}
+	return authHeaderKVLeadPattern.MatchString(tail)
+}
+
+// authSchemeCredentialLooksReal is authSchemeCredentialRedacted's judgement
+// of the credential itself, after the scheme word scheme.
+func authSchemeCredentialLooksReal(scheme, credential string) bool {
+	cred := trimValueEdges(credential)
+	switch strings.ToLower(scheme) {
 	case "bearer", "basic":
 		return len(cred) >= 8 && !(isPlainWord(cred) && authSchemeProseWords[strings.ToLower(cred)])
 	}
