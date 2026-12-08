@@ -218,7 +218,7 @@ func TestScrubAManyLineWrapInLinearTime(t *testing.T) {
 	}
 	// The CPU time of one scrubWrappedTokens(in), averaged over runs that add
 	// up to minReading.
-	cost := func(in string) time.Duration {
+	cost := func(t *testing.T, in string) time.Duration {
 		start := processCPUTime(t)
 		for runs := 1; ; runs++ {
 			scrubWrappedTokens(in, nil)
@@ -234,9 +234,9 @@ func TestScrubAManyLineWrapInLinearTime(t *testing.T) {
 			var shortCost, longCost time.Duration
 			growth := 0.0
 			for round := 1; round <= maxRounds; round++ {
-				shortBefore := cost(short)
-				longRead := cost(long)
-				shortRead := min(shortBefore, cost(short))
+				shortBefore := cost(t, short)
+				longRead := cost(t, long)
+				shortRead := min(shortBefore, cost(t, short))
 				if round == 1 {
 					shortCost, longCost = shortRead, longRead
 				}
