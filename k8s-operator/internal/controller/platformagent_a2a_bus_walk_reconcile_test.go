@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -561,7 +562,9 @@ func TestAConfigRollInFlightDelaysTheFirstStep(t *testing.T) {
 // version holds the bus: the running server's version is unknown, so a step
 // from the record could start an older server on its stores.
 func TestAnUnversionedLiveImageUnderAPreHopRecordHoldsTheBus(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.10.29", "nats:latest", recJSON("2.10.29"))
+	// The servers report a newer version than the record, so nothing the
+	// operator can render is safe to start from them.
+	rig := newWalkRig(t, 3, "2.15.0", "nats:latest", recJSON("2.10.29"))
 	g := rig.reconcile()
 	if g.image != "" || rig.record() != "2.10.29" || !strings.Contains(g.message, "2.10.29") {
 		t.Fatalf("guard = %+v, record %s; want the StatefulSet held and the record kept", g, rig.record())
@@ -607,7 +610,7 @@ func TestARecordBelowTheRunningVersionNeverRendersAnOlderImage(t *testing.T) {
 		{"2.14.10", defaultA2ANATSImage, "2.12.15", defaultA2ANATSImage, "2.14.10"},
 		{"2.12.15", busWalkImage21215, "2.11.17", busWalkImage21215, "2.12.15"},
 		{"2.13.4", "nats:2.13.4-alpine", "2.11.17", "nats:2.13.4-alpine", "2.13.4"},
-		{"2.14.10", "evil.example/nats:2.14.10-alpine", "2.11.17", "", "2.11.17"},
+		{"2.14.10", "evil.example/nats:2.14.10-alpine", "2.11.17", defaultA2ANATSImage, "2.14.10"},
 	} {
 		t.Run(c.live+"/"+c.rec, func(t *testing.T) {
 			rig := newWalkRig(t, 3, c.running, c.live, recJSON(c.rec))
@@ -690,8 +693,8 @@ func TestAForeignImageAtTheRecordedVersionTakesTheNextStep(t *testing.T) {
 func TestTheOperatorsImageSetByHandOverAnOlderBusIsNotAdopted(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.10.29", defaultA2ANATSImage, recJSON("2.10.29"))
 	g := rig.reconcile()
-	if rig.record() != "2.10.29" || g.version.reason == a2aBusVersionReasonCurrent {
-		t.Fatalf("record %s, condition %+v; want the record kept and no Current while the servers run 2.10.29", rig.record(), g.version)
+	if rig.record() == "2.14.10" || g.version.reason == a2aBusVersionReasonCurrent {
+		t.Fatalf("record %s, condition %+v; want no adoption of 2.14.10 and no Current while the servers run 2.10.29", rig.record(), g.version)
 	}
 	if g.image == defaultA2ANATSImage {
 		t.Fatalf("rendered %s over servers on 2.10.29, want the walk's own step", g.image)
@@ -728,5 +731,47 @@ func TestTheRecordlessHoldsAdviceReleasesIt(t *testing.T) {
 	}
 	if g.image != busWalkImage21117 {
 		t.Fatalf("after recording 2.10.29: %s, want the 2.11.17 hop", g.image)
+	}
+}
+
+// A server already running a newer version than the record, whatever image
+// the StatefulSet names, means the stores have seen that version: the record
+// follows the newest server, and nothing older is rendered over it (#8526).
+func TestTheRecordFollowsTheNewestServerNotTheStatefulSetsImage(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
+	rig.version["test-agent-a2a-nats-2"] = "2.12.15"
+	g := rig.reconcile()
+	if rig.record() != "2.12.15" || g.image == busWalkImage21117 {
+		t.Fatalf("record %s, rendered %s; want the record at 2.12.15 and nothing older rendered", rig.record(), g.image)
+	}
+}
+
+// A server whose version can't be read, with the StatefulSet naming a newer
+// image than the record, may have started that image on the stores: the bus
+// is held rather than rendered older (#8526).
+func TestAnUnreadableServerUnderANewerImageHoldsTheBus(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
+	r := rig.poller.r
+	inner := r.busVarz
+	r.busVarz = func(ctx context.Context, a *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error) {
+		if pod.Name == "test-agent-a2a-nats-2" {
+			return a2aBusVarz{}, errors.New("connection refused")
+		}
+		return inner(ctx, a, pod)
+	}
+	g := rig.reconcile()
+	if g.image != "" || rig.record() != "2.11.17" || g.message == "" {
+		t.Fatalf("guard = %+v, record %s; want the bus held", g, rig.record())
+	}
+}
+
+// Below the first step, the operator's own image set by hand over servers
+// still on the recorded version takes the one step those servers can take,
+// rather than holding with advice that leads to a jump (#8526).
+func TestTheOperatorsImageSetByHandBelowTheFirstStepTakesOneStep(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.10.29", defaultA2ANATSImage, recJSON("2.10.29"))
+	g := rig.reconcile()
+	if g.image != busWalkImage21117 || rig.record() != "2.11.17" {
+		t.Fatalf("guard = %+v, record %s; want the 2.11.17 step", g, rig.record())
 	}
 }

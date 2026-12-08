@@ -164,7 +164,7 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 	progress := r.busWalkProgressOf(agent, hop)
 	now := a2aBusWalkNow()
 	if keep == "" {
-		if live != "" {
+		if live != "" && !r.a2aBusAllServersRun(ctx, agent, sts, hop) {
 			// The record names a version nothing renders, over a bus running
 			// an image that isn't it (another version, or one whose tag says
 			// none): stepping from the record could start a server lines
@@ -172,9 +172,11 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 			// a record it can't use.
 			return a2aBusWalkStep{decision: a2aBusImageDecision{Refused: a2aBusRecordAhead, Live: live}}
 		}
-		// No bus runs (the StatefulSet is gone, the volumes kept): the stores
-		// were last written by the recorded version, so the next hop up is
-		// the one step a server may take from them.
+		// No bus runs (the StatefulSet is gone, the volumes kept), or every
+		// server runs the recorded version from an image the operator can't
+		// render again (its own newer image set by hand below the first
+		// step): the stores were last written by the recorded version, so the
+		// next hop up is the one step a server may take from them.
 		*progress = a2aBusWalkProgress{Hop: next.Version, Stepped: true, StepAt: now}
 		return a2aBusWalkStep{
 			decision: a2aBusImageDecision{Image: next.Image, Record: &a2aBusVersionRecord{Version: next.Version}},
@@ -358,3 +360,21 @@ func (r *PlatformAgentReconciler) noteBusMigrationWaitsForWalk(agent *agentv1alp
 // reasonA2ABusMigrationWaitsForWalk is the Event a busReplicas change gets
 // while the version walk is under way.
 const reasonA2ABusMigrationWaitsForWalk = "A2ABusMigrationWaitsForVersionWalk"
+
+// a2aBusAllServersRun reports whether every bus server is running and reports
+// v from its /varz.
+func (r *PlatformAgentReconciler) a2aBusAllServersRun(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, v a2aBusServerVersion) bool {
+	if sts == nil {
+		return false
+	}
+	versions, err := r.readA2ABusRunningVersions(ctx, agent, sts)
+	if err != nil || len(versions) == 0 {
+		return false
+	}
+	for _, rv := range versions {
+		if rv.Err != nil || rv.Down || rv.Version != v {
+			return false
+		}
+	}
+	return true
+}
