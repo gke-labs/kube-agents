@@ -42,8 +42,8 @@ const (
 	// the gateway answers on credential.session.turnreply.<pod>.<id>. The
 	// gateway is the asks' one reader and the answers' one writer. Outside
 	// a2a.*, beyond every a2a.> grant.
-	a2aSessionTurnCredentialAskWildcard   = "credential.session.turn.*"
-	a2aSessionTurnCredentialReplyWildcard = "credential.session.turnreply.>"
+	a2aSessionTurnCredentialAskWildcard   = "credential.session.turn.*"      // #nosec G101 -- a subject, not a credential
+	a2aSessionTurnCredentialReplyWildcard = "credential.session.turnreply.>" // #nosec G101 -- a subject, not a credential
 
 	// a2aSessionRevocationsUser is sessionrevoke.BusUser: the revocation
 	// process's principal and inbox prefix.
