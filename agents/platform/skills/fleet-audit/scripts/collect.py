@@ -1133,11 +1133,15 @@ SHELL_SCRIPT_FLAG = "-c"
 PROCESS_SUPERVISOR_BASENAMES = frozenset({"supervisord", "s6-svscan", "runsvdir"})
 # A lone `&`: not `&&`, and not part of a redirection (`2>&1`, `&>`, `<&`, `|&`).
 SHELL_BACKGROUND_JOB_RE = re.compile(r"(?<![&>|<])&(?![&>])")
+# What is removed from a script before that match: quoted text (a URL's `a=1&b=2`, a `sed`
+# replacement) and comments, so a `&` there is not read as a background job.
+SHELL_QUOTED_OR_COMMENT_RE = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"|(?:^|(?<=\s))#[^\n]*")
 PID_FORK_SHELL_TEXT = "a shell script that starts background jobs"
 PID_FORK_SUPERVISOR_TEXT = "the process supervisor {name}"
 PID_POOL_TEMPLATE = "{name} ({machine})"
 PID_POOL_JOIN = ", "
 PID_HIT_JOIN = "; "
+PID_COMMAND_JOIN = "; "
 PID_CONTAINER_HIT_TEMPLATE = "{container}: {how}"
 PID_EXHAUSTION_EXCERPT_TEMPLATE = (
     "{hits}, on node pool {pools} with no pod PID limit: a process leak here "
@@ -8795,14 +8799,18 @@ def check_hostpath_mount_propagation(workload: dict, context: dict) -> dict | No
 def _forking_command(container: dict) -> str | None:
     """How a container's own command starts other processes, or None: a shell
     `-c` script holding a background job, or a process supervisor."""
-    argv = [str(a) for a in (container.get("command") or []) + (container.get("args") or [])]
-    if not argv:
+    command = [str(a) for a in container.get("command") or []]
+    if not command:
+        # `args` alone go to the image's entrypoint, which the template does not show.
         return None
+    argv = command + [str(a) for a in container.get("args") or []]
     program = posixpath.basename(argv[0])
     if program in PROCESS_SUPERVISOR_BASENAMES:
         return PID_FORK_SUPERVISOR_TEXT.format(name=program)
-    if program in SHELL_BASENAMES and SHELL_SCRIPT_FLAG in argv:
-        script = " ".join(argv[argv.index(SHELL_SCRIPT_FLAG) + 1:])
+    if program in SHELL_BASENAMES and SHELL_SCRIPT_FLAG in argv[1:]:
+        # The script is the one word after `-c`; the words after it are its positional arguments.
+        at = argv.index(SHELL_SCRIPT_FLAG, 1) + 1
+        script = SHELL_QUOTED_OR_COMMENT_RE.sub(" ", argv[at]) if at < len(argv) else ""
         if SHELL_BACKGROUND_JOB_RE.search(script):
             return PID_FORK_SHELL_TEXT
     return None
@@ -8819,9 +8827,9 @@ def _pool_pod_pids_limited(pool: dict) -> bool:
 
 def check_pid_exhaustion(workload: dict, context: dict) -> dict | None:
     """§3.35 -- a container or init container whose command starts other
-    processes (`_forking_command`), where the pools the workload can run on set
-    no pod PID limit: the pool its `cloud.google.com/gke-nodepool` node selector
-    names, or else every pool without a workload taint."""
+    processes (`_forking_command`), where a pool the workload can run on (its
+    node selector and required node affinity match the pool, and it tolerates
+    the pool's taints) sets no pod PID limit."""
     pools = context.get(PID_POOLS_KEY) or []
     template = workload["template"]
     containers = (template.get("containers") or []) + (template.get("initContainers") or [])
@@ -8832,11 +8840,11 @@ def check_pid_exhaustion(workload: dict, context: dict) -> dict | None:
     ]
     if not hits or not pools:
         return None
-    selected = (template.get("nodeSelector") or {}).get(NODE_POOL_LABEL)
-    if selected:
-        reachable = [p for p in pools if p.get("name") == selected]
-    else:
-        reachable = [p for p in pools if not _pool_has_workload_taints(p)]
+    tolerations = _gke_effective_tolerations(template)
+    reachable = [
+        p for p in pools
+        if _pool_satisfies_scheduling_selectors(template, p) and _tolerates_pool(tolerations, p)
+    ]
     open_pools = [p for p in reachable if not _pool_pod_pids_limited(p)]
     if not open_pools:
         return None
@@ -13894,9 +13902,14 @@ def _collect_obtainability(
         )
 
     if PID_EXHAUSTION_SLUG in commands:
-        pools_listed, pid_pools, _, np_err = _ensure_node_pools()
+        pools_listed, pid_pools, np_cmd, np_err = _ensure_node_pools()
         if pools_listed:
             context[PID_POOLS_KEY] = pid_pools
+            pools_text = json.dumps(pid_pools, sort_keys=True)
+            commands[PID_EXHAUSTION_SLUG] = _record(
+                PID_COMMAND_JOIN.join([record["command"], np_cmd]),
+                Run([], 0, dump_run.stdout + pools_text, "", dump_run.duration_s),
+            )
         else:
             commands.pop(PID_EXHAUSTION_SLUG, None)
             context.setdefault("unevaluated", {})[PID_EXHAUSTION_SLUG] = PID_EXHAUSTION_POOLS_UNREAD_REASON.format(

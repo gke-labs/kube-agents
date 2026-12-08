@@ -7880,6 +7880,7 @@ class TestCollectCluster(unittest.TestCase):
             "untargeted-compute-class-workload",
             "ingress-gateway-healthcheck-mismatch",
             "boot-disk-log-throughput",
+            "pid-exhaustion",
         }
         dump_commands = {
             c["command"]
@@ -20616,7 +20617,7 @@ PID_TAINTED_POOL = {
 }
 
 
-def forking_worker(command=None, args=None, *, name="multi-process-worker", pool=None, init=False):
+def forking_worker(command=None, args=None, *, name="multi-process-worker", pool=None, init=False, **template_fields):
     container = {"name": "supervisor", "resources": {"limits": {"memory": "32Mi"}}}
     if command is not None:
         container["command"] = command
@@ -20626,6 +20627,7 @@ def forking_worker(command=None, args=None, *, name="multi-process-worker", pool
     spec["initContainers" if init else "containers"] = [container]
     if pool:
         spec["nodeSelector"] = {"cloud.google.com/gke-nodepool": pool}
+    spec.update(template_fields)
     return deployment(name, ns="seeded-shapes", **{"spec.template": {"spec": spec}})
 
 
@@ -20688,6 +20690,18 @@ class TestPidExhaustion(unittest.TestCase):
             with self.subTest(script=script):
                 self.assertEqual(self._hits(forking_worker(["sh", "-c", script])), [])
 
+    def test_an_ampersand_in_quotes_comments_or_positional_arguments_is_not_a_background_job(self):
+        for argv in (
+            ["sh", "-c", 'curl -fsS "http://svc/x?a=1&b=2" && exec app'],
+            ["sh", "-c", "sed 's/a/&/' file"],
+            ["sh", "-c", "exec app # not & here"],
+            ["sh", "-c", 'exec curl "$1"', "sh", "http://svc/x?a=1&b=2"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self._hits(forking_worker(argv)), [])
+        (hit,) = self._hits(forking_worker(["sh", "-c", 'echo "a&b"; worker &']))
+        self.assertIn("background jobs", hit["excerpt"])
+
     def test_a_process_supervisor_is_flagged_by_its_program_name(self):
         for program in ("supervisord", "/usr/bin/supervisord", "s6-svscan", "runsvdir"):
             with self.subTest(program=program):
@@ -20696,6 +20710,8 @@ class TestPidExhaustion(unittest.TestCase):
 
     def test_a_container_with_no_command_or_a_plain_program_is_not_flagged(self):
         self.assertEqual(self._hits(forking_worker()), [])
+        # `args` alone go to the image's entrypoint, which the template does not show.
+        self.assertEqual(self._hits(forking_worker(args=["sh", "-c", "a & b"])), [])
         self.assertEqual(self._hits(forking_worker(["server", "--port", "8080", "&"])), [])
 
     def test_an_init_container_is_read(self):
@@ -20709,6 +20725,21 @@ class TestPidExhaustion(unittest.TestCase):
         self.assertIn("default-pool (e2-standard-4)", hit["excerpt"])
         self.assertNotIn("limited", hit["excerpt"])
         self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, pool="gone"), pools=both), [])
+
+    def test_required_affinity_and_other_labels_narrow_the_pools(self):
+        labelled = {**PID_LIMITED_POOL, "config": {**PID_LIMITED_POOL["config"], "labels": {"tier": "jobs"}}}
+        both = [PID_OPEN_POOL, labelled]
+        affinity = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": "cloud.google.com/gke-nodepool", "operator": "In", "values": ["limited"]}]}
+        ]}}}
+        self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, affinity=affinity), pools=both), [])
+        self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector={"tier": "jobs"}), pools=both), [])
+
+    def test_a_tolerated_taint_brings_its_pool_in(self):
+        pools = [PID_LIMITED_POOL, PID_TAINTED_POOL]
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, tolerations=[{"operator": "Exists"}]), pools=pools)
+        self.assertIn("batch (n2-standard-8)", hit["excerpt"])
+        self.assertNotIn("limited", hit["excerpt"])
 
     def test_with_no_selector_every_untainted_pool_is_read_and_tainted_ones_are_not(self):
         self.assertEqual(
@@ -20754,7 +20785,10 @@ class TestPidExhaustionCollection(unittest.TestCase):
         self.assertEqual(result["outcome"], "collected", result.get("error"))
         (found,) = self.candidates(result)
         self.assertEqual((found["object"], found["severity"]), ("Deployment/multi-process-worker", "minor"))
-        self.assertIn(self.SLUG, {c["check"] for c in result["commands"]})
+        # The record names the pool read that decided the check, after the workload dump.
+        command = next(c["command"] for c in result["commands"] if c["check"] == self.SLUG)
+        dump = next(c["command"] for c in result["commands"] if c["check"] == "no-requests")
+        self.assertTrue(command.startswith(dump + "; gcloud container node-pools list"), command)
 
     def test_the_listing_pools_are_used_without_a_read_of_their_own(self):
         cluster = {**self.CLUSTER, "listing_argv": ["gcloud", "container", "clusters", "list"], "listed_node_pools": [PID_LIMITED_POOL]}
