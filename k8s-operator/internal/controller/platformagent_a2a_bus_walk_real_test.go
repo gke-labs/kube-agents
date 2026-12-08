@@ -21,6 +21,10 @@ import (
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/bustest"
 )
 
+// realServerRequiredEnv, set by the bus version workflow, turns the skip
+// below into a failure: that job is the only place this test runs (#8614).
+const realServerRequiredEnv = "A2A_BUS_REAL_SERVER_REQUIRED"
+
 // The walk's gate against three real nats-servers of the binary
 // A2A_BUS_NATS_SERVER_BIN names (#8445). The rig's other tests feed the gate
 // decoded answers; this one gives it each server's own /varz and /jsz, read
@@ -34,6 +38,9 @@ import (
 func TestTheGateReadsARealServerAtItsVersion(t *testing.T) {
 	bin := bustest.Binary(t)
 	if bin == "" {
+		if os.Getenv(realServerRequiredEnv) != "" {
+			t.Fatalf("%s is set but %s is unset: this test has no embedded form, so it would skip", realServerRequiredEnv, bustest.BinEnv)
+		}
 		t.Skipf("%s is unset: the gate's real-server read needs a nats-server binary (hack/nats-server-bin.sh fetches the pinned one)", bustest.BinEnv)
 	}
 	// bustest.Binary has held the binary to this version, so the hop the gate

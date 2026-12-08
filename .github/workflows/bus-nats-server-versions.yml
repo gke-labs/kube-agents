@@ -188,6 +188,11 @@ jobs:
       - name: Run the bus tests
         if: env.RUN == 'true'
         working-directory: k8s-operator
+        env:
+          # Set here, not with the binary above, so a step that stops
+          # exporting the binary fails the real-server-only test instead of
+          # letting it skip while the job stays green (#8614).
+          A2A_BUS_REAL_SERVER_REQUIRED: "1"
         run: |
           go test -count=3 -run '^(TestStartFormsAClusterWithOneMetaLeader|TestOneToThreeKeepsTheBus|TestAppendMissingSubjectsOnARealServer|TestTheRenderedClusterFormsOverVerifiedRoutes|TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken|TestTheGateReadsARealServerAtItsVersion)$' \
             ./internal/bustest/ ./internal/busmigrate/ ./internal/controller/
