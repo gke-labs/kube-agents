@@ -114,7 +114,7 @@ func LoadVerbatimResults(path string, check scriptFileCheck) (*VerbatimResults, 
 	if err != nil {
 		return nil, fmt.Errorf("verbatim-record allowlist: %w", err)
 	}
-	raw, err := os.ReadFile(real)
+	raw, err := os.ReadFile(real) // #nosec G304 -- under lib.ScriptRoot, resolved by the script mode's file check above
 	if err != nil {
 		return nil, fmt.Errorf("verbatim-record allowlist: %w", err)
 	}
