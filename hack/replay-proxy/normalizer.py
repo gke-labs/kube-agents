@@ -17,6 +17,7 @@ from __future__ import annotations
 import bisect
 import calendar
 import hashlib
+import ipaddress
 import json
 import re
 from dataclasses import dataclass, field
@@ -443,6 +444,16 @@ IP_CLASS = "IP"
 IPV4_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.]|/\d)")
 CIDR_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}/\d{1,2}(?!\d)")
 IPV4_OCTET_MAX = 255
+# Special-purpose IPv4 addresses (RFC 6890) stay literal even without a CIDR:
+# each means one thing on every host and in every run (loopback, "any address",
+# link-local such as the metadata server 169.254.169.254, limited broadcast), so a
+# placeholder only hides which one the text names (`127.0.0.1` against `0.0.0.0`).
+SPECIAL_IPV4_NETWORKS = tuple(ipaddress.IPv4Network(net) for net in (
+    "127.0.0.0/8",
+    "0.0.0.0/32",
+    "169.254.0.0/16",
+    "255.255.255.255/32",
+))
 
 # Kubernetes' random-suffix alphabet (k8s.io/apimachinery rand.SafeEncodeString).
 K8S_SAFE = "bcdfghjklmnpqrstvwxz2456789"
@@ -2055,7 +2066,12 @@ class Normalizer:
 
     def ip(self, m: "re.Match[str]") -> str:
         value = m.group(0)
-        if any(int(octet) > IPV4_OCTET_MAX for octet in value.split(".")):
+        octets = [int(octet) for octet in value.split(".")]
+        if any(octet > IPV4_OCTET_MAX for octet in octets):
+            return value
+        # Built from the octets: IPv4Address refuses a leading zero (`010.1.2.3`).
+        address = ipaddress.IPv4Address(bytes(octets))
+        if any(address in net for net in SPECIAL_IPV4_NETWORKS):
             return value
         return self.mapping.placeholder(IP_CLASS, value)
 
