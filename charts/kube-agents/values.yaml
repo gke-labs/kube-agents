@@ -189,6 +189,15 @@ operator:
   # so in the PlatformAgent's DispatcherCeiling condition.
   profileDispatcher:
     enabled: true
+  # The AgentSchedule reconciler: the operator runs each AgentSchedule's due
+  # runs, submitting them to the A2A gateway as unattended tasks, and renders
+  # the built-in schedules (today only the compliance-audit canary, where
+  # profiles.fleetAudit is enabled). false sets
+  # A2A_AGENT_SCHEDULES=false on the controller manager: schedules are then
+  # stored and nothing fires, and the operator holds no trigger grant on the
+  # bus. An A2A_AGENT_SCHEDULES entry in extraEnv wins.
+  agentSchedules:
+    enabled: true
   # Whether a chat `stop`, or Slack's Stop button, also stops the kanban cards
   # the conversation filed. true sets A2A_CARD_STOP=true on the controller
   # manager, which renders it onto the A2A gateway. Off by default: the stop
@@ -1051,7 +1060,7 @@ a2aBus:
   images:
     nats:
       repository: docker.io/library/nats
-      tag: "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
+      tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
     natsBox:
       repository: docker.io/natsio/nats-box
       tag: "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
@@ -1068,8 +1077,10 @@ a2aBus:
   # name is the images.json entry, which is what `make mirror-images` names the
   # copy. Same pins as images.json and templates/_helpers.tpl's
   # kube-agents.a2aBusHopImageDefaults; hack/check-image-inventory.sh holds the
-  # three in step. An unset or empty list takes the template's pins. Nothing
-  # reads the variable yet (#8031).
+  # three in step. An unset or empty list takes the template's pins. The
+  # operator walks the bus through them, in order, to images.nats (#8031); a
+  # list that leaves out or adds a version, or whose tag says another, isn't
+  # used, and the operator's own hops are.
   hopImages:
     - version: "2.11.17"
       name: nats-hop-2-11-17
@@ -2549,7 +2560,11 @@ profiles:
     # Tier is authority, so it lives here and never in the persona. The cluster
     # agent is read-only on its cluster; unattended runs it as a Job per task,
     # and so does a task that asks for a change, whose pull request the broker
-    # admits only under that task's permit.
+    # admits only under that task's permit. With profiles.fleetAudit on, keep
+    # read and add unattended: a scheduled audit's delegate tool offers only
+    # profiles that list unattended, and its children run at read. Without
+    # both, the audit has nobody to hand its clusters to and stores no report
+    # (the install notes warn of this).
     allowedTiers:
       - read
     lifecycle:
@@ -2570,7 +2585,8 @@ profiles:
   # (`agents/fleet-audit/persona`). It reads no cluster itself: each cluster's
   # checks run as a delegated `cluster` task, so the cluster profile must list
   # `unattended` for a scheduled run's children. Off by default; while on, the
-  # operator runs the compliance-audit-canary built-in (a shadow run) on it.
+  # operator runs the compliance-audit-canary and fleet-consistency-drift-canary
+  # built-ins (shadow runs) on it.
   fleetAudit:
     enabled: false
     description: >-

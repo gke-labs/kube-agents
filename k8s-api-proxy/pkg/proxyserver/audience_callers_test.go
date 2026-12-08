@@ -410,6 +410,7 @@ func TestOptionsReloadableAudienceCallersFailStartup(t *testing.T) {
 		{name: "a padded audience", reloadable: map[string]tokenreview.CallerSet{testEmbedderAudience + " ": set}, want: "is not one audience name"},
 		{name: "two audiences in one key", reloadable: map[string]tokenreview.CallerSet{testEmbedderAudience + ",other": set}, want: "is not one audience name"},
 		{name: "a nil set", reloadable: map[string]tokenreview.CallerSet{testEmbedderAudience: nil}, want: "has no caller set"},
+		{name: "a typed-nil set", reloadable: map[string]tokenreview.CallerSet{testEmbedderAudience: (*tokenreview.CallerList)(nil)}, want: "has no caller set"},
 		{name: "auth mode none", args: noneArgs, reloadable: map[string]tokenreview.CallerSet{testEmbedderAudience: set}, want: "--auth-mode=none cannot be combined with Options.ReloadableAudienceCallers"},
 		{name: "auth mode jwt alone", args: jwtArgs, reloadable: map[string]tokenreview.CallerSet{testEmbedderAudience: set}, want: `Options.ReloadableAudienceCallers requires "token-review"`},
 	} {

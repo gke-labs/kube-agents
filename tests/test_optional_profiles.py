@@ -510,6 +510,14 @@ class AgentProfileFieldGuardTest(unittest.TestCase):
             r'\{\{- if \$fa\.delegates \}\}\n\s*\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.fleetAudit.enabled" "field" "delegates"\) \}\}\n\s*\{\{- end \}\}\n\s*delegates: \{\{ \$fa\.delegates \}\}',
         )
 
+    def test_the_helpers_cluster_profile_guards_scripts_only(self):
+        # An older CRD would prune scriptsOnly and the profile would take
+        # prompt tasks, so the render fails there instead.
+        self.assertRegex(
+            self.template,
+            r'\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.helpersCluster.enabled" "field" "scriptsOnly"\) \}\}\n\s*scriptsOnly: true',
+        )
+
     def test_the_guard_reads_the_installed_agentprofile_crd(self):
         self.assertIn('lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "agentprofiles.kubeagents.x-k8s.io"', self.guard)
         self.assertIn("{{- if .storage -}}", self.guard)
@@ -572,6 +580,74 @@ class HelmFleetAuditProfileTest(unittest.TestCase):
         spec = self._profile(self._render("--set", "profiles.fleetAudit.enabled=true").stdout)["spec"]
         got = [(p["name"], bool(p.get("required", False))) for p in spec["parameters"]]
         self.assertEqual(got, want)
+
+
+_FLEET_AUDIT_NO_CHILD_WARNING = "WARNING: profiles.fleetAudit is enabled, but no cluster profile takes a"
+
+
+class HelmFleetAuditNoScheduledChildNoteTest(unittest.TestCase):
+    """A scheduled fleet audit delegates to the cluster profile, and the gateway
+    offers a scheduled run only profiles that list unattended (#6744), so an
+    install with fleetAudit on and cluster off, or at read alone, has audits
+    that can delegate to nobody (#8398). The chart warns rather than fails:
+    an existing install in that shape must still upgrade."""
+
+    def _notes(self, *extra: str) -> str | None:
+        # `helm template` never renders NOTES.txt; `helm install
+        # --dry-run=client` does, without a cluster on Helm 4. Only the text
+        # after the NOTES: header is kept.
+        proc = subprocess.run(
+            ["helm", "install", "test-release", str(_CHART), *_CHART_CLUSTER_SETS,
+             "--dry-run=client", "--namespace", "kubeagents-system", *extra],
+            capture_output=True, text=True, env={**os.environ, "KUBECONFIG": os.devnull},
+        )
+        if proc.returncode != 0 and "cluster unreachable" in proc.stderr:
+            return None
+        proc.check_returncode()
+        _, sep, notes = proc.stdout.partition("\nNOTES:\n")
+        self.assertTrue(sep, "the dry-run printed no NOTES section")
+        return notes
+
+    def _check(self, want_warning: bool, *extra: str) -> None:
+        notes = self._notes(*extra)
+        if notes is None:
+            self.skipTest("this helm asks a cluster for its version before rendering NOTES")
+        if want_warning:
+            self.assertIn(_FLEET_AUDIT_NO_CHILD_WARNING, notes)
+        else:
+            self.assertNotIn(_FLEET_AUDIT_NO_CHILD_WARNING, notes)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_fleet_audit_with_the_cluster_profile_off_warns(self):
+        self._check(True, "--set", "profiles.fleetAudit.enabled=true")
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_fleet_audit_with_the_cluster_profile_at_read_alone_warns(self):
+        # The cluster profile's default tiers.
+        self._check(True, "--set", "profiles.fleetAudit.enabled=true", "--set", "profiles.cluster.enabled=true")
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_fleet_audit_with_the_cluster_profile_at_unattended_alone_warns(self):
+        # A scheduled run's child runs at read, which this card refuses.
+        self._check(
+            True,
+            "--set", "profiles.fleetAudit.enabled=true",
+            "--set", "profiles.cluster.enabled=true",
+            "--set", "profiles.cluster.allowedTiers={unattended}",
+        )
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_fleet_audit_with_the_cluster_profile_at_unattended_does_not_warn(self):
+        self._check(
+            False,
+            "--set", "profiles.fleetAudit.enabled=true",
+            "--set", "profiles.cluster.enabled=true",
+            "--set", "profiles.cluster.allowedTiers={read,unattended}",
+        )
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_no_fleet_audit_does_not_warn(self):
+        self._check(False)
 
 
 class HelmFleetAuditProfileReuseValuesTest(unittest.TestCase):

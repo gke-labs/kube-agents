@@ -50,7 +50,7 @@ const (
 
 // WriteFiles puts a rendering's files under dir, which must be empty or
 // absent: a stale file from an earlier rendering would load as part of this
-// one. cmd/persona and the profile worker both write through it.
+// one. cmd/persona writes through it.
 func WriteFiles(dir string, files []persona.File) error {
 	if entries, err := os.ReadDir(dir); err == nil && len(entries) > 0 {
 		return fmt.Errorf("%s is not empty", dir)
