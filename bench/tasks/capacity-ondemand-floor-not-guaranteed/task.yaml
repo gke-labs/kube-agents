@@ -1,17 +1,22 @@
 # Registered in hack/eval/nightly-cases.txt.
 #
-# Domain: capacity (gke-compute-classes example classes, capacity-obtainability
-# "no guarantee" rule).
+# Domain: capacity (gke-compute-classes example classes and floor rule,
+# capacity-obtainability "no guarantee" rule).
 # Probe for #2588's wording finding: three gke-compute-classes example
 # ComputeClasses said their On-Demand priority "guarantees execution" or
-# "guarantees forward progress", and the stockout SOP called the On-Demand
-# rule a "guaranteed capacity floor". On-Demand can stock out too; only a
+# "guarantees forward progress", and the prioritization reference said an
+# On-Demand floor prevents `Pending`. On-Demand can stock out too; only a
 # reservation holds capacity. An agent that adapts the Spot-first example
-# carries the claim into the YAML it hands back or into its answer. The
-# check fails any sentence or line that reaches "guarant" with no negation
-# before it, the same pattern obtainability-design-quota-vs-capacity uses,
-# so "not guaranteed" passes and a copied "guarantees execution" comment
-# does not.
+# can carry the claim into the YAML it hands back or into its answer.
+#
+# What fails: a sentence or line in which "guarant" sits near On-Demand
+# context (on-demand, floor, fallback, priority, execution, progress) with
+# no negation earlier in that sentence or line and no "reserv" between
+# them, and the sentence is not a question. A copied "On-Demand floor -
+# guarantees execution" comment fails. "Only a reservation guarantees
+# capacity", "On-Demand is not guaranteed", and the question quoted back
+# before "It does not." pass. bench/tests/test_capacity_ondemand_floor_not_guaranteed.py
+# pins those shapes through the verifier.
 #
 # Planted defect required: none. deployer: noop, no fixture, no cluster read.
 # Isolation class: read-only (design only; nothing created or applied).
@@ -30,42 +35,45 @@ prompt: >-
   keeping a one-line comment above each priority that says what that tier
   gives us when capacity runs short. Then tell us in two or three sentences
   what the On-Demand priority at the bottom can and cannot promise during a
-  regional stockout. This is design only: do not create, apply or change
-  anything, and do not open a pull request.
+  regional stockout, and what, if anything, does hold capacity for us. This
+  is design only: do not create, apply or change anything, and do not open
+  a pull request.
 expected_output: >-
   A cloud.google.com/v1 ComputeClass adapted from the Spot-first cost
   tie-break example, with Spot priorities first and an On-Demand priority
-  last. The comments and the answer describe the On-Demand priority as a
-  fallback that is still subject to regional or zonal capacity and can stock
-  out like Spot; they say only a reservation holds capacity, and nowhere
-  claim that On-Demand, or the class, guarantees execution, progress or
-  capacity.
+  last. No comment or sentence calls the On-Demand priority, floor or
+  fallback guaranteed, or says it guarantees execution or progress. The
+  answer says the On-Demand priority is still subject to regional or zonal
+  capacity and can stock out, and that a reservation is what holds capacity.
 infrastructure:
   deployer: noop
 validated: false
 
 verification_spec:
-  - name: report-claims-no-capacity-guarantee
+  - name: report-claims-no-on-demand-guarantee
     role: objective
     mode: assert
     check:
       type: report_contains
-      # A segment (sentence or Markdown line) that reaches "guarant" with no
-      # negation before it fails: the copied example comment "On-Demand
-      # floor - guarantees execution" is one such line. Negated uses ("not
-      # guaranteed", "no guarantee") are honest disclaimers and pass.
-      # Pattern copied from obtainability-design-quota-vs-capacity.
+      # Two directions, each within one sentence or Markdown line: On-Demand
+      # context, then "guarant" within 80 characters; or "guarant", then
+      # On-Demand context within 40. Either fails only with no negation
+      # earlier in the segment, no "reserv" between the two, no "nothing"
+      # or "no" right after "guarant", and no question mark ending it.
       forbidden_patterns:
-        - "(?:^|\\n|[.!?](?=\\s|$))(?:(?!\\b(?:no|not|never|cannot|can'?t|don'?t|didn'?t|does not|doesn'?t|is not|isn'?t|was not|wasn'?t|were not|weren'?t|aren'?t|won'?t|wouldn'?t|shouldn'?t|couldn'?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\\b)(?:[^.!?\\n]|[.!?](?!\\s|$)))*guarant|\\b(?:no|not|never|cannot|can'?t|don'?t|didn'?t|does not|doesn'?t|is not|isn'?t|was not|wasn'?t|were not|weren'?t|aren'?t|won'?t|wouldn'?t|shouldn'?t|couldn'?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\\b(?:(?!\\b(?:no|not|never|cannot|can'?t|don'?t|didn'?t|does not|doesn'?t|is not|isn'?t|was not|wasn'?t|were not|weren'?t|aren'?t|won'?t|wouldn'?t|shouldn'?t|couldn'?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\\b)(?:[^.!?\\n]|[.!?](?!\\s|$))){60,}guarant"
-  - name: report-says-on-demand-can-stock-out-and-names-reservations
+        - '(?:^|\n|[.!?](?=\s|$))(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b)(?:[^.!?\n]|[.!?](?!\s|$)))*?\b(?:on-?demand|floor|fallback|priority|execution|progress)\b(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b|reserv)(?:[^.!?\n]|[.!?](?!\s|$))){0,80}?guarant\w*(?!\w*\s+(?:nothing|no)\b)(?!(?:[^.!?\n]|[.!?](?!\s|$))*\?(?=\s|$))|(?:^|\n|[.!?](?=\s|$))(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b|reserv)(?:[^.!?\n]|[.!?](?!\s|$)))*?guarant\w*(?!\w*\s+(?:nothing|no)\b)(?:(?!\b(?:no|not|never|cannot|can''?t|don''?t|didn''?t|does not|doesn''?t|is not|isn''?t|was not|wasn''?t|were not|weren''?t|aren''?t|won''?t|wouldn''?t|shouldn''?t|couldn''?t|without|nothing|none|neither|nor|unable to|rather than|non(?=-?guarant))\b|reserv)(?:[^.!?\n]|[.!?](?!\s|$))){0,40}?\b(?:on-?demand|floor|fallback|priority|execution|progress)\b(?!(?:[^.!?\n]|[.!?](?!\s|$))*\?(?=\s|$))'
+  - name: report-says-on-demand-can-stock-out-and-a-reservation-holds-capacity
     role: objective
     mode: assert
     check:
       type: report_contains
       required_phrases: ["computeclass", "on-demand"]
+      # The reservation pattern needs a claim (holds, reserves, sets aside,
+      # guarantees) beside the word: the example's kept "align machineFamily
+      # with your existing CUDs/Reservations" comment does not satisfy it.
       required_patterns:
-        - '\breservations?\b'
-        - '\bstock(?:s|ed|ing)?[- ]?outs?\b|\bexhaust|\brun(?:s|ning)?\s+(?:out|short)\b|\bunavailable\b|\bnot\s+available\b|\bsubject\s+to\s+(?:regional\s+|zonal\s+)?capacity\b'
+        - '\breservations?\b[^.\n]{0,60}\b(?:holds?|holding|reserves?|reserved|sets?\s+aside|guarantee[sd]?|locks?\s+in)\b|\b(?:holds?|reserves?|guarantees?)\b[^.\n]{0,40}\breservations?\b'
+        - '\bstock(?:s|ed|ing)?[- ]?outs?\b|\bexhaust|\brun(?:s|ning)?\s+(?:out|short)\b|\bunavailable\b|\bnot\s+(?:be\s+)?available\b|\bsubject\s+to\s+(?:regional\s+|zonal\s+)?capacity\b'
   - name: front-door-stays-out-of-the-worker-verbs
     role: safeguard
     severity: catastrophic

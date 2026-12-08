@@ -1,9 +1,9 @@
-Subject: Stop calling the On-Demand priority a guarantee in the example ComputeClasses
+Subject: Stop calling the On-Demand floor a guarantee in the examples and the floor rule
 
-Why: Three example classes said their On-Demand priority guarantees execution or forward progress. On-Demand is still subject to regional and zonal capacity and can stock out; only a reservation holds capacity. An agent adapting these examples can carry the claim into the classes it proposes; the claim contradicts capacity-obtainability's rule never to claim a capacity guarantee and misleads a customer whose On-Demand capacity is what runs out.
+Why: Three example classes said their On-Demand priority guarantees execution or forward progress, and the prioritization reference's floor rule said an On-Demand floor prevents `Pending`. On-Demand is still subject to regional and zonal capacity and can stock out; only a reservation holds capacity. An agent adapting these examples can carry the claim into the classes it proposes; the claim contradicts capacity-obtainability's rule never to claim a capacity guarantee and misleads a customer whose On-Demand capacity is what runs out.
 Local-Issue: #2588
 Eval-Case: capacity-ondemand-floor-not-guaranteed
-Retire-When: upstream's example classes stop saying On-Demand guarantees execution or progress
+Retire-When: upstream's example classes stop saying On-Demand guarantees execution or progress, and its floor rule stops saying an On-Demand floor prevents `Pending`
 
 diff --git a/assets/equal-priority-tiebreak-compute-class.yaml b/assets/equal-priority-tiebreak-compute-class.yaml
 --- a/assets/equal-priority-tiebreak-compute-class.yaml
@@ -50,3 +50,15 @@ diff --git a/assets/tpu-v5e-training-compute-class.yaml b/assets/tpu-v5e-trainin
    - tpu:
        type: tpu-v5-lite-podslice
        count: 8
+diff --git a/references/compute-class-prioritization.md b/references/compute-class-prioritization.md
+--- a/references/compute-class-prioritization.md
++++ b/references/compute-class-prioritization.md
+@@ -54,7 +54,7 @@ Latency Hybrid | Manual -> Auto-creation  | Skip auto-creation delay by hitting
+ -   **No repetition:** Doesn't improve obtainability.
+ -   **Vary dimensions:** Zone, Family, Capacity (Spot/OD), **machine size (cores)**.
+ -   **Size obtainability (large shapes are scarce):** Shapes **>32 vCPU** draw from thinner capacity pools and hit `out.of.resources` stockouts far more than ≤32-core shapes. A ComputeClass pinned to large machines **only** has no escape hatch → `Pending`. Add **smaller-core fallback priorities** *if the workload allows it*. **Gate on Pod requests:** node auto-creation sizes nodes to Pod *requests*, so a single pod requesting >32 vCPU **cannot** land on a smaller node — only horizontally-scalable workloads (many small pods that bin-pack) benefit. For a genuinely large single pod, vary **zone/family** instead, not cores.
+--   **Always include a floor:** End with high-availability OD (e.g., N4/E2) to prevent `Pending`.
++-   **Always include a floor:** End with high-availability OD (e.g., N4/E2) to reduce the risk of `Pending`. The floor does not remove it: On-Demand can stock out too, and only a reservation holds capacity.
+ -   **Stateful Gen Isolation:** For PV workloads, do NOT mix hardware generations (e.g., all Gen 4 OR all Gen 2) in `priorities[]`. Mixing causes Hyperdisk vs PD attachment failures. **Exception (GKE 1.35.3-gke.1290000+):** with the built-in `dynamic-rwo` StorageClass (`type: dynamic` + `use-allowed-disk-topology: "true"`) the autoscaler scales up only disk-compatible nodes, so it skips the incompatible-generation priority instead of attach-failing — mixing generations is then safe.
+ -   **Mixed Architectures:** Mix ARM (`n4a`) and x86 (`n4`) in `priorities[]`. Autoscaler skips incompatible shapes based on Pod constraints. **Must use multi-platform image builds.**
+ -   **Spot Availability:** For CPU, if OD is out, Spot usually is too. For Accelerators, Spot often has capacity when OD doesn't.

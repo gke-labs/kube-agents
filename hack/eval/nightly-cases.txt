@@ -1009,7 +1009,7 @@
 
 # Probe for #2588's On-Demand wording: a Spot-first ComputeClass adapted from
 # the gke-compute-classes example must not call its On-Demand floor
-# guaranteed, and must say it can stock out and only a reservation holds
+# guaranteed, and must say it can stock out and that a reservation holds
 # capacity. deployer: noop, read-only.
 ./tasks/capacity-ondemand-floor-not-guaranteed/task.yaml
 
