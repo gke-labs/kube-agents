@@ -464,6 +464,10 @@ func TestRoutedProfileWorkersGetKubeProxy(t *testing.T) {
 		{Name: "KUBE_PROXY_URL", Value: "https://test-agent-kube-proxy.test-ns.svc.cluster.local:8443"},
 		{Name: "KUBE_PROXY_CA_FILE", Value: "/var/run/secrets/kubeagents/kube-proxy-ca/ca.crt"},
 		{Name: "KUBE_PROXY_MODE", Value: "read-only-dry-run"},
+		// The worker's own memory limit for the wrapper's admission (#8100).
+		{Name: "SANDBOX_MEMORY_LIMIT_BYTES", ValueFrom: &corev1.EnvVarSource{
+			ResourceFieldRef: &corev1.ResourceFieldSelector{ContainerName: "worker", Resource: "limits.memory"},
+		}},
 	}
 	wantMount := corev1.VolumeMount{Name: "kube-proxy-ca", MountPath: "/var/run/secrets/kubeagents/kube-proxy-ca", ReadOnly: true}
 	wantVolume := corev1.Volume{Name: "kube-proxy-ca", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{

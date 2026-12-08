@@ -786,6 +786,34 @@ MUTATIONS: list[Mutation] = [
         "then overwrites the baseline the next run starts from, or the seed",
     ),
     Mutation(
+        "A3-declared-intent-body-accepted",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if body:\n            self._log_audit_report(HTTPStatus.BAD_REQUEST, \"declared-body-refused\")\n",
+         "        if False:\n            self._log_audit_report(HTTPStatus.BAD_REQUEST, \"declared-body-refused\")\n"),
+        "test_A3_only_the_run_asks_for_its_own_declared_intent_record_with_no_body",
+        "accept a body on the declared-intent route, so a task's words reach the "
+        "request the broker answers with the record that silences posture findings",
+    ),
+    Mutation(
+        "A3-declared-intent-any-run",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(task_id, str) or not task_id or run_name != f\"{REPORT_DECLARED_PREFIX}{task_id}\":\n",
+         "    if not isinstance(task_id, str) or not task_id:\n"),
+        "test_A3_only_the_run_asks_for_its_own_declared_intent_record_with_no_body",
+        "let a scheduled run ask for any run's declared-intent record, since the "
+        "write rule already holds it to its own stream -- a run then fixes another "
+        "run's record before that run asks",
+    ),
+    Mutation(
+        "A3-declared-intent-no-write-rule",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    rule = report_write_permitted(\n        role, profile, getattr(task, \"trigger\", None), audit_id, key, gitops_key, allowlist\n    )\n    if rule is not None:\n        return rule\n",
+         ""),
+        "test_A3_only_the_run_asks_for_its_own_declared_intent_record_with_no_body",
+        "drop the run write's rule from the declared-intent route, so a profile "
+        "task with no schedule trigger asks for a run's record",
+    ),
+    Mutation(
         "A3-report-run-start-any-task",
         "agents/platform/scripts/credential_proxy.py",
         ("                rule = report_run_start_permitted(role, task, segments[-1])\n",
@@ -1277,25 +1305,25 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         # The gateway's AgentSchedule read (the schedule check) is the one
         # rule its Role may hold beyond the audited six, and only read only.
-        # The anchor is the resolved-scope rule that ends the gateway Role in
-        # the tagged golden, the only Role whose last rule names it.
+        # AgentSchedules are on by default, so the tagged golden renders it;
+        # it is the only agentschedules rule in that file.
         "C5-gateway-schedule-read-gains-patch",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent-tagged.yaml",
-        ("      - platformagent-resolved-scope\n    resources:\n      - configmaps\n    verbs:\n      - get\n---\n",
-         "      - platformagent-resolved-scope\n    resources:\n      - configmaps\n    verbs:\n      - get\n  - apiGroups:\n      - kubeagents.x-k8s.io\n    resources:\n      - agentschedules\n    verbs:\n      - get\n      - list\n      - patch\n      - watch\n---\n"),
+        ("      - agentschedules\n    verbs:\n      - get\n      - list\n      - watch\n",
+         "      - agentschedules\n    verbs:\n      - get\n      - list\n      - patch\n      - watch\n"),
         "test_C5_the_spawner_role_holds_exactly_its_audited_rules",
         "add patch to the gateway's AgentSchedule read, a write the gateway has no use for on the "
         "objects its schedule check reads",
     ),
     Mutation(
-        # The control: the same rule in its audited read-only shape, which
-        # the operator renders whenever AgentSchedules are on.
-        "C5-gateway-schedule-read-as-rendered",
+        # The control: the gateway Role as the operator renders it with
+        # AgentSchedules turned off, without the read.
+        "C5-gateway-schedule-read-absent-when-off",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent-tagged.yaml",
-        ("      - platformagent-resolved-scope\n    resources:\n      - configmaps\n    verbs:\n      - get\n---\n",
-         "      - platformagent-resolved-scope\n    resources:\n      - configmaps\n    verbs:\n      - get\n  - apiGroups:\n      - kubeagents.x-k8s.io\n    resources:\n      - agentschedules\n    verbs:\n      - get\n      - list\n      - watch\n---\n"),
+        ("  - apiGroups:\n      - kubeagents.x-k8s.io\n    resources:\n      - agentschedules\n    verbs:\n      - get\n      - list\n      - watch\n",
+         ""),
         "test_C5_the_spawner_role_holds_exactly_its_audited_rules",
-        "the gateway Role with the read the operator renders beside the schedule check",
+        "the gateway Role as rendered with AgentSchedules off, without the read",
         must_survive=True,
     ),
     Mutation(
@@ -4734,6 +4762,47 @@ Mutation(
         "names the cluster, and the rule is about the namespace. The Go tests "
         "beside the gate go red on this edit too; this suite runs no Go, so "
         "the row is what holds the call here",
+    ),
+    Mutation(
+        "A3-profile-kubectl-rule-on-the-broker-alone",
+        "agents/platform/scripts/task_confinement.py",
+        ('RULE_PROFILE_LOG_READ = "caller.profile-log-read"\n',
+         'RULE_PROFILE_LOG_READ = "caller.profile-log-read"\n'
+         'RULE_PROFILE_EVENT_READ = "caller.profile-event-read"\n'),
+        "test_A3_each_profile_kubectl_rule_of_the_broker_names_its_kube_proxy_counterpart",
+        "add a rule for the profile role's kubectl to the broker's confinement, "
+        "with its tests there, since that is where the role's kubectl was held "
+        "-- a routed worker's kubectl goes through kube-proxy and never meets "
+        "it, as the log read rule and the output redaction did not",
+    ),
+    Mutation(
+        "A3-profile-kubectl-refusal-on-the-broker-alone",
+        "agents/platform/scripts/task_confinement.py",
+        ("    contexts = [value for name, value in flags if name == CONTEXT_FLAG]\n",
+         '    if words[:1] == ["top"]:\n'
+         '        raise ConfinementRefusal("kubectl top is refused for a profile task")\n'
+         "    contexts = [value for name, value in flags if name == CONTEXT_FLAG]\n"),
+        "test_A3_each_profile_kubectl_rule_of_the_broker_names_its_kube_proxy_counterpart",
+        "refuse one more kubectl command for a profile task inside the "
+        "confinement, under the rule id it already answers with, since no new "
+        "rule constant is needed -- the refusal's message is the site, so it "
+        "is a new one, where a count of refusals could be raised in place",
+    ),
+    Mutation(
+        "A3-profile-kubectl-gap-opened-unlisted",
+        "tests/conformance/fixtures/profile-kubectl-rules.json",
+        ('      "counterpart": {\n'
+         '        "file": "kube-proxy/taskgate/taskgate.go",\n'
+         '        "symbol": "admittedMessage = \\"task credential admitted\\"",\n',
+         '      "gap": true,\n'
+         '      "description": "the proxy path names no task",\n'
+         '      "was": {\n'
+         '        "file": "kube-proxy/taskgate/taskgate.go",\n'
+         '        "symbol": "admittedMessage = \\"task credential admitted\\"",\n'),
+        "test_A3_the_profile_kubectl_rules_with_no_kube_proxy_counterpart_are_the_listed_gaps",
+        "record a broker rule whose kube-proxy counterpart went away as a gap, "
+        "since the fixture allows one -- the entry is then well formed and a "
+        "worker has lost the rule with no reviewer asked",
     ),
     Mutation(
         "C1-bus-user-env-renamed-on-one-side",

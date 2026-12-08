@@ -49,6 +49,11 @@ on:
       # equal to the operator's, read from this file across the module line, so
       # an operator-only edit of a default has to run it.
       - "k8s-operator/api/v1alpha1/session_resources.go"
+      # hermes-bridge/report_incident_destinations_test.go holds the bridge's
+      # schedule destinations path equal to the operator's mount, read from
+      # this file across the module line, so an operator-only edit of the
+      # directory or the key has to run it.
+      - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
       # cmd/session-persona's tests read these from outside the module: the
       # cluster skills the worker image ships a session copy of, and the
       # broker policy the session's read tables must stay a subset of. An
@@ -136,7 +141,17 @@ env:
 jobs:
   test:
     name: Run A2A Module Tests
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest, as a test of where the runner queue is
+    # (#2943). In the week to 2026-12-07 a pull-request job on ubuntu-latest
+    # waited 46 to 54 minutes for a runner at the 90th percentile in weekday
+    # busy hours; a job on ubuntu-24.04 (Python Unit Tests) waited 6.6
+    # minutes. The pin also moves this job from the 26.04 image, which
+    # ubuntu-latest resolves to, to 24.04: an older node on PATH for the
+    # page-harness tests, an older C compiler under -race. Measure this
+    # job's wait again in the week of 2026-12-14 and record the result on
+    # #2943: keep the pin if the wait fell to match, put ubuntu-latest back
+    # if it did not.
+    runs-on: ubuntu-24.04
     # A cold run (no Go cache: modules, the gosec and nats builds, and every
     # test binary under -race compiled from nothing) measured 22 minutes to
     # over 30 in the week of #7607, against 16.5 warm. The fifteen runs the
@@ -169,6 +184,7 @@ jobs:
               - "k8s-operator/go.mod"
               - "k8s-operator/go.sum"
               - "k8s-operator/api/v1alpha1/session_resources.go"
+              - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
               - "agents/cluster/skills/**"
               - "agents/tse/persona/**"
               - "agents/tse/skills/**"
