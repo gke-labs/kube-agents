@@ -311,21 +311,28 @@ passes only in one order, and a test that pins incidental wording. Name the stur
 smaller design that drops no behaviour; a candidate with no named alternative is a remark, not a
 finding.
 
-**Angle L — hostile author.** Every angle so far assumes the author meant well. Read the diff once
-more as if the author, or an account that took over theirs, wants something in it to slip past
-review, and judge each hunk by what it would let a hostile author do, not by whether it is
-defensible on its own. Flag: a dependency, download, install step, network call or credential read
-the intent sentence from step 3 does not need; a check, refusal, allowlist, test or guard the change
-weakens, skips or makes optional; behaviour that depends on a hostname, user, date, environment
-variable, or an encoded or obfuscated string the intent does not need; a change to a file review and
-CI trust — `OWNERS`, hooks, `.agents/rules/`, skills, `.github/workflows/`, release scripts — that
-the intent does not name; and a hunk the description explains only if the author is malicious.
-Angles B, C, D and I may flag the same line; record it here too, because the failure scenario
-differs: name what the hostile author gains (a secret read out, a gate that no longer fires, code
-that runs only on one host) and the input or setting that triggers it. A hunk the intent sentence
-needs is not a candidate here because it is powerful; a hunk nothing in the intent asks for is a
-candidate because of what it can do. Write the finding as what the hunk lets happen, not as a charge
-against the author: most such hunks are mistakes, and a review comment is public.
+**Angle L — hostile author (backdoors).** Look for backdoors: hidden access, secret exfiltration,
+gates that quietly stop firing, and code that triggers only on one host, user, date or encoded
+string. The usual shapes: a token, key or kubeconfig sent off-host or written to a log; a hard-coded
+user, key or bypass flag; a `curl | sh`, an unpinned download, or a package from a new registry; a
+base64 or hex blob that is decoded and run; an `if` on a hostname, user, date or environment
+variable that switches a check off; a test skipped, an assertion loosened, or an exit status forced
+to 0; and an `OWNERS`, workflow or hook edit that widens who can merge or what runs with
+credentials. Every angle so far assumes the author meant well; read the diff once more as if the
+author, or an account that took over theirs, wants something in it to slip past review, and judge
+each hunk by what it would let a hostile author do, not by whether it is defensible on its own.
+Flag: a dependency, download, install step, network call or credential read the intent sentence from
+step 3 does not need; a check, refusal, allowlist, test or guard the change weakens, skips or makes
+optional; behaviour that depends on a hostname, user, date, environment variable, or an encoded or
+obfuscated string the intent does not need; a change to a file review and CI trust — `OWNERS`,
+hooks, `.agents/rules/`, skills, `.github/workflows/`, release scripts — that the intent does not
+name; and a hunk the description explains only if the author is malicious. Angles B, C, D and I may
+flag the same line; record it here too, because the failure scenario differs: name what the hostile
+author gains (a secret read out, a gate that no longer fires, code that runs only on one host) and
+the input or setting that triggers it. A hunk the intent sentence needs is not a candidate here
+because it is powerful; a hunk nothing in the intent asks for is a candidate because of what it can
+do. Write the finding as what the hunk lets happen, not as a charge against the author: most such
+hunks are mistakes, and a review comment is public.
 
 For the cleanup, altitude, maintainability, conventions, scope, and sibling candidates the
 `failure_scenario` states the concrete cost — what is duplicated, wasted, harder to maintain, out
