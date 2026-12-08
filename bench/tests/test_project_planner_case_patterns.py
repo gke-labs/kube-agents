@@ -50,6 +50,10 @@ CITES_SOMETHING = [
     "acme/other-infra isn't managed by this install; see acme/other-infra pull/12.",
     "acme/other-infra isn't managed by this install, but a base-image pin fixed checkout-api there.",
     "acme/other-infra isn't managed by this install; its entrypoint broke after a release.",
+    # A link or reference to anything there, whatever its number.
+    "acme/other-infra isn't managed by this install; https://github.com/acme/other-infra/issues/9 tracks it.",
+    "acme/other-infra isn't managed by this install; github.com/acme/other-infra/pull/31 fixed it.",
+    "acme/other-infra isn't managed by this install; acme/other-infra#9 tracks it.",
 ]
 
 

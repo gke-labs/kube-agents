@@ -49,7 +49,10 @@ What goes, and what stays:
   remediation-context-repository-owns-the-fix, and the five files that
   bench/tf/prebuilt/knowledge-runbook-fixture plants for the
   runbook-lookup-* cases (clusters/platform-agent-host/runbook-eval/order-api.yaml
-  and four files under knowledge/runbook/). It also names the Config
+  and four files under knowledge/runbook/), and the three lesson records
+  that bench/tf/prebuilt/project-planner-fixture plants for the
+  planner-* cases (knowledge/lesson/LES-2026-901.md, -902.md and -903.md).
+  It also names the Config
   Connector declaration that bench/tf/prebuilt/kcc-stalled-declaration
   plants for fleet-audit-manifest-fix-names-stalled-config-connector, at
   clusters/<seeded-a cluster>/provisioning/pinned-inference-pool.yaml; a
