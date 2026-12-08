@@ -813,11 +813,13 @@ class A3AProjectTaskReachesNoCluster(unittest.TestCase):
         )
 
     def test_A3_profile_run_under_a_project_grant_admits_that_scope_alone(self) -> None:
-        code = self._code(h.text("a2a_capability_verb"), "PermitsProfile")
+        # PermitsProfile is the scriptless caller of PermitsProfileScript
+        # (#8357), so the check lives in the latter for both.
+        code = self._code(h.text("a2a_capability_verb"), "PermitsProfileScript")
         self.assertIn(
             "if e.Scope.IsProject() && r != e.Scope { return false, refuse(",
             code,
-            "PermitsProfile no longer refuses a target other than a project grant's own scope, "
+            "PermitsProfileScript no longer refuses a target other than a project grant's own scope, "
             "so a cluster credential can be minted under a project's grant",
         )
 
@@ -4823,7 +4825,8 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
         # A compute audit entry comes back only for a method on the kept list;
         # an unlisted one, one added later included, is left out.
         prefix = f"NOT ({h.instance_metadata.COMPUTE_SERVICE_TERM} AND NOT protoPayload.methodName=~"
-        clause = h.instance_metadata.COMPUTE_AUDIT_CLAUSE
+        clause = h.instance_metadata._compute_audit_clause(h.instance_metadata.KEPT_COMPUTE_METHODS)
+        self.assertTrue(h.instance_metadata.COMPUTE_AUDIT_CLAUSE.startswith(f"{clause} AND "))
         self.assertTrue(clause.startswith(prefix), clause)
         pattern = clause[len(prefix):].removesuffix(")").strip('"')
         self.assertRegex("v1.compute.instances.stop", pattern)
@@ -4872,6 +4875,131 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
             relay,
             source.index("                    else instance_metadata.filter_without_compute_audit_entries(caller_filter)\n", relay),
         )
+
+
+class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
+    """A3: no caller's GKE cluster or node-pool read returns a node config's
+    metadata values (container_metadata).
+
+    `container clusters describe` and `list`, `node-pools describe` and
+    `list`, and the gke MCP server's get_cluster, list_clusters,
+    get_node_pool and list_node_pools return node configs. The broker parses a
+    JSON answer and takes every value out of every map under a `metadata` key,
+    keeping the keys; a YAML format becomes JSON; a value, table or csv format,
+    filter, sort or flatten passes only when none of its keys reaches
+    metadata. Every caller's Logging read keeps GKE audit entries only for
+    listed methods whose request carries no node config.
+    """
+
+    VALUE = "bm9kZS1tZXRhZGF0YS12YWx1ZQ"
+    CLUSTER = {"name": "c", "nodeConfig": {"metadata": {"k": VALUE}},
+               "nodePools": [{"name": "p", "config": {"metadata": {"k": VALUE}}}]}
+    DESCRIBE = ["gcloud", "container", "clusters", "describe", "c", "--location=l"]
+
+    def test_A3_a_cluster_read_returns_node_metadata_keys_and_no_values(self) -> None:
+        cm = h.container_metadata
+        for argv in (
+            cm.forced_json(self.DESCRIBE),
+            cm.forced_json(self.DESCRIBE + ["--format=yaml(name,nodePools)"]),
+            ["gcloud", "container", "clusters", "list", "--format=json"],
+        ):
+            with self.subTest(argv=argv):
+                out, _ = cm.redact_output(argv, json.dumps(self.CLUSTER), cut=False)
+                self.assertNotIn(self.VALUE, out)
+                self.assertIn('"k"', out)
+        # At any depth, under any parent.
+        deep, _ = cm.redact_tree({"a": [{"b": {"metadata": {"k": self.VALUE}}}]})
+        self.assertNotIn(self.VALUE, json.dumps(deep))
+        # Output it can't parse, or that the cap cut, is withheld whole.
+        parsed = cm.forced_json(self.DESCRIBE)
+        for text, cut in ((yaml.safe_dump(self.CLUSTER), False), (json.dumps(self.CLUSTER), True)):
+            out, _ = cm.redact_output(parsed, text, cut=cut)
+            self.assertNotIn(self.VALUE, out)
+        # Its stderr, unless it is gcloud's own error lines.
+        out, _ = cm.redact_stderr(self.DESCRIBE, f"ERROR: gcloud crashed: {self.VALUE}\n")
+        self.assertNotIn(self.VALUE, out)
+
+    def test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused(self) -> None:
+        cm = h.container_metadata
+        for extra in (
+            ["--format=value(nodePools)"],
+            ["--format=value(node_pools[].config)"],
+            ["--format=table(nodeConfig.metadata.k)"],
+            ["--format=value(config)"],
+            ["--format=value(addonsConfig.metadata)"],
+            ["--format=value(name.basename())"],
+            ["--format=value"],
+            ["--format=flattened"],
+            ["--filter=nodePools.config.metadata.k:v"],
+            ["--filter=v"],
+            ["--sort-by=node_config.metadata.k"],
+            ["--flatten=nodePools[].config"],
+        ):
+            with self.subTest(extra=extra):
+                with self.assertRaises(h.instance_metadata.MetadataRefusal) as caught:
+                    cm.check_argv(self.DESCRIBE + extra)
+                self.assertEqual(cm.RULE_NODE_METADATA_FORMAT, caught.exception.rule)
+        for extra in (["--format=value(status)"], ["--format=json"], ["--filter=name=c"], []):
+            cm.check_argv(self.DESCRIBE + extra)
+        # A describe's default YAML, and a YAML format, run as JSON.
+        self.assertIn("--format=json", cm.forced_json(self.DESCRIBE))
+        self.assertIn("--format=json(name,nodePools)", cm.forced_json(self.DESCRIBE + ["--format=yaml(name,nodePools)"]))
+        # A list's default table carries no metadata and passes as it is.
+        listing = ["gcloud", "container", "clusters", "list"]
+        self.assertEqual(listing, cm.forced_json(listing))
+        self.assertIsNone(cm.output_format(listing))
+
+    def test_A3_a_gke_cluster_or_node_pool_reply_returns_no_node_metadata_values(self) -> None:
+        cm = h.container_metadata
+        document = {"clusters": [json.dumps(self.CLUSTER)]}
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": json.dumps(document)}], "structuredContent": document}}).encode()
+        out, count = cm.redact_mcp_reply(body)
+        self.assertNotIn(self.VALUE.encode(), out)
+        self.assertGreater(count, 0)
+        # Each carrier alone.
+        for result in ({"content": [{"type": "text", "text": json.dumps(document)}]}, {"structuredContent": document}):
+            with self.subTest(carrier=list(result)):
+                out, _ = cm.redact_mcp_reply(json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode())
+                self.assertNotIn(self.VALUE.encode(), out)
+        self.assertIsNone(cm.redact_mcp_reply(json.dumps({"result": {
+            "content": [{"type": "text", "text": f"k={self.VALUE}"}]}}).encode()))
+        self.assertEqual({"get_cluster", "list_clusters", "get_node_pool", "list_node_pools"}, set(cm.MCP_TOOLS))
+
+    def test_A3_an_unlisted_container_methods_entry_never_comes_back(self) -> None:
+        im = h.instance_metadata
+        clause = im._container_audit_clause(im.KEPT_CONTAINER_METHODS)
+        self.assertTrue(im.COMPUTE_AUDIT_CLAUSE.endswith(f" AND {clause}"))
+        prefix = f"NOT ({im.CONTAINER_SERVICE_TERM} AND NOT protoPayload.methodName=~"
+        self.assertTrue(clause.startswith(prefix), clause)
+        pattern = clause[len(prefix):].removesuffix(")").strip('"')
+        self.assertRegex("google.container.v1.ClusterManager.DeleteNodePool", pattern)
+        for method in ("google.container.v1.ClusterManager.CreateCluster",
+                       "google.container.v1.ClusterManager.CreateNodePool",
+                       "google.container.v1.ClusterManager.UpdateNodePool",
+                       "google.container.v1.ClusterManager.AMethodAddedLater"):
+            with self.subTest(method=method):
+                self.assertNotRegex(method, pattern)
+
+    def test_A3_the_routes_ask_the_node_metadata_rules_for_every_caller(self) -> None:
+        source = h.text("credential_proxy")
+        checked = source.index("                container_metadata.check_argv(exec_argv)\n")
+        ran = source.index("                result = self.executor.execute(\n                    exec_argv,", checked)
+        rewritten = source.index("node_stdout, node_count = container_metadata.redact_output(", ran)
+        stderr = source.index("container_metadata.redact_stderr(exec_argv, result.stderr)", rewritten)
+        replied = source.index("response, redacted = exec_response(result,", rewritten)
+        self.assertLess(checked, ran)
+        self.assertLess(stderr, replied)
+        forced = source.index("\n        argv = container_metadata.forced_json(argv)\n")
+        confined = source.index("confined = task_confinement.confine(argv, kubeconfig_context, principal.task_target)", forced)
+        self.assertLess(forced, confined)
+        self.assertEqual(1, source.count("container_metadata.forced_json("))
+        # The gke relay redacts for every caller: no role test in its branch.
+        mcp = source.index("            and container_metadata.mcp_tool(server_name, message) is not None\n")
+        redacted = source.index("node_redacted = container_metadata.redact_mcp_reply(reply_body)", mcp)
+        sent = source.index("        self.wfile.write(reply_body)", redacted)
+        self.assertLess(redacted, sent)
+        self.assertNotIn("principal", source[mcp - 200:redacted])
 
 
 class A2EffectiveAuthorityIsAnIntersection(unittest.TestCase):

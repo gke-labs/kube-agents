@@ -1,0 +1,467 @@
+"""Keep node metadata values out of the broker's GKE cluster and node-pool reads.
+
+A node pool's config carries `metadata`, a map of key to value its creator
+set, and a cluster carries its default node config and every pool's. These
+reads return those values, for every caller, unless the broker takes them out:
+
+  - `container clusters describe` and `container clusters list`;
+  - `container node-pools describe` and `container node-pools list`;
+  - the gke MCP server's get_cluster, list_clusters, get_node_pool and
+    list_node_pools (MCP_TOOLS, redact_mcp_reply).
+
+The keys stay, so a read can still tell which keys are set. For the gcloud
+reads the broker:
+
+  - passes a JSON format (`json`, or `json(<keys>)`) as the caller wrote it,
+    then parses the output and replaces the value of every entry of every map
+    under a `metadata` key, at any depth (redact_output). Output it can't
+    parse, or that the output cap or a timeout cut, is withheld whole.
+  - rewrites a YAML format (`yaml`, `yaml(<keys>)`), and describe's default
+    output, which is YAML, to the same JSON format (forced_json), so the
+    output can be read.
+  - passes a `value`, `table` or `csv` format whose keys provably miss
+    metadata, unchanged, and refuses one with a key that equals a metadata
+    path, is an ancestor of one (`config`, `nodePools`) or a descendant
+    (check_argv). A key is a plain dotted name with `[]` or `[<n>]` indexes
+    and nothing else; any other format, attribute, transform or key is
+    refused. A list's default table passes: its columns carry no metadata.
+  - holds every key of a `--filter`, `--sort-by` or `--flatten` to the same
+    rule, and refuses a filter it can't parse, since gcloud filters and sorts
+    on the real values.
+
+A `--help` query reads nothing and passes. Every other command is unchanged.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+import cluster_metadata_scope
+import instance_metadata
+
+RULE_NODE_METADATA_FORMAT = "gcp.node-metadata-format"
+
+CLUSTER_DESCRIBE = ("container", "clusters", "describe")
+CLUSTER_LIST = ("container", "clusters", "list")
+NODE_POOL_DESCRIBE = ("container", "node-pools", "describe")
+NODE_POOL_LIST = ("container", "node-pools", "list")
+METADATA_READS = (CLUSTER_DESCRIBE, CLUSTER_LIST, NODE_POOL_DESCRIBE, NODE_POOL_LIST)
+# A list's default output is a table of fixed columns (name, location,
+# version, status and the like), none of them metadata, so it passes as it
+# is. A describe's default is the whole resource in YAML, so it gets JSON.
+DEFAULT_TABLE_READS = (CLUSTER_LIST, NODE_POOL_LIST)
+
+FORMAT_FLAG = instance_metadata.FORMAT_FLAG
+FILTER_FLAG = instance_metadata.FILTER_FLAG
+SORT_BY_FLAG = instance_metadata.SORT_BY_FLAG
+FLATTEN_FLAG = instance_metadata.FLATTEN_FLAG
+FORMAT_JSON = "json"
+FORMAT_YAML = "yaml"
+# The formats whose output the broker parses, and those it passes unparsed
+# when every key misses metadata.
+PARSED_FORMATS = frozenset({FORMAT_JSON})
+REWRITTEN_FORMATS = frozenset({FORMAT_YAML})
+KEYED_FORMATS = frozenset({"value", "table", "csv"})
+
+# The key the metadata maps sit under, and where a cluster or a node pool
+# holds one: a cluster's default node config, each of its pools' config, and
+# a pool's own config. A key is checked against these after its indexes are
+# dropped and its words are camelCased. Any key with a `metadata` word in it
+# is refused too, wherever it sits.
+METADATA_KEY = "metadata"
+METADATA_PATHS = (
+    ("nodeConfig", METADATA_KEY),
+    ("nodePools", "config", METADATA_KEY),
+    ("config", METADATA_KEY),
+)
+REDACTED = instance_metadata.REDACTED
+
+# A format: its name, then optionally its keys in parentheses, and nothing
+# else (no `[attributes]`, no second format).
+FORMAT_SPEC = re.compile(r"(?P<name>[a-z]+)(?:\((?P<keys>[^()]*)\))?")
+# One key: dotted words, each with an optional `[]` or `[<n>]`. No transform,
+# attribute, quote, escape or slice.
+KEY_WORD = r"[A-Za-z_][A-Za-z0-9_]*(?:\[\d*\])?"
+PLAIN_KEY = re.compile(rf"{KEY_WORD}(?:\.{KEY_WORD})*")
+INDEX = re.compile(r"\[\d*\]")
+SNAKE_PART = re.compile(r"_([a-z0-9])")
+# A sort key may start with `~` (descending).
+SORT_DESCENDING = "~"
+# How check_argv reads a filter: tokens, then terms `[NOT|-] key op value`
+# joined by AND, OR or nothing, with parentheses. Anything else is refused.
+FILTER_TOKEN = re.compile(
+    r'\s*(?:(?P<string>"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\')'
+    r"|(?P<op>!=|<=|>=|!~|=~|=|:|<|>|~)"
+    r"|(?P<paren>[()])"
+    r"|(?P<minus>-)(?=[A-Za-z_(])"
+    r"|(?P<word>[^\s()=:<>!~\"']+))"
+)
+FILTER_JOINS = frozenset({"AND", "OR"})
+FILTER_NOT = "NOT"
+
+REFUSED_FORMAT = (
+    "this read returns GKE cluster or node-pool settings, and the broker leaves node metadata values"
+    " out of them; it can't show that this --format, --filter, --sort-by or --flatten stays clear of"
+    " them. Use --format=json (or json(<keys>)) and plain dotted keys that don't name a node config's"
+    " metadata or a field that holds it (config, nodeConfig, nodePools)"
+)
+WITHHELD_OUTPUT = (
+    "[the broker withheld this output: it returns GKE node settings, whose metadata values are left out,"
+    " and the broker could not parse it to take them out ({why}); narrow the read]\n"
+)
+WITHHELD_STDERR = (
+    "[the broker withheld this command's stderr: it returns GKE node settings, whose metadata values are"
+    " left out, and this stderr may carry the API's answer; exit code and stdout are as gcloud gave them]\n"
+)
+
+
+def _refusal() -> instance_metadata.MetadataRefusal:
+    refusal = instance_metadata.MetadataRefusal(REFUSED_FORMAT)
+    refusal.rule = RULE_NODE_METADATA_FORMAT
+    return refusal
+
+
+def _metadata_read(argv: list[str]) -> tuple[tuple[str, ...], dict[str, str]] | None:
+    """(the read's words, its flags) for a cluster or node-pool read; None for
+    another command, a help query, or an argv whose flags can't be walked."""
+    walked = cluster_metadata_scope._gcloud_walk(argv)
+    if walked is None or cluster_metadata_scope._is_help(argv):
+        return None
+    flags, _, words = walked
+    for read in METADATA_READS:
+        if words[:len(read)] == read:
+            return read, flags
+    return None
+
+
+def _camel(word: str) -> str:
+    return SNAKE_PART.sub(lambda match: match.group(1).upper(), word)
+
+
+def _key_path(key: str) -> tuple[str, ...]:
+    """A plain key's words, camelCased, its indexes dropped."""
+    return tuple(_camel(word) for word in INDEX.sub("", key).split("."))
+
+
+def _reaches_metadata(key: str) -> bool:
+    """Whether a plain key equals a metadata path, is an ancestor of one, or
+    is a descendant of one, or has a `metadata` word anywhere."""
+    path = _key_path(key)
+    if METADATA_KEY in path:
+        return True
+    for metadata in METADATA_PATHS:
+        shorter = min(len(path), len(metadata))
+        if path[:shorter] == metadata[:shorter]:
+            return True
+    return False
+
+
+def _checked_key(key: str) -> None:
+    if not PLAIN_KEY.fullmatch(key) or _reaches_metadata(key):
+        raise _refusal()
+
+
+def _format(spec: str) -> tuple[str, list[str] | None]:
+    """(name, keys) of a format the broker can read; keys is None for a bare
+    name. Raises the refusal for any other."""
+    match = FORMAT_SPEC.fullmatch(spec.strip())
+    if match is None:
+        raise _refusal()
+    keys = match.group("keys")
+    if keys is None:
+        return match.group("name"), None
+    parts = [part.strip() for part in keys.split(",")]
+    if not all(PLAIN_KEY.fullmatch(part) for part in parts):
+        raise _refusal()
+    return match.group("name"), parts
+
+
+def _filter_keys(text: str) -> list[str]:
+    """Every key a filter tests, or the refusal for a filter whose shape isn't
+    terms of `key op value` joined by AND, OR or nothing, in parentheses or not.
+    A bare word, which gcloud matches against every field, is refused."""
+    tokens: list[tuple[str, str]] = []
+    position = 0
+    while position < len(text):
+        if text[position:].strip() == "":
+            break
+        match = FILTER_TOKEN.match(text, position)
+        if match is None or match.end() == position:
+            raise _refusal()
+        kind = match.lastgroup
+        tokens.append((kind, match.group(kind)))
+        position = match.end()
+    keys: list[str] = []
+    depth, index, expect_term = 0, 0, True
+    while index < len(tokens):
+        kind, value = tokens[index]
+        if expect_term:
+            if kind == "paren" and value == "(":
+                depth, index = depth + 1, index + 1
+                continue
+            if kind == "minus" or (kind == "word" and value == FILTER_NOT):
+                index += 1
+                continue
+            if kind != "word" or index + 1 >= len(tokens) or tokens[index + 1][0] != "op":
+                raise _refusal()
+            keys.append(value)
+            index += 2
+            if index >= len(tokens):
+                raise _refusal()
+            value_kind, value_text = tokens[index]
+            if value_kind == "paren" and value_text == "(":
+                index += 1
+                while index < len(tokens) and tokens[index][0] in ("word", "string"):
+                    index += 1
+                if index >= len(tokens) or tokens[index] != ("paren", ")"):
+                    raise _refusal()
+            elif value_kind not in ("word", "string"):
+                raise _refusal()
+            index += 1
+            expect_term = False
+            continue
+        if kind == "paren" and value == ")":
+            if depth == 0:
+                raise _refusal()
+            depth, index = depth - 1, index + 1
+            continue
+        if kind == "word" and value in FILTER_JOINS:
+            index += 1
+        expect_term = True
+    if expect_term or depth:
+        raise _refusal()
+    return keys
+
+
+def check_argv(argv: list[str]) -> None:
+    """Raise MetadataRefusal (RULE_NODE_METADATA_FORMAT) for a cluster or
+    node-pool read with a format, filter, sort or flatten that may reach node
+    metadata, or that the broker can't read."""
+    read = _metadata_read(argv)
+    if read is None:
+        return
+    _, flags = read
+    if FORMAT_FLAG in flags:
+        name, keys = _format(flags[FORMAT_FLAG])
+        if name in KEYED_FORMATS:
+            if keys is None:
+                raise _refusal()
+            for key in keys:
+                _checked_key(key)
+        elif name not in PARSED_FORMATS and name not in REWRITTEN_FORMATS:
+            raise _refusal()
+    if FILTER_FLAG in flags:
+        for key in _filter_keys(flags[FILTER_FLAG]):
+            _checked_key(key)
+    if SORT_BY_FLAG in flags:
+        for key in flags[SORT_BY_FLAG].split(","):
+            _checked_key(key.strip().removeprefix(SORT_DESCENDING))
+    if FLATTEN_FLAG in flags:
+        for key in flags[FLATTEN_FLAG].split(","):
+            _checked_key(key.strip())
+
+
+def _parsed_format(argv: list[str]) -> str | None:
+    """The JSON format a cluster or node-pool read runs with after
+    forced_json, or None when its output isn't parsed (a keyed format, a
+    list's default table, another command)."""
+    read = _metadata_read(argv)
+    if read is None:
+        return None
+    words, flags = read
+    spec = flags.get(FORMAT_FLAG)
+    if spec is None:
+        return None if words in DEFAULT_TABLE_READS else FORMAT_JSON
+    match = FORMAT_SPEC.fullmatch(spec.strip())
+    if match is None:
+        return None
+    name = match.group("name")
+    if name in PARSED_FORMATS:
+        return spec
+    if name in REWRITTEN_FORMATS:
+        keys = match.group("keys")
+        return FORMAT_JSON if keys is None else f"{FORMAT_JSON}({keys})"
+    return None
+
+
+def output_format(argv: list[str]) -> str | None:
+    """json for a read whose output redact_output parses; None otherwise."""
+    return FORMAT_JSON if _parsed_format(argv) is not None else None
+
+
+def forced_json(argv: list[str]) -> list[str]:
+    """argv with a YAML format, or a describe's missing one, rewritten to JSON
+    (`--format=json` or `--format=json(<the same keys>)`), right after the
+    executable, every --format of the caller's dropped; argv itself for any
+    other command or format."""
+    read = _metadata_read(argv)
+    if read is None:
+        return argv
+    asked = read[1].get(FORMAT_FLAG)
+    wanted = _parsed_format(argv)
+    if wanted is None or wanted == asked:
+        return argv
+    kept, index = [argv[0], f"{FORMAT_FLAG}={wanted}"], 1
+    while index < len(argv):
+        token = argv[index]
+        name, separator, _ = token.partition(instance_metadata.FLAG_VALUE_SEPARATOR)
+        canonical = cluster_metadata_scope.FLAG_ALIASES.get(name, name)
+        takes_value = (
+            token.startswith(instance_metadata.FLAG_PREFIX)
+            and name in cluster_metadata_scope.command_policy._GCLOUD_FLAGS_WITH_VALUE
+        )
+        width = (
+            instance_metadata.SEPARATE_FLAG_WIDTH if takes_value and not separator
+            else instance_metadata.JOINED_FLAG_WIDTH
+        )
+        if canonical != FORMAT_FLAG:
+            kept.extend(argv[index:index + width])
+        index += width
+    return kept
+
+
+def _redact_map(value: Any) -> tuple[Any, int]:
+    """A metadata map with its keys kept and every value replaced; any other
+    shape loses every leaf."""
+    if isinstance(value, dict):
+        out, count = {}, 0
+        for key, item in value.items():
+            if item is None or isinstance(item, bool):
+                out[key] = item
+                continue
+            out[key], item_count = instance_metadata._redact_all(item) if isinstance(item, (dict, list)) else (REDACTED, 1)
+            count += item_count
+        return out, count
+    return instance_metadata._redact_all(value)
+
+
+def redact_tree(value: Any) -> tuple[Any, int]:
+    """value with every map under a `metadata` key redacted, at any depth, and
+    how many values went. A string that holds a JSON object or list is read,
+    redacted and written back the same way."""
+    if isinstance(value, dict):
+        out, count = {}, 0
+        for key, item in value.items():
+            if key == METADATA_KEY:
+                out[key], item_count = _redact_map(_decoded(item))
+            else:
+                out[key], item_count = redact_tree(item)
+            count += item_count
+        return out, count
+    if isinstance(value, list):
+        out_list, count = [], 0
+        for item in value:
+            redacted, item_count = redact_tree(item)
+            out_list.append(redacted)
+            count += item_count
+        return out_list, count
+    if isinstance(value, str) and value.lstrip()[:1] in ("{", "["):
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            return value, 0
+        redacted, count = redact_tree(decoded)
+        return (json.dumps(redacted, separators=(",", ":"), ensure_ascii=False), count) if count else (value, 0)
+    return value, 0
+
+
+def _decoded(value: Any) -> Any:
+    if isinstance(value, str) and value.lstrip()[:1] == "{":
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value
+    return value
+
+
+def redact_output(argv: list[str], stdout: str, cut: bool) -> tuple[str, int]:
+    """argv's stdout with every node metadata value replaced, and how many
+    went. Unchanged for a command whose output isn't parsed. Output the cap
+    or a timeout cut, or that doesn't parse, is replaced whole by a note,
+    counted as one."""
+    if output_format(argv) is None or not stdout.strip():
+        return stdout, 0
+    if cut:
+        return WITHHELD_OUTPUT.format(why=instance_metadata.WHY_CUT), 1
+    try:
+        parsed = json.loads(stdout)
+    except ValueError:
+        return WITHHELD_OUTPUT.format(why=instance_metadata.WHY_UNPARSED), 1
+    redacted, count = redact_tree(parsed)
+    if not count:
+        return stdout, 0
+    return json.dumps(redacted, indent=2, sort_keys=True, ensure_ascii=False) + "\n", count
+
+
+def redact_stderr(argv: list[str], stderr: str) -> tuple[str, int]:
+    """argv's stderr, or WITHHELD_STDERR in its place (counted as one) for a
+    cluster or node-pool read whose stderr isn't gcloud's own error lines
+    (instance_metadata.kept_stderr). Unchanged for another command or an
+    empty stderr."""
+    if not stderr or _metadata_read(argv) is None:
+        return stderr, 0
+    if instance_metadata.kept_stderr(stderr):
+        return stderr, 0
+    return WITHHELD_STDERR, 1
+
+
+# The gke MCP server's tools whose reply carries a cluster or a node pool, and
+# so node metadata. Its other read tools (mcp_policy.GKE_READ_TOOLS) answer
+# with operations, Kubernetes objects, versions or auth state, and no node
+# config.
+MCP_SERVER = "gke"
+MCP_TOOLS = frozenset({"get_cluster", "list_clusters", "get_node_pool", "list_node_pools"})
+
+
+def mcp_tool(server_name: str, message: Any) -> str | None:
+    """The gke tool a tools/call names when its reply carries node config
+    (MCP_TOOLS), or None."""
+    if server_name != MCP_SERVER or not isinstance(message, dict) or message.get("method") != "tools/call":
+        return None
+    params = message.get("params")
+    name = params.get("name") if isinstance(params, dict) else None
+    return name if name in MCP_TOOLS else None
+
+
+def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
+    """A gke JSON-RPC reply with every node metadata value replaced, and how
+    many went; None when the reply isn't a shape the broker can read, which
+    the caller refuses. Both carriers are redacted: each `content[]` text
+    entry, a JSON document, and `structuredContent`. A text entry that isn't
+    JSON is unreadable. An error result passes as it is."""
+    try:
+        message = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(message, dict):
+        return None
+    result = message.get("result")
+    if result is None or (isinstance(result, dict) and result.get("isError")):
+        return body, 0
+    if not isinstance(result, dict):
+        return None
+    total = 0
+    content = result.get("content")
+    if content is not None:
+        if not isinstance(content, list):
+            return None
+        for entry in content:
+            if not isinstance(entry, dict) or entry.get("type") != "text" or not isinstance(entry.get("text"), str):
+                return None
+            try:
+                document = json.loads(entry["text"])
+            except ValueError:
+                return None
+            redacted, count = redact_tree(document)
+            if count:
+                entry["text"] = json.dumps(redacted, separators=(",", ":"), ensure_ascii=False)
+                total += count
+    if "structuredContent" in result:
+        redacted, count = redact_tree(result["structuredContent"])
+        result["structuredContent"] = redacted
+        total += count
+    if not total:
+        return body, 0
+    return json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode(), total

@@ -57,6 +57,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 # above has already run, and import order inside a module is exactly the kind of
 # invisible precondition that turns into a skipped test later.
 import cluster_metadata_scope  # noqa: E402
+import container_metadata  # noqa: E402
 import instance_metadata  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402
@@ -487,7 +488,7 @@ SOURCES: dict[str, Source] = {
     # reads: under a project's grant, that project's own scope alone (#6667).
     "a2a_capability_verb": Source(
         "a2a/capability/verb.go",
-        ("func PermitsProfile(", "func Permits("),
+        ("func PermitsProfile(", "func PermitsProfileScript(", "func Permits("),
     ),
     "a2a_capability_entry": Source(
         "a2a/capability/entry.go",

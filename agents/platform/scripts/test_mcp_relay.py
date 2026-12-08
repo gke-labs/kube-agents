@@ -268,8 +268,11 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(body, self.reply["body"])
 
     def test_the_gateways_tool_result_is_relayed_as_it_came(self):
+        # A tool whose reply carries no cluster or node pool: those replies
+        # are parsed for node metadata (container_metadata), and a text one
+        # isn't JSON.
         self.reply["body"] = self._result_reply(f"token {self.TOKEN}")
-        status, _, body = self._request(message=tools_call("get_cluster"))
+        status, _, body = self._request(message=tools_call("list_operations"))
         self.assertEqual(status, 200, body)
         self.assertEqual(body, self.reply["body"])
 
@@ -678,6 +681,65 @@ class ListingReplyTest(unittest.TestCase):
         status, _, out = self._request(message=tools_call("list_clusters"))
         self.assertEqual((status, out), (200, body))
 
+
+
+
+class NodeMetadataReplyTest(unittest.TestCase):
+    """A gke reply carrying a cluster or a node pool loses its node metadata
+    values, for every caller, and one the broker can't read is refused
+    (container_metadata). Borrows McpRelayOverTheSocketTest's live relay."""
+
+    _restore = staticmethod(McpRelayOverTheSocketTest._restore)
+    _request = McpRelayOverTheSocketTest._request
+
+    VALUE = "bm9kZS1tZXRhZGF0YQ"
+    CLUSTER_NAME = "projects/p/locations/us-east4/clusters/c"
+    CALLS = (
+        ("get_cluster", {"name": CLUSTER_NAME}),
+        ("get_node_pool", {"name": f"{CLUSTER_NAME}/nodePools/np"}),
+        ("list_node_pools", {"parent": CLUSTER_NAME}),
+        ("list_clusters", {"parent": "projects/p/locations/-"}),
+    )
+
+    def setUp(self):
+        McpRelayOverTheSocketTest.setUp(self)
+
+    def call(self, name, arguments):
+        return {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+
+    def test_every_cluster_and_node_pool_tool_loses_the_values(self):
+        pool = {"name": "np", "config": {"metadata": {"k": self.VALUE}}}
+        cluster = json.dumps({"name": "c", "nodeConfig": {"metadata": {"k": self.VALUE}}, "nodePools": [pool],
+                              "selfLink": f"https://container.googleapis.com/v1/{self.CLUSTER_NAME}"})
+        document = {"clusters": [cluster], "nodePools": [pool]}
+        self.reply["body"] = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": json.dumps(document)}], "structuredContent": document}}).encode()
+        relayed = 0
+        for token in ("chat-token", "session-token", "shell-token"):
+            for name, arguments in self.CALLS:
+                with self.subTest(token=token, tool=name):
+                    status, _, body = self._request(message=self.call(name, arguments), token=token)
+                    if status == 403 or b"SECURITY_POLICY" in body:
+                        continue
+                    self.assertEqual(status, 200, body)
+                    self.assertNotIn(self.VALUE.encode(), body)
+                    self.assertIn(b"[REDACTED]", body)
+                    relayed += 1
+        self.assertGreaterEqual(relayed, len(self.CALLS))
+
+    def test_an_unreadable_reply_is_refused(self):
+        self.reply["body"] = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": f"metadata k={self.VALUE}"}]}}).encode()
+        status, _, body = self._request(message=self.call("get_cluster", {"name": self.CLUSTER_NAME}))
+        self.assertEqual(status, 502, body)
+        self.assertNotIn(self.VALUE.encode(), body)
+
+    def test_another_tools_reply_is_unchanged(self):
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": json.dumps({"metadata": {"k": "v"}})}]}}).encode()
+        self.reply["body"] = body
+        status, _, out = self._request(message=self.call("get_operation", {"name": "projects/p/locations/us-east4/operations/o"}))
+        self.assertEqual((status, out), (200, body))
 
 if __name__ == "__main__":
     unittest.main()

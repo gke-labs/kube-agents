@@ -1,0 +1,334 @@
+"""container_metadata: node metadata values never come back from a GKE cluster
+or node-pool read, through gcloud or the gke MCP server."""
+
+import json
+import unittest
+
+import container_metadata
+import instance_metadata
+import mcp_policy
+from container_metadata import (
+    REDACTED,
+    RULE_NODE_METADATA_FORMAT,
+    check_argv,
+    forced_json,
+    output_format,
+    redact_mcp_reply,
+    redact_output,
+    redact_stderr,
+    redact_tree,
+)
+
+DESCRIBE = ["gcloud", "container", "clusters", "describe", "c", "--location=us-central1"]
+LIST = ["gcloud", "container", "clusters", "list"]
+POOL_DESCRIBE = ["gcloud", "container", "node-pools", "describe", "p", "--cluster=c", "--location=us-central1"]
+POOL_LIST = ["gcloud", "container", "node-pools", "list", "--cluster=c", "--location=us-central1"]
+READS = (DESCRIBE, LIST, POOL_DESCRIBE, POOL_LIST)
+
+PLANTED = "planted-node-metadata-value"
+CLUSTER = {
+    "name": "c",
+    "status": "RUNNING",
+    "nodeConfig": {"machineType": "e2-medium", "metadata": {"disable-legacy-endpoints": "true", "k": PLANTED}},
+    "nodePools": [
+        {"name": "p", "version": "1.33", "config": {"machineType": "e2-medium", "metadata": {"k": PLANTED}}},
+    ],
+}
+POOL = {"name": "p", "config": {"diskSizeGb": 100, "metadata": {"k": PLANTED, "flag": True}}}
+
+
+def refused(argv):
+    try:
+        check_argv(argv)
+    except instance_metadata.MetadataRefusal as exc:
+        return exc.rule
+    return None
+
+
+class CheckArgvTest(unittest.TestCase):
+    def test_a_format_that_misses_metadata_passes(self):
+        for fmt in (
+            "value(status)",
+            "value(currentMasterVersion)",
+            "table(name, currentMasterVersion, nodePools[].version)",
+            "value(networkConfig.datapathProvider,networkPolicy.enabled)",
+            "table(nodePools[0].config.machineType)",
+            "csv(name,location)",
+            "json",
+            "json(name,nodePools)",
+            "json(autopilot,networkConfig.dnsConfig,addonsConfig.dnsCacheConfig)",
+            "yaml(id,name,location,currentMasterVersion)",
+            "yaml",
+        ):
+            for argv in READS:
+                with self.subTest(fmt=fmt, argv=argv[2:4]):
+                    self.assertIsNone(refused(argv + [f"--format={fmt}"]))
+
+    def test_a_keyed_format_reaching_metadata_is_refused_in_either_spelling(self):
+        for key in (
+            "config.metadata",
+            "node_config.metadata",
+            "nodeConfig.metadata",
+            "node_pools[].config.metadata",
+            "nodePools[0].config.metadata",
+            "config.metadata.k",
+            "nodeConfig.metadata.k",
+            "node_config.metadata.some_key",
+            "anything.metadata",
+            "metadata",
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(RULE_NODE_METADATA_FORMAT, refused(DESCRIBE + [f"--format=value({key})"]))
+
+    def test_a_keyed_format_naming_an_ancestor_of_metadata_is_refused(self):
+        for key in ("config", "nodeConfig", "node_config", "nodePools", "node_pools[]", "nodePools[].config",
+                    "nodePools[2].config", "node_pools[].config"):
+            for fmt in ("value", "table", "csv"):
+                with self.subTest(key=key, fmt=fmt):
+                    self.assertEqual(RULE_NODE_METADATA_FORMAT, refused(DESCRIBE + [f"--format={fmt}({key})"]))
+
+    def test_a_key_that_is_not_plain_is_refused(self):
+        for key in (
+            "name.basename()",
+            "name:label=NAME",
+            "name:sort=1",
+            "'name'",
+            '"name"',
+            "na\\me",
+            "nodePools[1:2].name",
+            "nodePools[-1].name",
+            "nodePools.*.name",
+            "",
+        ):
+            for fmt in ("value", "json", "yaml"):
+                with self.subTest(key=key, fmt=fmt):
+                    self.assertEqual(RULE_NODE_METADATA_FORMAT, refused(DESCRIBE + [f"--format={fmt}({key})"]))
+
+    def test_another_format_or_a_bare_keyed_one_is_refused(self):
+        for fmt in ("flattened", "default", "config", "text", "object", "list", "multi(a:value(name))",
+                    "value", "table", "csv", "table[box](name)", "value(name) json", "json(name)(status)"):
+            with self.subTest(fmt=fmt):
+                self.assertEqual(RULE_NODE_METADATA_FORMAT, refused(LIST + [f"--format={fmt}"]))
+
+    def test_a_filter_on_keys_that_miss_metadata_passes(self):
+        for text in (
+            "name=foo",
+            "name=foo AND status:RUNNING",
+            "status=RUNNING OR status=PROVISIONING",
+            "NOT status=STOPPING",
+            "-status=STOPPING",
+            "(name=a OR name=b) AND location:us-*",
+            'name="a b"',
+            "currentMasterVersion>=1.30",
+            "name:(a b c)",
+            "nodePools.version:1.33*",
+            "labels.env=prod",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(refused(LIST + [f"--filter={text}"]))
+
+    def test_a_filter_reaching_metadata_or_unreadable_is_refused(self):
+        for text in (
+            "nodePools.config.metadata.k:v",
+            "node_pools.config.metadata.k=v",
+            "config.metadata.k=v",
+            "nodeConfig:*",
+            "nodePools.config:v",
+            "nodePools:v",
+            "metadata:v",
+            "v",
+            "name=a AND v",
+            "(name=a",
+            "name=a)",
+            "name=",
+            "name=a AND",
+            "name.basename()=a",
+            "name=a OR -",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(RULE_NODE_METADATA_FORMAT, refused(LIST + [f"--filter={text}"]))
+
+    def test_a_sort_or_flatten_reaching_metadata_is_refused(self):
+        self.assertIsNone(refused(LIST + ["--sort-by=~name,location"]))
+        self.assertIsNone(refused(LIST + ["--flatten=nodePools[].version"]))
+        for flag in ("--sort-by", "--flatten"):
+            for key in ("nodeConfig.metadata.k", "~config", "nodePools", "node_pools[].config", "name.x()"):
+                with self.subTest(flag=flag, key=key):
+                    self.assertEqual(RULE_NODE_METADATA_FORMAT, refused(LIST + [f"{flag}={key}"]))
+
+    def test_another_command_or_a_help_query_passes(self):
+        for argv in (
+            ["gcloud", "container", "operations", "list", "--format=value(config)"],
+            ["gcloud", "compute", "instances", "list", "--format=value(name)"],
+            DESCRIBE + ["--help", "--format=value(config)"],
+            ["kubectl", "get", "nodes", "-o", "yaml"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertIsNone(refused(argv))
+
+
+class ForcedJsonTest(unittest.TestCase):
+    def test_a_describe_with_no_format_gets_json(self):
+        for argv in (DESCRIBE, POOL_DESCRIBE):
+            with self.subTest(argv=argv[2:4]):
+                self.assertEqual(["gcloud", "--format=json"] + argv[1:], forced_json(argv))
+                self.assertEqual("json", output_format(forced_json(argv)))
+
+    def test_a_lists_default_table_passes_as_it_is(self):
+        # The default table's columns carry no metadata. If gcloud changes
+        # them, this pin is where it shows.
+        self.assertEqual((container_metadata.CLUSTER_LIST, container_metadata.NODE_POOL_LIST),
+                         container_metadata.DEFAULT_TABLE_READS)
+        for argv in (LIST, POOL_LIST):
+            with self.subTest(argv=argv[2:4]):
+                self.assertEqual(argv, forced_json(argv))
+                self.assertIsNone(output_format(argv))
+                self.assertIsNone(refused(argv))
+
+    def test_a_yaml_format_becomes_the_same_json(self):
+        self.assertEqual(
+            ["gcloud", "--format=json(name, nodePools)"] + DESCRIBE[1:],
+            forced_json(DESCRIBE + ["--format", "yaml(name, nodePools)"]),
+        )
+        self.assertEqual(["gcloud", "--format=json"] + LIST[1:], forced_json(LIST + ["--format=yaml"]))
+
+    def test_a_json_or_keyed_format_is_left_as_it_is(self):
+        for fmt in ("json", "json(name,nodePools)", "value(status)"):
+            argv = DESCRIBE + [f"--format={fmt}"]
+            with self.subTest(fmt=fmt):
+                self.assertEqual(argv, forced_json(argv))
+        self.assertEqual("json", output_format(DESCRIBE + ["--format=json(name)"]))
+        self.assertIsNone(output_format(DESCRIBE + ["--format=value(status)"]))
+
+    def test_another_command_is_left_as_it_is(self):
+        argv = ["gcloud", "container", "operations", "list"]
+        self.assertEqual(argv, forced_json(argv))
+
+
+class RedactTest(unittest.TestCase):
+    def test_every_metadata_value_goes_and_the_keys_stay(self):
+        out, count = redact_output(DESCRIBE + ["--format=json"], json.dumps(CLUSTER), False)
+        self.assertNotIn(PLANTED, out)
+        self.assertEqual(3, count)
+        parsed = json.loads(out)
+        self.assertEqual({"disable-legacy-endpoints": REDACTED, "k": REDACTED}, parsed["nodeConfig"]["metadata"])
+        self.assertEqual({"k": REDACTED}, parsed["nodePools"][0]["config"]["metadata"])
+        self.assertEqual("e2-medium", parsed["nodeConfig"]["machineType"])
+
+    def test_a_metadata_map_at_an_unexpected_depth_goes_too(self):
+        tree = {"a": [{"b": {"c": {"metadata": {"deep": PLANTED, "nested": {"x": PLANTED}, "list": [PLANTED]}}}}]}
+        redacted, count = redact_tree(tree)
+        self.assertNotIn(PLANTED, json.dumps(redacted))
+        self.assertEqual(3, count)
+        self.assertEqual({"deep", "nested", "list"}, set(redacted["a"][0]["b"]["c"]["metadata"]))
+
+    def test_a_metadata_value_of_another_shape_goes_whole(self):
+        for value in (PLANTED, [PLANTED], json.dumps({"k": PLANTED})):
+            with self.subTest(value=value):
+                redacted, count = redact_tree({"metadata": value})
+                self.assertNotIn(PLANTED, json.dumps(redacted))
+                self.assertGreaterEqual(count, 1)
+
+    def test_a_list_of_clusters_and_a_pool_are_redacted(self):
+        out, _ = redact_output(LIST + ["--format=json"], json.dumps([CLUSTER, CLUSTER]), False)
+        self.assertNotIn(PLANTED, out)
+        out, _ = redact_output(forced_json(POOL_DESCRIBE), json.dumps(POOL), False)
+        self.assertNotIn(PLANTED, out)
+        self.assertIs(True, json.loads(out)["config"]["metadata"]["flag"])
+
+    def test_cut_or_unparsed_output_is_withheld(self):
+        argv = DESCRIBE + ["--format=json"]
+        out, count = redact_output(argv, json.dumps(CLUSTER)[:40], False)
+        self.assertNotIn(PLANTED, out)
+        self.assertEqual(1, count)
+        out, count = redact_output(argv, json.dumps(CLUSTER), True)
+        self.assertNotIn(PLANTED, out)
+        self.assertEqual(1, count)
+
+    def test_output_with_no_metadata_is_unchanged(self):
+        text = json.dumps({"name": "c"})
+        self.assertEqual((text, 0), redact_output(DESCRIBE + ["--format=json"], text, False))
+
+    def test_unparsed_formats_and_other_commands_are_unchanged(self):
+        for argv in (LIST, DESCRIBE + ["--format=value(status)"], ["gcloud", "container", "operations", "list"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(("x\n", 0), redact_output(argv, "x\n", False))
+
+    def test_stderr_other_than_gclouds_errors_is_withheld(self):
+        kept = "ERROR: (gcloud.container.clusters.describe) ResponseError: code=404, message=Not found\n"
+        self.assertEqual((kept, 0), redact_stderr(DESCRIBE, kept))
+        self.assertEqual((kept, 0), redact_stderr(LIST, kept))
+        out, count = redact_stderr(DESCRIBE, f"ERROR: gcloud crashed: metadata {{'k': '{PLANTED}'}}\n")
+        self.assertEqual((container_metadata.WITHHELD_STDERR, 1), (out, count))
+        other = ["gcloud", "container", "operations", "list"]
+        self.assertEqual((PLANTED, 0), redact_stderr(other, PLANTED))
+
+
+def _reply(document, structured=True, as_strings=False):
+    items = document
+    if as_strings and isinstance(document, dict):
+        items = {k: [json.dumps(i) for i in v] if isinstance(v, list) else v for k, v in document.items()}
+    result = {"content": [{"type": "text", "text": json.dumps(items)}]}
+    if structured:
+        result["structuredContent"] = document
+    return json.dumps({"jsonrpc": "2.0", "id": 7, "result": result}).encode()
+
+
+class McpReplyTest(unittest.TestCase):
+    def test_both_carriers_lose_the_values(self):
+        for document in (CLUSTER, POOL, {"clusters": [CLUSTER]}, {"nodePools": [POOL]}):
+            for as_strings in (False, True):
+                with self.subTest(document=list(document)[:1], as_strings=as_strings):
+                    out = redact_mcp_reply(_reply(document, as_strings=as_strings))
+                    self.assertIsNotNone(out)
+                    body, count = out
+                    self.assertNotIn(PLANTED.encode(), body)
+                    self.assertGreater(count, 0)
+                    message = json.loads(body)
+                    self.assertEqual(7, message["id"])
+
+    def test_an_unreadable_reply_is_refused(self):
+        for body in (
+            b"not json",
+            b"[]",
+            json.dumps({"result": {"content": [{"type": "text", "text": f"metadata k={PLANTED}"}]}}).encode(),
+            json.dumps({"result": {"content": [{"type": "image", "data": "x"}]}}).encode(),
+            json.dumps({"result": {"content": "x"}}).encode(),
+            json.dumps({"result": "x"}).encode(),
+        ):
+            with self.subTest(body=body[:40]):
+                self.assertIsNone(redact_mcp_reply(body))
+
+    def test_an_error_or_a_reply_with_no_metadata_passes(self):
+        for body in (
+            json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "x"}}).encode(),
+            json.dumps({"result": {"isError": True, "content": [{"type": "text", "text": "not found"}]}}).encode(),
+            _reply({"name": "c"}),
+        ):
+            with self.subTest(body=body[:40]):
+                self.assertEqual((body, 0), redact_mcp_reply(body))
+
+    def test_the_tools_are_the_gke_reads_that_carry_node_config(self):
+        self.assertLessEqual(container_metadata.MCP_TOOLS, mcp_policy.GKE_READ_TOOLS)
+        # Every other gke read tool answers with something other than a
+        # cluster or a node pool. A tool added to the read set has to be
+        # placed on one side or the other here.
+        self.assertEqual(
+            frozenset({
+                "check_k8s_auth", "describe_k8s_resource", "get_k8s_cluster_info", "get_k8s_logs",
+                "get_k8s_resource", "get_k8s_rollout_status", "get_k8s_version", "get_operation",
+                "list_k8s_api_resources", "list_k8s_events", "list_operations",
+            }),
+            mcp_policy.GKE_READ_TOOLS - container_metadata.MCP_TOOLS,
+        )
+
+    def test_mcp_tool_names_only_a_gke_tools_call_of_those_tools(self):
+        call = {"method": "tools/call", "params": {"name": "get_node_pool"}}
+        self.assertEqual("get_node_pool", container_metadata.mcp_tool("gke", call))
+        self.assertIsNone(container_metadata.mcp_tool("other", call))
+        self.assertIsNone(container_metadata.mcp_tool("gke", {"method": "tools/list"}))
+        self.assertIsNone(container_metadata.mcp_tool("gke", {"method": "tools/call", "params": {"name": "get_operation"}}))
+
+
+if __name__ == "__main__":
+    unittest.main()

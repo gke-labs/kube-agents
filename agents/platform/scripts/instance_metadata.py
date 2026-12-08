@@ -318,13 +318,22 @@ def redact_stderr(argv: list[str], stderr: str) -> tuple[str, int]:
     command or an empty stderr."""
     if not stderr or output_format(argv) is None:
         return stderr, 0
+    if kept_stderr(stderr):
+        return stderr, 0
+    return WITHHELD_STDERR, 1
+
+
+def kept_stderr(stderr: str) -> bool:
+    """Whether stderr is gcloud's own error lines: STDERR_ERROR_HEAD or
+    STDERR_PARTIAL_HEAD first, then error heads, empty lines or STDERR_DETAIL
+    lines, the whole under STDERR_KEPT_MAX."""
     head, *rest = stderr.split("\n")
     kept_head = STDERR_ERROR_HEAD.fullmatch(head) or STDERR_PARTIAL_HEAD.fullmatch(head)
     if len(stderr) <= STDERR_KEPT_MAX and kept_head and all(
         not line or STDERR_ERROR_HEAD.fullmatch(line) or STDERR_DETAIL.fullmatch(line) for line in rest
     ):
-        return stderr, 0
-    return WITHHELD_STDERR, 1
+        return True
+    return False
 
 
 def redact_output(argv: list[str], stdout: str, cut: bool) -> tuple[str, int]:
@@ -376,7 +385,39 @@ def _compute_audit_clause(kept: tuple[str, ...]) -> str:
     return f'NOT ({COMPUTE_SERVICE_TERM} AND NOT protoPayload.methodName=~"[.]({methods})$")'
 
 
-COMPUTE_AUDIT_CLAUSE = _compute_audit_clause(KEPT_COMPUTE_METHODS)
+# GKE's audit entries (protoPayload.serviceName "container.googleapis.com")
+# carry a cluster's or a node pool's create or update request, whose node
+# config holds the node metadata container_metadata takes out of reads. They
+# are left out the same way, but for KEPT_CONTAINER_METHODS. From the GKE REST
+# reference (v1): clusters.delete, nodePools.delete and
+# nodePools.completeUpgrade say "The request body must be empty";
+# nodePools.setSize takes only nodeCount, and nodePools.rollback only
+# respectPdb, beside the deprecated project, zone, cluster and pool names.
+# The audit log names them by their RPC (`google.container.v1.ClusterManager.
+# DeleteCluster`), matched on the last segment. Kubernetes API audit entries
+# (serviceName "k8s.io") and GKE's own non-audit logs are untouched.
+KEPT_CONTAINER_METHODS = (
+    "DeleteCluster",
+    "DeleteNodePool",
+    "CompleteNodePoolUpgrade",
+    "SetNodePoolSize",
+    "RollbackNodePoolUpgrade",
+)
+CONTAINER_SERVICE_TERM = 'protoPayload.serviceName="container.googleapis.com"'
+
+
+def _container_audit_clause(kept: tuple[str, ...]) -> str:
+    """The clause that leaves out every GKE audit entry whose method isn't kept."""
+    if not kept:
+        return f"NOT {CONTAINER_SERVICE_TERM}"
+    methods = "|".join(kept)
+    return f'NOT ({CONTAINER_SERVICE_TERM} AND NOT protoPayload.methodName=~"[.]({methods})$")'
+
+
+# Both services' clauses, ANDed: what every logging read gets.
+COMPUTE_AUDIT_CLAUSE = (
+    f"{_compute_audit_clause(KEPT_COMPUTE_METHODS)} AND {_container_audit_clause(KEPT_CONTAINER_METHODS)}"
+)
 UNREADABLE_LOG_COMMAND = (
     "a logging read leaves out Compute Engine audit entries other than"
     " a short list of methods whose request carries no metadata, and the broker can't read this command's flags to"
