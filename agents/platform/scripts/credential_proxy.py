@@ -8642,6 +8642,8 @@ def drain_request_body(handler: BaseHTTPRequestHandler, max_bytes: int) -> None:
     unbounded stream from an unauthenticated caller to make an error message
     survive, which is the trade the size limit already refused.
     """
+    if getattr(handler, "connection", None) is None or getattr(handler, "_body_drained", False):
+        return
     if handler.headers.get("Transfer-Encoding"):
         return
     try:
@@ -8650,13 +8652,19 @@ def drain_request_body(handler: BaseHTTPRequestHandler, max_bytes: int) -> None:
         return
     if content_length <= 0 or content_length > max_bytes:
         return
+    consumed = getattr(handler.rfile, "consumed", None)
+    start = getattr(handler, "_body_start", None)
+    already_read = max(0, consumed - start) if consumed is not None and start is not None else 0
+    remaining = content_length - already_read
+    if remaining <= 0:
+        return
+    handler._body_drained = True
     previous_timeout = handler.connection.gettimeout()
     arm = getattr(handler, "_arm_request_read_deadline", None)
     if arm is not None:
         arm(AGENT_API_DRAIN_TIMEOUT_SECONDS)
     try:
         handler.connection.settimeout(AGENT_API_DRAIN_TIMEOUT_SECONDS)
-        remaining = content_length
         while remaining > 0:
             chunk = handler.rfile.read(min(remaining, AGENT_API_DRAIN_CHUNK_BYTES))
             if not chunk:
@@ -19564,9 +19572,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._handle_audit_reports()
 
     def _refuse_audit_report(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
-        """Answer a store request that is not relayed, draining a PUT body first."""
-        if self.command == "PUT":
-            drain_request_body(self, AUDIT_REPORT_MAX_BYTES)
+        """Answer a store request that is not relayed; _end_headers drains any PUT body."""
         self._json(status, payload)
 
     def _log_audit_report(self, status: int, outcome: str) -> None:
@@ -22979,21 +22985,38 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return True
         return consumed - start < self._body_length
 
+    def _unread_body_drain_limit(self, method: str | None = None) -> int:
+        if getattr(self, "principal", None) is None:
+            return self.max_request_bytes
+        path = urllib.parse.urlsplit(getattr(self, "path", "")).path
+        if (method or getattr(self, "command", None)) == "PUT" and is_audit_report_path(path):
+            return AUDIT_REPORT_MAX_BYTES
+        limit = self.max_request_bytes
+        if path.startswith(VCS_ROUTE_PREFIX):
+            return self._vcs_body_limit()
+        if path.startswith(SLACK_CHAT_ROUTE_PREFIX):
+            return max(limit, getattr(self, "slack_max_request_bytes", limit))
+        return limit
+
     def _end_headers(self) -> None:
         """end_headers, saying `Connection: close` first when the body is unread.
 
         Every response that goes through here is framed by a Content-Length,
         so the peer takes the connection as reusable unless told otherwise. A
         response written over a body no route read (a 401, 403 or 413 on a
-        POST, a GET carrying a body, a chunked body) closes with the answer,
-        so the unread bytes are never parsed as the next request; and the
-        close is announced in the response rather than found afterwards,
+        POST, a GET carrying a body, a chunked body) drains any framed body
+        within the route's size cap so closing the socket does not reset the
+        connection while body bytes are still arriving, and closes with the
+        answer, so the unread bytes are never parsed as the next request; and
+        the close is announced in the response rather than found afterwards,
         because Envoy returns a reusable connection to its pool the moment
         the response is complete and may dispatch another caller's request
         onto it before an unannounced close arrives. send_header sets
         close_connection on seeing the header.
         """
         if self._body_unread():
+            if self._body_length is not None:
+                drain_request_body(self, self._unread_body_drain_limit())
             self.send_header("Connection", "close")
         self.end_headers()
 
@@ -23026,7 +23049,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self.path = ""
         self.requestline = ""
         self.raw_requestline = b""
+        self.principal = None
         self._response_started = False
+        self._body_drained = False
         self._arm_request_read_deadline()
         try:
             super().handle_one_request()
@@ -23037,13 +23062,19 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         finally:
             self._disarm_request_read_deadline()
             self._leave_in_flight()
-        if not self.close_connection and self._body_unread():
-            # The last resort for a response written over a body no route
-            # read without going through _end_headers, which announces the
-            # close in the response: closing here is unannounced, and a peer
-            # may already have dispatched onto the connection, so every
-            # direct write goes through _end_headers and this should not fire.
-            self.close_connection = True
+        if self._response_started and self._body_unread():
+            # A response written over a body no route read without going
+            # through _end_headers (such as send_error(501) on an unhandled
+            # method or a non-audit-report PUT/DELETE): drain a framed body
+            # within the cap before closing so the peer does not receive a TCP
+            # reset while its body is still arriving. When no response was
+            # written (e.g. a request read timeout in
+            # BaseHTTPRequestHandler.handle_one_request), _response_started is
+            # False and we do not wait on a second drain.
+            if self._body_length is not None:
+                drain_request_body(self, self._unread_body_drain_limit())
+            if not self.close_connection:
+                self.close_connection = True
 
     def _leave_in_flight(self) -> None:
         if getattr(self, "_counted_in_flight", False):
@@ -23085,18 +23116,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 return False
         elif open_route or (method, parts.path) in DRAIN_OPEN_REPLY_ROUTES or not self.draining.is_set():
             return False
-        if method == "POST":
+        if method in ("POST", "PUT"):
             # Read first so 503 answers reach the peer instead of TCP resets,
-            # covering larger VCS bundle uploads and Slack event payloads too.
-            post_limit = self.max_request_bytes
-            if parts.path.startswith(VCS_ROUTE_PREFIX):
-                post_limit = self._vcs_body_limit()
-            elif parts.path.startswith(SLACK_CHAT_ROUTE_PREFIX):
-                post_limit = max(post_limit, getattr(self, "slack_max_request_bytes", post_limit))
-            drain_request_body(self, post_limit)
-        elif method == "PUT":
-            # An audit-report write (#5619), under its own cap.
-            drain_request_body(self, AUDIT_REPORT_MAX_BYTES)
+            # covering larger VCS bundle uploads, Slack event payloads, and
+            # audit-report writes (#5619) under their own caps.
+            drain_request_body(self, self._unread_body_drain_limit(method))
         self._busy(
             CommandSlotUnavailable(SHUTDOWN_DRAINING_ERROR, bound=ADMISSION_BOUND_DRAINING), before_admission=True
         )
