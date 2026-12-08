@@ -62,6 +62,7 @@ import pathlib
 import random
 import re
 import sys
+import zoneinfo
 
 import yaml
 
@@ -181,15 +182,26 @@ STEP_SUMMARY_ENV = "GITHUB_STEP_SUMMARY"
 # repository anyone can read, and a secret is masked there. The value is a JSON
 # list of objects: `login`, `back` (the first day the person reviews again) and
 # optionally `from` (the first day away; without it the person is away
-# already), both dates as `YYYY-MM-DD` and read in UTC. For the same reason
-# the log names who was passed over and never a date, and a warning about an
-# entry names its position in the list and nothing it holds.
+# already), both dates as `YYYY-MM-DD` and read on the `AWAY_ZONE` clock.
+# Because the log is public, it names who was passed over and never a date,
+# and a warning about an entry names its position in the list and nothing it
+# holds. The time away starts before `from`: at `AWAY_STARTS_AT` on the last
+# weekday before it, because a request made that evening would sit unread
+# until `back` (a Monday away starts on the Friday evening).
 AWAY_ENV = "REVIEWERS_AWAY"
 AWAY_LOGIN_KEY = "login"
 AWAY_FROM_KEY = "from"
 AWAY_BACK_KEY = "back"
 # `date.fromisoformat` alone also takes `20270105` and week dates, on some Pythons.
 AWAY_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+# The clock the list's dates are read on: one zone for every entry, so the
+# list reads the same to whoever sets it.
+AWAY_ZONE = zoneinfo.ZoneInfo("America/Toronto")
+# The end of the working day: a request made after it is not read that day.
+AWAY_STARTS_AT = datetime.time(hour=17)
+# `date.weekday()` of the first day of the weekend; public holidays are not known here.
+AWAY_WEEKEND_STARTS = 5
+ONE_DAY = datetime.timedelta(days=1)
 # What the hand-off comment says beside a reviewer who was asked while away, so
 # the author who is told to wait knows what for. No date: the comment is as
 # public as the log, which names the same login and no more.
@@ -508,8 +520,27 @@ def _away_date(entry, key):
         return None
 
 
-def parse_away(raw, today):
-    """Who the away list says is away on `today`: {lower-cased login: the day they are back}.
+def away_starts(first_day):
+    """When time away whose first day is `first_day` starts, on the `AWAY_ZONE` wall clock.
+
+    `AWAY_STARTS_AT` on the last weekday before `first_day`: Friday evening
+    for a Monday, and for a Saturday or a Sunday too.
+    """
+    try:
+        day = first_day - ONE_DAY
+        while day.weekday() >= AWAY_WEEKEND_STARTS:
+            day -= ONE_DAY
+    except OverflowError:
+        # No day before the calendar's first: away since before it.
+        return datetime.datetime.min
+    return datetime.datetime.combine(day, AWAY_STARTS_AT)
+
+
+def parse_away(raw, now):
+    """Who the away list says is away at `now`: {lower-cased login: the day they are back}.
+
+    `now` is an aware datetime, read on the `AWAY_ZONE` clock. An entry
+    covers from `away_starts` of its `from` until its `back` day begins.
 
     `raw` is the list as `AWAY_ENV` carries it. Everything that goes wrong
     reads as nobody away, never as a failure: an unset or blank list, one that
@@ -518,8 +549,11 @@ def parse_away(raw, today):
     every pull request its reviewer. The malformed cases leave a warning on
     the run. An entry whose `back` has passed is the list's ordinary state
     the week after a holiday and is dropped without one. Of two entries for
-    one login that both cover today, the later return stands.
+    one login that both cover `now`, the later return stands.
     """
+    # Wall-clock values with no zone attached compare as the clock reads, across a clock change.
+    local = now.astimezone(AWAY_ZONE).replace(tzinfo=None)
+    today = local.date()
     if raw is None or not raw.strip():
         return {}
     try:
@@ -549,7 +583,7 @@ def parse_away(raw, today):
         if problem:
             log(f"{WORKFLOW_WARNING_PREFIX}entry {position} of {AWAY_ENV} {problem}; ignoring it")
             continue
-        if today >= back or (start is not None and today < start):
+        if today >= back or (start is not None and local < away_starts(start)):
             continue
         login = entry[AWAY_LOGIN_KEY].lower()
         away[login] = max(back, away.get(login, back))
@@ -704,7 +738,7 @@ def select_reviewers(config, changed_files, author, rng=random, approvers_by_fil
     it is for a pull request with no changed files.
 
     `away`, {lower-cased login: the day they are back} from `parse_away`, is
-    who not to ask today. They leave the pool and the defaults before any
+    who not to ask now. They leave the pool and the defaults before any
     draw. Where that leaves nobody in the pool, the default reviewers who
     are here are drawn from. Where it leaves nobody at all -- there, or for a
     file only they approve -- the one back soonest is asked, since a pull
@@ -1300,7 +1334,7 @@ def main(argv=None):
             return 0
 
     rng = random.Random(args.seed) if args.seed is not None else random
-    away = parse_away(os.environ.get(AWAY_ENV), datetime.datetime.now(datetime.timezone.utc).date())
+    away = parse_away(os.environ.get(AWAY_ENV), datetime.datetime.now(datetime.timezone.utc))
     reviewers = select_reviewers(
         config, changed_files, author, rng=rng, approvers_by_file=None if self_approved else by_file, away=away
     )

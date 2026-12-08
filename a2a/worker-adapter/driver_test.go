@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -16,159 +15,6 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
-
-// TestTheClaudeDecoderMapsEachLine: the Claude driver's decoder turns each
-// stream-json line into the events supervise used to read off the line
-// itself, field for field.
-func TestTheClaudeDecoderMapsEachLine(t *testing.T) {
-	cases := []struct {
-		name string
-		line string
-		want []Event
-	}{
-		{"init", `{"type":"system","subtype":"init","session_id":"s-1","model":"m-1"}`,
-			[]Event{{Kind: EventInit, Session: "s-1", Model: "m-1"}}},
-		{"init with an off-shape model", `{"type":"system","subtype":"init","session_id":"s-1","model":7}`,
-			[]Event{{Kind: EventInit, Session: "s-1", ModelDropped: true}}},
-		{"another system line", `{"type":"system","subtype":"compact"}`, nil},
-		{"assistant blocks in order", `{"type":"assistant","message":{"content":[` +
-			`{"type":"thinking","thinking":"hm"},{"type":"thinking","thinking":""},` +
-			`{"type":"text","text":"doing it"},{"type":"text","text":""},` +
-			`{"type":"tool_use","name":"Write","input":{"file_path":"x"}},{"type":"image"}]}}`,
-			[]Event{
-				{Kind: EventThinking, Text: "hm"},
-				{Kind: EventProgress, Text: "doing it"},
-				{Kind: EventActivity, Tool: "Write", Input: json.RawMessage(`{"file_path":"x"}`)},
-			}},
-		{"assistant with no message", `{"type":"assistant"}`, nil},
-		// Every tool_result on a user message is one event, its content as
-		// the seen set reads it: a string as it is, a block list as its text
-		// blocks' texts. A result with no content is an event with none;
-		// any other block is no event.
-		{"user tool results", `{"type":"user","message":{"role":"user","content":[` +
-			`{"type":"tool_result","tool_use_id":"t1","content":"one"},` +
-			`{"type":"text","text":"not a result"},` +
-			`{"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"a"},{"type":"image","source":{"data":"aW1n"}},{"type":"text","text":"b"}]},` +
-			`{"type":"tool_result","tool_use_id":"t3"},` +
-			`{"type":"tool_result","tool_use_id":"t4","content":"four"}]}}`,
-			[]Event{
-				{Kind: EventToolResult, CallID: "t1", ToolResult: json.RawMessage(`"one"`)},
-				{Kind: EventToolResult, CallID: "t2", ToolResult: json.RawMessage(`["a","b"]`)},
-				{Kind: EventToolResult, CallID: "t3"},
-				{Kind: EventToolResult, CallID: "t4", ToolResult: json.RawMessage(`"four"`)},
-			}},
-		{"user prompt echo", `{"type":"user","message":{"role":"user","content":"a prompt"}}`, nil},
-		{"one tool result", `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"exit status 77"}]}}`,
-			[]Event{{Kind: EventToolResult, CallID: "t1", ToolResult: json.RawMessage(`"exit status 77"`)}}},
-		{"two parallel tool results", `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1"},{"type":"text","text":"x"},{"type":"tool_result","tool_use_id":"t2"}]}}`,
-			[]Event{{Kind: EventToolResult, CallID: "t1"}, {Kind: EventToolResult, CallID: "t2"}}},
-		{"tool calls with their ids, one of them a skill call", `{"type":"assistant","message":{"content":[` +
-			`{"type":"tool_use","id":"t1","name":"Bash","input":{"skill":"not-a-skill-call"}},` +
-			`{"type":"tool_use","id":"t2","name":"Skill","input":{"skill":"triage","args":"x"}},` +
-			`{"type":"tool_use","id":7,"name":"Skill","input":{"skill":7}}]}}`,
-			[]Event{
-				{Kind: EventActivity, Tool: "Bash", Input: json.RawMessage(`{"skill":"not-a-skill-call"}`), CallID: "t1"},
-				{Kind: EventActivity, Tool: "Skill", Input: json.RawMessage(`{"skill":"triage","args":"x"}`), CallID: "t2", SkillCall: true, Skill: "triage"},
-				{Kind: EventActivity, Tool: "Skill", Input: json.RawMessage(`{"skill":7}`), SkillCall: true},
-			}},
-		{"tool results with their error flags", `{"type":"user","message":{"content":[` +
-			`{"type":"tool_result","tool_use_id":"t1","content":"x","is_error":true},` +
-			`{"type":"tool_result","tool_use_id":"t2","content":"x","is_error":false},` +
-			`{"type":"tool_result","tool_use_id":["t3"],"content":"x","is_error":"true"}]}}`,
-			[]Event{
-				{Kind: EventToolResult, CallID: "t1", Failed: true, ToolResult: json.RawMessage(`"x"`)},
-				{Kind: EventToolResult, CallID: "t2", ToolResult: json.RawMessage(`"x"`)},
-				{Kind: EventToolResult, ToolResult: json.RawMessage(`"x"`)},
-			}},
-		{"a user line with no tool result", `{"type":"user","message":{"content":[{"type":"text","text":"steer"}]}}`, nil},
-		{"user with no message", `{"type":"user"}`, nil},
-		{"success", `{"type":"result","subtype":"success","result":"done"}`,
-			[]Event{{Kind: EventResult, Text: "done", Token: "success"}}},
-		{"error subtype", `{"type":"result","subtype":"error_max_turns","is_error":true,"result":"out"}`,
-			[]Event{{Kind: EventResult, Text: "out", Failed: true, Token: "error_max_turns"}}},
-		{"is_error on success", `{"type":"result","subtype":"success","is_error":true,"result":"x"}`,
-			[]Event{{Kind: EventResult, Text: "x", Failed: true, Token: "success"}}},
-		// A result with no subtype is Failed with an empty token, which
-		// supervise has always completed with the result's text.
-		{"no subtype", `{"type":"result","result":"x"}`,
-			[]Event{{Kind: EventResult, Text: "x", Failed: true}}},
-		{"unknown type", `{"type":"stream_event"}`, nil},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := claudeDriver{}.NewDecoder().Decode([]byte(tc.line))
-			if err != nil {
-				t.Fatalf("decode: %v", err)
-			}
-			for i := range got {
-				got[i].Telemetry = resultTelemetry{}
-			}
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("events\n got %+v\nwant %+v", got, tc.want)
-			}
-		})
-	}
-	if _, err := (claudeDriver{}).NewDecoder().Decode([]byte("not json")); err == nil {
-		t.Fatal("a non-JSON line decoded")
-	}
-}
-
-// TestTheClaudeDecoderCarriesTheResultTelemetry: a result line's figures
-// reach the event as the line's own telemetry, with no model: the adapter
-// adds the init line's.
-func TestTheClaudeDecoderCarriesTheResultTelemetry(t *testing.T) {
-	line := `{"type":"result","subtype":"success","result":"x","usage":{"input_tokens":3,"cache_read_input_tokens":4,"output_tokens":5},"total_cost_usd":0.5,"duration_ms":"slow"}`
-	evs, err := claudeDriver{}.NewDecoder().Decode([]byte(line))
-	if err != nil || len(evs) != 1 {
-		t.Fatalf("decode: %v %+v", err, evs)
-	}
-	tel := evs[0].Telemetry
-	if tel.usage.InputTokens != 7 || tel.usage.OutputTokens != 5 || tel.usage.Model != "" {
-		t.Errorf("usage %+v", tel.usage)
-	}
-	if !tel.hasTotal || tel.total != 0.5 {
-		t.Errorf("total %v %v", tel.total, tel.hasTotal)
-	}
-	if !reflect.DeepEqual(tel.dropped, []string{"duration_ms"}) {
-		t.Errorf("dropped %v", tel.dropped)
-	}
-}
-
-// TestTheClaudeDriverKeepsTheHarnessContract: the Claude driver's stdin line,
-// resume flag, config directory and published name are what the adapter used
-// to hard-code.
-func TestTheClaudeDriverKeepsTheHarnessContract(t *testing.T) {
-	d := Config{}.driver()
-	if d.Harness() != persona.ClaudeCode {
-		t.Errorf("harness %q", d.Harness())
-	}
-	line, err := d.EncodeUser("hi \"there\"")
-	if err != nil || string(line) != `{"type":"user","message":{"role":"user","content":"hi \"there\""}}` {
-		t.Errorf("stdin line %s %v", line, err)
-	}
-	base := []string{"claude", "--print"}
-	if got := d.WithResume(base, "s-1"); !reflect.DeepEqual(got, []string{"claude", "--print", "--resume", "s-1"}) {
-		t.Errorf("resume argv %v", got)
-	}
-	if !reflect.DeepEqual(base, []string{"claude", "--print"}) {
-		t.Errorf("WithResume modified its argv: %v", base)
-	}
-	if got := d.WithResume(base, ""); !reflect.DeepEqual(got, base) {
-		t.Errorf("no-resume argv %v", got)
-	}
-	if got := d.ConfigDirEnv("/cfg"); got != "CLAUDE_CONFIG_DIR=/cfg" {
-		t.Errorf("config dir env %q", got)
-	}
-	if !d.ConfiguresMCP([]string{"claude", MCPConfigFlag, "{}"}) || d.ConfiguresMCP(base) {
-		t.Error("ConfiguresMCP does not follow --mcp-config")
-	}
-	if d.HoldsSteers() {
-		t.Error("the Claude driver holds steers")
-	}
-	if err := d.PrepareTurn(context.Background(), TurnDirs{}); err != nil {
-		t.Errorf("PrepareTurn: %v", err)
-	}
-}
 
 // toyDriver speaks a made-up dialect, so a task it runs through Run shows the
 // adapter assumes nothing of Claude's stream-json. stdin lines are "TOY
@@ -200,12 +46,6 @@ func (*toyDriver) WithResume(argv []string, id string) []string {
 	}
 	return append(append([]string(nil), argv...), "--again", id)
 }
-
-func (*toyDriver) WithDelegateServerEnv(argv []string, _, _ string) ([]string, bool) {
-	return argv, false
-}
-
-func (*toyDriver) ConfiguresMCP([]string) bool { return false }
 
 func (*toyDriver) ConfigDirEnv(dir string) string { return "TOY_HOME=" + dir }
 
@@ -689,14 +529,6 @@ var productionDriverToolSteps = []struct {
 	steps    int
 	contents []string
 }{
-	{"claude", claudeDriver{}, []string{
-		`{"type":"system","subtype":"init","session_id":"s","model":"m"}`,
-		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"kubectl get pods"}}]}}`,
-		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}`,
-		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{}},{"type":"tool_use","id":"t3","name":"Read","input":{}}]}}`,
-		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2"},{"type":"tool_result","tool_use_id":"t3"}]}}`,
-		`{"type":"result","subtype":"success","result":"done"}`,
-	}, 3, []string{"ok", "", ""}},
 	// agy 1.5.13 as recorded: one shell step that ends DONE, across two
 	// turns, and one that ends ERROR when headless approval was refused.
 	{"agy done", agyDriver{}, agyFixtureLines("tool"), 1, []string{"slept"}},

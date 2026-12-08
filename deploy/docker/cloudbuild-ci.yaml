@@ -242,8 +242,8 @@ steps:
   # which copies the credential broker's shim client from agents/platform/scripts - each
   # Dockerfile's header says which. One step rather than six: they share the Go
   # module download layer, which the daemon serves to the ones after the first.
-  # The cluster, tse and fleet-audit AgentProfiles' personas
-  # (a2a/Dockerfile.persona-cluster, -tse and -fleet-audit, contexts
+  # The cluster, tse, fleet-audit and helpers AgentProfiles' personas
+  # (a2a/Dockerfile.persona-cluster, -tse, -fleet-audit and -helpers, contexts
   # agents/<name>/persona, as docker-publish-ghcr.yml builds them) ride along:
   # Debian images with one COPY each, so they add seconds, not minutes.
   # Nothing here depends on the platform image, so the step starts at once,
@@ -291,6 +291,8 @@ steps:
         build_and_push persona-tse "$_PERSONA_TSE_URI" agents/tse/persona
         # The fleet-audit profile's persona, the same shape (#5623).
         build_and_push persona-fleet-audit "$_PERSONA_FLEET_AUDIT_URI" agents/fleet-audit/persona
+        # The helpers profile's persona, the same shape (#5622).
+        build_and_push persona-helpers "$_PERSONA_HELPERS_URI" agents/helpers/persona
 
   # The Hermes bridge sidecar (a2a/Dockerfile.hermes-bridge), under the same
   # flag and the same no-op rule. It is the bridge binary on the distroless
@@ -355,6 +357,9 @@ steps:
   # inside itself for the reason the a2a step gives. Stdlib Python on a slim
   # base, from the repository root because it carries the install's scrubbers
   # from agents/ and their shell reader from bench/; nothing here waits for it.
+  # _REPLAY_SHADOW_PROXY_CONTEXT is that root: `.` unless
+  # EVAL_REPLAY_PROXY_FROM_BASE=true, when hack/ci-deploy.sh points it at the
+  # pull request's base files it extracted into the upload.
   - id: replay-shadow-proxy
     name: "gcr.io/cloud-builders/docker"
     entrypoint: "bash"
@@ -369,6 +374,7 @@ steps:
           echo "replay-shadow-proxy: not requested (EVAL_REPLAY_SHADOW unset); skipping"
           exit 0
         fi
+        cd "$_REPLAY_SHADOW_PROXY_CONTEXT"
         docker build --platform linux/amd64 -t "$_REPLAY_SHADOW_PROXY_URI" -f hack/replay-proxy/Dockerfile \
           --build-arg PYTHON_IMAGE="$_DOCKER_HUB_MIRROR/library/python" .
         docker push "$_REPLAY_SHADOW_PROXY_URI"
@@ -439,6 +445,10 @@ substitutions:
   _PERSONA_CLUSTER_URI: ""
   _PERSONA_TSE_URI: ""
   _PERSONA_FLEET_AUDIT_URI: ""
+  _PERSONA_HELPERS_URI: ""
   # Empty means the replay-shadow-proxy step is a no-op; hack/ci-deploy.sh sets
   # it under EVAL_REPLAY_SHADOW=true.
   _REPLAY_SHADOW_PROXY_URI: ""
+  # The directory it builds from; ci-deploy.sh sets it only under
+  # EVAL_REPLAY_PROXY_FROM_BASE=true.
+  _REPLAY_SHADOW_PROXY_CONTEXT: "."
