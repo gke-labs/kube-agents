@@ -4435,36 +4435,40 @@ infra_lock_exempt() { # <task-name>
     # on the host cluster, through a kubeconfig of its own. In the install it
     # writes one daemon session, with the ledger row and card that its event
     # produces, which no other stack rewrites, so it needs no state lock.
-    # fleet-audit-scheduled-run-files-the-finding and
-    # fleet-audit-scheduled-drift-run-files-the-finding each wait out one full
+    # fleet-audit-scheduled-run-files-the-finding and the other
+    # fleet-audit-scheduled-*-run-files-the-finding cases, on
+    # bench/tf/prebuilt/audit-chat-report, each wait out one full
     # scheduled audit inside its stack's apply, for up to its run_wait, past
     # INFRA_LOCK_LONGEST_HOLD_SECONDS. In the install its stack moves one
     # stream's stored report and digest record aside and puts them back, which
-    # its stream lock (audit_streams) keeps to one unit at a time, and it
-    # writes that stream's entry in the Platform Agent's cron roster.
-    # oobe-first-run-audits' and unchanged-manifest-digest's stacks write
-    # that roster too: the nightly's main part runs their cases in other
+    # its stream lock (audit_streams) keeps to one unit at a time; it writes
+    # that stream's entry in the Platform Agent's cron roster and the stack's
+    # one state file, which its state lock (unit_state_lock) keeps to one unit
+    # at a time. oobe-first-run-audits' and unchanged-manifest-digest's stacks
+    # write that roster too: the nightly's main part runs their cases in other
     # shards, on other installs (scripts/test_ci_eval_nightly.py holds that),
-    # and a run of every case on one install has no lock between them. The two
-    # audit-chat-report cases also share that stack's state file
-    # (.bench-audit-chat-report.json), which each apply cleans first: they too
-    # run in different shards, and on one install nothing keeps them apart.
-    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding) return 0 ;;
+    # and a run of every case on one install has no lock between those stacks.
+    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding) return 0 ;;
   esac
   return 1
 }
 # The agent-install state a case's stack rewrites that another case's stack
 # rewrites too, as a lock name, or nothing. "onboarding" is the onboarding
 # markers (.bootstrap_scan_filed, .bootstrap_handoff_filed) and the Planning
-# Agent's `oobe` cron job. The infra lock cannot keep an exempt case apart
-# from the others, so this lock does. One state has no lock: the Platform
-# Agent's cron roster, which the stacks infra_lock_exempt's comment names
-# each write an entry of. Their cases run in different shards of the
-# nightly's main part instead (scripts/test_ci_eval_nightly.py), and a run
-# of every case on one install has no lock between them.
+# Agent's `oobe` cron job. "audit-chat-report" is that stack's state file
+# (.bench-audit-chat-report.json), which each apply clears first and the
+# grade reads for its clock, and the cron roster entries its cases fire and
+# pause again; every case on the stack holds it. The infra lock cannot keep
+# an exempt case apart from the others, so this lock does. Across stacks the
+# Platform Agent's cron roster has no lock: oobe-first-run-audits',
+# unchanged-manifest-digest's and audit-chat-report's cases each write an
+# entry of it, and run in different shards of the nightly's main part
+# instead (scripts/test_ci_eval_nightly.py), with no lock between those
+# stacks in a run of every case on one install.
 unit_state_lock() { # <task-name>
   case "$1" in
     oobe-first-run-audits | bootstrap-discovery-fanout | bootstrap-discovery-capped | bootstrap-inventory-ranking-delivery | bootstrap-inventory-posture-scope) echo "onboarding" ;;
+    fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-chat-report-is-the-report) echo "audit-chat-report" ;;
   esac
 }
 
@@ -5212,6 +5216,10 @@ unit_cost_hint() {
     # audit; the scheduled drift run is unmeasured on the lane (the requested
     # one is consistency-drift-outlier's), priced as the case above.
     fleet-audit-scheduled-drift-run-files-the-finding) echo 1200 ;;
+    # The same stack firing five more audit jobs, each a full audit; their
+    # scheduled runs are unmeasured on the lane, priced as the case above
+    # (obtainability's requested run has taken about 16 minutes).
+    fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding) echo 1200 ;;
     # The stack of fleet-audit-unchanged-finding-keeps-wording and the same
     # full drift audit, with another plant state. Unmeasured on the lane.
     fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 900 ;;
@@ -5713,8 +5721,9 @@ fi
 #                 and same-task reps share a tofu stack directory and cluster
 #                 name. Serial reps are also what keeps them comparable.
 #   per state  -- cases whose stacks rewrite the same agent-install state
-#                 (unit_state_lock) never overlap; the cron roster is the
-#                 state with no such lock (unit_state_lock's comment). A unit
+#                 (unit_state_lock) never overlap; the cron roster, across
+#                 stacks, is the state with no such lock (unit_state_lock's
+#                 comment). A unit
 #                 off the infra lock
 #                 takes it after its streams and wait_platform_runs; a
 #                 stack-bearing unit takes it only while it holds the infra

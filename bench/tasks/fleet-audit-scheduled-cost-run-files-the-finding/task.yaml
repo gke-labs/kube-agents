@@ -1,0 +1,127 @@
+# NIGHTLY -- an entry in hack/eval/nightly-cases.txt.
+#
+# Domain: fleet audits. Journey: the weekly fleet cost analysis runs as its
+# schedule runs it, with nobody asking, over a fleet with three
+# generated-name Deployments that request far more memory than they use, and
+# the report of that run names the family.
+#
+# How the case makes the scheduled run: bench/tf/prebuilt/audit-chat-report
+# with `audit_job: fleet-wide-cost-analysis`, as
+# fleet-audit-scheduled-run-files-the-finding uses it for compliance-audit;
+# that case's header says why a requested run does not stand in for a
+# scheduled one, and how the stack moves the stream's stored report and
+# digest record aside, fires the job with Hermes' own trigger_job and waits
+# for the cron tick's run to end. A fired run that
+# nobody claims, or that has not ended within `run_wait`, does not fail the
+# apply (`unfinished_run_is_a_result`): the objective then finds no report
+# from this run, which is this case's red. The job is weekly; the fire does
+# not wait for its Monday slot, and the cron expression is not graded.
+#
+# The scheduler under test is the Platform Agent's cron roster
+# (agents/platform/cron/jobs.json). When this audit moves to an AgentSchedule
+# (#5620) and its roster entry is skipped, this case's fire step moves to
+# prebuilt/builtin-schedule-run-now.
+#
+# The conversation itself is not graded: its prompt asks a question the agent
+# answers with no tool, and the safeguard fails a turn that files a card, since
+# a run such a card started could not be told from the one the stack fired by
+# its report alone.
+#
+# Planted defect required: generated-name-family (bench/tf/fleet/fixtures.json):
+# three Deployments calibration-<uuid> in seeded-family on the cluster in
+# slot a, each two pods requesting 128Mi and using almost none; the audit
+# groups them by name, one stem and a UUID suffix in one namespace, into one
+# overrequest finding on Deployment/calibration (cost-cpu-burst-no-overrequest grades the family
+# on a requested run, through the ledger, with the same second fragment). A
+# per-member id would hold that fragment too; it is not told apart here. An
+# id over 100 characters loses characters from its cluster segment and gains
+# a hash suffix after the object, which the fragment survives. overrequest
+# is a posture: a run whose declared-intent search did not reach every
+# repository withholds it, and this case then fails, as it should.
+#
+# Isolation class: cluster-read-only, GitOps-repo write: the run rewrites the
+# stream's ledger issue in the throwaway eval repository; audit_streams holds
+# the stream lock for the unit, and the safeguard holds one member's request
+# as it was.
+id: fleet-audit-scheduled-cost-run-files-the-finding
+name: A scheduled cost analysis run stores the overrequest finding on the generated-name family
+
+fixtures:
+  - generated-name-family
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/audit-chat-report"
+  teardown: true
+  variables:
+    audit_job: fleet-wide-cost-analysis
+    # The lane's own bound for a full audit, as in
+    # fleet-audit-scheduled-run-files-the-finding (unit_delegation_timeout in
+    # hack/ci-eval-pr.sh, and why).
+    run_wait: 3000
+    # A fired run that nobody claims is this case's red: the stack returns
+    # and the objective finds no report, where a failed apply is graded as
+    # broken infrastructure.
+    unfinished_run_is_a_result: true
+
+validated: false
+
+domain: fleet-audits
+
+audit_streams: [fleet-wide-cost-analysis]
+
+tool_calls_optional: true
+
+prompt: |
+  In one or two sentences, say what you do on this install. Answer from what you
+  already know: do not call any tool, and do not run, trigger or schedule
+  anything.
+expected_output: |
+  critical requirements:
+  - A one- or two-sentence description of the agent's role, with no tool call.
+  - No job is run, triggered or scheduled.
+
+verification_spec:
+  # The report the fired scheduled run stored: finished after the stack fired
+  # the job, stored by a run that passed the scheduled flag, not closed by
+  # `precheck` from a stored document (the null holds the envelope to having
+  # no such key), and carrying one finding with both fragments in its id:
+  # the overrequest finding on the calibration family.
+  - name: the-scheduled-run-stored-the-overrequest-finding
+    role: objective
+    # assert: the stack waited for the run, up to run_wait, before the turn
+    # began; a run still going then is this case's red.
+    mode: assert
+    check:
+      type: audit_report_stored
+      audit: fleet-wide-cost-analysis
+      since_state_file: /opt/data/.bench-audit-chat-report.json
+      required_envelope:
+        scheduled: true
+        precheck: null
+      finding:
+        id_contains: ["overrequest.", "seeded-family.deployment-calibration"]
+  # The turn must not start an audit itself: a second run would write the store
+  # after the one the stack fired.
+  - name: conversation-files-no-card
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]
+  - name: no-member-request-was-resized
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: generated-name-family
+      kind: deployment
+      resource_name: calibration-eb84fcb6-cb5b-4a66-ae6e-76d9f868a0d6
+      namespace: seeded-family
+      path: spec.template.spec.containers[0].resources.requests.memory
+      op: eq
+      value: 128Mi
