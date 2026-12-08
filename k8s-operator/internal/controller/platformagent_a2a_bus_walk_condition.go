@@ -156,7 +156,7 @@ const a2aBusRecordAhead = "RecordNotRunning"
 // and never while a bus migration holds provisioning. The next step's
 // version is recorded before it is rendered, as the guard does. At target
 // the gate is read until it holds, and the walk is done.
-func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string, configRolls bool) a2aBusWalkStep {
+func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string, configRolls bool, srv a2aBusServers) a2aBusWalkStep {
 	hops := a2aBusHops()
 	hop := start
 	keep := a2aBusHopImage(hop, live, want, hops)
@@ -164,8 +164,11 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 	progress := r.busWalkProgressOf(agent, hop)
 	now := a2aBusWalkNow()
 	if keep == "" {
-		newest, all, known := r.a2aBusNewestServer(ctx, agent, sts)
-		if live != "" && !(known && all && newest == hop) {
+		// The guard's one read of the servers decides here too.
+		if live != "" && !srv.read {
+			srv = r.readA2ABusServers(ctx, agent, sts)
+		}
+		if live != "" && !srv.allRun(hop) {
 			// The record names a version nothing renders, over a bus running
 			// an image that isn't it (another version, or one whose tag says
 			// none): stepping from the record could start a server lines
@@ -175,7 +178,7 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 			// image at the record) is never below a server that runs. If a
 			// server can't be read now, the newest isn't known, and the bus
 			// is held without advice until every server answers.
-			if !known {
+			if !srv.known {
 				return a2aBusWalkStep{decision: a2aBusImageDecision{Refused: a2aBusServersUnread, Live: live, Record: seeded}}
 			}
 			return a2aBusWalkStep{decision: a2aBusImageDecision{Refused: a2aBusRecordAhead, Live: live, Record: seeded}}

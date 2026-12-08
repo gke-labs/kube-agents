@@ -86,13 +86,15 @@ or adds a version, or whose image tag says another version, isn't used. A record
 version no hop or running image has holds the bus unless every server runs it, when the walk
 takes the next step. A
 StatefulSet image newer than the record doesn't decide where the walk starts; the servers do.
-The newest version any server reports from `/varz` becomes the record when it's above it. If
-every server still runs the recorded version, the walk goes on from the record and replaces the
-newer image. A server that can't be read holds the bus. Under any image, a server above the record raises the record to its version,
-and holds the bus if not every server runs it. Such a hold records the newest version any
-server reports and advises setting the StatefulSet's server container image to it, not
-`A2A_NATS_IMAGE`, which pins. So the
-walk never renders below what has run. The
+The hold rule: a server that answers with a version above the record raises the record, which the
+operator never lowers. Any change of the bus image waits for every server to answer, and the image
+must be no older than the record and at most one released minor line above every server (2.13 was
+never released, so 2.12 to 2.14 is one line). Otherwise the bus is held, decided again on every
+reconcile. A hold offers a safe image when there is one, on the StatefulSet's server container
+rather than `A2A_NATS_IMAGE`, which pins. When servers are more than a line apart it says no image
+is safe and names the ways out, removing the annotation (which loses the bus's data) among them.
+A steady bus is read again only when a bus pod changes. So the walk never renders below what has
+run. The
 last step is gated before `Current`, except after an operator restart during its roll. The walk's
 progress is in the operator's memory; after a restart it resumes on the recorded hop and counts
 its reads afresh. An operator rolled back mid-walk to 0.51.0 or later keeps the newer server
