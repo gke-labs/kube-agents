@@ -121,7 +121,6 @@ mcp_servers:
         - list_k8s_events
         - list_node_pools
         - list_operations
-        - run_preflight_check
 
 # Explicitly list platform_toolsets (reserved Hermes key) to bypass the upstream
 # loader prefix-mapping bug. Scoped: no mcp-platform_control.
