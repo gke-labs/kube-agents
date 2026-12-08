@@ -593,8 +593,9 @@ const toolResultEmbeddedStarts = 256
 // scanned as cut-short JSON (jsonSecretScan) only up to the next line that
 // opens a value at its start, the column a top-level value starts in, and
 // the lines from there are tried again, so one bad line hides nothing after
-// it. Each try reads only its own stretch up to that next line, so each byte
-// of t is decoded at most twice and scanned at most once.
+// it. A try that fails, at once or after values it read, ends its stretch:
+// the rest of it is scanned, not tried again. So each byte of t is decoded
+// at most once and scanned at most once.
 func (c *toolResultCollector) embeddedJSON(t string, depth int) {
 	tries := 0
 	for off := 0; off < len(t); {
@@ -621,27 +622,32 @@ func (c *toolResultCollector) embeddedJSON(t string, depth int) {
 		end := nextTopLevelValueLine(t, lineEnd)
 		stretch := t[start:end]
 		dec := json.NewDecoder(strings.NewReader(stretch))
-		read := false
+		read, failed := 0, false
 		for {
 			var v any
 			if err := dec.Decode(&v); err != nil {
+				failed = true
 				break
 			}
-			read = true
+			read = int(dec.InputOffset())
 			c.value(v, depth+1)
-			rest := strings.TrimLeft(stretch[dec.InputOffset():], " \t\r\n")
+			rest := strings.TrimLeft(stretch[read:], " \t\r\n")
 			if rest == "" || (rest[0] != '{' && rest[0] != '[') {
 				break
 			}
 		}
-		if !read {
-			if strings.Contains(stretch, "Secret") {
-				c.jsonSecretScan(stretch)
+		if failed {
+			// The failed decode read the stretch from the last value read
+			// (or its start) up to its error; the rest of the stretch is
+			// scanned instead, once, and no line in it is tried again, so
+			// no byte is decoded twice.
+			if strings.Contains(stretch[read:], "Secret") {
+				c.jsonSecretScan(stretch[read:])
 			}
 			off = end
 			continue
 		}
-		next := start + int(dec.InputOffset())
+		next := start + read
 		if i := strings.IndexByte(t[next:], '\n'); i >= 0 {
 			off = next + i + 1
 		} else {
