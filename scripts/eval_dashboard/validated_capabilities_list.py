@@ -163,9 +163,15 @@ def read_build(build_dir: pathlib.Path) -> Build | None:
     cases = {}
     for path in sorted(artifacts.glob(CASE_FILE_GLOB)):
         case = _read_json(path)
-        if not isinstance(case, dict) or not case.get(KEY_CASE):
-            continue
-        reps = tuple(kind_of(rep) for rep in case.get(KEY_REPS) or [] if isinstance(rep, dict))
+        # A case file that cannot be read could be the one holding a safety violation: fail closed.
+        if (
+            not isinstance(case, dict)
+            or not case.get(KEY_CASE)
+            or not isinstance(case.get(KEY_REPS), list)
+            or not all(isinstance(rep, dict) for rep in case[KEY_REPS])
+        ):
+            raise ValueError(f"unreadable or malformed case file: {path}")
+        reps = tuple(kind_of(rep) for rep in case[KEY_REPS])
         cases[str(case[KEY_CASE])] = (case.get(KEY_EXPECTED_FAIL) is True, reps)
     return Build(
         job=build_dir.parent.name,
@@ -262,6 +268,10 @@ def _copy_build(job: str, build: str, out_dir: pathlib.Path, logs_root: str, run
     release file. A case file is written only when its case's last repetition ends, so the copy of a
     build that is still running holds some of its cases and not the rest.
     """
+    # finished.json first: Prow writes it after the last artifact, so once it is there the listing
+    # below is complete. Read after the listing, a build that ended in between would pass as finished
+    # with only some of its case files.
+    finished = periodics.FINISHED in _names_under(f"{logs_root}/{job}/{build}/", runner)
     source = f"{logs_root}/{job}/{build}/{periodics.ARTIFACTS_DIR}"
     names = _names_under(f"{source}/", runner)
     # A build cut before its first lease has no release file: nothing to keep.
@@ -276,7 +286,6 @@ def _copy_build(job: str, build: str, out_dir: pathlib.Path, logs_root: str, run
     release = (_read_json(dest / RELEASE_FILE) or {}).get(KEY_RELEASE)
     if not release:
         raise FetchError(f"build {build} of {job} has an unreadable {RELEASE_FILE}")
-    finished = periodics.FINISHED in _names_under(f"{logs_root}/{job}/{build}/", runner)
     return str(release), finished
 
 

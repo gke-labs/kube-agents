@@ -8,6 +8,7 @@ file names identifiers only.
 
 import json
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -350,6 +351,24 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(self.copied(JOB), ["13"])
         self.assertEqual(vcl.validated_list(vcl.read_lane(self.out))["release"], "0.47.0")
 
+    def test_a_build_that_finishes_during_the_copy_is_not_taken_as_finished(self):
+        # Its artifacts are listed while it runs; finished.json appears before the next listing.
+        bucket = self.bucket
+        bucket.add(JOB, 11, "0.47.0", {"a": passes(3)}, finished=False)
+        original = bucket._ls
+
+        def ls(url):
+            out = original(url)
+            if url.endswith("/artifacts/"):
+                job, build, finished = JOB, "11", True
+                release, cases, _ = bucket.builds[job][build]
+                bucket.builds[job][build] = (release, cases, finished)
+            return out
+
+        bucket._ls = ls
+        with self.assertRaises(vcl.FetchError):
+            self.fetch(newest_release_only=True)
+
     def test_an_unfinished_second_build_of_the_target_release_is_an_error(self):
         self.bucket.add(JOB, 11, "0.47.0", {"a": passes(3)}, finished=False)
         self.bucket.add(JOB, 12, "0.47.0", {"a": passes(3)})
@@ -404,6 +423,23 @@ class WriteTest(unittest.TestCase):
         self.lane.build(2, commit="two", cases={"a": passes(5)})
         self.assertEqual(self.write(), 1)
         self.assertFalse(self.out.exists())
+
+    def test_a_truncated_or_malformed_case_file_writes_nothing_and_fails(self):
+        # The file that failed to parse could be the one that holds a safety violation.
+        bad = {
+            "truncated": '{"case": "b", "reps": [{"outcome": "pa',
+            "not an object": "[]",
+            "no case id": json.dumps({"reps": []}),
+            "no reps list": json.dumps({"case": "b"}),
+            "a rep that is not an object": json.dumps({"case": "b", "reps": ["pass"]}),
+        }
+        for label, text in bad.items():
+            with self.subTest(label):
+                self.lane.build(1, cases={"a": passes(10)})
+                (self.lane.root / JOB / "1" / "artifacts" / "case-b.json").write_text(text)
+                self.assertEqual(self.write(), 1)
+                self.assertFalse(self.out.exists())
+                shutil.rmtree(self.lane.root / JOB)
 
     def test_a_killed_write_leaves_no_file_and_no_temp_file(self):
         self.lane.build(1, cases={"a": passes(10)})
