@@ -32,7 +32,9 @@ and the units on its row do not pause. With
 a periodic every five minutes with --duration 270 keeps the document about
 a minute fresh.
 
-Exit 0 when at least one read was published, 1 otherwise.
+Exit 0 when every App was read and published at least once in the run, 2
+when some were but at least one App never was (its units do not pause), 1
+when nothing was published.
 """
 
 import argparse
@@ -80,6 +82,8 @@ GCLOUD_TIMEOUT_SECONDS = 60
 # The object is read before every eval unit, so it must never be served from
 # a cache older than the reading.
 CACHE_CONTROL = "no-cache"
+# main's exit when the rows that were read are published but some App never was.
+EXIT_SOME_APPS_UNREAD = 2
 
 
 class BudgetError(Exception):
@@ -213,23 +217,31 @@ def keyed_document(readings):
 
 
 def run(args, runner=subprocess.run, sleep=time.sleep, now=time.time, mapping=None, apps=None):
+    """Reads every row's App until the duration has passed. Returns (rounds
+    published, App ids never read in the run)."""
     mapping = mapping if mapping is not None else sweep.pool_repos()
-    # One metadata token per App: a row whose key will not sign is logged and
-    # left out of the document, so the units on it do not pause, and the other
-    # rows are still read.
+    rows = app_rows(mapping, args.app_id, apps)
+    # The duration counts from the start, mints included, so a run whose mints
+    # were slow does not overlap the next periodic.
+    deadline = now() + max(args.duration, 0)
     tokens = []
-    for app_id, key_version, projects in app_rows(mapping, args.app_id, apps):
-        try:
-            token, installation = metadata_token(app_id, projects, runner, key_version)
-            tokens.append((app_id, installation, token))
-        except BudgetError as exc:
-            print("minter budget: %s" % exc, file=sys.stderr)
-    if not tokens:
-        raise BudgetError("no App's budget can be read")
     published = 0
     last = None
-    deadline = now() + max(args.duration, 0)
+    read = set()
+    # Every token minted so far is revoked whatever ends the run, the mints
+    # themselves included.
     try:
+        # One metadata token per App: a row whose key will not sign is logged
+        # and left out of the document, so the units on it do not pause, and
+        # the other rows are still read.
+        for app_id, key_version, projects in rows:
+            try:
+                token, installation = metadata_token(app_id, projects, runner, key_version)
+                tokens.append((app_id, installation, token))
+            except BudgetError as exc:
+                print("minter budget: %s" % exc, file=sys.stderr)
+        if not tokens:
+            raise BudgetError("no App's budget can be read")
         while True:
             readings = []
             for app_id, installation, token in tokens:
@@ -247,6 +259,7 @@ def run(args, runner=subprocess.run, sleep=time.sleep, now=time.time, mapping=No
                         publish(document, args.publish, runner)
                     last = document
                     published += 1
+                    read.update(reading[KEY_APP] for reading in readings)
                 except CALL_FAULTS as exc:
                     print("minter budget: reading not published: %s" % exc, file=sys.stderr)
             if now() + args.interval > deadline:
@@ -259,7 +272,7 @@ def run(args, runner=subprocess.run, sleep=time.sleep, now=time.time, mapping=No
     artifacts = os.environ.get(sweep.ARTIFACTS_ENV)
     if artifacts and last is not None:
         pathlib.Path(artifacts, ARTIFACT_FILE).write_text(json.dumps(last, sort_keys=True) + "\n", encoding="utf-8")
-    return published
+    return published, [app_id for app_id, _, _ in rows if app_id not in read]
 
 
 def main(argv=None):
@@ -272,11 +285,18 @@ def main(argv=None):
     if args.interval <= 0:
         parser.error("--interval must be positive")
     try:
-        published = run(args)
+        published, unread = run(args)
     except (BudgetError, sweep.SweepError) as exc:
         print("minter budget: %s" % exc, file=sys.stderr)
         return 1
-    return 0 if published else 1
+    if not published:
+        return 1
+    if unread:
+        # The rows that were read are published; the job still goes red, so a
+        # row whose units can never pause is a failed periodic, not a log line.
+        print("minter budget: App(s) %s never read in this run; their units do not pause" % ", ".join(unread), file=sys.stderr)
+        return EXIT_SOME_APPS_UNREAD
+    return 0
 
 
 if __name__ == "__main__":

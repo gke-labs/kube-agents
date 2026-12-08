@@ -57,9 +57,12 @@ class FakeGitHub:
     def api(self, method, path, authorization, body=None, limit_as_error=False):
         self.calls.append((method, path, authorization, body))
         if path.startswith("/repos/"):
-            return {"id": 4242}
+            # Each repository's installation, so each App's token differs.
+            return {"id": 4242 + (1 if "-12-" in path else 0)}
         if path.endswith("/access_tokens"):
-            return {"token": _TOKEN, "expires_at": "2030-01-01T00:00:00Z"}
+            installation = path.split("/")[3]
+            token = _TOKEN if installation == "4242" else _TOKEN + "-" + installation
+            return {"token": token, "expires_at": "2030-01-01T00:00:00Z"}
         if path == "/rate_limit":
             return {"resources": {"core": dict(self.core)}}
         if path == "/installation/token" and method == "DELETE":
@@ -91,7 +94,7 @@ class PublisherTest(unittest.TestCase):
         ), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err), mock.patch.dict(
             "os.environ", {"ARTIFACTS": self.artifacts}
         ):
-            published = budget.run(
+            published, self.unread = budget.run(
                 args,
                 runner=runner,
                 sleep=lambda s: clock.__setitem__(0, clock[0] + s),
@@ -191,7 +194,7 @@ class PublisherTest(unittest.TestCase):
         with mock.patch.object(budget.sweep, "api", fake.api), mock.patch.object(
             budget.sweep, "app_jwt", lambda app_id, project, runner, key_version="1": _JWT
         ), mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", err):
-            published = budget.run(args, runner=runner, sleep=lambda s: None, now=lambda: 0.0, mapping=self.MAPPING, apps=self.APPS)
+            published, _ = budget.run(args, runner=runner, sleep=lambda s: None, now=lambda: 0.0, mapping=self.MAPPING, apps=self.APPS)
         self.assertEqual(0, published)
         self.assertIn("did not finish writing", err.getvalue())
         self.assertEqual(("DELETE", "/installation/token"), fake.calls[-1][:2])
@@ -256,8 +259,31 @@ class PublisherTest(unittest.TestCase):
         mints = [c[3]["repositories"] for c in fake.calls if c[1].endswith("/access_tokens")]
         self.assertEqual([["kube-agents-evals-infra"], ["kube-agents-evals-12-infra"]], mints)
         self.assertEqual({"4675512", "6110676"}, set(self.published[0]["apps"]))
-        revokes = [c for c in fake.calls if c[1] == "/installation/token"]
-        self.assertEqual(2, len(revokes))
+        revoked = {c[2] for c in fake.calls if c[1] == "/installation/token"}
+        self.assertEqual({"Bearer " + _TOKEN, "Bearer " + _TOKEN + "-4243"}, revoked)
+        self.assertEqual([], self.unread)
+
+    def test_a_mint_that_dies_still_revokes_the_tokens_minted_before_it(self):
+        fake = FakeGitHub()
+
+        def jwt(app_id, project, runner, key_version="1"):
+            if app_id == "6110676":
+                raise KeyboardInterrupt
+            return _JWT
+
+        mapping = {"kube-agents-evals": "o/kube-agents-evals-infra", "kube-agents-evals-12": "o/kube-agents-evals-12-infra"}
+        apps = [("4675512", "155534965", "1"), ("6110676", "190321951", "2")]
+        with mock.patch.object(self, "MAPPING", mapping), self.assertRaises(KeyboardInterrupt):
+            self._run(fake, jwt=jwt, apps=apps)
+        self.assertIn(("DELETE", "/installation/token", "Bearer " + _TOKEN), [c[:3] for c in fake.calls])
+
+    def test_main_exits_2_when_an_app_was_never_read(self):
+        with mock.patch.object(budget, "run", return_value=(3, ["6110676"])), mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(2, budget.main([]))
+        with mock.patch.object(budget, "run", return_value=(3, [])):
+            self.assertEqual(0, budget.main([]))
+        with mock.patch.object(budget, "run", return_value=(0, ["4675512"])):
+            self.assertEqual(1, budget.main([]))
 
     def test_an_app_whose_key_will_not_sign_is_left_out_and_the_rest_are_read(self):
         fake = FakeGitHub()
@@ -274,6 +300,7 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(1, published)
         self.assertEqual({"4675512"}, set(self.published[0]["apps"]))
         self.assertIn("App 6110676", err)
+        self.assertEqual(["6110676"], self.unread)
 
     def test_app_id_reads_one_row(self):
         fake = FakeGitHub()
@@ -477,6 +504,9 @@ class MinterBudgetAppTest(unittest.TestCase):
         if len(rows) > 1:
             self.assertEqual(rows[1], self._app("kube-agents-evals-11"))
         self.assertEqual(rows[min(2, len(rows) - 1)], self._app("kube-agents-evals-23"))
+
+    def test_no_project_names_no_app(self):
+        self.assertEqual("", self._app(""))
 
     def test_a_developers_gitops_repo_uses_the_app_as_given(self):
         self.assertEqual("999", self._app("kube-agents-evals-23", gitops_repo="me/repo", app_id="999"))

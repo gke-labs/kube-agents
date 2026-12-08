@@ -6046,6 +6046,9 @@ minter_budget_app() {
     echo "${EVAL_GITHUB_APP_ID:-}"
     return 0
   fi
+  # The deploy's table reads an unnumbered name as project 1; with no project
+  # at all there is no App to name.
+  [ -n "${PROJECT_ID:-}" ] || return 0
   body="$(sed -n '/^minter_app_for_project() {/,/^}$/p' "${SCRIPT_DIR}/ci-deploy.sh" 2>/dev/null)"
   [ -n "${body}" ] || return 0
   row="$(
