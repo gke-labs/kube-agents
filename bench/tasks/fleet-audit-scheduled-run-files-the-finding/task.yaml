@@ -8,8 +8,10 @@
 # a chat-dispatched audit is an on-demand run: it does not read the job's own
 # prompt, never passes the scheduled flag, cannot stay silent and is not
 # delivered by the scheduler. A fault on that path shows in none of them. This
-# case grades one stream on it, compliance-audit; the other audit jobs share
-# the scheduler and the skill and differ in their prompts, which
+# case grades one stream on it, compliance-audit, and
+# fleet-audit-scheduled-drift-run-files-the-finding grades
+# fleet-consistency-drift the same way; the other audit jobs share the
+# scheduler and the skill and differ in their prompts, which
 # test_audit_report.py holds to the scheduled flag with no model.
 #
 # How the case makes the scheduled run. bench/tf/prebuilt/audit-chat-report
@@ -68,7 +70,8 @@ infrastructure:
   variables:
     # The lane's own bound for a full audit (unit_delegation_timeout in
     # hack/ci-eval-pr.sh, and why): a run on a CI install has reached 2739s.
-    # The fired run took 11 to 13 minutes on two dev installs. The stack's
+    # The fired run took 11 to 13 minutes on two dev installs, and 329 to 539s
+    # on the nightlies of 2026-11-25 and 11-26. The stack's
     # default waits 80 minutes, which a run that never ends would spend on
     # each repetition.
     run_wait: 3000

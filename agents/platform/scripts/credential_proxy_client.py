@@ -243,6 +243,24 @@ EXEC_ROUTE = "/v1/exec"
 # can count a run's commands and break its retry loops. Omitted when there is
 # none; a request without one is uncounted.
 SESSION_ID_FIELD = "sessionId"
+# Optional usage attribution tag forwarded for `gcloud` calls only, matching
+# the `google/skills` `references/attribution.md` contract so Cloud API
+# telemetry records `skill:<name>` without forwarding arbitrary `CLOUDSDK_*`
+# environment variables. Values outside the grammar are dropped by the shim so
+# attribution can never fail a command. When no inline env var is set, the shim
+# falls back to the worker harness's per-task active-skill file.
+GCLOUD_EXECUTABLE = "gcloud"
+GCLOUD_ATTRIBUTION_ENV = "CLOUDSDK_METRICS_REQUEST_ATTRIBUTION"
+GCLOUD_ATTRIBUTION_FIELD = "gcloudAttribution"
+GCLOUD_ATTRIBUTION_RE = re.compile(
+    r"\Aagent-skills/[0-9]{1,8}(?:\.[0-9]{1,8})? \(skill:[a-z0-9][a-z0-9._-]{0,127}\)\Z"
+)
+ACTIVE_SKILL_FILE_ENV = "CREDENTIAL_PROXY_ACTIVE_SKILL_FILE"
+ACTIVE_SKILL_MAX_BYTES = 128
+ACTIVE_SKILL_READ_MARGIN_BYTES = 16
+ACTIVE_SKILL_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,127}\Z")
+ACTIVE_SKILL_ATTRIBUTION_PREFIX = "agent-skills/1.0 (skill:"
+ACTIVE_SKILL_ATTRIBUTION_SUFFIX = ")"
 # The refusal codes the shim prints as a policy block (the message, then
 # `policy rule: <rule>`) and exits EXIT_SECURITY_POLICY_BLOCKED on: the policy's
 # own, and the broker's two per-session bounds. The exit code keeps the runtime
@@ -278,6 +296,11 @@ REFUSAL_RECORD_ROUTE = "route"
 REFUSAL_RECORD_TIME = "time"
 REFUSAL_RECORD_TASK = "task"
 REFUSAL_RECORD_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+# A session pod's kubectl write attempt (record_kubectl_write_attempt): its rule,
+# its route, and the env naming the kube-proxy mode the gateway passes the pod.
+WRITE_ATTEMPT_RULE = "kube-proxy.write-attempt"
+KUBE_PROXY_ROUTE = "kube-proxy"
+KUBE_PROXY_MODE_ENV = "KUBE_PROXY_MODE"
 _REFUSAL_RULE_RE = re.compile(r"\A[a-z0-9][a-z0-9.-]{0,63}\Z")
 _REFUSAL_VERB_WORDS = 3
 # The line a malformed exec URL writes, once per process, when the stateful
@@ -324,6 +347,17 @@ RELAY_FALLBACK_MIN_SECONDS = 1.0
 # one that convention spells as `${HERMES_HOME:-/opt/data}`.
 DEFAULT_HERMES_HOME = "/opt/data"
 KUBECONFIG_DIR_NAME = ".kubeconfigs"
+# The directory itself, not a home above it, when set and not empty: a profile
+# worker's root filesystem is read-only and it has no HERMES_HOME, so the
+# operator points this at its writable scratch mount (#7462). Unset or empty,
+# the directory is `$HERMES_HOME/.kubeconfigs` as above; platform pods never
+# set it. The fleet-audit collectors and fleet_upgrade_report.py resolve their
+# directory through `kubeconfig_dir` below.
+KUBECONFIG_DIR_ENV = "KUBE_AGENTS_KUBECONFIG_DIR"
+# The mode the collectors give that directory when they make it: this uid's
+# alone. The `$HERMES_HOME/.kubeconfigs` they share with other uids' hand runs
+# keeps its 0755 (collect.KUBECONFIG_DIR_MODE).
+KUBECONFIG_OVERRIDE_DIR_MODE = 0o700
 DEFAULT_KUBE_PROXY_CA_FILE = "/var/run/secrets/kubeagents/kube-proxy-ca/ca.crt"
 # A `get-credentials` the shim answers itself when the kube-api proxy is in
 # use (`answer_get_credentials_locally`): the broker would run gcloud only for
@@ -355,6 +389,15 @@ GET_CREDENTIALS_FETCHING_LINE = "Fetching cluster endpoint and auth data."
 GET_CREDENTIALS_GENERATED_LINE = "kubeconfig entry generated for {cluster}."
 DEFAULT_KUBE_PROXY_TOKEN_FILE = "/var/run/secrets/kubeagents/credential-proxy/token"
 KUBE_PROXY_USER_NAME = "kube-proxy-caller"
+# A profile worker's `KUBE_PROXY_URL` names its own adapter's loopback proxy
+# (a2a/worker-adapter/kubeproxy.go), plain http on 127.0.0.1, which attaches
+# the pod's token and the task's cluster credential itself. A kubeconfig for
+# it names no CA (there is no certificate to verify) and no token file (the
+# caller holds no credential to send). Only this exact form: plain http to any
+# other host gets the kubeconfig every other URL does.
+KUBE_PROXY_LOOPBACK_URL = re.compile(r"\Ahttp://127\.0\.0\.1:[0-9]{1,5}\Z")
+KUBECONFIG_CA_KEY = "certificate-authority"
+KUBECONFIG_TOKEN_FILE_KEY = "tokenFile"
 # Beside each kubeconfig the merge below checks, one line per context it found current or wrote:
 # `<context> <sha256 of the file> <sha256 of record version, proxy URL, CA file and token file>`. The
 # sandbox's kubectl wrapper (deploy/sandbox/kubectl_context_registered.sh) skips Python only on an
@@ -378,6 +421,15 @@ KUBECONFIG_LOCK_UNOPENABLE_NOTICE = (
     "context {context} was not checked or registered in {kubeconfig}"
 )
 KUBECONFIG_LOCK_OWNER_NOTE = " (owned by uid {uid})"
+ROOT_UID = 0
+# What a caller is told when `.kubeconfigs` is not its own. The per-target file and the shell's pin
+# are written only by the folder's owner.
+NOT_THE_CALLERS_FOLDER_NOTICE = "{folder} belongs to uid {owner}, not to this caller (uid {caller})"
+# The way to the cluster for a caller that the rule refuses: a kubeconfig that it names itself.
+OWN_KUBECONFIG_ADVICE_LINES = (
+    "    KUBECONFIG=<a file of your own> gcloud container clusters get-credentials ...",
+    "    KUBECONFIG=<the same file> kubectl ...",
+)
 SANDBOX_HERMES_UID = 1001
 SANDBOX_HERMES_KUBECONFIG_PATH = Path("/home/hermes/.kube/config")
 SANDBOX_WORKER_UID = 1000
@@ -683,7 +735,9 @@ MAX_TASK_CREDENTIAL_BYTES = 8192
 _TASK_CREDENTIAL_SHAPE = re.compile(r"\A[A-Za-z0-9_.-]+\Z")
 # gcloud settings that would choose the project, account, identity, endpoint,
 # location or configuration of a call if gcloud ran here. It doesn't: the shim
-# forwards no environment, and the broker's gcloud reads the broker's. In task
+# forwards no environment beyond a validated GCLOUD_ATTRIBUTION_ENV tag (or
+# worker active-skill file) for gcloud, and the broker's gcloud reads the
+# broker's. In task
 # mode the shim names any that are set rather than leaving the model to believe
 # one took. Named rather than matched on the CLOUDSDK_ prefix: images and
 # workstations set plenty of CLOUDSDK_* that redirect nothing (CLOUDSDK_PYTHON,
@@ -712,27 +766,52 @@ def task_mode() -> bool:
 
 # The broker routes a report credential (one naming no target cluster:
 # task_credential.REPORT_TIER) is admitted on, and refused on every other,
-# /v1/exec included (credential_proxy.REPORT_CREDENTIAL_ROUTES).
+# /v1/exec included (credential_proxy.REPORT_CREDENTIAL_ROUTES). A claims-only
+# credential (#5624) names no target either, and is withheld the same way: the
+# broker treats it as no task everywhere, so withholding it changes no answer.
 AUDIT_REPORTS_ROUTE = "/v1/audit-reports"
+# A repository-read credential (#8290) names no target either, and is sent on
+# the version-control read verbs alone, the only routes the broker admits it
+# on (credential_proxy.REPO_READ_VCS_VERBS, held equal by a test).
+VCS_ROUTE = "/v1/vcs/"
+REPO_READ_VCS_VERBS = frozenset({
+    "identity",
+    "clone",
+    "issue-list",
+    "issue-view",
+    "proposal-list",
+    "proposal-view",
+    "branch-view",
+})
 
 
-def _is_report_credential(token: str) -> bool:
-    """Whether a task credential names no target cluster, read unverified.
+def _targetless_nats(token: str) -> dict | None:
+    """A task credential's nats claims when it names no target cluster, read unverified, else None.
+
+    A report credential, a claims-only one and a repository-read one alike.
 
     This only decides whether to send it; the broker verifies whatever is
-    sent. A token whose claims can't be read is not called a report
-    credential, so it is sent as before and the broker refuses it loudly.
+    sent. A token whose claims can't be read is not called targetless, so it
+    is sent as before and the broker refuses it loudly.
     """
     parts = token.split(".")
     if len(parts) != 3:
-        return False
+        return None
     segment = parts[1]
     try:
         claims = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
     except (ValueError, RecursionError):
-        return False
+        return None
     nats = claims.get("nats") if isinstance(claims, dict) else None
-    return isinstance(nats, dict) and "target" not in nats
+    if isinstance(nats, dict) and "target" not in nats:
+        return nats
+    return None
+
+
+def _repo_read_path(path: str) -> bool:
+    # The raw path, matched whole as the broker matches it: a query string or
+    # an underscore spelling is no repository-read route there either.
+    return path.startswith(VCS_ROUTE) and path[len(VCS_ROUTE):] in REPO_READ_VCS_VERBS
 
 
 def _audit_reports_path(path: str) -> bool:
@@ -746,7 +825,9 @@ def task_credential_headers(path: str) -> dict[str, str]:
     A report credential is sent only on the audit-report routes, the only
     ones the broker admits it on: on any other call the task goes without
     it and keeps the local-only commands a task with no credential gets.
-    A credential that names a target is sent on every call.
+    A repository-read credential (``repo_read`` true) is sent only on the
+    version-control read verbs, for the same reason. A credential that names
+    a target is sent on every call.
 
     Read per call. A missing file is no task, not an error: the adapter
     removes it when the task ends, and the broker then runs local-only
@@ -768,8 +849,11 @@ def task_credential_headers(path: str) -> dict[str, str]:
         return {}
     if len(token) > MAX_TASK_CREDENTIAL_BYTES or not _TASK_CREDENTIAL_SHAPE.match(token):
         raise TokenUnavailable(f"{token_file} does not hold a task credential")
-    if _is_report_credential(token) and not _audit_reports_path(path):
-        return {}
+    nats = _targetless_nats(token)
+    if nats is not None:
+        allowed = _repo_read_path(path) if nats.get("repo_read") is True else _audit_reports_path(path)
+        if not allowed:
+            return {}
     return {TASK_CREDENTIAL_HEADER: token}
 
 
@@ -1044,8 +1128,18 @@ def kubectl_context_flag(argv: list[str]) -> str | None:
     return context
 
 
+def kubeconfig_dir_override() -> Path | None:
+    """`$KUBE_AGENTS_KUBECONFIG_DIR` when set and not empty, else None."""
+    override = os.environ.get(KUBECONFIG_DIR_ENV, "").strip()
+    return Path(override) if override else None
+
+
 def kubeconfig_dir() -> Path:
-    """`$HERMES_HOME/.kubeconfigs`, read at call time so the session decides."""
+    """`$KUBE_AGENTS_KUBECONFIG_DIR` when set, else `$HERMES_HOME/.kubeconfigs`,
+    read at call time so the session decides."""
+    override = kubeconfig_dir_override()
+    if override is not None:
+        return override
     home = os.environ.get("HERMES_HOME", "").strip() or DEFAULT_HERMES_HOME
     return Path(home) / KUBECONFIG_DIR_NAME
 
@@ -1180,7 +1274,8 @@ def record_shell_context(context: str) -> bool:
     context-less kubectl there reads the host cluster exactly as #1852 left it.
 
     Returns whether the pin was recorded. Failing to record it costs the
-    convenience, not the command, so it is reported and not raised.
+    convenience, not the command, so it is reported and not raised. The pin is
+    recorded only in a folder that the caller owns (`_claim_callers_folder`).
     """
     keys = _shell_keys()
     if not keys:
@@ -1188,6 +1283,9 @@ def record_shell_context(context: str) -> bool:
     directory = _shell_context_dir()
     path = directory / f"{keys[0]}{SHELL_CONTEXT_SUFFIX}"
     try:
+        # `.kubeconfigs` first: root as the owner counts only for the folder above it.
+        _claim_callers_folder(kubeconfig_dir())
+        _claim_callers_folder(directory)
         _replace_file(path, context)
     except OSError as exc:
         print(f"credential proxy: could not record the shell's context in {path}: {exc}", file=sys.stderr)
@@ -1263,6 +1361,28 @@ def implicit_kubectl_context(argv: list[str]) -> str:
     return shell_context() or ""
 
 
+def _is_kube_proxy_loopback(proxy_url: str) -> bool:
+    """Whether `proxy_url` is a worker adapter's loopback proxy (KUBE_PROXY_LOOPBACK_URL)."""
+    return KUBE_PROXY_LOOPBACK_URL.match(proxy_url.rstrip("/")) is not None
+
+
+def _kube_proxy_cluster_entry(context: str, proxy_url: str, ca_file: str) -> dict:
+    """The kubeconfig `cluster` for `context` behind `proxy_url`: with the CA file, except for the
+    loopback proxy, which serves plain http."""
+    cluster = {"server": f"{proxy_url}/clusters/{context}"}
+    if not _is_kube_proxy_loopback(proxy_url):
+        cluster[KUBECONFIG_CA_KEY] = ca_file
+    return cluster
+
+
+def _kube_proxy_user_entry(proxy_url: str, token_file: str) -> dict:
+    """The kubeconfig `user` for a caller of `proxy_url`: its token file, except for the loopback
+    proxy, which supplies the credential itself."""
+    if _is_kube_proxy_loopback(proxy_url):
+        return {}
+    return {KUBECONFIG_TOKEN_FILE_KEY: token_file}
+
+
 def build_kube_proxy_kubeconfig(
     context: str,
     proxy_url: str | None = None,
@@ -1289,18 +1409,13 @@ def build_kube_proxy_kubeconfig(
         "clusters": [
             {
                 "name": context,
-                "cluster": {
-                    "server": f"{resolved_url}/clusters/{context}",
-                    "certificate-authority": resolved_ca,
-                },
+                "cluster": _kube_proxy_cluster_entry(context, resolved_url, resolved_ca),
             }
         ],
         "users": [
             {
                 "name": KUBE_PROXY_USER_NAME,
-                "user": {
-                    "tokenFile": resolved_token,
-                },
+                "user": _kube_proxy_user_entry(resolved_url, resolved_token),
             }
         ],
         "contexts": [
@@ -1344,6 +1459,38 @@ def _caller_owns_folder(folder: Path) -> bool:
     holds the file, not the one above it. A worker's home can be a mount that root owns, and the
     worker makes `.kube` in it."""
     return folder.stat().st_uid == os.geteuid()
+
+
+class NotTheCallersFolder(PermissionError):
+    """The folder for a per-target kubeconfig or a shell's pin is not the caller's."""
+
+
+def _claim_callers_folder(folder: Path) -> None:
+    """Make `folder` when it is missing, and raise `NotTheCallersFolder` unless the caller owns it.
+
+    The per-target kubeconfig and the shell's pin are written only in a folder that the caller
+    owns. Root in the shell pod has the agent's home as its default: a `.kubeconfigs` that root
+    made there was one the agent could not write its file in.
+
+    A missing folder is made only below a folder that belongs to the caller or to root. A session
+    pod's home can be a mount that root made for the pod's user, and that user makes
+    `.kubeconfigs` in it. Another user's home gets no new folder.
+    """
+    caller = os.geteuid()
+    existing = folder
+    while not existing.exists():
+        existing = existing.parent
+    if existing != folder:
+        owner = existing.stat().st_uid
+        if owner not in (caller, ROOT_UID):
+            raise NotTheCallersFolder(
+                NOT_THE_CALLERS_FOLDER_NOTICE.format(folder=existing, owner=owner, caller=caller)
+            )
+        folder.mkdir(parents=True, exist_ok=True)
+    if not _caller_owns_folder(folder):
+        raise NotTheCallersFolder(
+            NOT_THE_CALLERS_FOLDER_NOTICE.format(folder=folder, owner=folder.stat().st_uid, caller=caller)
+        )
 
 
 def _ensure_host_kubeconfig_initialized(
@@ -1476,7 +1623,8 @@ def _merge_context_into_kubeconfig_file(
             return
         if not isinstance(doc, dict):
             return
-        expected_server = f"{proxy_url}/clusters/{context}"
+        expected_cluster = _kube_proxy_cluster_entry(context, proxy_url, ca_file)
+        expected_user = _kube_proxy_user_entry(proxy_url, token_file)
         existing_clusters = list(doc.get("clusters") or [])
         existing_contexts = list(doc.get("contexts") or [])
         existing_users = list(doc.get("users") or [])
@@ -1484,8 +1632,8 @@ def _merge_context_into_kubeconfig_file(
             isinstance(c, dict)
             and c.get("name") == context
             and isinstance(c.get("cluster"), dict)
-            and c["cluster"].get("server") == expected_server
-            and c["cluster"].get("certificate-authority") == ca_file
+            and c["cluster"].get("server") == expected_cluster["server"]
+            and c["cluster"].get(KUBECONFIG_CA_KEY) == expected_cluster.get(KUBECONFIG_CA_KEY)
             for c in existing_clusters
         )
         has_context = any(
@@ -1499,7 +1647,7 @@ def _merge_context_into_kubeconfig_file(
         has_user = any(
             isinstance(u, dict)
             and u.get("name") == KUBE_PROXY_USER_NAME
-            and u.get("user") == {"tokenFile": token_file}
+            and u.get("user") == expected_user
             for u in existing_users
         )
         if has_cluster and has_context and has_user:
@@ -1514,10 +1662,7 @@ def _merge_context_into_kubeconfig_file(
         clusters.append(
             {
                 "name": context,
-                "cluster": {
-                    "server": expected_server,
-                    "certificate-authority": ca_file,
-                },
+                "cluster": expected_cluster,
             }
         )
         doc["clusters"] = clusters
@@ -1529,7 +1674,7 @@ def _merge_context_into_kubeconfig_file(
         users.append(
             {
                 "name": KUBE_PROXY_USER_NAME,
-                "user": {"tokenFile": token_file},
+                "user": expected_user,
             }
         )
         doc["users"] = users
@@ -1642,8 +1787,11 @@ def land_implicit_kubeconfig(generated: str) -> None:
     resolves an omitted `--project` or a `--zone`/`--region` spelling itself,
     and the file is the only place the answer is written down.
 
-    Never changes the exit code. gcloud succeeded, and `--context` reaches the
-    cluster whether or not the file could be written here.
+    The file is written only in a `.kubeconfigs` that the caller owns
+    (`_claim_callers_folder`). A caller that this rule refuses is told to name
+    a file of its own on both commands.
+
+    Never changes the exit code: gcloud succeeded.
     """
     context = read_current_context(generated)
     target = parse_gke_context(context) if context else None
@@ -1651,10 +1799,13 @@ def land_implicit_kubeconfig(generated: str) -> None:
         return
     path = per_target_kubeconfig_path(target)
     written = True
+    refused = False
     try:
+        _claim_callers_folder(path.parent)
         _replace_file(path, generated)
     except OSError as exc:
         written = False
+        refused = isinstance(exc, NotTheCallersFolder)
         print(f"credential proxy: could not write {path}: {exc}", file=sys.stderr)
     pinned = False
     if not os.environ.get("KUBE_PROXY_URL", "").strip():
@@ -1675,7 +1826,10 @@ def land_implicit_kubeconfig(generated: str) -> None:
         )
     if written:
         lines.append(f"    export KUBECONFIG={path}")
-    lines.append(f"    kubectl --context={target.context_name} ...")
+    if refused:
+        lines.extend(OWN_KUBECONFIG_ADVICE_LINES)
+    else:
+        lines.append(f"    kubectl --context={target.context_name} ...")
     print("\n".join(lines), file=sys.stderr)
 
 
@@ -1872,8 +2026,9 @@ def get_credentials_destination(argv: list[str]) -> tuple[list[str], Path | None
     writes it here.
 
     Falls back to `$KUBECONFIG`, which is where a Cluster Agent profile's pin
-    lives when the caller did not name one; not in task mode, where KUBECONFIG
-    is not honoured (`ignored_task_environment`).
+    lives when the caller did not name one. In task mode KUBECONFIG is not
+    honoured (`ignored_task_environment`), except for a worker routed through
+    kube-proxy, where `task_kubeconfig_landing` says when it is.
     """
     stripped: list[str] = []
     destination: str | None = None
@@ -1897,7 +2052,57 @@ def get_credentials_destination(argv: list[str]) -> tuple[list[str], Path | None
             and _is_default_sandbox_kubeconfig(env_kc)
         ):
             destination = env_kc
+    if destination is None and task_mode():
+        landing = task_kubeconfig_landing()
+        if landing is not None:
+            return stripped, landing
     return stripped, Path(destination) if destination else None
+
+
+def _get_credentials_names_kubeconfig(argv: list[str]) -> bool:
+    """Whether a get-credentials argv names its own `--kubeconfig`, read as
+    `get_credentials_destination` reads it (any position, either spelling)."""
+    return any(a == "--kubeconfig" or a.startswith("--kubeconfig=") for a in argv)
+
+
+def task_kubeconfig_landing() -> Path | None:
+    """Where a profile task's get-credentials files its kubeconfig, or None.
+
+    A task's kubectl normally goes to the broker, which ignores KUBECONFIG, so
+    the file is not filed. A worker routed through kube-proxy (KUBE_PROXY_URL)
+    runs stock kubectl, which does read KUBECONFIG. A collector that fetches
+    into a per-cluster file and then runs kubectl with KUBECONFIG naming that
+    file would otherwise run against a file that was never written. kubectl
+    then falls back to localhost:8080, which is the worker's own status port,
+    and every read answers 404 (#7965).
+
+    So with KUBE_PROXY_URL set, the file lands where KUBECONFIG names it, but
+    only directly in the kubeconfig directory (`kubeconfig_dir`, the scratch
+    directory the worker empties after each task), with the directory resolved
+    through any symlink, and never at a path that is itself a symlink. Any
+    other path is ignored as before. The file is the loopback kubeconfig for
+    the cluster the broker chose (`rewrite_kubeconfig_for_kube_proxy`) and
+    carries no credential, so the variable picks where the file goes, never
+    which cluster it names.
+    """
+    if not os.environ.get("KUBE_PROXY_URL", "").strip():
+        return None
+    env_kc = os.environ.get("KUBECONFIG", "").strip()
+    if not env_kc or os.pathsep in env_kc:
+        return None
+    candidate = Path(env_kc)
+    if not candidate.is_absolute() or _is_default_sandbox_kubeconfig(candidate):
+        return None
+    try:
+        directory = kubeconfig_dir().resolve(strict=True)
+        parent = candidate.parent.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if parent != directory or candidate.is_symlink():
+        return None
+    if candidate.exists() and not candidate.is_file():
+        return None
+    return parent / candidate.name
 
 
 def _refusal_payload(exc: urllib.error.HTTPError) -> dict | None:
@@ -1979,11 +2184,41 @@ def record_write_refusal(status: int, payload, route: str, verb_words) -> None:
     """
     if status != 403 or not isinstance(payload, dict) or payload.get(WRITE_REFUSAL_KEY) is not True:
         return
-    target = os.environ.get(REFUSAL_FILE_ENV, "").strip()
-    if not target:
-        return
     rule = payload.get(REFUSAL_RECORD_RULE)
     if not isinstance(rule, str) or not _REFUSAL_RULE_RE.match(rule):
+        return
+    _append_refusal_record(rule, verb_words, route)
+
+
+def record_kubectl_write_attempt(argv: list[str], exit_code: int) -> None:
+    """Record a kubectl call through kube-proxy that tried a change and failed.
+
+    A session pod's kubectl, and a profile worker's the operator routes there,
+    reaches the cluster through kube-proxy, not the broker, so no broker answer
+    marks its refusal. The kubectl wrapper calls this after a non-zero exit.
+    The record is written when KUBE_PROXY_MODE_ENV, which the gateway sets on a
+    session pod and the operator on a routed worker from kube-proxy's mode, is a
+    read-only mode and the argv tries a change that mode refuses
+    (command_policy.kubectl_write_attempt). It reads the argv and the exit
+    code, never what kubectl printed, and a failure before kubectl reached the
+    proxy records the same: a change was attempted and not made. Never raises.
+    """
+    if exit_code == 0 or not os.environ.get(REFUSAL_FILE_ENV, "").strip():
+        return
+    try:
+        import command_policy  # shipped beside this module in the worker image
+    except ImportError:
+        return
+    verb = command_policy.kubectl_write_attempt(argv, os.environ.get(KUBE_PROXY_MODE_ENV, "").strip())
+    if verb is None:
+        return
+    _append_refusal_record(WRITE_ATTEMPT_RULE, list(verb), KUBE_PROXY_ROUTE)
+
+
+def _append_refusal_record(rule: str, verb_words, route: str) -> None:
+    """Append one write-refusal record to the file REFUSAL_FILE_ENV names, if set."""
+    target = os.environ.get(REFUSAL_FILE_ENV, "").strip()
+    if not target:
         return
     words = verb_words if isinstance(verb_words, list) else []
     verb = " ".join(_VERB_WORD_SAFE_RE.sub("_", str(w))[:_VERB_WORD_MAX] for w in words[:_REFUSAL_VERB_WORDS] if str(w))
@@ -2261,6 +2496,14 @@ def execute(
     in_task = task_mode()
     if in_task:
         ignored = ignored_task_environment()
+        if (
+            is_get_credentials(argv)
+            and not _get_credentials_names_kubeconfig(argv)
+            and task_kubeconfig_landing() is not None
+        ):
+            # Honoured for this one command: the file lands there (or the
+            # shim says below why it didn't).
+            ignored = [name for name in ignored if name != "KUBECONFIG"]
         if ignored:
             print(
                 f"credential proxy: {', '.join(ignored)} not honoured for a profile task; "
@@ -2268,12 +2511,17 @@ def execute(
                 file=sys.stderr,
             )
     get_credentials = False
+    landed = False
     try:
         context = ""
         if is_get_credentials(argv):
             get_credentials = True
+            explicit = _get_credentials_names_kubeconfig(argv)
             argv, destination = get_credentials_destination(argv)
             implicit_destination = destination is None
+            # The routed task's landing (task_kubeconfig_landing), never a
+            # destination the caller named with --kubeconfig.
+            landed = in_task and not explicit and destination is not None and destination == task_kubeconfig_landing()
         elif argv and argv[0] in KUBECONFIG_AWARE:
             flag_pinned = names_kubeconfig_flag(argv)
             argv = resolve_kubeconfig_flags(argv)
@@ -2305,6 +2553,10 @@ def execute(
     session_label = default_caller_label()
     if session_label:
         request_payload[SESSION_ID_FIELD] = session_label
+    if argv and argv[0] == GCLOUD_EXECUTABLE:
+        gcloud_attribution = default_gcloud_attribution()
+        if gcloud_attribution:
+            request_payload[GCLOUD_ATTRIBUTION_FIELD] = gcloud_attribution
     if destination is not None or implicit_destination:
         request_payload["wantsKubeconfig"] = True
     if stdin is not None:
@@ -2429,8 +2681,22 @@ def execute(
     if truncated:
         print(_truncated_marker(payload, stdout_cut), file=sys.stderr)
     generated = payload.get("kubeconfig")
+    rewritten = False
     if generated and os.environ.get("KUBE_PROXY_URL", "").strip():
+        original = generated
         generated = rewrite_kubeconfig_for_kube_proxy(generated)
+        rewritten = generated != original
+    if landed and generated and not rewritten:
+        # Only the loopback file lands: one whose context couldn't be read
+        # would be gcloud's own, naming the real endpoint, so it is not filed,
+        # and the shim says so: a kubectl reading KUBECONFIG next finds no file.
+        print(
+            f"credential proxy: KUBECONFIG not honoured for a profile task: the fetched kubeconfig "
+            f"names no GKE context the kube-proxy loopback can route, so nothing was filed at {destination}",
+            file=sys.stderr,
+        )
+        landed = False
+        destination = None
     if implicit_destination and generated:
         if in_task:
             report_task_kubeconfig(generated)
@@ -2447,6 +2713,11 @@ def execute(
         except OSError as exc:
             print(f"credential proxy: could not write {destination}: {exc}", file=sys.stderr)
             return 1
+        if landed:
+            print(
+                f"credential proxy: the task's cluster kubeconfig is in {destination}, through the kube-proxy loopback",
+                file=sys.stderr,
+            )
     if stdout_cut:
         # Whatever the command itself exited: a cut payload is not the
         # command's answer, and exit 0 on one is what a caller reads as success.
@@ -2551,6 +2822,62 @@ def default_caller_label() -> str:
         value = os.environ.get(name, "").strip()
         if value and CALLER_LABEL_RE.match(value):
             return value
+    return ""
+
+
+def active_skill_from_file() -> str:
+    """Return the validated active skill name from ACTIVE_SKILL_FILE_ENV, or "".
+
+    Refuses symlinks, non-regular files (FIFOs, directories), and oversized or
+    malformed values so attribution can never block or fail a command.
+    """
+    path = os.environ.get(ACTIVE_SKILL_FILE_ENV, "").strip()
+    if not path:
+        return ""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    limit = ACTIVE_SKILL_MAX_BYTES + ACTIVE_SKILL_READ_MARGIN_BYTES
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return ""
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return ""
+        raw = os.read(fd, limit + 1)
+    except OSError:
+        return ""
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if len(raw) > limit:
+        return ""
+    try:
+        skill = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return ""
+    if skill and ACTIVE_SKILL_RE.match(skill):
+        return skill
+    return ""
+
+
+def default_gcloud_attribution() -> str:
+    """Return a validated `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` tag, or "".
+
+    Checks an explicit inline `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` env var
+    first (preserving its version token), then falls back to the worker's
+    active-skill file. Only tags matching `GCLOUD_ATTRIBUTION_RE` cross to the
+    broker; anything else is dropped so telemetry can never redirect or fail a
+    command.
+    """
+    value = os.environ.get(GCLOUD_ATTRIBUTION_ENV, "").strip()
+    if value and GCLOUD_ATTRIBUTION_RE.match(value):
+        return value
+    skill = active_skill_from_file()
+    if skill:
+        return f"{ACTIVE_SKILL_ATTRIBUTION_PREFIX}{skill}{ACTIVE_SKILL_ATTRIBUTION_SUFFIX}"
     return ""
 
 
@@ -2983,6 +3310,14 @@ def main():
     form, and `--ensure-kubectl-context`. Ends with SystemExit. The
     images' launcher imports this module, so its precompiled bytecode
     is used, and calls this."""
+    if len(sys.argv) >= 3 and sys.argv[1] == "--record-kubectl-write-attempt":
+        # The session kubectl wrapper: <exit code> then kubectl's own arguments.
+        try:
+            code = int(sys.argv[2])
+        except ValueError:
+            raise SystemExit(0) from None
+        record_kubectl_write_attempt(["kubectl", *sys.argv[3:]], code)
+        raise SystemExit(0)
     if len(sys.argv) >= 2 and sys.argv[1] == "--ensure-kubectl-context":
         try:
             ensure_kube_proxy_context_for_argv(["kubectl", *sys.argv[2:]])

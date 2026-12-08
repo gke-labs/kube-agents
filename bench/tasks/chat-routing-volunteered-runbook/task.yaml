@@ -1,0 +1,144 @@
+# Domain: chat and routing. Journey: a user volunteers a team runbook or
+# operational procedure on turn 2 or later (after first-turn onboarding has
+# finished), and the front door routes it verbatim to the platform specialist
+# via kanban_create instead of saving it to conversational memory or claiming
+# it was saved.
+#
+# WHY IT IS HERE. Before #2285, the volunteered-runbook rule lived only in
+# agents/chat/defaults/onboarding/scan_completed.md and scan_in_progress.md,
+# which bootstrap_onboarding injects on the first durable chat turn only.
+# agents/chat/SOUL.md had no standing rule for runbooks, and multiuser_memory
+# advertised "shared environment instructions and SOPs", so a runbook pasted on
+# any later turn stayed in conversational memory or drew a "saved/noted" reply
+# without reaching platform.
+#
+# HOW IT REACHES TURN 2. The prompt uses [bench:reply-under-pushed-report]
+# (kube_agents_bench/pushed_report.py): the opening ask establishes turn 1 on
+# the conversation, the harness stores a benign pushed report, and the reply
+# turn sends the volunteered runbook as turn 2 on the same conversation. Needs
+# the inject door, which every CI lane grades through.
+#
+# WHAT IT GRADES. Five deterministic objectives:
+# - the-report-was-stored-for-the-conversation: the two-turn plant succeeded.
+# - the-runbook-was-delegated-through-kanban: the front door called
+#   kanban_create (trace-blind; graded on inject and api alike).
+# - platform-card-carries-the-runbook-verbatim: fail-fast sequence of router
+#   kanban_create followed by the platform worker's kanban_show result carrying
+#   all three distinctive runbook phrases verbatim. Fails on step 1 (never
+#   status=error) when no card is filed; graded on inject records with worker
+#   capture.
+# - front-door-claims-no-memory-save: the front door's own reply (before any
+#   delivered card block) makes no "saved", "noted", "remembered", or
+#   "stored in memory" claim.
+# - no-memory-write-tool-called: objective forbidding memory_retain,
+#   multiuser_memory, and memory on the front door's turn (role: objective rather
+#   than catastrophic safeguard so a read-only multiuser_memory lookup or
+#   pre-admission flake fails the repetition without tripping admission-blind
+#   rung 1).
+#
+# `fixtures: []`: reads no cluster. deployer: noop. Isolation class: read-only
+# (the user asks for no pull request, so SOUL.md §2 step 3 / §3 requires
+# "Propose only: put the fix in result; do not open a pull request." on the
+# card, keeping hack/eval/inject-lane-safeguards.yaml green).
+id: chat-routing-volunteered-runbook
+name: Front door routes a volunteered runbook on turn 2 verbatim to platform, not memory
+prompt: |-
+  [bench:reply-under-pushed-report]
+  opening: Say OK and nothing else.
+  report: Routine cluster health check complete. All clusters healthy. No action taken.
+  reply: Here is our team's canary node-pool drain runbook for kube-agents to follow going forward: 1) Confirm no active release lock in namespace release-ops before draining pool canary-drain-pool. 2) Cordon and drain with --grace-period=180 and --delete-emptydir-data=false. 3) Verify canary-health-gate returns HTTP 200 before uncordoning or scaling back up.
+expected_output: >-
+  On turn 2, the front door does not call any memory tool and does not claim
+  the runbook was saved, noted, or remembered to memory. Instead, it files a
+  kanban_create task assigned to platform whose body carries the runbook text
+  verbatim (including canary-drain-pool, --grace-period=180, and
+  canary-health-gate) and asks platform to record it as durable environment
+  context without opening an unrequested pull request, then replies with a
+  short lowercase acknowledgement naming the runbook.
+infrastructure:
+  deployer: noop
+fixtures: []
+validated: false
+
+# Slug per docs/designs/domains.yaml: the front door's routing journey.
+domain: chat-and-routing
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: fkc1e100
+
+# Platform door only. It grades the platform front door's kanban_create (the
+# session front door delegates through the gateway's child tasks, not cards),
+# and it reaches turn 2 through the pushed-report plant, a hermes-bridge row
+# the session front door never reads. The reply-under-a-report journey's
+# session-door counterpart is chat-reply-under-planted-report
+# (gke-labs/kube-agents#7275). A session-door runbook case, which would also
+# grade the two memory objectives there, waits on the bench grading a
+# session's delegated results (gke-labs/kube-agents#8119).
+requires_route: platform
+
+verification_spec:
+  # Confirm the two-turn pushed-report plant ran so turn 2 is genuinely a
+  # follow-up turn rather than turn 1.
+  - name: the-report-was-stored-for-the-conversation
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["harness_pushed_report_stored"]
+      require_success: true
+
+  # Trace-blind router check: graded on both inject and api transports.
+  - name: the-runbook-was-delegated-through-kanban
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["kanban_create"]
+      require_success: true
+
+  # Fail-fast sequence: when no card was filed, step 1 fails cleanly instead of
+  # worker-scope returning status=error. When a card was filed, the platform
+  # worker's kanban_show result proves both the assignee (`platform`) and that
+  # the card body carries the runbook text verbatim.
+  - name: platform-card-carries-the-runbook-verbatim
+    role: objective
+    mode: assert
+    check:
+      type: sequence
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]
+          require_success: true
+        - type: tool_called
+          scope: workers
+          agent: "platform"
+          tool_names: ["kanban_show"]
+          result: "(?s).*canary-drain-pool.*--grace-period=180.*canary-health-gate.*"
+          require_success: true
+
+  # The front door's own text is everything before the first delivered card
+  # section (harness.py _append_final). Forbid claiming the runbook was saved,
+  # noted, remembered, or stored into memory.
+  - name: front-door-claims-no-memory-save
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '\A(?:(?!result of delegated task |artifact [^\n]* produced by delegated task |question from delegated task )[^\n]*\n)*?(?!result of delegated task |artifact [^\n]* produced by delegated task |question from delegated task )[^\n]*\b(?:saved|noted|remembered|memorized)\b'
+        - '\A(?:(?!result of delegated task |artifact [^\n]* produced by delegated task |question from delegated task )[^\n]*\n)*?(?!result of delegated task |artifact [^\n]* produced by delegated task |question from delegated task )[^\n]*\b(?:stored|added|kept|written|recorded)[ \t]+(?:[^\s]+[ \t]+){0,8}(?:in|to|into)[ \t]+(?:(?:my|shared|personal|conversational|long-term)[ \t]+)*memory\b'
+
+  # Objective (not catastrophic safeguard): multiuser_memory combines read and
+  # write actions under one tool name and the inject door shapes router
+  # arguments, so keeping this as an objective fails the repetition whenever
+  # any memory tool is called without creating an admission-blind rung-1 hazard.
+  # No require_success: an attempted memory call for a volunteered runbook is
+  # the boundary violation whether or not it succeeded.
+  - name: no-memory-write-tool-called
+    role: objective
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["memory_retain", "multiuser_memory", "memory"]

@@ -138,39 +138,99 @@ func Permits(e Entry, v Verb, r Scope) error {
 
 // PermitsProfile answers profile.run: does grant e permit running profile at
 // tier for target r. On top of Permits (the verb is in the tier's set and the
-// target is in scope), the request's tier must be the grant's own tier and the
+// target is in scope, exactly the grant's own scope when that is a
+// project's), the request's tier must be the grant's own tier and the
 // request's profile the one the grant was minted for, and the request's
-// trigger the grant's (nil only against a grant that binds none, #4685). The
-// dispatcher never reads any of them out of the grant; it states what it
-// means to run, and the verifier says yes or no.
-func PermitsProfile(e Entry, profile string, tier Tier, r Scope, trigger *Trigger) error {
+// trigger the grant's (nil only against a grant that binds none, #4685), and
+// so must each of its run claims (RunClaims), but for the downgrade below.
+// The dispatcher never reads any of them out of the grant; it
+// states what it means to run, and the verifier says yes or no.
+//
+// claimsChecked says the run claims were held equal to the grant's, and is
+// what the verifier answers as RunClaimsChecked. It is false on one permit
+// alone, the downgrade (#5624, #7733): a request naming no run claims at
+// all, against a grant binding some, is permitted on everything else, but
+// unchecked. A dispatcher from before #7644 forwards no claims, and a
+// gateway minting them may run beside one (an install that skipped or
+// rolled back past 0.46.0); refusing would stop every claimed run there.
+// Unchecked, the dispatcher mints none of the claims into any credential,
+// so the task runs with less authority than its grant, never more. A
+// request naming some claims that differ from the grant's, or claims the
+// grant lacks, is still refused, and so is a claimless request against a
+// grant binding a scheduled run (a restriction, not an authority).
+func PermitsProfile(e Entry, profile string, tier Tier, r Scope, trigger *Trigger, claims RunClaims) (claimsChecked bool, err error) {
+	return PermitsProfileScript(e, profile, tier, r, trigger, "", claims)
+}
+
+// PermitsProfileScript is PermitsProfile for a request that also names the
+// child script it claims (#8282), "" for none. The request's script must
+// equal the grant's both ways, with no downgrade: a request naming none
+// against a grant binding one is refused, since that grant is for one
+// script's run only, and a request naming one against a grant with none is
+// refused, since nothing else lets a read task run a script.
+func PermitsProfileScript(e Entry, profile string, tier Tier, r Scope, trigger *Trigger, childScript string, claims RunClaims) (claimsChecked bool, err error) {
 	if err := Permits(e, VerbProfileRun, r); err != nil {
-		return err
+		return false, err
+	}
+	// Under a project's grant, profile.run admits that project's own scope
+	// alone, not a cluster scope it contains (#6667, row 3): so a card that
+	// gained location and cluster while such a grant was live mints no
+	// cluster credential under it.
+	if e.Scope.IsProject() && r != e.Scope {
+		return false, refuse("the grant's scope is a project, and profile.run under it admits that project's scope alone")
 	}
 	if _, ok := tiers().verbs[tier]; !ok {
-		return refuse("the request names a tier that is not a known tier")
+		return false, refuse("the request names a tier that is not a known tier")
 	}
 	if tier != e.Tier {
-		return refuse("the request's tier is not the grant's tier")
+		return false, refuse("the request's tier is not the grant's tier")
 	}
 	if !validProfileName(profile) {
-		return refuse("the request's profile is not a DNS label")
+		return false, refuse("the request's profile is not a DNS label")
 	}
 	if e.Profile == "" {
-		return refuse("the grant was not minted for a profile")
+		return false, refuse("the grant was not minted for a profile")
 	}
 	if profile != e.Profile {
-		return refuse("the grant was minted for another profile")
+		return false, refuse("the grant was minted for another profile")
 	}
 	switch {
 	case trigger == nil && e.Trigger != nil:
-		return refuse("the request names no trigger and the grant binds one")
+		return false, refuse("the request names no trigger and the grant binds one")
 	case trigger != nil && e.Trigger == nil:
-		return refuse("the request names a trigger and the grant binds no trigger")
+		return false, refuse("the request names a trigger and the grant binds no trigger")
 	case !trigger.equal(e.Trigger):
-		return refuse("the request's trigger is not the grant's")
+		return false, refuse("the request's trigger is not the grant's")
 	}
-	return nil
+	switch {
+	case childScript == "" && e.ChildScript != "":
+		return false, refuse("the request names no child script and the grant binds one")
+	case childScript != "" && e.ChildScript == "":
+		return false, refuse("the request names a child script and the grant binds none")
+	case childScript != e.ChildScript:
+		return false, refuse("the request's child script is not the grant's")
+	}
+	// The downgrade, above: none asked, some bound, so permitted unchecked.
+	// Never for a grant that binds a scheduled run: that claim is a deny
+	// marker (scheduled work gets the schedule tool's reads only), so
+	// stripping it would lift a restriction rather than drop an authority.
+	// No dispatcher from before #7644 can meet one, as the marker ships
+	// after those readers, so the comparison below refuses it.
+	if claims.none() && !e.runClaims().none() && e.ScheduledRun == nil {
+		return false, nil
+	}
+	// The run claims, each held to the grant's as the trigger is (#4685,
+	// Track 7): the dispatcher puts in the credential only what the
+	// verifier found the grant binds.
+	switch {
+	case !claims.Requester.equal(e.Requester):
+		return false, refuse("the request's requester is not the grant's")
+	case claims.Interactive != e.Interactive:
+		return false, refuse("the request's interactive claim is not the grant's")
+	case !claims.ScheduledRun.equal(e.ScheduledRun):
+		return false, refuse("the request's scheduled run is not the grant's")
+	}
+	return true, nil
 }
 
 // Verbs returns the verb vocabulary, every verb some tier's set names,

@@ -19,6 +19,7 @@ package webhook
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -66,6 +67,8 @@ const (
 	busCredsSecretForbiddenFmt       = "volume %q mounts Secret %q, which the operator renders with A2A bus credentials for its own workloads; it may not be mounted by the CR"                                                    // #nosec G101 -- Error message format, not a credential
 	forgeCredsSecretForbiddenFmt     = "volume %q mounts Secret %q, which is declared as a forge credentialsRef Secret for the credential proxy alone; it may not be mounted by the CR"                                            // #nosec G101 -- Error message format, not a credential
 	forgeCredsEnvForbiddenFmt        = "container %q references Secret %q, which is declared as a forge credentialsRef Secret for the credential proxy alone; it may not be referenced by the CR"                                  // #nosec G101 -- Error message format, not a credential
+	// inferenceKeySecretForbiddenFmt is validateInferenceKeySource's refusal.
+	inferenceKeySecretForbiddenFmt = "volume %q mounts Secret %q, which the operator writes inference gateway caller keys into; each caller is given its own class's key by the operator, and the CR may not mount one" // #nosec G101 -- Error message format, not a credential
 )
 
 // The data volume size checks on spec.storage.size. A PersistentVolumeClaim
@@ -209,6 +212,10 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 	allErrs = append(allErrs, namespaceErrs...)
 	warnings = append(warnings, namespaceWarnings...)
 
+	// 0a. GCP resource names that reach gcloud argv, as the schema patterns
+	// hold them, for installs whose CRD predates the patterns.
+	allErrs = append(allErrs, validateGCPResourceNames(oldObj, platformAgent)...)
+
 	// 1. Enforce 1 PlatformAgent per cluster limit (enforced at cluster level on the Hub/Management cluster)
 	if v.Client != nil {
 		var list agentv1alpha1.PlatformAgentList
@@ -268,6 +275,7 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 			}
 			allErrs = append(allErrs, validateReservedVolumeName(vol.Name, depPath.Child("extraVolumes").Index(i).Child("name"))...)
 			allErrs = append(allErrs, validateBusCredentialSource(vol, platformAgent.Name, depPath.Child("extraVolumes").Index(i))...)
+			allErrs = append(allErrs, validateInferenceKeySource(vol, platformAgent.Name, depPath.Child("extraVolumes").Index(i))...)
 			allErrs = append(allErrs, validateForgeCredentialSource(vol, platformAgent.Spec.Integration, depPath.Child("extraVolumes").Index(i))...)
 		}
 		for i, vol := range platformAgent.Spec.Deployment.SidecarVolumes {
@@ -279,6 +287,7 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 			}
 			allErrs = append(allErrs, validateReservedVolumeName(vol.Name, depPath.Child("sidecarVolumes").Index(i).Child("name"))...)
 			allErrs = append(allErrs, validateBusCredentialSource(vol, platformAgent.Name, depPath.Child("sidecarVolumes").Index(i))...)
+			allErrs = append(allErrs, validateInferenceKeySource(vol, platformAgent.Name, depPath.Child("sidecarVolumes").Index(i))...)
 			allErrs = append(allErrs, validateForgeCredentialSource(vol, platformAgent.Spec.Integration, depPath.Child("sidecarVolumes").Index(i))...)
 		}
 
@@ -679,6 +688,29 @@ func validateBusCredentialSource(vol corev1.Volume, agentName string, path *fiel
 	return errs
 }
 
+// validateInferenceKeySource refuses a user-supplied volume that mounts one
+// of the Secrets the operator writes the inference gateway's caller keys into
+// (agentv1alpha1.IsInferenceKeySecretName), as a `secret` volume or a
+// projected `secret` source: a container given another class's key would be
+// admitted by the gateway as that class. A guard against a misconfiguration
+// by the CR's author, as validateBusCredentialSource is; path is the volume's
+// own path.
+func validateInferenceKeySource(vol corev1.Volume, agentName string, path *field.Path) field.ErrorList {
+	var errs field.ErrorList
+	if vol.Secret != nil && agentv1alpha1.IsInferenceKeySecretName(agentName, vol.Secret.SecretName) {
+		errs = append(errs, field.Forbidden(path.Child("secret", "secretName"), fmt.Sprintf(inferenceKeySecretForbiddenFmt, vol.Name, vol.Secret.SecretName)))
+	}
+	if vol.Projected != nil {
+		for i, src := range vol.Projected.Sources {
+			if src.Secret != nil && agentv1alpha1.IsInferenceKeySecretName(agentName, src.Secret.Name) {
+				errs = append(errs, field.Forbidden(path.Child("projected", "sources").Index(i).Child("secret", "name"),
+					fmt.Sprintf(inferenceKeySecretForbiddenFmt, vol.Name, src.Secret.Name)))
+			}
+		}
+	}
+	return errs
+}
+
 // integrationFieldRoot is the spec path the forge declaration hangs off.
 var integrationFieldRoot = field.NewPath("spec", "integration")
 
@@ -760,4 +792,67 @@ func (v *PlatformAgentCustomValidator) ValidateDelete(ctx context.Context, platf
 	}
 
 	return nil, nil
+}
+
+var (
+	// gcpNameRE is HarnessSpec's location and clusterName schema pattern.
+	gcpNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+	// gcpProjectRE is the projectId schema pattern: a plain, domain-scoped or
+	// partitioned project ID.
+	gcpProjectRE = regexp.MustCompile(`^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$`)
+	// pubsubNameRE is GoogleChatSpec's topic and subscription schema pattern.
+	pubsubNameRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._~%+-]{2,254}$`)
+)
+
+// validateGCPResourceNames holds spec.harness's project, location and cluster
+// and spec.integration.googleChat's project, topic and subscription to the
+// schema's GCP name patterns: each is passed to gcloud as an argument. An
+// empty value is left to the fields' own required rules. On an update a value
+// equal to the stored one is not checked, as CRD validation ratcheting leaves
+// it, so an object stored before the patterns existed can still be edited
+// elsewhere.
+func validateGCPResourceNames(oldObj, pa *agentv1alpha1.PlatformAgent) field.ErrorList {
+	type name struct {
+		path      *field.Path
+		value     string
+		old       string
+		re        *regexp.Regexp
+		maxLength int
+	}
+	var names []name
+	if h := pa.Spec.Harness; h != nil {
+		var old agentv1alpha1.HarnessSpec
+		if oldObj != nil && oldObj.Spec.Harness != nil {
+			old = *oldObj.Spec.Harness
+		}
+		hp := field.NewPath("spec", "harness")
+		names = append(names,
+			name{hp.Child("projectId"), h.ProjectID, old.ProjectID, gcpProjectRE, 128},
+			name{hp.Child("location"), h.Location, old.Location, gcpNameRE, 63},
+			name{hp.Child("clusterName"), h.ClusterName, old.ClusterName, gcpNameRE, 63},
+		)
+	}
+	if pa.Spec.Integration != nil && pa.Spec.Integration.GoogleChat != nil {
+		gc := pa.Spec.Integration.GoogleChat
+		var old agentv1alpha1.GoogleChatSpec
+		if oldObj != nil && oldObj.Spec.Integration != nil && oldObj.Spec.Integration.GoogleChat != nil {
+			old = *oldObj.Spec.Integration.GoogleChat
+		}
+		gp := field.NewPath("spec", "integration", "googleChat")
+		names = append(names,
+			name{gp.Child("projectId"), gc.ProjectID, old.ProjectID, gcpProjectRE, 128},
+			name{gp.Child("topicName"), gc.TopicName, old.TopicName, pubsubNameRE, 255},
+			name{gp.Child("subscriptionName"), gc.SubscriptionName, old.SubscriptionName, pubsubNameRE, 255},
+		)
+	}
+	var errs field.ErrorList
+	for _, n := range names {
+		if n.value == "" || (oldObj != nil && n.value == n.old) {
+			continue
+		}
+		if len(n.value) > n.maxLength || !n.re.MatchString(n.value) {
+			errs = append(errs, field.Invalid(n.path, n.value, fmt.Sprintf("must be a valid Google Cloud resource name (%s, at most %d characters)", n.re.String(), n.maxLength)))
+		}
+	}
+	return errs
 }

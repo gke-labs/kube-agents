@@ -111,8 +111,8 @@ type SwarmTask struct {
 	Task                    *lib.Task // lib.FoldTask result, may be non-final or nil
 	// Question is the message of the task's latest input-required
 	// status-update: the question it is asking (spec-a2a-payloads.md). The
-	// fold keeps only the final status message (lib.Task.FinalMessage), so
-	// the caller reads this off the event. Untrusted; nil when it has none.
+	// caller reads this off the event, with its sequence below, rather than
+	// the fold's lib.Task.AskMessage. Untrusted; nil when it has none.
 	Question *lib.Message
 	// QuestionSeq is the TASKS stream sequence of that input-required
 	// status-update, 0 when the caller does not have it. It keys the
@@ -1437,7 +1437,7 @@ func isSessionWorkerTask(t *swarmTaskView) bool {
 		t.addr != "" && t.addr != swarmMemberPlatform && t.addr != swarmMemberGateway
 }
 
-// swarmText applies cell()'s rules without the code span: control
+// swarmText applies inerttext.Cell()'s rules without the code span: control
 // characters become spaces, format characters (bidi overrides, zero-width)
 // are removed, whitespace runs collapse, backticks become quotes, and the
 // result is capped in runes. "@" becomes a fullwidth at sign so untrusted

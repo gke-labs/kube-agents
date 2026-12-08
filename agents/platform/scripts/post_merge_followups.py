@@ -167,7 +167,12 @@ def _reason(answer: dict) -> str:
 
 def give_up_text(record: dict, answer: dict) -> str:
     """The one comment on a fix whose step-down stopped being retried, saying what did and did not open."""
-    target = f"a pull request to stop auto-merging {record['kind']} fixes in {record['environment']}"
+    import automation_rules
+
+    kind = str(record.get("kind") or "")
+    reason_code = automation_rules.risk_reason_code(kind)
+    target_desc = f"{reason_code} changes" if reason_code else f"{kind} fixes"
+    target = f"a pull request to stop auto-merging {target_desc} in {record['environment']}"
     revert = answer.get("revert")
     if isinstance(revert, str) and revert:
         done = f"I opened a revert ({revert}), but could not open {target}"
@@ -198,7 +203,8 @@ def _detail(answer: dict) -> str:
     text = json.dumps(bounded, sort_keys=True)
     if len(text) <= DETAIL_CHARS:
         return text
-    keep = {key: bounded[key] for key in ("action", "revert", "gaveUp") if isinstance(bounded.get(key), str)}
+    # stepDown is how the autonomy dial follows the deny rule (dial_state.step_downs).
+    keep = {key: bounded[key] for key in ("action", "revert", "stepDown", "gaveUp") if isinstance(bounded.get(key), str)}
     return json.dumps({**keep, "reason": _reason(answer)}, sort_keys=True)
 
 

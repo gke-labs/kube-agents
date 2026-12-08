@@ -56,9 +56,13 @@ if str(_SCRIPTS_DIR) not in sys.path:
 # harness. Importing `command_policy` directly works only if the sys.path entry
 # above has already run, and import order inside a module is exactly the kind of
 # invisible precondition that turns into a skipped test later.
+import cluster_metadata_scope  # noqa: E402
+import instance_metadata  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402
+import fleet_scope_args  # noqa: E402
 import mcp_policy  # noqa: E402
+import scope_exclude  # noqa: E402
 import task_confinement  # noqa: E402
 import watcher_policy  # noqa: E402
 
@@ -124,6 +128,7 @@ SOURCES: dict[str, Source] = {
         "agents/platform/scripts/credential_proxy.py",
         (
             "ALLOWED_EXECUTABLES",
+            "def withhold_own_logs(",
             "GIT_MUTATING_SUBCOMMANDS",
             "def read_only_enforced(",
             "def _sanitize_for_logging(",
@@ -132,7 +137,20 @@ SOURCES: dict[str, Source] = {
             "DESTRUCTIVE_SLACK_VERBS",
             "SLACK_REMOVE_ALLOWLIST",
             "SLACK_METHOD_SHAPE",
+            "REDACTED_OUTPUT_ROLES",
+            "def exec_response(",
+            "def redact_reply_body(",
         ),
+    ),
+    # C1 runs every tool-output case of this file through the broker's exec
+    # and MCP relay replies. The gateway hook's test
+    # (tests/test_litellm_redaction_shapes.py) reads the same file, so a case
+    # is added here once for both; a tool-output keep case the gateway masks on
+    # purpose goes on that test's DELIBERATELY_WIDER list. Its answer cases
+    # hold the answer scrubber (a2a/lib/answerscrub/shapes_test.go).
+    "credential_shapes_fixture": Source(
+        "tests/conformance/fixtures/credential-shapes.json",
+        ('"version": 1', '"cases"', '"tool-output"'),
     ),
     # B1 imports this module: the per-tool allowlist the broker applies to
     # every remote MCP call.
@@ -197,8 +215,31 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/controller/kube_proxy_manifests.go",
         ("func buildKubeProxyDeployment(", "CREDENTIAL_PROXY_SESSION_AUDIENCE", "CREDENTIAL_PROXY_SESSION_CALLERS"),
     ),
-    "k8s_api_proxy_main_go": Source(
-        "k8s-api-proxy/cmd/k8s-api-proxy/main.go",
+    # A3 reads kube-proxy's task credential gate for the log read rule's
+    # wiring; the suite runs no Go, so the rule's behaviour is in
+    # kube-proxy/taskgate/logrule_test.go.
+    "kube_proxy_taskgate_go": Source(
+        "kube-proxy/taskgate/taskgate.go",
+        ("func (g *gate) authorize(", "admittedMessage"),
+    ),
+    "kube_proxy_logrule_go": Source(
+        "kube-proxy/taskgate/logrule.go",
+        ("func checkLogRead(", "PlatformNamespaceEnv", "ReasonProfileLogRead"),
+    ),
+    # A3 holds each rule the broker applies to a profile caller's kubectl to an
+    # entry of this file: its kube-proxy counterpart, an exemption or a gap.
+    # The row derives the broker's side from the three policy modules; the
+    # counterpart files are named by the fixture, and the row requires each.
+    "profile_kubectl_rules_fixture": Source(
+        "tests/conformance/fixtures/profile-kubectl-rules.json",
+        ('"version": 1', '"rules"', '"outside"', '"gap": true'),
+    ),
+    "task_confinement": Source(
+        "agents/platform/scripts/task_confinement.py",
+        ("RULE_TASK_TARGET", "RULE_PROFILE_LOG_READ", "def confine(", "class ConfinementRefusal("),
+    ),
+    "k8s_api_proxy_server_go": Source(
+        "k8s-api-proxy/pkg/proxyserver/server.go",
         ("sessionAudienceEnv", "sessionCallersEnv", "func parseSessionAudienceCallers("),
     ),
     "manifest_helpers_go": Source(
@@ -278,6 +319,21 @@ SOURCES: dict[str, Source] = {
             "func buildShellSandboxServiceAccount",
             "shellSandboxServiceAccountName",
             "iam.gke.io/gcp-service-account",
+            "func shellSandboxRuntimeClassName(",
+            "profileWorkerScopeDeclared = ",
+        ),
+    ),
+    "agentprofile_pool_go": Source(
+        "k8s-operator/internal/controller/agentprofile_pool.go",
+        (
+            "RuntimeClassName: shellSandboxRuntimeClassName(agent)",
+        ),
+    ),
+    "a2a_session_runtime_operator": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        (
+            "a2aSessionRuntimeClassEnvVar",
+            "shellSandboxRuntimeClassName(agent)",
         ),
     ),
     "golden_default": Source(
@@ -348,6 +404,12 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
         ("credentialProxyA2AChatAudienceEnvVar: true,",),
     ),
+    # The exec tier's Secret-backed volumes: every one is dropped by source
+    # except the two it keeps by name.
+    "exec_tier_volumes_go": Source(
+        "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
+        ("if volumeHoldsSecret(v) && v.Name != ",),
+    ),
     "a2a_session_fence": Source(
         "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
         ("func buildA2ASessionNetworkPolicy", "a2aSessionComponent", "a2aPartOf ="),
@@ -381,6 +443,61 @@ SOURCES: dict[str, Source] = {
     "a2a_inject_identity": Source(
         "a2a/gateway/gchat.go",
         ("func (g *Gateway) resolveInjectPrincipal", "injectEvalPrincipalPrefix"),
+    ),
+    # The run claims the gateway mints into a person's profile tasks (#4685,
+    # Track 7): which doors may mint them, and which task carries the
+    # interactive claim.
+    "a2a_run_claims": Source(
+        "a2a/gateway/run_claims.go",
+        ("func (g *Gateway) runClaimsFor", "func isTurnRoot", "func mintsRunClaims"),
+    ),
+    # The gateway's task start, which hands runClaimsFor's claims to the
+    # grant's mint and the authority block, and to nothing else.
+    "a2a_task_start": Source(
+        "a2a/gateway/gateway.go",
+        ("claims := g.runClaimsFor(ts)", "capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)"),
+    ),
+    # The grant a profile task's claims are minted into.
+    "a2a_task_grant": Source(
+        "a2a/gateway/profiles.go",
+        ("func (g *Gateway) mintTaskCapability(",),
+    ),
+    # The capability chain's own rules for the child-script claim (#8282): a
+    # hop carries it unchanged, and profile.run requires the request's to
+    # equal the grant's both ways.
+    "a2a_capability_narrows": Source(
+        "a2a/capability/entry.go",
+        ("func Narrows(parent, child Entry) error {", "child.ChildScript != parent.ChildScript"),
+    ),
+    "a2a_capability_profile_permit": Source(
+        "a2a/capability/verb.go",
+        ("func PermitsProfile(", "func PermitsProfileScript("),
+    ),
+    # The gateway's other two mints, which name no run claims.
+    "a2a_trigger_grant": Source(
+        "a2a/gateway/trigger_ingress.go",
+        ("func (g *Gateway) handleTriggerSubmit(", "func (g *Gateway) mintTriggerGrant("),
+    ),
+    "a2a_plain_root": Source(
+        "a2a/gateway/authority.go",
+        ("func (g *Gateway) mintCapability(",),
+    ),
+    # The dispatcher's admission, which refuses an interactive child
+    # submission: the backstop to isTurnRoot.
+    "a2a_dispatch_admission": Source(
+        "a2a/dispatch/admission.go",
+        ("func (d *Dispatcher) admit", "case claims.Interactive && hk.kind == lib.SubmitKindChild",
+         "func carriesPermit(", "func profileParentRefusal(", "func taskTarget(", "func takesProjectTarget("),
+    ),
+    # The capability verifier's profile.run answer and the scope kinds it
+    # reads: under a project's grant, that project's own scope alone (#6667).
+    "a2a_capability_verb": Source(
+        "a2a/capability/verb.go",
+        ("func PermitsProfile(", "func PermitsProfileScript(", "func Permits("),
+    ),
+    "a2a_capability_entry": Source(
+        "a2a/capability/entry.go",
+        ("func (s Scope) IsProject() bool", "func (s Scope) Contains("),
     ),
     # The operator-rendered Hermes bridge: built from the agent container, so
     # what it drops from that copy is the whole of what keeps it a separate
@@ -466,13 +583,20 @@ SOURCES: dict[str, Source] = {
         "agents/platform/scripts/audit_report_store.py",
         ("ALLOWED_SUBJECT_ENV", "DEFAULT_API_SERVER", "DEFAULT_REPORTS_DIR"),
     ),
+    # The task-credential verifier, read as text for the same reason
+    # (cryptography). The A3 permit row spells this permit as a literal; a
+    # rename in the verifier turns the anchor check red.
+    "task_credential_verifier": Source(
+        "agents/platform/scripts/task_credential.py",
+        ('PERMIT_VCS_UNATTENDED_WRITE = "vcs:unattended-write"',),
+    ),
     "operator_metrics_peer": Source(
         "k8s-operator/internal/controller/platformagent_manifests.go",
         ("operatorPodNameLabel", "operatorPodNameValue"),
     ),
     "a2a_spawner": Source(
         "a2a/gateway/spawn.go",
-        ("partOfValue", "sessionRole", "AutomountServiceAccountToken", "credentialProxySessionAudience"),
+        ("partOfValue", "sessionRole", "AutomountServiceAccountToken", "credentialProxySessionAudience", "SessionRuntimeClass"),
     ),
     # The broker's shim, which the worker image carries as gcloud (alongside
     # stock kubectl wired to kube-proxy) and the spawner configures through env
@@ -493,6 +617,8 @@ SOURCES: dict[str, Source] = {
             "A2A_KUBE_PROXY_URL",
             "A2A_KUBE_PROXY_CA_CONFIGMAP",
             "A2A_KUBE_PROXY_HOST_CONTEXT",
+            "A2A_KUBE_PROXY_MODE",
+            "envSessionRuntimeClass",
         ),
     ),
     # The platform agent's allowlists as the gateway reads them: the per-target
@@ -730,6 +856,33 @@ SOURCES: dict[str, Source] = {
         "a2a/gateway/delegation.go",
         ("func (g *Gateway) handleDelegateRequest(", "lib.DelegateTextCap"),
     ),
+    # The profile-parent rules a delegated child meets: no profile twice on a
+    # chain, and no child outside its parent's scope (#6744). A script run's
+    # delegation goes through them unchanged (#8282).
+    "a2a_gateway_delegation_chain": Source(
+        "a2a/gateway/delegation_chain.go",
+        ("func (g *Gateway) profileChildRefusal(", "func (g *Gateway) parentScopeHolds("),
+    ),
+    # A builtin run's stored report (#5618): the store is read by the run's
+    # own trigger stream, and an envelope naming another audit is refused
+    # unless it is a shadow canary of that audit whose stream the schedule
+    # watch shows is a built-in dry-run canary row (#8623). The operator half
+    # names the canary suffix and dry-run parameter the gateway copies; two
+    # modules, so only this suite compares the two.
+    "a2a_gateway_report_store": Source(
+        "a2a/gateway/report_store.go",
+        (
+            "func (g *Gateway) storedReportFor(",
+            "func (g *Gateway) envelopeMismatch(",
+            "func (g *Gateway) shadowCanaryMismatch(",
+            "reportStoreCanarySuffix = ",
+            "reportStoreDryRunParameter = ",
+        ),
+    ),
+    "operator_builtin_schedules": Source(
+        "k8s-operator/internal/controller/platformagent_builtin_schedules.go",
+        ("const builtinCanarySuffix = ", "const builtinDryRunParameter = "),
+    ),
     # The callout's reader of the static principal list and the fixed-name
     # addressee list the operator renders into its Deployment. The operator
     # half is operator_a2a_callout above (a2aCalloutReservedPrincipalsEnvVar,
@@ -829,6 +982,14 @@ SOURCES: dict[str, Source] = {
     "chart_values": Source(
         "charts/kube-agents/values.yaml",
         ("repository:", "\nplatformAgent:\n"),
+    ),
+    "full_install_main_tf": Source(
+        "terraform/examples/full-install/main.tf",
+        ("sandbox_runtime_class", "shellSandbox", "availability"),
+    ),
+    "full_install_variables_tf": Source(
+        "terraform/examples/full-install/variables.tf",
+        ('variable "agent_runtime_class"', 'variable "cluster_mode"', 'variable "enable_gvisor_node_pool"'),
     ),
     # --- the write plane --------------------------------------------------
     "codeowners_example": Source(

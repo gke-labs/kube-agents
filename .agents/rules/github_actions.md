@@ -100,7 +100,10 @@ so a fork keeps the same path.
   Docker Hub), and `driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1`, because the
   action pulls the builder image on the runner's own daemon before the builder exists, so the
   config cannot cover it. Both on every step, whether or not the job builds today: a job's build
-  can be a `run:` line, which no check can tell from one that does not.
+  can be a `run:` line, which no check can tell from one that does not. The retry of a
+  setup-buildx step, gated on that step's failure, may name the same image on Docker Hub
+  (`image=moby/buildkit:buildx-stable-1`), because the mirror's throttle outlasts the pause;
+  `docker-build.yml` does.
 - A job `container:`, a `services:` image, a `docker://` action, or a `docker run` or
   `docker pull` of a Docker Hub image, names it as `mirror.gcr.io/<repository>` with the same tag
   and digest.
@@ -112,8 +115,11 @@ the mirror.
 A floating tag resolves to the manifest the mirror last refreshed, which can trail Docker Hub by
 days; pin a digest where that matters. The kind node image the installer matrix starts is the one
 exception: kind pairs that image with its own release, so naming one on the mirror would also pin
-the Kubernetes version the matrix tests, and that is a separate decision. Cloud Build pulls from
-Google's egress and is out of scope.
+the Kubernetes version the matrix tests, and that is a separate decision. Cloud Build has no
+buildkitd mirror config: the smoke's `deploy/docker/cloudbuild-ci.yaml` passes each Dockerfile's
+Docker Hub base-image ARGs as `$_DOCKER_HUB_MIRROR/...` (#7033), checked by
+`tests/test_cloudbuild_ci_docker_hub_mirror.py`. The publish-side Cloud Build files and literal
+`FROM debian:trixie-slim` lines still pull from Docker Hub.
 
 ## Cap the Actions cache segment download wait
 

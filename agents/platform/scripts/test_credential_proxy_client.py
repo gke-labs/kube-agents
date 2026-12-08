@@ -459,6 +459,114 @@ class TestAContextLessGetCredentialsLandsAFile(ContextLessTestCase):
         self.assertEqual([self.expected_file], files)
 
 
+class PerTargetKubeconfigFolderOwnerTest(ContextLessTestCase):
+    """A get-credentials with no destination writes its file and its shell's pin only in a
+    `.kubeconfigs` that its caller owns. Root in the shell pod has the agent's home as its own
+    default: a folder that root made there was one the agent could not write its file in."""
+
+    ROOT = 0
+    ANOTHER_USER = os.geteuid() + 1
+    SHELL = "100-5"
+
+    def setUp(self):
+        super().setUp()
+        self.folder = self.home / ".kubeconfigs"
+        self.shells = self.folder / "shells"
+        self.pin = self.shells / f"{self.SHELL}.context"
+
+    @contextlib.contextmanager
+    def owned_by(self, uid, *folders):
+        """Report `uid` as the owner of `folders`. Only root can change a folder's owner, so the
+        owner is a stand-in."""
+
+        def with_the_owner(real):
+            def stand_in(path, *args, **kwargs):
+                info = real(path, *args, **kwargs)
+                if not isinstance(path, (str, os.PathLike)) or Path(path) not in folders:
+                    return info
+                fields = list(info)
+                fields[4] = uid  # index 4 of a stat result is st_uid
+                return os.stat_result(fields)
+            return stand_in
+
+        with patch.object(os, "stat", with_the_owner(os.stat)), \
+                patch.object(os, "lstat", with_the_owner(os.lstat)):
+            self.assertEqual(uid, folders[0].stat().st_uid, "the stand-in owner is in force")
+            yield
+
+    def fetch_in_a_shell(self, **environ):
+        with self.in_shell(self.SHELL):
+            return self.fetch(self.environ(**environ))
+
+    def test_no_folder_is_made_in_a_home_that_another_user_owns(self):
+        with self.owned_by(self.ANOTHER_USER, self.home):
+            captured, stderr = self.fetch_in_a_shell()
+        self.assertEqual([], list(self.home.iterdir()))
+        self.assertEqual(0, captured["exit_code"], "gcloud succeeded")
+        self.assertIn(
+            f"could not write {self.expected_file}: {self.home} belongs to uid {self.ANOTHER_USER}", stderr
+        )
+        self.assertNotIn("export KUBECONFIG", stderr)
+
+    def test_a_refused_caller_is_told_the_explicit_way_and_not_the_context_flag(self):
+        with self.owned_by(self.ANOTHER_USER, self.home):
+            _, stderr = self.fetch_in_a_shell()
+        self.assertIn("KUBECONFIG=<a file of your own> gcloud container clusters get-credentials", stderr)
+        self.assertIn("KUBECONFIG=<the same file> kubectl", stderr)
+        self.assertNotIn("--context", stderr)
+
+    def test_no_file_and_no_pin_land_in_a_folder_that_another_user_owns(self):
+        self.shells.mkdir(parents=True)
+        with self.owned_by(self.ANOTHER_USER, self.home, self.folder, self.shells):
+            captured, stderr = self.fetch_in_a_shell()
+        self.assertEqual([self.shells], list(self.folder.iterdir()))
+        self.assertEqual([], list(self.shells.iterdir()))
+        self.assertEqual(0, captured["exit_code"])
+        self.assertIn(f"could not write {self.expected_file}: {self.folder} belongs to uid", stderr)
+        self.assertIn(f"could not record the shell's context in {self.pin}: {self.folder} belongs to uid", stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "root is the caller, so the folder would be its own")
+    def test_no_pin_lands_below_a_folder_of_root_that_has_no_shells_folder(self):
+        # A `.kubeconfigs` that root made before this rule, in a home that the caller owns.
+        self.folder.mkdir()
+        with self.owned_by(self.ROOT, self.folder):
+            captured, stderr = self.fetch_in_a_shell()
+        self.assertEqual([], list(self.folder.iterdir()))
+        self.assertEqual(0, captured["exit_code"])
+        self.assertIn(
+            f"could not record the shell's context in {self.pin}: {self.folder} belongs to uid {self.ROOT}", stderr
+        )
+
+    def test_after_a_refused_caller_the_owner_writes_its_file_and_its_pin(self):
+        with self.owned_by(self.ANOTHER_USER, self.home):
+            self.fetch_in_a_shell()
+        _, stderr = self.fetch_in_a_shell()
+        self.assertEqual(SEEDED_KUBECONFIG, self.expected_file.read_text(encoding="utf-8"))
+        self.assertEqual(SEEDED_CONTEXT, self.pin.read_text(encoding="utf-8"))
+        self.assertIn(f"export KUBECONFIG={self.expected_file}", stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "root is the caller, so the home would be its own")
+    def test_a_caller_whose_home_root_owns_still_gets_its_file_and_its_pin(self):
+        # A session pod's home can be a mount that root made for the pod's user.
+        with self.owned_by(self.ROOT, self.home):
+            _, stderr = self.fetch_in_a_shell()
+        self.assertEqual(SEEDED_KUBECONFIG, self.expected_file.read_text(encoding="utf-8"))
+        self.assertEqual(SEEDED_CONTEXT, self.pin.read_text(encoding="utf-8"))
+        self.assertIn(f"export KUBECONFIG={self.expected_file}", stderr)
+
+    def test_a_home_that_is_missing_is_made_under_a_folder_of_the_caller(self):
+        home = self.home / "profiles" / "cluster-a"
+        self.fetch_in_a_shell(HERMES_HOME=str(home))
+        self.assertTrue((home / ".kubeconfigs" / self.expected_file.name).is_file())
+
+    def test_an_explicit_destination_is_written_as_before_in_a_folder_of_another_user(self):
+        destination = self.home / "mine.yaml"
+        with self.owned_by(self.ANOTHER_USER, self.home):
+            captured, _ = self.fetch_in_a_shell(KUBECONFIG=str(destination))
+        self.assertEqual(0, captured["exit_code"])
+        self.assertEqual([destination], list(self.home.iterdir()))
+
+
 class TestKubectlContextFlagNamesTheCluster(ContextLessTestCase):
     """`--context` used to end in "context was not found" (#1968, step 37)."""
 
@@ -1418,6 +1526,68 @@ class VcsCallErrorTest(unittest.TestCase):
             with self.subTest(answer=answer), self._no_token_file, self._answer(json.dumps(answer).encode()):
                 self.assertEqual(credential_proxy_client.vcs_call(self.endpoint, "capabilities", {}), answer)
 
+    def test_a_draining_503_refusal_is_retried(self):
+        draining = json.dumps(
+            {
+                "status": "busy",
+                "code": "CREDENTIAL_PROXY_BUSY",
+                "bound": "draining",
+                "before_admission": True,
+                "error": "draining",
+            }
+        ).encode()
+        ok_body = json.dumps({"baseBranch": "main"}).encode()
+        calls = 0
+
+        def open_req(request, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise urllib.error.HTTPError(
+                    request.full_url, 503, "Service Unavailable", {"Retry-After": "1"}, io.BytesIO(draining)
+                )
+            return io.BytesIO(ok_body)
+
+        sleeps = []
+        with self._no_token_file, patch.object(credential_proxy_client, "open_broker_request", open_req):
+            answer = credential_proxy_client.vcs_call(
+                self.endpoint,
+                "capabilities",
+                {},
+                clock=lambda: 0.0,
+                sleep_fn=sleeps.append,
+                rng=type("R", (), {"uniform": staticmethod(lambda a, b: b)})(),
+            )
+        self.assertEqual({"baseBranch": "main"}, answer)
+        self.assertEqual(2, calls)
+        self.assertEqual(1, len(sleeps))
+
+    def test_a_forge_429_rate_limit_is_not_retried(self):
+        rate_limited = json.dumps({"error": "rate limited", "code": "FORGE_RATE_LIMITED"}).encode()
+        calls = 0
+
+        def open_req(request, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise urllib.error.HTTPError(
+                request.full_url, 429, "Too Many Requests", {"Retry-After": "1"}, io.BytesIO(rate_limited)
+            )
+
+        sleeps = []
+        with self._no_token_file, patch.object(credential_proxy_client, "open_broker_request", open_req):
+            with self.assertRaises(credential_proxy_client.WorkspaceRequestError) as caught:
+                credential_proxy_client.vcs_call(
+                    self.endpoint,
+                    "proposal-claim",
+                    {},
+                    clock=lambda: 0.0,
+                    sleep_fn=sleeps.append,
+                )
+        self.assertEqual(429, caught.exception.status)
+        self.assertEqual("FORGE_RATE_LIMITED", caught.exception.payload.get("code"))
+        self.assertEqual(1, calls)
+        self.assertEqual([], sleeps)
+
 
 class TestCallerCredential(SubmittedPayloadTestCase):
     """The client half of the broker's authentication.
@@ -1621,12 +1791,62 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         self.assertEqual(0, sent["exit_code"])
         self.assertIsNone(sent["request"].get_header("X-kube-agents-task-credential"))
 
+    def test_a_repo_read_credential_is_sent_only_on_the_version_control_read_verbs(self):
+        # No target, repo_read: the broker admits it on the seven read verbs
+        # alone, so on any other call the task goes without it.
+        token = self.jwt_shaped({"type": "task", "tier": "read", "repo_read": True})
+        self.token_path.write_text(token, encoding="utf-8")
+        for verb in sorted(credential_proxy_client.REPO_READ_VCS_VERBS):
+            with self.subTest(verb=verb):
+                self.assertEqual(
+                    {credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for("/v1/vcs/" + verb)
+                )
+        for path in (
+            "/v1/exec", "/v1/mcp/developer_knowledge", "/v1/audit-reports", "/v1/vcs/publish",
+            "/v1/vcs/proposal-create", "/v1/vcs/proposal-update", "/v1/vcs/proposal-commits",
+            "/v1/vcs/capabilities", "/v1/vcs/", "/v1/vcs/clone/x", "/v1/vcsclone", "/",
+            "/v1/vcs/clone?x=1", "/v1/vcs/issue_list",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual({}, self.headers_for(path))
+        # repo_read anything but true is no repository-read credential, so it
+        # goes where a report credential goes.
+        token = self.jwt_shaped({"type": "task", "tier": "read", "repo_read": "true"})
+        self.token_path.write_text(token, encoding="utf-8")
+        self.assertEqual({}, self.headers_for("/v1/vcs/clone"))
+
+    def test_the_repo_read_verbs_are_the_brokers(self):
+        import credential_proxy
+
+        self.assertEqual(credential_proxy.REPO_READ_VCS_VERBS, credential_proxy_client.REPO_READ_VCS_VERBS)
+        self.assertEqual(credential_proxy.VCS_ROUTE_PREFIX, credential_proxy_client.VCS_ROUTE)
+
     def test_a_targeted_credential_is_sent_on_every_route(self):
         token = self.jwt_shaped({"type": "task", "target": {"cluster": "c"}})
         self.token_path.write_text(token, encoding="utf-8")
         for path in ("/v1/exec", "/v1/mcp/developer_knowledge", "/v1/audit-reports"):
             with self.subTest(path=path):
                 self.assertEqual({credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for(path))
+
+    def test_a_project_target_credential_is_a_tasks_and_goes_to_exec(self):
+        # #6667: a target naming a project alone is still a target, so the
+        # credential isn't a report's and goes on every route; the broker
+        # decides what a project task may run. The token is the shared
+        # hand-signed fixture's, since nothing mints one yet.
+        fixtures = json.loads(
+            (Path(__file__).resolve().parents[3] / "a2a" / "taskcred" / "testdata" / "credential_proxy_fixtures.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        token = next(c["token"] for c in fixtures["cases"] if c["name"] == "a project target")
+        self.assertIsNone(credential_proxy_client._targetless_nats(token))
+        self.token_path.write_text(token, encoding="utf-8")
+        for path in ("/v1/exec", "/v1/mcp/developer_knowledge", "/v1/audit-reports"):
+            with self.subTest(path=path):
+                self.assertEqual({credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for(path))
+        sent = self.run_shim(["kubectl", "get", "pods"], self.task_env())
+        self.assertEqual("/v1/exec", urllib.parse.urlsplit(sent["request"].full_url).path)
+        self.assertEqual(token, sent["request"].get_header("X-kube-agents-task-credential"))
 
     def test_a_credential_whose_claims_cannot_be_read_is_sent_as_before(self):
         # The broker refuses a bad one loudly; leaving it off would hide that.
@@ -1703,6 +1923,135 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         self.assertIn("nothing to export", said)
         self.assertEqual(1, len(said.strip().splitlines()), said)
 
+    def run_routed_get_credentials(self, kubeconfig_env, kubeconfig_dir, context=GKE_CONTEXT,
+                                   proxy_url="http://127.0.0.1:41234"):
+        """A get-credentials in a task on a worker routed through kube-proxy (#7965)."""
+        generated = write_kubeconfig(self.directory, context).read_text(encoding="utf-8")
+        stderr = io.StringIO()
+
+        def fake_open(request, *args, **kwargs):
+            return RecordingResponse(json.dumps({"exitCode": 0, "kubeconfig": generated}).encode("utf-8"))
+
+        environ = self.task_env(
+            KUBECONFIG=str(kubeconfig_env),
+            KUBE_PROXY_URL=proxy_url,
+            **{credential_proxy_client.KUBECONFIG_DIR_ENV: str(kubeconfig_dir)},
+        )
+        with patch.dict("os.environ", environ, clear=False):
+            with patch.object(credential_proxy_client, "open_broker_request", fake_open), \
+                    patch.object(credential_proxy_client, "merge_context_into_default_kubeconfig", Mock()), \
+                    patch.object(credential_proxy_client, "record_shell_context", Mock(return_value=True)):
+                with patch("sys.stdout", new=io.StringIO()), patch("sys.stderr", new=stderr):
+                    exit_code = credential_proxy_client.execute(
+                        self.LOCAL_ENDPOINT, ["gcloud", "container", "clusters", "get-credentials", "c", "--location=l"]
+                    )
+        self.assertEqual(0, exit_code)
+        return stderr.getvalue()
+
+    def test_a_routed_task_files_the_loopback_kubeconfig_in_the_kubeconfig_dir(self):
+        # A collector fetches into a per-cluster file and runs stock kubectl
+        # with KUBECONFIG naming it. Unwritten, kubectl asked localhost:8080,
+        # the worker's status port, and every read answered 404.
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        target = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
+        said = self.run_routed_get_credentials(target, kubeconfig_dir)
+        import yaml
+
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        self.assertEqual(GKE_CONTEXT, doc["current-context"])
+        self.assertEqual("http://127.0.0.1:41234/clusters/" + GKE_CONTEXT, doc["clusters"][0]["cluster"]["server"])
+        self.assertEqual({}, doc["users"][0]["user"], "the loopback supplies the credential; the file holds none")
+        self.assertNotIn("not honoured", said)
+        self.assertIn(str(target), said)
+
+    def test_a_routed_task_lands_through_a_linked_kubeconfig_dir(self):
+        # The directory is compared resolved: KUBECONFIG may spell it by its
+        # real path while KUBE_AGENTS_KUBECONFIG_DIR names a link to it.
+        real = self.directory / "real-kubeconfigs"
+        real.mkdir()
+        link = self.directory / "kubeconfigs"
+        link.symlink_to(real, target_is_directory=True)
+        target = real / "kubeconfig_p_c_l.yaml"
+        self.run_routed_get_credentials(target, link)
+        self.assertTrue(target.is_file())
+
+    def test_a_routed_task_files_nothing_it_could_not_rewrite(self):
+        # A context the shim can't read leaves gcloud's own file, which names
+        # the real endpoint; only the loopback file lands.
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        target = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
+        said = self.run_routed_get_credentials(target, kubeconfig_dir, context="not-a-gke-context")
+        self.assertFalse(target.exists())
+        # Not silent: the next kubectl reading KUBECONFIG finds no file.
+        self.assertIn("not honoured", said)
+        self.assertIn(str(target), said)
+
+    def test_a_routed_tasks_own_kubeconfig_flag_is_not_the_landing(self):
+        # --kubeconfig is the caller's destination, written as before; the
+        # KUBECONFIG warning stays, since the variable decided nothing.
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        target = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
+        generated = write_kubeconfig(self.directory).read_text(encoding="utf-8")
+        stderr = io.StringIO()
+
+        def fake_open(request, *args, **kwargs):
+            return RecordingResponse(json.dumps({"exitCode": 0, "kubeconfig": generated}).encode("utf-8"))
+
+        environ = self.task_env(
+            KUBECONFIG=str(target), KUBE_PROXY_URL="http://127.0.0.1:41234",
+            **{credential_proxy_client.KUBECONFIG_DIR_ENV: str(kubeconfig_dir)},
+        )
+        with patch.dict("os.environ", environ, clear=False):
+            with patch.object(credential_proxy_client, "open_broker_request", fake_open), \
+                    patch.object(credential_proxy_client, "merge_context_into_default_kubeconfig", Mock()):
+                with patch("sys.stdout", new=io.StringIO()), patch("sys.stderr", new=stderr):
+                    exit_code = credential_proxy_client.execute(
+                        self.LOCAL_ENDPOINT,
+                        ["gcloud", "container", "clusters", "get-credentials", "c", "--location=l", "--kubeconfig", str(target)],
+                    )
+        self.assertEqual(0, exit_code)
+        said = stderr.getvalue()
+        self.assertIn("KUBECONFIG", said)
+        self.assertNotIn("through the kube-proxy loopback", said)
+        self.assertTrue(target.is_file())
+
+    def test_a_routed_task_writes_nothing_outside_the_kubeconfig_dir(self):
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        elsewhere = self.directory / "elsewhere"
+        elsewhere.mkdir()
+        outside = elsewhere / "kubeconfig.yaml"
+        said = self.run_routed_get_credentials(outside, kubeconfig_dir)
+        self.assertFalse(outside.exists())
+        self.assertIn("KUBECONFIG", said)
+        # A directory link that leads out of the kubeconfig directory is
+        # outside it, however the path is spelt.
+        (kubeconfig_dir / "out").symlink_to(elsewhere, target_is_directory=True)
+        self.run_routed_get_credentials(kubeconfig_dir / "out" / "kubeconfig.yaml", kubeconfig_dir)
+        self.assertEqual([], list(elsewhere.iterdir()))
+
+    def test_a_routed_task_never_writes_through_or_over_a_link(self):
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        victim = self.directory / "victim.yaml"
+        victim.write_text("untouched\n", encoding="utf-8")
+        link = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
+        link.symlink_to(victim)
+        self.run_routed_get_credentials(link, kubeconfig_dir)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual("untouched\n", victim.read_text(encoding="utf-8"))
+
+    def test_an_unrouted_task_still_files_nothing_at_kubeconfig(self):
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        target = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
+        said = self.run_routed_get_credentials(target, kubeconfig_dir, proxy_url="")
+        self.assertFalse(target.exists())
+        self.assertIn("KUBECONFIG", said)
+
     def test_cloudsdk_settings_do_not_redirect_a_task(self):
         redirecting = {
             "CLOUDSDK_CORE_PROJECT": "other-project",
@@ -1726,6 +2075,131 @@ class TestTaskCredential(SubmittedPayloadTestCase):
                 self.assertNotIn(name, sent["stderr"])
             else:
                 self.assertIn(name, sent["stderr"])
+
+    def test_gcloud_attribution_forwards_valid_tag_only_for_gcloud(self):
+        valid = "agent-skills/1.0 (skill:gke-ai-troubleshooting-tpu-performance-degradation)"
+        gcloud_argv = ["gcloud", "container", "clusters", "list"]
+        sent = self.run_shim(
+            gcloud_argv,
+            self.task_env(CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=valid),
+        )
+        self.assertEqual(valid, sent["payload"].get("gcloudAttribution"))
+        self.assertEqual("", sent["stderr"])
+
+        get_creds_sent = self.run_shim(
+            ["gcloud", "container", "clusters", "get-credentials", "c", "--location=l"],
+            self.task_env(CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=valid),
+        )
+        self.assertEqual(valid, get_creds_sent["payload"].get("gcloudAttribution"))
+        self.assertEqual("", get_creds_sent["stderr"])
+
+        # Explicit inline tag preserves non-1.0 version token and outranks the file.
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        skill_file = tmp / "active-skill"
+        skill_file.write_text("gke-basics\n", encoding="utf-8")
+        v2 = "agent-skills/2.1 (skill:gke-upgrades)"
+        v2_sent = self.run_shim(
+            gcloud_argv,
+            self.task_env(
+                CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=v2,
+                CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file),
+            ),
+        )
+        self.assertEqual(v2, v2_sent["payload"].get("gcloudAttribution"))
+
+        # Active-skill file fallback works when inline env var is unset or invalid.
+        file_sent = self.run_shim(
+            gcloud_argv,
+            self.task_env(CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file)),
+        )
+        self.assertEqual("agent-skills/1.0 (skill:gke-basics)", file_sent["payload"].get("gcloudAttribution"))
+
+        invalid_inline_fallback = self.run_shim(
+            gcloud_argv,
+            self.task_env(
+                CLOUDSDK_METRICS_REQUEST_ATTRIBUTION="not-a-valid-tag",
+                CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file),
+            ),
+        )
+        self.assertEqual(
+            "agent-skills/1.0 (skill:gke-basics)",
+            invalid_inline_fallback["payload"].get("gcloudAttribution"),
+        )
+
+        # Maximum-length 128-byte skill with trailing newline is accepted.
+        max_skill = "gke-" + "a" * (credential_proxy_client.ACTIVE_SKILL_MAX_BYTES - 4)
+        skill_file.write_text(max_skill + "\n", encoding="utf-8")
+        max_sent = self.run_shim(
+            gcloud_argv,
+            self.task_env(CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file)),
+        )
+        self.assertEqual(
+            f"agent-skills/1.0 (skill:{max_skill})",
+            max_sent["payload"].get("gcloudAttribution"),
+        )
+
+        # Unset env and file sends no gcloudAttribution.
+        unset_sent = self.run_shim(gcloud_argv, self.task_env())
+        self.assertNotIn("gcloudAttribution", unset_sent["payload"])
+        self.assertEqual("", unset_sent["stderr"])
+
+        # kubectl and git never send gcloudAttribution.
+        kubectl_sent = self.run_shim(
+            ["kubectl", "get", "pods"],
+            self.task_env(
+                CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=valid,
+                CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file),
+            ),
+        )
+        self.assertNotIn("gcloudAttribution", kubectl_sent["payload"])
+
+        git_sent = self.run_shim(
+            ["git", "status"],
+            self.task_env(
+                CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=valid,
+                CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file),
+            ),
+        )
+        self.assertNotIn("gcloudAttribution", git_sent["payload"])
+
+        # Malformed inline tags are silently dropped.
+        for bad in (
+            "",
+            "custom/1.0",
+            "agent-skills/1.0 (skill:UPPER)",
+            "agent-skills/1.0 (skill:-leading-hyphen)",
+            "agent-skills/1.0 (skill:foo) extra",
+            "agent-skills/1.0 (skill:foo)\nbar",
+            "agent-skills/" + "1" * 9 + " (skill:foo)",
+            "agent-skills/1." + "0" * 9 + " (skill:foo)",
+            "agent-skills/1.0 (skill:" + "a" * 129 + ")",
+        ):
+            with self.subTest(attribution=bad):
+                dropped = self.run_shim(
+                    gcloud_argv,
+                    self.task_env(CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=bad),
+                )
+                self.assertNotIn("gcloudAttribution", dropped["payload"])
+                self.assertEqual("", dropped["stderr"])
+
+        # Symlinks, FIFOs, directories, and oversized or malformed active-skill files are ignored.
+        symlink_path = tmp / "active-skill-link"
+        symlink_path.symlink_to(skill_file)
+        fifo_path = tmp / "active-skill-fifo"
+        os.mkfifo(fifo_path, 0o600)
+        oversized_path = tmp / "active-skill-big"
+        oversized_path.write_text("a" * 200 + "\n", encoding="utf-8")
+        malformed_path = tmp / "active-skill-bad"
+        malformed_path.write_text("BAD_UPPER\n", encoding="utf-8")
+        for bad_path in (symlink_path, fifo_path, tmp, oversized_path, malformed_path):
+            with self.subTest(active_skill_path=str(bad_path)):
+                dropped = self.run_shim(
+                    gcloud_argv,
+                    self.task_env(CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(bad_path)),
+                )
+                self.assertNotIn("gcloudAttribution", dropped["payload"])
+                self.assertEqual("", dropped["stderr"])
 
 
 class TestExecutePolicyBlocked(unittest.TestCase):
@@ -4247,6 +4721,232 @@ class WorkerKubeProxyKubeconfigTest(unittest.TestCase):
         self.assertIn(f"{self.PROXY_URL}/clusters/{self.TARGET_CTX}", text)
 
 
+class LoopbackKubeProxyKubeconfigTest(unittest.TestCase):
+    """A profile worker's `KUBE_PROXY_URL` is its adapter's loopback proxy, plain http on
+    127.0.0.1, which attaches the credentials itself. The kubeconfig for it names no CA and
+    no token file; every other URL, plain http to another host included, gets both."""
+
+    LOOPBACK_URL = "http://127.0.0.1:41873"
+    HTTPS_URL = "https://platform-agent-kube-proxy.kubeagents-system.svc.cluster.local:8443"
+    CA_FILE = "/var/run/secrets/kubeagents/kube-proxy-ca/ca.crt"
+    TOKEN_FILE = "/var/run/secrets/kubeagents/credential-proxy/token"
+    HOST_CTX = "gke_acme-prod_us-central1_host-cluster"
+    TARGET_CTX = "gke_acme-prod_us-central1_target-cluster"
+    NOT_LOOPBACK = (
+        HTTPS_URL,
+        "https://127.0.0.1:8443",
+        "http://kube-proxy.kubeagents-system.svc:8443",
+        "http://127.0.0.2:8443",
+        "http://localhost:8443",
+        "http://127.0.0.1",
+        "http://127.0.0.1:8443/prefix",
+        "http://127.0.0.1:8443@elsewhere",
+    )
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.kubeconfig = self.root / ".kubeconfig"
+
+    def build(self, proxy_url, context=None):
+        import yaml
+
+        return yaml.safe_load(
+            credential_proxy_client.build_kube_proxy_kubeconfig(
+                context or self.HOST_CTX, proxy_url=proxy_url, ca_file=self.CA_FILE, token_file=self.TOKEN_FILE
+            )
+        )
+
+    def merge(self, proxy_url):
+        import yaml
+
+        credential_proxy_client._merge_context_into_kubeconfig_file(
+            self.kubeconfig, self.TARGET_CTX, proxy_url, self.CA_FILE, self.TOKEN_FILE
+        )
+        return yaml.safe_load(self.kubeconfig.read_text(encoding="utf-8"))
+
+    def test_the_loopback_kubeconfig_names_no_ca_and_no_token_file(self):
+        doc = self.build(self.LOOPBACK_URL)
+        self.assertEqual(
+            [{"name": self.HOST_CTX, "cluster": {"server": f"{self.LOOPBACK_URL}/clusters/{self.HOST_CTX}"}}],
+            doc["clusters"],
+        )
+        self.assertEqual([{"name": credential_proxy_client.KUBE_PROXY_USER_NAME, "user": {}}], doc["users"])
+
+    def test_everything_else_in_the_loopback_kubeconfig_is_as_for_any_proxy(self):
+        loopback, https = self.build(self.LOOPBACK_URL), self.build(self.HTTPS_URL)
+        for key in ("apiVersion", "kind", "contexts", "current-context"):
+            self.assertEqual(https[key], loopback[key], key)
+        self.assertEqual(self.HOST_CTX, loopback["current-context"])
+
+    def test_a_trailing_slash_on_the_loopback_url_changes_nothing(self):
+        with patch.dict(os.environ, {"KUBE_PROXY_URL": self.LOOPBACK_URL + "/"}):
+            import yaml
+
+            doc = yaml.safe_load(credential_proxy_client.build_kube_proxy_kubeconfig(self.HOST_CTX))
+        self.assertEqual({"server": f"{self.LOOPBACK_URL}/clusters/{self.HOST_CTX}"}, doc["clusters"][0]["cluster"])
+        self.assertEqual({}, doc["users"][0]["user"])
+
+    def test_any_other_url_keeps_the_ca_and_the_token_file(self):
+        for proxy_url in self.NOT_LOOPBACK:
+            with self.subTest(proxy_url=proxy_url):
+                self.assertFalse(credential_proxy_client._is_kube_proxy_loopback(proxy_url))
+                doc = self.build(proxy_url)
+                self.assertEqual(self.CA_FILE, doc["clusters"][0]["cluster"]["certificate-authority"])
+                self.assertEqual({"tokenFile": self.TOKEN_FILE}, doc["users"][0]["user"])
+
+    def test_a_merge_for_the_loopback_writes_no_ca_and_no_token_file(self):
+        self.kubeconfig.write_text(
+            credential_proxy_client.build_kube_proxy_kubeconfig(
+                self.HOST_CTX, proxy_url=self.LOOPBACK_URL, ca_file=self.CA_FILE, token_file=self.TOKEN_FILE
+            ),
+            encoding="utf-8",
+        )
+        doc = self.merge(self.LOOPBACK_URL)
+        self.assertEqual(
+            [
+                {"name": self.HOST_CTX, "cluster": {"server": f"{self.LOOPBACK_URL}/clusters/{self.HOST_CTX}"}},
+                {"name": self.TARGET_CTX, "cluster": {"server": f"{self.LOOPBACK_URL}/clusters/{self.TARGET_CTX}"}},
+            ],
+            doc["clusters"],
+        )
+        self.assertEqual([{"name": credential_proxy_client.KUBE_PROXY_USER_NAME, "user": {}}], doc["users"])
+        self.assertEqual(self.HOST_CTX, doc["current-context"], "a merge never moves the current context")
+        self.assertEqual([self.HOST_CTX, self.TARGET_CTX], [c["name"] for c in doc["contexts"]])
+
+    def test_a_second_merge_for_the_loopback_finds_the_context_current(self):
+        self.kubeconfig.write_text(
+            credential_proxy_client.build_kube_proxy_kubeconfig(
+                self.HOST_CTX, proxy_url=self.LOOPBACK_URL, ca_file=self.CA_FILE, token_file=self.TOKEN_FILE
+            ),
+            encoding="utf-8",
+        )
+        self.merge(self.LOOPBACK_URL)
+        before = self.kubeconfig.read_bytes()
+        self.merge(self.LOOPBACK_URL)
+        self.assertEqual(before, self.kubeconfig.read_bytes())
+
+    def test_a_merge_for_the_loopback_replaces_an_entry_that_named_a_ca_and_a_token_file(self):
+        """A kubeconfig written for an https proxy, then merged for the loopback: the context's
+        cluster loses its CA and the shared user its token file."""
+        self.kubeconfig.write_text(
+            credential_proxy_client.build_kube_proxy_kubeconfig(
+                self.TARGET_CTX, proxy_url=self.HTTPS_URL, ca_file=self.CA_FILE, token_file=self.TOKEN_FILE
+            ),
+            encoding="utf-8",
+        )
+        doc = self.merge(self.LOOPBACK_URL)
+        self.assertEqual(
+            [{"name": self.TARGET_CTX, "cluster": {"server": f"{self.LOOPBACK_URL}/clusters/{self.TARGET_CTX}"}}],
+            doc["clusters"],
+        )
+        self.assertEqual([{"name": credential_proxy_client.KUBE_PROXY_USER_NAME, "user": {}}], doc["users"])
+
+    def test_a_merge_for_any_other_url_keeps_the_ca_and_the_token_file(self):
+        self.kubeconfig.write_text(
+            credential_proxy_client.build_kube_proxy_kubeconfig(
+                self.HOST_CTX, proxy_url=self.HTTPS_URL, ca_file=self.CA_FILE, token_file=self.TOKEN_FILE
+            ),
+            encoding="utf-8",
+        )
+        doc = self.merge(self.HTTPS_URL)
+        for cluster in doc["clusters"]:
+            self.assertEqual(self.CA_FILE, cluster["cluster"]["certificate-authority"])
+        self.assertEqual(
+            [{"name": credential_proxy_client.KUBE_PROXY_USER_NAME, "user": {"tokenFile": self.TOKEN_FILE}}],
+            doc["users"],
+        )
+
+    def test_a_bare_kubectl_in_a_task_reads_the_host_context_the_adapter_names(self):
+        """The wrapper has the client make the default kubeconfig when there is none; its current
+        context is `KUBE_PROXY_HOST_CONTEXT`, which the worker adapter sets to the task's target."""
+        home_config = self.root / "home" / ".kube" / "config"
+        home_config.parent.parent.mkdir()
+        environ = {
+            "KUBE_PROXY_URL": self.LOOPBACK_URL,
+            "KUBE_PROXY_HOST_CONTEXT": self.TARGET_CTX,
+            "CREDENTIAL_PROXY_TOKEN_FILE": self.TOKEN_FILE,
+        }
+        with patch.dict(os.environ, environ), \
+                patch.object(credential_proxy_client, "_caller_default_kubeconfig_path", return_value=home_config), \
+                patch.object(credential_proxy_client, "SANDBOX_SHARED_KUBECONFIG_PATH", self.root / "absent" / "config"):
+            os.environ.pop("KUBE_PROXY_CA_FILE", None)
+            credential_proxy_client.ensure_kube_proxy_context_for_argv(["get", "pods"])
+        import yaml
+
+        doc = yaml.safe_load(home_config.read_text(encoding="utf-8"))
+        self.assertEqual(self.TARGET_CTX, doc["current-context"])
+        self.assertEqual(
+            {"server": f"{self.LOOPBACK_URL}/clusters/{self.TARGET_CTX}"}, doc["clusters"][0]["cluster"]
+        )
+        self.assertEqual({}, doc["users"][0]["user"])
+
+    # The host context the worker adapter gives a task that has no cluster
+    # (kubeProxyNoTargetContext in a2a/worker-adapter/kubeproxy.go): not a GKE context name.
+    NO_TARGET_CTX = "no-cluster-for-this-task"
+
+    def ensure_for_a_bare_kubectl(self, environ):
+        """What `--ensure-kubectl-context` leaves as the default kubeconfig for a `kubectl get pods`
+        under `environ`, or None when it writes none."""
+        import yaml
+
+        home_config = self.root / "home" / ".kube" / "config"
+        home_config.parent.parent.mkdir()
+        with patch.dict(os.environ, environ), \
+                patch.object(credential_proxy_client, "_caller_default_kubeconfig_path", return_value=home_config), \
+                patch.object(credential_proxy_client, "SANDBOX_SHARED_KUBECONFIG_PATH", self.root / "absent" / "config"):
+            for name in ("KUBE_PROXY_CA_FILE", "KUBE_PROXY_HOST_CONTEXT", "KUBECONFIG"):
+                if name not in environ:
+                    os.environ.pop(name, None)
+            credential_proxy_client.ensure_kube_proxy_context_for_argv(["get", "pods"])
+        if not home_config.exists():
+            return None
+        return yaml.safe_load(home_config.read_text(encoding="utf-8"))
+
+    def test_a_bare_kubectl_in_a_task_with_no_cluster_asks_the_loopback(self):
+        """A task with no cluster gets a placeholder host context, so the kubeconfig a bare kubectl
+        reads points at the loopback, which says why there is nothing to read. Without one, kubectl
+        had no kubeconfig and reported a refused connection to localhost:8080."""
+        self.assertIsNone(credential_proxy_client.parse_gke_context(self.NO_TARGET_CTX))
+        doc = self.ensure_for_a_bare_kubectl(
+            {"KUBE_PROXY_URL": self.LOOPBACK_URL, "KUBE_PROXY_HOST_CONTEXT": self.NO_TARGET_CTX}
+        )
+        self.assertEqual(self.NO_TARGET_CTX, doc["current-context"])
+        self.assertEqual(
+            [{"name": self.NO_TARGET_CTX, "cluster": {"server": f"{self.LOOPBACK_URL}/clusters/{self.NO_TARGET_CTX}"}}],
+            doc["clusters"],
+        )
+        self.assertEqual([{"name": credential_proxy_client.KUBE_PROXY_USER_NAME, "user": {}}], doc["users"])
+        self.assertEqual(
+            [{"name": self.NO_TARGET_CTX, "context": {"cluster": self.NO_TARGET_CTX, "user": credential_proxy_client.KUBE_PROXY_USER_NAME}}],
+            doc["contexts"],
+        )
+
+    def test_without_a_host_context_no_default_kubeconfig_is_written_as_before(self):
+        """The client itself invents no context, for the loopback or any other proxy: the placeholder
+        is the adapter's to give."""
+        for proxy_url in (self.LOOPBACK_URL, self.HTTPS_URL):
+            with self.subTest(proxy_url=proxy_url):
+                self.assertIsNone(self.ensure_for_a_bare_kubectl({"KUBE_PROXY_URL": proxy_url}))
+                shutil.rmtree(self.root / "home")
+
+    def test_a_host_context_behind_any_other_proxy_is_written_as_before(self):
+        doc = self.ensure_for_a_bare_kubectl(
+            {
+                "KUBE_PROXY_URL": self.HTTPS_URL,
+                "KUBE_PROXY_HOST_CONTEXT": self.HOST_CTX,
+                "KUBE_PROXY_CA_FILE": self.CA_FILE,
+                "CREDENTIAL_PROXY_TOKEN_FILE": self.TOKEN_FILE,
+            }
+        )
+        self.assertEqual(self.HOST_CTX, doc["current-context"])
+        self.assertEqual(
+            {"server": f"{self.HTTPS_URL}/clusters/{self.HOST_CTX}", "certificate-authority": self.CA_FILE},
+            doc["clusters"][0]["cluster"],
+        )
+        self.assertEqual({"tokenFile": self.TOKEN_FILE}, doc["users"][0]["user"])
+
+
 class KubeconfigLockOwnerTest(unittest.TestCase):
     """Only the kubeconfig's owner makes the lock beside it. A caller that does
     not own the file cannot change it, and a lock that root made is one the
@@ -4838,6 +5538,65 @@ class GetCredentialsAnsweredInTheShimTest(unittest.TestCase):
         sent["relay"]._get_once.assert_not_called()
 
 
+class KubectlWriteAttemptRecordTest(unittest.TestCase):
+    """A session pod's kubectl write attempt, recorded by the kubectl wrapper
+    after a non-zero exit while kube-proxy is read-only (deploy/sandbox/
+    session-kubectl.sh); the worker adapter stops the turn on it."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.record = self.tmp / "write-refusals"
+        self.record.write_bytes(b"")
+
+    def run_record(self, argv, code, mode="read-only-dry-run", record=True, task="task-s1"):
+        env = {credential_proxy_client.KUBE_PROXY_MODE_ENV: mode,
+               credential_proxy_client.REFUSAL_FILE_ENV: str(self.record) if record else "",
+               credential_proxy_client.REFUSAL_TASK_ENV: task}
+        with patch.dict("os.environ", env, clear=False), patch("sys.stderr", new=io.StringIO()):
+            credential_proxy_client.record_kubectl_write_attempt(list(argv), code)
+        text = self.record.read_text(encoding="utf-8")
+        return [json.loads(line) for line in text.splitlines()]
+
+    def test_a_failed_write_under_a_read_only_proxy_appends_one_record(self):
+        records = self.run_record(["kubectl", "scale", "deploy/x", "--replicas=3"], 1)
+        self.assertEqual(1, len(records), records)
+        self.assertEqual(
+            {"write_refusal": True, "rule": "kube-proxy.write-attempt", "verb": "scale", "route": "kube-proxy", "task": "task-s1"},
+            {k: v for k, v in records[0].items() if k != "time"},
+        )
+
+    def test_nothing_is_recorded_without_every_condition(self):
+        write = ["kubectl", "delete", "pod", "p"]
+        for name, kwargs in (
+            ("exit 0", {"argv": write, "code": 0}),
+            ("a read", {"argv": ["kubectl", "get", "pods"], "code": 1}),
+            ("a local render", {"argv": ["kubectl", "apply", "-f", "x", "--dry-run=client"], "code": 1}),
+            ("a server dry run the proxy allows", {"argv": ["kubectl", "apply", "-f", "x", "--dry-run=server"], "code": 1}),
+            ("a writable proxy", {"argv": write, "code": 1, "mode": "read-write"}),
+            ("no mode from the gateway", {"argv": write, "code": 1, "mode": ""}),
+            ("no record file", {"argv": write, "code": 1, "record": False}),
+        ):
+            with self.subTest(name):
+                self.assertEqual([], self.run_record(**kwargs))
+
+    def test_the_command_line_entry_reads_the_code_then_kubectls_arguments(self):
+        env = {credential_proxy_client.KUBE_PROXY_MODE_ENV: "read-only-dry-run",
+               credential_proxy_client.REFUSAL_FILE_ENV: str(self.record),
+               credential_proxy_client.REFUSAL_TASK_ENV: "task-s2"}
+        argv = ["credential-proxy-exec", "--record-kubectl-write-attempt", "1", "rollout", "restart", "deploy/x"]
+        with patch.dict("os.environ", env, clear=False), patch.object(sys, "argv", argv), self.assertRaises(SystemExit) as done:
+            credential_proxy_client.main()
+        self.assertEqual(0, done.exception.code)
+        records = [json.loads(line) for line in self.record.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(["rollout restart"], [r["verb"] for r in records])
+        bad = ["credential-proxy-exec", "--record-kubectl-write-attempt", "not-a-number", "delete", "pod", "p"]
+        with patch.dict("os.environ", env, clear=False), patch.object(sys, "argv", bad), self.assertRaises(SystemExit) as done:
+            credential_proxy_client.main()
+        self.assertEqual(0, done.exception.code)
+        self.assertEqual(1, len(self.record.read_text(encoding="utf-8").splitlines()))
+
+
 class WriteRefusalRecordTest(unittest.TestCase):
     """The client's out-of-band record of a definitive write refusal, which a
     profile worker stops its task on (a2a/worker-adapter/refusal.go)."""
@@ -4983,6 +5742,33 @@ class WriteRefusalRecordTest(unittest.TestCase):
         with self.environ(), self._answer(200, {"ok": True}):
             credential_proxy_client.vcs_call(self.endpoint, "proposal-view", {})
         self.assertEqual([], self.records())
+
+
+class TestKubeconfigDirOverride(unittest.TestCase):
+    """`kubeconfig_dir`: $KUBE_AGENTS_KUBECONFIG_DIR is the directory itself when set and not empty
+    (a profile worker's scratch mount, #7462); else `$HERMES_HOME/.kubeconfigs`, home /opt/data."""
+
+    CASES = (
+        ("unset", {}, Path("/opt/data/.kubeconfigs")),
+        ("empty", {"KUBE_AGENTS_KUBECONFIG_DIR": ""}, Path("/opt/data/.kubeconfigs")),
+        ("override", {"KUBE_AGENTS_KUBECONFIG_DIR": "/scratch/.kubeconfigs"}, Path("/scratch/.kubeconfigs")),
+        ("home only", {"HERMES_HOME": "/home/h"}, Path("/home/h/.kubeconfigs")),
+        ("both", {"HERMES_HOME": "/home/h", "KUBE_AGENTS_KUBECONFIG_DIR": "/scratch/k"}, Path("/scratch/k")),
+    )
+
+    def test_the_override_is_the_directory_and_unset_or_empty_is_hermes_home(self):
+        for name, env, want in self.CASES:
+            with self.subTest(name), patch.dict(os.environ, env, clear=True):
+                self.assertEqual(credential_proxy_client.kubeconfig_dir(), want)
+                self.assertEqual(
+                    credential_proxy_client.kubeconfig_dir_override(),
+                    want if env.get(credential_proxy_client.KUBECONFIG_DIR_ENV) else None,
+                )
+
+    def test_the_per_target_file_lands_in_the_override(self):
+        target = credential_proxy_client.parse_gke_context(GKE_CONTEXT)
+        with patch.dict(os.environ, {"KUBE_AGENTS_KUBECONFIG_DIR": "/scratch/.kubeconfigs"}, clear=True):
+            self.assertEqual(credential_proxy_client.per_target_kubeconfig_path(target).parent, Path("/scratch/.kubeconfigs"))
 
 
 if __name__ == "__main__":

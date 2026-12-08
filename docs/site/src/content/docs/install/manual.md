@@ -3,7 +3,7 @@ title: Manual install
 description: Install the Platform Agent workspace into an existing Hermes-compatible harness by hand.
 ---
 
-If you're not using GKE or the shipping automated installation flow, you can install the Platform Agent workspace into an existing Hermes-compatible harness by hand. This page covers the harness-side setup only; you still need to arrange cluster access, chat ingress, an inference gateway, and (for GitOps flows) a token minter separately.
+If you're not using GKE or the shipping automated installation flow, you can install the Platform Agent workspace into an existing Hermes-compatible harness by hand. This page covers the harness-side setup only; you still need to arrange cluster access, chat ingress, an inference gateway, and (for GitOps flows) a token minter separately. To deploy the official operator and Helm chart on GKE through Flux or Argo CD without running `install.sh`, see [Enterprise Helm & GitOps](/kube-agents/install/enterprise-gitops/).
 
 For a token minter on a GitHub Enterprise Server, see [GitHub Enterprise Server](/kube-agents/deploy/token-minter/#github-enterprise-server) in the token minter guide, and the install steps in [INSTALL.md](https://github.com/gke-labs/kube-agents/blob/main/INSTALL.md#github-enterprise-server).
 
@@ -21,6 +21,16 @@ The Platform Agent needs a dedicated workspace directory containing its persona,
 cp -r agents/platform /path/to/harness/workspace/agents/platform
 ```
 
+A scheduled audit prompt in the copied `cron/jobs.json` can hold two placeholders, `{sop-line-count}` and `{section-line-range}`, where the length of its SOP and the line range of its checks go. The agent image writes these numbers when it is built. A workspace that you copy by hand needs the same step, from the repository root, before the harness loads the workspace:
+
+```bash
+WORKSPACE=/path/to/harness/workspace/agents/platform
+python3 scripts/generate_sop_geography.py --fill \
+  --roster "$WORKSPACE/cron/jobs.json" --sop-dir "$WORKSPACE/governance"
+```
+
+Run it again after each new copy of the workspace. The command fails if a placeholder would stay. A prompt that still holds a placeholder reaches the agent with the placeholder as text.
+
 The directory layout your harness will see:
 
 ```
@@ -32,7 +42,7 @@ platform/
 ├── skills/                  # SKILL.md bundles
 ├── governance/              # SOPs the scheduled governance jobs point at
 ├── cron/jobs.json           # the governance watchdog roster (see below)
-├── plugins/                 # in-tree Hermes plugins (incident_context, pr_opened, memory)
+├── plugins/                 # in-tree Hermes plugins (eval_run_tag, incident_context, model_identity, pr_opened)
 ├── docs/                    # workspace docs (glossary, console-link templates)
 └── scripts/                 # in-pod Python MCP servers + kanban helpers
 ```

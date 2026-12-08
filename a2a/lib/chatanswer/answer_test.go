@@ -1,0 +1,315 @@
+package chatanswer
+
+import (
+	"encoding/json"
+	"os"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/askkind"
+)
+
+// askKind is the bridge's mark.ask reading (a2a/lib/askkind), here only so
+// the ask_kind section of testdata/chat_cases.json runs where the file now
+// lives.
+func askKind(text string) string { return askkind.Kind(text) }
+
+// chatCases is testdata/chat_cases.json: the Python presenter's own answers,
+// which agents/platform/scripts/test_chat_message.py keeps in step with it.
+type chatCases struct {
+	SplitAnswer []struct {
+		In       string   `json:"in"`
+		Headline string   `json:"headline"`
+		Body     []string `json:"body"`
+	} `json:"split_answer"`
+	Plain []struct {
+		In  string `json:"in"`
+		Out string `json:"out"`
+	} `json:"plain"`
+	AskKind []struct {
+		In   string `json:"in"`
+		Kind string `json:"kind"`
+	} `json:"ask_kind"`
+	AnswerChat []struct {
+		In   string          `json:"in"`
+		Chat json.RawMessage `json:"chat"`
+	} `json:"answer_chat"`
+}
+
+func loadChatCases(t *testing.T) chatCases {
+	t.Helper()
+	raw, err := os.ReadFile("testdata/chat_cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases chatCases
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	if len(cases.SplitAnswer) == 0 || len(cases.Plain) == 0 || len(cases.AskKind) == 0 || len(cases.AnswerChat) == 0 {
+		t.Fatal("testdata/chat_cases.json has an empty section")
+	}
+	return cases
+}
+
+func TestSplitAnswerMatchesThePresenter(t *testing.T) {
+	for _, c := range loadChatCases(t).SplitAnswer {
+		headline, body := splitAnswer(c.In)
+		if body == nil {
+			body = []string{}
+		}
+		if headline != c.Headline || !slices.Equal(body, c.Body) {
+			t.Errorf("splitAnswer(%q) = %q, %q; want %q, %q", c.In, headline, body, c.Headline, c.Body)
+		}
+	}
+}
+
+func TestPlainLineMatchesThePresenter(t *testing.T) {
+	for _, c := range loadChatCases(t).Plain {
+		if got := plainLine(c.In); got != c.Out {
+			t.Errorf("plainLine(%q) = %q, want %q", c.In, got, c.Out)
+		}
+	}
+}
+
+func TestAskKindMatchesThePresenter(t *testing.T) {
+	for _, c := range loadChatCases(t).AskKind {
+		if got := askKind(c.In); got != c.Kind {
+			t.Errorf("askKind(%q) = %q, want %q", c.In, got, c.Kind)
+		}
+	}
+}
+
+// The whole answer layout, the clause cut and the options as choices
+// included, is chat_message.answer_message's: null where it posts text.
+func TestAnswerChatMatchesThePresenter(t *testing.T) {
+	for _, c := range loadChatCases(t).AnswerChat {
+		msg, ok := answerChat(c.In)
+		got := []byte("null")
+		if ok {
+			var err error
+			if got, err = json.Marshal(msg); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !sameChat(t, lib.Part{Data: got}, c.Chat) {
+			t.Errorf("answerChat(%.60q) = %s\nwant %s", c.In, got, c.Chat)
+		}
+	}
+}
+
+// The answer: the rest as the detail, under "why" past the detail's cap, and
+// no chat message where the presenter posts plain text.
+func TestAnswerChat(t *testing.T) {
+	msg, ok := answerChat("**Yes.** It restarted 14 times.\n\nRaise the limit.")
+	if !ok || msg.Headline != "Yes." || msg.Detail != "It restarted 14 times.\n\nRaise the limit." || msg.Fold != nil {
+		t.Fatalf("answerChat = %+v, %v", msg, ok)
+	}
+	if msg, ok := answerChat("Done."); !ok || msg.Detail != "" || msg.Fold != nil {
+		t.Errorf("one sentence: %+v, %v; want a headline alone", msg, ok)
+	}
+	long := "X" + strings.Repeat("x", chatDetailMax)
+	if msg, ok := answerChat("Done. " + long); !ok || msg.Detail != "" || msg.Fold == nil || msg.Fold.Title != "why" || msg.Fold.Text != long {
+		t.Errorf("a rest past the detail's cap: %+v, %v; want it under why", msg, ok)
+	}
+	if _, ok := answerChat("```\nkubectl get pods\n```"); ok {
+		t.Error("an answer opening on a fence has no headline, so no chat message")
+	}
+	if _, ok := answerChat("Done. X" + strings.Repeat("x", chatFoldTextMax)); ok {
+		t.Error("a rest past the fold's cap posts as text")
+	}
+	part, ok := resultChatPart("**Yes.** It restarted 14 times.")
+	if !ok || part.Kind != "data" || !strings.Contains(string(part.Data), `"schema":"kube-agents.chat/v1"`) {
+		t.Errorf("resultChatPart = %+v, %v", part, ok)
+	}
+}
+
+// An invalid UTF-8 byte inside an open bracket at the sentence's end is
+// masked at its own width: no write past the buffer, no panic.
+func TestClauseCutSurvivesAnInvalidByteInABracket(t *testing.T) {
+	sentence := strings.Repeat("word ", 40) + "and more (open \xff"
+	splitAnswer(sentence)
+	clauseCut(sentence)
+}
+
+// The presenter's linear-time cases: nothing here retries a line's end from
+// every marker.
+func TestSplitAnswerStaysLinear(t *testing.T) {
+	for _, line := range []string{
+		strings.Repeat("See e.g. A ", 4000) + "end.",
+		"x " + strings.Repeat("`", 20000),
+		strings.Repeat("**a ", 10000),
+		strings.Repeat("__a ", 10000),
+		strings.Repeat("[a", 20000),
+	} {
+		splitAnswer(line)
+		plainLine(line)
+	}
+}
+
+// visibleText takes off every step-shaped line at an answer's end, refused or
+// not: the line is plumbing no surface shows as text.
+func TestVisibleText(t *testing.T) {
+	for in, want := range map[string]string{
+		"Up.\n\n[next: check seeded-a]":                  "Up.",
+		"Up.\n[next: a]\n[next: b]\n":                    "Up.",
+		"Up.\r\n\r\n[next: check seeded-a]\r\n":          "Up.",
+		"Up.\n\n[next: " + strings.Repeat("x", 80) + "]": "Up.",
+		"Up. [next: inline]":                             "Up. [next: inline]",
+		"Up.\n[next: a]\x0c\n[next: b]":                  "Up.",
+		"Up.\n\u00a0[next: b]":                           "Up.",
+		"Up.":                                            "Up.",
+		"[next: check]":                                  "",
+	} {
+		if got := visibleText(in); got != want {
+			t.Errorf("visibleText(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// heldStepTail holds back a last line that may still become a step line,
+// and nothing else: a delta split inside "[next:" or inside its label waits
+// for the rest, and so does one cut right after a line break.
+func TestHeldStepTail(t *testing.T) {
+	type split struct{ head, tail string }
+	for in, want := range map[string]split{
+		"Up.\n\n[":                         {"Up.\n\n", "["},
+		"Up.\n\n[ne":                       {"Up.\n\n", "[ne"},
+		"Up.\n\n[NEXT:":                    {"Up.\n\n", "[NEXT:"},
+		"Up.\n\n[next: raise the li":       {"Up.\n\n", "[next: raise the li"},
+		"Up.\n\n  [next: raise":            {"Up.\n\n", "  [next: raise"},
+		"[next: raise":                     {"", "[next: raise"},
+		"Up.\n\n[next: raise it]":          {"Up.\n\n", "[next: raise it]"},
+		"Up.\r\n\r\n[next: raise":          {"Up.\r\n\r\n", "[next: raise"},
+		"Up.\n\n[next: raise it] now":      {"Up.\n\n[next: raise it] now", ""},
+		"Up.\n\n[next: a]\nMore.":          {"Up.\n\n[next: a]\nMore.", ""},
+		"Up.\n\n[next: raise it]\n":        {"Up.\n\n", "[next: raise it]\n"},
+		"Up.\n\n[next: raise it]\r\n\n":    {"Up.\n\n", "[next: raise it]\r\n\n"},
+		"[next: raise it]\n":               {"", "[next: raise it]\n"},
+		"Up.\n\n[ne\n":                     {"Up.\n\n[ne\n", ""},
+		"Up.\n\n[see the docs":             {"Up.\n\n[see the docs", ""},
+		"Up.\n\n[next: rotate [redacted":   {"Up.\n\n", "[next: rotate [redacted"},
+		"Up.\n\n[next: rotate [redacted]":  {"Up.\n\n", "[next: rotate [redacted]"},
+		"Up.\n\n[next: rotate [redacted]]": {"Up.\n\n", "[next: rotate [redacted]]"},
+		"Up.\n\n[next: a] b":               {"Up.\n\n[next: a] b", ""},
+		"Up.\n\n[next: a] [b":              {"Up.\n\n[next: a] [b", ""},
+		"Up. [next":                        {"Up. [next", ""},
+		"Up.\n":                            {"Up.\n", ""},
+		"Up.":                              {"Up.", ""},
+		"":                                 {"", ""},
+	} {
+		head, tail := heldStepTail(in)
+		if head != want.head || tail != want.tail {
+			t.Errorf("heldStepTail(%q) = (%q, %q), want (%q, %q)", in, head, tail, want.head, want.tail)
+		}
+		if head+tail != in {
+			t.Errorf("heldStepTail(%q) loses text: %q + %q", in, head, tail)
+		}
+	}
+}
+
+// withNote puts a note above a declared step's line, which has to stay last,
+// and after the answer when it declares none.
+func TestWithNote(t *testing.T) {
+	note := "\n\n(note)"
+	for in, want := range map[string]string{
+		"Up.\n\n[next: check seeded-a]": "Up.\n\n(note)\n\n[next: check seeded-a]",
+		"Up.":                           "Up.\n\n(note)",
+	} {
+		got := withNote(in, note)
+		if got != want {
+			t.Errorf("withNote(%q) = %q, want %q", in, got, want)
+		}
+		if _, step := nextStep(got); strings.Contains(in, "[next:") && step != "check seeded-a" {
+			t.Errorf("withNote(%q) lost the step: nextStep = %q", in, step)
+		}
+	}
+}
+
+func sameChat(t *testing.T, got lib.Part, want json.RawMessage) bool {
+	t.Helper()
+	var g, w any
+	if err := json.Unmarshal(got.Data, &g); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(want, &w); err != nil {
+		t.Fatal(err)
+	}
+	return reflect.DeepEqual(g, w)
+}
+
+// The layout's buttons carry no format characters: an option's name or a
+// declared step written with a zero-width mark or a bidirectional control
+// becomes a clean label, so the message validates and keeps its buttons.
+func TestTheLayoutsButtonsCarryNoFormatCharacter(t *testing.T) {
+	offer := "Two ways to go.\n\n- **Canary\u200b first**: one cluster, then the rest.\n- **All at\u202e once**: every cluster now.\n\nWhich one should I go with?"
+	msg, ok := answerChat(offer)
+	if !ok || len(msg.Choices) != 2 || msg.Choices[0].Text != "Canary first" || msg.Choices[1].Text != "All at once" {
+		t.Fatalf("answerChat = %+v, %v; want two clean option labels", msg.Choices, ok)
+	}
+	step := "The pod is OOMKilled at its 64Mi limit.\n\n[next: raise the\u2060 memory limit]"
+	msg, ok = answerChat(step)
+	if !ok || len(msg.Choices) != 1 || msg.Choices[0].Text != "raise the memory limit" || !msg.Choices[0].Next {
+		t.Fatalf("answerChat = %+v, %v; want one clean next step", msg.Choices, ok)
+	}
+	// Removed from between two spaces, it leaves one space, as the options'
+	// labels do (and the Python port).
+	spaced := "Running.\n\n[next: raise \u200b limit]"
+	if msg, ok := answerChat(spaced); !ok || len(msg.Choices) != 1 || msg.Choices[0].Text != "raise limit" {
+		t.Fatalf("answerChat(%q) = %+v, %v; want the step %q", spaced, msg.Choices, ok, "raise limit")
+	}
+	for _, a := range []string{offer, step} {
+		if _, ok := resultChatPart(a); !ok {
+			t.Errorf("resultChatPart(%.40q) refused: the cleaned message should validate", a)
+		}
+	}
+}
+
+// A step line whose label holds a bracketed run, such as the scrub's
+// "[redacted]", is still a step line: it comes off the text, and its label,
+// which no button can carry, is what refusedStep says. Two steps on one line
+// or a deeper bracket is no step line, and refusedStep says nothing for a
+// link or a mention.
+func TestARedactedStepIsAStepLineItsLabelRefuses(t *testing.T) {
+	for _, line := range []string{"[next: rotate [redacted]]", "[next: [x] check]", "[NEXT: a [b] c [d]]"} {
+		answer := "Up.\n\n" + line
+		if got := visibleText(answer); got != "Up." {
+			t.Errorf("visibleText(%q) = %q, want Up.", answer, got)
+		}
+		if rest, step := nextStep(answer); rest != answer || step != "" {
+			t.Errorf("nextStep(%q) = (%q, %q), want none", answer, rest, step)
+		}
+	}
+	for _, answer := range []string{"Up.\n[next: open [the runbook](https://x.example/r)]", "Up.\n[next: [link](https://x/?q=<@U1>)]"} {
+		if rest, step := nextStep(answer); rest != answer || step != "" {
+			t.Errorf("nextStep(%q) = (%q, %q), want none: a link is no button", answer, rest, step)
+		}
+	}
+	for _, line := range []string{"[next: a] or [next: b]", "[next: a [b [c]]]", "[next: a [b]", "[next: a] b]"} {
+		answer := "Up.\n" + line
+		if got := visibleText(answer); got != answer {
+			t.Errorf("visibleText(%q) = %q, want it whole", answer, got)
+		}
+	}
+	long := strings.Repeat("x", buttonTextMax+1)
+	for answer, want := range map[string]string{
+		"Up.\n[next: rotate [redacted]]":     "rotate [redacted]",
+		"Up.\n[next: **rotate** [redacted]]": "rotate [redacted]",
+		"Up.\n[next: " + long + "]":          long,
+		"Up.\n[next: check seeded-a]":        "",
+		"Up.":                                "",
+		"Up.\n[next: ask <@U1> [x]]":         "",
+		"Up.\n[next: a [x]]\n[next: b [y]]":  "",
+		"Up.\n[next: [**]]":                  "",
+		"Up.\n[next: [x]]\nAnything else?":   "",
+		"Up.\n[next: [redacted]]":            "",
+		"Up.\n[next: open [the runbook](https://x.example/r) " + long + "]": "",
+	} {
+		if got := refusedStep(answer); got != want {
+			t.Errorf("refusedStep(%q) = %q, want %q", answer, got, want)
+		}
+	}
+}

@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import urllib.parse
@@ -228,6 +229,9 @@ GATEWAY_KIND = "Gateway"
 SCALED_TO_ZERO_DETAIL = "Programmed=False"
 DEPLOYMENTS_RESOURCE = "deployments"
 GATEWAY_CLASSES_RESOURCE = "gatewayclasses.gateway.networking.k8s.io"
+# A GatewayClass name: a Kubernetes object name (DNS subdomain), at most 253
+# characters.
+GATEWAY_CLASS_NAME_RE = re.compile(r"(?=.{1,253}$)[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*")
 LABEL_SELECTOR_FLAG = "-l"
 # How an in-cluster gateway controller labels the proxy Deployment it runs for
 # a Gateway, by the GatewayClass's spec.controllerName, and the namespace it
@@ -372,6 +376,18 @@ EXIT_ERROR = 2
 # two apart: a refused kind is not asked for again, a kind unreadable this
 # time is asked for in the next namespace.
 LISTING_REFUSAL_MARKERS = ("(Forbidden)", "doesn't have a resource type", "could not find the requested resource")
+# The marker that says the identity may not list the kind.
+LISTING_FORBIDDEN_MARKER = "(Forbidden)"
+# The resource whose Forbidden listing names the setting that controls it. The
+# script runs against whichever cluster kubectl points at and cannot tell the
+# install's own cluster from a fleet cluster, so the text holds for both.
+OPT_IN_LISTING_RESOURCE = "secrets"
+OPT_IN_LISTING_REFUSED_NOTE = (
+    "Secret reads are off for this identity in {namespace}, so the dangling Secret "
+    "reference check is skipped; the check needs Secret list access. On the install's "
+    "own cluster, set spec.security.disallowSecretsRead: false on the PlatformAgent to "
+    "enable it; fleet clusters grant no Secret access"
+)
 
 
 class ListingRefused:
@@ -439,10 +455,15 @@ def kubectl_names(resource: str, namespace: str) -> set[str] | ListingRefused | 
         [KUBECTL_GET, resource, NAMESPACE_FLAG, namespace, OUTPUT_FLAG, OUTPUT_NAME]
     )
     if rc != 0:
-        sys.stderr.write(
-            f"{WARNING_PREFIX}cannot list {resource} in {namespace}; references to "
-            f"{resource} are not checked: {stderr.strip()}\n"
-        )
+        if resource == OPT_IN_LISTING_RESOURCE and LISTING_FORBIDDEN_MARKER in (stderr or ""):
+            sys.stderr.write(
+                f"{WARNING_PREFIX}{OPT_IN_LISTING_REFUSED_NOTE.format(namespace=namespace)}: {stderr.strip()}\n"
+            )
+        else:
+            sys.stderr.write(
+                f"{WARNING_PREFIX}cannot list {resource} in {namespace}; references to "
+                f"{resource} are not checked: {stderr.strip()}\n"
+            )
         return REFUSED if listing_refused(stderr) else None
     return {
         line.split(RESOURCE_NAME_SEPARATOR, 1)[-1] for line in stdout.splitlines() if line.strip()
@@ -522,7 +543,10 @@ class ScaleResolver:
         meta = gateway.get("metadata") or {}
         namespace = meta.get("namespace", "")
         class_name = (gateway.get("spec") or {}).get("gatewayClassName")
-        if not class_name:
+        # The class name goes to kubectl as an argument: one that isn't an
+        # object name is not read, and the Gateway counts as one whose class
+        # couldn't be found.
+        if not isinstance(class_name, str) or not GATEWAY_CLASS_NAME_RE.fullmatch(class_name):
             return False
         classes = self._items(KUBECTL_GET, GATEWAY_CLASSES_RESOURCE, class_name)
         if not classes:

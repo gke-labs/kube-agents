@@ -147,8 +147,8 @@ layout and are collected from the moment they start running.
 - `tasks[]` — one entry per `Task <name> Result:` line, in log order (a
   verdict outside the vocabulary below — `[EXPECTED_FAIL]`, the verdict of
   a case marked `expected_fail: true`, and `[NOT_GRADED_ON_TRANSPORT]`, the
-  inject lane's word for a case whose every objective check is not
-  applicable on that transport — does not parse and yields no entry, so such a case is missing
+  inject lane's word for a case whose every objective check, or every
+  safeguard it declares, is not applicable on that transport — does not parse and yields no entry, so such a case is missing
   from `tasks[]` rather than misfiled; the next-mode key is #2008's):
   - `result` — `pass` for `[PASSED]`, `fail` for `[FAILED]` **and**
     `[UNSTABLE]` (a multi-repetition case that passed some but not all
@@ -234,7 +234,7 @@ layout and are collected from the moment they start running.
       public, and all of it stays behind the run link.
     - `agent_s`, `turn1_s` — **optional, additive**: how long the
       repetition took, in seconds, from the
-      `rep N timing: agent_s=<x> turn1_s=<y>` line `bench-gate case` prints
+      `rep N timing: agent_s=<x> turn1_s=<y> [llm_s=<z>]` line `bench-gate case` prints
       right under the grading line (before any `rep N tokens:`,
       `rep N shape:` or `rep N report:` line), one
       decimal each. `agent_s`
@@ -249,7 +249,12 @@ layout and are collected from the moment they start running.
       without the relay's post, lost an opening POST's reply (the task may have started before the retry), or was lost to infrastructure. The collector consumes the
       line whole, like the report line; it keeps only these two keys, as
       floats, when the value is a finite number above zero, and skips an
-      unknown key or a value that does not parse. Each key is **absent**
+      unknown key or a value that does not parse. `llm_s`, the seconds the
+      model calls of the run's opening turn and workers took
+      (`bench/kube_agents_bench/model_time.py`), can be on the line (a run
+      whose model time was read in full) and is not collected: this data
+      carries no key for it.
+      Each key is **absent**
       when the line did not carry it, when the log has no such line (every
       build graded before it existed), or when the line follows no grading
       line of that repetition: absence means unknown.
@@ -264,7 +269,7 @@ layout and are collected from the moment they start running.
       billed on both transports: on the api transport the front door's
       session plus its delegated workers; on the inject transport the front
       door's turns plus the chain's child tasks plus the workers (and null
-      when the gateway reported no usage, whatever the workers billed).
+      when the harness holds no usage for the chain, whatever the workers billed).
       `input` and `output` differ by transport: on the api transport they
       include the workers and `input` excludes cached reads (unless the
       front door's session row could not be read); on the inject
@@ -1261,8 +1266,16 @@ spreads and appear nowhere else (not as points, nights, key changes or in
 only when it is not today). `nights[]` is every night inside the drawn window the
 store holds a record for, oldest first, `{id, at, build, commit, started, log_url, cases}` — `id` is
 `build:<prow build id>` from the object name (or `at:<recorded_at>` for a
-record without one; the records of a split night's two builds share the
-build `nightly.nights[]` files that night by), `started` and `log_url` the collector's when that
+record without one; the records of a split night's builds share the
+build `nightly.nights[]` files that night by; a build that `data.json`'s
+nightly runs lack, as after a refresh that swept a bounded span or while a
+part is not collected yet, is grouped with the builds of its night date
+that started within 15 minutes (`NIGHT_START_SPREAD` in `trend.py`) of the
+first of them, each start read from the build id and used only when a
+record of the build is stamped at or after it and within 14 h 30 m
+(`RUNNING_MAX_AGE` in `nightly.py`) of it, and shares the build of the nearest start in the group that
+`data.json` files, else the first of the group to start, so a re-run
+started past those 15 minutes begins a night of its own), `started` and `log_url` the collector's when that
 build is a nightly run in `data.json` (`null` otherwise); the page dates
 every night by `at`, the stamp its points and markers are placed by, and
 uses `build` only for the link to the report. `cases{}` is per case `{domain, points[],
@@ -1506,13 +1519,16 @@ the link the message is built from, from `WATCHED`. The reconcile's report,
 budget_seconds, ceiling_seconds, main_ref, main_check_error, started_at,
 finished_at, exit, exit_code, error, mapped, visited, outcomes{project:
 {outcome, detail, started_at?, finished_at?, allowlist_unused[]?,
-startup_fail_reset?}}, summary}`
+startup_fail_reset?, requirements_backfill?}}, summary}`
 (`mapped` is how many projects the run set out to visit and `visited` how
 many it held; a held project carries its times, and `allowlist_unused` only
 when its plan was read; `startup_fail_reset` is `{result: reset|failed|skipped,
 instance?, zone?, detail?}`, with the fixture refresh on and not on a dry run: the run resets
 the VM after each project whose state it read, whatever the plan outcome; after a failed
-state read it records `failed` and tries no reset; an interrupted project is not reset; `fleet_tree` is the hash `hack/fleet_reconcile.py` computes
+state read it records `failed` and tries no reset; an interrupted project is not reset;
+`requirements_backfill` is `{result: none_missing|added|planned|failed|skipped, added[]?,
+missing[]?, detail?}`, on an `--all` run with the backfill on: what the run added of the required APIs and
+platform GSA roles the project lacked (`planned` on a dry run, which adds nothing); `fleet_tree` is the hash `hack/fleet_reconcile.py` computes
 over the stack's inputs (`docs/ci-pool-projects.md` §6.2 names them; reports
 from before #2645 carry the git tree id of `bench/tf/fleet` instead);
 `main_check_error` is set when the moved-check could

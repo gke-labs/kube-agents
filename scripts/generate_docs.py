@@ -284,6 +284,7 @@ SKILL_GROUPS: dict[str, list[str]] = {
     "Workloads": [
         "gke-app-onboarding",
         "gke-batch-hpc",
+        "gke-kueue-troubleshooting",
         "gke-workload-scaling",
         "gke-workload-security",
         "gke-workload-troubleshooting",
@@ -341,6 +342,7 @@ SKILL_GROUPS: dict[str, list[str]] = {
     "Meta": [
         "alert-history",
         "chat-delivery",
+        "cron-runs",
         "decision-memory",
         "first-run-report",
         "fleet-audit",
@@ -780,7 +782,7 @@ ORIGIN_SECTIONS: list[tuple[str, str, str]] = [
     (
         "first-party",
         "Built and published by this repo",
-        "Tagged with the release version; `:latest` on every push to `main`.",
+        "Tagged with the release version; `:latest` is the newest release.",
     ),
     (
         "third-party",

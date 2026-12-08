@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 var (
@@ -436,7 +437,9 @@ func isAllDigits(s string) bool {
 // of it names a credential outright (keyClearlyNamesSecret, a password,
 // passphrase, token or api key noun) or the rule's own shape is a
 // credential's (a token prefix, a URL's password, a password flag, an
-// Authorization header pair), so the seen-values set can track what a
+// Authorization header pair; a wrapped token, as its head, as the token
+// joined without its line breaks, and as each of its lines that is a whole
+// token by its own shape), so the seen-values set can track what a
 // tool's result held; nil drops them. The other rules hand it nothing: a
 // value caught after an auth scheme word, a pgpass line, a YAML data block
 // or a weak or ambiguous key may be an ordinary word, which the set would
@@ -488,6 +491,9 @@ var inlineScrubRules = []inlineScrubRule{
 		s = redactSubmatch(pemPrivateKeyBlockPattern, s, 0, nil)
 		return redactSubmatch(pemPrivateKeyOpenPattern, s, 0, nil)
 	}},
+	// Before every rule that reads a value within one line, so none of them
+	// redacts a wrapped value's head and leaves its rest behind.
+	{"token-wrapped", scrubWrappedTokens},
 	{"yaml-secret-block", func(s string, _ secretSink) string { return scrubYAMLSecretBlocks(s) }},
 	{"token-prefix", func(s string, sink secretSink) string {
 		return redactSubmatchTo(inlineTokenValuePattern, s, 0, nil, sink)
@@ -509,6 +515,198 @@ var inlineScrubRules = []inlineScrubRule{
 	{"env-name-value", scrubEnvNameValuePairs},
 	{"markdown-table", scrubMarkdownTables},
 	{"key-value", scrubInlineKVSecrets},
+}
+
+// wrappedTokenPattern is a token-shaped value, a line break, the next line's
+// indent, and the run that starts that line (#8092): a value an answer
+// wrapped. The whole match, line break included, becomes one marker, but
+// only where wrappedTokenRedacted says the run is the value's rest.
+var wrappedTokenPattern = regexp.MustCompile(`(` + inlineTokenValuePattern.String() + `)\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)`)
+
+// wrappedRestProsePattern is proseSecretPattern anchored at the run's
+// start, the noun led by no word but one joined to it ("db.password",
+// "x-token"): a run read as a wrapped token's rest that holds a prose
+// secret's noun, with its verb on the line below, is a label, not the
+// token's rest, and taking it would hide the noun from the prose rule,
+// which reads across line breaks. A word on its own line before the noun
+// ("db", then "password is ..." on the next line) is still the rest: the
+// prose rule reads the noun either way. The check reads as far as the
+// prose rule would; it ends within the line the value is on (a quoted
+// value never crosses a line break), so the spans of two candidates do not
+// overlap and a long answer stays linear.
+var wrappedRestProsePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]*?(?:` + proseSecretAtNoun() + `)`)
+
+// proseSecretAtNoun is proseSecretPattern without the words it allows
+// before the noun.
+func proseSecretAtNoun() string {
+	const lead = `(?:the\s+)?(?:[A-Za-z0-9_.-]+\s+)?`
+	p := proseSecretPattern.String()
+	if strings.Count(p, lead) != 1 {
+		panic("answerscrub: proseSecretPattern lost the lead words wrappedRestProsePattern drops")
+	}
+	return strings.Replace(p, lead, "", 1)
+}
+
+// wrappedTokenJoiners are the characters a wrapped token's head may end in:
+// the ones a token's own alphabet holds besides letters and digits.
+const wrappedTokenJoiners = "-_."
+
+// wrappedTokenEnds is what may follow a wrapped value's rest on its line,
+// besides the line's end: a closing bracket. Not a quote, backtick or
+// emphasis mark: those also close a key whose opening mark is missing or on
+// the line before (`password": ...`), and taking that key as the rest would
+// hide its value from the key rules. A wrapped value inside quotes therefore
+// keeps its rest, as before this rule. Not a comma: "Afterwards, restart"
+// starts a sentence.
+const wrappedTokenEnds = ")]}>"
+
+// wrappedTokenRedacted says whether a match is a wrapped value: its head
+// ends in a joiner, and its run is the whole of what its line holds up to
+// the line's end or a closing bracket (wrappedTokenEnds). A whole token
+// may end in a joiner itself (a base64url value does about one time in
+// 32), so a run followed by anything else is the answer's own next line and
+// is not taken: a key with its separator after it, close, spaced or past a
+// closing mark ("client_secret = ...", `password": ...`), whose value the
+// key rules then judge; a quoted or emphasised value's rest; a sentence;
+// a command; a URL; a list item. A value wrapped in the middle of a
+// sentence or inside quotes keeps its rest, as before this rule.
+func wrappedTokenRedacted(s string, m []int) bool {
+	if m[3] <= m[2] || strings.IndexByte(wrappedTokenJoiners, s[m[3]-1]) < 0 {
+		return false
+	}
+	return wrappedRestTaken(s, m[4], m[5])
+}
+
+// wrappedRestTaken says whether the run s[start:end], read as a wrapped
+// value's rest, is one: it holds no prose secret's noun with its verb on a
+// later line (wrappedRestProsePattern), and it is the whole of what its line
+// holds up to the line's end or a closing bracket (wrappedTokenEnds) that is
+// not a key's.
+func wrappedRestTaken(s string, start, end int) bool {
+	if wrappedRestProsePattern.MatchString(s[start:]) {
+		return false
+	}
+	rest := s[end:]
+	// Spaces or tabs trailing the run before its line's end are still the
+	// line's end: the line holds nothing but the value's rest.
+	if eol := strings.TrimLeft(rest, " \t"); eol == "" || eol[0] == '\n' || eol[0] == '\r' {
+		return true
+	}
+	if strings.IndexByte(wrappedTokenEnds, rest[0]) < 0 {
+		return false
+	}
+	// A bracket then a separator is a key, not a value's rest: taking the
+	// run would hide the value from the key rules.
+	after := strings.TrimLeft(rest, wrappedTokenEnds)
+	after = strings.TrimLeft(after, " \t")
+	return after == "" || (after[0] != ':' && after[0] != '=')
+}
+
+// wrappedContinuationPattern reads the next line's run after a wrapped
+// value's rest that ends in a joiner alone on its line (wrappedTokenNextLine).
+var wrappedContinuationPattern = regexp.MustCompile(`\A\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)`)
+
+// wrappedTokenNextLine extends a wrapped value past its rest when the value
+// was wrapped more than once: the rest, ending at end, ends in a joiner and
+// is alone on its line (no closing bracket after it), and the next line's
+// run is a rest by the same rule (wrappedRestTaken). It returns where the
+// next run starts and ends, or -1 when the value stops here. There is no
+// cap: a value wrapped across any number of lines, each line one run ending
+// in a joiner, is read whole.
+//
+// What this may swallow: after a wrapped credential, a line that is a single
+// word ending in a joiner and nothing else ("pre-", "foo_", "v1.") is read
+// as more of the value, and so is the line after it by the same rule, up to
+// the first line that is not one run alone or does not end in a joiner. That
+// line, if it is a lone run (a word, "Thanks", a bare key such as
+// "client_secret" whose separator is on the line after), is taken as the
+// value's last part. A whole token that happens to end in a joiner (a
+// base64url value does about one time in 32) starts such a chain too. Prose rarely
+// stacks words ending in a hyphen one per line, and a false positive redacts
+// text rather than leaking a secret.
+//
+// What this does not join: a value folded at a fixed width (base64 wrapped
+// at 64 or 76 characters) breaks wherever the width falls, usually not after
+// a joiner, so its lines after the first are not read as its rest. That is a
+// documented limit, not a rule this follows.
+func wrappedTokenNextLine(s string, end int) (int, int) {
+	if end <= 0 || strings.IndexByte(wrappedTokenJoiners, s[end-1]) < 0 {
+		return -1, -1
+	}
+	nl := end + len(s[end:]) - len(strings.TrimLeft(s[end:], " \t"))
+	m := wrappedContinuationPattern.FindStringSubmatchIndex(s[nl:])
+	if m == nil {
+		return -1, -1
+	}
+	start, stop := nl+m[2], nl+m[3]
+	if !wrappedRestTaken(s, start, stop) {
+		return -1, -1
+	}
+	return start, stop
+}
+
+// scrubWrappedTokens redacts each wrapped token (wrappedTokenPattern) whole,
+// and hands sink the token's head and the token joined without its break.
+// A match that is no wrap (wrappedTokenRedacted) is not taken, and the
+// search resumes at the end of its head, not of the match: the run it read
+// as a continuation may start the next token, wrapped too.
+func scrubWrappedTokens(s string, sink secretSink) string {
+	var sb strings.Builder
+	last, pos := 0, 0
+	for pos < len(s) {
+		m := wrappedTokenPattern.FindStringSubmatchIndex(s[pos:])
+		if m == nil {
+			break
+		}
+		for i := range m {
+			if m[i] >= 0 {
+				m[i] += pos
+			}
+		}
+		if !wrappedTokenRedacted(s, m) {
+			pos = m[3]
+			continue
+		}
+		sb.WriteString(s[last:m[0]])
+		sb.WriteString(Redacted)
+		var joined strings.Builder
+		joined.WriteString(s[m[2]:m[3]])
+		joined.WriteString(s[m[4]:m[5]])
+		// A line that is a whole token by its own shape is tracked on its own
+		// too, not only inside the joined value: the first continuation line
+		// here, each later one in the loop below.
+		emitWholeTokenLine(sink, s[m[4]:m[5]])
+		end := m[1]
+		// A value wrapped more than once: each further line that is one run
+		// alone on its line, after a rest ending in a joiner, is more of it.
+		// A builder, not string concatenation: a value over many lines would
+		// otherwise copy itself once per line.
+		for {
+			start, stop := wrappedTokenNextLine(s, end)
+			if start < 0 {
+				break
+			}
+			joined.WriteString(s[start:stop])
+			emitWholeTokenLine(sink, s[start:stop])
+			end = stop
+		}
+		sink.emit(s[m[2]:m[3]])
+		sink.emit(joined.String())
+		last, pos = end, end
+	}
+	if last == 0 {
+		return s
+	}
+	sb.WriteString(s[last:])
+	return sb.String()
+}
+
+// emitWholeTokenLine tracks one line of a wrapped value on its own when the
+// line is a whole token by its own shape (#8321).
+func emitWholeTokenLine(sink secretSink, run string) {
+	if inlineTokenValuePattern.FindString(run) == run {
+		sink.emit(run)
+	}
 }
 
 // ScrubInline is the defence in depth on the text an executor
@@ -658,6 +856,11 @@ func authSchemeCredentialRedacted(s string, m []int) bool {
 		tail = tail[i+1:]
 	}
 	if authHeaderKVLeadPattern.MatchString(tail) {
+		return false
+	}
+	// A rule that ran first (a wrapped token) left its placeholder here;
+	// the value stops before its "]", so taking it would leave a stray one.
+	if s[m[4]:m[5]] == Redacted[:len(Redacted)-1] && strings.HasPrefix(s[m[5]:], "]") {
 		return false
 	}
 	cred := trimValueEdges(s[m[4]:m[5]])
@@ -836,6 +1039,11 @@ func scrubProseSecrets(s string, sink secretSink) string {
 	return scrubNormalized(s, sink, func(n string, code [][2]int, rec func(lo, hi int, named bool)) {
 		for _, m := range proseSecretPattern.FindAllStringSubmatchIndex(n, -1) {
 			lo, hi := m[4], m[5]
+			if strings.HasPrefix(n[lo:], Redacted) {
+				// An earlier rule's marker: the value class stops before
+				// "]", so it would read "[redacted" as a value (#8092).
+				continue
+			}
 			if end, ok := codeSpanEnd(code, lo); ok && n[lo:end] != Redacted && proseValueRedacted(n[lo:end]) {
 				hi = end // a code-spanned value ends at its closing backtick
 			}
@@ -1020,12 +1228,18 @@ func kvSecretSpans(s string, code [][2]int, rec func(lo, hi int, named bool)) {
 }
 
 var (
-	// envNameValuePattern is a Kubernetes env entry, a name followed by a
-	// literal value sibling, in YAML (- name: X, then value: y on the next
-	// line), JSON or a flow mapping; envValueNamePattern is the same with
-	// the value first (JSON or a flow mapping). valueFrom is not a value.
-	envNameValuePattern = regexp.MustCompile(`(?:^|[\s{,\[-])["']?name["']?[ \t]*:[ \t]*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*(?:,[ \t]*(?:\r?\n[ \t]*)?|\r?\n[ \t]*)["']?value["']?[ \t]*:[ \t]*("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|[^,}\]\r\n]*[^,}\]\r\n \t])`)
-	envValueNamePattern = regexp.MustCompile(`(?:^|[\s{,\[-])["']?value["']?[ \t]*:[ \t]*("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|[^,}\]\r\n]*[^,}\]\r\n \t])[ \t]*,[ \t]*(?:\r?\n[ \t]*)?["']?name["']?[ \t]*:[ \t]*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?`)
+	// envNameValueFlowPattern is a Kubernetes env entry, a name followed by
+	// a literal value sibling, in JSON or a flow mapping (a comma between),
+	// an unquoted value ending at , } or ]; envNameValueBlockPattern is the
+	// same in block YAML (- name: X, then value: y on the next line, a
+	// comment after the name allowed), an unquoted value running to its
+	// line's end, comment and all, for envUnquotedValue to cut;
+	// envValueNamePattern is the flow one with the value first. valueFrom
+	// is not a value. Each value match ends within its own line or at a
+	// flow separator, so a scan of one long line stays linear.
+	envNameValueFlowPattern  = regexp.MustCompile(`(?:^|[\s{,\[-])["']?name["']?[ \t]*:[ \t]*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*,[ \t]*(?:\r?\n[ \t]*)?["']?value["']?[ \t]*:[ \t]*("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|[^,}\]\r\n]*[^,}\]\r\n \t])`)
+	envNameValueBlockPattern = regexp.MustCompile(`(?:^|[\s{,\[-])["']?name["']?[ \t]*:[ \t]*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*(?:[ \t]+#[^\r\n]*)?\r?\n[ \t]*["']?value["']?[ \t]*:[ \t]*("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|[^\r\n]*[^\r\n \t])`)
+	envValueNamePattern      = regexp.MustCompile(`(?:^|[\s{,\[-])["']?value["']?[ \t]*:[ \t]*("(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*'|[^,}\]\r\n]*[^,}\]\r\n \t])[ \t]*,[ \t]*(?:\r?\n[ \t]*)?["']?name["']?[ \t]*:[ \t]*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?`)
 )
 
 // scrubEnvNameValuePairs redacts the literal value of a Kubernetes env
@@ -1040,26 +1254,148 @@ func scrubEnvNameValuePairs(s string, sink secretSink) string {
 	pair := func(re *regexp.Regexp, nameG, valueG int) {
 		for _, m := range re.FindAllStringSubmatchIndex(s, -1) {
 			name := s[m[2*nameG]:m[2*nameG+1]]
+			if !inlineSecretKey(name) {
+				continue
+			}
 			lo, hi := m[2*valueG], m[2*valueG+1]
+			var decoded string
+			// The value's candidate ends, the first that reads as a value
+			// taken: a quoted value's closing quote; an unquoted one's
+			// line end, then its first , } or ] (a note, a URL or another
+			// value after it on the line).
+			var ends []int
+			// segs[i] is where ends[i]'s line text stops, a comment after the
+			// value included: on a credential key's line a comment that
+			// reads as a value is redacted with it (commentReadsAsValue).
+			var segs []int
+			cutAt := -1 // an unquoted value's first , } or ]
+			unquoted := false
 			if hi-lo >= 2 && (s[lo] == '"' || s[lo] == '\'') && s[hi-1] == s[lo] {
+				decoded, _, _ = yamlQuoted(s[lo:hi])
 				lo, hi = lo+1, hi-1
+				ends = []int{hi}
+				segs = []int{hi}
+			} else {
+				if strings.HasPrefix(s[lo:hi], "#") {
+					// YAML reads no value here, but a commented-out value on
+					// a credential key's line is still redacted, as a
+					// line-end read redacted it. It is not tracked as the
+					// value (it is not the value YAML reads), but a pair
+					// inside it is, as other rules would have found it.
+					if commentReadsAsValue(name, s[lo:hi]) {
+						spans = append(spans, [2]int{lo, hi})
+						if sink != nil {
+							scrubEnvRest("value: "+strings.TrimLeft(s[lo+1:hi], " \t"), sink)
+						}
+					}
+					continue
+				}
+				unquoted = true
+				ends = []int{lo + envUnquotedValue(s[lo:hi])}
+				segs = []int{lo + len(strings.TrimRight(s[lo:hi], " \t"))}
+				if cut := strings.IndexAny(s[lo:hi], ",}]"); cut >= 0 {
+					ends = append(ends, lo+envUnquotedValue(s[lo:lo+cut]))
+					segs = append(segs, lo+len(strings.TrimRight(s[lo:lo+cut], " \t")))
+					cutAt = lo + cut
+				}
 			}
 			if sloc := inlineAuthSchemePrefixPattern.FindStringIndex(s[lo:hi]); sloc != nil {
 				lo += sloc[1] // the scheme word stays, as under a key
 			}
-			v := s[lo:hi]
-			if !inlineSecretKey(name) || strings.Contains(v, Redacted[:len(Redacted)-1]) || !classValueRedacted(secretKeyClassOf(name), v, false) {
+			var reads, readSegs []int // the candidate ends that read as a value, in order, and their line text's stops
+			for i, end := range ends {
+				if end > lo && !strings.Contains(s[lo:end], Redacted[:len(Redacted)-1]) && classValueRedacted(secretKeyClassOf(name), s[lo:end], false) {
+					reads = append(reads, end)
+					readSegs = append(readSegs, segs[i])
+				}
+			}
+			if len(reads) == 0 {
 				continue
 			}
-			spans = append(spans, [2]int{lo, hi})
+			hi = reads[0]
+			v := s[lo:hi]
+			redactHi := hi
+			if after := strings.TrimLeft(s[hi:readSegs[0]], " \t"); strings.HasPrefix(after, "#") && commentReadsAsValue(name, after) {
+				redactHi = readSegs[0]
+			}
+			spans = append(spans, [2]int{lo, redactHi})
 			if keyClearlyNamesSecret(name) {
 				sink.emit(v)
+				// The value cut at its first , } or ] is tracked too when
+				// it also reads as one: the line's whole text may hold a
+				// note after it, which an answer leaves off.
+				for _, end := range reads[1:] {
+					if end != hi {
+						sink.emit(s[lo:end])
+					}
+				}
+				// A quoted value is also tracked as its escapes read
+				// (a JSON or YAML "\"" is the value's own quote), past a
+				// scheme word as the value itself is.
+				if sloc := inlineAuthSchemePrefixPattern.FindStringIndex(decoded); sloc != nil {
+					decoded = decoded[sloc[1]:]
+				}
+				if decoded != "" && decoded != v {
+					sink.emit(decoded)
+				}
+			}
+			if unquoted && (cutAt < 0 || redactHi > cutAt) && sink != nil {
+				// The whole line went as the value: what other rules would
+				// have found in it (", password: x", "Password=x" in a DSN,
+				// a URL's credential), before or after its first , } or ],
+				// is still tracked, as it is when the value ends at the cut
+				// or isn't read as an env value at all. In its line context
+				// ("value: ..."), so a key inside it is not read as starting
+				// a line of its own, which would read its value to the
+				// line's end. A comment redacted with the value
+				// (commentReadsAsValue) is read too.
+				scrubEnvRest("value: "+s[lo:redactHi], sink)
+			} else if !unquoted && sink != nil {
+				// A quoted value's content is read the same way: a pair
+				// inside it ("Password=x" in a quoted DSN) is tracked, as
+				// it is when the entry isn't read as an env value at all
+				// (#7372).
+				scrubEnvRest("value: "+s[lo:hi], sink)
 			}
 		}
 	}
-	pair(envNameValuePattern, 1, 2)
+	pair(envNameValueFlowPattern, 1, 2)
+	pair(envNameValueBlockPattern, 1, 2)
 	pair(envValueNamePattern, 2, 1)
 	return redactSpans(s, spans)
+}
+
+// scrubEnvRest is scrubInlineTo, run for what it tracks over env value text
+// the env rule redacted whole: an unquoted value read to its line's end, a
+// quoted value's content, or a commented-out value; set in init, since the
+// rules include scrubEnvNameValuePairs itself.
+var scrubEnvRest func(s string, sink secretSink) string
+
+func init() { scrubEnvRest = scrubInlineTo }
+
+// commentReadsAsValue reports whether comment, a YAML comment ("# ...") on
+// credential key name's value line, reads as a value under that key: its
+// text past the # is what the key's class redacts. A commented-out or
+// annotated value is then redacted, as it is when the line is read to its
+// end; a bare marker ("# none") is not.
+func commentReadsAsValue(name, comment string) bool {
+	text := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(comment), "#"))
+	return text != "" && classValueRedacted(secretKeyClassOf(name), text, false)
+}
+
+// envUnquotedValue is the length of an unquoted env value with a trailing
+// comment (a # after a blank, or one opening the value) and the blanks
+// before it taken off.
+func envUnquotedValue(v string) int {
+	if strings.HasPrefix(v, "#") {
+		return 0
+	}
+	for _, c := range []string{" #", "\t#"} {
+		if i := strings.Index(v, c); i >= 0 {
+			v = v[:i]
+		}
+	}
+	return len(strings.TrimRight(v, " \t"))
 }
 
 // scrubMarkdownTables redacts the value cells of a markdown table that
@@ -1074,10 +1410,40 @@ func scrubEnvNameValuePairs(s string, sink secretSink) string {
 // and redacted where it stands. Only a key whose class is strong counts
 // (tableSecretKeyClass); a bare credential noun heads a column of names as
 // often as of values, so under one a value must be token-shaped.
+//
+// Rows are split twice, once with a pipe inside a paired code span read as
+// cell content and once at every pipe, and the spans of both are redacted:
+// backticks that pair across cells can merge columns, so neither split
+// alone decides which cell is under which header.
 func scrubMarkdownTables(s string, sink secretSink) string {
 	if !strings.Contains(s, "|") {
 		return s
 	}
+	spans := append(markdownTableSpans(s, sink, true), markdownTableSpans(s, sink, false)...)
+	return redactSpans(s, mergeSpans(spans))
+}
+
+// mergeSpans is spans with every overlapping pair joined, so redactSpans
+// skips none of a span's bytes.
+func mergeSpans(spans [][2]int) [][2]int {
+	if len(spans) < 2 {
+		return spans
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i][0] < spans[j][0] })
+	out := [][2]int{spans[0]}
+	for _, sp := range spans[1:] {
+		if last := &out[len(out)-1]; sp[0] < last[1] {
+			last[1] = max(last[1], sp[1])
+			continue
+		}
+		out = append(out, sp)
+	}
+	return out
+}
+
+// markdownTableSpans is the value-cell spans scrubMarkdownTables redacts,
+// with rows split as markdownTableCells does under codeAware.
+func markdownTableSpans(s string, sink secretSink, codeAware bool) [][2]int {
 	var spans [][2]int
 	type row struct{ cells [][2]int }
 	var block []row
@@ -1164,7 +1530,7 @@ func scrubMarkdownTables(s string, sink secretSink) string {
 		} else {
 			lineEnd += lineStart
 		}
-		if cells := markdownTableCells(s, lineStart, lineEnd); cells != nil {
+		if cells := markdownTableCells(s, lineStart, lineEnd, codeAware); cells != nil {
 			block = append(block, row{cells})
 		} else {
 			flush()
@@ -1172,25 +1538,38 @@ func scrubMarkdownTables(s string, sink secretSink) string {
 		lineStart = lineEnd + 1
 	}
 	flush()
-	return redactSpans(s, spans)
+	return spans
 }
 
 // markdownTableCells is the content span of each cell of a table row (a
 // line that opens with a pipe and holds another), trimmed of spaces, or nil
 // for a line that is not one. A pipe escaped with a backslash is content.
-func markdownTableCells(s string, lo, hi int) [][2]int {
+func markdownTableCells(s string, lo, hi int, codeAware bool) [][2]int {
 	line := strings.TrimRight(s[lo:hi], "\r")
 	trimmed := strings.TrimLeft(line, " \t")
 	if !strings.HasPrefix(trimmed, "|") || strings.Count(trimmed, "|") < 2 {
 		return nil
 	}
+	// Under codeAware, a pipe inside a paired code span is the cell's
+	// content: the answer is published as written, so a value it pushes
+	// past is still there.
+	var inSpan []bool
+	if codeAware {
+		inSpan = make([]bool, len(line))
+		for _, c := range markPairedMarkdownRuns(line, 0, len(line), make([]bool, len(line)), nil) {
+			for i := c[0]; i < c[1]; i++ {
+				inSpan[i] = true
+			}
+		}
+	}
+	inCode := func(i int) bool { return inSpan != nil && inSpan[i] }
 	var pipes []int
 	for i := 0; i < len(line); i++ {
 		if line[i] == '\\' {
 			i++
 			continue
 		}
-		if line[i] == '|' {
+		if line[i] == '|' && !inCode(i) {
 			pipes = append(pipes, lo+i)
 		}
 	}
@@ -1368,19 +1747,110 @@ func tableSecretKeyClass(cell string) (secretKeyClass, bool) {
 // normalised away for the test and kept around the marker, or none.
 func tableCellSpans(s string, cell [2]int, class secretKeyClass, named bool, sink secretSink) [][2]int {
 	text := s[cell[0]:cell[1]]
-	n, idx := normalizeMarkdown(text)
-	lo := len(n) - len(strings.TrimLeft(n, " \t"))
-	hi := len(strings.TrimRight(n, " \t"))
-	if hi <= lo || strings.Contains(n, Redacted) || !classValueRedacted(class, n[lo:hi], false) {
+	n, idx, code := normalizeMarkdownSpans(text)
+	cellLo := len(n) - len(strings.TrimLeft(n, " \t"))
+	cellHi := len(strings.TrimRight(n, " \t"))
+	if cellHi <= cellLo || strings.Contains(n, Redacted) {
 		return nil
 	}
+	// As under a key: an auth-scheme word stays, and a code-spanned value
+	// is bounded by its backticks. Both the span and the whole cell are
+	// candidates, and the first that reads as a value is redacted: the span
+	// first when a blank or the cell's end follows it (a note after it),
+	// the whole cell first when text runs on straight after it.
+	valueLo := cellLo
+	if sloc := inlineAuthSchemePrefixPattern.FindStringIndex(n[cellLo:cellHi]); sloc != nil {
+		valueLo += sloc[1]
+	}
+	cands := [][2]int{{valueLo, cellHi}, {cellLo, cellHi}}
+	if end, ok := codeSpanEnd(code, valueLo); ok {
+		span := [2]int{valueLo, end}
+		// Another code span after it in the cell: the value is not the
+		// first span alone.
+		// The whole cell is read past the scheme word first, and with it
+		// only as a last resort, so a scheme word never joins the value.
+		// A note after it is left only when no word of it may be a value
+		// (tableNoteAfterSpan); else the rest of the cell goes with it.
+		// A span that ends at or past the cell's trimmed end (its content
+		// may end in a blank) has nothing after it: the slice is not taken.
+		if len(code) == 1 && (end >= cellHi || (n[end] == ' ' || n[end] == '\t') && tableNoteAfterSpan(class, n[end:cellHi])) {
+			cands = [][2]int{span, {valueLo, cellHi}, {cellLo, cellHi}}
+		} else {
+			cands = [][2]int{{valueLo, cellHi}, span, {cellLo, cellHi}}
+		}
+	}
+	lo, hi := 0, 0
+	for _, c := range cands {
+		if c[1] > c[0] && classValueRedacted(class, n[c[0]:c[1]], false) {
+			lo, hi = c[0], c[1]
+			break
+		}
+	}
+	if hi <= lo {
+		return nil
+	}
+	value := n[lo:hi]
+	// After an auth-scheme word, text plainly not a value, or a word that
+	// names the scheme's own use (Basic authentication), is prose: not
+	// tracked. Anything else there is.
+	track := named && (lo < valueLo || valueLo == cellLo || !schemeProse(value))
 	if idx != nil {
 		lo, hi = idx[lo], idx[hi-1]+1
 	}
-	if named {
+	if track {
+		// As written, and with its markdown taken out when that differs
+		// (a code span inside the value): an answer may echo either.
 		sink.emit(text[lo:hi])
+		if value != text[lo:hi] {
+			sink.emit(value)
+		}
 	}
 	return [][2]int{{cell[0] + lo, cell[0] + hi}}
+}
+
+// schemeUseWords are the words that follow an auth-scheme word in prose
+// about the scheme rather than in front of a credential ("Basic
+// authentication", "Bearer token").
+var schemeUseWords = map[string]bool{
+	"auth": true, "authentication": true, "authorization": true, "authorisation": true,
+	"credential": true, "credentials": true, "token": true, "tokens": true,
+	"scheme": true, "header": true, "headers": true, "login": true,
+}
+
+// schemeProse says whether v, the text after an auth-scheme word, is
+// plainly not a value (valueNotASecret) or one of schemeUseWords.
+func schemeProse(v string) bool {
+	v = trimValueEdges(v)
+	return valueNotASecret(v) || schemeUseWords[strings.ToLower(v)]
+}
+
+// tableNoteAfterSpan says whether rest, the text of a table cell after
+// the code span holding its value, is a note that may stay: no word of it
+// token-shaped and, under a key of the strong class (where every other
+// word reads as a value), every word plainly a note
+// (tableNoteWordUnderStrongKey: "(rotated)", "/"; not a short number or a
+// placeholder). Anything else may be a second value or the value itself
+// (`appuser` synthtoken0001abcd).
+func tableNoteAfterSpan(class secretKeyClass, rest string) bool {
+	for _, w := range strings.Fields(rest) {
+		w = trimValueEdges(strings.TrimLeft(trimValueEdges(w), "([{"))
+		if valueTokenShaped(w) || class == strongSecretKeyClass && !tableNoteWordUnderStrongKey(w) {
+			return false
+		}
+	}
+	return true
+}
+
+// tableNoteWordUnderStrongKey says whether a word after a code span, under a
+// strong key, is plainly a note: a state word ("rotated", "(none)") or one
+// with no letter or digit ("/", "-"). A short number or a placeholder, which
+// valueNotASecret lets pass elsewhere, may be the rest of the value here.
+func tableNoteWordUnderStrongKey(w string) bool {
+	lower := strings.ToLower(w)
+	if credentialStateWords[lower] || credentialWholeValueWords[lower] || plainHyphenatedStatePhrase(w) {
+		return true
+	}
+	return !strings.ContainsFunc(w, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) })
 }
 
 // tableKeyNamed says whether a table's key cell names a credential

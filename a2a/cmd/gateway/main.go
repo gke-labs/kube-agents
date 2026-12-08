@@ -27,8 +27,8 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/gateway"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
 )
 
 const (
@@ -168,6 +168,7 @@ func buildBackendAdapters(cfg *gateway.Config, metrics *gateway.Metrics, log *sl
 			// The allowlist, so a sender listed by either of their ids is
 			// handed over under the listed one; the gateway still decides.
 			tm.SetAllowedUsers(cfg.TeamsAllowedUsers, cfg.TeamsAllowAllUsers)
+			tm.SetMessageMarks(cfg.TeamsMessageMarks)
 			tm.SetMetrics(metrics)
 			adapters[backend] = tm
 		case gateway.BackendDiscord:
@@ -224,6 +225,7 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 		log.Error("config", "err", err)
 		return err
 	}
+	logSessionHarnessRefused(log, cfg)
 	// The install's Tier resources, rendered by the operator (#3659): the
 	// mint validates every grant against the tier table.
 	capability.StartTierFile(ctx, os.Getenv, log)
@@ -233,15 +235,16 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 		log.Error("nats auth", "err", err)
 		return err
 	}
-	client, err := lib.Connect(ctx, cfg.NATSURL,
+	// The profile supervisor gate (#5301): the cutoff and the profile names,
+	// both unset until the operator renders them from the latched profile
+	// supervisor form. A malformed cutoff reads as latched at this start.
+	gate := lib.ProfileSupervisorGateFromEnv(ctx, os.Getenv, log)
+	client, err := lib.Connect(ctx, cfg.NATSURL, append([]lib.ClientOption{
 		lib.WithName("a2a-gateway"),
 		lib.WithLogger(log),
 		lib.WithAgreementPolicy(gateway.SupervisorAgreement(cfg)),
 		lib.WithNATSOptions(natsOpts...),
-		// Unset until the operator renders it from the latched profile
-		// supervisor form (#5301); a malformed value reads as unset.
-		lib.WithProfileSupervisorCutoff(lib.ProfileSupervisorCutoffFromEnv(os.Getenv, log)),
-	)
+	}, gate.ClientOptions()...)...)
 	if err != nil {
 		log.Error("nats connect", "err", err)
 		return err
@@ -257,6 +260,7 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 	// relays, the Chat adapter counts its pulls, the Slack adapter reports its
 	// connection, and the metrics listener serves them all (gateway/metrics.go).
 	metrics := gateway.NewMetrics()
+	metrics.SetProfileSupervisorGate(gate, client.ProfileSupervisorDrops)
 	backendAdapters, err := buildBackendAdapters(cfg, metrics, log)
 	if err != nil {
 		log.Error("adapter", "backends", cfg.Backends(), "err", err)
@@ -273,6 +277,7 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 	// eval installs only; the operator renders A2A_INJECT_LISTEN and the
 	// token only under its eval flag. See a2a/gateway/inject.go.
 	var doors []gateway.DoorSpec
+	var injectDoor *gateway.InjectAdapter
 	if cfg.InjectArmed() {
 		door, err := newInjectDoor(cfg, log)
 		if err != nil {
@@ -280,6 +285,7 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 			return err
 		}
 		doors = append(doors, gateway.InjectDoorSpec(door))
+		injectDoor = door
 	}
 	// The A2A door is the same kind of thing for an agent caller: armed
 	// beside any backend or alone, routed by its own key prefix, its
@@ -317,10 +323,15 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 		return err
 	}
 	armResolvedScope(cfg, gw, log)
+	armScheduleCheck(ctx, cfg, gw, log)
 	// lead is all of the gateway's work: the chat.notify routes and Run.
 	// Under the election it runs only while this replica holds the lease.
 	lead := func(ctx context.Context, opts gateway.RunOptions) error {
-		for _, notifier := range chatNotifiers(cfg, backendAdapters, gw.Conversations, log) {
+		notifiers := chatNotifiers(cfg, backendAdapters, gw.Conversations, log)
+		// A schedule trigger's report posts to the home channel through the
+		// same routes (gateway/scheduled_reports.go).
+		gw.SetHomeReporters(notifiers...)
+		for _, notifier := range notifiers {
 			// Home posts refused for want of a home channel are kept in the
 			// session-state bucket and digested when a channel arrives
 			// (gateway/notify_refused.go), each backend in its own store.
@@ -340,6 +351,14 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 		consoleNotifier := gateway.NewConsoleNotifier(console, log)
 		consoleNotifier.SetConversations(gw.Conversations(console))
 		defer runNotifier(ctx, consoleNotifier, client)()
+		// The inject door's route, on the console's code path, runs only
+		// with the door armed: a card filed from an eval turn reports back
+		// into its inject conversation, where the harness reads it. On any
+		// other gateway nothing subscribes to chat.notify.inject, and the
+		// operator grants the subject only under the same eval flag.
+		if n := injectNotifier(injectDoor, gw.Conversations, log); n != nil {
+			defer runNotifier(ctx, n, client)()
+		}
 		return gw.RunWith(ctx, opts)
 	}
 
@@ -351,6 +370,7 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 		"defaultAddressee", cfg.DefaultAddressee,
 		"spawnSessions", cfg.SpawnSessions,
 		"idleTTL", cfg.IdleTTL.String(),
+		"dmIdleTTL", cfg.DMIdleTTL.String(),
 		"elected", cfg.Elected())
 	if !cfg.Elected() {
 		return serve(ctx, cfg, gw.Metrics(), gw.Readiness, log, func(ctx context.Context) error {
@@ -401,7 +421,7 @@ func standbyListens(cfg *gateway.Config) []string {
 // gatewayElection is the campaign for the gateway's Lease, through the pod's
 // own ServiceAccount.
 func gatewayElection(cfg *gateway.Config, log *slog.Logger) (gateway.Election, error) {
-	rc, err := rest.InClusterConfig()
+	rc, err := gateway.InClusterRESTConfig()
 	if err != nil {
 		return gateway.Election{}, fmt.Errorf("the election is configured (lease %s) but there is no in-cluster config: %w", cfg.GatewayLease, err)
 	}
@@ -457,6 +477,25 @@ func chatNotifiers(cfg *gateway.Config, backends map[string]gateway.Adapter, con
 		}
 	}
 	return notifiers
+}
+
+// injectNotifier builds the inject door's chat.notify route, or nil when the
+// door is not armed (door nil): the gateway then neither subscribes to nor
+// answers chat.notify.inject, and a publish there finds no responder even
+// where a grant would let it through. It also arms the door's eval-only plant
+// route with the same conversations' report keeper (inject_plant.go), so the
+// plant route exists exactly where the inject notify route does.
+func injectNotifier(door *gateway.InjectAdapter, conversations func(gateway.Adapter) gateway.NotifyConversations, log *slog.Logger) *gateway.Notifier {
+	if door == nil {
+		return nil
+	}
+	conv := conversations(door)
+	n := gateway.NewInjectNotifier(door, log)
+	n.SetConversations(conv)
+	if keeper, ok := conv.(gateway.ReportKeeper); ok {
+		door.SetReportKeeper(keeper)
+	}
+	return n
 }
 
 // chatNotifier builds the chat.notify route for the backend adapter, or nil
@@ -526,7 +565,7 @@ func armResolvedScope(cfg *gateway.Config, gw *gateway.Gateway, log *slog.Logger
 	if cfg.ResolvedScopeConfigMap == "" {
 		return
 	}
-	rc, err := rest.InClusterConfig()
+	rc, err := gateway.InClusterRESTConfig()
 	if err != nil {
 		log.Error("resolved scope not armed: no in-cluster config", "err", err)
 		return
@@ -538,6 +577,29 @@ func armResolvedScope(cfg *gateway.Config, gw *gateway.Gateway, log *slog.Logger
 	}
 	gw.SetResolvedScope(cs, cfg.Namespace, cfg.ResolvedScopeConfigMap)
 	log.Info("resolved scope armed", "configmap", cfg.ResolvedScopeConfigMap)
+}
+
+// armScheduleCheck starts the AgentSchedule watch the schedule check reads
+// (Config.ScheduleCheck), on every replica, so a new leader's cache is
+// already warm. With the check on and no watch (no in-cluster config, no
+// client), every schedule submission is answered unavailable: the check
+// fails closed, never open.
+func armScheduleCheck(ctx context.Context, cfg *gateway.Config, gw *gateway.Gateway, log *slog.Logger) {
+	if !cfg.ScheduleCheck {
+		return
+	}
+	rc, err := gateway.InClusterRESTConfig()
+	if err != nil {
+		log.Error("schedule check has no watch: no in-cluster config; schedule submissions are answered unavailable", "err", err)
+		return
+	}
+	dc, err := dynamic.NewForConfig(rc)
+	if err != nil {
+		log.Error("schedule check has no watch: no Kubernetes client; schedule submissions are answered unavailable", "err", err)
+		return
+	}
+	gw.SetScheduleSource(ctx, dc, cfg.Namespace)
+	log.Info("schedule check armed", "namespace", cfg.Namespace)
 }
 
 // armHomeLearn lets a Slack or Google Chat backend learn its home channel
@@ -552,7 +614,7 @@ func armHomeLearn(cfg *gateway.Config, name string, backend gateway.Adapter, not
 	if !ok || !cfg.HomeLearnArmedFor(name) {
 		return
 	}
-	rc, err := rest.InClusterConfig()
+	rc, err := gateway.InClusterRESTConfig()
 	if err != nil {
 		log.Error("home channel learn not armed: no in-cluster config", "backend", name, "err", err)
 		return
@@ -645,4 +707,16 @@ func newInjectDoor(cfg *gateway.Config, log *slog.Logger) (*gateway.InjectAdapte
 		door.AllowConfirm()
 	}
 	return door, nil
+}
+
+// logSessionHarnessRefused says, at error level, that A2A_SESSION_HARNESS
+// named a harness this gateway doesn't spawn sessions for and that session
+// pods run the default harness instead. It is the gateway's half of making
+// that fallback loud (the operator's is the SessionHarness condition).
+func logSessionHarnessRefused(log *slog.Logger, cfg *gateway.Config) {
+	if cfg.SessionHarnessRefused == "" {
+		return
+	}
+	log.Error("A2A_SESSION_HARNESS names a harness this gateway doesn't spawn sessions for; session pods run the default harness (core-agent)",
+		"harness", cfg.SessionHarnessRefused)
 }

@@ -15,13 +15,15 @@ import (
 )
 
 // Verifier is the one verifier call the dispatcher makes: may the grant at
-// ref run profile at tier for target, started by trigger (nil for
-// none). It is capability.Client's
-// CheckProfileRun (#3734); a nil error means permitted, an error wrapping
-// ErrVerifierUnreachable means no verifier answered, and anything else is a
-// refusal.
+// ref run profile at tier for target, started by trigger (nil for none),
+// with the run claims the submission claims (#4685, Track 7). It is
+// capability.Client's CheckProfileRunClaims (#3734); a nil error means
+// permitted, an error wrapping ErrVerifierUnreachable means no verifier
+// answered, and anything else is a refusal. claimsChecked is the permitting
+// answer's RunClaimsChecked: a verifier from before the claims permits
+// without comparing them, and then the task runs without them.
 type Verifier interface {
-	CheckProfileRun(ctx context.Context, ref capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger) error
+	CheckProfileRun(ctx context.Context, ref capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, claims capability.RunClaims) (claimsChecked bool, err error)
 }
 
 // The task parameters that make a cluster target, and the target shapes the
@@ -108,8 +110,12 @@ func (d *Dispatcher) permitJobOffPool(prof lib.DispatchProfile, tier string, cha
 // cluster, the only tasks a targeted proxy credential is minted for (a report
 // credential, which names no cluster, never carries a permit). The mint and
 // the refusal read this one predicate.
+//
+// The test is for a cluster target, not any target: a project target (#6667,
+// docs/designs/profile-reads-with-no-cluster.md row 10) never carries a
+// permit, whatever changeRequested says.
 func carriesPermit(changeRequested bool, cluster *taskcred.Target) bool {
-	return changeRequested && cluster != nil
+	return changeRequested && cluster != nil && cluster.IsCluster()
 }
 
 // admit runs the admission checks in order, cheapest first: the tier, a runner
@@ -182,13 +188,31 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 	// The trigger the submission claims is asked about, not trusted: the
 	// verifier permits only when it is the grant's own (#4685).
 	trigger, err := capability.TriggerFromAuthority(env.Authority)
+	if err != nil {
+		return admitted{}, &refusal{ReasonVerifierRefused, "the authority block's trigger is not well-formed"}, nil
+	}
+	// So are the run claims (#4685, Track 7): each must equal the grant's,
+	// and only the ones the verifier says it compared reach the credential.
+	claims, err := capability.RunClaimsFromAuthority(env.Authority)
 	switch {
 	case err != nil:
-		return admitted{}, &refusal{ReasonVerifierRefused, "the authority block's trigger is not well-formed"}, nil
+		return admitted{}, &refusal{ReasonVerifierRefused, "the authority block's run claims are not well-formed"}, nil
+	case claims.Interactive && hk.kind == lib.SubmitKindChild:
+		// A child's grant is a fresh root the gateway mints, not a hop the
+		// verifier narrows from its parent's, so nothing upstream compares
+		// the two: this is where a task below the turn is kept from the
+		// interactive claim, and with it from writing a schedule.
+		return admitted{}, &refusal{ReasonVerifierRefused, "a child task never carries the interactive claim"}, nil
 	case !present:
 		return admitted{}, &refusal{ReasonVerifierRefused, "the submission carries no capability"}, nil
 	case d.verifier == nil:
 		return admitted{}, &refusal{ReasonVerifierRefused, "no verifier is configured"}, nil
+	}
+	// A scriptsOnly profile (spec.scriptsOnly, #5622) takes a script run
+	// alone. The gateway refuses any other submission from the card; this
+	// holds one an older gateway, or a card it hadn't read yet, let through.
+	if prof.ScriptsOnly && (trigger == nil || trigger.Script == "") {
+		return admitted{}, &refusal{ReasonScriptsOnly, fmt.Sprintf("profile %s accepts scripts only, and this submission names no script", prof.Name)}, nil
 	}
 	// A script-run task's script must be one the profile allowlists
 	// (#5622). The verifier holds the script to the grant's; this holds it to
@@ -206,12 +230,13 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 		}
 		script = &sc
 	}
-	// The permit is for what the verifier was asked: this ref, this target.
+	// The permit is for what the verifier was asked: this ref, this target,
+	// this trigger and these run claims.
 	// The stream keeps one submission per subject and a newer one replaces
 	// it, so a retry can carry another capability or another cluster under
 	// the same key: that is a cache miss, checked afresh, never the old
 	// permit stretched over an unchecked target.
-	asked := permit{ref: ref, target: target, cluster: cluster, trigger: trigger}
+	asked := permit{ref: ref, target: target, cluster: cluster, trigger: trigger, claims: claims}
 	// changeRequested is read from this delivery every time, never cached
 	// with the permit: it is not the verifier's to answer, and a retry's
 	// newer submission says whether a change is asked for now.
@@ -220,9 +245,11 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 	p, cached := d.verified[hk]
 	d.mu.Unlock()
 	if cached && now.Sub(p.at) <= verifiedFor && p.covers(asked) {
+		adm.claims = credentialRunClaims(claims, p.claimsChecked)
 		return adm, nil, nil
 	}
-	if err := d.verifier.CheckProfileRun(ctx, ref, prof.Name, capability.Tier(tier), target, trigger); err != nil {
+	checked, err := d.verifier.CheckProfileRun(ctx, ref, prof.Name, capability.Tier(tier), target, trigger, claims)
+	if err != nil {
 		if ctx.Err() != nil {
 			return admitted{}, nil, errStopping
 		}
@@ -231,7 +258,8 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 		}
 		return admitted{}, &refusal{ReasonVerifierRefused, capability.Reason(err)}, nil
 	}
-	asked.at = now
+	asked.at, asked.claimsChecked = now, checked
+	adm.claims = credentialRunClaims(claims, checked)
 	d.mu.Lock()
 	d.verified[hk] = asked
 	d.mu.Unlock()
@@ -250,6 +278,60 @@ type admitted struct {
 	// script is the profile's entry for the trigger's script, resolved from
 	// the snapshot admission checked: what the confirm hands the worker.
 	script *lib.DispatchScript
+	// claims are the run claims the credential-proxy token carries: the
+	// submission's, and only when the verifier said it compared them with
+	// the grant's (RunClaimsChecked). The zero value, none, otherwise.
+	claims runClaims
+}
+
+// runClaims are the verifier-checked run claims (#4685, Track 7) in the
+// credential's shape. The zero value names none: no requester, not
+// interactive, no scheduled run.
+type runClaims struct {
+	requester    *taskcred.Requester
+	interactive  bool
+	scheduledRun *taskcred.ScheduledRun
+}
+
+// any says rc names at least one claim.
+func (rc runClaims) any() bool {
+	return rc.requester != nil || rc.interactive || rc.scheduledRun != nil
+}
+
+// names lists the claims rc carries by their credential keys, for a log
+// line: never a claim's value.
+func (rc runClaims) names() []string {
+	var out []string
+	if rc.requester != nil {
+		out = append(out, "requester")
+	}
+	if rc.interactive {
+		out = append(out, "interactive")
+	}
+	if rc.scheduledRun != nil {
+		out = append(out, "scheduled_run")
+	}
+	return out
+}
+
+// credentialRunClaims is the submission's run claims in the credential's
+// shape when the verifier checked them, and none when it didn't: an older
+// verifier permits without comparing them, and a claim no verifier compared
+// with the grant is never minted. The task then runs as it did before the
+// claims, with less authority, never more.
+func credentialRunClaims(c capability.RunClaims, checked bool) runClaims {
+	if !checked {
+		return runClaims{}
+	}
+	var rc runClaims
+	if c.Requester != nil {
+		rc.requester = &taskcred.Requester{Backend: c.Requester.Backend, Subject: c.Requester.Subject}
+	}
+	rc.interactive = c.Interactive
+	if c.ScheduledRun != nil {
+		rc.scheduledRun = &taskcred.ScheduledRun{Origin: c.ScheduledRun.Origin, Schedule: c.ScheduledRun.Schedule}
+	}
+	return rc
 }
 
 // credentialTrigger is the verifier-checked trigger in the credential's
@@ -262,17 +344,23 @@ func credentialTrigger(t *capability.Trigger) *taskcred.Trigger {
 }
 
 // permit is a verifier permit admission reuses: when it was given, and the
-// ref, target, cluster and trigger it was given for.
+// ref, target, cluster, trigger and run claims it was given for, and whether
+// the verifier said it compared the claims.
 type permit struct {
 	at      time.Time
 	ref     capability.Ref
 	target  capability.Scope
 	cluster *taskcred.Target
 	trigger *capability.Trigger
+	claims  capability.RunClaims
+	// claimsChecked is the permit's RunClaimsChecked; the reuse mints the
+	// claims only when it is set, as the first admission did.
+	claimsChecked bool
 }
 
 // covers says p was given for exactly what q asks: the same ref, the same
-// verifier target, the same cluster fields and the same trigger.
+// verifier target, the same cluster fields, the same trigger and the same
+// run claims.
 func (p permit) covers(q permit) bool {
 	if p.ref != q.ref || p.target != q.target || (p.cluster == nil) != (q.cluster == nil) {
 		return false
@@ -280,7 +368,22 @@ func (p permit) covers(q permit) bool {
 	if (p.trigger == nil) != (q.trigger == nil) || (p.trigger != nil && *p.trigger != *q.trigger) {
 		return false
 	}
+	if !sameRunClaims(p.claims, q.claims) {
+		return false
+	}
 	return p.cluster == nil || *p.cluster == *q.cluster
+}
+
+// sameRunClaims says a and b name the same run claims, each pointer claim
+// compared by value, nil equal only to nil.
+func sameRunClaims(a, b capability.RunClaims) bool {
+	if a.Interactive != b.Interactive {
+		return false
+	}
+	if (a.Requester == nil) != (b.Requester == nil) || (a.Requester != nil && *a.Requester != *b.Requester) {
+		return false
+	}
+	return (a.ScheduledRun == nil) == (b.ScheduledRun == nil) && (a.ScheduledRun == nil || *a.ScheduledRun == *b.ScheduledRun)
 }
 
 // taskTarget reads the submission's task parameters, checks them against
@@ -312,6 +415,13 @@ func taskTarget(env *lib.Envelope, prof lib.DispatchProfile, namespace string) (
 	project, hasProject := params[paramProject]
 	location, hasLocation := params[paramLocation]
 	clusterName, hasCluster := params[paramCluster]
+	// A profile that declares project and neither location nor cluster
+	// takes a project target (#6667, row 3): a submission naming a location
+	// or a cluster for it is refused, so no cluster credential is minted for
+	// a profile shaped to read a project.
+	if takesProjectTarget(prof) && (hasLocation || hasCluster) {
+		return "", nil, false, fmt.Sprintf("profile %s takes a project target, so a task for it names no location or cluster", prof.Name)
+	}
 	switch {
 	case hasProject && hasLocation && hasCluster:
 		return capability.Scope(fmt.Sprintf(clusterTargetForm, project, location, clusterName)),
@@ -322,6 +432,30 @@ func taskTarget(env *lib.Envelope, prof lib.DispatchProfile, namespace string) (
 		return "", nil, false, "the task names no cluster and the dispatcher has no namespace to scope it to"
 	}
 	return capability.Scope(namespaceTarget + namespace), nil, changeRequested, ""
+}
+
+// takesProjectTarget reports whether prof declares the project parameter and
+// neither location nor cluster, and isn't pinned: the shape of a profile
+// whose tasks read a project and no cluster (#6667, row 3). A pinned profile
+// keeps its cluster target (row 4): the gateway sets its three target
+// parameters from the pin whatever its card declares. Whether project is
+// required doesn't matter here: refusing a cluster for a card that declares
+// project optionally refuses more than row 3 needs, never less, and the
+// gateway already refuses either parameter for such a card.
+func takesProjectTarget(prof lib.DispatchProfile) bool {
+	if prof.Pinned {
+		return false
+	}
+	var project, other bool
+	for _, p := range prof.Parameters {
+		switch p.Name {
+		case paramProject:
+			project = true
+		case paramLocation, paramCluster:
+			other = true
+		}
+	}
+	return project && !other
 }
 
 // parentChainSeparator joins a parent's chain in a parent-cycle refusal.
@@ -348,6 +482,12 @@ func profileParentRefusal(env *lib.Envelope, snap lib.DispatchConfig, prof lib.D
 	}
 	if via.Scope == "" {
 		return &refusal{ReasonParentUnchecked, fmt.Sprintf("a child of profile %s's task carries no parent scope, so its chain and scope were never checked", via.Session)}
+	}
+	// A task whose scope is a project's runs no child (#6667, row 10),
+	// whatever its profile's delegate list says: a project scope contains
+	// each of its clusters, so a child would reach a cluster the task can't.
+	if via.Scope.IsProject() {
+		return &refusal{ReasonOutsideParentScope, fmt.Sprintf("profile %s's task reads a project (%s), and a project task runs no child", via.Session, via.Scope)}
 	}
 	chain := append(slices.Clone(via.ProfileChain), via.Session)
 	headSelfNest := len(via.ProfileChain) == 0 && prof.Name == via.Session

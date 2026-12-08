@@ -24,7 +24,6 @@ func TestAgysArgvIsItsHeadlessStreamJSONMode(t *testing.T) {
 	got := agyBuilder{}.command(harnessSpec{
 		path:       "/opt/agy/bin/agy",
 		model:      "ignored",
-		maxTurns:   "40",
 		turnBudget: 1790 * time.Second,
 		extra:      []string{"--debug"},
 	})
@@ -40,28 +39,21 @@ func TestAgysArgvIsItsHeadlessStreamJSONMode(t *testing.T) {
 	}
 }
 
-// TestAgysArgvCarriesNoneOfClaudeCodesPolicy: the tool lists, the delegate
-// server and the prompts are Claude Code flags until #6711 and #6712 give
-// agy its own; the builder leaves them out rather than passing flags agy
-// would refuse or misread. The model and the turn count have no agy flag.
-func TestAgysArgvCarriesNoneOfClaudeCodesPolicy(t *testing.T) {
+// TestAgysArgvCarriesNoneOfTheSessionsPolicy: agy has no flag for the
+// model or the turn count, and the builder passes neither, nor any tool,
+// MCP or prompt flag (#6711 and #6712 give agy its own).
+func TestAgysArgvCarriesNoneOfTheSessionsPolicy(t *testing.T) {
 	got := agyBuilder{}.command(harnessSpec{
 		path:       "agy",
-		model:      "claude-model",
-		maxTurns:   "40",
-		tools:      true,
-		allowed:    "Read,Bash",
-		disallowed: "Write",
-		delegate:   &delegateServer{command: "/self", socket: "/run/s.sock"},
-		prompts:    []string{"a prompt"},
+		model:      "some-model",
 		turnBudget: time.Hour,
 	})
 	for _, a := range got {
 		for _, bad := range []string{"--allowedTools", "--disallowedTools", "--mcp-config", "--append-system-prompt",
 			"--model", "--max-turns", "--setting-sources", "--strict-mcp-config", "--print", "--verbose",
-			"Read,Bash", "claude-model", "a prompt"} {
+			"some-model"} {
 			if a == bad {
-				t.Errorf("agy's argv %q carries Claude Code's %q", got, bad)
+				t.Errorf("agy's argv %q carries %q", got, bad)
 			}
 		}
 	}
@@ -107,7 +99,7 @@ func TestTheTurnBudgetFollowsTheDeadlineVariables(t *testing.T) {
 // and agy has no user settings file or default path here.
 func TestAgysEnvIsThePodsOwn(t *testing.T) {
 	base := []string{"HOME=/h", "AGY_LLM_GATEWAY_URL=http://127.0.0.1:1"}
-	got := agyBuilder{}.env(slices.Clone(base), func(string) bool { return false })
+	got := agyBuilder{}.env(slices.Clone(base))
 	if !slices.Equal(got, base) {
 		t.Errorf("env %q, want the pod's own %q", got, base)
 	}

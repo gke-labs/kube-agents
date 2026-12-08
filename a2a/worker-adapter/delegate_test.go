@@ -73,11 +73,11 @@ func TestADelegateCallPublishesTheArtifactAndEndsTheTurn(t *testing.T) {
 	harness := stub(t, `
 trap '' TERM
 touch `+armed+`
-echo '{"type":"system","subtype":"init","session_id":"stub-1"}'
+echo '{"type":"init","session":"stub-1","model":"m"}'
 read first || exit 1
-echo '{"type":"assistant","message":{"content":[{"type":"text","text":"I will ask the platform agent."}]}}'
+echo '{"type":"text","text":"I will ask the platform agent."}'
 read -t 30 line || true
-echo '{"type":"result","subtype":"success","result":"late result nobody should see"}'
+echo '{"type":"result","text":"late result nobody should see"}'
 sleep 60
 `)
 	cfg := adapterConfig(url, taskID, session, harness)
@@ -122,10 +122,10 @@ func TestADelegateCallIsRefusedOverTheTextCap(t *testing.T) {
 	submit(t, c, session, taskID, "x")
 	sock := delegateSock(t)
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"stub-1"}'
+echo '{"type":"init","session":"stub-1","model":"m"}'
 read first || exit 1
 read -t 8 line || true
-echo '{"type":"result","subtype":"success","result":"normal result"}'
+echo '{"type":"result","text":"normal result"}'
 `)
 	cfg := adapterConfig(url, taskID, session, harness)
 	cfg.DelegateSocket = sock
@@ -204,7 +204,7 @@ func TestADelegateCallAfterCancelIsRefused(t *testing.T) {
 	harness := stub(t, `
 trap 'touch `+marker+`' TERM
 touch `+armed+`
-echo '{"type":"system","subtype":"init","session_id":"stub-1"}'
+echo '{"type":"init","session":"stub-1","model":"m"}'
 read first || exit 1
 while true; do sleep 1; done
 `)
@@ -272,7 +272,7 @@ func TestADelegateCallAfterTheDeadlineIsRefused(t *testing.T) {
 	marker := filepath.Join(filepath.Dir(sock), "termed")
 	harness := stub(t, `
 trap 'touch `+marker+`' TERM
-echo '{"type":"system","subtype":"init","session_id":"stub-1"}'
+echo '{"type":"init","session":"stub-1","model":"m"}'
 read first || exit 1
 while true; do sleep 1; done
 `)
@@ -316,7 +316,7 @@ func TestAnEvictionAfterADelegateCallCompletesTheTurn(t *testing.T) {
 	harness := stub(t, `
 trap '' TERM
 touch `+armed+`
-echo '{"type":"system","subtype":"init","session_id":"stub-1"}'
+echo '{"type":"init","session":"stub-1","model":"m"}'
 read first || exit 1
 sleep 120
 `)
@@ -457,7 +457,7 @@ func TestADelegateBatchIsHeldToTheTurnsWidth(t *testing.T) {
 	harness := stub(t, `
 trap '' TERM
 touch `+armed+`
-echo '{"type":"system","subtype":"init","session_id":"stub-1"}'
+echo '{"type":"init","session":"stub-1","model":"m"}'
 read first || exit 1
 read -t 30 line || true
 sleep 60

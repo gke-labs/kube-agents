@@ -21,6 +21,7 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
+	"github.com/gke-labs/kube-agents/a2a/lib/inerttext"
 	"github.com/gke-labs/kube-agents/a2a/lib/stepmsg"
 )
 
@@ -324,7 +325,7 @@ type resolved struct {
 func nameOrToken(alias, token string) (string, string, error) {
 	if token == "" && (strings.HasPrefix(alias, consoleConversationPrefix) || isMintedToken(alias)) {
 		if rest := strings.TrimPrefix(alias, consoleConversationPrefix); !isMintedToken(rest) {
-			return "", "", fmt.Errorf("%s is neither a conversation name nor a conversation's token (list shows a token as console:<token>)", cell(alias))
+			return "", "", fmt.Errorf("%s is neither a conversation name nor a conversation's token (list shows a token as console:<token>)", inerttext.Cell(alias))
 		}
 		alias, token = "", alias
 	}
@@ -379,7 +380,7 @@ func (c *Conversations) Create(alias, description string) (string, error) {
 	c.mu.Lock()
 	if _, ok := c.byAlias[alias]; ok {
 		c.mu.Unlock()
-		return "", fmt.Errorf("%w: %s", ErrConversationExists, cell(alias))
+		return "", fmt.Errorf("%w: %s", ErrConversationExists, inerttext.Cell(alias))
 	}
 	t, evicted, err := c.addLocked(alias, description)
 	c.mu.Unlock()
@@ -420,7 +421,7 @@ func (c *Conversations) lookup(alias, token string) (string, bool, error) {
 		c.touchLocked(e)
 		return e.token, true, nil
 	}
-	return "", false, fmt.Errorf("no conversation named %s; send a turn first or pass conversation_token", cell(alias))
+	return "", false, fmt.Errorf("no conversation named %s; send a turn first or pass conversation_token", inerttext.Cell(alias))
 }
 
 // Forget drops the name holding token, or else alias (a name, or a token in
@@ -1287,9 +1288,6 @@ type turnWatch struct {
 	// each names (its taskId, or the r-<task> of its message id): whether
 	// any said cards are pending. Bounded by maxTurnResults.
 	results map[string]bool
-	// kinds is the bus's record of how its tasks were learned, which
-	// noticedTask and follow write to; nil records nothing.
-	kinds *taskKinds
 }
 
 // maxTurnResults bounds the result frames one turn records; past it a new
@@ -1364,7 +1362,6 @@ func (b *NATSBus) openTurn(token string, texts []string, submissions bool) (*tur
 		stop:         make(chan struct{}),
 		results:      map[string]bool{},
 		resultSeen:   make(chan struct{}, 1),
-		kinds:        &b.kinds,
 	}
 	// Submissions are every addressee's .in traffic, drained by the turn's
 	// matcher and then its follower. A settled turn has neither, and an
@@ -1802,13 +1799,13 @@ func submissionWithCorrelation(m *nats.Msg) (ref TaskRef, a submissionAuthority,
 	if json.Unmarshal(env.Payload, &msg) != nil {
 		return
 	}
-	// No kind: a message on .in is a new session or platform task, or the
-	// gateway's steer into a running task, a profile's included (steerTask),
-	// and the two read alike here. A caller that can tell says so
-	// (taskKinds).
 	return TaskRef{Addressee: parts[submissionAddressee], TaskID: env.TaskID}, a, strings.TrimSpace(partsText(msg.Parts)), env.CorrelationID, true
 }
 
+// ownSubmission reports whether m carries this turn: a message in this
+// conversation, not delegated from another task, with this turn's text. A
+// message for a task already running is the gateway sending the text into
+// it, and that task is where the turn's answer is.
 // noticedTask is the task an addressed turn's status line names: a fresh
 // notice (no kind, not an edit) carrying the task's id, the profile it was
 // published to, and this turn's own frame id (InReplyTo). Only the gateway
@@ -1828,17 +1825,9 @@ func (w *turnWatch) noticedTask(m *nats.Msg) (TaskRef, bool) {
 	w.mu.Lock()
 	w.known[f.TaskID] = true
 	w.mu.Unlock()
-	ref := TaskRef{Addressee: f.Addressee, TaskID: f.TaskID}
-	w.kinds.note(ref, TaskKindProfile)
-	return ref, true
+	return TaskRef{Addressee: f.Addressee, TaskID: f.TaskID}, true
 }
 
-// ownSubmission reports whether m carries this turn: a message in this
-// conversation, not delegated from another task, with this turn's text. A
-// message for a task already running is the gateway sending the text into
-// it, and that task is where the turn's answer is. That task can be a
-// profile's (steerTask publishes on its .in), so the match learns no kind,
-// and the directory decides (refIsProfile).
 func (w *turnWatch) ownSubmission(m *nats.Msg) (TaskRef, bool) {
 	ref, a, text, corr, ok := submissionWithCorrelation(m)
 	if !ok || a.Audience.Conversation != w.conversation || a.Via != nil || !slices.Contains(w.texts, text) {
@@ -1877,10 +1866,6 @@ func (w *turnWatch) follow() {
 			if linked && !w.known[ref.TaskID] && len(w.followed) < maxFollowedTasks {
 				w.known[ref.TaskID] = true
 				w.followed = append(w.followed, ref)
-				// A task delegated in the chain and submitted on .in is a
-				// session's or the platform agent's: a profile's child is
-				// submitted on a2a.submit, out of this server's sight.
-				w.kinds.note(ref, TaskKindSession)
 			}
 			w.mu.Unlock()
 		}
@@ -2094,9 +2079,10 @@ func (b *NATSBus) WaitForTurnStep(ctx context.Context, convs *Conversations, w *
 			}
 			return TurnStepOutcome{}, err
 		}
-		// Tasks read final are cached, so a snapshot of nothing but them
-		// is the last one again: its steps need not be parsed anew while
-		// the poll waits out a settle.
+		// A task read final is cached, and a live one is folded anew only
+		// on a new event, so a snapshot with nothing new is the last one
+		// again (sameTurnSnapshot): its steps need not be parsed anew
+		// while the poll waits out a settle or the next event.
 		if !collected || !sameTurnSnapshot(prevOut, out) {
 			details, totalActs = collectTurnStepDetails(out)
 			collected, prevOut = true, out
@@ -2244,8 +2230,9 @@ func (b *NATSBus) WaitForTurnStep(ctx context.Context, convs *Conversations, w *
 var collectTurnStepDetails = CollectTurnStepDetails
 
 // sameTurnSnapshot reports whether b read the very tasks a did, which is all
-// CollectTurnStepDetails reads: a task read live is folded anew each time, so
-// only cached tasks compare equal.
+// CollectTurnStepDetails reads: a task read live is folded anew only when its
+// watch has taken an event (foldOnChange), so a cached task, and a live one
+// with nothing new, compare equal.
 func sameTurnSnapshot(a, b TurnOutcome) bool {
 	if a.Root != b.Root || a.Task != b.Task || len(a.Followed) != len(b.Followed) {
 		return false
@@ -2410,7 +2397,9 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 	for tw.pending > 0 {
 		waited = true
 		if err := tw.nextWait(ctx, stepPollWait); err != nil {
-			if ctx.Err() != nil {
+			// Too large is the task's answer for good, whether or not
+			// the poll's window ended on the same pull (see below).
+			if ctx.Err() != nil && !tooLargeToRead(err) {
 				break
 			}
 			tw.close()
@@ -2429,7 +2418,7 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 
 	var t *lib.Task
 	if len(tw.events) > 0 {
-		t, _ = tw.fold()
+		t = tw.foldOnChange()
 	}
 	if t != nil && t.Final {
 		st.finalTasks[ref] = t
@@ -2440,7 +2429,14 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 
 	if ctx.Err() == nil {
 		waited = true
-		if err := tw.nextWait(ctx, stepPollWait); err != nil && ctx.Err() == nil {
+		// An error on a pull that the poll's window ended on is left for the
+		// next poll, except too large. The reader has dropped the message
+		// that took it past its budget. Without this exception the next
+		// poll's pull would come back empty with that event still counted
+		// pending, which the watch reads as a stall; the watch would be
+		// dropped, and the poll after it would read the whole task a
+		// second time to learn the same thing.
+		if err := tw.nextWait(ctx, stepPollWait); err != nil && (ctx.Err() == nil || tooLargeToRead(err)) {
 			tw.close()
 			delete(st.taskWatches, ref)
 			if tooLargeToRead(err) {
@@ -2449,7 +2445,7 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 			return nil, waited, err
 		}
 		if len(tw.events) > 0 {
-			t, _ = tw.fold()
+			t = tw.foldOnChange()
 			if t != nil && t.Final {
 				st.finalTasks[ref] = t
 				tw.close()

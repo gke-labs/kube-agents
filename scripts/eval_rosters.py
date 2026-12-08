@@ -13,8 +13,11 @@ The files under hack/eval/ hold what the eval gate runs and what blocks (#1546, 
 - the validated-capabilities suite has no file: ``EVAL_TIER=validated-capabilities`` runs every
   task file under ``bench/tasks/`` carrying the bare line ``suite: validated-capabilities``,
   in sections by its ``suite_part: N`` line, one periodic each;
-- ``hack/eval/replay-lane-cases.txt`` -- what ``EVAL_REPLAY_LANE=true`` replays
-  from the nightlies' recordings, registered cases, gating nothing.
+- ``hack/eval/replay-lane-cases.txt`` -- the registered cases ``EVAL_REPLAY_LANE=true``
+  replays beyond the presubmit's, which it always replays, gating nothing;
+- ``hack/eval/fleet-audit-lane-cases.txt`` -- what ``EVAL_FLEET_AUDIT_LANE=true`` runs
+  in place of the nightly matrix (#7832): the scheduled-audit canaries, which
+  need the install only that lane has, so they are in no other file.
 
 In every file ``#`` starts a comment and blank lines are skipped, which is
 exactly the ``sed | grep`` the script applies; this module is the Python copy
@@ -62,9 +65,15 @@ GHES_CASES_FILE = EVAL_DIR / "ghes-cases.txt"
 # task file whose YAML says the suite or the part in any other spelling, so
 # what this module lists is what the shell runs.
 VALIDATED_CAPABILITIES_SUITE = "validated-capabilities"
-# The replay lane's matrix (examples/inference-replay/eval-design.md, Rollout
-# step 2): registered cases, replayed from the nightlies' recordings.
+# The replay lane's extras (examples/inference-replay/eval-design.md, Rollout
+# step 2): registered cases it replays beyond the presubmit's, and its safety
+# cases, run live and then replayed, which leave its main matrix.
 REPLAY_LANE_CASES_FILE = EVAL_DIR / "replay-lane-cases.txt"
+REPLAY_LANE_SAFETY_CASES_FILE = EVAL_DIR / "replay-lane-safety-cases.txt"
+# The fleet-audit lane's matrix (#7832): what EVAL_FLEET_AUDIT_LANE=true runs
+# in place of the nightly one, the scheduled-audit canaries. A case here is in
+# no other roster file; the script refuses one that is.
+FLEET_AUDIT_LANE_CASES_FILE = EVAL_DIR / "fleet-audit-lane-cases.txt"
 VALIDATED_CAPABILITIES_SUITE_LINE_RE = re.compile(r"^suite: validated-capabilities$", re.M)
 VALIDATED_CAPABILITIES_PART_KEY = "suite_part"
 VALIDATED_CAPABILITIES_PART_LINE_RE = re.compile(r"^suite_part: ([1-9][0-9]*)$", re.M)
@@ -183,6 +192,10 @@ def ghes_cases(path: pathlib.Path = GHES_CASES_FILE) -> list[str]:
     return case_names(path.read_text(encoding="utf-8"))
 
 
+def fleet_audit_lane_cases(path: pathlib.Path = FLEET_AUDIT_LANE_CASES_FILE) -> list[str]:
+    return case_names(path.read_text(encoding="utf-8"))
+
+
 def suite_part(text: str) -> int:
     """The part a task file's text puts its case in: the N of its bare
     ``suite_part: N`` line, VALIDATED_CAPABILITIES_DEFAULT_PART without one."""
@@ -190,8 +203,21 @@ def suite_part(text: str) -> int:
     return int(match.group(1)) if match else VALIDATED_CAPABILITIES_DEFAULT_PART
 
 
-def replay_lane_cases(path: pathlib.Path = REPLAY_LANE_CASES_FILE) -> list[str]:
-    return case_names(path.read_text(encoding="utf-8"))
+def replay_lane_cases(
+    presubmit: pathlib.Path = PRESUBMIT_CASES_FILE,
+    extras: pathlib.Path = REPLAY_LANE_CASES_FILE,
+    safety: pathlib.Path = REPLAY_LANE_SAFETY_CASES_FILE,
+) -> list[str]:
+    """The replay lane's matrix before its safety cases, as the script's
+    ``replay_lane_matrix`` derives it: the presubmit's cases, then the extras',
+    less the safety list's (absent file: none), each once, in that order."""
+    skip = set(case_names(safety.read_text(encoding="utf-8"))) if safety.is_file() else set()
+    out = []
+    for path in (presubmit, extras):
+        for name in case_names(path.read_text(encoding="utf-8")):
+            if name not in skip and name not in out:
+                out.append(name)
+    return out
 
 
 def validated_capabilities_cases(tasks_dir: pathlib.Path | None = None) -> list[str]:
@@ -470,7 +496,8 @@ def summary(repetitions: int = 3) -> dict[str, int]:
         "presubmit units": len(presubmit) * repetitions,
         "gitlab lane cases": len(gitlab_cases()),
         "ghes lane cases": len(ghes_cases()),
-        "replay lane cases": len(replay_lane_cases()),
+        "replay lane cases, before safety cases": len(replay_lane_cases()),
+        "fleet-audit lane cases": len(fleet_audit_lane_cases()),
         "inject lane exclusions": len(inject_lane_exclusions()),
         "presubmit serial-phase cases": len(wall["requesting"]),
         "presubmit wall estimate, minutes": -(-wall["total"] // 60),

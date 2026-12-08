@@ -88,6 +88,7 @@ var reasonSentences = map[string]string{
 	"spawn-failed":                       "the agent could not be started",
 	"bridge-died-without-terminal-event": "the agent stopped without reporting a result; ask again",
 	"worker-evicted":                     "the agent's worker was restarted before it finished; ask again",
+	"internal-panic":                     "the agent hit an internal error and sent no answer; check what it already did before you ask again, and if it fails the same way, tell whoever manages this agent",
 	"session-busy":                       "the agent was still busy with an earlier request when time ran out; ask again",
 	"hermes-rate-limited":                "the agent's server or the model provider is rate-limiting requests; ask again in a few minutes",
 	"hermes-api-unreachable":             "the agent's server did not answer; ask again",
@@ -111,6 +112,13 @@ var reasonSentences = map[string]string{
 	"parent-cycle":         "this agent is already working on the request that asked for this, so it didn't run",
 	"outside-parent-scope": "this request reaches outside the cluster the task that asked for it covers, so it didn't run",
 	"lease-expired":        "the worker that took this request stopped responding; ask again",
+	// A profile task the dispatcher settled with no terminal on the bus
+	// (#5301): its result could not be recorded, so whether the work ran is
+	// unknown here. Nothing delivers this reason today (the refused publish is
+	// the channel that would have): the requester sees no end until a stop,
+	// and the dispatcher's ALERT dispatcher_terminal_unpublished log line is
+	// the operator's signal (#6884).
+	"terminal-unpublished": "this request's result could not be delivered, so check whether the work was done before you ask again",
 	// A script-run task's worker (#5622): refused before the script ran,
 	// the script failed, or it ran past its bound.
 	"script-refused": "the worker refused to run this scheduled script, and its log says why",
@@ -118,6 +126,8 @@ var reasonSentences = map[string]string{
 	"script-timeout": "the scheduled script ran past its time limit and was stopped",
 	// A script-run task naming a script its profile doesn't list (#5622).
 	"script-not-allowed": "this agent isn't set up to run the script this schedule asked for, so it didn't run; whoever manages this agent can allow the script, or change the schedule",
+	// A model turn sent to a profile that runs scripts alone (#5622).
+	"scripts-only": "this agent runs scheduled scripts only, so it didn't take this request; ask another agent",
 	// The agent ran and produced no answer.
 	"hermes-exited-nonzero":         "the agent stopped with an error before it answered",
 	"stream-ended-without-result":   "the agent stopped before it produced an answer",
@@ -146,7 +156,7 @@ var reasonSentences = map[string]string{
 
 // reasonDetailShown names the tokens whose detail is written for the
 // person: the verifier's rule (capability.Reason), the dispatcher's
-// admission wording, a delegation's own why. That detail is shown, cut
+// admission wording, a delegation's own why, a write refusal's verb. That detail is shown, cut
 // before any session id (reasonSessionMarker).
 var reasonDetailShown = map[string]bool{
 	"capability-refused":     true,
@@ -154,6 +164,9 @@ var reasonDetailShown = map[string]bool{
 	"parameters-invalid":     true,
 	"queue-timeout":          true,
 	"delegation-not-started": true,
+	// A task stopped at its first write refusal (worker-adapter
+	// writeRefusedReason): the refused verb, and that the change was not made.
+	"write-refused": true,
 }
 
 // KV access rides withRetry with these shapes: enough to ride out a
@@ -163,6 +176,16 @@ const (
 	kvRetryAttempts = 3
 	kvRetryPause    = 200 * time.Millisecond
 	requeueDelay    = 2 * time.Second
+	// profileNamesHoldDelay is how long a five-token supervisor event the
+	// relay refused while the profile names were not loaded waits before it
+	// comes back: the names file is re-read every 30 seconds.
+	profileNamesHoldDelay = 30 * time.Second
+	// profileNamesHoldLimit is how many times the relay gives such an event
+	// back before it stops waiting for the names: the relay durable has no
+	// MaxDeliver, so with a cutoff set and no names file at all the event
+	// would come back every profileNamesHoldDelay for good. Twenty is ten
+	// minutes, many re-reads of a file that is rendered or not.
+	profileNamesHoldLimit = 20
 )
 
 // relayMaxAckPending caps the events the relay holds unrendered on its
@@ -340,12 +363,17 @@ func (g *Gateway) retryAck(item relayItem) {
 // requeueDelay, for a try that may succeed then; an item that didn't come
 // off the durable is requeued in memory instead.
 func (g *Gateway) giveBackLater(item relayItem) {
+	g.giveBackAfter(item, requeueDelay)
+}
+
+// giveBackAfter is giveBackLater after delay.
+func (g *Gateway) giveBackAfter(item relayItem, delay time.Duration) {
 	if item.d == nil {
 		sessionKey := g.sessionForTask(g.runCtx, item.env.TaskID)
 		go func() {
 			select {
 			case <-g.runCtx.Done():
-			case <-time.After(requeueDelay):
+			case <-time.After(delay):
 				if sessionKey != "" {
 					g.events.enqueue(sessionKey, item)
 				}
@@ -357,7 +385,7 @@ func (g *Gateway) giveBackLater(item relayItem) {
 		// Stopping: the subscription's stop gives it back in stream order.
 		return
 	}
-	if err := item.d.Nak(requeueDelay); err != nil {
+	if err := item.d.Nak(delay); err != nil {
 		g.log.Warn("relay: give-back failed", "taskId", item.env.TaskID, "err", err)
 	}
 }
@@ -370,6 +398,100 @@ func firstDeliveryLevel(item relayItem) slog.Level {
 		return slog.LevelError
 	}
 	return slog.LevelDebug
+}
+
+// namesHolds counts, per message, the times the relay held a five-token
+// supervisor event because the profile names were not loaded
+// (profileNamesHoldLimit). The delivery's own count (NumDelivered) is not
+// that: it also counts a give-back after a failed KV write, a stop's or a
+// rollout's give-back, and an AckWait that lapsed, none of which is a wait
+// for the names, and each of which would eat into the hold budget. The
+// count is kept here instead, keyed by the message's stream sequence, and
+// bumped only on a names hold. It is bounded at namesHoldsMax entries,
+// the oldest forgotten first; an event held at once is one the durable has
+// not acked, so relayMaxAckPending of them is every one that can be held.
+// A gateway restart forgets the counts, and a held event's budget starts
+// again, which only waits longer for names that may load.
+type namesHolds struct {
+	mu    sync.Mutex
+	count map[any]int
+	order []any
+}
+
+// namesHoldsMax bounds namesHolds.
+const namesHoldsMax = relayMaxAckPending
+
+// namesHoldKey is the item's key in namesHolds: its stream sequence, or for
+// an item that didn't come off the durable, its envelope (the in-memory
+// requeue hands the same one back). A delivery with no sequence (no
+// metadata from the server) has no stable key and reads as nil.
+func (item relayItem) namesHoldKey() any {
+	if item.d == nil {
+		return item.env
+	}
+	if seq := item.d.Sequence(); seq != 0 {
+		return seq
+	}
+	return nil
+}
+
+// held is how many times the item has been held for the names so far.
+func (h *namesHolds) held(item relayItem) int {
+	key := item.namesHoldKey()
+	if key == nil {
+		// No key to count under: fall back to the delivery count, which
+		// at worst stops holding early.
+		if item.d.NumDelivered() <= 1 {
+			return 0
+		}
+		// Only ever compared with profileNamesHoldLimit, so clamp to it.
+		n := min(item.d.NumDelivered()-1, uint64(profileNamesHoldLimit))
+		return int(n) // #nosec G115 -- clamped to profileNamesHoldLimit just above
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.count[key]
+}
+
+// hold counts one more names hold for the item.
+func (h *namesHolds) hold(item relayItem) {
+	key := item.namesHoldKey()
+	if key == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.count == nil {
+		h.count = map[any]int{}
+	}
+	if _, ok := h.count[key]; !ok {
+		for len(h.order) >= namesHoldsMax {
+			delete(h.count, h.order[0])
+			h.order = h.order[1:]
+		}
+		h.order = append(h.order, key)
+	}
+	h.count[key]++
+}
+
+// forget drops the item's count, once it is settled or rendered.
+func (h *namesHolds) forget(item relayItem) {
+	key := item.namesHoldKey()
+	if key == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.count[key]; !ok {
+		return
+	}
+	delete(h.count, key)
+	for i, k := range h.order {
+		if k == key {
+			h.order = append(h.order[:i], h.order[i+1:]...)
+			break
+		}
+	}
 }
 
 // storedAt is when the stream stored the item's message, zero when it has no
@@ -568,17 +690,62 @@ func (g *Gateway) relayBatch(sessionKey string, batch []relayItem) {
 			g.settle(item)
 			continue
 		}
-		if !g.client.AcceptSupervisorEvent(item.subject, item.storedAt(), g.taskIsProfile(rec, item.env.TaskID, taskAddressee(rec, item.env.TaskID))) {
-			// A five-token supervisor message on a profile task, stored
-			// after the install's cutoff (#5301): the dispatcher writes a
-			// profile task's terminal on the six-token form by then, so
-			// this one is not the task's. Settled, never rendered and
-			// never a wake; the client counts it.
+		if !g.client.AcceptSupervisorEventUncounted(item.subject, item.storedAt()) {
+			// A five-token supervisor message on a profile's addressee,
+			// stored after the install's cutoff or at a time the server's
+			// metadata didn't give (#5301): the dispatcher writes a profile
+			// task's terminal on the six-token form by then, so this one
+			// is not the task's. Profile-ness is the operator's profile
+			// names, never this record. Never rendered and never a wake;
+			// the client counts it.
+			//
+			// Settled only once the names are loaded. Before then every
+			// addressee reads as a profile (lib.ProfileNames.Has), so the
+			// refusal may be a session task's terminal the names would
+			// take; an ack would lose it for good. It is given back to
+			// the stream instead, and read again once the names are in.
+			//
+			// Held at most profileNamesHoldLimit times: past that the names
+			// are not coming (no names file is configured, or it is never
+			// rendered), and the event is settled with an Error, as a refusal.
+			// The drop is counted once, when the event is settled, not on
+			// each hold.
+			//
+			// A known ordering effect: a held event the names then take
+			// renders when it comes back, up to profileNamesHoldDelay later,
+			// so it can render after events of the same task the relay
+			// delivered meanwhile. Only a session task's five-token
+			// terminal is held this way, and only while the names are
+			// unloaded; the sequence guard still keeps it from rendering
+			// twice.
+			if !g.client.ProfileNamesLoaded() {
+				if holds := g.namesHolds.held(item); holds < profileNamesHoldLimit {
+					g.log.Log(g.runCtx, firstDeliveryLevel(item), "relay: five-token supervisor event held; the profile names are not loaded, so every task reads as a profile's",
+						"session", sessionKey, "taskId", item.env.TaskID, "subject", item.subject,
+						"storedAt", item.storedAt(), "cutoff", g.client.ProfileSupervisorCutoff(), "holds", holds)
+					g.namesHolds.hold(item)
+					g.giveBackAfter(item, profileNamesHoldDelay)
+					continue
+				}
+				g.namesHolds.forget(item)
+				g.client.CountProfileSupervisorDrop()
+				g.log.Error("relay: five-token supervisor event dropped; the profile names never loaded while it was held",
+					"session", sessionKey, "taskId", item.env.TaskID, "subject", item.subject,
+					"storedAt", item.storedAt(), "cutoff", g.client.ProfileSupervisorCutoff(), "holds", profileNamesHoldLimit)
+				g.settle(item)
+				continue
+			}
+			g.namesHolds.forget(item)
+			g.client.CountProfileSupervisorDrop()
 			g.log.Warn("relay: five-token supervisor event on a profile task, stored after the cutoff, dropped",
 				"session", sessionKey, "taskId", item.env.TaskID, "subject", item.subject,
 				"storedAt", item.storedAt(), "cutoff", g.client.ProfileSupervisorCutoff())
 			g.settle(item)
 			continue
+		}
+		if lib.IsFiveTokenSupervisorSubject(item.subject) {
+			// Taken: whatever holds it had waiting for the names are done.
+			g.namesHolds.forget(item)
 		}
 		// A redelivery can share a batch with its original (a hold that
 		// outlived AckWait). It renders once, and is settled with its
@@ -594,6 +761,11 @@ func (g *Gateway) relayBatch(sessionKey string, batch []relayItem) {
 		}
 		fresh = append(fresh, item)
 	}
+	// Terminals handed back for another try (relayTerminal's redeliver):
+	// not marked relayed, and given back rather than acked once the record
+	// is written.
+	var retry []relayItem
+	rendered := fresh[:0:0]
 	for i, item := range fresh {
 		if g.relayInFlight.abandoned() {
 			// The stop's wait ran out on this batch: its deliveries have been
@@ -604,8 +776,12 @@ func (g *Gateway) relayBatch(sessionKey string, batch []relayItem) {
 			g.log.Warn("relay: stop drain timed out; batch left for the next gateway", "session", sessionKey, "rendered", i, "events", len(fresh))
 			return
 		}
-		g.applyEvent(ctx, rec, item, i == len(fresh)-1)
+		if g.applyEvent(ctx, rec, item, i == len(fresh)-1) {
+			retry = append(retry, item)
+			continue
+		}
 		rec.markRelayed(item.env.TaskID, item.sequence())
+		rendered = append(rendered, item)
 	}
 	if g.relayInFlight.abandoned() {
 		g.log.Warn("relay: stop drain timed out; batch left for the next gateway", "session", sessionKey, "rendered", len(fresh), "events", len(fresh))
@@ -631,35 +807,45 @@ func (g *Gateway) relayBatch(sessionKey string, batch []relayItem) {
 	}
 	// Rendered, so acked whatever the write did: the posts are out, and a
 	// redelivery would make them again.
-	for _, item := range fresh {
+	for _, item := range rendered {
 		g.settle(item)
 	}
 	for _, item := range dupes {
+		if slices.ContainsFunc(retry, func(r relayItem) bool { return r.sequence() == item.sequence() }) {
+			// Its original goes back for another try: acked, this copy
+			// would take the message's pending entry with it.
+			g.giveBackAfter(item, g.scheduledRetry)
+			continue
+		}
 		g.settle(item)
+	}
+	for _, item := range retry {
+		g.giveBackAfter(item, g.scheduledRetry)
 	}
 }
 
 // applyEvent folds one event into the render state. render gates only the
-// rolling-line edit; posts always happen.
-func (g *Gateway) applyEvent(ctx context.Context, rec *SessionRecord, item relayItem, render bool) {
+// rolling-line edit; posts always happen. It reports true for a terminal the
+// relay should hand back for another try (relayTerminal).
+func (g *Gateway) applyEvent(ctx context.Context, rec *SessionRecord, item relayItem, render bool) (redeliver bool) {
 	env := item.env
 	if g.sessionForTask(ctx, env.TaskID) != rec.Key {
-		return
+		return false
 	}
 	rs := g.relayFor(env.TaskID)
 	// The card-stop control is not a turn and renders as none (cardstop.go).
 	if rec.CardStop != nil && rec.CardStop.TaskID == env.TaskID {
 		g.applyCardStopEvent(ctx, rec, rs, item)
-		return
+		return false
 	}
 	if slices.Contains(rec.RetiredCardStops, env.TaskID) {
 		g.retireTaskRoute(ctx, env.TaskID)
-		return
+		return false
 	}
 	// A task the gateway canceled writes nothing more to the room.
 	if ref, ok := rec.TaskRefFor(env.TaskID); ok && ref.Canceled {
 		g.applyCanceledEvent(ctx, rec, rs, item)
-		return
+		return false
 	}
 
 	switch env.Kind {
@@ -667,17 +853,25 @@ func (g *Gateway) applyEvent(ctx context.Context, rec *SessionRecord, item relay
 		var s lib.StatusUpdate
 		if err := json.Unmarshal(env.Payload, &s); err != nil {
 			g.log.Error("relay: malformed status-update", "taskId", env.TaskID, "err", err)
-			return
+			return false
 		}
-		g.applyStatus(ctx, rec, rs, env.TaskID, s, terminalSourceOf(item.subject), render)
+		// Only a delivery off the durable can go back with a count the
+		// server keeps; an item requeued in memory has none, so its try is
+		// final, as the heal's is.
+		var try terminalTry
+		if item.d != nil {
+			try = terminalTry{redeliverable: true, delivery: item.d.NumDelivered()}
+		}
+		return g.applyStatus(ctx, rec, rs, env.TaskID, s, terminalSourceOf(item.subject), render, try)
 	case lib.KindArtifactUpdate:
 		var a lib.ArtifactUpdate
 		if err := json.Unmarshal(env.Payload, &a); err != nil {
 			g.log.Error("relay: malformed artifact-update", "taskId", env.TaskID, "err", err)
-			return
+			return false
 		}
 		g.applyArtifact(ctx, rec, rs, item.subject, env.TaskID, a, render)
 	}
+	return false
 }
 
 // What a canceled task's dropped write was, as the drop's log line names it
@@ -718,7 +912,9 @@ func (g *Gateway) applyCanceledEvent(ctx context.Context, rec *SessionRecord, rs
 		}
 		rs.state = s.Status.State
 		if s.Final {
-			g.relayTerminal(ctx, rec, rs, env.TaskID, s, terminalSourceOf(item.subject))
+			// A canceled task's terminal gets its one try: there is
+			// nothing of its end to deliver again.
+			g.relayTerminal(ctx, rec, rs, env.TaskID, s, terminalSourceOf(item.subject), terminalTry{})
 			return
 		}
 		what := droppedRollingLine
@@ -798,11 +994,11 @@ func (g *Gateway) dropCanceledWrite(rec *SessionRecord, taskID, what string) {
 	}
 }
 
-func (g *Gateway) applyStatus(ctx context.Context, rec *SessionRecord, rs *relayState, taskID string, s lib.StatusUpdate, source TerminalSource, render bool) {
+func (g *Gateway) applyStatus(ctx context.Context, rec *SessionRecord, rs *relayState, taskID string, s lib.StatusUpdate, source TerminalSource, render bool, try terminalTry) (redeliver bool) {
 	rs.state = s.Status.State
 	switch {
 	case s.Final:
-		g.relayTerminal(ctx, rec, rs, taskID, s, source)
+		return g.relayTerminal(ctx, rec, rs, taskID, s, source, try)
 	case s.Status.State == lib.StateInputRequired:
 		ask := ""
 		var question chatmsg.Reading
@@ -839,6 +1035,7 @@ func (g *Gateway) applyStatus(ctx context.Context, rec *SessionRecord, rs *relay
 			g.updateRollingLine(rec, taskID, rs)
 		}
 	}
+	return false
 }
 
 func (g *Gateway) applyArtifact(ctx context.Context, rec *SessionRecord, rs *relayState, subject, taskID string, a lib.ArtifactUpdate, render bool) {
@@ -936,6 +1133,18 @@ var canceledReasonShown = map[string]bool{
 	"tier-ended": true, // dispatch.ReasonTierEnded (#5850)
 }
 
+// canceledTerminalTokens are the canceled terminals' own tokens, which the
+// chat notice leaves bare (canceledReasonShown names the ones it explains)
+// but a scheduled run's record still carries.
+var canceledTerminalTokens = map[string]bool{
+	"canceled-by-request":     true,
+	"canceled-before-start":   true,
+	"canceled-while-orphaned": true,
+	// A run the operator or a parent stopped (dispatch.ReasonStopped, and
+	// the gateway's own stop in stoptree.go).
+	"stopped": true,
+}
+
 // noticeWithReason joins a notice's prefix to the reason's text: bare when
 // there is none, after a dash when it came out of the executors' shape, and
 // after a colon when it was plain text already.
@@ -982,8 +1191,21 @@ func reasonInPlainWords(reason string) (string, bool) {
 // session's serialization, and retires the task's index — the stream is
 // the durable record; the index only exists to route live events. source is
 // whose word the terminal is, read off the subject it arrived on.
-func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *relayState, taskID string, s lib.StatusUpdate, source TerminalSource) {
+//
+// On a schedule trigger's conversation, a top-level task's end is recorded
+// in SCHEDULED_REPORTS and delivered per the conversation's Delivery
+// (deliverScheduledReport). It reports true when that delivery wants another
+// try: the terminal then ends right there, its route and the record's active
+// task left as they were, and the relay hands its delivery back (try says
+// whether it can), so the redelivered terminal runs this again.
+func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *relayState, taskID string, s lib.StatusUpdate, source TerminalSource, try terminalTry) (redeliver bool) {
 	ref, _ := rec.TaskRefFor(taskID)
+	// A profile task's own terminal, the executor's or the supervisor's,
+	// ends its wait: its live children, a batch or a single child holding
+	// the conversation, are cancelled now. Nothing else here triggers it.
+	if !ref.Canceled {
+		g.cancelOrphanedChildren(ctx, rec, taskID)
+	}
 	// A task the gateway canceled posts nothing at its end: no turn answer,
 	// result, notice or steer shortfall (applyCanceledEvent). Its line is
 	// still closed below, once, and its end logged and observed. A task with
@@ -1050,7 +1272,7 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		// everything. Replay against the addressee the task's own subjects
 		// carried - after a Delegate re-home, rec.Addressee is not it.
 		addressee := rec.AddresseeFor(taskID)
-		if task, err := g.replayForTerminal(ctx, addressee, taskID, g.taskIsProfile(rec, taskID, addressee)); err == nil {
+		if task, err := g.replayForTerminal(ctx, addressee, taskID); err == nil {
 			if art := task.Artifact(lib.ArtifactResult); art != nil && needResult {
 				result = joinTextParts(art.Parts)
 				replayedResult = art.Parts
@@ -1094,6 +1316,16 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	// reason on its entry (handOffEnd, read by observeDelivered and
 	// observeEnded below and by the read route).
 	g.settleHandOff(rec, taskID, evidence)
+
+	// A schedule trigger's run, recorded before anything else of its end:
+	// nothing else is posted to the trigger's conversation (unpostableTrigger).
+	// A run the gateway canceled (a stop) delivers no report, as a canceled
+	// task posts nothing anywhere; its stop is its record.
+	if isScheduleConversation(rec.Key) && ref.Role != taskRoleChild && !muted {
+		if g.deliverScheduledReport(ctx, rec, ref, taskID, s, result, try) {
+			return true
+		}
+	}
 
 	// The terminal's chat message is its mark alone, with no fallback; a
 	// terminal without one takes the default (applyTerminalMark), drawn below
@@ -1140,6 +1372,7 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 			// Notifier.postConversation).
 			if !toCards {
 				answer.Feedback = g.feedbackTarget(rec, taskID)
+				answer.AnswerTo = rec.answerTarget(taskID)
 			}
 		}
 		result = answer.Text
@@ -1249,14 +1482,17 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 			g.renderLine(rec.Key, active.StatusMsgID, withLineNote(doneTerminalLine(endState, progress, onLine), active.LineNote), rs, "")
 		}
 		unmarkOnSupervisorTerminal(rec, taskID, source)
-		if !active.Detached && rec.fanOutPending(taskID) {
+		if !active.Detached && rec.fanOutPending(taskID) && !rec.profileTask(taskID) {
 			// A turn whose batch is still running keeps the conversation
 			// until the last child ends (wakeBatch releases it): a stop
 			// reaches it, a steer is refused and a status lists the
-			// children. Its line is closed above.
+			// children. Its line is closed above. A profile parent's
+			// terminal is its real end, not a hand-off: it waited open for
+			// its children and stopped waiting, so it lets go here as any
+			// task does, and its children are cancelled (cancelOrphanedChildren).
 			active.StatusMsgID = ""
 		} else {
-			rec.ActiveTask = nil
+			g.releaseEndedTask(ctx, rec, active)
 		}
 		// An executor's end of a live task is activity. The Slack adapter's
 		// session-thread rule (hasSession, through LastTaskActivity) counts
@@ -1373,6 +1609,7 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 			g.observeChildEnd(rec, ref, s.Status.State, source, reason, why)
 		}
 	}
+	return false
 }
 
 // applySteerNotice reads the executor's word on one follow-up. Queued posts
@@ -1490,15 +1727,57 @@ func (g *Gateway) postSteerShortfall(rec *SessionRecord, rs *relayState, taskID 
 	}
 }
 
-// replayForTerminal is relayTerminal's read of the task's stream. profile is
-// taskIsProfile's answer for the task.
-func (g *Gateway) replayForTerminal(ctx context.Context, addressee, taskID string, profile bool) (*lib.Task, error) {
+// replayForTerminal is relayTerminal's read of the task's stream.
+func (g *Gateway) replayForTerminal(ctx context.Context, addressee, taskID string) (*lib.Task, error) {
 	if g.terminalReplayHook != nil {
 		if err := g.terminalReplayHook(taskID); err != nil {
 			return nil, err
 		}
 	}
-	return g.client.TasksGet(ctx, addressee, taskID, lib.ProfileTaskIf(profile))
+	return g.client.TasksGet(ctx, addressee, taskID)
+}
+
+// runReasonToken is the token a scheduled run's record carries for a
+// terminal message (lib.TriggerStatusReply.Reason): reasonToken's, when it is
+// one the gateway knows, in reasonSentences, reasonDetailShown,
+// canceledReasonShown or canceledTerminalTokens. Those tables are the one
+// vocabulary: a token an executor adds is added to one of them in the same
+// change. Anything else, malformed included, is empty, and no detail is ever
+// returned.
+func runReasonToken(message string) string {
+	token := reasonToken(message)
+	if token == "" || token == reasonTokenMalformed {
+		return ""
+	}
+	if _, ok := reasonSentences[token]; ok {
+		return token
+	}
+	if reasonDetailShown[token] || canceledReasonShown[token] || canceledTerminalTokens[token] {
+		return token
+	}
+	return ""
+}
+
+// runReasonTokens lists every token runReasonToken can return, for the
+// cross-module test that the operator's shape pattern accepts each one.
+func runReasonTokens() []string {
+	seen := map[string]bool{}
+	for t := range reasonSentences {
+		seen[t] = true
+	}
+	for _, m := range []map[string]bool{reasonDetailShown, canceledReasonShown, canceledTerminalTokens} {
+		for t, ok := range m {
+			if ok {
+				seen[t] = true
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for t := range seen {
+		out = append(out, t)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // reasonToken is the token of an executor's `reason: <token>[ - detail]`

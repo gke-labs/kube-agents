@@ -2,11 +2,9 @@
 
 Run: python3 -m pytest deploy/docker/patches/test_slack_ux_clicks.py
 
-The fixture carries the shape of upstream's ``_register_bolt_handlers`` around
-the anchor (v2026.9.14). The tests apply the patch, exec both the patched and
-the unpatched fixture, and compare the listeners each wires: with the flag off
-they must be identical, which is the flag-off identity for this surface. The
-runtime module is driven with a stub adapter.
+The fixture carries the shape of upstream's ``_register_bolt_handlers``
+(v2026.9.14), for the verifier's read of the adapter members the runtime module
+calls. The runtime module is driven with a stub adapter.
 """
 
 import ast
@@ -29,7 +27,6 @@ SCRIPTS = HERE.parents[2] / "agents" / "platform" / "scripts"
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(SCRIPTS))
 
-import apply_slack_ux_clicks as applier
 import slack_presenter as presenter
 import slack_ux_clicks as runtime
 import slack_ux_incident as incident
@@ -156,7 +153,7 @@ class _Root:
 
     def __init__(self):
         self.dir = Path(tempfile.mkdtemp())
-        adapter = self.dir / applier.RELATIVE
+        adapter = self.dir / verifier.ADAPTER
         adapter.parent.mkdir(parents=True)
         adapter.write_text(UPSTREAM)
         gateway = self.dir / "gateway"
@@ -164,60 +161,20 @@ class _Root:
         shutil.copy(HERE / "slack_ux_clicks.py", gateway / "slack_ux_clicks.py")
         (gateway / "__init__.py").write_text("")
 
-    def load(self, name):
-        """Exec the (possibly patched) fixture adapter with ``gateway`` importable."""
-        sys.path.insert(0, str(self.dir))
-        try:
-            sys.modules.pop("gateway", None)
-            sys.modules.pop("gateway.slack_ux_clicks", None)
-            namespace = {"__name__": name}
-            exec(compile((self.dir / applier.RELATIVE).read_text(), name, "exec"), namespace)  # noqa: S102
-            return namespace
-        finally:
-            sys.path.remove(str(self.dir))
-
     def cleanup(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
-def _listeners(namespace):
-    adapter = namespace["SlackAdapter"]()
-    adapter._register_bolt_handlers()
-    return adapter._app.listeners
-
-
-class ApplierTest(unittest.TestCase):
+class VerifierTest(unittest.TestCase):
     def setUp(self):
         self.root = _Root()
         self.addCleanup(self.root.cleanup)
 
-    def test_applies_once(self):
-        applier.apply(self.root.dir)
-        text = (self.root.dir / applier.RELATIVE).read_text()
-        self.assertEqual(text.count(applier.BUILD_MARKER), 1)
-        with self.assertRaises(SystemExit):
-            applier.apply(self.root.dir)
-
-    def test_drifted_anchor_fails_loudly(self):
-        path = self.root.dir / applier.RELATIVE
-        drifted = UPSTREAM.replace("        self._register_plugin_action_handlers()\n", "")
-        path.write_text(drifted)
-        with self.assertRaises(SystemExit) as caught:
-            applier.apply(self.root.dir)
-        self.assertIn("plugin action handler wiring", str(caught.exception))
-        self.assertEqual(path.read_text(), drifted)
-
-    def test_verifier_passes_on_patched_tree(self):
-        applier.apply(self.root.dir)
+    def test_verifier_passes_on_the_adapter_fixture(self):
         verifier.main(self.root.dir)
 
-    def test_verifier_refuses_unpatched_tree(self):
-        with self.assertRaises(SystemExit):
-            verifier.main(self.root.dir)
-
     def test_verifier_refuses_an_adapter_missing_what_the_runtime_calls(self):
-        applier.apply(self.root.dir)
-        path = self.root.dir / applier.RELATIVE
+        path = self.root.dir / verifier.ADAPTER
         patched = path.read_text()
         returns = "return team_id, action_id, value, message, msg_ts, channel_id, user_name, user_id"
         for old, new, named in (
@@ -306,47 +263,18 @@ class ApplierTest(unittest.TestCase):
         self.assertTrue(verifier._accepts(annotated, 1, ()))
 
     def test_verifier_refuses_an_adapter_whose_bolt_app_is_renamed(self):
-        applier.apply(self.root.dir)
-        path = self.root.dir / applier.RELATIVE
+        path = self.root.dir / verifier.ADAPTER
         path.write_text(path.read_text().replace("self._app", "self._bolt_app"))
         with self.assertRaises(SystemExit) as caught:
             verifier.main(self.root.dir)
         self.assertIn("self._app", str(caught.exception))
 
     def test_verifier_refuses_an_adapter_that_only_mentions_its_bolt_app(self):
-        applier.apply(self.root.dir)
-        path = self.root.dir / applier.RELATIVE
+        path = self.root.dir / verifier.ADAPTER
         path.write_text(path.read_text().replace("self._app.action(", "self._bolt_app.action("))
         with self.assertRaises(SystemExit) as caught:
             verifier.main(self.root.dir)
         self.assertIn("self._app", str(caught.exception))
-
-
-class FlagOffIdentityTest(unittest.TestCase):
-    """With KAGE_SLACK_UX off the patched adapter wires exactly upstream's listeners."""
-
-    def test_identical_to_upstream(self):
-        root = _Root()
-        self.addCleanup(root.cleanup)
-        upstream = root.load("upstream_fixture")
-        applier.apply(root.dir)
-        patched = root.load("patched_fixture")
-        for value in ("", "0", "false"):
-            with self.subTest(flag=value), mock.patch.dict(os.environ, {"KAGE_SLACK_UX": value}):
-                self.assertEqual(_listeners(patched), _listeners(upstream))
-
-    def test_flag_on_registers_after_the_plugin_handlers(self):
-        root = _Root()
-        self.addCleanup(root.cleanup)
-        applier.apply(root.dir)
-        patched = root.load("patched_fixture_on")
-        with mock.patch.dict(os.environ, {"KAGE_SLACK_UX": "1"}):
-            listeners = _listeners(patched)
-        self.assertEqual(listeners[1], "plugin_action")
-        self.assertEqual(
-            listeners[2:],
-            [presenter.CHOICE_ACTION_ID_PATTERN, presenter.LINK_ACTION_ID_PATTERN, runtime.BOARD_ACTION_ID_PATTERN],
-        )
 
 
 class BoardActionTest(unittest.TestCase):
@@ -475,6 +403,55 @@ class BoardActionTest(unittest.TestCase):
                                    ("kage_board.delete", False), ("kage.choice.0", False)):
             with self.subTest(action_id=action_id):
                 self.assertEqual(bool(runtime.BOARD_ACTION_ID_PATTERN.match(action_id)), matched)
+class BoardRequestProxyTest(unittest.TestCase):
+    """Session KV is on the pod's loopback address. With a proxy variable and no NO_PROXY
+    entry for it, urllib hands the request to the proxy."""
+
+    def test_a_proxy_in_the_environment_is_not_used_to_reach_session_kv(self):
+        import http.server
+        import socket
+        import threading
+        import urllib.request
+
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802 - the stdlib's name
+                sent = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+                seen.append((self.path, self.headers.get("Authorization"), sent))
+                answer = json.dumps({"results": [{"id": "t_1", "outcome": "done"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            proxy = f"http://127.0.0.1:{closed.getsockname()[1]}"
+        # A plain `urlopen` builds its opener at the first call and keeps it. The
+        # test drops the kept one, so that a call that went back to `urlopen`
+        # reads this environment and goes to the closed port.
+        with mock.patch.object(runtime, "SESSION_KV_URL", url), \
+                mock.patch.dict(os.environ, {runtime.SESSION_KV_KEY_ENV: "k", "http_proxy": proxy, "HTTP_PROXY": proxy}), \
+                mock.patch.object(urllib.request, "_opener", None):
+            for name in ("no_proxy", "NO_PROXY"):
+                os.environ.pop(name, None)
+            results = runtime._board_request("retry", ["t_1"], "U1")
+        self.assertEqual(results, [{"id": "t_1", "outcome": "done"}])
+        self.assertEqual(
+            seen,
+            [(runtime.BOARD_ACTIONS_PATH, "Bearer k", {"action": "retry", "tasks": ["t_1"], "by": "U1"})],
+        )
+
+
 class ActionIdTest(unittest.TestCase):
     def test_choice_pattern_matches_the_presenters_choice_buttons_only(self):
         ids = [
@@ -960,6 +937,57 @@ class RuntimeTest(unittest.TestCase):
         adapter = _Adapter()
         self._answer(adapter, body, action)
         return (entry[1] for entry in adapter.log)
+
+    def test_a_findings_nudge_button_names_the_row_of_its_own_card(self):
+        """The nudge's card on the relay path: its button's value is the label and the card's
+        first row, a line the card shows whole. So a click under an earlier card of the day
+        names that card's row, whatever a later card stored for the thread."""
+        import findings_nudge_card
+
+        card = {
+            "version": 1,
+            "text": "fallback",
+            "headline": "2 critical issues will delay or block cluster upgrades",
+            "note": "· 4 open issues covering 4 objects on 2 clusters",
+            "rows": [
+                {
+                    "severity": "critical",
+                    "text": "**kube-system/istiod** on `prod-central` — PodDisruptionBudget blocks drain",
+                    "detail": "Allow at least 1 disruption.",
+                },
+                {"severity": "critical", "text": "**gke-pool-1** on `prod-central` — Orphan Node has no backing VM"},
+            ],
+            "choices": ["Fix first issue"],
+            "replies": {"Fix first issue": "Fix first issue: kube-system/istiod on prod-central — PodDisruptionBudget blocks drain"},
+        }
+        blocks, _ = findings_nudge_card.blocks_from_card(card)
+        (button,) = [element for block in blocks if block["type"] == "actions" for element in block["elements"]]
+        self.assertEqual(button["value"], card["replies"]["Fix first issue"])
+        self.assertEqual(
+            runtime._turn("Fix first issue", button["value"], {"blocks": blocks}),
+            "Fix first issue: kube-system/istiod on prod-central — PodDisruptionBudget blocks drain",
+        )
+        # A value that named a row this card does not show would send the label alone.
+        self.assertEqual(
+            runtime._turn("Fix first issue", "Fix first issue: billing/worker on staging-east", {"blocks": blocks}),
+            "Fix first issue",
+        )
+
+    def test_a_findings_nudge_button_names_a_row_too_long_for_the_card(self):
+        """A real nudge with a title past the card's row limit: the nudge cuts the row where
+        the card shows it whole, so the click still names it and does not send the label alone."""
+        import findings_nudge
+        import findings_nudge_card
+        from test_findings_nudge import finding, plan_for
+
+        rows = [finding(id="a", title="word " * 100)]
+        bundle = findings_nudge.build_nudge(plan_for(rows), 1, False, rows=rows)
+        label = bundle.card["choices"][0]
+        blocks, _ = findings_nudge_card.blocks_from_card(bundle.card)
+        (button,) = [element for block in blocks if block["type"] == "actions" for element in block["elements"]]
+        turn = runtime._turn(label, button["value"], {"blocks": blocks})
+        self.assertTrue(turn.startswith(f"{label}: payments/api on prod — word word"))
+        self.assertGreater(len(turn), len(label))
 
     def test_a_session_that_never_read_the_card_is_told_which_finding(self):
         # An existing session in the thread is not re-hydrated with it, so the turn itself names the row the card shows.

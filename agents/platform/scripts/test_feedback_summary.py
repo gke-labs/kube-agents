@@ -111,7 +111,7 @@ EFFORT_FIRST_LITELLM_CONFIG_YAML = """model_list:
 SERVER_VERSION = {"serverVersion": {"gitVersion": "v1.33.4-gke.1234000"}}
 
 
-def _task(status, created_min_ago, duration_s=None, title="list pods in prod-eu-1"):
+def _task(status, created_min_ago, duration_s=None, title="list pods in prod-eu-1", origin=None):
     created = int((NOW - dt.timedelta(minutes=created_min_ago)).timestamp())
     completed = created + duration_s if duration_s is not None else None
     return {
@@ -128,18 +128,19 @@ def _task(status, created_min_ago, duration_s=None, title="list pods in prod-eu-
         "summary": f"touched {CLUSTER} in {PROJECT}",
         "result": f"token ya29.{'A' * 40} on {CLUSTER}",
         "error": None,
+        "origin": origin,
     }
 
 
 TASKS = [
-    _task("done", 10, 95),
-    _task("done", 60, 310),
-    _task("blocked", 120, 40),
-    _task("blocked", 600, 2000),
-    _task("failed", 90, 12),
+    _task("done", 10, 95, origin="scheduled"),
+    _task("done", 60, 310, origin="audit"),
+    _task("blocked", 120, 40, origin="event"),
+    _task("blocked", 600, 2000, origin="chat"),
+    _task("failed", 90, 12, origin="other"),
     _task("cancelled", 100),
-    _task("running", 2),
-    _task("done", 30 * 24 * 60, 50),  # outside the window
+    _task("running", 2, origin="drift"),
+    _task("done", 30 * 24 * 60, 50, origin="chat"),  # outside the window
 ]
 
 LITELLM_METRICS = """# HELP litellm_spend_metric_total Total spend on LLM requests
@@ -155,7 +156,7 @@ litellm_request_total_latency_metric_bucket{le="+Inf",model="claude-opus-5"} 10
 litellm_request_total_latency_metric_count{model="claude-opus-5"} 10
 """
 
-BROKER_METRICS = """# HELP kubeagents_tool_invocations_total Counter of credential broker tool executions
+BROKER_TOOLS_METRICS = """# HELP kubeagents_tool_invocations_total Counter of credential broker tool executions
 # TYPE kubeagents_tool_invocations_total counter
 kubeagents_tool_invocations_total{status="success",subcommand="get",tool="kubectl"} 14500
 kubeagents_tool_invocations_total{status="error",subcommand="get",tool="kubectl"} 400
@@ -166,6 +167,16 @@ kubeagents_tool_invocations_total{status="blocked",subcommand="delete",tool="kub
 kubeagents_tool_invocations_total{status="success",subcommand="logs",tool="kubectl"} 100
 kubeagents_tool_invocations_total{status="success",subcommand="top",tool="kubectl"} 15
 """
+
+BROKER_METRICS = (
+    BROKER_TOOLS_METRICS
+    + """# HELP kubeagents_vcs_stockout_proposals Stockout-investigator proposals the install authored in its managed repositories, by state as the forge reports it now; closed is closed without a merge.
+# TYPE kubeagents_vcs_stockout_proposals gauge
+kubeagents_vcs_stockout_proposals{state="open"} 1
+kubeagents_vcs_stockout_proposals{state="merged"} 3
+kubeagents_vcs_stockout_proposals{state="closed"} 1
+"""
+)
 
 SCALE = {
     "namespaces": 48,
@@ -178,7 +189,7 @@ SCALE = {
 
 
 #: status.usage.topTools as the operator writes it and the lines both renderers
-#: print for it; the gateway's feedback_summary_test.go renders the same file.
+#: print for it; a2a/lib/feedbacksummary's summary_test.go renders the same file.
 TOP_TOOLS_FIXTURE = Path(__file__).resolve().parent / "testdata" / "feedback_summary_top_tools.json"
 
 
@@ -201,9 +212,10 @@ def full_snapshot(**overrides):
         litellm_config=LITELLM_CONFIG_YAML,
         tasks=TASKS,
         litellm_metrics=LITELLM_METRICS,
-        sources={"session-kv": True, "litellm-metrics": True, "broker-metrics": True, "scale": True},
+        sources={"session-kv": True, "litellm-metrics": True, "broker-metrics": True, "scale": True, "schedules": True},
         broker_metrics=BROKER_METRICS,
         scale=SCALE,
+        active_schedules=26,
     )
     base.update(overrides)
     return fs.Snapshot(**base)
@@ -219,6 +231,7 @@ class RenderTest(unittest.TestCase):
         # The full fixture fills the block: a new line moves the cap with it.
         self.assertEqual(len(lines), fs.SUMMARY_MAX_LINES)
         self.assertIn("  peopleSeen30d: 11 (as the gateway reports)\n  proposals by origin: chat 3, drift 1 (as the agent reports)\n", text)
+        self.assertIn("  stockoutProposals: 5 authored (1 open, 3 merged, 1 closed) (as the forge reports)\n", text)
         self.assertIn("mode: next", text)
         self.assertIn(f"version: {TAG}", text)
         self.assertIn("model: vertex_ai/claude-opus-5", text)
@@ -231,7 +244,8 @@ class RenderTest(unittest.TestCase):
         self.assertIn("backgroundTasksGaveUpTotal: 1", text)
         self.assertIn("negativeFeedbackTotal: 4", text)
         self.assertIn("lastHumanActive: 2026-10-20T16:10:00Z", text)
-        self.assertIn("scale: namespaces 48, deployments 312, pods 1840, nodes 42, crds 215 (kcc 148)", text)
+        self.assertIn("scale: namespaces 48, deployments 312, pods 1840, nodes 42, crds 215 (kcc 148)\n  active schedules: 26 (cron store)\nusage:\n", text)
+        self.assertIn("tasks (14 days): 7 (done 2, failed 1, cancelled 1, blocked 2, active 1)\n  by trigger: cron 2, event 2, chat 1, unknown 2\n", text)
         self.assertIn("tools (top 5, since broker start):", text)
         self.assertIn("  kubectl/get: 14900 (success 14500, error 400)\n", text)
         self.assertIn("  kubectl/describe: 3100 (success 3100)\n", text)
@@ -257,6 +271,40 @@ class RenderTest(unittest.TestCase):
         for forbidden in (CLUSTER, PROJECT, NAMESPACE, "ya29.", "list pods", "s1", "us-central1"):
             self.assertNotIn(forbidden, text, forbidden)
         self.assertEqual(fs.audit(text, [CLUSTER, PROJECT, NAMESPACE]), [])
+
+    def test_stockout_proposals_line_renders_zero_and_omits_when_absent(self):
+        zeros = (
+            'kubeagents_vcs_stockout_proposals{state="open"} 0\n'
+            'kubeagents_vcs_stockout_proposals{state="merged"} 0\n'
+            'kubeagents_vcs_stockout_proposals{state="closed"} 0\n'
+        )
+        text_zero = fs.render(full_snapshot(broker_metrics=zeros))
+        self.assertIn("  stockoutProposals: 0 authored (0 open, 0 merged, 0 closed) (as the forge reports)\n", text_zero)
+
+        older_broker = 'kubeagents_tool_invocations_total{status="success",subcommand="get",tool="kubectl"} 10\n'
+        text_absent = fs.render(full_snapshot(broker_metrics=older_broker))
+        self.assertNotIn("stockoutProposals:", text_absent)
+
+        text_no_broker = fs.render(full_snapshot(broker_metrics=None))
+        self.assertNotIn("stockoutProposals:", text_no_broker)
+
+        # Unknown states and negative values are ignored cleanly; fixed template words do not trigger audit leaks.
+        noisy = (
+            'kubeagents_vcs_stockout_proposals{state="bogus"} 99\n'
+            'kubeagents_vcs_stockout_proposals{state="open"} -2\n'
+            'kubeagents_vcs_stockout_proposals{state="merged"} 2\n'
+        )
+        text_noisy = fs.render(full_snapshot(broker_metrics=noisy))
+        self.assertIn("  stockoutProposals: 2 authored (0 open, 2 merged, 0 closed) (as the forge reports)\n", text_noisy)
+        self.assertEqual(fs.audit(text_noisy, ["open", "merged", "closed", "authored", "stockoutProposals"]), [])
+        self.assertIsNone(
+            fs.summarise_stockout_proposals(
+                [
+                    fs.Sample(fs.STOCKOUT_PROPOSALS_FAMILY, {fs.STOCKOUT_PROPOSALS_STATE_LABEL: "open"}, float("nan")),
+                    fs.Sample(fs.STOCKOUT_PROPOSALS_FAMILY, {fs.STOCKOUT_PROPOSALS_STATE_LABEL: "merged"}, float("inf")),
+                ]
+            )
+        )
 
     def test_audit_names_a_leaked_identifier(self):
         self.assertEqual(fs.audit(f"all good on {CLUSTER}", [CLUSTER, PROJECT]), [CLUSTER])
@@ -348,7 +396,50 @@ class RenderTest(unittest.TestCase):
         self.assertIn("model: unavailable", text)
         self.assertIn("kubernetes: unavailable", text)
         self.assertNotIn("scale:", text)
+        self.assertNotIn("by trigger:", text)
         self.assertLessEqual(len(text.splitlines()), fs.SUMMARY_MAX_LINES)
+
+    def test_the_trigger_split_maps_each_origin_and_reads_the_rest_as_unknown(self):
+        cases = {
+            "scheduled": "cron", "audit": "cron", "event": "event", "drift": "event", "issue": "event",
+            "chat": "chat", "console": "chat", "api": "chat",
+            "other": "unknown", None: "unknown", "": "unknown", "Chat": "unknown", "acme-platform-prod": "unknown", 3: "unknown",
+        }
+        for origin, want in cases.items():
+            with self.subTest(origin=origin):
+                self.assertEqual(fs.trigger_of({"origin": origin}), want)
+        # A feed from a server older than the field carries no `origin` key at all.
+        self.assertEqual(fs.trigger_of({"status": "done"}), "unknown")
+        legacy = [{k: v for k, v in task.items() if k != "origin"} for task in TASKS]
+        self.assertIn("tasks (14 days): 7 (done 2, failed 1, cancelled 1, blocked 2, active 1)\n  by trigger: unknown 7\n", fs.render(full_snapshot(tasks=legacy)))
+
+    def test_the_trigger_split_sums_to_the_tasks_total(self):
+        rollup = fs.summarise_tasks(TASKS, NOW)
+        self.assertEqual(sum(rollup["triggers"].values()), rollup["total"])
+        self.assertEqual(list(rollup["triggers"]), list(fs.TRIGGER_ORDER))
+
+    def test_the_trigger_line_is_omitted_for_an_empty_window(self):
+        text = fs.render(full_snapshot(tasks=[]))
+        self.assertIn("tasks (14 days): 0\n", text)
+        self.assertNotIn("by trigger:", text)
+
+    def test_the_trigger_vocabulary_covers_the_boards_origins(self):
+        """Read from session_kv_server's source: importing it opens its database."""
+        import ast
+
+        source = (Path(__file__).resolve().parent / "session_kv_server.py").read_text()
+        constants = {
+            node.targets[0].id: ast.literal_eval(node.value)
+            for node in ast.parse(source).body
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id in ("ORIGINS", "ORIGIN_OTHER")
+        }
+        self.assertEqual(set(fs.TRIGGER_BY_ORIGIN) | {constants["ORIGIN_OTHER"]}, set(constants["ORIGINS"]))
+        self.assertEqual(set(fs.TRIGGER_BY_ORIGIN.values()) | {fs.TRIGGER_UNKNOWN}, set(fs.TRIGGER_ORDER))
+
+    def test_the_schedules_line_prints_the_count_and_is_omitted_when_unread(self):
+        self.assertIn("\n  active schedules: 0 (cron store)\n", fs.render(full_snapshot(active_schedules=0)))
+        self.assertNotIn("active schedules", fs.render(full_snapshot(active_schedules=None)))
 
     def test_the_model_line_reads_status_inference_first(self):
         text = fs.render(full_snapshot(litellm_config=OTHER_LITELLM_CONFIG_YAML))
@@ -437,7 +528,7 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(fs.reasoning_effort_from_litellm_config(config), "1")
 
     def test_the_environment_lines_print_in_the_shared_key_order(self):
-        text = fs.render(full_snapshot(scale=None))
+        text = fs.render(full_snapshot(scale=None, active_schedules=None))
         keys = [line.split(":", 1)[0].strip() for line in text.split("environment:\n", 1)[1].split("\nusage:", 1)[0].splitlines()]
         self.assertEqual(keys, list(fs.ENVIRONMENT_KEYS))
 
@@ -494,9 +585,9 @@ class RenderTest(unittest.TestCase):
     def test_the_brokers_text_and_the_status_render_the_same_rows(self):
         """The operator folds the broker's text as summarise_broker_tools does, so a
         status built from the same samples renders byte for byte the same lines."""
-        from_text = fs.render(full_snapshot())
+        from_text = fs.render(full_snapshot(broker_metrics=BROKER_TOOLS_METRICS))
         rows = []
-        for pair, total, counts in fs.summarise_broker_tools(fs.parse_prometheus(BROKER_METRICS)):
+        for pair, total, counts in fs.summarise_broker_tools(fs.parse_prometheus(BROKER_TOOLS_METRICS)):
             tool, _, sub = pair.partition(fs.TOOL_PAIR_SEPARATOR)
             rows.append({"tool": tool, "subcommand": sub or fs.NONE, "total": total, **counts})
         from_status = fs.render(full_snapshot(cr=cr_with_top_tools(rows), broker_metrics=None))
@@ -758,25 +849,30 @@ class CollectTest(unittest.TestCase):
             ),
             "/v1/tasks": json.dumps({"tasks": TASKS, "truncated": True, "board": True}),
             "http://inference-gateway/metrics/": LITELLM_METRICS,
+            "python3 -c": "26\n",
         })
         with mock.patch.object(fs.subprocess, "run", run):
             snapshot = fs.collect(fs.Options(namespace=NAMESPACE, name="platform-agent", now=NOW))
-        self.assertEqual(snapshot.sources, {"session-kv": True, "litellm-metrics": True, "broker-metrics": True, "scale": True})
+        self.assertEqual(snapshot.sources, {"session-kv": True, "litellm-metrics": True, "broker-metrics": True, "scale": True, "schedules": True})
         text = fs.render(snapshot)
         self.assertIn("tasks (14 days): 7", text)
         self.assertIn("model: vertex_ai/claude-opus-5", text)
         self.assertIn("scale: namespaces 2, deployments 1, pods 3, nodes 1, crds 2 (kcc 1)", text)
+        self.assertIn("  active schedules: 26 (cron store)\n", text)
+        self.assertIn("  by trigger: cron 2, event 2, chat 1, unknown 2\n", text)
         self.assertIn("tools (top 5, since broker start):", text)
         self.assertIn("  kubectl/get: 14900 (success 14500, error 400)", text)
         self.assertEqual(fs.audit(text, [CLUSTER, PROJECT, NAMESPACE]), [])
         self.assertTrue(snapshot.tasks_truncated)
         self.assertIn("tasks (14 days): 7+ (", text)
         gateway_exec_calls = [c for c in calls if "exec" in c and "platform-agent-gateway-x" in c]
-        self.assertEqual(len(gateway_exec_calls), 2)
+        self.assertEqual(len(gateway_exec_calls), 3)
         for c in gateway_exec_calls:
             self.assertEqual(c[:4], ["kubectl", "exec", "-n", NAMESPACE])
             self.assertEqual(c[4], "platform-agent-gateway-x")
-            self.assertEqual(c[5:9], ["-c", "platform-agent", "--", "sh"])
+            self.assertEqual(c[5:8], ["-c", "platform-agent", "--"])
+        self.assertEqual([c[8] for c in gateway_exec_calls], ["sh", "sh", "python3"])
+        self.assertEqual(gateway_exec_calls[2][9:], ["-c", fs.ACTIVE_SCHEDULES_PROGRAM])
         feed_shell = gateway_exec_calls[0][-1]
         self.assertIn("curl -sSf ", feed_shell)
         self.assertIn("curl -sSfL ", gateway_exec_calls[1][-1])
@@ -816,7 +912,7 @@ class CollectTest(unittest.TestCase):
         })
         with mock.patch.object(fs.subprocess, "run", run):
             snapshot = fs.collect(fs.Options(namespace=NAMESPACE, name="platform-agent", now=NOW))
-        self.assertEqual(snapshot.sources, {"session-kv": False, "litellm-metrics": False, "broker-metrics": False, "scale": False})
+        self.assertEqual(snapshot.sources, {"session-kv": False, "litellm-metrics": False, "broker-metrics": False, "scale": False, "schedules": False})
         text = fs.render(snapshot)
         self.assertIn("tasks (14 days): unavailable", text)
         self.assertIn("tokens: unavailable", text)
@@ -828,6 +924,7 @@ class CollectTest(unittest.TestCase):
                 "litellm-metrics": fs.REASON_NO_POD,
                 "broker-metrics": fs.REASON_NO_BROKER_POD,
                 "scale": fs.REASON_EXEC,
+                "schedules": fs.REASON_NO_POD,
             },
         )
         err = io.StringIO()
@@ -850,6 +947,21 @@ class CollectTest(unittest.TestCase):
         self.assertIsNone(snapshot.tasks)
         self.assertEqual(snapshot.source_reasons["session-kv"], fs.REASON_SHAPE)
         self.assertEqual(snapshot.source_reasons["litellm-metrics"], fs.REASON_EXEC)
+        self.assertEqual(snapshot.source_reasons["schedules"], fs.REASON_EXEC)
+
+    def test_a_schedule_count_that_is_not_a_count_reads_as_unread(self):
+        for answer in ("", "x\n", "-1\n", "3 4\n"):
+            with self.subTest(answer=answer):
+                run, _ = self.fake_run({
+                    "get platformagent": json.dumps(CR),
+                    "get pods": json.dumps({"items": [{"metadata": {"name": "platform-agent-gateway-x"}, "status": {"phase": "Running"}}]}),
+                    "python3 -c": answer,
+                })
+                with mock.patch.object(fs.subprocess, "run", run):
+                    snapshot = fs.collect(fs.Options(namespace=NAMESPACE, name="platform-agent", now=NOW))
+                self.assertIsNone(snapshot.active_schedules)
+                self.assertEqual(snapshot.source_reasons["schedules"], fs.REASON_EXEC)
+                self.assertNotIn("active schedules", fs.render(snapshot))
 
     def test_a_feed_that_is_not_the_feed_reads_as_unavailable(self):
         self.assertEqual(fs._task_feed("[1, 2]"), (None, False))
@@ -1002,11 +1114,69 @@ class MainTest(unittest.TestCase):
             self.assertEqual(fs.main(["--namespace", NAMESPACE], stdout=io.StringIO(), stderr=err), fs.EXIT_LEAK)
         self.assertIn("chat", err.getvalue())
 
+    def test_clusters_named_after_the_trigger_and_schedule_words_are_refused_only_elsewhere(self):
+        words = ["cron", "event", "trigger", "schedules", "store"]
+        cr = json.loads(json.dumps(CR))
+        cr["spec"]["scope"]["exclude"]["clusters"] = words
+        snapshot = full_snapshot(cr=cr)
+        text = fs.render(snapshot)
+        self.assertIn("\n  by trigger: cron 2, event 2, chat 1, unknown 2\n", text)
+        self.assertIn("\n  active schedules: 26 (cron store)\n", text)
+        self.assertEqual(sorted(fs.audit(text, snapshot.identifiers)), sorted(words))
+        self.assertEqual(fs.audit(fs._without_fixed_lines(text), snapshot.identifiers), [])
+        with mock.patch.object(fs, "collect", return_value=snapshot):
+            self.assertEqual(fs.main(["--namespace", NAMESPACE], stdout=io.StringIO(), stderr=io.StringIO()), fs.EXIT_OK)
+        leaked = text.replace("  lastActive:", "  cluster: event\n  lastActive:")
+        with mock.patch.object(fs, "collect", return_value=snapshot), mock.patch.object(fs, "render", return_value=leaked):
+            self.assertEqual(fs.main(["--namespace", NAMESPACE], stdout=io.StringIO(), stderr=io.StringIO()), fs.EXIT_LEAK)
+
+
+class ActiveSchedulesProgramTest(unittest.TestCase):
+    """The count the gateway pod prints for the cron store, run here against a Hermes home on disk."""
+
+    def _count(self, home: Path) -> str:
+        import os
+        import sys
+
+        env = {**os.environ, fs.HERMES_HOME_ENV: str(home)}
+        result = subprocess.run([sys.executable, "-I", "-c", fs.ACTIVE_SCHEDULES_PROGRAM], capture_output=True, text=True, env=env, check=True)
+        return result.stdout
+
+    def test_it_counts_the_jobs_the_scheduler_may_fire_across_every_profile(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            runnable = {"id": "a", "prompt": f"audit {CLUSTER}", "enabled": True, "state": "scheduled"}
+            (home / "cron").mkdir()
+            (home / "cron" / "jobs.json").write_text(json.dumps({"jobs": [runnable, {"id": "b"}]}))
+            platform = home / "profiles" / "platform" / "cron"
+            platform.mkdir(parents=True)
+            platform.joinpath("jobs.json").write_text(json.dumps({"jobs": [
+                runnable,
+                {"id": "off", "enabled": False, "state": "paused"},
+                {"id": "half-paused", "enabled": True, "paused_at": "2026-10-01T00:00:00Z"},
+                {"id": "paused-state", "enabled": True, "state": "paused"},
+                {"id": "done", "enabled": True, "state": "completed"},
+                {"id": "error", "enabled": True, "state": "error"},
+                "not a job",
+            ]}))
+            broken = home / "profiles" / "cluster-x" / "cron"
+            broken.mkdir(parents=True)
+            broken.joinpath("jobs.json").write_text("{not json")
+            self.assertEqual(self._count(home), "3\n")
+
+    def test_a_home_with_no_cron_store_counts_zero(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self._count(Path(tmp)), "0\n")
+
 
 class GatewayCopyTest(unittest.TestCase):
-    """The gateway's Go copy of the field lists is this script's, verbatim."""
+    """The Go copy of the field lists the gateway and the web console render from is this script's, verbatim."""
 
-    GO_FILE = Path(__file__).resolve().parents[3] / "a2a" / "gateway" / "feedback_summary.go"
+    GO_FILE = Path(__file__).resolve().parents[3] / "a2a" / "lib" / "feedbacksummary" / "summary.go"
 
     def _go_strings(self, var: str) -> list[str]:
         source = self.GO_FILE.read_text()
@@ -1021,6 +1191,11 @@ class GatewayCopyTest(unittest.TestCase):
     def test_the_gateway_prints_the_same_origin_fields(self):
         self.assertEqual(list(fs.USAGE_ORIGIN_FIELDS), self._go_strings("usageSummaryOriginFields"))
 
+    def test_the_gateway_splits_by_the_same_triggers_on_the_same_fixed_line(self):
+        self.assertEqual(list(fs.TRIGGER_ORDER), self._go_strings("usageSummaryTriggerOrder"))
+        source = self.GO_FILE.read_text()
+        self.assertEqual(re.search(r'^\s*usageSummaryTriggerLinePrefix\s*=\s*"([^"]*)"', source, re.M).group(1), fs.TRIGGER_LINE_PREFIX)
+
     def test_the_gateway_prints_the_same_environment_lines(self):
         self.assertEqual(list(fs.ENVIRONMENT_KEYS), self._go_strings("usageSummaryEnvironmentKeys"))
 
@@ -1028,7 +1203,7 @@ class GatewayCopyTest(unittest.TestCase):
         """The fields the gateway's render reads, in the order it reads them, through the
         constants it names; the test reads the render itself, not a list beside it."""
         source = self.GO_FILE.read_text()
-        start = source.index("func renderUsageSummary(")
+        start = source.index("func UsageLines(")
         body = source[start : source.index("\nfunc ", start + 1)]
         names = re.findall(r"usage\[(usageSummary\w+Field)\]", body)
         values = [re.search(rf'{name}\s*=\s*"([A-Za-z0-9]+)"', source).group(1) for name in names]
@@ -1074,10 +1249,14 @@ class GatewayCopyTest(unittest.TestCase):
 
     def test_broker_subcommands_match_credential_proxy_vocabulary(self):
         import credential_proxy as cp
+        import vcs_readings
 
         for tool in ("kubectl", "gcloud", "git", "gh"):
             self.assertEqual(fs.BROKER_SUBCOMMANDS[tool], cp._subcommand_vocabulary(tool))
         self.assertEqual(fs.BROKER_SUBCOMMANDS["feedback"], frozenset({cp.FEEDBACK_AUDIT_SUBCOMMAND}))
+        self.assertEqual(fs.STOCKOUT_PROPOSALS_FAMILY, vcs_readings.VCS_STOCKOUT_PROPOSALS_METRIC)
+        self.assertEqual(fs.STOCKOUT_PROPOSALS_STATE_LABEL, cp.VCS_READINGS_STATE_LABEL)
+        self.assertEqual(fs.STOCKOUT_PROPOSALS_STATES, vcs_readings.STATES)
 
 
 if __name__ == "__main__":

@@ -240,7 +240,7 @@ func TestSubscribeDurable_WaitForStreamSurvivesARebuild(t *testing.T) {
 	capture := &logCapture{}
 	ctx := testCtx(t)
 	c, err := Connect(ctx, clientURL(s1), WithName("relay"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(1)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -349,8 +349,16 @@ func TestSubscribeDurable_ABindOnAReplacedConnectionIsRetried(t *testing.T) {
 // never closes the connection: each attempt fails on jetstream's own API
 // timeout while nats.go reconnects. Those attempts do not count against the
 // window either, because the connection is not connected.
+//
+// The window is longer than one attempt can last (the 5s API timeout plus
+// the bind backoff). The reconnect is the library's jittered backoff, up to 5s after the server
+// returns, so it can land just before an attempt that began during the
+// outage times out: that attempt then fails while connected, and counts
+// against the window. A window shorter than one attempt made that a flake
+// (#8150). An outage that counted would still end the wait at the second
+// attempt's timeout (about 10s), inside the 12s outage.
 func TestSubscribeDurable_WaitForStreamOutlastsAnOutageWhileReconnecting(t *testing.T) {
-	shortenStreamWait(t, 50*time.Millisecond, time.Hour, time.Hour)
+	shortenStreamWait(t, 8*time.Second, time.Hour, time.Hour)
 	fixBindBackoff(50 * time.Millisecond)
 	dir := t.TempDir()
 	s1 := runJetStreamServer(t, -1, dir, nil)
@@ -358,8 +366,7 @@ func TestSubscribeDurable_WaitForStreamOutlastsAnOutageWhileReconnecting(t *test
 
 	capture := &logCapture{}
 	ctx := testCtx(t)
-	c, err := Connect(ctx, clientURL(s1), WithName("relay"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.ReconnectWait(50*time.Millisecond)))
+	c, err := Connect(ctx, clientURL(s1), WithName("relay"), WithLogger(slog.New(capture)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -383,9 +390,10 @@ func TestSubscribeDurable_WaitForStreamOutlastsAnOutageWhileReconnecting(t *test
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
-	// Past one jetstream API timeout (5s), so at least one attempt fails on
-	// it while the connection reconnects.
-	time.Sleep(7 * time.Second)
+	// Past two jetstream API timeouts (5s each) and the window, so attempts
+	// fail on it while the connection reconnects, and the wait would have
+	// ended had they counted.
+	time.Sleep(12 * time.Second)
 	select {
 	case err := <-bound:
 		t.Fatalf("the wait returned during the outage: %v", err)
@@ -416,6 +424,8 @@ func TestSubscribeDurable_WaitForStreamOutlastsAnOutageWhileReconnecting(t *test
 	case <-time.After(20 * time.Second):
 		t.Fatal("the wait never bound the stream after the outage")
 	}
+	// A fresh deadline: the first one began before the outage.
+	ctx = testCtx(t)
 	pub, err := Connect(ctx, clientURL(s2), WithName("pub"))
 	if err != nil {
 		t.Fatalf("Connect publisher: %v", err)
@@ -431,6 +441,30 @@ func TestSubscribeDurable_WaitForStreamOutlastsAnOutageWhileReconnecting(t *test
 	waitFor(t, 15e9, "delivery after the outage", func() bool { return col.count() == 1 })
 }
 
+// A bind attempt is classified by the connection's state when it fails, not
+// when it began. An attempt that began during an outage can fail on its
+// jetstream API timeout just after the reconnect, while connected, and so
+// count against the window (#8150). That is safe only while the window is
+// longer than the most a counted attempt can follow the last deadline
+// reset: one bind backoff (under backoffCap, which the reconnect delay also
+// uses) plus one API timeout. A shorter window would end a first bind at the
+// end of an outage.
+func TestTheBindWindowOutlastsABackoffAndAnAPITimeout(t *testing.T) {
+	s := runJetStreamServer(t, -1, t.TempDir(), nil)
+	c, err := Connect(testCtx(t), clientURL(s), WithName("window"))
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer c.Close()
+	apiTimeout := c.currentJS().Options().DefaultTimeout
+	if apiTimeout <= 0 {
+		t.Fatalf("jetstream API timeout %v; the client must bound each attempt", apiTimeout)
+	}
+	if subscribeBindWindow <= backoffCap+apiTimeout {
+		t.Errorf("bind window %v is not longer than the backoff cap %v plus the API timeout %v", subscribeBindWindow, backoffCap, apiTimeout)
+	}
+}
+
 // An outage several times the bind window, mid-wait, ends the wait no more
 // than a missing stream does: the attempts that fail on the lost connection
 // do not count against the window either (connectionLost).
@@ -444,7 +478,7 @@ func TestSubscribeDurable_WaitForStreamOutlastsAnOutageLongerThanTheWindow(t *te
 	capture := &logCapture{}
 	ctx := testCtx(t)
 	c, err := Connect(ctx, clientURL(s1), WithName("relay"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(1)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}

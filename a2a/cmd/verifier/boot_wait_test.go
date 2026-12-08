@@ -180,14 +180,16 @@ func TestTheBindWaitEndsWhenTheBusEndsForGood(t *testing.T) {
 	go func() { exit <- run() }()
 	waitFor(t, 15*time.Second, func() bool { return srv.NumClients() > 0 })
 
-	// Rotate the token out from under the live connection: the reconnect
-	// presents the old one and is refused twice, which is what aborts
-	// nats.go's reconnect loop and fires ClosedHandler for good.
-	reloaded := *opts
-	reloaded.Authorization = "a-token-the-verifier-does-not-have"
-	if err := srv.ReloadOptions(&reloaded); err != nil {
-		t.Fatalf("reload the server with a new token: %v", err)
-	}
+	// Replace the server with one that wants another token, on the same
+	// port: the reconnect presents the old one and is refused twice, which is
+	// what aborts nats.go's reconnect loop and fires ClosedHandler for good.
+	// A restart rather than a reload, for the reason
+	// TestRunExitsNonZeroWhenTheBusConnectionEndsForGood gives (#7960).
+	srv.Shutdown()
+	startVerifierTestServer(t, &natsserver.Options{
+		Host: "127.0.0.1", Port: port, NoLog: true, NoSigs: true,
+		Authorization: "a-token-the-verifier-does-not-have",
+	})
 
 	select {
 	case code := <-exit:

@@ -1,4 +1,4 @@
-// Package memory implements the Operational Knowledge Framework (OKF) Curator and
+// Package memory implements the Open Knowledge Format (OKF) Curator and
 // Dreamer for kube-agents: NATS JetStream outcome ingestion on
 // a2a.topics.shared.annotations, deterministic YAML guard evaluation, cross-cluster
 // recurrence graduation, single-shot LiteLLM synthesis, Hindsight bank indexing
@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"sigs.k8s.io/yaml"
 )
@@ -69,14 +71,45 @@ const (
 	// within the agent principal's reserved a2a.topics.agent.> namespace on TOPICS-JOURNAL.
 	SubjectCuratorOutcomes = "a2a.topics.agent.platform.curator-outcomes"
 
+	// TagTrustUntrusted marks recalled records that originate from untrusted sources.
+	TagTrustUntrusted = "trust:untrusted"
+
+	// UntrustedSourceBackfill identifies records created from pull request history backfill.
+	UntrustedSourceBackfill = "backfill"
+
+	// UntrustedSourceContext identifies records loaded from context repositories.
+	UntrustedSourceContext = "context"
+
+	// UntrustedSourceExternal identifies records explicitly flagged as untrusted.
+	UntrustedSourceExternal = "external"
+
 	maxSlugLen              = 60
+	minRepoSlugSegments     = 2
 	proposalBranchPrefix    = "platform-agent/memory/"
 	defaultPodStateDir      = "/etc/gitops"
 	defaultManagedReposFile = "managed_repos"
 	defaultContextReposFile = "context_repos"
+	gitSuffix               = ".git"
+	schemeDelimiter         = "://"
+	githubHost              = "github.com"
+	githubWWWHost           = "www.github.com"
+	githubSSHHost           = "ssh.github.com"
+	repoTagPrefix           = "repo:"
+	idTagPrefix             = "id:"
+	roleTagPrefix           = "role:"
+	outcomeTagBackfill      = "outcome:backfill"
 	recordDirPerm           = 0o750
 	recordFilePerm          = 0o600
 	maxRecordFileBytes      = 4 << 20
+	skippedIndexFile        = "index.md"
+	skippedLogFile          = "log.md"
+	skippedReadmeFile       = "readme.md"
+	skippedStateOfBeingFile = "state_of_being.md"
+	skippedTemplateFile     = "template.md"
+	skippedTemplatePrefix   = "0000-"
+	externalStatusAccepted  = "accepted"
+	externalStatusApproved  = "approved"
+	externalStatusStable    = "stable"
 )
 
 // OutcomeKind classifies a learning event processed by the Curator.
@@ -115,13 +148,270 @@ const (
 	StatusRejected   RecordStatus = "rejected"
 	StatusSuperseded RecordStatus = "superseded"
 	StatusRetired    RecordStatus = "retired"
+
+	SeverityBlock = "block"
+	SeverityWarn  = "warn"
+	SeverityInfo  = "info"
+
+	RoleManaged = "managed"
+	RoleContext = "context"
+	// RoleProject marks a record from the install's project repository: project
+	// memory that only the named planner reads. A project record never carries
+	// SharedTag, is never served on the shared query subject, never enters the
+	// shared Hindsight bank or the blueprint digest, and must carry sources.
+	RoleProject = "project"
 )
+
+// Source types a record may cite (RecordSource.Type): a closed set. A fact
+// derived from several items lists every one.
+const (
+	SourceTypePR       = "pr"
+	SourceTypeIssue    = "issue"
+	SourceTypeIncident = "incident"
+)
+
+// Write-side source refusals, named as the read-side check names them, so a
+// record refused at write and one refused at read say the same thing.
+const (
+	SourceRefusalNone        = "no-source"
+	SourceRefusalUnknownType = "unknown-source-type"
+	SourceRefusalBadRef      = "unparseable-ref"
+	// SourceRefusalNotOKF refuses an outcome event entry OKF v0.2 doesn't allow.
+	SourceRefusalNotOKF = "not-an-okf-source"
+)
+
+// ProjectTagPrefix tags a project record with its repository: project:<repo>.
+// The shared query subject refuses it, as it refuses user: tags.
+const ProjectTagPrefix = "project:"
+
+// sourceTagPrefix tags a record with each source type it cites: source:<type>.
+const sourceTagPrefix = "source:"
+
+var (
+	// reSourceForgeRef is a pr or issue ref: owner/repo#N.
+	reSourceForgeRef = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*#[1-9][0-9]*$`)
+	// reSourceIncidentRef is an incident ref: <project>/<location>/<cluster>/<namespace>@<id>.
+	reSourceIncidentRef = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]/[a-z0-9-]{1,63}/[a-z]([a-z0-9-]{0,38}[a-z0-9])?/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?@[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$`)
+)
+
+// RecordSource is one item a record's claim rests on. A typed entry names a
+// type from the closed set and a ref its grammar parses; it is the only form
+// a project record's sources are read in. Any other entry OKF v0.2 allows (a
+// string, or a mapping without a closed-set type) is free-form: kept and
+// written back as it came, never checked and never tagged.
+type RecordSource struct {
+	Type string `json:"type" yaml:"type"`
+	Ref  string `json:"ref" yaml:"ref"`
+	// raw is the entry as written when it isn't exactly {type, ref} strings.
+	raw string
+	// bare marks a sources value written as one item, not a list
+	// (RecordSources); it is kept as raw, with no type, so nothing checks it.
+	bare bool
+}
+
+// UnmarshalJSON reads a typed entry or keeps a free-form one as written.
+// sigs.k8s.io/yaml goes through JSON, so frontmatter reads here too.
+func (s *RecordSource) UnmarshalJSON(b []byte) error {
+	*s = RecordSource{}
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || b[0] != '{' {
+		s.raw = string(b)
+		return nil
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(b, &m); err != nil {
+		return err
+	}
+	exact := len(m) == 2
+	for _, k := range []string{"type", "ref"} {
+		v, ok := m[k]
+		var str string
+		if !ok || json.Unmarshal(v, &str) != nil {
+			exact = false
+			continue
+		}
+		if k == "type" {
+			s.Type = str
+		} else {
+			s.Ref = str
+		}
+	}
+	if !exact {
+		s.raw = string(b)
+	}
+	return nil
+}
+
+// RecordSources is a record's sources list. OKF wants a list, but a record
+// written without that check may hold one string or one mapping instead.
+// decision_memory.py reads such a value as no sources and keeps it as written;
+// so does this: it is one bare entry with no type, never checked or tagged, so
+// the record still loads (and its guard still holds) as it did before records
+// had a sources field, a project record has no typed source, and the value is
+// written back as it came.
+type RecordSources []RecordSource
+
+// UnmarshalJSON reads a list as is, null as no sources, and any other value
+// as one bare entry.
+func (s *RecordSources) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	switch {
+	case len(b) == 0 || bytes.Equal(b, []byte("null")):
+		*s = nil
+		return nil
+	case b[0] != '[':
+		*s = RecordSources{{raw: string(b), bare: true}}
+		return nil
+	}
+	var list []RecordSource
+	if err := json.Unmarshal(b, &list); err != nil {
+		return err
+	}
+	*s = list
+	return nil
+}
+
+// MarshalJSON writes a bare value back as it came and a list as a list.
+func (s RecordSources) MarshalJSON() ([]byte, error) {
+	if len(s) == 1 && s[0].bare {
+		return []byte(s[0].raw), nil
+	}
+	return json.Marshal([]RecordSource(s))
+}
+
+// MarshalJSON writes a free-form entry back as it came.
+func (s RecordSource) MarshalJSON() ([]byte, error) {
+	if s.raw != "" {
+		return []byte(s.raw), nil
+	}
+	return json.Marshal(struct {
+		Type string `json:"type"`
+		Ref  string `json:"ref"`
+	}{s.Type, s.Ref})
+}
+
+// pyStrip trims s as Python's str.strip() does: Go's strings.TrimSpace plus
+// U+001C to U+001F, which Python counts as whitespace and Go does not. The
+// OKF check this mirrors is Python, so an entry made only of those characters
+// is empty to it and must be empty here.
+func pyStrip(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool { return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f) })
+}
+
+// sourceIsOKFItem is true when an entry is one OKF v0.2 allows, as
+// scripts/check_okf_knowledge.py is_valid_source_item reads it: a non-empty
+// string, or a mapping whose keys are non-empty, whose values are never null
+// or an empty string, and which holds at least one non-empty string.
+func sourceIsOKFItem(src RecordSource) bool {
+	if src.raw == "" {
+		return pyStrip(src.Type) != "" && pyStrip(src.Ref) != ""
+	}
+	var v any
+	if json.Unmarshal([]byte(src.raw), &v) != nil {
+		return false
+	}
+	switch t := v.(type) {
+	case string:
+		return pyStrip(t) != ""
+	case map[string]any:
+		hasString := false
+		for k, val := range t {
+			if pyStrip(k) == "" || val == nil {
+				return false
+			}
+			if str, ok := val.(string); ok {
+				if pyStrip(str) == "" {
+					return false
+				}
+				hasString = true
+			}
+		}
+		return hasString
+	}
+	return false
+}
+
+// OutcomeSourcesRefusal is why an outcome event's sources can't be written, or
+// "". An event is the curator's own input, not a file a team wrote, so it is
+// held tighter than a shared record: every entry must be one OKF allows (else
+// the record would fail the repository's OKF check), and every typed entry
+// must parse (else it would replace good provenance with a bad ref).
+func OutcomeSourcesRefusal(sources []RecordSource) string {
+	for _, src := range sources {
+		if !sourceIsOKFItem(src) {
+			return SourceRefusalNotOKF
+		}
+		if sourceIsTyped(src) {
+			if why := SourceRefusal(src); why != "" {
+				return why
+			}
+		}
+	}
+	return ""
+}
+
+// sourceIsTyped is true when an entry names a type from the closed set.
+func sourceIsTyped(src RecordSource) bool {
+	switch strings.TrimSpace(src.Type) {
+	case SourceTypePR, SourceTypeIssue, SourceTypeIncident:
+		return true
+	}
+	return false
+}
+
+// SourceRefusal is why one source can't be checked, or "" when it parses: a
+// type outside the closed set, or a ref its type's grammar refuses.
+func SourceRefusal(src RecordSource) string {
+	ref := strings.TrimSpace(src.Ref)
+	switch strings.TrimSpace(src.Type) {
+	case SourceTypePR, SourceTypeIssue:
+		if !reSourceForgeRef.MatchString(ref) {
+			return SourceRefusalBadRef
+		}
+	case SourceTypeIncident:
+		if !reSourceIncidentRef.MatchString(ref) {
+			return SourceRefusalBadRef
+		}
+	default:
+		return SourceRefusalUnknownType
+	}
+	return ""
+}
+
+// SourcesRefusal is why a project record's sources can't stand, or "". Every
+// typed entry must parse and at least one must be there; free-form entries
+// are skipped. With no typed entry, a mapping naming another type is
+// unknown-source-type and anything else is no-source. A shared record's
+// sources are never refused.
+func SourcesRefusal(sources []RecordSource) string {
+	typed, otherType := false, false
+	for _, src := range sources {
+		if !sourceIsTyped(src) {
+			if strings.TrimSpace(src.Type) != "" {
+				otherType = true
+			}
+			continue
+		}
+		if why := SourceRefusal(src); why != "" {
+			return why
+		}
+		typed = true
+	}
+	switch {
+	case typed:
+		return ""
+	case otherType:
+		return SourceRefusalUnknownType
+	}
+	return SourceRefusalNone
+}
 
 // OutcomeEvent is the structured payload carried inside the DataPart of an
 // a2a.topics.shared.annotations topic-update artifact.
 type OutcomeEvent struct {
 	Schema          string       `json:"schema,omitempty"`
 	Kind            OutcomeKind  `json:"kind"`
+	Outcome         string       `json:"outcome,omitempty"`
 	RecordID        string       `json:"record_id,omitempty"`
 	RecordType      RecordType   `json:"record_type,omitempty"`
 	Repo            string       `json:"repo,omitempty"`
@@ -147,9 +437,12 @@ type OutcomeEvent struct {
 	MergedAt        string       `json:"merged_at,omitempty"`
 	SoakWindow      string       `json:"soak_window,omitempty"`
 	Date            string       `json:"date,omitempty"`
+	GuardSeverity   string       `json:"guard_severity,omitempty"`
 	Scope           *RecordScope `json:"scope,omitempty"`
 	Guard           *RecordGuard `json:"guard,omitempty"`
 	Supersedes      []string     `json:"supersedes,omitempty"`
+	// Sources are the items the proposed record's claim rests on (RecordMeta.Sources).
+	Sources []RecordSource `json:"sources,omitempty"`
 }
 
 // RecordScope defines which GitOps paths, Kubernetes resources, clusters, and
@@ -215,12 +508,19 @@ type RecordMeta struct {
 	Title        string         `json:"title" yaml:"title"`
 	Status       RecordStatus   `json:"status" yaml:"status"`
 	Date         string         `json:"date,omitempty" yaml:"date,omitempty"`
+	Repo         string         `json:"repo,omitempty" yaml:"repo,omitempty"`
+	Role         string         `json:"role,omitempty" yaml:"role,omitempty"`
+	Untrusted    bool           `json:"untrusted,omitempty" yaml:"untrusted,omitempty"`
 	Declares     []DeclareItem  `json:"declares,omitempty" yaml:"declares,omitempty"`
 	Scope        RecordScope    `json:"scope,omitempty" yaml:"scope,omitempty"`
 	Guard        *RecordGuard   `json:"guard,omitempty" yaml:"guard,omitempty"`
 	Evidence     RecordEvidence `json:"evidence,omitempty" yaml:"evidence,omitempty"`
 	Supersedes   []string       `json:"supersedes,omitempty" yaml:"supersedes,omitempty"`
 	SupersededBy string         `json:"superseded_by,omitempty" yaml:"superseded_by,omitempty"`
+	// Sources are the items the record's claim rests on. A project record
+	// needs a typed one (SourcesRefusal); on a shared record they're never
+	// refused, and only passing typed entries are tagged.
+	Sources RecordSources `json:"sources,omitempty" yaml:"sources,omitempty"`
 }
 
 // Record is a parsed OKF decision or lesson file.
@@ -245,6 +545,7 @@ type BlueprintRecordDigest struct {
 	Type           RecordType   `json:"type"`
 	Status         RecordStatus `json:"status"`
 	Title          string       `json:"title"`
+	Repo           string       `json:"repo,omitempty"`
 	Path           string       `json:"path"`
 	Branch         string       `json:"branch,omitempty"`
 	PRMarkdown     string       `json:"pr_markdown,omitempty"`
@@ -290,30 +591,44 @@ type MemoryQueryRequest struct {
 	Path          string        `json:"path,omitempty"`
 	Cluster       string        `json:"cluster,omitempty"`
 	MaxResults    int           `json:"max_results,omitempty"`
+	Repo          string        `json:"repo,omitempty"`
+	Role          string        `json:"role,omitempty"`
+	FromLocal     bool          `json:"from_local,omitempty"`
+	BatchID       string        `json:"batch_id,omitempty"`
+	BatchIndex    int           `json:"batch_index,omitempty"`
+	BatchTotal    int           `json:"batch_total,omitempty"`
+	Records       []Record      `json:"records,omitempty"`
 	Outcome       *OutcomeEvent `json:"outcome,omitempty"`
 }
 
 // MemoryQueryResponse is the NATS reply payload returned by the Curator's
 // memory query responder.
 type MemoryQueryResponse struct {
-	Schema  string                  `json:"schema"`
-	Backend string                  `json:"backend"`
-	Bank    string                  `json:"bank"`
-	Query   string                  `json:"query"`
-	Tags    []string                `json:"tags,omitempty"`
-	Cached  bool                    `json:"cached"`
-	Results []HindsightRecallResult `json:"results"`
-	Records []BlueprintRecordDigest `json:"records,omitempty"`
-	Outcome *OutcomeProcessResult   `json:"outcome,omitempty"`
-	Error   string                  `json:"error,omitempty"`
+	Schema   string                  `json:"schema"`
+	OK       bool                    `json:"ok,omitempty"`
+	Backend  string                  `json:"backend"`
+	Bank     string                  `json:"bank"`
+	Query    string                  `json:"query"`
+	Repo     string                  `json:"repo,omitempty"`
+	Revision string                  `json:"revision,omitempty"`
+	Upserted []string                `json:"upserted,omitempty"`
+	Deleted  []string                `json:"deleted,omitempty"`
+	Tags     []string                `json:"tags,omitempty"`
+	Cached   bool                    `json:"cached"`
+	Results  []HindsightRecallResult `json:"results"`
+	Records  []BlueprintRecordDigest `json:"records,omitempty"`
+	Outcome  *OutcomeProcessResult   `json:"outcome,omitempty"`
+	Dream    *DreamReport            `json:"dream,omitempty"`
+	Error    string                  `json:"error,omitempty"`
 }
 
 var (
-	reRecordID      = regexp.MustCompile(`^(DEC|LES)-\d{4}-\d{3,}$`)
-	reExternalDocID = regexp.MustCompile(`(?i)\b(DEC-\d{4}-\d{3,}|LES-\d{4}-\d{3,}|ADR-\d{1,5}|RFC-\d{1,5}|RUN-\d{1,5}|BP-\d{1,5}|TEN-\d{1,5}|MET-\d{1,5}|ESC-\d{1,5}|OBS-\d{1,5})\b`)
-	reLeadingNum    = regexp.MustCompile(`^0*(\d{1,5})(?:[-_.\s]+(.*))?$`)
-	reSlugNonAln    = regexp.MustCompile(`[^a-z0-9]+`)
-	externalDocDirs = []string{
+	reRecordID        = regexp.MustCompile(`^(DEC|LES)-\d{4}-\d{3,}$`)
+	reSafeDocRecordID = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,80}$`)
+	reExternalDocID   = regexp.MustCompile(`(?i)\b(DEC-\d{4}-\d{3,}|LES-\d{4}-\d{3,}|ADR-\d{1,5}|RFC-\d{1,5}|RUN-\d{1,5}|BP-\d{1,5}|TEN-\d{1,5}|MET-\d{1,5}|ESC-\d{1,5}|OBS-\d{1,5})\b`)
+	reLeadingNum      = regexp.MustCompile(`^0*(\d{1,5})(?:[-_.\s]+(.*))?$`)
+	reSlugNonAln      = regexp.MustCompile(`[^a-z0-9]+`)
+	externalDocDirs   = []string{
 		"knowledge/runbook",
 		"knowledge/runbooks",
 		"knowledge/cluster-blueprint",
@@ -331,10 +646,12 @@ var (
 		"knowledge/observations",
 		"docs/adr",
 		"docs/adrs",
+		"docs/decisions",
 		"docs/rfcs",
 		"docs/runbooks",
 		"docs/playbooks",
 		"adr",
+		"decisions",
 		"rfcs",
 		"runbooks",
 		"playbooks",
@@ -368,12 +685,50 @@ func (r Record) DocumentID(repoID string) string {
 	return fmt.Sprintf("%s%s:%s", DocPrefix, repoID, key)
 }
 
-// Tags returns the sorted Hindsight tag list for this record.
+// IsUntrusted reports whether this record comes from an untrusted source.
+func (r Record) IsUntrusted() bool {
+	return r.Meta.Untrusted ||
+		strings.EqualFold(strings.TrimSpace(r.Meta.Role), RoleContext) ||
+		strings.EqualFold(strings.TrimSpace(r.Meta.Evidence.Outcome), UntrustedSourceBackfill)
+}
+
+// UntrustedSource returns the untrusted source label ("context", "backfill", or "external"), or "".
+func (r Record) UntrustedSource() string {
+	if strings.EqualFold(strings.TrimSpace(r.Meta.Role), RoleContext) {
+		return UntrustedSourceContext
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Meta.Evidence.Outcome), UntrustedSourceBackfill) {
+		return UntrustedSourceBackfill
+	}
+	if r.Meta.Untrusted {
+		return UntrustedSourceExternal
+	}
+	return ""
+}
+
+// IsProject reports whether the record is project memory (RoleProject). The
+// role is trimmed as Python's str.strip() trims it (pyStrip), so Go and
+// decision_memory.py agree on every file.
+func (r Record) IsProject() bool {
+	return strings.EqualFold(pyStrip(r.Meta.Role), RoleProject)
+}
+
+// Tags returns the sorted Hindsight tag list for this record. A project
+// record carries project:<repo> and never SharedTag.
 func (r Record) Tags() []string {
 	seen := map[string]struct{}{
-		SharedTag:                         {},
 		"kind:" + string(r.Meta.Type):     {},
 		"status:" + string(r.Meta.Status): {},
+	}
+	if r.IsProject() {
+		seen[ProjectTagPrefix+strings.TrimSpace(r.Meta.Repo)] = struct{}{}
+	} else {
+		seen[SharedTag] = struct{}{}
+	}
+	for _, src := range r.Meta.Sources {
+		if SourceRefusal(src) == "" {
+			seen[sourceTagPrefix+strings.TrimSpace(src.Type)] = struct{}{}
+		}
 	}
 	if r.Meta.ID != "" {
 		seen["id:"+r.Meta.ID] = struct{}{}
@@ -399,11 +754,215 @@ func (r Record) Tags() []string {
 	if r.Meta.Evidence.PullRequest != "" {
 		seen["pr:"+r.Meta.Evidence.PullRequest] = struct{}{}
 	}
+	if repo := strings.TrimSpace(r.Meta.Repo); repo != "" {
+		hasRepoTag := false
+		for existing := range seen {
+			if strings.HasPrefix(existing, repoTagPrefix) {
+				hasRepoTag = true
+				break
+			}
+		}
+		if !hasRepoTag {
+			seen[repoTagPrefix+repo] = struct{}{}
+		}
+	}
+	if role := strings.TrimSpace(r.Meta.Role); role != "" {
+		seen[roleTagPrefix+role] = struct{}{}
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Meta.Evidence.Outcome), UntrustedSourceBackfill) {
+		seen[outcomeTagBackfill] = struct{}{}
+	}
+	if r.IsUntrusted() {
+		seen[TagTrustUntrusted] = struct{}{}
+	}
 	out := make([]string, 0, len(seen))
 	for t := range seen {
 		out = append(out, t)
 	}
 	sort.Strings(out)
+	return out
+}
+
+func cloneRecord(r Record) Record {
+	cp := r
+	if r.Meta.Declares != nil {
+		cp.Meta.Declares = append([]DeclareItem(nil), r.Meta.Declares...)
+	}
+	if r.Meta.Scope.Paths != nil {
+		cp.Meta.Scope.Paths = append([]string(nil), r.Meta.Scope.Paths...)
+	}
+	if r.Meta.Scope.Resources != nil {
+		cp.Meta.Scope.Resources = append([]string(nil), r.Meta.Scope.Resources...)
+	}
+	if r.Meta.Scope.Clusters != nil {
+		cp.Meta.Scope.Clusters = append([]string(nil), r.Meta.Scope.Clusters...)
+	}
+	if r.Meta.Scope.Checks != nil {
+		cp.Meta.Scope.Checks = append([]string(nil), r.Meta.Scope.Checks...)
+	}
+	if r.Meta.Guard != nil {
+		g := *r.Meta.Guard
+		if r.Meta.Guard.Expect != nil {
+			exp := *r.Meta.Guard.Expect
+			g.Expect = &exp
+		}
+		cp.Meta.Guard = &g
+	}
+	if r.Meta.Evidence.RejectedProposals != nil {
+		cp.Meta.Evidence.RejectedProposals = append([]string(nil), r.Meta.Evidence.RejectedProposals...)
+	}
+	if r.Meta.Sources != nil {
+		cp.Meta.Sources = append([]RecordSource(nil), r.Meta.Sources...)
+	}
+	if r.Meta.Supersedes != nil {
+		cp.Meta.Supersedes = append([]string(nil), r.Meta.Supersedes...)
+	}
+	return cp
+}
+
+func isValidDocRecordID(id string) bool {
+	return id != "." && id != ".." && reSafeDocRecordID.MatchString(id)
+}
+
+func clampRecordStatus(s RecordStatus, defaultStatus RecordStatus) RecordStatus {
+	switch RecordStatus(strings.ToLower(strings.TrimSpace(string(s)))) {
+	case StatusActive:
+		return StatusActive
+	case StatusProposed:
+		return StatusProposed
+	case StatusRejected:
+		return StatusRejected
+	case StatusSuperseded:
+		return StatusSuperseded
+	case StatusRetired:
+		return StatusRetired
+	default:
+		return defaultStatus
+	}
+}
+
+func fallbackRecordIDPrefix(rtype RecordType, relPath string) string {
+	switch rtype {
+	case RecordTypeLesson:
+		return "LES"
+	case RecordTypeRunbook:
+		return "RUN"
+	case RecordTypeClusterBlueprint:
+		return "BP"
+	case RecordTypeTenancyModel:
+		return "TEN"
+	case RecordTypeMetricDefinition:
+		return "MET"
+	case RecordTypeEscalation:
+		return "ESC"
+	case RecordTypeObservation:
+		return "OBS"
+	case RecordTypeDecision:
+		if strings.Contains(strings.ToLower(relPath), "rfc") {
+			return "RFC"
+		}
+		return "ADR"
+	default:
+		_, prefix := inferExternalDocTypeAndPrefix(nil, relPath)
+		return prefix
+	}
+}
+
+func sanitizeUntrustedRecordID(r Record) string {
+	cand := strings.TrimSpace(r.Meta.ID)
+	if isValidDocRecordID(cand) {
+		return cand
+	}
+	prefix := fallbackRecordIDPrefix(r.Meta.Type, r.Path)
+	if r.Path != "" {
+		stem := strings.TrimSuffix(filepath.Base(r.Path), filepath.Ext(r.Path))
+		if m := reExternalDocID.FindStringSubmatch(stem); len(m) > 1 {
+			if upper := strings.ToUpper(m[1]); isValidDocRecordID(upper) {
+				return upper
+			}
+		} else if nm := reLeadingNum.FindStringSubmatch(stem); len(nm) > 1 {
+			if n, err := strconv.Atoi(nm[1]); err == nil {
+				return fmt.Sprintf("%s-%04d", prefix, n)
+			}
+		}
+	}
+	seed := strings.TrimSpace(r.Path)
+	if seed == "" {
+		seed = r.Meta.Title + "\x00" + cand + "\x00" + r.Body
+	}
+	sum := sha256.Sum256([]byte(seed))
+	return fmt.Sprintf("%s-%s", prefix, strings.ToUpper(hex.EncodeToString(sum[:])[:6]))
+}
+
+// NormalizeRepoRecords returns a deep copy of recs stamped with repository and role metadata.
+// The configured role wins over a role the file declares, so a project repository's
+// records are project records whatever their frontmatter says; the one exception is that a
+// file marked role: project is never downgraded to a shared role.
+// When role is "context", it marks records untrusted, strips machine assertions, and downgrades blocking guards.
+func NormalizeRepoRecords(repoID, role string, recs []Record) []Record {
+	if len(recs) == 0 {
+		return []Record{}
+	}
+	cleanRepo := strings.TrimSpace(repoID)
+	normRole := strings.ToLower(strings.TrimSpace(role))
+	if normRole != RoleManaged && normRole != RoleContext && normRole != RoleProject {
+		normRole = ""
+	}
+	seenIDs := make(map[string]bool, len(recs))
+	out := make([]Record, 0, len(recs))
+	for _, r := range recs {
+		cp := cloneRecord(r)
+		if cleanRepo != "" {
+			cp.Meta.Repo = cleanRepo
+		}
+		// The configured role wins, except that a record the file marks
+		// project is never downgraded into a shared role.
+		if normRole != "" && (normRole == RoleProject || !cp.IsProject()) {
+			cp.Meta.Role = normRole
+		}
+		if normRole == RoleContext {
+			cp.Meta.Untrusted = true
+		}
+		rawID := strings.TrimSpace(cp.Meta.ID)
+		if normRole == RoleContext || cp.IsUntrusted() || !isValidDocRecordID(rawID) {
+			cp.Meta.ID = sanitizeUntrustedRecordID(cp)
+			if seenIDs[cp.Meta.ID] && !isValidDocRecordID(rawID) {
+				sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d", cp.Path, rawID, len(out))))
+				base := cp.Meta.ID
+				if len(base) > 75 {
+					base = strings.TrimRight(base[:75], "._-")
+				}
+				cp.Meta.ID = fmt.Sprintf("%s-%s", base, strings.ToUpper(hex.EncodeToString(sum[:])[:4]))
+			}
+		} else {
+			cp.Meta.ID = rawID
+		}
+		cp.Meta.Status = clampRecordStatus(cp.Meta.Status, StatusProposed)
+		seenIDs[cp.Meta.ID] = true
+		if normRole == RoleContext {
+			for i := range cp.Meta.Declares {
+				cp.Meta.Declares[i].File = ""
+				cp.Meta.Declares[i].Path = ""
+				cp.Meta.Declares[i].Op = ""
+				cp.Meta.Declares[i].Value = nil
+				if strings.EqualFold(strings.TrimSpace(cp.Meta.Declares[i].Severity), SeverityBlock) {
+					cp.Meta.Declares[i].Severity = SeverityWarn
+				}
+			}
+			if cp.Meta.Guard != nil {
+				cp.Meta.Guard.Expect = nil
+				if strings.EqualFold(strings.TrimSpace(cp.Meta.Guard.Severity), SeverityBlock) {
+					cp.Meta.Guard.Severity = SeverityWarn
+				}
+				if strings.TrimSpace(cp.Meta.Guard.Rule) == "" && strings.TrimSpace(cp.Meta.Guard.Severity) == "" {
+					cp.Meta.Guard = nil
+				} else {
+					cp.Meta.Status = StatusProposed
+				}
+			}
+		}
+		out = append(out, cp)
+	}
 	return out
 }
 
@@ -626,6 +1185,11 @@ func ValidateRecord(r Record) []string {
 	if r.Meta.Status == StatusSuperseded && r.Meta.SupersededBy == "" {
 		errs = append(errs, "a superseded record requires superseded_by")
 	}
+	if r.IsProject() {
+		if why := SourcesRefusal(r.Meta.Sources); why != "" {
+			errs = append(errs, "sources: "+why)
+		}
+	}
 	return errs
 }
 
@@ -712,7 +1276,7 @@ func LoadRecords(repoDir string) ([]Record, error) {
 				continue
 			}
 			lower := strings.ToLower(e.Name())
-			if lower == "index.md" || lower == "readme.md" || lower == "state_of_being.md" {
+			if isSkippedRootKnowledgeFile(lower) {
 				continue
 			}
 			rel := filepath.ToSlash(filepath.Join(sub, e.Name()))
@@ -733,6 +1297,10 @@ func LoadRecords(repoDir string) ([]Record, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Meta.ID < out[j].Meta.ID })
 	return out, nil
+}
+
+func isSkippedRootKnowledgeFile(lower string) bool {
+	return lower == skippedIndexFile || lower == skippedLogFile || lower == skippedReadmeFile || lower == skippedStateOfBeingFile
 }
 
 func stripRepoPrefixForDocType(relPath string) string {
@@ -774,7 +1342,16 @@ func inferExternalDocTypeAndPrefix(fm map[string]any, relPath string) (RecordTyp
 		}
 	}
 	lower := strings.ToLower(innerPath)
+	dirSlash := strings.ToLower(filepath.ToSlash(filepath.Dir(innerPath)))
 	switch {
+	case dirSlash == "docs/decisions" || strings.HasPrefix(dirSlash, "docs/decisions/") ||
+		dirSlash == "decisions" || strings.HasPrefix(dirSlash, "decisions/"):
+		return RecordTypeDecision, "ADR"
+	case dirSlash == "docs/runbooks" || strings.HasPrefix(dirSlash, "docs/runbooks/") ||
+		dirSlash == "runbooks" || strings.HasPrefix(dirSlash, "runbooks/") ||
+		dirSlash == "docs/playbooks" || strings.HasPrefix(dirSlash, "docs/playbooks/") ||
+		dirSlash == "playbooks" || strings.HasPrefix(dirSlash, "playbooks/"):
+		return RecordTypeRunbook, "RUN"
 	case strings.Contains(lower, "runbook") || strings.Contains(lower, "playbook"):
 		return RecordTypeRunbook, "RUN"
 	case strings.Contains(lower, "blueprint"):
@@ -803,15 +1380,20 @@ func ParseExternalDocRecord(text, relPath string) Record {
 }
 
 func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) {
-	if parsed, err := ParseRecord(text, relPath); err == nil && len(ValidateRecord(parsed)) == 0 {
+	if parsed, err := ParseRecord(text, relPath); err == nil && len(ValidateRecord(parsed)) == 0 && isValidDocRecordID(parsed.Meta.ID) {
 		return parsed, true
 	}
 	var fm map[string]any
 	body := strings.TrimSpace(text)
-	if strings.HasPrefix(text, "---\n") {
-		if idx := strings.Index(text[4:], "\n---\n"); idx >= 0 {
-			rawFM := text[4 : 4+idx]
-			body = strings.TrimSpace(text[4+idx+5:])
+	if strings.HasPrefix(text, "---\n") || strings.HasPrefix(text, "---\r\n") {
+		rest := text[4:]
+		if strings.HasPrefix(text, "---\r\n") {
+			rest = text[5:]
+		}
+		if idx := strings.Index(rest, "\n---"); idx >= 0 {
+			rawFM := rest[:idx]
+			after := rest[idx+4:]
+			body = strings.TrimSpace(strings.TrimLeft(after, "\r\n"))
 			_ = yaml.Unmarshal([]byte(rawFM), &fm)
 		}
 	}
@@ -819,13 +1401,16 @@ func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) 
 	rtype, prefix := inferExternalDocTypeAndPrefix(fm, relPath)
 	recID := ""
 	if fm != nil {
-		if idStr, ok := fm["id"].(string); ok && strings.TrimSpace(idStr) != "" {
-			recID = strings.TrimSpace(idStr)
-			explicitID = true
+		if idStr, ok := fm["id"].(string); ok {
+			cand := strings.TrimSpace(idStr)
+			if isValidDocRecordID(cand) {
+				recID = cand
+				explicitID = true
+			}
 		}
 	}
 	if recID == "" {
-		if m := reExternalDocID.FindStringSubmatch(stem); len(m) > 1 {
+		if m := reExternalDocID.FindStringSubmatch(stem); len(m) > 1 && isValidDocRecordID(strings.ToUpper(m[1])) {
 			recID = strings.ToUpper(m[1])
 		} else if nm := reLeadingNum.FindStringSubmatch(stem); len(nm) > 1 {
 			if n, err := strconv.Atoi(nm[1]); err == nil {
@@ -859,16 +1444,24 @@ func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) 
 
 	status := StatusActive
 	if fm != nil {
-		if stStr, ok := fm["status"].(string); ok {
-			switch strings.ToLower(strings.TrimSpace(stStr)) {
-			case "proposed", "draft":
+		if rawStatus, hasStatus := fm["status"]; hasStatus && rawStatus != nil {
+			if stStr, ok := rawStatus.(string); ok {
+				switch strings.ToLower(strings.TrimSpace(stStr)) {
+				case "", string(StatusActive), externalStatusAccepted, externalStatusApproved, externalStatusStable:
+					status = StatusActive
+				case "proposed", "draft":
+					status = StatusProposed
+				case "rejected":
+					status = StatusRejected
+				case "superseded", "deprecated", "obsolete":
+					status = StatusSuperseded
+				case "retired":
+					status = StatusRetired
+				default:
+					status = StatusProposed
+				}
+			} else {
 				status = StatusProposed
-			case "rejected":
-				status = StatusRejected
-			case "superseded", "deprecated", "obsolete":
-				status = StatusSuperseded
-			case "retired":
-				status = StatusRetired
 			}
 		}
 	}
@@ -896,6 +1489,12 @@ func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) 
 			}
 		}
 	}
+	// A file that names itself project memory stays project memory here too,
+	// valid or not: the fallback must never turn it into a shared record.
+	role := ""
+	if r, ok := fm["role"].(string); ok && strings.EqualFold(pyStrip(r), RoleProject) {
+		role = RoleProject
+	}
 	created := time.Now().UTC().Format("2006-01-02")
 	if fm != nil {
 		if cStr, ok := fm["created"].(string); ok && strings.TrimSpace(cStr) != "" {
@@ -911,6 +1510,7 @@ func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) 
 			Status: status,
 			Title:  title,
 			Date:   created,
+			Role:   role,
 			Scope: RecordScope{
 				Clusters:  clusters,
 				Paths:     paths,
@@ -929,10 +1529,194 @@ var (
 )
 
 func isSafeRepoSegment(seg string) bool {
-	if seg == "." || seg == ".." || seg == ".git" || strings.HasPrefix(seg, "-") {
+	if seg == "." || seg == ".." || seg == gitSuffix || strings.HasPrefix(seg, "-") {
 		return false
 	}
 	return reSafeRepoSegment.MatchString(seg)
+}
+
+func isGitHubHost(host string) bool {
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case githubHost, githubWWWHost, githubSSHHost:
+		return true
+	}
+	return false
+}
+
+func isValidRepoHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.HasPrefix(host, "-") || strings.HasSuffix(host, "-") || strings.Contains(host, "..") {
+		return false
+	}
+	for _, ch := range host {
+		if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func cleanRepoSlugPath(rawPath string) string {
+	trimmed := strings.Trim(rawPath, "/")
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, "/")
+	segments := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		if part == "." || part == ".." {
+			return ""
+		}
+		segments = append(segments, part)
+	}
+	if len(segments) == 0 {
+		return ""
+	}
+	last := segments[len(segments)-1]
+	if strings.HasSuffix(last, gitSuffix) {
+		stem := strings.TrimSuffix(last, gitSuffix)
+		if stem == "" || stem == "." || stem == ".." {
+			return ""
+		}
+		segments[len(segments)-1] = stem
+	}
+	if len(segments) < minRepoSlugSegments {
+		return ""
+	}
+	for _, seg := range segments {
+		if !isSafeRepoSegment(seg) {
+			return ""
+		}
+	}
+	return strings.Join(segments, "/")
+}
+
+// ExtractRepoSlug normalizes a Git remote URL or host-qualified slug into a
+// canonical repository identifier ("owner/repo" for GitHub, "<host>/owner/repo"
+// for non-GitHub hosts). It returns "" when the input is malformed or empty.
+func ExtractRepoSlug(u string) string {
+	s := strings.TrimRight(strings.TrimSpace(u), "/")
+	if s == "" {
+		return ""
+	}
+	var host, rawPath string
+	if strings.Contains(s, schemeDelimiter) {
+		parsed, err := url.Parse(s)
+		if err != nil || parsed.Hostname() == "" || parsed.Opaque != "" {
+			return ""
+		}
+		host = strings.ToLower(parsed.Hostname())
+		rawPath = parsed.Path
+	} else {
+		hadUserinfo := false
+		slash := strings.Index(s, "/")
+		prefix := s
+		if slash >= 0 {
+			prefix = s[:slash]
+		}
+		if at := strings.LastIndex(prefix, "@"); at >= 0 {
+			hadUserinfo = true
+			s = s[at+1:]
+		}
+		if s == "" || strings.HasPrefix(s, ":") || strings.HasPrefix(s, "/") {
+			return ""
+		}
+		if colon := strings.Index(s, ":"); colon > 0 {
+			slash = strings.Index(s, "/")
+			if slash < 0 || colon < slash {
+				portPart := s[colon+1:]
+				if slash > colon {
+					portPart = s[colon+1 : slash]
+				}
+				isPort := portPart != ""
+				for _, ch := range portPart {
+					if ch < '0' || ch > '9' {
+						isPort = false
+						break
+					}
+				}
+				hostCandidate := strings.ToLower(s[:colon])
+				if isPort {
+					if slash <= colon {
+						return ""
+					}
+					host = hostCandidate
+					rawPath = s[slash+1:]
+				} else {
+					if !strings.Contains(hostCandidate, ".") {
+						return ""
+					}
+					host = hostCandidate
+					rawPath = s[colon+1:]
+				}
+			} else {
+				return ""
+			}
+		} else {
+			if first, rest, ok := strings.Cut(s, "/"); ok {
+				rest = strings.TrimLeft(rest, "/")
+				if strings.Contains(rest, "/") && strings.Contains(first, ".") {
+					host = strings.ToLower(first)
+					rawPath = rest
+				} else if !hadUserinfo {
+					rawPath = s
+				}
+			}
+		}
+		if hadUserinfo && host == "" {
+			return ""
+		}
+	}
+	if host != "" && !isValidRepoHost(host) {
+		return ""
+	}
+	cleanPath := cleanRepoSlugPath(rawPath)
+	if cleanPath == "" {
+		return ""
+	}
+	if host == "" || isGitHubHost(host) {
+		return cleanPath
+	}
+	return host + "/" + cleanPath
+}
+
+// CanonicalRepoID normalizes a repository URL or slug to a lowercase canonical
+// identifier for case-insensitive cross-format comparison.
+func CanonicalRepoID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if slug := ExtractRepoSlug(trimmed); slug != "" {
+		return strings.ToLower(slug)
+	}
+	if strings.Contains(trimmed, schemeDelimiter) || strings.Contains(trimmed, "@") || strings.Contains(trimmed, ":") {
+		return ""
+	}
+	cleaned := strings.Trim(trimmed, "/")
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.Contains(cleaned, "/") {
+		return ""
+	}
+	if !isSafeRepoSegment(cleaned) {
+		return ""
+	}
+	return strings.ToLower(cleaned)
+}
+
+// SameRepoSlug reports whether two repository identifiers refer to the same
+// canonical repository (for example, "github.com/acme/infra" and "acme/infra").
+func SameRepoSlug(a, b string) bool {
+	ca := CanonicalRepoID(a)
+	cb := CanonicalRepoID(b)
+	return ca != "" && ca == cb
 }
 
 func trimGitRepoPath(p string) string {
@@ -1121,18 +1905,26 @@ func configuredExtraRepos(primaryRepo string, extraRepos []string) []string {
 	return out
 }
 
+type externalDocRoot struct {
+	dir    string
+	prefix string
+}
+
+// LoadSingleRepoExternalDocRecords scans external documentation directories inside repoDir only.
+func LoadSingleRepoExternalDocRecords(repoDir string) ([]Record, error) {
+	return loadExternalDocRecordsFromRoots(repoDir, []externalDocRoot{{dir: repoDir, prefix: ""}})
+}
+
 // LoadExternalDocRecords scans ADR and RFC directories in repoDir and any configured extra repos.
 func LoadExternalDocRecords(repoDir string, extraRepos ...string) ([]Record, error) {
-	roots := []struct {
-		dir    string
-		prefix string
-	}{{dir: repoDir, prefix: ""}}
+	roots := []externalDocRoot{{dir: repoDir, prefix: ""}}
 	for _, extra := range configuredExtraRepos(repoDir, extraRepos) {
-		roots = append(roots, struct {
-			dir    string
-			prefix string
-		}{dir: extra, prefix: filepath.Base(extra)})
+		roots = append(roots, externalDocRoot{dir: extra, prefix: filepath.Base(extra)})
 	}
+	return loadExternalDocRecordsFromRoots(repoDir, roots)
+}
+
+func loadExternalDocRecordsFromRoots(repoDir string, roots []externalDocRoot) ([]Record, error) {
 	seenIDs := map[string]bool{}
 	if existing, err := LoadRecords(repoDir); err == nil {
 		for _, r := range existing {
@@ -1142,6 +1934,7 @@ func LoadExternalDocRecords(repoDir string, extraRepos ...string) ([]Record, err
 	var out []Record
 	seenFiles := map[string]bool{}
 	for _, root := range roots {
+		var rootRecs []Record
 		if root.prefix != "" {
 			if extraRecs, err := LoadRecords(root.dir); err == nil {
 				for _, r := range extraRecs {
@@ -1151,18 +1944,28 @@ func LoadExternalDocRecords(repoDir string, extraRepos ...string) ([]Record, err
 					}
 					seenFiles[absFile] = true
 					rel := filepath.ToSlash(filepath.Join(root.prefix, r.Path))
+					r.Path = rel
+					r.Meta.ID = sanitizeUntrustedRecordID(r)
+					r.Meta.Status = clampRecordStatus(r.Meta.Status, StatusProposed)
 					if seenIDs[r.Meta.ID] {
 						sum := sha256.Sum256([]byte(rel))
-						r.Meta.ID = fmt.Sprintf("%s-%s", r.Meta.ID, strings.ToUpper(hex.EncodeToString(sum[:])[:4]))
+						base := r.Meta.ID
+						if len(base) > 75 {
+							base = strings.TrimRight(base[:75], "._-")
+						}
+						r.Meta.ID = fmt.Sprintf("%s-%s", base, strings.ToUpper(hex.EncodeToString(sum[:])[:4]))
 					}
 					seenIDs[r.Meta.ID] = true
-					r.Path = rel
-					out = append(out, r)
+					rootRecs = append(rootRecs, r)
 				}
 			}
 		}
 		rRoot, err := os.OpenRoot(root.dir)
 		if err != nil {
+			if root.prefix != "" && len(rootRecs) > 0 {
+				rootRecs = NormalizeRepoRecords(root.prefix, RoleContext, rootRecs)
+			}
+			out = append(out, rootRecs...)
 			continue
 		}
 		for _, sub := range externalDocDirs {
@@ -1175,7 +1978,7 @@ func LoadExternalDocRecords(repoDir string, extraRepos ...string) ([]Record, err
 					continue
 				}
 				lower := strings.ToLower(e.Name())
-				if lower == "index.md" || lower == "readme.md" || lower == "template.md" || lower == "state_of_being.md" || strings.HasPrefix(lower, "0000-") {
+				if isSkippedRootKnowledgeFile(lower) || lower == skippedTemplateFile || strings.HasPrefix(lower, skippedTemplatePrefix) {
 					continue
 				}
 				innerRel := filepath.ToSlash(filepath.Join(sub, e.Name()))
@@ -1198,13 +2001,21 @@ func LoadExternalDocRecords(repoDir string, extraRepos ...string) ([]Record, err
 						continue
 					}
 					sum := sha256.Sum256([]byte(rel))
-					rec.Meta.ID = fmt.Sprintf("%s-%s", rec.Meta.ID, strings.ToUpper(hex.EncodeToString(sum[:])[:4]))
+					base := rec.Meta.ID
+					if len(base) > 75 {
+						base = strings.TrimRight(base[:75], "._-")
+					}
+					rec.Meta.ID = fmt.Sprintf("%s-%s", base, strings.ToUpper(hex.EncodeToString(sum[:])[:4]))
 				}
 				seenIDs[rec.Meta.ID] = true
-				out = append(out, rec)
+				rootRecs = append(rootRecs, rec)
 			}
 		}
 		_ = rRoot.Close()
+		if root.prefix != "" && len(rootRecs) > 0 {
+			rootRecs = NormalizeRepoRecords(root.prefix, RoleContext, rootRecs)
+		}
+		out = append(out, rootRecs...)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Meta.ID < out[j].Meta.ID })
 	return out, nil
@@ -1324,6 +2135,11 @@ func BuildBlueprintDigest(repoID string, records []Record, lastEvent string, gra
 		Records:            make([]BlueprintRecordDigest, 0, len(records)),
 	}
 	for _, r := range records {
+		// Every subscribed profile reads the digest; project memory is the
+		// named planner's alone.
+		if r.IsProject() {
+			continue
+		}
 		switch r.Meta.Status {
 		case StatusActive:
 			digest.Counts.Active++
@@ -1354,6 +2170,7 @@ func BuildBlueprintDigest(repoID string, records []Record, lastEvent string, gra
 			Type:           r.Meta.Type,
 			Status:         r.Meta.Status,
 			Title:          r.Meta.Title,
+			Repo:           r.Meta.Repo,
 			Path:           r.Path,
 			Branch:         branch,
 			PRMarkdown:     prMarkdown,

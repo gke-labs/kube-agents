@@ -44,6 +44,9 @@ const (
 	noticeProfileNoTarget    = "%s needs a target cluster (project, location and cluster)"
 	noticeProfileTakesNone   = "%s doesn't take a target cluster"
 	noticeProfileTier        = "%s doesn't run at tier %s"
+	// noticeProfileScriptsOnly refuses a model turn for a profile that runs
+	// scheduled scripts alone (spec.scriptsOnly, #5622).
+	noticeProfileScriptsOnly = "%s accepts scripts only: it runs scheduled helper scripts, not requests; ask another agent"
 	noticePinnedTier         = "cluster %s is pinned to %s, which doesn't allow tier %s"
 	noticeProfileAmbiguous   = "more than one agent profile is pinned to cluster %s"
 	noticeProfileNoGeneric   = "no agent profile serves cluster %s"
@@ -70,6 +73,17 @@ const (
 	// noticeUnattendedChild refuses a scheduled run's child whose profile
 	// doesn't allow unattended runs (#6744).
 	noticeUnattendedChild = "%s doesn't take scheduled work, so a scheduled run can't hand it a task"
+	// noticeBelowScheduleSession refuses a delegation from a session turn
+	// in a chain a schedule started: such a turn never gets the delegate
+	// tool (wakeMayDelegate), so one arriving anyway is refused here too.
+	noticeBelowScheduleSession = "a turn in a chain a schedule started doesn't delegate"
+	// noticeWakeNotGranted refuses a delegation from a wake the gateway
+	// didn't let delegate again (wakeMayDelegate): it has no delegate tool,
+	// so one arriving anyway is refused.
+	noticeWakeNotGranted = "this turn reports what came back and wasn't let delegate again"
+	// noticeWakeToPlatform refuses a wake's delegation to platform: a wake
+	// delegates only to an agent profile.
+	noticeWakeToPlatform = "a turn that reports what came back hands work on only to an agent profile; a change still needed is for the person to ask for"
 	// The profile parent's chain and scope refusals (#5686). The chain and
 	// scope named are the parent's own.
 	noticeProfileCycle         = "%s is already working on this request above this task (%s), so it can't take it again"
@@ -100,6 +114,25 @@ const (
 const (
 	noticeTurnNotStarted       = "⚠️ not started: "
 	noticeDelegationRefusedFor = "⚠️ delegation refused: "
+	// noticeDelegationNotStarted begins a profile parent's word that its
+	// request was accepted but started no child (#4860).
+	noticeDelegationNotStarted = "⚠️ delegation didn't start: "
+	// noticeProfileDoesNotDelegate refuses a task of a profile whose card
+	// doesn't say it delegates (AgentProfile spec.delegates, #6789).
+	noticeProfileDoesNotDelegate = "%s isn't set up to hand tasks on"
+	// noticeDelegationRounds refuses a profile parent's request made once
+	// its task has used its delegation rounds (delegation.rounds), with
+	// the count.
+	noticeDelegationRounds = "this task has used its %d delegation round%s"
+	// noticeDelegationRoundsChildren follows noticeDelegationRounds when
+	// the rounds used minted children: they still report back.
+	noticeDelegationRoundsChildren = "; the tasks it started will still report back"
+	// noticeDelegationRoundBusy refuses a profile parent's request made
+	// with rounds left while its current round hasn't settled on the
+	// gateway (delegation.busy): an end still to send, or a child still
+	// routed. No "still report back" here: the worker has had an end for
+	// every entry by then, and drops a later one (#7547).
+	noticeDelegationRoundBusy = "this task's last round of delegated tasks hasn't finished on the gateway, so another round can't start yet"
 )
 
 // How noticeParamUndeclared and noticeParamMissing spell a profile's
@@ -124,16 +157,21 @@ const childResultCutNote = " … (cut; the child's full result is on its own tas
 const profileGrantDelegate = "dispatcher"
 
 // mintTaskCapability mints a task's root grant: against the resolved profile
-// for a profile route, and as mintCapability does for everything else.
-func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee string, route *profileRoute) (*capability.Ref, error) {
+// for a profile route, binding claims (runClaimsFor, the same value the
+// submission's authority block claims), and as mintCapability does for
+// everything else.
+func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee string, route *profileRoute, claims capability.RunClaims) (*capability.Ref, error) {
 	if route == nil {
 		return g.mintCapability(ctx, taskID, addressee)
 	}
 	ref, err := capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, capability.Entry{
-		Tier:     route.Tier,
-		Scope:    route.Scope,
-		Profile:  route.Profile,
-		Delegate: profileGrantDelegate,
+		Tier:         route.Tier,
+		Scope:        route.Scope,
+		Profile:      route.Profile,
+		Delegate:     profileGrantDelegate,
+		Requester:    claims.Requester,
+		Interactive:  claims.Interactive,
+		ScheduledRun: claims.ScheduledRun,
 	})
 	if err != nil {
 		return nil, err
@@ -142,15 +180,16 @@ func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee stri
 }
 
 // submissionPayload is the submission's message: the text, for a profile
-// route with parameters or a change requested the taskParameters part
-// beside it, and any extra parts after (a session turn's delegateTargets).
+// route with parameters, a change requested or a turn cap the
+// taskParameters part beside it, and any extra parts after (a session
+// turn's delegateTargets).
 // A task addressed to platform or a session carries no taskParameters part:
 // the dispatcher is its only reader, and the entry keeps changeRequested for
 // the profile children such a task delegates.
 func submissionPayload(text, taskID, contextID string, route *profileRoute, changeRequested bool, extra ...lib.Part) ([]byte, error) {
 	parts := []lib.Part{{Kind: "text", Text: text}}
-	if route != nil && (len(route.Params) > 0 || changeRequested) {
-		params, err := lib.TaskParametersPart(lib.TaskParameters{Parameters: route.Params, ChangeRequested: changeRequested})
+	if route != nil && (len(route.Params) > 0 || changeRequested || route.MaxTurns > 0) {
+		params, err := lib.TaskParametersPart(lib.TaskParameters{Parameters: route.Params, ChangeRequested: changeRequested, MaxTurns: route.MaxTurns})
 		if err != nil {
 			return nil, err
 		}
@@ -274,6 +313,23 @@ func (d *profileDirectory) names() []string {
 	return out
 }
 
+// pinnedToForTurns is pinnedTo less the profiles whose card says
+// scriptsOnly (#5622): the profiles a task addressed to a yielding profile
+// may be handed to. A scriptsOnly profile pinned to a cluster runs its
+// scripts there and takes no model turn, so it neither takes the generic
+// agent's turns for that cluster nor makes them ambiguous. Its tiers still
+// bound the cluster's other profiles (checkPinnedTiers), as any pin's do.
+func (d *profileDirectory) pinnedToForTurns(t clusterTarget) []string {
+	var out []string
+	for _, name := range d.pinnedTo(t) {
+		if c, ok := d.lookup(name); ok && c.ScriptsOnly {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
 // pinnedTo is every profile pinned to t, in name order.
 func (d *profileDirectory) pinnedTo(t clusterTarget) []string {
 	if d == nil {
@@ -299,6 +355,11 @@ type profileRoute struct {
 	Kind    string
 	Params  map[string]string
 	Scope   capability.Scope
+	// MaxTurns is a trigger run's cap on its model turns (a schedule's
+	// spec.maxTurns), carried on the task's taskParameters part; zero is
+	// none. Only a trigger run sets it: a child task keeps its own
+	// profile's cap (#8121).
+	MaxTurns int32
 }
 
 // errRefused carries a notice for the room.
@@ -366,7 +427,7 @@ func resolveProfile(dir *profileDirectory, addressee string, params map[string]s
 		if !card.YieldToPinned {
 			return addressee, &target, nil
 		}
-		switch pinned := dir.pinnedTo(target); len(pinned) {
+		switch pinned := dir.pinnedToForTurns(target); len(pinned) {
 		case 0:
 			return addressee, &target, nil
 		case 1:
@@ -582,6 +643,33 @@ func fnmatchRegexp(pattern string) string {
 // parameters, so the submission names its target either way. A task with no
 // target is scoped to the install's namespace.
 func (g *Gateway) profileRouteFor(addressee string, params map[string]string, tier capability.Tier, kind string) (*profileRoute, error) {
+	return g.profileRouteWith(addressee, params, tier, kind, true)
+}
+
+// profileRouteWith is profileRouteFor, with the target's install-scope check
+// (checkScope) left out when scopeChecked is false. Only the probe behind a
+// profile parent's delegate list does that (profileDelegateTargets), for a
+// profile whose cluster the parent's worker will choose: whether that cluster
+// is in scope is checked when the delegation arrives, through
+// profileRouteFor. Every route a task is minted on is checked.
+func (g *Gateway) profileRouteWith(addressee string, params map[string]string, tier capability.Tier, kind string, scopeChecked bool) (*profileRoute, error) {
+	return g.profileRouteRunning(addressee, params, tier, kind, scopeChecked, "")
+}
+
+// scriptRouteFor is profileRouteFor for a schedule's run, which names the
+// script it runs, or "" for a run with a prompt: only a script run reaches a
+// profile whose card says scriptsOnly.
+func (g *Gateway) scriptRouteFor(addressee string, params map[string]string, tier capability.Tier, kind, script string) (*profileRoute, error) {
+	return g.profileRouteRunning(addressee, params, tier, kind, true, script)
+}
+
+// profileRouteRunning is profileRouteWith for a task that runs script, or a
+// model turn when script is "". Every route is resolved here, so a
+// scriptsOnly profile (AgentProfile spec.scriptsOnly, #5622) is refused a
+// chat turn, a delegation and a schedule run with a prompt alike, and a
+// delegating task's target list (profileDelegateTargets, which probes
+// through here) never offers it.
+func (g *Gateway) profileRouteRunning(addressee string, params map[string]string, tier capability.Tier, kind string, scopeChecked bool, script string) (*profileRoute, error) {
 	profile, target, err := resolveProfile(g.profiles, addressee, params)
 	if err != nil {
 		return nil, err
@@ -591,6 +679,9 @@ func (g *Gateway) profileRouteFor(addressee string, params map[string]string, ti
 	// nothing to consume it until the never-started heal. A card with no
 	// tiers is from an operator that predates them, and isn't checked.
 	card, haveCard := g.profiles.lookup(profile)
+	if haveCard && card.ScriptsOnly && script == "" {
+		return nil, refused(noticeProfileScriptsOnly, profile)
+	}
 	if haveCard && len(card.Tiers) > 0 && !slices.Contains(card.Tiers, string(tier)) {
 		return nil, refused(noticeProfileTier, profile, tier)
 	}
@@ -607,13 +698,15 @@ func (g *Gateway) profileRouteFor(addressee string, params map[string]string, ti
 		}
 		return route, nil
 	}
-	decl, err := loadScope(g.cfg.ScopeFile)
-	if err != nil {
-		g.log.Warn("scope file unreadable; refusing the target", "path", g.cfg.ScopeFile, "err", err)
-		decl = nil
-	}
-	if err := g.checkScope(decl, *target); err != nil {
-		return nil, err
+	if scopeChecked {
+		decl, err := loadScope(g.cfg.ScopeFile)
+		if err != nil {
+			g.log.Warn("scope file unreadable; refusing the target", "path", g.cfg.ScopeFile, "err", err)
+			decl = nil
+		}
+		if err := g.checkScope(decl, *target); err != nil {
+			return nil, err
+		}
 	}
 	if route.Params == nil {
 		route.Params = map[string]string{}
@@ -711,37 +804,154 @@ func (g *Gateway) deliverChildResult(ctx context.Context, rec *SessionRecord, ch
 	if !ok || parent.Tier == "" {
 		return false
 	}
-	if !parent.Canceled && !parent.TerminalObserved && g.parentEnded(ctx, parent.ID) {
-		// The relay retires a task's index entry on its terminal and sets
-		// no flag on the history entry.
-		parent.TerminalObserved = true
-	}
-	if parent.Canceled || parent.TerminalObserved {
-		// A stop cancelled the parent with its child, or the parent has
-		// ended: nothing reads its .in, and restoring it would hand the
-		// conversation a task the user already saw end, or steer the next
-		// message into one they stopped. Handled, so no session is woken.
-		g.log.Info("child result not delivered: the parent is cancelled or has ended",
-			"child", child.ID, "parent", parent.ID, "canceled", parent.Canceled, "ended", parent.TerminalObserved)
+	if !g.profileParentListens(ctx, &parent, child.ID) {
+		// Restoring it would hand the conversation a task the user already
+		// saw end, or steer the next message into one they stopped.
+		// Handled, so no session is woken.
 		return true
 	}
-	if err := g.publishChildResult(ctx, rec, parent, child, state, result, reason); err != nil {
-		g.log.Error("child result not delivered", "child", child.ID, "parent", parent.ID, "err", err)
-	} else {
-		g.log.Info("child result delivered", "child", child.ID, "parent", parent.ID, "state", state)
-	}
+	g.sendChildResult(ctx, rec, parent, child, state, result, reason)
 	// The parent is running again: it holds the conversation, so a stop
 	// reaches it, a steer goes to it, and a new ask waits behind it. Its
 	// rolling line comes back from the entry that kept it while the child ran.
 	if rec.ActiveTask == nil || rec.ActiveTask.TaskID == child.ID {
 		rec.ActiveTask = &ActiveTask{TaskID: parent.ID, CorrelationID: parent.CorrelationID,
 			Capability: parent.Capability, SubmittedAt: parent.StartedAt, Ask: truncateRunes(parent.Request, askCap),
-			StatusMsgID: parent.StatusMsgID}
+			StatusMsgID: parent.StatusMsgID, LineNote: parent.LineNote}
 		setParentLine(rec, parent.ID, "")
 		rec.Addressee = parent.Addressee
 	}
 	return true
 }
+
+// profileParentListens reports whether a profile parent still reads its .in:
+// not when a stop cancelled it with its child, or it has ended. It logs a
+// result it won't deliver.
+func (g *Gateway) profileParentListens(ctx context.Context, parent *TaskRef, child string) bool {
+	if parent.endedUnread {
+		g.log.Info("child result not delivered: the parent has ended (its terminal is on the stream, not yet handled)",
+			"child", child, "parent", parent.ID)
+		return false
+	}
+	if !parent.Canceled && !parent.TerminalObserved && g.parentEnded(ctx, parent.ID) {
+		// The relay retires a task's index entry on its terminal and sets
+		// no flag on the history entry.
+		parent.TerminalObserved = true
+	}
+	if parent.Canceled || parent.TerminalObserved {
+		g.log.Info("child result not delivered: the parent is cancelled or has ended",
+			"child", child, "parent", parent.ID, "canceled", parent.Canceled, "ended", parent.TerminalObserved)
+		return false
+	}
+	return true
+}
+
+// sendChildResult publishes a child's end to its profile parent, logs how
+// that went, and reports whether it was published.
+func (g *Gateway) sendChildResult(ctx context.Context, rec *SessionRecord, parent, child TaskRef, state lib.TaskState, result, reason string) bool {
+	if err := g.publishChildResult(ctx, rec, parent, child, state, result, reason); err != nil {
+		g.log.Error("child result not delivered", "child", child.ID, "entry", child.BatchIndex, "parent", parent.ID, "err", err)
+		return false
+	}
+	g.log.Info("child result delivered", "child", child.ID, "entry", child.BatchIndex, "parent", parent.ID, "state", state)
+	return true
+}
+
+// profileBatchChildEnded sends a profile parent one batch child's end as it
+// ends, with its entry, since the parent waits open and counts its batch's
+// ends (lib.ChildResult). Nothing is sent once the batch was withdrawn,
+// whose entries were each ended then (endWithdrawnProfileBatch), or to a
+// parent that no longer reads. It reports false only for a send that
+// failed, which the caller records Unsent for the heal to send again
+// (healProfileBatch).
+func (g *Gateway) profileBatchChildEnded(ctx context.Context, rec *SessionRecord, parent, child TaskRef, end BatchEnd) bool {
+	if parent.DelegationEnd != "" || !g.profileParentListens(ctx, &parent, child.ID) {
+		return true
+	}
+	state := profileBatchEndState(end)
+	return g.sendChildResult(ctx, rec, parent, child, state, end.Text, end.Text)
+}
+
+// profileBatchEndState is the state a profile parent is sent for a batch
+// child's recorded end, by every path that sends one (as it ends, the
+// heal's resend, a withdrawal's): a child that asked ends input-required on
+// the record, but a batch child that asks is cancelled (batchChildAsks), and
+// its question is its result, so the parent is sent canceled and decides
+// whether to ask. lib.ChildResultPart refuses a state that isn't terminal.
+func profileBatchEndState(end BatchEnd) lib.TaskState {
+	if end.State == lib.StateInputRequired {
+		return lib.StateCanceled
+	}
+	return end.State
+}
+
+// wireRound is a child's round as its end carries it (lib.ChildResult.Round):
+// omitted for round one, as an end from before rounds is.
+func wireRound(r int) int {
+	if r <= 1 {
+		return 0
+	}
+	return r
+}
+
+// endWithdrawnProfileBatch ends each entry of a profile parent's batch that
+// was withdrawn (it was cut short, or a child couldn't reach the bus) and
+// had no end yet, so a parent counting its batch's ends isn't left waiting
+// for children that never ran. ended is the entries whose child had already
+// ended before the withdrawal (endedBatchEntries): one whose end was sent gets
+// nothing more, and one recorded Unsent is sent its recorded end. Each
+// other end is failed with why. A child still on the
+// record after withdrawBatch is one whose cancel couldn't be sent, so it
+// may still run: its end names it. The rest name only the entry. A parent
+// that isn't a profile task is left alone; a session parent is woken by
+// nothing for a batch that minted nothing.
+func (g *Gateway) endWithdrawnProfileBatch(ctx context.Context, rec *SessionRecord, taskID string, size int, why string, ended map[int]TaskRef) {
+	parent, ok := rec.TaskRefFor(taskID)
+	if !ok || parent.Tier == "" || !g.profileParentListens(ctx, &parent, "") {
+		return
+	}
+	kept := map[int]TaskRef{}
+	for _, k := range rec.batchChildren(taskID) {
+		kept[k.BatchIndex] = k
+	}
+	for i := 1; i <= size; i++ {
+		if k, done := ended[i]; done {
+			// Its end was recorded before the withdrawal. One the parent
+			// never got (Unsent) is sent now, as it was recorded: the
+			// withdrawal drops the child from the record, so the heal
+			// would never find it again.
+			if k.BatchEnd.Unsent {
+				g.sendWithdrawnEnd(ctx, rec, parent, k, profileBatchEndState(*k.BatchEnd), k.BatchEnd.Text, k.BatchEnd.Text)
+			}
+			continue
+		}
+		child, ok := kept[i]
+		if !ok {
+			child = TaskRef{BatchIndex: i, BatchRound: parent.DelegationRound}
+		}
+		g.sendWithdrawnEnd(ctx, rec, parent, child, lib.StateFailed, "", why)
+	}
+}
+
+// sendWithdrawnEnd sends one of a withdrawn batch's ends with a few tries
+// (withRetry), since nothing sends it again: the withdrawal leaves no child
+// for the heal to find, and the parent's mark (DelegationEnd) holds back any
+// later end. One that still fails is logged and lost; the parent's own
+// deadline bounds its wait, as for an end a restart drops.
+func (g *Gateway) sendWithdrawnEnd(ctx context.Context, rec *SessionRecord, parent, child TaskRef, state lib.TaskState, result, reason string) {
+	err := withRetry(kvRetryAttempts, func() error {
+		if g.sendChildResult(ctx, rec, parent, child, state, result, reason) {
+			return nil
+		}
+		return errWithdrawnEndUnsent
+	})
+	if err != nil {
+		g.log.Error("a withdrawn batch's end was not delivered after retries; the parent's deadline bounds its wait",
+			"parent", parent.ID, "entry", child.BatchIndex, "child", child.ID)
+	}
+}
+
+var errWithdrawnEndUnsent = errors.New("withdrawn batch end not sent")
 
 // parentEnded reports whether a task's index entry is gone, which the relay
 // does on the task's terminal. A failed read reports false: the delivery
@@ -764,7 +974,11 @@ func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, pa
 	if len(text) > lib.ChildResultTextCap {
 		text = truncateBytes(text, lib.ChildResultTextCap-len(childResultCutNote)) + childResultCutNote
 	}
-	part, err := lib.ChildResultPart(lib.ChildResult{ChildTaskID: child.ID, Addressee: child.Addressee, State: state, Text: text})
+	if g.childResultFails != nil && g.childResultFails() {
+		return errors.New("publish: failed by the test hook")
+	}
+	part, err := lib.ChildResultPart(lib.ChildResult{ChildTaskID: child.ID, Addressee: child.Addressee, State: state, Text: text,
+		Entry: child.BatchIndex, Round: wireRound(child.BatchRound)})
 	if err != nil {
 		return fmt.Errorf("build: %w", err)
 	}
@@ -803,11 +1017,11 @@ func truncateBytes(s string, n int) string {
 
 // publishDispatchStop writes the stop record for a profile task, beside the
 // cancel already sent on its `…in`, for the dispatcher, which has no read on
-// `…in` (addendum 9 on #3655). The stream and the dispatcher's reader aren't
-// in this tree yet: until they are, the publish gets no ack and is logged,
-// and a task still queued runs when a slot frees. A task addressed to platform or a session has no record. A
-// failed publish is logged and leaves the cancel standing: a held task still
-// gets the cancel, and only one still queued would run.
+// `…in` (addendum 9 on #3655). The dispatcher ends a task it still holds
+// queued when it finds the record (a2a/dispatch/stop.go). A task addressed
+// to platform or a session has no record. A failed publish is logged and
+// leaves the cancel standing: a held task still gets the cancel, and only
+// one still queued would run.
 func (g *Gateway) publishDispatchStop(ctx context.Context, ref TaskRef) {
 	if ref.Tier == "" {
 		return

@@ -14,6 +14,57 @@ The Platform Agent's `SOUL.md` forbids direct infrastructure mutations. When the
 - **Compatibility with your existing GitOps.** ArgoCD, Flux, RootSync — whichever reconciler you already run applies the merged change. The agent doesn't compete with your reconciler.
 - **Least privilege on the cluster.** The agent's Kubernetes identity cannot mutate workloads or cluster state — its only write grant is a leader-election housekeeping Role confined to its own namespace — so even a misled persona cannot change a cluster through the Kubernetes API. Its GCP identity is a separate question, governed by the install-time permission set (`read-only` by default; `custom`, where you name every role, is the only way to widen it). See [Security &amp; IAM](/kube-agents/reference/security-and-iam/#what-the-agent-can-and-cannot-do).
 
+## Repository roles
+
+Each entry in [`spec.integration.repositories`](/kube-agents/operator/platformagent-crd/#specintegrationrepositories) has a `role`. The role says what the agent does with that repository.
+
+|                                 | `gitops`                                                                              | `managed`                                                                                  | `context`                                                          |
+| ------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| How many                        | At most one                                                                           | Any number                                                                                 | Any number                                                         |
+| Access                          | Read and write. File changes go through pull requests.                                | Read and write. File changes go through pull requests.                                     | Read only                                                          |
+| Fleet audit                     | By default, a run puts its ledger issue and its fix pull requests here                | Only when a run names it, or when it is the only `managed` repository and none is `gitops` | Never the target. An audit reads a GitHub one for declared intent. |
+| A pull request that you ask for | When it is the only writable repository, or when the request or the resource names it | When it is the only writable repository, or when the request or the resource names it      | Never                                                              |
+
+The list holds up to 64 entries across the three roles.
+
+The `gitops` and `managed` roles give the agent the same access. The `gitops` role also makes the repository a default target: the fleet audit goes there, and so does the issue of the [first-run report](/kube-agents/concepts/chatops/#first-run-onboarding) when the repository is on GitHub. If your team has several repositories that it calls GitOps repositories, give `role: gitops` to the one that gets the audit ledger and `role: managed` to the others. [Which repository gets the ledger](#which-repository-gets-the-ledger) has the details.
+
+For a pull request that you ask for outside the fleet audit, an install with one writable repository, `gitops` or `managed`, uses that repository. An install with more than one writable repository has no default. The agent then uses the repository that your request names. For an existing resource, it also reads the labels and annotations of the resource for the repository that controls it. If neither names a repository, the agent asks which one to use.
+
+This values file declares one `gitops` repository, three `managed` repositories and one `context` repository in one GitHub organization. The names are examples.
+
+```yaml
+platformAgent:
+  integration:
+    forges:
+      - name: github
+        provider: github
+        namespace: example-org
+    repositories:
+      # The default target of the fleet audit: its ledger issue and its fix
+      # pull requests.
+      - forge: github
+        repository: fleet-infra
+        role: gitops
+      # More repositories that the agent can change, for example one Flux
+      # repository for each environment and one Terraform repository.
+      - forge: github
+        repository: clusters-production
+        role: managed
+      - forge: github
+        repository: clusters-staging
+        role: managed
+      - forge: github
+        repository: terraform-network
+        role: managed
+      # Optional: a repository that the agent only reads.
+      - forge: github
+        repository: terraform-modules
+        role: context
+```
+
+An install that `install.sh` made for github.com also needs its `github` block cleared. [Adding repositories to a github.com install](/kube-agents/operator/platformagent-crd/#adding-repositories-to-a-githubcom-install) has that step, the one-organization rule of the GitHub App, and the steps to remove a repository.
+
 ## Write scope shapes a diagnosis
 
 The repositories in [`spec.integration.repositories`](/kube-agents/operator/platformagent-crd/#specintegration) set two boundaries, and they are not the same. A `gitops` or `managed` repository is where a pull request can go. A `context` repository is where the agent may read to find out where a value comes from. So is a public repository that a managed declaration points at: a Flux `GitRepository`, an Argo CD `source.repoURL`, a Terraform module `source`. The agent reads such a repository with the `inspect-repository` skill, through the credential broker, with a context repository's read-only credential or none. Nothing writes there: the broker [refuses a context repository every write](/kube-agents/operator/platformagent-crd/#specintegrationrepositories).
@@ -44,6 +95,35 @@ Safety red lines enforced by the skill: direct/manual cluster mutations are forb
 Nothing the helper runs stages a file the agent did not name. `commit` records tracked files only, and an untracked one is refused by name rather than swept into the change, because the working copy is also where scratch output lands. The SKILL tells the agent never to run `git add .` in that copy itself; that one is an instruction to the model, not a guard in the code, and the copy's `git` holds no credential in any case.
 
 Sending a branch up is **fast-forward only**: a second round on the same branch extends it, and a branch somebody else has moved since you read it is refused by name rather than overwritten. The one thing the helper removes from the forge is a spent branch, the agent's own branch left behind by a closed or squash-merged pull request, so the name can be used again. The broker refuses the delete for anything else, under the rule in [Security and IAM](/kube-agents/reference/security-and-iam/#secure-write-path-gitops).
+
+### Size ceilings on the working copy
+
+In step 1 the credential broker clones the repository and sends its history to the agent as one bundle. The clone and the bundle each have a size ceiling. The broker refuses a repository over either one with a code, `prepare` fails, and no working copy is made.
+
+| Code               | What is over the ceiling                                                         | Default | Variable                            |
+| ------------------ | -------------------------------------------------------------------------------- | ------- | ----------------------------------- |
+| `CLONE_TOO_LARGE`  | The broker's own clone of the repository: the bytes of its files and its history | 256 MiB | `CREDENTIAL_PROXY_MAX_CLONE_BYTES`  |
+| `BUNDLE_TOO_LARGE` | The bundle that holds the history of the branch the copy starts from             | 64 MiB  | `CREDENTIAL_PROXY_MAX_BUNDLE_BYTES` |
+
+The broker checks the clone ceiling first. A repository over both ceilings gets `CLONE_TOO_LARGE`, and a higher bundle ceiling alone does not help it.
+
+To raise a ceiling, set its variable to a number of bytes in the chart value `platformAgent.deployment.env`, or in the `PlatformAgent` CR's `spec.deployment.env` on an install that no chart manages:
+
+```yaml
+platformAgent:
+  deployment:
+    env:
+      - name: CREDENTIAL_PROXY_MAX_BUNDLE_BYTES
+        value: "134217728" # 128 MiB
+```
+
+On an `install.sh` install, the chart value goes in the `TF_VAR_extra_helm_values` line of `install.env`. [Breaking changes in recent releases](/kube-agents/install/upgrade/#breaking-changes-in-recent-releases) shows the form of that line. A value that is not a whole number above 0 keeps the default, and the broker's log has a warning that names the variable.
+
+A higher ceiling takes more memory and disk. The broker holds a bundle in memory while it builds the answer, and it writes a clone to its scratch disk until the step ends. [`spec.deployment.credentialProxy.resources`](/kube-agents/operator/platformagent-crd/#specdeploymentcredentialproxyresources) sets its memory limit and the limit on the scratch disk. The agent's shell holds the same bundle in memory when the helper reads the answer, and [`shellSandbox.resources`](/kube-agents/operator/platformagent-crd/#shellsandbox) sets its memory limit. No figure is measured for the memory that a larger bundle takes on either side. The broker's size limit for a request to these routes follows the bundle ceiling, so there is no second variable to set.
+
+The bundle ceiling also bounds a change that the agent sends up in step 3. The agent's side refuses a change over 64 MiB before it sends it, and no setting moves that limit.
+
+The same ceilings bound the working copies that `fleet-audit` takes. The clone ceiling also bounds the clone behind a snapshot, and a snapshot has a ceiling of its own, refused as `SNAPSHOT_TOO_LARGE`. [When Config Connector is not applying a file](#when-config-connector-is-not-applying-a-file) says how to raise it.
 
 ## Answering a reviewer on the PR
 
@@ -161,7 +241,7 @@ A `manifest` fix that edits a Config Connector declaration changes the cloud res
 
 The compliance collector always reads Config Connector, because its own check needs the read. The drift, patch readiness and stockout collectors read it when the audit's SOP command passes `--config-connector`, or while an audit run of their stream is in flight, scheduled or on demand. A fleet question in chat about drift or stockout reads it only while that stream's audit is in flight; the patch posture chat route never reads it.
 
-The paragraph goes on a fix whose finding's own object Config Connector does not apply: the object of a cluster or node pool finding, or the object of a `kcc-object-wedged` finding on that finding's cluster. A finding with no Config Connector object of its own (a `Deployment`, for example) never gets the paragraph, also when its file declares a Config Connector object. When the file of a `manifest` fix declares the object, the fix gets a last paragraph like this:
+The paragraph goes on a fix whose finding's own object Config Connector does not apply: the object of a cluster or node pool finding, or the object of a `kcc-object-wedged` or `kcc-kubelet-cfs-quota-drift` finding on that finding's cluster. A finding with no Config Connector object of its own (a `Deployment`, for example) never gets the paragraph, also when its file declares a Config Connector object. When the file of a `manifest` fix declares the object, the fix gets a last paragraph like this:
 
 ```text
 **Config Connector is not applying this file.** When the audit ran, Config Connector reported `Ready=False` on `ContainerCluster infra/prod-usc1` (`DependencyNotReady: reference PubSubTopic infra/fleet-events is not ready`), which waits on `PubSubTopic infra/fleet-events` (`UpdateFailed: …`). The cloud resource does not change after the merge until Config Connector applies the object again. If the reason rejects the change in this file, correct the declaration. Otherwise the change takes effect when Config Connector applies the object again, and this finding comes back on each run until then.
@@ -233,7 +313,7 @@ A refusal says which of the reasons applies. A request the parser cannot honour 
 Each finding's state is recomputed every run from two facts — whether it still reproduces, and what its remediation PR is doing — and never stored. The ledger renders exactly one of `open`, `fix proposed`, `⚠ fix merged, still reproduces`, `resolved (fix merged)`, `resolved`, `fix refused`, or `fix withdrawn, awaiting re-proposal`. Two of those act on the PR side, and the second is one the old PR-as-report model had no way to express:
 
 - A remediation PR whose finding no longer reproduces is **closed automatically**, with a comment naming the command that no longer reproduces. The branch is deliberately **not** deleted, so any human fixup pushed to it survives and the PR can be reopened.
-- A finding that still reproduces after its PR merged is rendered with a **"fix merged, still reproduces"** warning and the merged PR gets one comment. It is never reopened. The warning and the comment say that either the fix was not complete or something outside the repository reverted it. When Config Connector does not apply the finding's own object, in the fix's file or elsewhere, they name the object and the reason instead. They do the same, for a fix of any kind, when the finding's own object is not ready: its cluster, its node pool, or the Config Connector object of a `kcc-object-wedged` finding ([details](#when-config-connector-is-not-applying-a-file)). If the reason rejects the change, they say to correct the declaration.
+- A finding that still reproduces after its PR merged is rendered with a **"fix merged, still reproduces"** warning and the merged PR gets one comment. It is never reopened. The warning and the comment say that either the fix was not complete or something outside the repository reverted it. When Config Connector does not apply the finding's own object, in the fix's file or elsewhere, they name the object and the reason instead. They do the same, for a fix of any kind, when the finding's own object is not ready: its cluster, its node pool, or the Config Connector object of a `kcc-object-wedged` or `kcc-kubelet-cfs-quota-drift` finding ([details](#when-config-connector-is-not-applying-a-file)). If the reason rejects the change, they say to correct the declaration.
 
 The last two states are the same event seen from opposite sides: a fix PR that is closed, unmerged, while the finding is still there. Who closed it decides everything, and the `audit:stale-closed` label is how the harness tells its own work apart from a person's. Its own stale-closes carry that label and render as **`fix withdrawn, awaiting re-proposal`** — the finding is treated as having no PR at all, so it is promotable again on the usual terms.
 

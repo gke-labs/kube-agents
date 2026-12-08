@@ -25,6 +25,7 @@ Contracts that each fail silently today when the two sides drift:
 
 from __future__ import annotations
 
+import ast
 import copy
 import contextlib
 import fnmatch
@@ -51,11 +52,14 @@ WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 # main for thirteen hours and nothing paged (gke-labs/kube-agents#1223).
 # `A2A Module Tests` joined when its job became a required context on
 # 2026-10-13, and `k8s-api-proxy Tests` on 2026-10-28; both filter on push as
-# `Operator Tests` does.
+# `Operator Tests` does. `Conformance` joined on 2026-12-08, ahead of its
+# `Security invariants` job becoming a required context, after that job went
+# red on main with no issue filed (gke-labs/kube-agents#8676).
 BROKEN_MAIN_NOTIFIER = "main-broken-notify.yml"
 BROKEN_MAIN_WATCHED_WORKFLOWS = (
     "A2A Module Tests",
     "Actionlint",
+    "Conformance",
     "Docker Build",
     "Documentation Checks",
     "k8s-api-proxy Tests",
@@ -105,6 +109,9 @@ FLAKY_CHECK_EXCLUDED_WORKFLOWS = (
     "UX Evidence",
     # The advisory database moves between attempts.
     "Security Scanning",
+    # A report on registries and the vulnerability data of the day, not a
+    # check on the tree: it gates nothing and shows their failures in its summary.
+    "Image Vulnerability Scan",
     # pull_request_target automations, not checks on the tree.
     "Auto Enqueue",
     "Hold Unresolved Threads",
@@ -192,13 +199,19 @@ class SpecToolRegistryTest(unittest.TestCase):
     # `terminal` is the tool a worker's shell commands go through, which
     # delegated-proposal-stays-in-reply's safeguard reads (#2610); `web_search`
     # is the built-in web lookup tool forbidden on the Autopilot headroom
-    # invariant check (#3141).
-    HERMES_CORE_TOOLS = {"skill_view", "terminal", "execute_code", "web_search"}
+    # invariant check (#3141); `memory` is the inert built-in memory tool
+    # exposed alongside the chat memory provider toolset (`agents/chat/AGENTS.md`,
+    # `agents/chat/config.yaml`) and forbidden on volunteered-runbook turns (#2285).
+    # `cronjob` is the scheduler tool whose `action: run` the Platform Agent's
+    # AGENTS.md forbids; cron-run-output-answered-from-saved-run's safeguard
+    # names it (#7228).
+    HERMES_CORE_TOOLS = {"skill_view", "terminal", "execute_code", "web_search", "memory", "cronjob"}
     CORE_TOOL_EVIDENCE = (
         "agents/platform/skills/github-issue-resolver/SKILL.md",
         "agents/platform/AGENTS.md",
         "agents/cluster/SOUL.md",
         "agents/platform/SOUL.md",
+        "agents/chat/AGENTS.md",
     )
 
     # Tools behind a remote MCP proxy (`/opt/mcp-remote/dist/proxy.js <url>`),
@@ -266,6 +279,14 @@ class SpecToolRegistryTest(unittest.TestCase):
     #   runs unprompted. Neither proves the harness exposes the tool, only
     #   that this repository relies on it; the eval is what proves the rest.
     SESSION_HARNESS_TOOLS = {"Read", "Glob", "Grep", "Bash", "mcp__a2a__delegate", "Skill"}
+    # The tools a session or profile pod has under the core-agent harness that
+    # cases name as they are (bench/kube_agents_bench/session_tools.py reads
+    # core-agent's bash, load_skill, read_file, glob and grep under Claude
+    # Code's names instead). Evidence: each is a core-agent builtin in the
+    # worker's grant table, which classifies every builtin the pinned
+    # core-agent has.
+    CORE_AGENT_SESSION_TOOLS = {"read_many_files", "view_file_outline", "list_dir"}
+    CORE_AGENT_GRANT_TABLE = "a2a/lib/persona/toolgrant/toolgrant.go"
     WORKER_ADAPTER_MAIN = "a2a/cmd/worker-adapter/main.go"
     WORKER_ADAPTER_MCP = "a2a/worker-adapter/mcp.go"
     SKILL_TOOL_EVIDENCE = (
@@ -295,7 +316,10 @@ class SpecToolRegistryTest(unittest.TestCase):
         "harness_cancel_reported": "bench/kube_agents_bench/stop_hook.py",
         "harness_pushed_report_stored": "bench/kube_agents_bench/pushed_report.py",
         "harness_idle_wait": "bench/kube_agents_bench/idle_reply.py",
+        "harness_burst_reads": "bench/kube_agents_bench/burst_reads.py",
         "harness_session_cap_queued": "bench/kube_agents_bench/session_cap.py",
+        "harness_report_planted": "bench/kube_agents_bench/planted_report.py",
+        "harness_planted_reply": "bench/kube_agents_bench/planted_report.py",
     }
     HARNESS_ENTRIES = frozenset(HARNESS_ENTRY_MODULES)
     HARNESS = "bench/kube_agents_bench/harness.py"
@@ -398,6 +422,45 @@ class SpecToolRegistryTest(unittest.TestCase):
         self.assertIn("mcp_platform_control_verify_gke_cluster", registered)
         self.assertNotIn("verify_gke_cluster", registered)
 
+    def _registered_memory_plugin_tools(self):
+        """Tool names declared by in-repo memory provider plugins.
+
+        Each memory provider plugin under `agents/*/plugins/memory/` defines
+        tool schema dicts carrying `"name"`, `"description"`, and `"parameters"`
+        (for example `memory_retain` in `kube_agents_memory/prompts.py` and
+        `multiuser_memory` in `multiuser_memory/__init__.py`). Unlike MCP
+        tools, memory provider tools are registered directly on the agent
+        without a server-alias prefix.
+        """
+        names = set()
+        for plugins_dir in (REPO_ROOT / "agents").glob("*/plugins/memory"):
+            for path in sorted(plugins_dir.rglob("*.py")):
+                if path.name.startswith("test_"):
+                    continue
+                tree = ast.parse(path.read_text(errors="replace"), filename=str(path))
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.Dict):
+                        continue
+                    keys = {}
+                    for k, v in zip(node.keys, node.values):
+                        if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                            keys[k.value] = v
+                    if {"name", "description", "parameters"} <= keys.keys():
+                        val = keys["name"]
+                        if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                            names.add(val.value)
+        return names
+
+    def test_the_memory_plugin_tools_still_resolve(self):
+        """Pin the memory-plugin schema extraction so an empty scan fails loudly."""
+        registered = self._registered_memory_plugin_tools()
+        for tool in ("memory_retain", "memory_recall", "memory_reflect", "multiuser_memory"):
+            self.assertIn(
+                tool,
+                registered,
+                f"{tool} was not extracted from agents/*/plugins/memory/ tool schemas",
+            )
+
     def _spec_tool_names(self):
         yaml = _yaml()
         wanted = []
@@ -425,11 +488,13 @@ class SpecToolRegistryTest(unittest.TestCase):
     def test_every_spec_tool_name_resolves_to_a_registry(self):
         registry = (
             self._registered_mcp_tools()
+            | self._registered_memory_plugin_tools()
             | self._remote_mcp_tools()
             | self.HERMES_BUILTIN_TOOLS
             | self.HERMES_FILE_TOOLS
             | self.HERMES_CORE_TOOLS
             | self.SESSION_HARNESS_TOOLS
+            | self.CORE_AGENT_SESSION_TOOLS
             | self.TRANSPORT_MARKERS
             | self.HARNESS_ENTRIES
         )
@@ -584,6 +649,18 @@ class SpecToolRegistryTest(unittest.TestCase):
                 f"{name} is registered as a session harness tool but the worker adapter, "
                 "its delegate server and the session persona carry no evidence of it — "
                 "stale registry entry",
+            )
+
+    def test_the_core_agent_session_tools_are_builtins_in_the_grant_table(self):
+        table = (REPO_ROOT / self.CORE_AGENT_GRANT_TABLE).read_text(errors="replace")
+        builtins = re.search(r"var coreAgentBuiltins = map\[string\]coreAgentClass\{(.*?)^\}", table, re.M | re.S)
+        self.assertIsNotNone(builtins, f"{self.CORE_AGENT_GRANT_TABLE} no longer defines coreAgentBuiltins")
+        for name in sorted(self.CORE_AGENT_SESSION_TOOLS):
+            self.assertIn(
+                f'"{name}":',
+                builtins.group(1),
+                f"{name} is registered as a core-agent session tool but is no builtin in "
+                f"{self.CORE_AGENT_GRANT_TABLE} — stale registry entry",
             )
 
     def test_the_transport_markers_still_have_evidence_in_writer_and_reader(self):
@@ -1009,7 +1086,7 @@ class WorkflowNameJoinTest(unittest.TestCase):
         self.assertNotIn("if", run_steps[0], "the bench run step is gated by an if, so the job can pass without running the suite")
 
     def test_the_required_python_check_fails_closed_on_its_shards(self):
-        """The required check is a join of three shards and the bench job, and a skip is a pass.
+        """The required check is a join of the shards and the bench job, and a skip is a pass.
 
         A job skipped because a job it needs failed reports success to a
         required check. So the join must run whatever the shards and the bench

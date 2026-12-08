@@ -1,6 +1,7 @@
 package k8sapiproxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -128,6 +130,7 @@ func TestNewHandlerValidatesConfig(t *testing.T) {
 		"unknown mode":     func(c *Config) { c.Policy.Mode = "READ-ONLY" },
 		"negative cap":     func(c *Config) { c.MaxInFlight = -1 },
 		"bad default ID":   func(c *Config) { c.DefaultClusterID = "bad$id" },
+		"bad UA suffix":    func(c *Config) { c.UserAgentSuffix = "bad\r\nsuffix" },
 	} {
 		cfg := ok
 		mutate(&cfg)
@@ -277,6 +280,8 @@ func TestHandlerRefusals(t *testing.T) {
 		{"non-discovery path", http.MethodGet, "/clusters/in-cluster/debug/pprof", http.StatusForbidden, metav1.StatusReasonForbidden},
 		{"POST to /metrics", http.MethodPost, "/clusters/in-cluster/metrics", http.StatusForbidden, metav1.StatusReasonForbidden},
 		{"unclassifiable path", http.MethodGet, "/clusters/in-cluster/api/v1/watch", http.StatusBadRequest, metav1.StatusReasonBadRequest},
+		{"read verb with DELETE", http.MethodDelete, "/clusters/in-cluster/api/v1/watch/namespaces/default/pods", http.StatusForbidden, metav1.StatusReasonForbidden},
+		{"read verb with POST", http.MethodPost, "/clusters/in-cluster/apis/example.com/v1/watch/namespaces/default/widgets", http.StatusForbidden, metav1.StatusReasonForbidden},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -436,6 +441,22 @@ func TestHandlerMaxInFlight(t *testing.T) {
 	if want := `outcome="throttled",resource="namespaces",status_code="429"`; !strings.Contains(scrapeMetricsText(t, metrics), want) {
 		t.Errorf("metrics lack %q", want)
 	}
+	// The held request has the one slot; the refused one took none and is counted as refused
+	// by the shared cap, beside the throttled outcome above and not as a rejection.
+	for _, want := range []string{
+		"kubeagents_kube_proxy_in_flight_slots_in_use 1\n",
+		"kubeagents_kube_proxy_in_flight_slots_capacity 1\n",
+		"kubeagents_kube_proxy_long_running_requests 0\n",
+		"kubeagents_kube_proxy_in_flight_slots_refused_total 1\n",
+		`kubeagents_kube_proxy_requests_total{dry_run="false",mode="read-only-dry-run",outcome="throttled",resource="namespaces",status_code="429",subresource="none",verb="list"} 1` + "\n",
+	} {
+		if exposition := scrapeMetricsText(t, metrics); !strings.Contains(exposition, want) {
+			t.Errorf("metrics lack %q\n%s", want, exposition)
+		}
+	}
+	if exposition := scrapeMetricsText(t, metrics); strings.Contains(exposition, rejectedRequestsTotalName+"{") {
+		t.Errorf("the shared cap's 429 was counted as a rejection:\n%s", exposition)
+	}
 	for name, path := range map[string]string{
 		"watch": "/api/v1/namespaces?watch=true",
 		"log":   "/api/v1/namespaces/default/pods/web/log",
@@ -452,6 +473,9 @@ func TestHandlerMaxInFlight(t *testing.T) {
 	release()
 	if rec := <-held; rec.Code != http.StatusOK {
 		t.Fatalf("held request: code = %d, want 200", rec.Code)
+	}
+	if want := "kubeagents_kube_proxy_in_flight_slots_in_use 0\n"; !strings.Contains(scrapeMetricsText(t, metrics), want) {
+		t.Errorf("metrics lack %q after the held request finished", want)
 	}
 	if rec := get("/api/v1/namespaces"); rec.Code != http.StatusOK {
 		t.Errorf("after the held request finished: code = %d, want 200", rec.Code)
@@ -520,7 +544,7 @@ func TestSanitizeRequestHeaders(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			sanitizeRequestHeaders(tc.in, tc.preserveUpgrade)
+			sanitizeRequestHeaders(tc.in, nil, tc.preserveUpgrade)
 			if len(tc.in) != len(tc.want) {
 				t.Fatalf("headers = %v, want %v", tc.in, tc.want)
 			}
@@ -540,4 +564,328 @@ func TestWriteStatusClampsCode(t *testing.T) {
 		t.Errorf("code = %d, want 500", rec.Code)
 	}
 	decodeStatus(t, rec)
+}
+
+func TestProxyBufferPool(t *testing.T) {
+	pool := &proxyBufferPool{}
+
+	b := pool.Get()
+	if len(b) != proxyBufferSize || cap(b) != proxyBufferSize {
+		t.Fatalf("Get() len=%d cap=%d, want %d", len(b), cap(b), proxyBufferSize)
+	}
+
+	// Put ignores nil, undersized, and oversized buffers and accepts resliced buffers
+	// whose capacity matches proxyBufferSize.
+	pool.Put(nil)
+	pool.Put(make([]byte, 128))
+	pool.Put(make([]byte, proxyBufferSize+1))
+	pool.Put(b[:0])
+
+	reused := pool.Get()
+	if len(reused) != proxyBufferSize || cap(reused) != proxyBufferSize {
+		t.Fatalf("second Get() len=%d cap=%d, want %d", len(reused), cap(reused), proxyBufferSize)
+	}
+	pool.Put(reused)
+
+	const workers = 16
+	const iters = 100
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for range iters {
+				buf := pool.Get()
+				if len(buf) != proxyBufferSize {
+					t.Errorf("concurrent Get() len=%d, want %d", len(buf), proxyBufferSize)
+				}
+				buf[0] = 1
+				buf[len(buf)-1] = 2
+				pool.Put(buf)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+type flushNotifyingWriter struct {
+	mu      sync.Mutex
+	header  http.Header
+	code    int
+	buf     bytes.Buffer
+	flushed chan string
+}
+
+func (w *flushNotifyingWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *flushNotifyingWriter) WriteHeader(code int) {
+	w.mu.Lock()
+	w.code = code
+	w.mu.Unlock()
+}
+
+func (w *flushNotifyingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	if w.code == 0 {
+		w.code = http.StatusOK
+	}
+	n, err := w.buf.Write(p)
+	w.mu.Unlock()
+	return n, err
+}
+
+func (w *flushNotifyingWriter) Flush() {
+	w.mu.Lock()
+	snapshot := w.buf.String()
+	w.mu.Unlock()
+	if snapshot == "" {
+		return
+	}
+	select {
+	case w.flushed <- snapshot:
+	default:
+	}
+}
+
+func TestHandlerReverseProxyBufferPoolPreservesStreamingAndCopySemantics(t *testing.T) {
+	t.Run("watch flushes chunks immediately before EOF", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		t.Cleanup(func() { _ = pw.Close() })
+
+		h, _ := newTestHandler(t, Config{
+			Upstream: &fakeUpstream{
+				handler: func(_ string, req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        http.Header{headerContentType: []string{contentTypeJSON}},
+						Body:          pr,
+						ContentLength: -1,
+						Request:       req,
+					}, nil
+				},
+			},
+		})
+		if h.(*handler).proxy.BufferPool == nil {
+			t.Fatalf("ReverseProxy.BufferPool is nil, want proxyBufferPool")
+		}
+
+		fw := &flushNotifyingWriter{flushed: make(chan string, 4)}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.ServeHTTP(fw, httptest.NewRequest(http.MethodGet, "/clusters/in-cluster/api/v1/namespaces/default/pods?watch=true", nil))
+		}()
+
+		const event1 = `{"type":"ADDED","object":{"metadata":{"name":"p1"}}}` + "\n"
+		if _, err := pw.Write([]byte(event1)); err != nil {
+			t.Fatalf("write event1: %v", err)
+		}
+		var gotSoFar string
+		select {
+		case gotSoFar = <-fw.flushed:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("watch chunk did not flush immediately before EOF")
+		}
+		if gotSoFar != event1 {
+			t.Fatalf("flushed watch data = %q, want %q", gotSoFar, event1)
+		}
+
+		const event2 = `{"type":"MODIFIED","object":{"metadata":{"name":"p1"}}}` + "\n"
+		if _, err := pw.Write([]byte(event2)); err != nil {
+			t.Fatalf("write event2: %v", err)
+		}
+		if err := pw.Close(); err != nil {
+			t.Fatalf("close watch pipe: %v", err)
+		}
+		<-done
+
+		fw.mu.Lock()
+		gotAll := fw.buf.String()
+		fw.mu.Unlock()
+		if gotAll != event1+event2 {
+			t.Fatalf("full watch body = %q, want %q", gotAll, event1+event2)
+		}
+	})
+
+	t.Run("multi-buffer body transfer stays intact across concurrent requests", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("0123456789abcdef"), (3*proxyBufferSize)/16+7)
+		h, _ := newTestHandler(t, Config{
+			Upstream: &fakeUpstream{
+				handler: func(_ string, req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        http.Header{headerContentType: []string{contentTypeJSON}},
+						Body:          io.NopCloser(bytes.NewReader(payload)),
+						ContentLength: int64(len(payload)),
+						Request:       req,
+					}, nil
+				},
+			},
+		})
+
+		const workers = 8
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				rec := serve(h, httptest.NewRequest(http.MethodGet, "/clusters/in-cluster/api/v1/pods", nil))
+				if rec.Code != http.StatusOK {
+					t.Errorf("code = %d, want 200", rec.Code)
+					return
+				}
+				if !bytes.Equal(rec.Body.Bytes(), payload) {
+					t.Errorf("body len=%d differs from expected len=%d", rec.Body.Len(), len(payload))
+				}
+			}()
+		}
+		wg.Wait()
+	})
+}
+
+func TestValidateUserAgentSuffix(t *testing.T) {
+	for _, valid := range []string{
+		"",
+		"my-proxy/0.53.0",
+		"my-proxy/dev (daemon)",
+		strings.Repeat("a", maxUserAgentSuffixBytes),
+	} {
+		if err := ValidateUserAgentSuffix(valid); err != nil {
+			t.Errorf("ValidateUserAgentSuffix(%q) = %v, want nil", valid, err)
+		}
+	}
+	for _, invalid := range []string{
+		" leading-space",
+		"trailing-space ",
+		"bad\r\nheader",
+		"bad\nline",
+		"bad\ttab",
+		"bad\x00nul",
+		"bad\x7fdel",
+		"non-ascii-\u00e9",
+		strings.Repeat("a", maxUserAgentSuffixBytes+1),
+	} {
+		if err := ValidateUserAgentSuffix(invalid); err == nil {
+			t.Errorf("ValidateUserAgentSuffix(%q) = nil, want an error", invalid)
+		}
+	}
+}
+
+func TestHandlerUserAgentSuffix(t *testing.T) {
+	const (
+		kubectlUA = "kubectl/v1.36.4 (linux/amd64) kubernetes/bb826b1"
+		suffix    = "my-proxy/1.2.3"
+	)
+
+	t.Run("unset leaves caller User-Agent unchanged", func(t *testing.T) {
+		h, upstream := newTestHandler(t, Config{})
+		req := httptest.NewRequest(http.MethodGet, "/clusters/in-cluster/api/v1/pods", nil)
+		req.Header.Set("User-Agent", kubectlUA)
+		if rec := serve(h, req); rec.Code != http.StatusOK {
+			t.Fatalf("code = %d: %s", rec.Code, rec.Body.String())
+		}
+		if got := upstream.req.Header.Get("User-Agent"); got != kubectlUA {
+			t.Errorf("upstream User-Agent = %q, want %q", got, kubectlUA)
+		}
+	})
+
+	t.Run("appends suffix preserving leading kubectl token and incoming audit User-Agent", func(t *testing.T) {
+		audit := &recordingSink{}
+		h, upstream := newTestHandler(t, Config{UserAgentSuffix: suffix, Audit: audit})
+		req := httptest.NewRequest(http.MethodGet, "/clusters/in-cluster/api/v1/pods", nil)
+		req.Header.Set("User-Agent", kubectlUA)
+		if rec := serve(h, req); rec.Code != http.StatusOK {
+			t.Fatalf("code = %d: %s", rec.Code, rec.Body.String())
+		}
+		want := kubectlUA + " " + suffix
+		if got := upstream.req.Header.Get("User-Agent"); got != want {
+			t.Errorf("upstream User-Agent = %q, want %q", got, want)
+		}
+		if len(audit.events) != 1 || audit.events[0].UserAgent != kubectlUA {
+			t.Errorf("audit UserAgent = %+v, want incoming %q", audit.events, kubectlUA)
+		}
+	})
+
+	t.Run("sets suffix when caller omits or blanks User-Agent or strips it via Connection", func(t *testing.T) {
+		h, upstream := newTestHandler(t, Config{UserAgentSuffix: suffix})
+		for name, mutate := range map[string]func(*http.Request){
+			"absent":         func(r *http.Request) { r.Header.Del("User-Agent") },
+			"nil header map": func(r *http.Request) { r.Header = nil },
+			"whitespace":     func(r *http.Request) { r.Header.Set("User-Agent", "   ") },
+			"connection strip": func(r *http.Request) {
+				r.Header.Set("User-Agent", kubectlUA)
+				r.Header.Set("Connection", "User-Agent")
+			},
+		} {
+			req := httptest.NewRequest(http.MethodGet, "/clusters/in-cluster/api/v1/pods", nil)
+			mutate(req)
+			if rec := serve(h, req); rec.Code != http.StatusOK {
+				t.Fatalf("%s: code = %d: %s", name, rec.Code, rec.Body.String())
+			}
+			if got := upstream.req.Header.Get("User-Agent"); got != suffix {
+				t.Errorf("%s: upstream User-Agent = %q, want %q", name, got, suffix)
+			}
+		}
+	})
+
+	t.Run("avoids duplicating exact segment while appending on partial substring match", func(t *testing.T) {
+		h, upstream := newTestHandler(t, Config{UserAgentSuffix: suffix})
+		for _, tc := range []struct {
+			name, in, want string
+		}{
+			{"already present at end", kubectlUA + " " + suffix, kubectlUA + " " + suffix},
+			{"already present in middle", kubectlUA + " " + suffix + " extra/1.0", kubectlUA + " " + suffix + " extra/1.0"},
+			{"exact match", suffix, suffix},
+			{"prefix substring only", "other-" + suffix, "other-" + suffix + " " + suffix},
+			{"suffix substring only", suffix + "-beta", suffix + "-beta " + suffix},
+		} {
+			req := httptest.NewRequest(http.MethodGet, "/clusters/in-cluster/api/v1/pods", nil)
+			req.Header.Set("User-Agent", tc.in)
+			if rec := serve(h, req); rec.Code != http.StatusOK {
+				t.Fatalf("%s: code = %d: %s", tc.name, rec.Code, rec.Body.String())
+			}
+			if got := upstream.req.Header.Get("User-Agent"); got != tc.want {
+				t.Errorf("%s: upstream User-Agent = %q, want %q", tc.name, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("handles non-canonical User-Agent header keys deterministically", func(t *testing.T) {
+		h, upstream := newTestHandler(t, Config{UserAgentSuffix: suffix})
+		req := httptest.NewRequest(http.MethodGet, "/clusters/in-cluster/api/v1/pods", nil)
+		req.Header["user-agent"] = []string{kubectlUA}
+		if rec := serve(h, req); rec.Code != http.StatusOK {
+			t.Fatalf("code = %d: %s", rec.Code, rec.Body.String())
+		}
+		want := kubectlUA + " " + suffix
+		if got := upstream.req.Header.Values("User-Agent"); len(got) != 1 || got[0] != want {
+			t.Errorf("upstream User-Agent values = %q, want [%q]", got, want)
+		}
+		if _, hasLower := upstream.req.Header["user-agent"]; hasLower {
+			t.Errorf("non-canonical user-agent key remained in upstream headers: %v", upstream.req.Header)
+		}
+	})
+
+	t.Run("stamps suffix on opted-in upgrade requests", func(t *testing.T) {
+		h, upstream := newTestHandler(t, Config{
+			Policy:          Policy{Mode: ModeReadWrite, AllowUpgradeSubresources: true},
+			UserAgentSuffix: suffix,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/clusters/in-cluster/api/v1/namespaces/default/pods/p/exec?command=sh", nil)
+		req.Header.Set("Upgrade", "SPDY/3.1")
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("User-Agent", kubectlUA)
+		if rec := serve(h, req); rec.Code != http.StatusOK {
+			t.Fatalf("code = %d: %s", rec.Code, rec.Body.String())
+		}
+		want := kubectlUA + " " + suffix
+		if got := upstream.req.Header.Get("User-Agent"); got != want {
+			t.Errorf("upstream upgrade User-Agent = %q, want %q", got, want)
+		}
+	})
 }

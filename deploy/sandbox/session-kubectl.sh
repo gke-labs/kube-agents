@@ -15,8 +15,9 @@
 
 # /usr/local/bin/kubectl in the worker image (a2a/Dockerfile.worker).
 #
-# With KUBE_PROXY_URL (a session pod with the cluster view), stock kubectl runs
-# against <agent>-kube-proxy, in steps:
+# With KUBE_PROXY_URL (a session pod with the cluster view, or a profile worker
+# the operator routes through kube-proxy, where the URL is worker-adapter's
+# loopback), stock kubectl runs against <agent>-kube-proxy, in steps:
 #   1. the kubeconfig context is ensured, as before;
 #   2. on a pod where the admission can refuse nothing (all_fast below: not gVisor, and
 #      a memory limit at or above the figure the image build wrote for the tier the
@@ -30,14 +31,40 @@
 #      forwards TERM, INT and HUP to it; either way its exit code is kubectl's.
 #      On a session pod it never refuses a command for being busy
 #      (KUBECTL_ADMIT_ON_BUSY=run); it refuses only a read larger than the pod
-#      could ever hold. No step follows kubectl in this script.
+#      could ever hold;
+#   3. when the pod has been told kube-proxy is read-only (KUBE_PROXY_MODE, which the
+#      gateway sets on a session pod and the operator on a routed profile worker) and the
+#      adapter has named a record file (CREDENTIAL_PROXY_REFUSAL_FILE), step 2's
+#      command runs as a child instead of being exec'd, on either path, and after a
+#      non-zero exit the broker client records a write attempt if the argv tried a
+#      change (credential_proxy_client.record_kubectl_write_attempt). It reads the
+#      argv and the exit code, never kubectl's output. Otherwise nothing follows
+#      kubectl.
 # The wrapper exits with kubectl's code.
 #
 # Without KUBE_PROXY_URL, a broker URL sends kubectl to the broker (a profile
-# worker), and with neither kubectl runs as installed.
+# worker the operator has not routed through kube-proxy), and with neither
+# kubectl runs as installed.
+#
+# Wherever this wrapper runs the kubectl in this image (every path but the broker's),
+# it first names the image's preferences file in KUBERC (KUBERC_FILE below, from
+# deploy/sandbox/kubectl-kuberc.yaml). kubectl 1.36 prints no Events for a describe
+# that matches more than one object unless --show-events is given, and the file's
+# one entry defaults `describe` to --show-events=true. The file is root-owned and
+# holds no other default and no alias. The variable is set here on every call, so a
+# KUBERC the caller exported, or a ~/.kube/kuberc the caller wrote, is not read.
+# KUBECTL_KUBERC is unset beside it: kubectl reads no preferences at all when that
+# is false, and it looks there before it looks at KUBERC, so a caller's export of
+# it would turn the default off for every later call.
+# --kuberc on the command line is not refused here: kubectl takes the flag ahead of
+# the variable, as it did before this file existed. A caller here already chooses
+# every flag on its own command line, and the cluster credential is held at
+# kube-proxy. The broker's path is not touched: the credential proxy refuses
+# --kuberc and runs its own kubectl with KUBECTL_KUBERC=false.
 
 readonly REAL_KUBECTL=/usr/local/libexec/kubectl
 readonly CLIENT=/opt/credential-proxy/libexec/credential-proxy-exec
+readonly KUBERC_FILE=/usr/local/share/kube-agents/kubectl-kuberc.yaml
 
 # Whether kubectl-admit.py would pass this argv through uncharged (exit 0), read as its
 # parse() reads it: a verb other than get or describe, a named object, --raw, a watch or a
@@ -175,6 +202,9 @@ all_fast() {
 }
 
 if [ -n "${KUBE_PROXY_URL:-}" ]; then
+  # Before any path below: each one runs kubectl, directly or under the admission.
+  export KUBERC="$KUBERC_FILE"
+  unset KUBECTL_KUBERC
   case " $* " in
   *" --context"*)
     /usr/local/libexec/kubectl-context-registered "$@" 2>/dev/null || PYTHONDONTWRITEBYTECODE=1 python3 -I "$CLIENT" --ensure-kubectl-context "$@" 2>/dev/null || true
@@ -182,6 +212,35 @@ if [ -n "${KUBE_PROXY_URL:-}" ]; then
   *)
     if [ ! -f "${HOME}/.kube/config" ]; then
       PYTHONDONTWRITEBYTECODE=1 python3 -I "$CLIENT" --ensure-kubectl-context "$@" 2>/dev/null || true
+    fi
+    ;;
+  esac
+  # The write-attempt record (#6816): only when the gateway has said kube-proxy
+  # is read-only (KUBE_PROXY_MODE) and the adapter has named a record file does
+  # kubectl run as a child, on either path below, so its exit code can be read.
+  # The child runs in the foreground: a background job's stdin would be
+  # /dev/null, and `kubectl apply -f -` reads stdin. A stop reaches it anyway,
+  # through the harness's process group, and the admission forwards signals to
+  # a kubectl it runs. After a non-zero exit, the broker client records a write
+  # attempt if the argv tried a change
+  # (credential_proxy_client.record_kubectl_write_attempt). It reads the argv
+  # and the exit code, never kubectl's output. A call that exits 0 starts no
+  # Python here. Otherwise the paths below exec, unchanged.
+  case "${KUBE_PROXY_MODE:-}" in
+  read-only | read-only-dry-run)
+    if [ -n "${CREDENTIAL_PROXY_REFUSAL_FILE:-}" ]; then
+      if all_fast || uncharged "$@"; then
+        "$REAL_KUBECTL" "$@"
+        rc=$?
+      else
+        KUBECTL_ADMIT_RUN_DIR=/tmp/kube-agents-session KUBECTL_ADMIT_GUARD_PATH=/usr/local/libexec/shell-memory-guard KUBECTL_ADMIT_ON_BUSY=run \
+          python3 -I /usr/local/libexec/kubectl-admit "$@"
+        rc=$?
+      fi
+      if [ "$rc" -ne 0 ]; then
+        PYTHONDONTWRITEBYTECODE=1 python3 -I "$CLIENT" --record-kubectl-write-attempt "$rc" "$@" </dev/null || true
+      fi
+      exit "$rc"
     fi
     ;;
   esac
@@ -194,4 +253,6 @@ fi
 if [ -n "${CREDENTIAL_PROXY_URL:-}" ] || [ -n "${CREDENTIAL_PROXY_EXEC_URL:-}" ]; then
   exec "$CLIENT" kubectl "$@"
 fi
+export KUBERC="$KUBERC_FILE"
+unset KUBECTL_KUBERC
 exec "$REAL_KUBECTL" "$@"

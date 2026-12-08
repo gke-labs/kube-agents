@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 )
 
 // The inject backend: an HTTP door into handleInbound, for a harness that has
@@ -118,10 +119,11 @@ const (
 	// costs, so it gets a turn's bound.
 	probeParam   = "probe"
 	probeTimeout = turnTimeout
-	// usageParam=usageChain asks a probed read for the front door's usage
-	// (ConversationState.Usage). The per-poll probe leaves it out because
-	// summing a delegation chain reads one stream per link; a caller asks
-	// once, after the terminal.
+	// usageParam=usageChain asks a probed read for the chain read: the front
+	// door's usage (ConversationState.Usage) and, from the same stream
+	// reads, each child's state and text (ConversationState.Children). The
+	// per-poll probe leaves it out because the chain read reads one stream
+	// per link; a caller asks once, after the terminal.
 	usageParam = "usage"
 	usageChain = "chain"
 
@@ -251,6 +253,12 @@ const (
 	InjectEntryEdit     = "edit"
 	InjectEntryTask     = "task"
 	InjectEntryTerminal = "terminal"
+	// InjectEntryChat is the chat message a post was laid out with on a
+	// backend that renders one (spec-a2a-payloads.md, "Chat messages"),
+	// recorded just ahead of the text posts it falls back to, with that text
+	// whole. It is a record for a reader that grades the layout, not a
+	// message: the posts after it are the reply, as they always were.
+	InjectEntryChat = "chat"
 )
 
 // Why a POST was answered with no task id. The note beside it is prose for a
@@ -298,8 +306,12 @@ const (
 
 // InjectEntry is one line of a conversation's transcript.
 //
-// Seq is per conversation and starts at 1, so a reader polls with the last
-// sequence it saw and can neither miss an entry nor re-read one. MessageID is
+// Seq is per conversation and only rises, so a reader polls with the last
+// sequence it saw and can neither miss an entry nor re-read one. It is a
+// cursor, not a count: a conversation minted while the door serves starts
+// at the door's serving start in Unix milliseconds (InjectAdapter.seqBase),
+// so a cursor a caller carries across a gateway handover stays below
+// everything the next gateway writes (#7456). MessageID is
 // the synthetic backend message id: minted on a post, and on an edit it names
 // the post being rewritten. TaskID and State are set on the two task entries
 // only.
@@ -320,7 +332,34 @@ type InjectEntry struct {
 	// reads the token to tell the executor's own failure (bridge-shutdown,
 	// spawn-failed) from the persona's (hermes-exited-nonzero).
 	Reason string `json:"reason,omitempty"`
-	TS     string `json:"ts"`
+	// ReplyTo and Report are set on a post or edit the chat.notify route
+	// made (PostNotifyFrame) only: the root of the task the post reports on,
+	// as the console's notify frame carries it, and Report on every such
+	// entry, a card's settled report and its progress lines alike. Report
+	// marks what was relayed onto the conversation, never a turn's own
+	// reply: a reader (the eval harness) sets these entries apart by it.
+	ReplyTo string `json:"replyTo,omitempty"`
+	Report  bool   `json:"report,omitempty"`
+	// Kept is set on the one relayed post the gateway keeps under its root
+	// for the next human turn (the card's settled report, the request's
+	// `report`), never on a progress line: a reader waiting for that report
+	// waits on it.
+	Kept bool `json:"kept,omitempty"`
+	// Recovered marks an entry the door rebuilt from the session record
+	// and the task's stream, for a conversation it didn't hold (#7456),
+	// rather than one it saw happen.
+	Recovered bool `json:"recovered,omitempty"`
+	// Chat is set on a chat entry only (InjectEntryChat): the
+	// kube-agents.chat/v1 message the gateway would have drawn, already read
+	// and validated for its carrier. Text holds its whole text fallback.
+	Chat *chatmsg.Message `json:"chat,omitempty"`
+	// AnswerTo is set on a chat entry that lays out a chain's final answer
+	// (OutMessage.AnswerTo): the chain root's task id, which is the task the
+	// door's caller submitted. A question, a notice or an earlier turn's
+	// answer carries none, so a reader grading the answer's layout reads
+	// only the entry tagged with its task.
+	AnswerTo string `json:"answerTo,omitempty"`
+	TS       string `json:"ts"`
 }
 
 // injectRequest is the POST /inject body.
@@ -359,6 +398,19 @@ type injectRequest struct {
 	// location and cluster, and any the profile declares), checked where the
 	// turn is routed (resolveProfile). Only with Profile: platform takes none.
 	Parameters map[string]string `json:"parameters,omitempty"`
+	// ReplyTo, when set, names the task a relayed report was on (the
+	// transcript entry's ReplyTo, the root the gateway kept the report
+	// under): this turn answers that report, as the console frame's replyTo
+	// does (ConsoleInFrame.ReplyTo), and the gateway puts the task and the
+	// report it kept under that root on the submission. An inject
+	// conversation is not thread-keyed, so a turn naming no task carries no
+	// kept report. The report is looked up in this conversation's own kept
+	// reports alone (pushedReports.byRoot, keyed by the conversation), so a
+	// root kept under another conversation attaches nothing. Held to a task
+	// id's shape here, the one check the console's replyTo meets on its way
+	// out (lib.ReplyToPart); a malformed one is refused rather than dropped,
+	// as the door refuses a malformed profile.
+	ReplyTo string `json:"replyTo,omitempty"`
 }
 
 // injectResponse is the POST /inject reply.
@@ -532,6 +584,33 @@ type probeReport struct {
 	// the field, so a harness can tell "none" from "can't say". The inject
 	// door's alone: no chat surface or the console reports it.
 	ChildAddressees []string `json:"childAddressees"`
+	// ChildCount is how many child tasks the chain minted, every
+	// delegation counted, so a chain that delegated to platform twice
+	// reads 2 where ChildAddressees names platform once
+	// (ConversationState). On every read, like ChildAddressees: 0 when the
+	// chain delegated nothing, null when the read had no task to look at,
+	// and absent only on a door older than the field.
+	ChildCount *int `json:"childCount"`
+	// Route is the install's front door ("session" or "platform"), and
+	// SessionPod the session pod that ran the read's task
+	// (ConversationState): its name, "" when the task ran on no session pod,
+	// null when the read had no task to look at, and absent only on a door
+	// older than the field. The inject door's alone, an eval install's: no
+	// chat surface, the console or the A2A door reports a pod name.
+	Route      string  `json:"route,omitempty"`
+	SessionPod *string `json:"sessionPod"`
+	// Children is each child task the chain delegated, in the order
+	// delegated, as its stream read at the probe (ConversationState.
+	// Children): its id and addressee, its state, and the result it
+	// returned or the question it paused on. Present only on a read that
+	// asked for the chain's usage (usageParam), which reads those streams
+	// anyway: [] when the chain delegated nothing, and absent on every
+	// other read, on a read of a task that is not a chain's root, and on a
+	// door older than the field. A pointer for the same reason as
+	// Activity. A harness folds a child's text into what it grades only
+	// where the room was shown it; this field says what the child returned,
+	// not what anyone saw.
+	Children *[]probeChild `json:"children,omitempty"`
 	// LastPost is the newest post entry on this conversation, if any: the
 	// last thing the relay said, for a caller deciding what a stalled task
 	// was doing.
@@ -541,6 +620,22 @@ type probeReport struct {
 	// fields are then whatever was learned before the failure and must not
 	// be read as "nothing there".
 	Error string `json:"error,omitempty"`
+}
+
+// probeChild is one delegated child on the probe's wire (probeReport.Children,
+// ChildState). Each text is bounded like an entry, as the root's Result is.
+type probeChild struct {
+	TaskID        string `json:"taskId"`
+	Addressee     string `json:"addressee,omitempty"`
+	ExecutorState string `json:"executorState,omitempty"`
+	Final         bool   `json:"final,omitempty"`
+	Unread        bool   `json:"unread,omitempty"`
+	Result        string `json:"result,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	Question      string `json:"question,omitempty"`
+	// TerminalSource is whose word a final child's end is, "executor" or
+	// "supervisor" (ChildState.TerminalSource); absent until it is final.
+	TerminalSource string `json:"terminalSource,omitempty"`
 }
 
 // injectSubmission is one accepted POST, kept by its backend message id so
@@ -600,6 +695,10 @@ type injectConversation struct {
 	// oldest entries have been dropped or the conversation was evicted and
 	// minted again under it.
 	nextSeq int
+	// relayed counts the entries the chat.notify route appended
+	// (PostNotifyFrame), so a turn's "answered without a task" reading
+	// counts only the turn's own entries.
+	relayed int
 	// terminals records the terminal state of every task that has ended on
 	// this conversation, so a reader that arrives after the event still
 	// learns the answer rather than waiting for one that has been and gone.
@@ -646,6 +745,15 @@ type injectConversation struct {
 	// requester is the author of the last message injected here, which is
 	// the whole membership of a synthetic conversation. Roster returns it.
 	requester string
+	// matched records the tasks the gateway answered a turn with because
+	// the turn repeated a submission the record holds (SubmissionMatched):
+	// the turn started nothing, and the POST waiting on it answers with the
+	// first attempt's task.
+	matched injectIDLog
+	// recovered is whether the door has rebuilt this conversation from the
+	// session record (recoverConversation), or minted it on a POST that
+	// had just done so. Once per minting.
+	recovered bool
 }
 
 // InjectAdapter is the inject backend: an HTTP listener whose POST is an
@@ -654,16 +762,23 @@ type injectConversation struct {
 // drives Discord, and TaskObserver, so it can answer about the task a POST
 // started rather than making the caller parse chat text for it.
 //
-// Everything it holds is in memory and bounded. A restart loses the
-// transcripts and keeps the sessions: the session record is in the KV bucket
-// and the task's events are on the stream, which is where a conversation's
-// history actually lives.
+// Everything it holds is in memory and bounded. A restart drops the posts
+// and edits the relay made and keeps the sessions: the session record is in
+// the KV bucket and the task's events are on the stream, which is where a
+// conversation's history actually lives. A conversation the door doesn't
+// hold is rebuilt from those two (recoverConversation): a task entry for
+// each task, and for each that has ended, its result and its terminal. A
+// retried POST is answered through its submission key on the record
+// (#7456).
 type InjectAdapter struct {
 	listen string
 	token  string
 	// allowConfirm is whether the door takes intent "confirm"
 	// (Config.InjectConfirm); set once by AllowConfirm before Start.
 	allowConfirm bool
+	// keeper arms the plant route (inject_plant.go): the gateway's report
+	// keeper, handed over by realMain for an armed door alone. Under mu.
+	keeper ReportKeeper
 	// firstEventGrace is the gateway's, reported to callers and never
 	// enforced here; see injectResponse.FirstEventGraceSeconds.
 	firstEventGrace time.Duration
@@ -680,7 +795,7 @@ type InjectAdapter struct {
 	// floors is where an evicted conversation stopped, by key, so a re-mint
 	// of the same key carries on from it: its sequence, or a poller following
 	// `after` across an eviction under its running task would have the
-	// relay's later posts, renumbered from 1, filtered out as already read;
+	// relay's later posts, renumbered from the serving base, filtered out as already read;
 	// and the turn it had handed over that had not ended, or that turn's end
 	// would count on the new incarnation as a turn it never handed over and
 	// the one-turn-at-a-time guard would admit two messages at once.
@@ -714,6 +829,28 @@ type InjectAdapter struct {
 	// ProbeSink. Nil on a door run outside a gateway, where the read route
 	// reports that it could not look.
 	probe ConversationProbe
+	// tasks is the gateway's ConversationTasks, handed over in New through
+	// ConversationTasksSink, read like probe. Nil outside a gateway, where
+	// nothing is rebuilt.
+	tasks ConversationTasks
+	// recovering holds a channel per key whose rebuild is under way, closed
+	// when it ends, so two requests racing on one key don't both rebuild.
+	recovering map[string]chan struct{}
+	// settled is the keys a rebuild found nothing for (no record, or no
+	// task it could show), so a poll loop on one doesn't read the bus on
+	// every request; settledOrder bounds it at injectFloorCap.
+	settled      map[string]struct{}
+	settledOrder []string
+	// seqBase is the sequence a conversation minted with no floor starts
+	// at: the door's serving start in Unix milliseconds, set by Run and
+	// never lowered (InjectEntry.Seq). Zero before Run, so a door outside a
+	// gateway numbers from 1. Run starts nextID's count there too. A cursor
+	// from an earlier gateway stays below it while that gateway wrote fewer
+	// entries on the conversation than the milliseconds between the two
+	// serving starts, and the pods' clocks agree to well within that: a
+	// handover takes seconds, and one conversation's entries arrive far
+	// slower than one a millisecond.
+	seqBase int
 
 	// listener, when set, is an already-bound listener Run serves on instead
 	// of binding listen. Test injection only; the deployed adapter always
@@ -748,6 +885,8 @@ func NewInjectAdapter(listen, token string, firstEventGrace time.Duration, log *
 		directOf:        map[string]string{},
 		floors:          map[string]injectFloor{},
 		submissions:     map[string]*injectSubmission{},
+		recovering:      map[string]chan struct{}{},
+		settled:         map[string]struct{}{},
 		notify:          make(chan struct{}),
 	}, nil
 }
@@ -798,6 +937,14 @@ func (a *InjectAdapter) SetProbe(probe ConversationProbe) {
 
 // Run serves the endpoints until ctx is done.
 func (a *InjectAdapter) Run(ctx context.Context, handler func(InboundMessage)) error {
+	a.mu.Lock()
+	a.seqBase = max(a.seqBase, int(time.Now().UnixMilli()))
+	// Message ids count on from the same base, so a post this gateway
+	// makes never reuses an id an earlier gateway minted on the same
+	// conversation: a caller that saw that id edited would take the new
+	// post for the rolling line and miss the answer (#7456).
+	a.nextID = max(a.nextID, a.seqBase)
+	a.mu.Unlock()
 	a.handlerMu.Lock()
 	a.handler = handler
 	a.handlerMu.Unlock()
@@ -871,10 +1018,44 @@ func (a *InjectAdapter) Edit(conversation, messageID, text string) error {
 	return nil
 }
 
-// PostMessage and EditMessage record text only: a chat message falls back
-// to its text (ErrTextOnly), so a transcript reads as it did before chat
-// messages existed.
+// PostNotifyFrame records a chat.notify post aimed at the conversation (the
+// inject notifier's consoleFramePoster, NewInjectNotifier): a post entry, or
+// an edit entry naming messageID for a keyed post the route made before,
+// carrying the task the post reports on and its report mark, as the
+// console's notify frame does. An empty messageID mints a new one.
+func (a *InjectAdapter) PostNotifyFrame(conversation, messageID, text, replyTo string, report, edit bool) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	conv := a.conversationLocked(conversation)
+	if messageID == "" {
+		a.nextID = a.nextID + 1
+		messageID = injectMessageIDPrefix + strconv.Itoa(a.nextID)
+	}
+	kind := InjectEntryPost
+	if edit {
+		kind = InjectEntryEdit
+	}
+	// Every relayed entry is marked Report, the settled report or not: none
+	// is the turn's reply, and a turn's own reply carries no mark. Kept says
+	// which one is the settled report the gateway keeps (`report`).
+	a.appendLocked(conv, InjectEntry{Kind: kind, Text: text, MessageID: messageID, ReplyTo: replyTo, Report: true, Kept: report})
+	conv.relayed++
+	return messageID, nil
+}
+
+// PostMessage and EditMessage post text only: a chat message falls back to
+// its text (ErrTextOnly), so the posts read as they did before chat messages
+// existed. PostMessage first records the chat message it declines as a chat
+// entry (InjectEntryChat), with its text fallback whole and, for a chain's
+// final answer, the task it answers (AnswerTo), so an eval can grade the
+// layout a chat user would have seen; the text posts follow it as before.
+// An edit's chat message (a running task's plan) is not recorded.
 func (a *InjectAdapter) PostMessage(conversation string, m OutMessage) (string, error) {
+	if m.Chat != nil {
+		a.mu.Lock()
+		a.appendLocked(a.conversationLocked(conversation), InjectEntry{Kind: InjectEntryChat, Text: m.Text, Chat: m.Chat, AnswerTo: m.AnswerTo})
+		a.mu.Unlock()
+	}
 	return postTextOnly(a.Post, conversation, m)
 }
 
@@ -1181,13 +1362,15 @@ func (a *InjectAdapter) conversationLocked(key string) *injectConversation {
 			a.rememberFloorLocked(oldest, injectFloor{
 				nextSeq:     evicted.nextSeq,
 				outstanding: max(0, evicted.handed-evicted.turns),
+				relayed:     evicted.relayed,
+				recovered:   evicted.recovered,
 			})
 		}
 		delete(a.conversations, oldest)
 	}
 	a.mints++
 	floor := a.floorLocked(key)
-	conv := &injectConversation{nextSeq: floor.nextSeq, handed: floor.outstanding, terminals: map[string]string{}, gen: a.mints}
+	conv := &injectConversation{nextSeq: floor.nextSeq, handed: floor.outstanding, relayed: floor.relayed, terminals: map[string]string{}, gen: a.mints, recovered: floor.recovered}
 	a.conversations[key] = conv
 	a.order = append(a.order, key)
 	return conv
@@ -1201,6 +1384,11 @@ func (a *InjectAdapter) conversationLocked(key string) *injectConversation {
 type injectFloor struct {
 	nextSeq     int
 	outstanding int
+	// relayed is the relayed entries among the sequence's first nextSeq-1.
+	relayed int
+	// recovered carries injectConversation.recovered, so a re-mint isn't
+	// rebuilt again: its old tasks would replay above the floor.
+	recovered bool
 }
 
 // rememberFloorLocked records where an evicted conversation stopped, bounded
@@ -1217,7 +1405,8 @@ func (a *InjectAdapter) rememberFloorLocked(key string, floor injectFloor) {
 }
 
 // floorLocked is where a conversation minted under key starts: where its
-// evicted predecessor stopped, or at sequence 1 with nothing handed over. The
+// evicted predecessor stopped, or at the serving base (seqBase, 1 before Run)
+// with nothing handed over. The
 // floor is left in place rather than consumed, so the bound above stays by
 // eviction order; the next eviction of the key overwrites it. Caller holds
 // a.mu.
@@ -1225,7 +1414,7 @@ func (a *InjectAdapter) floorLocked(key string) injectFloor {
 	if floor, ok := a.floors[key]; ok {
 		return floor
 	}
-	return injectFloor{nextSeq: 1}
+	return injectFloor{nextSeq: max(1, a.seqBase)}
 }
 
 // appendLocked stamps and stores one entry, then wakes every waiting reader.
@@ -1268,14 +1457,23 @@ func (a *InjectAdapter) snapshot(key string, after int, taskID string) ([]Inject
 // injectCounts is what a waiting request records before handing a message
 // over, so it can tell this turn's work from the last one's.
 type injectCounts struct {
-	starts           int
-	accepted         int
-	publishFailed    int
-	entries          int
+	starts        int
+	accepted      int
+	publishFailed int
+	// entries counts the conversation's entries the turns made, the
+	// relayed ones (PostNotifyFrame) left out, so a wait comparing it with a
+	// later reading wakes on a turn's own entries alone. Numbering starts at
+	// the serving base (seqBase). It is not a cursor: see lastSeq.
+	entries int
+	// lastSeq is the conversation's last sequence, relayed entries
+	// included: the cursor a reply reads the entries after (snapshot), so
+	// a relayed entry before a POST doesn't pull earlier entries into it.
+	lastSeq          int
 	drops            int
 	turns            int
 	cancelsPublished int
 	queued           int
+	matched          int
 	// gen is the conversation's mint generation; see injectConversation.gen.
 	// Zero when the conversation did not exist when the counts were read.
 	gen int
@@ -1287,11 +1485,13 @@ func countsOf(conv *injectConversation) injectCounts {
 		starts:           conv.started.total,
 		accepted:         conv.accepted.total,
 		publishFailed:    conv.publishFailed.total,
-		entries:          conv.nextSeq - 1,
+		entries:          conv.nextSeq - 1 - conv.relayed,
+		lastSeq:          conv.nextSeq - 1,
 		drops:            conv.drops,
 		turns:            conv.turns,
 		cancelsPublished: conv.cancelsPublished,
 		queued:           conv.queued,
+		matched:          conv.matched.total,
 		gen:              conv.gen,
 	}
 }
@@ -1330,6 +1530,9 @@ type injectTurn struct {
 	// the position has been evicted from the log (injectIDLog.at).
 	accepted, failed, started string
 	acceptedGone, failedGone  bool
+	// matched is the first task past prior's count that the gateway
+	// answered a repeated submission with (SubmissionMatched), or "".
+	matched string
 }
 
 // turnSince is the conversation's state since prior, read at once.
@@ -1347,6 +1550,7 @@ func (a *InjectAdapter) turnSince(key string, prior injectCounts) injectTurn {
 	turn.accepted, turn.acceptedGone = conv.accepted.at(prior.accepted)
 	turn.failed, turn.failedGone = conv.publishFailed.at(prior.publishFailed)
 	turn.started, _ = conv.started.at(prior.starts)
+	turn.matched, _ = conv.matched.at(prior.matched)
 	return turn
 }
 
@@ -1427,7 +1631,9 @@ func (a *InjectAdapter) waitCh() <-chan struct{} {
 	return a.notify
 }
 
-// handleInject is POST /inject: one inbound chat message.
+// handleInject is POST /inject: one inbound chat message. A turn answering a
+// report relayed onto its conversation names that report's task in replyTo
+// (injectRequest.ReplyTo); with none, it carries no kept report.
 func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 	// First, before the method and before the body: an unauthenticated
 	// caller learns nothing from this door, not which methods it takes and
@@ -1487,6 +1693,10 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		injectError(w, http.StatusBadRequest, "parameters go with a profile; platform takes none")
 		return
 	}
+	if req.ReplyTo != "" && !lib.ValidSubjectToken(req.ReplyTo) {
+		injectError(w, http.StatusBadRequest, "replyTo is not a task id")
+		return
+	}
 
 	a.handlerMu.RLock()
 	handler := a.handler
@@ -1524,12 +1734,16 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		defer a.completeSubmission(sub, "",
 			"the first POST with this message id aborted before its turn answered", injectRefusalNoAnswer)
 	}
+	// A conversation an earlier gateway held is rebuilt first, so the turn
+	// lands on its history and a repeat of a submission it holds is
+	// answered with a task this door can show.
+	recovered := a.recoverConversation(turnCtx, key)
 	// Recorded before the turn, so Roster answers for this conversation even
 	// if the gateway reads it inside handleInbound. It also mints the
 	// conversation, which is why it comes before the counts: read from a
 	// conversation that exists, they carry its generation, and the wait can
 	// tell an eviction under it from a turn that did nothing.
-	a.noteRequester(key, req.Author)
+	a.noteRequester(key, req.Author, recovered)
 	// Read the counters BEFORE handing the message over, and only once no
 	// earlier turn is still running, so the wait below cannot mistake a
 	// previous turn's task or reply for this one's.
@@ -1560,6 +1774,10 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		Intent:       req.Intent,
 		Profile:      req.Profile,
 		Parameters:   req.Parameters,
+		ReplyTo:      req.ReplyTo,
+		// The durable dedupe's key, over the caller's own id only: a minted
+		// id can't repeat (injectSubmissionKey).
+		SubmissionKey: injectSubmissionKey(key, req.MessageID, req.Intent, req.Profile, req.Text),
 		// Stamped rather than inferred: this door can be armed beside a real
 		// backend, and the authority block has to name the door the message
 		// came through rather than the backend the process was configured
@@ -1575,7 +1793,14 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		a.log.Info("inject: the door started nothing for a POST",
 			"conversation", key, "messageId", messageID, "refusal", refusal, "note", note)
 	}
-	entries, _, _ := a.snapshot(key, prior.entries, "")
+	matched := note == injectMatchedNote
+	since := prior.lastSeq
+	if matched {
+		// The answer is an earlier attempt's, so the whole transcript, as an
+		// in-memory duplicate is answered (answerDuplicate).
+		since = 0
+	}
+	entries, _, _ := a.snapshot(key, since, "")
 	writeJSON(w, http.StatusOK, injectResponse{
 		Conversation:           key,
 		TaskID:                 taskID,
@@ -1585,16 +1810,22 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		Note:                   note,
 		Refusal:                refusal,
 		FirstEventGraceSeconds: int(a.firstEventGrace / time.Second),
+		Deduplicated:           matched,
 	})
 }
 
 // noteRequester records who is talking on a conversation, for Roster and
-// OpenDirect.
-func (a *InjectAdapter) noteRequester(key, author string) {
+// OpenDirect. recovered is whether the request has just rebuilt the
+// conversation from its record (or found nothing to rebuild), so the mint
+// here needn't be rebuilt again.
+func (a *InjectAdapter) noteRequester(key, author string, recovered bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	conv := a.conversationLocked(key)
 	conv.requester = author
+	if recovered {
+		conv.recovered = true
+	}
 	a.noteDirectLocked(author, key)
 }
 
@@ -1673,7 +1904,7 @@ func (a *InjectAdapter) handleCancel(w http.ResponseWriter, r *http.Request, key
 		messageID = injectInboundIDPrefix + randHex(messageIDHexWidth)
 	}
 	// Requester first, then the claim, for the reasons handleInject gives.
-	a.noteRequester(key, req.Author)
+	a.noteRequester(key, req.Author, false)
 	deadline := time.Now().Add(injectSubmitWait)
 	// The claim is taken on a context the client cannot end: a caller that
 	// gives up while an earlier turn is still running has still asked for
@@ -1707,7 +1938,7 @@ func (a *InjectAdapter) handleCancel(w http.ResponseWriter, r *http.Request, key
 		a.log.Info("inject: the door published no cancel for a cancel request",
 			"conversation", key, "messageId", messageID, "refusal", refusal, "note", note)
 	}
-	entries, _, _ := a.snapshot(key, prior.entries, "")
+	entries, _, _ := a.snapshot(key, prior.lastSeq, "")
 	writeJSON(w, http.StatusOK, injectResponse{
 		Conversation:           key,
 		MessageID:              messageID,
@@ -1812,6 +2043,12 @@ func (a *InjectAdapter) awaitTurn(ctx context.Context, key string, prior injectC
 		if turn.accepted != "" {
 			return turn.accepted, "", ""
 		}
+		if turn.matched != "" {
+			// The turn repeated a submission the record holds, and the
+			// gateway started nothing: the first attempt's task is the
+			// answer, as an in-memory duplicate's is (answerDuplicate).
+			return turn.matched, injectMatchedNote, ""
+		}
 		if turn.failed != "" {
 			return "", fmt.Sprintf("the gateway minted task %s and could not put it on the bus; "+
 				"it has released the conversation and nothing is running", turn.failed), injectRefusalPublishFailed
@@ -1915,11 +2152,15 @@ func (a *InjectAdapter) handleConversation(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	raw := strings.TrimPrefix(r.URL.Path, conversationsPath)
-	// The cancel route lives under the conversation it acts on, so one
-	// pattern serves both and the key is parsed once.
+	// The cancel and plant routes live under the conversation they act on,
+	// so one pattern serves all three and the key is parsed once.
 	cancel := strings.HasSuffix(raw, cancelSuffix)
 	if cancel {
 		raw = strings.TrimSuffix(raw, cancelSuffix)
+	}
+	plantReport := !cancel && strings.HasSuffix(raw, plantReportSuffix)
+	if plantReport {
+		raw = strings.TrimSuffix(raw, plantReportSuffix)
 	}
 	if raw == "" {
 		injectError(w, http.StatusBadRequest, "no conversation in the path")
@@ -1939,6 +2180,10 @@ func (a *InjectAdapter) handleConversation(w http.ResponseWriter, r *http.Reques
 	}
 	if cancel {
 		a.handleCancel(w, r, key)
+		return
+	}
+	if plantReport {
+		a.handlePlantReport(w, r, key)
 		return
 	}
 	if r.Method != http.MethodGet {
@@ -1966,6 +2211,9 @@ func (a *InjectAdapter) handleConversation(w http.ResponseWriter, r *http.Reques
 		injectError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// A conversation an earlier gateway held is rebuilt before it is read,
+	// so a caller following `after` from that gateway reads on.
+	a.recoverConversation(r.Context(), key)
 	var probed *probeReport
 	if probeAsked != 0 {
 		probed = a.runProbe(r.Context(), key, taskID, chainUsage)
@@ -2049,6 +2297,26 @@ func (a *InjectAdapter) runProbe(ctx context.Context, key, taskID string, chainU
 		ChildUsage:      state.ChildUsage,
 		UsagePartial:    state.UsagePartial,
 		ChildAddressees: state.ChildAddressees,
+		ChildCount:      state.ChildCount,
+		Route:           state.Route,
+		SessionPod:      state.SessionPod,
+	}
+	if state.Children != nil {
+		kids := make([]probeChild, 0, len(state.Children))
+		for _, c := range state.Children {
+			kids = append(kids, probeChild{
+				TaskID:         c.TaskID,
+				Addressee:      c.Addressee,
+				ExecutorState:  string(c.State),
+				Final:          c.Final,
+				Unread:         c.Unread,
+				Result:         truncateRunes(c.Result, injectMaxEntryBytes),
+				Reason:         truncateRunes(c.Reason, injectMaxEntryBytes),
+				Question:       truncateRunes(c.Question, injectMaxEntryBytes),
+				TerminalSource: string(c.TerminalSource),
+			})
+		}
+		report.Children = &kids
 	}
 	// Non-nil is the fact that the stream was read (ConversationState.
 	// Activity), and the pointer carries that fact onto the wire.

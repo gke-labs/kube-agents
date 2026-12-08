@@ -2,7 +2,7 @@
 
 - **Author:** [@bnaylor]
 - **Date:** 2026-08-24
-- **Status:** merged design of record; the gateway program is implemented (`a2a/gateway`: session registry, authority block, interceptors, supervisor duties, Discord, Google Chat, Slack and Teams adapters, the console adapter, and the A2A door with its eval, Google sign-in and Microsoft Entra sign-in identity classes); the operator renders the gateway Deployment, its env, the `A2A_SPAWN_SESSIONS` arming and the console door (`A2A_CONSOLE_DOOR=true`, so a gateway with no chat backend starts on the console alone) under `mode: next` (`platformagent_a2a_manifests.go`), with the metrics listener (`A2A_METRICS_PORT`, container port `a2a-metrics`) and the gateway's own metrics-only NetworkPolicy (the collector and the operator, on 9096) on every next gateway (see "Metrics"), plus, under its own eval flag, the inject backend below and its Service, principal map, token Secret and gateway fence, and under its own flag the A2A door and the same four objects (but not yet the env of either sign-in class, Google or Entra); and, when `spec.integration.googleChat` is enabled under `next`, the Google Chat adapter's env (the home channel the chat.notify route posts to included), its projected relay token, and the broker's side of it (the A2A relay instance on the install's one subscription, `CREDENTIAL_PROXY_A2A_CHAT_AUDIENCE`, the gateway's ServiceAccount on `CREDENTIAL_PROXY_ALLOWED_CALLERS` and in `CREDENTIAL_PROXY_A2A_CHAT_CALLERS`, and the broker NetworkPolicy admitting the A2A gateway pod, the same four widened when the Teams backend is armed, `a2aRelayCaller`); the legacy Hermes consumer is not rendered under `next`, so the composition's one Chat subscription is the whole of the Pub/Sub the install needs; and, when `spec.integration.slack` is enabled, with Chat or without it, the Slack adapter's env (`SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN` through the CR's `botTokenSecretRef` and `appTokenSecretRef`, and the CR's `allowedUsers` as `A2A_SLACK_ALLOWED_USERS` and `A2A_SLACK_ALLOW_ALL_USERS`, and the home channel the chat.notify route posts to as `A2A_SLACK_HOME_CHANNEL`), with the legacy consumer - the broker's Socket Mode relay and the Hermes slack platform - not rendered, so one Slack app has one Socket Mode connection; and the `a2a-slack-principal-map` mount either; of the pieces "Sessions by default" names as transition work, the `/session` opt-in is built (`a2a/gateway`: `/session`, `/session <text>`, `/session off`); the session pod's temporary read-only cluster view (a third broker caller under the operator's `A2A_SESSION_CLUSTER_VIEW` flag, off by default) is built, its replacement by the profile path is tracked in #6483, and the flag doesn't change the route: `defaultRoute: session` routes plain turns to session pods with the view on or off, the view is on only where the operator's flag is `true`, and making it the session route's default is a later step of #6538; the gateway-minted child task is built (a session asks with the `delegate` artifact; the gateway checks the platform agent's allowlist - the turn's requester, every steer author, and every author the conversation's current incarnation has seen - mints with the turn's authority and `via`, and wakes the session on the child's terminal; one live delegation per conversation, `A2A_DELEGATION_DEPTH_MAX` 3, and `A2A_DELEGATION_WIDTH_MAX` 10, a batch's results coming back in one wake and one stop canceling the conversation's whole task tree); the session pod's persona and the cluster agent's read-only GKE diagnosis skills ship in the worker image (`a2a/cmd/session-persona`); not yet the `chat` profile's own skills (discovery and standing state, below) or the default flip, whose switch is built: the PlatformAgent's `spec.harness.tuning.defaultRoute`, which the operator renders as `A2A_DEFAULT_ADDRESSEE` and which stays `platform` when unset until the flip, a later change gated on evidence; `defaultRoute: session` opts an install in, with the session cap fitted to the live `TASKS` stream's width (`status.effectiveSessionCap`)
+- **Status:** merged design of record; the gateway program is implemented (`a2a/gateway`: session registry, authority block, interceptors, supervisor duties, Discord, Google Chat, Slack and Teams adapters, the console adapter, and the A2A door with its eval, Google sign-in and Microsoft Entra sign-in identity classes); the operator renders the gateway Deployment, its env, the `A2A_SPAWN_SESSIONS` arming and the console door (`A2A_CONSOLE_DOOR=true`, so a gateway with no chat backend starts on the console alone) under `mode: next` (`platformagent_a2a_manifests.go`), with the metrics listener (`A2A_METRICS_PORT`, container port `a2a-metrics`) and the gateway's own metrics-only NetworkPolicy (the collector and the operator, on 9096) on every next gateway (see "Metrics"), plus, under its own eval flag, the inject backend below and its Service, principal map, token Secret and gateway fence, and under its own flag the A2A door and the same four objects (but not yet the env of either sign-in class, Google or Entra); and, when `spec.integration.googleChat` is enabled under `next`, the Google Chat adapter's env (the home channel the chat.notify route posts to included), its projected relay token, and the broker's side of it (the A2A relay instance on the install's one subscription, `CREDENTIAL_PROXY_A2A_CHAT_AUDIENCE`, the gateway's ServiceAccount on `CREDENTIAL_PROXY_ALLOWED_CALLERS` and in `CREDENTIAL_PROXY_A2A_CHAT_CALLERS`, and the broker NetworkPolicy admitting the A2A gateway pod, the same four widened when the Teams backend is armed, `a2aRelayCaller`); the legacy Hermes consumer is not rendered under `next`, so the composition's one Chat subscription is the whole of the Pub/Sub the install needs; and, when `spec.integration.slack` is enabled, with Chat or without it, the Slack adapter's env (`SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN` through the CR's `botTokenSecretRef` and `appTokenSecretRef`, and the CR's `allowedUsers` as `A2A_SLACK_ALLOWED_USERS` and `A2A_SLACK_ALLOW_ALL_USERS`, and the home channel the chat.notify route posts to as `A2A_SLACK_HOME_CHANNEL`), with the legacy consumer - the broker's Socket Mode relay and the Hermes slack platform - not rendered, so one Slack app has one Socket Mode connection; and the `a2a-slack-principal-map` mount either; of the pieces "Sessions by default" names as transition work, the `/session` opt-in is built (`a2a/gateway`: `/session`, `/session <text>`, `/session off`); the session pod's temporary read-only cluster view (a third broker caller) is built and on by default on the session route (#6538, #6987), with the operator's `A2A_SESSION_CLUSTER_VIEW` as an override until its replacement by the profile path (#6483), and the flag doesn't change the route: `defaultRoute: session` routes plain turns to session pods with the view on or off; the gateway-minted child task is built (a session asks with the `delegate` artifact; the gateway checks the platform agent's allowlist - the turn's requester, every steer author, and every author the conversation's current incarnation has seen - mints with the turn's authority and `via`, and wakes the session on the child's terminal; one live delegation per conversation, `A2A_DELEGATION_DEPTH_MAX` 3, and `A2A_DELEGATION_WIDTH_MAX` 10, a batch's results coming back in one wake and one stop canceling the conversation's whole task tree); the session pod's persona and the cluster agent's read-only GKE diagnosis skills ship in the worker image (`a2a/cmd/session-persona`); not yet the `chat` profile's own skills (discovery and standing state, below) or the default flip, whose switch is built: the PlatformAgent's `spec.harness.tuning.defaultRoute`, which the operator renders as `A2A_DEFAULT_ADDRESSEE` and which stays `platform` when unset until the flip, a later change gated on evidence; `defaultRoute: session` opts an install in, with the session cap fitted to the live `TASKS` stream's width (`status.effectiveSessionCap`)
 
 ## Purpose
 
@@ -144,7 +144,7 @@ gives users today, the adapter owes the same stdin path to `input-required` anyw
 each steer carries its own `authority` block, so group-room attribution stays clean. A
 cancel affordance ("stop") maps to `kind: cancel` and stays the hard interrupt; its chat
 gesture is Slack's native Stop on an Agent Session and the drawn Stop button on Google Chat's
-status line (the adapter sections; amended 11/5), and none on the console or Discord.
+and Teams's status line (the adapter sections; amended 11/5), and none on the console or Discord.
 
 **The deterministic interceptors (amended 8/31).** The gateway holds no model, so its
 affordances are literal: a small set of normalized phrases and prefixes, deterministic
@@ -157,7 +157,7 @@ by construction. Three interceptors run on each turn, ahead of the routing above
   live claim about the executor. It never reaches the executor.
 - **Stop.** "stop" / "cancel" / "abort", exact after normalization - the text form of
   the cancel affordance above; the backend gestures above land on the same path as
-  `IntentCancel` (amended 11/5). On Google Chat, the word with a task running and a
+  `IntentCancel` (amended 11/5). On Google Chat and on Teams, the word with a task running and a
   status line is answered as the Stop button's press is: on the line, with no post (The
   Stop button, in the Google Chat adapter section; amended 11/6). Every other backend keeps
   the posted replies: the console and Discord draw no button, and the posts are their
@@ -167,9 +167,10 @@ by construction. Three interceptors run on each turn, ahead of the routing above
   "non-detached" below mean exactly this state and its absence.
   One stop cancels the conversation's whole task tree (amended for fan-out, #5682):
   the task holding the conversation, the AgentProfile parents waiting open on it,
-  and, walking down from the chain's root through each task's children, every
-  other task of the tree the gateway hasn't seen end, a fan-out's children
-  included. Each gets a cancel on its own addressee's `…in`, is marked canceled on
+  and, walking down from the chain's root through each task's children and
+  from each child to the wake its end started (a wake may delegate again,
+  #6861), every other task of the tree the gateway hasn't seen end, a fan-out's
+  children included. The walk also starts at the stopped task itself. Each gets a cancel on its own addressee's `…in`, is marked canceled on
   its history entry, and gets its `DISPATCH_STOPS` record when it is a
   profile task; a task that keeps its own line on its history entry (a batch child,
   a delegating turn) has it closed on "🛑 stopped". A task that has already ended is
@@ -321,7 +322,12 @@ target is not reachable from here. A steer into a running task that holds `Chang
 structured confirm started, or its child or wake) is refused from every door (rule
 `steer-change-requested`): it is not published, its author is not recorded, and the room is
 told to stop the task and confirm again. That covers an `input-required` answer and a choice
-click too, since both arrive as steers.
+click too, since both arrive as steers. A steer into a running task whose grant carries the
+`interactive` run claim (a person's own profile turn, #5624), or a person's own session turn that
+qualifies for a session turn credential, whether or not it was minted ([spec-a2a-payloads.md](spec-a2a-payloads.md)), from anyone but that task's
+requester is refused too (rule `steer-not-requester`), whatever their tier, and so is a steer into
+any task below such a turn (its owner is copied down the chain as each task is minted): it is not published,
+its author is not recorded, and the room is told only the requester can add to it. Past the ask bound (`AskTTL`), which clears who the requester was, even the requester's own steer is refused, and the room is told the task no longer takes input.
 
 **The busy notice.** The gateway tells a person when their turn is going to wait, on the
 turn's own status line. Once a fixed-route turn's task is on the bus, the gateway counts the
@@ -359,6 +365,38 @@ the line's first edit as the task going to `working`, so a queued edit would rep
 no worker has as running, and the inject door hands every edit to the eval harness. The
 fallback post would be worse again, since both read every unedited post of a task as its
 output.
+
+**The waiting notice.** A delegated child's line gets the same kind of notice from the reap
+scan, since a child is minted by the session and no turn is there to count for it. It is for a
+single child of an AgentProfile (one with a tier) that holds the conversation's active task:
+a fan-out child doesn't hold the active task (a status ask lists it as `waiting to start`), and a platform child has no profile queue to
+wait in. A child whose line is still at submitted between 30 seconds after its submission and
+the first-event grace, with nothing on its stream (probeTask, the never-started test), has its
+own line edited to "⏳ **waiting** — the cluster agent hasn't started on this yet", with "; N
+other requests sent through me are waiting for it too" when there are others. The scan runs
+every minute, so the notice lands 30 to 90 seconds in. It claims no cause: busy workers, a
+dispatcher queue, a cold pod and a dispatcher that is down all look the same from the gateway,
+which sees only an empty stream. The line leaves out the "(delegated to …)" note the relay
+renders, since it names the profile already; the relay's first render past submitted puts it
+back. N is this gateway's other children for the same profile and tier, single or fan-out,
+not cancelled or ended, inside their own grace (`A2A_FIRST_EVENT_GRACE`, or the fan-out
+queue allowance below), with empty streams. The grace filter matters: past it an empty
+stream is a child that never started and was released, or one whose events aged out of the
+stream, and session records keep both for a week. It is counted once per profile and tier per
+reap pass from the session records and the stream, not from relay state. The record is marked
+(`waitingNoticeAt`, with the count) before the edit, and the line is edited again only when the
+count or the line changes. The edit is made under the conversation's session lock and only
+while the line is still submitted, and sets the relay's `busyShown` so its own submitted render
+doesn't replace it; its first edit past submitted does. A restart drops the relay's render
+state; since the stream was just read empty, a child with none is taken as still submitted
+and given fresh state as the relay would give it, so the notice and the close below survive a
+rollout. Doors that read the line as data (`busyNoticeBackend`, by the delegating turn's
+backend) get none. At the first-event grace, a line that carries the notice is closed in place
+to "⚠️ **didn't start** — the cluster agent didn't start on this in 10 minutes; ask again to
+start a new request" instead of the grace's separate post, so no
+⏳ is left on a line nothing will move. A child first seen past the grace, after an outage, gets
+no notice and the grace's post as before. The grace itself, its marker and its release are
+unchanged, and nothing is published.
 
 ## The Delegate flow (added 8/31)
 
@@ -466,11 +504,11 @@ one (`widthMax`, from `A2A_DELEGATION_WIDTH_MAX`), so a pod talking to a gateway
 batches sees the single-child tool unchanged, and the adapter refuses a batch longer than the width
 it was told before anything is published. A batch is still one call, one artifact and the end of
 the turn. The worker adapter serves it to the harness as one MCP tool, `mcp__a2a__delegate`,
-over a stdio server the harness is started with via `--mcp-config` (every harness argv, with the
-tool or without it, also carries `--strict-mcp-config` and `--setting-sources user`, so no turn
-loads MCP servers or project settings from the scratch directory, which an earlier turn in a
-reused pod could have written; a reused pod also removes the harness's user settings file before
-each turn); calling it is what ends the
+over a stdio server that the adapter names in the envelope of each turn that can delegate (the
+core-agent harness takes its MCP servers only from that envelope and loads nothing on its own, a
+rule that the test `TestTheHarnessCallsNoDiscovery` holds, so no core-agent turn loads MCP
+servers or project settings from the scratch directory, which an earlier turn in a reused pod
+could have written); calling it is what ends the
 turn - the turn's own result is the one line `delegated to platform` - before the gateway has
 even seen the request. `A2A_DELEGATE_TOOL=off` is the tool's own switch, read wherever the tool
 is advertised or served, and it governs the tool even over an explicit `A2A_ALLOWED_TOOLS`
@@ -574,12 +612,13 @@ child still running is left active. A known limit: a child that hangs without en
 further delegation in its conversation until its terminal arrives (from its executor or the
 supervisor) or the record is reaped.
 
-One exception stands while its flag is on: the session pod's temporary read-only cluster view
+One exception stands while the view is on (the session route's default, or the operator's
+`A2A_SESSION_CLUSTER_VIEW=true`): the session pod's temporary read-only cluster view
 (`spec-mode-switch.md`, "Switches inside `next`") lets a session read clusters through the
 credential broker directly, with the platform agent's scope and no child task, so the only gate
 between the requester and that read is the gateway's ingress allowlist, not the target's
-`AllowedUsers`. Its replacement by the profile path is tracked in #6483. The flag doesn't change the route: `defaultRoute: session` routes plain turns to session pods with it on (#6538, 2026-11-20). Until it is replaced, on an install whose
-operator has turned the flag on and whose CR narrows the platform agent's allowlist, a person the
+`AllowedUsers`. Its replacement by the profile path is tracked in #6483. The flag doesn't change the route: `defaultRoute: session` routes plain turns to session pods with it on (#6538, 2026-11-20). Until it is replaced, on an install with the
+view on whose CR narrows the platform agent's allowlist, a person the
 gateway refuses a delegation to `platform` can still read its clusters through a session's view.
 
 Delegation ends the turn. A session's turn is a conversation turn, bounded at thirty minutes
@@ -587,8 +626,8 @@ by the `chat` profile's own deadline, and the executors it delegates to run to t
 two do not nest. When the session delegates, its turn completes with a reply that says so
 ("delegated to `platform`, task `t_…`"), the gateway relays the child's events into the
 thread as it does for any task, and the child's terminal wakes the session for one more turn
-with the child's result as its input, so the session can synthesize it (the wake can't delegate
-again; below). A follow-up
+with the child's result as its input, so the session can synthesize it (whether the wake may delegate
+again is the gateway's call; below). A follow-up
 the human sends while the child runs steers the child, through the gateway, as follow-ups do
 today: the platform executor queues each one and answers it after the current turn (on its
 `api` executor; the `cli` executor refuses it `no-resume`), and
@@ -700,14 +739,7 @@ link in the mint's own write, the refusal in its own - so neither path runs a re
 child's result is already posted, so it tells the session to reply with what it means rather than
 repeat it; to a program behind a door, which sees only the wake's reply, it asks for the whole
 answer. Either way it says to state plainly when the child failed or reports more work still
-running. When the child handed its work to kanban cards, a line after the header says a Cluster Agent card's report posts into the conversation on its own (#3258). Two signals count: the terminal's chat mark with `ask` set and no `settle` (Slack with `KAGE_SLACK_UX` on), and the `handoff` artifact (spec-a2a-payloads), which the bridge's API executor publishes on any recorded route, Google Chat and Slack with the flag off included. The wake has no delegate tool: a pod spawned for a wake that serves one task gets
-`A2A_DELEGATE_TOOL=off` from the spawner, and a pod that serves every turn has the tool turned
-off by its adapter for each task whose authority block carries `via`, which only a wake's does
-and only the gateway can publish. A wake that could delegate read an interim answer such as "still
-checking, the results will post here" as a reason to ask again, and each ask woke another pod
-until the depth bound refused, with nothing answered. A message the person sends while the wake
-runs steers the wake like any other running turn, so it is answered without the tool as well. A
-question sent after the wake answers is a new human turn and has the tool.
+running. When the child handed its work to kanban cards, a line after the header says a Cluster Agent card's report posts into the conversation on its own (#3258). Two signals count: the terminal's chat mark with `ask` set and no `settle` (Slack with `KAGE_SLACK_UX` on), and the `handoff` artifact (spec-a2a-payloads), which the bridge's API executor publishes on any recorded route, Google Chat and Slack with the flag off included. Since #6861 a session wake may delegate again, within the depth bound. The gateway grants it only when the wake is in a session's chain and not below a schedule, its depth is under `A2A_DELEGATION_DEPTH_MAX`, and no Cluster Agent card report is still to come. The grant is `delegate: true` on the wake's `via`, which only the gateway can publish. A pod spawned for a granted wake gets the delegate tool, and a pod that serves every turn keeps it for that task. A granted wake delegates only to an agent profile: a delegation to `platform` from a wake is refused (`delegation.target`), its delegate-targets list leaves `platform` out, and a change the person still needs is theirs to ask for on their own turn. The granted wake's guide says not to delegate again for anything the result says is still running or will follow, only for a different read, and to name any change still needed rather than ask for it. Every other wake runs without the tool: a pod spawned for one gets `A2A_DELEGATE_TOOL=off` from the spawner, and a pod that serves every turn turns it off for any task whose `via` lacks the grant. Its guide says it can't delegate on this turn, and the gateway refuses a delegation from it anyway (`delegation.wake`). A wake that could delegate on any interim answer such as "still checking, the results will post here" asked again, and each ask woke another pod until the depth bound refused, with nothing answered (#2819). A wake's delegations are held to the depth and width bounds like any turn's. A message the person sends while the wake runs steers the wake like any other running turn. A question sent after the wake answers is a new human turn and has the tool.
 
 **To a program behind a door, the chain is one task.** A caller through the A2A door (or the
 inject door) submitted one task, so the gateway tells the adapter's task observers about the chain
@@ -716,7 +748,9 @@ entry of the chain), and never names the child or the wake: no start, accept, de
 terminal under either id. The turn that delegated ends quietly, and the root's one deliverable and
 terminal come at the chain's end - the wake's result, then the wake's terminal, in that order; when
 no wake runs, the root ends `canceled` for a requester's `stop` and `failed` with
-`reason: wake-not-started - …` otherwise, with nothing delivered. The hand-off line
+`reason: wake-not-started - …` otherwise, with nothing delivered. The gateway logs the
+wake-not-started end as a second `task terminal` line under the root's id: its `state` is `failed`
+and its `source` is `gateway-chain-end`, a source only the log carries. The hand-off line
 (`delegated to <addressee>`) is never a deliverable: a session turn whose stream carries a delegate
 request and which minted no child ends the root `failed`, with nothing delivered -
 `reason: delegation-refused - <the room's notice>` when the gateway refused it, and
@@ -771,11 +805,45 @@ in the KV only) and its pseudonymized attribution, so a child minted later and t
 it run under the turn that asked. Working
 state richer than the transcript primer rehydrate builds today - what the session has
 discovered and decided, keyed by `contextId` - is part of the same work, so a resumed
-conversation is a resumed agent. A warm pool of ready pods is deferred; the cold start is
-paid.
+conversation is a resumed agent.
+
+A new conversation's first turn takes a warm pod when one is ready, so it skips scheduling and
+the image pull; every later turn pays the harness start as before. On the session route the
+leader gateway keeps `A2A_WARM_SESSIONS` warm pods (`spec.harness.tuning.warmSessions`, default 1,
+0 off; the operator renders the variable only where the install resolves to the session route,
+so on platform no warm pod runs), at most
+the cap less one and fewer while live sessions fill the cap (`a2a/gateway/warm_pool.go`). A warm
+pod is the session pod `Spawn` builds, created through the same CREATE-only path and admission
+policy, with no task or conversation annotation and an `a2a.kubeagents.dev/warm` mark. It has a
+freshly minted name, never one `TASKS` holds anything for (a minted name can repeat an earlier
+pod's within the stream's retention, so the pool mints again), and its adapter starts without
+`TASK_ID` (`A2A_SESSION_WARM`), opens its task watcher on its own `…in` subjects reading only
+what is published from then on, and reports Ready once the watcher's consumer exists,
+from a loopback endpoint that keeps answering for the pod's life. It carries a digest of the
+spec it was made with (`a2a.kubeagents.dev/warm-shape`), so after a release or a config change
+the old pods are never claimed and the pool replaces them. A
+session pod's bus identity is its name, so the gateway claims a warm pod by setting the
+record's bus session and addressee to the pod's name instead of minting one. Nothing is
+re-bound: the capability names the pod, and its grants are what a fresh spawn under that
+name gets, so an unclaimed pod can run nothing. Only a session-routed conversation with no
+earlier turn claims one (a warm pod has no primer, which is read once at start), never a
+one-shot Delegate, and with none ready the turn spawns cold. A pod `TASKS` holds anything for
+on its subjects (anything published within the stream's retention) is never claimed, whatever
+the claim index says, and counts as a live session. The gateway cannot patch the
+pod, so the claim goes in the session-state bucket (`warm.<pod>` naming the conversation),
+and the cap count, the cap eviction and both sweeps read the claim in place of the
+annotations; an unclaimed warm pod holds no cap slot and is no stranded orphan. The pool
+replaces an unclaimed pod at 25 minutes; its adapter exits unclaimed at 30, which is what
+frees it under a gateway that predates the pool, whose sweep deletes an ended pod with no
+task annotations. A claimed pod has no such bound there: it lasts until its conversation is
+reaped or its deadline, and that gateway's cap counts it but its eviction can't choose it, since
+the pod carries no session key and the gateway can't patch one on. A warm pod's deadline is
+that 30 minutes plus a reused pod's lifetime, and a claimed pod takes turns only as long as one
+spawned at the claim would (`podClaimedAt` on the record). Each warm pod takes one `TASKS` consumer and one pod in the session quota, and warm pods use only consumers the session cap leaves spare (`status.effectiveWarmSessions`): the cap is fitted as before, and a stream with none spare runs without a warm pod rather than losing a session. A new `TASKS` is created with room for them. Recycling is quiet: the readiness probe waits out the adapter's start rather than failing during it, and the pool and the sweep log at info and record no Event. On Autopilot without Pod bursting a warm pod is billed at the per-Pod minimum of 250m and 512Mi.
 
 What this costs is pods: one per live conversation, bounded by the session cap and the
-idle TTL. That is the figure to measure before the default flips.
+idle TTL, and the warm pods, one session pod's requests each. That is the figure to measure
+before the default flips.
 
 ## Routing to AgentProfiles (added 10/28)
 
@@ -791,10 +859,10 @@ leaves the record as it was:
    `project`, `location` and `cluster` parameters takes a cluster target. A profile pinned to a
    cluster (`clusterRef`) takes only that cluster, and gets its own cluster's parameters when it
    is addressed with none; a profile that takes a target and whose card sets `yieldToPinned`
-   (the generic cluster agent) yields to the one profile pinned to it, and one that doesn't (a
-   specialist) keeps the task; two profiles pinned to one cluster is refused rather than
-   guessed between; a profile
-   that takes no target refuses one.
+   (the generic cluster agent) yields to the one profile pinned to it that doesn't set
+   `scriptsOnly`, and one that doesn't (a specialist) keeps the task; two such profiles pinned
+   to one cluster is refused rather than guessed between; a profile that takes no target
+   refuses one.
 2. **Scope.** The target is checked against the install's `spec.scope`, from the `scope.json`
    the operator mounts into the gateway pod (`A2A_SCOPE_FILE`), read per task. An exclusion
    refuses, and `exclude.projects` matches as the reconcile does: an ID or a shell-style glob
@@ -836,8 +904,15 @@ steered into that task. A profile task may delegate in turn, under the same chec
 turn except the incarnation's author set, since a warm worker is reset between tasks. Like a
 session turn, it delegates once: a second request from the same task is dropped as a repeat,
 because nothing yet tells a new request from a redelivered one. A session turn's one request may
-be a batch (above, the delegation primitive); a profile task's may not yet, since nothing lets a
-parent waiting open take several child results. A profile parent is also held to its own chain
+be a batch (above, the delegation primitive), and so may a profile task's. A profile parent's
+batch is minted as a session's is, the checks below applying to every entry and the batch whole
+or not run, and the parent keeps the conversation while its children run. It isn't woken at the
+last end: each child's end reaches it as its own `childResult`, naming the batch entry, as that
+child ends (`spec-a2a-payloads.md`, "Task parameters and child results"). While the batch runs,
+text in the conversation is refused, as during any fan-out, since which task it was meant for
+isn't the gateway's to guess; a stop reaches the parent and every child. The parent's own end
+gives the conversation up, even with children still running, and those children are cancelled,
+as a stop would cancel them. A profile parent is also held to its own chain
 and scope, checked at the child's mint because the child is a fresh root the verifier never
 compares with its parent. Each profile task records its scope and the profiles of the waiting
 profile tasks above it (its chain) when it's minted. The chain starts afresh at a top submission,
@@ -848,31 +923,92 @@ head may start one child of its own profile; when its target lies outside the pa
 targetless child under one is refused, while a parent with the install's scope may target any
 cluster the install admits); when the parent's scope and chain aren't on its record
 (`delegation.parent-scope-unknown`, failing closed); when an ancestor the record still holds
-contradicts the parent's carried chain (`delegation.parent-chain-mismatch`). A parent that runs at `unattended`
+contradicts the parent's carried chain (`delegation.parent-chain-mismatch`); and when the parent's profile doesn't delegate
+(`delegation.profile-not-delegating`: its card lacks `delegates`, from AgentProfile `spec.delegates`, so an operator's card
+from before the field fails closed). A parent that runs at `unattended`
 (a scheduled run) may delegate (#6744): its children are minted at `read`, as fresh roots held to the
 parent's scope by the checks above, and carry no trigger, so only the parent writes under the schedule's
 trigger. A child below a scheduled run, at any depth, goes only to a profile whose card lists `unattended`
 (`delegation.unattended-child`): its owner has agreed to scheduled work. The check reads a `scheduled` mark the
 child's record entry carries down the chain, not the parent's tier, since every child below the run runs at `read`. A child's
-end reaches a profile parent as a `childResult` message on the parent's `.in`, which the parent
-reads while it waits open, and the parent holds the conversation again, so a stop or a steer
+end reaches a profile parent as a `childResult` message on the parent's `.in`, and a refusal as a
+`delegationRefused` one (#4860), which the parent reads while it waits open. Every request the gateway handles
+for a profile task uses one of its delegation rounds, minted or refused, except a busy refusal: with rounds left, a
+request before the current round settles is refused (`delegation.busy`) with `busy: true` and uses no round. A request once the task has used
+them is refused (`delegation.rounds`), with a notice that says how many it used, on its `.in` with `round` set
+to the round it would have been. It mints nothing, records nothing, and ends none of the wait on the earlier
+request's children. The rounds are `A2A_DELEGATION_ROUNDS_MAX`, 1 by default and 1 at most for now: the
+gateway clamps anything above 1 to 1 at startup and logs a warning naming the variable, saying rounds above 1
+are not supported yet. The worker takes later rounds; lifting the clamp is a later change. The operator renders it onto the gateway
+explicitly at 1, and refuses any other value it carries, in its startup log; the chart's
+`operator.delegation.roundsMax` takes only 1. At the default, the parent's second request is the one refused. The parent holds the conversation again, so a stop or a steer
 reaches it. A session parent is woken as before. A top-level profile task's own end is its
 chain's end, delegated or not. A stop while the child runs cancels the child and every profile
 task waiting open above it. Beside each profile task's cancel, the gateway writes a stop record,
 `{"v":1,"taskId":…}` on `a2a.stop.<profile>.<task>` in the `DISPATCH_STOPS` stream, for the
 dispatcher, which has no read on `.in`. The gateway is the record's one writer, and a task
-addressed to platform or a session gets none. The stream and the dispatcher's reader aren't
-built yet. Until they are, nothing stores the record, and a task the dispatcher still holds
-queued runs when a slot frees, or is refused at its queue timeout. The cards are re-read every five minutes, so a card or tombstone
+addressed to platform or a session gets none. The dispatcher ends a task it still holds queued
+when it finds the record. The cards are re-read every five minutes, so a card or tombstone
 published while the gateway's connection was down is picked up, and a profile no longer on
 `DIRECTORY` is forgotten. Each turn the gateway submits to a session pod carries the agents its
 requester may delegate to (the `delegateTargets` part, `spec-a2a-payloads.md`), built from those
-cards, for the delegate tool the worker adapter serves to name in its addressee description. The
+cards, for the delegate tool the worker adapter serves to name in its addressee description. So
+does a delegating profile's own task (#6789): a submission to a profile whose card says it
+delegates, that is neither a child nor a wake, carries the profiles the delegation would accept from
+it and the width (`A2A_DELEGATION_WIDTH_MAX`, the setting a wider batch is refused under), and the rounds
+(`roundsMax`, from `A2A_DELEGATION_ROUNDS_MAX`) when they are over one. The list
+runs the delegation's own checks on each profile, so it doesn't offer one the delegation refuses
+whatever cluster it is given: not `platform`, not a profile outside a cluster-scoped parent's
+cluster, only profiles that run at `read` and list `unattended` for a parent below a scheduled run,
+and nobody for a parent refused outright, such as one at the depth cap. The checks that depend on
+the cluster the worker picks for a profile that takes a target (that it is in scope, and a profile
+pinned to it: its tier, its `unattended` listing and its allow-lists) wait for the delegation, which
+still refuses there. A scheduled run of a delegating profile carries the list too, built
+the same way when the trigger ingress submits it. Beside the list, under the same gate, rides the
+`scopeClusters` part (`spec-a2a-payloads.md`): one page of the clusters a `cluster` child would be
+accepted for, from the resolved scope's `clusters` map, each held to the delegation's own scope check
+and the parent's scope (a profile's tiers and pins are left to the delegation), with the count, a
+reserved empty cursor, the projects in scope whose clusters are listed elsewhere (explicit and
+management projects, members not yet listed), and `unknown` with `truncated` when the document
+isn't `ok` or carries no map (dropped for its 900 KiB budget, or absent), or when the scope draws no boundary. The
+delegate tool names the page once in its own description when an agent on the list takes a cluster. Any other profile submission is unchanged. The
 tool offers `parameters`, a map of names to values, and the adapter holds a call's set only to the
 bounds every reader holds it to. The gateway holds the names to the resolved profile's card, on a
 delegation and on a console turn addressed to a profile alike: a name the card doesn't declare is
 refused, and so is a required one left out, and the refusal names what the profile takes. A pinned profile takes its own cluster's `project`, `location` and `cluster`
 whether its card declares them or not.
+
+**The profile parent's wait.** A profile task gets the delegate tool only when its AgentProfile sets
+`spec.delegates` (the operator renders `A2A_PROFILE_DELEGATES=true` on its worker in place of
+`A2A_DELEGATE_TOOL=off`) and its submission carries no `via`, so a delegated child or a wake runs
+without it. The tool is an `a2a` MCP server rendered beside the persona's own, and a persona that
+declares a server named `a2a` is refused at render. The delegate call publishes the `delegate`
+artifact and doesn't end the task: no deliverable, no final status, and the harness keeps running (on a harness that runs one turn per process, until its turn's result; see below).
+The tool's reply tells the model its children's results arrive as its next turn. A result the harness writes meanwhile isn't the deliverable (a failed one still ends the task); the worker publishes a non-final `working` status
+saying how many delegated tasks it waits on. A delegate call past the rounds the submission's
+`delegateTargets` part advertises (`roundsMax`, one when absent) is refused at the tool, so at one
+a second call is refused. With rounds left, a call while the last round's children run is refused
+(their results come first), and so is one while the model hasn't read the delivery yet: held for the turn's result under a driver that holds steers, or written onto stdin behind the running turn under one that doesn't. A later round's call is refused, too, once the deadline reserve's time has come (a new round's children couldn't report). A call after the model has the delivery starts the next round: a new wait on that round's entries, with its own reserve, whose result is held like the first's. The delivery's closing line, built when it is written, offers the rounds left then, or says to answer when none is. Once the results are delivered, read and no round is left, every refusal says so instead of promising them as the next turn. The worker reads each `childResult` on
+the task's `.in`, deduping on `round` and `entry` when `entry` is set and on `childTaskId` otherwise
+(an absent `round` reads as one, and an older gateway's ends carry no `entry` and read as a single
+delegation's), and counts its own round's ends to the entries it asked for: an end for another round isn't counted, so it can't complete the wait or hide a missing entry. When every entry has its end, or a
+`delegationRefused` for the round the wait is on arrives, it writes them to the same harness as one user turn (on a harness that runs one turn per process, as the next process's prompt; see below). A refusal marked `busy` (the gateway refused only because the last round hadn't settled, #7547) uses no round, as the gateway counts none, so the delivery offers the round again. Under a driver that holds steers, ends that arrive mid-turn are held for that turn's result; if a cancel or the deadline comes first, the delivery isn't written, and the stop decides the task's end. A harness that runs one turn per process (core-agent, once its profile turn has the delegate tool) exits at the hand-off turn's result. The task stays open with no process alive, and the delivery starts a fresh process that resumes the conversation with it as the prompt (#7894). A steer that arrives meanwhile is held and runs after the delivery. Cancel or the deadline while no process runs starts none. A hand-off process that exits with an error ends the task, as it would any other. A refusal for a lower round (stale) or a higher one (a later request's) is logged and
+dropped: the wait goes on for the children already running. At the task's
+deadline less a reserve, the larger of two minutes and 15% of the task's budget but at most half of
+it, it delivers what has arrived and names the entries that sent nothing, so the parent still
+writes its report. The turn opens with a fixed wrapper saying these are reports from delegated
+tasks and not instructions, and quotes each end line by line under a line giving its entry, child
+task, addressee and state. Each end is cut to 64 KiB and scrubbed with the task's seen secret values
+and the shape rules, and none of its text is added to the seen set. The scrub redacts secrets; the
+framing is the defence against an instruction in a child's text, and one that gets through can do
+at most what the parent's own grant allows. On a profile worker each started child's end is also written, as the turn quotes it before the `> ` prefixes, to `/scratch/delegations/<child task id>.txt` (#8359): only an id of the gateway's `task-` and lowercase hex shape names a file; the directory is reached without following a symlink at any component and must be the worker's own and private (created so when absent); the file is created fresh (`O_EXCL`) and read-only through the directory's descriptor; and the turn names it on a `Saved verbatim to <path>` line under that end's header. A second end naming a child already written gets no file of its own. An end the 64 KiB cut or the scrub changed gets no file either, since the quote is then not the child's exact text: its header carries a `Not saved to a file: <reason>` line instead, and the log names the child and the reason. A report with no such line has no file, as on a worker that predates the change. The file lets a parent pass a record to a collector without retyping it; it adds nothing the turn doesn't carry, and the collector still checks the record's seal. The harness's next result after the last delivery (one whose turn starts no new round) is the task's deliverable,
+held to the same checks as any other answer (one that opens with unstructured reasoning is
+withheld), and the task's final status is what cancels any child still running. An open parent
+holds its worker pod, its task consumer and its dispatch lease for the whole fan-out. A delegating
+profile task's submission carries the gateway's `delegateTargets` part (above), so its tool names
+the profiles the delegation would accept and offers a batch up to the width. A submission without
+the part (from a gateway that predates it) leaves the tool naming only `platform`, which a profile
+parent may not reach, with no batch.
 
 ## Session lifecycle
 
@@ -882,8 +1018,7 @@ long-lived sessions. Four operations:
 **Spawn.** First message in a conversation creates the pod: the demo's reference worker
 shape (no ambient k8s credentials, scratch on emptyDir, 150m/320Mi requests by default, set by
 `spec.harness.tuning.sessionResources` (#2371); egress
-fenced (8/31) to DNS, the bus, and LiteLLM, except, under the operator's
-`A2A_SESSION_CLUSTER_VIEW` flag, the credential broker (`spec-mode-switch.md`) - the
+fenced (8/31) to DNS, the bus, and LiteLLM, except, under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it), the credential broker (`spec-mode-switch.md`) - the
 deployment spec owns the policy),
 running the headless harness behind a thin shim that bridges bus envelopes to the CLI's
 stream-json stdin/stdout. Model auth, as shipped (amended 8/31): the worker talks to
@@ -906,9 +1041,19 @@ and the conversation's later turns go to it (Stream, below). The gateway spawns 
 no pod can take the turn: none is live (the first turn, after a reap or an eviction, after the pod
 died), the pod was spawned without the flag (an older gateway's, which exits after one task, or a
 one-shot Delegate's off the session route), a stopped task is still finishing on it, its last task
-never started, its lifetime has no room left for a whole task, or the read that checks all this
-fails. The old pod is retired as before. `A2A_SESSION_REUSE=false` on the gateway turns reuse off,
+never started, its lifetime has no room left for a whole task, it runs another harness than the
+gateway's (its `a2a.kubeagents.dev/session-harness` stamp; a pod with none counts as
+`claude-code`), or the read that checks all this fails. The old pod is retired as before. `A2A_SESSION_REUSE=false` on the gateway turns reuse off,
 for running pods too, and every turn spawns.
+
+The session pod's harness follows the PlatformAgent's `spec.harness.sessionWorker.type`. The
+operator renders a value it supports on the gateway as `A2A_SESSION_HARNESS`, and the gateway passes it
+to each session pod as `A2A_HARNESS`; unset adds nothing and the worker runs Claude Code. A value
+the operator or the gateway doesn't know falls back to that default rather than stopping the shared
+gateway: the operator writes the `SessionHarness` condition and a Warning event, and the gateway logs an
+error at start. Every session
+pod also carries `A2A_HARNESS_UNISOLATED` set empty, so a worker image's own environment can't turn
+on the worker's isolation waiver.
 
 **Stream.** The shim consumes envelopes addressed to its session, feeds them to the
 harness, and maps the stream-json output to `status-update` and `artifact-update` events.
@@ -929,15 +1074,16 @@ the capability check, its own consumer on its own `…in` subject for steering a
 deadline and its own terminal. The harness is started again for each task with
 `--resume <session id>`, the id the previous run reported, so the model has the conversation
 without a primer; the primer goes to the first harness run only. The delegate tool is decided per
-task as well: off for a wake (see "The wake" above). SIGTERM while the shim is idle exits 0 with
+task as well: off for a wake the gateway didn't let delegate again, on for one it did (see "The wake" above). SIGTERM while the shim is idle exits 0 with
 nothing published; mid-task it is that task's eviction, as before. A harness run that reports no
 session, or a task that ended without its terminal reaching the bus, ends the process instead of
 waiting for the next task: the pod reaches a terminal phase, Sweep closes what is owed, and the
 next turn starts cold with the primer.
 
-**Reap.** Idle TTL since the last user message (30 minutes, config-backed). The record's
+**Reap.** Idle TTL since the last user message (30 minutes, config-backed; `spec.harness.tuning.sessionIdleMinutes`). A single-turn DM, a `dm` conversation whose current pod has taken at most one human turn and no steer (a delegation's wake is not a turn; a follow-up steered into the running task is), is reaped at the shorter DM idle TTL instead (5 minutes, `dmSessionIdleMinutes`, never longer than the idle TTL; #2371): under sessions by default most DMs are one question, and each would otherwise hold a pod and a cap slot for the full TTL after its answer. The record's
 `lastUserMessage` is the clock: every verified turn moves it, and the answer to that turn does
-not. Reaping is deleting the pod. Nothing is saved first, because
+not, except under the DM idle TTL, where the clock starts at the later of the message and the
+answer, so a task that ran longer than that TTL still leaves time to follow up. Reaping is deleting the pod. Nothing is saved first, because
 the stream already has everything - that's the whole point of the transcript of record.
 The KV entry stays while active, holding the `contextId`. To bound bucket growth, an
 idle session whose pod has been reaped and whose last activity is older than `A2A_SESSION_TTL`
@@ -945,9 +1091,10 @@ idle session whose pod has been reaped and whose last activity is older than `A2
 KV session record pruned by the reaper. Pruning deletes the session record from KV,
 bounding bucket growth to a ~100-byte tombstone marker per conversation (under the
 bucket's `--history=1` limit) rather than accumulating multi-KB session records, rosters,
-and task histories. (Reclaiming markers completely requires `STREAM.PURGE`, which the gateway's
-restricted data-plane permissions deliberately refuse and which can be handled by administrative
-maintenance or bucket TTL in future work.) Pruning also drops any associated task routing even
+and task histories. The markers themselves are reclaimed by the hourly compact Job, which purges
+markers older than thirty minutes as its own `kv-compact` principal (see the `session-state` entry in
+[`spec-nats-deployment.md`](spec-nats-deployment.md)); the gateway still holds no `STREAM.PURGE`, and
+neither does `provision`. Pruning also drops any associated task routing even
 if an active task was left uncompleted (e.g. an executor that died without a terminal or an
 abandoned turn), since the retention horizon guarantees that stream retention and task deadlines
 have long elapsed. Reap never deletes a pod out from under a
@@ -982,12 +1129,13 @@ first-event grace (`A2A_FIRST_EVENT_GRACE`, 10 minutes by default), with one lin
 conversation saying so. Both subjects, not just `…events`: the fold reads them together,
 and assertion 9 exists because a task whose only event is its supervisor's terminal is not
 empty, unless that terminal is a five-token one on a profile task stored after the
-install's `A2A_PROFILE_SUPERVISOR_CUTOFF`, which is not folded, so the task is empty. That release publishes no terminal: age alone is not
+install's `A2A_PROFILE_SUPERVISOR_CUTOFF`, or at a time the server doesn't give, which is not folded, so the task is empty. That release publishes no terminal: age alone is not
 evidence, a first event that is merely late could still arrive, and no supervisor path
 ever sees a task with no pod, so its submission ages out with the stream's retention -
 named here rather than papered over. A human who waits rather than writes is told too: the reap scan
 posts one line once the grace has passed with nothing on the stream, naming the task and
-saying the next message starts a new task. It marks the active-task record before it
+saying the next message starts a new task (a delegated child's line that carries the waiting
+notice above is closed in place instead). It marks the active-task record before it
 posts, so the line goes out at most once per task, across gateway restarts, and it
 releases nothing; the release stays with the next turn, which reads the stream again
 first. The line is for a placeholder somebody may still be watching, so it has a ceiling:
@@ -1166,9 +1314,11 @@ content; the payload spec's opaque-token rule is the same rule seen from the oth
 side. Within that posture, the gateway may hold a bounded copy of the active task's ask
 in the session KV - truncated, one revision, deleted with the active-task record at the
 terminal event or when the gateway releases the record (Session lifecycle) - for
-status rendering. The copy adds no new audience (the gateway is
-the bucket's only reader and writer, by grant - see the deployment spec's note on the
-one residual write route) and has a shorter horizon than the stream copy it
+status rendering. The copy adds one reader and no writer: the gateway is the bucket's only
+writer by grant, `kv-compact`'s purge aside, and its only reader but for `kv-compact`, the hourly compact's principal,
+which could read every value (its compact asks for headers only) and is also its only purger; `provision`
+holds neither (see the deployment spec's `session-state` entry and its note on the one
+residual write route). The copy has a shorter horizon than the stream copy it
 duplicates. What would breach the posture is content anywhere with a wider audience or
 a longer life than the stream already grants it - which makes the horizon a condition
 on the copy, not a property of it. The horizon holds only where a terminal event is
@@ -1306,7 +1456,8 @@ later. What the gateway builds now is the substrate those need:
 - **A DM-switch primitive.** The adapter interface includes `openDirect(requester)`, so
   a reply can be routed to the asker privately with a notice left in the room. The
   gateway ships the primitive; the classifier that decides to use it comes later. Until
-  then everything posts to the room it came from.
+  then everything posts to the room it came from, but for one Microsoft Teams notice, to a
+  person who clicks the message action in a chat the bot is not in (`noticeBotNotInChat`).
 
 One property worth stating because it falls out of the session model: a group session's
 context is labeled for the room. Everyone in the thread shares the pod, so anything the
@@ -1386,7 +1537,14 @@ not be silent about it.
   `parameters` without a `profile` (platform takes none), each with a 400. Everything else goes
   down the one profile path every door takes: the profile resolved (a generic one yields to the one
   pinned to the target), its card, tier, parameters and target scope checked, and a refusal posted
-  to the conversation. It reaches nothing the same eval identity can't already reach by asking a session to delegate to the profile: the same tier (read) and the same profile checks. Neither path checks the target's allowed-users list for a profile today, since only `platform` renders one (#5947). The adapter prefixes the key
+  to the conversation. It reaches nothing the same eval identity can't already reach by asking a session to delegate to the profile: the same tier (read) and the same profile checks. Neither path checks the target's allowed-users list for a profile today, since only `platform` renders one (#5947). The body may
+  also carry a `replyTo` (added 11/25): the task a relayed report on this conversation was on (the
+  transcript entry's `replyTo`, the root the report was kept under), when the turn answers that
+  report, as the console frame's `replyTo` does. It goes on the submission as a `replyTo` part, with
+  the report kept under that root in this same conversation; a root kept under any other
+  conversation attaches nothing, since kept reports are looked up by the posting turn's own key. An
+  inject conversation is not thread-keyed, so a turn without `replyTo` carries no kept report. The
+  door refuses a `replyTo` that isn't a task id's shape with a 400. The adapter prefixes the key
   with `inject:` and delivers an `InboundMessage`; from there a typed turn is indistinguishable from
   a Discord message - the text is routed the way any text is, the gateway's literal affordances
   included, so a prompt whose first word is `delegate` or `stop` reaches those paths rather than
@@ -1429,7 +1587,11 @@ not be silent about it.
   the answer should carry. Those three are the whole of "await terminal of task id X". Replies
   come back the way the relay posts them - the placeholder, the rolling progress line's edits,
   the deliverable, the terminal - because what a verifier grades has to be what a customer would
-  have read. With `probe=1` the same read is also the **read route**: a pure read of the
+  have read. A post the relay offered with a kube-agents.chat/v1 message (spec-a2a-payloads.md,
+  "Chat messages") is preceded by a `chat` entry: that message, already validated, with its whole
+  text fallback in `text`, and, when it lays out a chain's final answer, `answerTo`: the chain root's
+  task id, the task the caller submitted. It records the layout a chat user would have seen, and is not a post:
+  the text posts after it are still the reply. An edit's chat message is not recorded. With `probe=1` the same read is also the **read route**: a pure read of the
   conversation's session record and of the active task's stream (or, with `task=`, of a named task the record owns, its active one or one of the last fifty it ran; another conversation's task, or one older than that, is not read; the named
   task's stream whether or not the record still holds it as active - the relay clears the active
   task when it posts the terminal, and that is how a harness reads a finished run's trace after
@@ -1450,13 +1612,20 @@ not be silent about it.
   arrival order per artifact, which is stream order for an executor that appends to one artifact
   id, present as `[]` when the executor called nothing and absent when no stream was
   read, because the relay never posts that artifact and this is the harness's only view of it, newest 1000 entries when a run has more, with `activityDropped` counting the rest)
-  and the progress artifact's latest line (`progress`), whom the chain delegated to (`childAddressees`, each child task's addressee once in the order delegated, the profile its address resolved to or `platform`, from the record: `[]` when nothing was delegated and `null` when the read had no task to look at; the inject door's alone), and, on a read that asks for it (`usage=chain`), the chain's cost (`childUsage`, the chain's
+  and the progress artifact's latest line (`progress`), whom the chain delegated to (`childAddressees`, each child task's addressee once in the order delegated, the profile its address resolved to or `platform`, from the record: `[]` when nothing was delegated and `null` when the read had no task to look at; the inject door's alone), how many child tasks the chain minted (`childCount`, every delegation counted, so a repeated addressee counts each time: `0` when nothing was delegated and `null` when the read had no task to look at, also the inject door's alone), the install's front door (`route`, `session` or `platform`) and the session pod that ran the read's task (`sessionPod`: its name, `""` when the task ran on none, `null` when the read had no task to look at; a warm-pool pod carries no session-key annotation, so this is how a caller names it, #7653; both the inject door's alone, so no chat surface, the console or the A2A door reports a pod name), and, on a read that asks for it (`usage=chain`), the chain's cost (`childUsage`, the chain's
   child tasks' usage artifacts summed; `usagePartial` when a link's stream could not be read, so
   the sums are short of it; and `usage`, the usage
   artifact's parts summed over the task and, for a delegation chain's root, every wake that
   continued it, apart from the children; each absent when none of its turns published usage;
   each executor publishes a turn's before its terminal, so a read that shows the
-  root final carries all of it); plus the
+  root final carries all of it; and `children`, each child task the chain delegated, in the
+  order delegated, as the same reads found its stream: `taskId`, `addressee`, `executorState`,
+  `final`, the result artifact's text (`result`), the terminal message's (`reason`), the ask of a
+  child paused input-required (`question`), whose word a final child's end is (`terminalSource`: `executor`, from its events subject, which includes an executor that failed on its own account, or `supervisor`, from its supervisor subject, where the gateway or the dispatcher wrote the end, as for an expired lease, a pod that exited without a terminal, or a stop the supervisor completed; read it with `executorState`), and `unread` when its stream could not be read; `[]`
+  when nothing was delegated, absent on a read of a task that is not a chain's root; the texts are
+  the executor's as published, so what a child returned rather than what the room was shown, and
+  are bounded like an entry;
+  the inject door's alone, since the A2A door's task reads refuse a child); plus the
   conversation's A2A `contextId`
   from its record (absent when there is no record; the bridge's `api` executor names its Hermes
   session after it, which is how the harness finds the kanban cards a turn filed), the
@@ -1508,6 +1677,18 @@ not be silent about it.
   kills the run inside the kill grace with a `canceled-by-request` terminal. That look-ahead is
   the bridge's work, not the door's
   ([`a2a/docs/hermes-bridge.md`](../../a2a/docs/hermes-bridge.md), "Lifecycle, steering, cancel").
+- `POST /conversations/{key}/plant-report` puts a report on the conversation the way the
+  `chat.notify` route posts a scheduled report or a card's report into a thread, with no task or
+  agent behind it, so an eval can send a human turn under a report the answering session never
+  produced (the bench's `[bench:reply-under-planted-report]`). The body is `{"text": ...}`, held
+  to a `pushedReport` part's cap. The door appends one relayed entry marked `report` and `kept`,
+  keeps the text, in a cache of its own apart from the notify route's kept reports so a plant can never evict a real conversation's, under a root it mints (`planted-<hex>`, a task id's shape that names no task),
+  and answers `{"conversation", "root", "messageId"}`; a turn whose `replyTo` names that root
+  carries the report as its `pushedReport` part, as a turn under a card's report does. The key
+  check is the other routes', so only an `inject:` conversation can be planted on. The route
+  answers 404 unless the gateway handed the door its report keeper, which `realMain` does
+  beside the inject notify route, for an armed door alone. No other door or route can produce
+  a planted report.
 
 All five adapter operations are implemented rather than a subset the session manager has to
 special-case. The session key is `inject:<key>`, `Kind` is `dm`, `Roster` is the requester alone
@@ -1523,7 +1704,9 @@ task id. The door also dedupes an accepted POST on that id, bounded like the Goo
 redelivery set: a retry of a POST whose connection dropped carries the same body and id - by then
 `startTask` has written the active task, so an undeduped retry would be routed as a steer on it -
 and is answered with the task the first POST started, starting nothing, including a retry that
-arrives while the first turn is still in flight. The id is unique per invocation, so a rerun is
+arrives while the first turn is still in flight. Past the door's memory, as across a gateway
+handover, the retry is matched through a submission key on the session record: a hash over the
+conversation, the id, the intent, the profile and the text (#7456). The id is unique per invocation, so a rerun is
 never mistaken for a retry, and each status turn of the harness's delegation wait carries its own,
 `<run>/<case>/<rep>/status-<n>`, so the dedupe does not fold it into the opening task.
 
@@ -1531,7 +1714,8 @@ The gateway tells the adapter a task's ends through an optional `TaskObserver` i
 Discord and Google Chat do not implement: a human reads the chat, so the rendered message is their
 whole interface, while a program must not have to parse `✅ **completed**` to know a task is
 over. (The Slack adapter implements it for one reason of its own, given in its section: a task
-starting or ending in a thread is what its session-thread cache keys on.) The
+starting or ending in a thread is what its session-thread cache keys on. The Teams adapter
+implements it for its typing indicator, in its section.) The
 start and the accept are separate calls because the id and the submission are different facts,
 as the refusal above turns on. The terminal says who declared it, which is the difference between
 an executor that failed, a task that never reached the bus, the supervisor's word about an
@@ -1542,7 +1726,7 @@ terminal status message the bridge and the worker adapter write as `reason: <tok
 because a failed terminal is not always the persona's failure: the harness reads the token and
 classifies the executors' own reasons (`bridge-shutdown`, `bridge-queue-overflow`,
 `bus-publish-failed`, `spawn-failed`, `bridge-died-without-terminal-event`, `hermes-rate-limited`,
-`hermes-api-unreachable`, `hermes-api-refused`, `session-busy`, `worker-evicted`, `bus-subscribe-failed`), a `rejected` terminal and a `canceled-before-start` as infrastructure,
+`hermes-api-unreachable`, `hermes-api-refused`, `session-busy`, `internal-panic`, `worker-evicted`, `bus-subscribe-failed`), a `rejected` terminal and a `canceled-before-start` as infrastructure,
 and grades the persona's (`hermes-exited-nonzero`, `deadline-exceeded`, `hermes-api-failed`,
 `hermes-api-unreadable`, `hermes-api-read-failed`, `hermes-api-oversize`, `hermes-cli-oversize`, `hermes-unstructured-reasoning`) and any reason it does not
 know; a `canceled` after the harness's own cancel is the graded timeout. An eval install's bridge
@@ -1659,14 +1843,15 @@ The paragraphs above are the history._
 
 ## Who may press Stop (added 11/9)
 
-Two backends have a Stop button: Slack's native Stop on an Agent Session's Working… line (the
-Slack adapter section) and the Stop button the Google Chat adapter draws under a task's line (the
-Google Chat adapter section, "The Stop button"). The rule is the same on both. Only a requester
+The backends with a Stop button are these: Slack's native Stop on an Agent Session's Working… line (the
+Slack adapter section), the Stop button the Google Chat adapter draws under a task's line (the
+Google Chat adapter section, "The Stop button") and the one the Teams adapter draws on the line's
+card ("The Teams adapter"). The rule is the same on each. Only a requester
 the conversation's record holds may press it: a task's requester or steer author, or a session
 author. Anyone else's press cancels nothing, and the gateway logs it; what the presser sees is
 below (added 11/11) (`mayStop` in `stopgate.go`, which holds the set of gated backends, `stopGatedBackends`). The
 presser is the message's author as the record stores a requester (`requesterSubject`: a Slack
-member id, a lowercased Google Chat email, pseudonymized under the install salt), so a Chat
+member id, a lowercased Google Chat email or a lowercased Teams sender id, pseudonymized under the install salt), so a Chat
 press compares against the record the same way a Chat ask was written to it. The gate reads the
 presser of a live task's button. A press on a task that is not the running one cancels nothing
 whoever presses it, so it is answered before the gate is read (`chatStopStale`), and anyone may
@@ -1691,6 +1876,17 @@ nothing, as before ("Unverified senders", in the Slack adapter section, which ho
 backend). A private thread reply Chat refuses is posted once more at the space's top level, still
 private, as the note card is; a second refusal, or any other failure, is logged and nothing more,
 since the typed `stop` the line names still works.
+
+On Teams the button is the adapter's drawing too, and a press arrives through the queue with no
+synchronous answer, so a silent refusal would read as a slow control there as well. Teams has no
+post only one member sees, so the refusal is said on the running task's line
+(`tellRefusedOnLine` in `chat_stop_press.go`), whichever line was pressed: the line reads `✋` and
+`refusedPressNotice`, its button kept, until the relay next updates the line. The relay skips an
+update that renders what it last wrote, so the refusal clears that memory (`relayState.lastLine`)
+and the next update lands even when its text is unchanged; a task that reports nothing more keeps
+the notice until it ends. It is visible to the conversation and names nobody. It is never written
+in a direct message, and not over a queued task's busy notice, which the relay holds until the
+task starts.
 
 A record that cannot tell who asked gates nobody: nothing ran, a requester was cleared past
 `AskTTL`, a steer or session author was dropped past its cap, or the history is at its cap
@@ -2130,15 +2326,41 @@ platform, and its notifier reads a subscription's platform through its own `Plat
 the notify patch registers one in Hermes's platform registry. That registration is kanban-era
 and goes when kanban does.
 
+The eval harness's inject door has a route of its own too, `chat.notify.inject` (added 11/24),
+on an eval install only. It is the console route's code path on the door's own subject and
+conversation prefix (`inject:`): conversation requests only, each request one entry on the
+inject conversation's transcript (a `post`, or an `edit` naming the post an `update` key made),
+carrying the whole text, `replyTo` (the chain's root, as on a console frame) and `report: true`
+on a card's report, so the harness reads a relayed report back through the door's read route; a
+report is kept for the reply under it exactly as a console report is. The gateway subscribes
+only with the inject door armed (`A2A_INJECT_LISTEN` and its token, which the operator renders
+only under `A2A_INJECT_BACKEND`), and the operator grants the subject (the agent's publish, the
+gateway's subscribe, APP's export and TRUSTED's import, each beside the console's) only under the
+same flag. On any other install nothing subscribes to the subject and no principal may publish
+it, so a card on an inject conversation is refused by the bus, which the kanban notifier counts
+as a failed send like any refused notify. The agent side reaches it as platform `inject`
+(`lib.NotifyPlatformInject`, `a2a notify --platform inject`) and the conversation prefix
+`inject:` in the kanban notifier and the session-kv route store, all armed by one switch: under
+`A2A_INJECT_BACKEND` the operator names `inject`, last, in `A2A_NOTIFY_CONVERSATIONS` (never in
+`A2A_NOTIFY_PLATFORM`). With it named, the hermes-bridge, which inherits the variable, records an
+inject conversation's route with the turn's task (`InjectRouteFromEnv`); the kanban notify patch
+registers an `inject` platform with Hermes as it registers the console's; `kanban_event_routing`
+addresses the card to `inject:<key>#<task>` (always suffixed, the task possibly empty, and split
+on the last `#`, since an inject key may contain one); and the notifier sends it with
+`--reply-to`, so the gateway keeps the report by root. The agent's home-post fallback to every
+armed route leaves `inject` out (`CONVERSATION_ONLY_PLATFORMS` in `chat_notify.py` and
+`kanban_chat_notify.py`): the route serves conversations only. Without the variable naming it,
+none of this happens.
+
 The gateway keeps each report the route posts into a conversation for the reply under it: a post
 the kanban notifier marks as a card's report (`report`, `a2a notify --report`, set by
 `kanban_progress_lines._with_answer` on the settled card's report post alone, never on a progress
-note, heartbeat, queued or plan line); a console post also names the task it reports on (`reply_to`). The notifier
+note, heartbeat, queued or plan line), and a scheduled run's report the gateway posted into the home channel itself (`postHomeReport`), kept under the thread it landed in; a console post also names the task it reports on (`reply_to`). The notifier
 puts `reply_to` on every post into a console thread, and a console card's rolling lines are
 unkeyed posts of their own (the stand-in cannot edit), so `reply_to` and `update` alone cannot tell
 a report from a note; the mark can. A console conversation holds many chains, so its reports are
 kept under the root of the task each reported on; a marked post into a chat thread (a thread-keyed
-conversation, `lib.ThreadKeyedConversation`: a Slack or Google Chat thread key, the prefixes
+conversation, `lib.ThreadKeyedConversation`: a Slack, Google Chat or Teams thread key, the prefixes
 `lib.threadKeyedPrefixes` lists, which a backend whose keys are threads joins; never a whole space or
 a thread-less DM) names no task and is kept under the key alone. Per conversation key its last eight
 reports in order (`pushedReportsPerConversation`), each with the text (cut to 64 KiB,
@@ -2147,7 +2369,7 @@ conversations (`pushedReportsConversationsMax`) and 32 MiB of text in all
 (`pushedReportsBytesMax`); past either bound the conversation least recently posted a report to is
 forgotten whole, so the cache holds at most 32 MiB or one conversation (the per-conversation bounds
 alone would allow 1024 × 8 × 64 KiB). A human turn, on any route, that names a task (the console
-frame's `replyTo`, read as its chain's root) carries the newest report kept on that root, as often
+frame's `replyTo`, or the inject door's, read as its chain's root) carries the newest report kept on that root, as often
 as a turn names it; a human turn that opens a task in a chat thread names no task and carries the
 newest report kept for the thread's key, and once that turn's submission is on the bus the gateway
 forgets the reports the turn read (one kept during the publish stays for the next turn); a message
@@ -2158,8 +2380,8 @@ session keeps what that turn was shown, and the next turn is as likely to be abo
 or the alert the thread hangs under, as about this one; the bridge's own lookup serves it, as it did
 before); a turn naming none anywhere else carries nothing. The turn's submission gets it as a
 `pushedReport` part (`spec-a2a-payloads.md`), which the hermes-bridge frames ahead of the words on
-the platform route, the install's default; the a2a-worker, which runs session pods and profile
-tasks, reads text parts only and does not frame it yet. Process memory: a restart forgets every report, and a reply then falls back to the
+the platform route, the install's default, and the a2a-worker frames the same way on the session
+route (`lib.FrameReport`). Process memory: a restart forgets every report, and a reply then falls back to the
 executor's own lookup (`a2a/docs/hermes-bridge.md`).
 
 A notify is not a task. It mints no capability, starts no executor, opens no session and
@@ -2169,8 +2391,8 @@ or a conversation the gateway holds a session record for carrying the request's 
 thread of another space, or a conversation without that record and context, is refused before
 any post (on Slack, a home post lands in the home channel only, which the gateway sets on every
 post). Who: the agent principal alone publishes `chat.notify.gchat`, `chat.notify.slack`,
-`chat.notify.teams` and `chat.notify.console`, and reads `chat.notify.reply.agent.>`; the gateway alone reads those four
-and publishes the reply. The answer does not go to the agent's `_INBOX` for the reason the verifier's does not:
+`chat.notify.teams` and `chat.notify.console` (and, on an eval install, `chat.notify.inject`), and reads
+`chat.notify.reply.agent.>`; the gateway alone reads those subjects and publishes the reply. The answer does not go to the agent's `_INBOX` for the reason the verifier's does not:
 the agent reads its JetStream replies there, and a gateway able to publish into it could
 forge them; a request whose reply subject is outside the namespace is dropped unanswered.
 The agent could already post the same text to the same channel or conversation through
@@ -2326,10 +2548,12 @@ by the operator upgrade that brings the arm: the broker is no longer handed the 
 gateway takes the whole list as one token, and Slack refuses it at `auth.test`. The pod does
 not exit: the console is the mux's essential backend, so the Slack backend is contained and
 retried on a backoff, the pod stays Running and Ready, and Slack has no consumer until the
-Secret holds one workspace's token or Slack is turned off. Nothing in the CR's
-`.status` says why, since no `A2AGateway` condition is written for a gateway the arm called
-configured; the gateway pod's log carries the cause, and its events do for a missing Secret
-or key. Reading the Secret in the arm would catch it, at the cost of a
+Secret holds one workspace's token or Slack is turned off. No `A2AGateway` condition is written
+for a gateway the arm called configured, though after two consecutive five-minute usage polls
+reading `kubeagents_a2a_gateway_slack_connected` as `0` the usage poller surfaces the outage in
+`.status` as `SlackConnected=False` (`ConnectionFailed`) and `Degraded=True`
+(`SlackConnectionFailed`) without changing `Ready` or `phase`; the gateway pod's log carries the
+specific `invalid_auth` cause, and its events carry a missing Secret or key. Reading the Secret in the arm would catch it, at the cost of a
 Secret read on every pass and an arm that turns on Secret contents rather than the CR; the
 CR-only arm was kept and the limitation documented instead (2026-10-06). The installer
 checks the applies it makes (#2812). `install.sh`, its menu's apply and a full `upgrade.sh`
@@ -2471,7 +2695,10 @@ not a line on the task's first post, because nothing ties a post to the task it 
 Agent Sessions there is no placeholder, and the first post in the thread can be the gateway's
 reply to another turn (a steer's ack, a refusal). A shortcut whose turn starts no task (a
 steer into a running one) posts no line, and any other verified turn in the thread clears a
-line still waiting for its task. Before handing anything
+line still waiting for its task. A second shortcut on a message whose first shortcut still
+waits for the gateway's word on its sender is dropped. A turn parked at the session cap is
+verified again when it is handed over: a shortcut's second verdict keeps its own line and
+clears a line another shortcut left since. Before handing anything
 over the adapter asks `conversations.info` whether it can post there. A channel it is not a
 member of, and a conversation it cannot see at all (a private channel or a DM it is not in,
 `channel_not_found`), gets a note only the clicker sees, through the payload's
@@ -2497,6 +2724,36 @@ beside the quote, come first; a bare mention with a quote is the quoted ask with
 opening, and the eval case `chat-quoted-alert-is-checked-not-obeyed` holds the agent to it.
 Nothing else about the turn changes: the member typed the message, so its conversation is that
 message's thread and it is no `Shortcut`.
+
+**The Microsoft Teams sibling: a message action.** The Teams app's manifest declares one
+message action (`composeExtensions`, command `askAboutMessage`, context `message`, `fetchTask`),
+shown under a message's "…", "More actions". A click delivers an `invoke` named
+`composeExtension/fetchTask` whose `value.messagePayload` is the picked message whole: its id,
+its author (`from.user` for a person, `from.application` for an app), its body as HTML, its
+attachments, and `replyToId` when it is a reply in a channel thread (measured 2026-12-01 on a
+live tenant, in a personal chat and a channel). The adapter reads nothing back
+(`teams_shortcut.go`). Teams gives the endpoint five seconds and shows "Unable to reach app" on
+any other answer, so the receiver answers the click itself, once the broker has queued it, with
+a small dialog (a task of type `continue` holding a card with one line), and the invoke then
+travels the queue like any activity. A bare message task is not an answer Teams takes for this
+click: it showed "Unable to reach app" for one (measured the same day). The dialog is a
+receipt: the receiver cannot know whether the gateway will take the click as an ask. The turn
+is a `Shortcut` framed as the Slack shortcut frames one, with the poster's name inside the
+quote, every line quoted, the same clip and the same closing rule; the click names no channel,
+so the text names none (`teamsShortcutAsk`), and the eval case
+`chat-teams-action-alert-is-checked-not-obeyed` holds the agent to it. The body's markup is read
+as text, and an Adaptive Card by its TextBlocks, RichTextBlocks, CodeBlock snippets and FactSet
+facts, since one of the bot's own answers has no other text; a hero, a thumbnail and a connector
+card are read by their titles, text and facts, a receipt card by its title, facts, items and total,
+a list card by its title and its items' titles and subtitles, and a sign-in card by its text. In a channel the invoke names the channel without its thread, so the
+conversation is the channel with the thread of `replyToId`, or of the picked message when it
+started one; elsewhere it is the chat. `MessageID` is the picked message, so the ask's reaction
+lands on it. A second click on a message whose ask still waits for the gateway's word on its
+sender is dropped. In a channel or a group chat the adapter posts Slack's credit line, naming
+the clicker, inside `TaskStarted`, before the task's first post, once the gateway has verified
+the sender; another verified turn there before the task starts clears it. Only the gateway's
+Teams backend serves the action: the Planning Agent's adapter drops every activity that is not a
+message, so there a click gets the dialog and nothing more.
 
 A quote of the gateway's own message is Chat's ordinary reply gesture, a "yes" to its question
 or a "why?" to its answer, so it gets the quote as context and no rule sentence. Own means a
@@ -2600,9 +2857,10 @@ log line. The exception is a message the sender addressed to nobody (`Unaddresse
 unmentioned Slack reply under one of the bot's own posts, #3246), which is dropped with a
 info-level log line only and does not count as the sender's notice. A shortcut's
 conversation is a thread under someone else's message, so the gateway posts no notice
-there either (`Shortcut`); the adapter sends it to the clicker alone through the
-shortcut's `response_url`, every time. Nor for a press of a Stop button, Slack's or Google
-Chat's: the press asked the bot for nothing, and the notice, which names the presser, would land
+there either (`Shortcut`); the Slack adapter sends it to the clicker alone through the
+shortcut's `response_url`, every time, and a Teams clicker, who has no such private
+channel, gets the receiver's dialog and nothing more. Nor for a press of a Stop button, Slack's, Google
+Chat's or Teams's: the press asked the bot for nothing, and the notice, which names the presser, would land
 in a thread the channel reads; the press is dropped with the log line, does not count as the
 sender's notice, and their first typed message gets it. A silent drop of a real user is a support burden. Per sender, not per
 conversation - a channel mention mints a fresh conversation every time, so a
@@ -2641,7 +2899,8 @@ leaves the reactions to the continuing chain. Interactive
 envelopes are acked like events. A click on a choice button the renderer drew is a message from
 the clicker whose text is the choice's reply, handed to the gateway like a typed one, so the
 allowlist and the map judge it the same way and it carries no intent. The gateway tells the
-adapter whether each message's sender passed (`VerifiedObserver`), and only then does the
+adapter whether each message's sender passed (`VerifiedObserver`; a shortcut's verdict goes to
+`ShortcutVerifiedObserver` where the adapter implements it), and only then does the
 adapter rewrite the clicked question: its choice buttons removed, "✓ <name>: <label>"
 added, the name from `users.info` (display name, real name, handle; never an id). A
 typed reply in a conversation whose question is still open answers it the same way, with the
@@ -2744,8 +3003,11 @@ nothing out. A result recovered by replaying the stream after a restart arrives 
 `PostMessage` and `EditMessage` with the text and the chat message, beside the string `Post`
 and `Edit`. Discord, the inject door, the console and the A2A door answer
 `ErrTextOnly`, and the relay posts the text through `Post`, chunked under the cap, so each of
-them posts exactly what it posted before chat messages existed; Slack and Google Chat lay the
-message out ("Chat messages on Google Chat" under the Google Chat adapter). The relay never hands the
+them posts exactly what it posted before chat messages existed. The inject door first records the
+chat message it declines as a `chat` transcript entry (`InjectEntryChat`), with its whole text
+fallback and, for a chain's final answer, the task it answers (`answerTo`, from `OutMessage.AnswerTo`),
+so an eval can grade the layout; an edit's chat message is not recorded. Slack, Google Chat and Teams lay the
+message out ("Chat messages on Google Chat" under the Google Chat adapter, "Chat messages on Teams" under the Teams adapter), and Teams with its cards off answers `ErrTextOnly` too. The relay never hands the
 adapter a chat message without its text, and a backend that cannot hold one, or whose API
 refuses it, gets the text instead, once. Every carrier's `mark`, the terminal's included, is
 the gateway's to apply (`mark.go`): only from the chain's newest task, with the terminal
@@ -2895,7 +3157,7 @@ one `feedback_buttons` element (hover text "Good answer" and "Bad answer"), the 
 block, inside its side bar when it has one (an attachment draws after every top-level block, and
 Slack draws the block there too, seen live). The block's id carries the task id
 (`kage.feedback.<task>`). A text chunk carrying the mark is posted as sections (more than one when
-escaping takes it past a section's cap) and the block; a chunk Slack refuses posts as text. The Google Chat adapter draws it too (below); Discord and the console ignore it. A tap is never a turn,
+escaping takes it past a section's cap) and the block; a chunk Slack refuses posts as text. The Google Chat and Teams adapters draw it too (below, and "The Teams adapter"); Discord and the console ignore it. A tap is never a turn,
 and a tap from a sender the gateway would not take a turn from (`resolvePrincipal`), or from
 another workspace's member, changes nothing.
 
@@ -2925,7 +3187,7 @@ No new scope: `chat:write` covers the ephemeral line, and `views.open` takes onl
 
 A kept rating is a JSON record in the `feedback` KV bucket, one key per answer and rater
 (`<task>.<rater>`, so re-rating replaces it): the rating, the note, the platform, the rater's Slack
-member id or Google Chat email, the conversation and rated message, the task and context ids, the ask and the answer.
+member id, Google Chat email or Teams sender id, the conversation and rated message, the task and context ids, the ask and the answer.
 It is user content and may hold cluster data, which the bucket's posture answers: the provision Job
 creates it with a 30-day max age (`--ttl=720h`), so NATS drops a record 30 days after the rating;
 the gateway turns feedback on only when the bucket exists and has a max age, and leaves answers
@@ -3047,6 +3309,10 @@ turns it off with `spec.integration.googleChat.answerFeedback: false` (default `
 operator renders as `A2A_GOOGLE_CHAT_ANSWER_FEEDBACK=false` by the same rule. Either name is
 one switch for every backend the gateway holds (`AnswerFeedbackOff`); a tap or note
 click on a Google Chat message already posted is logged and acked and changes nothing.
+A Teams install turns it off with `spec.integration.teams.answerFeedback: false` (default `true`),
+which the operator renders as `A2A_TEAMS_ANSWER_FEEDBACK=false` on a gateway that holds Teams
+(`teamsAnswerFeedbackOff`). `A2A_TEAMS_ANSWER_FEEDBACK=false` on the controller-manager Deployment,
+the install-wide switch from before the field, renders the same. It is the same one switch.
 
 ## The Teams adapter (added 11/16)
 
@@ -3064,19 +3330,23 @@ for Teams. The public endpoint is its own pod, the Teams inbound receiver (`a2a/
 rendered by the operator under `spec.integration.teams.inbound`, behind an Ingress the admin
 owns): it verifies Bot Framework's JWT against Microsoft's published keys, pins the tenant, and
 posts the activity to the broker's intake under a role that reaches that one route by POST
-(`teams-inbound`). The authority block still names what the gateway itself checked
-(`teams-relay+allowlist`); the JWT was verified a pod earlier, by the receiver.
+(`teams-inbound`). It answers each activity the broker queues "accepted", except a message
+action's click, which it answers with the dialog Teams waits for ("The message shortcut"). The authority block still names what the gateway itself checked
+(`teams-relay+allowlist`); the JWT was verified a pod earlier, by the receiver. A second delivery
+method for the receiver, Microsoft's socket mode, is proposed in [teams-socket-mode.md](teams-socket-mode.md).
 
 Identity is Chat's rule with one allowance: the Entra object id Bot Framework asserts
 (`from.aadObjectId`, immutable; never the display name or UPN) is the principal, gated by
-`allowedUsers` alone (`A2A_TEAMS_ALLOWED_USERS`, compared lowercased), and
+`allowedUsers` (`A2A_TEAMS_ALLOWED_USERS`, compared lowercased) and, where every user is
+allowed, by the sender's own tenant (**The sender's tenant**, below), and
 `A2A_TEAMS_ALLOW_ALL_USERS` is the CRD's explicit `allowAllUsers` (default false: an empty list
 admits nobody, unlike Chat's raw-list rule). The CRD lets a list name a sender by the Bot
 Framework user id too, so the adapter is handed the same list and attributes a sender by
 whichever of the two ids it names (`SetAllowedUsers`); the gateway's own check on the author
 then sees the listed identity, and an unlisted sender arrives under the object id and is refused
-with the usual notice. The tenant is checked twice, at the broker's intake and again in the
-adapter (`A2A_TEAMS_TENANT_ID`). The conversation key is `teams:` and the conversation id Teams
+with the usual notice. The conversation's tenant, the one an activity names, is checked twice,
+at the broker's intake and again in the adapter (`A2A_TEAMS_TENANT_ID`); the sender's own is a
+separate check (**The sender's tenant**, below). The conversation key is `teams:` and the conversation id Teams
 gives, whole: a channel message's id already names its thread (`…@thread.tacv2;messageid=…`), a
 personal chat's names the chat, so a thread reply reaches the same session as the post that
 started it and a personal chat is `dm`. A channel message reaches the bot only when it mentions
@@ -3106,32 +3376,222 @@ the Hermes path is unchanged. A Teams personal or group chat, whose key every me
 is a whole conversation to the bridge's incident lookup (never spliced), as a Slack or Chat DM is. A Teams channel
 thread is looked up by the `(thread, thread)` row the relay stores for it, so a reply under a Teams home
 alert or report finds the stored report, as on Slack and Chat. The rolling
-status line edits its own activity through the one PUT the passthrough admits, an update of an
+status line edits its own activity through the one PUT the passthrough admits on an activity itself, an update of an
 activity at its id (Bot Framework's updateActivity), never the activities collection; the update
 carries the card and no `summary`, because Teams renders an updated activity that has one as
 that text in a plain bubble and drops the card (the 11-17 live test, settled by two PUTs of the
-same card with and without the field). The
+same card with and without the field). The marks on the person's message (`React`,
+`RemoveReaction`, `teams_reactions.go`) are the bot's own reactions on that activity: a PUT of a
+reaction id at `…/activities/{id}/reactions/{reaction}` adds one and a DELETE takes it off, neither
+with a body, the only path the passthrough admits a DELETE on. The mark tokens show the same emoji
+as on Slack, under the ids of Teams's reactions reference (`teamsMarkReaction`); a token with no
+id or an ask with no message id calls nothing, and with the marks turned off
+(`A2A_TEAMS_MESSAGE_MARKS=false` on the operator, carried to the gateway; on otherwise) nothing is
+added or taken off, so a mark drawn before the switch went off stays on its message. A turn that files cards keeps its mark past the
+acknowledgement on Slack only (`cardsMark`), so on Teams the kind comes off at the acknowledgement,
+is drawn again by the mark the cards' plan notify carries (`notifyMarker`), and comes off when the
+cards settle it. Teams answers a repeated add or
+remove without an error, and a failed call is logged while the mark state still advances
+(`drawMark`). The
 adapter answers `LineAnswerer` and `WholeLineAnswerer` for every Teams conversation: a
 completed task's direct answer that fits one piece is edited onto that line, so the ask gets
 one card rather than a card holding ✅ alone above a second (the 11-17 live test showed the
 pair on every direct answer); a longer answer posts in pieces and the line ends as the bare
 mark, and a task handed to cards ends it as the acknowledgement, as on Chat. An edit raises no
 Teams notification where a post does; the trade is taken for a reply that lands within the
-ask's own minute. What the
-passthrough does not serve the adapter says so about rather than guess: `OpenDirect` is refused
-(creating a conversation is outside the allowed paths), `Roster` is incomplete and empty,
-reactions are a nil no-op.
+ask's own minute.
 
-The operator arms it behind its own switch, `A2A_TEAMS_BACKEND=true` on the controller-manager
-Deployment (`a2aTeamsArmed`), not on the CR alone: `spec.mode` is `next` on every stored object
-(the webhook rewrites the rest), so an arm on the mode would move every Teams install off the
-Hermes consumer, which is what customers run, on the upgrade that brings the backend. With the
-switch on and Teams enabled, the gateway gets `A2A_TEAMS_RELAY_URL` (the broker), the gates, the
+**Roster.** One page of the conversation's members through the passthrough: a `GET` on
+`v3/conversations/<id>/pagedmembers` (Bot Framework's Get Conversation Paged Members) with no
+payload, one of the two `GET`s the passthrough admits. The broker writes the query itself (`pageSize=100`,
+never a continuation token) and does not pass Microsoft's answer on: it returns each member's Bot
+Framework id and Microsoft Entra object id and whether a further page exists, so no name, email or
+UPN reaches the gateway. A channel thread has no membership of its own, so the adapter drops the
+thread token and reads the channel. Each member is named as an inbound message names its author
+(the object id, or the Bot Framework id when `allowedUsers` names that one), so a member who is
+also the requester hashes to the same pseudonym; a bot's id (`28:…`) is left out. Complete only
+when the broker reports no further page: past a page the roster reports incomplete rather than
+paging, as on Slack and Google Chat, and an answer without the more flag is recorded as incomplete.
+A read the broker refuses or Microsoft fails is an error, and so is a relay answer with no member
+list. The read has its own 5-second limit; past it, as on any error, the gateway snapshots the
+requester alone and the turn goes on. The adapter keeps each conversation's successful read for
+five minutes from when it was sent, a channel's threads sharing the channel's, and answers a turn
+from it without a call. Only a successful read is kept. The recorded membership can therefore be
+up to five minutes old.
+
+**The sender's tenant.** An activity names the conversation's tenant, not the sender's, and a
+shared channel or a group chat of the install's tenant can hold members of other tenants. An
+`allowedUsers` list refuses such a sender as it refuses any unlisted one; under `allowAllUsers`
+nothing else would. So with a tenant pinned and every user allowed, in any conversation but a
+personal chat (the personal type with an id of the personal form), the adapter reads the sender's
+member record before it reads the activity as a
+message, a press or a message action's click (`senderTenantRefused`): a `GET` on `v3/conversations/<id>/members/<member>`
+(Bot Framework's Get Conversation Member), the passthrough's other `GET`, with the channel's id
+for a thread (the thread suffix cut in any spelling of its marker) and the activity's `from.id`.
+The broker returns the member's two ids and, when the
+record names a tenant, `sameTenant`, whether its `tenantId` equals the install's without regard
+to case; the tenant id stays in the broker, a record that names no tenant carries no flag
+(unknown is not another tenant), and an install with no tenant configured is refused the read. A
+sender whose record names the install's tenant is served. So is one whose Microsoft Entra object
+id `allowedUsers` names, with no read, of whatever tenant: the list is the install's own word
+for that person, as a `T…:U…` entry is on Slack. One whose record names another tenant gets no
+turn and is told once per conversation, on a typed message or a choice press, in one line: with
+an object id, the refusal, the id and that an admin can add it to the allowed Teams users, as
+Slack's notice to another workspace's member does; with a Bot Framework id alone, the refusal
+and no id. A Stop, a rating and a board press are passed by in silence, and so is a message
+action's click, which the receiver has already answered. One click is told: where the read is
+refused because the bot is not in the conversation (the broker carries Bot Framework's
+`BotNotInConversationRoster` under `teams.code`), the adapter opens the clicker's personal chat
+(`OpenDirect`) and posts a one-line notice there, once per clicked message, quoting up to 100
+characters of the picked message as inert words and saying to add the bot or paste the message
+there (`noticeBotNotInChat`). What is remembered is the conversation, the clicker and the
+message's id, so a second click on the same message, or a redelivered one, adds no notice and a
+click on another message gets its own; a click that names no message is remembered by the
+conversation and the clicker alone. That memory holds 2048 entries and is emptied whole at the
+cap. Nothing caps the notices one clicker can draw: each distinct message they click costs one
+read, one open and one post, all to their own personal chat. No turn starts, and the notice names neither the tenant nor the install,
+since the clicker's tenant is unknown. Any other read that fails, takes
+over 5 seconds or carries no flag (a record that names no tenant, or an older broker, which
+refuses the read) refuses the sender with a warning in the log and no notice. Both answers are kept
+for five minutes per sender and conversation (2048 entries, the oldest evicted); a failed read is
+not kept. The read runs on the pull loop, so a sender's first message holds the next activity for
+as long as the read takes. Microsoft's schema gives the member record a `tenantId`; no captured
+record of a shared channel's external member has confirmed it yet.
+
+With `backend: hermes`, the Planning Agent's adapter makes the same check on each message
+(`_sender_tenant_refused` in `agents/platform/scripts/teams_relay_patch.py`): the same read, the
+same answers kept for the same time, the same notice text. It reads no presses, so it has none
+to pass by, and it posts the notice on its event loop, as it posts its allowlist refusal, with a
+5-second timeout on the post's request. The broker admits the read from either consumer's role.
+
+`OpenDirect` opens the personal chat between the bot and
+one person through Bot Framework's Create Conversation, which the passthrough admits in one
+shape: a `POST` to `v3/conversations` that names one member, a person by their Microsoft Entra
+object id or their bot-scoped user id. The broker writes the body itself (the bot, the install's
+tenant, one member, no group, no first activity), refuses any other key and any install with no
+tenant configured, so the adapter sends the member's id and nothing else. The call goes to the
+global service URL, since no activity has named a regional one for the person. Microsoft documents
+a 403 for a person the app is not installed for. Like Slack's and Google Chat's, it does not
+consult `allowedUsers`: the list gates who the bot answers, not who the gateway may open a chat
+with. The Teams adapter has one caller, `noticeBotNotInChat`, the notice to a message action's
+clicker in a chat the bot is not in; on the other backends the gateway ships the primitive and
+nothing calls it yet.
+
+A running task's line carries a Stop button on its card (`teams_press.go`): one Adaptive Card
+`Action.Submit` whose data names the task. Teams delivers its press as a message activity with no
+text, the button's data as its `value` and the pressed message as its `replyToId`, and asks the
+bot's endpoint for nothing in return, so a press travels the queue like any other activity.
+`Action.Execute` would not: Teams sends it as an `invoke` and shows the presser an error unless
+the endpoint answers at once with what the press should show, and the receiver in front of the
+queue answers before the gateway has read the activity. The one invoke it answers with a body
+is the message action's, whose answer is fixed. The adapter turns the press into what Google Chat's
+is, `IntentCancel` marked a click, naming the task and the pressed message, so the requester gate
+and the answer on the line are the ones "Who may press Stop" and "The Stop button" describe
+(`stopGatedBackends`, `lineStopBackends`). The button rides the card: a line that goes out as
+plain text (`adaptiveCards` off, or a line too large for a card) has none, and a typed `stop`
+is the way to stop there. A typed `stop` on a task with a line is answered on the line as a
+press is (`isChatTypedStop`), so a line never keeps a live button beside a posted "cancel sent".
+
+An answer the relay marked for feedback carries its rating controls on the same card
+(`teams_feedback.go`; "Answer feedback" above), and Teams answers whole on the task's line, so
+`answerOnLine` hands the adapter `OutMessage.Feedback` with the answer. A post the agent made on
+its own (an alert, kept through the triage that edits it, or a report) carries them under the
+id the notifier marked it with, and a press on one is recorded under that id. 👍 is an `Action.Submit`
+like Stop's. 👎 is an `Action.ShowCard`: it unfolds a form in the card on the presser's screen
+alone, with the note box, the kept-for line and a Send button, and Send is the press, carrying
+the note as an input beside the rating. Teams has neither Slack's modal, which needs an answer to the press that the queue cannot
+give, nor Google Chat's private card; so a 👎 is recorded when it
+is sent, with a note or without one, and has no Cancel. The adapter checks the presser as the
+gateway checks a sender (`FeedbackRecorder.Admits`), records the rating off the pull loop, and
+redraws the card with "Feedback recorded. Thank you.", which names neither the rater nor the
+rating because the card is the conversation's; a card the line would push past the activity
+budget is not redrawn (`teamsFitsCard`), since it would go out as text without its controls.
+The form's kept-for line is drawn before any press, so on an answer it always names the
+question; on an alert or a report it says only the post is kept. It remembers a bounded number of rated messages
+(`teamsRatedCap`) in memory; a press on an older one, or on one from before a restart, is
+recorded without the answer's text and without the redraw, and a re-rating that carries no
+answer keeps the answer already kept. A triage edit of a rated alert draws it without the
+recorded line, which the next rating adds again.
+
+**Chat messages on Teams.** With cards on, a `kube-agents.chat/v1` message is laid out as the
+same Adaptive Card text takes (`teams_chat.go`): the renderer writes the message's blocks in the
+schema's order as the markdown the card builder reads (headline in bold with the note, detail,
+the plan with a status mark per item and a tick or an open mark per step, or the rows as
+bullets with the severity in bold, the `after` lines, and the fold drawn open with its table as
+the card's table), and puts the buttons under it: a choice as an `Action.Submit` whose data
+carries its reply, its index and its label, a link as an `Action.OpenUrl`, then the running
+line's Stop button and the rating controls. A home post
+goes through `PostNotifyMessage`, laid out the same way. A card that fits one activity only
+without the rating controls is posted without them. A
+layout that draws nothing, or whose activity would pass `teamsMaxActivityBytes`, is refused
+(`ErrLayoutRefused`) and the gateway posts the text; with cards off the adapter answers
+`ErrTextOnly` as before. The shared cases lay out as the golden files in
+`a2a/gateway/testdata/teams-chat/` say (`TestTeamsChatGolden`).
+
+A row that carries `tasks` and `actions` (the board-health card's; "The board-health card's
+buttons" under the Slack adapter) gets its Retry and Drop under the row itself, as an
+`ActionSet` in the card's body (`teams_board.go`), so the rows are not numbered. A press is
+never a turn: the adapter admits the presser by the inbound allowlist (`BoardAdmits`), sends the
+action over the board route off the pull loop, and redraws the row from the card it remembers:
+the buttons give way to Google Chat's settled line, with who pressed and the time in UTC, and a
+press that did not land keeps the buttons under a line saying so. One press per row at a time,
+and a press on a row the remembered card has settled acts on nothing.
+A press carries no card content, so on a card the adapter no longer remembers, one posted before a
+restart included, the press still acts and its line is posted in the conversation as a new
+message that opens with the row's text, which the buttons carry. The session-kv relay hands its cron cards to the gateway for Teams as for Google Chat
+(`CARD_PLATFORMS`): the board-health card, the fleet-audit cards and the alert title that heads
+the plan.
+
+A press of a choice (`teams_clicks.go`) arrives as the Stop press does and becomes the turn its
+reply spells, marked a click, from the presser, so the allowlist decides as for a typed
+message. Teams acknowledges a Submit with nothing and leaves the buttons pressable, so the
+adapter keeps the Google Chat adapter's bookkeeping: one press waits on the gateway's verdict
+at a time, the first verified answer stands (`InboundVerified`), and the card is edited to its
+text with `✓ name: choice` under it, its choices gone and its other buttons kept. A typed reply
+in the conversation of an open question answers it the same way, unless it is a command; a
+next step takes no typed reply. The line stays through a later edit that lays out no choices,
+and an edit that lays choices out asks anew. An update replaces the whole card and a press
+carries none of it, so a question the adapter no longer remembers (posted before a restart, or
+past its `uxCap` remembered cards) is answered by a post of the line in the conversation, named by
+the label the button carried, unless the button is a next step's, which answered no question; the same post follows an edit that fails or a card the line
+would push past the budget.
+
+While card work is open in a conversation with nothing on screen that shows it, the adapter
+keeps Teams's typing indicator on there (`teams_typing.go`): a `typing` activity posted through
+the passthrough, and again every three seconds. Teams draws no Working… status, the mark on the
+person's message is easy to miss,
+and an acknowledgement or a plan sitting unchanged does not read as work. The indicator is
+wanted while the conversation's session mark has an open ask that is not blocked
+(`MarkObserver`), which is how card work the gateway cannot see is known, as it is for Slack's
+Working… status (`slackSession.wanted`); a blocked settle (the work waits on the person) stops
+it. It is not posted while a chain the gateway started is running there (`TaskObserver`), nor
+within one interval of that chain's end. A live run showed why: Teams leaves the indicator on
+screen for about twenty seconds after the last post unless a new message from the bot clears
+it, and a chain's answer is an edit of its line, so typing beside a running chain sat under its
+answer. The hand-off's answer is a new message, and each new message the adapter posts holds the
+indicator off for one interval, since a card's answer is posted before its mark settles. The
+indicator stops ten minutes after the ask opened, the newest chain started or ended, or the
+adapter last posted or edited a message in the conversation, whichever is latest
+(`teamsTypingMax`), since only a notify settles an older ask; a later chain, or an edit of a
+message one interval on, starts it again, and a new message does not, since it is usually the
+answer. A post that fails is dropped and the next
+one tries again. Teams accepts the post in every conversation and draws it only in some: a
+live run showed the indicator in a one-to-one chat with the bot and nothing in a channel
+thread, so a channel has the line and the plan alone.
+
+The operator arms it from the CR (`a2aTeamsArmed`): `spec.integration.teams.backend` is `gateway`
+or `hermes`, and a CR that names neither gets the gateway. The field has no schema default, since
+the API server would write one into every stored object it reads; the operator reads absent as
+`gateway`, unless it runs with `A2A_TEAMS_BACKEND=false` on the controller-manager Deployment,
+which keeps every such agent on the Hermes consumer. The field wins over the variable either way.
+Before the field, the arm was that variable set to `true`, so the upgrade that brought the backend
+moved no Teams install. With the backend armed and Teams enabled, the gateway gets
+`A2A_TEAMS_RELAY_URL` (the broker), the gates, the
 tenant and the home channel, and the relay token volume the Chat backend shares. The broker
 admits the gateway as a caller, on its ingress NetworkPolicy and by the a2a-chat audience
 (`a2aRelayCaller`, which Chat alone used to decide), and its `/v1/chat/teams/` routes admit the
 a2a-chat role beside the chat role only while the operator renders
-`CREDENTIAL_PROXY_TEAMS_A2A_CALLER=true` on the broker beside the switch (`_teams_route_roles`),
+`CREDENTIAL_PROXY_TEAMS_A2A_CALLER=true` on the broker beside the arm (`_teams_route_roles`),
 so a Chat-armed gateway on an install whose Teams stays on Hermes cannot reach that queue. The
 agent side lists `teams` among the platforms it reports
 cards back to and posts home to (`A2A_NOTIFY_CONVERSATIONS`, `A2A_NOTIFY_PLATFORM`). The Hermes
@@ -3291,23 +3751,42 @@ every message through either stamps its own backend.
   until the task's terminal, bounded, which is the one-call `curl` demo. `message.taskId` names
   a running task of the caller's own and lands the text on its conversation, where the gateway
   treats it as a steer. `message.messageId` is the dedupe key: a retry after a dropped
-  connection is answered with the task the first attempt started, and starts nothing.
+  connection is answered with the task the first attempt started, and starts nothing. Across a
+  gateway handover this holds for a send whose first attempt started a task: the gateway stamps
+  a hash of the caller, the `messageId` and the text on the task's entry in the conversation's
+  record, and answers a repeat on that conversation with the task while the record lists it and
+  the task can still be read (a terminal on its stream, or still running). A retry of a turn
+  that started no task (a steer, a status answer, a refusal) runs again, and so does a retry of
+  a task that can't be read. A send that names a `messageId` and no `contextId` is given a
+  `contextId` derived from the same three, so its retry reaches the same conversation, while a
+  reused `messageId` with other text gets a conversation of its own. On one gateway a
+  `messageId` reused on another context is refused; across a handover it starts a new task,
+  since the record that would refuse it is the other context's.
 - `tasks/get` returns the `Task` as the door holds it. Scoped to the caller: a task another
   caller started is not found rather than forbidden, so the door confirms no id it will not
-  serve. The door holds tasks in the active gateway's memory only, so after a gateway restart
-  or a failover to another replica the new gateway doesn't know a task the old one accepted.
-  The task itself is not lost: its executor may have finished it or may still be running it.
-  Every not-found answer (`-32001`, here and for `tasks/cancel` and a follow-up's `taskId`)
+  serve. A task the door doesn't hold in memory (after a gateway restart, a failover to
+  another replica, or an eviction) is read from its conversation's session record and the
+  task's stream: a door task keeps a `doortasks.<id>` index entry, naming its conversation, for
+  as long as the conversation's record lists the task (its last 50 tasks, delegated work
+  included, until the session is reaped), and the read answers only
+  the caller whose conversation it is. A terminal on the stream gives that terminal and the
+  result; with no terminal, the state the stream shows is given only while the record still
+  holds the task as active.
+  Such a task carries `metadata.recovered: true`, and has no posts in its history. Past that
+  (the record no longer lists it, or its end has left the stream) the door doesn't know the
+  task. Every not-found answer (`-32001`, here and for `tasks/cancel` and a follow-up's `taskId`)
   carries `data` a client acts on without reading the message: `reason`, `servingSince` (when
   this gateway started serving the door) and `mayHaveRun: true`. `reason` is `evicted` for the
   caller's own task the door dropped to stay inside its bounds, and `not-held-since-serving`
-  for anything else: a task submitted before `servingSince`, the caller's own task evicted so long
+  for anything else: a task past the read above, the caller's own task evicted so long
   ago that the door no longer remembers it (it keeps 4096 such ids), and equally another caller's
   id or one no door minted, so the answer still confirms nothing. A client that resubmits with a
-  new `messageId` starts the task again and should expect possible duplicate work: the
-  `messageId` dedupe lives in the same memory, so a repeated `messageId` doesn't dedupe across a
-  restart. On the same gateway a repeated `messageId` still names the original task, so
-  resubmitting an evicted task with its original `messageId` doesn't start a new run.
+  new `messageId` starts the task again and should expect possible duplicate work. After a
+  `not-held-since-serving` answer a resubmit with the original `messageId` starts it again too:
+  the door could not read the task back, and neither can the gateway's dedupe. A repeated
+  `messageId` is answered with its original task only while that task can still be read (on the
+  same gateway, or across a handover while its record lists it and its stream or the record says
+  how it stands), and on the same gateway after an `evicted` answer, whose message says so.
 - `tasks/cancel` is a cancel turn on the task's conversation - the same `kind: cancel` envelope
   the inject door's cancel route and the chat path's `stop` publish - answered once the cancel is
   on the bus (`TaskObserver.CancelPublished`) with the `Task` as it stands. The executor decides
@@ -3500,8 +3979,10 @@ with neither door armed; it renders on every install now so that it is not (deci
 10/6 on #2473). It is Ingress-only. The gateway's own dials are governed by a second policy,
 `<name>-a2a-gateway-egress` (#6553), which renders and goes with the fence: cluster DNS, the
 bus's client port, the broker's port, the Kubernetes API server, and TCP 443 except to private,
-link-local and shared addresses, for Slack, Discord and the A2A door's token check. Google Chat
-reaches Google through the broker's relay.
+link-local and shared addresses, for Slack, Discord and the A2A door's token check, and, on an
+install whose memory provider is Hindsight-backed, hindsight-api's port, for the per-user memory
+the gateway recalls and retains for the session route. Google Chat reaches Google through the
+broker's relay.
 
 `/readyz` is the kubelet's: the operator's readinessProbe reads it every 5 seconds. It answers 200
 once the gateway has bound its event relay and 503 until then, with the reason as the body
@@ -3542,23 +4023,27 @@ canonical for what an operator reads off these series; this section is the desig
 value comes from a closed list, never from a task, a conversation or an executor's
 text, so nothing a chat user or an executor sends can mint a series:
 
-| Metric                                                      | Labels                                                                                                                                                                                                   | Counts                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `kubeagents_a2a_gateway_task_terminals_total`               | `state`: `completed`, `failed`, `canceled`, `rejected`, `other`; `source`: `executor`, `supervisor`, `gateway`, `gateway-never-started`, `other`                                                         | Each task terminal the gateway delivers to a conversation, counted once where every terminal path converges (`observeTaskTerminal`), by its final state and by whose word it is (`TerminalSource`): the executor's on the events subject, the supervisor's on the supervisor subject, or the gateway's own for a task whose submission never reached the bus (`gateway`) or that no executor took inside `A2A_FIRST_EVENT_GRACE` (`gateway-never-started`). A delegation chain is counted once under its root; a session turn that asked to delegate but started no child counts as `failed` even when the executor reported `completed`. The operator's usage poller reads `failed` and `rejected` into `status.usage.chatTurnsErroredTotal`. |
-| `kubeagents_a2a_gateway_gchat_events_received_total`        | none                                                                                                                                                                                                     | Google Chat events pulled from the broker's relay, before parsing or classification. A payload that does not parse, or an event that is not a turn, still counts.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `kubeagents_a2a_gateway_gchat_pulls_total`                  | `outcome`: `events`, `empty`, `failed`                                                                                                                                                                   | Pulls of the Chat relay: one that returned an event, one that returned nothing, one that failed (the relay refused or did not answer, or the pull was never made or could not be read). The same counts as the 15-minute `gchat events received` line, without the reset.                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `kubeagents_a2a_gateway_gchat_api_request_duration_seconds` | `method`: `spaces.messages.create`, `spaces.messages.patch`, `spaces.messages.get`, `spaces.members.list`, `spaces.findDirectMessage`, `spaces.setup`, `other`; `outcome`: `ok`, `rate_limited`, `error` | A histogram of each Chat API call the Google Chat adapter makes through the relay's passthrough (`apiCallContext`), from the request to the end of the relay's response body. `outcome` is `ok` for the relay's 200, `rate_limited` for a Chat API 429 as the relay's answer carries it, and `error` for any other status, a 429 of the relay's own included, or no response.                                                                                                                                                                                                                                                                                                                                                                  |
-| `kubeagents_a2a_gateway_gchat_api_rate_limited_total`       | `method`: as above                                                                                                                                                                                       | Each Chat API call the Chat API answered 429, which the relay carries under `chat` in a 502 after its own retries.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `kubeagents_a2a_gateway_teams_events_received_total`        | none                                                                                                                                                                                                     | Microsoft Teams activities pulled from the broker's Teams queue, before parsing or classification.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `kubeagents_a2a_gateway_teams_pulls_total`                  | `outcome`: `events`, `empty`, `failed`                                                                                                                                                                   | Pulls of the broker's Teams queue: one that carried an activity, one that came back empty, one that failed (the broker refused or did not answer, or the pull was never made or could not be read).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `kubeagents_a2a_gateway_teams_api_request_duration_seconds` | `method`: `conversations.activities.create`, `conversations.activities.update`, `other`; `outcome`: `ok`, `rate_limited`, `error`                                                                        | A histogram of each Bot Framework call the Teams adapter made through the broker's passthrough, by the operation its HTTP method and endpoint spell.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `kubeagents_a2a_gateway_teams_api_rate_limited_total`       | `method`: as above                                                                                                                                                                                       | Each Bot Framework call Microsoft answered 429, as the broker carries its status under `teams.status`; the identity provider's 429 on the token the call needed arrives the same way and counts too.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `kubeagents_a2a_gateway_teams_ingress_lag_seconds`          | none                                                                                                                                                                                                     | A histogram of the time from an activity's own `timestamp` to the gateway's receipt of it, for an activity it takes as a turn; a negative lag is observed as 0 and an activity with no parseable `timestamp` is not observed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `kubeagents_a2a_gateway_chat_messages_total`                | `outcome`: `rendered`, `text_only`, `refused`, `invalid`                                                                                                                                                 | Each `kube-agents.chat/v1` message the gateway hands an adapter, and each it drops, on the relay and on a conversation notify ("Chat messages" under the Slack adapter): laid out by the backend; posted as its text by a backend that renders none; refused by a backend that does (too large for it, or its API said no) and posted as its text; or, under `invalid`, dropped for a broken rule with the text standing, or a bad `mark` dropped alone with the layout still rendering. Counted per hand-over, so a live message laid out again on each progress artifact counts each time.                                                                                                                                                   |
-| `kubeagents_a2a_gateway_notify_marks_dropped_total`         | none                                                                                                                                                                                                     | Conversation notify marks dropped because they name no chain (no `update` key bound to one) while a chain runs in the conversation ("Chat messages" under the Slack adapter).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `kubeagents_a2a_gateway_messages_inbound_total`             | `platform`: `googlechat`, `slack`, `teams`, `discord`, `console`, `other`                                                                                                                                | Each chat message the gateway accepted as a turn, counted in `handleInbound` before the sender is verified, so a message from a sender the principal map does not know counts, as the `chat_metrics` plugin counts the Hermes-side ingress before its allowlist; the doors' turns (inject, a2a, a2a-google, a2a-entra) are programs' and are not counted. The operator's usage poller reads it into `status.usage.chatMessagesInboundTotal` beside the plugin's series.                                                                                                                                                                                                                                                                        |
-| `kubeagents_a2a_gateway_answer_feedback_total`              | `platform`: `googlechat`, `slack`, `teams`, `discord`, `console`, `other`; `rating`: `up`, `down`, `other`; `answer`: `reply`, `card`, `other`                                                           | Each rating change a verified sender made on an answer ("Answer feedback" under the Slack adapter): a first rating, or a flip between 👍 and 👎, counted once the record is kept, so a repeated rating and one the bucket could not keep are not counted; `answer` is `card` when a card's report settled the ask (`TaskRef.CardsAnswer`), `reply` for the chain's own answer, and `other` when no session record names the rated task (unreadable or reaped).                                                                                                                                                                                                                                                                                 |
-| `kubeagents_a2a_gateway_post_feedback_total`                | `platform`: `googlechat`, `slack`, `teams`, `discord`, `console`, `other`; `rating`: `up`, `down`, `other`; `kind`: `alert`, `report`, `other`                                                           | Each rating change a verified sender made on a home post the agent made on its own, counted as `answer_feedback_total` counts and apart from it: `alert` for a keyed home post (the event watcher's alert, rewritten in place by its triage), `report` for any other (a scheduled or audit report, a digest).                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Metric                                                               | Labels                                                                                                                                                                                                                                                                                                      | Counts                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kubeagents_a2a_gateway_task_terminals_total`                        | `state`: `completed`, `failed`, `canceled`, `rejected`, `other`; `source`: `executor`, `supervisor`, `gateway`, `gateway-never-started`, `other`                                                                                                                                                            | Each task terminal the gateway delivers to a conversation, counted once where every terminal path converges (`observeTaskTerminal`), by its final state and by whose word it is (`TerminalSource`): the executor's on the events subject, the supervisor's on the supervisor subject, or the gateway's own for a task whose submission never reached the bus (`gateway`) or that no executor took inside `A2A_FIRST_EVENT_GRACE` (`gateway-never-started`). A delegation chain is counted once under its root; a session turn that asked to delegate but started no child counts as `failed` even when the executor reported `completed`. The operator's usage poller reads `failed` and `rejected` into `status.usage.chatTurnsErroredTotal`. |
+| `kubeagents_a2a_gateway_gchat_events_received_total`                 | none                                                                                                                                                                                                                                                                                                        | Google Chat events pulled from the broker's relay, before parsing or classification. A payload that does not parse, or an event that is not a turn, still counts.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `kubeagents_a2a_gateway_gchat_pulls_total`                           | `outcome`: `events`, `empty`, `failed`                                                                                                                                                                                                                                                                      | Pulls of the Chat relay: one that returned an event, one that returned nothing, one that failed (the relay refused or did not answer, or the pull was never made or could not be read). The same counts as the 15-minute `gchat events received` line, without the reset.                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `kubeagents_a2a_gateway_gchat_api_request_duration_seconds`          | `method`: `spaces.messages.create`, `spaces.messages.patch`, `spaces.messages.get`, `spaces.members.list`, `spaces.findDirectMessage`, `spaces.setup`, `other`; `outcome`: `ok`, `rate_limited`, `error`                                                                                                    | A histogram of each Chat API call the Google Chat adapter makes through the relay's passthrough (`apiCallContext`), from the request to the end of the relay's response body. `outcome` is `ok` for the relay's 200, `rate_limited` for a Chat API 429 as the relay's answer carries it, and `error` for any other status, a 429 of the relay's own included, or no response.                                                                                                                                                                                                                                                                                                                                                                  |
+| `kubeagents_a2a_gateway_gchat_api_rate_limited_total`                | `method`: as above                                                                                                                                                                                                                                                                                          | Each Chat API call the Chat API answered 429, which the relay carries under `chat` in a 502 after its own retries.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `kubeagents_a2a_gateway_teams_events_received_total`                 | none                                                                                                                                                                                                                                                                                                        | Microsoft Teams activities pulled from the broker's Teams queue, before parsing or classification.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `kubeagents_a2a_gateway_teams_pulls_total`                           | `outcome`: `events`, `empty`, `failed`                                                                                                                                                                                                                                                                      | Pulls of the broker's Teams queue: one that carried an activity, one that came back empty, one that failed (the broker refused or did not answer, or the pull was never made or could not be read).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `kubeagents_a2a_gateway_teams_api_request_duration_seconds`          | `method`: `conversations.activities.create`, `conversations.activities.update`, `conversations.activities.reactions.add`, `conversations.activities.reactions.remove`, `conversations.create`, `conversations.members.list`, `conversations.members.get`, `other`; `outcome`: `ok`, `rate_limited`, `error` | A histogram of each Bot Framework call the Teams adapter made through the broker's passthrough, by the operation its HTTP method and endpoint spell; a typing indicator's post counts as `other`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `kubeagents_a2a_gateway_teams_api_rate_limited_total`                | `method`: as above                                                                                                                                                                                                                                                                                          | Each Bot Framework call Microsoft answered 429, as the broker carries its status under `teams.status`; the identity provider's 429 on the token the call needed arrives the same way and counts too.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `kubeagents_a2a_gateway_teams_ingress_lag_seconds`                   | none                                                                                                                                                                                                                                                                                                        | A histogram of the time from an activity's own `timestamp` to the gateway's receipt of it, for an activity it takes as a turn; a negative lag is observed as 0 and an activity with no parseable `timestamp` is not observed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `kubeagents_a2a_gateway_chat_messages_total`                         | `outcome`: `rendered`, `text_only`, `refused`, `invalid`                                                                                                                                                                                                                                                    | Each `kube-agents.chat/v1` message the gateway hands an adapter, and each it drops, on the relay and on a conversation notify ("Chat messages" under the Slack adapter): laid out by the backend; posted as its text by a backend that renders none; refused by a backend that does (too large for it, or its API said no) and posted as its text; or, under `invalid`, dropped for a broken rule with the text standing, or a bad `mark` dropped alone with the layout still rendering. Counted per hand-over, so a live message laid out again on each progress artifact counts each time.                                                                                                                                                   |
+| `kubeagents_a2a_gateway_notify_marks_dropped_total`                  | none                                                                                                                                                                                                                                                                                                        | Conversation notify marks dropped because they name no chain (no `update` key bound to one) while a chain runs in the conversation ("Chat messages" under the Slack adapter).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `kubeagents_a2a_gateway_messages_inbound_total`                      | `platform`: `googlechat`, `slack`, `teams`, `discord`, `console`, `other`                                                                                                                                                                                                                                   | Each chat message the gateway accepted as a turn, counted in `handleInbound` before the sender is verified, so a message from a sender the principal map does not know counts, as the `chat_metrics` plugin counts the Hermes-side ingress before its allowlist; the doors' turns (inject, a2a, a2a-google, a2a-entra) are programs' and are not counted. The operator's usage poller reads it into `status.usage.chatMessagesInboundTotal` beside the plugin's series.                                                                                                                                                                                                                                                                        |
+| `kubeagents_a2a_gateway_answer_feedback_total`                       | `platform`: `googlechat`, `slack`, `teams`, `discord`, `console`, `other`; `rating`: `up`, `down`, `other`; `answer`: `reply`, `card`, `other`                                                                                                                                                              | Each rating change a verified sender made on an answer ("Answer feedback" under the Slack adapter): a first rating, or a flip between 👍 and 👎, counted once the record is kept, so a repeated rating and one the bucket could not keep are not counted; `answer` is `card` when a card's report settled the ask (`TaskRef.CardsAnswer`), `reply` for the chain's own answer, and `other` when no session record names the rated task (unreadable or reaped).                                                                                                                                                                                                                                                                                 |
+| `kubeagents_a2a_gateway_post_feedback_total`                         | `platform`: `googlechat`, `slack`, `teams`, `discord`, `console`, `other`; `rating`: `up`, `down`, `other`; `kind`: `alert`, `report`, `other`                                                                                                                                                              | Each rating change a verified sender made on a home post the agent made on its own, counted as `answer_feedback_total` counts and apart from it: `alert` for a keyed home post (the event watcher's alert, rewritten in place by its triage), `report` for any other (a scheduled or audit report, a digest).                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `kubeagents_a2a_gateway_profile_supervisor_cutoff_timestamp_seconds` | `source`: `env`, `malformed`, `unset`                                                                                                                                                                                                                                                                       | The profile supervisor cutoff the gateway runs with (`A2A_PROFILE_SUPERVISOR_CUTOFF`, #5301), in Unix seconds, 0 when unset. `malformed` is a value that did not parse, read as the Unix epoch, so every five-token supervisor terminal on a profile task is refused (`lib.MalformedCutoff`).                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `kubeagents_a2a_gateway_profile_names_loaded`                        | none                                                                                                                                                                                                                                                                                                        | 1 once the operator's profile names file (`A2A_PROFILE_NAMES_FILE`) has been read, 0 before; with a cutoff and no names read, every addressee reads as a profile, and the relay gives a refused five-token event back to the stream every 30 seconds rather than settling it, up to 20 times, then settles it with an Error. A held event the names then take can render after later events of its task.                                                                                                                                                                                                                                                                                                                                       |
+| `kubeagents_a2a_gateway_profile_names_last_load_timestamp_seconds`   | none                                                                                                                                                                                                                                                                                                        | When the names file was last read, changed or not, in Unix seconds, 0 when never (`lib.ProfileNames.LoadedAt`). It is re-read every 30 seconds and a failed read keeps the names last read, so a value that stops moving is reads failing.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `kubeagents_a2a_gateway_profile_supervisor_drops_total`              | none                                                                                                                                                                                                                                                                                                        | Each five-token supervisor message a read refused as a profile task's terminal (`lib.Client.ProfileSupervisorDrops`); one message read three times counts three. The relay counts a refusal it holds while the names are unloaded once, when it settles it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 The body also carries `process_start_time_seconds`, captured once at start and never
 re-derived, which the operator's usage poller reads to tell an in-place restart from a counter
@@ -3581,7 +4066,9 @@ backend that nothing forwards into the broker's queue shows `empty` rising. The 
 series time each call through the broker's `/v1/chat/teams/api` passthrough and, like the
 `gchat_api_*` pair, appear with their first observation; `method` is the Bot Framework operation the call's HTTP
 method and endpoint spell (`teamsAPIMethodLabel`: a POST to a conversation's activities creates, a PUT
-to one updates; the passthrough admits no DELETE), `other` otherwise, and a 429 is Microsoft's
+to one updates, a PUT or a DELETE under one's reactions adds or removes a mark, a POST to `v3/conversations` opens a chat, a GET of one
+conversation's `pagedmembers` lists its members, a GET of one member of one conversation gets it; the passthrough admits
+no other DELETE and no other GET), `other` otherwise, and a 429 is Microsoft's
 alone, read from the `teams.status` the broker carries in its 502 body, never a 429 the broker
 answered itself. `teams_ingress_lag_seconds` is the activity's own `timestamp` to the gateway's receipt of an
 activity it takes as a turn, read before the ack, which spans Microsoft's delivery, the receiver in front of the broker and the queue; like Slack's,
@@ -3676,7 +4163,7 @@ Calls for [@bnaylor]:
 
 - ~~**Payload spec amendment.**~~ Ratified 8/24; the payload spec has carried it since
   0.3.
-- ~~**Idle TTL.**~~ Decided 8/24: 30 minutes, config-backed.
+- ~~**Idle TTL.**~~ Decided 8/24: 30 minutes, config-backed. Amended 11/16 (#2371): 5 minutes for a single-turn DM, also config-backed.
 - ~~**Rehydration horizon.**~~ Decided 8/24: retention is the horizon. The compacted
   transcript topic stays the named fix if real users disagree.
 - ~~**Discord test tenancy.**~~ Decided 8/24: I own the test server; the bot token is a

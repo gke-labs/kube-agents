@@ -40,10 +40,16 @@ func teamsTestAgent(enabled bool) *agentv1alpha1.PlatformAgent {
 	return agent
 }
 
-// TestTeamsArmsOnTheOperatorSwitch: the gateway backend arms only when the
-// operator runs with A2A_TEAMS_BACKEND=true and the CR enables Teams; the
-// CR alone (every stored object is on next) keeps the Hermes consumer, so an
-// operator upgrade moves no Teams install by itself.
+// teamsBackendAgent is teamsTestAgent(true) naming a backend.
+func teamsBackendAgent(backend string) *agentv1alpha1.PlatformAgent {
+	agent := teamsTestAgent(true)
+	agent.Spec.Integration.Teams.Backend = backend
+	return agent
+}
+
+// TestTeamsArmsOnTheOperatorSwitch: the CR's backend decides when it names
+// one; a CR that names none gets the gateway, unless the operator runs with
+// A2A_TEAMS_BACKEND=false, which keeps it on the Hermes consumer.
 func TestTeamsArmsOnTheOperatorSwitch(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -53,8 +59,13 @@ func TestTeamsArmsOnTheOperatorSwitch(t *testing.T) {
 		onHermes bool
 	}{
 		{"switch on, teams enabled", "true", teamsTestAgent(true), true, false},
-		{"switch unset, teams enabled", "", teamsTestAgent(true), false, true},
-		{"switch misspelt, teams enabled", "yes", teamsTestAgent(true), false, true},
+		{"switch unset, teams enabled", "", teamsTestAgent(true), true, false},
+		{"switch off, teams enabled", "false", teamsTestAgent(true), false, true},
+		{"switch misspelt, teams enabled", "no", teamsTestAgent(true), true, false},
+		{"switch off, the CR names the gateway", "false", teamsBackendAgent(teamsBackendGateway), true, false},
+		{"switch on, the CR names hermes", "true", teamsBackendAgent(teamsBackendHermes), false, true},
+		{"switch unset, the CR names hermes", "", teamsBackendAgent(teamsBackendHermes), false, true},
+		{"switch off, teams disabled", "false", teamsTestAgent(false), false, false},
 		{"switch on, teams disabled", "true", teamsTestAgent(false), false, false},
 		{"switch on, no integration", "true", a2aTestAgent(), false, false},
 		{"switch on, slack only", "true", slackTestAgent("next", true), false, false},
@@ -175,7 +186,7 @@ func TestATeamsOnlyGatewayIsABrokerCaller(t *testing.T) {
 	// Switch off: the gateway stays a broker caller on every install (its
 	// report reader calls the store routes), but neither a2a-chat value
 	// renders, so the role it is admitted to does not widen.
-	t.Setenv(a2aTeamsBackendEnvVar, "")
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	if callers := allowedBrokerCallers(agent, brokerCallerOwnership{}); !strings.Contains(callers, gatewaySA) {
 		t.Errorf("broker callers %q dropped the A2A gateway when Teams moved to Hermes; the report reader still calls the broker", callers)
 	}
@@ -217,16 +228,16 @@ func TestChatAndTeamsShareOneRelayToken(t *testing.T) {
 	}
 }
 
-// TestAnUnarmedGatewayCarriesNoTeamsEnv: with the switch unset, or Teams
-// disabled, the gateway carries no Teams env and keeps the Discord reference.
+// TestAnUnarmedGatewayCarriesNoTeamsEnv: with the operator's switch off, or
+// Teams disabled, the gateway carries no Teams env and keeps the Discord reference.
 func TestAnUnarmedGatewayCarriesNoTeamsEnv(t *testing.T) {
 	t.Setenv(a2aInjectBackendEnvVar, "")
 	for name, tc := range map[string]struct {
 		flag  string
 		agent *agentv1alpha1.PlatformAgent
 	}{
-		"switch unset": {"", teamsTestAgent(true)},
-		"disabled":     {"true", teamsTestAgent(false)},
+		"switch off": {"false", teamsTestAgent(true)},
+		"disabled":   {"true", teamsTestAgent(false)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(a2aTeamsBackendEnvVar, tc.flag)
@@ -248,7 +259,7 @@ func TestAnUnarmedGatewayCarriesNoTeamsEnv(t *testing.T) {
 // backend is armed, where the A2A gateway is the one consumer of the
 // broker's queue; the broker keeps the app credential either way.
 func TestTheHermesTeamsEnvFollowsTheSwitch(t *testing.T) {
-	for flag, onHermes := range map[string]bool{"": true, "true": false} {
+	for flag, onHermes := range map[string]bool{"false": true, "true": false, "": false} {
 		t.Setenv(a2aTeamsBackendEnvVar, flag)
 		agent := teamsTestAgent(true)
 		dep := buildDeployment(agent, "h1", "h2", "h3", "h4", nil, renderOptions{imageVolumeSupported: true})
@@ -306,7 +317,7 @@ func TestTeamsJoinsTheNotifyPlatforms(t *testing.T) {
 		}
 	}
 	agent.Spec.Integration.Teams.HomeChannel = teamsTestHome
-	t.Setenv(a2aTeamsBackendEnvVar, "")
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	if got := a2aNotifyPlatforms(agent); len(got) != 0 {
 		t.Errorf("notify platforms %v while Teams is on Hermes", got)
 	}
@@ -323,7 +334,7 @@ func TestTheHermesTeamsPlatformFollowsTheSwitch(t *testing.T) {
 		onHermes bool
 	}{
 		{"switch on", "true", false},
-		{"switch unset", "", true},
+		{"switch off", "false", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(a2aTeamsBackendEnvVar, tc.flag)
@@ -336,7 +347,7 @@ func TestTheHermesTeamsPlatformFollowsTheSwitch(t *testing.T) {
 }
 
 // TestAnArmedTeamsBackendIsAChatPlatform: NoChatPlatform says nothing the
-// agent raises unprompted reaches chat; with the gateway's Teams backend armed
+// agent raises unprompted reaches chat; where the gateway serves Teams
 // the delivery resolver names Teams, so the condition is absent. On the
 // Hermes path it stands as before.
 func TestAnArmedTeamsBackendIsAChatPlatform(t *testing.T) {
@@ -344,7 +355,7 @@ func TestAnArmedTeamsBackendIsAChatPlatform(t *testing.T) {
 	if msg := noChatPlatformMsg(teamsTestAgent(true)); msg != "" {
 		t.Errorf("NoChatPlatform set with the Teams backend armed: %q", msg)
 	}
-	t.Setenv(a2aTeamsBackendEnvVar, "")
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	if msg := noChatPlatformMsg(teamsTestAgent(true)); msg == "" {
 		t.Error("NoChatPlatform absent while Teams is on Hermes and no other platform is enabled")
 	}
@@ -367,7 +378,7 @@ func TestTheBrokerLearnsTheTeamsConsumerFromTheOperator(t *testing.T) {
 			t.Errorf("%s: %s rendered", name, credentialProxyTeamsA2ACallerEnvVar)
 		}
 	}
-	t.Setenv(a2aTeamsBackendEnvVar, "")
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	if _, ok := brokerEnvOf(teamsTestAgent(true))[credentialProxyTeamsA2ACallerEnvVar]; ok {
 		t.Errorf("%s rendered while Teams is on Hermes", credentialProxyTeamsA2ACallerEnvVar)
 	}
@@ -375,7 +386,8 @@ func TestTheBrokerLearnsTheTeamsConsumerFromTheOperator(t *testing.T) {
 
 // TestTheExecTierDropsTheTeamsCallerWord: the exec tier runs no relay and
 // refuses the Teams routes, so the word that opens them to the gateway is not
-// copied onto its pods, and flipping the Teams switch rolls no exec replica.
+// copied onto its pods, and moving Teams between the gateway and Hermes rolls
+// no exec replica.
 func TestTheExecTierDropsTheTeamsCallerWord(t *testing.T) {
 	if !credentialProxyExecTierEnvDropped[credentialProxyTeamsA2ACallerEnvVar] {
 		t.Fatalf("%s is copied onto exec-tier pods", credentialProxyTeamsA2ACallerEnvVar)
@@ -403,9 +415,128 @@ func TestTheTeamsTargetAllowlistReachesTheGateway(t *testing.T) {
 	if _, ok := envMapOf(a2aTargetAllowlistEnv(agent))[a2aTargetAllowedUsersTeamsEnvVar]; ok {
 		t.Error("rendered under allow-all")
 	}
-	t.Setenv(a2aTeamsBackendEnvVar, "")
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	agent.Spec.Integration.Teams.AllowAllUsers = ptr.To(false)
 	if _, ok := envMapOf(a2aTargetAllowlistEnv(agent))[a2aTargetAllowedUsersTeamsEnvVar]; ok {
 		t.Error("rendered while Teams is on Hermes")
+	}
+}
+
+// The operator's A2A_TEAMS_ANSWER_FEEDBACK=false reaches an armed gateway
+// under the same name, and nothing else does: unset, "true" or a typo leaves
+// the pod as it was, and an unarmed gateway never carries it.
+func TestTheTeamsAnswerFeedbackSwitchReachesAnArmedGateway(t *testing.T) {
+	t.Setenv(a2aInjectBackendEnvVar, "")
+	for _, tc := range []struct {
+		name, armed, flag string
+		want              bool
+	}{
+		{"armed, off", "true", "false", true},
+		{"armed, unset", "true", "", false},
+		{"armed, on", "true", "true", false},
+		{"armed, typo", "true", "no", false},
+		{"unarmed, off", "false", "false", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(a2aTeamsBackendEnvVar, tc.armed)
+			t.Setenv(a2aTeamsAnswerFeedbackEnvVar, tc.flag)
+			dep := buildA2AGatewayDeployment(teamsTestAgent(true))
+			if dep == nil {
+				if tc.want {
+					t.Fatal("no gateway Deployment although the backend is armed")
+				}
+				return
+			}
+			env := envMapOf(dep.Spec.Template.Spec.Containers[0].Env)
+			got, ok := env[a2aTeamsAnswerFeedbackEnvVar]
+			if ok != tc.want {
+				t.Fatalf("rendered = %v, want %v", ok, tc.want)
+			}
+			if ok && got.Value != "false" {
+				t.Errorf("value = %q, want false", got.Value)
+			}
+		})
+	}
+}
+
+// The CR's answerFeedback turns answer feedback off on the gateway's Teams
+// backend, as on Slack and Google Chat: false renders the off, true or unset
+// renders nothing, and the operator's switch from before the field still
+// turns it off beside a true.
+func TestTheTeamsAnswerFeedbackFieldReachesTheGateway(t *testing.T) {
+	t.Setenv(a2aInjectBackendEnvVar, "")
+	t.Setenv(a2aTeamsBackendEnvVar, "")
+	off, on := false, true
+	for _, tc := range []struct {
+		name    string
+		field   *bool
+		flag    string
+		backend string
+		want    bool
+	}{
+		{"field off", &off, "", "", true},
+		{"field on", &on, "", "", false},
+		{"field unset", nil, "", "", false},
+		{"field on, switch off", &on, "false", "", true},
+		{"field off, the CR names the gateway", &off, "", teamsBackendGateway, true},
+		{"field off, teams on hermes", &off, "", teamsBackendHermes, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(a2aTeamsAnswerFeedbackEnvVar, tc.flag)
+			agent := teamsBackendAgent(tc.backend)
+			agent.Spec.Integration.Teams.AnswerFeedback = tc.field
+			dep := buildA2AGatewayDeployment(agent)
+			if dep == nil {
+				if tc.want {
+					t.Fatal("no gateway Deployment although the gateway serves Teams")
+				}
+				return
+			}
+			env := envMapOf(dep.Spec.Template.Spec.Containers[0].Env)
+			got, ok := env[a2aTeamsAnswerFeedbackEnvVar]
+			if ok != tc.want {
+				t.Fatalf("rendered = %v, want %v", ok, tc.want)
+			}
+			if ok && got.Value != "false" {
+				t.Errorf("value = %q, want false", got.Value)
+			}
+		})
+	}
+}
+
+// The operator's A2A_TEAMS_MESSAGE_MARKS=false reaches an armed gateway
+// under the same name, and nothing else does: unset, "true" or a typo leaves
+// the pod as it was, and an unarmed gateway never carries it.
+func TestTheTeamsMessageMarksSwitchReachesAnArmedGateway(t *testing.T) {
+	t.Setenv(a2aInjectBackendEnvVar, "")
+	for _, tc := range []struct {
+		name, armed, flag string
+		want              bool
+	}{
+		{"armed, off", "true", "false", true},
+		{"armed, unset", "true", "", false},
+		{"armed, on", "true", "true", false},
+		{"armed, typo", "true", "no", false},
+		{"unarmed, off", "false", "false", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(a2aTeamsBackendEnvVar, tc.armed)
+			t.Setenv(a2aTeamsMessageMarksEnvVar, tc.flag)
+			dep := buildA2AGatewayDeployment(teamsTestAgent(true))
+			if dep == nil {
+				if tc.want {
+					t.Fatal("no gateway Deployment although the backend is armed")
+				}
+				return
+			}
+			env := envMapOf(dep.Spec.Template.Spec.Containers[0].Env)
+			got, ok := env[a2aTeamsMessageMarksEnvVar]
+			if ok != tc.want {
+				t.Fatalf("rendered = %v, want %v", ok, tc.want)
+			}
+			if ok && got.Value != "false" {
+				t.Errorf("value = %q, want false", got.Value)
+			}
+		})
 	}
 }

@@ -23,8 +23,9 @@ The first table entries are the Monitoring `timeSeries` and `metricDescriptors` 
 Managed Prometheus query endpoints; the Cloud Trace `traces` list and single-trace get followed,
 for the observability skill's trace helpers, and then the GKE `projects.locations.clusters` list and
 get, for the Cluster Agent reconcile (#3703; stall_watch's cluster listing reads the list, #5598; the shim's `get-credentials` check reads the
-get too, #5447), with their answers projected, and then Logging `entries:list` for one project,
-for the code-owned `gcloud logging read` callers. A collector's one-function change is to obtain its
+get too, #5447), with their answers projected, Logging `entries:list` for one project,
+for the code-owned `gcloud logging read` callers, and the Cloud Billing Catalog `v1/services` and
+`v1/services/<id>/skus` reads, for `cloud_billing_pricing.py`. A collector's one-function change is to obtain its
 `requests`-shaped session from the broker client (`credential_proxy_client.ApiSession`)
 instead of from `google.auth`.
 
@@ -118,8 +119,14 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    `Accept: application/json`. Every header the caller sent is dropped. Four query parameters
    are removed if present because each is a way to substitute a credential or change the
    response class: `key`, `access_token`, `oauth_token` and its deprecated spelling
-   `bearer_token`. Everything else in the query is
-   forwarded byte-for-byte (`strip_credential_query_keys` splits on `&` and rejoins rather
+   `bearer_token`. A key is read decoded once, in any letter case, and after `;` as after `&`,
+   as `profile_api_relay_refusal` reads a key for a profile caller
+   ([the broker surface of a profile](profile-broker-surface.md)); it is not verified that a
+   Google front end takes `;` as a separator or a key in another letter case, and the strip
+   holds in each case. Each piece whose key is one of the four goes, and no other piece. So
+   a value that holds a raw `;` and then one of these keys is cut there, with no message; a
+   read that needs such a value encodes the `;`. Everything else in the query is
+   forwarded byte-for-byte (`strip_credential_query_keys` splits and rejoins rather
    than parsing and re-encoding); the filter grammar is Google's to validate.
 5. Forwards with a connect timeout and a total deadline, reads at most the response cap, and
    returns the upstream status code, `Content-Type` and body unchanged, except on a route
@@ -173,7 +180,7 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    a relayed read is in the same `tool_execution_audit` trail as a brokered command. The
    `tool` is `gcp-api`, apart from `gcloud` so that a `gcloud` record still means a process
    ran; the `subcommand` is the service word of a host the table names in the install's
-   universe domain (`monitoring`, `cloudtrace`, `container`, `logging`) and `other` for any
+   universe domain (`monitoring`, `cloudtrace`, `container`, `logging`, `cloudbilling`) and `other` for any
    other host, the commercial host on a custom universe domain included. The first line is `started`; the
    verdict is `rejected` for a 400, `blocked` with the `rule` for a 403, `completed` with
    `duration_ms` and `upstream_status` for a forwarded answer whatever its status, and
@@ -289,8 +296,9 @@ ApiRoute("monitoring.googleapis.com", API_READ_METHOD,
 
 `API_READ_ROUTES` in that file is the table and the only place it is written down; today it
 holds the Monitoring `timeSeries` and `metricDescriptors` lists, the Managed Prometheus
-`query`, `query_range`, `series` and `labels` reads, and the Cloud Trace `traces` list and
-`traces/<id>` get (the id held to 32 lower-case hex characters), and the GKE
+`query`, `query_range`, `series` and `labels` reads, the Cloud Trace `traces` list and
+`traces/<id>` get (the id held to 32 lower-case hex characters), the Cloud Billing Catalog
+`services` and `services/<id>/skus` public SKU list-price reads (`cloud_billing_pricing.py`, which resolves service IDs from `v1/services` and SKU rates from `v1/services/<id>/skus`), and the GKE
 `projects.locations.clusters` list and get the Cluster Agent reconcile reads (#3703; stall_watch reads the list too, #5598; the get is
 also the shim's check that a cluster exists before it answers a `get-credentials`, #5447, sent with
 the `X-Kube-Agents-Get-Credentials-Check` header, on which the broker refuses the get for a cluster
@@ -453,12 +461,13 @@ records it as its `limitations` string for a cluster gives the model something i
 
 **What the model's code gains.** `GET` on the path shapes the table names, executed with the
 platform service account: metric data from Monitoring and Managed Prometheus, every trace and
-span from Cloud Trace that the account can read, and each GKE cluster's name, location, status
+span from Cloud Trace that the account can read, public Cloud Billing Catalog service and SKU
+list prices (`v1/services` and `v1/services/<id>/skus`, never `billingAccounts/*`), and each GKE cluster's name, location, status
 and id. The two GKE routes return only those four fields: the projection drops the rest of the
 cluster object, `masterAuth` included, and an answer it cannot read is a 502, not the raw body. A
 prompt-injected turn can read any project's metrics and traces that the account can read. It
 could already read the same clusters' objects through proxied `kubectl` and the same projects'
-resources through proxied `gcloud`; this adds Monitoring metric data and Trace to that set, and
+resources through proxied `gcloud`; this adds Monitoring metric data, Trace, and public Cloud Billing Catalog service and SKU list prices to that set, and
 the GKE fields above, which proxied `gcloud` already returns. The one `POST` entry adds the
 log entries of one project per request, of any project the account can read, which proxied
 `gcloud logging read` already returns. The
@@ -529,11 +538,16 @@ the broker's MCP relay (`mcp_policy.py`), on the broker's credential.
   `v3/projects/P-UPPER/timeSeries`, `v3/projects/a/b/timeSeries`, a `metricDescriptors/`
   child path, a leading slash, a trailing newline and a non-`global` Prometheus location are
   each refused with `gcp.api.path`.
+- On `cloudbilling.googleapis.com` (`CloudBillingCatalogRoutesTest`): `v1/services` and
+  `v1/services/<id>/skus` are allowed as `GET` with `gcp.api.cloudbilling.services-list` and
+  `gcp.api.cloudbilling.skus-list`; write methods are refused with `gcp.api.method`; and
+  `v1/billingAccounts`, `v1/projects/<p>/billingInfo`, child SKU paths, and custom `:export`
+  actions are refused with `gcp.api.path`.
 - The table validator: a host with a scheme, port or upper-case letter, a refused host, a
   regex not anchored at both ends, a leading slash, a string path, a write method, an empty
   and a duplicate `rule_id` each raise.
 
-`test_credential_proxy.py`, in the existing `ThreadingHTTPServer` pattern with a fake upstream
+`test_credential_proxy_api.py`, in the existing `ThreadingHTTPServer` pattern with a fake upstream
 standing in for `monitoring.googleapis.com` and the real `GoogleApiRelay.fetch` pointed at it
 (`ApiRelayOverTheSocketTest`):
 
@@ -582,15 +596,20 @@ standing in for `monitoring.googleapis.com` and the real `GoogleApiRelay.fetch` 
 - No relay armed is 503 after the policy has answered; a credential the broker cannot obtain
   is 503 and the log names the exception type, not its message.
 - Each of those writes the audit lines the section above specifies, checked with
-  `assertLogs`; `ApiRelayAuditLineCannotBeForgedTest` drives a vertical tab and the path
+  `assertLogs` (including `test_cloudbilling_catalog_read_is_forwarded_with_cloudbilling_audit_subcommand`,
+  which verifies `cloudbilling.googleapis.com` SKU reads emit `started` and `completed` records
+  under the `cloudbilling` subcommand); `ApiRelayAuditLineCannotBeForgedTest` drives a vertical tab and the path
   width through the handler directly.
 - `GoogleApiRelayCredentialTest`: `google.auth.default` is called once with the
   `cloud-platform` scope, refresh happens only when the credentials report invalid,
   construction imports nothing, and the upstream connection is TLS on 443 with the bounded
   connect.
-- `ApiRelayQueryStrippingTest`: the four credential keys are removed wherever they sit and
-  however the key is encoded, every other pair is forwarded byte-for-byte, and a key that
-  merely contains a stripped one stays.
+- `ApiRelayQueryStrippingTest`: the four credential keys are removed wherever they sit,
+  however the key is encoded, in any letter case and after a `;`; every other piece is
+  forwarded byte-for-byte, and a key that merely contains a stripped one stays. The
+  conformance row
+  `test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads`
+  holds each form against the profile check and drives the handler.
 
 `test_credential_proxy_client.py` (`ApiSessionTest`):
 
@@ -630,13 +649,14 @@ tests above, and the route's mention in the documents that enumerate the broker'
 site's `reference/security-and-iam.md` and `reference/credential-isolation.md`,
 `docs/credential-isolation-design.md`, `docs/security-requirements.md` and the role table
 paragraph of `agent-shell-sandboxing.md`. Any script in the sandbox can read the Monitoring,
-Managed Prometheus, Trace and GKE cluster reads the table names through it, and one project's
+Managed Prometheus, Trace, Cloud Billing Catalog (`v1/services` and `v1/services/<id>/skus`) and GKE cluster reads the table names through it, and one project's
 log entries.
 
 The first consumer is `agents/platform/skills/fleet-audit/scripts/fleet_waste.py`, the cost audit's collector
 (`fleet_health.py`, the chat-only fleet health sweep, reads the Managed Prometheus `query` route the same way,
-and `gke_cluster_reads.py` makes the Cluster Agent reconcile's GKE list and get reads;
-`logging_reads.py` makes the stockout collector's and the readiness report's log reads, and falls back to `gcloud logging read`),
+`gke_cluster_reads.py` makes the Cluster Agent reconcile's GKE list and get reads,
+`cloud_billing_pricing.py` reads the Cloud Billing Catalog `services` and `skus` endpoints for comparative SKU list-price calculations, and
+`logging_reads.py` makes the stockout collector's, the GCE compute collector's and the readiness report's log reads, and falls back to `gcloud logging read`),
 and the contract it follows binds any later one: a collector that needs Monitoring history obtains its `requests`-shaped session from
 `ApiSession()` instead of from `google.auth`, keeps its URL literals as the commercial endpoints,
 and treats a relay 403 — whose body names the `gcp.api.*` rule — as that cluster's
@@ -644,6 +664,9 @@ and treats a relay 403 — whose body names the `gcp.api.*` rule — as that clu
 prescribes for a usage check that did not run. Nothing in the sandbox can use `google.auth`,
 so inside it the relay is the only path. `fleet_waste.py` falls back to Application Default
 Credentials only when `CREDENTIAL_PROXY_URL` is unset, which is a run outside the sandbox.
+
+[`billing-export-queries.md`](billing-export-queries.md) proposes an opt-in BigQuery read for the
+install's billing export, which would be the first route to read resources an install's setting names.
 
 ## Rejected alternatives
 

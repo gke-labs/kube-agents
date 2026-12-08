@@ -3,8 +3,9 @@
 The broker refuses an excluded cluster on every path to its Kubernetes
 API (scope_exclude). A gcloud read about a cluster through the GKE or Logging
 API is a separate path, and before this it was held to the install's scope only
-by a profile task's single-cluster confinement. Here it is held for every
-caller. spec.hold is not consulted: a hold pauses the agents' reach into a
+by a profile task's single-cluster confinement. Here the reads that name a
+cluster are held for every caller, and the project-wide listings for sessions
+and profile tasks. spec.hold is not consulted: a hold pauses the agents' reach into a
 cluster and leaves its metadata readable (scope_exclude.Exclusions.check's
 include_holds).
 
@@ -14,21 +15,54 @@ include_holds).
     any excluded cluster has that name in that project.
   - `logging read [FILTER]` gets a clause ANDed onto its filter that drops every
     excluded cluster's entries (scope_exclude.Exclusions.
-    log_exclusion_clause, one regex term on the cluster name, since Cloud
+    log_exclusion_clause, one regex term on the cluster name and two on its
+    nodes' names (below), since Cloud
     Logging refuses a filter with too many AND/OR terms), so the result can't
-    include them whatever the filter says. The filter isn't parsed for cluster names, which would be a
+    include them whatever the filter says. A node's own entries (resource type
+    gce_instance) carry no cluster name, so the clause also drops a serial
+    console entry by the node's instance name label, and an audit entry by the
+    node's name in its resource name (scope_exclude._log_clause). An entry
+    that names the node by instance id alone stays in. The filter isn't parsed for cluster names, which would be a
     denylist on free text. A filter the clause can't be appended to safely
     (an open string, a single quote, a `--` comment or unbalanced parentheses,
     any of which could swallow the clause) is refused while anything is
     excluded.
 
+  - `compute instances get-serial-port-output NAME` is refused when NAME, or
+    the last segment of an instance URL or resource name, is named as an
+    excluded cluster's node: the port's text is the node's serial console log.
+    A NAME the broker can't read as an instance name (a numeric instance id
+    among them) is refused while anything is excluded, and every serial port
+    read while the scope file can't be read.
+
+  - `container clusters list` and `container operations list`, for the callers
+    credential_proxy.LISTING_FILTERED_ROLES names (sessions and profile tasks),
+    get a `--filter` clause that drops excluded clusters by name, in any
+    project and location (scoped_listing_argv). A filter the clause can't be
+    ANDed onto safely is refused. The relay's cluster list has a matching hook
+    (filtered_cluster_list), unused while the shell isn't a filtered caller.
+
 Every other command, and every command on an install that excludes
 nothing, is returned unchanged.
+
+One rule here does not depend on an exclusion. A `logging read` of the profile
+role gets a clause that leaves out the container logs of the namespaces the
+broker names (without_namespace_logs): the profile namespace and the platform
+namespace. The clause goes on with the same guards as the exclusion clause. A
+read whose filter can't take it, or whose flags can't be walked, is refused.
+A release track that this module does not know is not a `logging read` here;
+task confinement refuses it, as it refuses each track.
+
+The Logging body of the Cloud API relay gets the same clause for a profile
+caller (filter_without_namespace_logs), joined with the exclusion clause when
+the install excludes a cluster.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import re
 
 import command_policy
 import scope_exclude
@@ -39,7 +73,7 @@ LOCATION_FLAGS = frozenset({"--location", "--region", "--zone"})
 # gcloud's short aliases, read as the flag they stand for (task_confinement's
 # GCLOUD_LONG_NAMES), so `--zone a -z b` is one flag whose last value wins, as
 # gcloud reads it.
-FLAG_ALIASES = {"-z": "--zone", "-h": "--help"}
+FLAG_ALIASES = {"-z": "--zone"}
 PROJECT_FLAG = "--project"
 CLUSTER_FLAG = "--cluster"
 # The bootstrap sets gcloud's default project to this, so it is the project a
@@ -50,6 +84,22 @@ CLUSTERS_DESCRIBE = ("container", "clusters", "describe")
 NODE_POOL_COMMANDS = frozenset({("container", "node-pools", "list"), ("container", "node-pools", "describe")})
 _NODE_POOL_WORDS = 3
 LOGGING_READ = ("logging", "read")
+# A read of an instance's serial port: an excluded cluster's node is refused,
+# since its console is the same text as its serial console log entries.
+SERIAL_PORT_READ = ("compute", "instances", "get-serial-port-output")
+CLUSTERS_LIST = ("container", "clusters", "list")
+OPERATIONS_LIST = ("container", "operations", "list")
+FILTER_FLAG = "--filter"
+# A projected clusters.list answer's keys (api_policy.project_gke_cluster_list).
+_CLUSTER_LIST_KEY = "clusters"
+_ROW_NAME = "name"
+_ROW_LOCATION = "location"
+# The gcloud filter terms that drop excluded clusters from a project-wide
+# listing, around scope_exclude.Exclusions.excluded_names_pattern: a cluster by
+# its name, an operation by the cluster its target link names.
+LISTING_NAME_CLAUSE = 'NOT name~"{pattern}"'
+LISTING_OPERATION_CLAUSE = 'NOT targetLink~"/clusters/({names})(/|$)"'
+LISTING_FILTER_JOIN = " AND "
 
 # A cluster's full resource name, which gcloud also takes in place of a bare
 # name: projects/P/locations/L/clusters/C (zones/ for the zonal form).
@@ -58,13 +108,16 @@ _RESOURCE_PROJECTS = "projects"
 _RESOURCE_LOCATION_KEYS = frozenset({"locations", "zones"})
 _RESOURCE_CLUSTERS = "clusters"
 _RESOURCE_NODE_POOLS = "nodePools"
-# `--help` (and `-h`) prints gcloud's own synopsis and reads nothing.
-HELP_FLAGS = frozenset({"--help"})
 _RESOURCE_PARTS = 6
 GCLOUD = "gcloud"
 # The words that mark an argv this module would act on, for an argv whose flags
 # can't be walked (_names_target_command).
-_TARGET_WORD_SETS = (frozenset({"clusters", "describe"}), frozenset({"node-pools"}), frozenset({"logging", "read"}))
+_TARGET_WORD_SETS = (
+    frozenset({"clusters", "describe"}),
+    frozenset({"node-pools"}),
+    frozenset({"logging", "read"}),
+    frozenset({"get-serial-port-output"}),
+)
 
 # The Logging query language's string quote, escape and grouping characters.
 _QUOTE = '"'
@@ -81,9 +134,40 @@ UNREADABLE_FILTER = (
     " logging filter safely (an open string, a single quote, a -- comment or unbalanced parentheses);"
     " fix the filter"
 )
+UNREADABLE_LISTING_FILTER = (
+    "this install excludes clusters, and the broker can't add its exclusion to this listing's --filter"
+    " safely (an open string or unbalanced parentheses); fix the filter"
+)
 UNREADABLE_COMMAND = (
     "this install excludes clusters, and the broker can't read this command's flags"
     " to tell which cluster it names"
+)
+UNREADABLE_INSTANCE = (
+    "this install excludes clusters, and the broker can't read this serial port read's instance as an"
+    " instance name (an id, or a spelling it doesn't know) to tell whether it is an excluded cluster's node;"
+    " name the instance"
+)
+EXCLUDED_NODE_SERIAL_PORT = (
+    "instance {name} is named as a node of a cluster this install excludes, so its serial port is not read"
+)
+
+# Cloud Logging's resource type for a container's log entries, and its label
+# for the namespace (without_namespace_logs).
+LOG_CONTAINER_TYPE = 'resource.type="k8s_container"'
+LOG_NAMESPACE_LABEL = "resource.labels.namespace_name"
+LOG_CLAUSE_AND = " AND "
+WITHHELD_FILTER = (
+    "a profile task's logging read leaves out the container logs of the profile namespace and of"
+    " the platform namespace, and the broker can't add that clause to this filter safely (an open"
+    " string, a single quote, a -- comment, unbalanced parentheses or a second filter); fix the filter"
+)
+WITHHELD_COMMAND = (
+    "a profile task's logging read leaves out the container logs of the profile namespace and of"
+    " the platform namespace, and the broker can't read this command's flags to add that clause"
+)
+WITHHELD_NAMESPACES_UNKNOWN = (
+    "a profile task's logging read leaves out the container logs of the profile namespace and of"
+    " the platform namespace, and the broker can't name those namespaces on this install"
 )
 
 
@@ -202,6 +286,35 @@ def filter_is_appendable(text: str) -> bool:
     return not in_string and depth == 0
 
 
+def gcloud_filter_is_appendable(text: str) -> bool:
+    """Whether a gcloud `--filter` is safe to wrap in parentheses and AND onto:
+    every string closed (gcloud takes double and single quotes alike) and
+    parentheses outside strings balanced and never closing below zero. gcloud's
+    filter language has no comments, so `--` (as in a cluster name) is
+    ordinary text here."""
+    depth = 0
+    quote = ""
+    escaped = False
+    for char in text:
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == _ESCAPE:
+                escaped = True
+            elif char == quote:
+                quote = ""
+            continue
+        if char in (_QUOTE, _SINGLE_QUOTE):
+            quote = char
+        elif char == _OPEN:
+            depth += 1
+        elif char == _CLOSE:
+            depth -= 1
+            if depth < 0:
+                return False
+    return not quote and depth == 0
+
+
 def _combine(text: str, clause: str) -> str:
     """clause ANDed onto a filter, or the clause alone for an empty filter; a
     filter that could swallow the clause is refused."""
@@ -246,8 +359,8 @@ def scoped_argv(argv: list[str], exclusions: scope_exclude.Exclusions) -> list[s
     walked = _gcloud_walk(argv)
     if walked is None:
         return argv
-    flags, surface, words = walked
-    if words[:len(LOGGING_READ)] != LOGGING_READ or _is_help(flags):
+    _, surface, words = walked
+    if words[:len(LOGGING_READ)] != LOGGING_READ or _is_help(argv):
         return argv
     clause = exclusions.log_exclusion_clause()
     if clause is None:
@@ -255,9 +368,84 @@ def scoped_argv(argv: list[str], exclusions: scope_exclude.Exclusions) -> list[s
     return _with_log_exclusion(argv, surface, clause)
 
 
+class WithheldLogs(Exception):
+    """A `logging read` the broker can't hold to the namespace clause."""
+
+
+def namespace_log_clause(namespaces: frozenset[str]) -> str:
+    """One Logging query term that drops the container log entries of every
+    namespace in namespaces: a single anchored regex on the namespace label, as
+    the exclusion clause is one on the cluster label. It names no cluster, so
+    the entries of a namespace with one of these names are dropped on each
+    cluster of the project: more than the rule, never less. The caller holds
+    each name to the DNS label grammar, so it needs no escaping in the regex
+    or the quotes. Each name is written by scope_exclude.spelled, so the clause
+    never holds the word that takes gcloud's `--freshness` bound off."""
+    names = scope_exclude.LOG_REGEX_OR.join(sorted(scope_exclude.spelled(name) for name in namespaces))
+    match = (
+        f"{LOG_NAMESPACE_LABEL}{scope_exclude.LOG_REGEX_MATCH}"
+        f"{_QUOTE}{scope_exclude.LOG_REGEX_OPEN}{names}{scope_exclude.LOG_REGEX_CLOSE}{_QUOTE}"
+    )
+    return f"{scope_exclude.LOG_CLAUSE_NOT}{_OPEN}{LOG_CONTAINER_TYPE}{LOG_CLAUSE_AND}{match}{_CLOSE}"
+
+
+def without_namespace_logs(argv: list[str], namespaces: frozenset[str] | None) -> list[str]:
+    """argv with a `logging read` filter that leaves out the container logs of
+    namespaces; argv itself for another command.
+
+    For the profile role (credential_proxy), after scoped_argv and before task
+    confinement and policy, so each judges the command that will run. Unlike
+    scoped_argv it never passes a `logging read` it can't hold: one whose flags
+    can't be walked, one whose filter can't take the clause, and any at all
+    when namespaces is None or empty (the broker can't name them) raise
+    WithheldLogs. A help query gets the clause as each other read does, in
+    each spelling of the flag: a clause on a help query changes nothing.
+    """
+    if not argv or os.path.basename(argv[0]) != GCLOUD:
+        return argv
+    walked = _gcloud_walk(argv)
+    if walked is None:
+        if frozenset(LOGGING_READ) <= set(argv):
+            raise WithheldLogs(WITHHELD_COMMAND)
+        return argv
+    _, surface, words = walked
+    if words[:len(LOGGING_READ)] != LOGGING_READ:
+        return argv
+    if not namespaces:
+        raise WithheldLogs(WITHHELD_NAMESPACES_UNKNOWN)
+    try:
+        return _with_log_exclusion(argv, surface, namespace_log_clause(namespaces))
+    except scope_exclude.ExcludedCluster as exc:
+        raise WithheldLogs(WITHHELD_FILTER) from exc
+
+
+def filter_without_namespace_logs(
+    text: str, exclusions: scope_exclude.Exclusions | None, namespaces: frozenset[str] | None
+) -> str:
+    """A profile caller's Logging filter (the relay's `entries:list` body) with
+    the install's exclusion clause, when it excludes a cluster, and the
+    namespace clause (namespace_log_clause) ANDed on, the two as one clause.
+
+    Unlike filter_with_exclusion it returns no filter that it did not check,
+    also on an install that excludes nothing and for a caller with no
+    exclusions: a filter that could swallow the clause, and each filter when
+    namespaces is None or empty (the broker can't name them), raise
+    WithheldLogs. A scope file the broker can't read raises
+    scope_exclude.ExcludedCluster, as it does for filter_with_exclusion.
+    """
+    if not namespaces:
+        raise WithheldLogs(WITHHELD_NAMESPACES_UNKNOWN)
+    excluded = exclusions.log_exclusion_clause() if exclusions is not None else None
+    clauses = [clause for clause in (excluded, namespace_log_clause(namespaces)) if clause is not None]
+    try:
+        return _combine(text, LOG_CLAUSE_AND.join(clauses))
+    except scope_exclude.ExcludedCluster as exc:
+        raise WithheldLogs(WITHHELD_FILTER) from exc
+
+
 def check_cluster_reads(argv: list[str], exclusions: scope_exclude.Exclusions) -> None:
     """Raise scope_exclude.ExcludedCluster when a describe or node-pool read names
-    an excluded cluster, names it in a spelling the broker can't read while any
+    an excluded cluster, a serial port read names one's node, names it in a spelling the broker can't read while any
     is excluded, or leaves it to gcloud's default while any is.
 
     Called after task confinement and the policy gates, on the argv that will
@@ -273,7 +461,22 @@ def check_cluster_reads(argv: list[str], exclusions: scope_exclude.Exclusions) -
             raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, UNREADABLE_COMMAND)
         return
     flags, surface, words = walked
-    if _is_help(flags):
+    if _is_help(argv):
+        return
+    if words[:len(SERIAL_PORT_READ)] == SERIAL_PORT_READ:
+        instances = words[len(SERIAL_PORT_READ):]
+        pattern = exclusions.node_name_pattern()
+        if not instances or pattern is None:
+            return
+        # gcloud also takes the instance's URL or relative resource name; its
+        # last segment is the name.
+        name = instances[0].rstrip(_RESOURCE_SEPARATOR).rsplit(_RESOURCE_SEPARATOR, 1)[-1]
+        if not scope_exclude.INSTANCE_NAME.fullmatch(name):
+            raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, UNREADABLE_INSTANCE)
+        if re.match(pattern, name):
+            raise scope_exclude.ExcludedCluster(
+                scope_exclude.RULE_EXCLUDED_CLUSTER, EXCLUDED_NODE_SERIAL_PORT.format(name=name)
+            )
         return
     if words[:len(CLUSTERS_DESCRIBE)] == CLUSTERS_DESCRIBE:
         names = words[len(CLUSTERS_DESCRIBE):]
@@ -314,8 +517,12 @@ def _gcloud_walk(argv: list[str]) -> tuple[dict[str, str], list[tuple[int, str]]
     return flags, surface, tuple(word for _, word in surface)
 
 
-def _is_help(flags: dict[str, str]) -> bool:
-    return any(name in flags for name in HELP_FLAGS)
+def _is_help(argv: list[str]) -> bool:
+    """Whether argv is a help query as the policy gate reads one
+    (command_policy._gcloud_asks_for_help): a bare `--help` or `-h`, or one
+    valued true. Another value (`--help=false`, `--help=`) is a read for the
+    policy gate, so it is a read here."""
+    return command_policy._gcloud_asks_for_help(argv)
 
 
 def _names_target_command(argv: list[str]) -> bool:
@@ -328,3 +535,71 @@ def _anything_excluded(exclusions: scope_exclude.Exclusions) -> bool:
         return exclusions.log_exclusion_clause() is not None
     except scope_exclude.ExcludedCluster:
         return True
+
+
+def scoped_listing_argv(argv: list[str], exclusions: scope_exclude.Exclusions) -> list[str]:
+    """argv with a project-wide cluster listing's `--filter` scoped to the
+    install's exclusions: `container clusters list` drops excluded clusters by
+    name, and `container operations list` drops operations on them. gcloud
+    applies `--filter` before any `--format`, so every output format is covered.
+    The names match in any project and location, more than the exclusion,
+    never less. A caller's filter the clause can't be ANDed onto safely is
+    refused while any cluster is excluded; a repeated `--filter` keeps its last
+    value, as gcloud reads it. Returns argv itself when nothing applies.
+    """
+    walked = _gcloud_walk(argv)
+    if walked is None:
+        return argv
+    flags, _, words = walked
+    if _is_help(argv):
+        return argv
+    if words[:len(CLUSTERS_LIST)] == CLUSTERS_LIST:
+        template = LISTING_NAME_CLAUSE
+    elif words[:len(OPERATIONS_LIST)] == OPERATIONS_LIST:
+        template = LISTING_OPERATION_CLAUSE
+    else:
+        return argv
+    pattern = exclusions.excluded_names_pattern()
+    if pattern is None:
+        return argv
+    names = pattern[len(scope_exclude.LOG_REGEX_OPEN):-len(scope_exclude.LOG_REGEX_CLOSE)]
+    clause = template.format(pattern=pattern, names=names)
+    caller_filter = flags.get(FILTER_FLAG, "")
+    if caller_filter.strip() and not gcloud_filter_is_appendable(caller_filter):
+        raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, UNREADABLE_LISTING_FILTER)
+    combined = f"({caller_filter}){LISTING_FILTER_JOIN}{clause}" if caller_filter.strip() else clause
+    return [*_without_flag(argv, FILTER_FLAG), f"{FILTER_FLAG}={combined}"]
+
+
+def _without_flag(argv: list[str], name: str) -> list[str]:
+    """argv less every `name=value` and `name value` occurrence."""
+    out: list[str] = []
+    skip = False
+    for token in argv:
+        if skip:
+            skip = False
+            continue
+        if token == name:
+            skip = True
+            continue
+        if token.startswith(name + "="):
+            continue
+        out.append(token)
+    return out
+
+
+def filtered_cluster_list(body: bytes, project: str, exclusions: scope_exclude.Exclusions) -> bytes:
+    """A projected `clusters.list` answer (api_policy.project_gke_cluster_list)
+    less the clusters the install excludes, judged by their own project, location
+    and name. Raises ExcludedCluster when the scope file can't be read."""
+    answer = json.loads(body)
+    kept = []
+    for row in answer.get(_CLUSTER_LIST_KEY, []):
+        try:
+            exclusions.check(project, row.get(_ROW_LOCATION, ""), row.get(_ROW_NAME, ""), include_holds=False)
+        except scope_exclude.ExcludedCluster as exc:
+            if exc.rule == scope_exclude.RULE_EXCLUDE_UNREADABLE:
+                raise
+            continue
+        kept.append(row)
+    return json.dumps({**answer, _CLUSTER_LIST_KEY: kept}, separators=(",", ":")).encode()

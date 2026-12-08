@@ -211,10 +211,12 @@ shorten it; a release URL fetched any other way, such as a wget loop, an `ADD` o
 fails it.
 
 `docker-build.yml` also retries whole steps: the buildx setup and each image build that fetches
-from the network run once more, after a pause, when the first attempt fails. The in-image gate
+from the network run once more, after a pause, when the first attempt fails. The buildx retry pulls the same builder
+image from Docker Hub, because the `mirror.gcr.io` throttle outlasts the pause;
+every other retry repeats its first attempt. The in-image gate
 check runs once, because its failure is a test verdict. A new `docker/setup-buildx-action` or
 `docker/build-push-action` step there takes the same id, pause and retry steps, or joins
-`_EXEMPT_STEPS` with a reason. `python3 -m unittest tests.test_docker_build_retry` checks the
+`_EXEMPT_STEPS` with a reason; a retry that changes an input is named in `_RETRY_INPUT_OVERRIDES`. `python3 -m unittest tests.test_docker_build_retry` checks the
 shape.
 
 `docs-deploy.yml` retries its `actions/deploy-pages` step with the same pause and retry steps,
@@ -244,7 +246,7 @@ ensure compilation succeeds.
 **A2A module code.** If you modify `a2a/`, run `make gosec` from the repository root (it scans every
 module; the CI step scans `a2a/` alone, with the same binary built from `k8s-operator/go.mod`'s
 pin), then `go vet ./...` and `go test -race -timeout 20m ./...` inside that directory — what the
-`A2A Module Tests` CI job runs for this module (the gateway package alone takes close to go test's
+`A2A Module Tests` CI job runs for this module (the dispatch package alone takes close to go test's
 default 10 minutes under `-race`). The conformance suite starts an embedded
 JetStream server, so no cluster or credentials are needed. The CI job additionally installs the
 envtest binaries and the `nats` CLI; without them the auth callout's API-server and CLI cases skip
@@ -269,12 +271,53 @@ fallback, the NATS, NATS exporter and nats-box pins, the A2A `next`-stack image 
 worker repository; the example manifests; the kustomize integrations, which it requires to name a variable the file owns
 rather than a literal; and the `cert_manager_version` default in
 `terraform/examples/full-install/variables.tf`, with its commented copy in the tfvars example,
-against the cert-manager pins. Copies it does not reach, where a stale pin passes every check: the
+against the cert-manager pins. It also reads each Dockerfile of the tree that git does not ignore
+(`scripts/check_dockerfile_sources.py`): each base image must be the repository and the pin of a
+`build-time` entry of `images.json`, and each `curl -o` or `wget -O` download must have a
+`sha256sum -c` line for that file after it in the same `RUN`. The script names the lines and the
+files that it lets pass, each with a reason, and its docstring lists the downloads that it does not
+see. To approve a new base image, add a `build-time` entry to `images.json`. Copies it does not
+reach, where a stale pin passes every check: the
 example fluent-bit tags in `INSTALL.md`, the commented example in
 `k8s-operator/config/manager/manager.yaml`, and the cert-manager example in the header comment of
 `scripts/mirror_images.sh` are prose. So: bump the pin in
 `images.json`, run `make images-check` and `make docs-generate`, then grep the tree for the old
 version before opening the pull request.
+
+**Refresh cadence.** The owners of the area "Container images and runtime assets" in
+[`ownership.md`](ownership.md) set the refresh cadence for the `third-party` and `build-time` pins
+of `images.json`, and they do the refresh, with the steps above. The cadence is 30 days as a first
+value, and the owners change it to the number that fits their work. A refresh looks at each such
+pin: it moves a pin that has a newer release upstream, moves a pin by digest whose tag has a new
+digest, and leaves a pin that is current.
+[`image-pin-report.yml`](../.github/workflows/image-pin-report.yml) runs each Monday and lists in
+its job summary the age of each pin, a newer patch release or release line where the registry has
+one, and a tag that has a new digest. Above the table, one line names the pins that are due: older
+than the cadence, with something newer upstream. A NATS hop entry (override `A2A_NATS_HOP_IMAGES`)
+holds its release line, since it pins a version the bus upgrade steps through, so the report reads
+only its patch releases and digest. The report changes no pin and opens no pull
+request. It does not read the release date of a tag, so it also shows a release that is only some
+days old.
+
+The same run can keep one tracking issue current with the pins that are due, so that the owners do
+not have to open the run. The issue has the label `images:pin-refresh`. The run opens the issue when
+a pin is due, with the primary owner of the area as its assignee. While the issue is open, each run
+replaces its text and adds a comment when another pin becomes due. The run closes the issue when no
+pin is due; if a person closes it while a pin is due, the next run opens it again. The report cannot
+say whether some pins are due: a pin that is older than the cadence and whose registry read failed,
+and a pin whose age git did not give. Such a pin is listed as not checked: it opens no issue, and it
+keeps an open issue open. Nothing writes until a maintainer starts it: a run by hand is a dry run
+that prints the action and sends only reads, a run by hand with `dry_run` off writes, and the weekly
+run writes only while the repository variable `IMAGE_PIN_TRACKING` is `on`. A run that writes
+refuses a ref that is not `main`.
+[`scripts/image_pin_tracking.py`](../scripts/image_pin_tracking.py) holds the rules and the text of
+the issue.
+
+**New pins.** A change that introduces a version (a dependency, a tool, an image, a GitHub Action)
+runs `make new-pins LATEST=1` and pastes what it prints under **Testing**.
+[`dependency_pins.md`](../.agents/rules/dependency_pins.md) owns the rule, the exceptions and what
+the report cannot read. `BASE=<ref>` names another base than `upstream/main`, and
+`GITHUB_TOKEN="$(gh auth token)"` raises the request limit of the GitHub Actions lookups.
 
 **CodeQL alerts.** CodeQL runs here through
 [`codeql.yml`](../.github/workflows/codeql.yml): on every pull request that touches Python, Go,
@@ -326,6 +369,20 @@ above. The before run has to reproduce the alert at `main`'s line, and the SARIF
 names the source the flagged line was reached from; the after run reports none. Quote both under
 **Testing**. The pack `--download` resolves can differ from the one the hosted analysis ran, so the
 code-scanning tab on the merged head is still the final check.
+
+**Image vulnerability scan.** [`image-scan.yml`](../.github/workflows/image-scan.yml) scans the
+images that an install pulls for known vulnerabilities, at the pins of the newest release. It is a
+report, and it stops no merge and no release: its job is not a required check, and the release
+workflow has no step for it. Its job also stays green when a registry, the scanner or code scanning
+fails: the job summary then says what was not scanned. It runs on a pull request only when the pull
+request changes the workflow or `scripts/image_scan.py`. A bump of a pin in `images.json` shows in the scan after the
+release that ships it. A scheduled run compares with the last scheduled or manual run on `main` that saved
+its result: a Critical or High finding is new when the earlier run had the image and not the finding. By
+the cache rules of GitHub, the first attempt of a run for a release reads that same result, and the runs
+on `main` do not read the result of a run for a release.
+[`image-scan-baseline.yml`](../.github/workflows/image-scan-baseline.yml) reads the saved result often, so
+that GitHub does not remove it from the Actions cache as unused. The header of `image-scan.yml` says what a
+run reports and where.
 
 **Terraform module tests.** If you change a module or composition under `terraform/`, run
 `make terraform-test`. It runs the `terraform test` suite of each directory under
@@ -473,7 +530,8 @@ posting every Medium as a thread and sets no round budget of its own — the sto
 - **Green is settled.** A `success` `AI Review` entry the bot wrote for a review of this pull
   request — `No findings`, `No findings above low severity`, and `Found N issues, none holding` are
   all green — ends the bot's part. After it, no author `/review` in any form (`all`, `fresh`, or
-  any argument), and no draft-to-ready or close-and-reopen to buy one. Answer each open 🟠 Medium
+  any argument), and no draft-to-ready or close-and-reopen to buy one (a reopen that `/retest`
+  advised, to replace runs GitHub lost, is not buying one). Answer each open 🟠 Medium
   by reply; push a fix only for a defect you would have fixed unasked, and say so in the thread;
   otherwise reply with the reason or a filed follow-up. The human reviewer the green summons rules
   on the rest. Settled ends, and one further `/review` is owed, only when a human review requests
@@ -672,6 +730,18 @@ check, or a reason the comment does not name, a write user can re-add it with th
 comment if the push does not work. To keep a pull request out past its next push, add a hold
 (`/hold`).
 
+**Do not push to a pull request that is in the queue.** The queue merges the commit it built when
+the pull request entered it. GitHub does not remove the pull request from the queue on a later
+push, and the sweep removes it only when the push costs it a label or gains it a hold, and the
+sweep runs before the merge. Otherwise the pushed commits do not reach `main`, although GitHub
+shows the pushed commit as the merged head. After each merge, the `dropped-push` job in
+[`merge-gate.yml`](../.github/workflows/merge-gate.yml) runs `scripts/merge_queue_dropped_push.py`,
+which repeats the queue's merge with the final head. When the result differs from what merged, it
+posts one comment, which names the missing commits when it can find them; open a new pull request
+for them. A late push that only merges `main` into the branch loses nothing and gets no comment.
+A merge the script cannot decide, such as a final head that conflicts with `main`, gets no comment
+either, and the job's log says why. The script's docstring is the reference.
+
 The two labels are the two people:
 
 - **`lgtm` is the reviewer's.** A GitHub "Approve" review sets it, and so does `/lgtm` in a comment
@@ -695,12 +765,17 @@ The two labels are the two people:
   (2026-10-22 14:43Z) has no stored tree, and a push still strips it.
 - **`approved` is an `OWNERS` approver's.** `/approve`, from someone in the `OWNERS` file governing
   the changed paths — [`OWNERS`](../OWNERS) at the root,
-  [`k8s-api-proxy/OWNERS`](../k8s-api-proxy/OWNERS), which adds approvers for that module, and
+  [`k8s-api-proxy/OWNERS`](../k8s-api-proxy/OWNERS) and [`kube-proxy/OWNERS`](../kube-proxy/OWNERS),
+  which add approvers for those modules, and
   [`hack/OWNERS`](../hack/OWNERS) for the presubmit eval rosters (`hack/eval/presubmit-cases.txt` and `hack/eval/blocking-roster.txt`),
   the inject lane's exclusions and safeguards under `hack/eval/`, and `hack/replay-proxy/`, with [`OWNERS_ALIASES`](../OWNERS_ALIASES) expanding `eval-crew`. The last names only
   `eval-crew` and sets `no_parent_owners`, so a root approver's `/approve` does not clear a change
   to what the presubmit runs, what blocks, or what replay serves ([`eval-gate-roster.md`](eval-gate-roster.md)); the nightly file and the case directories under
-  `bench/tasks/` fall through to the root approvers (#1546). An approver's
+  `bench/tasks/` fall through to the root approvers (#1546). What the fleet reconcile's requirements backfill grants every pool project
+  is fenced the same way, to `eval-crew` alone with `no_parent_owners`: the requirement lists in `scripts/pool_requirements.py`
+  ([`scripts/OWNERS`](../scripts/OWNERS)) and `hack/fleet_reconcile.py`, which applies them (`hack/OWNERS`;
+  [`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). By the same file, a change to `scripts/release/openvex_statements.json`, the source of the OpenVEX statements a release signs, needs an approver from the
+  `security-approvers` alias; the rule and the alias themselves change with a root approver's approval, as the `eval-crew` ones do. The rest of `scripts/`, the pool verifier and the rest of `scripts/release/` included, falls through to the root approvers. An approver's
   "Approve" review sets both labels at once, which is why most pull requests here need exactly one
   review from one person (#1070). An approver's own pull request counts as self-approved, so a
   change from someone in `OWNERS` starts with the `approved` half already satisfied and waits only
@@ -857,6 +932,37 @@ The follow-up that drops that lever sets `EVAL_REVALIDATION_NOT_BEFORE` on the j
 as the variable, so step 0 never reuses a green first reported before it, however long its pull
 request sat.
 
+On-demand smoke triggering in [`auto-enqueue.yml`](../.github/workflows/auto-enqueue.yml) is wired
+through [`scripts/smoke_trigger.py`](../scripts/smoke_trigger.py) and defaults to
+`SMOKE_TRIGGER_MODE=off` (inert for minting and posting; runs on `main` only and never on
+`merge-queue-dry-run`). It shares `auto-enqueue.yml`'s `vars.MERGE_QUEUE == 'on'` gate and its
+`lgtm`/`approved`/`do-not-merge*` label fast path, so `push` mode, `ok-to-test`, eager/sample runs,
+and `hold-unresolved-threads.yml` unholds wait up to five minutes for the scheduled sweep. When
+switched on (`approval` or `push`), the sweep posts a deduplicated
+`/test pull-kube-agents-smoke-test` comment using a separate `permission-pull-requests: write`-only
+token minted from the merge-queue App (`SMOKE_TRIGGER_TOKEN`), skipping pull requests already in the
+merge queue or already carrying a smoke status (re-checked via REST right before posting). Optional
+repository variables `SMOKE_EAGER_RE` (regex matching high-signal paths) and `SMOKE_SAMPLE_PCT`
+(`0`–`100` deterministic bucket) trigger earlier on unheld trusted pull requests in `approval` mode.
+Before enabling on-demand mode, verify two runtime assumptions against the live repository: (a) that
+`GITHUB_TOKEN` sees `OWNER`/`MEMBER` in GraphQL `authorAssociation` for private org members (see
+[`pr-comment-conversation.md`](designs/pr-comment-conversation.md) — installation tokens without org
+`members: read` can return `CONTRIBUTOR`), and (b) that one real comment post succeeds under the
+`permission-pull-requests: write`-only App token. To switch the blocking job to on-demand: (1) list
+the posting App under `trusted_apps` in `GoogleCloudPlatform/oss-test-infra`'s
+`prow/oss/plugins.yaml`, (2) set `SMOKE_TRIGGER_MODE=approval` (and
+`SMOKE_TRIGGER_ALLOW_EXTERNAL=true` only after `trusted_apps` is live, otherwise approved external
+pull requests without `ok-to-test` wait), and (3) remove `skip_if_only_changed` (leaving explicit
+`always_run: false` with no path trigger or YAML merge) from `pull-kube-agents-smoke-test` in
+`oss-test-infra` alongside flipping `PROW_JOB_EXPECTED_MODE` to `PROW_MODE_ON_DEMAND` in
+[`scripts/test_smoke_skip_paths.py`](../scripts/test_smoke_skip_paths.py). To revert immediately
+without waiting on `oss-test-infra`, set `SMOKE_TRIGGER_MODE=push`; once `skip_if_only_changed` is
+restored in `oss-test-infra` (and `PROW_JOB_EXPECTED_MODE` is back to `PROW_MODE_SKIP_LIST`), set
+`SMOKE_TRIGGER_MODE=off`. Invalid trigger variable values (even while `SMOKE_TRIGGER_MODE=off`), a
+token-mint failure, or a missing `SMOKE_TRIGGER_TOKEN` skip only the trigger so auto-merge and
+dequeue keep running; scheduled and manually dispatched runs exit non-zero (red), while
+`pull_request_target` runs log the error and continue.
+
 **To see what a pull request is waiting for,** read the two gates and the smoke on its head, then
 its labels and whether auto-merge is on. The gates are posted only when green; the log of a
 `Merge Gate` run names the reason for one that is not (a run that a smoke status started is listed
@@ -890,7 +996,15 @@ of the queue, so it is re-run once no run of its workflow on the pull request is
 re-run. A run still `queued` an hour after it started, which is what a run GitHub lost during an
 Actions incident looks like, is cancelled (force-cancelled if a cancel does not take) and re-run
 whole; when a newer run of its workflow on the pull request carries its checks, it is cancelled
-and not re-run. That clears the checks without the push that would restart the smoke test. GitHub's own re-run button needs Write access, which most
+and not re-run. That clears the checks without the push that would restart the smoke test. A run
+GitHub lost before queueing it refuses every cancel ("has not been queued yet"), so it can be
+neither cancelled nor re-run: the command stops on that answer, and when the run is still the
+newest of its workflow it comments on the pull request that closing and reopening it starts fresh
+runs, and the `Retest Actions Checks` run goes red unless something else was re-run. A reopen keeps
+the approvals and needs no push, but it re-runs every check that runs on a reopen, the smoke test
+included (on a head it has already passed, it has reported green again within a minute), and starts
+a fresh automated review. A workflow that runs only on a label event gets no new run from a
+reopen; removing and re-adding its label starts one. GitHub's own re-run button needs Write access, which most
 collaborators here do not hold. The comment gets 👀 when something was re-run and 😕 when nothing
 was, with the reason on the workflow run (a `Retest Actions Checks` run in the Actions tab; it is
 red, carrying GitHub's message, when GitHub refused every re-run, which is what a token that cannot
@@ -903,13 +1017,18 @@ the run's page or with `gh run rerun <run-id> --failed`. Either re-run is also a
 of the checks it watches every fifteen minutes, and when a run's latest attempt passed on the same
 commit an earlier attempt failed on, it opens a `ci:flaky` issue per failing test class
 (or Go test, or pytest file) the failed attempts' logs name, falling back to one per failing job and
-step when they name none or name more than a handful, or adds a row to the issue that class already
+step when they name none or name more than a handful (a join job beside its failed shards gets none), or adds a row to the issue that class already
 has. The tree did not change
 between the attempts, so the code was not the cause; the issue is where the occurrences accumulate
 until someone
 reads them together. It never closes an issue, because every green run of a flaky check looks like a
 fix from the outside; close it when the cause is fixed, and a recurrence opens a new one that links
-back. `scripts/notify_flaky_check.py` holds the reasoning and the watched list, and says why
+back. The issue list can trail a write by more than an hour, so the tracker does not find its
+issues through the list alone: it keeps their numbers in an index file that the workflow carries
+between runs in the Actions cache, and reads each indexed issue by number, which is current. Two
+issues for one class can still happen while the list trails, for example when a `run_id` dispatch
+runs beside a sweep; the script and the workflow comments list the other cases. Close the later
+issue as a duplicate. `scripts/notify_flaky_check.py` holds the reasoning and the watched list, and says why
 `Validate PR Title` and `Security Scanning` are left off. The sweep reads runs created in the last
 few days (`SWEEP_WINDOW_DAYS` in the script); a re-run later than that is recorded by dispatching
 the workflow with the run's id and `dry_run` off.
@@ -1049,11 +1168,14 @@ leave the draw. A change that needs only `lgtm`, with everyone it routes to away
 default reviewers who are here. Where nobody here on the roster can approve a file, or nobody on it
 is here at all, the script asks the person back soonest, at random among those back the same day,
 in place of nobody; a file someone here can approve still gets that person. A request already
-made stays with its reviewer. A maintainer sets the list, and each set replaces all of it. Keep the
-value on one line: GitHub masks a secret in the log one line at a time.
+made stays with its reviewer. Time away starts at 17:00 Toronto time on the last weekday before
+`from`: someone out on a Monday is not asked on the Friday evening or over the weekend. The script
+knows no public holidays. When the weekday before the first day away is a holiday, give that
+holiday as `from`. A maintainer sets the list, and each set replaces all of it. Keep the value on
+one line: GitHub masks a secret in the log one line at a time.
 
 ```bash
-# `back` is the first day the person reviews again; `from` is optional. Dates are UTC.
+# `back` is the first day the person reviews again; `from` is optional. Dates are Toronto time.
 gh secret set REVIEWERS_AWAY --repo gke-labs/kube-agents \
   --body '[{"login":"<login>","from":"2026-12-21","back":"2027-01-05"}]'
 # Nobody away: delete it. A list that is empty or does not parse also reads as nobody away.

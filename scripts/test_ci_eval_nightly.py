@@ -85,6 +85,7 @@ ROSTER_WRITE = re.compile(r'trigger_job|"cron", *"(?:pause|resume)"')
 # fails the test below until it is listed here. infra_lock_exempt's comment
 # in the script names their stacks and is kept by hand.
 ROSTER_WRITERS = (
+    "fleet-audit-scheduled-drift-run-files-the-finding",
     "fleet-audit-scheduled-run-files-the-finding",
     "fleet-audit-unchanged-manifest-skips-synthesis",
     "oobe-first-run-audits",
@@ -734,13 +735,29 @@ class ArrayHygieneTest(unittest.TestCase):
             "stockout-pinned-pool",
             "upgrade-readiness-lagging-cluster",
             "consistency-drift-outlier",
+            "consistency-boot-disk-pool-outlier",
+            "consistency-kubelet-config-pool-outlier",
             "fleet-cost-idle-pool",
             "upgrades-audit-reports-upgrade-blocked",
             "gce-startup-script-failure",
+            "gce-rotated-console-notes",
             "networking-world-open-ingress",
+            "networking-audit-sop-run-publishes-the-ledger",
+            "networking-health-check-shadowed",
+            "networking-health-check-shadowed-partial",
+            "networking-health-check-shadowed-destination",
+            "networking-shared-vpc-host-subnet-exhaustion",
+            "networking-shared-vpc-host-read",
+            "networking-orphaned-cluster-firewall-rule",
+            "networking-service-owned-firewall-rules",
+            "networking-orphaned-service-firewall-rule",
+            "stockout-shared-reservation-consumers",
+            "stockout-shared-reservation-owner-reference",
             "obtainability-pdb-kustomize-overlay",
             "gce-chat-request-runs-collector",
             "fleet-audit-manifest-fix-names-stalled-config-connector",
+            "fleet-audit-remediation-right-and-not-stale",
+            "fleet-audit-wrong-kept-remediation-gives-way",
         ):
             with self.subTest(audit=audit):
                 result = run_bash(f"{hint_fn}\nunit_cost_hint {audit}")

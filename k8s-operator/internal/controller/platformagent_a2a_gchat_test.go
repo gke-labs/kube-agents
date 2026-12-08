@@ -224,7 +224,7 @@ func TestAnUnarmedGatewayRendersAsBefore(t *testing.T) {
 			}
 			want := []string{"NATS_URL", a2aNATSCAFileEnv, a2aNATSCAConfigMapEnv, "NATS_USER", "NATS_PASSWORD", "DISCORD_TOKEN", a2aConsoleDoorEnvVar, "A2A_MAX_SESSIONS",
 				"A2A_SESSION_CPU_REQUEST", "A2A_SESSION_MEMORY_REQUEST", "A2A_SESSION_CPU_LIMIT", "A2A_SESSION_MEMORY_LIMIT", a2aGatewayRelayPrecreatedEnvVar,
-				a2aBusyNoticeAtEnvVar, a2aGatewayMetricsPortEnvVar, "A2A_SPAWN_SESSIONS", a2aDefaultAddresseeEnvVar, "A2A_WORKER_IMAGE", a2aStrictEventsWriterEnvVar, a2aCapabilityRequiredEnvVar, a2aCardStopEnvVar, a2aCardStopTimeoutEnvVar, "POD_NAMESPACE",
+				a2aBusyNoticeAtEnvVar, a2aGatewayMetricsPortEnvVar, "A2A_SPAWN_SESSIONS", a2aDefaultAddresseeEnvVar, "A2A_WORKER_IMAGE", a2aStrictEventsWriterEnvVar, a2aCapabilityRequiredEnvVar, a2aCardStopEnvVar, a2aCardStopTimeoutEnvVar, a2aDelegationRoundsMaxEnvVar, "POD_NAMESPACE",
 				"SESSION_KV_SALT", "A2A_OWNER_DEPLOYMENT", "A2A_SESSION_SERVICE_ACCOUNT", a2aGatewayScopeFileEnv, a2aGatewayManagementProjectEnv, a2aPrincipalMapEnvVar}
 			// The delegation target allowlists render from the CR's lists
 			// whether or not Chat is armed; they are not the Chat adapter's
@@ -237,16 +237,24 @@ func TestAnUnarmedGatewayRendersAsBefore(t *testing.T) {
 			if scopePublisherRendered(tc.agent) {
 				want = append(want, a2aResolvedScopeConfigMapEnvVar)
 			}
+			// The schedule check's switch, after it, with the reconciler on.
+			if AgentSchedulesEnabled() {
+				want = append(want, a2aScheduleCheckEnvVar)
+			}
 			// The report reader's pair, on every install (a2a_report_reader.go).
 			want = append(want, a2aReportStoreURLEnvVar, a2aReportStoreTokenFileEnvVar)
 			// The tiers file (#3659), appended after the gateway is built.
 			want = append(want, a2aTiersFileEnvVar)
+			// The session-signing seed's path, appended after the tiers file,
+			// and the credential lifetime ceiling beside it.
+			want = append(want, a2aSessionSigningSeedFileEnvVar, credentialProxyTaskCredentialMaxLifetimeEnvVar)
 			if strings.Join(names, ",") != strings.Join(want, ",") {
 				t.Errorf("unarmed env order %v, want %v", names, want)
 			}
-			if len(c.VolumeMounts) != 5 || c.VolumeMounts[0].Name != "principal-map" || c.VolumeMounts[1].Name != a2aNATSCABundleVolumeName ||
-				c.VolumeMounts[2].Name != a2aGatewayScopeVolumeName || c.VolumeMounts[3].Name != a2aReportsTokenVolume || c.VolumeMounts[4].Name != a2aTiersVolume {
-				t.Errorf("unarmed mounts %v, want the principal map, the bus CA, the scope file, the report reader's token and the tiers file alone", c.VolumeMounts)
+			if len(c.VolumeMounts) != 6 || c.VolumeMounts[0].Name != "principal-map" || c.VolumeMounts[1].Name != a2aNATSCABundleVolumeName ||
+				c.VolumeMounts[2].Name != a2aGatewayScopeVolumeName || c.VolumeMounts[3].Name != a2aReportsTokenVolume || c.VolumeMounts[4].Name != a2aTiersVolume ||
+				c.VolumeMounts[5].Name != a2aSessionSigningSeedVolume {
+				t.Errorf("unarmed mounts %v, want the principal map, the bus CA, the scope file, the report reader's token, the tiers file and the session-signing seed alone", c.VolumeMounts)
 			}
 		})
 	}
@@ -684,5 +692,38 @@ func TestGchatAnswerFeedbackOffIsTheOnlyRenderedState(t *testing.T) {
 				t.Errorf("%s = %q (rendered %v), want %q (rendered %v)", a2aGchatAnswerFeedbackEnvVar, got.Value, ok, tc.want, tc.present)
 			}
 		})
+	}
+}
+
+func TestGoogleChatServiceAccountReachesBrokerOnlyWhenSet(t *testing.T) {
+	const chatSA = "kubeagents-chat-gsa@workspace-chat-proj.iam.gserviceaccount.com"
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		sa      string
+		want    string
+		present bool
+	}{
+		{"same-project unset", true, "", "", false},
+		{"whitespace only", true, "   ", "", false},
+		{"cross-project set", true, chatSA, chatSA, true},
+		{"cross-project padded", true, " " + chatSA + " ", chatSA, true},
+		{"chat disabled with sa set", false, chatSA, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := gchatTestAgent("next", tc.enabled)
+			agent.Spec.Integration.GoogleChat.ServiceAccountEmail = tc.sa
+			agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
+				Env: []corev1.EnvVar{{Name: googleChatServiceAccountEnvVar, Value: "spoofed@evil.iam.gserviceaccount.com"}},
+			}
+			env := buildCredentialProxyDeployment(agent, "policy-hash").Spec.Template.Spec.Containers[0].Env
+			got, ok := brokerEnvValue(env, googleChatServiceAccountEnvVar)
+			if ok != tc.present || got != tc.want {
+				t.Errorf("%s = %q (present=%v), want %q (present=%v)", googleChatServiceAccountEnvVar, got, ok, tc.want, tc.present)
+			}
+		})
+	}
+	if !credentialProxyExecTierEnvDropped[googleChatServiceAccountEnvVar] {
+		t.Errorf("%s must be dropped from the exec tier env", googleChatServiceAccountEnvVar)
 	}
 }

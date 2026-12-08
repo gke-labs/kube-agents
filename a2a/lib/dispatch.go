@@ -165,7 +165,10 @@ type DispatchMessage struct {
 	// dispatcher checked at admission. A task that names no cluster gets
 	// none, except an unattended task a trigger started, which gets a report
 	// credential with no target that the broker holds to the audit-report
-	// routes (#5619). Both name the task, its profile and tier, the pod and its UID,
+	// routes (#5619), and a top-level interactive turn whose run claims the
+	// verifier checked, which gets a claims-only credential with no target,
+	// carrying its requester and interactive, that grants nothing (#5624,
+	// taskcred.Claims.ClaimsOnly). Both name the task, its profile and tier, the pod and its UID,
 	// and expire at the task's deadline plus a clock-skew allowance, never
 	// past the configured maximum lifetime.
 	TaskCredential string `json:"taskCredential,omitempty"`
@@ -534,11 +537,31 @@ type DispatchProfile struct {
 	QueueTimeoutSeconds   int                `json:"queueTimeoutSeconds"`
 	ActiveDeadlineSeconds int                `json:"activeDeadlineSeconds"`
 	Parameters            []ProfileParameter `json:"parameters,omitempty"`
+	// Pinned says the profile is pinned to one cluster (spec.clusterRef):
+	// the gateway sets its tasks' three target parameters from the pin
+	// whatever its card declares, so a pinned profile keeps its cluster
+	// target even when it declares project alone (#6667,
+	// docs/designs/profile-reads-with-no-cluster.md rows 3 and 4). Omitted
+	// when false, and ignored by a dispatcher from before it, which decodes
+	// the config without refusing unknown fields.
+	Pinned bool `json:"pinned,omitempty"`
 	// Scripts are the helper scripts the profile allowlists
 	// (spec.scripts, #5622). The dispatcher refuses a submission naming a
 	// script not listed here. A script-run task's path comes from here,
 	// never from the task.
 	Scripts []DispatchScript `json:"scripts,omitempty"`
+	// RepositoryReads is the profile's spec.repositoryReads (#8290): its
+	// read-tier tasks that name no cluster and carry no trigger are minted a
+	// repository-read credential (taskcred.Claims.RepoRead), which the
+	// broker admits to the version-control read verbs alone. False, they are
+	// minted none, as before.
+	RepositoryReads bool `json:"repositoryReads,omitempty"`
+	// ScriptsOnly, set, makes the profile take script-run tasks alone
+	// (spec.scriptsOnly, #5622): the dispatcher refuses a submission whose
+	// trigger names no script. The gateway refuses the same first, from the
+	// card; this holds one an older gateway sent. An older dispatcher
+	// ignores the field and admits it, as it does today.
+	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
 	// JobTemplateRef says which rendering of the profile's own
 	// DispatchJobTemplates in the profile namespace holds its Job template.
 	// The operator writes those objects, the admission policy's params,

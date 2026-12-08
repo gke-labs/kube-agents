@@ -68,6 +68,27 @@ readonly NETWORK_POLICY_ENFORCEMENT_ANNOTATION="kubeagents.x-k8s.io/network-poli
 readonly NP_ENFORCEMENT_ENFORCED="enforced"
 readonly NP_ENFORCEMENT_ENABLED_BY_INSTALL="enabled-by-install"
 readonly NP_ENFORCEMENT_ABSENT_ACCEPTED="absent-accepted"
+# The image defaults of the three daily alert ceilings that count alerts, for
+# the closing summary only: no apply reads them. session_kv_server.py is their
+# home, and tests/test_install_script.py holds these equal to it. The Info
+# bucket counts nothing, so the summary leaves it to the docs page.
+readonly ALERT_DAILY_LIMIT_DEFAULT_CRITICAL=10
+readonly ALERT_DAILY_LIMIT_DEFAULT_WARNING=5
+readonly ALERT_DAILY_LIMIT_DEFAULT_DRIFT=20
+readonly ALERT_DAILY_LIMIT_DOCS_URL="https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling"
+# What the closing summary reads from the first PlatformAgent of the
+# namespace, with | between the fields: its name,
+# spec.harness.eventWatcher.enabled, spec.harness.driftDetector.enabled, the
+# project id, the location and the cluster name of spec.harness, the name of a
+# WATCHER_ALERT_EXCLUDE entry of spec.deployment.env, and
+# spec.harness.eventWatcher.alertExclude. The operator takes that entry when
+# the list is empty. A name, a boolean and the three harness values hold no |,
+# and the exclude list comes last. EVENT_WATCHER_STATE_UNREAD is what
+# live_event_watcher_state prints when the read failed.
+readonly EVENT_WATCHER_STATE_JSONPATH='{.items[0].metadata.name}|{.items[0].spec.harness.eventWatcher.enabled}|{.items[0].spec.harness.driftDetector.enabled}|{.items[0].spec.harness.projectId}|{.items[0].spec.harness.location}|{.items[0].spec.harness.clusterName}|{.items[0].spec.deployment.env[?(@.name=="WATCHER_ALERT_EXCLUDE")].name}|{.items[0].spec.harness.eventWatcher.alertExclude}'
+readonly EVENT_WATCHER_STATE_UNREAD="unread"
+# How kubectl prints an alertExclude list that holds no rule.
+readonly EVENT_WATCHER_NO_EXCLUDE_RULES="[]"
 # Where read_recorded_install_env_values parks what one evaluation of
 # install.env found, mangled onto the key. A key the file can assign is a shell
 # name, so the mangled slot is one too.
@@ -768,6 +789,8 @@ PARAM_THIRD_PARTY_REGISTRY_PREFIX="${THIRD_PARTY_REGISTRY_PREFIX:-}"
 # re-run that did not repeat --enable-google-chat would regenerate
 # google_chat_enabled = false and plan the Pub/Sub topic and subscription away.
 PARAM_ENABLE_GOOGLE_CHAT="${GOOGLE_CHAT_ENABLED:-}"
+PARAM_CHAT_PROJECT_ID="${CHAT_PROJECT_ID:-}"
+PARAM_CHAT_MANAGE_PROJECT="${CHAT_MANAGE_PROJECT:-}"
 PARAM_CHAT_TOPIC_NAME="${CHAT_TOPIC_NAME:-}"
 PARAM_CHAT_SUB_NAME="${CHAT_SUB_NAME:-}"
 CLI_CHAT_SUB_NAME=""
@@ -903,9 +926,11 @@ Flags for AI Agents & Automation:
                                 names it. Carries the SAP AI Core service key for
                                 --model-provider=sap (AICORE_SERVICE_KEY,
                                 AICORE_RESOURCE_GROUP), another LiteLLM provider's
-                                variables (any slug with --model-default-name), or the
+                                variables (any slug with --model-default-name), the
                                 OAuth2 client credentials of an openai_compatible gateway
-                                (OPENAI_COMPATIBLE_OAUTH_TOKEN_URL, _CLIENT_ID, _CLIENT_SECRET)
+                                (OPENAI_COMPATIBLE_OAUTH_TOKEN_URL, _CLIENT_ID, _CLIENT_SECRET),
+                                or a custom Vertex AI endpoint host for
+                                --model-provider=vertex_ai (VERTEXAI_API_BASE)
   --gitops-org=ORG              GitHub organization of the GitOps repo (GitHub only)
   --gitops-repo=REPO            GitOps IaC repository: on GitHub its name (default:
                                 DEFAULT_GITOPS_REPO, currently gke-fleet-iac); on GitLab the
@@ -1009,8 +1034,8 @@ Flags for AI Agents & Automation:
   --disallow-secrets-read[=true|false]
                                 Omit core secrets (get, list, watch) from the reader
                                 ClusterRole (kubeagents:minimal:<ns>:<name>); when unset,
-                                new installs grant secrets read access and existing installs
-                                keep their current ClusterRole permissions
+                                new installs omit secrets and existing installs keep
+                                their current ClusterRole permissions
   --user-profile-enabled=BOOL   Enable user profile persona extensions
                                 (default: DEFAULT_USER_PROFILE_ENABLED,
                                 currently false)
@@ -1071,6 +1096,15 @@ Flags for AI Agents & Automation:
   --google-chat-allowed-users=EMAILS
                                 Comma-separated user emails allowed to talk to the
                                 agent over Google Chat. Empty allows all users
+  --chat-project-id=ID          GCP project hosting the Google Workspace Chat app and
+                                its Pub/Sub topic and subscription (default: empty,
+                                uses --gcp-project-id)
+  --chat-manage-project=BOOL    Whether the install enables the Chat, Workspace Add-ons
+                                and Pub/Sub APIs and creates the topic, subscription,
+                                dedicated Chat service account and IAM bindings in
+                                --chat-project-id. Pass false when that project is one
+                                you cannot administer, and provision them by hand
+                                (default: DEFAULT_CHAT_MANAGE_PROJECT, currently true)
   --chat-topic-name=TOPIC       Pub/Sub topic name for Google Chat
                                 (default: DEFAULT_CHAT_TOPIC_NAME,
                                 currently platform-agent-chat-events)
@@ -1419,6 +1453,15 @@ parse_args() {
         PARAM_SLACK_HOME_CHANNEL_POLICY="${1#*=}"
         note_install_env_flag SLACK_HOME_CHANNEL_POLICY "${1%%=*}" "$INSTALL_ENV_FLAG_KIND_STRING" PARAM_SLACK_HOME_CHANNEL_POLICY
         shift ;;
+      --chat-project-id=*)
+        PARAM_CHAT_PROJECT_ID="${1#*=}"
+        note_install_env_flag CHAT_PROJECT_ID "${1%%=*}" "$INSTALL_ENV_FLAG_KIND_STRING" PARAM_CHAT_PROJECT_ID
+        shift ;;
+      --chat-manage-project|--chat-manage-project=*)
+        PARAM_CHAT_MANAGE_PROJECT="$(flag_bool_value "$1")"
+        validate_bool_flag_value "${1%%=*}" "$PARAM_CHAT_MANAGE_PROJECT"
+        note_install_env_flag CHAT_MANAGE_PROJECT "${1%%=*}" "$INSTALL_ENV_FLAG_KIND_BOOL" PARAM_CHAT_MANAGE_PROJECT DEFAULT_CHAT_MANAGE_PROJECT
+        shift ;;
       --chat-topic-name=*)
         PARAM_CHAT_TOPIC_NAME="${1#*=}"
         require_defaulted_flag_value "${1%%=*}" "$PARAM_CHAT_TOPIC_NAME"
@@ -1628,6 +1671,95 @@ print_web_console_access() {
   echo -e "  • ${C_CYAN}Web Console:${C_RESET} ${C_GREEN}Enabled${C_RESET}"
   echo -e "    ${C_YELLOW}Workstation Access Command:${C_RESET} kubectl port-forward svc/${WEB_CONSOLE_SERVICE} -n ${namespace} ${WEB_CONSOLE_PORT}:${WEB_CONSOLE_PORT}"
   echo -e "    ${C_YELLOW}Browser URL:${C_RESET} ${C_UNDERLINE}http://localhost:${WEB_CONSOLE_PORT}${C_RESET}"
+}
+
+# The eight fields of EVENT_WATCHER_STATE_JSONPATH on the live PlatformAgent,
+# as "name|watcher|drift|project|location|cluster|exclude entry|exclude list".
+# A field that the PlatformAgent does not set is empty: the watcher then runs,
+# the drift detector does not, and no event is excluded.
+# EVENT_WATCHER_STATE_UNREAD when the read failed. $1 namespace, $2 context.
+live_event_watcher_state() {
+  local value
+  if value="$( (trap - ERR; kubectl --context "$2" --request-timeout="$KUBECTL_PROBE_REQUEST_TIMEOUT" \
+    get "$PLATFORM_AGENT_CRD_NAME" -n "$1" -o "jsonpath=${EVENT_WATCHER_STATE_JSONPATH}" 2>/dev/null) )"; then
+    printf '%s' "$value"
+  else
+    printf '%s' "$EVENT_WATCHER_STATE_UNREAD"
+  fi
+}
+
+# One ceiling for the closing summary: the install.env key $1 of this run, or
+# the image default $2 when the key is empty. 0 removes the cap.
+alert_daily_limit_summary() {
+  local key=$1 value
+  value="${!key:-}"
+  if [ -z "$value" ]; then
+    printf '%s (default)' "$2"
+  elif [ "$((10#$value))" -eq 0 ]; then
+    printf 'no cap'
+  else
+    printf '%s' "$((10#$value))"
+  fi
+}
+
+# The operator's rule for the drift detector, as the closing summary copies
+# it: spec.harness.driftDetector.enabled is true, the project id is set and is
+# not a number, and the location and the cluster name are set
+# (driftDetectorEnabled in k8s-operator/internal/controller/
+# platformagent_manifests.go; tests/test_install_script.py holds the lines of
+# that function that this copy follows). $1 drift field, $2 project id,
+# $3 location, $4 cluster name.
+drift_detector_runs() {
+  if [ "${1:-}" != "true" ] || [ -z "${2:-}" ] || [ -z "${3:-}" ] || [ -z "${4:-}" ]; then
+    return 1
+  fi
+  case "$2" in
+    *[!0-9]*) return 0 ;;
+  esac
+  return 1
+}
+
+# The closing summary's lines on alerts: whether the event watcher runs, and
+# the daily alert ceilings as install.env sets them, with the keys that change
+# them. $1 is live_event_watcher_state's answer; an empty answer counts as a
+# failed read. Only a watcher field of "false" stops the watcher. The
+# GitOpsDrift ceiling and its key are named only when drift_detector_runs says
+# that the operator starts the detector: with no detector, no alert counts
+# against that ceiling. A failed read keeps the three ceilings, because it
+# says nothing about the detector. The ceilings are not read from the
+# PlatformAgent, so an entry that reached its spec.deployment.env another way
+# is not in this text.
+print_event_watcher_summary() {
+  local agent="" watcher="${1:-$EVENT_WATCHER_STATE_UNREAD}" drift="" project="" location="" cluster=""
+  local exclude_entry="" exclude="" drift_ceiling=""
+  local ceiling_keys="${C_BOLD}ALERT_DAILY_LIMIT_CRITICAL${C_RESET} or ${C_BOLD}ALERT_DAILY_LIMIT_WARNING${C_RESET}"
+  if [ "$watcher" != "$EVENT_WATCHER_STATE_UNREAD" ]; then
+    IFS='|' read -r agent watcher drift project location cluster exclude_entry exclude <<<"$watcher"
+  fi
+  case "$watcher" in
+    false)
+      echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} Off (spec.harness.eventWatcher.enabled is false on the PlatformAgent ${agent}, so no cluster event raises an alert)" ;;
+    "$EVENT_WATCHER_STATE_UNREAD")
+      echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} On by default (this run could not read its state from the PlatformAgent)" ;;
+    *)
+      if [ -n "$exclude" ] && [ "$exclude" != "$EVENT_WATCHER_NO_EXCLUDE_RULES" ]; then
+        echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} ${C_GREEN}On${C_RESET} (PlatformAgent ${agent}: Warning and Critical events raise alerts, except the events that a spec.harness.eventWatcher.alertExclude rule matches)"
+      elif [ -n "$exclude_entry" ]; then
+        echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} ${C_GREEN}On${C_RESET} (PlatformAgent ${agent}: Warning and Critical events raise alerts, except the events that the ${exclude_entry} entry of spec.deployment.env excludes)"
+      else
+        echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} ${C_GREEN}On${C_RESET} (PlatformAgent ${agent}: Warning and Critical events in every watched cluster raise alerts)"
+      fi ;;
+  esac
+  if [ "$watcher" = "$EVENT_WATCHER_STATE_UNREAD" ] || drift_detector_runs "$drift" "$project" "$location" "$cluster"; then
+    drift_ceiling=", GitOpsDrift $(alert_daily_limit_summary ALERT_DAILY_LIMIT_DRIFT "$ALERT_DAILY_LIMIT_DEFAULT_DRIFT")"
+    ceiling_keys="${C_BOLD}ALERT_DAILY_LIMIT_CRITICAL${C_RESET}, ${C_BOLD}ALERT_DAILY_LIMIT_WARNING${C_RESET} or ${C_BOLD}ALERT_DAILY_LIMIT_DRIFT${C_RESET}"
+  fi
+  echo -e "  • ${C_CYAN}Daily Alert Ceiling (install.env):${C_RESET} Critical $(alert_daily_limit_summary ALERT_DAILY_LIMIT_CRITICAL "$ALERT_DAILY_LIMIT_DEFAULT_CRITICAL"), Warning $(alert_daily_limit_summary ALERT_DAILY_LIMIT_WARNING "$ALERT_DAILY_LIMIT_DEFAULT_WARNING")${drift_ceiling} alerts a day, counted across all clusters"
+  if [ -z "$drift_ceiling" ]; then
+    echo -e "    The drift detector does not run on the PlatformAgent ${agent}, so no alert counts against a GitOpsDrift ceiling. The operator starts it when spec.harness.driftDetector.enabled is true and spec.harness has a project ID that is not a number, a location and a cluster name."
+  fi
+  echo -e "    An alert past its ceiling does not go to chat, and no triage starts. The count resets at 00:00 UTC."
+  echo -e "    Change a ceiling with ${ceiling_keys} in install.env: ${C_UNDERLINE}${ALERT_DAILY_LIMIT_DOCS_URL}${C_RESET}"
 }
 
 # How GKE writes the shape. bash 3.2, still macOS's /bin/bash, has no ${var^}.
@@ -2147,7 +2279,7 @@ warn_unrecorded_interview_answers() {
   local key recorded current drifted=""
   local interview_keys=(GOOGLE_CHAT_ENABLED GOOGLE_CHAT_HOME_CHANNEL SLACK_ENABLED ALLOWED_USERS SLACK_ALLOWED_USERS
     SLACK_BOT_TOKEN SLACK_APP_TOKEN SLACK_HOME_CHANNEL SLACK_HOME_CHANNEL_NAME
-    CHAT_TOPIC_NAME CHAT_SUB_NAME MODEL_PROVIDER MODEL_DEFAULT_NAME MODEL_MAX_TOKENS PLATFORM_AGENT_PERMISSION_SET
+    CHAT_PROJECT_ID CHAT_TOPIC_NAME CHAT_SUB_NAME MODEL_PROVIDER MODEL_DEFAULT_NAME MODEL_MAX_TOKENS PLATFORM_AGENT_PERMISSION_SET
     OPENAI_COMPATIBLE_API_BASE OPENAI_COMPATIBLE_TARGET_PORT OPENAI_COMPATIBLE_EGRESS_CIDRS OPENAI_COMPATIBLE_CA_SECRET_NAME
     LITELLM_ENV_SECRET_NAME PLATFORM_AGENT_CUSTOM_ROLES ENABLE_GVISOR HERMES_DASHBOARD_ENABLED MEMORY
     USER_PROFILE_ENABLED ENABLE_STOCKOUT_INVESTIGATOR GITOPS_ORG GITOPS_REPO GITHUB_APP_ID GITOPS_FORGE GITOPS_HOST GITLAB_TOKEN_SECRET GITOPS_CA_SECRET
@@ -2570,7 +2702,7 @@ record_gitops_forge_keys() {
 install_env_toggle_companions() {
   case "${1:-}" in
     SLACK_ENABLED) printf '%s' "SLACK_ALLOWED_USERS SLACK_HOME_CHANNEL SLACK_HOME_CHANNEL_NAME SLACK_HOME_CHANNEL_POLICY" ;;
-    GOOGLE_CHAT_ENABLED) printf '%s' "ALLOWED_USERS CHAT_TOPIC_NAME GOOGLE_CHAT_HOME_CHANNEL GOOGLE_CHAT_HOME_CHANNEL_POLICY GOOGLE_CHAT_MODE" ;;
+    GOOGLE_CHAT_ENABLED) printf '%s' "ALLOWED_USERS CHAT_PROJECT_ID CHAT_MANAGE_PROJECT CHAT_TOPIC_NAME GOOGLE_CHAT_HOME_CHANNEL GOOGLE_CHAT_HOME_CHANNEL_POLICY GOOGLE_CHAT_MODE" ;;
     *) ;;
   esac
 }
@@ -3161,6 +3293,8 @@ bootstrap_install_env_file() {
   fi
   write_env_var "$tmp" LITELLM_ENV_SECRET_NAME "${LITELLM_ENV_SECRET_NAME:-}"
   write_env_var "$tmp" ALLOWED_USERS "${ALLOWED_USERS:-}"
+  write_env_var "$tmp" CHAT_PROJECT_ID "${CHAT_PROJECT_ID:-}"
+  write_env_var "$tmp" CHAT_MANAGE_PROJECT "${CHAT_MANAGE_PROJECT:-}"
   write_env_var "$tmp" CHAT_TOPIC_NAME "${CHAT_TOPIC_NAME:-}"
   write_env_var "$tmp" CHAT_SUB_NAME "${CHAT_SUB_NAME:-}"
   write_env_var "$tmp" GOOGLE_CHAT_ENABLED "${GOOGLE_CHAT_ENABLED:-$DEFAULT_GOOGLE_CHAT_ENABLED}"
@@ -3179,6 +3313,10 @@ bootstrap_install_env_file() {
   if [ "${PLATFORM_AGENT_PERMISSION_SET:-}" = "custom" ]; then
     write_env_var "$tmp" PLATFORM_AGENT_CUSTOM_ROLES "${PLATFORM_AGENT_CUSTOM_ROLES:-}"
   fi
+  # No flag and no interview question, like GVISOR_POOL_NAME: install.env is
+  # the one place that sets it, and the generator applies the default when
+  # nothing does. Recorded so the file carries the key an upgrade reads.
+  write_env_var "$tmp" ENABLE_CALENDAR_MODE_ADVICE "${ENABLE_CALENDAR_MODE_ADVICE:-$DEFAULT_ENABLE_CALENDAR_MODE_ADVICE}"
   # Recorded even when empty: the generator renders the scope block from these
   # on every run, and a later upgrade.sh that finds no line renders the same
   # empty block, so the presence of the keys is what tells an operator where
@@ -3252,7 +3390,7 @@ bootstrap_install_env_file() {
   # NAMESPACE is not in that list, and is handled separately below: the
   # ambient variable must not be frozen, but a flag must be.
   local identity_key
-  for identity_key in PLATFORM_AGENT_GSA_NAME GITHUB_MINTER_GSA_NAME GITHUB_MINTER_KSA_NAME LITELLM_GSA_NAME GKE_DB_KMS_KEYRING GKE_DB_KMS_KEY; do
+  for identity_key in PLATFORM_AGENT_GSA_NAME GITHUB_MINTER_GSA_NAME GITHUB_MINTER_KSA_NAME LITELLM_GSA_NAME CHAT_GSA_NAME GKE_DB_KMS_KEYRING GKE_DB_KMS_KEY; do
     if [ -n "${!identity_key:-}" ]; then
       write_env_var "$tmp" "$identity_key" "${!identity_key}"
     fi
@@ -7167,6 +7305,8 @@ run_menu_system() {
         fi
         save_env_var LITELLM_ENV_SECRET_NAME "$litellm_env_secret_name"
         save_env_var ALLOWED_USERS "$allowed_users"
+        save_env_var CHAT_PROJECT_ID "${CHAT_PROJECT_ID:-}"
+        save_env_var CHAT_MANAGE_PROJECT "${CHAT_MANAGE_PROJECT:-$DEFAULT_CHAT_MANAGE_PROJECT}"
         save_env_var CHAT_TOPIC_NAME "$chat_topic_name"
         save_env_var CHAT_SUB_NAME "$chat_sub_name"
         save_env_var GOOGLE_CHAT_ENABLED "$google_chat_enabled"
@@ -7252,9 +7392,10 @@ run_menu_system() {
         # The DM link in the Google Chat checklist is this project's number,
         # read here rather than inherited: install.env never records it.
         if is_truthy "$google_chat_enabled"; then
-          project_number="$(gcloud projects describe "$project_id" --format="value(projectNumber)" 2>/dev/null || echo "")"
+          local menu_chat_project="${CHAT_PROJECT_ID:-$project_id}"
+          project_number="$(gcloud projects describe "$menu_chat_project" --format="value(projectNumber)" 2>/dev/null || echo "")"
         fi
-        PROJECT_NUMBER="$project_number" print_chat_setup_checklists
+        PROJECT_NUMBER="$project_number" CHAT_PROJECT_NUMBER="$project_number" print_chat_setup_checklists
         if [ "$CHAT_SETUP_CHECKLIST_PRINTED" = "true" ]; then
           # Unlike main(), this apply does not wait for a rollout, and the menu
           # redrawn below would push the checklist off screen. The A2A gateway
@@ -7857,6 +7998,14 @@ main() {
   if [ -z "$allowed_users" ]; then
     allowed_users_hint="empty list"
   fi
+  local chat_project_id="${PARAM_CHAT_PROJECT_ID:-}"
+  local chat_summary_project=""
+  local chat_summary_project_number=""
+  local chat_manage_project="${PARAM_CHAT_MANAGE_PROJECT:-$DEFAULT_CHAT_MANAGE_PROJECT}"
+  if ! is_bool_spelling "$chat_manage_project"; then
+    print_error "--chat-manage-project must be either true or false."
+    exit 1
+  fi
   local chat_topic_name="$PARAM_CHAT_TOPIC_NAME"
   local chat_sub_name="${PARAM_CHAT_SUB_NAME:-}"
   local google_chat_mode="$PARAM_GOOGLE_CHAT_MODE"
@@ -7988,6 +8137,9 @@ main() {
   _prompt_google_chat_settings() {
     prompt_read "Allowed User Email(s) for Google Chat (comma-separated, empty allows all users)" \
       allowed_users "$allowed_users" false "$allowed_users_hint"
+    chat_project_id="${chat_project_id:-}"
+    prompt_read "Google Chat GCP Project ID (optional, empty uses ${project_id:-the install project})" \
+      chat_project_id "$chat_project_id"
     prompt_read "Pub/Sub Topic Name for Google Chat" chat_topic_name "$chat_topic_name"
 
     local state_sub="" state_rc=0
@@ -8909,7 +9061,8 @@ main() {
   if [ -n "${PARAM_ACCEPT_NO_NETWORK_POLICY:-}" ]; then
     export ACCEPT_NO_NETWORK_POLICY="$PARAM_ACCEPT_NO_NETWORK_POLICY"
   fi
-  # No GVISOR_POOL_NAME. It has no flag and no interview question, so anything
+  # No GVISOR_POOL_NAME, and no ENABLE_CALENDAR_MODE_ADVICE for the same
+  # reason. Neither has a flag or an interview question, so anything
   # exported here would be a constant written over whatever install.env says --
   # the generator already applies DEFAULT_GVISOR_POOL_NAME when nothing sets it,
   # which leaves the operator's value free to win.
@@ -8943,6 +9096,8 @@ main() {
   export OPENAI_COMPATIBLE_API_KEY="$openai_compatible_api_key"
   export LITELLM_ENV_SECRET_NAME="$litellm_env_secret_name"
   export ALLOWED_USERS="$allowed_users"
+  export CHAT_PROJECT_ID="$chat_project_id"
+  export CHAT_MANAGE_PROJECT="$chat_manage_project"
   export CHAT_TOPIC_NAME="$chat_topic_name"
   export CHAT_SUB_NAME="$chat_sub_name"
   export GOOGLE_CHAT_ENABLED="$google_chat_enabled"
@@ -9359,7 +9514,12 @@ main() {
         print_info "Previewing the resources a real run would create (terraform plan)..."
         (
           cd "$(tf_compose_dir "$repo_dir")"
-          terraform plan -input=false -lock=false
+          # lifecycle.sh's filter keeps helm_release's values (chart credentials
+          # included) out of the plan and its diagnostics, on stdout and stderr,
+          # as on every other plan; sourced for its functions alone.
+          # shellcheck source=/dev/null
+          KUBE_AGENTS_SOURCE_ONLY=true source ./lifecycle.sh
+          run_redacted terraform plan -input=false -lock=false
         )
       fi
     else
@@ -9620,9 +9780,16 @@ main() {
   echo -e "  • ${C_CYAN}Runtime Isolation:${C_RESET} ${enable_gvisor:-false} (gVisor Sandbox)"
   echo -e "  • ${C_CYAN}Model Provider:${C_RESET} ${model_provider} (${model_default_name})"
   echo -e "  • ${C_CYAN}Permission Mode:${C_RESET} ${permission_set}"
+  chat_summary_project="${chat_project_id:-$project_id}"
+  chat_summary_project_number="$project_number"
   if [ "${google_chat_enabled:-false}" = "true" ]; then
-    echo -e "  • ${C_CYAN}Google Chat Direct Bot Link:${C_RESET} ${C_UNDERLINE}https://chat.google.com/dm/${project_number}${C_RESET}"
-    echo -e "  • ${C_CYAN}Google Chat App Console:${C_RESET} ${C_UNDERLINE}https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=${project_id}${C_RESET}"
+    if [ -n "${chat_project_id:-}" ] && [ "$chat_project_id" != "$project_id" ]; then
+      chat_summary_project_number="$(gcloud projects describe "$chat_project_id" --format="value(projectNumber)" 2>/dev/null || echo "")"
+    fi
+    if [ -n "$chat_summary_project_number" ]; then
+      echo -e "  • ${C_CYAN}Google Chat Direct Bot Link:${C_RESET} ${C_UNDERLINE}https://chat.google.com/dm/${chat_summary_project_number}${C_RESET}"
+    fi
+    echo -e "  • ${C_CYAN}Google Chat App Console:${C_RESET} ${C_UNDERLINE}https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=${chat_summary_project}${C_RESET}"
   fi
   if [ "${slack_enabled:-false}" = "true" ]; then
     echo -e "  • ${C_CYAN}Slack App Link:${C_RESET} ${C_UNDERLINE}https://app.slack.com/client${C_RESET}"
@@ -9645,12 +9812,14 @@ main() {
   if is_truthy "${PARAM_ENABLE_WEB_CONSOLE:-${WEB_CONSOLE_ENABLED:-$DEFAULT_ENABLE_WEB_CONSOLE}}"; then
     print_web_console_access "$namespace"
   fi
+  print_event_watcher_summary "$(live_event_watcher_state "$namespace" "$expected_ctx")"
   if is_truthy "${PARAM_ENABLE_STOCKOUT_INVESTIGATOR:-$DEFAULT_ENABLE_STOCKOUT_INVESTIGATOR}"; then
     echo -e "  • ${C_CYAN}GKE Stockout Investigator:${C_RESET} ${C_GREEN}Enabled${C_RESET} (monitoring cluster-autoscaler noScaleUp events)"
   else
     echo -e "  • ${C_CYAN}GKE Stockout Investigator:${C_RESET} Disabled (enable with ${C_BOLD}--enable-stockout-investigator${C_RESET}, ENABLE_STOCKOUT_INVESTIGATOR=true in install.env, or ./install.sh --menu)"
   fi
 
+  export CHAT_PROJECT_NUMBER="$chat_summary_project_number"
   print_chat_setup_checklists
   # Repeated here, where the checklists above give their instructions. Arm 4
   # prints it as well, for the runs that never reach the end of main().

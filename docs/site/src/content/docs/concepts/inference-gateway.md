@@ -57,7 +57,7 @@ The two substituted values come from the install (`MODEL_PROVIDER` and `MODEL_DE
 
 Any model string the chosen provider accepts is valid — there is no allow-list in the harness. For example, [`examples/litellm-gemini/`](https://github.com/gke-labs/kube-agents/tree/main/examples/litellm-gemini) pins `gemini-3.1-flash-lite`.
 
-For a Claude model (`anthropic`, `vertex_ai` with a `claude-` model name, or `sap` with an `anthropic--` model name) the chart adds `additional_drop_params: ["temperature", "top_p", "top_k"]` under every alias. Claude Opus 5 refuses all three with a `400`, and a caller can send them without knowing which model sits behind `model-default`, so the gateway removes them from every request before it reaches the provider. A caller therefore cannot set sampling on any Claude model through the gateway. The kustomize dev copy does not render the key.
+For a Claude model (`anthropic`, `vertex_ai` with a `claude-` model name, or `sap` with an `anthropic--` model name) the chart adds `additional_drop_params: ["temperature", "top_p", "top_k"]` under every alias. Claude Opus 5 refuses all three with a `400`, and a caller can send them without knowing which model sits behind `model-default`, so the gateway removes them from every request before it reaches the provider. A caller therefore cannot set sampling on a Claude model behind any of these three providers. The kustomize dev copy does not render the key.
 
 To change the default on an installed system, re-run the installer with `--menu` (e.g. `./install.sh --menu` or `$HOME/kube-agents/install.sh --menu`) and use the model-provider entry followed by **Save & Apply** — one `terraform apply` rewrites the LiteLLM `ConfigMap` and rolls the gateway. On a dev cluster, set the variables and redeploy the dev copy:
 
@@ -124,9 +124,27 @@ The gateway checks the key each caller sends. The chart runs LiteLLM with a mast
 - A key listed under the reserved class `gateway-probe` reaches `GET /v1/models` and nothing else. It lets a readiness check confirm that a gateway pod has loaded the current map without sending any caller's key.
 - Any other key is refused with HTTP 401.
 
-An admitted caller other than the admin reaches the inference routes only: `/v1/chat/completions`, `/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/models`, `/model/info`, `/v1/model/info` and `/health`. Any other route answers 401. The probes (`/health/liveliness`, `/health/readiness`) take no key, and `/metrics` stays open to the managed Prometheus scrape (`litellm_settings.require_auth_for_metrics_endpoint: false`).
+An admitted caller other than the admin reaches the inference routes only: `/v1/chat/completions`, `/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/models`, `/model/info`, `/v1/model/info` and `/health`, and the Gemini-format generation calls `/v1beta/models/<model>:generateContent`, `:streamGenerateContent` and `:countTokens`. Any other route answers 401. The probes (`/health/liveliness`, `/health/readiness`) take no key, and `/metrics` stays open to the managed Prometheus scrape (`litellm_settings.require_auth_for_metrics_endpoint: false`).
 
-`litellm-caller-keys` holds one key, `keys.json`: a JSON object from a key's lowercase hex SHA-256 to its class name, digests only. The gateway mounts it as a directory and re-reads the file when it changes, so adding or removing a key needs no restart. While the Secret is absent the gateway knows no caller key and every caller is `keyless`. The gateway's NetworkPolicy still decides which pods reach it at all. The kustomize dev base mounts the same hook and reads `litellm-master-key` only if you created it; without it, nothing reaches the admin routes.
+`litellm-caller-keys` holds one key, `keys.json`: a JSON object from a key's lowercase hex SHA-256 to its class name, digests only. The gateway mounts it as a directory and re-reads the file when it changes, so adding or removing a key needs no restart.
+
+While the Secret is absent the gateway knows no caller key. A call with no key or a placeholder is still admitted as `keyless`. A caller that sends its class's key is refused until the operator writes the map again on its next pass. The gateway's NetworkPolicy still decides which pods reach it at all. The kustomize dev base mounts the same hook and reads `litellm-master-key` only if you created it; without it, nothing reaches the admin routes.
+
+### Which key each caller sends
+
+The operator mints one key per caller class and gives a class's callers its key once the gateway serves it. When a pass finds `InferenceKeysServed` `True`, the operator marks each class's key Secret, and from the next pass it renders that class's callers with a reference to the Secret:
+
+| Caller                                                                                          | Class         | How it sends the key                                                                                                       |
+| ----------------------------------------------------------------------------------------------- | ------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| The agent pod's `platform-agent` container and the `hermes-bridge` sidecar the operator renders | `agent`       | Env `LITELLM_API_KEY` from `<agent>-inference-key-agent`. The managed config's `model.api_key` reads `${LITELLM_API_KEY}`. |
+| The curator                                                                                     | `curator`     | Env `LITELLM_API_KEY` from `<agent>-inference-key-curator`.                                                                |
+| AgentProfile workers: warm pools, Jobs and scheduled runs                                       | `tier-<tier>` | Env `ANTHROPIC_API_KEY` from `<agent>-inference-key-tier-<tier>` in the profile namespace. `ANTHROPIC_BASE_URL` stays set. |
+
+A2A session pods, the shell sandbox, Hindsight and the web console send no key and are admitted as `keyless`.
+
+Each caller restarts once when it gains its key. It keeps the key when the condition later goes `False` or `Unknown`, as it does when a new tier's key joins the map or the gateway pods roll: an unchanged key stays in every later map. A key the operator rewrites, such as a repaired malformed one, loses its mark, and its callers go back to the placeholder until the map holding the new key is served. Each move restarts the caller once.
+
+The references aren't optional. A caller whose key Secret is deleted fails to start rather than start as another class; the operator creates a new key and the caller goes back to the placeholder until that key is served. Pods already running on a key whose Secret was deleted from outside the operator are refused until they're replaced. While the agent pod restarts, the old pod may already read the new config without the env, and sends `${LITELLM_API_KEY}` unexpanded; the gateway admits that literal as `keyless`.
 
 ### Fallback alias and parameter dropping
 
@@ -193,7 +211,7 @@ The chart is the only path that renders it. The kustomize dev copy carries no `r
 
 ### Prompt caching
 
-Agent turns are mostly re-sent context: the same system prompt, skills, and conversation tail go up again on every tool call. Anthropic-family models bill that at full price unless the request marks where the reusable prefix ends, and the marks have to be in the request. So when the default model is an Anthropic-family one (`MODEL_PROVIDER=anthropic`, or `vertex_ai` with a `claude-` model), the gateway adds them, via [`cache_control_injection_points`](https://docs.litellm.ai/docs/tutorials/prompt_caching) in its `config.yaml`:
+Agent turns are mostly re-sent context: the same system prompt, skills, and conversation tail go up again on every tool call. Anthropic-family models bill that at full price unless the request marks where the reusable prefix ends, and the marks have to be in the request. So when the default model is an Anthropic-family one (`MODEL_PROVIDER=anthropic`, `vertex_ai` with a `claude-` model, or the `openrouter` provider slug with an `anthropic/claude-` model), the gateway adds them, via [`cache_control_injection_points`](https://docs.litellm.ai/docs/tutorials/prompt_caching) in its `config.yaml`:
 
 ```yaml
 router_settings:
@@ -210,15 +228,17 @@ router_settings:
         index: -1
 ```
 
-The agent cannot do this itself, and that is the point of putting it here. It asks for `model-default` over the Completions API and never learns what is behind the alias, while the harness only emits its own cache markers when it recognises a Claude-named model — so on an Anthropic backend it caches nothing. Teaching it otherwise would mean naming the model in the agent config, which is exactly the coupling the gateway exists to prevent. A 45-call agent session measured 3.5M input tokens and zero cache reads before this block; the first cron tick after it re-ran the same 83k-token prompt as a cache write, and subsequent ticks read it back.
+The agent cannot do this itself, and that is the point of putting it here. It asks for `model-default` over the Completions API, so the harness never learns what is behind the alias. (Each profile's turn context does get the backing model name from the `model_identity` plugin, but only so it can answer users who ask; the harness does not read it.)
+
+The harness also only emits its own cache markers when it recognises a Claude-named model — so on an Anthropic backend it caches nothing. Teaching it otherwise would mean naming the model in the agent config, which is exactly the coupling the gateway exists to prevent. A 45-call agent session measured 3.5M input tokens and zero cache reads before this block; the first cron tick after it re-ran the same 83k-token prompt as a cache write, and subsequent ticks read it back.
 
 The system prompt takes the 1h tier because it is the largest static span, every profile and cron tick shares it, and a read refreshes the TTL. So a half-hourly cron schedule keeps it warm instead of missing a 5-minute window every time. The two rolling points ride the conversation tail on the default 5-minute tier. Anthropic allows four breakpoints per request; LiteLLM counts any the caller supplied and never overwrites them, so a client with its own layout still wins.
 
 Any other model gets no breakpoints. On Gemini, LiteLLM turns these markers into Vertex explicit context caching: before every model call it lists the project's cached contents, and it creates a new cache whenever the cached prefix is new. A create that Vertex is slow to finish fails the whole turn: in one case it surfaced as a 401 after a stall of more than ten minutes. Gemini's implicit caching needs no markers and still serves a repeated prefix from cache.
 
-The chart reads the same provider and model name as the sampling-key drop above, with one difference: a Claude model behind `sap` gets the drop and no breakpoints. Switching `MODEL_PROVIDER` re-renders both. The kustomize dev copy adds them for `MODEL_PROVIDER=anthropic` only, in its `anthropic` overlay; `vertex_ai` with a `claude-` model gets them only through the chart.
+The chart reads the same provider and model name as the sampling-key drop above, with two differences. A Claude model behind `sap` gets the drop and no breakpoints. A Claude model behind `openrouter` gets the breakpoints and no drop, because OpenRouter accepts the sampling keys. That covers OpenRouter's latest aliases too, such as `~anthropic/claude-opus-latest`. Switching `MODEL_PROVIDER` re-renders both. The kustomize dev copy adds them for `MODEL_PROVIDER=anthropic` only, in its `anthropic` overlay; `vertex_ai` with a `claude-` model and `openrouter` with an `anthropic/claude-` one get them only through the chart.
 
-A caller can also bring its own markers. Claude Code marks its prompt-cache breakpoints itself, and the A2A worker adapter points it at the gateway without telling it which model is behind `model-default`. On a Gemini model LiteLLM would turn those markers into the same explicit-caching create, and `gemini-4-argon`, which has no explicit caching, answers every such request 400. The chart loads a pre-call hook that removes a caller's `cache_control` markers from a request bound for a Gemini model and leaves a request to any other model as sent. The gateway log records each request it changed, as `kube_agents.litellm_cache_control_strip INFO cache markers: dropped N cache_control marker(s) bound for a Gemini model`. The kustomize dev copy does not load it.
+A caller can also bring its own markers: a client such as Claude Code marks its prompt-cache breakpoints itself, without knowing which model is behind `model-default`. On a Gemini model LiteLLM would turn those markers into the same explicit-caching create, and `gemini-4-argon`, which has no explicit caching, answers every such request 400. The chart loads a pre-call hook that removes a caller's `cache_control` markers from a request bound for a Gemini model and leaves a request to any other model as sent. The gateway log records each request it changed, as `kube_agents.litellm_cache_control_strip INFO cache markers: dropped N cache_control marker(s) bound for a Gemini model`. The kustomize dev copy does not load it.
 
 Implicit caching lives on the Vertex replica that served the request. Without a `session_id`, Vertex picks the replica from the system prompt and the first message. A conversation's later turns read its own earlier ones, but the first turn of a new conversation lands somewhere new. It pays full price for a system prompt and tool list that another conversation sent moments before.
 
@@ -246,7 +266,7 @@ No other model gets the key. LiteLLM refuses it on a model it does not treat as 
 
 ### Replayed thinking on Gemini
 
-A client that turns thinking on, as Claude Code does in an install's session pods, sends each earlier turn's thinking back in the next request. LiteLLM releases before v1.106.0 passed that thinking to a Gemini model as ordinary text rather than as a thought. Gemini then read its earlier thought summaries as things it said and opened its next answers with more of them: a bold step title and a line such as "I will now draft the report". No prompt reached that text. The release the install pins ([Container images](/kube-agents/deploy/docker-images/)) carries the upstream fix.
+A client that turns thinking on, as Claude Code does, sends each earlier turn's thinking back in the next request. LiteLLM releases before v1.106.0 passed that thinking to a Gemini model as ordinary text rather than as a thought. Gemini then read its earlier thought summaries as things it said and opened its next answers with more of them: a bold step title and a line such as "I will now draft the report". No prompt reached that text. The release the install pins ([Container images](/kube-agents/deploy/docker-images/)) carries the upstream fix.
 
 Both the chart and the kustomize base still load a pre-call hook that drops replayed thinking blocks from earlier assistant turns before the request goes to a Gemini model. It removes more than the upstream fix does. Thinking still streams back, and requests to any other model, Claude above all, go out as sent. The gateway log records each request it changed, as `kube_agents.litellm_thinking_replay INFO thinking replay: dropped N replayed thinking block(s) bound for a Gemini model`.
 
@@ -254,11 +274,30 @@ Both the chart and the kustomize base still load a pre-call hook that drops repl
 
 Everything the agent observes on a cluster goes up in the next request: pod IPs, cluster and project names, and whatever credential material a command printed. The gateway is the one point every provider request transits, so it is where redaction runs.
 
-`litellm.redaction.enabled=true` in the chart values mounts the shared redactor module (a copy of the chat plugins' `AuditRedactor`, kept identical by a test) and a LiteLLM pre-call hook beside `config.yaml`. Before LiteLLM calls the provider, the hook rewrites:
+`litellm.redaction.enabled=true` in the chart values mounts the shared redactor module (a copy of the chat plugins' `AuditRedactor`, kept identical by a test) and a LiteLLM pre-call hook beside `config.yaml`.
 
-- `messages[].content` (strings and `text` parts);
-- each assistant message's `tool_calls[].function.arguments`, parsed, so a key name such as `password` counts as it does in a mapping;
-- embeddings `input` and completion `prompt`.
+Before LiteLLM calls the provider, the hook rewrites every top-level field of the request except generation settings and the gateway's own bookkeeping. That covers:
+
+- the conversation, in any shape the gateway serves: chat and Anthropic `messages`, and Gemini `contents` under `/v1beta/models/...`;
+- the system text, tool definitions, embeddings `input` and a completion `prompt`;
+- any newer field.
+
+Each field is walked whole, so a value is redacted wherever it sits: a tool's input, what a tool returned, or an assistant message's other fields. A tool call's arguments held as JSON in a string are decoded first. A key name such as `password` then counts as it does in a mapping, and the arguments stay valid JSON.
+
+A tool's output that is a whole JSON object or array is decoded the same way, so the structure rules apply to it too: key names, a Secret's `data`, and env pairs. That covers a chat tool message's string content, an Anthropic tool result, a Responses function call output and the top-level strings in a Gemini function response (up to 64), plus whole JSON nested up to two levels inside one. The text rules run first, over the output as it came, and what is decoded is their result, so decoding only adds to what is masked.
+
+Output over 256 KiB, more than 64 levels deep, with a repeated key or that isn't whole JSON is matched as text only. At most 32 nested strings of one output are decoded. Output no rule changed goes on as it came. A changed one keeps its indent width and separators; numbers, escapes and other spacing are normalised.
+
+A few fields are left as they came. They are kept only where the provider APIs put them: content parts, a tool result's own content list, the system blocks and Gemini parts. That includes the parts of a Responses `input` item or function call output, and the parts inside a Gemini function response. Beyond those parts, nothing inside a tool's input or output is kept. The kept fields are:
+
+- in the assistant's own turn, a thinking block's text and signature, which the provider checks against each other. The model wrote that text from input the hook had already redacted;
+- redacted thinking and a thought signature, in the same turn;
+- provider-encrypted content, which the provider checks byte for byte. That is a Responses reasoning item's `encrypted_content`, and in the assistant's turn a web search result's `encrypted_content`, the `reasoning_details` data and signature, and the `thought_signature` LiteLLM carries on the message and its tool calls;
+- binary payloads of a listed type (common images, PDF, audio and video) that decode as base64 and start the way their media type does. A payload of any other type is refused.
+
+A request the hook cannot walk is refused with 400, since the same request is refused every time and a caller shouldn't retry it. That is one with no conversation, input or prompt, a `messages` or `contents` that is not a list of objects, or anything at one of the payload positions above that is not binary base64. JSON nested too deeply for the hook to follow is refused the same way: tool-call arguments too deep to decode, or any value too deep to walk.
+
+Content the provider holds from elsewhere, such as a cached-content or uploaded-file reference, is not something this hook sees.
 
 The rendered default config does not change while the value is off.
 
@@ -267,7 +306,8 @@ Three layers run, in this order:
 1. **The built-in credential patterns**, always on. They match:
    - GCP API keys and OAuth tokens, PEM private keys, bearer and basic auth values;
    - GitHub, OpenAI, Anthropic and Slack tokens, AWS access key IDs, JWTs;
-   - the password in a URL (`scheme://user:password@host`, unless it holds `,`, `;`, a quote or an unencoded `/`, `?` or `#`);
+   - a GCP, fine-grained GitHub, Anthropic, OpenAI project or Slack token or a JWT wrapped onto the next line, whole, when its first part ends in `-`, `_` or `.` and the next line holds only the rest;
+   - the password in a URL (`scheme://user:password@host`, unless it holds `,`, `;`, a quote or an unencoded `/`, `?` or `#`; a JSON escape such as `\u0026` counts as one character);
    - secret-shaped key/value pairs (a block scalar's lines included), and container env entries whose name is secret-shaped (in YAML and in JSON);
    - Kubernetes Secret `data:` blocks and the `data`/`stringData` objects of JSON that holds a Secret;
    - e-mail addresses other than service-account principals.
@@ -312,7 +352,7 @@ The same switch reaches the agent pod. The chart projects this rule file there a
 
 Each process reads the file once at start. A changed rule file reaches the gateway on its next roll. In the agent pod a long-lived process keeps the rules it started with while each new worker process reads the current file, so roll the pod to move them all. The image parses the file with the grammar it shipped with, so keep the chart and the agent image at one version when this switch is on. It does not touch chat egress.
 
-A rule that fails to load stops the gateway pod at startup rather than forwarding requests unredacted, and the render fails on a name, action or source it does not accept; an exception inside the hook fails that request. Each redacted request writes one line of substitution counts by rule name to the gateway pod's log, never the payload.
+A rule that fails to load stops the gateway pod at startup rather than forwarding requests it has not redacted. The render fails on a name, action or source it does not accept. An exception inside the hook, including a refused request shape, fails that request. Each redacted request writes one line of substitution counts by rule name to the gateway pod's log, never the payload.
 
 ### Pass-through trajectory logging
 
@@ -370,16 +410,16 @@ Where Workload Identity is not available, the chart can read a service-account k
 
 Both fields are chart-only and read only with `modelProvider: vertex_ai`; the render fails if either is set for another provider or omits `name` or `key`. Mint the key for a dedicated service account holding only `roles/aiplatform.user` on the serving project (see [Security & IAM](/kube-agents/reference/security-and-iam/#the-vertex-ai-gateway-is-a-separate-identity)), rotate it in the Secret, and prefer Workload Identity wherever the cluster supports it. Changing either Secret does not roll the gateway: run `kubectl rollout restart deployment/litellm -n kubeagents-system` after rotating it so the process reloads `VERTEXAI_PROJECT` and the key file.
 
-To override the Vertex AI endpoint host through the [gateway environment Secret](#a-credentials-secret-for-the-gateway), set `VERTEXAI_API_BASE` in the Secret to a host matching `--vertex-location` (`VERTEX_LOCATION` / `litellm.vertex.location`) and pair `--litellm-env-secret` (`LITELLM_ENV_SECRET_NAME` / `litellm.envFromSecret`) with `--vertex-project-id` (`VERTEX_PROJECT_ID` / `litellm.vertex.projectId`):
+To override the Vertex AI endpoint host through the [gateway environment Secret](#a-credentials-secret-for-the-gateway), set `VERTEXAI_API_BASE` in the Secret to the endpoint's host. Pair `--litellm-env-secret` (`LITELLM_ENV_SECRET_NAME` / `litellm.envFromSecret`) with `--vertex-project-id` (`VERTEX_PROJECT_ID` / `litellm.vertex.projectId`) and `--vertex-location` (`VERTEX_LOCATION` / `litellm.vertex.location`). The host must resolve to a public address: the gateway's NetworkPolicy allows HTTPS to public addresses only, and no setting opens a private range for `vertex_ai`.
 
 ```bash
 kubectl create secret generic vertex-endpoint -n kubeagents-system \
-  --from-literal=VERTEXAI_API_BASE=https://us-east4-aiplatform.universe.example.com
+  --from-literal=VERTEXAI_API_BASE=https://vertex-gateway.example.com
 
 curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash -s -- \
   --model-provider=vertex_ai \
   --model-default-name=gemini-3.8-flash \
-  --vertex-project-id=my-gcp-project \
+  --vertex-project-id=my-serving-project \
   --vertex-location=us-east4 \
   --litellm-env-secret=vertex-endpoint
 ```
@@ -402,7 +442,7 @@ helm upgrade --install kube-agents ./charts/kube-agents -n kubeagents-system \
 
 ### A credentials Secret for the gateway
 
-`LITELLM_ENV_SECRET_NAME` (`--litellm-env-secret`, chart value `litellm.envFromSecret`, Terraform `litellm_env_secret_name`) names a Secret in the agent's namespace that the gateway container reads whole as environment variables. You create it with `kubectl`; the install only names it, so the credentials never pass through `install.env`, `terraform.tfvars` or Terraform state, and `upgrade.sh` never rewrites them. The mount is optional: the pod starts without the Secret, and the first model call, not the rollout, reports a missing credential. It carries credentials for the two provider shapes below and for an OAuth2 gateway, as well as custom environment variables on `vertex_ai`.
+`LITELLM_ENV_SECRET_NAME` (`--litellm-env-secret`, chart value `litellm.envFromSecret`, Terraform `litellm_env_secret_name`) names a Secret in the agent's namespace that the gateway container reads whole as environment variables. You create it with `kubectl`; the install only names it, so the credentials never pass through `install.env`, `terraform.tfvars` or Terraform state, and `upgrade.sh` never rewrites them. The mount is optional: the pod starts without the Secret, and the first model call, not the rollout, reports a missing credential. It carries credentials for the two provider shapes below and for an OAuth2 gateway, as well as custom environment variables on `vertex_ai`, such as the [endpoint override](#vertex-ai-and-model-garden) above.
 
 A variable the chart sets directly in container `env` — keys from `platform-agent-secrets` (`GEMINI_API_KEY`, `HOSTED_VLLM_API_KEY` and the others), `VERTEXAI_PROJECT` and `VERTEXAI_LOCATION` on `vertex_ai`, and `GOOGLE_CLOUD_UNIVERSE_DOMAIN` when `platformAgent.harness.universeDomain` is non-default — wins over the same name in this Secret. Changing the Secret does not roll the gateway: run `kubectl rollout restart deployment/litellm -n kubeagents-system` after rotating it.
 
@@ -427,6 +467,8 @@ Model names follow SAP's `<publisher>--<model>` form; the default is `anthropic-
 ### Other LiteLLM providers
 
 Any other [LiteLLM provider](https://docs.litellm.ai/docs/providers) works the same way. Set `MODEL_PROVIDER` to the provider's slug (`azure`, `bedrock`, `databricks`, ...; lowercase letters, digits and underscores) and `MODEL_DEFAULT_NAME` to the model, which is required because the install has no default for it. Put the variables that driver reads from the environment in the Secret. Nothing else is derived: the gateway's NetworkPolicy reaches public endpoints on 443 and nothing private, the provider's own cost table applies, and the installer offers the entry as the sixth choice of its provider menu.
+
+[OpenRouter](https://openrouter.ai/docs) is one such slug: `MODEL_PROVIDER=openrouter`, `MODEL_DEFAULT_NAME` set to OpenRouter's `<vendor>/<model>` name, and `OPENROUTER_API_KEY` in the Secret. It is the one slug the chart derives anything for: a model whose name starts with `anthropic/claude-` gets the [prompt-caching](#prompt-caching) breakpoints.
 
 ## OpenAI-compatible endpoints (self-hosted or private)
 

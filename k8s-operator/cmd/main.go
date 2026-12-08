@@ -39,6 +39,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -48,10 +49,23 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/busmigrate"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/controller"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/kvcompact"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/memlimit"
 	agentwebhook "github.com/gke-labs/kube-agents/k8s-operator/internal/webhook"
 	"k8s.io/apimachinery/pkg/api/meta"
 	// +kubebuilder:scaffold:imports
+)
+
+// ownPodNameEnv names this pod (the kubelet sets HOSTNAME to it),
+// serviceAccountNamespaceFile is where the pod's namespace is mounted,
+// managerContainerName is the operator's container in it, and the two image
+// variables are the operator's own image and the agent image it derives from.
+const (
+	operatorImageEnv            = "OPERATOR_IMAGE"
+	platformAgentImageEnv       = "PLATFORM_AGENT_IMAGE"
+	ownPodNameEnv               = "HOSTNAME"
+	serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace" // #nosec G101 -- a path, not a credential
+	managerContainerName        = "manager"
 )
 
 const (
@@ -99,6 +113,12 @@ func main() {
 			os.Exit(code)
 		case "bus-hash":
 			os.Exit(busmigrate.HashMain(os.Args[2:], os.Stderr))
+		case "kv-compact":
+			// The session-state compact's Job (#7600), on the same binary.
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			code := kvcompact.Main(ctx, os.Args[2:], os.Stdout, os.Stderr)
+			stop()
+			os.Exit(code)
 		}
 	}
 	var metricsAddr string
@@ -174,6 +194,11 @@ func main() {
 	if webhookPort < 1 || webhookPort > 65535 {
 		setupLog.Error(nil, "invalid --webhook-port: must be between 1 and 65535", "port", webhookPort)
 		os.Exit(1)
+	}
+	// A delegation rounds setting the gateway can't take yet is refused by
+	// name and rendered as 1, not a reason to stop reconciling every install.
+	if err := controller.ValidateA2ADelegationRoundsMax(); err != nil {
+		setupLog.Error(err, "delegation rounds setting refused")
 	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
@@ -278,23 +303,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Auto-discover the operator's container image from its own pod spec if not explicitly set
-	if os.Getenv("OPERATOR_IMAGE") == "" && os.Getenv("PLATFORM_AGENT_IMAGE") == "" {
-		podName := os.Getenv("HOSTNAME")
-		if nsBytes, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); err == nil && podName != "" {
-			podNamespace := strings.TrimSpace(string(nsBytes))
-			var pod corev1.Pod
-			if err := mgr.GetAPIReader().Get(context.Background(), types.NamespacedName{Namespace: podNamespace, Name: podName}, &pod); err == nil {
-				for _, c := range pod.Spec.Containers {
-					if c.Name == "manager" || len(pod.Spec.Containers) == 1 {
-						if c.Image != "" {
-							setupLog.Info("Auto-discovered operator container image from pod spec", "image", c.Image)
-							_ = os.Setenv("OPERATOR_IMAGE", c.Image)
-							break
-						}
-					}
-				}
-			}
+	// The operator's own container image, read from its pod spec. It fills
+	// OPERATOR_IMAGE when neither image env var is set, and the run claims'
+	// version guard compares it with OPERATOR_IMAGE when that is set
+	// (controller.SetRunningOperatorImage): an env var left behind by an
+	// image bump would otherwise derive the gateway and broker of an older
+	// release. Unread (off the cluster, or the GET failed), the guard refuses.
+	if runningImage := discoverOwnImage(mgr.GetAPIReader()); runningImage != "" {
+		controller.SetRunningOperatorImage(runningImage)
+		if os.Getenv(operatorImageEnv) == "" && os.Getenv(platformAgentImageEnv) == "" {
+			setupLog.Info("Auto-discovered operator container image from pod spec", "image", runningImage)
+			_ = os.Setenv(operatorImageEnv, runningImage)
 		}
 	}
 
@@ -318,7 +337,7 @@ func main() {
 	// would record a Warning on every CR blaming a NetworkPolicy for the gap.
 	operatorNamespace := os.Getenv(controller.OperatorNamespaceEnv)
 	if operatorNamespace == "" {
-		setupLog.Info("the operator's namespace is unknown; the agent policies will not admit this operator on the metrics ports, status.usage's counters will not advance, and the webhook admits a PlatformAgent in any namespace",
+		setupLog.Info("the operator's namespace is unknown; the agent policies will not admit this operator on the metrics ports, status.usage's counters will not advance, credential-proxy falls back to Recreate without standby, and the webhook admits a PlatformAgent in any namespace",
 			"variable", controller.OperatorNamespaceEnv)
 	} else if errs := validation.IsDNS1123Label(operatorNamespace); len(errs) > 0 {
 		// The value becomes kubernetes.io/metadata.name in the metrics rule's
@@ -328,7 +347,7 @@ func main() {
 		// would have the API server reject the policy on every reconcile. Clear
 		// it either way, so the rule is not rendered and the poller, which could
 		// reach no pod without it, is not started.
-		setupLog.Info("the operator's namespace is not a valid namespace name (DNS-1123 label); the agent policies will not admit this operator on the metrics ports, status.usage's counters will not advance, and the webhook admits a PlatformAgent in any namespace",
+		setupLog.Info("the operator's namespace is not a valid namespace name (DNS-1123 label); the agent policies will not admit this operator on the metrics ports, status.usage's counters will not advance, credential-proxy falls back to Recreate without standby, and the webhook admits a PlatformAgent in any namespace",
 			"variable", controller.OperatorNamespaceEnv, "value", operatorNamespace)
 		operatorNamespace = ""
 	}
@@ -458,8 +477,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	// The AgentSchedule reconciler (#5617), behind A2A_AGENT_SCHEDULES while
-	// scheduled runs are new, and gated as the Tier one is: a missing CRD or
+	// The AgentSchedule reconciler (#5617), on unless A2A_AGENT_SCHEDULES is
+	// "false", and gated as the Tier one is: a missing CRD or
 	// a role that can't read schedules skips it rather than crashlooping. It
 	// also watches and reads AgentProfiles, so it needs the AgentProfile
 	// controller's gate too: without that kind, or a role that can list it,
@@ -478,7 +497,8 @@ func main() {
 		case schedMapErr == nil && len(profileDenied) > 0:
 			setupLog.Error(nil, "The operator's role cannot read AgentProfiles; skipping the AgentSchedule controller, which reads profiles. Restart the operator after applying the current ClusterRole.", "denied", profileDenied)
 		case schedMapErr == nil:
-			if err := (&controller.AgentScheduleReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager(mgr); err != nil {
+			if err := (&controller.AgentScheduleReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), APIReader: mgr.GetAPIReader(),
+				Recorder: mgr.GetEventRecorderFor("agentschedule-controller")}).SetupWithManager(mgr); err != nil {
 				setupLog.Error(err, "Failed to create controller", "controller", "agentschedule")
 				os.Exit(1)
 			}
@@ -528,4 +548,26 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// discoverOwnImage is the image of this pod's manager container (or its only
+// container), read through the API from the pod named by HOSTNAME in the
+// service account's namespace, or "" when any of that can't be read.
+func discoverOwnImage(reader client.Reader) string {
+	podName := os.Getenv(ownPodNameEnv)
+	nsBytes, err := os.ReadFile(serviceAccountNamespaceFile)
+	if err != nil || podName == "" {
+		return ""
+	}
+	var pod corev1.Pod
+	if err := reader.Get(context.Background(), types.NamespacedName{Namespace: strings.TrimSpace(string(nsBytes)), Name: podName}, &pod); err != nil {
+		setupLog.Info("Could not read the operator's own pod; the run claims switch stays refused", "error", err.Error())
+		return ""
+	}
+	for _, c := range pod.Spec.Containers {
+		if (c.Name == managerContainerName || len(pod.Spec.Containers) == 1) && c.Image != "" {
+			return c.Image
+		}
+	}
+	return ""
 }

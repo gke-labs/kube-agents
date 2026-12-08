@@ -31,12 +31,27 @@ This reads both and puts every case in one class:
   lane set every repetition aside), so the case can't be compared.
 - ``a-only`` / ``b-only``: the case ran on one side.
 
+A class is only as good as the checks behind it on each door. The platform door
+files work as Kanban cards and the session door as gateway child tasks, so a
+check about card filing can't measure B. A case that grades filing a card
+declares ``requires_route: platform`` and is set aside on B until its
+session-door twin exists. A check that no card was filed passes on B whatever
+the turn did, unless it also bounds the child tasks (``delegated_to``
+``max_children: 0``). So a B pass on a "no card" safeguard is not parity
+evidence: read those rows by hand (gke-labs/kube-agents#8138).
+
 It prints a Markdown table and exits 1 when any case regressed, 0 otherwise.
 When both runs carry their grading log (``eval-grading.log``), it also compares
 each case's median answer words, infrastructure repetitions left out, and
 flags a case whose answer runs over A's by more than ``LENGTH_MARGIN``; ``--length-gate`` makes such a case exit 1 too, since
 answer length is part of front-door parity, and exits 2 when a run has no
-shapes to compare.
+shapes to compare. It also prints each case's median opening-turn seconds on
+each side (`turn1_s`, from the door accepting the task to its answer, so a
+cold session pod's start is in it), the same repetitions left out, with how
+many cases B ran slower. Only an opening that completed inside the deadline
+is timed, so each cell also says how many graded repetitions carried a time,
+and the summary counts the untimed ones per side. That is recorded only: it never changes the exit
+code (#6538).
 It exits 2 when the two runs can't be compared: a directory it can't read, a
 run with no case hand-offs (often a path one level too high), every case of B
 unscored or missing (the session route broke before any case could be graded,
@@ -46,7 +61,20 @@ A graded nothing, or the two graded different cases), the runs' ``front-door.txt
 resolved route differs from the one it asked for, or wasn't recorded (#6942). It reads only;
 nothing is written.
 
+With ``--pairs`` it compares the two cases of each permit pair instead, #6539's
+other comparison (docs/designs/permit-pairs.md): side A is a case on the
+default route, which the platform agent does, and side B the same ask
+addressed to a profile. Each line of the pairs file that has a hand-off is
+then a row, with side A in the A column and side B in the B column, in the
+classes and with the exit codes above; a pair that ran nowhere is a note. The
+two sides can be in one run or in several, so it takes one or more artifact
+directories, and prints each one's front door (``front_door``, with its
+refusals) and commit. A side A must come from a run on the platform front
+door; a pair's case with a hand-off in two directories, and no pair graded on
+both sides, are refused too (exit 2). Answer length and time are not compared.
+
 Usage: scripts/eval_front_door_ab.py <run A artifacts> <run B artifacts>
+       scripts/eval_front_door_ab.py --pairs hack/eval/permit-pairs.txt <artifacts> [<artifacts> ...]
 """
 
 from __future__ import annotations
@@ -71,12 +99,37 @@ GRADING_LOG = "eval-grading.log"
 TASK_LINE = re.compile(r"^Task (\S+) Result:")
 REP_LINE = re.compile(r"^\s+rep (\d+): (\S+) --")
 ANSWER_WORDS = re.compile(r"^\s+rep (\d+) shape: .*\banswer_words=(\d+)")
+# Each graded repetition's opening turn in seconds, `rep N timing: ...
+# turn1_s=S` (bench-gate case): from the door accepting the task to its
+# terminal, so a cold session pod's start is in it. The harness times only an
+# opening that completed inside the deadline; a failed or timed-out opening,
+# and a value that rounds to zero, leave no `turn1_s`, so that repetition is
+# graded but untimed here (TurnSeconds).
+# Any timing line matches, so a run whose openings all failed is told from one
+# with no timing lines; group 2 is None on a line without `turn1_s`.
+TURN_SECONDS = re.compile(r"^\s+rep (\d+) timing:(?:.*\bturn1_s=(\d+(?:\.\d+)?))?")
 INFRA_OUTCOME = "infra"
 # A case is wordier on B when its median answer runs longer than A's by more
 # than this share: 3 repetitions carry noise, so small differences aren't
 # flagged, nor a difference under MIN_EXTRA_WORDS.
 LENGTH_MARGIN = 0.25
 MIN_EXTRA_WORDS = 10
+FRONT_DOOR_TITLE = "Front-door A/B: platform (A) vs the default session (B)"
+# The pair mode (--pairs). The front door a side A must have run on, where the
+# default route reaches the platform agent; the mark of a comment in the pairs
+# file; and where a run's commit is: Prow's record beside the artifact
+# directory, else the first line of the baseline record the run appended. A
+# commit is printed at COMMIT_CHARS.
+PAIRS_TITLE = "Permit pairs: the platform agent (A) vs the profile (B)"
+PLATFORM_DOOR = "platform"
+PAIRS_COMMENT = "#"
+PAIR_SIDES = 2
+STARTED_FILE = "started.json"
+STARTED_COMMIT_KEY = "repo-commit"
+BASELINE_FILE = "baseline-append.jsonl"
+BASELINE_COMMIT_KEY = "commit"
+NOT_RECORDED = "not recorded"
+COMMIT_CHARS = 9
 
 
 class UnreadableRun(Exception):
@@ -195,29 +248,160 @@ def check_comparable(
         )
 
 
+def read_pairs(path: Path) -> list[tuple[str, str]]:
+    """The pairs file's lines: a side A case id, then its side B case id."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError) as err:
+        raise UnreadableRun(f"{path}: {err}") from err
+    pairs = [words for line in lines if (words := line.split(PAIRS_COMMENT, 1)[0].split())]
+    if not pairs or any(len(words) != PAIR_SIDES for words in pairs):
+        raise UnreadableRun(f"{path}: each line is two case ids, side A then side B, and the file has one line or more")
+    return [(side_a, side_b) for side_a, side_b in pairs]
+
+
+def run_commit(directory: Path) -> str:
+    """The commit a run graded, or NOT_RECORDED."""
+    for path, key, first_line in (
+        (directory.resolve().parent / STARTED_FILE, STARTED_COMMIT_KEY, False),
+        (directory / BASELINE_FILE, BASELINE_COMMIT_KEY, True),
+    ):
+        try:
+            text = path.read_text(encoding="utf-8")
+            record: Any = json.loads(text.splitlines()[0] if first_line else text)
+        except (OSError, ValueError, IndexError):
+            continue
+        if isinstance(record, dict) and isinstance(record.get(key), str) and record[key]:
+            return record[key]
+    return NOT_RECORDED
+
+
+def short_commit(commit: str) -> str:
+    return commit if commit == NOT_RECORDED else commit[:COMMIT_CHARS]
+
+
+def read_pair_runs(
+    pairs: list[tuple[str, str]], directories: Sequence[Path]
+) -> tuple[dict[str, Side], dict[str, Side], list[str]]:
+    """Each pair's side A and side B as run A and run B of ``compare``, by the
+    label ``<side A> / <side B>``, and the lines that say where they ran."""
+    where: dict[str, tuple[Path, Side]] = {}
+    wanted = {case for pair in pairs for case in pair}
+    lines: list[str] = []
+    for directory in directories:
+        cases = read_run(directory)
+        if not cases:
+            raise UnreadableRun(f"{directory} has no {CASE_GLOB}; is it the artifact directory itself?")
+        lines.append(f"- `{directory}`: front door {front_door(directory)}, commit {short_commit(run_commit(directory))}")
+        for case in sorted(wanted & cases.keys()):
+            if case in where:
+                raise UnreadableRun(f"{case} has a hand-off in {where[case][0]} and in {directory}; give one run of each case")
+            where[case] = (directory, cases[case])
+    a_run: dict[str, Side] = {}
+    b_run: dict[str, Side] = {}
+    for side_a, side_b in pairs:
+        label = f"{side_a} / {side_b}"
+        a, b = where.get(side_a), where.get(side_b)
+        if a is None and b is None:
+            lines.append(f"- Note: `{label}` ran in none of these directories.")
+            continue
+        if a is not None:
+            if (door := front_door(a[0])) != PLATFORM_DOOR:
+                raise UnreadableRun(
+                    f"side A {side_a} ran in {a[0]}, which deployed {door} ({FRONT_DOOR_FILE}); "
+                    f"only the {PLATFORM_DOOR} front door sends a default-route case to the platform agent"
+                )
+            a_run[label] = a[1]
+            if a[1].scored and not a[1].passes:
+                lines.append(f"- Note: side A of `{label}` never passed, so the pair shows nothing about the capability.")
+        if b is not None:
+            b_run[label] = b[1]
+        if a is not None and b is not None:
+            commits = (run_commit(a[0]), run_commit(b[0]))
+            if NOT_RECORDED not in commits and commits[0] != commits[1]:
+                lines.append(f"- Note: the sides of `{label}` ran at different commits ({short_commit(commits[0])}, {short_commit(commits[1])}).")
+    if not any(a.rate is not None and label in b_run and b_run[label].rate is not None for label, a in a_run.items()):
+        raise UnreadableRun("no pair was graded on both sides in these directories")
+    return a_run, b_run, lines
+
+
 def read_answer_words(directory: Path) -> dict[str, float]:
     """Each case's answer words in a run, from its grading log: the
     nearest-rank median over its repetitions that weren't infrastructure, as
     the dashboard's shape rollup takes it. Empty when the run has no log (an
     older run, or one that delivered nothing)."""
+    values, _ = _rep_values(directory, ANSWER_WORDS)
+    return {c: _median(v) for c, v in values.items() if v}
+
+
+@dataclass(frozen=True)
+class TurnSeconds:
+    """One case's opening-turn seconds in a run: the median over the
+    repetitions that carry a time (``None`` when none does), how many did,
+    and how many were graded. The harness times only an opening that
+    completed inside the deadline, so a failed or timed-out opening is graded
+    but untimed, and the median says nothing about it: ``timed`` against
+    ``graded`` is how a reader sees that."""
+
+    median: float | None
+    timed: int
+    graded: int
+
+    def cell(self) -> str:
+        median = "-" if self.median is None else f"{self.median:.1f}"
+        return f"{median} ({self.timed}/{self.graded})"
+
+
+def read_turn_seconds(directory: Path) -> dict[str, TurnSeconds]:
+    """Each graded case's opening-turn seconds in a run, from its grading log,
+    infrastructure repetitions left out as for :func:`read_answer_words`.
+    Empty when the run has no log or its log has no timing lines."""
+    values, graded = _rep_values(directory, TURN_SECONDS)
+    if not values:
+        # No timing line at all: an older run, or one without the timing
+        # file. A run whose lines carry no `turn1_s` holds empty lists here
+        # and goes on, so its cases read `- (0/n)` rather than vanish.
+        return {}
+    return {
+        c: TurnSeconds(_median(values[c]) if values.get(c) else None, len(values.get(c, [])), n)
+        for c, n in graded.items()
+        if n
+    }
+
+
+def _rep_values(
+    directory: Path, pattern: re.Pattern[str]
+) -> tuple[dict[str, list[float]], dict[str, int]]:
+    """Per case, the values ``pattern`` reads off its repetitions' lines in the
+    run's grading log (group 1 the repetition, group 2 the value), and how
+    many repetitions were graded; infrastructure repetitions are left out of
+    both."""
     path = directory / GRADING_LOG
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except FileNotFoundError:
-        return {}
+        return {}, {}
     except OSError as err:
         raise UnreadableRun(f"{path}: {err}") from err
-    words: dict[str, list[int]] = {}
+    values: dict[str, list[float]] = {}
+    graded: dict[str, int] = {}
     case, infra = None, set()
     for line in lines:
         if m := TASK_LINE.match(line):
             case, infra = m.group(1), set()
+            graded.setdefault(case, 0)
         elif case and (m := REP_LINE.match(line)):
             if m.group(2) == INFRA_OUTCOME:
                 infra.add(m.group(1))
-        elif case and (m := ANSWER_WORDS.match(line)) and m.group(1) not in infra:
-            words.setdefault(case, []).append(int(m.group(2)))
-    return {c: sorted(w)[(len(w) - 1) // 2] for c, w in words.items() if w}
+            else:
+                graded[case] += 1
+        elif case and (m := pattern.match(line)) and m.group(1) not in infra:
+            # A line that matched without a value still marks the case as
+            # having lines of this kind (an untimed repetition).
+            values.setdefault(case, [])
+            if m.group(2) is not None:
+                values[case].append(float(m.group(2)))
+    return values, graded
 
 
 def wordier(a_words: float | None, b_words: float | None) -> bool:
@@ -266,12 +450,16 @@ def markdown(
     rows: list[tuple[str, str, Side | None, Side | None]],
     a_words: dict[str, float] | None = None,
     b_words: dict[str, float] | None = None,
+    title: str = FRONT_DOOR_TITLE,
+    a_seconds: dict[str, TurnSeconds] | None = None,
+    b_seconds: dict[str, TurnSeconds] | None = None,
 ) -> str:
     counts = {kind: sum(1 for row in rows if row[1] == kind) for kind in ORDER}
     summary = ", ".join(f"{counts[kind]} {kind}" for kind in ORDER if counts[kind])
     lengths = bool(a_words) and bool(b_words)
+    times = bool(a_seconds) and bool(b_seconds)
     lines = [
-        "Front-door A/B: platform (A) vs the default session (B)",
+        title,
         "",
         f"{len(rows)} cases: {summary or 'none'}",
     ]
@@ -283,11 +471,39 @@ def markdown(
             f"Answer length: {flagged} {'case' if flagged == 1 else 'cases'} wordier on B "
             f"(median answer words over A's by more than {LENGTH_MARGIN:.0%} and {MIN_EXTRA_WORDS} words)"
         )
+    if times:
+        both = [
+            c
+            for c, *_ in rows
+            if c in a_seconds and c in b_seconds and a_seconds[c].median is not None and b_seconds[c].median is not None
+        ]
+        untimed = {
+            side: sum(t.graded - t.timed for t in secs.values())
+            for side, secs in (("A", a_seconds), ("B", b_seconds))
+        }
+        summary = "Opening turn: "
+        if both:
+            slower = sum(1 for c in both if b_seconds[c].median > a_seconds[c].median)
+            summary += (
+                f"B slower on {slower} of {len(both)} {'case' if len(both) == 1 else 'cases'} timed on both; "
+                f"median across them A {_median([a_seconds[c].median for c in both]):.1f}s, "
+                f"B {_median([b_seconds[c].median for c in both]):.1f}s"
+            )
+        else:
+            summary += "no case timed on both"
+        summary += (
+            f". Untimed graded repetitions (an opening that failed or ran past the deadline): "
+            f"A {untimed['A']}, B {untimed['B']}. "
+            "(Median seconds from the door accepting the task to its answer, timed/graded repetitions per cell; "
+            "recorded, not gated.)"
+        )
+        lines.append(summary)
     lines += [
         "",
         "| Case | Class | A passes | B passes |"
-        + (" A words | B words | |" if lengths else ""),
-        "|---|---|---|---|" + ("---|---|---|" if lengths else ""),
+        + (" A words | B words | |" if lengths else "")
+        + (" A s | B s |" if times else ""),
+        "|---|---|---|---|" + ("---|---|---|" if lengths else "") + ("---|---|" if times else ""),
     ]
     for case, kind, a, b in rows:
         row = f"| `{case}` | {kind} | {a.cell() if a else '-'} | {b.cell() if b else '-'} |"
@@ -297,33 +513,64 @@ def markdown(
             row += (
                 f" {cell(aw)} | {cell(bw)} | {'wordier' if wordier(aw, bw) else ''} |"
             )
+        if times:
+            secs = lambda t: "-" if t is None else t.cell()
+            row += f" {secs(a_seconds.get(case))} | {secs(b_seconds.get(case))} |"
         lines.append(row)
     return "\n".join(lines) + "\n"
+
+
+def _median(values: list[float]) -> float:
+    """The nearest-rank median, as the per-case medians are taken."""
+    return sorted(values)[(len(values) - 1) // 2]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "run_a", type=Path, help="run A's artifact directory (EVAL_FRONT_DOOR=platform)"
+        "runs",
+        type=Path,
+        nargs="+",
+        metavar="run",
+        help="run A's artifact directory (EVAL_FRONT_DOOR=platform), then run B's (EVAL_FRONT_DOOR=session); "
+        "with --pairs, one or more artifact directories",
     )
     parser.add_argument(
-        "run_b", type=Path, help="run B's artifact directory (EVAL_FRONT_DOOR=session)"
+        "--pairs",
+        type=Path,
+        help="compare the two cases of each line of this pairs file (hack/eval/permit-pairs.txt) instead of one case on two front doors",
     )
     parser.add_argument(
         "--length-gate",
         action="store_true",
         help="also exit 1 when a case is wordier on B (answer length is part of front-door parity)",
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_intermixed_args(argv)
+    if args.pairs is not None:
+        if args.length_gate:
+            parser.error("--length-gate compares one case on two front doors; it has no meaning with --pairs")
+        try:
+            pair_a, pair_b, where = read_pair_runs(read_pairs(args.pairs), args.runs)
+        except UnreadableRun as err:
+            print(f"ERROR: {err}", file=sys.stderr)
+            return 2
+        pair_rows = compare(pair_a, pair_b)
+        sys.stdout.write(markdown(pair_rows, title=PAIRS_TITLE) + "\n" + "\n".join(where) + "\n")
+        return 1 if any(kind == REGRESSION for _, kind, _, _ in pair_rows) else 0
+    try:
+        args.run_a, args.run_b = args.runs
+    except ValueError:
+        parser.error("give run A's artifact directory, then run B's")
     try:
         a_run, b_run = read_run(args.run_a), read_run(args.run_b)
         check_comparable(args.run_a, args.run_b, a_run, b_run)
         rows = compare(a_run, b_run)
         a_words, b_words = read_answer_words(args.run_a), read_answer_words(args.run_b)
+        a_seconds, b_seconds = read_turn_seconds(args.run_a), read_turn_seconds(args.run_b)
     except UnreadableRun as err:
         print(f"ERROR: {err}", file=sys.stderr)
         return 2
-    sys.stdout.write(markdown(rows, a_words, b_words))
+    sys.stdout.write(markdown(rows, a_words, b_words, a_seconds=a_seconds, b_seconds=b_seconds))
     if any(kind == REGRESSION for _, kind, _, _ in rows):
         return 1
     if args.length_gate:

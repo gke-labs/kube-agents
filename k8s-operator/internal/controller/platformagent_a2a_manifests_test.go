@@ -36,6 +36,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	sigsyaml "sigs.k8s.io/yaml"
 
@@ -53,6 +54,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/busmigrate"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 	"k8s.io/client-go/tools/record"
 )
 
@@ -240,6 +244,8 @@ func TestSystemUsersAckGrantsAreScopedPerStream(t *testing.T) {
 		a2aBridgeUser:   {"$JS.ACK.TASKS.>"},
 		a2aAgentBusUser: nil,
 		"provision":     nil,
+		// The compact's watch is an ordered consumer, which acks nothing.
+		a2aKVCompactUser: nil,
 		// The session's grants are derived, so it holds no listed grant of
 		// any kind, ack included. What it actually gets at mint time is
 		// also ack-free: its three consumers are ack-none pulls, and an ack
@@ -252,8 +258,11 @@ func TestSystemUsersAckGrantsAreScopedPerStream(t *testing.T) {
 		// ack to hold — and a consumer on KV_cap is precisely the thing its
 		// grants are shaped to forbid, because one would be a live feed of
 		// every capability in flight.
-		"verifier":        nil,
-		"seed":            nil,
+		"verifier": nil,
+		// The broker's revocation process: one core subscription and no
+		// JetStream at all.
+		a2aSessionRevocationsUser: nil,
+		"seed":                    nil,
 		"web":             nil,
 		"console":         nil,
 		a2aConsoleMCPUser: nil,
@@ -929,8 +938,11 @@ func TestBuildA2AGatewayIdentityAndOwnerWiring(t *testing.T) {
 	}
 
 	role := buildA2AGatewayRole(agent)
-	if len(role.Rules) != 5 {
-		t.Fatalf("gateway Role has %d rules, want the session-pod rule, the pinned owner get, the pinned PlatformAgent get, the pinned home-channel record and the pinned resolved scope", len(role.Rules))
+	// Six with schedules on, the default (#8262): the sixth is the
+	// AgentSchedules read the schedule check needs, which
+	// TestTheGatewayReadsAgentSchedulesExactlyWithTheReconciler pins.
+	if len(role.Rules) != 6 {
+		t.Fatalf("gateway Role has %d rules, want the session-pod rule, the pinned owner get, the pinned PlatformAgent get, the pinned home-channel record, the pinned resolved scope and the AgentSchedules read", len(role.Rules))
 	}
 	// The owner rule is one verb on one named object — a deployments read
 	// would be a finding.
@@ -1144,7 +1156,9 @@ func TestBuildA2ANATSNetworkPolicy(t *testing.T) {
 		{"app": "test-agent-a2a-verifier"},
 		{"app": "test-agent-a2a-dispatcher"},
 		{labelPartOf: a2aPartOf, "app.kubernetes.io/component": "a2a-session"},
+		{"app": "test-agent-credential-proxy", "kubeagents.x-k8s.io/component": "credential-proxy"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "provision"},
+		{labelPartOf: a2aPartOf, a2aComponentLabel: "kv-compact"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "bus-migration"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "seed"},
 	}
@@ -1353,10 +1367,11 @@ func TestBuildA2AGatewaySpawnArming(t *testing.T) {
 	}
 }
 
-// TestGatewayIsToldAboutTheClusterViewOnlyUnderTheFlag: the spawner widens
-// the session pod only when the operator says so, and it needs the broker
-// URL to do it.
-func TestGatewayIsToldAboutTheClusterViewOnlyUnderTheFlag(t *testing.T) {
+// TestGatewayIsToldAboutTheClusterViewUnderTheFlagOnThePlatformRoute: on the
+// platform route the spawner widens the session pod only when the operator's
+// flag says so, and it needs the broker URL to do it. (On the session route
+// the view is on by default: TestTheSessionRouteRendersTheClusterViewWithNoFlag.)
+func TestGatewayIsToldAboutTheClusterViewUnderTheFlagOnThePlatformRoute(t *testing.T) {
 	agent := a2aTestAgent()
 	envOf := func() map[string]corev1.EnvVar {
 		env := map[string]corev1.EnvVar{}
@@ -1367,7 +1382,7 @@ func TestGatewayIsToldAboutTheClusterViewOnlyUnderTheFlag(t *testing.T) {
 	}
 	t.Setenv(a2aSessionClusterViewEnvVar, "")
 	off := envOf()
-	for _, name := range []string{"A2A_SESSION_CLUSTER_VIEW", "A2A_CREDENTIAL_PROXY_URL", "A2A_KUBE_PROXY_URL", "A2A_KUBE_PROXY_CA_CONFIGMAP", "A2A_KUBE_PROXY_HOST_CONTEXT"} {
+	for _, name := range []string{"A2A_SESSION_CLUSTER_VIEW", "A2A_CREDENTIAL_PROXY_URL", "A2A_KUBE_PROXY_URL", "A2A_KUBE_PROXY_CA_CONFIGMAP", "A2A_KUBE_PROXY_HOST_CONTEXT", "A2A_KUBE_PROXY_MODE"} {
 		if _, ok := off[name]; ok {
 			t.Errorf("%s rendered with the flag off", name)
 		}
@@ -1388,6 +1403,18 @@ func TestGatewayIsToldAboutTheClusterViewOnlyUnderTheFlag(t *testing.T) {
 	}
 	if on["A2A_KUBE_PROXY_HOST_CONTEXT"].Value != hostClusterContextName(agent) {
 		t.Errorf("A2A_KUBE_PROXY_HOST_CONTEXT = %+v, want %s", on["A2A_KUBE_PROXY_HOST_CONTEXT"], hostClusterContextName(agent))
+	}
+	// The mode the gateway passes session pods is the one kube-proxy runs:
+	// their kubectl wrapper treats a failed write as refused only under a
+	// read-only mode.
+	var proxyMode string
+	for _, e := range buildKubeProxyDeployment(agent, "", true, "tls-hash").Spec.Template.Spec.Containers[0].Env {
+		if e.Name == "KUBE_PROXY_MODE" {
+			proxyMode = e.Value
+		}
+	}
+	if proxyMode == "" || on["A2A_KUBE_PROXY_MODE"].Value != proxyMode {
+		t.Errorf("A2A_KUBE_PROXY_MODE = %+v, kube-proxy's KUBE_PROXY_MODE = %q; want them equal", on["A2A_KUBE_PROXY_MODE"], proxyMode)
 	}
 }
 
@@ -1819,6 +1846,35 @@ func TestGatewayDeploymentRendersMaxSessions(t *testing.T) {
 	}
 }
 
+// The session idle times reach the gateway only when set (#2371): unset, the
+// gateway keeps its defaults and the rendered Deployment is unchanged.
+func TestGatewayDeploymentRendersTheSessionIdleTimesWhenSet(t *testing.T) {
+	envOf := func(dep *appsv1.Deployment) map[string]string {
+		got := map[string]string{}
+		for _, env := range dep.Spec.Template.Spec.Containers[0].Env {
+			if env.Name == "A2A_IDLE_TTL" || env.Name == "A2A_DM_IDLE_TTL" {
+				got[env.Name] = env.Value
+			}
+		}
+		return got
+	}
+	agent := a2aTestAgent()
+	agent.Spec.Harness = nil
+	if got := envOf(buildA2AGatewayDeployment(agent)); len(got) != 0 {
+		t.Fatalf("no harness: rendered %v, want neither", got)
+	}
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{}}
+	if got := envOf(buildA2AGatewayDeployment(agent)); len(got) != 0 {
+		t.Fatalf("unset: rendered %v, want neither", got)
+	}
+	idle, dm := int32(45), int32(3)
+	agent.Spec.Harness.Tuning.SessionIdleMinutes, agent.Spec.Harness.Tuning.DMSessionIdleMinutes = &idle, &dm
+	got := envOf(buildA2AGatewayDeployment(agent))
+	if got["A2A_IDLE_TTL"] != "45m" || got["A2A_DM_IDLE_TTL"] != "3m" {
+		t.Fatalf("set: rendered %v, want A2A_IDLE_TTL=45m and A2A_DM_IDLE_TTL=3m", got)
+	}
+}
+
 // Reconcile renders the session quota with the stack it bounds.
 func TestA2ASessionQuotaIsRendered(t *testing.T) {
 	scheme := setupScheme()
@@ -1914,6 +1970,7 @@ func TestEveryA2AContainerHasAHardenedSecurityContext(t *testing.T) {
 		{"dispatcher", "buildA2ADispatcherDeployment", dispatcher.Spec.Template.Spec},
 		{"nats", "buildA2ANATSStatefulSet", sts.Spec.Template.Spec},
 		{"provision", "buildA2AProvisionJob", job.Spec.Template.Spec},
+		{"kv-compact", "buildA2ASessionStateCompactJob", buildA2ASessionStateCompactJob(agent, time.Time{}).Spec.Template.Spec},
 		{"gateway", "buildA2AGatewayDeployment", dep.Spec.Template.Spec},
 		{"callout", "buildA2ACalloutDeployment", callout.Spec.Template.Spec},
 		{"verifier", "buildA2AVerifierDeployment", verifier.Spec.Template.Spec},
@@ -2027,6 +2084,12 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 		// HOME, so it has to be writable, which leaves the emptyDir.
 		{render: "provision", builder: "buildA2AProvisionJob", container: "provision", spec: job.Spec.Template.Spec,
 			imageWorkDir: "/root", usable: []string{a2aProvisionWritablePath}, wantWritable: true},
+		// The operator image (k8s-operator/Dockerfile): distroless static
+		// nonroot with WORKDIR /, which is 0755, and the compact writes
+		// nothing, so traversable is enough.
+		{render: "kv-compact", builder: "buildA2ASessionStateCompactJob", container: a2aKVCompactContainerName,
+			spec:         buildA2ASessionStateCompactJob(agent, time.Time{}).Spec.Template.Spec,
+			imageWorkDir: "/", traversable: true},
 		// distroless static nonroot -- WORKDIR /home/nonroot, drwx------
 		// owned by 65532, and the pod runs as 1000. Latent rather than broken
 		// because the gateway binary never stats ".". It writes nothing, so
@@ -2308,7 +2371,7 @@ func TestA2AProvisionJobConditionsDriveStatus(t *testing.T) {
 				// max_consumers change on a stream that exists -
 				// "stream configuration update can not change
 				// MaxConsumers", in every release this operator's
-				// pinned nats:2.10 bus can be - so that remedy sent
+				// pinned nats:2.11 bus can be - so that remedy sent
 				// operators to a command that could only fail. The
 				// flag and not the command: the script's
 				// max_msgs_per_subject report names a `nats stream
@@ -3298,6 +3361,196 @@ func TestSeedGrantsAndProvisionScriptNameTheSameStreams(t *testing.T) {
 	}
 }
 
+// TestProvisionCannotUpdateTopicsStateOnARealServer runs the rendered
+// provisionIdentity grants on an embedded NATS server (#6397): provision stays
+// create-only and is refused STREAM.UPDATE on TOPICS-STATE, TASKS, and
+// TOPICS-JOURNAL as well as STREAM.DELETE, STREAM.PURGE, and direct publish to
+// a2a.tasks.>. It then proves on the same server why STREAM.UPDATE.TOPICS-STATE
+// is withheld from provision (the server permits a holder of STREAM.UPDATE to
+// alter limits, remove subjects, and configure RePublish from a starter topic
+// onto TASKS), and shows that the operator's busmigrate.AppendMissingSubjects
+// appends only the missing rendered subject while refusing any other change.
+func a2aWithStaticTrustedUser(t *testing.T, conf string, id a2aIdentity, pw string) string {
+	t.Helper()
+	trusted := strings.Index(conf, "\n  TRUSTED {\n")
+	if trusted < 0 {
+		t.Fatal("no TRUSTED account in the rendered nats.conf")
+	}
+	const usersOpen = "\n    users [\n"
+	users := strings.Index(conf[trusted:], usersOpen)
+	if users < 0 {
+		t.Fatal("no users list in the TRUSTED account")
+	}
+	at := trusted + users + len(usersOpen)
+	block := renderA2AStaticUser(id, func(string) string { return pw })
+	conf = conf[:at] + block + conf[at:]
+	const bypass = "auth_users: [ "
+	if strings.Count(conf, bypass) != 1 {
+		t.Fatal("no single auth_users list in the rendered nats.conf")
+	}
+	return strings.Replace(conf, bypass, bypass+id.user+", ", 1)
+}
+
+func TestProvisionCannotUpdateTopicsStateOnARealServer(t *testing.T) {
+	withOperatorBusPrincipal(t)
+	op, ok := operatorIdentity()
+	if !ok {
+		t.Fatal("operatorIdentity() not configured")
+	}
+	creds := a2aFullCreds("p", "1")
+	conf := a2aWithProvisionStandIn(t, string(buildA2ANATSConfigSecret(a2aTestAgent(), creds, a2aTestCalloutKeys(t), nil).Data["nats.conf"]))
+	const operatorPW = "pw-operator-stand-in"
+	conf = a2aWithStaticTrustedUser(t, conf, op, operatorPW)
+
+	s, log := a2aStartRenderedServer(t, conf)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Seed TOPICS-STATE in its pre-upgrade shape (without topology-skew) and
+	// seed the remaining streams as the provision script creates them.
+	preUpgradeSubjects := []string{
+		a2aUpgradeReadinessSubject,
+		a2aSharedBlueprintSubject,
+		a2aSharedProbeSubject,
+	}
+	_, seedJS := a2aConnectAs(t, s.ClientURL(), "seed", string(creds.Data["seed-password"]))
+	for _, cfg := range a2aSeedStreamConfigs() {
+		if cfg.Name == a2aTopicsStateStream {
+			cfg.Subjects = slices.Clone(preUpgradeSubjects)
+		}
+		if _, err := seedJS.CreateStream(ctx, cfg); err != nil {
+			t.Fatalf("seed CreateStream(%s): %v", cfg.Name, err)
+		}
+	}
+
+	provisionNC, provisionJS := a2aConnectAs(t, s.ClientURL(), "provision", a2aProvisionStandInPW)
+
+	st, err := provisionJS.Stream(ctx, a2aTopicsStateStream)
+	if err != nil {
+		t.Fatalf("reading %s as provision: %v", a2aTopicsStateStream, err)
+	}
+	before := st.CachedInfo().Config
+	if slices.Contains(before.Subjects, a2aTopologySkewSubject) {
+		t.Fatalf("pre-upgrade %s unexpectedly already carries %q: %v", a2aTopicsStateStream, a2aTopologySkewSubject, before.Subjects)
+	}
+
+	// Refused for provision: STREAM.UPDATE on TOPICS-STATE, TASKS, and
+	// TOPICS-JOURNAL, STREAM.DELETE and STREAM.PURGE on TOPICS-STATE, and
+	// direct publish to a2a.tasks.>.
+	for _, tc := range []struct {
+		subject string
+		body    string
+	}{
+		{"$JS.API.STREAM.UPDATE." + a2aTopicsStateStream, `{"name":"TOPICS-STATE","subjects":["a2a.topics.agent.platform.upgrade-readiness","a2a.topics.agent.platform.topology-skew","a2a.topics.shared.blueprint","a2a.topics.shared.probe"]}`},
+		{"$JS.API.STREAM.UPDATE." + a2aTasksStream, `{"name":"TASKS","subjects":["a2a.tasks.>"]}`},
+		{"$JS.API.STREAM.UPDATE." + a2aTopicsJournalStream, `{"name":"TOPICS-JOURNAL","subjects":["a2a.topics.shared.annotations"]}`},
+		{"$JS.API.STREAM.DELETE." + a2aTopicsStateStream, ""},
+		{"$JS.API.STREAM.PURGE." + a2aTopicsStateStream, ""},
+	} {
+		if msg, err := provisionNC.Request(tc.subject, []byte(tc.body), 300*time.Millisecond); err == nil {
+			t.Errorf("provision %s succeeded (%s); expected refusal", tc.subject, string(msg.Data))
+		}
+		if !log.refusedPublish("provision", tc.subject) {
+			t.Errorf("provision %s got no reply, but the server logged no publish violation for it", tc.subject)
+		}
+	}
+	const directTaskSubject = "a2a.tasks.platform.direct.in"
+	if err := provisionNC.Publish(directTaskSubject, []byte("direct")); err != nil {
+		t.Fatalf("publish %s: %v", directTaskSubject, err)
+	}
+	_ = provisionNC.Flush()
+	if !log.refusedPublish("provision", directTaskSubject) {
+		t.Errorf("direct publish from provision to %s was not refused by the server", directTaskSubject)
+	}
+
+	stAfterRefusal, err := provisionJS.Stream(ctx, a2aTopicsStateStream)
+	if err != nil {
+		t.Fatalf("re-reading %s as provision: %v", a2aTopicsStateStream, err)
+	}
+	if !reflect.DeepEqual(stAfterRefusal.CachedInfo().Config, before) {
+		t.Fatalf("%s config changed after refused provision update: got %+v, want %+v",
+			a2aTopicsStateStream, stAfterRefusal.CachedInfo().Config, before)
+	}
+
+	// The operator's subject-append path (busmigrate.AppendMissingSubjects with
+	// a2aTopicsStatePolicy under operatorIdentity's rendered grants) appends
+	// the missing topology-skew subject and refuses any other change.
+	operatorNC, operatorJS := a2aConnectAs(t, s.ClientURL(), a2aOperatorBusUser, operatorPW)
+	policy, ok := a2aTopicsStatePolicy(a2aTestAgent())
+	if !ok {
+		t.Fatalf("no stream policy for %s", a2aTopicsStateStream)
+	}
+	added, err := busmigrate.AppendMissingSubjects(ctx, operatorNC, policy)
+	if err != nil {
+		t.Fatalf("busmigrate.AppendMissingSubjects(%s): %v", a2aTopicsStateStream, err)
+	}
+	if !slices.Equal(added, []string{a2aTopologySkewSubject}) {
+		t.Errorf("added subjects = %v, want [%s]", added, a2aTopologySkewSubject)
+	}
+	stConverged, err := provisionJS.Stream(ctx, a2aTopicsStateStream)
+	if err != nil {
+		t.Fatalf("reading converged %s: %v", a2aTopicsStateStream, err)
+	}
+	wantSubjects := append(slices.Clone(preUpgradeSubjects), a2aTopologySkewSubject)
+	got := stConverged.CachedInfo().Config
+	if !slices.Equal(got.Subjects, wantSubjects) {
+		t.Errorf("%s subjects after operator append = %v, want %v", a2aTopicsStateStream, got.Subjects, wantSubjects)
+	}
+	gotCheck := got
+	gotCheck.Subjects = before.Subjects
+	if !reflect.DeepEqual(gotCheck, before) {
+		t.Errorf("%s config changed outside subjects:\n got: %+v\nwant: %+v", a2aTopicsStateStream, gotCheck, before)
+	}
+
+	// Pin what raw $JS.API.STREAM.UPDATE.TOPICS-STATE permits on nats-server
+	// (and why provision does not hold it): the server does not narrow
+	// STREAM.UPDATE to subject additions, so a raw STREAM.UPDATE holder can
+	// alter limits, remove subjects, and configure RePublish from a starter
+	// topic (a2a.topics.shared.blueprint) onto a2a.tasks.> in TASKS, which
+	// policy.CheckSubjectAppend refuses.
+	republishCfg := got
+	republishCfg.Subjects = []string{a2aSharedBlueprintSubject}
+	republishCfg.MaxMsgsPerSubject = 1
+	republishCfg.RePublish = &jetstream.RePublish{
+		Source:      a2aSharedBlueprintSubject,
+		Destination: "a2a.tasks.platform.republished.in",
+	}
+	if err := policy.CheckSubjectAppend(
+		nats.StreamConfig{Name: a2aTopicsStateStream, Subjects: got.Subjects},
+		nats.StreamConfig{
+			Name:              a2aTopicsStateStream,
+			Subjects:          republishCfg.Subjects,
+			MaxMsgsPerSubject: republishCfg.MaxMsgsPerSubject,
+			RePublish: &nats.RePublish{
+				Source:      republishCfg.RePublish.Source,
+				Destination: republishCfg.RePublish.Destination,
+			},
+		},
+	); err == nil {
+		t.Fatal("policy.CheckSubjectAppend accepted a RePublish/limit/subject-removal edit")
+	}
+	republished, err := operatorJS.UpdateStream(ctx, republishCfg)
+	if err != nil {
+		t.Fatalf("raw UpdateStream(%s) with RePublish/limit/subject-removal: %v", a2aTopicsStateStream, err)
+	}
+	if republished.CachedInfo().Config.RePublish == nil ||
+		republished.CachedInfo().Config.MaxMsgsPerSubject != 1 ||
+		!slices.Equal(republished.CachedInfo().Config.Subjects, []string{a2aSharedBlueprintSubject}) {
+		t.Fatalf("unexpected %s config after raw RePublish update: %+v", a2aTopicsStateStream, republished.CachedInfo().Config)
+	}
+	if _, err := provisionJS.Publish(ctx, a2aSharedBlueprintSubject, []byte("via-republish")); err != nil {
+		t.Fatalf("publishing starter topic %s as provision: %v", a2aSharedBlueprintSubject, err)
+	}
+	tasksAfter, err := provisionJS.Stream(ctx, a2aTasksStream)
+	if err != nil {
+		t.Fatalf("reading %s info as provision: %v", a2aTasksStream, err)
+	}
+	if gotMsgs := tasksAfter.CachedInfo().State.Msgs; gotMsgs != 1 {
+		t.Errorf("%s message count after TOPICS-STATE RePublish = %d, want 1", a2aTasksStream, gotMsgs)
+	}
+}
+
 // TestSeedHoldsNoWholesaleJetStreamAPI is a shape check, and only that — it reads
 // the rendered config rather than asking a server, so it cannot prove a refusal.
 // The refusal proof is the live validation in the PR body: seed denied on
@@ -3447,6 +3700,8 @@ func TestBridgeHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"a2a.cap.reply." + a2aBridgeAddressee + ".>",
 		// The Home tab's board request, which the bridge answers.
 		"chat.board",
+		// The gateway's incident write, which the bridge answers.
+		"chat.incident",
 		"_INBOX." + a2aBridgeUser + ".>",
 	}; !reflect.DeepEqual(sub, want) {
 		t.Errorf("bridge subscribe allow-list changed.\n got: %q\nwant: %q", sub, want)
@@ -3463,7 +3718,7 @@ func TestBridgeHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 	// let this principal name itself anything; one subject is what makes
 	// the subject-as-identity check sound. No read on the cap bucket
 	// appears anywhere in this list, and that is the point of asking.
-	want = append(want, "a2a.cap.verify."+a2aBridgeAddressee, "chat.board.reply.gateway.>")
+	want = append(want, "a2a.cap.verify."+a2aBridgeAddressee, "chat.board.reply.gateway.>", "chat.incident.reply.gateway.>")
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("bridge publish allow-list changed.\n got: %q\nwant: %q", got, want)
 	}
@@ -3763,6 +4018,7 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		// Attested trigger ingress (#5617): every source's submissions and
 		// status queries, read only.
 		"a2a.trigger.*.submit", "a2a.trigger.*.status", "a2a.trigger.*.stop",
+		"chat.incident.reply.gateway.>",
 		"_INBOX.gateway.>",
 	}; !reflect.DeepEqual(sub, want) {
 		t.Errorf("gateway subscribe allow-list changed.\n got: %q\nwant: %q", sub, want)
@@ -3778,6 +4034,10 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"$KV.session-state.>",
 		"$KV.feedback.>",
 		"$KV.people.>",
+		// A schedule's runs, written before any post.
+		"$KV.SCHEDULED_REPORTS.>",
+		// A schedule's thread for the day.
+		"$KV.SCHEDULE_THREADS.>",
 		"chat.console.*.out",
 		"chat.notify.reply.agent.>",
 		// The mint, and the whole of it: one token under `root`, which is
@@ -3789,6 +4049,10 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		// The answers to trigger submissions and status queries, in the
 		// trigger reply namespace and never a source's _INBOX (#5617).
 		"a2a.trigger.reply.>",
+		// A posted scheduled report to keep, answered by the bridge.
+		"chat.incident",
+		// A session turn's end, core NATS; the gateway is its one writer.
+		"credential.session.turnend",
 	}
 	want = append(want, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read: the directory's subject list and a
@@ -3932,6 +4196,12 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"$JS.API.DIRECT.GET." + kvPeople + ".>":              true,
 		"$JS.API.CONSUMER.CREATE." + kvPeople + ".>":         true,
 		"$JS.API.CONSUMER.DELETE." + kvPeople + ".*":         true,
+		// A schedule's runs: bind and read back, no consumer.
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduledReportsBucket:       true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduledReportsBucket + ".>": true,
+		// A schedule's thread for the day: the same.
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduleThreadsBucket:       true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduleThreadsBucket + ".>": true,
 		// The bind on its own pre-created relay (#4173), by exact name.
 		"$JS.API.CONSUMER.INFO." + a2aTasksStream + ".gateway-relay": true,
 	}
@@ -4003,6 +4273,12 @@ func TestGatewayGrantCoversEveryJetStreamSubjectItsCallersEmit(t *testing.T) {
 		{"peopleDesk.follow WatchAll", "$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aPeopleBucket + "." + kvWatcherName},
 		{"peopleDesk.follow watcher Stop", "$JS.API.CONSUMER.DELETE." + a2aKVStreamPrefix + a2aPeopleBucket + "." + kvWatcherName},
 		{"purgePeople ListKeys watcher", "$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aPeopleBucket + "." + kvWatcherName},
+		// gateway scheduled delivery, over the SCHEDULED_REPORTS bucket.
+		{"deliverScheduledReport js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduledReportsBucket},
+		{"getScheduledReport kv.Get", "$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduledReportsBucket + ".$KV." + a2aScheduledReportsBucket + ".compliance-audit.task-0123456789abcdef"},
+		// gateway schedule threads, over the SCHEDULE_THREADS bucket.
+		{"threadStore js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduleThreadsBucket},
+		{"getScheduleThread kv.Get", "$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduleThreadsBucket + ".$KV." + a2aScheduleThreadsBucket + ".compliance-audit.2026-11-16"},
 		// The ack the relay's explicit-ack durable publishes, granted
 		// beside the API list rather than in it.
 		{"relay msg.Ack", "$JS.ACK." + a2aTasksStream + ".gateway-relay.1.1.1.1.1"},
@@ -4043,7 +4319,7 @@ func TestGatewayGrantNamesTheBucketItsDataPlaneWritesTo(t *testing.T) {
 	grants := a2aGrantSubjects(t, conf, "gateway", "publish")
 
 	known := []string{a2aTasksStream}
-	for _, bucket := range []string{a2aSessionStateBucket, a2aFeedbackBucket, a2aPeopleBucket} {
+	for _, bucket := range []string{a2aSessionStateBucket, a2aFeedbackBucket, a2aPeopleBucket, a2aScheduledReportsBucket, a2aScheduleThreadsBucket} {
 		dataPlane := "$KV." + bucket + ".>"
 		if !slices.Contains(grants, dataPlane) {
 			t.Errorf("the gateway's publish list has no %q; its JetStream grants name bucket %q, so the two no longer describe one bucket",
@@ -4106,6 +4382,12 @@ func a2aGrantStream(subject string) (stream, verb string, accountLevel bool) {
 	case at(0) == "$JS" && at(1) == "ACK":
 		return at(2), "ACK", false
 
+	// Push flow control's reply on one stream's consumers, as verb FC. The
+	// bare $JS.FC.> is not placed: it names no stream, and the invariant
+	// test admits it by spelling.
+	case at(0) == "$JS" && at(1) == "FC" && at(2) != "" && at(2) != "*" && at(2) != ">":
+		return at(2), "FC", false
+
 	case at(0) == "$JS" && at(1) == "API":
 		switch {
 		case subject == "$JS.API.INFO",
@@ -4156,6 +4438,7 @@ func TestA2AGrantStream(t *testing.T) {
 		{"$JS.API.CONSUMER.DURABLE.CREATE.TASKS.x", "TASKS", "CONSUMER.DURABLE.CREATE", false},
 		{"$JS.API.DIRECT.GET.TOPICS-JOURNAL.>", "TOPICS-JOURNAL", "DIRECT.GET", false},
 		{"$JS.ACK.TASKS.>", "TASKS", "ACK", false},
+		{"$JS.FC.KV_session-state.>", "KV_session-state", "FC", false},
 		{"$KV.session-state.>", "KV_session-state", "KV", false},
 		// Wildcards in the stream position come back as themselves, so
 		// they match no row.
@@ -4262,6 +4545,10 @@ type a2aGrantRow struct {
 	// accountLevel is the $JS.API discovery the principal may make with no
 	// stream in the subject.
 	accountLevel []string
+	// noReplies is a principal that publishes nothing and so waits on no
+	// reply: its subscribe list holds no inbox. The broker's revocation
+	// process, whose publish allow is held off whole by a deny of `>`.
+	noReplies bool
 	// wholesale records a principal that holds $JS.API.>. No row sets it
 	// any more -- seed came off the wildcard in #1306, worker in #1393 and
 	// gateway in #1666 -- and the field stays because the alternative to a
@@ -4431,8 +4718,8 @@ func checkA2AUserGrants(t a2aGrantReporter, user string, row a2aGrantRow, lists 
 				// ACK, and the only $JS. entry outside those.
 				continue
 			}
-			if isJS && !strings.HasPrefix(g, "$JS.API.") && !strings.HasPrefix(g, "$JS.ACK.") {
-				t.Errorf("%s %s holds %q, a $JS. subject that is neither API nor ACK nor %s", user, section, g, flowControl)
+			if isJS && !strings.HasPrefix(g, "$JS.API.") && !strings.HasPrefix(g, "$JS.ACK.") && !strings.HasPrefix(g, "$JS.FC.") {
+				t.Errorf("%s %s holds %q, a $JS. subject that is neither API nor ACK nor flow control", user, section, g)
 				continue
 			}
 			stream, verb, accountLevel := a2aGrantStream(g)
@@ -4453,7 +4740,14 @@ func checkA2AUserGrants(t a2aGrantReporter, user string, row a2aGrantRow, lists 
 			}
 		}
 
-		// 4. One inbox prefix per user, in each list.
+		// 4. One inbox prefix per user, in each list; none in subscribe
+		// for a principal that waits on no reply.
+		if section == "subscribe" && row.noReplies {
+			if len(inboxes) != 0 {
+				t.Errorf("%s subscribe holds inbox grants %q, and its row says it waits on no reply", user, inboxes)
+			}
+			continue
+		}
 		if !slices.Equal(inboxes, []string{ownInbox}) {
 			t.Errorf("%s %s inbox grants = %q, want exactly [%s]", user, section, inboxes, ownInbox)
 		}
@@ -4536,6 +4830,11 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 				a2aKVStreamPrefix + a2aFeedbackBucket: {"KV", "STREAM.INFO", "DIRECT.GET", "CONSUMER.CREATE", "CONSUMER.DELETE"},
 				// The people count: the same four verbs (a2aGatewayJetStreamGrants).
 				a2aKVStreamPrefix + a2aPeopleBucket: {"KV", "STREAM.INFO", "DIRECT.GET", "CONSUMER.CREATE", "CONSUMER.DELETE"},
+				// A schedule's runs: bind, read back, write; no consumer
+				// (a2aGatewayJetStreamGrants).
+				a2aKVStreamPrefix + a2aScheduledReportsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
+				// A schedule's thread for the day: the same three.
+				a2aKVStreamPrefix + a2aScheduleThreadsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// Minting, and only minting. The grant is
 				// `$KV.cap.root.*` -- the root namespace, one token
 				// deep, so one request id and no reach into the hop
@@ -4598,6 +4897,15 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 			}(),
 			accountLevel: []string{"$JS.API.INFO", "$JS.API.STREAM.NAMES", "$JS.API.STREAM.LIST"},
 		},
+		// The session-state compact, on that one bucket and nothing else:
+		// the bind, the watch's ordered consumer and its flow control, and
+		// the purge (kvCompactIdentity). No account-level request.
+		a2aKVCompactUser: {
+			callout: true,
+			streams: map[string][]string{
+				kvSessionState: {"STREAM.INFO", "CONSUMER.CREATE", "CONSUMER.DELETE", "FC", "STREAM.PURGE"},
+			},
+		},
 		"session": {
 			// sessionIdentity lists nothing: the callout derives each
 			// connection's grants from the attested pod, and a grant
@@ -4616,6 +4924,12 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 			// not one per caller.
 			callout: true,
 			streams: map[string][]string{kvCap: {"STREAM.INFO", "DIRECT.GET", "STREAM.MSG.GET"}},
+		},
+		a2aSessionRevocationsUser: {
+			// The broker's revocation process: one core subscription,
+			// no stream verb and no account-level JetStream subject.
+			callout:   true,
+			noReplies: true,
 		},
 	}
 	var staticRows, calloutRows []string
@@ -4870,6 +5184,8 @@ const (
 	notifyRequestTeams   = "chat.notify.teams"
 	notifyRequestConsole = "chat.notify.console"
 	notifyReply          = "chat.notify.reply.agent.>"
+	// notifyRequestInject (platformagent_a2a_inject_notify_test.go) is the
+	// inject door's, rendered under the operator's eval flag alone.
 )
 
 // The board route's two subjects, spelled independently for the same reason.
@@ -4878,9 +5194,15 @@ const (
 	boardReply   = "chat.board.reply.gateway.>"
 )
 
+// The incident route's two subjects, spelled independently for the same reason.
+const (
+	incidentRequest = "chat.incident"
+	incidentReply   = "chat.incident.reply.gateway.>"
+)
+
 // chatDoorSubjects is every chat.* grant the render may produce, each
 // admitted as an exact subject.
-var chatDoorSubjects = []string{consoleInbound, consoleConfirm, consoleOutbound, notifyRequest, notifyRequestSlack, notifyRequestTeams, notifyRequestConsole, notifyReply, boardRequest, boardReply}
+var chatDoorSubjects = []string{consoleInbound, consoleConfirm, consoleOutbound, notifyRequest, notifyRequestSlack, notifyRequestTeams, notifyRequestConsole, notifyRequestInject, notifyReply, boardRequest, boardReply, incidentRequest, incidentReply}
 
 // grantNamespaceAllowed is rule 2's spelling check. A grant's first token
 // must name one of the bus's own namespaces, or the grant must BE one of the
@@ -4896,6 +5218,12 @@ var chatDoorSubjects = []string{consoleInbound, consoleConfirm, consoleOutbound,
 // test decides which principal may hold the door itself.
 func grantNamespaceAllowed(g string) bool {
 	if slices.Contains(chatDoorSubjects, g) {
+		return true
+	}
+	// A session turn's end, admitted as one exact subject like the door:
+	// the gateway writes it and the broker's revocation process reads it,
+	// and nothing else under its first token is a grant.
+	if g == a2aSessionTurnEndSubject {
 		return true
 	}
 	first, _, _ := strings.Cut(g, ".")
@@ -4919,7 +5247,10 @@ func TestGrantNamespaceCheckRefusesChatBeyondTheDoor(t *testing.T) {
 		{notifyRequestSlack, true},
 		{notifyRequestTeams, true},
 		{notifyRequestConsole, true},
+		{notifyRequestInject, true},
 		{notifyReply, true},
+		{incidentRequest, true},
+		{incidentReply, true},
 		{"a2a.task.>", true},
 		{"agents.hb.>", true},
 		{"$JS.API.STREAM.INFO.a2a", true},
@@ -4939,9 +5270,13 @@ func TestGrantNamespaceCheckRefusesChatBeyondTheDoor(t *testing.T) {
 		// yet routed, the namespace wildcard, the reply namespace widened to
 		// every principal, and one literal inside it.
 		{"chat.notify.discord", false},
+		{"chat.notify.inject.>", false},
 		{"chat.notify.>", false},
 		{"chat.notify.reply.>", false},
 		{"chat.notify.reply.agent.x", false},
+		// The incident route, likewise: its two subjects and nothing around.
+		{"chat.incident.>", false},
+		{"chat.incident.reply.>", false},
 		{"chat.>", false},
 		{"chat", false},
 		// And the wildcards that cover every namespace at once.
@@ -6488,6 +6823,36 @@ func TestTheExecutorEnvIsNotSharedBetweenSidecars(t *testing.T) {
 	}
 }
 
+// TestChatIncidentSubjectsHaveExactlyOneWriterAndOneReader is the incident
+// route's authorization, as the board route's: the gateway alone asks and
+// reads the answers, the bridge alone reads the asks and answers. A second
+// writer on the request subject could have the bridge attach a report to a
+// thread; a second reader would see every report the gateway posts.
+func TestChatIncidentSubjectsHaveExactlyOneWriterAndOneReader(t *testing.T) {
+	ids := a2aIdentities(a2aTestAgent())
+	rules := []struct{ verb, pattern, owner string }{
+		{"publish", incidentRequest, "gateway"},
+		{"subscribe", incidentReply, "gateway"},
+		{"subscribe", incidentRequest, a2aBridgeUser},
+		{"publish", incidentReply, a2aBridgeUser},
+	}
+	for _, r := range rules {
+		var holders []string
+		for _, id := range ids {
+			list := id.publish
+			if r.verb == "subscribe" {
+				list = id.subscribe
+			}
+			if slices.ContainsFunc(list, func(g string) bool { return subjectPatternsOverlap(g, r.pattern) }) {
+				holders = append(holders, id.user)
+			}
+		}
+		if !slices.Equal(holders, []string{r.owner}) {
+			t.Errorf("%s %s is held by %v; want %s alone", r.verb, r.pattern, holders, r.owner)
+		}
+	}
+}
+
 // TestChatBoardSubjectsHaveExactlyOneWriterAndOneReader is the board
 // route's authorization: the gateway alone asks and reads the answers, the
 // bridge alone reads the asks and answers. The gateway draws the Slack Home
@@ -6531,11 +6896,13 @@ func notifyDoorViolations(ids []a2aIdentity) []string {
 		{"publish", notifyRequestSlack, a2aAgentBusUser, func(id a2aIdentity) []string { return id.publish }},
 		{"publish", notifyRequestTeams, a2aAgentBusUser, func(id a2aIdentity) []string { return id.publish }},
 		{"publish", notifyRequestConsole, a2aAgentBusUser, func(id a2aIdentity) []string { return id.publish }},
+		{"publish", notifyRequestInject, a2aAgentBusUser, func(id a2aIdentity) []string { return id.publish }},
 		{"subscribe", notifyReply, a2aAgentBusUser, func(id a2aIdentity) []string { return id.subscribe }},
 		{"subscribe", notifyRequest, "gateway", func(id a2aIdentity) []string { return id.subscribe }},
 		{"subscribe", notifyRequestSlack, "gateway", func(id a2aIdentity) []string { return id.subscribe }},
 		{"subscribe", notifyRequestTeams, "gateway", func(id a2aIdentity) []string { return id.subscribe }},
 		{"subscribe", notifyRequestConsole, "gateway", func(id a2aIdentity) []string { return id.subscribe }},
+		{"subscribe", notifyRequestInject, "gateway", func(id a2aIdentity) []string { return id.subscribe }},
 		{"publish", notifyReply, "gateway", func(id a2aIdentity) []string { return id.publish }},
 	}
 	var out []string
@@ -6610,6 +6977,7 @@ func TestChatNotifySubjectsHaveExactlyOneWriterAndOneReader(t *testing.T) {
 		{a2aBridgeUser, "publish", "chat.notify.gchat"},
 		{a2aBridgeUser, "publish", "chat.notify.slack"},
 		{a2aBridgeUser, "publish", "chat.notify.console"},
+		{a2aBridgeUser, "publish", "chat.notify.inject"},
 		{"web", "subscribe", "chat.notify.reply.>"},
 	} {
 		mutated := slices.Clone(ids)
@@ -6868,6 +7236,8 @@ func TestProvisionedJetStreamCapsFitTheStore(t *testing.T) {
 // only Hermes serves. The Slack and Teams rows test the Hermes reason by
 // itself; spec.mode no longer gates it.
 func TestPeopleReadingEnabled_TruthTable(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	on := ptr.To(true)
 	agent := func(chat, slack, teams bool) *agentv1alpha1.PlatformAgent {
 		a := a2aTestAgent()
@@ -7500,4 +7870,173 @@ func quotedLines(block string) []string {
 		}
 	}
 	return out
+}
+
+// sessionRouteAgent is a2aTestAgent on the session route with a stored cap,
+// so resolveA2ADefaultRoute says session when sessionCap is above 0 and
+// platform (no room for a session) when it is 0.
+func sessionRouteAgent(sessionCap int) *agentv1alpha1.PlatformAgent {
+	agent := a2aTestAgent()
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{DefaultRoute: ptr.To(agentv1alpha1.DefaultRouteSession)}}
+	agent.Status.EffectiveSessionCap = ptr.To(sessionCap)
+	return agent
+}
+
+// The session route's cluster view is on by default (#6538, 2026-11-20;
+// #6987): with the operator's flag unset it follows the resolved route,
+// fallbacks included, and the flag overrides it either way until the view is
+// replaced (#6483). Any other value of the flag is off, so a typo never
+// widens the fence.
+func TestTheSessionClusterViewFollowsTheRouteAndTheFlagOverridesIt(t *testing.T) {
+	agents := map[string]*agentv1alpha1.PlatformAgent{
+		"platform":                    a2aTestAgent(),
+		"session":                     sessionRouteAgent(4),
+		"session falling to platform": sessionRouteAgent(0),
+		"session held by a pruned CRD": func() *agentv1alpha1.PlatformAgent {
+			a := sessionRouteAgent(4)
+			a.Status.EffectiveSessionCap = nil
+			apimeta.SetStatusCondition(&a.Status.Conditions, metav1.Condition{Type: sessionCapFittedConditionType, Status: metav1.ConditionTrue, Reason: sessionCapPrunedReason})
+			return a
+		}(),
+	}
+	for _, tc := range []struct {
+		flag, route string
+		want        bool
+	}{
+		{"", "platform", false},
+		{"", "session", true},
+		{"", "session falling to platform", false},
+		{"", "session held by a pruned CRD", false},
+		{"true", "platform", true},
+		{"true", "session", true},
+		{"true", "session falling to platform", true},
+		{"false", "platform", false},
+		{"false", "session", false},
+		{"yes", "session", false},
+		{"TRUE", "platform", false},
+	} {
+		t.Run(tc.flag+"/"+tc.route, func(t *testing.T) {
+			t.Setenv(a2aSessionClusterViewEnvVar, tc.flag)
+			if got := a2aSessionClusterViewEnabled(agents[tc.route]); got != tc.want {
+				t.Errorf("a2aSessionClusterViewEnabled = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// On the session route with no flag set, the gateway is handed the whole
+// cluster view, as it is with the flag "true": the switch and the addresses
+// the spawner gives a session pod. On the platform route it is handed none.
+func TestTheSessionRouteRendersTheClusterViewWithNoFlag(t *testing.T) {
+	envOf := func(agent *agentv1alpha1.PlatformAgent) map[string]corev1.EnvVar {
+		env := map[string]corev1.EnvVar{}
+		for _, e := range buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers[0].Env {
+			env[e.Name] = e
+		}
+		return env
+	}
+	t.Setenv(a2aSessionClusterViewEnvVar, "")
+	agent := sessionRouteAgent(4)
+	on := envOf(agent)
+	if on["A2A_SESSION_CLUSTER_VIEW"].Value != "true" {
+		t.Errorf("A2A_SESSION_CLUSTER_VIEW = %+v on the session route with no flag, want true", on["A2A_SESSION_CLUSTER_VIEW"])
+	}
+	for name, want := range map[string]string{
+		"A2A_CREDENTIAL_PROXY_URL":    credentialProxyBaseURL(agent),
+		"A2A_KUBE_PROXY_URL":          kubeProxyURL(agent),
+		"A2A_KUBE_PROXY_CA_CONFIGMAP": kubeProxyCABundleName(agent),
+	} {
+		if on[name].Value != want {
+			t.Errorf("%s = %+v on the session route with no flag, want %s", name, on[name], want)
+		}
+	}
+	off := envOf(a2aTestAgent())
+	for _, name := range []string{"A2A_SESSION_CLUSTER_VIEW", "A2A_KUBE_PROXY_URL"} {
+		if _, ok := off[name]; ok {
+			t.Errorf("%s rendered on the platform route with no flag", name)
+		}
+	}
+	t.Setenv(a2aSessionClusterViewEnvVar, "false")
+	if _, ok := envOf(agent)["A2A_SESSION_CLUSTER_VIEW"]; ok {
+		t.Error("the cluster view rendered on the session route with the flag \"false\"")
+	}
+}
+
+// TestTheSessionCapResolvesBeforeAnythingRendersFromTheRoute: the session
+// pods' cluster view reads the resolved route, so the pass resolves the
+// session cap before kube-proxy and the broker render, not only before the
+// workload and the gateway. Otherwise one pass could render the view on the
+// broker from the stored status and off on the gateway from this pass's
+// reading (#6987).
+func TestTheSessionCapResolvesBeforeAnythingRendersFromTheRoute(t *testing.T) {
+	src, err := os.ReadFile("platformagent_controller.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(src)
+	resolve := strings.Index(text, "r.resolveA2ASessionCap(ctx, renderAgent, instance)")
+	if resolve < 0 || strings.Count(text, "r.resolveA2ASessionCap(ctx, renderAgent, instance)") != 1 {
+		t.Fatal("the reconcile resolves the session cap other than once")
+	}
+	for _, render := range []string{"r.reconcileKubeProxy(ctx, renderAgent", "r.reconcileCredentialProxy(ctx, renderAgent", "r.reconcileWorkload(ctx, renderAgent"} {
+		if at := strings.Index(text, render); at < 0 || at < resolve {
+			t.Errorf("%s renders before the session cap is resolved", render)
+		}
+	}
+}
+
+func TestBuildA2AGatewayDeploymentForwardsLiteralProxyEnv(t *testing.T) {
+	agent := a2aTestAgent()
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
+		Env: []corev1.EnvVar{
+			{Name: "UNRELATED_FLAG", Value: "true"},
+			{Name: "HTTP_PROXY", Value: "http://proxy.corp.example:3128"},
+			{Name: "HTTPS_PROXY", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "proxy-secret"},
+				Key:                  "https-proxy",
+			}}},
+			{Name: "NO_PROXY", Value: "127.0.0.1,localhost,.svc,.svc.cluster.local"},
+			{Name: "http_proxy", Value: "http://lower-proxy.corp.example:3128"},
+			{Name: "https_proxy", Value: "http://lower-https.corp.example:3128"},
+			{Name: "no_proxy", Value: ".cluster.local"},
+			{Name: "HTTPS_PROXY", Value: "http://https-proxy.corp.example:3128"},
+		},
+	}
+
+	dep := buildA2AGatewayDeployment(agent)
+	env := dep.Spec.Template.Spec.Containers[0].Env
+	var gotProxy []corev1.EnvVar
+	for _, ev := range env {
+		if ev.Name == "UNRELATED_FLAG" {
+			t.Fatalf("non-proxy env var UNRELATED_FLAG must not be forwarded to a2a-gateway")
+		}
+		if a2aGatewayProxyEnvNames[ev.Name] {
+			if ev.ValueFrom != nil {
+				t.Fatalf("proxy env %s forwarded with ValueFrom; only literal values are allowed", ev.Name)
+			}
+			gotProxy = append(gotProxy, ev)
+		}
+	}
+	want := []corev1.EnvVar{
+		{Name: "HTTP_PROXY", Value: "http://proxy.corp.example:3128"},
+		{Name: "NO_PROXY", Value: "127.0.0.1,localhost,.svc,.svc.cluster.local"},
+		{Name: "http_proxy", Value: "http://lower-proxy.corp.example:3128"},
+		{Name: "https_proxy", Value: "http://lower-https.corp.example:3128"},
+		{Name: "no_proxy", Value: ".cluster.local"},
+		{Name: "HTTPS_PROXY", Value: "http://https-proxy.corp.example:3128"},
+	}
+	if !reflect.DeepEqual(gotProxy, want) {
+		t.Fatalf("forwarded proxy env = %+v, want %+v", gotProxy, want)
+	}
+
+	// An agent without proxy env entries renders none on the gateway.
+	plain := a2aTestAgent()
+	plain.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
+		Env: []corev1.EnvVar{{Name: "OTHER_VAR", Value: "1"}},
+	}
+	for _, ev := range buildA2AGatewayDeployment(plain).Spec.Template.Spec.Containers[0].Env {
+		if a2aGatewayProxyEnvNames[ev.Name] {
+			t.Errorf("unexpected proxy env %s rendered without proxy settings", ev.Name)
+		}
+	}
 }

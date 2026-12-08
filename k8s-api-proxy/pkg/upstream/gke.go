@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -9,39 +10,89 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
+	"sync"
 )
 
 const (
 	gkeClusterPrefix = "gke_"
-	gkeIDParts       = 3
 	gkeIDSeparator   = "_"
 	// maxClusterResponse bounds a Container API cluster description.
-	maxClusterResponse = 4 << 20
-	clusterPathFormat  = "%s/v1/projects/%s/locations/%s/clusters/%s"
+	maxClusterResponse     = 4 << 20
+	initialDiscoverBufSize = 2 << 10
+	maxPooledDiscoverBytes = 64 << 10
+	// minDomainLen is the shortest domain prefix accepted before ":" in a domain-scoped
+	// GKE project ID (^([a-z0-9][a-z0-9.-]*[a-z0-9]:)?[a-z0-9-]+\z).
+	minDomainLen     = 2
+	gkeProjectsPath  = "/v1/projects/"
+	gkeLocationsPath = "/locations/"
+	gkeClustersPath  = "/clusters/"
 )
 
-var (
-	// gkeProject accepts a project ID, optionally domain-scoped (example.com:project), as
-	// k8sapiproxy's cluster ID validation does.
-	gkeProject = regexp.MustCompile(`^([a-z0-9][a-z0-9.-]*[a-z0-9]:)?[a-z0-9-]+\z`)
-	gkeSegment = regexp.MustCompile(`^[a-z0-9-]+\z`)
-)
+var discoverBufPool = sync.Pool{
+	New: func() any {
+		b := new(bytes.Buffer)
+		b.Grow(initialDiscoverBufSize)
+		return b
+	},
+}
 
 type gkeCluster struct {
 	project, location, name string
 }
 
+func isLowerAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+func isValidGKESegment(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if !isLowerAlnum(b) && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// isValidGKEProject matches ^([a-z0-9][a-z0-9.-]*[a-z0-9]:)?[a-z0-9-]+\z, accepting a project
+// ID optionally scoped by a domain (example.com:project), as k8sapiproxy's cluster ID
+// validation does.
+func isValidGKEProject(s string) bool {
+	if colon := strings.IndexByte(s, ':'); colon >= 0 {
+		domain := s[:colon]
+		if len(domain) < minDomainLen || !isLowerAlnum(domain[0]) || !isLowerAlnum(domain[len(domain)-1]) {
+			return false
+		}
+		for i := 1; i < len(domain)-1; i++ {
+			b := domain[i]
+			if !isLowerAlnum(b) && b != '.' && b != '-' {
+				return false
+			}
+		}
+		return isValidGKESegment(s[colon+1:])
+	}
+	return isValidGKESegment(s)
+}
+
 // parseGKEClusterID splits a kubeconfig context name of the form gke_PROJECT_LOCATION_NAME.
 func parseGKEClusterID(clusterID string) (gkeCluster, error) {
 	rest, ok := strings.CutPrefix(clusterID, gkeClusterPrefix)
-	parts := strings.Split(rest, gkeIDSeparator)
-	if !ok || len(parts) != gkeIDParts || !gkeProject.MatchString(parts[0]) ||
-		!gkeSegment.MatchString(parts[1]) || !gkeSegment.MatchString(parts[2]) {
+	if !ok {
 		return gkeCluster{}, fmt.Errorf("%q is not a gke_PROJECT_LOCATION_NAME cluster ID", clusterID)
 	}
-	return gkeCluster{project: parts[0], location: parts[1], name: parts[2]}, nil
+	project, afterProject, ok := strings.Cut(rest, gkeIDSeparator)
+	if !ok {
+		return gkeCluster{}, fmt.Errorf("%q is not a gke_PROJECT_LOCATION_NAME cluster ID", clusterID)
+	}
+	location, name, ok := strings.Cut(afterProject, gkeIDSeparator)
+	if !ok || !isValidGKEProject(project) || !isValidGKESegment(location) || !isValidGKESegment(name) {
+		return gkeCluster{}, fmt.Errorf("%q is not a gke_PROJECT_LOCATION_NAME cluster ID", clusterID)
+	}
+	return gkeCluster{project: project, location: location, name: name}, nil
 }
 
 // clusterDescription holds the fields of a Container API Cluster that choose its endpoint.
@@ -69,11 +120,16 @@ type endpoint struct {
 }
 
 func (t *Transport) discover(ctx context.Context, c gkeCluster) (endpoint, error) {
-	u := fmt.Sprintf(clusterPathFormat, t.containerAPIURL,
-		url.PathEscape(c.project), url.PathEscape(c.location), url.PathEscape(c.name))
+	// url.PathEscape returns its input without allocating when no byte needs escaping.
+	u := t.containerAPIURL + gkeProjectsPath + url.PathEscape(c.project) +
+		gkeLocationsPath + url.PathEscape(c.location) +
+		gkeClustersPath + url.PathEscape(c.name)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return endpoint{}, err
+	}
+	if t.userAgent != "" {
+		req.Header.Set(userAgentHeader, t.userAgent)
 	}
 	resp, err := t.discovery.Do(req)
 	if err != nil {
@@ -83,8 +139,19 @@ func (t *Transport) discover(ctx context.Context, c gkeCluster) (endpoint, error
 	if resp.StatusCode != http.StatusOK {
 		return endpoint{}, fmt.Errorf("describe: Container API answered %d", resp.StatusCode)
 	}
+	buf := discoverBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= maxPooledDiscoverBytes {
+			buf.Reset()
+			discoverBufPool.Put(buf)
+		}
+	}()
+	if _, err := buf.ReadFrom(io.LimitReader(resp.Body, maxClusterResponse)); err != nil {
+		return endpoint{}, fmt.Errorf("describe: %w", err)
+	}
 	var desc clusterDescription
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxClusterResponse)).Decode(&desc); err != nil {
+	if err := json.Unmarshal(buf.Bytes(), &desc); err != nil {
 		return endpoint{}, fmt.Errorf("describe: %w", err)
 	}
 	return selectEndpoint(desc)

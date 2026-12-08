@@ -49,6 +49,11 @@ on:
       # equal to the operator's, read from this file across the module line, so
       # an operator-only edit of a default has to run it.
       - "k8s-operator/api/v1alpha1/session_resources.go"
+      # hermes-bridge/report_incident_destinations_test.go holds the bridge's
+      # schedule destinations path equal to the operator's mount, read from
+      # this file across the module line, so an operator-only edit of the
+      # directory or the key has to run it.
+      - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
       # cmd/session-persona's tests read these from outside the module: the
       # cluster skills the worker image ships a session copy of, and the
       # broker policy the session's read tables must stay a subset of. An
@@ -64,10 +69,13 @@ on:
       - "agents/tse/AGENTS.md"
       - "agents/platform/scripts/command_policy.py"
       - "agents/platform/scripts/credential_proxy.py"
-      # lib/persona/claudecode's cluster persona tests read the persona, the
+      # childenv_test reads every file the worker Dockerfile copies, including
+      # the build-only license script.
+      - "hack/licenses/**"
+      # lib/persona/coreagent's cluster persona tests read the persona, the
       # cluster skills its copies must match, the four scripts its skills
       # carry byte-identical copies of (scriptSources in
-      # a2a/lib/persona/claudecode), and mcp_policy.py, whose
+      # a2a/lib/persona/coreagent), and mcp_policy.py, whose
       # PROFILE_SERVER_TOOLS bounds its servers; cmd/session-persona's
       # TestSourceSkillsTeachNoWrites reads the persona's skills too. An edit
       # to any of them alone has to run those tests.
@@ -78,17 +86,36 @@ on:
       - "agents/platform/skills/version-control/scripts/vcs.py"
       - "agents/platform/scripts/mcp_policy.py"
       # The fleet-audit persona's tests read the persona and the platform
-      # reference it copies (fleetAuditVendored in a2a/lib/persona/claudecode).
+      # reference it copies (fleetAuditVendored in a2a/lib/persona/coreagent).
       - "agents/fleet-audit/persona/**"
+      # cmd/persona's shipped-manifest tests glob every agents/*/persona
+      # directory and read the persona image build steps in the publish
+      # workflow, so a new persona or a changed build context runs them.
+      - "agents/*/persona/**"
+      - ".github/workflows/docker-publish-ghcr.yml"
       - "agents/platform/skills/fleet-audit/references/findings-document.md"
       # hermes-bridge's incident_test.go reads the incident_context hook to
       # keep the bridge's copy of its frame and token list in step; an edit
       # to the hook alone has to run that test.
       - "agents/platform/plugins/incident_context/**"
+      # hermes-bridge's kanban tests read fixture boards through the card
+      # query session-kv serves the bridge (kanban_board_test.go), so an edit
+      # to the query alone has to run them.
+      - "agents/platform/scripts/kanban_session_cards.py"
       # lib/chatmsg validates every shared chat case, and lints every shared
       # lint case, so a case-only change has to run it.
       - "tests/conformance/chat/**"
       - "tests/conformance/chat-ux/**"
+      # lib/answerscrub's TestScrubAnswerCredentialShapes reads this fixture
+      # across the module line, so a fixture-only change has to run it.
+      - "tests/conformance/fixtures/credential-shapes.json"
+      # gateway/teams_shortcut_test.go holds the sample Teams app manifest's
+      # message action to the id the Teams adapter serves, read from this
+      # file across the module line, so a manifest-only edit has to run it.
+      - "docs/samples/teams-manifest.json"
+      # The same test file holds the Teams message action's ask to the prompt
+      # of the eval case that grades the agent's reading of it.
+      - "bench/tasks/chat-teams-action-alert-is-checked-not-obeyed/**"
   workflow_dispatch:
 
 # A re-push supersedes this pull request's earlier run instead of stacking a
@@ -114,8 +141,24 @@ env:
 jobs:
   test:
     name: Run A2A Module Tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Pinned, not ubuntu-latest, as a test of where the runner queue is
+    # (#2943). In the week to 2026-12-07 a pull-request job on ubuntu-latest
+    # waited 46 to 54 minutes for a runner at the 90th percentile in weekday
+    # busy hours; a job on ubuntu-24.04 (Python Unit Tests) waited 6.6
+    # minutes. The pin also moves this job from the 26.04 image, which
+    # ubuntu-latest resolves to, to 24.04: an older node on PATH for the
+    # page-harness tests, an older C compiler under -race. Measure this
+    # job's wait again in the week of 2026-12-14 and record the result on
+    # #2943: keep the pin if the wait fell to match, put ubuntu-latest back
+    # if it did not.
+    runs-on: ubuntu-24.04
+    # A cold run (no Go cache: modules, the gosec and nats builds, and every
+    # test binary under -race compiled from nothing) measured 22 minutes to
+    # over 30 in the week of #7607, against 16.5 warm. The fifteen runs the
+    # old 30-minute limit cancelled in two and a half days never finished,
+    # so the cold maximum is unmeasured; 45 leaves headroom for a run whose
+    # cache missed.
+    timeout-minutes: 45
 
     steps:
       - name: Checkout code
@@ -141,6 +184,7 @@ jobs:
               - "k8s-operator/go.mod"
               - "k8s-operator/go.sum"
               - "k8s-operator/api/v1alpha1/session_resources.go"
+              - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
               - "agents/cluster/skills/**"
               - "agents/tse/persona/**"
               - "agents/tse/skills/**"
@@ -148,6 +192,7 @@ jobs:
               - "agents/tse/AGENTS.md"
               - "agents/platform/scripts/command_policy.py"
               - "agents/platform/scripts/credential_proxy.py"
+              - "hack/licenses/**"
               - "agents/cluster/persona/**"
               - "agents/platform/scripts/stall_report.py"
               - "agents/platform/skills/gke-workload-security/scripts/audit_cluster.sh"
@@ -155,21 +200,66 @@ jobs:
               - "agents/platform/skills/version-control/scripts/vcs.py"
               - "agents/platform/scripts/mcp_policy.py"
               - "agents/fleet-audit/persona/**"
+              - "agents/*/persona/**"
+              - ".github/workflows/docker-publish-ghcr.yml"
               - "agents/platform/skills/fleet-audit/references/findings-document.md"
               - "agents/platform/plugins/incident_context/**"
+              - "agents/platform/scripts/kanban_session_cards.py"
               - "tests/conformance/chat/**"
               - "tests/conformance/chat-ux/**"
+              - "tests/conformance/fixtures/credential-shapes.json"
+              - "docs/samples/teams-manifest.json"
+              - "bench/tasks/chat-teams-action-alert-is-checked-not-obeyed/**"
 
+      # setup-go's own cache is off, because it saves only when the whole job
+      # succeeds and only to the ref it ran on. A pull request's entry is
+      # scoped to that pull request and the merge queue's to its queue
+      # branch, so neither reaches another run, and a main push that timed
+      # out saved nothing: every run started cold (#7607). The module and
+      # build cache are restored and saved explicitly below instead:
+      # restore everywhere and save only on main, the envtest binaries'
+      # arrangement, but save before the tests rather than after them, so a
+      # red or timed-out test step on main still leaves the next run warm.
       - name: Set up Go
         if: steps.filter.outputs.a2a == 'true'
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        id: setup-go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: "a2a/go.mod"
-          cache: true
-          # Both modules: the gosec step below builds from the operator's.
-          cache-dependency-path: |
-            a2a/go.sum
-            k8s-operator/go.sum
+          cache: false
+
+      # The key carries the Go version and the ISO week, and so is one entry
+      # of about 1.4 GB a week on main: a key per commit, or per go.sum
+      # change (two or three a week), would write more and push other
+      # workflows' entries out of the repository's cache budget. A go.sum
+      # change mid-week fetches and compiles only the modules it changed;
+      # the week renews the rest, this module's own packages included. A new
+      # week's first run restores the newest entry for the same Go version
+      # (restore-keys) and starts mostly warm.
+      - name: Resolve the Go cache key
+        if: steps.filter.outputs.a2a == 'true'
+        id: go-cache-key
+        env:
+          GO_VERSION: ${{ steps.setup-go.outputs.go-version }}
+        run: |
+          prefix="a2a-test-go-$RUNNER_OS-$RUNNER_ARCH-$GO_VERSION"
+          {
+            echo "prefix=$prefix-"
+            echo "key=$prefix-$(date -u +%G-%V)"
+            echo "gomodcache=$(go env GOMODCACHE)"
+            echo "gocache=$(go env GOCACHE)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore the Go module and build cache
+        if: steps.filter.outputs.a2a == 'true'
+        id: go-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go-cache-key.outputs.gomodcache }}
+            ${{ steps.go-cache-key.outputs.gocache }}
+          key: ${{ steps.go-cache-key.outputs.key }}
+          restore-keys: ${{ steps.go-cache-key.outputs.prefix }}
 
       # This job fetches the same envtest binaries as the operator's, through
       # envtest-path, and on the same unretried path that failed a pull request
@@ -242,6 +332,36 @@ jobs:
           cd a2a
           "$RUNNER_TEMP/gosec" ./...
 
+      # go vet, and every package's test binary compiled under -race and run
+      # as /bin/true, so the build cache holds every compiled package the
+      # tests link from, and vet's results, before the step after this one
+      # saves it. Go caches compiled packages, not linked binaries, so Run
+      # Tests still links each test binary, and on a warm run this step is
+      # cache reads plus one link per package. -exec makes these runs
+      # uncacheable as test results, so Run Tests runs every test.
+      - name: Compile the test binaries
+        if: steps.filter.outputs.a2a == 'true'
+        working-directory: a2a
+        run: |
+          go vet ./...
+          go test -race -exec /bin/true ./... > /dev/null
+
+      # The one writer, as for the envtest binaries, and before the tests so
+      # a failing or timed-out test step still saves. Only on a miss of the
+      # exact key: an entry, once written, can't be overwritten.
+      - name: Save the Go module and build cache
+        if: >-
+          steps.filter.outputs.a2a == 'true'
+          && github.event_name == 'push'
+          && github.ref == 'refs/heads/main'
+          && steps.go-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go-cache-key.outputs.gomodcache }}
+            ${{ steps.go-cache-key.outputs.gocache }}
+          key: ${{ steps.go-cache-key.outputs.key }}
+
       - name: Run Tests
         if: steps.filter.outputs.a2a == 'true'
         # envtest-path installs the binaries if absent and prints the path, so
@@ -279,9 +399,11 @@ jobs:
           cd a2a
           go vet ./...
           # Each package's test binary gets go test's 10-minute default unless
-          # told otherwise, and the gateway package alone runs about 9.5
-          # minutes under -race on this runner. 20 minutes stays inside the
-          # job's 30 and leaves room for the suite to grow.
+          # told otherwise, and the slowest package, dispatch, runs close to that
+          # under -race on this runner: about 580 seconds on 2026-12-04, with
+          # gateway at about 370 and worker-adapter at about 320. 20 minutes
+          # per package stays inside the job's 45-minute timeout (needed on
+          # cold Go cache) and leaves room for the suite to grow.
           KUBEBUILDER_ASSETS="$ASSETS" NATS_CLI="$NATS_CLI" PATH="$GO_BIN_DIR:$PATH" go test -race -timeout 20m ./...
 
       # The console page's own unit tests (a2a/web, vitest). They ran nowhere
@@ -293,7 +415,7 @@ jobs:
       # already covers a2a/web. After the Go tests, so the Node this sets up
       # is not the one the web-console page harness above ran under.
       #
-      # Node 24 is the version Dockerfile.console builds the page with; vitest
+      # Node 26 is the version Dockerfile.console builds the page with; vitest
       # and vite/rolldown declare Node >= 22.12, where package.json's
       # `engines` says only >=22. `npm ci` takes the flags the Dockerfile
       # gives it, for the reasons its comment gives. `vitest run` exits
@@ -305,7 +427,7 @@ jobs:
         if: ${{ !cancelled() && steps.filter.outputs.a2a == 'true' }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "24"
+          node-version: "26"
           cache: "npm"
           cache-dependency-path: "a2a/web/package-lock.json"
 

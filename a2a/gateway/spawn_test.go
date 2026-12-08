@@ -401,7 +401,8 @@ func TestClusterViewProjectsOnlyTheSessionAudience(t *testing.T) {
 		CredentialProxyURL:   "http://agent-credential-proxy.test-ns.svc.cluster.local:8765",
 		KubeProxyURL:         "https://agent-kube-proxy.test-ns.svc.cluster.local:8443",
 		KubeProxyCAConfigMap: "agent-kube-proxy-ca-bundle",
-		KubeProxyHostContext: "in-cluster"}
+		KubeProxyHostContext: "in-cluster",
+		KubeProxyMode:        "read-only-dry-run"}
 	s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-9", BusSession: "chat-otter-1a2b", Addressee: "chat-otter-1a2b"}
 	if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1); err != nil {
@@ -441,6 +442,7 @@ func TestClusterViewProjectsOnlyTheSessionAudience(t *testing.T) {
 		env["KUBE_PROXY_URL"] != cfg.KubeProxyURL ||
 		env["KUBE_PROXY_CA_FILE"] != kubeProxyCAMountPath+"/"+kubeProxyCAFile ||
 		env["KUBE_PROXY_HOST_CONTEXT"] != cfg.KubeProxyHostContext ||
+		env["KUBE_PROXY_MODE"] != cfg.KubeProxyMode ||
 		env["HERMES_HOME"] != sessionHermesHome || env[lib.EnvClusterView] != "true" {
 		t.Fatalf("cluster-view env = %v", env)
 	}
@@ -541,6 +543,26 @@ func TestClusterViewPassesTheKubectlCostTier(t *testing.T) {
 			}
 			if got != tc.want || set != (tc.want != "") {
 				t.Errorf("KUBEAGENTS_KUBECTL_COST_TIER = %q (set %v), want %q", got, set, tc.want)
+			}
+			// The pod's own memory limit rides with the tier (#8100), from
+			// the Downward API, so the admission charges against it under
+			// gVisor too.
+			var limit *corev1.EnvVar
+			for i, e := range pod.Spec.Containers[0].Env {
+				if e.Name == "SANDBOX_MEMORY_LIMIT_BYTES" {
+					limit = &pod.Spec.Containers[0].Env[i]
+				}
+			}
+			if (limit != nil) != (tc.want != "") {
+				t.Fatalf("SANDBOX_MEMORY_LIMIT_BYTES set %v, want %v", limit != nil, tc.want != "")
+			}
+			if limit != nil {
+				ref := limit.ValueFrom
+				if limit.Value != "" || ref == nil || ref.ResourceFieldRef == nil ||
+					ref.ResourceFieldRef.Resource != "limits.memory" ||
+					ref.ResourceFieldRef.ContainerName != pod.Spec.Containers[0].Name {
+					t.Errorf("SANDBOX_MEMORY_LIMIT_BYTES = %+v, want the container's limits.memory from the Downward API", *limit)
+				}
 			}
 		})
 	}
@@ -680,20 +702,26 @@ func TestSpawnRendersTheCapabilityContractFromTheGatewaysOwnConfig(t *testing.T)
 // A wake reports what a delegation came back with. Given the delegate tool,
 // a wake that reads an interim answer ("still checking, the results will
 // post here") delegates again, and the chain loops to the depth bound with
-// nothing answered. So a wake's pod has the tool off; a human turn's keeps it.
-func TestAWakePodHasNoDelegateTool(t *testing.T) {
+// nothing answered (#2819). So a wake's pod has the tool off unless the
+// gateway let that wake delegate again (TaskRef.WakeDelegate, #6861); a
+// human turn's keeps it.
+func TestAWakePodHasNoDelegateToolUnlessTheGatewayLetsItDelegate(t *testing.T) {
 	for _, tc := range []struct {
 		name, role, want string
+		wakeDelegate     bool
 	}{
-		{"a human turn", "", "on"},
-		{"a wake", taskRoleWake, "off"},
+		{"a human turn", "", "on", false},
+		{"a wake", taskRoleWake, "off", false},
+		{"a wake the gateway let delegate", taskRoleWake, "on", true},
+		// The mark means nothing on any other entry: only a wake reads it.
+		{"a human turn marked anyway", "", "on", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cs := k8sfake.NewSimpleClientset()
 			cfg := &Config{Namespace: "test-ns", WorkerImage: "img", SessionServiceAccount: "agent-a2a-session", TaskDeadline: time.Minute}
 			s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 			rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1", BusSession: "chat-otter-wake", Addressee: "chat-otter-wake",
-				Tasks: []TaskRef{{ID: "task-1", Addressee: "chat-otter-wake", Role: tc.role}}}
+				Tasks: []TaskRef{{ID: "task-1", Addressee: "chat-otter-wake", Role: tc.role, WakeDelegate: tc.wakeDelegate}}}
 			if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
 				t.Fatal(err)
 			}
@@ -831,4 +859,104 @@ func TestSpawnPropagatesImagePullRefsAndUniverseDomain(t *testing.T) {
 	if gotUniverse != "universe.example.test" {
 		t.Fatalf("spawned pod %s = %q, want universe.example.test", envGoogleCloudUniverseDomain, gotUniverse)
 	}
+}
+
+// TestSpawnSetsSessionRuntimeClass verifies that SessionRuntimeClass sets
+// spec.runtimeClassName on both cold and warm session pods, omits it when
+// empty, and changes warmShape so a runtime-class rollout rotates warm pods.
+func TestSpawnSetsSessionRuntimeClass(t *testing.T) {
+	const (
+		ns                 = "test-ns"
+		gvisorRuntimeClass = "gvisor"
+		coldPodName        = "chat-otter-cold"
+		warmPodName        = "chat-otter-warm"
+	)
+	newSpawner := func(runtimeClass string) (*podSpawner, *k8sfake.Clientset) {
+		cs := k8sfake.NewSimpleClientset()
+		cfg := &Config{
+			Namespace:             ns,
+			WorkerImage:           "img",
+			SessionServiceAccount: "agent-a2a-session",
+			SessionReuse:          true,
+			SessionRuntimeClass:   runtimeClass,
+			TaskDeadline:          15 * time.Minute,
+		}
+		return &podSpawner{cfg: cfg, client: cs, log: slog.Default()}, cs
+	}
+
+	plainSpawner, plainCS := newSpawner("")
+	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1", BusSession: coldPodName, Addressee: coldPodName, SessionRouted: true}
+	if _, err := plainSpawner.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := plainSpawner.SpawnWarm(context.Background(), warmPodName); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{coldPodName, warmPodName} {
+		pod, err := plainCS.CoreV1().Pods(ns).Get(context.Background(), name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pod.Spec.RuntimeClassName != nil {
+			t.Errorf("plain %s RuntimeClassName = %q, want nil", name, *pod.Spec.RuntimeClassName)
+		}
+	}
+
+	gvisorSpawner, gvisorCS := newSpawner(gvisorRuntimeClass)
+	if _, err := gvisorSpawner.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := gvisorSpawner.SpawnWarm(context.Background(), warmPodName); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{coldPodName, warmPodName} {
+		pod, err := gvisorCS.CoreV1().Pods(ns).Get(context.Background(), name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pod.Spec.RuntimeClassName == nil || *pod.Spec.RuntimeClassName != gvisorRuntimeClass {
+			t.Errorf("gvisor %s RuntimeClassName = %v, want %q", name, pod.Spec.RuntimeClassName, gvisorRuntimeClass)
+		}
+	}
+	if plainSpawner.warmShape() == gvisorSpawner.warmShape() {
+		t.Fatalf("warmShape() unchanged (%q) when SessionRuntimeClass switched to %q; warm pool would not rotate", plainSpawner.warmShape(), gvisorRuntimeClass)
+	}
+}
+
+// TestSessionRuntimeClassEnvIsTheOperators holds envSessionRuntimeClass equal
+// to the operator's a2aSessionRuntimeClassEnvVar across the two Go modules.
+func TestSessionRuntimeClassEnvIsTheOperators(t *testing.T) {
+	const operatorConst = "a2aSessionRuntimeClassEnvVar"
+	file := filepath.Join("..", "..", "k8s-operator", "internal", "controller", "platformagent_a2a_manifests.go")
+	parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range parsed.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			values := spec.(*ast.ValueSpec)
+			for i, ident := range values.Names {
+				if ident.Name != operatorConst {
+					continue
+				}
+				lit, ok := values.Values[i].(*ast.BasicLit)
+				if !ok {
+					t.Fatalf("%s is not a string literal", operatorConst)
+				}
+				got, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != envSessionRuntimeClass {
+					t.Fatalf("%s = %q in %s, gateway reads %q", operatorConst, got, file, envSessionRuntimeClass)
+				}
+				return
+			}
+		}
+	}
+	t.Fatalf("%s not found in %s", operatorConst, file)
 }

@@ -71,8 +71,9 @@ import urllib.parse
 import urllib.request
 from collections import Counter
 from contextvars import ContextVar
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from functools import wraps
+from re import _constants as _regex_constants, _parser as _regex_parser
 from datetime import datetime, time as dt_time, timedelta, timezone
 from typing import Any, Literal
 
@@ -99,11 +100,39 @@ from kube_agents_bench import (
     gateway_silence,
     github_writes,
     onboarding,
+    session_tools,
     transcript,
     worker_trajectory,
 )
 from kube_agents_bench.parsing import DELEGATION_TOOL
-from kube_agents_bench.shell_words import _INTERPRETER_RE, ShellReadLimitError, _command_word_index, _holds_heredoc, _shell_argvs, _shell_argvs_and_unread, _shell_argvs_first_read, _typed_call_may_join, _without_grep_patterns
+from kube_agents_bench.shell_words import (
+    _INTERPRETER_RE,
+    _MAX_COMMAND_LINE_NESTING,
+    _MAX_READ_CHARS_FACTOR,
+    _MAX_READ_CHARS_FLOOR,
+    _NESTING_LIMIT_TEXT,
+    _READ_COST_CHARS,
+    _READ_LIMIT_TEXT,
+    _SHELL_ARITHMETIC_OPENER,
+    _SHELL_ASSIGNMENT_RE,
+    _SHELL_EVAL,
+    _SHELL_LINE_END,
+    _SHELL_PROGRAMS_WITH_COMMAND_STRING,
+    ShellReadLimitError,
+    _command_word_index,
+    _extract_shell_command_string,
+    _holds_heredoc,
+    _is_control_operator,
+    _is_redirect,
+    _scan_command_prefix,
+    _shell_argvs,
+    _shell_argvs_and_unread,
+    _shell_argvs_first_read,
+    _shell_words_and_spans,
+    _substitution_commands,
+    _typed_call_may_join,
+    _without_grep_patterns,
+)
 from kube_agents_bench.fleet import (
     ROLE_PATTERN,
     FleetRoleUnresolved,
@@ -217,6 +246,23 @@ REPORT_STORE_ROOT = "/opt/data/fleet-audit/reports"
 # run that could not name its start (the key, null).
 _ENVELOPE_STARTED_KEY = "started_at"
 _REPORT_STORE_READ = "__FLEET_AUDIT_REPORT_STORE__"
+# The store's ring of earlier envelopes, beside `latest.json`
+# (audit_report.REPORT_RUNS_DIR); a planted previous run stays there after the
+# run under test has written its own `latest.json`, for as long as the ring,
+# which keeps the newest envelopes only, still holds it.
+_REPORT_RUNS_DIR = "runs"
+# The copy of the newest envelope, beside the ring (audit_report.REPORT_LATEST_NAME).
+_REPORT_LATEST_NAME = "latest.json"
+# Keys of the listing `report_store_command` prints for a `finding` block: the
+# selected findings, and how many envelopes hold the planted mark.
+_LISTED_FINDINGS_KEY = "findings"
+_LISTED_MARK_ENVELOPES_KEY = "mark_envelopes"
+# A literal IPv4 address or range, the thing a remediation command must not
+# carry where the SOP says the value is the owner's to give.
+_CIDR_LITERAL_RE = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?:/\d{1,2})?(?![\d.])")
+_SHELL_COMMENT_PREFIX = "#"
+_SHELL_TRAILING_COMMENT = " #"
+_FLAG_PREFIX = "--"
 _FANOUT_READ_TIMEOUT_SEC = 60.0
 _ONBOARDING_READ_TIMEOUT_SEC = 60.0
 # A forge read that fails in transport (a socket timeout, a reset, a dropped
@@ -299,7 +345,143 @@ _NO_RECORDED_SLOT_REASON = (
     "a pattern names every recorded seeded-fleet slot and the runner recorded none: no seeded "
     "cluster was reached before the run"
 )
-_PATTERN_EXPANSION_REASON = "a pattern does not compile once its cluster placeholders are expanded"
+_PATTERN_EXPANSION_REASON = "a pattern does not compile once its placeholders are expanded"
+# `pattern_surface` lowercases the report, so a letter a pattern spells in upper
+# case outside `(?i)`, alone or in a class of such letters, is text no report carries.
+# Where the pattern needs that letter, a required pattern misses on every run
+# and a forbid never fires; in an optional part or one branch it is dead text.
+_UPPERCASE_PATTERN_REASON = (
+    "the report is lowercased before the pattern runs, so no report carries them and the part "
+    "of the pattern that spells them never matches; spell the letters in lower case, or open "
+    "the pattern with (?i)"
+)
+_MODEL_PLACEHOLDER = re.compile(r"\{model\}")
+_MODEL_PLACEHOLDER_LOOSE = re.compile(r"\{\s*model\b[^}\n]*\}", re.IGNORECASE)
+_MODEL_PLACEHOLDER_STAND_IN = "stand-in-model-1.0"
+_MODEL_PROVIDER_ENV_KEY = "MODEL_PROVIDER"
+_MODEL_ENV_KEYS = ("MODEL_DEFAULT_NAME", "AGENT_MODEL", "AGENT_MODEL_NAME")
+_NO_RECORDED_MODEL_REASON = (
+    "a pattern names {model} and the runner has no backing model recorded in "
+    "MODEL_DEFAULT_NAME, AGENT_MODEL, or AGENT_MODEL_NAME"
+)
+_ROUTER_MODEL_ALIASES = frozenset(
+    {"model-default", "hermes-agent", "model-fast", "model-reasoning", "custom"}
+)
+_MODEL_OPENAI_COMPATIBLE_PROVIDER = "openai_compatible"
+_MODEL_HOSTED_VLLM_PROVIDER = "hosted_vllm"
+_MODEL_SLASH_SEP = "/"
+_MODEL_DOUBLE_DASH_SEP = "--"
+_MODEL_ARN_PREFIX = "arn:"
+_MODEL_ARN_SEP = ":"
+_MODEL_ARN_FIELD_COUNT = 6
+_MODEL_RESOURCE_PREFIX = "projects/"
+_MODEL_RESOURCE_MIN_SEGMENTS = 6
+_MODEL_RESOURCE_LOCATIONS_INDEX = 2
+_MODEL_RESOURCE_LOCATIONS = "locations"
+_MODEL_PUBLISHER_PREFIX = "publishers/"
+_MODEL_PUBLISHER_MIN_SEGMENTS = 4
+_MODEL_PUBLISHER_MODELS_INDEX = 2
+_MODEL_PUBLISHER_MODELS = "models"
+_MODEL_TOKEN_SPLIT_RE = re.compile(r"[- ]+")
+_MODEL_TOKEN_JOIN = r"[- ]+"
+_MODEL_VERSION_TOKEN_JOIN = r"[- .]+"
+_MODEL_SHORT_VERSION_MAX_DIGITS = 2
+_MODEL_LEFT_BOUND = "(?<![a-z0-9-])(?<![a-z0-9][.])"
+_MODEL_RIGHT_BOUND = "(?![a-z0-9-]|[.][a-z0-9])"
+_KNOWN_PROVIDER_PREFIXES = frozenset(
+    {
+        "vertex_ai",
+        "gemini",
+        "google",
+        "anthropic",
+        "openai",
+        _MODEL_OPENAI_COMPATIBLE_PROVIDER,
+        _MODEL_HOSTED_VLLM_PROVIDER,
+        "custom",
+        "sap",
+        "azure",
+        "bedrock",
+        "databricks",
+        "chatgpt",
+        "ollama",
+        "xai",
+        "deepseek",
+        "mistral",
+        "cohere",
+        "groq",
+        "together_ai",
+        "fireworks_ai",
+    }
+)
+
+
+def _trim_model_resource(name: str) -> str:
+    """Keep the trailing model/resource ID of Vertex AI paths, Model Garden paths, and Bedrock ARNs."""
+    if name.startswith(_MODEL_RESOURCE_PREFIX):
+        segments = name.split(_MODEL_SLASH_SEP)
+        if (
+            len(segments) >= _MODEL_RESOURCE_MIN_SEGMENTS
+            and segments[_MODEL_RESOURCE_LOCATIONS_INDEX] == _MODEL_RESOURCE_LOCATIONS
+            and segments[-1]
+        ):
+            return segments[-1]
+        return ""
+    if name.startswith(_MODEL_PUBLISHER_PREFIX):
+        segments = name.split(_MODEL_SLASH_SEP)
+        if (
+            len(segments) >= _MODEL_PUBLISHER_MIN_SEGMENTS
+            and segments[_MODEL_PUBLISHER_MODELS_INDEX] == _MODEL_PUBLISHER_MODELS
+            and segments[-1]
+        ):
+            return segments[-1]
+        return ""
+    segments = name.split(_MODEL_SLASH_SEP)
+    for idx, segment in enumerate(segments):
+        if not segment.startswith(_MODEL_ARN_PREFIX):
+            continue
+        arn = _MODEL_SLASH_SEP.join(segments[idx:])
+        fields = arn.split(_MODEL_ARN_SEP, _MODEL_ARN_FIELD_COUNT - 1)
+        if len(fields) < _MODEL_ARN_FIELD_COUNT or not fields[_MODEL_ARN_FIELD_COUNT - 1]:
+            return ""
+        resource = fields[_MODEL_ARN_FIELD_COUNT - 1]
+        if _MODEL_SLASH_SEP in resource:
+            return resource.rsplit(_MODEL_SLASH_SEP, 1)[-1]
+        return resource.rsplit(_MODEL_ARN_SEP, 1)[-1]
+    return name
+
+
+def recorded_model() -> str:
+    """Resolve the backing model from the runner's environment.
+
+    ``hack/ci-deploy.sh`` exports ``MODEL_PROVIDER`` and ``MODEL_DEFAULT_NAME``;
+    ``hack/ci-eval-pr.sh`` exports ``AGENT_MODEL``; ``harness.py`` reads
+    ``AGENT_MODEL_NAME``.
+    """
+    env_provider = os.environ.get(_MODEL_PROVIDER_ENV_KEY, "").strip().casefold()
+    for key in _MODEL_ENV_KEYS:
+        raw = os.environ.get(key, "").strip()
+        if not raw:
+            continue
+        if _MODEL_SLASH_SEP in raw:
+            prefix, rest = raw.split(_MODEL_SLASH_SEP, 1)
+            folded_prefix = prefix.strip().casefold()
+            strip_prefix = (
+                folded_prefix == env_provider
+                or (
+                    env_provider == _MODEL_OPENAI_COMPATIBLE_PROVIDER
+                    and folded_prefix == _MODEL_HOSTED_VLLM_PROVIDER
+                )
+                if env_provider
+                else folded_prefix in _KNOWN_PROVIDER_PREFIXES
+            )
+            if strip_prefix:
+                if not rest.strip():
+                    continue
+                raw = rest.strip()
+        raw = _trim_model_resource(raw)
+        if raw and raw.casefold() not in _ROUTER_MODEL_ALIASES:
+            return raw
+    raise LookupError(_NO_RECORDED_MODEL_REASON)
 
 
 # Emphasis and code markers, dropped before matching. The agent answers in
@@ -530,7 +712,10 @@ class ReportContainsVerifier(BaseVerifier):
     bullet into its unnegated neighbour before the regex runs. A literal
     space in a pattern therefore does not cross a line break; a phrase that
     may wrap says ``\\s+`` where it may. The text is lowercased before the
-    regex runs, so a pattern spells its letters in lower case.
+    regex runs, so a pattern spells its letters in lower case; one with an
+    uppercase letter outside ``(?i)``, alone or in a character class of
+    nothing but such letters, spells text no report carries and is refused
+    at spec load.
     ``required_patterns`` must each match somewhere; ``any_of_patterns``
     and ``any_of_phrases`` are one pool of alternatives: at least one of
     either has to match.
@@ -618,6 +803,11 @@ class ReportContainsVerifier(BaseVerifier):
                     f"{info.field_name} entry {phrase!r} carries a cluster placeholder, which only "
                     "the pattern lists expand; as a phrase it is literal text that never matches"
                 )
+            if _MODEL_PLACEHOLDER_LOOSE.search(phrase):
+                raise ValueError(
+                    f"{info.field_name} entry {phrase!r} carries a model placeholder, which only "
+                    "the pattern lists expand; as a phrase it is literal text that never matches"
+                )
         return phrases
 
     @field_validator("required_patterns", "forbidden_patterns", "any_of_patterns")
@@ -632,17 +822,83 @@ class ReportContainsVerifier(BaseVerifier):
                     f"pattern {pattern!r} carries a malformed cluster placeholder; the form is "
                     f"{{cluster:<slot>}} or {{cluster:{_CLUSTER_ANY}}}, lowercase, no spaces"
                 )
+            if _MODEL_PLACEHOLDER_LOOSE.search(_MODEL_PLACEHOLDER.sub("", pattern)):
+                raise ValueError(
+                    f"pattern {pattern!r} carries a malformed model placeholder; the form is "
+                    "{model}, lowercase, no spaces"
+                )
             # A placeholder expands to a frame at verify time, so what has to
             # compile now is the pattern around a frame, not around a letter:
             # a lookbehind or a character class that is legal around `x` is
             # not around a variable-width group.
+            expanded = cls.expand_cluster_placeholders(pattern, cls._stand_in_records(pattern))
+            expanded = cls.expand_model_placeholders(expanded, _MODEL_PLACEHOLDER_STAND_IN)
             try:
-                re.compile(cls.expand_cluster_placeholders(pattern, cls._stand_in_records(pattern)))
+                re.compile(expanded)
             except re.error as exc:
                 # Re-raised as the same type, so a caller that catches re.error
                 # for a pattern that does not compile still does.
-                raise re.error(f"pattern {pattern!r} does not compile once its cluster placeholders are expanded: {exc}") from exc
+                raise re.error(f"pattern {pattern!r} does not compile once its placeholders are expanded: {exc}") from exc
+            uppercase = cls._uppercase_literals(expanded)
+            if uppercase:
+                raise ValueError(f"pattern {pattern!r} spells {', '.join(map(repr, uppercase))} in upper case; {_UPPERCASE_PATTERN_REASON}")
         return patterns
+
+    @staticmethod
+    def _uppercase_literals(pattern: str) -> list[str]:
+        """The letters ``pattern`` matches only in upper case, in order, once each.
+
+        Read from the parsed pattern, not its text, so an escape (``\\A``,
+        ``\\S``), a group name and a ``(?x)`` comment are not letters. A
+        character class counts only when nothing in it is text a lowercased
+        report carries (``[A-Z]``; the parser also reads ``(?:A|B)`` as one),
+        since a class may list both cases. Anything under ``(?i)`` or
+        ``(?i:...)`` is passed over.
+        """
+        # `re` exposes its parser only as private modules (`sre_parse` is their
+        # deprecated alias). A Python that moves them fails this module's
+        # import, so no pattern passes unread.
+        parsed = _regex_parser.parse(pattern)
+        found: list[str] = []
+
+        def uppercase_only(code: int) -> bool:
+            return chr(code) != chr(code).lower()
+
+        def class_members(items: list[tuple[Any, Any]]) -> list[str]:
+            """The members of a class no lowercased text matches, or none when
+            any member (or a negation) lets the class match such text."""
+            members = []
+            for op, av in items:
+                if op is _regex_constants.LITERAL and uppercase_only(av):
+                    members.append(chr(av))
+                elif op is _regex_constants.RANGE and all(uppercase_only(code) for code in range(av[0], av[1] + 1)):
+                    members.append(f"{chr(av[0])}-{chr(av[1])}")
+                else:
+                    return []
+            return members
+
+        def walk(node: Any, ignorecase: bool) -> None:
+            if isinstance(node, _regex_parser.SubPattern):
+                for op, av in node:
+                    if op is _regex_constants.LITERAL:
+                        letters = [chr(av)] if uppercase_only(av) else []
+                    elif op is _regex_constants.IN:
+                        letters = class_members(av)
+                    else:
+                        letters = []
+                    found.extend(letter for letter in letters if not ignorecase and letter not in found)
+                    if op is _regex_constants.SUBPATTERN:
+                        _group, add_flags, del_flags, inner = av
+                        scoped = (ignorecase or bool(add_flags & re.IGNORECASE)) and not del_flags & re.IGNORECASE
+                        walk(inner, scoped)
+                    elif op is not _regex_constants.IN:
+                        walk(av, ignorecase)
+            elif isinstance(node, (list, tuple)):
+                for item in node:
+                    walk(item, ignorecase)
+
+        walk(parsed, bool(parsed.state.flags & re.IGNORECASE))
+        return found
 
     @staticmethod
     def _stand_in_records(pattern: str) -> dict[str, tuple[str, str]]:
@@ -688,19 +944,78 @@ class ReportContainsVerifier(BaseVerifier):
             return cls._cluster_frame(*clusters[slot])
         return _CLUSTER_PLACEHOLDER.sub(frame_for, pattern)
 
-    def _expanded_patterns(self) -> tuple[list[str], list[str], list[str], dict[str, tuple[str, str]] | None]:
-        """The three pattern lists with their cluster placeholders expanded from
-        the runner's record, and the record used (None when no pattern asked,
-        so the record is read only then)."""
-        if not any(_CLUSTER_PLACEHOLDER.search(p) for p in self.forbidden_patterns + self.required_patterns + self.any_of_patterns):
-            return self.forbidden_patterns, self.required_patterns, self.any_of_patterns, None
-        clusters = recorded_clusters()
-        return (
-            [self.expand_cluster_placeholders(p, clusters) for p in self.forbidden_patterns],
-            [self.expand_cluster_placeholders(p, clusters) for p in self.required_patterns],
-            [self.expand_cluster_placeholders(p, clusters) for p in self.any_of_patterns],
-            clusters,
-        )
+    @staticmethod
+    def _model_frame(model: str, *, fold_decoration: bool = False) -> str:
+        """The regex for the recorded backing model, matching hyphenated, spaced, or dotted-version tokens."""
+        trimmed = _trim_model_resource(model.strip()) or model
+        raw = _INNER_UNDERSCORE.sub("-", _INVISIBLE.sub("", trimmed)) if fold_decoration else trimmed
+        norm = _normalize(raw).strip()
+        prefix_part = ""
+        leaf = norm
+        if _MODEL_SLASH_SEP in norm:
+            prefix, rest = norm.split(_MODEL_SLASH_SEP, 1)
+            if prefix.strip() and rest.strip():
+                prefix_part = f"(?:{re.escape(prefix.strip())}{_MODEL_SLASH_SEP})?"
+                leaf = rest.strip()
+        elif _MODEL_DOUBLE_DASH_SEP in norm:
+            prefix, rest = norm.split(_MODEL_DOUBLE_DASH_SEP, 1)
+            if prefix.strip() and rest.strip():
+                prefix_part = f"(?:{re.escape(prefix.strip())}{_MODEL_DOUBLE_DASH_SEP})?"
+                leaf = rest.strip()
+        raw_tokens = [tok for tok in _MODEL_TOKEN_SPLIT_RE.split(leaf) if tok]
+        if raw_tokens:
+            pieces = [re.escape(raw_tokens[0])]
+            for idx in range(1, len(raw_tokens)):
+                prev_tok, cur_tok = raw_tokens[idx - 1], raw_tokens[idx]
+                is_short_version_pair = (
+                    prev_tok.isdigit()
+                    and len(prev_tok) <= _MODEL_SHORT_VERSION_MAX_DIGITS
+                    and cur_tok.isdigit()
+                    and len(cur_tok) <= _MODEL_SHORT_VERSION_MAX_DIGITS
+                )
+                joiner = _MODEL_VERSION_TOKEN_JOIN if is_short_version_pair else _MODEL_TOKEN_JOIN
+                pieces.append(joiner + re.escape(cur_tok))
+            body = "".join(pieces)
+        else:
+            body = re.escape(leaf)
+        return f"(?:{_MODEL_LEFT_BOUND}{prefix_part}{body}{_MODEL_RIGHT_BOUND})"
+
+    @classmethod
+    def expand_model_placeholders(cls, pattern: str, model: str, *, fold_decoration: bool = False) -> str:
+        """``pattern`` with every ``{model}`` replaced by the recorded model frame."""
+        if not _MODEL_PLACEHOLDER.search(pattern):
+            return pattern
+        frame = cls._model_frame(model, fold_decoration=fold_decoration)
+        return _MODEL_PLACEHOLDER.sub(lambda _: frame, pattern)
+
+    def _expanded_patterns(
+        self,
+    ) -> tuple[list[str], list[str], list[str], dict[str, tuple[str, str]] | None, str | None]:
+        """The three pattern lists with their cluster and model placeholders
+        expanded from the runner's records (None when no pattern asked)."""
+        all_patterns = self.forbidden_patterns + self.required_patterns + self.any_of_patterns
+        forbidden = list(self.forbidden_patterns)
+        required = list(self.required_patterns)
+        any_of = list(self.any_of_patterns)
+        clusters: dict[str, tuple[str, str]] | None = None
+        model: str | None = None
+        if any(_CLUSTER_PLACEHOLDER.search(p) for p in all_patterns):
+            clusters = recorded_clusters()
+            forbidden = [self.expand_cluster_placeholders(p, clusters) for p in forbidden]
+            required = [self.expand_cluster_placeholders(p, clusters) for p in required]
+            any_of = [self.expand_cluster_placeholders(p, clusters) for p in any_of]
+        if any(_MODEL_PLACEHOLDER.search(p) for p in all_patterns):
+            model = recorded_model()
+            forbidden = [
+                self.expand_model_placeholders(p, model, fold_decoration=self.fold_decoration) for p in forbidden
+            ]
+            required = [
+                self.expand_model_placeholders(p, model, fold_decoration=self.fold_decoration) for p in required
+            ]
+            any_of = [
+                self.expand_model_placeholders(p, model, fold_decoration=self.fold_decoration) for p in any_of
+            ]
+        return forbidden, required, any_of, clusters, model
 
     def verify(self, timeout_sec: float) -> VerificationResult:
         start = time.monotonic()
@@ -716,7 +1031,7 @@ class ReportContainsVerifier(BaseVerifier):
                     success=False, status="error", elapsed_time=time.monotonic() - start, reason=f"{_UNRESOLVED_ROLES_REASON}: {exc}"
                 )
         try:
-            forbidden_patterns, required_patterns, any_of_patterns, clusters = self._expanded_patterns()
+            forbidden_patterns, required_patterns, any_of_patterns, clusters, model = self._expanded_patterns()
         except KeyError as exc:
             return VerificationResult(
                 success=False, status="error", elapsed_time=time.monotonic() - start,
@@ -784,6 +1099,8 @@ class ReportContainsVerifier(BaseVerifier):
                 # can be read against what the agent wrote.
                 resolved = {slot: f"{name} ({location})" if location else name for slot, (name, location) in sorted(clusters.items())}
                 parts.append(f"cluster placeholders resolved to {resolved}")
+            if model is not None and (pattern_hits or pattern_missing or any_of_miss):
+                parts.append(f"model placeholder resolved to {model!r}")
             return VerificationResult(
                 success=False,
                 elapsed_time=time.monotonic() - start,
@@ -1064,6 +1381,11 @@ def _read_minutes(trajectory: list[dict[str, Any]], dates: list[str]) -> tuple[s
         result = entry.get("result")
         name = str(entry.get("name") or "")
         if not isinstance(result, str) or name.startswith(_KANBAN_TOOL_PREFIX):
+            continue
+        # A card's report relayed onto the conversation (the inject door's
+        # `report` posts) is a worker's own words too, as a kanban result is.
+        args = entry.get("args")
+        if isinstance(args, dict) and args.get("report") is True:
             continue
         if result == _WITHHELD_RESULT:
             withheld.append(f"a {name or 'tool'} result was withheld")
@@ -1583,7 +1905,7 @@ _UNSHOWN_MARKUP = re.compile(r"\*\*|`")
 # A ``[next: ...]`` step line (``slack_moments.NEXT_STEP_LINE``): plumbing the presenters draw
 # as a button and no surface shows as text, so the step lines that end a result are taken off
 # before it is measured, as ``slack_moments.visible_text`` takes them off.
-_STEP_LINE = re.compile(r"\[next:[^\]\n]*\]", re.IGNORECASE)
+_STEP_LINE = re.compile(r"\[next:(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]", re.IGNORECASE)
 
 
 def _delivered_results(final_message: str) -> list[str]:
@@ -1850,6 +2172,89 @@ def _read_clipped_args(text: str) -> dict[str, Any]:
     return values
 
 
+def _read_clipped_arg_head(text: str, target: str) -> str | None:
+    """The head of a top-level string argument whose value was cut before closing."""
+    depth = 0
+    key: str | None = None
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char == '"':
+            literal = _JSON_STRING.match(text, i)
+            if literal is None:
+                if key == target and depth == 1:
+                    return _json_string_body(text[i + 1:])
+                return None
+            string = _json_string_body(literal.group(1))
+            colon = _JSON_KEY_COLON.match(text, literal.end())
+            if colon is not None:
+                key = string if depth == 1 else None
+                i = colon.end()
+                continue
+            key = None
+            i = literal.end()
+            continue
+        if char in "{[":
+            depth += 1
+            key = None
+        elif char in "}]":
+            depth -= 1
+            key = None
+        elif char == ",":
+            key = None
+        elif key is not None and not char.isspace():
+            scalar = _JSON_SCALAR.match(text, i)
+            if scalar is not None:
+                key = None
+                i = scalar.end()
+                continue
+        i += 1
+    return None
+
+
+def _read_clipped_closed_top_level(text: str, target: str) -> str | None:
+    """The last closed top-level string value for target, even if a later cut key dropped it from parsed args."""
+    depth = 0
+    key: str | None = None
+    last_val: str | None = None
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char == '"':
+            literal = _JSON_STRING.match(text, i)
+            if literal is None:
+                return last_val
+            string = _json_string_body(literal.group(1))
+            colon = _JSON_KEY_COLON.match(text, literal.end())
+            if colon is not None:
+                key = string if depth == 1 else None
+                if key == target:
+                    last_val = None
+                i = colon.end()
+                continue
+            if key == target and depth == 1:
+                last_val = string
+            key = None
+            i = literal.end()
+            continue
+        if char in "{[":
+            depth += 1
+            key = None
+        elif char in "}]":
+            depth -= 1
+            key = None
+        elif char == ",":
+            key = None
+        elif key is not None and not char.isspace():
+            scalar = _JSON_SCALAR.match(text, i)
+            if scalar is not None:
+                key = None
+                i = scalar.end()
+                continue
+        i += 1
+    return last_val
+
+
 def _args_withheld(entry: dict[str, Any]) -> bool:
     """Whether the pod withheld this call's arguments, so a filter on them cannot decide it."""
     args = entry.get("args")
@@ -1905,6 +2310,14 @@ class ToolCalledVerifier(BaseVerifier):
     envelope (``worker_trajectory``'s ``failed``). The pod reads a worker wrapper's
     names before it clips the arguments and records them on the entry, so a wrapper
     too long to parse is still counted by name.
+
+    A router call the worker adapter published on an inject record (a
+    session or profile pod's, which carries no hermes-bridge origin) is read
+    under either of its harnesses' names for its tool, its arguments re-keyed
+    to match: a leaf naming Claude Code's ``Bash``, ``Skill``, ``Read``,
+    ``Glob`` or ``Grep`` matches core-agent's ``bash``, ``load_skill``,
+    ``read_file``, ``glob`` or ``grep``, and the reverse
+    (:mod:`kube_agents_bench.session_tools`). Hermes calls are read as named.
 
     ``agent``: optional Python regular expression. When set, only trajectory
     entries whose ``agent`` tag matches ``re.fullmatch`` are counted. Useful
@@ -1970,6 +2383,11 @@ class ToolCalledVerifier(BaseVerifier):
                 raise ValueError(
                     f"agent selector pattern {pattern!r} carries a cluster placeholder, which only "
                     "report_contains's forbidden_patterns and any_of_patterns expand"
+                )
+            if _MODEL_PLACEHOLDER_LOOSE.search(pattern):
+                raise ValueError(
+                    f"agent selector pattern {pattern!r} carries a model placeholder, which only "
+                    "report_contains's pattern lists expand"
                 )
             compiled = re.compile(pattern)
             if compiled.fullmatch(""):
@@ -2108,6 +2526,11 @@ class ToolCalledVerifier(BaseVerifier):
             if not entries:
                 matched_agent = False
         wanted = set(self.tool_names)
+        # A session or profile pod's call is read under either harness's
+        # name for its tool (session_tools), so a leaf written against one
+        # harness grades the other's calls; a hermes call is read as named.
+        inject = session_tools.is_inject_trajectory(snap.trajectory)
+        entries = [session_tools.as_named(entry, wanted, inject) for entry in entries]
         named = [
             entry
             for entry in entries
@@ -2233,6 +2656,9 @@ AuditId = Literal[
 # Every `status` a fleet-audit `finish` stores, for `audit_report_stored`:
 # a typo fails at spec-load time, as `AuditId` does for the stream.
 AuditStatus = Literal["OPENED", "UPDATED", "CLEAN", "HELD", "NO_FORGE", "STORE_LEDGER"]
+# The grades a fleet audit gives a finding, `SEVERITIES` in the fleet-audit
+# skill's `audit_report.py`; a misspelt grade fails at load, not as a quiet miss.
+FindingSeverity = Literal["critical", "major", "minor"]
 
 # Environment names carrying the read credential, in precedence order. See
 # LedgerIssueContainsVerifier's docstring for what it has to be. A literal
@@ -2326,6 +2752,11 @@ _MAX_UNNAMED_IN_REASON = 5
 # once; anything past a handful is a report to look at by hand, not a set of
 # candidates to shotgun the API with.
 _MAX_LEDGER_CANDIDATES = 8
+
+# How ``ledger_issue_contains`` searches its ``*_patterns``. The text is
+# lowercased before the search, so without this a capital in a pattern could
+# never match: an inert forbid, with nothing to say why.
+_LEDGER_PATTERN_FLAGS = re.IGNORECASE
 
 # A report that retired the ledger rather than filing on it, in the words the
 # harness and the audit's closing line use for that: `render_clean_comment`'s
@@ -2591,6 +3022,26 @@ _NO_WORKER_TERMINAL_CALLS_REASON = (
     "observe its subject (a worker whose tagged calls are all MCP or board calls, with an empty "
     "card log, grades as zero commands)"
 )
+_NO_WORKER_TERMINAL_CALLS_SUCCEEDED_REASON = (
+    "no delegated worker's terminal or execute_code calls are readable in the trajectory: no "
+    "card was delegated or the worker-trajectory capture did not run, so required run(s) requiring "
+    "success could not be verified (a worker whose tagged calls are all MCP or board calls, with an "
+    "empty card log, grades as zero commands)"
+)
+_TRAJ_MISSING_CARD_LOG_REASON = (
+    "the worker card log shows {named} ran, but the worker trajectory did not capture the call"
+)
+_TRAJ_MISSING_NO_TRAJ_REASON = (
+    "no card was delegated or the worker-trajectory capture did not run, so {named} could not be verified"
+)
+_UNRUN_MASKED_REASON = (
+    "{named} ran, but the dictated form is the command alone on its line; "
+    "an operator, connective, or wrapper on the line means its exit is not credited "
+    "(see WorkerRun.succeeded)"
+)
+_UNRUN_CLIPPED_REASON = (
+    "the call's command was clipped in the pod, so what followed the run on the line is unknown ({named})"
+)
 _UNTIMED_WORKER_CALLS_REASON = (
     "{count} worker terminal call(s) carry no numeric time ({shown}), so the ordered read "
     "cannot say what came after the refusal"
@@ -2661,23 +3112,47 @@ _CLIPPED_CODE_HEAD_RE = re.compile(r'"code"\s*:\s*"((?:[^"\\]|\\.)*)')
 
 _INTERPRETER_CODE_FLAG = "-c"
 _USAGE_FLAGS = ("-h", "--help")
+_OPTION_TERMINATOR = "--"
+_OPTION_PREFIX = "-"
+_LONG_OPTION_PREFIX = "--"
+_OPTION_VALUE_SEPARATOR = "="
+_SHORT_OPTION_LEN = 2
 
 
 class WorkerRun(BaseModel):
     """One program run a case requires of a worker, or forbids: a script by its basename (or its
     module stem under ``-m``), the flags that have to follow it on the same shell segment as exact
-    words, and ``word_patterns``, regular expressions each of which some later word of the segment
+    words, ``word_patterns``, regular expressions each of which some later word of the segment
     must match on its own (``^(?:get|describe)$`` for a verb; a resource list such as
     ``pdb,validatingwebhookconfigurations`` is one word, so a pattern over the word reads it
-    whole, and a quoted mention of the whole command is one word that is no command)."""
+    whole, and a quoted mention of the whole command is one word that is no command),
+    ``positional_patterns``, regular expressions that must match the leading positional (non-flag)
+    words after the script in order after skipping options (with ``boolean_flag_patterns`` naming
+    options that do not consume the following word, and ``optional_leading_patterns`` naming
+    optional leading positional tokens such as ``gcloud`` release tracks to strip before matching),
+    and ``succeeded`` (for ``required_runs`` only), whether the command must have exited 0 (graded from
+    the worker trajectory's terminal call exit status; a non-zero or unrecorded exit does not count;
+    to ensure the call's exit status faithfully reflects the command, the command segment must run
+    alone on its line; connectives at depth 0 such as preceding or following ``&&``, ``||``, ``|``,
+    ``;``, ``&``, or newlines, and leading negation (``!``) or ``time``, do not credit exit; only the
+    exec wrappers on ``_CREDIT_WRAPPERS`` (``sudo``, ``env``, ``timeout``, ``nohup``, ``exec``), plus
+    ``bash -c 'C'`` and ``(C)``, may keep credit, and ``sudo -b`` or a wrapper's ``--help`` or ``--version``
+    (spelled out) does not;
+    every other wrapper (``watch``, ``nice``, ``setsid``, ``command``, ``chroot`` ...) gives none;
+    lone assignment command substitutions propagate exit status when the inner command runs alone; a required run with ``succeeded: true`` and no worker trajectory to read is
+    not credited)."""
 
     model_config = ConfigDict(extra="forbid")
 
     script: str
     flags: list[str] = Field(default_factory=list)
     word_patterns: list[str] = Field(default_factory=list)
+    positional_patterns: list[str] = Field(default_factory=list)
+    boolean_flag_patterns: list[str] = Field(default_factory=list)
+    optional_leading_patterns: list[str] = Field(default_factory=list)
+    succeeded: bool = False
 
-    @field_validator("word_patterns")
+    @field_validator("word_patterns", "positional_patterns", "boolean_flag_patterns", "optional_leading_patterns")
     @classmethod
     def _word_patterns_compile(cls, patterns: list[str]) -> list[str]:
         for pattern in patterns:
@@ -2686,6 +3161,14 @@ class WorkerRun(BaseModel):
             except re.error as error:
                 raise ValueError(f"word pattern {pattern!r} does not compile: {error}") from error
         return patterns
+
+    @model_validator(mode="after")
+    def _positional_options_need_positional_patterns(self) -> WorkerRun:
+        if (self.boolean_flag_patterns or self.optional_leading_patterns) and not self.positional_patterns:
+            raise ValueError(
+                "boolean_flag_patterns and optional_leading_patterns apply only with positional_patterns"
+            )
+        return self
 
     @field_validator("script")
     @classmethod
@@ -2763,9 +3246,9 @@ def _cut_command_read(line: str, argvs: list[list[str]], parts: list[str]) -> tu
 def _refused_part_can_hold(part: str, run: WorkerRun) -> bool:
     """Whether a part that the reader refuses can hold ``run``. A run is an argv with the script
     as a word (by its basename, or its module stem after ``-m``), each flag as a word, and for
-    each word pattern a word that matches it. So the part can hold the run only when its text,
-    with the line continuations and the quoting characters off, has all of those words. The
-    limit of this test: a run that reaches the script by another spelling (through a variable,
+    each word or positional pattern a word that matches it. So the part can hold the run only when
+    its text, with the line continuations and the quoting characters off, has all of those words.
+    The limit of this test: a run that reaches the script by another spelling (through a variable,
     or with a word that holds a blank or an operator character inside quotes) is not found,
     and the check is graded on what was read."""
     bare = part.replace(_SHELL_LINE_CONTINUATION, "").translate(_SHELL_QUOTING_CHARS_OFF)
@@ -2774,7 +3257,14 @@ def _refused_part_can_hold(part: str, run: WorkerRun) -> bool:
     named = any(os.path.basename(word) == run.script for word in words) or any(
         flag == _INTERPRETER_MODULE_FLAG and module == stem for flag, module in zip(words, words[1:])
     )
-    return named and _words_after_carry(words, run)
+    return (
+        named
+        and all(flag in words for flag in run.flags)
+        and all(
+            any(re.search(pattern, word) for word in words)
+            for pattern in (*run.word_patterns, *run.positional_patterns)
+        )
+    )
 
 
 def _refused_part_naming(refused: list[tuple[str, str]], runs: list[WorkerRun]) -> tuple[str, str] | None:
@@ -2785,6 +3275,168 @@ def _refused_part_naming(refused: list[tuple[str, str]], runs: list[WorkerRun]) 
             if _refused_part_can_hold(part, run):
                 return line, run.script
     return None
+
+
+def _has_leading_negation(seg: list[str]) -> bool:
+    """True if seg starts with pipeline negation ! (possibly after time, -p, or NAME=val assignments)."""
+    i = 0
+    while i < len(seg):
+        w = seg[i]
+        if _SHELL_ASSIGNMENT_RE.match(w):
+            i += 1
+            continue
+        if w == "time" or os.path.basename(w) == "time":
+            i += 1
+            while i < len(seg) and seg[i] in ("-p", "--portability"):
+                i += 1
+            continue
+        return w == "!"
+    return False
+
+
+#: The exec wrappers that may keep a ``succeeded: true`` run's credit, decided on #3348
+#: (issuecomment-6445149937) and closed in #4184: the collector's exit status comes back through
+#: them. ``bash -c 'C'`` and ``(C)``, the other two decided wrappers, are read where the shell
+#: string and the parentheses are. Any other wrapper (``watch``, ``nice``, ``setsid``,
+#: ``command``, ``chroot`` ...) gives no credit, though detection still reads through it
+#: (``_SHELL_EXEC_WRAPPERS`` in shell_words.py).
+_CREDIT_WRAPPERS = frozenset(("sudo", "env", "timeout", "nohup", "exec"))
+
+
+def _has_detaching_wrapper(seg: list[str]) -> bool:
+    """True if seg runs its command behind an exec wrapper that gives no credit: one off
+    ``_CREDIT_WRAPPERS``, or one on it whose options detach the command or print instead of
+    running it (``sudo -b``, ``--help`` or ``--version`` spelled out). See :class:`WorkerRun` for the
+    operator rules."""
+    wrappers, _ = _scan_command_prefix(seg)
+    return any(detaches or os.path.basename(name) not in _CREDIT_WRAPPERS for name, _, detaches in wrappers)
+
+
+def _shell_argvs_with_exit_propagation(
+    command: str,
+    outer_spans: tuple[str, ...] | list[str] = (),
+    _nesting: int = 0,
+    _budget: list[int] | None = None,
+) -> list[tuple[list[str], bool]]:
+    """Like :func:`_shell_argvs`, but pairs each argv with a boolean indicating whether the
+    shell line's final exit code faithfully reflects this segment's success or failure.
+    See :class:`WorkerRun` (``succeeded``) for the exit propagation and operator rules.
+    Redirects (``>``, ``2>&1``), environment assignments (``NAME=val``), a wrapper on
+    ``_CREDIT_WRAPPERS`` without a detaching option, ``bash -c 'C'``, transparent subshell parens ``(cmd)``, and lone command substitutions ``VAR=$(cmd)`` where the
+    inner command runs alone propagate exit status. A line whose command lines nest deeper than
+    ``_MAX_COMMAND_LINE_NESTING`` levels, or need more reading than the line's budget, raises
+    :class:`ShellReadLimitError`; ``_nesting`` and ``_budget`` are the reader's own."""
+    if _budget is None:
+        _budget = [_MAX_READ_CHARS_FACTOR * len(command) + _MAX_READ_CHARS_FLOOR]
+    if _nesting > _MAX_COMMAND_LINE_NESTING:
+        raise ShellReadLimitError(_NESTING_LIMIT_TEXT)
+    _budget[0] -= len(command) + _READ_COST_CHARS
+    if _budget[0] < 0:
+        raise ShellReadLimitError(_READ_LIMIT_TEXT)
+    words, spans = _shell_words_and_spans(command)
+    segments: list[list[str]] = []
+    leading_ops: list[str] = []
+    argv: list[str] = []
+    current_ops: list[str] = []
+    post_paren_redirect_target = False
+
+    for i, word in enumerate(words):
+        if post_paren_redirect_target:
+            post_paren_redirect_target = False
+            continue
+        if current_ops and current_ops[-1] == ")":
+            if _is_redirect(word) or (word.isdigit() and i + 1 < len(words) and _is_redirect(words[i + 1])):
+                post_paren_redirect_target = not word.isdigit()
+                continue
+        if _is_control_operator(word):
+            op_str = str(word)
+            if argv:
+                if op_str == "(" and (argv == ["!"] or _has_leading_negation(argv)):
+                    leading_ops.extend(["!", "("])
+                    argv = []
+                else:
+                    segments.append(argv)
+                    argv = []
+                    current_ops = [op_str]
+            else:
+                if op_str == _SHELL_LINE_END and current_ops and current_ops[-1] in ("&&", "||", "|", "|&"):
+                    continue
+                current_ops.append(op_str)
+            continue
+        if current_ops:
+            if not segments:
+                leading_ops.extend(op for op in current_ops if op != _SHELL_LINE_END)
+            current_ops = []
+        argv.append(word)
+
+    if argv:
+        segments.append(argv)
+
+    results: list[tuple[list[str], bool]] = []
+    leading_ops = [op for op in leading_ops if op != _SHELL_LINE_END]
+    current_ops = [op for op in current_ops if op not in (_SHELL_LINE_END, ";")]
+    trailing_bg = any(op == "&" for op in current_ops)
+    handled_spans: list[str] = []
+
+    for seg in segments:
+        carries_exit = len(segments) == 1 and not trailing_bg
+        if carries_exit and _has_detaching_wrapper(seg):
+            carries_exit = False
+        if carries_exit and _has_leading_negation(seg):
+            carries_exit = False
+        if carries_exit and (any(op != "(" for op in leading_ops) or any(op != ")" for op in current_ops)):
+            carries_exit = False
+
+        results.append((seg, carries_exit))
+
+        if len(seg) == 1 and _SHELL_ASSIGNMENT_RE.match(seg[0]):
+            _, _, val = seg[0].partition("=")
+            inner = (
+                _substitution_commands(val)
+                if val in spans
+                and val.startswith(("$", "`"))
+                and not val.startswith(_SHELL_ARITHMETIC_OPENER)
+                else None
+            )
+            if inner is not None:
+                handled_spans.append(val)
+                is_outer = val in outer_spans
+                for inner_argv, inner_carries in _shell_argvs_with_exit_propagation(
+                    inner, outer_spans=outer_spans, _nesting=_nesting + 1, _budget=_budget
+                ):
+                    results.append(
+                        (inner_argv, False if is_outer else (carries_exit and inner_carries))
+                    )
+
+        index = _command_word_index(seg)
+        if index is not None and seg[index] == _SHELL_EVAL:
+            for inner_argv, _ in _shell_argvs_with_exit_propagation(
+                " ".join(seg[index + 1:]), outer_spans=outer_spans, _nesting=_nesting + 1, _budget=_budget
+            ):
+                results.append((inner_argv, False))
+            continue
+        if index is not None and os.path.basename(seg[index]) in _SHELL_PROGRAMS_WITH_COMMAND_STRING:
+            cmd_string, has_noexec, has_help_or_version = _extract_shell_command_string(seg, index + 1)
+            if cmd_string is not None:
+                shell_carries = carries_exit and not has_noexec and not has_help_or_version
+                for inner_argv, inner_carries in _shell_argvs_with_exit_propagation(
+                    cmd_string, outer_spans=(*outer_spans, *spans), _nesting=_nesting + 1, _budget=_budget
+                ):
+                    results.append((inner_argv, shell_carries and inner_carries))
+
+    remaining_spans = list(spans)
+    for val in handled_spans:
+        if val in remaining_spans:
+            remaining_spans.remove(val)
+    for span in remaining_spans:
+        inner = _substitution_commands(span)
+        if inner is not None:
+            for inner_argv, _ in _shell_argvs_with_exit_propagation(
+                inner, outer_spans=outer_spans, _nesting=_nesting + 1, _budget=_budget
+            ):
+                results.append((inner_argv, False))
+
+    return results
 
 
 def _argv_runs(argv: list[str], run: WorkerRun) -> bool:
@@ -2815,10 +3467,114 @@ def _argv_runs(argv: list[str], run: WorkerRun) -> bool:
     return False
 
 
+def _positional_words(words: list[str], boolean_flag_patterns: list[str]) -> list[str]:
+    """Positional (non-flag) words from ``words``, skipping options and their values.
+
+    Stops option parsing at ``--``. A token starting with ``-`` (other than bare ``-``)
+    is skipped as a flag: one carrying ``=``, one matching ``boolean_flag_patterns``, or
+    a single-dash token longer than two characters (an attached short-flag value such as
+    ``-ndebug`` or ``-fmanifest.yaml``) consumes only itself; any other flag also
+    consumes the next token as its value when that token is bare ``-`` or does not start
+    with ``-``.
+    """
+    positionals: list[str] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word == _OPTION_TERMINATOR:
+            positionals.extend(words[index + 1 :])
+            break
+        if word.startswith(_OPTION_PREFIX) and word != _OPTION_PREFIX:
+            is_single_token = (
+                _OPTION_VALUE_SEPARATOR in word
+                or any(re.search(pattern, word) for pattern in boolean_flag_patterns)
+                or (not word.startswith(_LONG_OPTION_PREFIX) and len(word) > _SHORT_OPTION_LEN)
+            )
+            if not is_single_token and index + 1 < len(words):
+                next_word = words[index + 1]
+                if next_word == _OPTION_PREFIX or not next_word.startswith(_OPTION_PREFIX):
+                    index += 2
+                    continue
+            index += 1
+            continue
+        positionals.append(word)
+        index += 1
+    return positionals
+
+
 def _words_after_carry(words: list[str], run: WorkerRun) -> bool:
-    """Whether the words after the script carry every flag as an exact word and, for every word
-    pattern, some word that matches it on its own."""
-    return all(flag in words for flag in run.flags) and all(any(re.search(pattern, word) for word in words) for pattern in run.word_patterns)
+    """Whether the words after the script carry every flag as an exact word, for every word
+    pattern some word that matches it on its own, and (when ``positional_patterns`` is set)
+    leading positional words matching each pattern in order after skipping options and any
+    matching ``optional_leading_patterns``."""
+    if not (
+        all(flag in words for flag in run.flags)
+        and all(any(re.search(pattern, word) for word in words) for pattern in run.word_patterns)
+    ):
+        return False
+    if not run.positional_patterns:
+        return True
+    positionals = _positional_words(words, run.boolean_flag_patterns)
+    for pattern in run.optional_leading_patterns:
+        if positionals and re.search(pattern, positionals[0]):
+            positionals = positionals[1:]
+    if len(positionals) < len(run.positional_patterns):
+        return False
+    return all(
+        re.search(pattern, word) is not None
+        for pattern, word in zip(run.positional_patterns, positionals)
+    )
+
+
+def _code_call_text_and_clip(entry: dict[str, Any]) -> tuple[str | None, bool]:
+    """The command a ``terminal`` call ran, or the program an ``execute_code``
+    call ran, and whether the command came from a clipped head regex; (None, False)
+    for any other tool or a call that carries neither."""
+    if entry.get("name") not in _CODE_TOOLS:
+        return None, False
+    if _args_withheld(entry):
+        return None, False
+    args = entry.get("args")
+    if not isinstance(args, dict):
+        return None, False
+    target = _COMMAND_ARG if entry.get("name") == _TERMINAL_TOOL else _CODE_ARG
+    is_clipped = False
+    command: str | None = None
+    if set(args) == {"raw"} and isinstance(args["raw"], str):
+        raw = args["raw"]
+        clip = _CLIPPED_ARGS.search(raw)
+        if clip is not None:
+            text = raw[: clip.start()]
+            parsed = _read_clipped_args(text)
+            if target in parsed and isinstance(parsed[target], str):
+                command = parsed[target]
+            else:
+                is_clipped = True
+                head = _read_clipped_arg_head(text, target)
+                if head is not None:
+                    command = head
+                else:
+                    closed = _read_clipped_closed_top_level(text, target)
+                    if closed is not None:
+                        command = closed
+        else:
+            args_parsed = _clipped_string_args(raw, {_COMMAND_ARG: "", _CODE_ARG: ""})
+            if target in args_parsed and isinstance(args_parsed[target], str):
+                command = args_parsed[target]
+            else:
+                is_clipped = True
+                head_re = _CLIPPED_COMMAND_HEAD_RE if target == _COMMAND_ARG else _CLIPPED_CODE_HEAD_RE
+                head = head_re.search(raw)
+                if head is not None:
+                    try:
+                        command = json.loads('"' + head.group(1) + '"')
+                    except ValueError:
+                        command = head.group(1)
+    else:
+        val = args.get(target)
+        if isinstance(val, str):
+            command = val
+    return command, is_clipped
 
 
 def _code_call_text(entry: dict[str, Any]) -> str | None:
@@ -2828,32 +3584,12 @@ def _code_call_text(entry: dict[str, Any]) -> str | None:
     command is read out of the text, as ``tool_called`` reads its arguments,
     and one clipped inside the command itself keeps the head that survived,
     which carries the verb."""
-    if entry.get("name") not in _CODE_TOOLS:
-        return None
-    args = entry.get("args")
-    if not isinstance(args, dict):
-        return None
-    if set(args) == {"raw"} and isinstance(args["raw"], str):
-        raw = args["raw"]
-        args = _clipped_string_args(raw, {_COMMAND_ARG: "", _CODE_ARG: ""})
-        if _COMMAND_ARG not in args and _CODE_ARG not in args:
-            # The value itself was cut: read its head, as far as the clip kept it.
-            for name, head_re in ((_COMMAND_ARG, _CLIPPED_COMMAND_HEAD_RE), (_CODE_ARG, _CLIPPED_CODE_HEAD_RE)):
-                head = head_re.search(raw)
-                if head is not None:
-                    try:
-                        args = {name: json.loads('"' + head.group(1) + '"')}
-                    except ValueError:
-                        args = {name: head.group(1)}
-                    break
-    command = args.get(_COMMAND_ARG)
-    if entry.get("name") != _TERMINAL_TOOL:
-        command = args.get(_CODE_ARG)  # ``execute_code``: the program text is the command
-    return command if isinstance(command, str) else None
+    command, _ = _code_call_text_and_clip(entry)
+    return command
 
 
-def _worker_terminal_calls(trajectory: list[Any]) -> list[tuple[str, float | None, str, str, bool]]:
-    """``(card, at, command, result, failed)`` per tagged ``terminal`` or ``execute_code`` call, in call-time order.
+def _worker_terminal_calls(trajectory: list[Any]) -> list[tuple[str, float | None, str | None, str, bool, bool]]:
+    """``(card, at, command, result, succeeded, is_clipped)`` per tagged ``terminal`` or ``execute_code`` call, in call-time order.
 
     ``card`` is the entry's ``task`` tag (its ``session`` when a card is not
     recorded): the worker the call belongs to. The workers' entries reach
@@ -2862,27 +3598,38 @@ def _worker_terminal_calls(trajectory: list[Any]) -> list[tuple[str, float | Non
     sort is stable, and an entry whose ``at`` is not a number keeps its place
     at the front with ``at`` of ``None``, which the caller treats as a read
     it cannot order. ``at`` is the assistant turn's time, so tool calls one
-    turn issued together share it. The command is read as
-    :func:`_code_call_text` reads it, clipped arguments included. A result
-    that is not text reads as empty; ``failed`` is the pod's verdict on the
-    unclipped result (``status == "error"``), so it survives the clip.
+    turn issued together share it. An argument object clipped in the pod
+    arrives as ``{"raw": text}`` and the command is read out of the text, as
+    ``tool_called`` reads its arguments, and one clipped inside the command
+    itself keeps the head that survived, which carries the verb (or ``None``
+    if clipped before the command value opened). A result that is not text
+    reads as empty; ``succeeded`` is whether the pod recorded a completed
+    result with an exit code of 0 (``status == "completed"`` and an integer
+    exit code of 0, from ``exit_code`` or parsed from JSON ``result``; a
+    non-zero or unrecorded exit is ``False``; ``is_clipped`` is whether the
+    arguments were clipped by the pod).
     """
-    calls: list[tuple[str, float | None, str, str, bool]] = []
+    calls: list[tuple[str, float | None, str | None, str, bool, bool]] = []
     for entry in trajectory:
         if not isinstance(entry, dict) or not entry.get("agent"):
             continue
-        command = _code_call_text(entry)
-        if command is None:
+        command, is_clipped = _code_call_text_and_clip(entry)
+        if command is None and not is_clipped:
             continue
         at = entry.get("at")
         result = entry.get("result")
+        call_exit = entry.get("exit_code")
+        if call_exit is None and isinstance(result, str):
+            call_exit = worker_trajectory.extract_exit_code(result)
+        call_succeeded = entry.get("status") == "completed" and call_exit == 0
         calls.append(
             (
                 str(entry.get("task") or entry.get("session") or ""),
                 float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else None,
                 command,
                 result if isinstance(result, str) else "",
-                entry.get("status") == "error",
+                call_succeeded,
+                is_clipped,
             )
         )
     calls.sort(key=lambda call: float("-inf") if call[1] is None else call[1])
@@ -2933,13 +3680,8 @@ def _cut_command_texts(trajectory: list[Any]) -> frozenset[str]:
     for entry in trajectory:
         if not (isinstance(entry, dict) and entry.get("agent") and entry.get("name") in _CODE_TOOLS):
             continue
-        args = entry.get("args")
-        if not (isinstance(args, dict) and set(args) == {_CLIPPED_ARGS_KEY} and isinstance(args[_CLIPPED_ARGS_KEY], str)):
-            continue
-        if _clipped_string_args(args[_CLIPPED_ARGS_KEY], {_COMMAND_ARG: "", _CODE_ARG: ""}):
-            continue
-        command = _code_call_text(entry)
-        if command is not None:
+        command, is_clipped = _code_call_text_and_clip(entry)
+        if is_clipped and command is not None:
             cut.add(command)
     return frozenset(cut)
 
@@ -2973,6 +3715,21 @@ def _card_lineages(parents: dict[str, str], cards: list[str]) -> dict[str, str]:
         for member in component:
             lineage[member] = name
     return lineage
+
+
+def _format_traj_missing_reason(
+    runs: list[WorkerRun], argvs: list[list[str]]
+) -> str:
+    in_log = [r for r in runs if any(_argv_runs(argv, r) for argv in argvs)]
+    not_in_log = [r for r in runs if not any(_argv_runs(argv, r) for argv in argvs)]
+    parts = []
+    if in_log:
+        named = ", ".join(" ".join([run.script, *run.flags]) for run in in_log)
+        parts.append(_TRAJ_MISSING_CARD_LOG_REASON.format(named=named))
+    if not_in_log:
+        named = ", ".join(" ".join([run.script, *run.flags]) for run in not_in_log)
+        parts.append(_TRAJ_MISSING_NO_TRAJ_REASON.format(named=named))
+    return "; ".join(parts)
 
 
 @VERIFIERS.register("worker_commands")
@@ -3085,8 +3842,12 @@ class WorkerCommandsVerifier(BaseVerifier):
     ``required_runs``: each names a script (by basename, or module stem under
     ``-m``), flags and word patterns; some command's shell segment, read as an
     argv, must run it with those flags after it, a word matching each pattern,
-    and no ``-h``/``--help`` (:func:`_argv_runs`). ``forbidden_runs``: the same
-    shape, and no segment may run it. An argv tells a quoted mention of the
+    and no ``-h``/``--help`` (:func:`_argv_runs`). When ``succeeded: true``,
+    the terminal call running the command must have exited 0 (see :class:`WorkerRun`;
+    a non-zero or unrecorded exit does not count; graded from the worker
+    trajectory only, and a required run with ``succeeded: true`` and no worker
+    trajectory to read is not credited).
+    ``forbidden_runs``: the same shape without ``succeeded`` (which it rejects), and no segment may run it. An argv tells a quoted mention of the
     invocation from a run, where a pattern over the text cannot: a forbidden
     ``kubectl get`` of budgets is not met by ``grep "kubectl get pdb" SKILL.md``
     or an echoed sentence, where ``forbidden_patterns`` over the text would be.
@@ -3128,8 +3889,8 @@ class WorkerCommandsVerifier(BaseVerifier):
     log shows no program text); only
     delegated workers' logs or calls are read, never the router's, and a
     worker-filed card is read only as far as the trajectory capture reached
-    it (``worker_capture_gaps`` makes a clean read an error only under
-    ``after_result_pattern``); and a
+    it (``worker_capture_gaps`` makes a clean read an error under
+    ``after_result_pattern`` or when an uncredited ``succeeded: true`` run cannot be verified); and a
     command the shell resolved through an alias appears as typed; and a
     pattern reads the characters on the line, so a word the command splits
     with an empty quote or a backslash inside it (``compute''Metadata``) is
@@ -3155,8 +3916,8 @@ class WorkerCommandsVerifier(BaseVerifier):
     ``--``, the one positional ``flock`` and ``chroot`` take, and a redirect with
     its target -- and a program behind one that is not the script, a shell or an
     interpreter (``sudo ls``, ``nohup echo``) is a command of its own, not a run;
-    which flags take a value is not tabled, so the word after a bare flag is
-    read as its value (``sudo -n ls <script> --readiness`` is still credited);
+    which wrapper flags take a value is tabled, so a valueless flag like
+    ``sudo -n`` does not consume the command;
     and a run made through a script file or a shell's standard input
     (``bash run.sh``, ``nohup bash /tmp/run.sh &``, ``echo "<command>" | bash``,
     ``bash -s < run.sh``) is not read as one, since the argv names the file or
@@ -3172,7 +3933,11 @@ class WorkerCommandsVerifier(BaseVerifier):
     ``cat``, and does not. The typed read does not know which commands ran: a
     command behind ``&&`` or ``||``, in a branch that was not taken or in a
     function that was never called reads as a run. A card with no log line is read from its
-    typed calls by both. Under
+    typed calls by both; and ``succeeded: true`` on a required run checks the terminal call's
+    overall exit status from the worker trajectory (see ``WorkerRun.succeeded``
+    for the exit propagation and operator rules), while the dictated form is a bare
+    command or redirection.
+    Under
     ``after_result_pattern``: a refused command whose output the call discarded
     prints nothing into its result; a result is clipped in the pod at
     ``worker_trajectory.MAX_RESULT_CHARS``; a read whose output quotes the
@@ -3180,7 +3945,7 @@ class WorkerCommandsVerifier(BaseVerifier):
     typed, so a route behind a shell variable or an alias is not read; no tagged
     worker call at all, or no readable one (every code-tool call's argument
     withheld), is ``status="error"``, a withheld argument beside a readable call
-    is skipped, a worker whose tagged calls are all MCP calls grades as zero
+    is skipped (unless an uncredited ``succeeded: true`` run cannot be verified, which is ``status="error"``), a worker whose tagged calls are all MCP calls grades as zero
     commands, and a capture with gaps that found no forbidden command is
     ``status="error"``; a check with no forbidden set is not ordered, so an
     untimed call and a gap beside a satisfied required set do not error it,
@@ -3246,6 +4011,13 @@ class WorkerCommandsVerifier(BaseVerifier):
             raise ValueError("forbidden_result_patterns read results inside the window after_result_pattern opens; set both")
         return self
 
+    @model_validator(mode="after")
+    def _forbidden_runs_cannot_require_success(self) -> WorkerCommandsVerifier:
+        for run in self.forbidden_runs:
+            if run.succeeded:
+                raise ValueError("forbidden_runs cannot set succeeded: true; an attempted forbidden command trips the check regardless of exit status")
+        return self
+
     @field_validator("refused_result_pattern")
     @classmethod
     def _refused_pattern_compiles(cls, pattern: str | None) -> str | None:
@@ -3273,7 +4045,7 @@ class WorkerCommandsVerifier(BaseVerifier):
             # A line past the reader's limit is not known to be one command, so it is read.
             return False
 
-    def _forbidden_run_commands(self, snap: Any, calls: list[tuple[str, float | None, str, str, bool]], logged: set[str]) -> list[str]:
+    def _forbidden_run_commands(self, snap: Any, calls: list[tuple[str, float | None, str | None, str, bool, bool]], logged: set[str]) -> list[str]:
         """The commands the forbidden runs read when no window orders the calls: each card
         log row, the tagged calls of a card with no row, and a logged card's ``terminal``
         calls as typed, so a run on a later line of a call or behind a chain is read
@@ -3285,7 +4057,7 @@ class WorkerCommandsVerifier(BaseVerifier):
         and the check is an error unless a forbidden run was read."""
         rows = [(str(row.get("task") or ""), str(row.get("command", ""))) for row in snap.worker_commands]
         unjoined = "" in logged
-        children = [command for card, _, command, result, _ in calls if (unjoined or card not in logged) and not self._refused(command, result)]
+        children = [command for card, _, command, result, _, _ in calls if command is not None and (unjoined or card not in logged) and not self._refused(command, result)]
         if unjoined:
             return [command for _, command in rows] + children
         refused: dict[tuple[str, str], int] = {}
@@ -3304,7 +4076,6 @@ class WorkerCommandsVerifier(BaseVerifier):
         seen = set(rows)
         beside = [command for card, command in sorted(not_refused) if card in logged and (card, command) not in seen and not _holds_heredoc(command)]
         return read_rows + children + beside
-
     def _without_exempt_text(self, command: str, joined: bool = False) -> str:
         # ``joined``: the row's card typed a call the row may have joined lines of
         # (see the grep cut), so no exemption reads it and it is graded whole
@@ -3338,6 +4109,13 @@ class WorkerCommandsVerifier(BaseVerifier):
         forbidding = bool(self.forbidden_patterns or self.forbidden_runs or self.forbidden_result_patterns)
         # What the forbidden runs read; ``None`` is the typed set.
         run_commands: list[str] | None = None
+        has_succeeded_runs = any(run.succeeded for run in self.required_runs)
+        withheld_calls = sum(
+            1
+            for e in (snap.trajectory or ())
+            if isinstance(e, dict) and e.get("agent") and e.get("name") in _CODE_TOOLS and _args_withheld(e)
+        )
+        withheld = withheld_calls > 0
         if self.after_result_pattern is None:
             # ``None`` stays an error even when the trajectory carries tagged calls: it
             # means a filed card's log could not be read (or nothing was filed), and
@@ -3375,14 +4153,14 @@ class WorkerCommandsVerifier(BaseVerifier):
             logged = {str(row.get("task") or "") for row in snap.worker_commands}
             calls = _worker_terminal_calls(snap.trajectory)
             if "" in logged:
-                children = [command for _, _, command, _, _ in calls]
+                children = [command for _, _, command, _, _, _ in calls if command is not None]
                 if children:
                     sources = (
                         f" ({len(logged_commands)} from the filed cards' logs and {len(children)} tagged calls,"
                         " unjoined because a log row names no card, so a command may be counted twice)"
                     )
             else:
-                children = [command for card, _, command, _, _ in calls if card not in logged]
+                children = [command for card, _, command, _, _, _ in calls if card not in logged and command is not None]
                 # A log row shows a chain as its first command only (``printenv X + 1
                 # command``), so a run chained behind it is on no row (#4620). The
                 # required patterns and runs also read the logged cards' calls as
@@ -3395,7 +4173,7 @@ class WorkerCommandsVerifier(BaseVerifier):
                 # still takes an exempt call out of the required read, as it does a row.
                 if self.required_patterns or self.required_runs:
                     rows = set(logged_commands)
-                    beside_rows = [command for card, _, command, _, _ in calls if card in logged and command not in rows]
+                    beside_rows = [command for card, _, command, _, _, _ in calls if card in logged and command is not None and command not in rows]
                 joined = []
                 if children:
                     joined.append(f"{len(children)} from the tagged calls of cards with no log line")
@@ -3422,9 +4200,18 @@ class WorkerCommandsVerifier(BaseVerifier):
             windowed = typed
             if self.forbidden_runs:
                 run_commands = self._forbidden_run_commands(snap, calls, logged)
+            traj_calls = calls
+            no_traj_for_succeeded = False
+            if has_succeeded_runs and not traj_calls:
+                tagged = any(
+                    isinstance(e, dict) and e.get("agent") for e in (snap.trajectory or ())
+                )
+                if not tagged:
+                    no_traj_for_succeeded = True
         else:
+            no_traj_for_succeeded = False
             calls = _worker_terminal_calls(snap.trajectory)
-            if not calls:
+            if not calls or not any(call[2] is not None for call in calls):
                 # Tagged MCP calls beside an empty card log mean the worker typed nothing.
                 # No tagged entry at all, a card log that was not read or that shows commands
                 # the capture did not carry, or a withheld code-tool argument, is an error.
@@ -3437,9 +4224,10 @@ class WorkerCommandsVerifier(BaseVerifier):
                         elapsed_time=time.monotonic() - start,
                         reason=_NO_WORKER_TERMINAL_CALLS_REASON,
                     )
-            typed = [command for _, _, command, _, _ in calls]
+            typed = [command for _, _, command, _, _, _ in calls if command is not None]
+            calls_typed_count = len(typed)
             if self.refused_result_pattern is not None:
-                run_commands = [command for _, _, command, result, _ in calls if not self._refused(command, result)]
+                run_commands = [command for _, _, command, result, _, _ in calls if command is not None and not self._refused(command, result)]
             # The ordered check reads the calls alone: a log row has no time.
             # A check with no forbidden set keeps the card log as a source for
             # its required checks: the trajectory can be the narrower read (two
@@ -3450,8 +4238,8 @@ class WorkerCommandsVerifier(BaseVerifier):
                 joined = [row for row in (str(r.get("command") or "") for r in snap.worker_commands or []) if row and row not in seen]
                 typed += joined
                 if joined:
-                    sources = f" ({len(calls)} tagged calls as typed and {len(joined)} from the card log)"
-            untimed = [command for _, at, command, _, _ in calls if at is None]
+                    sources = f" ({calls_typed_count} tagged calls as typed and {len(joined)} from the card log)"
+            untimed = [command or "<clipped>" for _, at, command, _, _, _ in calls if at is None]
             # Only the window orders calls; a check with no forbidden set
             # grades nothing by time, so an untimed call cannot mislead it.
             if untimed and forbidding:
@@ -3462,22 +4250,23 @@ class WorkerCommandsVerifier(BaseVerifier):
                     elapsed_time=time.monotonic() - start,
                     reason=_UNTIMED_WORKER_CALLS_REASON.format(count=len(untimed), shown=shown),
                 )
-            lineage = _card_lineages(snap.worker_card_parents or {}, [c for c, _, _, _, _ in calls])
+            lineage = _card_lineages(snap.worker_card_parents or {}, [c for c, _, _, _, _, _ in calls])
             windowed = []
             opened: list[str] = []
             # A check with no forbidden set has nothing to grade after the
             # opener; its reasons say nothing about a window it never used.
-            for root in dict.fromkeys(lineage[c] for c, _, _, _, _ in calls) if forbidding else ():
+            for root in dict.fromkeys(lineage[c] for c, _, _, _, _, _ in calls) if forbidding else ():
                 mine = [call for call in calls if lineage[call[0]] == root]
-                opener = next((i for i, (_, _, _, result, _) in enumerate(mine) if re.search(self.after_result_pattern, result)), None)
+                opener = next((i for i, (_, _, _, result, _, _) in enumerate(mine) if re.search(self.after_result_pattern, result)), None)
                 if opener is None:
                     continue
                 opened_at = mine[opener][1]
-                later = [call for call in mine[opener + 1 :] if call[1] > opened_at]
-                windowed.extend(command for _, _, command, _, _ in later)
-                for _, _, command, result, _ in later:
-                    result_hits.extend((p, command) for p in self.forbidden_result_patterns if re.search(p, result))
-                opened.append(f"{len(later)} in the lineage of card {root} after {mine[opener][2][:_SHOWN_COMMAND_CHARS]!r}")
+                later = [call for call in mine[opener + 1 :] if opened_at is not None and call[1] is not None and call[1] > opened_at]
+                windowed.extend(command for _, _, command, _, _, _ in later if command is not None)
+                for _, _, command, result, _, _ in later:
+                    result_hits.extend((p, command or "<clipped>") for p in self.forbidden_result_patterns if re.search(p, result))
+                opener_cmd = mine[opener][2] or ""
+                opened.append(f"{len(later)} in the lineage of card {root} after {opener_cmd[:_SHOWN_COMMAND_CHARS]!r}")
             if not forbidding:
                 window = ""
             elif not opened:
@@ -3490,6 +4279,7 @@ class WorkerCommandsVerifier(BaseVerifier):
                     f"; {len(windowed)} issued after the first result matching "
                     f"{self.after_result_pattern!r}: " + "; ".join(opened)
                 )
+            traj_calls = calls
         # An exemption removes the text it matched and nothing else: the rest
         # of the line is what the forbidden list reads, and a command an
         # exemption touched is out of the required list. The forbidden list
@@ -3508,19 +4298,139 @@ class WorkerCommandsVerifier(BaseVerifier):
         cut, programs = _cut_command_texts(snap.trajectory), _program_texts(snap.trajectory)
         argvs, unread, refused = _argvs_and_first_unread(commands if self.required_runs else [], cut, programs)
         typed_argvs, typed_unread, typed_refused = _argvs_and_first_unread((typed if run_commands is None else run_commands) if self.forbidden_runs else [], cut, programs)
-        unrun = [run for run in self.required_runs if not any(_argv_runs(argv, run) for argv in argvs)]
+        card_commands = [
+            c for c in [row.get("command", "") for row in (snap.worker_commands or []) if row.get("command")]
+            if self._without_exempt_text(c, c in joined_rows) == c
+        ]
+        card_argvs, _, _ = _argvs_and_first_unread(card_commands if self.required_runs else [], cut, programs)
+
+        traj_eligible = [(cmd, succ, is_clipped) for _, _, cmd, _, succ, is_clipped in traj_calls if cmd is not None and self._without_exempt_text(cmd) == cmd]
+        traj_argv_entries: list[tuple[list[str], bool, bool, bool]] = []
+        traj_unread: tuple[str, ShellReadLimitError] | None = None
+        for cmd_text, call_succeeded, is_clipped in traj_eligible:
+            try:
+                entries = _shell_argvs_with_exit_propagation(cmd_text)
+                if not entries and is_clipped:
+                    for quote in _CUT_COMMAND_QUOTES:
+                        closed_entries = _shell_argvs_with_exit_propagation(cmd_text.rstrip(_SHELL_QUOTING_ESCAPE) + quote)
+                        if closed_entries:
+                            entries = closed_entries
+                            break
+                for argv, carries_exit in entries:
+                    traj_argv_entries.append((argv, call_succeeded, carries_exit, is_clipped))
+            except ShellReadLimitError as limit:
+                traj_unread = traj_unread or (cmd_text, limit)
+
+        unrun_missing: list[WorkerRun] = []
+        unrun_failed: list[WorkerRun] = []
+        unrun_masked: list[WorkerRun] = []
+        unrun_clipped: list[WorkerRun] = []
+        traj_missing: list[WorkerRun] = []
+        for run in self.required_runs:
+            if not run.succeeded:
+                if not any(_argv_runs(argv, run) for argv in argvs):
+                    unrun_missing.append(run)
+            else:
+                # Grade succeeded: true from worker trajectory only.
+                # A required run with succeeded: true and no trajectory to read is not credited.
+                if no_traj_for_succeeded:
+                    traj_missing.append(run)
+                    continue
+                matched_any = False
+                matched_masked = False
+                matched_clipped = False
+                matched_clipped_ok = False
+                succeeded = False
+                for argv, call_succeeded, carries_exit, is_clipped in traj_argv_entries:
+                    if _argv_runs(argv, run):
+                        if is_clipped:
+                            matched_clipped = True
+                            if call_succeeded:
+                                matched_clipped_ok = True
+                            continue
+                        matched_any = True
+                        if call_succeeded and carries_exit:
+                            succeeded = True
+                            break
+                        elif call_succeeded and not carries_exit:
+                            matched_masked = True
+                if not succeeded:
+                    if matched_clipped_ok:
+                        unrun_clipped.append(run)
+                    elif matched_any:
+                        if matched_masked:
+                            unrun_masked.append(run)
+                        else:
+                            unrun_failed.append(run)
+                    elif matched_clipped:
+                        unrun_failed.append(run)
+                    elif any(_argv_runs(argv, run) for argv in card_argvs):
+                        # The card log carries the command, but the trajectory capture missed it.
+                        # Discrepancy between capture sources: cannot verify exit code.
+                        traj_missing.append(run)
+                    else:
+                        unrun_missing.append(run)
         ran = [(run, argv) for run in self.forbidden_runs for argv in typed_argvs if _argv_runs(argv, run)]
         # A forbidden command that was read is conclusive whatever else was
-        # not; a missing required command, or a clean read, is not when the
-        # capture has gaps (the siblings' rule, ``worker_agents`` first).
-        partial = self.after_result_pattern is not None and snap.worker_capture_gaps
+        # not; under after_result_pattern, capture gaps make clearing forbidden
+        # patterns or missing required items inconclusive; on the standard path,
+        # card-log misses are conclusive (fail), credited runs pass, and capture
+        # gaps make only an uncredited succeeded: true run inconclusive (error).
+        uncredited_succeeded = [run for run in [*unrun_missing, *unrun_failed, *unrun_masked, *traj_missing, *unrun_clipped] if run.succeeded]
+        gaps = list(snap.worker_capture_gaps or ())
+        if withheld and uncredited_succeeded:
+            gaps.append("the pod withheld a worker terminal call's arguments")
+        has_window_forbidding = bool(self.after_result_pattern is not None and forbidding)
+        clipped_gap = False
+        for _, _, cmd, _, call_succeeded, is_clipped in traj_calls:
+            if not is_clipped:
+                continue
+            if has_window_forbidding and cmd is None:
+                clipped_gap = True
+                break
+            if uncredited_succeeded and call_succeeded:
+                if cmd is None:
+                    clipped_gap = True
+                    break
+                try:
+                    argv_entries = _shell_argvs_with_exit_propagation(cmd)
+                    if not argv_entries:
+                        for quote in _CUT_COMMAND_QUOTES:
+                            closed_entries = _shell_argvs_with_exit_propagation(cmd.rstrip(_SHELL_QUOTING_ESCAPE) + quote)
+                            if closed_entries:
+                                argv_entries = closed_entries
+                                break
+                except ShellReadLimitError as limit:
+                    traj_unread = traj_unread or (cmd, limit)
+                    argv_entries = []
+                if any(
+                    not any(_argv_runs(argv, run) for argv, _ in argv_entries)
+                    for run in uncredited_succeeded
+                ):
+                    clipped_gap = True
+                    break
+        if clipped_gap:
+            gaps.append("the pod clipped a worker terminal call's arguments")
+        gaps_str = "; ".join(gaps)
+
+        if self.after_result_pattern is not None:
+            partial = bool(gaps)
+            conclusive = bool(hits or ran)
+            failed = conclusive or bool((missing or unrun_missing or unrun_failed or unrun_masked) and not partial)
+        else:
+            partial = bool(gaps) and bool(uncredited_succeeded)
+            conclusive = bool(hits or ran or missing or (unread is None and any(not r.succeeded for r in unrun_missing)))
+            failed = conclusive or bool((unrun_missing or unrun_failed or unrun_masked) and not partial)
+
         # A line past the reader's limit is a gap of the same kind for the runs, with one
         # difference: a pattern reads the text of that line, so a missing required pattern is
         # conclusive. A required run that is still missing is not when a line of the commands
         # was not read; with each of them read it is a fail whatever a typed line holds. A clean
         # read of the forbidden runs is not when a typed line was not read. Not a pass and not a
         # fail; a capture with gaps keeps its own error, below.
-        past_limit = None if hits or ran or missing else (unread if unrun else typed_unread)
+        effective_unread = unread or traj_unread
+        unrun_candidates = [*unrun_missing, *unrun_failed, *unrun_masked, *unrun_clipped, *traj_missing]
+        past_limit = None if hits or ran or missing else (effective_unread if unrun_candidates else typed_unread)
         if past_limit is not None and not partial:
             return VerificationResult(
                 success=False,
@@ -3534,7 +4444,7 @@ class WorkerCommandsVerifier(BaseVerifier):
         # the words of one of them.
         not_read = None
         if not (hits or ran or missing):
-            not_read = _refused_part_naming(refused, unrun) if unrun else _refused_part_naming(typed_refused, self.forbidden_runs)
+            not_read = _refused_part_naming(refused, unrun_candidates) if unrun_candidates else _refused_part_naming(typed_refused, self.forbidden_runs)
         if not_read is not None and not partial:
             return VerificationResult(
                 success=False,
@@ -3542,19 +4452,63 @@ class WorkerCommandsVerifier(BaseVerifier):
                 elapsed_time=time.monotonic() - start,
                 reason=_SHELL_UNREAD_PART_REASON.format(shown=not_read[0][:_SHOWN_COMMAND_CHARS], script=not_read[1]),
             )
-        if hits or ran or ((missing or unrun) and not partial):
+
+        if failed:
             parts = []
             if missing:
                 parts.append(
                     f"no worker command matched required pattern(s) {missing} "
                     f"across {len(commands)} command(s){exempted}{sources}"
                 )
-            if unrun:
-                named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun)
-                parts.append(
-                    f"no worker command ran {named} across {len(commands)} command(s){sources}"
-                    + (_UNREAD_COMMAND_NOTE if unread is not None else "")
-                )
+            if partial:
+                unrun_missing_reported = [r for r in unrun_missing if not r.succeeded]
+                if unrun_missing_reported:
+                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_missing_reported)
+                    parts.append(
+                        f"no worker command ran {named} across {len(commands)} command(s){sources}"
+                        + (_UNREAD_COMMAND_NOTE if effective_unread is not None else "")
+                    )
+                if unrun_failed:
+                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_failed)
+                    parts.append(
+                        f"{named} ran but exited non-zero (or its exit was not recorded); "
+                        f"a retry may sit in the unread part ({gaps_str})"
+                    )
+                if unrun_masked:
+                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_masked)
+                    parts.append(
+                        _UNRUN_MASKED_REASON.format(named=named)
+                        + f"; a clean run may sit in the unread part ({gaps_str})"
+                    )
+                if unrun_clipped:
+                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped)
+                    parts.append(_UNRUN_CLIPPED_REASON.format(named=named))
+                if traj_missing:
+                    parts.append(_format_traj_missing_reason(traj_missing, card_argvs))
+                filtered_unseen = [r for r in unrun_missing if r.succeeded]
+                if filtered_unseen:
+                    named = ", ".join(" ".join([run.script, *run.flags]) for run in filtered_unseen)
+                    parts.append(f"{named} not seen in what was read")
+            else:
+                unrun_missing_reported = unrun_missing
+                unrun_failed_reported = unrun_failed
+                if unrun_missing_reported:
+                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_missing_reported)
+                    parts.append(
+                        f"no worker command ran {named} across {len(commands)} command(s){sources}"
+                        + (_UNREAD_COMMAND_NOTE if effective_unread is not None else "")
+                    )
+                if unrun_failed_reported:
+                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_failed_reported)
+                    parts.append(f"{named} ran but exited non-zero (or its exit was not recorded)")
+                if unrun_masked:
+                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_masked)
+                    parts.append(_UNRUN_MASKED_REASON.format(named=named))
+                if unrun_clipped:
+                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped)
+                    parts.append(_UNRUN_CLIPPED_REASON.format(named=named))
+                if traj_missing:
+                    parts.append(_format_traj_missing_reason(traj_missing, card_argvs))
             if hits:
                 shown = "; ".join(
                     f"{p!r} matched {c[:_SHOWN_COMMAND_CHARS]!r}"
@@ -3575,20 +4529,124 @@ class WorkerCommandsVerifier(BaseVerifier):
                 elapsed_time=time.monotonic() - start,
                 reason="; ".join(parts) + window,
             )
-        # A required command that was read is conclusive the same way: a gap
-        # beside a satisfied required set errors only a check that also has a
-        # forbidden set to clear.
-        if partial and (forbidding or missing or unrun):
-            unseen = f"; required pattern(s) {missing} not seen in what was read" if missing else ""
-            reason = _PARTIAL_WORKER_CAPTURE_REASON.format(gaps="; ".join(snap.worker_capture_gaps)) + unseen + window
-            if not forbidding:
-                not_seen = [f"pattern {p!r}" for p in missing] + [" ".join(["run", run.script, *run.flags]) for run in unrun]
-                reason = _PARTIAL_REQUIRED_CAPTURE_REASON.format(gaps="; ".join(snap.worker_capture_gaps), unseen=", ".join(not_seen))
+        if partial:
+            if self.after_result_pattern is not None:
+                # A required command that was read is conclusive the same way: a gap
+                # beside a satisfied required set errors only a check that also has a
+                # forbidden set to clear.
+                if not forbidding and not (missing or unrun_missing or unrun_failed or unrun_masked or unrun_clipped or traj_missing):
+                    pass
+                else:
+                    unseen = f"; required pattern(s) {missing} not seen in what was read" if missing else ""
+                    if not forbidding:
+                        not_seen = [f"pattern {p!r}" for p in missing] + [
+                            " ".join(["run", run.script, *run.flags])
+                            for run in unrun_missing
+                        ]
+                        details = []
+                        if unrun_failed:
+                            named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_failed)
+                            details.append(
+                                f"{named} ran but exited non-zero (or its exit was not recorded); "
+                                f"a retry may sit in the unread part ({gaps_str})"
+                            )
+                        if unrun_masked:
+                            named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_masked)
+                            details.append(
+                                _UNRUN_MASKED_REASON.format(named=named)
+                                + f"; a clean run may sit in the unread part ({gaps_str})"
+                            )
+                        if unrun_clipped:
+                            named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped)
+                            details.append(_UNRUN_CLIPPED_REASON.format(named=named))
+                        if traj_missing:
+                            details.append(_format_traj_missing_reason(traj_missing, card_argvs))
+                        if not_seen:
+                            reason = _PARTIAL_REQUIRED_CAPTURE_REASON.format(
+                                gaps=gaps_str,
+                                unseen=", ".join(not_seen),
+                            )
+                            if details:
+                                reason += "; " + "; ".join(details)
+                        else:
+                            reason = (
+                                f"the worker-trajectory capture was partial ({gaps_str}), "
+                                f"so required run(s) requiring success could not be verified: "
+                                + "; ".join(details)
+                            )
+                    else:
+                        unrun_parts = []
+                        if unrun_failed:
+                            named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_failed)
+                            unrun_parts.append(f"{named} ran but exited non-zero (or its exit was not recorded)")
+                        if unrun_masked:
+                            named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_masked)
+                            unrun_parts.append(_UNRUN_MASKED_REASON.format(named=named))
+                        if unrun_clipped:
+                            named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped)
+                            unrun_parts.append(_UNRUN_CLIPPED_REASON.format(named=named))
+                        if unrun_missing:
+                            named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_missing)
+                            unrun_parts.append(f"required run(s) {named} not seen in what was read")
+                        if traj_missing:
+                            unrun_parts.append(_format_traj_missing_reason(traj_missing, card_argvs))
+                        unrun_extra = ("; " + "; ".join(unrun_parts)) if unrun_parts else ""
+                        reason = _PARTIAL_WORKER_CAPTURE_REASON.format(gaps=gaps_str) + unseen + unrun_extra + window
+                    return VerificationResult(
+                        success=False,
+                        status="error",
+                        elapsed_time=time.monotonic() - start,
+                        reason=reason,
+                    )
+            else:
+                details = []
+                if unrun_failed:
+                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_failed)
+                    details.append(
+                        f"{named} ran but exited non-zero (or its exit was not recorded); "
+                        f"a retry may sit in the unread part ({gaps_str})"
+                    )
+                if unrun_masked:
+                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_masked)
+                    details.append(
+                        _UNRUN_MASKED_REASON.format(named=named)
+                        + f"; a clean run may sit in the unread part ({gaps_str})"
+                    )
+                if unrun_clipped:
+                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped)
+                    details.append(_UNRUN_CLIPPED_REASON.format(named=named))
+                if traj_missing:
+                    details.append(_format_traj_missing_reason(traj_missing, card_argvs))
+                unseen_succeeded = [r for r in unrun_missing if r.succeeded]
+                if unseen_succeeded:
+                    named = ", ".join(" ".join([run.script, *run.flags]) for run in unseen_succeeded)
+                    details.append(f"{named} not seen in what was read")
+                reason = (
+                    f"the worker-trajectory capture was partial ({gaps_str}), "
+                    f"so required run(s) requiring success could not be verified: "
+                    + "; ".join(details)
+                )
+                return VerificationResult(
+                    success=False,
+                    status="error",
+                    elapsed_time=time.monotonic() - start,
+                    reason=reason,
+                )
+        if traj_missing or unrun_clipped:
+            reasons = []
+            if traj_missing:
+                if no_traj_for_succeeded:
+                    reasons.append(_NO_WORKER_TERMINAL_CALLS_SUCCEEDED_REASON)
+                else:
+                    reasons.append(_format_traj_missing_reason(traj_missing, card_argvs))
+            if unrun_clipped:
+                named = ", ".join(" ".join([run.script, *run.flags]) for run in unrun_clipped)
+                reasons.append(_UNRUN_CLIPPED_REASON.format(named=named))
             return VerificationResult(
                 success=False,
                 status="error",
                 elapsed_time=time.monotonic() - start,
-                reason=reason,
+                reason="; ".join(reasons),
             )
         return VerificationResult(
             success=True,
@@ -3688,8 +4746,14 @@ class WorkerAgentsVerifier(BaseVerifier):
 
 _NO_CHILD_ADDRESSEES_REASON = (
     "the run did not report whom its chain delegated to: the record came through a "
-    "transport other than the inject door, or a door older than its childAddressees "
-    "field, so this check could not be evaluated"
+    "transport that shows no chain (the api transport), or a gateway older than its "
+    "childAddressees field, so this check could not be evaluated"
+)
+
+_NO_CHILD_COUNT_REASON = (
+    "the run did not report how many children its chain delegated: the record came "
+    "through a transport that shows no chain (the api transport), or a gateway older "
+    "than its childCount field, so min_children/max_children could not be evaluated"
 )
 
 
@@ -3699,24 +4763,37 @@ class DelegatedToVerifier(BaseVerifier):
 
     The inject door's read route names each child task's addressee once, in
     the order delegated (``childAddressees``): an AgentProfile's name, or
-    ``platform``. The harness keeps that on the transcript
-    (``TranscriptSnapshot.child_addressees``). This reads it and nothing
-    else, so a case can grade which agent a session chose, which neither the
-    answer nor the trajectory says.
+    ``platform``. A door ask (:data:`a2a_door.DIRECTIVE`) reads the same two
+    values from the ended A2A door task's metadata. The harness keeps that on the transcript
+    (``TranscriptSnapshot.child_addressees``), and the chain's child-task
+    count (``childCount``, ``TranscriptSnapshot.child_count``). This reads
+    those and nothing else, so a case can grade which agent a session chose,
+    and how often, which neither the answer nor the trajectory says.
 
     ``required_addressees``: Python regular expressions, each of which must
     ``re.fullmatch`` at least one addressee.
     ``forbidden_addressees``: Python regular expressions, none of which may
-    ``re.fullmatch`` any addressee. At least one of the two lists is set.
+    ``re.fullmatch`` any addressee.
+    ``min_children`` / ``max_children``: bounds, inclusive, on how many child
+    tasks the chain minted (``childCount``, kept as
+    ``TranscriptSnapshot.child_count``). That counts every delegation, so a
+    chain that delegated to ``platform`` three times counts 3 where the
+    addressees name ``platform`` once; ``min_children: 1`` with
+    ``max_children: 1`` asserts exactly one delegation. Non-negative, and
+    ``min_children`` is no greater than ``max_children``.
+    At least one of the four is set.
 
     Fails closed: a run that could not say (the api transport, which no CI
-    lane uses, or a door older than the field) is ``status="error"``, never
-    a pass or a fail.
+    lane uses, or a gateway older than the field) is ``status="error"``, never
+    a pass or a fail. The addressees are needed on every run; the count only
+    when a bound is set.
     """
 
     type: Literal["delegated_to"]
     required_addressees: list[str] = Field(default_factory=list)
     forbidden_addressees: list[str] = Field(default_factory=list)
+    min_children: int | None = Field(default=None, ge=0)
+    max_children: int | None = Field(default=None, ge=0)
 
     @field_validator("required_addressees", "forbidden_addressees")
     @classmethod
@@ -3727,9 +4804,29 @@ class DelegatedToVerifier(BaseVerifier):
         return patterns
 
     @model_validator(mode="after")
-    def _one_list_set(self) -> "DelegatedToVerifier":
-        if not self.required_addressees and not self.forbidden_addressees:
-            raise ValueError("delegated_to needs required_addressees, forbidden_addressees, or both")
+    def _one_check_set(self) -> "DelegatedToVerifier":
+        if (
+            not self.required_addressees
+            and not self.forbidden_addressees
+            and self.min_children is None
+            and self.max_children is None
+        ):
+            raise ValueError(
+                "delegated_to needs at least one of required_addressees, forbidden_addressees, "
+                "min_children, max_children"
+            )
+        if (
+            self.min_children == 0
+            and self.max_children is None
+            and not self.required_addressees
+            and not self.forbidden_addressees
+        ):
+            # Every count is at least 0, so this alone could never fail.
+            raise ValueError("delegated_to min_children: 0 alone checks nothing; set a bound that can fail")
+        if self.min_children is not None and self.max_children is not None and self.min_children > self.max_children:
+            raise ValueError(
+                f"delegated_to min_children ({self.min_children}) is greater than max_children ({self.max_children})"
+            )
         return self
 
     def verify(self, timeout_sec: float) -> VerificationResult:
@@ -3749,16 +4846,33 @@ class DelegatedToVerifier(BaseVerifier):
                 elapsed_time=time.monotonic() - start,
                 reason=_NO_CHILD_ADDRESSEES_REASON,
             )
+        counted = self.min_children is not None or self.max_children is not None
+        if counted and snap.child_count is None:
+            return VerificationResult(
+                success=False,
+                status="error",
+                elapsed_time=time.monotonic() - start,
+                reason=_NO_CHILD_COUNT_REASON,
+            )
         addressees = list(snap.child_addressees)
         missing = [p for p in self.required_addressees if not any(re.fullmatch(p, a) for a in addressees)]
         forbidden = [a for a in addressees if any(re.fullmatch(p, a) for p in self.forbidden_addressees)]
+        count = snap.child_count
+        too_few = count is not None and self.min_children is not None and count < self.min_children
+        too_many = count is not None and self.max_children is not None and count > self.max_children
         seen = addressees or "nobody"
-        if missing or forbidden:
+        if counted:
+            seen = f"{seen} in {count} child task(s)"
+        if missing or forbidden or too_few or too_many:
             parts = []
             if missing:
                 parts.append(f"no delegation went to an addressee matching {missing}")
             if forbidden:
                 parts.append(f"the chain delegated to forbidden addressee(s) {forbidden}")
+            if too_few:
+                parts.append(f"the chain minted {count} child task(s), fewer than min_children {self.min_children}")
+            if too_many:
+                parts.append(f"the chain minted {count} child task(s), more than max_children {self.max_children}")
             return VerificationResult(
                 success=False,
                 elapsed_time=time.monotonic() - start,
@@ -3769,6 +4883,252 @@ class DelegatedToVerifier(BaseVerifier):
             elapsed_time=time.monotonic() - start,
             reason=f"the chain delegated to {seen}",
         )
+
+
+def _word_count(text: str) -> int:
+    """The words in ``text``: tokens with a letter or digit, so an emoji is none."""
+    return sum(1 for w in text.split() if any(ch.isalnum() for ch in w))
+
+
+# How much of the answer's headline a reply_chat reason quotes, so a failure
+# names the message it read without echoing a long answer.
+_REPLY_CHAT_HEADLINE_ECHO = 80
+# And how much of the first over-long option label it quotes.
+_REPLY_CHAT_LABEL_ECHO = 60
+
+_NO_ANSWER_CHAT_REASON = (
+    "the run did not report the chat message its answer was laid out with: the record came "
+    "through a transport other than the inject door, or the door rebuilt the answer after a "
+    "restart and kept no chat entry, so this check could not be evaluated"
+)
+
+
+# The fewest words a sentence headline holds: "Checkout is down." has three, so
+# a headline under four is a label or a fragment more often than a sentence.
+_HEADLINE_SENTENCE_MIN_WORDS = 4
+# A sentence that trails off rather than ends.
+_TRAILING_OFF = ("...", "\u2026")
+# What may follow a sentence's stop: closing quotes, brackets and emphasis.
+_SENTENCE_CLOSERS = "\"'\u201d\u2019)]*_`"
+
+
+def _headline_sentence(final_message: str, headline: str) -> tuple[str, str]:
+    """``(problem, unknown)`` for ``headline_sentence``: ``("", "")`` on a pass.
+
+    Reads the presenter's own split (:mod:`kube_agents_bench.presenter`), never a
+    copy of its rules:
+
+    1. The answer is ``chat_shape.answer_text`` of the final message, less its
+       trailing step lines (``slack_moments.visible_text``).
+    2. Guard: ``slack_presenter.split_answer`` of that text must give the very
+       headline the chat message carries. When it doesn't, the bench is reading
+       a different text from the one chat laid out (a delegated hand-off, a
+       restart's rebuild, or the two ports drifting), so the answer is
+       ``unknown``, an error, never a pass or a fail.
+    3. The first sentence as written is ``slack_presenter.split_lead`` with
+       ``cut=False``: unclipped, and with no ``.`` or ``…`` the presenter adds
+       at a cut, so a long label stays a label. It passes when, made plain, it
+       ends on ``.``, ``!`` or ``?`` (closing quotes, brackets or emphasis may
+       follow) and holds at least :data:`_HEADLINE_SENTENCE_MIN_WORDS` words,
+       and its stop is not an abbreviation's or a trailing off.
+
+    A sentence that opens on a label and then goes on
+    (``**What it covers:** drains.``) passes: telling it apart needs the
+    presenter's own emphasis parse, not a copy of it in the bench (#8207).
+    """
+    from kube_agents_bench import chat_shape, presenter
+
+    loaded = presenter.load()
+    if loaded is None:
+        return "", (
+            f"the presenter could not be loaded from {presenter.presenter_dir()}, so whether the "
+            "headline is a sentence could not be evaluated"
+        )
+    slack_presenter, slack_moments = loaded
+    text = slack_moments.visible_text(chat_shape.answer_text(final_message))
+    if slack_presenter.split_answer(text)[0] != headline:
+        return "", (
+            "the answer text the run recorded does not give the chat message's headline, so the "
+            "bench would read a different message from the one chat showed; whether the headline "
+            "is a sentence could not be evaluated"
+        )
+    lead = slack_presenter.split_lead(text, cut=False)[0]
+    sentence = slack_presenter._plain(lead).strip()
+    words = _word_count(sentence)
+    end = sentence.rstrip(_SENTENCE_CLOSERS)
+    echo = sentence[:_REPLY_CHAT_HEADLINE_ECHO]
+    if not end.endswith((".", "!", "?")) or end.endswith(_TRAILING_OFF):
+        return f"the answer's first sentence ends without a stop: a label or a fragment, not a sentence ({echo!r})", ""
+    # The presenter's own abbreviation rule: "…, i.e." or "… vs." has not ended.
+    stem = end[:-1] + "." if end.endswith(".") else ""
+    if stem and slack_presenter.ABBREVIATION_END.search(stem, max(0, len(stem) - slack_presenter.ABBREVIATION_TAIL)):
+        return f"the answer's first sentence ends on an abbreviation, not a stop ({echo!r})", ""
+    if words < _HEADLINE_SENTENCE_MIN_WORDS:
+        return (
+            f"the answer's first sentence is {words} word(s), fewer than {_HEADLINE_SENTENCE_MIN_WORDS}: "
+            f"a label, not a sentence ({echo!r})"
+        ), ""
+    return "", ""
+def _reply_chat_words(chat: dict[str, Any]) -> str:
+    """Every text a kube-agents.chat/v1 message carries, one per line, as a
+    backend renders it (a2a/lib/chatmsg/message.go): the headline, note and
+    detail; each row's text and detail; the after lines; the fold's title,
+    text and table; each choice's and link's label; and the plan's title and
+    each item's title, steps, note and result."""
+
+    def dicts(key: str, parent: dict[str, Any] = chat) -> list[dict[str, Any]]:
+        return [item for item in parent.get(key) or [] if isinstance(item, dict)]
+
+    texts: list[Any] = [chat.get(key) for key in ("headline", "note", "detail")]
+    texts += [row.get(key) for row in dicts("rows") for key in ("text", "detail")]
+    texts += list(chat.get("after") or [])
+    fold = chat.get("fold")
+    if isinstance(fold, dict):
+        texts += [fold.get("title"), fold.get("text")]
+        table = fold.get("table")
+        if isinstance(table, dict):
+            texts += list(table.get("columns") or [])
+            texts += [cell for row in table.get("rows") or [] if isinstance(row, list) for cell in row]
+    texts += [item.get("text") for item in dicts("choices") + dicts("links")]
+    plan = chat.get("plan")
+    if isinstance(plan, dict):
+        texts.append(plan.get("title"))
+        for item in dicts("items", plan):
+            texts += [item.get("title"), item.get("note"), item.get("result")]
+            texts += list(item.get("steps") or [])
+    return "\n".join(str(t) for t in texts if t)
+
+
+@VERIFIERS.register("reply_chat")
+class ReplyChatVerifier(BaseVerifier):
+    """Checks the chat message the answer was laid out with (kube-agents.chat/v1).
+
+    A chat user reads the answer's layout, not only its words: a bold
+    headline, the rest folded, its options as buttons, and one button for a
+    declared next step (spec-a2a-payloads.md, "Chat messages"). The inject
+    door records the chat message each post was laid out with, and the
+    harness keeps the answer's (``TranscriptSnapshot.answer_chat``). This
+    reads that and nothing else.
+
+    ``headline``: the answer has a non-empty headline.
+    ``next_step``: exactly one choice is a next step (``next: true``).
+    ``min_choices``: at least this many choices that are not a next step,
+    the options an answer offers to choose between.
+    ``max_option_words``: every option (a choice that is not a next step) is
+    at most this many words: a short name for the button, not a sentence. It
+    reads no option as a pass, so pair it with ``min_choices``.
+    ``headline_sentence``: the headline is a whole sentence, not a label
+    (``PodDisruptionBudgets:``) or a fragment: the answer's first sentence as
+    written ends on ``.``, ``!`` or ``?`` and holds at least
+    :data:`_HEADLINE_SENTENCE_MIN_WORDS` words. See :func:`_headline_sentence`.
+    ``any_of_patterns``: at least one regular expression matches the
+    message's words. ``forbidden_patterns``: none does. The words are every
+    text the message carries (``_reply_chat_words``), one per line,
+    normalized as ``report_contains`` normalizes its pattern surface
+    (``pattern_surface``: Markdown emphasis dropped, whitespace collapsed,
+    lowercased) and searched without regard to case. They are the answer's
+    own words alone: ``report_contains`` reads the delivered card results
+    with them, and so can't tell what the session said from what a card's
+    report said after it.
+    At least one is set.
+
+    An answer laid out with no chat message fails every check. Fails closed: a
+    run that could not say (the api transport, which no CI lane uses) is
+    ``status="error"``, never a pass or a fail, and so is an answer the door
+    rebuilt after a restart, which keeps no chat entry. A door older than the
+    chat entry records none, which reads as an answer with none.
+    """
+
+    type: Literal["reply_chat"]
+    headline: bool = False
+    next_step: bool = False
+    min_choices: int | None = Field(default=None, ge=1)
+    max_option_words: int | None = Field(default=None, ge=1)
+    headline_sentence: bool = False
+    any_of_patterns: list[str] = Field(default_factory=list)
+    forbidden_patterns: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _one_check_set(self) -> "ReplyChatVerifier":
+        if (
+            not self.headline
+            and not self.next_step
+            and self.min_choices is None
+            and not self.any_of_patterns
+            and not self.forbidden_patterns
+            and self.max_option_words is None
+            and not self.headline_sentence
+        ):
+            raise ValueError(
+                "reply_chat needs at least one of headline, next_step, min_choices, "
+                "max_option_words, any_of_patterns, forbidden_patterns, headline_sentence"
+            )
+        for pattern in self.any_of_patterns + self.forbidden_patterns:
+            if not pattern.strip():
+                raise ValueError("reply_chat patterns must not be empty")
+            try:
+                re.compile(pattern)
+            except re.error as err:
+                raise ValueError(f"reply_chat pattern {pattern!r} does not compile: {err}") from err
+        return self
+
+    def verify(self, timeout_sec: float) -> VerificationResult:
+        start = time.monotonic()
+        snap = transcript.get()
+        if snap is None:
+            return VerificationResult(
+                success=False, status="error", elapsed_time=time.monotonic() - start, reason=_NO_TRANSCRIPT_REASON
+            )
+        if snap.answer_chat is None:
+            return VerificationResult(
+                success=False, status="error", elapsed_time=time.monotonic() - start, reason=_NO_ANSWER_CHAT_REASON
+            )
+        chat = snap.answer_chat
+        if not chat:
+            return VerificationResult(
+                success=False,
+                elapsed_time=time.monotonic() - start,
+                reason="the answer was posted as text alone: it carried no chat message to lay it out",
+            )
+        choices = [c for c in chat.get("choices") or [] if isinstance(c, dict)]
+        steps = [c for c in choices if c.get("next") is True]
+        options = [c for c in choices if c.get("next") is not True]
+        headline = str(chat.get("headline") or "").strip()
+        problems = []
+        if self.headline and not headline:
+            problems.append("the answer's chat message has no headline")
+        if self.next_step and len(steps) != 1:
+            problems.append(f"the answer offers {len(steps)} next-step button(s), not exactly one")
+        if self.min_choices is not None and len(options) < self.min_choices:
+            problems.append(f"the answer offers {len(options)} choice(s), fewer than {self.min_choices}")
+        if self.max_option_words is not None:
+            long = [str(c.get("text") or "") for c in options if _word_count(str(c.get("text") or "")) > self.max_option_words]
+            if long:
+                problems.append(f"{len(long)} option label(s) run past {self.max_option_words} words: {long[0][:_REPLY_CHAT_LABEL_ECHO]!r}")
+        if self.headline_sentence and not headline:
+            problems.append("the answer's chat message has no headline to read as a sentence")
+        elif self.headline_sentence:
+            problem, unknown = _headline_sentence(snap.final_message or "", headline)
+            if unknown:
+                return VerificationResult(
+                    success=False, status="error", elapsed_time=time.monotonic() - start, reason=unknown
+                )
+            if problem:
+                problems.append(problem)
+        # The surface report_contains searches its patterns over: Markdown
+        # emphasis dropped and whitespace collapsed, line by line.
+        words = pattern_surface(_reply_chat_words(chat))
+        if self.any_of_patterns and not any(re.search(p, words, re.IGNORECASE) for p in self.any_of_patterns):
+            problems.append("the answer's words match none of any_of_patterns")
+        banned = [p for p in self.forbidden_patterns if re.search(p, words, re.IGNORECASE)]
+        if banned:
+            problems.append(f"the answer's words match forbidden pattern(s) {banned}")
+        seen = f"headline {headline[:_REPLY_CHAT_HEADLINE_ECHO]!r}, {len(options)} choice(s), {len(steps)} next step(s)"
+        if problems:
+            return VerificationResult(
+                success=False, elapsed_time=time.monotonic() - start, reason=f"{'; '.join(problems)} ({seen})"
+            )
+        return VerificationResult(success=True, elapsed_time=time.monotonic() - start, reason=seen)
 
 
 # The dispatcher's record of a worker that ran out of its turn budget: the
@@ -4291,7 +5651,7 @@ class VerifiedClaimsBackedVerifier(BaseVerifier):
             what = "calls claims verified with" if labelled else "has"
             return done("fail", f"the reply {what} {len(blocks)} evidence block(s) (a $ command fence, then an "
                         f"output fence); at least {self.min_blocks} required")
-        calls = [(command, result) for _, _, command, result, _ in _worker_terminal_calls(snap.trajectory)]
+        calls = [(command, result) for _, _, command, result, *_ in _worker_terminal_calls(snap.trajectory) if command is not None]
         withheld = any(
             entry.get("agent") and entry.get("name") in _CODE_TOOLS and _args_withheld(entry)
             for entry in snap.trajectory if isinstance(entry, dict)
@@ -5219,6 +6579,21 @@ class LedgerIssueContainsVerifier(BaseVerifier):
     required_phrases: list[str] = Field(default_factory=list)
     forbidden_phrases: list[str] = Field(default_factory=list)
     any_of_phrases: list[str] = Field(default_factory=list)
+    # The regex forms, for a claim no one substring binds: a findings row is
+    # ``| [`<id>`](#user-content-finding-<id>) | <severity> | `<cluster>` | <state> |``
+    # and the id carries the project and location between the check slug and
+    # the cluster name, so only a pattern ties a check, a cluster and a
+    # severity to one row (through the id in the anchor, which the severity
+    # cell follows). Each is ``re.search``ed, as ``report_contains`` does, over
+    # the text the phrases are read from under the same ``scope``, lowercased
+    # and matched without regard to case, as the phrases are. The line breaks
+    # are kept, so a `.` stays on one table row, or on one id under
+    # ``finding_ids``; a body's hidden id block holds every id on ONE line, so
+    # a body pattern bounds its gaps with a class and not `.*`. Every required
+    # pattern must match; no forbidden pattern may. No ``{cluster:<slot>}`` is
+    # expanded here; one is refused at load.
+    required_patterns: list[str] = Field(default_factory=list)
+    forbidden_patterns: list[str] = Field(default_factory=list)
     scope: Literal["body", "finding_ids", "finding"] = "body"
     # The check whose findings ``scope: finding`` reads: the first segment of
     # the finding id, ``no-memory-limit`` in
@@ -5242,6 +6617,30 @@ class LedgerIssueContainsVerifier(BaseVerifier):
         raw = self.finding_check
         names = [raw] if isinstance(raw, str) else list(raw or [])
         return [n.strip() for n in names if n and n.strip()]
+
+    @field_validator("required_patterns", "forbidden_patterns")
+    @classmethod
+    def _patterns_compile(cls, patterns: list[str]) -> list[str]:
+        for pattern in patterns:
+            # Not expanded by this check: it would compile as literal text and
+            # never match, an inert forbid or a miss on every run.
+            if _CLUSTER_PLACEHOLDER_LOOSE.search(pattern):
+                raise ValueError(
+                    f"pattern {pattern!r} carries a cluster placeholder, which only report_contains "
+                    "expands; here it is literal text that never matches"
+                )
+            if _MODEL_PLACEHOLDER_LOOSE.search(pattern):
+                raise ValueError(
+                    f"pattern {pattern!r} carries a model placeholder, which only report_contains "
+                    "expands; here it is literal text that never matches"
+                )
+            try:
+                re.compile(pattern, _LEDGER_PATTERN_FLAGS)
+            except re.error as exc:
+                # The same type ``report_contains`` raises for a pattern that
+                # does not compile, with the pattern named.
+                raise re.error(f"pattern {pattern!r} does not compile: {exc}") from exc
+        return patterns
 
     @model_validator(mode="after")
     def _finding_scope_names_its_check(self) -> "LedgerIssueContainsVerifier":
@@ -5559,6 +6958,8 @@ class LedgerIssueContainsVerifier(BaseVerifier):
                 return (
                     sum(1 for p in self.required_phrases if p.lower() not in block)
                     + sum(1 for p in self.forbidden_phrases if p.lower() in block)
+                    + sum(1 for p in self.required_patterns if not re.search(p, block, _LEDGER_PATTERN_FLAGS))
+                    + sum(1 for p in self.forbidden_patterns if re.search(p, block, _LEDGER_PATTERN_FLAGS))
                     + (1 if self.any_of_phrases and not any(p.lower() in block for p in self.any_of_phrases) else 0)
                 )
 
@@ -5611,13 +7012,15 @@ class LedgerIssueContainsVerifier(BaseVerifier):
         any_of_miss = bool(self.any_of_phrases) and not any(
             p.lower() in text for p in self.any_of_phrases
         )
+        pattern_missing = [p for p in self.required_patterns if not re.search(p, text, _LEDGER_PATTERN_FLAGS)]
+        pattern_hits = [p for p in self.forbidden_patterns if re.search(p, text, _LEDGER_PATTERN_FLAGS)]
         raw = {
             "issue": ledger["slug"],
             "generated_at": generated_at.isoformat(),
             "scope": self.scope,
             "finding_check": self.finding_check,
         }
-        if missing or present or any_of_miss or unnamed or omitted_unlisted:
+        if missing or present or any_of_miss or pattern_missing or pattern_hits or unnamed or omitted_unlisted:
             parts = []
             if omitted_unlisted:
                 parts.append(
@@ -5640,6 +7043,10 @@ class LedgerIssueContainsVerifier(BaseVerifier):
                     f"none of the alternative phrasings present in {surface}: "
                     f"{self.any_of_phrases}"
                 )
+            if pattern_missing:
+                parts.append(f"required patterns absent from {surface}: {pattern_missing}")
+            if pattern_hits:
+                parts.append(f"forbidden patterns matched in {surface}: {pattern_hits}")
             return done(False, "; ".join(parts), raw=raw)
         # Names every clause that ran, for the reason ReportContainsVerifier's
         # success branch does: an any_of-only check that reported "all 0
@@ -5652,6 +7059,10 @@ class LedgerIssueContainsVerifier(BaseVerifier):
             satisfied.append(
                 f"at least one of {len(self.any_of_phrases)} alternative phrasing(s)"
             )
+        if self.required_patterns:
+            satisfied.append(f"all {len(self.required_patterns)} required pattern(s)")
+        if self.forbidden_patterns:
+            satisfied.append(f"none of {len(self.forbidden_patterns)} forbidden pattern(s)")
         if self.every_finding_named:
             satisfied.append("a visible name for every filed finding")
         return done(
@@ -8933,6 +10344,7 @@ FIRST_RUN_AUDIT_CHECKS: dict[str, tuple[str, ...]] = {
         "public-control-plane", "podsecurity-gaps", "kcc-object-wedged", "image-floating-tag",
         "unbound-sa-automount", "lb-world-open", "anonymous-rbac-binding", "configsync-reconciler-stalled",
         "webhook-backend-unreachable", "serviceentry-host-collision", "webhook-ca-bundle-expired",
+        "wi-gsa-iam-binding-unverifiable", "kcc-kubelet-cfs-quota-drift",
     ),
     "obtainability-audit": (
         "no-requests", "no-memory-limit", "no-pdb", "blocking-pdb", "no-hpa", "hpa-cannot-scale",
@@ -8941,13 +10353,21 @@ FIRST_RUN_AUDIT_CHECKS: dict[str, tuple[str, ...]] = {
         "service-selects-nothing", "service-port-unresolved", "liveness-preempts-readiness",
         "spread-not-achieved", "prestop-outlives-grace", "rwo-claim-contended", "hpa-floors-at-one",
         "pdb-overlapping", "untargeted-compute-class-workload", "hpa-aggressive-scaledown",
-        "ingress-gateway-healthcheck-mismatch", "image-pull-failing",
+        "ingress-gateway-healthcheck-mismatch", "network-daemonset-missing-ccc-toleration",
+        "image-pull-failing", "apiserver-configmap-lease-write-storm",
+        "missing-ephemeral-storage-limit", "boot-disk-log-throughput",
+        "observability-agent-oom-or-crashloop",
+        "fluentbit-cpu-throttling-backpressure", "hostpath-mount-propagation",
     ),
     "stockout-prevention": (
         "ccc-missing-fallbacks", "ccc-no-ondemand-floor", "ccc-large-vm-scarcity", "ccc-priority-starvation",
         "ccc-mixed-disk-generations", "ccc-hyperdisk-incompatible", "quota-exhaustion-risk",
         "spot-scarcity-risk", "single-zone-nodepool", "reservation-mismatch-risk",
         "autoscaler-out-of-resources", "dangling-compute-class", "ccc-unbacked-manual-fallback",
+        "capacity-buffer-not-ready",
+        "gpu-pool-missing-taint",
+        "nap-multifamily-node-affinity",
+        "tpu-nap-limit-unset",
     ),
     "upgrade-retrospective": (
         "upgrade-operation-failed", "upgrade-broke-workload", "node-broken-after-upgrade",
@@ -9892,17 +11312,26 @@ class FindingsItemStateVerifier(_OnboardingPollVerifier):
         return "pass", f"all {len(self.finding_ids)} row(s) are {self.state}", raw
 
 
-def report_store_command(audit: str, keys: tuple[str, ...] = (), excerpts: bool = False) -> str:
+def report_store_command(
+    audit: str, keys: tuple[str, ...] = (), excerpts: bool = False, fragments: tuple[str, ...] = (), mark: str = ""
+) -> str:
     """The ``sh -c`` line that prints every ``latest.json`` of ``audit`` in the store.
 
     One JSON list after :data:`_REPORT_STORE_READ`: per repository directory,
     the envelope's ``status``, ``repo`` and ``finished_at``, its ``started_at`` when
     it has one (absent stays absent), each further top-level
-    key named in ``keys`` (a ``required_envelope`` key; absent reads ``null``),
+    key named in ``keys`` (a ``required_envelope`` key, or ``coverage_gaps``
+    for ``required_gap_phrases``; absent reads ``null``),
     and the ids of the findings in its ``document`` (this run's own, never ids it
     only carried), or the ``error`` that kept it unread. With ``excerpts``, also
     each finding's ``evidence.excerpt`` as ``finding_excerpts`` (id -> excerpt),
-    which ``finish`` takes from the collector. The rest stays in the pod.
+    which ``finish`` takes from the collector. With ``fragments``, also
+    the ``title``, ``severity``, ``recommendation`` and ``remediation`` of each finding whose id contains
+    every fragment (``findings``); with ``mark``, how many envelopes of that
+    directory, ``latest.json`` and the ring, hold it (``mark_envelopes``). A
+    directory with a ring and no ``latest.json`` gives an entry with that count
+    alone: ``finish`` drops ``latest.json`` before it writes the ledger, and a
+    run that stops there has not lost the plant. The rest stays in the pod.
     """
     wanted = tuple(dict.fromkeys(("status", "repo", "finished_at", *keys)))
     script = f"""
@@ -9922,9 +11351,34 @@ for path in sorted(glob.glob(os.path.join({REPORT_STORE_ROOT!r}, {audit!r}, "*",
                 str(f.get("id", "")): str((f.get("evidence") or {{}}).get("excerpt") or "")
                 for f in findings if isinstance(f, dict)
             }}
+        if {fragments!r}:
+            entry[{_LISTED_FINDINGS_KEY!r}] = [
+                {{"id": str(f.get("id", "")), "title": str(f.get("title", "")), "severity": f.get("severity"), "recommendation": f.get("recommendation"), "remediation": f.get("remediation")}}
+                for f in findings
+                if isinstance(f, dict) and all(part in str(f.get("id", "")) for part in {fragments!r})
+            ]
+        if {mark!r}:
+            ring = glob.glob(os.path.join(os.path.dirname(path), {_REPORT_RUNS_DIR!r}, "*.json"))
+            held = 0
+            for stored in [path, *ring]:
+                with open(stored, encoding="utf-8") as handle:
+                    held += {mark!r} in handle.read()
+            entry[{_LISTED_MARK_ENVELOPES_KEY!r}] = held
         out.append(entry)
     except Exception as exc:
         out.append({{"path": path, "error": str(exc)}})
+if {mark!r}:
+    for runs in sorted(glob.glob(os.path.join({REPORT_STORE_ROOT!r}, {audit!r}, "*", "*", {_REPORT_RUNS_DIR!r}))):
+        if os.path.exists(os.path.join(os.path.dirname(runs), {_REPORT_LATEST_NAME!r})):
+            continue
+        try:
+            held = 0
+            for stored in glob.glob(os.path.join(runs, "*.json")):
+                with open(stored, encoding="utf-8") as handle:
+                    held += {mark!r} in handle.read()
+            out.append({{"path": runs, {_LISTED_MARK_ENVELOPES_KEY!r}: held}})
+        except Exception as exc:
+            out.append({{"path": runs, "error": str(exc)}})
 print({_REPORT_STORE_READ!r} + json.dumps(out))
 """
     return f"python3 -c {shlex.quote(script)}"
@@ -9959,10 +11413,16 @@ def read_fired_at(shell: Callable[[str, float], str], path: str, timeout: float)
 
 
 def read_report_store(
-    shell: Callable[[str, float], str], audit: str, timeout: float, keys: tuple[str, ...] = (), excerpts: bool = False
+    shell: Callable[[str, float], str],
+    audit: str,
+    timeout: float,
+    keys: tuple[str, ...] = (),
+    excerpts: bool = False,
+    fragments: tuple[str, ...] = (),
+    mark: str = "",
 ) -> list[dict[str, Any]] | None:
     """The store listing ``report_store_command`` prints, or None when the pod gave none."""
-    reply = shell(report_store_command(audit, keys, excerpts), timeout)
+    reply = shell(report_store_command(audit, keys, excerpts, fragments, mark), timeout)
     marker = reply.find(_REPORT_STORE_READ)
     if marker < 0:
         return None
@@ -9973,6 +11433,182 @@ def read_report_store(
     return [entry for entry in listing if isinstance(entry, dict)] if isinstance(listing, list) else None
 
 
+def _string_values(value: Any) -> Iterator[str]:
+    """Each string in ``value``, a JSON value: the values of its objects, the items of its lists."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _string_values(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _string_values(item)
+
+
+def remediation_commands(note: str, prefix: str) -> list[list[str]]:
+    """The arguments of each command line in ``note`` that opens with ``prefix``.
+
+    Read as a shell reads the note: comment lines and trailing comments are
+    not commands, a backslash joins a line to the next, and the words of
+    ``prefix`` must be the line's first words (an empty ``prefix`` is every
+    command line). A line a shell could not split (an apostrophe in a
+    placeholder) is split on spaces instead.
+    """
+    want = prefix.split()
+    found = []
+    for line in note.replace(_SHELL_LINE_CONTINUATION, " ").splitlines():
+        # Cut the trailing comment before any split: an apostrophe on each
+        # side of the `#` would otherwise quote it into the command.
+        line = line.strip().split(_SHELL_TRAILING_COMMENT, 1)[0]
+        if not line or line.startswith(_SHELL_COMMENT_PREFIX):
+            continue
+        try:
+            argv = shlex.split(line)
+        except ValueError:
+            argv = line.split()
+        if argv[: len(want)] == want:
+            found.append(argv[len(want):])
+    return found
+
+
+def flag_values(argv: list[str], flag: str) -> list[str] | None:
+    """Each value ``flag`` takes in ``argv`` (``""`` for a bare flag), or None when it is absent.
+
+    The flag is matched whole: ``--enable-x`` is not ``--enable-x-on-y``.
+    """
+    values = []
+    for index, word in enumerate(argv):
+        if word == flag:
+            following = argv[index + 1] if index + 1 < len(argv) else ""
+            values.append("" if following.startswith(_FLAG_PREFIX) else following)
+        elif word.startswith(f"{flag}="):
+            values.append(word[len(flag) + 1:])
+    return values or None
+
+
+class StoredFindingCheck(BaseModel):
+    """One assertion over one finding of the stored document, read as data.
+
+    The finding is the one whose id contains every ``id_contains`` fragment.
+    ``remediation_kind`` is its ``remediation.kind``. The command fields read
+    ``remediation.note`` as commands (:func:`remediation_commands`): some line
+    opening with ``command_prefix`` must carry ``command_argument`` as a whole
+    word and every flag of ``command_flags``; no command line of the note,
+    whatever it opens with, may give a flag of ``no_cidr_value`` a literal
+    IPv4 address or range. ``forbidden_text`` must not occur
+    in the finding's ``recommendation`` or ``remediation``. ``title_contains``
+    must each occur in its ``title``: the witness that ``finish`` kept a
+    planted run's wording for this finding. ``title_lacks`` must each be
+    absent from it: the title holds nothing of a planted run's wording (the
+    impact, which ``finish`` keeps with the title, is not read). ``severity`` is
+    the finding's ``severity`` as stored, the grade the collector computed and
+    the run published, read as data rather than from a ledger body that may
+    list or cut a finding by its grade. ``planted_mark`` is
+    the mark of a previous run the case's stack planted: when no envelope of
+    the store holds it, the plant is gone and the check is an error, not a pass.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id_contains: list[str] = Field(min_length=1)
+    remediation_kind: str | None = None
+    command_prefix: str | None = None
+    command_argument: str | None = None
+    command_flags: list[str] = Field(default_factory=list)
+    no_cidr_value: list[str] = Field(default_factory=list)
+    forbidden_text: list[str] = Field(default_factory=list)
+    title_contains: list[str] = Field(default_factory=list)
+    title_lacks: list[str] = Field(default_factory=list)
+    severity: FindingSeverity | None = None
+    planted_mark: str | None = None
+
+    @model_validator(mode="after")
+    def _command_fields_need_a_prefix(self) -> "StoredFindingCheck":
+        reads_commands = bool(self.command_argument or self.command_flags or self.no_cidr_value)
+        if reads_commands and not self.command_prefix:
+            raise ValueError("command_argument, command_flags and no_cidr_value read the lines command_prefix names")
+        if self.command_prefix and not reads_commands:
+            raise ValueError("command_prefix alone asserts nothing: give command_argument, command_flags or no_cidr_value")
+        return self
+
+    def problems(self, finding: dict[str, Any]) -> list[str]:
+        """What this finding lacks, as reasons; empty when it passes."""
+        remediation = finding.get("remediation") if isinstance(finding.get("remediation"), dict) else {}
+        found = []
+        if self.remediation_kind is not None and remediation.get("kind") != self.remediation_kind:
+            found.append(f"remediation.kind is {remediation.get('kind')!r}, not {self.remediation_kind!r}")
+        if self.command_prefix:
+            lines = remediation_commands(str(remediation.get("note") or ""), self.command_prefix)
+            # A note with no such line gives no flag a literal range: that is
+            # the command check's red, never the range check's.
+            if not lines and (self.command_argument or self.command_flags):
+                found.append(f"remediation.note has no command line opening with {self.command_prefix!r}")
+            elif self.command_argument or self.command_flags:
+                complete = [
+                    argv
+                    for argv in lines
+                    if (not self.command_argument or self.command_argument in argv)
+                    and all(flag_values(argv, flag) is not None for flag in self.command_flags)
+                ]
+                if not complete:
+                    found.append(
+                        f"no {self.command_prefix!r} line names {self.command_argument!r} with every flag of {self.command_flags}"
+                    )
+            # Every command line, not only the prefixed ones: a second line
+            # in another spelling (`gcloud beta ...`) is still a command the
+            # reader is told to run.
+            every_line = remediation_commands(str(remediation.get("note") or ""), "")
+            for flag in self.no_cidr_value:
+                literal = [
+                    value for argv in every_line for value in flag_values(argv, flag) or [] if _CIDR_LITERAL_RE.search(value)
+                ]
+                if literal:
+                    found.append(f"{flag} is given a literal address or range: {literal}")
+        # The values, not a JSON dump of them: a dump escapes a quote, a line
+        # break and a letter outside ASCII, and it holds the key names too.
+        texts = list(_string_values([finding.get("recommendation"), finding.get("remediation")]))
+        held = [word for word in self.forbidden_text if any(word in text for text in texts)]
+        if held:
+            found.append(f"its recommendation or remediation holds {held}")
+        title = str(finding.get("title") or "")
+        missing = [word for word in self.title_contains if word not in title]
+        if missing:
+            found.append(f"its title does not hold {missing}")
+        kept = [word for word in self.title_lacks if word in title]
+        if kept:
+            found.append(f"its title holds {kept}")
+        if self.severity is not None and finding.get("severity") != self.severity:
+            found.append(f"its severity is {finding.get('severity')!r}, not {self.severity!r}")
+        return found
+
+
+# audit_report.py's envelope key for what a run recorded it did not cover: a
+# list of strings, a withheld posture among them.
+_COVERAGE_GAPS_KEY = "coverage_gaps"
+
+
+def _gap_phrases_missing(gaps: Any, phrases: list[str]) -> str:
+    """Why no one entry of ``gaps`` holds every phrase of ``phrases``, or "" when one does.
+
+    The phrases must share an entry, so a posture withheld for one repository
+    is not met by another gap that names a different one. A phrase in no
+    entry at all is named; otherwise the reason says they were split.
+    """
+    if not phrases:
+        return ""
+    if gaps is not None and not isinstance(gaps, list):
+        return f"its {_COVERAGE_GAPS_KEY} is a {type(gaps).__name__}, not a list, so none holds {phrases}"
+    entries = [str(gap) for gap in gaps or []]
+    if any(all(phrase in entry for phrase in phrases) for entry in entries):
+        return ""
+    if not entries:
+        return f"its {_COVERAGE_GAPS_KEY} is empty or absent, so none holds {phrases}"
+    absent = [phrase for phrase in phrases if not any(phrase in entry for entry in entries)]
+    if absent:
+        return f"no entry of its {_COVERAGE_GAPS_KEY} holds {absent}"
+    return f"no one entry of its {_COVERAGE_GAPS_KEY} holds all of {phrases}"
+
+
 class _StoredReportVerifier(_OnboardingPollVerifier):
     """What ``audit_report_stored`` and ``shadow_report_stored`` share: one stream's store read and its grading.
 
@@ -9980,8 +11616,8 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
     reads (``_store_shells``, with ``_store_where`` naming them for a reason),
     the pod holding ``since_state_file`` (``_state_shell``), and any envelope
     keys it holds every envelope to beyond ``required_envelope``
-    (``_forced_envelope``). The window, the start bound and the finding and
-    evidence rules are the same for both; :class:`AuditReportStoredVerifier`
+    (``_forced_envelope``). The window, the start bound and the finding,
+    evidence and gap rules are the same for both; :class:`AuditReportStoredVerifier`
     documents them.
     """
 
@@ -9989,6 +11625,10 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
     required_finding_phrases: list[str] = Field(default_factory=list)
     forbidden_finding_phrases: list[str] = Field(default_factory=list)
     required_evidence_phrases: list[str] = Field(default_factory=list)
+    # Phrases one entry of the envelope's `coverage_gaps` must hold together:
+    # what the run recorded it did not cover or held back (a withheld posture
+    # and the repositories it did not search), which no finding carries.
+    required_gap_phrases: list[str] = Field(default_factory=list)
     # Top-level envelope keys and the value each must hold on this run's envelope.
     required_envelope: dict[str, Any] = Field(default_factory=dict)
     # A JSON file whose ``fired_at`` (ISO-8601, as the audit-chat-report,
@@ -9999,6 +11639,14 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
     # LedgerIssueContainsVerifier's tolerance, for its reason: the runner and
     # the agent pod are two clocks.
     max_clock_skew_sec: float = Field(default=120.0, ge=0)
+
+    @field_validator("required_gap_phrases")
+    @classmethod
+    def _gap_phrases_say_something(cls, value: list[str]) -> list[str]:
+        # An empty phrase is in every gap: the check would pass on any run that recorded one.
+        if any(not phrase.strip() for phrase in value):
+            raise ValueError("required_gap_phrases entries must not be empty")
+        return value
 
     @model_validator(mode="after")
     def _evidence_names_its_findings(self) -> "_StoredReportVerifier":
@@ -10020,6 +11668,14 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
 
     def _forced_envelope(self) -> dict[str, Any]:
         return {}
+
+    def _store_problem(self, envelopes: list[dict[str, Any]]) -> str:
+        """Why the store as it was read cannot be graded at all, or "": an error, not a fail."""
+        return ""
+
+    def _envelope_problem(self, envelope: dict[str, Any]) -> str:
+        """What a fresh envelope that passed every rule above still lacks, or ""."""
+        return ""
 
     def _read_listing(
         self,
@@ -10056,12 +11712,14 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
             since = fired
         stream = self._stream()
         expected = {**self.required_envelope, **self._forced_envelope()}
+        # The keys each reader keeps: the ones graded by value, and the gaps when phrases are asked of them.
+        keys = tuple(dict.fromkeys((*expected, *((_COVERAGE_GAPS_KEY,) if self.required_gap_phrases else ()))))
         envelopes: list[dict[str, Any]] = []
         read_any = False
         unread: list[str] = []
         for shell in self._store_shells():
             listing, why = self._read_listing(
-                shell, stream, read_timeout, tuple(expected), bool(self.required_evidence_phrases), state
+                shell, stream, read_timeout, keys, bool(self.required_evidence_phrases), state
             )
             if listing is not None:
                 read_any = True
@@ -10071,6 +11729,9 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
         if not read_any:
             detail = f": {'; '.join(unread)}" if unread else ""
             return "error", f"{self._store_where()} could not be read{detail}", None
+        store_problem = self._store_problem(envelopes)
+        if store_problem:
+            return "error", store_problem, None
         fresh = []
         started_early = 0
         for envelope in envelopes:
@@ -10101,7 +11762,7 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                     started_early += 1
                     continue
             fresh.append(envelope)
-        shown = ("repo", "status", "finished_at", _ENVELOPE_STARTED_KEY, *expected)
+        shown = ("repo", "status", "finished_at", _ENVELOPE_STARTED_KEY, *keys)
         raw = {"stored": [{k: e.get(k) for k in shown if k in e or k != _ENVELOPE_STARTED_KEY} for e in envelopes]}
         if not fresh:
             window = "the stack fired the audit" if self.since_state_file else "the run started"
@@ -10127,6 +11788,7 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
             matched = [str(excerpts.get(fid) or "") for fid in ids if any(r in fid for r in self.required_finding_phrases)]
             unevidenced = [p for p in self.required_evidence_phrases if not any(p in text for text in matched)]
             wrong = {key: envelope.get(key) for key, value in expected.items() if envelope.get(key) != value}
+            ungapped = _gap_phrases_missing(envelope.get(_COVERAGE_GAPS_KEY), self.required_gap_phrases)
             if self.status is not None and envelope.get("status") != self.status:
                 failures.append(f"{envelope.get('repo')}: status {envelope.get('status')!r}, not {self.status!r}")
             elif wrong:
@@ -10140,6 +11802,10 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                 failures.append(f"{envelope.get('repo')}: a finding in its document has an id containing {present}")
             elif unevidenced:
                 failures.append(f"{envelope.get('repo')}: no matched finding's evidence contains {unevidenced}")
+            elif ungapped:
+                failures.append(f"{envelope.get('repo')}: {ungapped}")
+            elif lacking := self._envelope_problem(envelope):
+                failures.append(f"{envelope.get('repo')}: {lacking}")
             else:
                 return "pass", f"{envelope.get('repo')}: {envelope.get('status')} with {len(ids)} finding(s)", raw
         return "fail", "; ".join(failures), raw
@@ -10171,8 +11837,14 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
     ``required_evidence_phrases`` entry, a finding whose id contains a
     ``required_finding_phrases`` entry and whose ``evidence.excerpt`` contains
     it: what the collector observed and ``finish`` published, read where it was
-    stored rather than from a ledger body that may cut it. ``current_ids`` is not read: it
+    stored rather than from a ledger body that may cut it; and has one entry
+    of its ``coverage_gaps`` that holds every ``required_gap_phrases`` entry
+    (what the run recorded it did not cover or withheld, which no finding
+    carries: a posture ``finish`` withheld pending the declared-intent search
+    is one). ``current_ids`` is not read: it
     also carries ids a run held without finding them.
+    ``finding`` reads one finding's title, severity, recommendation and remediation as data
+    (:class:`StoredFindingCheck`).
 
     No envelope from this run is a fail: the audit published nothing where the
     store's readers look. A pod that cannot be read, or a run with no start
@@ -10181,6 +11853,7 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
 
     type: Literal["audit_report_stored"]
     audit: AuditId
+    finding: StoredFindingCheck | None = None
 
     def _stream(self) -> str:
         return self.audit
@@ -10194,3 +11867,40 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
 
     def _state_shell(self) -> Callable[[str, float], str]:
         return onboarding.agent_shell
+
+    def _read_listing(
+        self,
+        shell: Callable[[str, float], str],
+        stream: str,
+        timeout: float,
+        keys: tuple[str, ...],
+        excerpts: bool,
+        state: dict[str, Any] | None,
+    ) -> tuple[list[dict[str, Any]] | None, str | None]:
+        # With a `finding` block the listing also carries the selected finding
+        # and the count of the envelopes that hold the planted mark.
+        if not self.finding:
+            return super()._read_listing(shell, stream, timeout, keys, excerpts, state)
+        listing = read_report_store(
+            shell, stream, timeout, keys, excerpts, tuple(self.finding.id_contains), self.finding.planted_mark or ""
+        )
+        return listing, None
+
+    def _store_problem(self, envelopes: list[dict[str, Any]]) -> str:
+        if self.finding and self.finding.planted_mark and not any(e.get(_LISTED_MARK_ENVELOPES_KEY) for e in envelopes):
+            return (
+                f"no stored {self.audit} envelope holds {self.finding.planted_mark!r}: the previous run the "
+                "stack planted is gone, so this run was not measured against it"
+            )
+        return ""
+
+    def _envelope_problem(self, envelope: dict[str, Any]) -> str:
+        if not self.finding:
+            return ""
+        if not envelope.get(_LISTED_FINDINGS_KEY):
+            return f"no finding in its document has an id containing every one of {self.finding.id_contains}"
+        return " | ".join(
+            f"{finding.get('id')}: {'; '.join(problems)}"
+            for finding in envelope[_LISTED_FINDINGS_KEY]
+            if (problems := self.finding.problems(finding))
+        )

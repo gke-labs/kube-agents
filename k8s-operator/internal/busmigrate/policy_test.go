@@ -1,6 +1,10 @@
 package busmigrate
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -118,6 +122,83 @@ func TestDriftOutsideThePolicyIsNamed(t *testing.T) {
 	}
 }
 
+// From 2.11 the server stamps its own version keys (_nats.ver, _nats.level,
+// _nats.req.level) into every stream config it returns. They are the server's,
+// not drift: a migration on 2.11 or later must not warn about each stream.
+// A metadata key anyone else set is still drift.
+func TestServerVersionMetadataIsNotDrift(t *testing.T) {
+	f, err := LoadFreshStreams()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := f.Streams["TASKS"]
+	cfg.Metadata = map[string]string{"_nats.ver": "2.11.17", "_nats.level": "1", "_nats.req.level": "0"}
+	if d := f.OutsidePolicyDrift(cfg); len(d) != 0 {
+		t.Errorf("server version metadata reported as drift: %v", d)
+	}
+	cfg.Metadata["owner"] = "someone"
+	if d := f.OutsidePolicyDrift(cfg); len(d) != 1 || !strings.Contains(d[0], "owner") || strings.Contains(d[0], "_nats") {
+		t.Errorf("drift %v, want only the owner key named", d)
+	}
+}
+
+// From 2.11 the server leaves an empty placement out of a stream config it
+// returns, where the fresh-install reference, read back from 2.10, holds
+// {"cluster": ""}. An empty placement is the default either way, not drift.
+func TestAnEmptyPlacementIsNotDrift(t *testing.T) {
+	f, err := LoadFreshStreams()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for name, cfg := range f.Streams {
+		if cfg.Placement == nil {
+			continue
+		}
+		checked++
+		cfg.Placement = nil
+		if d := f.OutsidePolicyDrift(cfg); len(d) != 0 {
+			t.Errorf("%s with no placement reported as drift: %v", name, d)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no reference stream carries a placement; the test checks nothing")
+	}
+	cfg := f.Streams["TASKS"]
+	cfg.Placement = &nats.Placement{Cluster: "elsewhere"}
+	if d := f.OutsidePolicyDrift(cfg); len(d) != 1 || !strings.Contains(d[0], "placement") {
+		t.Errorf("a real placement: drift %v, want it named", d)
+	}
+}
+
+// On 2.11 the first update of a stream created on 2.10 stamps the server's own
+// _nats.req.level into its metadata, so the config read back after a subject
+// append differs from the one before in that key alone. That is the server's
+// mark, not a change outside the subjects; any other metadata key is.
+func TestSubjectAppendIgnoresTheServersOwnMetadata(t *testing.T) {
+	f, err := LoadFreshStreams()
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := f.Streams["TOPICS-STATE"]
+	p := policyOf(full)
+	p.MaxConsumers = full.MaxConsumers
+	const skewSubject = "a2a.topics.agent.platform.topology-skew"
+	before := full
+	before.Metadata = nil
+	before.Subjects = slices.DeleteFunc(slices.Clone(full.Subjects), func(s string) bool { return s == skewSubject })
+	after := before
+	after.Subjects = append(slices.Clone(before.Subjects), skewSubject)
+	after.Metadata = map[string]string{"_nats.req.level": "0", "_nats.ver": "2.11.17", "_nats.level": "1"}
+	if err := p.CheckSubjectAppend(before, after); err != nil {
+		t.Errorf("CheckSubjectAppend with only the server's own metadata added: %v", err)
+	}
+	after.Metadata = map[string]string{"_nats.req.level": "0", "owner": "someone"}
+	if err := p.CheckSubjectAppend(before, after); err == nil || !errors.Is(err, ErrSubjectAppendRefused) {
+		t.Errorf("CheckSubjectAppend with another metadata key added: %v, want refused", err)
+	}
+}
+
 // Subject membership is string-exact: a wildcard that covers a policy
 // subject is refused, never read as a match, and so is an empty list; a
 // subset passes, with each missing subject named as a warning.
@@ -162,5 +243,278 @@ func TestSubjectsMustBeExactlyAmongThePolicys(t *testing.T) {
 	}
 	if m := p.MissingSubjects(cfg("a2a.topics.y", "a2a.topics.x")); len(m) != 0 {
 		t.Errorf("MissingSubjects of the full set = %v", m)
+	}
+}
+
+// Appending missing subjects refuses any change other than added policy
+// subjects: no removed subject, no changed limit or retention, no RePublish.
+func TestSubjectAppendRefusesEveryNonSubjectChange(t *testing.T) {
+	f, err := LoadFreshStreams()
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := f.Streams["TOPICS-STATE"]
+	p := policyOf(full)
+	p.MaxConsumers = full.MaxConsumers
+
+	const skewSubject = "a2a.topics.agent.platform.topology-skew"
+	before := full
+	before.Subjects = slices.DeleteFunc(slices.Clone(full.Subjects), func(s string) bool {
+		return s == skewSubject
+	})
+	if len(before.Subjects) != len(full.Subjects)-1 {
+		t.Fatalf("TOPICS-STATE reference does not carry %s: %v", skewSubject, full.Subjects)
+	}
+
+	after, added, err := p.AppendMissingSubjects(before)
+	if err != nil {
+		t.Fatalf("AppendMissingSubjects on pre-upgrade TOPICS-STATE: %v", err)
+	}
+	if !slices.Equal(added, []string{skewSubject}) {
+		t.Errorf("added = %v, want [%s]", added, skewSubject)
+	}
+	wantSubjects := append(slices.Clone(before.Subjects), skewSubject)
+	if !slices.Equal(after.Subjects, wantSubjects) {
+		t.Errorf("after.Subjects = %v, want %v", after.Subjects, wantSubjects)
+	}
+	if _, addedAgain, err := p.AppendMissingSubjects(after); err != nil || len(addedAgain) != 0 {
+		t.Errorf("AppendMissingSubjects when complete: added=%v, err=%v", addedAgain, err)
+	}
+
+	for name, mutate := range map[string]func(b, a *nats.StreamConfig){
+		"removed subject": func(_, a *nats.StreamConfig) {
+			a.Subjects = a.Subjects[1:]
+		},
+		"replaced subject": func(_, a *nats.StreamConfig) {
+			a.Subjects[0] = skewSubject
+		},
+		"added unrendered subject": func(_, a *nats.StreamConfig) {
+			a.Subjects = append(a.Subjects, "a2a.topics.other")
+		},
+		"added wildcard subject": func(_, a *nats.StreamConfig) {
+			a.Subjects = append(a.Subjects, "a2a.topics.>")
+		},
+		"duplicate subject": func(_, a *nats.StreamConfig) {
+			a.Subjects = append(a.Subjects, a.Subjects[0])
+		},
+		"empty subjects": func(_, a *nats.StreamConfig) {
+			a.Subjects = nil
+		},
+		"republish on after": func(_, a *nats.StreamConfig) {
+			a.RePublish = &nats.RePublish{Source: ">", Destination: "a2a.tasks.platform.t1.in"}
+		},
+		"republish on before": func(b, _ *nats.StreamConfig) {
+			b.RePublish = &nats.RePublish{Source: ">", Destination: "a2a.tasks.platform.t1.in"}
+		},
+		"sources on after": func(_, a *nats.StreamConfig) {
+			a.Sources = []*nats.StreamSource{{Name: "TASKS"}}
+		},
+		"mirror on after": func(_, a *nats.StreamConfig) {
+			a.Mirror = &nats.StreamSource{Name: "TASKS"}
+		},
+		"changed retention": func(_, a *nats.StreamConfig) {
+			a.Retention = nats.InterestPolicy
+		},
+		"changed storage": func(_, a *nats.StreamConfig) {
+			a.Storage = nats.MemoryStorage
+		},
+		"changed max_bytes": func(_, a *nats.StreamConfig) {
+			a.MaxBytes = before.MaxBytes / 2
+		},
+		"changed max_age": func(_, a *nats.StreamConfig) {
+			a.MaxAge = time.Hour
+		},
+		"changed discard": func(_, a *nats.StreamConfig) {
+			a.Discard = nats.DiscardNew
+		},
+		"changed max_msgs_per_subject": func(_, a *nats.StreamConfig) {
+			a.MaxMsgsPerSubject = 1
+		},
+		"changed max_msgs": func(_, a *nats.StreamConfig) {
+			a.MaxMsgs = 100
+		},
+		"changed max_msg_size": func(_, a *nats.StreamConfig) {
+			a.MaxMsgSize = 1024
+		},
+		"changed max_consumers": func(_, a *nats.StreamConfig) {
+			a.MaxConsumers = before.MaxConsumers + 1
+		},
+		"changed num_replicas": func(_, a *nats.StreamConfig) {
+			a.Replicas = 3
+		},
+		"changed allow_rollup_hdrs": func(_, a *nats.StreamConfig) {
+			a.AllowRollup = !before.AllowRollup
+		},
+		"changed deny_delete": func(_, a *nats.StreamConfig) {
+			a.DenyDelete = !before.DenyDelete
+		},
+		"changed deny_purge": func(_, a *nats.StreamConfig) {
+			a.DenyPurge = !before.DenyPurge
+		},
+		"changed allow_direct": func(_, a *nats.StreamConfig) {
+			a.AllowDirect = !before.AllowDirect
+		},
+		"changed duplicate_window": func(_, a *nats.StreamConfig) {
+			a.Duplicates = 5 * time.Minute
+		},
+		"changed description": func(_, a *nats.StreamConfig) {
+			a.Description = "tampered"
+		},
+		"changed name": func(_, a *nats.StreamConfig) {
+			a.Name = "TASKS"
+		},
+	} {
+		b := before
+		b.Subjects = slices.Clone(before.Subjects)
+		a := after
+		a.Subjects = slices.Clone(after.Subjects)
+		mutate(&b, &a)
+		if err := p.CheckSubjectAppend(b, a); !errors.Is(err, ErrSubjectAppendRefused) {
+			t.Errorf("%s: CheckSubjectAppend = %v, want ErrSubjectAppendRefused", name, err)
+		}
+	}
+}
+
+func TestAppendMissingSubjectsOnARealServer(t *testing.T) {
+	f, err := LoadFreshStreams()
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := f.Streams["TOPICS-STATE"]
+	policy := policyOf(full)
+	policy.MaxConsumers = full.MaxConsumers
+
+	const skewSubject = "a2a.topics.agent.platform.topology-skew"
+	preUpgrade := full
+	preUpgrade.Subjects = slices.DeleteFunc(slices.Clone(full.Subjects), func(s string) bool {
+		return s == skewSubject
+	})
+
+	srv := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	defer shutdown(srv)
+	nc, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	js, err := nc.JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.AddStream(&preUpgrade); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := js.Publish("a2a.topics.shared.blueprint", []byte("starter")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	// Capture the pre-upgrade snapshot before AppendMissingSubjects mutates
+	// TOPICS-STATE so the restore checks below do not delete and recreate
+	// TOPICS-STATE on the same embedded server.
+	var snap bytes.Buffer
+	meta, err := Snapshot(ctx, nc, "TOPICS-STATE", &snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sub, err := nc.SubscribeSync("$JS.API.STREAM.UPDATE.>")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Unsubscribe()
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	added, err := AppendMissingSubjects(ctx, nc, policy)
+	if err != nil {
+		t.Fatalf("AppendMissingSubjects: %v", err)
+	}
+	if !slices.Equal(added, []string{skewSubject}) {
+		t.Errorf("added = %v, want [%s]", added, skewSubject)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sub.NextMsg(2 * time.Second); err != nil {
+		t.Errorf("expected 1 STREAM.UPDATE, got error: %v", err)
+	}
+	if extra, _, err := sub.Pending(); err != nil || extra != 0 {
+		t.Errorf("extra STREAM.UPDATE messages = %d (err=%v), want 0", extra, err)
+	}
+	info, err := js.StreamInfo("TOPICS-STATE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSubjects := append(slices.Clone(preUpgrade.Subjects), skewSubject)
+	if !slices.Equal(info.Config.Subjects, wantSubjects) {
+		t.Errorf("live subjects = %v, want %v", info.Config.Subjects, wantSubjects)
+	}
+	if info.State.Msgs != 1 {
+		t.Errorf("live messages = %d, want 1 preserved", info.State.Msgs)
+	}
+	if _, err := js.Publish(skewSubject, []byte("skew")); err != nil {
+		t.Errorf("publishing %s after append: %v", skewSubject, err)
+	}
+
+	// A second pass when no subject is missing sends no STREAM.UPDATE.
+	addedAgain, err := AppendMissingSubjects(ctx, nc, policy)
+	if err != nil || len(addedAgain) != 0 {
+		t.Errorf("second AppendMissingSubjects: added=%v, err=%v", addedAgain, err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if extra, _, err := sub.Pending(); err != nil || extra != 0 {
+		t.Errorf("STREAM.UPDATE messages after no-op pass = %d (err=%v), want 0", extra, err)
+	}
+
+	// Forward restore of a pre-upgrade TOPICS-STATE snapshot also appends the
+	// missing subject, while rollback restores the snapshot's own subject list.
+	// Each restore targets a fresh embedded server so js.DeleteStream's
+	// asynchronous filestore removal never races stream recreation.
+	forwardSrv := startServer(t, "a2a-nats-forward", t.TempDir(), 0)
+	defer shutdown(forwardSrv)
+	forwardNC, err := nats.Connect(forwardSrv.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer forwardNC.Close()
+	forwardJS, err := forwardNC.JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := RestoreVerified(ctx, forwardNC, meta.Config, meta.State, meta.TakenAt, opener(snap.Bytes()), Digest(snap.Bytes()), policy); err != nil {
+		t.Fatalf("RestoreVerified on pre-upgrade TOPICS-STATE: %v", err)
+	}
+	restoredInfo, err := forwardJS.StreamInfo("TOPICS-STATE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(restoredInfo.Config.Subjects, wantSubjects) {
+		t.Errorf("forward-restored subjects = %v, want %v", restoredInfo.Config.Subjects, wantSubjects)
+	}
+
+	rollbackSrv := startServer(t, "a2a-nats-rollback", t.TempDir(), 0)
+	defer shutdown(rollbackSrv)
+	rollbackNC, err := nats.Connect(rollbackSrv.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rollbackNC.Close()
+	rollbackJS, err := rollbackNC.JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := RestoreAsItWas(ctx, rollbackNC, meta.Config, meta.State, opener(snap.Bytes()), Digest(snap.Bytes()), policy); err != nil {
+		t.Fatalf("RestoreAsItWas on pre-upgrade TOPICS-STATE: %v", err)
+	}
+	rollbackInfo, err := rollbackJS.StreamInfo("TOPICS-STATE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(rollbackInfo.Config.Subjects, preUpgrade.Subjects) {
+		t.Errorf("rollback-restored subjects = %v, want %v", rollbackInfo.Config.Subjects, preUpgrade.Subjects)
 	}
 }

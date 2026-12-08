@@ -56,13 +56,15 @@ func TestTheOperatorsProfilesMapParses(t *testing.T) {
 		t.Fatalf("the operator's rendered profiles map does not parse: %v", err)
 	}
 	want := map[string]string{
-		"provision": "", "session": NarrowingPod, "agent": "", "verifier": "",
+		"provision": "", "kv-compact": "", "session": NarrowingPod, "agent": "", "verifier": "",
 		"operator": "", "profile-auditor-read": NarrowingProfile, "profile-cluster-a-read": NarrowingProfile,
 		// The AgentProfile dispatcher, rendered by default, with its
 		// per-profile grants bucketed by default (#5381).
 		"dispatcher": NarrowingDispatcher,
 		// The gateway's token entry (#5301), beside its static user.
 		"gateway": "",
+		// The credential broker's revocation process.
+		"session-revocations": "",
 	}
 	for _, id := range m.Identities {
 		narrowing, ok := want[id.User]
@@ -126,11 +128,17 @@ func TestTheRenderedOperatorReachesTheDirectoryAndNothingElse(t *testing.T) {
 
 	checkPublish(t, op, violations, map[string]bool{
 		"a2a.agents.another-profile":                false,
+		"$JS.API.STREAM.INFO.TOPICS-STATE":          false,
+		"$JS.API.STREAM.UPDATE.TOPICS-STATE":        false,
 		lib.TaskInSubject(cardProfile, "t"):         true,
 		lib.TaskEventsSubject(cardProfile, "t"):     true,
 		lib.TaskSupervisorSubject(cardProfile, "t"): true,
 		"a2a.topics.shared.blueprint":               true,
 		"$JS.API.STREAM.INFO.DIRECTORY":             true,
+		"$JS.API.STREAM.UPDATE.DIRECTORY":           true,
+		"$JS.API.STREAM.UPDATE.TASKS":               true,
+		"$JS.API.STREAM.DELETE.TOPICS-STATE":        true,
+		"$JS.API.STREAM.PURGE.TOPICS-STATE":         true,
 		"$JS.API.STREAM.DELETE.DIRECTORY":           true,
 		"$JS.API.STREAM.PURGE.DIRECTORY":            true,
 		"$JS.API.STREAM.MSG.GET.DIRECTORY":          true,
@@ -233,5 +241,14 @@ func TestTheOperatorsCardCarriesTheRoutingFieldsLibReads(t *testing.T) {
 	}
 	if !card.YieldToPinned {
 		t.Error("yieldToPinned didn't decode: the operator's JSON name and lib's differ")
+	}
+	if !card.ScriptsOnly {
+		t.Error("scriptsOnly didn't decode: the operator's JSON name and lib's differ")
+	}
+	if !card.Delegates {
+		t.Error("delegates didn't decode: the operator's JSON name and lib's differ")
+	}
+	if len(card.Scripts) != 1 || card.Scripts[0] != "stall-scan" {
+		t.Errorf("scripts = %v, want [stall-scan]: the operator's JSON name and lib's differ", card.Scripts)
 	}
 }

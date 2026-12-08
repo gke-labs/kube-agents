@@ -223,6 +223,13 @@ class ScopeTargets:
     # declaration never named, as the upgrade-readiness watch does for a roster
     # project the report refused.
     retiring: tuple[str, ...] = ()
+    # The declared Shared VPC hosts (`sharedVpcHosts`) that are not swept,
+    # not unread and not excluded. `kube-agents-iam` binds only
+    # `roles/compute.viewer` there, so they reach the collectors as
+    # `--scope-network-hosts`: the networking audit reads their Compute
+    # objects (a host holds the firewall rules its service projects' VMs
+    # are measured against) and makes no cluster read.
+    network_hosts: tuple[str, ...] = ()
 
     def excludes(self, project: str) -> bool:
         """Whether an exclude entry matches the project's id: the match the
@@ -239,8 +246,9 @@ class ScopeTargets:
         the collector's argv itself, as the upgrade-readiness watch does:
         `--scope-projects` with the sweep, `--scope-unread` naming each
         declared project the install could not read, as `project=outcome`, and
-        `--scope-exclude-clusters` with the excluded clusters.
-        With nothing readable the unread flag goes alone, so a collector handed
+        `--scope-exclude-clusters` with the excluded clusters, and
+        `--scope-network-hosts` with the declared Shared VPC hosts outside
+        the sweep. With nothing readable the unread flag goes alone, so a collector handed
         it still knows a scope was declared and reports that rather than
         listing. Never empty: a declared scope with no row at all hands the
         collector the fixed unresolved row, so it reports "nothing readable"
@@ -253,6 +261,10 @@ class ScopeTargets:
             argv += [SCOPE_UNREAD_FLAG, ",".join(f"{project}={outcome}" for project, outcome in unread)]
         if self.excluded_clusters:
             argv += [SCOPE_EXCLUDE_CLUSTERS_FLAG, ",".join(fleet_scope_args.format_cluster_ref(*ref) for ref in self.excluded_clusters)]
+        # Only beside a sweep: with nothing readable the run reports and
+        # publishes nothing, so a host alone must not make it publish.
+        if self.network_hosts and self.projects:
+            argv += [fleet_scope_args.SCOPE_NETWORK_HOSTS_FLAG, ",".join(self.network_hosts)]
         return tuple(argv)
 
     def collector_args(self) -> str:
@@ -344,6 +356,18 @@ def _declared_containers(declared: dict) -> tuple[str, ...]:
     ))
 
 
+def _network_hosts(declared: dict, known: set[str], exclude_patterns: list[str], dropped: set[str] = frozenset()) -> tuple[str, ...]:
+    """The declared `sharedVpcHosts` entries a sweep does not already cover:
+    not in `known` (swept or unread), not excluded by pattern or dropped by
+    the reconcile, each once, sorted."""
+    hosts = declared.get("sharedVpcHosts") if isinstance(declared.get("sharedVpcHosts"), list) else []
+    return tuple(sorted({
+        host for host in hosts
+        if isinstance(host, str) and host and host not in known and host not in dropped
+        and not any(fnmatch.fnmatchcase(host, pattern) for pattern in exclude_patterns)
+    }))
+
+
 def _from_render(path: Path) -> ScopeTargets | None:
     """The answer when no snapshot answers: the render's boundary, the host
     swept and a fixed unresolved row plus every project the render declares
@@ -376,6 +400,7 @@ def _from_render(path: Path) -> ScopeTargets | None:
         excluded_clusters=_excluded_clusters(render),
         excluded=tuple(exclude_patterns),
         declared_containers=_declared_containers(render),
+        network_hosts=_network_hosts(render, {host, *declared} - {None}, exclude_patterns),
     )
 
 
@@ -465,6 +490,7 @@ def declared_scope_targets(agent_home: str | os.PathLike | None = None) -> Scope
         excluded=(*exclude_patterns, *(p for p in sorted(dropped) if p not in exclude_patterns)),
         declared_containers=_declared_containers(declared),
         retiring=tuple(retiring),
+        network_hosts=_network_hosts(declared, seen, exclude_patterns, dropped),
     )
 
 
@@ -493,15 +519,16 @@ SOURCE_PROFILES_WALK = "profiles-walk"
 # One project's status in that answer. LISTED: `clusters` holds the clusters
 # the source knows (possibly none). LIST_LIVE: the source does not list this
 # project and the caller lists it itself, as it did before (the management
-# project and the explicit projects, which the publisher never probes).
+# project and the explicit projects: the publisher's `clusters` map may hold
+# them too, but a reader lists them live, as before).
 # UNREAD: nothing listed it and nothing should be invented; `reason` says why.
 # `clusters` is None for both of the last two, so a caller that iterates it
 # without checking the status fails rather than reading "no clusters".
 STATUS_LISTED = "listed"
 STATUS_LIST_LIVE = "list-live"
 STATUS_UNREAD = "unread"
-LIVE_MANAGEMENT_REASON = "the management project: the scope publisher never lists it; list it live"
-LIVE_EXPLICIT_REASON = "an explicit spec.scope project: the scope publisher never lists it; list it live"
+LIVE_MANAGEMENT_REASON = "the management project: list it live"
+LIVE_EXPLICIT_REASON = "an explicit spec.scope project: list it live"
 NO_ENTRY_REASON = "the resolved scope has no cluster list for this member project yet (row outcome {outcome})"
 DOCUMENT_UNREAD_REASON = "the resolved scope at {path} {problem}, so no member project's clusters are known"
 

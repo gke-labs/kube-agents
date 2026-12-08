@@ -3,7 +3,7 @@ package askkind
 import "testing"
 
 // The full table is the presenter's, run against the bridge's askKind
-// (a2a/hermes-bridge/chat_test.go, testdata/chat_cases.json), which is Kind;
+// (a2a/lib/chatanswer/answer_test.go, testdata/chat_cases.json), which is Kind;
 // these pin the order rules the gateway's arrival mark relies on.
 func TestKindFollowsThePresentersOrder(t *testing.T) {
 	for in, want := range map[string]string{

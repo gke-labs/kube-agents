@@ -21,7 +21,7 @@ CHILD_READS_THE_VARIABLE = "import os; print(os.environ.get('GOOGLE_APPLICATION_
 
 def another_google_package(root: Path) -> None:
     """A Google package that is not the auth library, as protobuf is: `google` is then a
-    namespace package with no `auth` in it. The test requirements give this state."""
+    namespace package with no `auth` in it."""
     package = root / "google" / "protobuf"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text("NAME = 'protobuf'\n", encoding="utf-8")
@@ -156,7 +156,7 @@ class TestWithNoGooglePackage(GuardTestCase):
 
 
 class TestWithAnotherGooglePackage(GuardTestCase):
-    """What the test requirements give, in CI too: protobuf, and no auth library."""
+    """protobuf installed, and no auth library."""
 
     def setUp(self):
         super().setUp()

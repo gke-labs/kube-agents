@@ -5,8 +5,12 @@ LiteLLM's ``general_settings.custom_auth`` names this module's
 authenticates (the inference routes, ``/model/info``, ``/health``, the admin
 routes), before its own master-key, JWT and database checks, and a
 ``UserAPIKeyAuth`` it returns is final: no database is read on that path
-(LiteLLM v1.108.6, ``litellm/proxy/auth/user_api_key_auth.py``,
-``user_api_key_auth_builder``). The probe routes (``/health/liveliness``,
+(LiteLLM v1.108.18, ``litellm/proxy/auth/user_api_key_auth.py``,
+``user_api_key_auth_builder``). One step runs ahead of it on the inference
+routes: ``_reject_from_headers_before_reading_body`` looks the presented key up
+in LiteLLM's in-memory key cache, with no database read, and refuses a cached
+key that is blocked or over its limit; a miss changes nothing and this hook
+runs. The probe routes (``/health/liveliness``,
 ``/health/readiness``) never call it, and ``/metrics`` does not either while
 ``litellm_settings.require_auth_for_metrics_endpoint`` is false.
 
@@ -97,6 +101,17 @@ CALLER_ROUTES = (
     "/v1/model/info",
     "/health",
 )
+# The Gemini-format generation routes LiteLLM serves (route_checks.py's Google
+# routes): one model name, then the method. Matched whole, so nothing else under
+# /v1beta reaches the gateway. The core-agent worker harness calls these,
+# through the worker adapter's loopback gateway proxy.
+GEMINI_CALLER_ROUTE = re.compile(r"/v1beta/models/[^/:]+:(generateContent|streamGenerateContent|countTokens)")
+# What the token's allowed_routes carries for them. LiteLLM checks a token's
+# allowed_routes on every request (route_checks.should_call_route), matching an
+# exact path, a prefix, or a trailing "*"; it doesn't match "{model_name}"
+# templates. This hook has already held the route to the three methods above,
+# so LiteLLM's looser check here only has to let them through.
+GEMINI_CALLER_ROUTE_TEMPLATES = ("/v1beta/models/*",)
 # A map entry's shape: a sha256 in lowercase hex, and a class name that can
 # stand as a Prometheus label value and a Kubernetes name. Matched with
 # fullmatch: a $ anchor would also take a trailing newline.
@@ -219,7 +234,11 @@ def _request_route(request: Any) -> str:
         return str(scope.get("path", ""))
 
 
-def _caller(caller_class: str, api_key_label: str, routes: tuple[str, ...] = CALLER_ROUTES) -> UserAPIKeyAuth:
+def _is_caller_route(route: str) -> bool:
+    return route in CALLER_ROUTES or GEMINI_CALLER_ROUTE.fullmatch(route) is not None
+
+
+def _caller(caller_class: str, api_key_label: str, routes: tuple[str, ...] = CALLER_ROUTES + GEMINI_CALLER_ROUTE_TEMPLATES) -> UserAPIKeyAuth:
     return UserAPIKeyAuth(
         api_key=api_key_label,
         key_alias=caller_class,
@@ -260,7 +279,7 @@ def _authenticate(request: Any, api_key: str | None) -> UserAPIKeyAuth:
                 raise HTTPException(status_code=REFUSED_STATUS, detail=REFUSED_ROUTE_DETAIL)
             return _caller(caller_class, key_digest, (PROBE_ROUTE,))
         token = _caller(caller_class, key_digest)
-    if _request_route(request) not in CALLER_ROUTES:
+    if not _is_caller_route(_request_route(request)):
         raise HTTPException(status_code=REFUSED_STATUS, detail=REFUSED_ROUTE_DETAIL)
     return token
 

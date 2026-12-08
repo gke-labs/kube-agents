@@ -64,13 +64,17 @@ export INSTALL_DIR="/opt/hermes"
 SQLITE_JOURNAL_MIGRATE_SCRIPT="/opt/defaults/scripts/sqlite_journal_migrate.py"
 [ -f "$SQLITE_JOURNAL_MIGRATE_SCRIPT" ] || SQLITE_JOURNAL_MIGRATE_SCRIPT="$TARGET_DIR/scripts/sqlite_journal_migrate.py"
 
-# Pre-export AGENT_BROWSER_EXECUTABLE_PATH before running stage2-hook.sh.
-# Why: Upstream stage2-hook.sh scans for Playwright's Chromium binary and
-# attempts to export it to s6-overlay by creating /run/s6/container_environment/.
-# In unprivileged Kubernetes Pods (RunAsNonRoot: true), /run is read-only or
-# root-owned, so stage2-hook.sh crashes on `mkdir -p /run/s6/` with Permission denied.
-# By pre-exporting AGENT_BROWSER_EXECUTABLE_PATH here, stage2-hook.sh detects
-# [ -z "$AGENT_BROWSER_EXECUTABLE_PATH" ] is false and cleanly skips writing to /run/s6/.
+# Pre-export AGENT_BROWSER_EXECUTABLE_PATH before running stage2-hook.sh, for an
+# image built with a browser in it. The agent image ships none (the Dockerfile's
+# hermes-cleaned stage leaves Playwright's Chromium out), so there this block does
+# nothing and stage2-hook.sh, finding no browser directory, skips its own export.
+# Why it stays: when /opt/hermes/.playwright holds a Chromium, upstream
+# stage2-hook.sh exports the binary to s6-overlay by creating
+# /run/s6/container_environment/. In unprivileged Kubernetes Pods
+# (RunAsNonRoot: true), /run is read-only or root-owned, so it crashes on
+# `mkdir -p /run/s6/` with Permission denied. With the variable already set,
+# stage2-hook.sh sees [ -z "$AGENT_BROWSER_EXECUTABLE_PATH" ] is false and skips
+# writing to /run/s6/.
 if [ -z "$AGENT_BROWSER_EXECUTABLE_PATH" ] && [ -d "/opt/hermes/.playwright" ]; then
     AGENT_BROWSER_EXECUTABLE_PATH="$(find /opt/hermes/.playwright -type f -executable \( -name 'chrome' -o -name 'chromium' -o -name 'chrome-headless-shell' -o -name 'headless_shell' -o -name 'chromium-browser' \) 2>/dev/null | head -n 1)"
     export AGENT_BROWSER_EXECUTABLE_PATH
@@ -1257,6 +1261,7 @@ if [ -d "$PLATFORM_TEMPLATE" ] && [ ! -f "$TARGET_DIR/profiles/platform/profile.
         --name platform \
         --template "$PLATFORM_TEMPLATE" \
         --plugins /opt/defaults/plugins \
+        --cron-suspend "${KUBE_AGENTS_BUILTIN_SCHEDULES:-}" \
         --description "$PLATFORM_DESC" || echo "WARN: platform profile scaffold failed; continuing" >&2
 fi
 # Point the platform profile's home-relative `scripts/` at the shared scripts dir
@@ -1394,6 +1399,12 @@ fi
 #
 # This list shrinks to nothing once no live volume can still be carrying the
 # entries. Until then, removing a name from it silently strands that id.
+#
+# `--cron-suspend` is the one say an install has over this roster: the operator renders
+# PlatformAgent spec.schedules (suspendAll and the per-name overrides) into
+# KUBE_AGENTS_BUILTIN_SCHEDULES, and the merge holds those jobs off on every start
+# (suspend_cron_jobs in profile_scaffold.py). Step 2.5 passes it too, so a first scaffold's
+# roster is held off before anything ticks.
 
 # Whether the platform profile is the one the GATEWAY runs as, rather than one only
 # kanban workers and cron jobs ever home to. The operator sets HERMES_GATEWAY_PROFILE
@@ -1427,6 +1438,7 @@ if [ -f "$TARGET_DIR/profiles/platform/profile.yaml" ] && [ -d "$PLATFORM_TEMPLA
         --plugins /opt/defaults/plugins \
         --items "$(platform_sync_items)" \
         --cron-retire "blueprint-sync policy-propagation global-capacity-orchestrator standardization-validator lifecycle-deprecation-manager github-issue-resolver" \
+        --cron-suspend "${KUBE_AGENTS_BUILTIN_SCHEDULES:-}" \
         >/dev/null || echo "WARN: platform profile force-sync failed; continuing" >&2
 fi
 

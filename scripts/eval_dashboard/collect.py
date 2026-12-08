@@ -537,13 +537,15 @@ _REP_LINE = re.compile(
 #   rep 2 report: I looked for a pool named pinned-inference-pool and found ...
 _REP_REPORT_LINE = re.compile(r"^\s+rep (?P<n>\d+) report: (?P<text>.*)$")
 # How long a repetition took: one optional line right under a repetition's
-# grading line, printed by `bench-gate case` with each of two values it knows,
-# one decimal each -- `agent_s` the agent run's wall clock (results.json's
-# `latency`: no provisioning, verification or judge in it),
+# grading line, printed by `bench-gate case` with each value it knows, one
+# decimal each. Kept: `agent_s` the agent run's wall clock
+# (results.json's `latency`: no provisioning, verification or judge in it),
 # `turn1_s` the opening chat turn (on the inject transport, the opening task
-# to its terminal). Its own shape, `rep N timing:`, so `_REP_LINE` never
-# matches it.
-#   rep 2 timing: agent_s=143.2 turn1_s=6.4
+# to its terminal). The line can also carry `llm_s`, the seconds the model
+# calls of the run's opening turn and workers took, which is not collected: it is not in `_REP_TIMING_KEYS`,
+# and an unknown key is skipped. Its own shape, `rep N timing:`, so
+# `_REP_LINE` never matches it.
+#   rep 2 timing: agent_s=143.2 turn1_s=6.4 llm_s=61.0
 _REP_TIMING_LINE = re.compile(r"^\s+rep (?P<n>\d+) timing: (?P<fields>.*)$")
 _REP_TIMING_KEYS = ("agent_s", "turn1_s")
 # What a repetition billed: one optional line right under its timing line,

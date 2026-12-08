@@ -10,12 +10,15 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
+	"math/rand/v2"
 	"mime"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -46,7 +49,12 @@ const (
 	EnvCredentialProxyURL       = "CREDENTIAL_PROXY_URL"             // #nosec G101 -- an env var name, not a credential
 	EnvCredentialProxyTokenFile = "CREDENTIAL_PROXY_TOKEN_FILE"      // #nosec G101 -- an env var name, not a credential
 	EnvCredentialProxyTaskToken = "CREDENTIAL_PROXY_TASK_TOKEN_FILE" // #nosec G101 -- an env var name, not a credential
-	taskCredentialHeader        = "X-Kube-Agents-Task-Credential"    // #nosec G101 -- a header name, not a credential
+	// EnvCredentialProxySessionToken names a session turn's credential file
+	// (turncredential.go). Its own name, so the broker client's profile-task
+	// mode (keyed on CREDENTIAL_PROXY_TASK_TOKEN_FILE) never switches on for a
+	// session turn.
+	EnvCredentialProxySessionToken = "CREDENTIAL_PROXY_SESSION_TOKEN_FILE" // #nosec G101 -- an env var name, not a credential
+	taskCredentialHeader           = "X-Kube-Agents-Task-Credential"       // #nosec G101 -- a header name, not a credential
 	// The broker's ceiling on a task credential (task_credential.MAX_TOKEN_BYTES).
 	maxTaskCredentialBytes = 8192
 
@@ -59,6 +67,31 @@ const (
 	// jsonRPCServerError is the JSON-RPC code for an error the bridge
 	// answers with itself, never the server.
 	jsonRPCServerError = -32000
+
+	// Pre-admission handoff drain refusals match credential_proxy_client.py:
+	// only 503 with CREDENTIAL_PROXY_BUSY, bound="draining", before_admission=true
+	// is safe to retry because the broker rejected the call before forwarding.
+	mcpRelayDrainingCode       = "CREDENTIAL_PROXY_BUSY"
+	mcpRelayDrainingBound      = "draining"
+	mcpRelayDrainingMaxRetries = 4
+	mcpRelayRetryBackoffBase   = 2 * time.Second
+	mcpRelayRetryBackoffCap    = 16 * time.Second
+	mcpRelayRetryAfterCap      = 30 * time.Second
+	mcpRelayRetryAfterHeader   = "Retry-After"
+	mcpRelayRetryJitterFloor   = 0.5
+	mcpRelayRetryMaxShift      = 10
+
+	// User-Agent tokens for the broker's MCP relay. When an active skill is
+	// loaded on the current task, standard agent-skills attribution tokens
+	// are appended within the broker's 256-byte User-Agent limit.
+	EnvKubeAgentsVersion   = "KUBE_AGENTS_VERSION"
+	relayUserAgentDefault  = "dev"
+	relayUserAgentPrefix   = "kube-agents/"
+	relayUserAgentMode     = " (daemon)"
+	relayAgentNameSegment  = "agent-name/kube-agents"
+	relayAgentSkillsPrefix = "agent-skills/1.0 (skill:"
+	relayAgentSkillsSuffix = ")"
+	relayMaxUserAgentBytes = 256
 )
 
 var (
@@ -69,19 +102,25 @@ var (
 
 // ProfileRelay is the relay a profile worker renders its persona's MCP
 // servers with: this binary as `mcp-relay <broker>/v1/mcp/<server>`, given
-// the broker's address and the pod's credential files explicitly rather than
-// relying on the harness to pass its environment through. None of the three
-// is a secret; the bridge reads the files on each request. Empty when the pod
-// has no broker (CREDENTIAL_PROXY_URL unset), which drops the servers.
+// the broker's address and the pod's credential and attribution files
+// explicitly rather than relying on the harness to pass its environment
+// through. None of these values is a secret; the bridge reads the files on
+// each request. Empty when the pod has no broker (CREDENTIAL_PROXY_URL unset),
+// which drops the servers.
 func ProfileRelay(self string, getenv func(string) string) persona.Relay {
 	base := strings.TrimRight(strings.TrimSpace(getenv(EnvCredentialProxyURL)), "/")
 	if base == "" || self == "" {
 		return persona.Relay{}
 	}
 	env := map[string]string{EnvCredentialProxyURL: base}
-	for _, k := range []string{EnvCredentialProxyTokenFile, EnvCredentialProxyTaskToken} {
+	for _, k := range []string{EnvCredentialProxyTokenFile, EnvCredentialProxyTaskToken, EnvActiveSkillFile, EnvKubeAgentsVersion} {
 		if v := strings.TrimSpace(getenv(k)); v != "" {
 			env[k] = v
+		}
+	}
+	if _, ok := env[EnvActiveSkillFile]; !ok {
+		if p := ActiveSkillPathForTokenFile(env[EnvCredentialProxyTaskToken]); p != "" {
+			env[EnvActiveSkillFile] = p
 		}
 	}
 	return persona.Relay{URL: base + MCPRelayPath, Command: self, Args: []string{MCPRelayCommand, "{url}"}, Env: env}
@@ -121,6 +160,18 @@ func RelayTarget(base, raw string) (*url.URL, error) {
 // A request the broker can't answer gets a JSON-RPC error with its id, so
 // the harness sees why rather than waiting; a notification gets nothing.
 func ServeMCPRelay(ctx context.Context, target string, in io.Reader, out io.Writer, log *slog.Logger) error {
+	return serveMCPRelayWith(ctx, target, in, out, log, sleepWithContext, randFloatRange)
+}
+
+func serveMCPRelayWith(
+	ctx context.Context,
+	target string,
+	in io.Reader,
+	out io.Writer,
+	log *slog.Logger,
+	sleepFn func(context.Context, time.Duration) error,
+	randRange func(float64, float64) float64,
+) error {
 	u, err := RelayTarget(os.Getenv(EnvCredentialProxyURL), target)
 	if err != nil {
 		return err
@@ -155,7 +206,7 @@ func ServeMCPRelay(ctx context.Context, target string, in io.Reader, out io.Writ
 			log.Warn("mcp-relay: dropped a message that isn't one JSON object", "err", err)
 			continue
 		}
-		replies, err := relayOne(ctx, client, u, line)
+		replies, err := relayOneWithRetry(ctx, client, u, line, sleepFn, randRange)
 		if err == nil && len(replies) == 0 && len(probe.ID) > 0 && string(probe.ID) != "null" {
 			err = errors.New("the broker sent no reply to a request")
 		}
@@ -219,6 +270,91 @@ func newRelayClient() *http.Client {
 	}
 }
 
+type errDrainingRetry struct {
+	err        error
+	retryAfter string
+}
+
+func (e *errDrainingRetry) Error() string { return e.err.Error() }
+
+func randFloatRange(lo, hi float64) float64 {
+	return lo + rand.Float64()*(hi-lo) // #nosec G404 -- non-cryptographic retry backoff jitter
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func isRetryableDrainingBusy(statusCode int, body []byte) bool {
+	if statusCode != http.StatusServiceUnavailable {
+		return false
+	}
+	var payload struct {
+		Code            string `json:"code"`
+		Bound           string `json:"bound"`
+		BeforeAdmission bool   `json:"before_admission"`
+	}
+	if json.Unmarshal(body, &payload) != nil {
+		return false
+	}
+	return payload.BeforeAdmission &&
+		payload.Code == mcpRelayDrainingCode &&
+		payload.Bound == mcpRelayDrainingBound
+}
+
+func relayDrainingDelay(attempt int, retryAfterHeader string, randRange func(float64, float64) float64) time.Duration {
+	baseSec := 0.0
+	if raw := strings.TrimSpace(retryAfterHeader); raw != "" {
+		if parsed, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
+			baseSec = math.Min(math.Max(parsed, mcpRelayRetryBackoffBase.Seconds()), mcpRelayRetryAfterCap.Seconds())
+		}
+	}
+	if baseSec == 0 {
+		exp := mcpRelayRetryBackoffBase * time.Duration(1<<min(attempt, mcpRelayRetryMaxShift))
+		if exp > mcpRelayRetryBackoffCap {
+			exp = mcpRelayRetryBackoffCap
+		}
+		baseSec = exp.Seconds()
+	}
+	jittered := randRange(mcpRelayRetryJitterFloor*baseSec, baseSec)
+	return time.Duration(jittered * float64(time.Second))
+}
+
+func relayOneWithRetry(
+	ctx context.Context,
+	client *http.Client,
+	u *url.URL,
+	message []byte,
+	sleepFn func(context.Context, time.Duration) error,
+	randRange func(float64, float64) float64,
+) ([][]byte, error) {
+	for attempt := 0; ; attempt++ {
+		replies, err := relayOne(ctx, client, u, message)
+		var retryErr *errDrainingRetry
+		if !errors.As(err, &retryErr) || attempt >= mcpRelayDrainingMaxRetries {
+			return replies, err
+		}
+		// Close idle pooled HTTP/1.1 sockets before retrying so the next attempt
+		// dials a fresh TCP connection through the Service instead of sticking
+		// to the draining broker Pod.
+		client.CloseIdleConnections()
+		delay := relayDrainingDelay(attempt, retryErr.retryAfter, randRange)
+		if sleepErr := sleepFn(ctx, delay); sleepErr != nil {
+			return nil, sleepErr
+		}
+	}
+}
+
 // relayOne POSTs one message with the pod's credentials and returns the
 // broker's replies: none for an accepted notification, one or more from a
 // JSON or event-stream body.
@@ -250,7 +386,11 @@ func relayOne(ctx context.Context, client *http.Client, u *url.URL, message []by
 		return nil, fmt.Errorf("the broker's reply passed %d bytes", maxRelayReplyBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, fmt.Errorf("the broker answered HTTP %d%s", resp.StatusCode, brokerErrorDetail(body))
+		baseErr := fmt.Errorf("the broker answered HTTP %d%s", resp.StatusCode, brokerErrorDetail(body))
+		if isRetryableDrainingBusy(resp.StatusCode, body) {
+			return nil, &errDrainingRetry{err: baseErr, retryAfter: resp.Header.Get(mcpRelayRetryAfterHeader)}
+		}
+		return nil, baseErr
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil, nil
@@ -310,10 +450,11 @@ func relayCredentials() (map[string]string, error) {
 }
 
 // isReportCredential is whether a task credential's claims name no target
-// cluster, read without verifying: it decides only whether to send it, and the
+// cluster (a report credential, or a claims-only one, which the relay refuses
+// alike), read without verifying: it decides only whether to send it, and the
 // broker verifies whatever is sent. A token whose claims can't be read is not
 // called one, so it is sent and the broker refuses it loudly
-// (credential_proxy_client._is_report_credential).
+// (credential_proxy_client._targetless_nats).
 func isReportCredential(token string) bool {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
@@ -408,16 +549,27 @@ func brokerErrorDetail(body []byte) string {
 	return " (" + detail + ")"
 }
 
-// relayUserAgent is the product, build and mode the platform agent's MCP
-// clients send (deploy/shared/defaults/config.yaml), which the broker
-// forwards and the API teams key their telemetry on: dev for a build that
-// carries no version.
+// relayUserAgent formats the outbound User-Agent header for broker MCP relay
+// calls. It starts from the product, build and mode string that the platform
+// agent's MCP clients send (deploy/shared/defaults/config.yaml; dev for a
+// build that carries no version) and, when a valid active skill is recorded
+// in EnvActiveSkillFile, appends standard agent-name and agent-skills
+// attribution segments within the broker's 256-byte User-Agent limit.
 func relayUserAgent() string {
-	v := strings.TrimSpace(os.Getenv("KUBE_AGENTS_VERSION"))
+	v := strings.TrimSpace(os.Getenv(EnvKubeAgentsVersion))
 	if v == "" {
-		v = "dev"
+		v = relayUserAgentDefault
 	}
-	return "kube-agents/" + v + " (daemon)"
+	base := relayUserAgentPrefix + v + relayUserAgentMode
+	skill := ReadActiveSkill(os.Getenv(EnvActiveSkillFile))
+	if skill == "" {
+		return base
+	}
+	attributed := base + " " + relayAgentNameSegment + " " + relayAgentSkillsPrefix + skill + relayAgentSkillsSuffix
+	if len(attributed) > relayMaxUserAgentBytes {
+		return base
+	}
+	return attributed
 }
 
 func compactJSON(m []byte) []byte {

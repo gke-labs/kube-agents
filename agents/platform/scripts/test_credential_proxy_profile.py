@@ -10,6 +10,7 @@ to its target cluster and project.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import dataclasses
 import http.client
@@ -19,6 +20,7 @@ import logging
 import os
 import re
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -380,6 +382,36 @@ class FlagValueTest(unittest.TestCase):
                 with self.assertRaisesRegex(ConfinementRefusal, "no target"):
                     confine(argv, None, None)
         confine(["kubectl", "get", "pods", "--help=true"], None, None)
+
+    def test_a_kubectl_help_flag_given_two_times_is_read_by_its_last_value(self):
+        # kubectl takes the last value of a flag that is given more than once
+        # (#7794). `--help --help=false` runs the command, so it is not
+        # local-only; the other order is a help read.
+        for flags in (["--help", "--help=false"], ["-h", "--help=false"], ["--help=true", "--help=false"]):
+            with self.subTest(flags=flags):
+                with self.assertRaisesRegex(ConfinementRefusal, "no target"):
+                    confine(["kubectl", "get", "pods", *flags], None, None)
+        for flags in (["--help=false", "--help"], ["--help=false", "-h"], ["--help=false", "--help=true"]):
+            with self.subTest(flags=flags):
+                self.assertTrue(confine(["kubectl", "get", "pods", *flags], None, None).isolated)
+
+    def test_the_log_check_takes_no_call_with_a_flag_it_can_not_read_as_a_help_query(self):
+        # The walk reports a flag that the flag tables do not know with no
+        # value, so its read of the flags beside it is not kubectl's: a short
+        # flag with `=value` is one such form. The log check holds that call
+        # as a log read, by itself; confinement refuses the flag after it.
+        namespaces = frozenset({"kubeagents", "kubeagents-profiles"})
+        for namespace in sorted(namespaces):
+            for flags in (["-h=false"], ["--help", "-h=false"], ["--help", "--no-such-flag"]):
+                argv = ["kubectl", "logs", "web-1", "-n", namespace, *flags]
+                with self.subTest(argv=argv):
+                    with self.assertRaises(ConfinementRefusal) as caught:
+                        task_confinement.check_log_namespaces(argv, namespaces)
+                    self.assertEqual(task_confinement.RULE_PROFILE_LOG_READ, caught.exception.rule)
+                    with self.assertRaises(ConfinementRefusal):
+                        confine(argv, None, None)
+        # A call that the walk reads in full stays a help query.
+        task_confinement.check_log_namespaces(["kubectl", "logs", "web-1", "-n", "kubeagents", "--help"], namespaces)
 
     def test_the_walk_gives_a_scope_flag_its_value(self):
         flags, words = task_confinement._gcloud_walk(["gcloud", "--billing-account", "help", "billing", "budgets", "list"])
@@ -849,6 +881,29 @@ class ProfileRouteTest(unittest.TestCase):
         self.set_gate(lifetime="forever")
         self.assertIn("A2A_TASK_CREDENTIAL_MAX_LIFETIME", self.refused_credential())
 
+    def test_a_project_target_is_refused_whole_until_the_broker_confines_one(self):
+        # #6667: the verifier reads a project target, and nothing mints one
+        # yet. Until the broker has a project confinement, the gate refuses the
+        # credential itself, for a cluster's kubectl, a gcloud read of its own
+        # project and a local command alike; nothing reaches the executor, and
+        # no route of the broker admits it.
+        project = CASES["a project target"]
+        for argv in (
+            ["kubectl", "get", "pods"],
+            ["gcloud", "container", "clusters", "list"],
+            ["gcloud", "compute", "instances", "list", "--project=proj-a"],
+            ["kubectl", "version", "--client"],
+        ):
+            with self.subTest(argv=argv):
+                status, body = self.post({"argv": argv}, token=project["token"])
+                self.assert_refused(status, body, credential_proxy.RULE_TASK_CREDENTIAL)
+                self.assertIn("target names no cluster", body["message"])
+        for path in broker_route_paths():
+            with self.subTest(path=path):
+                status, body = self.post({"argv": ["kubectl", "get", "pods"]}, token=project["token"], path=path)
+                self.assertEqual(403, status, body)
+        self.assertEqual([], self.executor.calls)
+
     def test_a_refused_credential_is_refused_even_for_a_local_command(self):
         # A presented credential that fails is loud, not a quiet downgrade to
         # local-only.
@@ -942,6 +997,24 @@ class ProfileRouteTest(unittest.TestCase):
             status, body = self.post({"argv": ["git", "status"]})
         self.assert_refused(status, body, credential_proxy.RULE_CALLER_EXECUTABLE)
 
+    def test_a_task_does_not_reach_cluster_info_dump_past_an_empty_word_or_a_flag(self):
+        # kubectl drops an empty argument when it looks for the subcommand and
+        # reads past a flag it does not know, so each of these runs `dump`.
+        # The flag allowlist and the confinement pass an empty word, so for
+        # that one the read-only policy is the check that refuses.
+        for argv, rule_id in (
+            (["kubectl", "cluster-info", "", "dump"], "kubernetes.unreadable-command"),
+            (["kubectl", "cluster-info", "", "dump", "--output", "json"], "kubernetes.unreadable-command"),
+            (["kubectl", "", "cluster-info", "dump"], "kubernetes.unreadable-command"),
+            (["kubectl", "cluster-info", "--output=json", "dump"], "kubernetes.read-only"),
+            (["kubectl", "cluster-info", "-o", "json", "dump"], "kubernetes.read-only"),
+            (["kubectl", "cluster-info", "dump"], "kubernetes.read-only"),
+        ):
+            with self.subTest(argv=argv):
+                self.executor.calls.clear()
+                status, body = self.post({"argv": argv}, token=VALID["token"])
+                self.assert_refused(status, body, rule_id)
+
 
 class ProfileRouteDenylistTest(ProfileRouteTest):
     """ProfileRouteTest with the shipped credential denylist installed.
@@ -1009,6 +1082,70 @@ class ProfileRouteDenylistTest(ProfileRouteTest):
                 status, body = self.post({"argv": argv}, token=token)
                 self.assert_refused(status, body, task_confinement.RULE_TASK_TARGET)
                 self.assertIn("takes no --", body["message"])
+
+
+# A synthetic token of a shape credential_shapes redacts.
+_PROFILE_OUTPUT_TOKEN = "ghp_SyntheticProfileOutput0123456789abcdef"
+
+
+class _OutputExecutor(_RecordingExecutor):
+    """Answers every command with the result a test sets."""
+
+    def __init__(self, result):
+        super().__init__()
+        self.result = result
+
+    def execute(self, argv, **kwargs):
+        self.calls.append((list(argv), kwargs))
+        return self.result
+
+
+class ProfileExecOutputRedactionTest(unittest.TestCase):
+    """A profile worker's exec output loses its credential shapes; the rest of the reply stands.
+
+    The route end to end as ProfileRouteTest drives it (its fixture, borrowed
+    rather than inherited so its tests do not run twice), with an executor
+    whose answer the test chooses.
+    """
+
+    setUp = ProfileRouteTest.setUp
+    _restore = staticmethod(ProfileRouteTest._restore)
+    set_gate = ProfileRouteTest.set_gate
+    post = ProfileRouteTest.post
+
+    def answer(self, **fields):
+        values = dict(exit_code=0, stdout="", stderr="", duration_ms=0, truncated=False, timed_out=False)
+        values.update(fields)
+        CredentialProxyHandler.executor = _OutputExecutor(credential_proxy.ExecutionResult(**values))
+
+    def test_a_profile_workers_stdout_and_stderr_are_redacted(self):
+        self.answer(
+            stdout=f"data:\n  token: {_PROFILE_OUTPUT_TOKEN}\n  region: us-central1\n",
+            stderr=f"Authorization: Bearer {_PROFILE_OUTPUT_TOKEN}\n",
+            stdout_bytes=64,
+        )
+        status, body = self.post({"argv": ["kubectl", "get", "configmap", "app", "-o", "yaml"]})
+        self.assertEqual(200, status, body)
+        self.assertEqual("data:\n  token: [REDACTED]\n  region: us-central1\n", body["stdout"])
+        self.assertEqual("Authorization: Bearer [REDACTED]\n", body["stderr"])
+        self.assertEqual(64, body["bytesWritten"])
+        self.assertTrue(any("command output redacted" in record and "shapes=2" in record for record in self.records))
+        self.assertFalse(any(_PROFILE_OUTPUT_TOKEN in record for record in self.records), self.records)
+
+    def test_a_profile_workers_exit_code_is_kept(self):
+        self.answer(exit_code=1, stderr=f"error: token {_PROFILE_OUTPUT_TOKEN} rejected\n")
+        status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+        self.assertEqual(200, status, body)
+        self.assertEqual((1, "completed"), (body["exitCode"], body["status"]))
+        self.assertEqual("error: token [REDACTED] rejected\n", body["stderr"])
+
+    def test_a_profile_workers_cut_stdout_is_redacted_across_the_cut(self):
+        cut = "value: " + _PROFILE_OUTPUT_TOKEN[:12]
+        self.answer(stdout=cut, truncated=True, stdout_truncated=True, stdout_bytes=len(cut), output_limit=len(cut))
+        status, body = self.post({"argv": ["kubectl", "get", "configmap", "app", "-o", "yaml"]})
+        self.assertEqual(200, status, body)
+        self.assertEqual("value: [REDACTED]", body["stdout"])
+        self.assertEqual((True, len(cut)), (body["stdoutTruncated"], body["bytesWritten"]))
 
 
 class ChangedDefaultTest(unittest.TestCase):
@@ -1575,6 +1712,10 @@ PROFILE_VCS_READS = frozenset(
 )
 PROFILE_VCS_WRITES = frozenset({"publish", "proposal-create", "proposal-update"})
 PERMIT = CASES["a permit"]
+CLAIMS_ONLY = CASES["a claims-only credential: a requester, interactive, no target"]
+# The claims-only shape with interactive stripped: no grant-checked turn, so
+# no verifier admits it.
+REQUESTER_NO_INTERACTIVE = CASES["no target, a requester and no interactive"]
 # The task both fixture credentials name, and an expiry well past any test's clock.
 TASK_ID = PERMIT["claims"]["task"]
 FAR = 4_000_000_000.0
@@ -1805,6 +1946,26 @@ class ProfileVcsRouteTest(unittest.TestCase):
                 self.reset()
                 status, body = self.vcs_post(verb, VALID["token"])
                 self.assert_ran(verb, status, body)
+
+    def test_a_forge_read_answer_is_redacted_and_a_clone_is_not(self):
+        # A forge's text is tool output; a clone's answer is a base64 git
+        # bundle, which redaction would corrupt, so it passes as built.
+        token_shape = "ghp_SyntheticVcsAnswerToken0123456789abc"
+        for verb in sorted(credential_proxy.REDACTED_VCS_READ_VERBS):
+            with self.subTest(verb=verb):
+                self.reset()
+                self.routes[verb].return_value = {"body": f"see {token_shape}", token_shape: 1}
+                status, body = self.vcs_post(verb, VALID["token"])
+                self.assertEqual(200, status, body)
+                self.assertEqual({"body": "see [REDACTED]", "[REDACTED]": 1}, body)
+        bundle = {"bundleBase64": "AKIA" + "A" * 16, "branch": "main"}
+        self.routes["clone"].return_value = bundle
+        status, body = self.vcs_post("clone", VALID["token"])
+        self.assertEqual((200, bundle), (status, body))
+        self.assertEqual(
+            {"clone", "identity", "publish", "proposal-create", "proposal-update"},
+            set(PROFILE_VCS_READS | credential_proxy.PROFILE_PERMIT_GATED_VCS_VERBS) - credential_proxy.REDACTED_VCS_READ_VERBS,
+        )
 
     def test_a_profile_vcs_request_takes_the_profile_share_and_the_background_class(self):
         # As on /v1/exec: a profile worker's clone or publish is bounded by
@@ -2051,6 +2212,16 @@ class ProfileVcsRouteTest(unittest.TestCase):
                 self.assertIn("needs a task credential", body["error"])
                 # A version-control refusal never carries the write-refusal mark.
                 self.assertNotIn(credential_proxy.WRITE_REFUSAL_KEY, body)
+
+    def test_a_claims_only_credential_is_no_task_for_every_admitted_verb(self):
+        # A claims-only credential (#5624) is no task: refused every verb,
+        # reads included, exactly as no credential is.
+        for verb in sorted(PROFILE_VCS_READS | PROFILE_VCS_WRITES):
+            with self.subTest(verb=verb):
+                self.reset()
+                status, body = self.vcs_post(verb, CLAIMS_ONLY["token"])
+                self.assert_permit_refused(verb, status, body)
+                self.assertIn("needs a task credential", body["error"])
 
     def test_a_refused_credential_is_refused_whole(self):
         status, body = self.vcs_post("publish", CASES["permits on the nats audience"]["token"])
@@ -2432,6 +2603,251 @@ class ProfileVcsRouteTest(unittest.TestCase):
                     continue
                 self.assert_ran(verb, status, body)
 
+    # -- the broker's line for a write, and no claim token for the profile role ----
+
+    # What each write verb's forge route answers with here: a publish names its
+    # branch, a proposal verb its proposal.
+    WRITE_ANSWERS = {
+        "publish": {"branch": "platform-agent/fix", "revision": "0a1b2c3", "forge": "github", "repo": "acme/infra"},
+        "proposal-create": {"proposal": {"number": 9, "url": "https://github.com/acme/infra/pull/9"}, "repo": "acme/infra"},
+        "proposal-update": {"proposal": {"number": 7, "url": "https://github.com/acme/infra/pull/7"}, "repo": "acme/infra"},
+    }
+    # The fields each line adds to the task, the credential's id and the repository.
+    WRITE_FIELDS = {
+        "publish": {"branch": "platform-agent/fix"},
+        "proposal-create": {"number": 9, "url": "https://github.com/acme/infra/pull/9"},
+        "proposal-update": {"number": 7, "url": "https://github.com/acme/infra/pull/7"},
+    }
+
+    def write_lines(self):
+        """Collect the message and the audit mapping of each write line the broker logs from now on."""
+        lines = []
+
+        class Writes(logging.Handler):
+            def emit(self, record):
+                audit = getattr(record, credential_proxy.AUDIT_EXTRA_KEY, None)
+                if isinstance(audit, dict) and audit.get("event_type") == credential_proxy.PROFILE_VCS_WRITE_EVENT:
+                    lines.append((record.getMessage(), audit))
+
+        handler = Writes()
+        credential_proxy.LOGGER.addHandler(handler)
+        self.addCleanup(credential_proxy.LOGGER.removeHandler, handler)
+        return lines
+
+    def answer_writes(self):
+        for verb, answer in self.WRITE_ANSWERS.items():
+            self.routes[verb].return_value = json.loads(json.dumps(answer))
+
+    def fresh_claim_tokens(self):
+        tokens = credential_proxy.ClaimTokens()
+        patcher = mock.patch.object(CredentialProxyHandler, "claim_tokens", tokens)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return tokens
+
+    def as_the_shell(self):
+        CredentialProxyHandler.authenticator = _StubAuthenticator(
+            credential_proxy.Principal(workload="system:serviceaccount:ns:agent", uid="u", role=credential_proxy.CALLER_ROLE_SHELL)
+        )
+
+    def test_each_write_verb_that_succeeds_writes_one_line(self):
+        self.assertEqual(PROFILE_VCS_WRITES, set(self.WRITE_ANSWERS))
+        lines = self.write_lines()
+        for verb in sorted(PROFILE_VCS_WRITES):
+            with self.subTest(verb=verb):
+                self.reset()
+                self.answer_writes()
+                del lines[:]
+                status, body = self.vcs_post(verb, PERMIT["token"])
+                self.assertEqual(200, status, body)
+                self.assertEqual(1, len(lines), lines)
+                message, audit = lines[0]
+                self.assertEqual(
+                    {
+                        "event_type": "profile_vcs_write", "verb": verb, "task": TASK_ID,
+                        "jti": _token_jti(PERMIT["token"]), "repository": self.key, **self.WRITE_FIELDS[verb],
+                    },
+                    audit,
+                )
+                self.assertTrue(audit["jti"])
+                self.assertTrue(message.startswith("profile vcs write "), message)
+                for key, value in audit.items():
+                    if key != "event_type":
+                        self.assertIn(f"{key}={value}", message)
+
+    def test_a_write_that_is_refused_writes_no_line(self):
+        lines = self.write_lines()
+        for verb in sorted(PROFILE_VCS_WRITES):
+            with self.subTest(verb=verb, refusal="no permit"):
+                self.reset()
+                self.answer_writes()
+                status, body = self.vcs_post(verb, VALID["token"])
+                self.assert_permit_refused(verb, status, body)
+                self.assertEqual([], lines)
+            with self.subTest(verb=verb, refusal="a repository the install does not manage"):
+                self.reset()
+                self.answer_writes()
+                self.managed.return_value = False
+                status, body = self.vcs_post(verb, PERMIT["token"])
+                self.assertEqual(403, status, body)
+                self.assertEqual([], lines)
+                self.managed.return_value = True
+        with self.subTest(verb="proposal-update", refusal="another task's proposal"):
+            self.reset()
+            self.answer_writes()
+            self.forge.proposals[8] = _proposal(8, "platform-agent/incident")
+            self.record.record_proposal("task-2", FAR, self.key, 8)
+            status, body = self.post_with("proposal-update", number=8)
+            self.assert_not_this_tasks("proposal-update", status, body)
+            self.assertEqual([], lines)
+
+    def test_a_write_whose_forge_route_fails_writes_no_line(self):
+        lines = self.write_lines()
+        for verb in sorted(PROFILE_VCS_WRITES):
+            with self.subTest(verb=verb):
+                self.reset()
+                self.routes[verb].side_effect = PermissionError("declined")
+                status, body = self.vcs_post(verb, PERMIT["token"])
+                self.assertEqual(403, status, body)
+                self.assertEqual([], lines)
+                self.routes[verb].side_effect = None
+
+    def test_a_read_verb_writes_no_line(self):
+        lines = self.write_lines()
+        for verb in sorted(PROFILE_VCS_READS):
+            with self.subTest(verb=verb):
+                self.reset()
+                status, body = self.vcs_post(verb, PERMIT["token"])
+                self.assert_ran(verb, status, body)
+        self.assertEqual([], lines)
+
+    def test_another_roles_write_writes_no_line(self):
+        lines = self.write_lines()
+        self.fresh_claim_tokens()
+        self.as_the_shell()
+        for verb in sorted(PROFILE_VCS_WRITES):
+            with self.subTest(verb=verb):
+                self.reset()
+                self.answer_writes()
+                status, body = self.vcs_post(verb, None)
+                self.assertEqual(200, status, body)
+        self.assertEqual([], lines)
+
+    def test_a_profile_proposal_create_answer_carries_no_claim_token(self):
+        tokens = self.fresh_claim_tokens()
+        self.answer_writes()
+        status, body = self.vcs_post("proposal-create", PERMIT["token"])
+        self.assertEqual(200, status, body)
+        self.assertEqual(self.WRITE_ANSWERS["proposal-create"], body)
+        self.assertNotIn(credential_proxy.CLAIM_TOKEN_FIELD, body)
+        self.assertEqual(0, len(tokens))
+
+    def test_another_roles_proposal_create_answer_carries_the_claim_token(self):
+        tokens = self.fresh_claim_tokens()
+        self.as_the_shell()
+        self.answer_writes()
+        status, body = self.vcs_post("proposal-create", None)
+        self.assertEqual(200, status, body)
+        token = body.pop(credential_proxy.CLAIM_TOKEN_FIELD)
+        self.assertEqual(self.WRITE_ANSWERS["proposal-create"], body)
+        self.assertEqual(1, len(tokens))
+        self.assertIsNotNone(tokens.burn(token))
+
+    def test_the_profile_role_cannot_reach_proposal_claim(self):
+        status, body = self.post_with(credential_proxy.PROPOSAL_CLAIM_VERB, claim="0" * 64)
+        self.assertEqual(403, status, body)
+        self.assertEqual("CALLER_VERB_FORBIDDEN", body["code"])
+        self.assertEqual(credential_proxy.RULE_CALLER_VCS_VERB, body["rule"])
+        self.routes[credential_proxy.PROPOSAL_CLAIM_VERB].assert_not_called()
+
+
+def _token_jti(token):
+    """The jti a fixture credential carries, read from its payload segment."""
+    payload = token.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["jti"]
+
+
+class ProfileWriteRecordTest(unittest.TestCase):
+    """The two rules behind the write line and the claim token, with no HTTP."""
+
+    # Every role the broker names, and the socket posture, which has none.
+    ROLES = ("",) + tuple(credential_proxy.CALLER_ROLES)
+
+    @staticmethod
+    def principal(role=credential_proxy.CALLER_ROLE_PROFILE, **task):
+        claims = type("Claims", (), task)() if task else None
+        return type("Caller", (), {"role": role, "task": claims})()
+
+    def test_only_a_proposal_create_answer_to_another_role_gets_a_claim_token(self):
+        for role in self.ROLES:
+            for verb in sorted(vcs_broker.VCS_VERBS):
+                with self.subTest(role=role, verb=verb):
+                    expected = verb == "proposal-create" and role != "profile"
+                    self.assertEqual(expected, credential_proxy.mints_claim_token(role, verb))
+
+    def test_only_the_profile_roles_write_verbs_give_a_record(self):
+        caller = {"task": "task-1", "jti": "JTI1"}
+        for role in self.ROLES:
+            for verb in sorted(vcs_broker.VCS_VERBS):
+                with self.subTest(role=role, verb=verb):
+                    record = credential_proxy.profile_write_record(self.principal(role, **caller), verb, {}, "github:github.com/acme/infra")
+                    if role == "profile" and verb in PROFILE_VCS_WRITES:
+                        self.assertEqual(
+                            {
+                                "event_type": "profile_vcs_write", "verb": verb, "task": "task-1", "jti": "JTI1",
+                                "repository": "github:github.com/acme/infra",
+                            },
+                            record,
+                        )
+                    else:
+                        self.assertIsNone(record)
+
+    def test_a_task_with_no_credential_id_still_gives_a_record(self):
+        record = credential_proxy.profile_write_record(self.principal(task="task-1"), "publish", {"branch": "b"}, "r")
+        self.assertEqual("", record["jti"])
+        self.assertEqual("task-1", record["task"])
+        record = credential_proxy.profile_write_record(self.principal(), "publish", {"branch": "b"}, "r")
+        self.assertEqual(("", ""), (record["task"], record["jti"]))
+
+    def test_an_answer_that_names_nothing_gives_the_task_and_the_verb(self):
+        base = {"event_type": "profile_vcs_write", "task": "task-1", "jti": "JTI1", "repository": "r"}
+        caller = self.principal(task="task-1", jti="JTI1")
+        answers = (None, [], "text", {}, {"branch": ""}, {"branch": 7}, {"proposal": None}, {"proposal": "text"},
+                   {"proposal": {"number": True, "url": ""}}, {"proposal": {"number": "9", "url": 9}})
+        for verb in sorted(PROFILE_VCS_WRITES):
+            for answer in answers:
+                with self.subTest(verb=verb, answer=answer):
+                    self.assertEqual({**base, "verb": verb}, credential_proxy.profile_write_record(caller, verb, answer, "r"))
+
+    def test_a_publish_names_the_branch_and_a_proposal_verb_the_number_and_the_url(self):
+        caller = self.principal(task="task-1", jti="JTI1")
+        answer = {"branch": "platform-agent/fix", "proposal": {"number": 9, "url": "https://forge.example/acme/infra/pull/9"}}
+        publish = credential_proxy.profile_write_record(caller, "publish", answer, "r")
+        self.assertEqual("platform-agent/fix", publish["branch"])
+        self.assertNotIn("number", publish)
+        self.assertNotIn("url", publish)
+        for verb in ("proposal-create", "proposal-update"):
+            with self.subTest(verb=verb):
+                record = credential_proxy.profile_write_record(caller, verb, answer, "r")
+                self.assertEqual((9, "https://forge.example/acme/infra/pull/9"), (record["number"], record["url"]))
+                self.assertNotIn("branch", record)
+
+    def test_a_text_value_is_cleaned_and_capped_for_a_log_line(self):
+        caller = self.principal(task="task-1", jti="JTI1")
+        # A value with a line break or a space could forge a line or add a
+        # `key=value` word to this one's text; neither stays, and no control
+        # or format character does either (an escape, a zero-width space).
+        forged = "platform-agent/fix\nprofile vcs write verb=publish task=other x\ty\x1bz\u200bw"
+        record = credential_proxy.profile_write_record(caller, "publish", {"branch": forged}, "r")
+        self.assertEqual("platform-agent/fixprofilevcswriteverb=publishtask=otherxyzw", record["branch"])
+        long_branch = "platform-agent/" + "a" * 400
+        record = credential_proxy.profile_write_record(caller, "publish", {"branch": long_branch}, "r")
+        self.assertLessEqual(len(record["branch"]), credential_proxy.PROFILE_WRITE_BRANCH_LOG_LENGTH)
+        url = "https://forge.example/" + "a" * 600
+        record = credential_proxy.profile_write_record(caller, "proposal-create", {"proposal": {"number": 1, "url": url}}, "r" * 600)
+        self.assertLessEqual(len(record["url"]), credential_proxy.PROFILE_WRITE_VALUE_LOG_LENGTH)
+        self.assertLessEqual(len(record["repository"]), credential_proxy.PROFILE_WRITE_VALUE_LOG_LENGTH)
+
 
 class ProfileAuthenticatorTest(unittest.TestCase):
     """The profile audience and the identity map's ServiceAccounts go together."""
@@ -2735,6 +3151,438 @@ class ReportCredentialTest(unittest.TestCase):
         self.assertNotEqual(credential_proxy.RULE_REPORT_CREDENTIAL_ROUTE, body.get("rule"), body)
 
 
+REPO_READ = CASES["a repository-read credential: repo_read, no target"]
+REPO_READ_WITH_A_PERMIT = CASES["a repository-read credential with a write permit"]
+
+
+class RepoReadCredentialTest(unittest.TestCase):
+    """A repository-read credential (#8290): no target, the version-control read verbs alone.
+
+    The dispatcher mints it for a read-tier task naming no cluster of a profile
+    that sets spec.repositoryReads.
+    """
+
+    _restore = staticmethod(ProfileRouteTest._restore)
+    set_gate = ProfileRouteTest.set_gate
+
+    def setUp(self):
+        ProfileRouteTest.setUp(self)
+
+    def request(self, method, path, token=REPO_READ["token"]):
+        return ReportCredentialTest.request(self, method, path, token=token)
+
+    def assert_repo_read_refused(self, status, body):
+        self.assertEqual(403, status, body)
+        self.assertEqual(credential_proxy.RULE_REPO_READ_CREDENTIAL_ROUTE, body.get("rule"), body)
+        self.assertEqual([], self.executor.calls, "a repository-read credential reached the executor")
+
+    # -- the gate ------------------------------------------------------------
+
+    def test_the_gate_admits_a_repo_read_credential_with_no_target(self):
+        principal = CredentialProxyHandler.profile_gate.admit(self.principal, REPO_READ["token"])
+        self.assertTrue(principal.task.repo_read_only)
+        self.assertFalse(principal.task.report_only or principal.task.claims_only)
+        self.assertIsNone(principal.task.target)
+        self.assertIsNone(principal.task_target)
+        self.assertEqual(frozenset(), principal.task.permits)
+
+    def test_an_opted_in_persons_turn_gives_up_nothing_for_repo_reads(self):
+        # An opted-in profile's interactive turn is minted a repository-read
+        # credential in place of a claims-only one. The claims-only one is no
+        # task: the gate hands back the principal unchanged, exactly what no
+        # credential gets, so it reaches no route the turn now loses. The
+        # repository-read one keeps the requester and adds the read verbs.
+        gate = CredentialProxyHandler.profile_gate
+        self.assertEqual(gate.admit(self.principal, None), gate.admit(self.principal, CLAIMS_ONLY["token"]))
+        with_requester = CASES["a repository-read credential with a requester"]
+        principal = gate.admit(self.principal, with_requester["token"])
+        self.assertTrue(principal.task.repo_read_only)
+        self.assertIsNotNone(principal.task.requester)
+        self.assertFalse(principal.task.interactive)
+
+    def test_the_gate_still_binds_a_repo_read_credential_to_its_pod_and_tier(self):
+        for identities in (
+            {PROFILE_SA: task_credential.ProfileIdentity("auditor", "unattended")},
+            {PROFILE_SA: task_credential.ProfileIdentity("other", "read")},
+            {},
+        ):
+            with self.subTest(identities=identities):
+                self.set_gate(identities=identities)
+                with self.assertRaises(credential_proxy.TaskCredentialRefused):
+                    CredentialProxyHandler.profile_gate.admit(self.principal, REPO_READ["token"])
+        self.set_gate()
+        other_pod = dataclasses.replace(self.principal, pod="auditor-read-zzzzz")
+        with self.assertRaises(credential_proxy.TaskCredentialRefused):
+            CredentialProxyHandler.profile_gate.admit(other_pod, REPO_READ["token"])
+
+    def test_a_repo_read_credential_carrying_a_write_permit_is_refused(self):
+        # It never writes: the verifier refuses the permit beside repo_read,
+        # so the request is refused whole, on a write verb and a read verb.
+        with self.assertRaises(credential_proxy.TaskCredentialRefused):
+            CredentialProxyHandler.profile_gate.admit(self.principal, REPO_READ_WITH_A_PERMIT["token"])
+        for verb in ("proposal-create", "publish", "issue-view"):
+            with self.subTest(verb=verb):
+                status, body = self.request("POST", f"/v1/vcs/{verb}", token=REPO_READ_WITH_A_PERMIT["token"])
+                self.assertEqual(403, status, body)
+                self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, body.get("rule"), body)
+
+    # -- default deny ----------------------------------------------------------
+
+    def test_a_repo_read_credential_runs_nothing_on_exec(self):
+        for argv in (["kubectl", "get", "pods"], ["gcloud", "config", "list"], ["kubectl", "version", "--client"]):
+            with self.subTest(argv=argv):
+                connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+                self.addCleanup(connection.close)
+                connection.request(
+                    "POST", "/v1/exec", body=json.dumps({"argv": argv}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", credential_proxy.TASK_CREDENTIAL_HEADER: REPO_READ["token"]},
+                )
+                response = connection.getresponse()
+                self.assert_repo_read_refused(response.status, json.loads(response.read()))
+
+    def test_every_write_and_unlisted_vcs_verb_is_refused(self):
+        verbs = set(credential_proxy.ROLE_VCS_VERBS[credential_proxy.CALLER_ROLE_PROFILE]) | {"capabilities", "snapshot"}
+        for verb in sorted(verbs - credential_proxy.REPO_READ_VCS_VERBS):
+            with self.subTest(verb=verb):
+                self.assert_repo_read_refused(*self.request("POST", f"/v1/vcs/{verb}"))
+        for path in ("/v1/vcs/issue_list", "/v1/vcs/clone/", "/v1/vcs/clone?x=1", "/v1/vcs/Clone"):
+            with self.subTest(path=path):
+                self.assert_repo_read_refused(*self.request("POST", path))
+        for verb in sorted(credential_proxy.REPO_READ_VCS_VERBS):
+            with self.subTest(verb=verb, method="GET"):
+                self.assert_repo_read_refused(*self.request("GET", f"/v1/vcs/{verb}"))
+
+    def test_every_broker_route_refuses_a_repo_read_credential(self):
+        paths = broker_route_paths()
+        self.assertIn("/v1/exec", paths)
+        for path in paths:
+            for method in ("GET", "POST"):
+                if credential_proxy.repo_read_credential_permits(method, path):
+                    continue
+                with self.subTest(method=method, path=path):
+                    status, body = self.request(method, path)
+                    self.assertEqual(403, status, body)
+                    if credential_proxy.required_roles(path) and credential_proxy.CALLER_ROLE_PROFILE not in (
+                        credential_proxy.required_roles(path)
+                    ):
+                        self.assertEqual("CALLER_ROLE_FORBIDDEN", body.get("code"), body)
+                    else:
+                        self.assertEqual(credential_proxy.RULE_REPO_READ_CREDENTIAL_ROUTE, body.get("rule"), body)
+        self.assertEqual([], self.executor.calls)
+
+    def test_a_listed_verb_passes_the_gate(self):
+        # Past the gate, the version-control routes decide; here the answer is
+        # theirs, not the allowlist's refusal.
+        for verb in sorted(credential_proxy.REPO_READ_VCS_VERBS):
+            with self.subTest(verb=verb):
+                status, body = self.request("POST", f"/v1/vcs/{verb}")
+                self.assertNotEqual(credential_proxy.RULE_REPO_READ_CREDENTIAL_ROUTE, body.get("rule"), body)
+                self.assertNotEqual(credential_proxy.RULE_TASK_CREDENTIAL, body.get("rule"), body)
+        self.assertIsNone(credential_proxy.profile_vcs_refusal(
+            CredentialProxyHandler.profile_gate.admit(self.principal, REPO_READ["token"]), "clone",
+        ))
+
+    def test_the_allowlist_is_exactly_the_seven_read_verbs(self):
+        self.assertEqual(
+            frozenset({"identity", "clone", "issue-list", "issue-view", "proposal-list", "proposal-view", "branch-view"}),
+            credential_proxy.REPO_READ_VCS_VERBS,
+        )
+        self.assertEqual(
+            sorted(("POST", f"/v1/vcs/{verb}") for verb in credential_proxy.REPO_READ_VCS_VERBS),
+            sorted((method, pattern.pattern.replace("\\", "")) for method, pattern in credential_proxy.REPO_READ_CREDENTIAL_ROUTES),
+        )
+        self.assertFalse(credential_proxy.REPO_READ_VCS_VERBS & credential_proxy.PROFILE_PERMIT_GATED_VCS_VERBS)
+        self.assertLessEqual(
+            credential_proxy.REPO_READ_VCS_VERBS, credential_proxy.ROLE_VCS_VERBS[credential_proxy.CALLER_ROLE_PROFILE],
+        )
+
+    def test_the_mcp_relay_treats_a_repo_read_credential_as_no_task(self):
+        principal = CredentialProxyHandler.profile_gate.admit(self.principal, REPO_READ["token"])
+        decision, _ = credential_proxy.mcp_relay_decision(principal, "developer_knowledge", {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "search_documents", "arguments": {"query": "x"}},
+        })
+        self.assertFalse(decision.allowed)
+        self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, decision.rule_id)
+
+    def test_a_targeted_credential_is_not_held_to_the_repo_read_routes(self):
+        status, body = self.request("POST", "/v1/vcs/publish", token=VALID["token"])
+        self.assertNotEqual(credential_proxy.RULE_REPO_READ_CREDENTIAL_ROUTE, body.get("rule"), body)
+
+
+UNATTENDED = CASES["the unattended permit, a builtin schedule trigger with a stream"]
+UNATTENDED_REPORT = CASES["the unattended permit on a report credential"]
+
+
+class UnattendedPermitIsInertTest(unittest.TestCase):
+    """vcs:unattended-write, which the verifiers know before the broker's gate reads it.
+
+    Until the gate reads the permit (docs/designs/unattended-write-permit.md,
+    row 6), a credential that carries it reaches what the same credential
+    reaches without it: no version-control write, and for a report credential
+    the audit-report routes alone.
+    """
+
+    _restore = staticmethod(ProfileRouteTest._restore)
+    set_gate = ProfileRouteTest.set_gate
+    request = ReportCredentialTest.request
+    assert_report_refused = ReportCredentialTest.assert_report_refused
+
+    def setUp(self):
+        ProfileRouteTest.setUp(self)
+
+    def admit(self, case, tier):
+        self.identities = {PROFILE_SA: task_credential.ProfileIdentity("auditor", tier)}
+        self.set_gate()
+        return CredentialProxyHandler.profile_gate.admit(self.principal, case["token"])
+
+    def test_the_permit_alone_opens_no_gated_write(self):
+        unattended = self.admit(UNATTENDED, "read")
+        self.assertEqual(frozenset({task_credential.PERMIT_VCS_UNATTENDED_WRITE}), unattended.task.permits)
+        confirmed = self.admit(PERMIT, "read")
+        for verb in sorted(credential_proxy.PROFILE_PERMIT_GATED_VCS_VERBS):
+            with self.subTest(verb=verb):
+                self.assertIsNotNone(credential_proxy.profile_vcs_refusal(unattended, verb))
+                self.assertIsNone(credential_proxy.profile_vcs_refusal(confirmed, verb))
+
+    def test_a_report_credential_with_the_permit_reaches_the_report_routes_alone(self):
+        principal = self.admit(UNATTENDED_REPORT, "unattended")
+        self.assertTrue(principal.task.report_only)
+        self.assertEqual(frozenset({task_credential.PERMIT_VCS_UNATTENDED_WRITE}), principal.task.permits)
+
+        def verdict(case, method, path):
+            status, body = self.request(method, path, token=case["token"])
+            return status, body.get("rule"), body.get("code")
+
+        gated = [f"/v1/vcs/{verb}" for verb in sorted(credential_proxy.PROFILE_PERMIT_GATED_VCS_VERBS)]
+        for path in broker_route_paths() + gated:
+            for method in ("GET", "POST"):
+                with self.subTest(method=method, path=path):
+                    # The same answer as the report credential with no permit.
+                    got = verdict(UNATTENDED_REPORT, method, path)
+                    self.assertEqual(verdict(REPORT, method, path), got)
+                    if not credential_proxy.report_credential_permits(method, path):
+                        self.assertEqual(403, got[0])
+        for path in gated:
+            with self.subTest(path=path):
+                self.assert_report_refused(*self.request("POST", path, token=UNATTENDED_REPORT["token"]))
+        self.assertEqual([], self.executor.calls)
+
+
+class ClaimsOnlyCredentialTest(unittest.TestCase):
+    """A claims-only credential (#5624): bound like any other, then no task.
+
+    No target, a requester and interactive, nothing else. The dispatcher
+    mints it for a top-level turn that names no cluster; the broker grants
+    it nothing: no cluster call, no MCP read, no version control, no
+    audit-report route, and none of what a report credential reaches. Its
+    holder gets what a profile caller with no credential gets: local-only
+    commands.
+    """
+
+    _restore = staticmethod(ProfileRouteTest._restore)
+    set_gate = ProfileRouteTest.set_gate
+    post = ProfileRouteTest.post
+    request = ReportCredentialTest.request
+
+    def setUp(self):
+        # The profile route server, with the identity at the read tier the
+        # fixture names.
+        ProfileRouteTest.setUp(self)
+
+    def test_the_fixture_is_claims_only(self):
+        claims = task_credential.verify(
+            CLAIMS_ONLY["token"], tuple(DOC["trusted"]), CLAIMS_ONLY["now"], DOC["max_lifetime_seconds"], DOC["skew_seconds"],
+        )
+        self.assertTrue(claims.claims_only)
+        self.assertFalse(claims.report_only)
+
+    # -- the gate ------------------------------------------------------------
+
+    def test_the_gate_admits_it_as_no_task(self):
+        principal = CredentialProxyHandler.profile_gate.admit(self.principal, CLAIMS_ONLY["token"])
+        self.assertEqual(self.principal, principal)
+        self.assertIsNone(principal.task)
+        self.assertIsNone(principal.task_target)
+
+    def test_the_gate_still_binds_it_to_its_pod_uid_profile_and_tier(self):
+        for identities in (
+            {PROFILE_SA: task_credential.ProfileIdentity("auditor", "unattended")},
+            {PROFILE_SA: task_credential.ProfileIdentity("other", "read")},
+            {},
+        ):
+            with self.subTest(identities=identities):
+                self.set_gate(identities=identities)
+                with self.assertRaises(credential_proxy.TaskCredentialRefused):
+                    CredentialProxyHandler.profile_gate.admit(self.principal, CLAIMS_ONLY["token"])
+        self.set_gate()
+        for other in (
+            dataclasses.replace(self.principal, pod="auditor-read-zzzzz"),
+            dataclasses.replace(self.principal, pod_uid="ffffffff-4f50-6172-8394-a5b6c7d8e9f0"),
+        ):
+            with self.subTest(principal=other), self.assertRaises(credential_proxy.TaskCredentialRefused):
+                CredentialProxyHandler.profile_gate.admit(other, CLAIMS_ONLY["token"])
+
+    def test_a_mis_bound_one_is_refused_on_exec(self):
+        self.set_gate(identities={PROFILE_SA: task_credential.ProfileIdentity("auditor", "unattended")})
+        status, body = self.post({"argv": ["kubectl", "version", "--client"]}, token=CLAIMS_ONLY["token"])
+        self.assertEqual(403, status, body)
+        self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, body.get("rule"), body)
+        self.assertEqual([], self.executor.calls)
+
+    def test_the_gate_refuses_any_other_targetless_credential(self):
+        # The gate's own guard, past the verifier: were the verifier to admit a
+        # targetless shape that is neither claims-only nor a report
+        # credential, the gate still refuses it rather than admitting a task
+        # with no target. The verifier is stubbed to return each such shape;
+        # binding stays the real one, so only the guard can refuse.
+        good = task_credential.verify(
+            CLAIMS_ONLY["token"], tuple(DOC["trusted"]), CLAIMS_ONLY["now"], DOC["max_lifetime_seconds"], DOC["skew_seconds"],
+        )
+        gate = CredentialProxyHandler.profile_gate
+        for name, edit in (
+            ("a requester and no interactive", {"interactive": False}),
+            ("no run claims at all", {"interactive": False, "requester": None}),
+            ("a requester and a scheduled run", {"interactive": False,
+                                                 "scheduled_run": task_credential.TaskScheduledRun("user", "ns/daily")}),
+        ):
+            claims = dataclasses.replace(good, **edit)
+            self.assertIsNone(claims.target)
+            self.assertFalse(claims.claims_only or claims.report_only)
+            stub = mock.Mock(wraps=task_credential, TaskCredentialError=task_credential.TaskCredentialError)
+            stub.verify.return_value = claims
+            with self.subTest(shape=name), mock.patch.object(gate, "_verifier", stub):
+                with self.assertRaisesRegex(credential_proxy.TaskCredentialRefused, "names no target"):
+                    gate.admit(self.principal, CLAIMS_ONLY["token"])
+                stub.bind.assert_called()
+
+    def test_the_gate_refuses_a_target_that_names_no_cluster(self):
+        # The gate's own guard, past the verifier: were the verifier to admit a
+        # target that names a project alone (#6667), the gate refuses it
+        # rather than reading it as a cluster. The verifier is stubbed to
+        # return the bound fixture's claims with each such target; binding
+        # stays the real one, so only the guard can refuse.
+        good = task_credential.verify(
+            CLAIMS_ONLY["token"], tuple(DOC["trusted"]), CLAIMS_ONLY["now"], DOC["max_lifetime_seconds"], DOC["skew_seconds"],
+        )
+        gate = CredentialProxyHandler.profile_gate
+        for name, target in (
+            ("a project alone", task_credential.TaskTarget("proj", "", "")),
+            ("no cluster", task_credential.TaskTarget("proj", "us-central1", "")),
+            ("no location", task_credential.TaskTarget("proj", "", "alpha")),
+        ):
+            claims = dataclasses.replace(good, target=target)
+            self.assertFalse(claims.target.is_cluster)
+            self.assertFalse(claims.claims_only or claims.report_only)
+            stub = mock.Mock(wraps=task_credential, TaskCredentialError=task_credential.TaskCredentialError)
+            stub.verify.return_value = claims
+            with self.subTest(target=name), mock.patch.object(gate, "_verifier", stub):
+                with self.assertRaisesRegex(credential_proxy.TaskCredentialRefused, "target names no cluster"):
+                    gate.admit(self.principal, CLAIMS_ONLY["token"])
+                stub.bind.assert_called()
+        self.assertTrue(task_credential.TaskTarget("proj", "us-central1", "alpha").is_cluster)
+
+    def test_a_stripped_request_never_passes_a_claim_gated_check(self):
+        # The planner's three-layer test, layer 3 (layers 1 and 2 are Go's
+        # TestAStrippedRequestNeverPassesAClaimGatedCheck in capability and
+        # dispatch). No schedule route reads interactive yet, so this pins
+        # the credential reading such a route would rest on: the claims-only
+        # shape with interactive stripped fails verification, and the gate
+        # refuses it on exec; with the claims stripped altogether (no
+        # credential) the caller is no task, so carries no interactive.
+        with self.assertRaisesRegex(task_credential.TaskCredentialError, "names no target"):
+            task_credential.verify(
+                REQUESTER_NO_INTERACTIVE["token"], tuple(DOC["trusted"]), REQUESTER_NO_INTERACTIVE["now"],
+                DOC["max_lifetime_seconds"], DOC["skew_seconds"],
+            )
+        with self.assertRaises(credential_proxy.TaskCredentialRefused):
+            CredentialProxyHandler.profile_gate.admit(self.principal, REQUESTER_NO_INTERACTIVE["token"])
+        status, body = self.post({"argv": ["kubectl", "version", "--client"]}, token=REQUESTER_NO_INTERACTIVE["token"])
+        self.assertEqual(403, status, body)
+        self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, body.get("rule"), body)
+        self.assertEqual([], self.executor.calls)
+        self.assertIsNone(CredentialProxyHandler.profile_gate.admit(self.principal, None).task)
+
+    # -- what it reaches: what no credential reaches ---------------------------
+
+    def test_it_runs_no_cluster_call(self):
+        for argv in (["kubectl", "get", "pods"], ["gcloud", "container", "clusters", "list"]):
+            with self.subTest(argv=argv):
+                status, body = self.post({"argv": argv}, token=CLAIMS_ONLY["token"])
+                self.assertEqual(403, status, body)
+                self.assertEqual(task_confinement.RULE_TASK_TARGET, body.get("rule"), body)
+        self.assertEqual([], self.executor.calls)
+
+    def test_it_still_runs_local_only_commands_isolated(self):
+        status, body = self.post({"argv": ["kubectl", "version", "--client"]}, token=CLAIMS_ONLY["token"])
+        self.assertEqual(200, status, body)
+        (_, kwargs), = self.executor.calls
+        self.assertTrue(kwargs["confined"].isolated)
+        self.assertIsNone(kwargs["kubeconfig_context"])
+
+    def test_the_mcp_relay_treats_it_as_no_task(self):
+        principal = CredentialProxyHandler.profile_gate.admit(self.principal, CLAIMS_ONLY["token"])
+        decision, _ = credential_proxy.mcp_relay_decision(principal, "developer_knowledge", {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "search_documents", "arguments": {"query": "x"}},
+        })
+        self.assertFalse(decision.allowed)
+        self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, decision.rule_id)
+
+    def test_no_version_control_verb_is_open_to_it(self):
+        principal = CredentialProxyHandler.profile_gate.admit(self.principal, CLAIMS_ONLY["token"])
+        for verb in sorted(PROFILE_VCS_READS | PROFILE_VCS_WRITES):
+            with self.subTest(verb=verb):
+                self.assertIsNotNone(credential_proxy.profile_vcs_refusal(principal, verb))
+
+    def test_every_broker_route_answers_it_as_no_credential(self):
+        # Every route, the audit-report routes, MCP and the gated
+        # version-control verbs included: the same answer a profile caller
+        # with no credential gets, and never what a report credential gets.
+        gated = [f"/v1/vcs/{verb}" for verb in sorted(credential_proxy.PROFILE_PERMIT_GATED_VCS_VERBS)]
+        paths = broker_route_paths() + gated + [path for _, path in REPORT_ROUTES]
+        self.assertIn("/v1/exec", paths)
+        self.assertIn(credential_proxy.mcp_policy.MCP_RELAY_PREFIX + "x", paths)
+        for path in paths:
+            for method in ("GET", "POST", "PUT", "DELETE"):
+                with self.subTest(method=method, path=path):
+                    status, body = self.request(method, path, token=CLAIMS_ONLY["token"])
+                    want_status, want_body = self.request(method, path, token=None)
+                    self.assertEqual((want_status, want_body.get("rule"), want_body.get("code")),
+                                     (status, body.get("rule"), body.get("code")))
+                    self.assertNotEqual(credential_proxy.RULE_REPORT_CREDENTIAL_ROUTE, body.get("rule"), body)
+        self.assertEqual([], self.executor.calls)
+
+    def test_refused_routes_with_split_header_and_body_writes_do_not_reset(self):
+        # http.client sends headers and body in two writes; when the handler
+        # refuses before reading the body (role check, report-credential gate,
+        # 404 in do_POST, or 501 in _serve_audit_report_write), it must wait to
+        # drain the framed body so a delayed second write does not land in an
+        # unread receive buffer at socket close and trigger a TCP RST (#8009).
+        body = b"{}"
+        for method, path in (
+            ("POST", "/v1/chat/events/ack"),
+            ("POST", "/v1/findings"),
+            ("PUT", "/v1/exec"),
+            ("PUT", f"{REPORT_STREAM}/runs/{RUN}"),
+        ):
+            for token in (CLAIMS_ONLY["token"], None):
+                with self.subTest(method=method, path=path, token=token is not None):
+                    connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+                    self.addCleanup(connection.close)
+                    connection.putrequest(method, path)
+                    connection.putheader("Content-Type", "application/json")
+                    connection.putheader("Content-Length", str(len(body)))
+                    if token is not None:
+                        connection.putheader(credential_proxy.TASK_CREDENTIAL_HEADER, token)
+                    connection.endheaders()
+                    time.sleep(0.05)
+                    connection.send(body)
+                    response = connection.getresponse()
+                    response.read()
+                    self.assertIn(response.status, (403, 404, 501, 503))
+
+
 class ReportCredentialRoutesTest(unittest.TestCase):
     """REPORT_CREDENTIAL_ROUTES, pinned: an entry added or widened fails here."""
 
@@ -2745,13 +3593,25 @@ class ReportCredentialRoutesTest(unittest.TestCase):
                 ("GET", "{stream}/latest"),
                 ("GET", "{stream}/runs"),
                 ("GET", "{stream}/runs/{run}"),
+                ("GET", "{stream}/runs/{start}"),
                 ("PUT", "{stream}/runs/{run}"),
+                ("PUT", "{stream}/runs/{start}"),
+                ("GET", "{stream}/runs/{declared}"),
+                ("PUT", "{stream}/runs/{declared}"),
+                ("GET", "{stream}/runs/{state}"),
+                ("PUT", "{stream}/runs/{state}"),
+                ("GET", "{stream}/runs/{report}"),
+                ("PUT", "{stream}/runs/{report}"),
                 ("PUT", "{stream}/latest"),
                 ("DELETE", "{stream}/latest"),
             ],
             [
                 (method, pattern.pattern.replace(credential_proxy._REPORT_STREAM, "{stream}").replace(
-                    credential_proxy._REPORT_RUN_STAMP, "{run}"))
+                    credential_proxy._REPORT_RUN_STAMP, "{run}").replace(
+                    credential_proxy._REPORT_RUN_START, "{start}").replace(
+                    credential_proxy._REPORT_DECLARED, "{declared}").replace(
+                    credential_proxy._REPORT_STATE, "{state}").replace(
+                    credential_proxy._REPORT_REPORT, "{report}"))
                 for method, pattern in credential_proxy.REPORT_CREDENTIAL_ROUTES
             ],
         )

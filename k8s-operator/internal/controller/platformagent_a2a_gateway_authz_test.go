@@ -181,6 +181,25 @@ func TestGatewayJetStreamGrantOnARealServer(t *testing.T) {
 	}
 	it.Stop()
 
+	// lib.lastBySubject: the stored-time read the busy count and the empty
+	// read make on a profile task's five-token supervisor subject (#5301),
+	// a plain ephemeral pull consumer delivering that subject's last message,
+	// under a client-generated name, never deleted.
+	last, err := js.CreateConsumer(ctx, a2aTasksStream, jetstream.ConsumerConfig{
+		FilterSubject:     supervisorSubject,
+		DeliverPolicy:     jetstream.DeliverLastPerSubjectPolicy,
+		AckPolicy:         jetstream.AckNonePolicy,
+		InactiveThreshold: 5 * time.Second,
+		MemoryStorage:     true,
+		Replicas:          1,
+	})
+	allowed("CONSUMER.CREATE TASKS ephemeral last-per-subject, supervisor (lib.lastBySubject)", err)
+	lastMsg, err := last.Next(jetstream.FetchMaxWait(5 * time.Second))
+	allowed("CONSUMER.MSG.NEXT TASKS ephemeral last-per-subject (lib.lastBySubject)", err)
+	if meta, err := lastMsg.Metadata(); err != nil || meta.Timestamp.IsZero() {
+		t.Errorf("the stored-time read's metadata: %+v, %v", meta, err)
+	}
+
 	// The direct-get route a2a/gateway/live_test.go takes to find a task by
 	// subject filter, which is the same API subject with a wildcard in the
 	// subject token. Raw, because it is a raw request there too.
@@ -274,6 +293,37 @@ func TestGatewayJetStreamGrantOnARealServer(t *testing.T) {
 		}
 	}
 	allowed("$KV.people delete (purgePeople)", people.Delete(ctx, personKey))
+
+	// A schedule's runs (a2a/gateway/scheduled_reports.go): bound, a run's
+	// record read back (absent), created, and updated in place.
+	reports, err := js.KeyValue(ctx, a2aScheduledReportsBucket)
+	allowed("STREAM.INFO KV_SCHEDULED_REPORTS (deliverScheduledReport js.KeyValue)", err)
+	const reportKey = "compliance-audit.task-0123456789abcdef"
+	_, err = reports.Get(ctx, reportKey)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		err = nil
+	}
+	allowed("DIRECT.GET KV_SCHEDULED_REPORTS (getScheduledReport)", err)
+	rev, err := reports.Create(ctx, reportKey, []byte(`{"status":"posting"}`))
+	allowed("$KV.SCHEDULED_REPORTS create (putScheduledReport)", err)
+	_, err = reports.Update(ctx, reportKey, []byte(`{"status":"posted"}`), rev)
+	allowed("$KV.SCHEDULED_REPORTS update (putScheduledReport)", err)
+
+	// A schedule's thread for the day (a2a/gateway/schedule_threads.go):
+	// bound, read (absent), claimed, filled in, and a claim released.
+	threads, err := js.KeyValue(ctx, a2aScheduleThreadsBucket)
+	allowed("STREAM.INFO KV_SCHEDULE_THREADS (threadStore js.KeyValue)", err)
+	const threadKey = "compliance-audit.2026-11-16"
+	_, err = threads.Get(ctx, threadKey)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		err = nil
+	}
+	allowed("DIRECT.GET KV_SCHEDULE_THREADS (getScheduleThread)", err)
+	trev, err := threads.Create(ctx, threadKey, []byte(`{"claim":"task-1"}`))
+	allowed("$KV.SCHEDULE_THREADS create, the day's claim (putScheduleThread)", err)
+	trev, err = threads.Update(ctx, threadKey, []byte(`{"threadId":"t1"}`), trev)
+	allowed("$KV.SCHEDULE_THREADS update, the day's thread (putScheduleThread)", err)
+	allowed("$KV.SCHEDULE_THREADS delete, a released claim", threads.Delete(ctx, threadKey, jetstream.LastRevision(trev)))
 
 	if v := log.publishViolations("gateway"); len(v) != 0 {
 		t.Errorf("the gateway's own operations tripped %d publish violations; each is a grant a2aGatewayJetStreamGrants is missing:\n%s",

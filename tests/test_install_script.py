@@ -5247,6 +5247,33 @@ class AcceptedAbsenceOutlivesTheRunTest(unittest.TestCase):
         self.assertLess(text.index('check_existing_cluster_network_policy_preflight "$project_id"'), first)
         self.assertLess(text.index('ensure_existing_cluster_network_policy "$project_id"'), second)
 
+    def test_install_env_bootstrap_records_the_calendar_mode_advice_key(self):
+        """A fresh install.env carries ENABLE_CALENDAR_MODE_ADVICE: the default
+        when nothing set it, the loaded value when install.env did. The key
+        has no flag and no interview question, so this write is the one place
+        a first install records it for the upgrades that follow."""
+        for exported, expected in (("", "ENABLE_CALENDAR_MODE_ADVICE=false"), ("true", "ENABLE_CALENDAR_MODE_ADVICE=true")):
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = pathlib.Path(tmp) / "install.env"
+                body = (
+                    f'source "{_INSTALLER_COMMON}"\n'
+                    f'KUBE_AGENTS_SOURCE_ONLY=true source "{_INSTALL_SH}"\n'
+                    'PARAM_DRY_RUN="false"\n'
+                    + (f"export ENABLE_CALENDAR_MODE_ADVICE={exported}\n" if exported else "")
+                    + f'bootstrap_install_env_file "{dest}" 0.5.0\n'
+                )
+                empty = pathlib.Path(tmp) / "loaded.env"
+                empty.write_text("")
+                proc = subprocess.run(
+                    ["bash", "-c", body],
+                    capture_output=True,
+                    text=True,
+                    env=get_isolated_test_env(overrides={"KUBE_AGENTS_INSTALL_ENV": str(empty)}),
+                    cwd=str(_REPO_ROOT),
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                self.assertIn(expected, dest.read_text(), (exported, dest.read_text()))
+
     def test_install_env_bootstrap_records_the_decision_not_the_flag(self):
         """A fresh install.env carries the key only when enforcement was absent and accepted."""
         for decision, expected in (("absent-accepted", True), ("enforced", False), ("", False)):
@@ -6655,14 +6682,16 @@ class BootstrapRecordsIdentityKeysOnlyWhenSetTest(unittest.TestCase):
 
     def test_a_configured_name_is_recorded(self):
         out = self._bootstrap({"PLATFORM_AGENT_GSA_NAME": "agent-two-gsa",
+                               "CHAT_GSA_NAME": "chat-two-gsa",
                                "GKE_DB_KMS_KEYRING": "ring-two"})
         self.assertIn("PLATFORM_AGENT_GSA_NAME=agent-two-gsa\n", out)
+        self.assertIn("CHAT_GSA_NAME=chat-two-gsa\n", out)
         self.assertIn("GKE_DB_KMS_KEYRING=ring-two\n", out)
 
     def test_an_unset_name_is_not_frozen_as_a_default(self):
         out = self._bootstrap({})
         for key in ("PLATFORM_AGENT_GSA_NAME", "GITHUB_MINTER_GSA_NAME", "LITELLM_GSA_NAME",
-                    "GKE_DB_KMS_KEYRING", "GKE_DB_KMS_KEY", "NAMESPACE"):
+                    "CHAT_GSA_NAME", "GKE_DB_KMS_KEYRING", "GKE_DB_KMS_KEY", "NAMESPACE"):
             with self.subTest(key=key):
                 # re.MULTILINE, or `^` anchors at offset 0 only -- which is the
                 # file's comment header, so the assertion could never fail.
@@ -8067,31 +8096,31 @@ class SlackGatewaySettingsWiringTest(unittest.TestCase):
                 self.assertIn("PROMPT: Continue without a home channel for now? (y/N)", out)
                 self.assertIn("HOME=[C0123ABCD]", proc.stdout, out)
             with self.subTest(locale=locale, platform="google_chat"):
-                proc = self._interview("", "", ["", "", "", "\u3000\u202f", "y"], choice="1", locale=locale)
+                proc = self._interview("", "", ["", "", "", "", "\u3000\u202f", "y"], choice="1", locale=locale)
                 out = proc.stdout + proc.stderr
                 self.assertIn("PROMPT: Continue without a home channel for now? (y/N)", out)
-                self.assertIn("went on ASKED=5", proc.stdout, out)
+                self.assertIn("went on ASKED=6", proc.stdout, out)
 
     def test_the_google_chat_home_channel_is_confirmed_too(self):
         # #3320 on Chat, which the gateway takes whenever it is enabled under
-        # next. Allowlist, topic, subscription, then the home channel.
-        lead = ["", "", ""]
+        # next. Allowlist, Chat project ID, topic, subscription, then the home channel.
+        lead = ["", "", "", ""]
         proc = self._interview("", "", lead + ["", "n", "spaces/AAA"], choice="1")
         out = proc.stdout + proc.stderr
-        self.assertIn("went on ASKED=6", proc.stdout, out)
+        self.assertIn("went on ASKED=7", proc.stdout, out)
         self.assertIn("PROMPT: Google Chat Home Channel / Space ID (e.g. spaces/AAAA...; alerts and reports post there)", out)
         self.assertIn("GOOGLE_CHAT_HOME_CHANNEL is empty", out)
         self.assertIn("PROMPT: Continue without a home channel for now? (y/N)", out)
         proc = self._interview("", "", lead + ["", "y"], choice="1")
-        self.assertIn("went on ASKED=5", proc.stdout, proc.stdout + proc.stderr)
+        self.assertIn("went on ASKED=6", proc.stdout, proc.stdout + proc.stderr)
 
     def test_choosing_both_asks_the_gateway_prompts(self):
-        # Allowlist, topic, subscription and home for Chat, then Slack's five.
-        chat = ["", "", "", "spaces/AAA"]
+        # Allowlist, Chat project ID, topic, subscription and home for Chat, then Slack's five.
+        chat = ["", "", "", "", "spaces/AAA"]
         answers = ["xoxb-1-secretpart", "xapp-1", "U0123ABCD", "C0123ABCD", "#ops"]
         proc = self._interview("", "", chat + answers, choice="3")
         out = proc.stdout + proc.stderr
-        self.assertIn("went on ASKED=9", proc.stdout, out)
+        self.assertIn("went on ASKED=10", proc.stdout, out)
         self.assertIn("PROMPT: Slack Bot Token (xoxb-..., one workspace: the A2A gateway takes a single token)", out)
         self.assertNotIn("comma-separated for several workspaces", out)
 
@@ -8101,7 +8130,7 @@ class SlackGatewaySettingsWiringTest(unittest.TestCase):
         # digest, not that they go to Slack's home channel.
         for seeded, there in (("#general", None), ("C0123ABCD", "Slack's home channel")):
             with self.subTest(seeded=seeded):
-                chat = ["", "", "", "", "y"]
+                chat = ["", "", "", "", "", "y"]
                 answers = ["xoxb-1-secretpart", "xapp-1", "U0123ABCD", "C0123ABCD", "#ops"]
                 proc = self._interview("", f"SLACK_HOME_CHANNEL={seeded}\n", chat + answers, choice="3")
                 out = proc.stdout + proc.stderr
@@ -8336,6 +8365,14 @@ class SlackGatewaySettingsWiringTest(unittest.TestCase):
                                    'gcloud() { return 1; }')
         self.assertIn("rc=0", out)
         self.assertIn("CHECKLIST args=[] number=[]", out)
+
+    def test_the_menu_reads_the_chat_project_number_when_chat_project_id_is_set(self):
+        out = self._menu_checklist(
+            'google_chat_enabled=true\nexport CHAT_PROJECT_ID=workspace-chat-proj\n'
+            'gcloud() { if [ "$1 $2 $3" = "projects describe workspace-chat-proj" ]; then echo 777888999; else echo 111222333; fi; }'
+        )
+        self.assertIn("rc=0", out)
+        self.assertIn("CHECKLIST args=[] number=[777888999]", out)
 
     def test_the_menu_reads_google_chat_on_the_way_the_generator_does(self):
         out = self._menu_checklist("google_chat_enabled=yes slack_enabled=false")
@@ -8624,7 +8661,7 @@ class SlackPromptsKeepTheirCurrentValuesTest(unittest.TestCase):
         )
 
     def test_each_google_chat_prompt_defaults_to_its_own_current_value(self):
-        for var in ("allowed_users", "chat_topic_name", "chat_sub_name", "google_chat_home_channel"):
+        for var in ("allowed_users", "chat_project_id", "chat_topic_name", "chat_sub_name", "google_chat_home_channel"):
             with self.subTest(var=var):
                 self.assertRegex(
                     self._SOURCE,
@@ -9048,7 +9085,7 @@ class ChatFlagsAgreeWithInstallEnvTest(unittest.TestCase):
     # integration's settings and nothing in the test exported them.
     _EMPTY_COMPANIONS = {
         "SLACK_ENABLED": "SLACK_ALLOWED_USERS=''\nSLACK_HOME_CHANNEL=''\nSLACK_HOME_CHANNEL_NAME=''\nSLACK_HOME_CHANNEL_POLICY=''\n",
-        "GOOGLE_CHAT_ENABLED": "ALLOWED_USERS=''\nCHAT_TOPIC_NAME=''\nGOOGLE_CHAT_HOME_CHANNEL=''\nGOOGLE_CHAT_HOME_CHANNEL_POLICY=''\nGOOGLE_CHAT_MODE=''\n",
+        "GOOGLE_CHAT_ENABLED": "ALLOWED_USERS=''\nCHAT_PROJECT_ID=''\nCHAT_MANAGE_PROJECT=''\nCHAT_TOPIC_NAME=''\nGOOGLE_CHAT_HOME_CHANNEL=''\nGOOGLE_CHAT_HOME_CHANNEL_POLICY=''\nGOOGLE_CHAT_MODE=''\n",
     }
 
     def _check(self, tmp, content, flags, extra_env=None):
@@ -9437,6 +9474,8 @@ class ChatFlagsAgreeWithInstallEnvTest(unittest.TestCase):
                 ("--slack-home-channel-name", "SLACK_HOME_CHANNEL_NAME", "#gke alerts"),
                 ("--slack-home-channel-policy", "SLACK_HOME_CHANNEL_POLICY", "manual"),
                 ("--google-chat-allowed-users", "ALLOWED_USERS", "a@example.com b@example.com"),
+                ("--chat-project-id", "CHAT_PROJECT_ID", "workspace-chat-proj"),
+                ("--chat-manage-project", "CHAT_MANAGE_PROJECT", "false"),
                 ("--google-chat-home-channel", "GOOGLE_CHAT_HOME_CHANNEL", "spaces/AAAA"),
                 ("--google-chat-home-channel-policy", "GOOGLE_CHAT_HOME_CHANNEL_POLICY", "manual"),
                 ("--chat-topic-name", "CHAT_TOPIC_NAME", "my-topic"),
@@ -9499,10 +9538,12 @@ class ChatFlagsAgreeWithInstallEnvTest(unittest.TestCase):
                 ),
                 (
                     "--enable-google-chat",
-                    "GOOGLE_CHAT_ENABLED=true ALLOWED_USERS=a@example.com CHAT_TOPIC_NAME=my-topic "
+                    "GOOGLE_CHAT_ENABLED=true ALLOWED_USERS=a@example.com CHAT_PROJECT_ID=chat-proj "
+                    "CHAT_MANAGE_PROJECT=false CHAT_TOPIC_NAME=my-topic "
                     "GOOGLE_CHAT_HOME_CHANNEL=spaces/A GOOGLE_CHAT_HOME_CHANNEL_POLICY=manual "
                     "GOOGLE_CHAT_MODE=debug CHAT_SUB_NAME=my-sub",
-                    ["ALLOWED_USERS=a@example.com", "CHAT_TOPIC_NAME=my-topic",
+                    ["ALLOWED_USERS=a@example.com", "CHAT_PROJECT_ID=chat-proj",
+                     "CHAT_MANAGE_PROJECT=false", "CHAT_TOPIC_NAME=my-topic",
                      "GOOGLE_CHAT_HOME_CHANNEL=spaces/A", "GOOGLE_CHAT_HOME_CHANNEL_POLICY=manual",
                      "GOOGLE_CHAT_MODE=debug", "GOOGLE_CHAT_ENABLED=true"],
                     ("CHAT_SUB_NAME",),
@@ -9627,7 +9668,14 @@ class ChatFlagsAgreeWithInstallEnvTest(unittest.TestCase):
 
     def test_the_menu_refuses_a_chat_flag_it_would_drop(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for flag in ("--enable-slack", "--enable-google-chat=false", "--slack-allowed-users=U1", "--chat-topic-name=t"):
+            for flag in (
+                "--enable-slack",
+                "--enable-google-chat=false",
+                "--slack-allowed-users=U1",
+                "--chat-topic-name=t",
+                "--chat-project-id=chat-proj",
+                "--chat-manage-project=false",
+            ):
                 with self.subTest(flag=flag):
                     proc = self._run(
                         f'run_menu_system() {{ echo "MENU RAN"; }}; print_banner() {{ :; }}; main --menu {flag}',
@@ -10343,13 +10391,21 @@ KUBE_AGENTS_SOURCE_ONLY=true source "{_INSTALL_SH}"
         lock = self._tmp_path / "state.lock"
         trapped = self._tmp_path / "trapped"
         release = self._tmp_path / "release"
+        wait_fifo = self._tmp_path / "wait.fifo"
         lifecycle_sh = compose_dir / "lifecycle.sh"
+        # Wait for SIGINT via a shell-builtin `read` on a self-opened FIFO
+        # rather than a foreground `sleep` loop: while bash waits for an
+        # external child (`sleep`), it runs the `INT` trap only if the child
+        # reports `WIFSIGNALED` with `SIGINT`, so a signal arriving as `sleep`
+        # exits normally with status 0 is discarded under load (#7512).
         lifecycle_sh.write_text(f"""#!/bin/bash
 interrupted=""
 trap 'interrupted=1' INT
+mkfifo "{wait_fifo}"
+exec 3<>"{wait_fifo}"
 : > "{lock}"
 echo "apply started"
-while [ -z "$interrupted" ]; do sleep 0.1; done
+while [ -z "$interrupted" ]; do read -r -t 1 <&3 || true; done
 : > "{trapped}"
 while [ ! -e "{release}" ]; do sleep 0.1; done
 echo "Interrupt received. Gracefully shutting down..."
@@ -12875,6 +12931,15 @@ class DomainScopedFlagsTest(unittest.TestCase):
             help_text,
         )
 
+    def test_chat_project_id_and_chat_manage_project_flags_reach_parameters(self):
+        """--chat-project-id and --chat-manage-project populate their PARAM_* vars."""
+        proc = self._parse(
+            "--chat-project-id=chat-host-proj --chat-manage-project=false",
+            'echo "P=[$PARAM_CHAT_PROJECT_ID] M=[$PARAM_CHAT_MANAGE_PROJECT]"',
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("P=[chat-host-proj] M=[false]", proc.stdout)
+
 
 class SlackRequiresTokensNonInteractivelyTest(unittest.TestCase):
     """--enable-slack with nobody to ask for the tokens is refused.
@@ -13091,6 +13156,7 @@ class ToggleValuesAreValidatedTest(unittest.TestCase):
     # is applied with ${VAR:-...}, which reads the empty assignment as "unset".
     PARSE_TIME_CHECKED_TOGGLES = [
         "--enable-google-chat",
+        "--chat-manage-project",
         "--enable-slack",
         "--enable-gke-backup-plan",
         "--disallow-secrets-read",
@@ -13148,6 +13214,7 @@ class ToggleValuesAreValidatedTest(unittest.TestCase):
     # The environment key each toggle is seeded from, before parse_args runs.
     SEEDED_TOGGLE_ENV_KEYS = {
         "--enable-google-chat": "GOOGLE_CHAT_ENABLED",
+        "--chat-manage-project": "CHAT_MANAGE_PROJECT",
         "--enable-slack": "SLACK_ENABLED",
         "--enable-gke-backup-plan": "ENABLE_GKE_BACKUP_PLAN",
         "--disallow-secrets-read": "DISALLOW_SECRETS_READ",
@@ -13212,6 +13279,7 @@ class ToggleValuesAreValidatedTest(unittest.TestCase):
         )
         seeded_params = [
             "PARAM_ENABLE_GOOGLE_CHAT",
+            "PARAM_CHAT_MANAGE_PROJECT",
             "PARAM_ENABLE_SLACK",
             "PARAM_ENABLE_GKE_BACKUP_PLAN",
             "PARAM_DISALLOW_SECRETS_READ",
@@ -13985,6 +14053,45 @@ class ScopeCheckWiringTest(unittest.TestCase):
         menu_check = self.text.index('        check_scope_container_access || exit 1\n        check_scope_export_sink_access || exit 1\n        enable_scope_selector_apis "$PROJECT_ID"\n        apply_crd_upgrades "$repo_dir"')
         self.assertLess(menu_check, handoff)
 
+    def test_the_dry_run_plan_goes_through_lifecycle_s_filter(self):
+        # A dry run against an existing install plans the helm_release, whose
+        # metadata repeats every chart value; a failed refresh prints the
+        # values in a diagnostic on stderr. The plan runs through lifecycle.sh's
+        # run_redacted, which filters both streams, as every other plan does.
+        plan = self.text.index('print_info "Previewing the resources a real run would create (terraform plan)..."')
+        block = self.text[plan:self.text.index("\n        )\n", plan)]
+        self.assertIn("KUBE_AGENTS_SOURCE_ONLY=true source ./lifecycle.sh", block)
+        self.assertIn("run_redacted terraform plan -input=false -lock=false", block)
+        self.assertNotIn("\n          terraform plan", block)
+
+    def test_lifecycle_s_filter_sources_cleanly_inside_the_installer(self):
+        # Sourced in the dry run's subshell after install.sh, lifecycle.sh must
+        # not trip over a readonly name install.sh already set, and its
+        # run_redacted must filter a diagnostic on stderr.
+        fake = "fake-dry-run-key-13579"
+        diag = (
+            "\u2577\n"
+            "\u2502 Error: Provider produced inconsistent result after apply\n"
+            "\u2502 When applying changes to helm_release.kube_agents[0], provider\n"
+            "\u2502 new value: .metadata.values: was\n"
+            f'\u2502 cty.StringVal("{{\\"api_key\\":\\"{fake}\\"}}")\n'
+            "\u2575\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            errors = pathlib.Path(tmp) / "diag.txt"
+            errors.write_text(diag)
+            comp = _REPO_ROOT / "terraform" / "examples" / "full-install"
+            script = (
+                f'KUBE_AGENTS_SOURCE_ONLY=true source "{_INSTALL_SH}"\n'
+                f'( cd "{comp}"; KUBE_AGENTS_SOURCE_ONLY=true source ./lifecycle.sh; '
+                f'run_redacted bash -c \'cat "{errors}" >&2; exit 3\' ) || echo "rc=$?"\n'
+            )
+            result = _run_installer_bash(script, get_isolated_test_env(), cwd=_REPO_ROOT)
+        both = result.stdout + result.stderr
+        self.assertIn("rc=3", result.stdout, both)
+        self.assertNotIn(fake, both)
+        self.assertIn("hidden by lifecycle.sh", both)
+
     def test_the_dry_run_skips_its_plan_while_a_selector_api_is_off(self):
         # A dry run enables nothing, so with a selector declared and one of
         # the three APIs off its plan would be refused for a reason the real
@@ -14625,6 +14732,225 @@ main --menu {flag}
                 self.assertIn("--menu takes no --enable-stockout-investigator", combined)
                 self.assertIn("Option 4 -> Option 3", combined)
                 self.assertNotIn("SHOULD_NOT_RUN", combined)
+
+
+class EventWatcherSummaryTest(unittest.TestCase):
+    """The closing summary's lines on alerts: whether the event watcher runs,
+    and the daily alert ceilings in force with the keys that change them."""
+
+    _CEILING_KEYS = ("ALERT_DAILY_LIMIT_CRITICAL", "ALERT_DAILY_LIMIT_WARNING", "ALERT_DAILY_LIMIT_DRIFT")
+    _SESSION_SERVER = _REPO_ROOT / "agents" / "platform" / "scripts" / "session_kv_server.py"
+    _CEILING_PAGE = _REPO_ROOT / "docs" / "site" / "src" / "content" / "docs" / "concepts" / "chatops.md"
+    _OPERATOR_MANIFESTS = _REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_manifests.go"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._install_env = pathlib.Path(self._tmp.name) / "install.env"
+        self._install_env.write_text("", encoding="utf-8")
+        self._install_env.chmod(0o600)
+
+    def _run_bash(self, body, ceilings=None):
+        script = f'KUBE_AGENTS_SOURCE_ONLY=true source "{_INSTALL_SH}"\n{_SOURCE_INSTALLER_COMMON}\n{body}\n'
+        env = get_isolated_test_env(
+            overrides={"KUBE_AGENTS_INSTALL_ENV": str(self._install_env), "KUBECONFIG": os.devnull, **(ceilings or {})},
+            absent=self._CEILING_KEYS,
+        )
+        return _run_installer_bash(script, env=env, cwd=_REPO_ROOT)
+
+    _DRIFT_ON = "platform-agent||true|my-project|us-central1|my-cluster||"
+    _DRIFT_OFF = "platform-agent|||my-project|us-central1|my-cluster||"
+
+    def _summary(self, state=_DRIFT_ON, ceilings=None):
+        """state is live_event_watcher_state's answer:
+        name|watcher|drift|project|location|cluster|exclude entry|exclude list."""
+        proc = self._run_bash(f"print_event_watcher_summary {shlex.quote(state)}", ceilings)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout
+
+    def test_names_the_watcher_the_ceilings_their_defaults_and_their_keys(self):
+        out = self._summary()
+        self.assertIn(
+            "Event Watcher: On (PlatformAgent platform-agent: Warning and Critical events in every watched cluster "
+            "raise alerts)",
+            out,
+        )
+        self.assertIn(
+            "Daily Alert Ceiling (install.env): Critical 10 (default), Warning 5 (default), GitOpsDrift 20 (default) "
+            "alerts a day, counted across all clusters",
+            out,
+        )
+        self.assertIn("does not go to chat, and no triage starts. The count resets at 00:00 UTC.", out)
+        self.assertIn(
+            "Change a ceiling with ALERT_DAILY_LIMIT_CRITICAL, ALERT_DAILY_LIMIT_WARNING or ALERT_DAILY_LIMIT_DRIFT "
+            "in install.env: https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling",
+            out,
+        )
+
+    def test_a_key_that_is_set_replaces_its_default(self):
+        out = self._summary(ceilings={"ALERT_DAILY_LIMIT_CRITICAL": "25", "ALERT_DAILY_LIMIT_WARNING": "0",
+                                      "ALERT_DAILY_LIMIT_DRIFT": "08"})
+        self.assertIn("Critical 25, Warning no cap, GitOpsDrift 8 alerts a day", out)
+        self.assertNotIn("(default)", out)
+
+    def test_only_an_explicit_false_reads_off(self):
+        off = self._summary("my-agent|false||||||")
+        # The line names the PlatformAgent that the run read.
+        self.assertIn("Event Watcher: Off (spec.harness.eventWatcher.enabled is false on the PlatformAgent my-agent,", off)
+        self.assertIn("Event Watcher: On (PlatformAgent my-agent: ", self._summary("my-agent|true||||||"))
+        self.assertIn("Event Watcher: On (PlatformAgent my-agent: ", self._summary("my-agent|||||||"))
+        unread = self._summary("unread")
+        self.assertIn("Event Watcher: On by default (this run could not read its state", unread)
+        # The Critical and Warning ceilings do not depend on the read of the watcher.
+        for out in (off, unread):
+            self.assertIn("Daily Alert Ceiling (install.env): Critical 10 (default)", out)
+
+    def test_an_empty_answer_prints_the_lines_of_a_failed_read(self):
+        """A kubectl that ends with status 0 and prints nothing read no PlatformAgent."""
+        self.assertEqual(self._summary(""), self._summary("unread"))
+        empty = self._summary("", ceilings={"ALERT_DAILY_LIMIT_DRIFT": "7"})
+        self.assertIn("Event Watcher: On by default (this run could not read its state", empty)
+        self.assertIn("Warning 5 (default), GitOpsDrift 7 alerts a day", empty)
+        self.assertNotIn("PlatformAgent :", empty)
+        self.assertNotIn("The drift detector does not run", empty)
+
+    def test_the_drift_ceiling_and_its_key_are_named_only_when_the_detector_runs(self):
+        no_detector = "The drift detector does not run"
+        not_running = (
+            self._DRIFT_OFF,                                                     # the field is absent
+            "platform-agent||false|my-project|us-central1|my-cluster||",         # the field is false
+            "platform-agent|false||my-project|us-central1|my-cluster||",         # the watcher off, the field absent
+            "platform-agent||true||us-central1|my-cluster||",                    # no project id
+            "platform-agent||true|123456789012|us-central1|my-cluster||",        # a project number
+            "platform-agent||true|my-project||my-cluster||",                     # no location
+            "platform-agent||true|my-project|us-central1|||",                    # no cluster name
+        )
+        for state in not_running:
+            with self.subTest(state=state):
+                out = self._summary(state, ceilings={"ALERT_DAILY_LIMIT_DRIFT": "7"})
+                self.assertIn("Critical 10 (default), Warning 5 (default) alerts a day, counted across all clusters", out)
+                self.assertNotIn("GitOpsDrift 7", out)
+                self.assertIn(
+                    f"{no_detector} on the PlatformAgent platform-agent, so no alert counts against a GitOpsDrift ceiling. "
+                    "The operator starts it when spec.harness.driftDetector.enabled is true and spec.harness has a "
+                    "project ID that is not a number, a location and a cluster name.",
+                    out,
+                )
+                # The key hint does not name the key of a ceiling that counts nothing.
+                self.assertIn("Change a ceiling with ALERT_DAILY_LIMIT_CRITICAL or ALERT_DAILY_LIMIT_WARNING in install.env:", out)
+                self.assertNotIn("ALERT_DAILY_LIMIT_DRIFT", out)
+        # A failed read says nothing about the detector, so the ceiling and its key stay.
+        for state in (self._DRIFT_ON, "platform-agent||true|my-project-123|us-central1|my-cluster||",
+                      "platform-agent||true|123abc|us-central1|my-cluster||", "unread"):
+            with self.subTest(state=state):
+                out = self._summary(state, ceilings={"ALERT_DAILY_LIMIT_DRIFT": "7"})
+                self.assertIn("Warning 5 (default), GitOpsDrift 7 alerts a day", out)
+                self.assertNotIn(no_detector, out)
+                self.assertIn("ALERT_DAILY_LIMIT_WARNING or ALERT_DAILY_LIMIT_DRIFT in install.env:", out)
+
+    def test_the_drift_rule_is_the_operators(self):
+        """drift_detector_runs copies driftDetectorEnabled. This holds the lines of that function that
+        the copy follows: a change of one of them, or one more return, turns this red. It does not see a
+        change in a caller of the function."""
+        source = self._OPERATOR_MANIFESTS.read_text(encoding="utf-8")
+        body = source[source.index("\nfunc driftDetectorEnabled("):]
+        body = body[:body.index("\n}\n")]
+        for line in (
+            "harness := agent.Spec.Harness",
+            "if harness == nil || harness.DriftDetector == nil || harness.DriftDetector.Enabled == nil {",
+            "if !*harness.DriftDetector.Enabled {",
+            "if isProjectNumber(harness.ProjectID) {",
+            'return harness.ProjectID != "" && harness.Location != "" && harness.ClusterName != ""',
+        ):
+            self.assertIn(line, body)
+        # The function has these four returns and no other.
+        self.assertEqual(body.count("return "), 4, body)
+        number = source[source.index("\nfunc isProjectNumber("):]
+        self.assertIn(
+            'return project != "" && strings.TrimLeft(project, driftDetectorProjectNumberDigits) == ""',
+            number[:number.index("\n}\n")],
+        )
+        self.assertIn('driftDetectorProjectNumberDigits = "0123456789"', source)
+
+    def test_an_alert_exclusion_changes_the_on_line(self):
+        rules = '[{"namespace":"load-test"},{"cluster":{"clusterName":"dev-cluster"},"reason":"a|b"}]'
+        head = "platform-agent||true|my-project|us-central1|my-cluster|"
+        by_list = self._summary(f"{head}|{rules}")
+        self.assertIn(
+            "Event Watcher: On (PlatformAgent platform-agent: Warning and Critical events raise alerts, except the "
+            "events that a spec.harness.eventWatcher.alertExclude rule matches)",
+            by_list,
+        )
+        self.assertNotIn("every watched cluster", by_list)
+        # The exclude list is the last field: a | in it does not reach the drift field.
+        self.assertIn("Warning 5 (default), GitOpsDrift 20 (default) alerts a day", by_list)
+        # With no list, the operator takes a WATCHER_ALERT_EXCLUDE entry of spec.deployment.env.
+        by_entry = self._summary(f"{head}WATCHER_ALERT_EXCLUDE|")
+        self.assertIn(
+            "Event Watcher: On (PlatformAgent platform-agent: Warning and Critical events raise alerts, except the "
+            "events that the WATCHER_ALERT_EXCLUDE entry of spec.deployment.env excludes)",
+            by_entry,
+        )
+        # With a list, the operator does not take the entry, and the line names the list.
+        self.assertIn("alertExclude rule matches", self._summary(f"{head}WATCHER_ALERT_EXCLUDE|{rules}"))
+        self.assertIn("in every watched cluster raise alerts", self._summary(f"{head}|[]"))
+        self.assertIn("the WATCHER_ALERT_EXCLUDE entry", self._summary(f"{head}WATCHER_ALERT_EXCLUDE|[]"))
+        off = self._summary(f"platform-agent|false||my-project|us-central1|my-cluster|WATCHER_ALERT_EXCLUDE|{rules}")
+        self.assertIn("Event Watcher: Off (", off)
+        self.assertNotIn("except the events", off)
+
+    def test_the_live_read_asks_for_the_fields_and_reports_a_failed_read(self):
+        # The probe drops the stub's stderr, so the stub records its arguments in a file.
+        args_file = pathlib.Path(self._tmp.name) / "kubectl-args"
+        rules = '[{"namespace":"load-test"}]'
+        with_rules = "platform-agent||true|my-project|us-central1|my-cluster|WATCHER_ALERT_EXCLUDE|" + rules
+        cases = (
+            ("printf 'platform-agent|false||||||'", "platform-agent|false||||||"),
+            (f"printf '%s' {shlex.quote(with_rules)}", with_rules),
+            ("printf 'platform-agent|||||||'", "platform-agent|||||||"),
+            (":", ""),
+            ("return 1", "unread"),
+        )
+        for kubectl_body, want in cases:
+            with self.subTest(kubectl=kubectl_body):
+                proc = self._run_bash(
+                    f'kubectl() {{ printf "%s" "$*" > {shlex.quote(str(args_file))}; {kubectl_body}; }}\n'
+                    'echo "state=[$(live_event_watcher_state kubeagents-system ctx-1)]"'
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(f"state=[{want}]", proc.stdout)
+                self.assertEqual(
+                    args_file.read_text(encoding="utf-8"),
+                    "--context ctx-1 --request-timeout=10s get platformagents.kubeagents.x-k8s.io -n kubeagents-system "
+                    "-o jsonpath={.items[0].metadata.name}|{.items[0].spec.harness.eventWatcher.enabled}|"
+                    "{.items[0].spec.harness.driftDetector.enabled}|{.items[0].spec.harness.projectId}|"
+                    "{.items[0].spec.harness.location}|{.items[0].spec.harness.clusterName}|"
+                    '{.items[0].spec.deployment.env[?(@.name=="WATCHER_ALERT_EXCLUDE")].name}|'
+                    "{.items[0].spec.harness.eventWatcher.alertExclude}",
+                )
+
+    def test_the_defaults_are_the_session_servers(self):
+        """session_kv_server.py is the home of the defaults; the summary's copies follow it."""
+        server = self._SESSION_SERVER.read_text(encoding="utf-8")
+        drift = re.search(r"^DEFAULT_ALERT_DAILY_LIMIT_DRIFT = (\d+)$", server, re.M).group(1)
+        self.assertIn('_alert_daily_limit("ALERT_DAILY_LIMIT_DRIFT", DEFAULT_ALERT_DAILY_LIMIT_DRIFT)', server)
+        want = {
+            "CRITICAL": re.search(r'_alert_daily_limit\("ALERT_DAILY_LIMIT_CRITICAL", (\d+)\)', server).group(1),
+            "WARNING": re.search(r'_alert_daily_limit\("ALERT_DAILY_LIMIT_WARNING", (\d+)\)', server).group(1),
+            "DRIFT": drift,
+        }
+        source = _INSTALL_SH.read_text(encoding="utf-8")
+        for bucket, value in want.items():
+            self.assertIn(f"readonly ALERT_DAILY_LIMIT_DEFAULT_{bucket}={value}\n", source)
+
+    def test_the_closing_summary_prints_it_and_its_link_has_a_heading(self):
+        source = _INSTALL_SH.read_text(encoding="utf-8")
+        summary = source[source.index('echo -e "${C_BOLD}Component Status Summary:${C_RESET}"'):]
+        self.assertIn(
+            '  print_event_watcher_summary "$(live_event_watcher_state "$namespace" "$expected_ctx")"\n',
+            summary[:summary.index("print_chat_setup_checklists")],
+        )
+        self.assertIn("\n### Daily alert ceiling\n", self._CEILING_PAGE.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

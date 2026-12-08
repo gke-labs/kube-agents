@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
 // Tier is the authority tier an entry carries. platform, cluster-admin and
@@ -129,6 +131,34 @@ type Entry struct {
 	// trigger the dispatcher puts in the task credential is the grant's. A
 	// hop carries its parent's trigger unchanged, as it does Profile.
 	Trigger *Trigger `json:"trigger,omitempty"`
+
+	// ChildScript names the one profile script a script child may run
+	// (#8282): the name of an entry in the child profile's spec.scripts. It
+	// is set only at the read tier, on a profile grant, never beside a
+	// Trigger or Interactive. profile.run is refused unless the request names
+	// this same script, or none when this is empty. A hop carries it
+	// unchanged, as it does Trigger. A delegation never inherits it: a child
+	// task's grant is a fresh root, and its ChildScript, if any, comes from
+	// that child's own request. Readers ship a release before anything
+	// mints it.
+	ChildScript string `json:"childScript,omitempty"`
+
+	// Requester, Interactive and ScheduledRun are the run claims (#4685,
+	// Track 7), bound as Trigger is: profile.run is refused unless the
+	// request names each of them equal to the grant's, and a hop carries
+	// Requester and ScheduledRun unchanged and never carries Interactive,
+	// which is a root grant's alone (the human's own turn). Requester is the
+	// verified human who started the chain; Interactive says this grant is
+	// that human's own turn; and
+	// ScheduledRun names the user schedule a run belongs to. Requester and
+	// Interactive are independent: a user schedule's run carries its
+	// creator as Requester with ScheduledRun and without Interactive.
+	// The gateway mints them behind its default-off A2A_MINT_RUN_CLAIMS
+	// (gateway.runClaimsFor): Requester and Interactive for a human turn,
+	// and Requester and ScheduledRun for a user schedule's run (#5624).
+	Requester    *Requester    `json:"requester,omitempty"`
+	Interactive  bool          `json:"interactive,omitempty"`
+	ScheduledRun *ScheduledRun `json:"scheduledRun,omitempty"`
 
 	// Parent pins the entry this one descends from. Nil for a root.
 	Parent *Ref `json:"parent,omitempty"`
@@ -254,10 +284,43 @@ func (e Entry) Validate() error {
 		return refuse("entry names a profile at a tier that is not a profile tier")
 	case e.Profile != "" && !validProfileName(e.Profile):
 		return refuse("entry carries a profile name that is not a DNS label")
+	// The run claims' combinations come before the trigger's tier rule, so
+	// each is checked by its own name even where the tier rule would refuse
+	// the same entry (a trigger is unattended-only, and neither interactive
+	// nor a scheduled run may be unattended).
+	case e.Interactive && e.Requester == nil:
+		return refuse("entry is interactive and names no requester")
+	case e.Interactive && e.Trigger != nil:
+		return refuse("entry is interactive and names a trigger")
+	case e.Interactive && e.ScheduledRun != nil:
+		return refuse("entry is interactive and names a scheduled run")
+	// By verb set, not name: an unattended-mode tier is the one without
+	// task.execute, whatever an install named it (IsInteractiveProfileTier).
+	case e.Interactive && !t.verbs[e.Tier].has(VerbTaskExecute):
+		return refuse("entry is interactive at the unattended tier")
+	case e.ScheduledRun != nil && e.Trigger != nil:
+		return refuse("entry names both a scheduled run and a trigger")
+	case e.ScheduledRun != nil && !t.verbs[e.Tier].has(VerbTaskExecute):
+		return refuse("entry names a scheduled run at the unattended tier")
+	case e.Requester != nil && e.Requester.validate() != nil:
+		return refuse("entry carries a requester whose shape is not valid")
+	case e.ScheduledRun != nil && e.ScheduledRun.validate() != nil:
+		return refuse("entry carries a scheduled run whose shape is not valid")
 	case e.Trigger != nil && e.Tier != TierUnattended:
 		return refuse("entry names a trigger at a tier that is not unattended")
 	case e.Trigger != nil && e.Trigger.validate() != nil:
 		return refuse("entry carries a trigger whose shape is not valid")
+	// The child-script claim (#8282): read tier only, on a profile grant,
+	// alone. The profile rule above already refuses one at a tier with no
+	// profile; these name its own rules.
+	case e.ChildScript != "" && e.Tier != TierRead:
+		return refuse("entry names a child script at a tier that is not read")
+	case e.ChildScript != "" && e.Trigger != nil:
+		return refuse("entry names both a child script and a trigger")
+	case e.ChildScript != "" && e.Interactive:
+		return refuse("entry is interactive and names a child script")
+	case e.ChildScript != "" && lib.ValidateChildScript(e.ChildScript) != nil:
+		return refuse("entry carries a child script whose name is not valid")
 	}
 	if e.Parent != nil {
 		if e.Parent.Key == "" {
@@ -299,6 +362,14 @@ func (s Scope) validate() error {
 		}
 	}
 	return nil
+}
+
+// IsProject reports whether s is a project's scope, `project/<id>` and
+// nothing below it (#6667, docs/designs/profile-reads-with-no-cluster.md row
+// 3): the scope of a task whose target names a project and no cluster.
+func (s Scope) IsProject() bool {
+	segs := strings.Split(string(s), "/")
+	return len(segs) == 2 && segs[0] == "project" && segs[1] != ""
 }
 
 // Contains reports whether s contains other: every segment of s is a prefix of
@@ -345,6 +416,24 @@ func Narrows(parent, child Entry) error {
 	}
 	if !child.Trigger.equal(parent.Trigger) {
 		return refuse("child changes or drops the parent's trigger")
+	}
+	// A hop is the same chain (Profile, above), so it runs the same script:
+	// it carries the child-script claim unchanged and never adds, drops or
+	// changes it (#8282).
+	if child.ChildScript != parent.ChildScript {
+		return refuse("child changes, adds or drops the parent's child script")
+	}
+	// interactive is only ever a root grant's: the human's own turn
+	// (bnaylor on #5624, q3 A, 2026-11-28). No hop carries it, so a task
+	// below the human's turn never reads as that turn.
+	if child.Interactive {
+		return refuse("child is interactive; only a root grant may be")
+	}
+	if !child.Requester.equal(parent.Requester) {
+		return refuse("child changes or drops the parent's requester")
+	}
+	if !child.ScheduledRun.equal(parent.ScheduledRun) {
+		return refuse("child changes or drops the parent's scheduled run")
 	}
 	if !parent.Scope.Contains(child.Scope) {
 		return refuse("child widens the scope")

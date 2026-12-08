@@ -94,14 +94,6 @@ func (agyDriver) WithResume(argv []string, id string) []string {
 	return append(slices.Clone(argv), agyResumeFlag, id)
 }
 
-// WithDelegateServerEnv reports the delegate server unconfigured: agy takes
-// MCP servers through --settings, which #6712 renders.
-func (agyDriver) WithDelegateServerEnv(argv []string, _, _ string) ([]string, bool) {
-	return argv, false
-}
-
-func (agyDriver) ConfiguresMCP([]string) bool { return false }
-
 // ConfigDirEnv points agy at a per-task HOME: its state, conversation store
 // included, lives under $HOME/.gemini.
 func (agyDriver) ConfigDirEnv(dir string) string { return "HOME=" + dir }
@@ -137,6 +129,9 @@ type agyStepUpdate struct {
 
 type agyToolInfo struct {
 	Parameters json.RawMessage `json:"parameters"`
+	// Output is what the tool gave the model back, on the step's terminal
+	// state: a string, as run_command's "Command output:" text.
+	Output json.RawMessage `json:"output"`
 }
 
 type agyResult struct {
@@ -205,15 +200,17 @@ func (d *agyDecoder) Decode(line []byte) ([]Event, error) {
 // model's prose streams as agent_response text deltas; a tool step is
 // announced once, when it starts, and its result is in when it first reaches
 // DONE or ERROR (EventToolResult, once per step_index: the write-refusal
-// check runs on it). User input, system messages and error messages carry
-// nothing the artifacts show; the result decides failure.
+// check runs on it). The event carries the step's output, when it has one,
+// for the answer scrub's seen set (agyToolResult); it is never published.
+// User input, system messages and error messages carry nothing the
+// artifacts show; the result decides failure.
 func (d *agyDecoder) step(s *agyStepUpdate) []Event {
 	if s == nil {
 		return nil
 	}
 	switch {
 	case s.StepType == "agent_response" && s.TextDelta != "":
-		return []Event{{Kind: EventProgress, Text: s.TextDelta}}
+		return []Event{{Kind: EventProgress, Text: s.TextDelta, Delta: true}}
 	case s.StepType == "tool" && s.State == "ACTIVE":
 		var input json.RawMessage
 		if s.ToolInfo != nil {
@@ -230,9 +227,38 @@ func (d *agyDecoder) step(s *agyStepUpdate) []Event {
 			}
 			d.toolDone[*s.StepIndex] = true
 		}
-		return []Event{{Kind: EventToolResult}}
+		ev := Event{Kind: EventToolResult}
+		if s.ToolInfo != nil && !agyAbsent(s.ToolInfo.Output) {
+			ev.ToolResult = agyToolResult(s.ToolInfo.Output)
+		}
+		return []Event{ev}
 	}
 	return nil
+}
+
+// agyCommandOutputMarker opens what the command printed in run_command's
+// output, after the line with its exit code.
+const agyCommandOutputMarker = "\nCommand output:\n"
+
+// agyToolResult is a tool step's output as CollectToolResult reads it. The
+// seen set's shape rules read a Secret object only when it is the whole
+// text, and run_command's output puts its exit-code line in front of what
+// the command printed, so the printed part goes in as a text of its own,
+// beside the whole output. Output that is not a string goes in as it is.
+func agyToolResult(raw json.RawMessage) json.RawMessage {
+	var out string
+	if json.Unmarshal(raw, &out) != nil {
+		return raw
+	}
+	texts := []string{out}
+	if _, printed, ok := strings.Cut(out, agyCommandOutputMarker); ok {
+		texts = append(texts, strings.TrimRight(printed, "\r\n"))
+	}
+	b, err := json.Marshal(texts)
+	if err != nil {
+		return raw
+	}
+	return b
 }
 
 func (d *agyDecoder) result(r agyResult) Event {

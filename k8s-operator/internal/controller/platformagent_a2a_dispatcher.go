@@ -228,7 +228,7 @@ func a2aDispatcherPodSelector(agent *agentv1alpha1.PlatformAgent) map[string]str
 //   - stop records (contract addendum 9), per profile it dispatches for:
 //     subscribe on a2a.stop.<profile>.*, and a direct get of the same
 //     subjects on DISPATCH_STOPS to catch up after a restart. The gateway is
-//     their only writer, once #4127 grants it.
+//     their only writer.
 //
 // No subscribe on a2a.tasks.> or a2a.submit.>: it reads submissions only
 // through its durables, and never a task's .in or .events.
@@ -597,11 +597,20 @@ func dispatchReservesShortfall0(agent *agentv1alpha1.PlatformAgent, ceiling, chi
 
 // dispatcherGrantNames are the profiles the dispatch config lists and every
 // durable under them, in its order: the names the dispatcher's grants
-// enumerate.
+// enumerate. A config that doesn't render gives none
+// (dispatcherGrantNamesErr says why).
 func dispatcherGrantNames(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile) (names, durables []string) {
+	names, durables, _ = dispatcherGrantNamesErr(agent, profiles, draining)
+	return names, durables
+}
+
+// dispatcherGrantNamesErr is dispatcherGrantNames with the render's error,
+// for a caller to whom no names is not a safe answer (the profile names file:
+// applyA2AProfileNames).
+func dispatcherGrantNamesErr(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, draining []a2aDispatchProfile) (names, durables []string, err error) {
 	cfg, err := desiredDispatchConfigDraining(agent, profiles, draining)
 	if err != nil {
-		return nil, nil
+		return nil, nil, err
 	}
 	for _, p := range cfg.Profiles {
 		names = append(names, p.Name)
@@ -609,7 +618,7 @@ func dispatcherGrantNames(agent *agentv1alpha1.PlatformAgent, profiles []agentv1
 			durables = append(durables, d.Name)
 		}
 	}
-	return names, durables
+	return names, durables, nil
 }
 
 // a2aDispatchConfig is lib.DispatchConfig as this module renders it; the
@@ -663,8 +672,16 @@ type a2aDispatchProfile struct {
 	QueueTimeoutSeconds   int                `json:"queueTimeoutSeconds"`
 	ActiveDeadlineSeconds int                `json:"activeDeadlineSeconds"`
 	Parameters            []a2aCardParameter `json:"parameters,omitempty"`
+	// Pinned is lib.DispatchProfile's: the profile has spec.clusterRef
+	// (#6667). Omitted when false.
+	Pinned bool `json:"pinned,omitempty"`
 	// Scripts is lib.DispatchProfile's: the profile's spec.scripts (#5622).
 	Scripts []a2aDispatchScript `json:"scripts,omitempty"`
+	// RepositoryReads is lib.DispatchProfile's: the profile's
+	// spec.repositoryReads (#8290).
+	RepositoryReads bool `json:"repositoryReads,omitempty"`
+	// ScriptsOnly is lib.DispatchProfile's: spec.scriptsOnly (#5622).
+	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
 	// Durables are the shared durables the operator creates for the profile,
 	// one per (tier, kind), which its grant names list
 	// (dispatcherGrantNames). They aren't written (#5479): the dispatcher
@@ -839,6 +856,9 @@ func dispatchProfileEntry(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.A
 		ActiveDeadlineSeconds: func() int { d, _ := cappedTaskDeadline(agent, p); return d }(),
 		Durables:              []a2aDispatchDurable{},
 		JobTemplateRef:        dispatchJobTemplateRef(p.Name, jobTemplates),
+		RepositoryReads:       p.Spec.RepositoryReads,
+		ScriptsOnly:           p.Spec.ScriptsOnly,
+		Pinned:                p.Spec.ClusterRef != nil,
 	}
 	for _, param := range p.Spec.Parameters {
 		dp.Parameters = append(dp.Parameters, a2aCardParameter{Name: param.Name, Required: param.Required})
@@ -1101,6 +1121,17 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.
 		return nil, nil, fmt.Errorf("failed to ensure the A2A task-signing key for the dispatcher: %w", err)
 	}
 	jobTemplates := dispatchJobTemplates(agent, profiles, imageVolumes, signingKey.Public)
+	// Each tier's inference gateway key, once the gateway serves it, into the
+	// one rendering both readers take (inference_key_callers.go).
+	withTierInferenceKeys(jobTemplates, inferenceKeyCallersFrom(ctx))
+	// And kube-proxy for the worker's kubectl, by the pass's reading, as the
+	// warm pools get it (kube_proxy_profiles.go). On keep each template keeps
+	// what its applied param has. A failed read of those is the profile
+	// namespace's failure, handled below with the others: no param is
+	// rewritten on a guess, Job mode is off for the pass as for any failed
+	// read of the params (the dispatcher's Jobs Role and its templates come
+	// back on the next), and the agent's own namespace carries on.
+	routeErr := r.routeDispatchJobTemplates(ctx, agent, jobTemplates)
 	// Wanted: the chart's signal, and the policy in the cluster as
 	// rendered. A read that answers neither way changes nothing.
 	signal := dispatcherJobPolicyRendered()
@@ -1138,6 +1169,10 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.
 		jobTemplates = nil
 		revokeErr = r.revokeDispatcherJobsRole(ctx, agent)
 		jobErr = revokeErr
+	case routeErr != nil:
+		jobTemplates = nil
+		jobErr = goerrors.Join(routeErr, r.revokeDispatcherJobsRole(ctx, agent))
+		jobModeVerdict = jobModeGrantFailed(jobErr)
 	case !profileNamespaceReady:
 		jobTemplates = nil
 		jobErr = r.revokeDispatcherJobsRole(ctx, agent)

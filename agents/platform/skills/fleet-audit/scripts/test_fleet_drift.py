@@ -70,7 +70,7 @@ def cluster(name, project="acme", location="us-central1", autopilot=False, statu
         "nodePools": [
             {
                 "name": "default-pool",
-                "config": {"shieldedInstanceConfig": {"enableSecureBoot": True, "enableIntegrityMonitoring": True}, "imageType": "COS_CONTAINERD"},
+                "config": {"shieldedInstanceConfig": {"enableSecureBoot": True, "enableIntegrityMonitoring": True}, "imageType": "COS_CONTAINERD", "diskType": "pd-balanced", "diskSizeGb": 100},
                 "autoscaling": {"enabled": True},
             }
         ],
@@ -93,13 +93,22 @@ def cluster(name, project="acme", location="us-central1", autopilot=False, statu
     return doc
 
 
-def pool(name, *, secure_boot=True, integrity=True, autoscaling=True, image="COS_CONTAINERD", taints=None):
+def pool(name, *, secure_boot=True, integrity=True, autoscaling=True, image="COS_CONTAINERD", taints=None, disk_type="pd-balanced", disk_gb=100, autoprovisioned=False, kubelet=None):
     """A node pool for the cohorts below, varying one `_pool_fraction` input
     at a time so a fleet differs on exactly the facet a test is about."""
     config = {"shieldedInstanceConfig": {"enableSecureBoot": secure_boot, "enableIntegrityMonitoring": integrity}, "imageType": image}
+    if disk_type:
+        config["diskType"] = disk_type
+    if disk_gb:
+        config["diskSizeGb"] = disk_gb
     if taints:
         config["taints"] = taints
-    return {"name": name, "config": config, "autoscaling": {"enabled": autoscaling}}
+    if kubelet is not None:
+        config["kubeletConfig"] = kubelet
+    scaling = {"enabled": autoscaling}
+    if autoprovisioned:
+        scaling["autoprovisioned"] = True
+    return {"name": name, "config": config, "autoscaling": scaling}
 
 
 def K(name, project="acme", location="us-central1"):
@@ -621,7 +630,7 @@ class FacetNormalizeTest(unittest.TestCase):
         # a difference rather than a loss, so _flag_ne is right for them and
         # wrong everywhere else. Pin the membership so a new facet has to choose.
         bidirectional = {f.slug for f in fd.FACETS if f.should_flag is fd._flag_ne}
-        self.assertEqual(bidirectional, {"release-channel", "intra-node-visibility", "datapath-provider"})
+        self.assertEqual(bidirectional, {"release-channel", "intra-node-visibility", "datapath-provider", "boot-disk", "kubelet-config"})
 
     def test_network_policy_reads_both_engines_as_one_token(self):
         # Two tokens, not three. A Calico cluster and a Dataplane V2 cluster
@@ -1732,7 +1741,7 @@ class CollectFleetTest(unittest.TestCase):
 
 
 class AutopilotNotApplicableTest(unittest.TestCase):
-    """The eleven `standard_only` facets have to be declared, not just dropped.
+    """The thirteen `standard_only` facets have to be declared, not just dropped.
 
     `compute_drift` skips them for an Autopilot cohort, which is right — each
     reads a `.nodePools[]` field, or a node-management or dataplane setting
@@ -1751,6 +1760,7 @@ class AutopilotNotApplicableTest(unittest.TestCase):
         "secure-boot", "integrity-monitoring", "node-autoprovisioning", "pool-autoscaling",
         "image-type", "shielded-nodes", "datapath-provider", "intra-node-visibility",
         "managed-prometheus", "logging-components", "monitoring-components",
+        "boot-disk", "kubelet-config", "kubelet-cpu-cfs-quota",
     )
 
     def manifest(self, clusters):
@@ -1828,7 +1838,7 @@ class AutopilotNotApplicableTest(unittest.TestCase):
         self.assertFalse(hasattr(fd.Facet, "autopilot_excluded"))
 
     def test_an_autopilot_cluster_is_compared_on_the_eight_that_are_configurable(self):
-        """The other half of #1226, and the reason the eleven can be declared
+        """The other half of #1226, and the reason the thirteen can be declared
         at all. An Autopilot cluster is a full member of its cluster-level
         cohort, so `binary-authorization` and the seven like it run on it --
         against Standard peers where those are what the fleet holds."""
@@ -1846,7 +1856,7 @@ class AutopilotNotApplicableTest(unittest.TestCase):
         entry = self.manifest(self.autopilot_cohort())["clusters"][0]
         ran = {c["check"] for c in entry["commands"]}
         declared = {n["check"] for n in entry["checks_not_applicable"]}
-        roster = {f.slug for f in fd.FACETS} | {fd.UNLABELLED_SLUG}
+        roster = {f.slug for f in fd.FACETS} | {fd.UNLABELLED_SLUG, fd.KUBELET_CFS_QUOTA_SLUG}
         self.assertEqual(roster - ran - declared, set())
         self.assertEqual(ran & declared, set())
 
@@ -1858,11 +1868,14 @@ class UnvotedFacetsTest(unittest.TestCase):
     full roster, so a slug in none of `commands`, `checks_not_applicable` or a
     `limitations` sentence reports the cluster `partial` on every run with
     nothing saying what is missing. `cohort_limitations` speaks only for
-    clusters nothing compared at all, and a cluster compared on fifteen facets
-    out of nineteen fell between the two.
+    clusters nothing compared at all, and a cluster compared on sixteen facets
+    out of twenty-one fell between the two.
     """
 
-    POOL_FACETS = ["image-type", "integrity-monitoring", "pool-autoscaling", "secure-boot"]
+    POOL_FACETS = [
+        "boot-disk", "image-type", "integrity-monitoring", "kubelet-config",
+        "kubelet-cpu-cfs-quota", "pool-autoscaling", "secure-boot",
+    ]
 
     def manifest(self, clusters):
         clusters_json = json.dumps(clusters)
@@ -1935,7 +1948,7 @@ class UnvotedFacetsTest(unittest.TestCase):
         fleet = [cluster(f"c{i}", **{"networkConfig.enableIntraNodeVisibility": i < 2}) for i in range(4)]
         fleet[0]["nodePools"] = []
         fleet[1]["releaseChannel"] = {}
-        roster = {f.slug for f in fd.FACETS} | {fd.UNLABELLED_SLUG}
+        roster = {f.slug for f in fd.FACETS} | {fd.UNLABELLED_SLUG, fd.KUBELET_CFS_QUOTA_SLUG}
         for entry in self.manifest(fleet).values():
             ran = {c["check"] for c in entry["commands"]}
             declared = {n["check"] for n in entry.get("checks_not_applicable", [])}
@@ -1984,20 +1997,20 @@ class CohortLimitationsTest(unittest.TestCase):
 
     def test_a_standard_cluster_short_of_node_level_peers_says_which_class_it_lost(self):
         """The narrow sentence #1226 specifies. `std-a` is compared on the
-        eight configurable facets in cohort `prod` and on none of the eleven
+        eight configurable facets in cohort `prod` and on none of the thirteen
         node-level ones, because it is the only Standard cluster there -- so
         the sentence has to say that rather than "no facet compared", which
         would understate the coverage the run actually got."""
         lim = fd.cohort_limitations(self._floored_fleet(), now=NOW)
         text = lim[K("std-a")]
         self.assertIn("cohort standard/prod has only 1 comparable cluster", text)
-        self.assertIn("11 node-level facets uncompared", text)
+        self.assertIn("13 node-level facets uncompared", text)
         self.assertNotIn("no facet compared", text)
 
     def test_an_autopilot_cluster_short_of_node_level_peers_has_nothing_to_report(self):
         """The asymmetry that keeps an Autopilot minority from pinning the
         ledger. `auto-a` and `auto-b` are two in `(autopilot, prod)`, under the
-        floor -- but the eleven facets that cohort would have compared are
+        floor -- but the thirteen facets that cohort would have compared are
         already `checks_not_applicable` on Autopilot, so nothing went
         uncompared and a `limitations` string here would invent a coverage gap
         the mode had already settled."""
@@ -2199,7 +2212,7 @@ class CohortLimitationsTest(unittest.TestCase):
         }
         gaps = audit_report.coverage_gaps(doc)
         # Two sentences, two gaps: `auto-test`, which nothing compared, and
-        # `std-a`, which lost the eleven node-level facets. The two Autopilot
+        # `std-a`, which lost the thirteen node-level facets. The two Autopilot
         # clusters produce neither, because what their undersized node cohort
         # would have compared is inapplicable on their mode.
         self.assertEqual(len(gaps), 2)
@@ -2210,7 +2223,7 @@ class CohortLimitationsTest(unittest.TestCase):
 class NoEnvironmentLabelTest(unittest.TestCase):
     """§4.14 — the one check that fires outside a cohort.
 
-    Every facet is a majority vote, so §2.4's floor silences all nineteen for a
+    Every facet is a majority vote, so §2.4's floor silences all twenty-one for a
     cluster with too few peers, and §2.3 gives an unlabelled cluster no peers at
     all. The cluster whose labelling diverges most from the fleet was therefore
     the one cluster `label-keys` could never see: `cohort_limitations` said so
@@ -2276,7 +2289,7 @@ class NoEnvironmentLabelTest(unittest.TestCase):
         two clusters that straddle the mode split: the cluster-level cohort
         `(test)` reaches the floor with `host` in it and the node-level
         `(standard, test)` does not, so labelling `host` starts the eight
-        configurable facets comparing and leaves the eleven node-level ones
+        configurable facets comparing and leaves the thirteen node-level ones
         exactly as they were. §4.14 intersects the two and publishes nothing;
         the gap sentence read only the cluster-level cohorts, so it prescribed
         `environment=test` beside a finding that had just withheld it."""
@@ -2350,7 +2363,7 @@ class NoEnvironmentLabelTest(unittest.TestCase):
         put five in the cluster-level `unknown` cohort, so the eight
         configurable facets compare -- against a group whose only shared
         property is the omission. The Standard pair's node-level cohort is two,
-        so the eleven node-level facets compare nothing for them. A Standard
+        so the thirteen node-level facets compare nothing for them. A Standard
         `seeded` trio gives a value that closes both.
         """
         fleet = [cluster(f"ap-{i}", autopilot=True, labels={}) for i in range(3)]
@@ -2373,22 +2386,22 @@ class NoEnvironmentLabelTest(unittest.TestCase):
         self.assertEqual(sorted(candidates), [K("std-0"), K("std-1")])
 
     def test_an_autopilot_cluster_on_that_fleet_gets_no_finding(self):
-        """Its eleven are `checks_not_applicable`, so a short
+        """Its thirteen are `checks_not_applicable`, so a short
         `(autopilot, unknown)` cohort withholds nothing from it and no label
         would be closing a gap. It is compared on all eight it owes."""
         candidates = self.check(self._straddling_shape())[1]
         self.assertNotIn(K("ap-0"), candidates)
 
-    def test_the_excerpt_does_not_claim_all_nineteen_abstained(self):
+    def test_the_excerpt_does_not_claim_all_twenty_one_abstained(self):
         """`abstaining` counts the cluster's whole roster, which is the right
         number only when both cohorts are short. Printed against a cluster
         being compared on eight, it overstates the gap by the eight it is
         wrong about -- and an operator who checks finds the finding contradicted
         by the same ledger's coverage column."""
         excerpt = self.check(self._straddling_shape())[1][K("std-0")][0]["excerpt"]
-        self.assertIn("11 facets keyed `(mode, environment)` compare nothing", excerpt)
+        self.assertIn("13 facets keyed `(mode, environment)` compare nothing", excerpt)
         self.assertIn("the other 8 reach a baseline", excerpt)
-        self.assertNotIn("all 19 comparative checks", excerpt)
+        self.assertNotIn("all 21 comparative checks", excerpt)
 
     def test_the_peers_named_are_the_ones_at_this_clusters_mode(self):
         """Where the gap is node-level, the floor being described is the
@@ -2410,7 +2423,7 @@ class NoEnvironmentLabelTest(unittest.TestCase):
         held by two Standard ones and closes both. Prescribing `ap` would be
         the no-op §3.7 of the cost SOP withholds, and worse than the no-op
         because the operator would see eight facets start comparing and take
-        the other eleven for a different problem."""
+        the other thirteen for a different problem."""
         fleet = [cluster(f"ap-{i}", autopilot=True, labels={"environment": "ap"})
                  for i in range(2)]
         fleet += [cluster(f"seeded-{i}", labels={"environment": "seeded"}) for i in range(2)]
@@ -2429,7 +2442,7 @@ class NoEnvironmentLabelTest(unittest.TestCase):
         self.assertIn("(`prod` would also reach it, on 2)", excerpt)
 
     def test_the_abstaining_count_is_the_clusters_own_roster(self):
-        """An Autopilot cluster owes eight facets, not nineteen — the eleven
+        """An Autopilot cluster owes eight facets, not twenty-one — the thirteen
         `standard_only` ones are declared inapplicable elsewhere and counting
         them here would overstate what the label buys."""
         fleet = [cluster(f"ap-{i}", autopilot=True, labels={"environment": "test"})
@@ -2501,7 +2514,538 @@ class NoEnvironmentLabelTest(unittest.TestCase):
 
         spec = audit_report.AUDITS["fleet-consistency-drift"]
         self.assertIn(fd.UNLABELLED_SLUG, spec.checks)
-        self.assertEqual(len(spec.checks), len(fd.FACETS) + 1)
+        self.assertIn(fd.KUBELET_CFS_QUOTA_SLUG, spec.checks)
+        self.assertEqual(len(spec.checks), len(fd.FACETS) + 2)
+
+
+class BootDiskPoolVoteTest(unittest.TestCase):
+    """§4.15: node pools vote on boot-disk type and size, inside the cluster
+    cohort, and the outlier is filed on the pool."""
+
+    @staticmethod
+    def seeded_fleet():
+        """The eval fleet's shape: four Standard clusters, eleven pools, ten on
+        20 GB and one cluster's only pool on 50 GB."""
+        def pools(*names, gb=20):
+            return [pool(name, disk_gb=gb) for name in names]
+
+        return [
+            cluster("a", nodePools=pools("default-pool", "idle-batch-pool", "pinned-inference-pool", "declared-zonal-pool", "missing-reservation-pool", "dev-reserved-pool")),
+            cluster("b", nodePools=pools("default-pool", "no-surge-pool")),
+            cluster("c", nodePools=pools("default-pool", gb=50)),
+            cluster("d", nodePools=pools("default-pool", "second-zone-pool")),
+        ]
+
+    @staticmethod
+    def boot_disk(candidates, name):
+        return [f for f in candidates[K(name)] if f["check"] == "boot-disk"]
+
+    def test_the_token_is_type_and_size(self):
+        self.assertEqual(fd.pool_boot_disk(pool("p", disk_type="pd-standard", disk_gb=100)), "pd-standard/100")
+
+    def test_a_pool_missing_either_half_holds_no_token(self):
+        self.assertIsNone(fd.pool_boot_disk(pool("p", disk_type=None)))
+        self.assertIsNone(fd.pool_boot_disk(pool("p", disk_gb=None)))
+        self.assertIsNone(fd.pool_boot_disk({"name": "p"}))
+
+    def test_the_odd_pool_is_filed_on_the_pool_at_base_severity(self):
+        # Ten of eleven pools agree: r = 0.91, k = 1, no rung of the ladder.
+        _, candidates = fd.compute_drift(self.seeded_fleet(), now=NOW)
+        (finding,) = self.boot_disk(candidates, "c")
+        self.assertEqual(finding["object"], "NodePool/default-pool")
+        self.assertEqual(finding["namespace"], "")
+        self.assertEqual(finding["severity"], "major")
+        self.assertIn("=pd-balanced/20 in 10/11 node pools of cohort standard/prod", finding["excerpt"])
+        self.assertIn("observed: pd-balanced/50", finding["excerpt"])
+        self.assertIn("(base major, none)", finding["excerpt"])
+        for name in "abd":
+            self.assertEqual(self.boot_disk(candidates, name), [])
+
+    def test_a_cluster_vote_would_have_dropped_the_same_fleet(self):
+        """Why pools vote. The four clusters split three to one, r = 0.75, two
+        rungs down from `major`, so no cluster-level facet below `critical`
+        files anything on this fleet."""
+        self.assertEqual(fd.apply_severity_ladder("major", 3 / 4, 1, False)[0], None)
+
+    def test_the_peers_line_names_pools_that_hold_the_baseline(self):
+        _, candidates = fd.compute_drift(self.seeded_fleet(), now=NOW)
+        peers = next(line for line in self.boot_disk(candidates, "c")[0]["excerpt"].splitlines() if line.startswith("peers: "))
+        # Bare names here: `collect_fleet` qualifies them before the vote.
+        self.assertIn("a/default-pool", peers)
+        self.assertNotIn("c/default-pool", peers)
+        self.assertIn("+4 more", peers)
+
+    def test_every_cluster_with_a_voting_pool_ran_the_check(self):
+        checks_run, _ = fd.compute_drift(self.seeded_fleet(), now=NOW)
+        for name in "abcd":
+            self.assertEqual(checks_run[K(name)].count("boot-disk"), 1)
+
+    def test_one_odd_pool_among_a_clusters_pools_is_the_only_one_filed(self):
+        fleet = self.seeded_fleet()
+        fleet[2]["nodePools"] = [pool("default-pool", disk_gb=20)]
+        fleet[0]["nodePools"][3] = pool("declared-zonal-pool", disk_type="pd-ssd", disk_gb=20)
+        _, candidates = fd.compute_drift(fleet, now=NOW)
+        self.assertEqual([f["object"] for f in self.boot_disk(candidates, "a")], ["NodePool/declared-zonal-pool"])
+        self.assertIn("observed: pd-ssd/20", self.boot_disk(candidates, "a")[0]["excerpt"])
+
+    def test_a_shape_three_pools_share_in_a_small_cohort_is_dropped_by_the_ladder(self):
+        """Three data pools on a larger disk, one per cluster, among nine
+        pools: r = 0.67 and k = 3, three rungs, so nothing is filed."""
+        fleet = [cluster(f"c{i}", nodePools=[pool("system"), pool("app"), pool("data", disk_gb=500)]) for i in range(3)]
+        checks_run, candidates = fd.compute_drift(fleet, now=NOW)
+        self.assertIn("boot-disk", checks_run[K("c0")])
+        for i in range(3):
+            self.assertEqual(self.boot_disk(candidates, f"c{i}"), [])
+
+    def test_a_shape_three_pools_share_in_a_large_cohort_is_filed_one_level_down(self):
+        """§3.5's `k >= 3` is one rung, not a suppression. Three data pools
+        among forty-two are r = 0.93, so the only step is `k`, and each is
+        filed at `minor`. §4.15 says so rather than promising silence."""
+        fleet = [
+            cluster(f"c{i}", nodePools=[pool(f"p{j}") for j in range(13)] + [pool("data", disk_gb=500)])
+            for i in range(3)
+        ]
+        _, candidates = fd.compute_drift(fleet, now=NOW)
+        for i in range(3):
+            (finding,) = self.boot_disk(candidates, f"c{i}")
+            self.assertEqual(finding["object"], "NodePool/data")
+            self.assertEqual(finding["severity"], "minor")
+            self.assertIn("(base major, k=3>=3)", finding["excerpt"])
+
+    def test_one_cluster_with_many_pools_does_not_set_the_baseline(self):
+        """Twenty of twenty-two pools agree, and all twenty are on one
+        cluster of three. Counted by pools alone, the two one-pool clusters
+        are outliers against a majority that is one cluster agreeing with
+        itself; the baseline has to span two-thirds of the voting clusters."""
+        fleet = [
+            cluster("big", nodePools=[pool(f"p{j}", disk_gb=200) for j in range(20)]),
+            cluster("s1"),
+            cluster("s2"),
+        ]
+        checks_run, candidates = fd.compute_drift(fleet, now=NOW)
+        for name in ("big", "s1", "s2"):
+            self.assertEqual(self.boot_disk(candidates, name), [])
+            self.assertNotIn("boot-disk", checks_run[K(name)])
+        entry = self.manifest(fleet)[T("s1")]
+        self.assertIn(
+            "`boot-disk` (22 readable value(s), commonest on 20 in 1 of 3 voting clusters, "
+            "where §4.15 needs 3 voting clusters and the token in 67% of them)",
+            entry["limitations"],
+        )
+
+    def test_no_votes_span_no_clusters(self):
+        self.assertEqual(fd.pool_baseline_span({}), (0, 0))
+        self.assertFalse(fd.pool_baseline_spans_cohort({}))
+
+    def test_a_baseline_held_in_two_thirds_of_the_clusters_stands(self):
+        fleet = [
+            cluster("a", nodePools=[pool(f"p{j}") for j in range(10)]),
+            cluster("b"),
+            cluster("c", nodePools=[pool("p", disk_gb=50)]),
+        ]
+        self.assertEqual(fd.pool_baseline_span(fd.facet_tokens(fd.FACETS_BY_SLUG["boot-disk"], fleet)), (2, 3))
+        _, candidates = fd.compute_drift(fleet, now=NOW)
+        self.assertEqual([f["object"] for f in self.boot_disk(candidates, "c")], ["NodePool/p"])
+
+    def test_a_baseline_held_in_half_of_the_clusters_does_not_stand(self):
+        """Two of four is a simple majority of nothing: the span threshold is
+        `BASELINE_MIN_RATIO`, not one half. Ten of twelve pools agree."""
+        fleet = [
+            cluster("a", nodePools=[pool(f"p{j}") for j in range(9)]),
+            cluster("b"),
+            cluster("c", nodePools=[pool("p", disk_gb=50)]),
+            cluster("d", nodePools=[pool("p", disk_gb=200)]),
+        ]
+        self.assertEqual(fd.pool_baseline_span(fd.facet_tokens(fd.FACETS_BY_SLUG["boot-disk"], fleet)), (2, 4))
+        checks_run, candidates = fd.compute_drift(fleet, now=NOW)
+        for name in "abcd":
+            self.assertEqual(self.boot_disk(candidates, name), [])
+            self.assertNotIn("boot-disk", checks_run[K(name)])
+
+    def test_fewer_than_three_voting_clusters_is_no_baseline(self):
+        """§2.4's floor counts clusters. One cluster's eleven pools clear
+        §3.3's count of readable values on their own, and its two cohort peers
+        have no readable pool, so it would be compared against itself."""
+        fleet = [
+            cluster("a", nodePools=[pool(f"p{j}") for j in range(10)] + [pool("odd", disk_gb=50)]),
+            cluster("b", nodePools=[pool("p", disk_gb=None)]),
+            cluster("c", nodePools=[pool("p", disk_gb=None)]),
+        ]
+        checks_run, candidates = fd.compute_drift(fleet, now=NOW)
+        self.assertEqual(self.boot_disk(candidates, "a"), [])
+        self.assertNotIn("boot-disk", checks_run[K("a")])
+        entry = self.manifest(fleet)[T("a")]
+        self.assertIn("commonest on 10 in 1 of 1 voting clusters, where §4.15 needs 3 voting clusters", entry["limitations"])
+
+    def test_two_voting_clusters_that_agree_are_still_under_the_floor(self):
+        fleet = [
+            cluster("a", nodePools=[pool(f"p{j}") for j in range(5)]),
+            cluster("b", nodePools=[pool("x"), pool("y", disk_gb=50)]),
+            cluster("c", nodePools=[]),
+        ]
+        _, candidates = fd.compute_drift(fleet, now=NOW)
+        self.assertEqual(self.boot_disk(candidates, "b"), [])
+
+    def test_an_inferred_environment_costs_the_pool_finding_one_level(self):
+        """§3.5's inferred-environment rung, on the pool vote. The cohort is
+        keyed on environment, and the outlier's membership rests on its name."""
+        fleet = self.seeded_fleet()
+        fleet[2] = cluster("prod-c", labels={}, nodePools=[pool("default-pool", disk_gb=50)])
+        _, candidates = fd.compute_drift(fleet, now=NOW)
+        (finding,) = self.boot_disk(candidates, "prod-c")
+        self.assertEqual(finding["severity"], "minor")
+        self.assertIn("inferred environment", finding["excerpt"])
+
+    def test_no_environment_in_the_cohort_key_charges_no_inferred_step(self):
+        """Under the `mode-only` strategy no membership rests on an
+        environment, so a name that reads as one costs nothing."""
+        fleet = self.seeded_fleet()
+        for c in fleet:
+            c["resourceLabels"] = {}
+        fleet[2]["name"] = "prod-c"
+        self.assertNotEqual(fd.decide_cohort_strategy(fleet), "environment")
+        _, candidates = fd.compute_drift(fleet, now=NOW)
+        (finding,) = self.boot_disk(candidates, "prod-c")
+        self.assertEqual(finding["severity"], "major")
+
+    def test_a_windows_pool_does_not_vote(self):
+        fleet = self.seeded_fleet()
+        fleet[2]["nodePools"] = [pool("default-pool", disk_gb=20), pool("win", image="WINDOWS_LTSC_CONTAINERD", disk_gb=200)]
+        _, candidates = fd.compute_drift(fleet, now=NOW)
+        self.assertEqual(self.boot_disk(candidates, "c"), [])
+        self.assertEqual(len(fd.facet_tokens(fd.FACETS_BY_SLUG["boot-disk"], fleet)), 11)
+
+    def test_an_auto_provisioned_pool_does_not_vote_and_is_not_filed(self):
+        """GKE names, deletes and re-creates these pools, so a finding on one
+        changes identity between runs."""
+        fleet = self.seeded_fleet()
+        fleet[1]["nodePools"].append(pool("nap-e2-standard-4-ab12", disk_gb=200, autoprovisioned=True))
+        _, candidates = fd.compute_drift(fleet, now=NOW)
+        self.assertEqual(self.boot_disk(candidates, "b"), [])
+        self.assertIn("in 10/11 node pools", self.boot_disk(candidates, "c")[0]["excerpt"])
+
+    def test_a_cluster_of_only_auto_provisioned_pools_declares_the_facet(self):
+        """A shape, not a gap: nothing the owner can change gives these pools
+        an identity to file against, so a `limitations` sentence would hold
+        the ledger open for as long as the cluster runs."""
+        fleet = self.seeded_fleet()
+        fleet[1]["nodePools"] = [pool("nap-a", autoprovisioned=True), pool("nap-b", disk_gb=50, autoprovisioned=True)]
+        entry = self.manifest(fleet)[T("b")]
+        declared = {n["check"]: n["reason"] for n in entry["checks_not_applicable"]}
+        self.assertEqual(list(declared), ["boot-disk", "kubelet-config"])
+        self.assertIn("auto-provisioned", declared["boot-disk"])
+        self.assertNotIn("limitations", entry)
+        self.assertNotIn("boot-disk", {c["check"] for c in entry["commands"]})
+        self.assertIn("image-type", {c["check"] for c in entry["commands"]})
+
+    def test_a_pool_with_no_readable_disk_does_not_vote_and_is_not_an_outlier(self):
+        fleet = self.seeded_fleet()
+        fleet[1]["nodePools"].append(pool("unread", disk_gb=None))
+        _, candidates = fd.compute_drift(fleet, now=NOW)
+        self.assertEqual(self.boot_disk(candidates, "b"), [])
+        self.assertIn("in 10/11 node pools", self.boot_disk(candidates, "c")[0]["excerpt"])
+
+    def test_many_odd_pools_on_one_cluster_count_as_one_facet_for_the_split_guard(self):
+        """§3.6 counts facets, not findings: six odd pools are one facet."""
+        fleet = [cluster(f"c{i}", nodePools=[pool(f"p{j}") for j in range(3)]) for i in range(18)]
+        fleet.append(cluster("odd", nodePools=[pool(f"p{j}", disk_gb=50) for j in range(fd.SPLIT_CLUSTER_FACETS)]))
+        _, candidates = fd.compute_drift(fleet, now=NOW)
+        self.assertEqual([f["check"] for f in candidates[K("odd")]], ["boot-disk"] * fd.SPLIT_CLUSTER_FACETS)
+
+    def manifest(self, clusters):
+        clusters_json = json.dumps(clusters)
+
+        def run(argv, **kwargs):
+            if "list" in argv and "clusters" in argv:
+                return run_of(0, clusters_json)
+            return run_of(0)
+
+        return {c["name"]: c for c in collected(run, now=NOW)["clusters"]}
+
+    def test_a_cluster_whose_pools_are_all_unreadable_says_so_in_limitations(self):
+        fleet = self.seeded_fleet()
+        fleet[1]["nodePools"] = [pool("default-pool", disk_gb=None)]
+        entry = self.manifest(fleet)[T("b")]
+        self.assertNotIn("boot-disk", {c["check"] for c in entry["commands"]})
+        self.assertIn("held no readable value", entry["limitations"])
+        self.assertIn("`boot-disk`", entry["limitations"])
+
+    def test_pools_with_no_majority_shape_reach_no_baseline_and_say_so(self):
+        fleet = [cluster(f"c{i}", nodePools=[pool("p", disk_gb=gb)]) for i, gb in enumerate((20, 50, 100, 200))]
+        entries = self.manifest(fleet)
+        entry = entries[T("c0")]
+        self.assertEqual([f for f in entry["candidates"] if f["check"] == "boot-disk"], [])
+        self.assertIn("reached no baseline", entry["limitations"])
+        self.assertIn("`boot-disk` (4 readable value(s), commonest on 1 in 1 of 4 voting clusters, where §4.15", entry["limitations"])
+
+    def test_a_cohort_that_meets_the_span_rule_is_not_told_it_failed_it(self):
+        """Three clusters share one pool shape and differ on the other: three
+        of six pools, in three of three clusters. §3.3's majority is what is
+        missing, so the sentence does not cite §4.15."""
+        fleet = [cluster(f"c{i}", nodePools=[pool("system"), pool("data", disk_type="pd-ssd", disk_gb=gb)]) for i, gb in enumerate((200, 300, 400))]
+        entry = self.manifest(fleet)[T("c0")]
+        self.assertIn("`boot-disk` (6 readable value(s), commonest on 3)", entry["limitations"])
+        self.assertNotIn("§4.15", entry["limitations"])
+
+    def test_the_finding_id_names_the_cluster_and_the_pool(self):
+        import audit_report
+
+        entry = self.manifest(self.seeded_fleet())[T("c")]
+        (finding,) = [f for f in entry["candidates"] if f["check"] == "boot-disk"]
+        fid = audit_report.derive_finding_id({**finding, "cluster": entry["name"]})
+        self.assertTrue(fid.startswith("boot-disk."), fid)
+        self.assertIn("nodepool-default-pool", fid)
+        self.assertIn("acme-us-central1-c", fid)
+
+
+class KubeletConfigPoolVoteTest(unittest.TestCase):
+    """§4.16: node pools vote on five kubelet settings, through §4.15's vote,
+    and the outlier is filed on the pool."""
+
+    # What GKE returns on every pool whether or not anyone set a kubelet key.
+    GKE_DEFAULTS = {"insecureKubeletReadonlyPortEnabled": False, "maxParallelImagePulls": 2}
+
+    @classmethod
+    def seeded_fleet(cls):
+        """The eval fleet's shape: four Standard clusters, eleven pools, ten
+        carrying only GKE's defaults and one cluster's only pool with
+        `podPidsLimit` set, as the API returns it: an int64 in a string."""
+        def pools(*names, **extra):
+            return [pool(name, kubelet={**cls.GKE_DEFAULTS, **extra}) for name in names]
+
+        return [
+            cluster("a", nodePools=pools("default-pool", "idle-batch-pool", "pinned-inference-pool", "declared-zonal-pool", "missing-reservation-pool", "dev-reserved-pool")),
+            cluster("b", nodePools=pools("default-pool", "no-surge-pool")),
+            cluster("c", nodePools=pools("default-pool", podPidsLimit="4096")),
+            cluster("d", nodePools=pools("default-pool", "second-zone-pool")),
+        ]
+
+    @staticmethod
+    def kubelet(candidates, name):
+        return [f for f in candidates[K(name)] if f["check"] == "kubelet-config"]
+
+    def manifest(self, clusters):
+        clusters_json = json.dumps(clusters)
+
+        def run(argv, **kwargs):
+            if "list" in argv and "clusters" in argv:
+                return run_of(0, clusters_json)
+            return run_of(0)
+
+        return {c["name"]: c for c in collected(run, now=NOW)["clusters"]}
+
+    def test_each_key_is_named_in_the_token(self):
+        for block, token in (
+            ({"cpuCfsQuota": False}, "cpuCfsQuota=false"),
+            ({"cpuManagerPolicy": "static"}, "cpuManagerPolicy=static"),
+            ({"containerLogMaxSize": "50Mi"}, "containerLogMaxSize=50Mi"),
+            ({"containerLogMaxFiles": 3}, "containerLogMaxFiles=3"),
+            ({"podPidsLimit": "4096"}, "podPidsLimit=4096"),
+        ):
+            with self.subTest(block=block):
+                self.assertEqual(fd.pool_kubelet_config(pool("p", kubelet=block)), token)
+
+    def test_a_key_set_to_the_kubelets_default_is_unset(self):
+        """A pool whose file spells out a default runs the same kubelet as a
+        pool that leaves the key alone, so the two hold one token and neither
+        is filed against the other."""
+        for block in (
+            {"cpuCfsQuota": True},
+            {"cpuManagerPolicy": "none"},
+            {"containerLogMaxSize": "10Mi"},
+            {"containerLogMaxFiles": 5},
+            {"containerLogMaxFiles": "5"},
+            {"cpuCfsQuota": True, "cpuManagerPolicy": "none", "containerLogMaxSize": "10Mi", "containerLogMaxFiles": 5},
+        ):
+            with self.subTest(block=block):
+                self.assertEqual(fd.pool_kubelet_config(pool("p", kubelet=block)), fd.KUBELET_CONFIG_UNSET_TOKEN)
+
+    def test_a_default_beside_a_real_setting_leaves_only_the_setting(self):
+        block = {"cpuManagerPolicy": "none", "podPidsLimit": "4096"}
+        self.assertEqual(fd.pool_kubelet_config(pool("p", kubelet=block)), "podPidsLimit=4096")
+
+    def test_a_pool_that_spells_out_defaults_is_not_an_outlier(self):
+        fleet = self.seeded_fleet()
+        fleet[1]["nodePools"][0]["config"]["kubeletConfig"] = {"cpuManagerPolicy": "none", "cpuCfsQuota": True}
+        _, candidates = fd.compute_drift(fleet, now=NOW)
+        self.assertEqual(self.kubelet(candidates, "b"), [])
+        self.assertEqual(len(self.kubelet(candidates, "c")), 1)
+
+    def test_the_token_sorts_its_keys(self):
+        block = {"podPidsLimit": "4096", "cpuManagerPolicy": "static", "containerLogMaxFiles": 3}
+        self.assertEqual(
+            fd.pool_kubelet_config(pool("p", kubelet=block)),
+            "containerLogMaxFiles=3,cpuManagerPolicy=static,podPidsLimit=4096",
+        )
+
+    def test_nothing_set_is_one_token_however_gke_spelled_it(self):
+        for p in (
+            {"name": "p"},
+            {"name": "p", "config": None},
+            {"name": "p", "config": {}},
+            pool("p"),
+            pool("p", kubelet={}),
+            pool("p", kubelet=self.GKE_DEFAULTS),
+            pool("p", kubelet={"cpuManagerPolicy": "", "podPidsLimit": "0", "containerLogMaxFiles": 0, "containerLogMaxSize": None}),
+        ):
+            with self.subTest(pool=p):
+                self.assertEqual(fd.pool_kubelet_config(p), "UNSET")
+
+    def test_a_key_outside_the_five_does_not_change_the_token(self):
+        block = {**self.GKE_DEFAULTS, "podPidsLimit": "4096", "imageGcHighThresholdPercent": 80, "cpuCfsQuotaPeriod": "100ms"}
+        self.assertEqual(fd.pool_kubelet_config(pool("p", kubelet=block)), "podPidsLimit=4096")
+
+    def test_a_block_that_is_not_an_object_holds_no_token(self):
+        self.assertIsNone(fd.pool_kubelet_config(pool("p", kubelet="static")))
+        self.assertIsNone(fd.pool_kubelet_config({"name": "p", "config": "n1-standard-1"}))
+
+    def test_the_odd_pool_is_filed_on_the_pool_at_base_severity(self):
+        # Ten of eleven pools agree: r = 0.91, k = 1, no rung of the ladder.
+        checks_run, candidates = fd.compute_drift(self.seeded_fleet(), now=NOW)
+        (finding,) = self.kubelet(candidates, "c")
+        self.assertEqual(finding["object"], "NodePool/default-pool")
+        self.assertEqual(finding["namespace"], "")
+        self.assertEqual(finding["severity"], "major")
+        self.assertIn(".nodePools[].config.kubeletConfig=UNSET in 10/11 node pools of cohort standard/prod", finding["excerpt"])
+        self.assertIn("observed: podPidsLimit=4096", finding["excerpt"])
+        self.assertIn("(base major, none)", finding["excerpt"])
+        self.assertIn("CPU, PID or log-rotation limits", finding["impact"])
+        for name in "abd":
+            self.assertEqual(self.kubelet(candidates, name), [])
+        for name in "abcd":
+            self.assertEqual(checks_run[K(name)].count("kubelet-config"), 1)
+
+    def test_one_odd_pool_among_a_clusters_pools_is_the_only_one_filed(self):
+        fleet = self.seeded_fleet()
+        fleet[2]["nodePools"] = [pool("default-pool")]
+        fleet[0]["nodePools"][3] = pool("declared-zonal-pool", kubelet={"cpuManagerPolicy": "static", "cpuCfsQuota": False})
+        _, candidates = fd.compute_drift(fleet, now=NOW)
+        self.assertEqual([f["object"] for f in self.kubelet(candidates, "a")], ["NodePool/declared-zonal-pool"])
+        self.assertIn("observed: cpuCfsQuota=false,cpuManagerPolicy=static", self.kubelet(candidates, "a")[0]["excerpt"])
+
+    def test_a_windows_pool_does_not_vote(self):
+        fleet = self.seeded_fleet()
+        fleet[2]["nodePools"] = [pool("default-pool"), pool("win", image="WINDOWS_LTSC_CONTAINERD", kubelet={"podPidsLimit": "4096"})]
+        _, candidates = fd.compute_drift(fleet, now=NOW)
+        self.assertEqual(self.kubelet(candidates, "c"), [])
+        self.assertEqual(len(fd.facet_tokens(fd.FACETS_BY_SLUG["kubelet-config"], fleet)), 11)
+
+    def test_an_auto_provisioned_pool_does_not_vote_and_is_not_filed(self):
+        fleet = self.seeded_fleet()
+        fleet[1]["nodePools"].append(pool("nap-e2-standard-4-ab12", autoprovisioned=True, kubelet={"cpuManagerPolicy": "static"}))
+        _, candidates = fd.compute_drift(fleet, now=NOW)
+        self.assertEqual(self.kubelet(candidates, "b"), [])
+        self.assertIn("in 10/11 node pools", self.kubelet(candidates, "c")[0]["excerpt"])
+
+    def test_a_cluster_of_only_auto_provisioned_pools_declares_the_facet(self):
+        fleet = self.seeded_fleet()
+        fleet[1]["nodePools"] = [pool("nap-a", autoprovisioned=True), pool("nap-b", autoprovisioned=True, kubelet={"podPidsLimit": "8192"})]
+        entry = self.manifest(fleet)[T("b")]
+        declared = {n["check"]: n["reason"] for n in entry["checks_not_applicable"]}
+        self.assertIn("auto-provisioned", declared["kubelet-config"])
+        self.assertIn(".nodePools[].config.kubeletConfig", declared["kubelet-config"])
+        self.assertNotIn("limitations", entry)
+        self.assertNotIn("kubelet-config", {c["check"] for c in entry["commands"]})
+
+    def test_one_cluster_with_many_pools_does_not_set_the_baseline(self):
+        """§4.15's span rule, on this facet: twenty of twenty-two pools agree,
+        all on one cluster of three."""
+        fleet = [
+            cluster("big", nodePools=[pool(f"p{j}", kubelet={"cpuManagerPolicy": "static"}) for j in range(20)]),
+            cluster("s1"),
+            cluster("s2"),
+        ]
+        checks_run, candidates = fd.compute_drift(fleet, now=NOW)
+        for name in ("big", "s1", "s2"):
+            self.assertEqual(self.kubelet(candidates, name), [])
+            self.assertNotIn("kubelet-config", checks_run[K(name)])
+        self.assertIn(
+            "`kubelet-config` (22 readable value(s), commonest on 20 in 1 of 3 voting clusters, "
+            "where §4.15 needs 3 voting clusters and the token in 67% of them)",
+            self.manifest(fleet)[T("s1")]["limitations"],
+        )
+
+    def test_a_baseline_held_in_two_thirds_of_the_clusters_stands(self):
+        fleet = [
+            cluster("a", nodePools=[pool(f"p{j}") for j in range(10)]),
+            cluster("b"),
+            cluster("c", nodePools=[pool("p", kubelet={"podPidsLimit": "4096"})]),
+        ]
+        self.assertEqual(fd.pool_baseline_span(fd.facet_tokens(fd.FACETS_BY_SLUG["kubelet-config"], fleet)), (2, 3))
+        _, candidates = fd.compute_drift(fleet, now=NOW)
+        self.assertEqual([f["object"] for f in self.kubelet(candidates, "c")], ["NodePool/p"])
+
+    def test_fewer_than_three_voting_clusters_is_no_baseline(self):
+        """The floor counts clusters that voted. One cluster's eleven pools
+        clear §3.3's count on their own; its two peers hold only pools whose
+        kubelet block cannot be read."""
+        fleet = [
+            cluster("a", nodePools=[pool(f"p{j}") for j in range(10)] + [pool("odd", kubelet={"podPidsLimit": "4096"})]),
+            cluster("b", nodePools=[pool("p", kubelet="unreadable")]),
+            cluster("c", nodePools=[pool("p", kubelet="unreadable")]),
+        ]
+        checks_run, candidates = fd.compute_drift(fleet, now=NOW)
+        self.assertEqual(self.kubelet(candidates, "a"), [])
+        self.assertNotIn("kubelet-config", checks_run[K("a")])
+        entries = self.manifest(fleet)
+        self.assertIn("commonest on 10 in 1 of 1 voting clusters, where §4.15 needs 3 voting clusters", entries[T("a")]["limitations"])
+        self.assertIn("held no readable value", entries[T("b")]["limitations"])
+        self.assertIn("`kubelet-config`", entries[T("b")]["limitations"])
+
+    def test_the_finding_id_names_the_cluster_and_the_pool(self):
+        import audit_report
+
+        entry = self.manifest(self.seeded_fleet())[T("c")]
+        (finding,) = [f for f in entry["candidates"] if f["check"] == "kubelet-config"]
+        fid = audit_report.derive_finding_id({**finding, "cluster": entry["name"]})
+        self.assertTrue(fid.startswith("kubelet-config."), fid)
+        self.assertIn("nodepool-default-pool", fid)
+        self.assertIn("acme-us-central1-c", fid)
+
+    def test_a_pool_odd_on_both_pool_facets_is_two_findings_with_two_ids(self):
+        import audit_report
+
+        fleet = self.seeded_fleet()
+        fleet[2]["nodePools"] = [pool("default-pool", disk_gb=50, kubelet={"podPidsLimit": "4096"})]
+        entry = self.manifest(fleet)[T("c")]
+        findings = [f for f in entry["candidates"] if f["check"] in ("boot-disk", "kubelet-config")]
+        self.assertEqual([f["check"] for f in findings], ["boot-disk", "kubelet-config"])
+        self.assertEqual({f["object"] for f in findings}, {"NodePool/default-pool"})
+        self.assertEqual(len({audit_report.derive_finding_id({**f, "cluster": entry["name"]}) for f in findings}), 2)
+
+    def odd_cluster(self, *, cluster_facets, kubelet=None, disk_gb=100):
+        """Eighteen agreeing clusters and one that differs on `cluster_facets`
+        cluster-voted facets and on whichever pool facets its pools are given."""
+        overrides = dict(list({
+            "releaseChannel.channel": "RAPID",
+            "shieldedNodes.enabled": False,
+            "networkConfig.enableIntraNodeVisibility": False,
+            "databaseEncryption.state": "DECRYPTED",
+            "binaryAuthorization.evaluationMode": "DISABLED",
+        }.items())[:cluster_facets])
+        fleet = [cluster(f"c{i}") for i in range(18)]
+        fleet.append(cluster("odd", nodePools=[pool(f"p{j}", disk_gb=disk_gb, kubelet=kubelet) for j in range(2)], **overrides))
+        _, candidates = fd.compute_drift(fleet, now=NOW)
+        return candidates[K("odd")]
+
+    def test_both_pool_facets_count_toward_the_split_cluster_guard(self):
+        """§3.6 counts facets. Four cluster facets and the two pool facets are
+        six, so the cluster is `uncohorted`; with either pool facet alone it is
+        five, and every finding is filed on its own."""
+        short = fd.SPLIT_CLUSTER_FACETS - 2
+        both = self.odd_cluster(cluster_facets=short, kubelet={"podPidsLimit": "4096"}, disk_gb=50)
+        self.assertEqual([f["check"] for f in both], ["uncohorted"])
+        for only in ({"kubelet": {"podPidsLimit": "4096"}}, {"disk_gb": 50}):
+            with self.subTest(only=only):
+                checks = [f["check"] for f in self.odd_cluster(cluster_facets=short, **only)]
+                self.assertNotIn("uncohorted", checks)
+                self.assertEqual(len(set(checks)), fd.SPLIT_CLUSTER_FACETS - 1)
+
+    def test_many_odd_pools_on_one_cluster_count_as_one_facet_for_the_split_guard(self):
+        fleet = [cluster(f"c{i}", nodePools=[pool(f"p{j}") for j in range(3)]) for i in range(18)]
+        fleet.append(cluster("odd", nodePools=[pool(f"p{j}", kubelet={"cpuManagerPolicy": "static"}) for j in range(fd.SPLIT_CLUSTER_FACETS)]))
+        _, candidates = fd.compute_drift(fleet, now=NOW)
+        self.assertEqual([f["check"] for f in candidates[K("odd")]], ["kubelet-config"] * fd.SPLIT_CLUSTER_FACETS)
 
 
 class ManifestComposesWithAuditReportTest(unittest.TestCase):
@@ -2878,5 +3422,662 @@ class DefaultRunTimeoutTest(unittest.TestCase):
         self.assertIn(f"`gcloud projects list` rc={fd.TIMEOUT_RC}: WARNING: zone did not respond. The scope", discovery.partial)
 
 
+class KubeletCpuCfsQuotaTest(unittest.TestCase):
+    """§4.17: cohort-independent `kubelet-cpu-cfs-quota` check for Standard Linux
+    pools with `cpuCfsQuota=false` hosting live pods declaring `resources.limits.cpu`."""
+
+    @staticmethod
+    def _node(name, pool_name):
+        return {
+            "kind": "Node",
+            "metadata": {"name": name, "labels": {fd.GKE_NODEPOOL_LABEL: pool_name}},
+        }
+
+    @staticmethod
+    def _pod(
+        name,
+        node_name,
+        *,
+        ns="payments",
+        phase="Running",
+        cpu_limit="2",
+        image="gcr.io/acme/svc:1.0",
+        command=None,
+        args=None,
+        env=None,
+        ctr_name="app",
+    ):
+        ctr = {"name": ctr_name, "image": image}
+        if cpu_limit is not None:
+            ctr["resources"] = {"limits": {"cpu": cpu_limit}}
+        if command is not None:
+            ctr["command"] = command
+        if args is not None:
+            ctr["args"] = args
+        if env is not None:
+            ctr["env"] = env
+        return {
+            "kind": "Pod",
+            "metadata": {"name": name, "namespace": ns},
+            "spec": {"nodeName": node_name, "containers": [ctr]},
+            "status": {"phase": phase},
+        }
+
+    @staticmethod
+    def _run_fleet(clusters, *, nodes=None, pods=None, cred_rc=0, kubectl_rc=0):
+        clusters_json = json.dumps(clusters)
+        nodes_json = json.dumps({"items": nodes or []})
+        pods_json = json.dumps({"items": pods or []})
+        issued = []
+
+        def run(argv, **kwargs):
+            issued.append(list(argv))
+            if "list" in argv and "clusters" in argv:
+                return run_of(0, clusters_json)
+            if "get-credentials" in argv:
+                return run_of(cred_rc, "", "auth denied" if cred_rc else "")
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                if kubectl_rc:
+                    return run_of(kubectl_rc, "", "forbidden")
+                if "/api/v1/nodes" in argv[3]:
+                    return run_of(0, nodes_json)
+                if "/api/v1/pods" in argv[3]:
+                    return run_of(0, pods_json)
+            return run_of(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            import collect as collect_mod
+            with mock.patch.object(collect_mod, "KUBECONFIG_DIR", Path(tmp)):
+                manifest = collected(run, now=NOW)
+        return manifest, issued
+
+    def test_fast_path_issues_zero_kubectl_calls_when_no_pool_disables_cfs_quota(self):
+        fleet = [cluster(f"c{i}", nodePools=[pool("app-pool", kubelet={"cpuCfsQuota": True})]) for i in range(3)]
+        manifest, issued = self._run_fleet(fleet)
+        self.assertEqual([a for a in issued if a[0] == "kubectl"], [])
+        self.assertEqual([a for a in issued if "get-credentials" in a], [])
+        for entry in manifest["clusters"]:
+            self.assertIn(fd.KUBELET_CFS_QUOTA_SLUG, {c["check"] for c in entry["commands"]})
+            self.assertEqual(
+                [c for c in entry["candidates"] if c["check"] == fd.KUBELET_CFS_QUOTA_SLUG], []
+            )
+
+    def test_flags_pool_with_cpu_cfs_quota_false_and_pods_declaring_cpu_limits(self):
+        fleet = [
+            cluster("c0", nodePools=[pool("hyperdisk-pool", kubelet={"cpuCfsQuota": False})]),
+        ]
+        nodes = [self._node("gke-c0-hyperdisk-1", "hyperdisk-pool")]
+        pods = [
+            self._pod("pay-1", "gke-c0-hyperdisk-1", ns="payments", cpu_limit="2", image="eclipse-temurin:21-jre"),
+            self._pod("pay-2", "gke-c0-hyperdisk-1", ns="payments", cpu_limit="500m", image="nginx:1.27"),
+        ]
+        manifest, _ = self._run_fleet(fleet, nodes=nodes, pods=pods)
+        entry = manifest["clusters"][0]
+        hits = [c for c in entry["candidates"] if c["check"] == fd.KUBELET_CFS_QUOTA_SLUG]
+        self.assertEqual(len(hits), 1)
+        hit = hits[0]
+        self.assertEqual(hit["object"], "NodePool/hyperdisk-pool")
+        self.assertEqual(hit["severity"], "major")
+        self.assertIn("cpuCfsQuota=false", hit["excerpt"])
+        self.assertIn("2 live pod(s) on NodePool/hyperdisk-pool declare resources.limits.cpu", hit["excerpt"])
+        self.assertIn("payments/pay-1", hit["excerpt"])
+        self.assertIn("jvm_note: 1 JVM container(s)", hit["excerpt"])
+        self.assertIn("-XX:ActiveProcessorCount", hit["excerpt"])
+        self.assertIn("-XX:MaxRAMPercentage", hit["excerpt"])
+        self.assertIn("kubectl get --raw", hit["command"])
+        self.assertIn("gcloud container clusters list", hit["command"])
+
+    def test_cohort_wide_cpu_cfs_quota_false_fires_even_when_kubelet_config_agrees(self):
+        fleet = [
+            cluster(f"c{i}", nodePools=[pool("app-pool", kubelet={"cpuCfsQuota": False})])
+            for i in range(3)
+        ]
+        nodes = [self._node("n0", "app-pool")]
+        pods = [self._pod("worker-0", "n0", cpu_limit="1")]
+        manifest, _ = self._run_fleet(fleet, nodes=nodes, pods=pods)
+        for entry in manifest["clusters"]:
+            self.assertEqual([c for c in entry["candidates"] if c["check"] == fd.KUBELET_CONFIG_SLUG], [])
+            cfs_hits = [c for c in entry["candidates"] if c["check"] == fd.KUBELET_CFS_QUOTA_SLUG]
+            self.assertEqual(len(cfs_hits), 1)
+            self.assertEqual(cfs_hits[0]["object"], "NodePool/app-pool")
+
+    def test_jvm_note_suppressed_when_both_ergonomic_flags_are_explicitly_set(self):
+        fleet = [cluster("c0", nodePools=[pool("jvm-pool", kubelet={"cpuCfsQuota": False})])]
+        nodes = [self._node("n0", "jvm-pool")]
+        pods = [
+            self._pod(
+                "bounded-java",
+                "n0",
+                cpu_limit="2",
+                image="openjdk:21-slim",
+                env=[{"name": "JAVA_TOOL_OPTIONS", "value": "-XX:ActiveProcessorCount=2 -XX:MaxRAMPercentage=75.0"}],
+            ),
+            self._pod(
+                "js-service",
+                "n0",
+                cpu_limit="1",
+                image="gcr.io/acme/javascript-worker:1.2",
+            ),
+        ]
+        manifest, _ = self._run_fleet(fleet, nodes=nodes, pods=pods)
+        hit = [c for c in manifest["clusters"][0]["candidates"] if c["check"] == fd.KUBELET_CFS_QUOTA_SLUG][0]
+        self.assertIn("2 live pod(s)", hit["excerpt"])
+        self.assertNotIn("jvm_note:", hit["excerpt"])
+
+    def test_jvm_entrypoint_heuristic_catches_custom_image_running_java(self):
+        fleet = [cluster("c0", nodePools=[pool("jvm-pool", kubelet={"cpuCfsQuota": False})])]
+        nodes = [self._node("n0", "jvm-pool")]
+        pods = [
+            self._pod(
+                "ledger-svc",
+                "n0",
+                cpu_limit="2",
+                image="gcr.io/acme/distroless-base:latest",
+                command=["/usr/bin/java"],
+                args=["-jar", "/app/ledger.jar", "-XX:MaxRAMPercentage=75.0"],
+            ),
+        ]
+        manifest, _ = self._run_fleet(fleet, nodes=nodes, pods=pods)
+        hit = [c for c in manifest["clusters"][0]["candidates"] if c["check"] == fd.KUBELET_CFS_QUOTA_SLUG][0]
+        self.assertIn("jvm_note: 1 JVM container(s)", hit["excerpt"])
+        self.assertIn("missing -XX:ActiveProcessorCount)", hit["excerpt"])
+
+    def test_silent_when_disabled_pool_has_no_live_pods_with_cpu_limits(self):
+        fleet = [cluster("c0", nodePools=[pool("idle-pool", kubelet={"cpuCfsQuota": False})])]
+        nodes = [self._node("n0", "idle-pool")]
+        pods = [
+            self._pod("finished-job", "n0", phase="Succeeded", cpu_limit="2"),
+            self._pod("failed-job", "n0", phase="Failed", cpu_limit="2"),
+            self._pod("unbounded-app", "n0", phase="Running", cpu_limit=None),
+            self._pod("zero-limit-m", "n0", phase="Running", cpu_limit="0m"),
+            self._pod("zero-limit-dec", "n0", phase="Running", cpu_limit="0.00"),
+            self._pod("zero-limit-pad", "n0", phase="Running", cpu_limit="000m"),
+            self._pod("zero-limit-nano", "n0", phase="Running", cpu_limit="0n"),
+        ]
+        manifest, _ = self._run_fleet(fleet, nodes=nodes, pods=pods)
+        entry = manifest["clusters"][0]
+        self.assertIn(fd.KUBELET_CFS_QUOTA_SLUG, {c["check"] for c in entry["commands"]})
+        self.assertEqual([c for c in entry["candidates"] if c["check"] == fd.KUBELET_CFS_QUOTA_SLUG], [])
+
+    def test_shell_wrapped_jvm_command_triggers_jvm_note(self):
+        fleet = [cluster("c0", nodePools=[pool("jvm-pool", kubelet={"cpuCfsQuota": False})])]
+        nodes = [self._node("n0", "jvm-pool")]
+        pods = [
+            self._pod(
+                "wrapped-svc",
+                "n0",
+                cpu_limit="2",
+                image="gcr.io/acme/custom-base:1.0",
+                command=["/bin/sh", "-c"],
+                args=["exec java -Xmx2g -jar /app/svc.jar"],
+            ),
+        ]
+        manifest, _ = self._run_fleet(fleet, nodes=nodes, pods=pods)
+        hit = [c for c in manifest["clusters"][0]["candidates"] if c["check"] == fd.KUBELET_CFS_QUOTA_SLUG][0]
+        self.assertIn("jvm_note: 1 JVM container(s)", hit["excerpt"])
+        self.assertIn("-XX:ActiveProcessorCount", hit["excerpt"])
+        self.assertIn("-XX:MaxRAMPercentage", hit["excerpt"])
+
+    def test_kubectl_failure_records_plain_limitation_and_omits_check_from_commands(self):
+        fleet = [cluster("c0", nodePools=[pool("bad-pool", kubelet={"cpuCfsQuota": False})])]
+        manifest, _ = self._run_fleet(fleet, kubectl_rc=1)
+        entry = manifest["clusters"][0]
+        self.assertNotIn(fd.KUBELET_CFS_QUOTA_SLUG, {c["check"] for c in entry["commands"]})
+        self.assertIn("kubelet-cpu-cfs-quota", entry["limitations"])
+        self.assertIn("bad-pool", entry["limitations"])
+        self.assertNotIn("rc=", entry["limitations"])
+        self.assertNotIn("get-credentials", entry["limitations"])
+        self.assertNotIn("resources.limits.cpu", entry["limitations"])
+
+    def test_config_connector_reuses_kubeconfig_fetched_for_cfs_quota_read(self):
+        fleet = [cluster("c0", nodePools=[pool("app-pool", kubelet={"cpuCfsQuota": False})])]
+        clusters_json = json.dumps(fleet)
+        nodes_json = json.dumps({"items": [self._node("n0", "app-pool")]})
+        pods_json = json.dumps({"items": [self._pod("pay-1", "n0", cpu_limit="1")]})
+        get_creds_calls = []
+
+        def run(argv, **kwargs):
+            if "list" in argv and "clusters" in argv:
+                return run_of(0, clusters_json)
+            if "get-credentials" in argv:
+                get_creds_calls.append(list(argv))
+                kc_path = (kwargs.get("env") or {}).get("KUBECONFIG")
+                if kc_path:
+                    Path(kc_path).write_text("apiVersion: v1\nkind: Config\n")
+                return run_of(0)
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                if "/api/v1/nodes" in argv[3]:
+                    return run_of(0, nodes_json)
+                if "/api/v1/pods" in argv[3]:
+                    return run_of(0, pods_json)
+            if argv[:2] == ["kubectl", "api-resources"]:
+                return run_of(0, "")
+            return run_of(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            import collect as collect_mod
+            fetched = {}
+            with mock.patch.object(collect_mod, "KUBECONFIG_DIR", Path(tmp)):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    manifest = fd.collect_fleet("acme", run=run, now=NOW, kubeconfigs=fetched)
+                    fd.kcc_health.annotate_manifest(
+                        manifest,
+                        deadline=fd.kcc_health.run_deadline(fd.time.monotonic()),
+                        run=run,
+                        kubeconfig_for=lambda e: fetched.get(str(e.get("name") or "")),
+                        kinds=fd.kcc_health.CONTAINER_KINDS,
+                    )
+        self.assertEqual(len(get_creds_calls), 1)
+        self.assertIn("acme/us-central1/c0", fetched)
+        hits = [c for c in manifest["clusters"][0]["candidates"] if c["check"] == fd.KUBELET_CFS_QUOTA_SLUG]
+        self.assertEqual(len(hits), 1)
+
+    def test_windows_only_standard_cluster_declares_check_not_applicable(self):
+        fleet = [cluster("c0", nodePools=[pool("win-pool", image="WINDOWS_LTSC_CONTAINERD")])]
+        manifest, issued = self._run_fleet(fleet)
+        entry = manifest["clusters"][0]
+        self.assertEqual([a for a in issued if a[0] == "kubectl"], [])
+        declared = {n["check"]: n["reason"] for n in entry["checks_not_applicable"]}
+        self.assertIn(fd.KUBELET_CFS_QUOTA_SLUG, declared)
+        self.assertIn("Windows", declared[fd.KUBELET_CFS_QUOTA_SLUG])
+
+    def test_output_digest_changes_when_pods_on_disabled_pool_change(self):
+        fleet = [cluster("c0", nodePools=[pool("p0", kubelet={"cpuCfsQuota": False})])]
+        nodes = [self._node("n0", "p0")]
+        m1, _ = self._run_fleet(fleet, nodes=nodes, pods=[self._pod("a", "n0", cpu_limit="1")])
+        m2, _ = self._run_fleet(fleet, nodes=nodes, pods=[self._pod("a", "n0", cpu_limit="1"), self._pod("b", "n0", cpu_limit="2")])
+        d1 = next(c["output_sha256"] for c in m1["clusters"][0]["commands"] if c["check"] == fd.KUBELET_CFS_QUOTA_SLUG)
+        d2 = next(c["output_sha256"] for c in m2["clusters"][0]["commands"] if c["check"] == fd.KUBELET_CFS_QUOTA_SLUG)
+        self.assertNotEqual(d1, d2)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClusterRecordVoteTest(unittest.TestCase):
+    """Profile work (#5620): each `cluster` child prints its cluster's record
+    (`--cluster-record`), and the parent votes over the records
+    (`--vote-records`). The vote over projected records must be the vote over
+    the full listing, and a record a model changed on the way is a coverage
+    gap, never a vote."""
+
+    BULK = {
+        "masterAuth": {"clusterCaCertificate": "Q" * 4000},
+        "selfLink": "https://container.googleapis.com/v1/projects/x/locations/y/clusters/z",
+        "conditions": [{"code": "GCE_STOCKOUT", "message": "m" * 500}],
+        "currentMasterVersion": "1.30.5-gke.100",
+        "endpoint": "203.0.113.10",
+    }
+    POOL_BULK = {"instanceGroupUrls": ["https://www.googleapis.com/compute/v1/" + "g" * 200] * 3}
+
+    def _bulky(self, doc):
+        doc = {**copy.deepcopy(doc), **copy.deepcopy(self.BULK)}
+        for p in doc.get("nodePools") or []:
+            p.update(copy.deepcopy(self.POOL_BULK))
+            p.setdefault("config", {})["oauthScopes"] = ["https://www.googleapis.com/auth/cloud-platform"] * 5
+            p["config"]["metadata"] = {"disable-legacy-endpoints": "true"}
+        return doc
+
+    def _fleet(self):
+        prod = [cluster(f"p{i}", labels={"environment": "prod"}) for i in range(6)]
+        prod[1]["nodePools"] = [pool("default-pool", secure_boot=False)]
+        prod[2]["loggingConfig"] = {"componentConfig": {"enableComponents": ["SYSTEM_COMPONENTS"]}}
+        prod[3]["nodePools"] = [pool("default-pool"), pool("win", image="WINDOWS_LTSC_CONTAINERD")]
+        prod[4]["nodePools"] = [pool("default-pool", taints=[{"key": "dedicated", "value": "x", "effect": "NO_SCHEDULE"}])]
+        prod[5]["nodePools"] = [pool("default-pool", kubelet={"cpuCfsQuota": False, "cpuManagerPolicy": "static"})]
+        prod[5]["masterAuthorizedNetworksConfig"] = {"enabled": False}
+        staging = [
+            cluster("s0", labels={"environment": "staging"}),
+            cluster("s1", labels={"environment": "staging"}, location="us-central1-a"),
+            cluster("s2", labels={"environment": "staging"}, autopilot=True),
+            cluster("s3", labels={"environment": "staging"}, status="PROVISIONING"),
+            cluster("s4", labels={"environment": "staging"}, created="2026-07-31T23:00:00Z"),
+            cluster("s5", labels={"env": "stg", "team": "core"}),
+        ]
+        # Every field a record keeps differs somewhere in this fleet, so a
+        # projection that dropped one would change the vote.
+        varied = [
+            cluster("v0", labels={"environment": "prod"}, releaseChannel={"channel": "RAPID"}, shieldedNodes={"enabled": False}),
+            cluster("v1", labels={"environment": "prod"}, binaryAuthorization={"evaluationMode": "DISABLED"},
+                    autoscaling={"enableNodeAutoprovisioning": False}, networkPolicy={"enabled": True},
+                    networkConfig={"datapathProvider": "LEGACY_DATAPATH", "enableIntraNodeVisibility": True}),
+            cluster("v2", labels={"environment": "prod"}, networkConfig={"datapathProvider": "LEGACY_DATAPATH", "enableIntraNodeVisibility": False},
+                    databaseEncryption={"state": "DECRYPTED"},
+                    monitoringConfig={"componentConfig": {"enableComponents": []}, "managedPrometheusConfig": {"enabled": False}}),
+            cluster("v3", labels={"environment": "prod"}, nodePools=[pool("default-pool", disk_type="pd-standard", disk_gb=50)]),
+        ]
+        for name in ("v4", "v5"):
+            moved = cluster(name, labels={"environment": "prod"})
+            del moved["privateClusterConfig"], moved["masterAuthorizedNetworksConfig"]
+            moved["networkConfig"]["defaultEnablePrivateNodes"] = name == "v4"
+            moved["controlPlaneEndpointsConfig"] = {"ipEndpointsConfig": {
+                "enablePublicEndpoint": name == "v5", "authorizedNetworksConfig": {"enabled": True, "cidrBlocks": [{"cidrBlock": "10.0.0.0/8"}]}}}
+            varied.append(moved)
+        varied.append(cluster("v6", labels={"environment": "prod"}, nodePools=[pool("default-pool", image="UBUNTU_CONTAINERD")]))
+        varied.append(cluster("v7", labels={"environment": "prod"}, nodePools=[pool("default-pool", autoscaling=False), pool("b", autoscaling=False)]))
+        # Network policy on, but its add-on off: the facet reads both.
+        varied.append(cluster("v8", labels={"environment": "prod"}, networkPolicy={"enabled": True},
+                              addonsConfig={"networkPolicyConfig": {"disabled": True}},
+                              networkConfig={"datapathProvider": "LEGACY_DATAPATH", "enableIntraNodeVisibility": True}))
+        zonal = cluster("z0", labels={"environment": "prod"})
+        zonal["zone"] = zonal.pop("location")
+        varied.append(zonal)
+        other = [
+            cluster("p0", project="other", labels={"environment": "prod"}),
+            cluster("o1", project="other", labels={}, addonsConfig={"configConnectorConfig": {"enabled": True}}),
+            cluster("o2", project="other", labels={}, privateClusterConfig={"enablePrivateNodes": False}),
+        ]
+        return {"acme": prod + staging + varied, "other": other}
+
+    def _run(self, fleet):
+        listing = {p: json.dumps([self._bulky(c) for c in cs]) for p, cs in fleet.items()}
+        node = {"kind": "Node", "metadata": {"name": "n1", "labels": {fd.GKE_NODEPOOL_LABEL: "default-pool"}}}
+        pod = {
+            "kind": "Pod", "metadata": {"name": "a", "namespace": "payments"},
+            "spec": {"nodeName": "n1", "containers": [{"name": "app", "image": "i", "resources": {"limits": {"cpu": "2"}}}]},
+            "status": {"phase": "Running"},
+        }
+
+        def run(argv, **kwargs):
+            if argv[:3] == ["gcloud", "projects", "list"]:
+                return run_of(0, "\n".join(fleet))
+            if argv[:4] == ["gcloud", "config", "get-value", "project"]:
+                return run_of(0, next(iter(fleet)))
+            if "list" in argv and "clusters" in argv:
+                return run_of(0, listing[argv[argv.index("--project") + 1]])
+            if "get-credentials" in argv:
+                return run_of(0)
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                if "/api/v1/nodes" in argv[3]:
+                    return run_of(0, json.dumps({"items": [node]}))
+                if "/api/v1/pods" in argv[3]:
+                    return run_of(0, json.dumps({"items": [pod]}))
+            return run_of(0)
+
+        return run
+
+    def _records(self, fleet, run):
+        lines = []
+        for project, clusters in fleet.items():
+            for c in clusters:
+                body, _ = fd.cluster_record(project, c.get("location") or c["zone"], c["name"], run=run, now=NOW)
+                lines.append(fd.seal_record(body))
+        return lines
+
+    @staticmethod
+    def _comparable(manifest):
+        out = {k: v for k, v in manifest.items() if k not in ("started_at", "finished_at", fd.kcc_health.READ_STAMP_FIELD)}
+        out["clusters"] = sorted(out["clusters"], key=lambda e: e["name"])
+        return out
+
+    def _both(self, fleet):
+        run = self._run(fleet)
+        with tempfile.TemporaryDirectory() as tmp:
+            import collect as collect_mod
+            with mock.patch.object(collect_mod, "KUBECONFIG_DIR", Path(tmp)):
+                direct = fd.collect_fleet(run=run, now=NOW)
+                lines = self._records(fleet, run)
+        voted = fd.vote_records([(self._target(line), "some prose\n" + line + "\nmore prose") for line in lines], now=NOW)
+        return direct, voted, lines
+
+    def test_the_vote_over_projected_records_is_the_vote_over_the_full_listing(self):
+        direct, voted, _ = self._both(self._fleet())
+        self.assertGreater(sum(len(e.get("candidates") or []) for e in direct["clusters"]), 0, "the fleet must drift for this to mean anything")
+        self.assertEqual(self._comparable(direct), self._comparable(voted))
+
+    def test_a_record_is_small_and_carries_none_of_the_listings_bulk(self):
+        _, _, lines = self._both(self._fleet())
+        for line in lines:
+            self.assertLess(len(line), 8 * 1024, line[:200])
+            for marker in ("clusterCaCertificate", "selfLink", "instanceGroupUrls", "oauthScopes", "conditions"):
+                self.assertNotIn(marker, line)
+
+    def test_each_record_is_one_line_with_the_prefix(self):
+        _, _, lines = self._both({"acme": [cluster("c0")]})
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith(fd.CLUSTER_RECORD_PREFIX))
+        self.assertNotIn("\n", lines[0])
+
+    @staticmethod
+    def _target(line):
+        return fd.parse_record(fd.record_lines(line)[0])[1]
+
+    def _one(self, name="c0"):
+        run = self._run({"acme": [cluster(name)]})
+        body, _ = fd.cluster_record("acme", "us-central1", name, run=run, now=NOW)
+        return body
+
+    def test_a_changed_record_fails_its_digest_and_is_a_gap_named_for_its_cluster(self):
+        line = fd.seal_record(self._one())
+        changed = line.replace('"REGULAR"', '"RAPID"')
+        self.assertNotEqual(line, changed)
+        manifest = fd.vote_records([(T("c0"), changed)], now=NOW)
+        self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [(T("c0"), "gate-failed")])
+        self.assertIn("digest", manifest["clusters"][0]["error"])
+        self.assertIn("no cluster could be read", manifest["error"])
+
+    def test_a_record_cut_short_is_a_gap_named_for_its_delegated_cluster(self):
+        line = fd.seal_record(self._one())
+        manifest = fd.vote_records([(T("c0"), line[: len(line) // 2])], now=NOW)
+        self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [(T("c0"), "gate-failed")])
+
+    def test_a_good_record_beside_a_bad_one_still_votes(self):
+        good = fd.seal_record(self._one("c0"))
+        bad = fd.seal_record(self._one("c1")).replace('"REGULAR"', '"RAPID"')
+        manifest = fd.vote_records([(T("c0"), good), (T("c1"), bad)], now=NOW)
+        outcomes = {e["name"]: e["outcome"] for e in manifest["clusters"]}
+        self.assertEqual(outcomes, {T("c0"): "collected", T("c1"): "gate-failed"})
+        self.assertNotIn("error", manifest)
+
+    def test_a_delegated_cluster_with_no_record_is_a_gap(self):
+        manifest = fd.vote_records([(T("c0"), fd.seal_record(self._one("c0"))), (T("c9"), "I could not reach it.")], now=NOW)
+        entry = {e["name"]: e for e in manifest["clusters"]}[T("c9")]
+        self.assertEqual(entry["outcome"], "gate-failed")
+        self.assertIn("no record", entry["error"])
+
+    def test_a_child_cannot_speak_for_or_knock_out_a_peer(self):
+        c1 = fd.seal_record(self._one("c1"))
+        forged = fd.seal_record({**self._one("c1"), "error": None, "config_connector_read": "flag"})
+        cases = {
+            "its record names the peer": [(T("c0"), c1), (T("c1"), c1)],
+            "it adds a second record for the peer": [(T("c0"), fd.seal_record(self._one("c0")) + "\n" + forged), (T("c1"), c1)],
+        }
+        for name, results in cases.items():
+            with self.subTest(case=name):
+                entry = {e["name"]: e for e in fd.vote_records(results, now=NOW)["clusters"]}
+                self.assertEqual(entry[T("c0")]["outcome"], "gate-failed")
+                self.assertEqual(entry[T("c1")]["outcome"], "collected")
+
+    def test_a_peer_with_no_result_is_not_filled_by_another_childs_record(self):
+        c1 = fd.seal_record(self._one("c1"))
+        entry = {e["name"]: e for e in fd.vote_records([(T("c0"), c1), (T("c1"), "")], now=NOW)["clusters"]}
+        self.assertEqual({k: e["outcome"] for k, e in entry.items()}, {T("c0"): "gate-failed", T("c1"): "gate-failed"})
+        self.assertIn("another cluster", entry[T("c0")]["error"])
+
+    def _resealed(self, body):
+        return fd.seal_record(body)
+
+    def test_a_record_resealed_around_another_shape_is_refused(self):
+        # A digest proves only that the record arrived as some writer sealed
+        # it; the shape checks hold what a record may say about its cluster.
+        base = self._one()
+        cases = {
+            "two clusters": {**base, "clusters": base["clusters"] * 2},
+            "another cluster": {**base, "clusters": [{**base["clusters"][0], "name": "zz"}]},
+            "another project": {**base, "project": "other"},
+            "extra field": {**base, "clusters": [{**base["clusters"][0], "masterAuth": {}}]},
+            "another revision": {**base, "checks_revision": "0" * fd.REVISION_DIGEST_CHARS},
+            "cohort-independent result for another cluster": {
+                **base, "cohort_independent": [{json.dumps(["acme", "us-central1", "zz"]): []}, {}, {}, {}, {}],
+            },
+            "Config Connector read for another cluster": {**base, "config_connector": {T("zz"): {}}},
+        }
+        key = json.dumps(["acme", "us-central1", "c0"])
+        # Values the vote would copy as they are: each its own cluster's gap,
+        # never a crash in the report or junk in the manifest.
+        for i, (what, value) in enumerate((
+            ("checks run as a string", "kubelet-cpu-cfs-quota"),
+            ("candidates as a string", "x"),
+            ("checks not applicable as a list of strings", ["x"]),
+            ("a limitation as a list", ["x"]),
+            ("a command override as a string", "x"),
+        )):
+            parts = [{}, {}, {}, {}, {}]
+            parts[i] = {key: value}
+            cases[f"cohort-independent {what}"] = {**base, "cohort_independent": parts}
+        for field, value in (
+            (fd.kcc_health.UNREADY_FIELD, "x"),
+            (fd.kcc_health.UNREADY_FIELD, ["x"]),
+            (fd.kcc_health.UNREAD_FIELD, ["x"]),
+            (fd.kcc_health.KINDS_READ_FIELD, "x"),
+            (fd.kcc_health.KINDS_READ_FIELD, [1]),
+        ):
+            cases[f"Config Connector {field} = {value!r}"] = {**base, "config_connector": {T("c0"): {field: value}}}
+        for name, body in cases.items():
+            with self.subTest(case=name):
+                manifest = fd.vote_records([(T("c0"), self._resealed(body))], now=NOW)
+                self.assertEqual([e["outcome"] for e in manifest["clusters"]], ["gate-failed"], manifest["clusters"])
+
+    def test_a_record_the_vote_cannot_read_is_its_own_gap_and_its_peers_still_vote(self):
+        # The digest is no signature, so a child can reseal values of any
+        # type; and any text it relays can nest deeper than the decoder
+        # follows. Either is that child's cluster's gap: the vote still runs
+        # for its peers and prints a manifest.
+        base = self._one("c1")
+        c = base["clusters"][0]
+        cases = {
+            "nesting deeper than the decoder follows": fd.CLUSTER_RECORD_PREFIX + "[" * 30000 + "]" * 30000,
+            "a line longer than a child's result": fd.CLUSTER_RECORD_PREFIX + "{" + " " * fd.RECORD_MAX_CHARS + "}",
+            "labels that are not a map": self._resealed({**base, "clusters": [{**c, "resourceLabels": "x"}]}),
+            "a network config that is a number": self._resealed({**base, "clusters": [{**c, "networkConfig": 7}]}),
+            "a release channel that is a list": self._resealed({**base, "clusters": [{**c, "releaseChannel": ["RAPID"]}]}),
+            "node pools that are not a list": self._resealed({**base, "clusters": [{**c, "nodePools": {"a": 1}}]}),
+            "a cohort-independent result that is not a list": self._resealed(
+                {**base, "cohort_independent": [{json.dumps(["acme", "us-central1", "c1"]): 7}, {}, {}, {}, {}]}),
+            "a Config Connector read reason the collector never gives": self._resealed({**base, "config_connector_read": {"x": 1}}),
+        }
+        peers = [(T(f"c{i}"), fd.seal_record(self._one(f"c{i}"))) for i in (0, 2, 3)]
+        for name, line in cases.items():
+            with self.subTest(case=name):
+                manifest = fd.vote_records([*peers, (T("c1"), "result:\n" + line)], now=NOW)
+                outcomes = {e["name"]: e["outcome"] for e in manifest["clusters"]}
+                self.assertEqual(outcomes[T("c1")], "gate-failed", manifest["clusters"])
+                self.assertEqual({outcomes[t] for t, _ in peers}, {"collected"})
+                self.assertNotIn("error", manifest)
+                self.assertIs(manifest[fd.kcc_health.READ_STAMP_FIELD], False)
+
+    def test_a_record_nested_past_the_interpreters_limit_is_its_own_gap(self):
+        peers = [(T(f"c{i}"), fd.seal_record(self._one(f"c{i}"))) for i in (0, 2, 3)]
+        line = fd.seal_record(self._one("c1"))
+        real = fd.record_digest
+
+        def digest(body):
+            if body.get("target") == T("c1"):
+                raise RecursionError("deep")
+            return real(body)
+
+        with mock.patch.object(fd, "record_digest", side_effect=digest):
+            manifest = fd.vote_records([*peers, (T("c1"), line)], now=NOW)
+        entry = {e["name"]: e for e in manifest["clusters"]}
+        self.assertEqual(entry[T("c1")]["outcome"], "gate-failed")
+        self.assertIn("nests deeper", entry[T("c1")]["error"])
+        self.assertEqual({entry[t]["outcome"] for t, _ in peers}, {"collected"})
+
+    def test_values_that_clash_only_between_records_leave_every_cluster_a_gap_not_a_crash(self):
+        # Each record passes its own trial vote; if the vote over them still
+        # raises, no cluster is compared and each is a named gap.
+        results = [(T(f"c{i}"), fd.seal_record(self._one(f"c{i}"))) for i in range(3)]
+        real = fd.vote_manifest
+        calls = []
+
+        def vote(clusters, **kwargs):
+            calls.append(len(clusters))
+            if len(calls) == 4:  # the three trials pass; the vote over the three raises
+                raise TypeError("clash")
+            return real(clusters, **kwargs)
+
+        with mock.patch.object(fd, "vote_manifest", side_effect=vote):
+            manifest = fd.vote_records(results, now=NOW)
+        self.assertEqual({e["outcome"] for e in manifest["clusters"]}, {"gate-failed"})
+        self.assertEqual(len(manifest["clusters"]), 3)
+        self.assertIn("TypeError", manifest["error"])
+
+    def test_two_records_or_two_results_for_one_cluster_are_refused(self):
+        base = self._one()
+        other = {**base, "error": None, "config_connector_read": "flag"}
+        for name, results in {
+            "two records in one result": [(T("c0"), fd.seal_record(base) + "\n" + fd.seal_record(other))],
+            "the same record twice in one result": [(T("c0"), fd.seal_record(base) + "\n" + fd.seal_record(base))],
+            "two results": [(T("c0"), fd.seal_record(base)), (T("c0"), fd.seal_record(base))],
+        }.items():
+            with self.subTest(case=name):
+                manifest = fd.vote_records(results, now=NOW)
+                self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [(T("c0"), "gate-failed")])
+
+    def test_a_child_whose_listing_lacks_its_cluster_says_so(self):
+        run = self._run({"acme": [cluster("c0")]})
+        body, clusters = fd.cluster_record("acme", "us-central1", "gone", run=run, now=NOW)
+        self.assertEqual(clusters, [])
+        self.assertIn("did not return us-central1/gone", body["error"])
+        manifest = fd.vote_records([(T("gone"), fd.seal_record(body))], now=NOW)
+        self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [(T("gone"), "gate-failed")])
+
+    def test_a_record_keeps_only_its_named_cluster(self):
+        # The broker holds a child's listing to its cluster; the record does
+        # not rely on that.
+        run = self._run({"acme": [cluster("c0"), cluster("c1")]})
+        body, _ = fd.cluster_record("acme", "us-central1", "c1", run=run, now=NOW)
+        self.assertEqual([c["name"] for c in body["clusters"]], ["c1"])
+
+    def test_the_cli_round_trips_a_record_through_a_file(self):
+        run = self._run({"acme": [cluster("c0"), cluster("c1")]})
+        lines = []
+        for name in ("c0", "c1"):
+            out = io.StringIO()
+            with mock.patch.object(fd, "default_run", run), mock.patch.object(fd.kcc_health, "read_reason", return_value=False), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(fd.main(["--cluster-record", "--project", "acme", "--location", "us-central1", "--cluster", name]), 0)
+            lines.append(out.getvalue())
+        with tempfile.TemporaryDirectory() as tmp:
+            pairs = []
+            for name, line in zip(("c0", "c1"), lines):
+                path = Path(tmp) / f"{name}.txt"
+                path.write_text(f"child for {name} says:\n" + line)
+                pairs.append(f"{T(name)}={path}")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(fd.main(["--vote-records", *pairs]), 0)
+        manifest = json.loads(out.getvalue())
+        self.assertEqual(sorted(e["name"] for e in manifest["clusters"]), [T("c0"), T("c1")])
+
+    def test_a_cluster_named_with_a_leading_digit_votes_like_any_other(self):
+        # The scope validators allow a DNS-1123 label with a leading digit, so
+        # a parent can delegate to such a cluster; its record must be readable.
+        run = self._run({"acme": [cluster("1-prod")]})
+        body, _ = fd.cluster_record("acme", "us-central1", "1-prod", run=run, now=NOW)
+        manifest = fd.vote_records([(T("1-prod"), fd.seal_record(body))], now=NOW)
+        self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [(T("1-prod"), "collected")])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "r.txt"
+            path.write_text(fd.seal_record(body))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(fd.main(["--vote-records", f"{T('1-prod')}={path}"]), 0)
+        for target in (T("prod-"), T("-prod"), "acme/-/c0", "acme-/us-central1/c0"):
+            with self.subTest(target=target):
+                self.assertIsNone(fd.RECORD_TARGET.match(target))
+
+    def test_the_summary_counts_a_cluster_without_a_record_as_a_cluster(self):
+        manifest = fd.vote_records([(T("c0"), fd.seal_record(self._one("c0"))), (T("c9"), "no record here")], now=NOW)
+        head = fd.candidate_summary(manifest)[0]
+        self.assertIn("1 cluster(s) not compared", head)
+        self.assertNotIn("project(s) unread", head)
+
+    def test_the_cli_refuses_a_record_without_its_cluster(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            fd.main(["--cluster-record", "--project", "acme"])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            fd.main(["--cluster", "c0"])
+        for pair in ("results.txt", f"{T('c0')}=", "Acme/x/c0=results.txt"):
+            with self.subTest(pair=pair), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                fd.main(["--vote-records", pair])

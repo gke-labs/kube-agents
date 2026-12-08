@@ -601,5 +601,105 @@ class CapacityThroughTheReportTest(unittest.TestCase):
         self.assertIn("pod range 10.4.0.0/23 has 0 free /24 block(s) (2 of 2 hold a node) and the 2 surge node(s) of pool(s) default-pool (maxSurge 1), gpu-pool (maxSurge 1) each need one", row)
 
 
+class SurgeQuotaCapacityRuleTest(unittest.TestCase):
+    """The surge-capacity rule grades regional GCE quota headroom when the
+    reporter's `region_quotas` project read is present."""
+
+    def _context(self, record, quotas_entry):
+        ctx = dict(context_for(record))
+        ctx["project_reads"] = {shared.LOCATION_READ_REGION_QUOTAS: quotas_entry}
+        return ctx
+
+    def test_shortfall_on_surge_and_blue_green_pools_blocks_with_action_clause(self):
+        record, _ = recorded()
+        record["nodePools"] = [
+            {
+                "name": "surge-quota-pool",
+                "version": LAGGING,
+                "status": "RUNNING",
+                "initialNodeCount": 1,
+                "config": {"machineType": "c3-standard-176"},
+                "upgradeSettings": {"strategy": "SURGE", "maxSurge": 1, "maxUnavailable": 0},
+            },
+            {
+                "name": "bg-pool",
+                "version": LAGGING,
+                "status": "RUNNING",
+                "initialNodeCount": 2,
+                "config": {"machineType": "n2-standard-8"},
+                "upgradeSettings": {"strategy": "BLUE_GREEN"},
+            },
+        ]
+        nodes = [
+            node_with("10.4.0.0/24", "gke-c-surge-1", "surge-quota-pool"),
+            node_with("10.4.1.0/24", "gke-c-bg-1", "bg-pool"),
+            node_with("10.4.2.0/24", "gke-c-bg-2", "bg-pool"),
+        ]
+        quotas = [
+            {"metric": "CPUS", "limit": 1000.0, "usage": 192.0},
+            {"metric": "C3_CPUS", "limit": 300.0, "usage": 176.0},
+            {"metric": "N2_CPUS", "limit": 24.0, "usage": 16.0},
+        ]
+        out = capacity.evaluate(
+            record,
+            {},
+            read(items=nodes),
+            TARGET,
+            self._context(record, {"ok": True, "data": quotas, "error": None}),
+        )
+        quota_blocks = [f for f in out["blocking"] if f.get("finding") == capacity.FINDING_QUOTA]
+        self.assertEqual([f["pool"] for f in quota_blocks], ["surge-quota-pool", "bg-pool"])
+        surge_text = capacity.describe(quota_blocks[0])
+        bg_text = capacity.describe(quota_blocks[1])
+        self.assertIn("C3_CPUS", surge_text)
+        self.assertIn("request a regional quota increase", surge_text)
+        self.assertIn("N2_CPUS", bg_text)
+        self.assertIn("request a regional quota increase", bg_text)
+
+    def test_failed_region_quotas_read_reports_unknown(self):
+        record, nodes = recorded()
+        out = capacity.evaluate(
+            record,
+            {},
+            read(items=nodes),
+            GPU_TARGET,
+            self._context(record, {"ok": False, "data": None, "error": "PERMISSION_DENIED: compute.regions.get"}),
+        )
+        quota_unknowns = [
+            u for u in out["unknown"]
+            if isinstance(u, dict) and u.get(capacity.FINDING_KEY) == capacity.FINDING_QUOTA
+        ]
+        self.assertEqual(len(quota_unknowns), 1, out["unknown"])
+        self.assertIn("PERMISSION_DENIED", quota_unknowns[0]["reason"])
+
+    def test_quota_shortfall_reaches_the_table_and_json_through_fleet_upgrade_report(self):
+        state_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, state_dir, True)
+        kubeconfig_dir = os.path.join(tempfile.mkdtemp(), "kubeconfigs")
+        self.addCleanup(shutil.rmtree, os.path.dirname(kubeconfig_dir), True)
+        record = report_cluster("quota-tight", "us-central1-a", LAGGING, [("surge-quota-pool", LAGGING)])
+        record["clusterIpv4Cidr"] = "10.4.0.0/14"
+        record["nodePools"][0]["config"] = {"machineType": "c3-standard-176"}
+        record["nodePools"][0]["initialNodeCount"] = 1
+        nodes = [node_with("10.4.0.0/24", "gke-quota-tight-1", "surge-quota-pool")]
+        fake = FakeReadinessCommands(
+            {"p1": [record]},
+            SERVER_CONFIG,
+            {"quota-tight": []},
+            pods_by_cluster={"quota-tight": []},
+            nodes_by_cluster={"quota-tight": nodes},
+            quotas_by_region={"us-central1": [{"metric": "CPUS", "limit": 1000.0, "usage": 176.0}, {"metric": "C3_CPUS", "limit": 300.0, "usage": 176.0}]},
+        )
+        out_path = os.path.join(state_dir, "report.json")
+        with patch.object(report, "run_cmd", fake), redirect_stdout(io.StringIO()) as stdout:
+            rc = report.main(["--state-dir", state_dir, "--project", "p1", "--target-version", TARGET_TEXT, "--readiness", "--at", AT, "--kubeconfig-dir", kubeconfig_dir, "--output", out_path])
+        self.assertEqual(rc, report.EXIT_OK)
+        with open(out_path, encoding="utf-8") as f:
+            readiness = json.load(f)["members"][0]["readiness"]
+        self.assertEqual(readiness["status"], "blocked")
+        self.assertEqual([(f["rule"], f["finding"], f["pool"]) for f in readiness["rule_blocking"]], [("surge-capacity", "quota", "surge-quota-pool")])
+        self.assertIn("C3_CPUS", stdout.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

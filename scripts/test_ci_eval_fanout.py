@@ -243,7 +243,19 @@ class DelegationCeilingTest(unittest.TestCase):
             "fleet-cost-idle-pool",
             "upgrades-audit-reports-upgrade-blocked",
             "gce-startup-script-failure",
+            "gce-rotated-console-notes",
             "networking-world-open-ingress",
+            "networking-audit-sop-run-publishes-the-ledger",
+            "networking-health-check-shadowed",
+            "networking-health-check-shadowed-partial",
+            "networking-health-check-shadowed-destination",
+            "networking-shared-vpc-host-subnet-exhaustion",
+            "networking-shared-vpc-host-read",
+            "networking-orphaned-cluster-firewall-rule",
+            "networking-service-owned-firewall-rules",
+            "networking-orphaned-service-firewall-rule",
+            "stockout-shared-reservation-consumers",
+            "stockout-shared-reservation-owner-reference",
             "obtainability-pdb-kustomize-overlay",
             "fleet-audit-manifest-fix-names-stalled-config-connector",
         ):
@@ -518,20 +530,23 @@ EVAL_CLUSTER_NAME=c; EVAL_DEFAULT_LOCATION=l; SEEDED_TASK_CLUSTER=; SEEDED_TASK_
         with tempfile.TemporaryDirectory() as tmp:
             record = pathlib.Path(tmp) / "ports"
             ports = (
-                f'uv() {{ echo "PORTS rep=${{rep}} api=${{AGENT_LOCAL_PORT}} inject=${{AGENT_INJECT_LOCAL_PORT}}" >> "{record}"; '
+                f'uv() {{ echo "PORTS rep=${{rep}} api=${{AGENT_LOCAL_PORT}} inject=${{AGENT_INJECT_LOCAL_PORT}} door=${{AGENT_A2A_DOOR_LOCAL_PORT}}" >> "{record}"; '
                 'echo "ran 1 task(s); results: /tmp/fake/run_${rep}/results.json"; }'
             )
             result = self.run_reps(ports)
             self.assertEqual(result.returncode, 0, result.stderr)
             recorded = record.read_text(encoding="utf-8") if record.exists() else ""
-        seen = re.findall(r"^PORTS rep=(\d) api=(\d+) inject=(\d+)$", recorded, re.MULTILINE)
-        self.assertEqual([rep for rep, _, _ in seen], ["1", "2", "3"], recorded)
+        seen = re.findall(r"^PORTS rep=(\d) api=(\d+) inject=(\d+) door=(\d+)$", recorded, re.MULTILINE)
+        self.assertEqual([rep for rep, _, _, _ in seen], ["1", "2", "3"], recorded)
         base = int(lifted_constant("EVAL_INJECT_LOCAL_PORT_BASE").split("=")[1])
-        for rep, api, inject in seen:
+        for rep, api, inject, door in seen:
             self.assertEqual(int(api), 28642 + int(rep))
             self.assertEqual(int(inject), base + int(rep))
-        self.assertEqual(len({inject for _, _, inject in seen}), 3)
-        self.assertFalse({api for _, api, _ in seen} & {inject for _, _, inject in seen})
+            self.assertEqual(int(door), base + 1000 + int(rep))
+        self.assertEqual(len({inject for _, _, inject, _ in seen}), 3)
+        self.assertEqual(len({door for _, _, _, door in seen}), 3)
+        apis, injects, doors = ({row[i] for row in seen} for i in (1, 2, 3))
+        self.assertFalse(apis & injects or apis & doors or injects & doors)
 
     def stamps(self, audit_id: str, gitops_override: str = "") -> list[str]:
         """EVAL_STREAM_STARTED_AT, EVAL_AUDIT_STREAM and EVAL_STREAM_REPO as each of case-y's
@@ -668,7 +683,7 @@ EVAL_GRADING_LOG_FILE="eval-grading.log"; EVAL_GRADING_LOG="${ARTIFACT_DIR}/${EV
         self.assertIn('cat "${block}" >> "${EVAL_GRADING_LOG}"', lifted("finish_case"))
         self.assertIn('--json-out "${ARTIFACT_DIR}/eval-verdict.json") >> "${EVAL_GRADING_LOG}" || SUITE_STATUS=$?', src)
         self.assertIn('sed "s/^/Ledger reset (${label}): /" >> "${EVAL_GRADING_LOG}"', lifted("reset_audit_ledgers"))
-        self.assertIn('expires ${minted##* }${budget:+; ${budget}}" >> "${EVAL_GRADING_LOG}"', lifted("mint_ledger_token"))
+        self.assertIn('expires ${expires}${budget:+; ${budget}}" >> "${EVAL_GRADING_LOG}"', lifted("mint_ledger_token"))
         self.assertEqual(src.count("uv run bench-gate case"), 1, "grade_case is the one caller; both of its call sites redirect")
         # The table pointer is printed only when the table exists; a suite
         # that died before writing it says so instead.
@@ -752,12 +767,16 @@ EXEMPT_CASES = (
     "oobe-first-run-audits",
     "autoops-warning-event-no-action-triage",
     "fleet-audit-scheduled-run-files-the-finding",
+    "fleet-audit-scheduled-drift-run-files-the-finding",
 )
 # The two waits of an exempt stack's apply, by name. audit-chat-report waits
 # for a run already going and then for the one it fired, and takes both as
 # variables, which the case may set.
 EXEMPT_STACK_WAITS = ("own_wait", "chain_wait")
-EXEMPT_STACK_WAITS_BY_CASE = {"fleet-audit-scheduled-run-files-the-finding": ("own_wait", "run_wait")}
+EXEMPT_STACK_WAITS_BY_CASE = {
+    "fleet-audit-scheduled-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-drift-run-files-the-finding": ("own_wait", "run_wait"),
+}
 
 
 def task_stack(case: str) -> str:
@@ -990,6 +1009,11 @@ class StateLockTest(unittest.TestCase):
         self.assertEqual(self.stack_variable(case, "own_wait"), "3600")
         self.assertEqual(self.stack_variable(case, "audit_job"), "compliance-audit")
         self.assertIsNone(self.stack_variable(case, "no_such_variable"))
+        # The drift case sets the job it fires, which the stream test reads.
+        self.assertEqual(
+            self.stack_variable("fleet-audit-scheduled-drift-run-files-the-finding", "audit_job"),
+            "fleet-consistency-drift",
+        )
 
     def test_an_exempt_stack_that_fires_an_audit_job_holds_that_audits_stream(self):
         # Off the infra lock, the stream lock is what keeps a stack that sets

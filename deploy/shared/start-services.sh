@@ -103,6 +103,13 @@ readonly AUDIT_REPORT_STORE_HEALTHY_RUN_SECONDS=60
 # that a port another process in the pod already holds is a loud ALERT naming it.
 readonly AUDIT_REPORT_STORE_SCRIPT=/opt/defaults/scripts/audit_report_store.py
 
+# The session-credential revocation process's restart policy
+# (start_session_revocations), fixed for the same reason. Short at the
+# bottom: while it is down every session credential is refused.
+readonly SESSION_REVOCATIONS_RETRY_MIN_SECONDS=1
+readonly SESSION_REVOCATIONS_RETRY_MAX_SECONDS=30
+readonly SESSION_REVOCATIONS_HEALTHY_RUN_SECONDS=60
+
 # Where the watcher and the detector post. Not overridable, unlike the values
 # above: it is the Session KV server on this pod's loopback, fixed by where those
 # two processes run rather than by anything an operator chooses. Named rather
@@ -512,7 +519,8 @@ normalize_duration WATCHER_DEDUP_WINDOW "${WATCHER_DEDUP_WINDOW_DEFAULT}" positi
 # matches the binary's own default, because the value is the kind of thing an
 # operator tunes per install — a cluster with slow-starting workloads wants it
 # higher — and threading it through an env var means doing so does not require
-# rebuilding the image. Set to 1 to restore firing on the first event.
+# rebuilding the image. Set to 1, with WATCHER_SETTLE at 0, to restore firing
+# on the first event: the settle gate below runs after this count.
 readonly WATCHER_BACKOFF_MIN_COUNT_DEFAULT=3
 WATCHER_BACKOFF_MIN_COUNT="${WATCHER_BACKOFF_MIN_COUNT:-${WATCHER_BACKOFF_MIN_COUNT_DEFAULT}}"
 normalize_count WATCHER_BACKOFF_MIN_COUNT "${WATCHER_BACKOFF_MIN_COUNT_DEFAULT}" positive
@@ -629,22 +637,22 @@ WATCHER_ALERT_EXCLUDE="${WATCHER_ALERT_EXCLUDE:-}"
 # set, the list above is not passed: the watcher refuses both.
 WATCHER_ALERT_EXCLUDE_FILE="${WATCHER_ALERT_EXCLUDE_FILE:-}"
 
-# The agent image's interpreter. The credential-proxy image is built on
-# agent-base by way of proxy-tools, so this is the same venv the agent runs
-# from; the two proxy scripts (wif_credentials.py and credential_proxy.py)
-# import nothing outside the standard library, so what is in it does not
-# matter to them, only that it exists. The audit-report store listener, the
-# third caller, is the exception: it runs under uvicorn and verifies with
-# cryptography, both of which this venv carries. Named once because a wrong
-# path here is a container that exits 127 with one line of output and no
-# indication of which of the three callers below asked for it.
-PROXY_PYTHON="${PROXY_PYTHON:-/opt/hermes/.venv/bin/python3}"
+# The credential-proxy image's interpreter: the python base image's own
+# Python, with the packages deploy/docker/credential-proxy-requirements.txt
+# pins installed into it. The two proxy scripts (wif_credentials.py and
+# credential_proxy.py) start on the standard library alone and import the
+# client libraries where a relay or a pool needs them; the audit-report store
+# listener runs under uvicorn and verifies with cryptography. Named once
+# because a wrong path here is a container that exits 127 with one line of
+# output and no indication of which of the three callers below asked for it.
+PROXY_PYTHON="${PROXY_PYTHON:-/usr/local/bin/python3}"
 
 runtime_pid=""
 envoy_pid=""
 watcher_pid=""
 drift_pid=""
 store_pid=""
+revocations_pid=""
 
 # Shut down every supervised process and the subshell supervising it, given the
 # supervisors' pids. Three things here are load-bearing and none is obvious: what
@@ -752,6 +760,7 @@ terminate() {
   [[ -z "${watcher_pid}" ]] || supervisors+=("${watcher_pid}")
   [[ -z "${drift_pid}" ]] || supervisors+=("${drift_pid}")
   [[ -z "${store_pid}" ]] || supervisors+=("${store_pid}")
+  [[ -z "${revocations_pid}" ]] || supervisors+=("${revocations_pid}")
   # One shared drain budget, not one each: the three run concurrently and the pod's
   # grace period does not grow with the number of processes in the container.
   [[ "${#supervisors[@]}" -eq 0 ]] || drain_supervised "${SHUTDOWN_DRAIN_SECONDS}" "${supervisors[@]}"
@@ -818,7 +827,13 @@ start_credential_runtime() {
   # The role reaches the runtime as the environment variable it already reads
   # (resolve_role), not as a flag: one spelling, and a container that sets the
   # variable without going through this script still gets the role it asked for.
-  "${PROXY_PYTHON}" /opt/defaults/scripts/credential_proxy.py &
+  #
+  # Envoy is already running (it starts first), and its pid goes to the runtime
+  # here, set by this script alone and over any value the environment carries:
+  # the runtime believes a Unix-socket peer's address header only from that pid
+  # (EnvoyPeerCheck in credential_proxy.py), and refuses every socket request
+  # when it is empty, as it is in the api-proxy role, which runs no Envoy.
+  CREDENTIAL_PROXY_ENVOY_PID="${envoy_pid}" "${PROXY_PYTHON}" /opt/defaults/scripts/credential_proxy.py &
   runtime_pid=$!
 }
 
@@ -1166,7 +1181,7 @@ start_drift_detector() {
     echo "start-services: ALERT SESSION_KV_API_KEY is empty, so drift-detector cannot authenticate to the Session KV server and will exit on every start — NO out-of-band changes are being detected. Add the key to the agent Secret (upgrade.sh backfills it; the chart and the Terraform composition generate it on a fresh install) and restart the pod." >&2
   fi
 
-  # Built as an array because two of the flags have to be omitted rather than
+  # Built as an array because three of the flags have to be omitted rather than
   # passed empty, which a single backslash-continued command line cannot do.
   local detector_args=(
     --project="${DRIFT_DETECTOR_PROJECT_ID:-}"
@@ -1198,6 +1213,12 @@ start_drift_detector() {
   # it reads like a manager named "".
   if [[ -n "${DRIFT_DETECTOR_GITOPS_MANAGERS:-}" ]]; then
     detector_args+=(--gitops-managers="${DRIFT_DETECTOR_GITOPS_MANAGERS}")
+  fi
+
+  # Empty when the PlatformAgent carries no Helm release annotations (a
+  # kustomize or hand install); omitted for the reason above.
+  if [[ -n "${DRIFT_DETECTOR_OWN_RELEASE:-}" ]]; then
+    detector_args+=(--own-release="${DRIFT_DETECTOR_OWN_RELEASE}")
   fi
 
   # A bare flag rather than a value, so it is appended or omitted rather than
@@ -1309,11 +1330,52 @@ start_audit_report_store() {
   store_pid=$!
 }
 
+# The session-credential revocation process (`a2a session-revocations`,
+# a2a/sessionrevoke), in the broker role only: it subscribes to session turn
+# ends on the bus and answers credential_proxy.py's SessionTurnGate on a 0600
+# unix socket in this container's runtime directory
+# (/var/run/credential-proxy/session-revocations.sock), so a session
+# credential stops working when its turn ends. On only where the operator
+# arms it, A2A_SESSION_REVOCATIONS=1 beside the session-signing key; without
+# the key the broker verifies no session credential and the process has
+# nothing to answer. Supervised and restarted in place like the audit-report
+# store, and not on the credential path: while it is down the gate refuses
+# every session credential, and nothing else stops.
+start_session_revocations() {
+  [[ "${A2A_SESSION_REVOCATIONS:-}" == "1" ]] || return 0
+  if [ -z "${A2A_SESSION_SIGNING_PUBLIC_KEYS:-}" ]; then
+    echo "start-services: A2A_SESSION_REVOCATIONS=1 but A2A_SESSION_SIGNING_PUBLIC_KEYS is empty; the session revocation process is not started" >&2
+    return 0
+  fi
+
+  (
+    # The watcher supervisor's trap, for the same reason: see drain_supervised.
+    trap 'exit 0' TERM
+    delay="${SESSION_REVOCATIONS_RETRY_MIN_SECONDS}"
+    while true; do
+      started=$SECONDS
+      /usr/local/bin/a2a session-revocations || true
+      ran=$((SECONDS - started))
+      if [[ "${ran}" -ge "${SESSION_REVOCATIONS_HEALTHY_RUN_SECONDS}" ]]; then
+        delay="${SESSION_REVOCATIONS_RETRY_MIN_SECONDS}"
+      fi
+      echo "start-services: ALERT the session revocation process exited after ${ran}s; every session credential is refused until it is back; retrying in ${delay}s" >&2
+      sleep "${delay}"
+      delay=$((delay * 2))
+      [[ "${delay}" -le "${SESSION_REVOCATIONS_RETRY_MAX_SECONDS}" ]] || delay="${SESSION_REVOCATIONS_RETRY_MAX_SECONDS}"
+    done
+  ) &
+  revocations_pid=$!
+}
+
 write_wif_credentials
-start_credential_runtime
+# Envoy before the runtime, so the runtime starts knowing Envoy's pid. Envoy
+# connects to the runtime's socket per request, so a request in the moment
+# before the socket exists is answered 503 and retried, as any other.
 if [[ "${CREDENTIAL_PROXY_ROLE}" != "api-proxy" ]]; then
   start_envoy
 fi
+start_credential_runtime
 if [[ "${CREDENTIAL_PROXY_ROLE}" != "broker" && "${CREDENTIAL_PROXY_ROLE}" != "exec" ]]; then
   # The same guard as the watcher, and for the same reason: both post to the
   # Session KV server on this pod's loopback, which the broker and exec pods do
@@ -1323,6 +1385,9 @@ if [[ "${CREDENTIAL_PROXY_ROLE}" != "broker" && "${CREDENTIAL_PROXY_ROLE}" != "e
 fi
 if [[ "${CREDENTIAL_PROXY_ROLE}" == "api-proxy" ]]; then
   start_audit_report_store
+fi
+if [[ "${CREDENTIAL_PROXY_ROLE}" == "broker" ]]; then
+  start_session_revocations
 fi
 
 # Only the credential-path services are waited on. The watcher and the drift

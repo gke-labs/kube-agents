@@ -67,8 +67,8 @@ clock read before the agent is invoked, is not this run's and stays, files inclu
 both waits below. When the clock or the board cannot be read, such a card is taken like the run's
 own. A card keeps its rows while it runs, or while a card in the fan-out it made or belongs to can still run,
 other than a follow-up linked to its creator. What a purge keeps, or all of it when the board step
-fails, is written down in the agent pod, and the next repetition retries it before its agent is
-invoked, each purge under its own start time, so a card an earlier purge owes goes even when a later
+fails, is written down in the agent pod, and every later purge retries it, the next repetition's
+before its agent is invoked included, each purge under its own start time, so a card an earlier purge owes goes even when a later
 run's create returned it; anything owed for over a day is given up. A card still running when the wait ran out is archived
 first, which stops its worker, and so are the cards its worker fanned out. A
 customer sees the card result relayed to their thread; they never see the files, the
@@ -125,7 +125,9 @@ Selected by `AGENT_TRANSPORT=inject`; unset, or `api`, is the agent API transpor
    during or after a stopped ask's opening turn (`bench/kube_agents_bench/stop_hook.py`). The adapter dedupes on the backend message id,
    bounded the way the Chat adapter bounds its seen set: a repeated `POST` with an id it has
    already accepted gets the answer the first one got, the record's task id or the same refusal,
-   and starts nothing. Because the id
+   and starts nothing. Across a gateway handover the session record answers it instead, through
+   a submission key over the conversation, the id, the intent, the profile and the text (#7456).
+   Because the id
    carries the run id, the dedupe is idempotence within one invocation's retries and never
    across invocations: a rerun of the same case and repetition mints a new run id, so a new key
    and a fresh session record, and the seen set never answers it with an earlier run's task.
@@ -158,12 +160,14 @@ Selected by `AGENT_TRANSPORT=inject`; unset, or `api`, is the agent API transpor
 4. Map the `result` artifact's text to the answer the verifiers read (`output` and
    `final_message`); map `activity` artifacts into the trajectory when the executor publishes them
    (the `progress` artifact's last line goes to the harness result's `metadata`, which devops-bench
-   does not write to the record, so it reaches the log and nothing graded). The front door's
+   does not write to the record, so it reaches the log and nothing graded); and the `chat` entry
+   tagged with this task (`answerTo`, the chain's final answer), into `answer_chat` (`Fold.answer_chat`),
+   which `reply_chat` reads. The front door's
    token counts come from one probed read after the terminal (`usage=chain`), which sums the `usage` artifact of the root
    turn and every wake that continued its chain
    (`input` and `output` and their `total`; Hermes reports no cached or reasoning split), reports
    the chain's child tasks apart (`tokens.children`, added into `total` with the workers'), and
-   leaves them null when it carries none. The scorer's liveness rule
+   leaves them null when it carries none; they are also null when the harness made no such read or got no answer to it. The scorer's liveness rule
    fails a record whose token total is null, so the inject record is written the way the
    diagnostic transport below writes its own: every lifecycle event of the task, `submitted`,
    `working` and the terminal, is a trajectory entry under the status-event name, the latency
@@ -315,7 +319,8 @@ up on the provider's rate limit or billing, Hermes's exit 75 or the API server's
 `hermes-api-unreachable` (the bridge never got a response from the pod's API server),
 `hermes-api-refused` (the API server answered a 4xx other than 429, before any turn ran) and
 `session-busy` (the task's deadline passed while it waited for its session's previous turn, so
-no request was sent), and the worker adapter's `worker-evicted`
+no request was sent) and `internal-panic` (the bridge or the worker adapter recovered a panic
+while handling the task and ended it with no answer), and the worker adapter's `worker-evicted`
 and `bus-subscribe-failed` (`spawn-failed` is both), are infrastructure, the class the api
 transport gives an exhausted transport retry, because they say the executor lost the task rather
 than the persona failing it, the same line the profiles spec draws with `worker-evicted`; the
@@ -347,7 +352,7 @@ transport. `tool_called` reads the trajectory, which on this path carries tool-c
 when the executor publishes `activity` artifacts and the door's probe carries them: the relay
 never posts `activity` to a conversation, so the harness reads the trace off the read route when
 the probe body carries an `activity` key (`[]` for a run that called nothing), maps each entry
-the bridge does not label with a card worker's session to a trajectory item in the api path's shape, and writes one `a2a.activity` marker whenever the key
+the bridge does not label with a card worker's session to a trajectory item in the api path's shape (plus the entry's `callId` as `call_id`, beside `args`, when it carries one, and `origin: hermes-bridge` on an entry the bridge labels as the router's), and writes one `a2a.activity` marker whenever the key
 was present at all; a probe without the key leaves the record with no marker and no calls. Which
 executor publishes `activity`, and whether the door carries it, is each component's own to state
 (the payload spec reserves the artifact; `a2a/gateway/inject.go` defines the probe body); the
@@ -356,7 +361,16 @@ worker adapter from the `tool_use` content blocks in the stream of the coding ag
 the Hermes bridge from hermes's outbound
 webhooks (`a2a/docs/hermes-bridge.md`, "Activity"), one entry per invocation with the tool and
 its input; the bridge's entries also carry the call's status, and the bridge alone publishes a
-`progress` heartbeat. `worker_commands` reads
+`progress` heartbeat. On the session route an entry can arrive without its input. The harness
+then takes the input from the session pod's worker adapter, which keeps each tool call it published
+in memory and prints a task's calls to `worker-adapter trajectory <task id>`, run by `kubectl exec`
+in the pod's `worker` container right after the turn settles, matched to the entries by position
+and checked by tool name (`bench/kube_agents_bench/session_trajectory.py`). An entry that carries
+its own input keeps it; a count or name that disagrees, or a pod with no capture, leaves the
+entry's args empty. A pod claimed from the warm pool carries no session-key annotation, so the
+harness then asks the live unannotated session pods and takes the capture from the one holding the
+task. A turn that delegated isn't filled: the door reads the wake turn's trace under the root
+task's id, and the capture for that id is another turn's. `worker_commands` reads
 the kanban worker logs by card id (for the required checks, for the forbidden runs where a `terminal` entry holds no heredoc, for a card with no log line, and for every check with `after_result_pattern`, also the tagged `terminal` and `execute_code` entries
 the harness appends to the trajectory from the workers' sessions as well, present when the
 wait found the cards and the door showed the trace; a check with `after_result_pattern` and a forbidden set reads those entries alone); on
@@ -425,13 +439,14 @@ repetition that reaches the deadline is infrastructure, not a failed case, but i
 spent its budget waiting. Two pieces of stage-1 work follow from building against the bridge,
 and both are the CI flag's (decided 2026-09-18 by the A2A owner on gke-labs/kube-agents#1661,
 with the conditions below). `a2a/Dockerfile.hermes-bridge` sits beside the other A2A
-Dockerfiles: the platform-agent image plus the bridge binary, built in the same Cloud Build as
-the A2A images (a step of its own, after the platform image) and tagged per pull request into the
+Dockerfiles: the bridge binary on the distroless base, built in the same Cloud Build as
+the A2A images (a step of its own) and tagged per pull request into the
 pool project's registry,
-`FROM` the platform-agent image that build produced by the tag it just pushed and never a
-registry default, so the sidecar and the agent container it shares a pod with are one build.
+under the tag that build gave the platform-agent image, so the sidecar and the agent container
+it shares a pod with come from one checkout. The image was `FROM` that platform-agent image until
+the bridge stopped running Hermes itself.
 The bridge was CI-only until the executor question was settled; the release workflow
-publishes it as `hermes-bridge`, on the same `FROM`-the-same-commit rule, and `images.json`
+publishes it as `hermes-bridge`, under the same commit tag, and `images.json`
 carries it (the bridge doc's provenance paragraph says the same). `hack/ci-deploy.sh` under the flag
 hands that image to the operator as `A2A_BRIDGE_IMAGE`, with `A2A_BRIDGE_CONCURRENCY` set to
 `EVAL_TASK_PARALLELISM`, through the chart's `operator.extraEnv`; the operator renders the bridge
@@ -634,7 +649,10 @@ store kept none, the `kanban_notify_subs` rows addressed to the session, through
 `kubectl exec` the board read uses. It caps the cards at the harness's one cap, pending first,
 and polls `kanban.db` for their statuses until every card is terminal or the delegation timeout
 passes; a card the board has no row for on three reads in a row is dropped from the wait with a
-line on the record's errors, and nothing is graded for it. Then it reads `tasks.result` and the
+line on the record's errors, and nothing is graded for it. A card created before the run started
+was not filed by this run, so the repetition is not independent: the wait logs a warning for it,
+and its dropped line, if it is dropped, says so; marking a settled one in the record would change
+grading. Then it reads `tasks.result` and the
 newest `task_runs.summary` of the cards the board shows terminal, and for a blocked card the
 newest block's kind and reason. No status turn is sent, because
 none could carry a result back through the door. Only a terminal card reaches the settle step,
@@ -649,7 +667,9 @@ archived and purged (a card created before the run started is left, as above). A
 `cli` executor), or a first read of the store that fails three times running, before any card is
 found, falls back to the status-turn wait. That wait takes its card ids from the trajectory, which
 holds none on this path, so it settles at once on the reply and sends no status turn; the last of
-the three cases also puts a line on the record's errors. Once the wait has found the cards and is
+the three cases also puts a line on the record's errors. A session-routed turn whose child results
+were folded has no status-turn wait to fall back to: in the same three cases it is graded on the
+fold alone ([`bench/README.md`](../../bench/README.md)), with the same line on the errors in the last. Once the wait has found the cards and is
 polling, three failed reads in a row end it differently: the repetition is classed as
 infrastructure, the awaited cards' state is purged, and nothing is graded. It
 lives in the case runner and not in the transport, so it can be deleted without touching the
@@ -711,7 +731,11 @@ The dashboard's Trend page keeps a series per mode: it draws `next` by default, 
 `today` series stays selectable from the lines the store already holds until they age out of
 its window; its Nightly page reads the main nightly's runs, so it shows `next`.
 
-**The front door (#6539).** `EVAL_FRONT_DOOR` picks which front door a run deploys. `platform`, the default, sends a plain conversation to the platform agent, as every install does today. `session` sets the chart's `platformAgent.harness.tuning.defaultRoute` to `session`, so each new conversation gets a session pod of its own: the default session that the sessions-by-default change (#2371) makes the front door. The door takes the install's route, so the cases run unchanged. On the session route a session costs its conversation's replays too, 7 TASKS consumers rather than 3, and the floor would fit only 2 sessions at 4 parallel conversations. So a session run sizes `maxSessions` to the run's parallelism plus two (`EVAL_FRONT_DOOR_SESSIONS=fair`), and its fresh TASKS is created at that budget. The headroom matters because the gateway doesn't queue at the cap: it evicts the longest-idle pod or refuses the turn, and an eviction between a multi-turn case's turns would cost B for something that isn't the front door. `EVAL_FRONT_DOOR_SESSIONS=shipped` leaves the cap at the install default instead, which is what a customer install gets; an eviction or refusal there is a finding about that default. After its gates, the deploy reads the route the install resolved (the `A2A_DEFAULT_ADDRESSEE` the operator rendered on the gateway), writes the requested and the resolved route to `front-door.txt` in its artifacts, and fails when they differ (#6942). Today a mismatch means the chart or the CR lost the setting; once the operator can hold an explicit `session` back on `platform` (the session cap's guards, #6487), it also catches a run that would grade the wrong door. A session run keeps its records apart from the main nightly's: the gate files them under the version key's `next-session` mode, the dashboard publish skips the run, and it never records into the shared replay cache. `scripts/eval_front_door_ab.py <run A> <run B>` reads the two runs' `case-<name>.json` hand-offs and lists every case B fails where A passed. When both runs carry their `eval-grading.log`, it also compares each case's median answer words, infrastructure repetitions left out, and flags a case whose answer on B runs more than 25% and at least 10 words over A's; `--length-gate` makes that exit 1 too, since answer length is part of front-door parity, and exits 2 when a run has no shapes to compare. It exits 1 on a regression, and 2 when the runs can't be compared: an empty run, swapped front doors, a run whose resolved front door differs from the one it asked for or wasn't recorded, or a B where no case was graded.
+**The front door (#6539).** `EVAL_FRONT_DOOR` picks which front door a run deploys. `platform`, the default, sends a plain conversation to the platform agent, as every install does today. `session` sets the chart's `platformAgent.harness.tuning.defaultRoute` to `session`, so each new conversation gets a session pod of its own: the default session that the sessions-by-default change (#2371) makes the front door. The door takes the install's route, so the cases run unchanged. On the session route a session costs its conversation's replays too, 7 TASKS consumers rather than 3, and the floor would fit only 2 sessions at 4 parallel conversations. So a session run sizes `maxSessions` to the run's parallelism plus two (`EVAL_FRONT_DOOR_SESSIONS=fair`), and its fresh TASKS is created at that budget. The headroom matters because the gateway doesn't queue at the cap: it evicts the longest-idle pod or refuses the turn, and an eviction between a multi-turn case's turns would cost B for something that isn't the front door. `EVAL_FRONT_DOOR_SESSIONS=shipped` leaves the cap at the install default instead, which is what a customer install gets; an eviction or refusal there is a finding about that default. After its gates, the deploy reads the route the install resolved (the `A2A_DEFAULT_ADDRESSEE` the operator rendered on the gateway), writes the requested and the resolved route to `front-door.txt` in its artifacts, and fails when they differ (#6942). Today a mismatch means the chart or the CR lost the setting; once the operator can hold an explicit `session` back on `platform` (the session cap's guards, #6487), it also catches a run that would grade the wrong door. A session run keeps its records apart from the main nightly's: the gate files them under the version key's `next-session` mode, the dashboard publish skips the run, and it never records into the shared replay cache. `scripts/eval_front_door_ab.py <run A> <run B>` reads the two runs' `case-<name>.json` hand-offs and lists every case B fails where A passed. When both runs carry their `eval-grading.log`, it also compares each case's median answer words, infrastructure repetitions left out, and flags a case whose answer on B runs more than 25% and at least 10 words over A's; `--length-gate` makes that exit 1 too, since answer length is part of front-door parity, and exits 2 when a run has no shapes to compare. From the same logs it prints each case's median opening-turn seconds on each side (the timing lines' `turn1_s`, from the door accepting the task to its answer, so a cold session pod's start counts), and how many cases ran slower on B. Only an opening that completed inside the deadline carries a time, so each cell says how many graded repetitions were timed and the summary counts the untimed ones per side, since a slow door's worst repetitions are the ones that drop out. That is recorded, and never changes the exit code. It exits 1 on a regression, and 2 when the runs can't be compared: an empty run, swapped front doors, a run whose resolved front door differs from the one it asked for or wasn't recorded, or a B where no case was graded. On a session nightly, `scripts/eval_front_door_nightly.py` runs this compare after the eval: it takes the same night's build of the platform job that ran the same cases as run A, waits for it to finish for as long as the job's own timeout leaves (three hours at most), and writes the table and the compare's exit code to `front-door-ab/` in the build's artifacts. When there is no table, the report says why: the session run or the platform run graded no case, no platform build started that night or it didn't finish inside the wait, a bucket read or copy failed, or the compare refused the two runs. It records only: its exit status never changes the job's.
+
+**The permit pairs (#6539).** That issue's other comparison, today's platform agent against a
+profile on the same ask, is the same script's `--pairs` mode: two cases, which can run on one
+install. [permit-pairs.md](permit-pairs.md) has the form.
 
 **History.** While `spec.mode: today` existed, `EVAL_MODE_NEXT=1` on a Prow job chose this path:
 the deploy installed `today`, proved it, then flipped the install to `next` through the chart's

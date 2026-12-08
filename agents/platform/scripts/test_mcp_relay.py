@@ -233,6 +233,93 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertEqual(self.upstream_requests, [])
 
+    # -- what the caller reads back --------------------------------------
+
+    # A synthetic token of a shape credential_shapes redacts. After a newline
+    # in the tool's text, so the reply carries it behind a JSON `\\n`.
+    TOKEN = "ya29.a0SyntheticMcpRelayToken_0123456789abcdef"
+
+    def _result_reply(self, text):
+        return json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": text}]}}
+        ).encode()
+
+    def test_a_profile_workers_tool_result_is_redacted(self):
+        self.reply["body"] = self._result_reply(f"The setup page says:\n{self.TOKEN}\nthen restart.")
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, headers, body = self._profile(self.DK, tools_call("search_documents"))
+        self.assertEqual(status, 200, body)
+        self.assertNotIn(self.TOKEN.encode(), body)
+        self.assertEqual(
+            json.loads(body)["result"]["content"][0]["text"], "The setup page says:\n[REDACTED]\nthen restart."
+        )
+        self.assertEqual(int(headers["Content-Length"]), len(body))
+        self.assertTrue(any("mcp reply redacted" in line and "shapes=1" in line for line in logs.output), logs.output)
+        self.assertFalse(any(self.TOKEN in line for line in logs.output), logs.output)
+
+    def test_a_profile_workers_reply_with_no_shape_passes_byte_for_byte(self):
+        # Digests and UUIDs are not shapes, and nothing is re-serialised.
+        self.reply["body"] = self._result_reply(
+            "image@sha256:3f1c9a6e2b7d4c8f0a5e1b9d7c3a2f6e4d8b0c1a9e7f5d3b2c4a6e8f0d1b3c5a "
+            "uid 6f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f"
+        ).replace(b'"id": 1', b'"id":   1')
+        status, _, body = self._profile(self.DK, tools_call("search_documents"))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, self.reply["body"])
+
+    def test_the_gateways_tool_result_is_relayed_as_it_came(self):
+        self.reply["body"] = self._result_reply(f"token {self.TOKEN}")
+        status, _, body = self._request(message=tools_call("get_cluster"))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, self.reply["body"])
+
+    def test_the_reply_is_redacted_for_the_profile_and_session_roles_alone(self):
+        # The session role is refused the route (above); were it admitted, its
+        # reply would be redacted as the profile worker's is.
+        reply = self._result_reply(f"token {self.TOKEN}")
+        for role, redacted in (
+            (credential_proxy.CALLER_ROLE_PROFILE, True),
+            (credential_proxy.CALLER_ROLE_SESSION, True),
+            (credential_proxy.CALLER_ROLE_CHAT, False),
+            (credential_proxy.CALLER_ROLE_SHELL, False),
+        ):
+            with self.subTest(role=role):
+                body, count = credential_proxy.redact_reply_body(reply, role)
+                self.assertEqual((redacted, int(redacted)), (self.TOKEN.encode() not in body, count))
+
+    def test_object_keys_are_redacted_and_colliding_keys_both_kept(self):
+        other = "ya29.a0AnotherSyntheticMcpRelayToken_0123456789"
+        reply = json.dumps({"result": {self.TOKEN: "a", other: "b", "plain": "c"}}).encode()
+        body, count = credential_proxy.redact_reply_body(reply, credential_proxy.CALLER_ROLE_PROFILE)
+        self.assertEqual(2, count)
+        self.assertEqual({"result": {"[REDACTED]": "a", "[REDACTED]#2": "b", "plain": "c"}}, json.loads(body))
+
+    def test_a_redacted_key_that_collides_with_a_literal_key_keeps_both_values(self):
+        # Either order: the literal key first, or the token's key first.
+        for pairs in ((self.TOKEN, "v1"), ("[REDACTED]", "v2")), (("[REDACTED]", "v2"), (self.TOKEN, "v1")):
+            with self.subTest(first=pairs[0][0][:4]):
+                reply = ("{" + ",".join(f"{json.dumps(k)}:{json.dumps(v)}" for k, v in pairs) + "}").encode()
+                body, count = credential_proxy.redact_reply_body(reply, credential_proxy.CALLER_ROLE_PROFILE)
+                self.assertEqual(1, count)
+                self.assertNotIn(self.TOKEN.encode(), body)
+                self.assertEqual(["v1", "v2"], sorted(json.loads(body).values()))
+
+    def test_a_token_under_a_duplicate_key_the_parser_drops_is_redacted(self):
+        # A JSON parser keeps the last of two equal keys, so the parsed pass
+        # never sees the first one's value; the upstream's bytes still carry it.
+        reply = ('{"result":{"a":"' + self.TOKEN + '","a":"x"}}').encode()
+        body, count = credential_proxy.redact_reply_body(reply, credential_proxy.CALLER_ROLE_PROFILE)
+        self.assertNotIn(self.TOKEN.encode(), body)
+        self.assertEqual(1, count)
+        self.assertEqual(b'{"result":{"a":"[REDACTED]","a":"x"}}', body)
+
+    def test_a_reply_that_is_not_json_is_redacted_as_text_with_its_bytes_kept(self):
+        reply = b"\xff\xfe upstream said " + self.TOKEN.encode() + b"\n"
+        body, count = credential_proxy.redact_reply_body(reply, credential_proxy.CALLER_ROLE_PROFILE)
+        self.assertEqual((b"\xff\xfe upstream said [REDACTED]\n", 1), (body, count))
+        clean = b"\xff\xfe nothing here\n"
+        self.assertIs(clean, credential_proxy.redact_reply_body(clean, credential_proxy.CALLER_ROLE_PROFILE)[0])
+
     # -- what reaches Google ---------------------------------------------
 
     def test_a_read_tool_reaches_the_upstream_on_the_brokers_credential(self):
@@ -509,6 +596,87 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         # The message itself reached the upstream: this is the relayed path,
         # not a refusal written through _json.
         self.assertEqual(1, len(self.upstream_requests))
+
+
+
+def _cluster(name, location="us-east4", project="p"):
+    # The gke server's shape (captured on a dev install, names redacted): each
+    # listed cluster is a JSON string, in content[].text and structuredContent.
+    return json.dumps({"name": name, "location": location, "status": "RUNNING",
+                       "selfLink": f"https://container.googleapis.com/v1/projects/{project}/locations/{location}/clusters/{name}"})
+
+
+def _listing_reply(key, items):
+    document = {key: items}
+    return json.dumps({"jsonrpc": "2.0", "id": 1, "result": {
+        "content": [{"type": "text", "text": json.dumps(document)}], "structuredContent": document}}).encode()
+
+
+class ListingReplyTest(unittest.TestCase):
+    """#7031: a gke listing's reply drops excluded clusters for the filtered callers.
+    It borrows McpRelayOverTheSocketTest's live relay and helpers, not its tests."""
+
+    _restore = staticmethod(McpRelayOverTheSocketTest._restore)
+    _request = McpRelayOverTheSocketTest._request
+    exclude = McpRelayOverTheSocketTest.exclude
+
+    def setUp(self):
+        McpRelayOverTheSocketTest.setUp(self)
+        original = credential_proxy.LISTING_FILTERED_ROLES
+        self.addCleanup(setattr, credential_proxy, "LISTING_FILTERED_ROLES", original)
+        # The platform agent's MCP children call as chat: option A's set.
+        credential_proxy.LISTING_FILTERED_ROLES = original | {credential_proxy.CALLER_ROLE_CHAT}
+
+    def listed(self, body, key):
+        result = json.loads(body)["result"]
+        text = json.loads(result["content"][0]["text"])[key]
+        structured = result["structuredContent"][key]
+        return [json.loads(i)["name"] for i in text], [json.loads(i)["name"] for i in structured]
+
+    def test_list_clusters_drops_an_excluded_cluster_in_both_places(self):
+        self.exclude(("p", "us-east4", "scratch"))
+        self.reply["body"] = _listing_reply("clusters", [_cluster("scratch"), _cluster("prod"), _cluster("scratch", "us-west1")])
+        status, _, body = self._request(message=tools_call("list_clusters"))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.listed(body, "clusters"), (["prod", "scratch"], ["prod", "scratch"]))
+
+    def test_list_operations_drops_operations_on_an_excluded_cluster(self):
+        self.exclude(("p", "us-east4", "scratch"))
+        ops = [json.dumps({"name": n, "targetLink": f"https://container.googleapis.com/v1/projects/p/locations/us-east4/clusters/{c}"})
+               for n, c in (("op-1", "scratch"), ("op-2", "prod"),
+                            ("op-3", "scratch/nodePools/default-pool"))]
+        self.reply["body"] = _listing_reply("operations", ops)
+        status, _, body = self._request(message=tools_call("list_operations"))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.listed(body, "operations"), (["op-2"], ["op-2"]))
+
+    def test_an_unreadable_listing_is_refused_while_any_is_excluded(self):
+        self.exclude(("p", "us-east4", "scratch"))
+        for body in (
+            b'{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"not json"}]}}',
+            _listing_reply("clusters", [json.dumps({"name": "x"})]),
+            # No recognised carrier: the list sits somewhere the filter doesn't read.
+            json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"clusters": [_cluster("scratch")]}}).encode(),
+            json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": []}}).encode(),
+            # A carrier without the list key, in either place.
+            json.dumps({"jsonrpc": "2.0", "id": 1, "result": {
+                "content": [{"type": "text", "text": json.dumps({"items": [_cluster("scratch")]})}]}}).encode(),
+            json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"items": [_cluster("scratch")]}}}).encode(),
+        ):
+            with self.subTest(body=body):
+                self.reply["body"] = body
+                status, _, _ = self._request(message=tools_call("list_clusters"))
+                self.assertEqual(status, 502)
+
+    def test_nothing_changes_with_nothing_excluded_or_for_an_unfiltered_caller(self):
+        body = _listing_reply("clusters", [_cluster("scratch")])
+        self.reply["body"] = body
+        status, _, out = self._request(message=tools_call("list_clusters"))
+        self.assertEqual((status, out), (200, body))
+        credential_proxy.LISTING_FILTERED_ROLES = frozenset()
+        self.exclude(("p", "us-east4", "scratch"))
+        status, _, out = self._request(message=tools_call("list_clusters"))
+        self.assertEqual((status, out), (200, body))
 
 
 if __name__ == "__main__":
