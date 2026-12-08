@@ -177,6 +177,28 @@ readonly EVAL_LEASE_FIXTURE_REPORT="fixture-state-lease.json"
 readonly EVAL_LEASE_FIXTURE_SCAN_TIMEOUT_SECONDS=300
 readonly EVAL_FIXTURE_STATE_PUBLISHED="gs://kube-agents-dashboards/evals/fixture-state.json"
 readonly EVAL_FIXTURE_STATE_PUBLISHED_COPY="fixture-state-published.json"
+# The minter App installation's remaining hourly budget (#8457), as the
+# main-only periodic publishes it (hack/ci_minter_budget.py, run as the pull
+# sweep's identity: docs/ci-pool-projects.md 5.5), and the unit-start pause
+# that reads it (minter_budget_pause). Below EVAL_MINTER_BUDGET_MIN_PERCENT of
+# the limit, a unit waits for the reset plus up to the jitter before its
+# start; a document older than the stale bound, or none, is logged and no unit
+# waits, so an outage of the periodic never holds a run. Each wait is capped
+# at the max, and the run's waits together at the run max. The percentage is a starting point: bench/README.md, "The
+# minter's hourly budget", says how to retune it from the logged readings.
+readonly EVAL_MINTER_BUDGET_PUBLISHED="gs://kube-agents-dashboards/evals/minter-budget.json"
+EVAL_MINTER_BUDGET_MIN_PERCENT="${EVAL_MINTER_BUDGET_MIN_PERCENT:-20}"
+readonly EVAL_MINTER_BUDGET_STALE_SECONDS=300
+readonly EVAL_MINTER_BUDGET_JITTER_SECONDS=90
+readonly EVAL_MINTER_BUDGET_MAX_WAIT_SECONDS=3600
+readonly EVAL_MINTER_BUDGET_RUN_MAX_WAIT_SECONDS=3600
+readonly EVAL_MINTER_BUDGET_READ_TIMEOUT_SECONDS=30
+readonly EVAL_MINTER_BUDGET_DEFAULT_PERCENT=20
+readonly EVAL_MINTER_BUDGET_CLOCK_SKEW_SECONDS=60
+# Seconds this run has paused so far, against the run's cap, and the pid of
+# a pause's sleep while one runs (profile_and_dump_on_exit kills it).
+MINTER_BUDGET_WAITED=0
+MINTER_BUDGET_SLEEP_PID=""
 readonly EVAL_FIXTURE_DRIFT_DIR="fixture-drift"
 # Where a second-phase unit whose card fence could not reach the gateway is
 # noted (fence_live_cards), one file per unit, read by run_one_unit, which
@@ -1018,6 +1040,8 @@ profile_and_dump_on_exit() {
   # gone long before it; caller_alive stops it even if this kill is never
   # reached. Unset outside Prow.
   kill "${EVAL_HEARTBEAT_PID:-}" 2>/dev/null || true
+  # A minter budget pause's sleep, when a cancel landed during one.
+  [ -z "${MINTER_BUDGET_SLEEP_PID:-}" ] || kill "${MINTER_BUDGET_SLEEP_PID}" 2>/dev/null || true
 }
 trap profile_and_dump_on_exit EXIT
 # A Prow deadline delivers SIGTERM, which does not run the EXIT trap on its
@@ -5995,6 +6019,87 @@ skip_unit() { # <task-path> <task-name> <rep> <streams> <has-stack> <why, for th
   fi
 }
 
+# Waits, before launch_units starts a unit (before its fence, its settle, its
+# locks and its recorded start), while the minter App installation's hourly
+# budget is below EVAL_MINTER_BUDGET_MIN_PERCENT of its limit (#8457): the
+# agent's tokens all come from that one installation, and a unit started on an
+# empty budget loses its repetition to a refused credential refresh. In the
+# launcher, so a waiting unit holds no lock a sibling queues on, the fence and
+# settle that follow are fresh when it starts, and the run's total wait can be
+# capped. Reads the document hack/ci_minter_budget.py publishes, numbers only,
+# and logs the reading on every unit, so a run's log carries the
+# installation's limit. Never fails the run: a missing, unreadable or stale
+# document (another schema, a reading from the future, a reset over an hour
+# past its reading), or a threshold that is not a whole percentage, is logged and the
+# launch goes on. The sleep is backgrounded and waited on by pid, so a
+# cancel's TERM trap runs at once rather than after the wait.
+minter_budget_pause() { # <label>
+  local label="$1" reading limit used remaining reset read_at now age floor wait jitter percent left pid
+  local -a bound=()
+  if [ "${EVAL_FORGE_KIND:-github}" = "gitlab" ] || [ -z "${EVAL_GITHUB_APP_ID:-}" ]; then
+    return 0
+  fi
+  percent="${EVAL_MINTER_BUDGET_MIN_PERCENT}"
+  # No leading zeros: bash arithmetic would read 08 as a bad octal number.
+  if ! [[ "${percent}" =~ ^([0-9]|[1-9][0-9]|100)$ ]]; then
+    echo "WARNING: Minter budget (${label}): EVAL_MINTER_BUDGET_MIN_PERCENT=${percent} is not a whole percentage from 0 to 100; using ${EVAL_MINTER_BUDGET_DEFAULT_PERCENT}" >&2
+    percent="${EVAL_MINTER_BUDGET_DEFAULT_PERCENT}"
+  fi
+  if command -v timeout >/dev/null 2>&1; then
+    bound=(timeout "${EVAL_MINTER_BUDGET_READ_TIMEOUT_SECONDS}")
+  fi
+  reading="$(${bound[@]+"${bound[@]}"} gcloud storage cat "${EVAL_MINTER_BUDGET_PUBLISHED}" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    if d.get("schema") == 1:
+        print(" ".join(str(int(d[k])) for k in ("limit", "used", "remaining", "reset", "read_at")))
+except Exception:
+    pass
+' 2>/dev/null || true)"
+  if [ -z "${reading}" ]; then
+    echo "Minter budget (${label}): ${EVAL_MINTER_BUDGET_PUBLISHED} not read; not pausing"
+    return 0
+  fi
+  read -r limit used remaining reset read_at <<< "${reading}"
+  now="$(date -u +%s)"
+  # GitHub's reset is never more than an hour past a reading, and a reading is
+  # never from the future; either means a clock or a publisher fault, so the
+  # document is treated as unreadable rather than trusted for an hour's wait.
+  if [ "${read_at}" -gt $(( now + EVAL_MINTER_BUDGET_CLOCK_SKEW_SECONDS )) ] || [ "${reset}" -gt $(( read_at + 3600 )) ]; then
+    echo "Minter budget (${label}): ${EVAL_MINTER_BUDGET_PUBLISHED} has a reading from the future or a reset over an hour past it; not pausing"
+    return 0
+  fi
+  age=$(( now - read_at ))
+  echo "Minter budget (${label}): ${remaining} of ${limit} left, ${used} used, resets $(date -u -d "@${reset}" +%H:%M:%SZ 2>/dev/null || echo "${reset}"), read ${age}s ago"
+  if [ "${age}" -gt "${EVAL_MINTER_BUDGET_STALE_SECONDS}" ]; then
+    echo "Minter budget (${label}): reading older than ${EVAL_MINTER_BUDGET_STALE_SECONDS}s; not pausing"
+    return 0
+  fi
+  floor=$(( limit * percent / 100 ))
+  if [ "${limit}" -le 0 ] || [ "${remaining}" -ge "${floor}" ] || [ "${reset}" -le "${now}" ]; then
+    return 0
+  fi
+  left=$(( EVAL_MINTER_BUDGET_RUN_MAX_WAIT_SECONDS - MINTER_BUDGET_WAITED ))
+  if [ "${left}" -le 0 ]; then
+    echo "Minter budget (${label}): below ${percent}% (${floor}), but this run has already paused ${MINTER_BUDGET_WAITED}s, its cap; not pausing"
+    return 0
+  fi
+  jitter=$(( RANDOM % (EVAL_MINTER_BUDGET_JITTER_SECONDS + 1) ))
+  wait=$(( reset - now + jitter ))
+  [ "${wait}" -le "${EVAL_MINTER_BUDGET_MAX_WAIT_SECONDS}" ] || wait="${EVAL_MINTER_BUDGET_MAX_WAIT_SECONDS}"
+  [ "${wait}" -le "${left}" ] || wait="${left}"
+  echo "Minter budget (${label}): below ${percent}% (${floor}); pausing ${wait}s for the reset"
+  MINTER_BUDGET_WAITED=$(( MINTER_BUDGET_WAITED + wait ))
+  # Off the job's stdout and stderr, and killed by the EXIT trap: a sleep left
+  # holding the log pipe would keep Prow's entrypoint waiting after a cancel.
+  sleep "${wait}" >/dev/null 2>&1 &
+  pid=$!
+  MINTER_BUDGET_SLEEP_PID="${pid}"
+  wait "${pid}" || true
+  MINTER_BUDGET_SLEEP_PID=""
+}
+
 run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:true|empty> <seq> <streams>
   local task="$1" name="$2" rep="$3" reuse="$4" has_stack="$5" seq="$6" streams="${7:-}"
   local log="${EVAL_LOG_DIR}/eval_${name}_rep${rep}.log"
@@ -6607,6 +6712,8 @@ EOF_UNIT_QUEUE
     # A unit of a case marked for a drifted fixture, or one its fence left
     # unfenced, makes no model call and no write, so it skips the pause.
     if [ -z "${FIXTURE_DRIFT_DIR:-}" ] || [ ! -s "${FIXTURE_DRIFT_DIR}/${TASK_NAMES[IDX]}" ]; then
+      # First, so the fence and the settle below are fresh when the unit starts.
+      minter_budget_pause "${TASK_NAMES[IDX]} rep ${REP}"
       [ -z "${fence}" ] || fence_live_cards "${TASK_NAMES[IDX]} rep ${REP}" "${TASK_NAMES[IDX]}" "${REP}"
       if [ -z "${FENCE_UNFENCED_DIR:-}" ] || [ ! -s "${FENCE_UNFENCED_DIR}/${TASK_NAMES[IDX]}.rep${REP}" ]; then
         sleep "${pause}"
