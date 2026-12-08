@@ -2,12 +2,15 @@ package workeradapter
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -172,6 +175,10 @@ func serveWarmStatus(ctx context.Context, cfg Config) {
 func sessionLoop(ctx context.Context, cfg Config, b *busConns, w *taskWatcher, first turnOutcome) (Result, error) {
 	log := cfg.Logger
 	primer, resume := cfg.Primer, ""
+	// framed is the pushed reports framed into the harness session the
+	// next run resumes. It lives as long as that session does: the loop
+	// ends whenever the session is lost, and the next pod starts empty.
+	framed := &framedReports{}
 	out := first
 	for {
 		if out.launched {
@@ -188,8 +195,17 @@ func sessionLoop(ctx context.Context, cfg Config, b *busConns, w *taskWatcher, f
 					"task", out.lastTask(cfg), "resume", resume != "")
 			case out.harnessSession != "":
 				// The primer went into a harness session that said it
-				// exists, so every later run resumes it instead.
+				// exists, so every later run resumes it instead. So did
+				// the report the run framed, if any: but a harness that
+				// keeps only completed turns kept it only if one of the
+				// task's turns wrote a result. A turn the adapter ended
+				// first (a delegation ends the turn and the task completes)
+				// left nothing, so the next reply under the report frames
+				// it again.
 				resume, primer = out.harnessSession, ""
+				if out.harnessResult || !keepsOnlyCompletedTurns(cfg.driver()) {
+					framed.add(out.reportFramed)
+				}
 			case resume != "" && out.res.State == lib.StateCanceled:
 				log.Warn("the turn was stopped before the harness reported its session; keeping the one it was resuming",
 					"task", out.lastTask(cfg), "session", resume)
@@ -220,7 +236,7 @@ func sessionLoop(ctx context.Context, cfg Config, b *busConns, w *taskWatcher, f
 		turn := cfg
 		turn.TaskID = origin.TaskID
 		out = newTaskAdapter(turn, b).execute(ctx, origin, seq,
-			turnPlan{primer: primer, resume: resume})
+			turnPlan{primer: primer, resume: resume, framed: framed})
 		out.task = origin.TaskID
 	}
 }
@@ -504,4 +520,50 @@ type completedTurnsOnly interface {
 func keepsOnlyCompletedTurns(d Driver) bool {
 	_, ok := d.(completedTurnsOnly)
 	return ok
+}
+
+// framedReportsMax bounds the pushed reports a session pod remembers having
+// framed into its harness session, the oldest forgotten first. A thread
+// carries one report at a time and a new one replaces it, so a handful is
+// plenty; a forgotten one is framed once more, which costs a repeat, not a
+// loss.
+const framedReportsMax = 16
+
+// framedReports is the set of pushed reports (framedReportKey) framed into
+// one harness session, in the order they were framed. Only the session
+// loop's goroutine touches it, between runs and in the run it hands it to.
+type framedReports struct {
+	keys []string
+}
+
+// framedReportKey names a pushed report for framedReports: the hex SHA-256
+// of its text, or of its task and text joined by a NUL when it names a task,
+// so the same text under another task is framed again.
+func framedReportKey(r lib.PushedReport) string {
+	in := r.Text
+	if r.TaskID != "" {
+		in = r.TaskID + "\x00" + r.Text
+	}
+	sum := sha256.Sum256([]byte(in))
+	return hex.EncodeToString(sum[:])
+}
+
+// latest reports whether key is the report framed into the session last.
+// A reply under an earlier report, after another was framed, carries no
+// marker of which report it answers, so only the latest goes unframed.
+func (f *framedReports) latest(key string) bool {
+	return f != nil && key != "" && len(f.keys) > 0 && f.keys[len(f.keys)-1] == key
+}
+
+// add notes key as the report framed into the session last, forgetting the
+// oldest past framedReportsMax. An empty key is nothing framed.
+func (f *framedReports) add(key string) {
+	if f == nil || key == "" {
+		return
+	}
+	f.keys = slices.DeleteFunc(f.keys, func(k string) bool { return k == key })
+	f.keys = append(f.keys, key)
+	if len(f.keys) > framedReportsMax {
+		f.keys = f.keys[len(f.keys)-framedReportsMax:]
+	}
 }

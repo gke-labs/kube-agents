@@ -625,6 +625,9 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 		}
 	}
 	cfg.HarnessEnv = append(cfg.HarnessEnv, taskParameterEnv(h.origin, cfg.Logger)...)
+	// The task's own cap on its model turns, below the worker's budget
+	// (#8121), in this task's copy of the driver only.
+	cfg.Driver = taskTurnBudget(cfg.driver(), taskMaxTurns(h.origin), cfg.Logger, cfg.TaskID)
 	// After the parameters, so that even a name they could spell can't stand
 	// in for the trigger's (they can't: their prefix is PROFILE_TASK_).
 	cfg.HarnessEnv = append(withoutTriggerEnv(cfg.HarnessEnv), taskTriggerEnv(h.origin, cfg.Logger)...)
@@ -885,6 +888,21 @@ func taskParameterEnv(origin *lib.Envelope, log interface{ Warn(string, ...any) 
 		env = append(env, "PROFILE_TASK_"+strings.ToUpper(name)+"="+value)
 	}
 	return env
+}
+
+// taskMaxTurns is the submission's cap on the task's model turns, zero
+// (none) when it carries none or its task parameters can't be read (which
+// taskParameterEnv logs).
+func taskMaxTurns(origin *lib.Envelope) int32 {
+	var msg lib.Message
+	if err := json.Unmarshal(origin.Payload, &msg); err != nil {
+		return 0
+	}
+	params, ok, err := lib.TaskParametersOf(msg.Parts)
+	if err != nil || !ok {
+		return 0
+	}
+	return params.MaxTurns
 }
 
 // taskParameters is the submission's declared parameters, none when it
