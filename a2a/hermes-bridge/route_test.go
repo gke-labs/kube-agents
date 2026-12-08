@@ -506,6 +506,37 @@ func TestAPI_AConsoleTurnSaysALostRouteOnlyForACardLeftRunning(t *testing.T) {
 	}
 }
 
+// A console card carried from turn 1 is still running when the follow-up
+// turn's wait ends without settling it (here, the board is gone), so the
+// final answer carries the note though that turn filed no card itself.
+func TestAPI_AConsoleTurnSaysALostRouteForACardCarriedFromAnEarlierTurn(t *testing.T) {
+	fastCardPolls(t)
+	_, url := startServer(t)
+	var b *Bridge
+	release := make(chan struct{})
+	stub := startLostRouteBridge(t, url, &b, map[int]<-chan struct{}{1: release}, 1)
+	readCardsWith(t, func(int) ([]kanbanCardRow, error) {
+		if len(stub.seen()) >= 2 {
+			return nil, errKanbanNoBoard
+		}
+		return []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "running"}}, nil
+	})
+	c := gatewayClient(t, url)
+
+	origin := submitFrom(t, c, "task-console-carried", "ctx-console-carried", "console:tab-carried", "check the fleet")
+	waitFor(t, 10*time.Second, "turn 1 in flight", func() bool { return len(stub.seen()) == 1 })
+	sendSteer(t, c, origin, "thanks")
+	waitFor(t, 10*time.Second, "queued", func() bool { return len(steerNotices(t, url, origin.TaskID)) == 1 })
+	close(release)
+	task := waitTerminal(t, c, origin.TaskID)
+	if task.State != lib.StateCompleted || len(stub.seen()) != 2 {
+		t.Fatalf("state %s, %d requests; want completed after two turns", task.State, len(stub.seen()))
+	}
+	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; !strings.HasSuffix(got, routeLostNote) {
+		t.Fatalf("answer = %q, want the route-lost note: turn 1's card is still running", got)
+	}
+}
+
 // The route-lost note is user text: it names none of the bridge's internals
 // (.agents/rules/chat_ux.md, "No plumbing in user text") and says what to do.
 func TestRouteLostNoteIsPlainUserText(t *testing.T) {

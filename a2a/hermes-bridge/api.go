@@ -491,6 +491,9 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 	for turn := 1; ; turn++ {
 		// A follow-up's synthesis step needs work of its own (beginTurn).
 		act.beginTurn()
+		// Cards the turn before's wait left running, before the reset
+		// below forgets them (the route-lost note reads it).
+		carriedIn := carriedCards
 		if waitKanbanInTurn {
 			act.cardsFiled.Store(false)
 		}
@@ -535,10 +538,13 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 			// chat turn never clears cardsFiled, so it holds for a card any
 			// turn of this task filed. A console or A2A door turn clears it
 			// when the turn starts and when the wait settles its cards, so
-			// here it equals carriedCards: cards the last wait left running.
-			// An untraced bridge never hears a card filed (apiTraced), so it
-			// keeps the note rather than drop it where a result is lost.
-			if routeLost && (act.cardsFiled.Load() || !act.traced) {
+			// here it says this turn's wait left a card running; carriedIn
+			// adds one an earlier turn left running, which this wait may
+			// have given up on with cardsFiled already cleared (or settled:
+			// the note then shows, as it always did). An untraced bridge
+			// never hears a card filed (apiTraced), so it keeps the note
+			// rather than drop it where a result is lost.
+			if routeLost && (act.cardsFiled.Load() || carriedIn || !act.traced) {
 				// Above a declared step's line, which has to stay last.
 				text = chatanswer.WithNote(text, routeLostNote)
 			}
