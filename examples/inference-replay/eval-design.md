@@ -126,8 +126,8 @@ The rules that keep this safe:
   (`web-<hash>`) shares once a pod name or label has bound it: later in the request, and anywhere in
   the same string. A hash the key already kept as written, such as a ReplicaSet named in an earlier
   message or JSON value than any of its pods, stays as written for the whole request. Still as
-  written: a ReplicaSet named after its pods as a JSON object key, or escaped, shortened or joined
-  by `_`; an all-digit hash, which stays one value with the pod's suffix; and a pod's
+  written: a ReplicaSet named after its pods, or earlier in the same string, as a JSON object key
+  or escaped, shortened or joined by `_`; an all-digit hash, which stays one value with the pod's suffix; and a pod's
   `generateName`, which keeps `kubectl get pod -o json/yaml` output from matching across builds
   that change the hash.
 - **Only real ages are treated as ages, and they keep their unit.** `5m` and `3d` get different

@@ -418,10 +418,10 @@ POD_KUBELET_NS_AFTER = r"(?=_[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\()"
 # stays literal for the whole request (Mapping.hash_kept_literal): bound
 # later, the earlier literal would no longer say whether the pods are that
 # ReplicaSet's. Binding follows walk order only, so a message's key never
-# depends on the messages after it. The reverse order is not covered: after a
-# pod has bound the hash, a ReplicaSet named as a JSON object key, escaped
-# (`web\u002d<hash>`), shortened (`web-<hash start>…`) or joined by `_`
-# (`web-<hash>_shop`) stays literal beside the pod's placeholder, as the
+# depends on the messages after it. Not covered: after a pod has bound the
+# hash, or earlier in the pod's own string, a ReplicaSet named as a JSON object
+# key, escaped (`web\u002d<hash>`), shortened (`web-<hash start>…`) or joined
+# by `_` (`web-<hash>_shop`) stays literal beside the pod's placeholder, as the
 # whole ReplicaSet name did before the hash had its own class. Two more stay
 # as before: an all-digit hash (JOB_POD_RE) is one POD value with its suffix,
 # untied to its label and controller; and a pod's `generateName: <workload>-
@@ -1482,8 +1482,12 @@ class Mapping:
             if value not in text:
                 continue
             if self.bare_pod_suffix(token, value):
-                # Literal only as a pod's suffix: `port 52478` is not the pod `web-…-52478`.
+                # Literal only as a pod's suffix: `port 52478` is not the pod `web-…-52478`. That is
+                # a pod-shaped name ending in it, or its hash and it anywhere, in a shape no
+                # pattern reads (`/var/log/containers/web-<hash>-<suffix>_shop_app-….log`).
                 if any(m.group(2) == value for m in POD_RE.finditer(text)):
+                    return True
+                if any(suffix == value and f"{pod_hash}-{suffix}" in text for pod_hash, suffix in self.pod_pairs):
                     return True
                 continue
             if token_class(token) != IP_CLASS or re.search(IP_LITERAL_BEFORE + re.escape(value) + IP_LITERAL_AFTER, text):

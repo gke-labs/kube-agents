@@ -211,6 +211,21 @@ class PodAnswerTest(unittest.TestCase):
         self.assertEqual(current.restore(stored), ("restart web-5c65f5fdf7-x2k9p; it listens on port 52478", []))
 
 
+    def test_a_pod_in_a_log_path_is_refused_when_its_hash_stayed_literal(self):
+        # Only the suffix is bound; no pattern reads these shapes, so the guard looks for the pair itself.
+        mapping = normalizer.normalize_request(request("ReplicaSet web-7d4b9c8f6d stalled",
+                                                       "pod web-7d4b9c8f6d-52478 crashing"), NOW).mapping
+        for answer in ("tail /var/log/containers/web-7d4b9c8f6d-52478_shop_app-0a1b.log",
+                       "ls /var/log/pods/shop_web-7d4b9c8f6d-52478_1234abcd/"):
+            stored = mapping.apply_to_answer(answer)
+            self.assertEqual(stored, answer)
+            self.assertTrue(mapping.identifier_left_literal(stored), answer)
+        self.assertFalse(mapping.identifier_left_literal(mapping.apply_to_answer("it listens on port 52478")))
+
+    def test_a_bound_suffix_after_another_hash_counts_as_left_literal(self):
+        mapping = normalizer.normalize_request(request("pod web-7d4b9c8f6d-x2k9p"), NOW).mapping
+        self.assertTrue(mapping.identifier_left_literal("restart web-8b9f7c6d5d-x2k9p"))
+
 class MappingCopyTest(unittest.TestCase):
     def test_a_copy_holds_each_field_by_name_in_containers_of_its_own(self):
         original = normalizer.Mapping()
