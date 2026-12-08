@@ -30,7 +30,7 @@ _CLAUDE_INSTALL = re.compile(
     # not, with or without a query.
     r"|(https?://|\$\{?\w+\}?)[^\s\"']*/claude(?=[\s\"'?#]|$)"
     # ADD with any flags naming claude; COPY or install of a file named claude.
-    r"|^\s*ADD\b[^\n]*\bclaude\b|^\s*COPY\b[^\n]*/claude(\s|$)|\binstall\b[^\n]*\s\S*/claude(\s|$)",
+    r"|^\s*ADD\b[^\n]*\bclaude\b|^\s*COPY\b[^\n]*/claude(?=[\s\"']|$)|\binstall\b[^\n]*\s\S*/claude(?=[\s\"']|$)",
     re.IGNORECASE | re.MULTILINE,
 )
 # The Claude Code home the worker image used to ship.
@@ -92,6 +92,9 @@ class TheInstallPatternReadsTheFormsAnImageWouldUse(unittest.TestCase):
         "RUN curl -fsSL -o cc https://x/claude?v=1",
         'RUN curl -fsSL "${BASE}/claude-${VER}-linux-x64.tar.gz" -o c.tgz',
         "RUN install -m755 /tmp/claude /usr/local/bin/cc",
+        'COPY ["/out/claude", "/usr/local/bin/cc"]',
+        'COPY --from=dl "/out/claude" /usr/local/bin/cc',
+        'RUN install -m755 "/tmp/claude" /usr/local/bin/cc',
     )
     _PASSED = (
         "RUN curl -fsSL https://x/core-agent-harness -o /usr/local/bin/core-agent-harness",
