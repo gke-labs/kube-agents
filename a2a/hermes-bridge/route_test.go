@@ -376,15 +376,28 @@ func cardFilingStub(t *testing.T, b **Bridge, hold map[int]<-chan struct{}, file
 	})
 }
 
+// startLostRouteBridge is an API bridge whose route store refuses every PUT
+// and whose activity door hears the hook (apiTraced), so a card the stub
+// marks filed is one the bridge knows of.
+func startLostRouteBridge(t *testing.T, url string, b **Bridge, hold map[int]<-chan struct{}, files ...int) *apiStub {
+	t.Helper()
+	store := newRouteStore(t, http.StatusInternalServerError)
+	stub := cardFilingStub(t, b, hold, files...)
+	*b = startAPIBridge(t, url, stub, func(c *Config) {
+		c.RouteURL, c.RouteKey = store.srv.URL, "kv-key"
+		c.ActivityListen = "127.0.0.1:0"
+		c.ActivitySecret = "pod-wide-activity-key"
+	})
+	return stub
+}
+
 // A route the store refuses is said in the answer of a task that filed a
 // card: a turn that ends "completed" and then nothing, while the card's
 // answer goes nowhere, is the failure this exists to end.
 func TestAPI_ARouteThatCannotBeRecordedIsSaidInTheAnswer(t *testing.T) {
 	_, url := startServer(t)
-	store := newRouteStore(t, http.StatusInternalServerError)
 	var b *Bridge
-	stub := cardFilingStub(t, &b, nil, 1)
-	b = startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	startLostRouteBridge(t, url, &b, nil, 1)
 	c := gatewayClient(t, url)
 
 	submitFrom(t, c, "task-lost", "ctx-lost", "gchat:spaces/A/threads/B", "how many pods")
@@ -401,10 +414,8 @@ func TestAPI_ARouteThatCannotBeRecordedIsSaidInTheAnswer(t *testing.T) {
 // greeting) carries no note about work it never started (#7441).
 func TestAPI_ALostRouteIsNotSaidWhenNoCardWasFiled(t *testing.T) {
 	_, url := startServer(t)
-	store := newRouteStore(t, http.StatusInternalServerError)
 	var b *Bridge
-	stub := cardFilingStub(t, &b, nil)
-	b = startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	startLostRouteBridge(t, url, &b, nil)
 	c := gatewayClient(t, url)
 
 	submitFrom(t, c, "task-hello", "ctx-hello", "gchat:spaces/A/threads/C", "hello")
@@ -422,11 +433,9 @@ func TestAPI_ALostRouteIsNotSaidWhenNoCardWasFiled(t *testing.T) {
 // carries the note.
 func TestAPI_ALostRouteIsSaidWhenAnEarlierTurnFiledTheCard(t *testing.T) {
 	_, url := startServer(t)
-	store := newRouteStore(t, http.StatusInternalServerError)
 	var b *Bridge
 	release := make(chan struct{})
-	stub := cardFilingStub(t, &b, map[int]<-chan struct{}{1: release}, 1)
-	b = startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	stub := startLostRouteBridge(t, url, &b, map[int]<-chan struct{}{1: release}, 1)
 	c := gatewayClient(t, url)
 
 	origin := submitFrom(t, c, "task-earlier", "ctx-earlier", "gchat:spaces/A/threads/D", "check the fleet")
@@ -440,6 +449,60 @@ func TestAPI_ALostRouteIsSaidWhenAnEarlierTurnFiledTheCard(t *testing.T) {
 	}
 	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; got != "answer to thanks"+routeLostNote {
 		t.Fatalf("answer = %q, want the follow-up's answer and the route-lost note", got)
+	}
+}
+
+// A bridge whose activity door cannot hear the hook never learns that a card
+// was filed, so it keeps the note on every answer of a task whose route was
+// lost rather than drop it where a card's result is lost.
+func TestAPI_AnUntracedBridgeKeepsTheRouteLostNote(t *testing.T) {
+	_, url := startServer(t)
+	store := newRouteStore(t, http.StatusInternalServerError)
+	stub := newAPIStub(t, nil)
+	startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	c := gatewayClient(t, url)
+
+	submitFrom(t, c, "task-untraced", "ctx-untraced", "gchat:spaces/A/threads/E", "hello")
+	task := waitTerminal(t, c, "task-untraced")
+	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; !strings.HasSuffix(got, routeLostNote) {
+		t.Fatalf("answer = %q, want the route-lost note: an untraced bridge cannot tell whether a card was filed", got)
+	}
+}
+
+// A console turn waits on its cards: the note follows its answer only when
+// the wait left a card running (here, a board the wait could not read), not
+// when the turn filed none or its card settled and was answered in turn.
+func TestAPI_AConsoleTurnSaysALostRouteOnlyForACardLeftRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		files    []int
+		board    func(poll int) ([]kanbanCardRow, error)
+		wantNote bool
+	}{
+		{"no card", nil, func(int) ([]kanbanCardRow, error) { return nil, errKanbanNoBoard }, false},
+		{"card settled in turn", []int{1}, func(int) ([]kanbanCardRow, error) {
+			return []kanbanCardRow{{ID: "t_settled", Title: "count pods", Status: "done", Result: "3 pods"}}, nil
+		}, false},
+		{"card left running", []int{1}, func(int) ([]kanbanCardRow, error) { return nil, errKanbanNoBoard }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastCardPolls(t)
+			readCardsWith(t, tc.board)
+			_, url := startServer(t)
+			var b *Bridge
+			startLostRouteBridge(t, url, &b, nil, tc.files...)
+			c := gatewayClient(t, url)
+
+			submitFrom(t, c, "task-console-lost", "ctx-console-lost", "console:tab-lost", "how many pods")
+			task := waitTerminal(t, c, "task-console-lost")
+			if task.State != lib.StateCompleted {
+				t.Fatalf("state = %s, want completed", task.State)
+			}
+			got := task.Artifact(lib.ArtifactResult).Parts[0].Text
+			if strings.Contains(got, routeLostNote) != tc.wantNote {
+				t.Fatalf("answer = %q, want route-lost note %v", got, tc.wantNote)
+			}
+		})
 	}
 }
 

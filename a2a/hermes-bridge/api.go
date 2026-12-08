@@ -433,7 +433,8 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 	}()
 	// Recorded before the first turn, so a card any turn files finds it;
 	// every turn of the task is the same session and conversation. Best
-	// effort: the task runs either way, and a failure is said in the answer.
+	// effort: the task runs either way, and a failure is said in the answer
+	// of a task that filed a card.
 	routeLost := false
 	routeErr := b.recordRoute(recordCtx, sessionID, run.origin)
 	<-originDone
@@ -535,7 +536,9 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 			// turn of this task filed. A console or A2A door turn clears it
 			// when the turn starts and when the wait settles its cards, so
 			// here it equals carriedCards: cards the last wait left running.
-			if routeLost && act.cardsFiled.Load() {
+			// An untraced bridge never hears a card filed (apiTraced), so it
+			// keeps the note rather than drop it where a result is lost.
+			if routeLost && (act.cardsFiled.Load() || !act.traced) {
 				// Above a declared step's line, which has to stay last.
 				text = chatanswer.WithNote(text, routeLostNote)
 			}
