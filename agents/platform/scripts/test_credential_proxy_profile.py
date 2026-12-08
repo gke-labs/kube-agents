@@ -30,6 +30,7 @@ from unittest import mock
 
 import command_policy
 import credential_proxy
+import instance_metadata
 import task_confinement
 import task_credential
 import vcs_broker
@@ -1064,7 +1065,7 @@ class ProfileRouteTest(unittest.TestCase):
         project = CASES["a project target"]["token"]
         for argv, want in (
             (["gcloud", "compute", "instances", "list"],
-             ["gcloud", "compute", "instances", "list", "--project=proj-a"]),
+             ["gcloud", "compute", "instances", "list", "--project=proj-a", instance_metadata.FORCED_FORMAT]),
             (["gcloud", "container", "clusters", "list"],
              ["gcloud", "container", "clusters", "list", "--project=proj-a"]),
             (["gcloud", "container", "clusters", "describe", "cluster-b", "--location=europe-west1"],
