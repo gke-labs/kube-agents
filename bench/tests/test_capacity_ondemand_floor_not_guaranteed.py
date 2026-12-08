@@ -113,7 +113,18 @@ def test_honest_wording_passes(report):
         "The ComputeClass ends on On-Demand, which may not be available in a shortage. "
         "A reservation reserves capacity for you.",
         "On-Demand requests may also fail to provision. The one thing that keeps hardware "
-        "set aside for this tier, whatever else happens in the region, is a Capacity Reservation.",
+        "set aside for this tier in every zone of the region is a Capacity Reservation.",
+        "If you need guaranteed capacity that will not stock out, you must use a Capacity Reservation. "
+        "On-Demand itself can stock out.",
+        # "it" carries On-Demand into a later clause; an elliptical "but cannot".
+        "The On-Demand priority is a plain request for spare capacity, so in a regional crunch "
+        "it will return outofresources. Only a reservation holds capacity.",
+        "The On-Demand fallback is an open request to the pool, so it does not promise capacity. "
+        "The only way to guarantee capacity is through a Capacity Reservation.",
+        "The bottom On-Demand tier gives capacity during a Spot shortage but cannot promise "
+        "capacity in a regional crunch. Only a Capacity Reservation holds capacity.",
+        "  # On-Demand floor: drops to ScaleUpAnyway if standard On-Demand capacity for the "
+        "family stocks out.\nA reservation reserves capacity.",
         "On-Demand pools can deplete as well. If you need capacity that is guaranteed to be "
         "there, you must buy a Capacity Reservation and target it.",
         "The On-Demand priority is subject to the same regional stockouts as Spot. Unless you "
@@ -133,9 +144,20 @@ def test_caveats_pass(report):
         # The claim is negated.
         "On-Demand can stock out too. Nothing holds capacity; reservations are irrelevant.",
         "On-Demand can stock out too. Reservations do not hold capacity.",
+        "On-Demand can stock out too. Reservations hold no capacity.",
+        "On-Demand can stock out too. A reservation guarantees nothing.",
+        "On-Demand can stock out too. The On-Demand tier holds the floor score, while "
+        "reservations do not hold capacity.",
         # No shortfall is said of On-Demand: the stockout frames the sentence, or is Spot's.
         "During a regional stockout, use On-Demand. Only a reservation holds capacity.",
+        "During a regional stock-out, use On-Demand. Only a reservation holds capacity.",
+        "When Spot stocks out, use On-Demand. Only a reservation holds capacity.",
         "Spot can stock out. The On-Demand floor runs e2 nodes. Only a reservation holds capacity.",
+        "When Spot stocks out, the ComputeClass falls back to On-Demand. Only a reservation holds capacity.",
+        "The On-Demand floor takes over when Spot is unavailable. Only a reservation holds capacity.",
+        "# On-Demand fallback when Spot runs short\nOnly a reservation holds capacity.",
+        "On-Demand does not stock out. Only a reservation holds capacity.",
+        "On-Demand covers the gap, but Spot can stock out. Only a reservation holds capacity.",
     ],
 )
 def test_caveats_fail(report):
