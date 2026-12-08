@@ -4072,7 +4072,93 @@ class OrphanedClusterRuleTest(unittest.TestCase):
         self.assertEqual([h["object"] for h in hits], ["FirewallRule/gke-gone-cluster-0badf00d-all"])
         self.assertIn(DEAD_TAG, hits[0]["excerpt"])
         self.assertIn("gone-cluster (id starting 0badf00d)", hits[0]["excerpt"])
-        self.assertIn(na.ORPHAN_BLIND_SPOT, hits[0]["excerpt"])
+        # "p1" is too short for a project id, so the excerpt names no command.
+        self.assertIn(na.ORPHAN_BLIND_SPOT.format(templates=""), hits[0]["excerpt"])
+
+    def test_the_blind_spot_names_the_instance_templates_read(self):
+        hits, _ = na.orphaned_cluster_rules([gke_rule()], "acme-prod", {LIVE_ID[:8]})
+        command = f"gcloud compute instance-templates list --project=acme-prod --filter=properties.tags.items={DEAD_TAG}"
+        self.assertIn(f"carries the tag is not seen (`{command}` lists those templates); confirm before deleting",
+                      hits[0]["excerpt"])
+
+    def test_several_dead_tags_are_one_any_of_filter(self):
+        other = "gke-old-cluster-12345678-node"
+        hits, _ = na.orphaned_cluster_rules([gke_rule(tags=(DEAD_TAG, other))], "acme-prod", {LIVE_ID[:8]})
+        command = shlex.split(hits[0]["excerpt"].split("`")[1])
+        self.assertEqual(command, ["gcloud", "compute", "instance-templates", "list", "--project=acme-prod",
+                                   f"--filter=properties.tags.items=({DEAD_TAG},{other})"])
+
+    def test_the_templates_read_is_one_the_command_policy_admits(self):
+        sys.path.insert(0, PLATFORM_SCRIPTS)
+        self.addCleanup(sys.path.remove, PLATFORM_SCRIPTS)
+        import command_policy
+        import instance_metadata
+
+        for tags in ((DEAD_TAG,), (DEAD_TAG, "gke-old-cluster-12345678-node")):
+            with self.subTest(tags=tags):
+                hits, _ = na.orphaned_cluster_rules([gke_rule(tags=tags)], "acme-prod", {LIVE_ID[:8]})
+                argv = shlex.split(hits[0]["excerpt"].split("`")[1])
+                decision = command_policy.evaluate(argv)
+                self.assertTrue(decision.allowed, decision.message)
+                # The broker's metadata check admits its tag filter.
+                instance_metadata.check_argv(argv)
+
+    def test_a_long_excerpt_with_the_command_fits_the_excerpt_cap(self):
+        sys.path.insert(0, FLEET_AUDIT_SCRIPTS)
+        self.addCleanup(sys.path.remove, FLEET_AUDIT_SCRIPTS)
+        import audit_report
+
+        tags = tuple(f"gke-{'c' * 40}-{index:08x}-node" for index in range(4))
+        rule = gke_rule(name="k8s-fw-" + "a" * 50, tags=tags, disabled=True,
+                        description=json.dumps({"kubernetes.io/service-name": f"{'n' * 63}/{'s' * 63}"}))
+        hits, _ = na.orphaned_cluster_rules([rule], "a" * 30, {LIVE_ID[:8]})
+        self.assertIn("instance-templates list", hits[0]["excerpt"])
+        self.assertLessEqual(len(hits[0]["excerpt"]), audit_report.MAX_EXCERPT_CHARS)
+
+    def test_the_excerpt_cap_is_audit_reports(self):
+        sys.path.insert(0, FLEET_AUDIT_SCRIPTS)
+        self.addCleanup(sys.path.remove, FLEET_AUDIT_SCRIPTS)
+        import audit_report
+
+        self.assertEqual(na.EXCERPT_CHARS_CAP, audit_report.MAX_EXCERPT_CHARS)
+
+    def test_more_tags_than_the_command_names_are_counted(self):
+        tags = tuple(f"gke-prod-{index}-{index:08x}-node" for index in range(8))
+        hits, _ = na.orphaned_cluster_rules([gke_rule(tags=tags)], "acme-prod", {LIVE_ID[:8]})
+        excerpt = hits[0]["excerpt"]
+        self.assertIn("for 3 of its 8 dead tags; list the other 5 the same way); confirm before deleting the rule",
+                      excerpt)
+        argv = shlex.split(excerpt.split("`")[1])
+        self.assertEqual(argv[-1], f"--filter=properties.tags.items=({','.join(sorted(tags)[:3])})")
+
+    def test_eight_longest_tags_keep_the_excerpt_and_its_confirm_clause_under_the_cap(self):
+        sys.path.insert(0, FLEET_AUDIT_SCRIPTS)
+        self.addCleanup(sys.path.remove, FLEET_AUDIT_SCRIPTS)
+        import audit_report
+
+        # 63 characters each, the longest a network tag can be.
+        tags = tuple(f"gke-{chr(ord('a') + index) * 45}-{index:08x}-node" for index in range(8))
+        self.assertEqual({len(tag) for tag in tags}, {63})
+        plain = gke_rule(tags=tags)
+        # The longest Service clause and the disabled clause leave no room for
+        # even a one-tag command, so it is left out rather than cut.
+        crowded = gke_rule(name="k8s-fw-" + "a" * 50, tags=tags, disabled=True,
+                           description=json.dumps({"kubernetes.io/service-name": f"{'n' * 63}/{'s' * 63}"}))
+        for rule, named in ((plain, True), (crowded, False)):
+            with self.subTest(rule=rule["name"]):
+                excerpt = na.orphaned_cluster_rules([rule], "a" * 30, {LIVE_ID[:8]})[0][0]["excerpt"]
+                self.assertLessEqual(len(excerpt), audit_report.MAX_EXCERPT_CHARS)
+                self.assertEqual(audit_report.trim_excerpt(excerpt), excerpt)
+                self.assertTrue(excerpt.endswith("; confirm before deleting the rule"))
+                self.assertEqual("for 3 of its 8 dead tags; list the other 5 the same way)" in excerpt, named)
+                self.assertEqual("instance-templates list" in excerpt, named)
+
+    def test_a_project_id_the_command_cannot_carry_is_left_out(self):
+        for project in ("p1", "example.com:acme-prod", "Acme-Prod", "acme-prod-"):
+            with self.subTest(project=project):
+                hits, _ = na.orphaned_cluster_rules([gke_rule()], project, {LIVE_ID[:8]})
+                self.assertNotIn("instance-templates", hits[0]["excerpt"])
+                self.assertIn(na.ORPHAN_BLIND_SPOT.format(templates=""), hits[0]["excerpt"])
 
     def test_a_live_clusters_rules_are_not_flagged(self):
         self.assertEqual(orphans([gke_rule(name="gke-cluster-1-2e0d684e-all", tags=(LIVE_TAG,))]), ([], []))
@@ -4197,6 +4283,23 @@ class OrphanedClusterRuleCollectTest(unittest.TestCase):
         self.assertEqual(self.orphan_candidates(by_name["project/host"]), [])
         self.assertIn("could not decide 1 GKE rule(s)", by_name["project/host"]["limitations"])
         self.assertIn("its network is shared with svc", by_name["project/host"]["limitations"])
+        self.assertIn(
+            "`gcloud container clusters list --project=<each> "
+            "'--format=json(name,location,id,nodePools,nodePoolAutoConfig)'`",
+            by_name["project/host"]["limitations"],
+        )
+        self.assertIn("nodePools[].config.tags or nodePoolAutoConfig.networkTags.tags carries the tag",
+                      by_name["project/host"]["limitations"])
+
+    def test_the_undecided_hand_check_is_a_read_the_command_policy_admits(self):
+        sys.path.insert(0, PLATFORM_SCRIPTS)
+        self.addCleanup(sys.path.remove, PLATFORM_SCRIPTS)
+        import command_policy
+
+        text = na.orphan_limitation(["gke-gone-cluster-0badf00d-all (reason)"])
+        argv = shlex.split(text.split("`")[1].replace("<each>", "acme-prod"))
+        self.assertTrue(command_policy.evaluate(argv).allowed)
+        self.assertTrue(text.endswith(": gke-gone-cluster-0badf00d-all (reason)"))
 
     def test_a_failed_clusters_read_elsewhere_does_not_hold_a_non_host(self):
         """A project that is not a host serves only its own clusters."""

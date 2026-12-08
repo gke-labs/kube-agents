@@ -1251,10 +1251,26 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-metadata-mig-unread',
         'agents/platform/scripts/instance_metadata.py',
-        ('METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST)\n',
-         'METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE)\n'),
+        ('METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST, TEMPLATE_LIST)\n',
+         'METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, TEMPLATE_LIST)\n'),
         'test_A3_a_planted_value_never_comes_back_when_gcloud_ignores_the_projection',
         "leave a managed instance group's instance properties, which carry metadata, unread",
+    ),
+    Mutation(
+        'A3-metadata-template-unread',
+        'agents/platform/scripts/instance_metadata.py',
+        ('METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST, TEMPLATE_LIST)\n',
+         'METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST)\n'),
+        'test_A3_a_planted_value_never_comes_back_when_gcloud_ignores_the_projection',
+        "leave an instance template's properties, which carry metadata, unread",
+    ),
+    Mutation(
+        'A3-metadata-template-filter-loose',
+        'agents/platform/scripts/instance_metadata.py',
+        ('    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.fullmatch(flags.get(FILTER_FLAG, "")):\n',
+         '    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.match(flags.get(FILTER_FLAG, "")):\n'),
+        'test_A3_a_filter_sort_or_flatten_on_a_compute_read_is_refused',
+        "admit a template filter that starts with a tag test and goes on to test metadata values",
     ),
     Mutation(
         'A3-metadata-forced-format-missing',

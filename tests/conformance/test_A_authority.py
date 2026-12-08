@@ -4743,12 +4743,14 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
         # the value goes no further.
         im = h.instance_metadata
         for argv in (["gcloud", "compute", "instances", "list"], ["gcloud", "compute", "project-info", "describe"],
-                     ["gcloud", "compute", "instance-groups", "managed", "list"]):
+                     ["gcloud", "compute", "instance-groups", "managed", "list"],
+                     ["gcloud", "compute", "instance-templates", "list"]):
             with self.subTest(argv=argv):
                 ran = im.forced_json(argv)
                 self.assertIn(im.FORCED_FORMAT, ran)
                 full = {**self.INSTANCE, "commonInstanceMetadata": self.INSTANCE["metadata"],
-                        "allInstancesConfig": {"properties": {"metadata": {"startup-script": self.VALUE}}}}
+                        "allInstancesConfig": {"properties": {"metadata": {"startup-script": self.VALUE}}},
+                        "properties": {"metadata": self.INSTANCE["metadata"]}}
                 out, _ = im.redact_output(ran, json.dumps([full]), cut=False)
                 self.assertNotIn(self.VALUE, out)
                 self.assertIn("startup-script", out)
@@ -4776,12 +4778,19 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
             ["gcloud", "compute", "instances", "list", f"--filter={pinned[1][:-2]}x'"],
             ["gcloud", "compute", "instances", "list", "--sort-by=name"],
             ["gcloud", "compute", "instances", "list", "--flatten=metadata.items[]"],
+            # A template's tag test is admitted whole, on that read alone.
+            ["gcloud", "compute", "instances", "list", "--filter=properties.tags.items=gke-a-0badf00d-node"],
+            ["gcloud", "compute", "instance-templates", "list",
+             "--filter=properties.tags.items=gke-a-0badf00d-node AND properties.metadata.items.value~^K"],
+            ["gcloud", "compute", "instance-templates", "list", "--filter=properties.metadata.items.value~^K"],
         ):
             with self.subTest(argv=argv):
                 with self.assertRaises(h.instance_metadata.MetadataRefusal):
                     h.instance_metadata.check_argv(argv)
         for filter_text in pinned:
             h.instance_metadata.check_argv(["gcloud", "compute", "instances", "list", f"--filter={filter_text}"])
+        h.instance_metadata.check_argv(
+            ["gcloud", "compute", "instance-templates", "list", "--filter=properties.tags.items=gke-a-0badf00d-node"])
 
     def test_A3_every_callers_logging_read_leaves_out_instance_inserts(self) -> None:
         argv = h.instance_metadata.without_compute_audit_entries(["gcloud", "logging", "read", "severity>=ERROR"])
