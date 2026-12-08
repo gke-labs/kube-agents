@@ -87,7 +87,9 @@ version no hop or running image has holds the bus unless every server runs it, w
 takes the next step. A
 StatefulSet image newer than the record doesn't decide where the walk starts; the servers do.
 The hold rule: a server that answers with a version above the record raises the record, which the
-operator never lowers. Any change of the bus image waits for every server to answer, and the image
+operator never lowers. Any change of the bus image waits for every server to answer, except a roll
+back to the recorded version, a repair that goes ahead unless an unanswering server started on an
+image above the record (or one with no version tag) or its pod is missing. The image
 must be no older than the record and at most one released minor line above every server (2.13 was
 never released, so 2.12 to 2.14 is one line). Otherwise the bus is held, decided again on every
 reconcile. A hold offers a safe image when there is one, on the StatefulSet's server container

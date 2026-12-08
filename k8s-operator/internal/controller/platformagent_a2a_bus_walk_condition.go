@@ -84,6 +84,7 @@ func (r *PlatformAgentReconciler) busWalkProgressOf(agent *agentv1alpha1.Platfor
 // forgetA2ABusWalk drops a deleted PlatformAgent's walk memory.
 func (r *PlatformAgentReconciler) forgetA2ABusWalk(agent *agentv1alpha1.PlatformAgent) {
 	r.busWalkProgress.Delete(agent.UID)
+	r.busServersSeen.Delete(agent.UID)
 	prefix := string(agent.UID) + "/"
 	r.busWalkMigrationNoted.Range(func(k, _ any) bool {
 		if key, ok := k.(string); ok && strings.HasPrefix(key, prefix) {
@@ -211,7 +212,7 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 	if progress.StepAt.IsZero() {
 		progress.StepAt = now
 	}
-	gate := r.readA2ABusWalkGate(ctx, agent, sts, hop)
+	gate := r.readA2ABusWalkGateFrom(ctx, agent, sts, hop, srv)
 	if gate.Settled && progress.SettledAt.IsZero() {
 		progress.SettledAt = now
 	}

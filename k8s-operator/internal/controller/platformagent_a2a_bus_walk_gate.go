@@ -32,6 +32,13 @@ type a2aBusGateResult struct {
 // server down (#7104), which says nothing about the hop. One read; the walk
 // counts reads (a2aBusWalkDwell), so a passing blip can't advance it.
 func (r *PlatformAgentReconciler) readA2ABusWalkGate(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, hop a2aBusServerVersion) a2aBusGateResult {
+	return r.readA2ABusWalkGateFrom(ctx, agent, sts, hop, a2aBusServers{})
+}
+
+// readA2ABusWalkGateFrom is readA2ABusWalkGate deciding the servers' versions
+// from srv when it was read this reconcile, so the step is decided on the
+// same read the guard's final gate checks (the hold rule's one read).
+func (r *PlatformAgentReconciler) readA2ABusWalkGateFrom(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, hop a2aBusServerVersion, srv a2aBusServers) a2aBusGateResult {
 	fail := func(settled bool, format string, args ...any) a2aBusGateResult {
 		return a2aBusGateResult{Settled: settled, Failed: fmt.Sprintf(format, args...)}
 	}
@@ -44,7 +51,10 @@ func (r *PlatformAgentReconciler) readA2ABusWalkGate(ctx context.Context, agent 
 	} else if state == busJobRunning {
 		return fail(true, "the provision Job is running")
 	}
-	versions, err := r.readA2ABusRunningVersions(ctx, agent, sts)
+	versions, err := srv.running, error(nil)
+	if !srv.read || len(srv.running) == 0 {
+		versions, err = r.readA2ABusRunningVersions(ctx, agent, sts)
+	}
 	if err != nil {
 		return fail(true, "the bus servers can't be listed")
 	}

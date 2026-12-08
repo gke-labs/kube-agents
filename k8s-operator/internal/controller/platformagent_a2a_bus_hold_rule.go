@@ -121,7 +121,13 @@ func (r *PlatformAgentReconciler) a2aBusPodsSignature(ctx context.Context, agent
 		if p.Status.StartTime != nil {
 			start = p.Status.StartTime.UTC().String()
 		}
-		parts = append(parts, strings.Join([]string{p.Name, string(p.UID), start, image, string(p.Status.Phase)}, "|"))
+		restarts := 0
+		for _, cs := range p.Status.ContainerStatuses {
+			if cs.Name == a2aNATSServerContainer {
+				restarts = int(cs.RestartCount)
+			}
+		}
+		parts = append(parts, strings.Join([]string{p.Name, string(p.UID), start, image, string(p.Status.Phase), fmt.Sprint(restarts)}, "|"))
 	}
 	sort.Strings(parts)
 	return strings.Join(parts, ";")
@@ -140,16 +146,17 @@ func (r *PlatformAgentReconciler) a2aBusPodsChanged(ctx context.Context, agent *
 // least one server.
 const a2aBusUnsafeRoll = "UnsafeRoll"
 
-// a2aBusUnsafeTarget reports which servers x would start below n or move
-// more than one released line, as "pod runs version" phrases; empty when x
-// is safe for every server that answered.
+// a2aBusUnsafeTarget reports which servers that answered x would move down
+// or more than one released line, as "pod runs version" phrases; empty when
+// x is safe for each of them. x below n (the newest that has run) is unsafe
+// on its own, whatever the servers: the caller checks that first.
 func a2aBusUnsafeTarget(x, n a2aBusServerVersion, servers a2aBusServers) []string {
 	var bad []string
 	for _, rv := range servers.running {
 		if rv.Err != nil || rv.Down {
 			continue
 		}
-		if x.Less(n) || !a2aBusStepAllowed(rv.Version, x) {
+		if !a2aBusStepAllowed(rv.Version, x) {
 			bad = append(bad, fmt.Sprintf("%s runs %s", rv.Pod, rv.Version))
 		}
 	}
@@ -159,7 +166,11 @@ func a2aBusUnsafeTarget(x, n a2aBusServerVersion, servers a2aBusServers) []strin
 // a2aBusUnsafeRollMessage says why the bus is held under the hold rule and
 // the ways out.
 func a2aBusUnsafeRollMessage(kept string, x, n a2aBusServerVersion, bad []string) string {
-	if a2aBusStepAllowedForAll(n, bad) && !x.Less(n) {
+	if x.Less(n) {
+		return fmt.Sprintf("%s: it is NATS server %s, older than %s, which has run on the stores (the %s annotation records it), and an older server isn't promised to read a newer one's stores. Set an image at NATS server %s or later, at most one released line above every server.",
+			kept, x, n, a2aBusVersionAnnotation, n)
+	}
+	if a2aBusStepAllowedForAll(n, bad) {
 		return fmt.Sprintf("%s: NATS server %s is more than one released minor line above a server (%s), which upstream doesn't support in one step. The operator holds the bus; set an image at most one released line above every server, or leave the image to the operator, which steps one line at a time.",
 			kept, x, strings.Join(bad, ", "))
 	}
@@ -178,4 +189,49 @@ func a2aBusStepAllowedForAll(n a2aBusServerVersion, bad []string) bool {
 		}
 	}
 	return true
+}
+
+// a2aBusContainerStarted reports whether the pod's server container has ever
+// run: a pod waiting on its image (ErrImagePull, ImagePullBackOff) never
+// started it, and wrote nothing to the stores.
+func a2aBusContainerStarted(p *corev1.Pod) bool {
+	for _, cs := range p.Status.ContainerStatuses {
+		if cs.Name != a2aNATSServerContainer {
+			continue
+		}
+		return cs.RestartCount > 0 || cs.State.Running != nil || cs.State.Terminated != nil || cs.LastTerminationState.Terminated != nil
+	}
+	return false
+}
+
+// a2aBusUnreadBlockers names each server that didn't answer and may have run
+// a version above rec, which blocks a roll to rec: a missing pod (its last
+// version can't be known), and a pod whose server container has started on
+// an image whose tag is above rec, says no version, or is a pre-release. A
+// pod whose container never started is ignored, since it wrote nothing.
+func (r *PlatformAgentReconciler) a2aBusUnreadBlockers(ctx context.Context, agent *agentv1alpha1.PlatformAgent, srv a2aBusServers, rec a2aBusServerVersion) []string {
+	var out []string
+	for _, rv := range srv.running {
+		if rv.Err == nil && !rv.Down {
+			continue
+		}
+		pod := &corev1.Pod{}
+		if err := r.podReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: rv.Pod}, pod); err != nil {
+			out = append(out, rv.Pod+" (missing)")
+			continue
+		}
+		if !a2aBusContainerStarted(pod) {
+			continue
+		}
+		image := ""
+		for _, c := range pod.Spec.Containers {
+			if c.Name == a2aNATSServerContainer {
+				image = c.Image
+			}
+		}
+		if v, ok := a2aBusImageVersion(image); !ok || rec.Less(v) {
+			out = append(out, rv.Pod+" ("+image+")")
+		}
+	}
+	return out
 }

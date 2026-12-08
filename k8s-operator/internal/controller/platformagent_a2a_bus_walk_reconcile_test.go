@@ -752,6 +752,8 @@ func TestTheRecordFollowsTheNewestServerNotTheStatefulSetsImage(t *testing.T) {
 // is held rather than rendered older (#8526).
 func TestAnUnreadableServerUnderANewerImageHoldsTheBus(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
+	// The unread server has started on the hand-set image, above the record.
+	setBusServerPod(t, rig, "test-agent-a2a-nats-2", defaultA2ANATSImage, true)
 	r := rig.poller.r
 	inner := r.busVarz
 	r.busVarz = func(ctx context.Context, a *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error) {
@@ -1061,5 +1063,143 @@ func TestTheHoldRuleReadsASteadyBusOnlyWhenAPodChanges(t *testing.T) {
 	}
 	if rig.reconcile(); reads == 0 {
 		t.Fatal("a restarted pod triggered no /varz read")
+	}
+	// A container restarted in place (same pod, same start time) too.
+	reads = 0
+	rig.reconcile()
+	if err := rig.cl.Get(context.Background(), types.NamespacedName{Namespace: "test-ns", Name: "test-agent-a2a-nats-0"}, pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: a2aNATSServerContainer, RestartCount: 1}}
+	if err := rig.cl.Status().Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	reads = 0
+	if rig.reconcile(); reads == 0 {
+		t.Fatal("a container restarted in place triggered no /varz read")
+	}
+}
+
+// Hold rule: a walking reconcile reads each server once; the gate decides
+// the step on the same read the final gate checks (#8568).
+func TestTheHoldRuleReadsEachServerOnceWhileWalking(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
+	r := rig.poller.r
+	inner := r.busVarz
+	reads := map[string]int{}
+	r.busVarz = func(ctx context.Context, a *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error) {
+		reads[pod.Name]++
+		return inner(ctx, a, pod)
+	}
+	rig.reconcile()
+	for pod, n := range reads {
+		if n != 1 {
+			t.Errorf("%s read %d times in one walking reconcile, want once", pod, n)
+		}
+	}
+}
+
+// Hold rule: a pin on a bus with no record is judged against the newest
+// server, which is recorded, and its message says the pin is older, without
+// calling servers on the pin's own line lagging.
+func TestTheHoldRuleJudgesARecordlessPinAgainstTheNewestServer(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.12.15", busWalkImage21215, "")
+	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	t.Setenv(a2aNATSImageEnvVar, busWalkImage21215)
+	for pass := 1; pass <= 2; pass++ {
+		g := rig.reconcile()
+		if g.image == busWalkImage21215 && g.message == "" {
+			t.Fatalf("pass %d = %+v; want the 2.12.15 pin refused under a server on 2.14.10", pass, g)
+		}
+		if strings.Contains(g.message, "no image is safe") || strings.Contains(g.message, "test-agent-a2a-nats-0 runs") {
+			t.Fatalf("pass %d message = %q; want the pin called older, no servers called lagging", pass, g.message)
+		}
+	}
+	if rig.record() != "2.14.10" {
+		t.Fatalf("record %s, want 2.14.10", rig.record())
+	}
+}
+
+// setBusServerPod gives a rig pod a server container on image, which has run
+// (started) or is still waiting on its image.
+func setBusServerPod(t *testing.T, rig *walkRig, name, image string, started bool) {
+	t.Helper()
+	pod := &corev1.Pod{}
+	if err := rig.cl.Get(context.Background(), types.NamespacedName{Namespace: "test-ns", Name: name}, pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: a2aNATSServerContainer, Image: image})
+	if err := rig.cl.Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	cs := corev1.ContainerStatus{Name: a2aNATSServerContainer, Image: image}
+	if started {
+		cs.RestartCount = 3
+		cs.State.Waiting = &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}
+	} else {
+		cs.State.Waiting = &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}
+	}
+	pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, cs)
+	if err := rig.cl.Status().Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// unreadBusServers makes the named servers' /varz fail.
+func unreadBusServers(rig *walkRig, names ...string) {
+	r := rig.poller.r
+	inner := r.busVarz
+	down := map[string]bool{}
+	for _, n := range names {
+		down[n] = true
+	}
+	r.busVarz = func(ctx context.Context, a *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error) {
+		if down[pod.Name] {
+			return a2aBusVarz{}, errors.New("connection refused")
+		}
+		return inner(ctx, a, pod)
+	}
+}
+
+// Hold rule amendment: a hand downgrade below the record is repaired by a
+// roll back to the record even with a server unread, when that server
+// started on the downgraded image (below the record), on both passes.
+func TestTheHoldRuleRepairsAHandDowngradeWithAServerUnread(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", busWalkImage21215, recJSON("2.14.10"))
+	setBusServerPod(t, rig, "test-agent-a2a-nats-2", busWalkImage21215, true)
+	unreadBusServers(rig, "test-agent-a2a-nats-2")
+	for pass := 1; pass <= 2; pass++ {
+		if g := rig.reconcile(); g.image != defaultA2ANATSImage {
+			t.Fatalf("pass %d = %+v; want the roll back to the recorded 2.14.10", pass, g)
+		}
+	}
+}
+
+// Hold rule amendment: a bus whose servers never started (a broken image
+// that never pulled) is rolled back to the record, on both passes.
+func TestTheHoldRuleRepairsABusWhoseServersNeverStarted(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", "nats:2.14.10-alpin", recJSON("2.14.10"))
+	names := []string{"test-agent-a2a-nats-0", "test-agent-a2a-nats-1", "test-agent-a2a-nats-2"}
+	for _, n := range names {
+		setBusServerPod(t, rig, n, "nats:2.14.10-alpin", false)
+	}
+	unreadBusServers(rig, names...)
+	for pass := 1; pass <= 2; pass++ {
+		if g := rig.reconcile(); g.image != defaultA2ANATSImage {
+			t.Fatalf("pass %d = %+v; want the roll back to the operator's 2.14.10", pass, g)
+		}
+	}
+}
+
+// Hold rule amendment's guard: an unread server that started on an image
+// above the record blocks the roll to the record, naming it, on both passes.
+func TestTheHoldRuleHoldsARepairWhenAnUnreadServerStartedAboveTheRecord(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", "mirror.example/x/nats:2.15.0-alpine", recJSON("2.14.10"))
+	setBusServerPod(t, rig, "test-agent-a2a-nats-2", "mirror.example/x/nats:2.15.0-alpine", true)
+	unreadBusServers(rig, "test-agent-a2a-nats-2")
+	for pass := 1; pass <= 2; pass++ {
+		if g := rig.reconcile(); g.image != "" || !strings.Contains(g.message, "test-agent-a2a-nats-2 (mirror.example/x/nats:2.15.0-alpine)") {
+			t.Fatalf("pass %d = %+v; want the roll held, naming the server that started on 2.15.0", pass, g)
+		}
 	}
 }
