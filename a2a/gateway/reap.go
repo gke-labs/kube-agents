@@ -22,6 +22,9 @@ const (
 	// primer, so one giant artifact cannot crowd every other task out of a
 	// fresh pod's first input.
 	primerTaskResultCap = 2000
+	// primerCheckpointLabel heads a conversation's checkpoint in the
+	// primer (primerFromCheckpoint).
+	primerCheckpointLabel = "Your own summary of this conversation before the turns below"
 )
 
 // noFirstEventNotice is what the reap scan posts, once per task, when a
@@ -78,6 +81,11 @@ func (g *Gateway) reapOnce(ctx context.Context) {
 		g.reapCursor = nextCursor
 	}
 	g.mu.Unlock()
+	// The checkpoint sweep rides a pass that finished its records, on
+	// what's left of the pass's budget.
+	if done {
+		g.sweepCheckpoints(ctx)
+	}
 }
 
 func (g *Gateway) reapSession(ctx context.Context, rec *SessionRecord) {
@@ -96,6 +104,11 @@ func (g *Gateway) reapSession(ctx context.Context, rec *SessionRecord) {
 				g.log.Error("reap: session record delete failed", "session", fresh.Key, "err", err)
 			} else {
 				g.log.Info("reaped expired session record", "session", fresh.Key, "lastActivity", fresh.LastActivity)
+				// Its checkpoint goes with it; a failed delete is left for
+				// the sweep.
+				if err := g.reg.DeleteCheckpoint(ctx, fresh.Key); err != nil {
+					g.log.Warn("reap: checkpoint delete failed", "session", fresh.Key, "err", err)
+				}
 				if err := g.reg.DropDoorTasks(ctx, fresh); err != nil {
 					g.log.Warn("reap: door task index cleanup failed", "session", fresh.Key, "err", err)
 				}
@@ -342,19 +355,31 @@ func (g *Gateway) requesterExpired(rec *SessionRecord, now time.Time) bool {
 //
 // It also returns the people behind every turn it replays (each turn's
 // requester and steer authors), the mark when one of them is no longer on
-// record, and the oldest turn's start. The pod reads what they said, so a
+// record, and the oldest replayed turn's start: with turns dropped to fit,
+// that is the opening turn's, so the set's AskTTL clock starts there. The
+// pod reads what they said, so a
 // delegation from it is checked against them too (seedSessionAuthors, in
-// ensureSessionPod), exactly as a wake carries its parent's set. Task-stream retention bounds how far back this
-// reaches, deliberately: a three-day-silent thread restarting with fresh
-// context beats a bot that suddenly remembers June. Session files are cache;
-// the stream is the record.
+// ensureSessionPod), exactly as a wake carries its parent's set. Without a
+// checkpoint, task-stream retention bounds how far back this reaches. Session
+// files are cache; the stream is the record.
+//
+// When the conversation has a checkpoint the primer may replay
+// (rehydrationCheckpoint), it stands in for the turns before its Through
+// task: the primer is the summary plus the turns from Through on, and the
+// people are the checkpoint's authors plus those turns'. A checkpoint lives
+// until its record is deleted at SessionTTL, so it reaches back past both
+// the stream's retention and AskTTL; its authors' hashed ids live with it
+// (checkpointAuthorsLive).
 func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord, current string) (primer string, authors []TaskRequester, unknown bool, since time.Time) {
+	// A checkpoint stands in for the turns before its Through task, which
+	// the loop then skips; the turns from Through on are replayed verbatim.
+	cp, from := g.rehydrationCheckpoint(ctx, rec)
 	var turns []string
 	var people [][]TaskRequester // each kept turn's requester and steer authors
 	var started []time.Time
 	var overflow []bool
-	for _, ref := range rec.Tasks {
-		if ref.ID == current {
+	for i, ref := range rec.Tasks {
+		if ref.ID == current || i < from {
 			continue
 		}
 		// A turn whose people are no longer on record (cleared by the ask
@@ -427,14 +452,24 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 		}
 		turns = append(turns, turn.String())
 	}
-	if len(turns) == 0 {
+	var kept []int
+	switch {
+	case cp != nil:
+		primer, kept = primerFromCheckpoint(cp.Text, turns)
+		// The checkpoint's people join with no age of their own; the set
+		// ages from the turns replayed beside them (checkpointAuthorsLive
+		// says why).
+		authors = append(authors, cp.Authors...)
+		unknown = cp.AuthorsUnknown
+	case len(turns) == 0:
 		return "", nil, false, time.Time{}
+	default:
+		primer, kept = primerFromTurns(turns)
 	}
-	primer, first := primerFromTurns(turns)
 	// Only the turns the primer carries count: a turn dropped to fit is
 	// text the pod never reads, and counting its people would overflow the
 	// incarnation's set in a busy conversation and refuse every delegation.
-	for i := first; i < len(turns); i++ {
+	for _, i := range kept {
 		authors = append(authors, people[i]...)
 		unknown = unknown || overflow[i]
 		if !started[i].IsZero() && (since.IsZero() || started[i].Before(since)) {
@@ -444,38 +479,133 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 	return primer, authors, unknown, since
 }
 
-// primerHeader and primerOmitted open the primer; the second only when
-// earlier turns were dropped to fit.
+// primerHeader opens the primer; primerOmitted marks the place where turns
+// were dropped to fit, only when some were.
 const (
 	primerHeader  = "Transcript primer, replayed from the task stream for this conversation:\n"
-	primerOmitted = "\n(Earlier turns are omitted to fit.)\n"
+	primerOmitted = "\n(Turns are omitted here to fit.)\n"
 )
 
-// primerFromTurns joins the turns oldest first, keeping the newest that fit
-// primerCap and dropping whole turns from the front, since a follow-up needs
-// the most recent context most. spawn.go's truncateRunes stays as the
-// backstop for a single turn larger than the cap. It returns the primer and
-// the index of the first turn it kept, so the caller counts the people of
-// the kept turns only.
-func primerFromTurns(turns []string) (string, int) {
+// primerFromTurns joins the turns oldest first within primerCap. When they
+// don't all fit, it keeps the opening turn and then the newest turns that
+// fit beside it, dropping whole turns from the middle: a follow-up needs the
+// most recent context most, and the opening turn is where a conversation
+// usually says what it is about (#8064: a fact stated first was gone after
+// three full turns). An opening turn too large to sit beside the newest turn
+// is dropped like any other, and the newest turns fill the cap. spawn.go's
+// truncateRunes stays as the backstop for a single turn larger than the cap.
+// It returns the primer and the indices of the turns it kept, ascending, so
+// the caller counts the people of the kept turns only.
+func primerFromTurns(turns []string) (string, []int) {
 	budget := primerCap - len(primerHeader) - len(primerOmitted)
+	total := 0
+	for _, t := range turns {
+		total += len(t)
+	}
+	if total <= budget+len(primerOmitted) {
+		return joinPrimerTurns(turns, allTurns(len(turns)), -1), allTurns(len(turns))
+	}
+	last := len(turns) - 1
+	head := 0 // turns kept from the front: the opening turn, or none
+	if last > 0 && len(turns[0])+len(turns[last]) <= budget {
+		head = 1
+		budget -= len(turns[0])
+	}
 	start, size := len(turns), 0
-	for start > 0 && size+len(turns[start-1]) <= budget {
+	for start > head && size+len(turns[start-1]) <= budget {
 		start--
 		size += len(turns[start])
 	}
 	if start == len(turns) {
-		start = len(turns) - 1 // one turn alone past the cap: the backstop cuts it
+		start = last // one turn alone past the cap: the backstop cuts it
+	}
+	kept := allTurns(head)
+	for i := start; i < len(turns); i++ {
+		kept = append(kept, i)
+	}
+	gap := -1
+	if start > head {
+		gap = head // the note goes after the head, where turns were dropped
+	}
+	return joinPrimerTurns(turns, kept, gap), kept
+}
+
+// primerFromCheckpoint is the primer when the conversation has a
+// checkpoint: the summary, then the newest of the turns after it that fit
+// beside it, dropping whole turns from the oldest end, with primerOmitted
+// where some were. There's no opening-turn rule here; the summary covers the
+// opening. It returns the primer and the kept turns' indices, ascending.
+func primerFromCheckpoint(summary string, turns []string) (string, []int) {
+	block := "\n" + primerFenced(primerCheckpointLabel, summary)
+	budget := primerCap - len(primerHeader) - len(block)
+	total := 0
+	for _, t := range turns {
+		total += len(t)
+	}
+	start := 0
+	if total > budget {
+		budget -= len(primerOmitted)
+		start, total = len(turns), 0
+		for start > 0 && total+len(turns[start-1]) <= budget {
+			start--
+			total += len(turns[start])
+		}
 	}
 	var b strings.Builder
 	b.WriteString(primerHeader)
+	b.WriteString(block)
 	if start > 0 {
 		b.WriteString(primerOmitted)
 	}
-	for _, t := range turns[start:] {
-		b.WriteString(t)
+	var kept []int
+	for i := start; i < len(turns); i++ {
+		b.WriteString(turns[i])
+		kept = append(kept, i)
 	}
-	return b.String(), start
+	return b.String(), kept
+}
+
+// rehydrationCheckpoint returns the conversation's checkpoint when the
+// primer may replay it, and the index in rec.Tasks of the first turn it
+// doesn't cover; nil and 0 otherwise, and the transcript primer runs as it
+// always has. A read that fails is no checkpoint: it's a cache.
+func (g *Gateway) rehydrationCheckpoint(ctx context.Context, rec *SessionRecord) (*ContextCheckpoint, int) {
+	cp, err := g.reg.GetCheckpoint(ctx, rec.Key)
+	if err != nil {
+		g.log.Warn("rehydration: checkpoint read failed; replaying the transcript", "session", rec.Key, "err", err)
+		return nil, 0
+	}
+	if cp == nil {
+		return nil, 0
+	}
+	from, ok := cp.applies(rec)
+	if !ok {
+		return nil, 0
+	}
+	return cp, from
+}
+
+// allTurns is the indices 0..n-1.
+func allTurns(n int) []int {
+	idx := make([]int, n)
+	for i := range idx {
+		idx[i] = i
+	}
+	return idx
+}
+
+// joinPrimerTurns writes the header and the kept turns in order, with
+// primerOmitted before kept[gap] (gap -1: nothing was dropped).
+func joinPrimerTurns(turns []string, kept []int, gap int) string {
+	var b strings.Builder
+	b.WriteString(primerHeader)
+	for n, i := range kept {
+		if n == gap {
+			b.WriteString(primerOmitted)
+		}
+		b.WriteString(turns[i])
+	}
+	return b.String()
 }
 
 // primerTurnEnd says how a turn that didn't complete ended (failed,
