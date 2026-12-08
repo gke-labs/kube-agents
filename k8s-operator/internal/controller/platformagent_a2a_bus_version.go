@@ -332,7 +332,20 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	case recErr != nil:
 		d = guardA2ABusImage(want, rec, recErr, live)
 	case pinned:
+		// A pin is judged against the newest server too: one above the
+		// record has written the stores with its version, which becomes the
+		// record, so a pin below it is refused rather than rendered over it.
+		var raised *a2aBusVersionRecord
+		if rec != nil {
+			if newest, known := r.a2aBusNewestServer(ctx, agent, stsRead); known && rec.Version.Less(newest) {
+				raised = &a2aBusVersionRecord{Version: newest}
+				rec = raised
+			}
+		}
 		d = guardA2ABusImage(want, rec, recErr, live)
+		if raised != nil && d.Record == nil {
+			d.Record = raised
+		}
 		if d.Refused == "" {
 			// A refused pin isn't what runs; A2ABusImageHeld reports it.
 			version = a2aBusPinnedState(want, wantV, wantVersioned)
@@ -370,8 +383,12 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			// The servers are read here too: one above the record (an image
 			// set and reverted by hand, say) has written the stores with
 			// it, so it becomes the record. If every server runs it, the
-			// walk goes on from there; if not, any image would take a
-			// server down or several versions up, so the bus is held. A
+			// walk goes on from there; if not, the bus is held: the operator
+			// won't choose between taking a server down and taking others
+			// several versions up. The hold's advice is the newest version,
+			// never one below a server; following it can still move a
+			// server behind more than one version, which the person doing
+			// it decides. A
 			// server that can't be read leaves the record as it is: a pod
 			// restarting in a roll mustn't hold the walk, and a hold reads
 			// the servers again before it advises anything.

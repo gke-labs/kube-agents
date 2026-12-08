@@ -891,7 +891,20 @@ func TestAServerAboveTheRecordUnderTheRecordedStepsImageRaisesTheRecord(t *testi
 	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
 	rig.version["test-agent-a2a-nats-2"] = "2.12.15"
 	g := rig.reconcile()
-	if rig.record() != "2.12.15" || g.image == busWalkImage21117 {
-		t.Fatalf("guard = %+v, record %s; want the record at 2.12.15 and the 2.11.17 image not rendered", g, rig.record())
+	if rig.record() != "2.12.15" || g.image != "" || !strings.Contains(g.message, "set the bus StatefulSet's server container image to one that is NATS server 2.12.15") {
+		t.Fatalf("guard = %+v, record %s; want the record at 2.12.15, the bus held, and 2.12.15 advised", g, rig.record())
+	}
+}
+
+// A pin is judged against the newest server too: a pinned image above a
+// stale record but below a running server is refused, not rendered over it
+// (#8568 review).
+func TestAPinBelowARunningServerIsRefusedThoughAboveTheRecord(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.12.15", busWalkImage21215, recJSON("2.12.15"))
+	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	t.Setenv(a2aNATSImageEnvVar, "mirror.example/x/nats:2.12.16-alpine")
+	g := rig.reconcile()
+	if g.image == "mirror.example/x/nats:2.12.16-alpine" || rig.record() != "2.14.10" || !strings.Contains(g.message, "2.14.10") {
+		t.Fatalf("guard = %+v, record %s; want the 2.12.16 pin refused and the record at 2.14.10", g, rig.record())
 	}
 }

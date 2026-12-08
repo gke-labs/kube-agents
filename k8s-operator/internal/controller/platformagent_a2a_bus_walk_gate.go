@@ -25,7 +25,7 @@ type a2aBusGateResult struct {
 
 // readA2ABusWalkGate reads whether the bus is current on hop: the StatefulSet
 // settled with no provision Job running, every server reporting hop from its
-// /varz, BusStreamsPresent True, and, on a bus of more than one server, the
+// /varz, BusStreamsPresent True on one server (not False on several), and, on a bus of more than one server, the
 // meta group formed with every server current and every stream's replicas
 // current by its own leader's report, with at least one stream seen. It reads the servers only, never a client
 // operation: an ephemeral consumer create can hang on these versions with a

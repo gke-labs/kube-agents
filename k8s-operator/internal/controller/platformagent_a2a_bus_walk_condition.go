@@ -169,21 +169,15 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 			// an image that isn't it (another version, or one whose tag says
 			// none): stepping from the record could start a server lines
 			// away from the stores. The bus is held, as the guard holds it on
-			// a record it can't use. The newest server decides the record it
-			// holds on: a server newer than the record has written the stores,
-			// which is remembered even if it is put back, and the hold's
-			// advice must never name an image below a server that runs. If a
-			// server can't be read, the newest isn't known, and the bus is
-			// held until every server answers.
-			newest, known := r.a2aBusNewestServer(ctx, agent, sts)
-			if !known {
+			// a record it can't use. The guard has already raised the record
+			// to the newest server it could read, so the hold's advice (an
+			// image at the record) is never below a server that runs. If a
+			// server can't be read now, the newest isn't known, and the bus
+			// is held without advice until every server answers.
+			if _, known := r.a2aBusNewestServer(ctx, agent, sts); !known {
 				return a2aBusWalkStep{decision: a2aBusImageDecision{Refused: a2aBusServersUnread, Live: live, Record: seeded}}
 			}
-			record := seeded
-			if hop.Less(newest) {
-				record = &a2aBusVersionRecord{Version: newest}
-			}
-			return a2aBusWalkStep{decision: a2aBusImageDecision{Refused: a2aBusRecordAhead, Live: live, Record: record}}
+			return a2aBusWalkStep{decision: a2aBusImageDecision{Refused: a2aBusRecordAhead, Live: live, Record: seeded}}
 		}
 		// No bus runs (the StatefulSet is gone, the volumes kept), or every
 		// server runs the recorded version from an image the operator can't
