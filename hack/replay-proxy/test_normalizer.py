@@ -255,6 +255,41 @@ class TemplateHashTest(unittest.TestCase):
         for same in (True, False):
             self.assertNotEqual(fp(convo("7d4b9c8f6d", same)), fp(convo("5c65f5fdf7", same)))
 
+    def test_every_literal_path_of_the_walk_keeps_a_later_pods_hash_literal(self):
+        # Each way the walk can keep an earlier ReplicaSet name as written: a JSON key, a re-padded
+        # table, a table a rule took a line break from, an escaped or shortened name, a JSON number.
+        pods = "web-{h}-x2k9p   CrashLoopBackOff"
+        earlier = {
+            "json key": json.dumps({"replicasets": {"web-7d4b9c8f6d": {"ready": 0, "status": "stalled"}}}),
+            "re-padded table": "NAME             DESIRED   CURRENT   READY   AGE\nweb-7d4b9c8f6d   1         1         0       40d",
+            "table left as written": "NAME        NOTE\nweb-1       Thursday, November\n05, 2026    web-7d4b9c8f6d",
+            "escaped dash": "RS web\\u002d7d4b9c8f6d stalled",
+            "shortened": "RS web-7d4b9c8\u2026 stalled",
+        }
+        self.assertTrue(norm(earlier["re-padded table"]).startswith(normalizer.TABLE_MARKER))
+        self.assertTrue(normalizer.table_regions(earlier["table left as written"]))
+        self.assertNotIn(normalizer.TABLE_MARKER, norm(earlier["table left as written"]))
+        for name, first in earlier.items():
+            self.assertNotEqual(fp(request(first, pods.format(h="7d4b9c8f6d"))),
+                                fp(request(first, pods.format(h="5c65f5fdf7"))), name)
+        number = json.dumps({"replicas": 24567898})
+        self.assertNotEqual(fp(request(number, "pod-template-hash=24567898")),
+                            fp(request(number, "pod-template-hash=98765422")))
+
+    def test_a_json_key_names_the_replicaset_its_own_pods_sit_under(self):
+        def tree(h):
+            return json.dumps({"web-7d4b9c8f6d": {"pods": ["web-%s-x2k9p" % h]}})
+        self.assertNotEqual(fp(request(tree("7d4b9c8f6d"))), fp(request(tree("5c65f5fdf7"))))
+
+    def test_a_pods_table_before_the_replicasets_table_binds_both(self):
+        def tables(h):
+            return ["NAME               READY   STATUS\nweb-%s-x2k9p   1/1     Running" % h,
+                    "NAME             DESIRED   CURRENT   READY   AGE\nweb-%s   1         1         1       40d" % h]
+        replicasets = normalizer.normalize_request(request(*tables("7d4b9c8f6d")), NOW).messages[1]["content"]
+        self.assertTrue(replicasets.startswith(normalizer.TABLE_MARKER))
+        self.assertIn("\nweb-⟦PODHASH_1⟧   1", replicasets)
+        self.assertEqual(fp(request(*tables("7d4b9c8f6d"))), fp(request(*tables("5c65f5fdf7"))))
+
     def test_a_label_named_first_binds_and_keys_its_pods_with_it(self):
         first = "Selector: app=web,pod-template-hash={h}"
         self.assertNotEqual(fp(request(first.format(h="7d4b9c8f6d"), "web-7d4b9c8f6d-x2k9p")),

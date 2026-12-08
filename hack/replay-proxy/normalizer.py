@@ -413,9 +413,10 @@ POD_KUBELET_NS_AFTER = r"(?=_[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\()"
 # one, holds it as a whole token, as a ReplicaSet's name does
 # (template_hash_refs). So pods of one rollout key alike across runs, while a
 # pod from another ReplicaSet than the one the request names keys differently.
-# A hash the key already kept literal, a ReplicaSet named in an earlier string
-# than any pod of it, stays literal for the whole request
-# (Mapping.literal_hash_tokens): bound later, the earlier literal would no
+# A hash the key already kept literal anywhere (a ReplicaSet named in an
+# earlier string than any pod of it, in text, a JSON key, an escaped or a
+# shortened name) stays literal for the whole request
+# (Mapping.hash_kept_literal): bound later, the earlier literal would no
 # longer say whether the pods are that ReplicaSet's. Binding follows walk
 # order only, so a message's key never depends on the messages after it.
 TEMPLATE_HASH_CLASS = "PODHASH"
@@ -433,9 +434,11 @@ TEMPLATE_HASH_RE = re.compile(POD_NAME_START + r"(" + TEMPLATE_HASH + r")(?=-" +
 # The label's key in a parsed JSON object, whose value is the bare hash.
 TEMPLATE_HASH_LABEL_KEY = "pod-template-hash"
 TEMPLATE_HASH_FULL_RE = re.compile(TEMPLATE_HASH)
-# A run of the hash alphabet as a whole token in walked text: what
-# Mapping.literal_hash_tokens collects.
-HASH_SHAPED_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(" + TEMPLATE_HASH + r")(?![A-Za-z0-9])")
+# A run of the hash alphabet in walked text, whatever borders it: what
+# Mapping.literal_hash_runs collects. As long as a hash's shortest, so a name
+# shortened to its first characters (`web-7d4b9c8…`) still counts.
+HASH_ALPHABET_RUN_MIN = 6
+HASH_ALPHABET_RUN_RE = re.compile(r"[" + K8S_SAFE + r"]{" + str(HASH_ALPHABET_RUN_MIN) + r",}")
 # The label as `--show-labels` (`=`), YAML (`: `) or JSON (`": "`, its quotes
 # maybe backslash-escaped) writes it.
 TEMPLATE_HASH_LABEL_RE = re.compile(
@@ -1270,10 +1273,14 @@ class Mapping:
     # Stamps the key left literal (Normalizer.stamp_recent), which an answer may
     # repeat: has_identifier refuses any other stamp.
     literal_stamps: set = field(default_factory=set)
-    # Runs of the template-hash alphabet the key kept literal as whole tokens
-    # (HASH_SHAPED_TOKEN_RE), which a pod name or label met later must not bind
-    # (Normalizer.id_placeholder).
-    literal_hash_tokens: set = field(default_factory=set)
+    # Runs of the template-hash alphabet the key kept literal
+    # (HASH_ALPHABET_RUN_RE), which a pod name or label met later must not bind
+    # a hash inside or a start of (hash_kept_literal).
+    literal_hash_runs: set = field(default_factory=set)
+
+    def hash_kept_literal(self, value: str) -> bool:
+        """Whether a template hash lies inside a run the key kept literal, or such a run lies inside it."""
+        return any(value in run or run in value for run in self.literal_hash_runs)
 
     def add_date(self, when: "date", today: bool) -> None:
         self.dates.add(when)
@@ -1304,7 +1311,7 @@ class Mapping:
                        set(self.dropped_counts), set(self.dropped_count_keys), set(self.dropped_hex),
                        set(self.proposal_numbers), set(self.dropped_files), self.create_queued,
                        set(self.dropped_ledger_numbers),
-                       set(self.literal_stamps), set(self.literal_hash_tokens))
+                       set(self.literal_stamps), set(self.literal_hash_runs))
 
     def swappable_values(self) -> Dict[str, str]:
         """Values an answer may be rewritten with: not opaque, not bare numbers."""
@@ -1608,11 +1615,17 @@ class Normalizer:
         if isinstance(obj, (list, dict)):
             items = self.kept_items(obj, key, is_tool_call)
             self.dropped_guards(obj, key)
+            # A dict's keys are kept as written, before any value under them.
+            for _, item_key, _, _ in items:
+                if isinstance(item_key, str):
+                    self.kept_literal(item_key)
             beside = self.siblings_timed(items)
             walked = [self.beside(flag, lambda item=item: self.walk(*item)) for item, flag in zip(items, beside)]
             if isinstance(obj, dict):
                 return {item[1]: value for item, value in zip(items, walked)}
             return walked
+        if isinstance(obj, (int, float)) and not isinstance(obj, bool):
+            self.kept_literal(str(obj))
         return obj
 
     def walk_message(self, message: Any) -> Any:
@@ -1730,7 +1743,7 @@ class Normalizer:
 
         Literal: a `sha` or `revision` field's sha (literal_shas), a stamp outside
         the hour (stamp_recent), a template hash the key already kept literal
-        (Mapping.literal_hash_tokens).
+        (Mapping.hash_kept_literal).
         """
         if pattern is SHA_FIELD_RE and value in self.literal_shas:
             return value
@@ -1743,7 +1756,7 @@ class Normalizer:
             when = datetime.strptime(value, STAMP_FORMAT).date()
             self.mapping.add_date(when, today=when == datetime.fromtimestamp(self.now, timezone.utc).date())
         if (cls == TEMPLATE_HASH_CLASS and self.mapping.bound(value) is None
-                and value in self.mapping.literal_hash_tokens):
+                and self.mapping.hash_kept_literal(value)):
             return value
         return self.mapping.placeholder(cls, value)
 
@@ -1764,8 +1777,8 @@ class Normalizer:
         return self.template_hash_re.sub(lambda m: self.mapping.bound(m.group(1)) or m.group(1), text)
 
     def kept_literal(self, text: str) -> str:
-        """Note the hash-shaped tokens a walked string kept literal (Mapping.literal_hash_tokens), and return it."""
-        self.mapping.literal_hash_tokens.update(HASH_SHAPED_TOKEN_RE.findall(text))
+        """Note the hash-alphabet runs a walked string kept literal (Mapping.literal_hash_runs), and return it."""
+        self.mapping.literal_hash_runs.update(HASH_ALPHABET_RUN_RE.findall(text))
         return text
 
     def stamp_recent(self, value: str) -> bool:
@@ -1791,7 +1804,7 @@ class Normalizer:
         if key in AGE_KEYS and isinstance(obj, str) and AGE_FULL_RE.match(obj):
             return lambda: self.age(obj)
         if key == TEMPLATE_HASH_LABEL_KEY and isinstance(obj, str) and TEMPLATE_HASH_FULL_RE.fullmatch(obj):
-            return lambda: self.kept_literal(self.id_placeholder(TEMPLATE_HASH_CLASS, TEMPLATE_HASH_LABEL_RE, obj))
+            return lambda: self.id_placeholder(TEMPLATE_HASH_CLASS, TEMPLATE_HASH_LABEL_RE, obj)
         return None
 
     @staticmethod
