@@ -112,11 +112,21 @@ resident set) and `VmRSS` (resident set at the moment of reading) from `/proc/<p
 
 ## Proxy saturation sweep
 
-`saturation.sh` asks how many concurrent `kubectl` callers one proxy process serves before its
-shared in-flight cap (`--max-in-flight`) refuses requests that `kubectl`'s own retries do not
-absorb, and how much memory the proxy uses per slot, at the default cap and at higher candidates.
-[`docs/designs/kube-proxy.md`](../../../docs/designs/kube-proxy.md) has how the cap was sized. The
-sweep reports and does not gate.
+`saturation.sh` runs N concurrent `kubectl` callers against one proxy process, at the default
+value of its shared in-flight cap (`--max-in-flight`) and at higher candidates, and records what
+the proxy did: slots in use, refusals, the reads that failed after `kubectl`'s own retries,
+memory and CPU. [`docs/designs/kube-proxy.md`](../../../docs/designs/kube-proxy.md) has how the
+cap was sized. The sweep reports and does not gate.
+
+**It does not locate the proxy's saturation point, and its table must not be used to size the
+in-flight cap.** Each read is a new `kubectl` process, with its own start-up, kubeconfig load and
+TLS handshake and nothing reused, so on the lane's runner the request rate is set by the callers
+and the runner's CPUs, not by the proxy: more callers do not mean proportionally more requests.
+The refusal counts, slot peaks and proxy memory in the table are real observations at that rate,
+and the two CPU columns show per cell which side was the limit. Locating the saturation point
+needs a load generator that reuses one transport, and pages as heavy as a real cluster's; that is
+follow-up work in the scaling epic,
+[issue 7998](https://github.com/gke-labs/kube-agents/issues/7998).
 
 Each (cap, N) cell starts a fresh proxy as `baseline.sh` does, plus `--max-in-flight=<cap>`, and
 runs N caller loops for 30 seconds. A caller makes three reads in order, over and over, each one
@@ -128,8 +138,8 @@ kubectl get --raw '/api/v1/events?limit=500&fieldSelector=metadata.name%21%3Dsat
 kubectl get --raw '/api/v1/nodes?limit=500&fieldSelector=metadata.name%21%3Dsaturation-caller-<i>'
 ```
 
-A page is the unit the cap was sized in, and a raw read costs the client almost nothing, so the
-callers load the proxy and not the machine they share with it. The field selector excludes no
+A page is the unit the cap was sized in. A raw read spares the client the decoding and holding
+of a list, but not the process per read. The field selector excludes no
 object; it makes each caller's request its own, because the proxy answers identical concurrent
 reads from one upstream fetch and N callers would otherwise hold N slots over one body
 (`SATURATION_DISTINCT_REQUESTS=0` sends every caller the same request). These numbers are not
@@ -160,24 +170,30 @@ It prints the table, appends it to the job summary, and writes into `results/` a
 request counts by outcome, exit-code counts and one sample of an unclassified failure; the
 calibration timings) and one proxy log per cell and for the calibration.
 
-| Column                    | What it is                                                                                                                                                                                                                                                 |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| N, cap                    | callers and `--max-in-flight` of the cell                                                                                                                                                                                                                  |
-| peak slots in use         | the highest `in_flight_slots_in_use` a sample saw; sampled, so a lower bound                                                                                                                                                                               |
-| capacity                  | `in_flight_slots_capacity`; the run fails if it is not the cap                                                                                                                                                                                             |
-| shared-cap refusals       | `in_flight_slots_refused_total` after the callers                                                                                                                                                                                                          |
-| throttled responses       | `requests_total{outcome="throttled"}`; equal to the refusals here, since no per-caller limit is set                                                                                                                                                        |
-| kubectl runs              | invocations that ended by themselves, successes and failures                                                                                                                                                                                               |
-| kubectl failures          | of those, the ones that exited non-zero                                                                                                                                                                                                                    |
-| of them 429 after retries | failures whose stderr matches `TooManyRequests` or `too many requests`, which is what `kubectl` prints once client-go's retries of a `429` are spent; the rest are in the JSON by exit code                                                                |
-| cut off                   | invocations ended by their deadline 15 seconds after the cell's end, or that failed once the cell was being stopped or the proxy was gone; neither a run nor a failure                                                                                     |
-| peak RSS MiB, VmHWM MiB   | the highest `VmRSS` a sample saw, and `VmHWM` at the last reading (after the callers; for a proxy that died, up to half a second before)                                                                                                                   |
-| MiB per slot              | peak RSS less the RSS before the callers started, over the peak slots in use                                                                                                                                                                               |
-| limit mode                | `cgroup` or `none`, below                                                                                                                                                                                                                                  |
-| outcome                   | `ok`; a proxy that was OOM-killed or exited, with its exit code, in which case the row's counters are the last sample before it died and its callers were stopped at once; callers stopped early and why; or a skipped cell, whose other columns are `n/a` |
+| Column                        | What it is                                                                                                                                                                                                                                                                                                             |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| N, cap                        | callers and `--max-in-flight` of the cell                                                                                                                                                                                                                                                                              |
+| peak slots in use             | the highest `in_flight_slots_in_use` a sample saw; sampled, so a lower bound                                                                                                                                                                                                                                           |
+| capacity                      | `in_flight_slots_capacity`; the run fails if it is not the cap                                                                                                                                                                                                                                                         |
+| shared-cap refusals           | `in_flight_slots_refused_total` after the callers                                                                                                                                                                                                                                                                      |
+| throttled responses           | `requests_total{outcome="throttled"}`; equal to the refusals here, since no per-caller limit is set                                                                                                                                                                                                                    |
+| kubectl runs                  | invocations that ended by themselves, successes and failures                                                                                                                                                                                                                                                           |
+| kubectl failures              | of those, the ones that exited non-zero                                                                                                                                                                                                                                                                                |
+| of them 429 after retries     | failures whose stderr matches `TooManyRequests` or `too many requests`, which is what `kubectl` prints once client-go's retries of a `429` are spent; the rest are in the JSON by exit code                                                                                                                            |
+| cut off                       | invocations ended by their deadline 15 seconds after the cell's end, or that failed once the cell was being stopped or the proxy was gone; neither a run nor a failure                                                                                                                                                 |
+| peak RSS MiB, VmHWM MiB       | the highest `VmRSS` a sample saw, and `VmHWM` at the last reading (after the callers; for a proxy that died, up to half a second before)                                                                                                                                                                               |
+| MiB per slot                  | peak RSS less the RSS before the callers started, over the peak slots in use                                                                                                                                                                                                                                           |
+| proxy CPU, average cores used | the proxy's CPU time over the cell divided by the cell's length: `usage_usec` of its cgroup's `cpu.stat` in `cgroup` mode, else user plus system time from `/proc/<pid>/stat`; the window opens after the warm-up read and closes when the callers have ended; for a proxy that died outside a cgroup, the last sample |
+| whole-host CPU busy %         | the share of all CPUs' time over the same window that was not idle or waiting on I/O, from `/proc/stat`: the callers, the proxy and the kwok control plane together                                                                                                                                                    |
+| limit mode                    | `cgroup` or `none`, below                                                                                                                                                                                                                                                                                              |
+| outcome                       | `ok`; a proxy that was OOM-killed or exited, with its exit code, in which case the row's counters are the last sample before it died and its callers were stopped at once; callers stopped early and why; or a skipped cell, whose other columns are `n/a`                                                             |
 
-A row with refusals and no failures after retries is a load the retries still absorb; the first N
-at a cap where that column is not zero is where they stop.
+Read the two CPU columns before the rest. A host near 100% busy with the proxy averaging a
+fraction of a core means the runner, not the proxy, was the limit in that cell, and its row says
+nothing about how much more the proxy could take. A row with refusals and no failures after
+retries is a load, at that cell's request rate, that the retries absorbed; a non-zero count of
+failures after retries says they were exhausted in that cell, not that the proxy's limit is
+there.
 
 The memory limit is real where the machine allows it. In `cgroup` mode each cell's proxy runs
 alone in a cgroup v2 group made with `sudo`, with `memory.max` at the install's limit for the

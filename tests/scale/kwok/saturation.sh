@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/scale/kwok/saturation.sh -- how many concurrent CLI callers one proxy serves.
+# tests/scale/kwok/saturation.sh -- what one proxy does under concurrent CLI callers.
 #
 # Sweeps the k8s-api-proxy's shared in-flight cap against a number of
 # concurrent callers on an existing, seeded KWOK cluster (kwok-cluster.sh up
@@ -8,15 +8,24 @@
 # runs that many CLI loops for a fixed time, samples the proxy's metrics and
 # memory while they run, and records one row: the peak of the slots in use,
 # the refusals of the shared cap, the 429s, the CLI invocations that failed
-# after the CLI's own retries, and the proxy's peak memory.
+# after the CLI's own retries, the proxy's peak memory, and the CPU the proxy
+# and the whole host used.
+#
+# What it cannot show: the proxy's saturation point. Every read is a new CLI
+# process, with its own start-up, kubeconfig load and TLS handshake, so on a
+# small machine the request rate is set by the callers and the host's CPUs,
+# not by the proxy. The rows are observations at that rate. They do not say
+# how many callers the proxy could serve, and the table must not be used to
+# size the in-flight cap; the two CPU columns say, per cell, which side was
+# the limit. A generator that reuses one transport is the follow-up.
 #
 # A caller's read is one request: `kubectl get --raw` of one 500-object page
 # of pods, then of events, then of nodes, over and over, with the body sent to
-# /dev/null. That is the unit the cap was sized in, and it costs the client
-# next to nothing, so the callers load the proxy and not the machine they
-# share with it. It is not baseline.sh's mix: that one times whole
-# `kubectl get -o json` commands, which page, decode and hold a list, and its
-# numbers do not compare with these.
+# /dev/null. That is the unit the cap was sized in, and it spares the client
+# the decoding and holding of a list, though not the process per read. It is
+# not baseline.sh's mix: that one times whole `kubectl get -o json` commands,
+# which page, decode and hold a list, and its numbers do not compare with
+# these.
 #
 # Before the first cell each read is made once, timed, through a proxy
 # started for that alone and stopped after it, so no cell's proxy has served
@@ -140,6 +149,34 @@ readonly CGROUP_SWAP_MAX_FILE="memory.swap.max"
 readonly CGROUP_EVENTS_FILE="memory.events"
 readonly CGROUP_PEAK_FILE="memory.peak"
 readonly CGROUP_OOM_KILL_EVENT="oom_kill"
+# CPU. The proxy's is the CPU time it used over a cell: from its group's
+# cpu.stat (usage_usec, every process the group ever held, still readable
+# after the proxy died) where it runs in one, else utime + stime of
+# /proc/<pid>/stat, in clock ticks. The host's is the share of all CPU time
+# over the same window that was not idle or waiting on I/O, from the first
+# line of /proc/stat.
+readonly CGROUP_CPU_STAT_FILE="cpu.stat"
+readonly CGROUP_CPU_USAGE_KEY="usage_usec"
+readonly CPU_SOURCE_CGROUP="cgroup cpu.stat usage_usec"
+readonly CPU_SOURCE_PROC="/proc/<pid>/stat utime+stime"
+# utime and stime are fields 14 and 15 of /proc/<pid>/stat; counted here from
+# after the command name, which may itself hold spaces and is cut away first.
+readonly PID_STAT_AFTER_COMM='s/^.*) //'
+readonly PID_STAT_UTIME_FIELD=12
+readonly PID_STAT_STIME_FIELD=13
+# Ticks per second of those two fields: asked of getconf, and Linux's USER_HZ
+# where getconf is missing.
+readonly CLOCK_TICK_CONF="CLK_TCK"
+readonly DEFAULT_CLOCK_TICKS=100
+readonly USEC_PER_SECOND=1000000
+readonly HOST_STAT_FILE="/proc/stat"
+readonly HOST_STAT_CPU_KEY="cpu"
+# Columns of that line: user nice system idle iowait irq softirq steal are 2
+# to 9 (guest time is already inside user and nice).
+readonly HOST_STAT_FIRST_FIELD=2
+readonly HOST_STAT_LAST_FIELD=9
+readonly HOST_STAT_IDLE_FIELD=5
+readonly HOST_STAT_IOWAIT_FIELD=6
 readonly CGROUP_NO_SWAP=0
 readonly CGROUP_REMOVE_ATTEMPTS=10
 # Run as root through `sudo -n sh -c`: the cgroup files are root's, and a
@@ -278,6 +315,56 @@ proc_mem() {
 meminfo_bytes() {
   if [ -r "$MEMINFO_FILE" ]; then
     awk -v key="$1" -v kib="$KIB" '$1 == key { printf "%d", $2 * kib; exit }' "$MEMINFO_FILE" 2>/dev/null || true
+  fi
+}
+
+# host_cpu_ticks: "<total> <idle>" from /proc/stat, every CPU summed, idle
+# with iowait; empty when it cannot be read.
+host_cpu_ticks() {
+  if [ -r "$HOST_STAT_FILE" ]; then
+    awk -v key="$HOST_STAT_CPU_KEY" -v first="$HOST_STAT_FIRST_FIELD" -v last="$HOST_STAT_LAST_FIELD" \
+      -v idle="$HOST_STAT_IDLE_FIELD" -v iowait="$HOST_STAT_IOWAIT_FIELD" '
+      $1 == key { total = 0; for (i = first; i <= last; i++) total += $i; printf "%d %d", total, $idle + $iowait; exit }' \
+      "$HOST_STAT_FILE" 2>/dev/null || true
+  fi
+}
+
+# host_busy_percent "TOTAL IDLE" "TOTAL IDLE": the share of CPU time between
+# two host_cpu_ticks readings that was not idle, one decimal; null without both.
+host_busy_percent() {
+  if [ -z "$1" ] || [ -z "$2" ]; then echo null; return 0; fi
+  awk -v before="$1" -v after="$2" 'BEGIN {
+    split(before, b, " "); split(after, a, " ")
+    if (a[1] <= b[1]) { print "null"; exit }
+    printf "%.1f", (1 - (a[2] - b[2]) / (a[1] - b[1])) * 100
+  }'
+}
+
+# proxy_cpu_usec: the CPU time the proxy has used so far, in microseconds,
+# from the source PROXY_CPU_SOURCE names; empty when it cannot be read (a
+# proxy that is gone, outside a group).
+PROXY_CPU_SOURCE=""
+CLOCK_TICKS=""
+proxy_cpu_usec() {
+  if [ "$PROXY_CPU_SOURCE" = "$CPU_SOURCE_CGROUP" ]; then
+    awk -v key="$CGROUP_CPU_USAGE_KEY" '$1 == key { printf "%d", $2; exit }' "$CELL_CGROUP/$CGROUP_CPU_STAT_FILE" 2>/dev/null || true
+  elif [ -n "$PROXY_PID" ] && [ -r "/proc/$PROXY_PID/stat" ]; then
+    { sed "$PID_STAT_AFTER_COMM" "/proc/$PROXY_PID/stat" 2>/dev/null || true; } \
+      | awk -v utime="$PID_STAT_UTIME_FIELD" -v stime="$PID_STAT_STIME_FIELD" -v ticks="$CLOCK_TICKS" -v usec="$USEC_PER_SECOND" \
+        'NF >= stime { printf "%d", ($utime + $stime) * usec / ticks }'
+  fi
+}
+
+# read_proxy_cpu: keep the latest reading and when it was taken, so a proxy
+# that dies outside a group still has its last one.
+LAST_PROXY_CPU_USEC=""
+LAST_PROXY_CPU_AT=""
+read_proxy_cpu() {
+  local usec
+  usec="$(proxy_cpu_usec)"
+  if [ -n "$usec" ]; then
+    LAST_PROXY_CPU_USEC="$usec"
+    LAST_PROXY_CPU_AT="$(now_float)"
   fi
 }
 
@@ -628,6 +715,7 @@ sample_cell() {
   hwm="$(proc_mem "$PROXY_PID" VmHWM)"
   if [ "$rss" != null ] && [ "$rss" -gt "$PEAK_RSS_BYTES" ]; then PEAK_RSS_BYTES="$rss"; fi
   if [ "$hwm" != null ]; then LAST_HWM_BYTES="$hwm"; fi
+  read_proxy_cpu
 }
 
 TMP_DIR=""
@@ -658,6 +746,7 @@ run_cell() {
   local started deadline kill_at hard_stop_at now available index
   local capacity slots_after refused by_outcome throttled metrics_source oom_kills group_peak idle_rss
   local proxy_died=false host_memory_cut=false min_available=null outcome results_json failure_sample cell_seconds
+  local cpu_start_usec cpu_start_at host_cpu_start host_cpu_end cpu_json
 
   CELL_DIR="$TMP_DIR/$label"
   mkdir -p "$CELL_DIR"
@@ -690,6 +779,19 @@ run_cell() {
   # The cell's baseline, at the same point in every cell: a fresh proxy that
   # has served the warm-up read and nothing else.
   idle_rss="$(proc_mem "$PROXY_PID" VmRSS)"
+  # The CPU window opens here too, so the proxy's start and the warm-up read
+  # are outside it, as the calibration proxy is.
+  if [ -n "$CELL_CGROUP" ] && [ -r "$CELL_CGROUP/$CGROUP_CPU_STAT_FILE" ]; then
+    PROXY_CPU_SOURCE="$CPU_SOURCE_CGROUP"
+  else
+    PROXY_CPU_SOURCE="$CPU_SOURCE_PROC"
+  fi
+  LAST_PROXY_CPU_USEC=""
+  LAST_PROXY_CPU_AT=""
+  read_proxy_cpu
+  cpu_start_usec="$LAST_PROXY_CPU_USEC"
+  cpu_start_at="$LAST_PROXY_CPU_AT"
+  host_cpu_start="$(host_cpu_ticks)"
 
   started="$(now_seconds)"
   deadline=$(( started + SATURATION_CELL_SECONDS ))
@@ -727,6 +829,24 @@ run_cell() {
   done
   reap_callers
   cell_seconds=$(( $(now_seconds) - started ))
+  # The CPU window closes with the callers. A proxy that died outside a group
+  # keeps the reading its last sample took.
+  read_proxy_cpu
+  host_cpu_end="$(host_cpu_ticks)"
+  cpu_json="$(jq -n --arg start "$cpu_start_usec" --arg end "$LAST_PROXY_CPU_USEC" --arg start_at "$cpu_start_at" \
+    --arg end_at "$LAST_PROXY_CPU_AT" --arg source "$PROXY_CPU_SOURCE" --argjson usec "$USEC_PER_SECOND" \
+    --argjson host_busy "$(host_busy_percent "$host_cpu_start" "$host_cpu_end")" '
+    (if $start == "" or $end == "" then null else {
+      seconds: ((($end | tonumber) - ($start | tonumber)) / $usec),
+      window: (($end_at | tonumber) - ($start_at | tonumber))
+    } end) as $proxy
+    | {
+      proxy_cpu_seconds: ($proxy.seconds? // null),
+      proxy_cpu_window_seconds: ($proxy.window? // null),
+      proxy_cpu_cores_average: (if $proxy == null or $proxy.window <= 0 then null else $proxy.seconds / $proxy.window end),
+      proxy_cpu_source: $source,
+      host_cpu_busy_percent: $host_busy
+    }')"
 
   # The reading after the callers: the counters' final values. A live proxy
   # must give one; a dead one leaves the last reading the samples took.
@@ -802,7 +922,7 @@ run_cell() {
     --argjson cell_seconds "$cell_seconds" --argjson peak_slots "$PEAK_SLOTS" --argjson capacity "$capacity" \
     --argjson refused "$refused" --argjson throttled "$throttled" --argjson by_outcome "$by_outcome" \
     --arg metrics_source "$metrics_source" --argjson samples_ok "$SAMPLES_OK" --argjson samples_failed "$SAMPLES_FAILED" \
-    --argjson kubectl "$results_json" --arg failure_sample "$failure_sample" \
+    --argjson kubectl "$results_json" --arg failure_sample "$failure_sample" --argjson cpu "$cpu_json" \
     --argjson idle_rss "$idle_rss" --argjson peak_rss "$PEAK_RSS_BYTES" --argjson hwm "$LAST_HWM_BYTES" \
     --argjson cgroup_peak "$group_peak" --argjson oom_kills "$oom_kills" --argjson proxy_exit "$STOPPED_EXIT" \
     --argjson proxy_died "$proxy_died" --argjson min_available "$min_available" \
@@ -817,6 +937,7 @@ run_cell() {
         idle_vm_rss_bytes: $idle_rss, peak_vm_rss_bytes: (if $peak_rss > 0 then $peak_rss else null end), vm_hwm_bytes: $hwm,
         cgroup_peak_bytes: $cgroup_peak, oom_kills: $oom_kills, exit_code: $proxy_exit, exited_during_cell: $proxy_died, log: $proxy_log
       },
+      cpu: $cpu,
       host_mem_available_min_bytes: $min_available
     }]')"
   log "cell $label: $outcome; peak $PEAK_SLOTS of $capacity slots, $refused refusals, kubectl $(jq -c . <<<"$results_json")"
@@ -918,6 +1039,8 @@ CALLER_KUBECONFIG="$STATE_DIR/$NAME.$RECORD_PREFIX.kubeconfig"
 PROXY_HEALTHZ_URL="https://$LOOPBACK:$SATURATION_PROXY_PORT$PROXY_HEALTHZ_PATH"
 PROXY_GOMEMLIMIT_BYTES=$(( SATURATION_MEMORY_LIMIT_BYTES * GOMEMLIMIT_PERCENT / PERCENT_DIVISOR ))
 read -ra WARMUP_READ <<<"$WARMUP_ARGS"
+CLOCK_TICKS="$(getconf "$CLOCK_TICK_CONF" 2>/dev/null || true)"
+[[ "$CLOCK_TICKS" =~ $POSITIVE_INT_PATTERN ]] || CLOCK_TICKS="$DEFAULT_CLOCK_TICKS"
 
 log "sweep '$SWEEP' on kwok cluster $NAME (profile $PROFILE_NAME): caps [$CAPS] x callers [$CALLERS] = $CELL_COUNT cells"
 log "each cell: ${SATURATION_CELL_SECONDS}s of callers + up to ${SATURATION_GRACE_SECONDS}s for reads in flight + about ${CELL_OVERHEAD_SECONDS}s of start and stop = about ${CELL_BUDGET_SECONDS}s"
@@ -1053,11 +1176,14 @@ mv "$RESULT_FILE$PARTIAL_SUFFIX" "$RESULT_FILE"
 # summary is only ever appended to.
 SUMMARY="$(jq -r --arg name "$NAME" --arg file "$RESULT_FILE" --argjson mib "$MIB" '
   def mib: if . == null then "n/a" else (((. / $mib * 10) | round) / 10 | tostring) end;
+  def one_decimal: if . == null then "n/a" else (((. * 10) | round) / 10 | tostring) end;
   def per_slot: if .skipped or .peak_slots_in_use == 0 or .proxy.peak_vm_rss_bytes == null or .proxy.idle_vm_rss_bytes == null
     then "n/a" else ((.proxy.peak_vm_rss_bytes - .proxy.idle_vm_rss_bytes) / .peak_slots_in_use | mib) end;
   "## Proxy saturation: \(.sweep.name) sweep, \(.profile.name) on kwok cluster \($name) (\(.git_commit[0:12]))",
   "",
   "One proxy process per cell, `--auth-mode=none`; \(.sweep.cell_seconds) s of callers per cell plus up to \(.sweep.grace_seconds) s for reads in flight. Took \(.sweep.elapsed_seconds) s (estimated \(.sweep.estimated_seconds) s).",
+  "",
+  "Read this first: every read is a new `kubectl` process, so the request rate in each row was set by the callers and this machine\(if .host.nproc == null then "" else " (\(.host.nproc) CPUs)" end), not necessarily by the proxy. The rows are observations at that rate. They do not locate the proxy saturation point, and the table must not be used to size the in-flight cap. A host near 100% busy with the proxy averaging a fraction of a core means the machine, not the proxy, was the limit in that cell.",
   "",
   "Each caller loops over single-page raw reads, one request each\(if .sweep.distinct_requests then ", with a field selector of its own that excludes nothing so no two callers share an upstream fetch" else ", identical for every caller, so the proxy may answer several from one upstream fetch" end). Not comparable with the baseline table, which times whole `kubectl get -o json` commands. One read alone, before the first cell:",
   "",
@@ -1065,11 +1191,11 @@ SUMMARY="$(jq -r --arg name "$NAME" --arg file "$RESULT_FILE" --argjson mib "$MI
   "",
   "Memory limit mode: \(.memory_limit.description). The limit is \(.memory_limit.limit_bytes | mib) MiB.",
   "",
-  "| N | cap | peak slots in use | capacity | shared-cap refusals | throttled responses | kubectl runs | kubectl failures | of them 429 after retries | cut off | peak RSS MiB | VmHWM MiB | MiB per slot | limit mode | outcome |",
-  "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+  "| N | cap | peak slots in use | capacity | shared-cap refusals | throttled responses | kubectl runs | kubectl failures | of them 429 after retries | cut off | peak RSS MiB | VmHWM MiB | MiB per slot | proxy CPU, average cores used | whole-host CPU busy % | limit mode | outcome |",
+  "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
   (.rows[] | if .skipped
-    then "| \(.callers) | \(.cap) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | \(.limit_mode) | \(.outcome) |"
-    else "| \(.callers) | \(.cap) | \(.peak_slots_in_use) | \(.slots_capacity) | \(.slots_refused_total) | \(.throttled_responses) | \(.kubectl.runs) | \(.kubectl.failures) | \(.kubectl.throttled_after_retries) | \(.kubectl.cut_off) | \(.proxy.peak_vm_rss_bytes | mib) | \(.proxy.vm_hwm_bytes | mib) | \(per_slot) | \(.limit_mode) | \(.outcome) |"
+    then "| \(.callers) | \(.cap) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | \(.limit_mode) | \(.outcome) |"
+    else "| \(.callers) | \(.cap) | \(.peak_slots_in_use) | \(.slots_capacity) | \(.slots_refused_total) | \(.throttled_responses) | \(.kubectl.runs) | \(.kubectl.failures) | \(.kubectl.throttled_after_retries) | \(.kubectl.cut_off) | \(.proxy.peak_vm_rss_bytes | mib) | \(.proxy.vm_hwm_bytes | mib) | \(per_slot) | \(.cpu.proxy_cpu_cores_average | one_decimal) | \(.cpu.host_cpu_busy_percent | one_decimal) | \(.limit_mode) | \(.outcome) |"
     end),
   "",
   "Record: `\($file)`"
