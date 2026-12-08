@@ -77,10 +77,10 @@ kube-agents/
 │   ├── README.md                                  this map
 │   ├── architecture/                              END-STATE spec set 01–09 + README
 │   ├── designs/                                   per-feature design documents
-│   ├── ci-pool-projects.md, environment-reconcile.md,
-│   │   security-requirements.md, credential-isolation-design.md,
-│   │   eval-gate-roster.md, ci-health.md, testing-map.md, ownership.md,
-│   │   pull-request-workflow.md                   standalone docs
+│   ├── ci-pool-projects.md, contributing-domain-expertise.md,
+│   │   environment-reconcile.md, security-requirements.md,
+│   │   credential-isolation-design.md, eval-gate-roster.md, ci-health.md,
+│   │   testing-map.md, ownership.md, pull-request-workflow.md  standalone docs
 │   ├── chatops/, samples/                         the Teams integration and its
 │   │                                              sample manifests
 │   └── site/                                      Astro + Starlight site: README +
@@ -406,7 +406,7 @@ identifier appears, add its source here.
 | OKF `knowledge/` frontmatter rules: `index.md` and `log.md` reserved at every level (plus root overview files `STATE_OF_BEING.md` and `README.md`), required `type`, recommended v0.2 provenance and lifecycle keys (`sources`, `generated`, `verified`, `status`, `stale_after`, plus tolerated legacy `timestamp`), and per-type `status` vocabularies (`proposed`, `active`, `rejected`, `superseded`, `retired` on `decision`/`lesson` vs. `draft`, `stable`, `deprecated` on other OKF types) | `RESERVED_ROOT_FILENAMES`, `ALLOWED_UNTYPED_ROOT_FILENAMES`, `RESERVED_TYPES`, `DECISION_LESSON_TYPES`, `DECISION_LESSON_STATUSES`, and `STANDARD_OKF_STATUSES` in `scripts/check_okf_knowledge.py`; contract in `docs/architecture/06-api-and-data-contracts.md` §5 |
 | External OKF/runbook/ADR ingestion directories (`knowledge/runbook/`, `knowledge/runbooks/`, `docs/runbooks/`, `docs/playbooks/`, `runbooks/`, `playbooks/`, etc.) and external-document `status` mapping (`stable` → `active`, `draft` → `proposed`, `deprecated` → `superseded`, `obsolete` → `retired`/`superseded`) | `EXTERNAL_DOC_DIRS` and `EXTERNAL_DOC_STATUS_MAP` in `agents/platform/skills/decision-memory/scripts/decision_memory.py`; `externalDocDirs` and `parseExternalDocRecord` in `a2a/memory/types.go`; `SNAPSHOT_DOC_ROOTS` and `SNAPSHOT_DOC_DIR_PREFIXES` in `agents/platform/scripts/github_scan_gate.py`; `snapshotDocRootOrder` in `a2a/memory/curator.go` |
 | Per-profile Hindsight recall settings the agent uses | `agents/chat/defaults/hindsight/config.json`, `agents/platform/hindsight/config.json` |
-| Hindsight endpoint (`HINDSIGHT_API_URL`, derived from the namespace) | `k8s-operator/internal/controller/platformagent_manifests.go` |
+| Hindsight endpoint (`HINDSIGHT_API_URL`, derived from the namespace; on the A2A gateway only when the memory provider is Hindsight-backed) | `k8s-operator/internal/controller/platformagent_manifests.go` (`hindsightAPIURL`), `platformagent_a2a_manifests.go` (`buildA2AGatewayDeployment`) |
 | Gateway rollout budgets: `StartupProbe` (`agentAPIProbe`), `gatewayProgressDeadlineSeconds`, and the rollout gates in `upgrade.sh` and `scripts/release/wait_for_gke_readiness.sh` (`GATEWAY_READINESS_TIMEOUT`) | `k8s-operator/internal/controller/platformagent_manifests.go`, `upgrade.sh`, `scripts/release/wait_for_gke_readiness.sh`, and `scripts/release/a2a_readiness.sh` (`A2A_READINESS_GATE_TIMEOUT_SECONDS`), held in order by `tests/test_gateway_rollout_budgets.py` |
 | Admission webhook server port (`--webhook-port` default) | `DefaultPort` in `k8s-operator/internal/webhook/platformagent_webhook.go` |
 | Live-test lease: ConfigMap name, TTL, install-configuration keys read, which commands count as mutations | `scripts/live_test_lease.py` |

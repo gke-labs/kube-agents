@@ -121,7 +121,15 @@ The rules that keep this safe:
 
 - **Identifiers only, never state.** Counts, statuses, restart numbers, versions (bar the sandbox
   kernel in the system prompt, below), scores and zones stay literal; they are what the agent reasons about. A crashlooping pod's restart count
-  rises between runs, so cases with a live defect replay less, and that is correct.
+  rises between runs, so cases with a live defect replay less, and that is correct. A pod name's template
+  hash gets a placeholder of its own, which a `pod-template-hash` label or plain ReplicaSet name
+  (`web-<hash>`) shares once a pod name or label has bound it: later in the request, and anywhere in
+  the same string. A hash the key already kept as written, such as a ReplicaSet named in an earlier
+  message or JSON value than any of its pods, stays as written for the whole request. Still as
+  written: a ReplicaSet named after its pods, or earlier in the same string, as a JSON object key
+  or escaped, shortened or joined by `_`; an all-digit hash, which stays one value with the pod's suffix; and a pod's
+  `generateName`, which keeps `kubectl get pod -o json/yaml` output from matching across builds
+  that change the hash.
 - **Only real ages are treated as ages, and they keep their step.** An age keys as the step of
   `kubectl`'s own age format its length falls in (under 2m, 10m, 3h, 8h, 2d, 8d, 2y, 8y, or older),
   with the under-10m step split once more at 5m, the kubelet's CrashLoopBackOff cap, never as its
@@ -172,7 +180,10 @@ The rules that keep this safe:
   weekday ("findings for November 04"). In the dev-install trials that was 1 of 153 saved answers. Epoch seconds count only under a key that names a time (`created_at`, `ts`,
   `timestamp`); any other 10-digit number, like `memory: 1717986918`, isn't read as a time. IP
   addresses stay as they are whenever the request mentions a network range (like `10.0.0.0/16`),
-  because then which range an IP falls in can matter.
+  because then which range an IP falls in can matter. Special-purpose addresses always stay as they
+  are: loopback (`127.0.0.0/8`), `0.0.0.0`, link-local (`169.254.0.0/16`, which holds the metadata
+  server) and `255.255.255.255`. Each means the same thing in every run, so a placeholder would only
+  make `127.0.0.1` key like `0.0.0.0`.
 - **Opaque fields are never edited.** Fields named for signatures, `provider_specific_fields`,
   and the `id`/`tool_call_id` of tool calls: LiteLLM embeds Gemini's thought signature in
   tool-call ids (`call_…__thought__<base64>`), and rewriting a digit inside it corrupts the

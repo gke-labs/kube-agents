@@ -346,7 +346,7 @@ func TestTheOperatorsDispatchConfigDecodesAndValidates(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("the operator's dispatch config fails the dispatcher's checks: %v", err)
 	}
-	if len(cfg.Profiles) != 1 || cfg.Profiles[0].Name != "tse" || len(cfg.Profiles[0].Parameters) != 3 || len(cfg.Profiles[0].DerivedDurables()) != 2 {
+	if len(cfg.Profiles) != 1 || cfg.Profiles[0].Name != "tse" || len(cfg.Profiles[0].Parameters) != 3 || len(cfg.Profiles[0].DerivedDurables()) != 2 || !cfg.Profiles[0].RepositoryReads {
 		t.Errorf("profiles = %+v", cfg.Profiles)
 	}
 	if !cfg.Profiles[0].ScriptsOnly {
