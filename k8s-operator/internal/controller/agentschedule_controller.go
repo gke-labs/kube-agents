@@ -603,28 +603,65 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 			applied = time.Duration(d) * time.Second
 		}
 		pass.activeDeadline = time.Duration(profile.QueueTimeout())*time.Second + agentScheduleJobStart + applied
-		cond.Message += unappliedRunLimits(sched, applied)
+		cond.Message += unappliedRunLimits(sched, applied, &profile)
 	}
 	meta.SetStatusCondition(&sched.Status.Conditions, cond)
 	return cronSched, agent, cond.Status == metav1.ConditionTrue, nil
 }
 
 // unappliedRunLimits is the note an accepted schedule's condition carries for
-// a run limit it sets that its runs don't get: spec.activeDeadlineSeconds
-// other than the profile's applied deadline, which the gateway validates and
-// doesn't pass to the run (#8276), so the run has the profile's. Said, not
-// refused: refusing would stop a schedule that runs today, and the run is
-// the same either way. spec.maxTurns is applied (#8121) and isn't noted.
-func unappliedRunLimits(sched *agentv1alpha1.AgentSchedule, applied time.Duration) string {
+// a run limit it sets that its runs don't get. spec.activeDeadlineSeconds
+// other than the profile's applied deadline is validated and not passed to
+// the run (#8276), so the run has the profile's. spec.maxTurns is applied,
+// but only as a cap below the profile's per-turn budget (#8121): a value
+// above that budget leaves the budget, which is said here so the schedule's
+// owner sees it, not only the worker's log (#8659). Said, not refused:
+// refusing would stop a schedule that runs today, and the run is the same
+// either way.
+func unappliedRunLimits(sched *agentv1alpha1.AgentSchedule, applied time.Duration, profile *agentv1alpha1.AgentProfile) string {
 	var notes []string
 	if d := sched.Spec.ActiveDeadlineSeconds; d != nil && time.Duration(*d)*time.Second != applied {
 		notes = append(notes, fmt.Sprintf("spec.activeDeadlineSeconds %d is not applied: runs have the profile's %d", *d, int64(applied/time.Second)))
+	}
+	if n := maxTurnsAboveBudgetNote(sched, profile); n != "" {
+		notes = append(notes, n)
 	}
 	if len(notes) == 0 {
 		return ""
 	}
 	return "; " + strings.Join(notes, "; ")
 }
+
+// maxTurnsAboveBudgetNote is the note for a schedule whose spec.maxTurns is
+// above its profile's per-turn budget, which its runs get instead (#8659),
+// and "" otherwise. A built-in's condition carries it through
+// unappliedRunLimits, an admitted user schedule's beside its admission.
+func maxTurnsAboveBudgetNote(sched *agentv1alpha1.AgentSchedule, profile *agentv1alpha1.AgentProfile) string {
+	t := sched.Spec.MaxTurns
+	if t == nil || profile == nil {
+		return ""
+	}
+	if budget := agentProfileTurnBudget(profile); *t > budget {
+		return fmt.Sprintf("spec.maxTurns %d is above AgentProfile %q's turn budget %d: each turn gets %d", *t, profile.Name, budget, budget)
+	}
+	return ""
+}
+
+// agentProfileTurnBudget is the per-turn model-call budget profile's workers
+// run with: spec.harness.maxTurns, else the worker's default.
+func agentProfileTurnBudget(profile *agentv1alpha1.AgentProfile) int32 {
+	if n := profile.Spec.Harness.MaxTurns; n > 0 {
+		return n
+	}
+	return agentProfileDefaultMaxTurns
+}
+
+// agentProfileDefaultMaxTurns is the worker's turn budget when its profile
+// sets no spec.harness.maxTurns (the operator then sets no A2A_MAX_TURNS):
+// the worker adapter's defaultMaxTurns (a2a/cmd/worker-adapter/main.go). The
+// two modules don't share code; tests/test_default_max_turns_agree.py holds
+// them equal.
+const agentProfileDefaultMaxTurns int32 = 20
 
 // ignoreUserRunNow marks a not-admitted user schedule's unhandled run-now
 // token handled, and says so in a Warning naming why the schedule isn't
@@ -1324,7 +1361,11 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 	if over {
 		return agentScheduleReasonUserLimitExceeded, fmt.Sprintf("beyond the install's %d oldest user schedules", maxUserSchedules), nil
 	}
-	return agentScheduleReasonUserDeferred, "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the operator submits them (Track 7, #5624)", nil
+	msg := "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the operator submits them (Track 7, #5624)"
+	if n := maxTurnsAboveBudgetNote(sched, &profile); n != "" {
+		msg += "; " + n
+	}
+	return agentScheduleReasonUserDeferred, msg, nil
 }
 
 // scriptsOnlyPromptMessage is the Accepted message for a prompt schedule on

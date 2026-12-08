@@ -24,6 +24,8 @@ set -eu
 # keeps a third-party module named github.com/gke-labs/kube-agents-* out of it.
 REPO_MODULE_PREFIX=github.com/gke-labs/kube-agents/
 REPO_URL=https://github.com/gke-labs/kube-agents
+# The docs page that lists each image's operating system packages and their source.
+SOURCE_PAGE=https://gke-labs.github.io/kube-agents/reference/third-party-software/
 GO_LICENSES_PKG=github.com/google/go-licenses/v2
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -78,4 +80,6 @@ cp "$(go env GOROOT)/LICENSE" "$(go env GOROOT)/PATENTS" "$out/third_party/go/"
   printf 'third_party/: the license of each Go module compiled into%s\n' "$(for pkg in "$@"; do printf ' %s' "$(basename "$pkg")"; done)"
   echo "(by module path), with its NOTICE file where it has one; third_party/go/ is the Go"
   echo "standard library and runtime, linked into each of them."
+  echo ""
+  echo "Operating system packages, their licenses and their source: $SOURCE_PAGE"
 } > "$out/README"

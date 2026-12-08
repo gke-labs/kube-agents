@@ -65,7 +65,7 @@
         "sites": [
           "rule:task_confinement.RULE_TASK_TARGET",
           "call:task_confinement.confine",
-          "branch:credential_proxy.CredentialProxyHandler.do_POST*2",
+          "branch:credential_proxy.CredentialProxyHandler.do_POST*3",
           "refusal:task_confinement._confine_kubectl: --context must name this task's cluster, {}",
           "refusal:task_confinement._confine_kubectl: --kubeconfig must name this task's cluster, {}",
           "refusal:task_confinement._confine_kubectl: the kubeconfig's context must be this task's clu",
@@ -336,7 +336,7 @@
       "broker": {
         "file": "agents/platform/scripts/credential_proxy.py",
         "symbol": "WRITE_REFUSAL_KEY = \"write_refusal\"",
-        "sites": ["branch:credential_proxy.CredentialProxyHandler.do_POST*2"]
+        "sites": ["branch:credential_proxy.CredentialProxyHandler.do_POST*3"]
       },
       "counterpart": {
         "file": "deploy/sandbox/session-kubectl.sh",

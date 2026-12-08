@@ -343,13 +343,12 @@ ENV PATH="/opt/credential-proxy/bin:${PATH}"
 
 COPY --from=build /out/worker-adapter /usr/local/bin/worker-adapter
 COPY --from=build /out/core-agent-harness /usr/local/bin/core-agent-harness
-# Licenses for what the image ships: the Go binaries' (from the build stage),
-# then where kubectl's and the Debian packages' are. The image has no npm
-# package.
+# Licenses for what the image ships: the Go binaries' (from the build stage,
+# whose README also points at the page listing the OS packages), then where
+# kubectl's is. The image has no npm package.
 COPY --from=build /out/licenses/ /usr/share/licenses/kube-agents/
 RUN printf '%s\n' \
       "kubectl ${KUBECTL_VERSION} (/usr/local/libexec/kubectl): Kubernetes, Apache License 2.0, the text in LICENSE; source at https://github.com/kubernetes/kubernetes/tree/v${KUBECTL_VERSION}." \
-      "Debian packages: /usr/share/doc/<package>/copyright." \
       >> /usr/share/licenses/kube-agents/README
 
 # Non-root as the node user created at the top of this stage (UID 1000,

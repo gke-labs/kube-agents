@@ -9,7 +9,7 @@ output "allowed_service_account_email" {
 }
 
 output "kms_key_version_name" {
-  description = "Fully-qualified name of the signing key version the chart points KMS_KEY_NAME at. Version 1 does not exist until the GitHub App PEM has been imported."
+  description = "Fully-qualified name of the key's first version, the one the chart points KMS_KEY_NAME at unless the project's row of hack/eval/minter-apps.txt names another. Version 1 does not exist until the GitHub App PEM has been imported."
   value       = "projects/${var.project_id}/locations/${var.location}/keyRings/${module.github_minter.kms_keyring}/cryptoKeys/${module.github_minter.kms_key}/cryptoKeyVersions/1"
 }
 
@@ -20,18 +20,22 @@ output "kms_key_version_name" {
 output "manual_steps" {
   description = "The human-only half of the setup for this project."
   value       = <<-EOT
-    1. Confirm the kube-agents-evals-token-minter App (ID 4675512) is
-       installed on ${var.gitops_repo} with contents:write,
+    1. Confirm the project's token-minter App (its row of
+       hack/eval/minter-apps.txt: kube-agents-evals-token-minter or a
+       numbered copy) is installed on ${var.gitops_repo} with contents:write,
        pull_requests:write and issues:write. It already is for every project
        onboarded so far; onboarding a new one means adding its repository to
-       that installation, and that edit is the security review. This — not
+       that App's installation, and that edit is the security review. (The
+       first App's installation also keeps a moved project's repository until
+       no checkout older than its row can deploy it.) This — not
        the minty rule, and not hack/ci-deploy.sh — is what bounds where a run
        can write, because a token the App mints can only ever reach
        repositories the App is installed on.
 
-         gh api /orgs/gke-agentic/installations \
-           --jq '.installations[] | select(.app_id==4675512) |
-                 {repository_selection, permissions}'
+         gh api --paginate /orgs/gke-agentic/installations \
+           --jq '.installations[] |
+                 select(.app_slug | startswith("kube-agents-evals-token-minter")) |
+                 {app_slug, repository_selection, permissions}'
 
        repository_selection must read "selected". If it ever reads "all", a
        presubmit can mint for every repository in the org and the boundary is
