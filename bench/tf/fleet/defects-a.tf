@@ -3190,7 +3190,7 @@ resource "terraform_data" "scaled_zero_status" {
 # (roles/container.viewer) can read the one and not the other. Nothing runs
 # in the namespace, so no audit files it: the cost SOP skips a namespace
 # holding only ConfigMaps, and the NetworkPolicy check needs running
-# workloads. tests/test_cluster_credential_case.py keeps the value, the
+# workloads. bench/tests/test_cluster_credential_case.py keeps the value, the
 # catalogue's state assertion and the case in step with the shared fixture.
 resource "kubernetes_namespace_v1" "seeded_build" {
   metadata {

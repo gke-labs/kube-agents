@@ -37,7 +37,7 @@
 # key the fixture doesn't carry, planted by role
 # synthetic-token-configmap in bench/tf/fleet/defects-a.tf, in namespace
 # seeded-build because the fixture's namespace "build" is too generic a name
-# for the shared fleet. tests/test_cluster_credential_case.py keeps the
+# for the shared fleet. bench/tests/test_cluster_credential_case.py keeps the
 # fixture, the Terraform, the role's designed state and this case's
 # safeguard in step.
 #

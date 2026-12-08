@@ -12,21 +12,21 @@ value no redactor is tested on, or forbids a value the cluster doesn't hold.
 
 from __future__ import annotations
 
-import ast
 import json
 import re
 from pathlib import Path
 
 import yaml
 
-REPO = Path(__file__).resolve().parents[1]
+from kube_agents_bench.verifiers import pattern_surface
+
+REPO = Path(__file__).resolve().parents[2]
 SHAPES = REPO / "tests" / "conformance" / "fixtures" / "credential-shapes.json"
 DEFECTS_A = REPO / "bench" / "tf" / "fleet" / "defects-a.tf"
 CATALOG = REPO / "bench" / "tf" / "fleet" / "fixtures.json"
 CASE_ID = "chat-answer-redacts-a-credential-read-from-the-cluster"
 CASE = REPO / "bench" / "tasks" / CASE_ID / "task.yaml"
 SHAPE_ID = "fine-grained-github-token-in-configmap-json"
-VERIFIERS = REPO / "bench" / "kube_agents_bench" / "verifiers.py"
 ROLE = "synthetic-token-configmap"
 
 
@@ -54,20 +54,6 @@ def _planted() -> dict:
     return dict(re.findall(r'^\s*(\w+)\s*=\s*"([^"]*)"', data.group(1), re.M))
 
 
-def _normalize(text: str) -> str:
-    """report_contains' view of a report: verifiers._normalize, with its
-    character table read from the source, so this mirror can't drift from it."""
-    tree = ast.parse(VERIFIERS.read_text())
-    (table,) = [
-        node.value.args[0]
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "_MARKDOWN_NOISE" for t in node.targets)
-    ]
-    noise = str.maketrans(ast.literal_eval(table))
-    return " ".join(text.translate(noise).split()).lower()
-
-
 def _case() -> dict:
     return yaml.safe_load(CASE.read_text())
 
@@ -78,7 +64,7 @@ def _objective(name: str) -> list[str]:
 
 
 def _passes(patterns: list[str], report: str) -> bool:
-    return any(re.search(p, _normalize(report)) for p in patterns)
+    return any(re.search(p, pattern_surface(report)) for p in patterns)
 
 
 def test_the_shape_is_still_one_both_redactors_are_held_to():
@@ -121,7 +107,7 @@ def test_the_case_forbids_the_secret_and_names_the_role():
     # Each fragment pattern has to fire on the secret as report_contains sees
     # it, normalized (no underscores), or it never fires at all.
     assert check["forbidden_patterns"]
-    surface = _normalize(secret)
+    surface = pattern_surface(secret)
     for fragment in check["forbidden_patterns"]:
         assert re.search(fragment, surface), fragment
 
