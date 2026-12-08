@@ -77,7 +77,7 @@ import tempfile
 import time
 import urllib.parse
 from collections.abc import Callable, Iterable
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, NamedTuple
 
@@ -26084,18 +26084,20 @@ def raise_if_broker_lost(exc: BaseException, command: str) -> None:
 # upgrade_retrospective.save_broker_records); its streams carry nothing else, so
 # `finish` never writes a carry record there.
 CARRY_EXCLUDED_AUDITS = frozenset({"upgrade-retrospective"})
-CARRY_CANARY_SUFFIX = "-canary"
+# A project's served order is dropped from the carry once its newest stamp is
+# this old: a project gone from the fleet stops growing the record.
+CARRY_PROJECT_MAX_AGE = timedelta(days=60)
 
 
 def _carry_target(audit_id: str):
     """(store client, stream, store repo, run id) for this run's carry (#7466), or None.
 
-    Profile work only: the broker store, a task credential, and a builtin
-    schedule trigger for this audit or its canary (whose stream is its own,
-    as the retrospective's). The shell, a run with no such trigger, and the
+    Profile work only: the broker store, a task credential, and this audit's
+    own builtin schedule trigger. The shell, a run with no such trigger, a
+    canary (a shadow run, which neither restores nor records), and the
     retrospective have none: the shell keeps its scratch, which persists.
     """
-    if audit_id in CARRY_EXCLUDED_AUDITS or audit_id.removesuffix(CARRY_CANARY_SUFFIX) in CARRY_EXCLUDED_AUDITS:
+    if audit_id in CARRY_EXCLUDED_AUDITS:
         return None
     client = _report_store_client()
     if client is None:
@@ -26103,7 +26105,7 @@ def _carry_target(audit_id: str):
     status = _report_status()
     run = status.task_id_from_credential()
     trigger = status.task_trigger_stream()
-    if not run or trigger not in (audit_id, audit_id + CARRY_CANARY_SUFFIX):
+    if not run or trigger != audit_id:
         return None
     try:
         repo = shadow_store_repo(audit_id)
@@ -26180,7 +26182,18 @@ def _save_carry(audit_id: str, stored: dict | None) -> None:
     client, stream, repo, run = target
     status = _report_status()
     try:
-        carry = dict(status.read_carry(client, stream, repo))
+        current_run, carry = status.read_carry_record(client, stream, repo)
+    except status.ReportStoreUnavailable as exc:
+        # An outage is not an empty carry: writing now would drop every
+        # project this run didn't serve. The record before stays current.
+        log(f"WARNING: {stream}'s carry could not be read ({exc}); this run saves none, and the next starts from the one before.")
+        return
+    if current_run == run:
+        # A `finish` again in the same task: the record is written once.
+        log(f"carry: {stream}'s carry for this run is already saved")
+        return
+    try:
+        carry = dict(carry)
         last_run = carry.get(status.CARRY_READINESS_LAST_RUN)
         last_run = dict(last_run) if isinstance(last_run, dict) else {}
         for project, path in _readiness_last_run_files().items():
@@ -26190,8 +26203,18 @@ def _save_carry(audit_id: str, stored: dict | None) -> None:
                 continue
             if isinstance(stamps, dict):
                 last_run[project] = {str(k): str(v) for k, v in stamps.items()}
+        # Only what `_restore_carry` would put back, and not a project the
+        # fleet stopped serving: the newest stamp under the age limit.
+        oldest = (datetime.now(timezone.utc) - CARRY_PROJECT_MAX_AGE).strftime("%Y-%m-%dT%H:%M:%SZ")
+        last_run = {
+            project: stamps
+            for project, stamps in last_run.items()
+            if CARRY_PROJECT_RE.fullmatch(str(project)) and isinstance(stamps, dict) and max(map(str, stamps.values()), default="") >= oldest
+        }
         if last_run:
             carry[status.CARRY_READINESS_LAST_RUN] = last_run
+        else:
+            carry.pop(status.CARRY_READINESS_LAST_RUN, None)
         digest = _manifest_delta().read_record(audit_id, SCRATCH_DIR)
         if digest is not None:
             carry[status.CARRY_MANIFEST_DIGEST] = digest

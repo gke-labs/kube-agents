@@ -16,6 +16,7 @@ Pinned here:
 
 import json
 import os
+from datetime import datetime, timedelta, timezone
 import sys
 import tempfile
 import unittest
@@ -28,6 +29,7 @@ import audit_report  # noqa: E402
 import manifest_delta  # noqa: E402
 import patch_readiness  # noqa: E402
 import report_status  # noqa: E402
+import upgrade_retrospective  # noqa: E402
 
 AUDIT = "patch-readiness"
 TASK = "task-0123abcd"
@@ -119,7 +121,8 @@ class TestRestore(CarryCase):
     def test_no_carry_another_version_or_a_bad_project_name_writes_nothing(self):
         store = FakeStore()
         self.on_profile(store)
-        for data in (None, carry_bytes("task-prev", {report_status.CARRY_MANIFEST_DIGEST: self.digest_record()}, version=3), b"not json"):
+        retrospective = carry_bytes("task-prev", {report_status.CARRY_MANIFEST_DIGEST: self.digest_record()}, version=upgrade_retrospective.STATE_RECORD_VERSION)
+        for data in (None, retrospective, b"not json"):
             self.current(data)
             audit_report._restore_carry(AUDIT)
             self.assertIsNone(manifest_delta.read_record(AUDIT, self.scratch))
@@ -146,11 +149,13 @@ class TestSave(CarryCase):
     def test_finish_writes_the_scratch_pieces_once_as_its_state_record(self):
         store = FakeStore()
         self.on_profile(store)
-        self.current(carry_bytes("task-prev", {report_status.CARRY_READINESS_LAST_RUN: {"proj-beta": {"b/1": "kept"}}}))
+        kept = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.current(carry_bytes("task-prev", {report_status.CARRY_READINESS_LAST_RUN: {"proj-beta": {"b/1": kept}}}))
         manifest_delta.digest_path_for(AUDIT, self.scratch).write_text(json.dumps(self.digest_record("new")))
         path = self.last_run_path("proj-alpha")
         path.parent.mkdir(parents=True)
-        path.write_text(json.dumps({"a/1": "served-now"}))
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        path.write_text(json.dumps({"a/1": now}))
         audit_report._save_carry(AUDIT, self.published())
         self.assertEqual([(report_status.STATE_RECORD_PREFIX, AUDIT, TASK)], store.writes)
         record = json.loads(store.records[store.writes[0]])
@@ -159,7 +164,7 @@ class TestSave(CarryCase):
         carry = record["carry"]
         self.assertEqual("new", carry[report_status.CARRY_MANIFEST_DIGEST][manifest_delta.RECORD_DIGEST_KEY])
         # This run's project, over the record's, and a project it did not serve carried forward.
-        self.assertEqual({"proj-alpha": {"a/1": "served-now"}, "proj-beta": {"b/1": "kept"}}, carry[report_status.CARRY_READINESS_LAST_RUN])
+        self.assertEqual({"proj-alpha": {"a/1": now}, "proj-beta": {"b/1": kept}}, carry[report_status.CARRY_READINESS_LAST_RUN])
 
     def test_a_removed_digest_is_removed_from_the_carry(self):
         store = FakeStore()
@@ -195,16 +200,50 @@ class TestSave(CarryCase):
         self.assertEqual([], store.writes)
 
     def test_the_retrospective_and_its_canary_are_never_carry_streams(self):
-        for audit in ("upgrade-retrospective", "upgrade-retrospective-canary"):
-            self.on_profile(FakeStore(), trigger=audit)
-            self.assertIsNone(audit_report._carry_target(audit))
+        for trigger in ("upgrade-retrospective", "upgrade-retrospective-canary"):
+            self.on_profile(FakeStore(), trigger=trigger)
+            self.assertIsNone(audit_report._carry_target("upgrade-retrospective"))
 
-    def test_a_canary_keeps_its_own_stream(self):
+    def test_a_canary_trigger_carries_nothing(self):
+        # A canary is a shadow run: it neither restores nor records.
+        self.on_profile(FakeStore(), trigger=AUDIT + "-canary")
+        self.assertIsNone(audit_report._carry_target(AUDIT))
+
+    def test_a_finish_again_in_the_same_task_does_not_write_again(self):
         store = FakeStore()
-        self.on_profile(store, trigger=AUDIT + "-canary")
-        self.current(None)
+        self.on_profile(store)
+        self.current(carry_bytes(TASK, {report_status.CARRY_MANIFEST_DIGEST: self.digest_record("first")}), run=TASK)
+        manifest_delta.digest_path_for(AUDIT, self.scratch).write_text(json.dumps(self.digest_record("second")))
         audit_report._save_carry(AUDIT, self.published())
-        self.assertEqual([(report_status.STATE_RECORD_PREFIX, AUDIT + "-canary", TASK)], store.writes)
+        self.assertEqual([], store.writes)
+
+    def test_an_outage_saves_nothing_rather_than_a_carry_with_projects_dropped(self):
+        store = FakeStore()
+        self.on_profile(store)
+
+        def down(*args):
+            raise report_status.ReportStoreUnavailable("the broker did not answer")
+
+        path = self.last_run_path("proj-alpha")
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"a/1": "2026-12-09T10:00:00Z"}))
+        with mock.patch.object(report_status, "current_run_record", down):
+            audit_report._save_carry(AUDIT, self.published())
+            # The restore reads an outage as no carry and goes on.
+            audit_report._restore_carry(AUDIT)
+        self.assertEqual([], store.writes)
+
+    def test_a_project_not_served_for_sixty_days_is_dropped(self):
+        store = FakeStore()
+        self.on_profile(store)
+        old = (datetime.now(timezone.utc) - timedelta(days=61)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        recent = (datetime.now(timezone.utc) - timedelta(days=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.current(carry_bytes("task-prev", {report_status.CARRY_READINESS_LAST_RUN: {
+            "proj-gone": {"a/1": old}, "proj-kept": {"b/1": recent}, "example.com:legacy": {"c/1": recent},
+        }}))
+        audit_report._save_carry(AUDIT, self.published())
+        carry = json.loads(store.records[store.writes[0]])["carry"]
+        self.assertEqual({"proj-kept": {"b/1": recent}}, carry[report_status.CARRY_READINESS_LAST_RUN])
 
     def test_a_refused_write_never_fails_finish(self):
         store = FakeStore()

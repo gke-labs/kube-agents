@@ -335,13 +335,17 @@ per-project served order (`upgrade-readiness-state/<project>/last-run.json` unde
 lost between runs (#7466). A scheduled profile run's `finish` therefore also writes them as its own
 state record, `state-<task>` (the run records of §3), a JSON object with `version` `carry-1` and the
 pieces under `carry`: the digest record as it left it in scratch, or none when it removed it, and
-each project's served order, the projects this run served over those of the current record. Only a
-published scheduled run of the stream writes one (the trigger's stream; a canary's is its own), and
-the upgrade retrospective's streams never do: their state records are the retrospective's own
-ledger and guards. The next run's `start` reads the current record back into the same scratch files,
+each project's served order, the projects this run served over those of the current record, less
+any project not served for 60 days. Only a published scheduled run of the stream writes one, once:
+a `finish` again in the same task finds its own record current and writes nothing. A canary is a
+shadow run and keeps no carry, and the upgrade retrospective's streams never do: their state
+records are the retrospective's own ledger and guards. The next run's `start` reads the current record back into the same scratch files,
 leaving any file the task already has, so `precheck` and patch_readiness read scratch as they do in
-the shell. A stream with no carry record, one of another version, or one that can't be read is a
-first run, as every profile run was before. The shell keeps its scratch, which persists, and writes
+the shell. A stream with no carry record, or one of another version, is a first run, as every
+profile run was before; so is a store that can't answer at `start`, unlike the ledger's lost memory
+(§3), because losing the carry costs one full run and hides nothing. At `finish`, a store that can't
+answer saves no carry, so the record before stays current rather than one that dropped the
+projects this run didn't serve. The shell keeps its scratch, which persists, and writes
 no carry.
 
 The in-flight note is not carried. In the shell it keeps two runs of a stream apart. On profile work,

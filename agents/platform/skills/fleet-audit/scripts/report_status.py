@@ -1184,28 +1184,41 @@ CARRY_MANIFEST_DIGEST = "manifest_digest"
 CARRY_READINESS_LAST_RUN = "patch_readiness_last_run"
 
 
-def read_carry(store: "BrokerReportStore", stream: str, repo: str) -> dict:
-    """The carry of `stream`'s current state record: {} for none.
+def read_carry_record(store: "BrokerReportStore", stream: str, repo: str) -> tuple[str | None, dict]:
+    """(run, carry) of `stream`'s current state record: (None, {}) for none.
 
     None of these is an error: a stream whose runs published before carry
     records existed (current_run_record raises then, for the retrospective's
-    sake), a record of another version, and a store that can't answer all
-    read as no carry, a first run.
+    sake), and a record of another version (the retrospective's own) or of
+    no readable shape, all read as no carry, a first run. A store that can't
+    answer raises ReportStoreUnavailable: a writer must not take an outage
+    for an empty carry and write over the one there is.
     """
     try:
         current = current_run_record(store, STATE_RECORD_PREFIX, stream, repo)
+    except ReportStoreUnavailable:
+        raise
     except Exception:  # noqa: BLE001 -- no readable carry is a first run, never a failed one
-        return {}
+        return None, {}
     if current is None:
-        return {}
+        return None, {}
+    run, data = current
     try:
-        record = json.loads(current[1].decode("utf-8"))
+        record = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        return {}
+        return run, {}
     if not isinstance(record, dict) or record.get("version") != CARRY_RECORD_VERSION:
-        return {}
+        return run, {}
     carry = record.get(CARRY_KEY)
-    return carry if isinstance(carry, dict) else {}
+    return run, carry if isinstance(carry, dict) else {}
+
+
+def read_carry(store: "BrokerReportStore", stream: str, repo: str) -> dict:
+    """The carry of `stream`'s current state record: {} for none, and for a store that can't answer."""
+    try:
+        return read_carry_record(store, stream, repo)[1]
+    except ReportStoreUnavailable:
+        return {}
 
 
 def carry_record(run: str, carry: dict) -> bytes:
