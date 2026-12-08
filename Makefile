@@ -305,7 +305,7 @@ PYTHON_TEST_SHARDS_SCRIPT := $(PYTHON_TEST_MAKEFILE_DIR)scripts/python_test_shar
 # coverage after (python-tests.yml). The script packs the files into n shards,
 # longest first, each into the shard with the least time so far, so the shards
 # take about the same time and each file is in exactly one. Five is where the
-# longest single file (about 370 s) becomes the slowest shard's whole sweep; a
+# longest single file (about 320 s) becomes the slowest shard's whole sweep; a
 # sixth shard gains nothing until that file is shorter. The default, 1/1, is
 # the whole sweep.
 PYTHON_TEST_SHARD ?= 1/1
