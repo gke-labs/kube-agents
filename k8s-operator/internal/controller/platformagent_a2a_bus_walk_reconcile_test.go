@@ -566,7 +566,7 @@ func TestAConfigRollInFlightDelaysTheFirstStep(t *testing.T) {
 func TestAnUnversionedLiveImageUnderAPreHopRecordHoldsTheBus(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.15.0", "nats:latest", recJSON("2.10.29"))
 	g := rig.reconcile()
-	if g.image != "" || rig.record() != "2.15.0" || strings.Contains(g.message, "2.10.29") || !strings.Contains(g.message, "NATS server 2.15.0") {
+	if g.image != "" || rig.record() != "2.15.0" || strings.Contains(g.message, "2.10.29") || !strings.Contains(g.message, "2.15.0 or later") {
 		t.Fatalf("guard = %+v, record %s; want the StatefulSet held, the record at 2.15.0 and nothing below it advised", g, rig.record())
 	}
 }
@@ -880,5 +880,18 @@ func TestServersNewerThanTheOperatorsVersionRefuseItsOlderImage(t *testing.T) {
 	g := rig.reconcile()
 	if g.image == defaultA2ANATSImage || rig.record() != "2.15.0" {
 		t.Fatalf("guard = %+v, record %s; want the record at 2.15.0 and the operator's 2.14.10 image not rendered", g, rig.record())
+	}
+}
+
+// The newest server is read on every record path, not only under a newer
+// tag: a server above the record under the recorded step's own image raises
+// the record, so that step's older image isn't rendered over it (#8568
+// review).
+func TestAServerAboveTheRecordUnderTheRecordedStepsImageRaisesTheRecord(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
+	rig.version["test-agent-a2a-nats-2"] = "2.12.15"
+	g := rig.reconcile()
+	if rig.record() != "2.12.15" || g.image == busWalkImage21117 {
+		t.Fatalf("guard = %+v, record %s; want the record at 2.12.15 and the 2.11.17 image not rendered", g, rig.record())
 	}
 }

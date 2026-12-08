@@ -87,7 +87,8 @@ takes the next step. A
 StatefulSet image newer than the record doesn't decide where the walk starts; the servers do.
 The newest version any server reports from `/varz` becomes the record when it's above it. If
 every server still runs the recorded version, the walk goes on from the record and replaces the
-newer image. A server that can't be read holds the bus. Such a hold records the newest version any
+newer image. A server that can't be read holds the bus. Under any image, a server above the record raises the record to its version,
+and holds the bus if not every server runs it. Such a hold records the newest version any
 server reports and advises setting the StatefulSet's server container image to it, not
 `A2A_NATS_IMAGE`, which pins. So the
 walk never renders below what has run. The
