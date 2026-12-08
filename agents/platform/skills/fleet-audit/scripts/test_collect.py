@@ -20648,7 +20648,7 @@ class TestPidExhaustion(unittest.TestCase):
         (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND))
         self.assertEqual(hit["object"], "Deployment/multi-process-worker")
         self.assertNotIn("severity", hit)
-        self.assertIn("supervisor: a shell script that starts background jobs", hit["excerpt"])
+        self.assertIn("supervisor: runs a shell script that forks a background job", hit["excerpt"])
         self.assertIn("default-pool (e2-standard-4)", hit["excerpt"])
         self.assertIn("could exhaust the node's process IDs", hit["excerpt"])
         self.assertIn("not a measured leak", hit["excerpt"])
@@ -20703,7 +20703,16 @@ class TestPidExhaustion(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertEqual(self._hits(forking_worker(argv)), [])
         (hit,) = self._hits(forking_worker(["sh", "-c", 'echo "a&b"; worker &']))
-        self.assertIn("background jobs", hit["excerpt"])
+        self.assertIn("forks a background job", hit["excerpt"])
+
+    def test_the_readiness_rules_fork_shapes_are_read(self):
+        for argv in (["sh", "-c", "(sidecar &); exec app"], ["sh", "-c", "n=${#items[@]}; worker & wait"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(len(self._hits(forking_worker(argv))), 1)
+        image = forking_worker()
+        image["spec"]["template"]["spec"]["containers"][0]["image"] = "docker.io/phusion/baseimage:focal"
+        (hit,) = self._hits(image)
+        self.assertIn("whose entrypoint is a supervisor", hit["excerpt"])
 
     def test_a_process_supervisor_is_flagged_by_its_program_name(self):
         for program in ("supervisord", "/usr/bin/supervisord", "s6-svscan", "runsvdir"):
@@ -20713,8 +20722,8 @@ class TestPidExhaustion(unittest.TestCase):
 
     def test_a_container_with_no_command_or_a_plain_program_is_not_flagged(self):
         self.assertEqual(self._hits(forking_worker()), [])
-        # `args` alone go to the image's entrypoint, which the template does not show.
-        self.assertEqual(self._hits(forking_worker(args=["sh", "-c", "a & b"])), [])
+        # `args` are read as the readiness rule reads them, so the two name the same containers.
+        self.assertEqual(len(self._hits(forking_worker(args=["sh", "-c", "a & b"]))), 1)
         self.assertEqual(self._hits(forking_worker(["server", "--port", "8080", "&"])), [])
 
     def test_an_init_container_is_read(self):
@@ -20738,20 +20747,65 @@ class TestPidExhaustion(unittest.TestCase):
         self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, affinity=affinity), pools=both), [])
         self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector={"tier": "jobs"}), pools=both), [])
 
-    def test_a_node_label_the_listing_does_not_carry_matches_every_pool(self):
-        """GKE puts `kubernetes.io/os`, the zone and other labels on every node; a pool
-        listing does not carry them, so a selector on one decides nothing here."""
-        zone = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
-            {"matchExpressions": [{"key": "topology.kubernetes.io/zone", "operator": "In", "values": ["us-central1-a"]}]}
-        ]}}}
-        for fields in ({"nodeSelector": {"kubernetes.io/os": "linux"}}, {"affinity": zone}):
+    def test_labels_gke_derives_from_pool_fields_decide_the_pools(self):
+        """GKE sets the OS, architecture, instance type, Spot, accelerator and zone labels
+        from pool fields; a selector on one of them is read against those fields."""
+        zoned = {**PID_OPEN_POOL, "locations": ["us-central1-a"]}
+
+        def zone_in(zone):
+            return {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+                {"matchExpressions": [{"key": "topology.kubernetes.io/zone", "operator": "In", "values": [zone]}]}
+            ]}}}
+
+        flagged = (
+            {"nodeSelector": {"kubernetes.io/os": "linux"}},
+            {"nodeSelector": {"kubernetes.io/arch": "amd64"}},
+            {"nodeSelector": {"node.kubernetes.io/instance-type": "e2-standard-4"}},
+            {"affinity": zone_in("us-central1-a")},
+        )
+        for fields in flagged:
             with self.subTest(fields=fields):
-                (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, **fields))
+                (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, **fields), pools=[zoned])
                 self.assertIn("default-pool (e2-standard-4)", hit["excerpt"])
-        # A known key still decides beside an unknown one.
-        both = [PID_OPEN_POOL, PID_LIMITED_POOL]
-        pinned = forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector={"kubernetes.io/os": "linux", "cloud.google.com/gke-nodepool": "limited"})
-        self.assertEqual(self._hits(pinned, pools=both), [])
+        not_flagged = (
+            {"nodeSelector": {"kubernetes.io/os": "windows"}},
+            {"nodeSelector": {"kubernetes.io/arch": "arm64"}},
+            {"nodeSelector": {"cloud.google.com/gke-spot": "true"}},
+            {"nodeSelector": {"cloud.google.com/gke-accelerator": "nvidia-l4"}},
+            {"affinity": zone_in("us-central1-b")},
+        )
+        for fields in not_flagged:
+            with self.subTest(fields=fields):
+                self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, **fields), pools=[zoned]), [])
+        # The derived label picks the limited pool it describes, not the open one beside it.
+        gpu = {"name": "gpu", "config": {"machineType": "g2-standard-8", "spot": True,
+               "accelerators": [{"acceleratorType": "nvidia-l4"}], "kubeletConfig": {"podPidsLimit": "4096"}}}
+        arm = {"name": "arm", "config": {"machineType": "t2a-standard-4", "kubeletConfig": {"podPidsLimit": "4096"}}}
+        for fields in (
+            {"nodeSelector": {"cloud.google.com/gke-accelerator": "nvidia-l4"}},
+            {"nodeSelector": {"cloud.google.com/gke-spot": "true"}},
+            {"nodeSelector": {"kubernetes.io/arch": "arm64"}},
+        ):
+            with self.subTest(pinned=fields):
+                self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, **fields), pools=[zoned, gpu, arm]), [])
+        # An Arm machine family is arm64: an amd64 selector does not reach an open Arm pool.
+        open_arm = {"name": "open-arm", "config": {"machineType": "c4a-standard-4"}}
+        limited_amd = {**PID_LIMITED_POOL}
+        amd64 = forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector={"kubernetes.io/arch": "amd64"})
+        self.assertEqual(self._hits(amd64, pools=[open_arm, limited_amd]), [])
+
+    def test_a_selector_key_the_listing_does_not_decide_names_nothing(self):
+        not_in = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": "example.com/rack", "operator": "NotIn", "values": ["r1"]}]}
+        ]}}}
+        for fields in (
+            {"nodeSelector": {"cloud.google.com/compute-class": "batch"}},
+            {"nodeSelector": {"example.com/rack": "r1"}},
+            # Absent from every pool listing, NotIn would match every pool; the key is not decided.
+            {"affinity": not_in},
+        ):
+            with self.subTest(fields=fields):
+                self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, **fields)), [])
 
     def test_a_tolerated_taint_brings_its_pool_in(self):
         pools = [PID_LIMITED_POOL, PID_TAINTED_POOL]
@@ -20819,6 +20873,14 @@ class TestPidExhaustionCollection(unittest.TestCase):
         reasons = {e["check"]: e["reason"] for e in result.get("checks_unevaluated") or []}
         self.assertIn("node-pools list", reasons[self.SLUG])
         self.assertTrue(reasons[self.SLUG].startswith(collect.UNDETERMINED_PREFIX))
+        self.assertNotIn(self.SLUG, {c["check"] for c in result["commands"]})
+        self.assertEqual(self.candidates(result), [])
+
+    def test_a_missing_readiness_predicate_leaves_this_check_not_evaluated(self):
+        with patch.object(collect, "_group_oom_kill_rule", side_effect=ImportError("no module")):
+            result = self.collect(lambda argv: Run(argv, 0, json.dumps([PID_OPEN_POOL]), "", 0.01))
+        reasons = {e["check"]: e["reason"] for e in result.get("checks_unevaluated") or []}
+        self.assertIn("readiness_rules.group_oom_kill", reasons[self.SLUG])
         self.assertNotIn(self.SLUG, {c["check"] for c in result["commands"]})
         self.assertEqual(self.candidates(result), [])
 

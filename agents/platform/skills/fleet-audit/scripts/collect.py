@@ -1128,18 +1128,39 @@ POD_PIDS_LIMIT_FIELD = "podPidsLimit"
 KUBELET_CONFIG_FIELD = "kubeletConfig"
 MACHINE_TYPE_FIELD = "machineType"
 MACHINE_TYPE_UNKNOWN = "machine type not listed"
-SHELL_BASENAMES = frozenset({"sh", "bash", "ash", "dash", "zsh", "ksh"})
-# `-c` alone or in a cluster of short flags (`-lc`, `-ec`): the next word is the script.
-SHELL_SCRIPT_FLAG_RE = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
-SHELL_BACKGROUND_TOKEN = "&"
-PROCESS_SUPERVISOR_BASENAMES = frozenset({"supervisord", "s6-svscan", "runsvdir"})
-# Label keys a node pool listing decides: any pool's `config.labels` key (a pool without it
-# lacks that label), the pool name, and the architecture an arch taint states. A node selector
-# or required affinity on any other key (a label GKE adds to every node, such as
-# `kubernetes.io/os` or the zone) is not decided by the listing, and §3.35 reads it as matching.
-POOL_ARCH_LABELS = ("kubernetes.io/arch", "beta.kubernetes.io/arch")
-PID_FORK_SHELL_TEXT = "a shell script that starts background jobs"
-PID_FORK_SUPERVISOR_TEXT = "the process supervisor {name}"
+# The forking shapes come from the readiness rule for the upgrade catalogue's entry 15
+# (fleet-upgrade-verification `readiness_rules/group_oom_kill.py`, `multi_process_shape`): a
+# supervisor program, a shell `-c` script with a background job read with the shell's grammar,
+# or an image whose entrypoint is a supervisor. One predicate for both checks, so the fleet's
+# readiness rule and this check name the same containers. A script it cannot read is not named.
+GROUP_OOM_KILL_MODULE = "readiness_rules.group_oom_kill"
+PID_SHAPE_IMPORT_FAILED_REASON = (
+    "{prefix} the forking-container predicate (`{module}`) could not be imported ({error}). "
+    "This check cleared nothing on this cluster."
+)
+# Node labels GKE sets from fields of the pool listing, so a selector on them is decided by the
+# listing: `kubernetes.io/os` from `config.imageType`, `kubernetes.io/arch` from the machine
+# family, the instance type and machine family from `config.machineType`, Spot and preemptible
+# from `config.spot` and `config.preemptible`, the accelerator from `config.accelerators`, and
+# the zone from the pool's `locations`. A selector key neither these nor any pool's
+# `config.labels` decide (a compute class, a label set by a DaemonSet) leaves the workload's
+# pools unknown, and the check names nothing for that workload.
+OS_LABEL_KEYS = ("kubernetes.io/os", "beta.kubernetes.io/os")
+INSTANCE_TYPE_LABEL_KEYS = ("node.kubernetes.io/instance-type", "beta.kubernetes.io/instance-type")
+ZONE_LABEL_KEYS = ("topology.kubernetes.io/zone", "failure-domain.beta.kubernetes.io/zone")
+MACHINE_FAMILY_LABEL = "cloud.google.com/machine-family"
+SPOT_LABEL = "cloud.google.com/gke-spot"
+PREEMPTIBLE_LABEL = "cloud.google.com/gke-preemptible"
+ACCELERATOR_LABEL = "cloud.google.com/gke-accelerator"
+IMAGE_TYPE_FIELD = "imageType"
+POOL_LOCATIONS_FIELD = "locations"
+WINDOWS_IMAGE_PREFIX = "WINDOWS"
+OS_WINDOWS = "windows"
+OS_LINUX = "linux"
+ARCH_AMD64_VALUE = "amd64"
+ARM_MACHINE_FAMILIES = frozenset({"t2a", "c4a"})
+MACHINE_FAMILY_SEPARATOR = "-"
+LABEL_TRUE = "true"
 PID_POOL_TEMPLATE = "{name} ({machine})"
 PID_POOL_JOIN = ", "
 PID_HIT_JOIN = "; "
@@ -8798,63 +8819,72 @@ def check_hostpath_mount_propagation(workload: dict, context: dict) -> dict | No
     }
 
 
-def _forking_command(container: dict) -> str | None:
-    """How a container's own command starts other processes, or None: a shell
-    `-c` script holding a background job, or a process supervisor."""
-    command = [str(a) for a in container.get("command") or []]
-    if not command:
-        # `args` alone go to the image's entrypoint, which the template does not show.
-        return None
-    argv = command + [str(a) for a in container.get("args") or []]
-    program = posixpath.basename(argv[0])
-    if program in PROCESS_SUPERVISOR_BASENAMES:
-        return PID_FORK_SUPERVISOR_TEXT.format(name=program)
-    if program in SHELL_BASENAMES:
-        flag_at = next((i for i, word in enumerate(argv[1:], 1) if SHELL_SCRIPT_FLAG_RE.match(word)), None)
-        # The script is the one word after the flag; the words after it are its positional arguments.
-        if flag_at is not None and flag_at + 1 < len(argv) and _starts_background_job(argv[flag_at + 1]):
-            return PID_FORK_SHELL_TEXT
-    return None
+def _group_oom_kill_rule():
+    """The readiness rule module whose `multi_process_shape` names a forking container."""
+    _upgrade_readiness()
+    return importlib.import_module(GROUP_OOM_KILL_MODULE)
 
 
-def _starts_background_job(script: str) -> bool:
-    """Whether a shell script holds a lone `&` operator, read with the shell's
-    quoting and comments: `&&`, `2>&1`, `&>` and a `&` in quotes or a comment are
-    not one. A script whose quotes do not close is not read. A `&` inside a
-    command substitution is not seen."""
-    lexer = shlex.shlex(script, posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    try:
-        return SHELL_BACKGROUND_TOKEN in list(lexer)
-    except ValueError:
-        return False
+def _forking_shape(container: dict) -> str | None:
+    """How a container starts other processes, by the readiness rule's predicate, or
+    None; a script that predicate cannot read is None here."""
+    rule = _group_oom_kill_rule()
+    shape = rule.multi_process_shape(container)
+    return None if shape == rule.SHAPE_UNREADABLE else shape
 
 
-def _listing_label_keys(pools: list[dict]) -> set[str]:
-    """The node label keys a pool listing decides (`POOL_ARCH_LABELS` above)."""
-    keys = {NODE_POOL_LABEL}
-    for pool in pools:
-        config = pool.get("config") or {}
-        keys.update(config.get("labels") or {})
-        if any(t.get("key") in POOL_ARCH_LABELS and t.get("value") for t in config.get("taints") or []):
-            keys.update(POOL_ARCH_LABELS)
+def _pool_listed_label_sets(pool: dict) -> list[dict]:
+    """The node labels a pool listing states for the pool's nodes, one set per zone:
+    the labels GKE derives from pool fields, the pool name, and `config.labels`."""
+    config = pool.get("config") or {}
+    machine = str(config.get(MACHINE_TYPE_FIELD) or "")
+    family = machine.split(MACHINE_FAMILY_SEPARATOR, 1)[0]
+    image = str(config.get(IMAGE_TYPE_FIELD) or "").upper()
+    labels: dict = {NODE_POOL_LABEL: pool.get("name") or ""}
+    for key in OS_LABEL_KEYS:
+        labels[key] = OS_WINDOWS if image.startswith(WINDOWS_IMAGE_PREFIX) else OS_LINUX
+    if family:
+        labels[MACHINE_FAMILY_LABEL] = family
+        for key in ARCH_LABEL_KEYS:
+            labels[key] = ARCH_ARM64_VALUE if family in ARM_MACHINE_FAMILIES else ARCH_AMD64_VALUE
+    if machine:
+        for key in INSTANCE_TYPE_LABEL_KEYS:
+            labels[key] = machine
+    if config.get("spot"):
+        labels[SPOT_LABEL] = LABEL_TRUE
+    if config.get("preemptible"):
+        labels[PREEMPTIBLE_LABEL] = LABEL_TRUE
+    accelerators = [a.get("acceleratorType") for a in config.get("accelerators") or [] if isinstance(a, dict)]
+    if accelerators and accelerators[0]:
+        labels[ACCELERATOR_LABEL] = accelerators[0]
+    labels.update(config.get("labels") or {})
+    zones = [z for z in pool.get(POOL_LOCATIONS_FIELD) or [] if z]
+    if not zones:
+        return [labels]
+    return [{**labels, **{key: zone for key in ZONE_LABEL_KEYS}} for zone in zones]
+
+
+# The keys `_pool_listed_label_sets` decides for every pool, present or absent.
+LISTING_DECIDED_LABEL_KEYS = frozenset(
+    {NODE_POOL_LABEL, MACHINE_FAMILY_LABEL, SPOT_LABEL, PREEMPTIBLE_LABEL, ACCELERATOR_LABEL,
+     *OS_LABEL_KEYS, *ARCH_LABEL_KEYS, *INSTANCE_TYPE_LABEL_KEYS, *ZONE_LABEL_KEYS}
+)
+
+
+def _template_selector_keys(template: dict) -> set[str]:
+    """Every key the template's node selector and required node affinity name."""
+    keys = set(template.get("nodeSelector") or {})
+    required = ((template.get("affinity") or {}).get("nodeAffinity") or {}).get(
+        "requiredDuringSchedulingIgnoredDuringExecution"
+    ) or {}
+    for term in required.get("nodeSelectorTerms") or []:
+        keys.update(e.get("key") for e in term.get("matchExpressions") or [] if e.get("key"))
     return keys
 
 
-def _selectors_the_listing_decides(template: dict, known: set[str]) -> dict:
-    """The template with its node selector and required node affinity cut to the
-    keys the pool listing decides: a term left with no expression matches."""
-    view = dict(template)
-    view["nodeSelector"] = {k: v for k, v in (template.get("nodeSelector") or {}).items() if k in known}
-    node_affinity = (template.get("affinity") or {}).get("nodeAffinity") or {}
-    required = node_affinity.get("requiredDuringSchedulingIgnoredDuringExecution") or {}
-    if required.get("nodeSelectorTerms"):
-        terms = [
-            {**term, "matchExpressions": [e for e in term.get("matchExpressions") or [] if e.get("key") in known]}
-            for term in required["nodeSelectorTerms"]
-        ]
-        view["affinity"] = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": terms}}}
-    return view
+def _pool_with_labels(pool: dict, labels: dict) -> dict:
+    """The pool as `_pool_satisfies_scheduling_selectors` reads it, carrying `labels`."""
+    return {**pool, "config": {**(pool.get("config") or {}), "labels": labels}}
 
 
 def _pool_pod_pids_limited(pool: dict) -> bool:
@@ -8867,26 +8897,38 @@ def _pool_pod_pids_limited(pool: dict) -> bool:
 
 
 def check_pid_exhaustion(workload: dict, context: dict) -> dict | None:
-    """§3.35 -- a container or init container whose command starts other
-    processes (`_forking_command`), where a pool the workload can run on (its
-    node selector and required node affinity match the pool, and it tolerates
-    the pool's taints) sets no pod PID limit."""
+    """§3.35 -- a container or init container that starts other processes
+    (`_forking_shape`), where a pool the workload can run on sets no pod PID
+    limit: its node selector and required node affinity match the labels the
+    listing states for the pool's nodes (`_pool_listed_label_sets`, any zone),
+    and it tolerates the pool's taints. A selector key the listing does not
+    decide leaves the pools unknown and names nothing."""
     pools = context.get(PID_POOLS_KEY) or []
+    if not pools:
+        # Not read (Autopilot, a failed pool read or a missing predicate): nothing to name.
+        return None
     template = workload["template"]
     containers = (template.get("containers") or []) + (template.get("initContainers") or [])
     hits = [
         PID_CONTAINER_HIT_TEMPLATE.format(container=c.get("name") or MOUNT_PROPAGATION_CONTAINER_DEFAULT_NAME, how=how)
         for c in containers
-        if isinstance(c, dict) and (how := _forking_command(c))
+        if isinstance(c, dict) and (how := _forking_shape(c))
     ]
-    if not hits or not pools:
+    if not hits:
+        return None
+    decided = set(LISTING_DECIDED_LABEL_KEYS)
+    for pool in pools:
+        decided.update((pool.get("config") or {}).get("labels") or {})
+    if not _template_selector_keys(template) <= decided:
         return None
     tolerations = _gke_effective_tolerations(template)
-    decided = _selectors_the_listing_decides(template, _listing_label_keys(pools))
     reachable = [
         p for p in pools
-        if _pool_satisfies_scheduling_selectors(decided, p)
-        and _tolerates_pool(tolerations, p)
+        if _tolerates_pool(tolerations, p)
+        and any(
+            _pool_satisfies_scheduling_selectors(template, _pool_with_labels(p, labels))
+            for labels in _pool_listed_label_sets(p)
+        )
     ]
     open_pools = [p for p in reachable if not _pool_pod_pids_limited(p)]
     if not open_pools:
@@ -13944,6 +13986,14 @@ def _collect_obtainability(
             boot_disk_cache=boot_disk_cache,
         )
 
+    if PID_EXHAUSTION_SLUG in commands:
+        try:
+            _group_oom_kill_rule()
+        except ImportError as exc:
+            commands.pop(PID_EXHAUSTION_SLUG, None)
+            context.setdefault("unevaluated", {})[PID_EXHAUSTION_SLUG] = PID_SHAPE_IMPORT_FAILED_REASON.format(
+                prefix=UNDETERMINED_PREFIX, module=GROUP_OOM_KILL_MODULE, error=exc
+            )
     if PID_EXHAUSTION_SLUG in commands:
         pools_listed, pid_pools, np_cmd, np_err = _ensure_node_pools()
         if pools_listed:
