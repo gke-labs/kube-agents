@@ -800,3 +800,18 @@ func TestAHeldBusUnderAForeignNewerImageAdvisesTheNewestServersVersion(t *testin
 		t.Fatalf("message = %q; want advice to set the image to 2.13.4, not to record the StatefulSet's tag", g.message)
 	}
 }
+
+// The newest server can be above the StatefulSet's tag too (a newer image
+// partly rolled, then a lower foreign one set): the record is right there,
+// so the advice is still an image at it, not an edit to the record (#8568).
+func TestAHeldBusUnderAForeignOlderImageAdvisesTheNewestServersVersion(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.5", "mirror.example/x/nats:2.11.5-alpine", recJSON("2.10.29"))
+	rig.version["test-agent-a2a-nats-2"] = "2.13.4"
+	g := rig.reconcile()
+	if g.image != "" || rig.record() != "2.13.4" {
+		t.Fatalf("guard = %+v, record %s; want the bus held with the record at 2.13.4", g, rig.record())
+	}
+	if strings.Contains(g.message, "Fix the annotation") || !strings.Contains(g.message, "set the bus image to one that is NATS server 2.13.4") {
+		t.Fatalf("message = %q; want advice to set the image to 2.13.4, not to edit the record", g.message)
+	}
+}
