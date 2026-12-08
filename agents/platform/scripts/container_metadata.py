@@ -412,6 +412,7 @@ def redact_stderr(argv: list[str], stderr: str) -> tuple[str, int]:
 # with operations, Kubernetes objects, versions or auth state, and no node
 # config.
 MCP_SERVER = "gke"
+MCP_CONTENT = "content"
 MCP_TOOLS = frozenset({"get_cluster", "list_clusters", "get_node_pool", "list_node_pools"})
 
 
@@ -430,7 +431,8 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
     many went; None when the reply isn't a shape the broker can read, which
     the caller refuses. Both carriers are redacted: each `content[]` text
     entry, a JSON document, and `structuredContent`. A text entry that isn't
-    JSON is unreadable. An error result passes as it is."""
+    JSON is unreadable. Every other result field is walked whole. An error
+    result passes as it is."""
     try:
         message = json.loads(body)
     except ValueError:
@@ -443,7 +445,7 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
     if not isinstance(result, dict):
         return None
     total = 0
-    content = result.get("content")
+    content = result.get(MCP_CONTENT)
     if content is not None:
         if not isinstance(content, list):
             return None
@@ -458,9 +460,10 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
             if count:
                 entry["text"] = json.dumps(redacted, separators=(",", ":"), ensure_ascii=False)
                 total += count
-    if "structuredContent" in result:
-        redacted, count = redact_tree(result["structuredContent"])
-        result["structuredContent"] = redacted
+    # structuredContent, and any other result field, is walked whole.
+    for field in [name for name in result if name != MCP_CONTENT]:
+        redacted, count = redact_tree(result[field])
+        result[field] = redacted
         total += count
     if not total:
         return body, 0

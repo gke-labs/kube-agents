@@ -308,6 +308,18 @@ class McpReplyTest(unittest.TestCase):
                 text = json.loads(json.loads(body)["result"]["content"][0]["text"])
                 self.assertEqual(set(document), set(text))
 
+    def test_structured_content_and_any_other_result_field_lose_the_values(self):
+        for result in (
+            {"structuredContent": {"clusters": [CLUSTER]}},
+            {"structuredContent": {"cluster": json.dumps(CLUSTER)}},
+            {"content": [], "somethingAddedLater": {"nodePool": json.dumps(POOL)}},
+            {"content": [{"type": "text", "text": json.dumps({"name": "c"})}], "extra": [CLUSTER]},
+        ):
+            with self.subTest(fields=sorted(result)):
+                body, count = redact_mcp_reply(json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode())
+                self.assertNotIn(PLANTED.encode(), body)
+                self.assertGreater(count, 0)
+
     def test_an_unreadable_reply_is_refused(self):
         for body in (
             b"not json",

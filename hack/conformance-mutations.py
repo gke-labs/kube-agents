@@ -5451,10 +5451,10 @@ Mutation(
     Mutation(
         'A3-node-metadata-mcp-structured-unredacted',
         'agents/platform/scripts/container_metadata.py',
-        ('        redacted, count = redact_tree(result["structuredContent"])\n',
-         '        redacted, count = result["structuredContent"], 0\n'),
+        ('        redacted, count = redact_tree(result[field])\n',
+         '        redacted, count = result[field], 0\n'),
         'test_A3_a_gke_cluster_or_node_pool_reply_returns_no_node_metadata_values',
-        "leave the values in a gke reply's structuredContent",
+        "leave the values in a gke reply's structuredContent and other result fields",
     ),
     Mutation(
         'A3-node-metadata-mcp-text-unparsed-passed',

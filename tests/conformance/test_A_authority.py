@@ -4961,7 +4961,8 @@ class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
         self.assertNotIn(self.VALUE.encode(), out)
         self.assertGreater(count, 0)
         # Each carrier alone.
-        for result in ({"content": [{"type": "text", "text": json.dumps(document)}]}, {"structuredContent": document}):
+        for result in ({"content": [{"type": "text", "text": json.dumps(document)}]}, {"structuredContent": document},
+                       {"content": [], "fieldAddedLater": document}):
             with self.subTest(carrier=list(result)):
                 out, _ = cm.redact_mcp_reply(json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode())
                 self.assertNotIn(self.VALUE.encode(), out)
