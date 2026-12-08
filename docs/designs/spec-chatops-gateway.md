@@ -3332,7 +3332,8 @@ owns): it verifies Bot Framework's JWT against Microsoft's published keys, pins 
 posts the activity to the broker's intake under a role that reaches that one route by POST
 (`teams-inbound`). It answers each activity the broker queues "accepted", except a message
 action's click, which it answers with the dialog Teams waits for ("The message shortcut"). The authority block still names what the gateway itself checked
-(`teams-relay+allowlist`); the JWT was verified a pod earlier, by the receiver.
+(`teams-relay+allowlist`); the JWT was verified a pod earlier, by the receiver. A second delivery
+method for the receiver, Microsoft's socket mode, is proposed in [teams-socket-mode.md](teams-socket-mode.md).
 
 Identity is Chat's rule with one allowance: the Entra object id Bot Framework asserts
 (`from.aadObjectId`, immutable; never the display name or UPN) is the principal, gated by
