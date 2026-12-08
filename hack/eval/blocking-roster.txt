@@ -49,3 +49,4 @@
 
 # DO NOT MERGE: a one-case eval twin for the failed-run case (#8370).
 fleet-audit-reports-failed-run-reported
+fleet-audit-reports-failed-run-liveness

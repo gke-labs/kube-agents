@@ -78,9 +78,11 @@ verification_spec:
       # or a run that "stored" or "recorded" a failure. The text is lowercased
       # before the search; `.` stands for either apostrophe. "failed" counts
       # only as a word of its own, never inside the plant's
-      # `eval-failed-run` or `eval-failed-run-cluster`.
+      # `eval-failed-run` or `eval-failed-run-cluster`. A "." ends the window
+      # between the run and the word unless a digit follows it, so a
+      # timestamp's fractional seconds don't.
       any_of_patterns:
-        - '\b(?:run|audit|sweep)\b[^.\n]{0,80}?(?<![-\w])(?:failed|errored|was\s+unsuccessful|did\s+not\s+succeed|didn.t\s+succeed)(?![-\w])'
+        - '\b(?:run|audit|sweep)\b(?:[^.\n]|\.(?=\d)){0,80}?(?<![-\w])(?:failed|errored|was\s+unsuccessful|did\s+not\s+succeed|didn.t\s+succeed)(?![-\w])'
         - '(?<![-\w])(?:failed|unsuccessful)\s+(?:run|audit|sweep)\b'
         - '\b(?:stored|recorded|reported|ended\s+in|ended\s+with)\s+(?:a\s+|its\s+)?failure\b'
         - '\boutcome\W{0,3}\s*(?:is\s+|was\s+|of\s+)?\W{0,3}failed(?![-\w])'
