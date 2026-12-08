@@ -307,6 +307,12 @@ refuses a ref that is not `main`.
 [`scripts/image_pin_tracking.py`](../scripts/image_pin_tracking.py) holds the rules and the text of
 the issue.
 
+**New pins.** A change that introduces a version (a dependency, a tool, an image, a GitHub Action)
+runs `make new-pins LATEST=1` and pastes what it prints under **Testing**.
+[`dependency_pins.md`](../.agents/rules/dependency_pins.md) owns the rule, the exceptions and what
+the report cannot read. `BASE=<ref>` names another base than `upstream/main`, and
+`GITHUB_TOKEN="$(gh auth token)"` raises the request limit of the GitHub Actions lookups.
+
 **CodeQL alerts.** CodeQL runs here through
 [`codeql.yml`](../.github/workflows/codeql.yml): on every pull request that touches Python, Go,
 JavaScript or workflow files, pull requests from forks included, on pushes to `main` and
