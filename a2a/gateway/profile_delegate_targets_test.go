@@ -282,7 +282,7 @@ func TestAProfileSubmissionWithoutAListIsAsBefore(t *testing.T) {
 		if _, ok, _ := lib.ScopeClustersOf(parts); ok {
 			t.Fatalf("%s carries a scopeClusters part", what)
 		}
-		route, err := r.g.profileRouteFor("prod-east", params, tier, kind)
+		route, err := r.g.profileRouteFor("prod-east", params, tier, kind, routeAuthors{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -477,7 +477,7 @@ func TestAScheduledRunOfANonDelegatingProfileIsAsBefore(t *testing.T) {
 		t.Fatal("a non-delegating profile's scheduled run carries a scopeClusters part")
 	}
 	s := goodScheduleSubmit()
-	route, err := tr.g.profileRouteFor(s.Profile, s.Parameters, capability.TierUnattended, lib.SubmitKindTop)
+	route, err := tr.g.profileRouteFor(s.Profile, s.Parameters, capability.TierUnattended, lib.SubmitKindTop, routeAuthors{})
 	if err != nil {
 		t.Fatal(err)
 	}

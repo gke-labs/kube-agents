@@ -198,11 +198,11 @@ func TestProfileRouteForConfirmsAFolderMemberAgainstTheResolvedScope(t *testing.
 	g := &Gateway{cfg: &Config{ScopeFile: scopeFile, Namespace: "ns"}, log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		profiles: testDirectory(), resolvedScope: src}
 
-	route, err := g.profileRouteFor("cluster", targetParams("p1", "us-east1", "dev"), "", "")
+	route, err := g.profileRouteFor("cluster", targetParams("p1", "us-east1", "dev"), "", "", routeAuthors{})
 	if err != nil || route.Params["project"] != "p1" {
 		t.Fatalf("a resolved folder member: route=%+v err=%v", route, err)
 	}
-	if _, err := g.profileRouteFor("cluster", targetParams("p2", "us-east1", "dev"), "", ""); err == nil ||
+	if _, err := g.profileRouteFor("cluster", targetParams("p2", "us-east1", "dev"), "", "", routeAuthors{}); err == nil ||
 		!strings.Contains(err.Error(), "can't confirm p2/us-east1/dev is in this install's scope yet") {
 		t.Fatalf("a project the resolved scope does not list: %v", err)
 	}

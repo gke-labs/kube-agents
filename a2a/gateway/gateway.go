@@ -416,6 +416,11 @@ type Gateway struct {
 	// consumer, but for a profile's five-token supervisor subject on a reader
 	// with a cutoff (lib.Client.LastEnvelopeOn) (#6646). Read under mu.
 	fanOutReplayHook func(taskID string)
+	// routeAuthorsHook is an optional test hook, called with the addressee,
+	// the kind and the authors of each route a call site asks for
+	// (profileRouteRunning), so a test can show which authors a call site
+	// passed.
+	routeAuthorsHook func(addressee, kind string, authors routeAuthors)
 	// fanOutSpotChecks is, per fan-out parent, the running child the heal
 	// replayed in full last (nextFanOutSpotCheck). Read under mu; in memory,
 	// so a restart starts each fan-out's turn over, and dropped once the
@@ -1920,10 +1925,11 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			requester := TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}
 			// Every author whose text reaches the task, this one included:
 			// a thread runs at its authors' common tier (tierFor).
-			authors, unknown, _ := delegateAuthors(rec, requester)
+			authors, unknown, approximate := delegateAuthors(rec, requester)
 			tier, err := g.tierFor(authors, unknown)
 			if err == nil {
-				route, err = g.profileRouteFor(msg.Profile, msg.Parameters, tier, lib.SubmitKindTop)
+				route, err = g.profileRouteFor(msg.Profile, msg.Parameters, tier, lib.SubmitKindTop,
+					routeAuthors{Authors: authors, Unknown: unknown, Approximate: approximate})
 			}
 			if err != nil {
 				g.log.Warn("profile task refused", "conversation", rec.Key, "profile", truncateRunes(msg.Profile, delegateAddresseeLogCap), "err", err)
