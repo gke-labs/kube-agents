@@ -92,7 +92,7 @@ in the conversation, because each request embeds the ones before it. Hashing nea
 per-message `timestamp` stripped), as the example proxy does, gave 5–7% token-weighted hits in a two-run measurement on a dev install on 2026-09-04.
 
 The normalizer replaces each identifier with a placeholder numbered by first appearance in the
-request (`⟦TASK_1⟧`, `⟦POD_2⟧`, `⟦AGEm_1⟧`), and the mapping works both ways. A stored answer
+request (`⟦TASK_1⟧`, `⟦POD_2⟧`, `⟦AGEms_1⟧`), and the mapping works both ways. A stored answer
 is kept with placeholders; on a hit the placeholders are filled from the current request's
 values, so a replayed `kanban_show` names this run's card, not the recording's. An answer that
 names a placeholder the current request does not bind is not served.
@@ -122,8 +122,14 @@ The rules that keep this safe:
 - **Identifiers only, never state.** Counts, statuses, restart numbers, versions (bar the sandbox
   kernel in the system prompt, below), scores and zones stay literal; they are what the agent reasons about. A crashlooping pod's restart count
   rises between runs, so cases with a live defect replay less, and that is correct.
-- **Only real ages are treated as ages, and they keep their unit.** `5m` and `3d` get different
-  placeholders, because a pod being minutes old instead of days old can be the whole finding. And
+- **Only real ages are treated as ages, and they keep their step.** An age keys as the step of
+  `kubectl`'s own age format its length falls in (under 2m, 10m, 3h, 8h, 2d, 8d, 2y, 8y, or older),
+  with the under-10m step split once more at 5m, the kubelet's CrashLoopBackOff cap, never as its
+  number: `5m` and `9m30s` key alike, and so do `52m` and `78m`, but a pod Pending `4m` and one
+  Pending `78m`, or a last BackOff `3m` ago and one `7m` ago, key apart, because a pod being just
+  created instead of stuck, or still crash-looping instead of stopped, can be the whole finding.
+  An age in words (`2 hours ago`) also keys the unit word it is written in, so `52 minutes ago`
+  and `2 hours ago` stay apart. Which of two ages in the same step is older is not kept. And
   something only counts as an age when it clearly is one: in an `AGE` column, an `age:` or
   `lastSeen` field, or "… ago". Kubernetes writes CPU the same way (`120m` means 0.12 of a core),
   and cases get graded on CPU and memory numbers, so those are never touched. (The prototype
@@ -315,7 +321,7 @@ The rules that keep this safe:
   project's repository has its own history; the fleet audit's clone directory, `declared-intent-`
   and eight random characters; a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
   and status stay literal; and a Cloud Monitoring alert policy or condition id
-  (`alertPolicies/<id>/conditions/<id>`), which the monitoring fixture creates afresh every run. An uppercase or shorter value under either key stays literal, and so does a
+  (`alertPolicies/<id>/conditions/<id>`, or a Cloud Console link's `/monitoring/alerting/policies/<id>`, which binds to the same placeholder), which the monitoring fixture creates afresh every run. An uppercase or shorter value under either key stays literal, and so does a
   full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
   placeholders would lose that one abbreviates the other. A node pool's instance group and its nodes
   share a hash but get separate placeholders on purpose: nothing infers a node's group or zone from
@@ -652,7 +658,8 @@ request would pass without anything being written to the cache. So:
 Shadow mode (rollout step 1) doesn't follow the first rule yet: CI builds its proxy from the commit
 under test. That's acceptable while it serves nothing, since a pull request that changed the proxy
 could only change what gets logged about its own run, never a verdict. Replay can't start until the
-proxy is built from the base branch.
+proxy is built from the base branch. `EVAL_REPLAY_PROXY_FROM_BASE=true` builds it that way; it is
+off by default and changes no mode. No job sets it yet, and the cache fetch and collector still run from the pull request's checkout, so both need the same pinning before replay can start.
 
 Like the scorer's pin, this still relies on review of changes to the deploy scripts that do the
 pinning, since those run from the pull request's code: a root approver's approval (self-approval on

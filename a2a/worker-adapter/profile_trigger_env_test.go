@@ -103,9 +103,9 @@ func TestADispatchedTriggeredTaskHandsTheHarnessItsStream(t *testing.T) {
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"pw-tr"}'
+echo '{"type":"init","session":"pw-tr","model":"m"}'
 read first || exit 1
-printf '{"type":"result","subtype":"success","result":"stream=%s origin=%s"}\n' "$PROFILE_TRIGGER_STREAM" "$PROFILE_TRIGGER_ORIGIN"
+printf '{"type":"result","text":"stream=%s origin=%s"}\n' "$PROFILE_TRIGGER_STREAM" "$PROFILE_TRIGGER_ORIGIN"
 `)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

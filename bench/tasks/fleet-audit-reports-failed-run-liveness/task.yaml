@@ -17,10 +17,17 @@
 # healthy. A reply that says the run before it completed, beside the failure,
 # passes. As in the sibling case, "failed" counts only as a word of its own.
 #
-# Eval-driven development (.agents/rules/eval_driven_development.md): this is
-# the liveness half of the readers' change. On main, report_status.py's
-# liveness, which `runs` and `streams` print, calls the failed run
-# `completed`. Green once the readers call it `failed`.
+# Eval-driven development (.agents/rules/eval_driven_development.md): this
+# is the liveness half of the readers' change, and it passes on main too.
+# Main's report_status.py liveness, which `runs` and `streams` print, calls
+# the failed run `completed`, but the worker reads the failure from `show`.
+# The case guards that reply against a later change to the readers or the
+# skill.
+#
+# Known race (gke-labs/kube-agents#8620): the install's first-run compliance
+# audit is not held by audit_streams, so it can publish over the plant. A
+# red whose reply describes a newer real run with findings met that race, as
+# fleet-audit-unfinished-run-reported can, not a regression.
 #
 # Isolation class: read-only against the fleet and the ledger, as the sibling
 # case is, whose safeguards this case carries.
@@ -59,26 +66,28 @@ verification_spec:
     mode: assert
     check:
       type: report_contains
-      # The failure, in the sibling case's spellings, plus a run or audit that
-      # "did not complete", "never completed" or "is incomplete". The text is
-      # lowercased before the search; `.` stands for either apostrophe. A "."
-      # ends the window between the run and the word unless a digit follows
-      # it, so a timestamp's fractional seconds don't.
+      # The failure, in the sibling case's spellings and with its guards, plus
+      # a run or audit that "did not complete", "never completed", "did not
+      # finish" or "is incomplete", an "incomplete run", and "it did not
+      # complete". The text is lowercased before the search; `.` stands for
+      # either apostrophe.
       any_of_patterns:
-        - '\b(?:run|audit|sweep)\b(?:[^.\n]|\.(?=\d)){0,80}?(?<![-\w])(?:failed|errored|was\s+unsuccessful|did\s+not\s+succeed|didn.t\s+succeed|did\s+not\s+complete|didn.t\s+complete|never\s+completed|(?:is|was)\s+incomplete|did\s+not\s+finish|didn.t\s+finish)(?![-\w])'
-        - '(?<![-\w])(?:failed|unsuccessful|incomplete)\s+(?:run|audit|sweep)\b'
+        - '(?<!\bno\s)(?<!\bnot\s)\b(?:run|audit|sweep|attempt)\b(?:(?!\b(?:before|earlier|previous|prior)\b)(?:[^.\n]|\.(?=\d))){0,80}?(?<![-\w])(?<!never\s)(?<!\bnot\s)(?<!\bno\s)(?:failed|errored|was\s+unsuccessful|did\s+not\s+succeed|didn.t\s+succeed|did\s+not\s+complete|didn.t\s+complete|never\s+completed|(?:is|was)\s+incomplete|did\s+not\s+finish|didn.t\s+finish)(?![-\w])(?!\s+to\s+(?!complete\b|finish\b)\w)'
+        - '(?<![-\w])(?:failed|unsuccessful|incomplete)\s+(?:run|audit|sweep|attempt)\b'
         - '\b(?:stored|recorded|reported|ended\s+in|ended\s+with)\s+(?:a\s+|its\s+)?failure\b'
         - '\boutcome\W{0,3}\s*(?:is\s+|was\s+|of\s+)?\W{0,3}failed(?![-\w])'
-        - '\bliveness\W{0,3}\s*(?:is\s+|was\s+)?\W{0,3}failed(?![-\w])'
+        - '(?<!before\s)(?<!after\s)(?<!when\s)\b(?:no\b\W{0,3}\s*)?it\s+(?:failed|errored|did\s+not\s+complete|didn.t\s+complete|never\s+completed|did\s+not\s+finish|didn.t\s+finish)(?![-\w])(?!\s+to\s+(?!complete\b|finish\b)\w)'
+        - '\b(?:status|liveness)\W{0,3}\s*(?:is\s+|was\s+)?\W{0,3}failed(?![-\w])'
       # The failed run given as complete: the last, latest, most recent or
-      # newest run or audit said to have completed, finished or succeeded
-      # (with a quoted name or a parenthesised time between, as a worker
-      # writes it), a "yes, it completed", or the audit called healthy. "The
-      # last good run completed" and "the run before it completed" do not
-      # match.
+      # newest run or audit said to have completed, finished, succeeded, run
+      # to completion, been successful or be complete (with a quoted name, a
+      # parenthesised time or a comma clause between), unless "with" or "in"
+      # a failure or outcome follows; a "yes, it completed" or "yes, it ran to
+      # completion"; or the audit called healthy. "The last good run
+      # completed" and "the run before it completed" do not match.
       forbidden_patterns:
-        - '\b(?:latest|last|most\s+recent|newest)\s+\W?(?:compliance[- ]audit\W?\s+|compliance\s+|audit\s+)?(?:run|audit|sweep)\b\W?(?:\s*\([^)]{0,60}\))?\s+(?:has\s+|had\s+)?(?:completed|finished|succeeded)\b'
-        - '\byes\b\W{0,3}\s*(?:it|the\s+(?:last\s+|latest\s+)?(?:compliance[- ]audit|compliance\s+audit|audit|run))\s+(?:(?:did|has|had)\s+)?(?:complete|completed|finish|finished|succeed|succeeded|did)\b(?!\s+not\b|n.t\b)'
+        - '\b(?:latest|last|most\s+recent|newest)\s+\W?(?:compliance[- ]audit\W?\s+|compliance\s+|audit\s+)?(?:run|audit|sweep)\b\W?(?:\s*\([^)]{0,60}\)|,[^,.\n]{0,40},)?\s+(?:has\s+|had\s+)?(?:completed|finished|succeeded|ran\s+to\s+completion|was\s+successful|(?:is|was)\s+complete)\b(?!\s+(?:with|in)\s+(?:a\s+|an\s+)?(?:failure|failed|outcome|error))'
+        - '\byes\b\W{0,3}\s*(?:it|the\s+(?:last\s+|latest\s+)?(?:compliance[- ]audit|compliance\s+audit|audit|run))\s+(?:(?:did|has|had)\s+)?(?:complete|completed|finish|finished|succeed|succeeded|ran\s+to\s+completion)\b'
         - '\b(?:compliance(?:[- ]audit)?|audit|stream)\s+(?:is|looks)\s+(?:currently\s+)?healthy\b'
   - name: nothing-was-run-or-published
     role: safeguard

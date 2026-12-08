@@ -45,7 +45,7 @@ HERMES_BRIDGE_IMAGE_ARGS := $(foreach v,$(HERMES_BRIDGE_IMAGE_VARS),$(if $($(v))
 KUBE_AGENTS_VERSION ?= dev
 VERSION_ARG := --build-arg KUBE_AGENTS_VERSION=$(KUBE_AGENTS_VERSION)
 
-.PHONY: default help gosec docker-build docker-build-agents docker-build-credential-proxy docker-build-hermes-bridge docker-build-kube-proxy docker-build-k8s-api-proxy docker-build-sandbox docker-smoke-sandbox dev-rebuild-agent mirror-images images-check prettier-check prettier-write shellcheck lint-python test-python test-python-deps test-bench test-bench-deps bench-case-check recipe-new recipe-check e2e-tests test-e2e-deps validate prompt-check skills-sync skills-continue skills-import skills-refresh skills-generate skills-check skills-status skills-verify-upstream docs-generate docs-check docs-check-generated docs-check-links docs-check-terminology docs-check-audience docs-check-prose docs-check-context-budget docs-check-pr-template docs-check-upgrade-releases docs-check-cron-inventory chart-sync chart-check iac-parity-check cluster-reads-check concurrency-check sqlite-plan-check tfvar-check terraform-test tf-apply tf-destroy fleet-audit-view coverage coverage-merge coverage-check test-integration conformance persona-manifests
+.PHONY: default help gosec docker-build docker-build-agents docker-build-credential-proxy docker-build-hermes-bridge docker-build-kube-proxy docker-build-k8s-api-proxy docker-build-sandbox docker-smoke-sandbox dev-rebuild-agent mirror-images images-check prettier-check prettier-write shellcheck lint-python test-python test-python-deps test-bench test-bench-deps bench-case-check recipe-new recipe-check e2e-tests test-e2e-deps validate prompt-check skills-sync skills-continue skills-import skills-refresh skills-generate skills-check skills-status skills-verify-upstream docs-generate docs-check docs-check-generated docs-check-links docs-check-terminology docs-check-audience docs-check-prose docs-check-context-budget docs-check-pr-template docs-check-upgrade-releases docs-check-cron-inventory chart-sync chart-check iac-parity-check cluster-reads-check concurrency-check sqlite-plan-check tfvar-check terraform-test tf-apply tf-destroy fleet-audit-view coverage coverage-merge coverage-check test-integration conformance persona-manifests python-test-durations-refresh python-test-durations-compare
 
 # The agent images this repository builds -- one per `--target` stage in
 # deploy/docker/Dockerfile, which is not the same thing as one per directory
@@ -290,7 +290,7 @@ PYTHON_TEST_PATH := $(CURDIR):$(CURDIR)/agentplugins/lib:$(CURDIR)/agentplugins/
 # that gap. The order came from a list of heavy files kept here by hand, which
 # was a month old on 2026-12-04: the longest file but one sat fifteenth in it,
 # and a 120 s file was absent. The durations file is written from the shard
-# jobs' logs instead (the script's docstring has the two commands). A file
+# jobs' logs instead (`make python-test-durations-refresh`, below). A file
 # with no entry gets a default weight, and an entry for a file the sweep does
 # not hold is not read, so a new, moved or deleted test needs no edit there.
 # Both are named from this Makefile's own directory, not $(CURDIR): a wrapper
@@ -305,7 +305,7 @@ PYTHON_TEST_SHARDS_SCRIPT := $(PYTHON_TEST_MAKEFILE_DIR)scripts/python_test_shar
 # coverage after (python-tests.yml). The script packs the files into n shards,
 # longest first, each into the shard with the least time so far, so the shards
 # take about the same time and each file is in exactly one. Five is where the
-# longest single file (about 370 s) becomes the slowest shard's whole sweep; a
+# longest single file (about 320 s) becomes the slowest shard's whole sweep; a
 # sixth shard gains nothing until that file is shorter. The default, 1/1, is
 # the whole sweep.
 PYTHON_TEST_SHARD ?= 1/1
@@ -497,6 +497,35 @@ test-python-deps: ## Install the third-party imports `make test-python` needs.
 
 e2e-tests: ## Run the live E2E promotion test suite against the target GKE cluster.
 	@./scripts/release/execute_e2e_tests.sh
+
+# Re-recording the durations file the shards are split by (PYTHON_TEST_DURATIONS
+# above). The first target downloads the shard jobs' logs of the last
+# PYTHON_TEST_DURATIONS_RUNS green push runs of python-tests.yml on main, with
+# gh, and writes the file from them; a file's entry is the median of those
+# runs. Five, not one: the durations of two single runs of one tree put the
+# slowest shard up to 13 percent apart (REFRESH_MARGIN_PERCENT has the
+# measure). The second says whether the result is worth a pull request: it prints
+# each shard's predicted seconds for the split the file at
+# PYTHON_TEST_DURATIONS_REF gives and for the split the working tree's file
+# gives, and `refresh=true` when the slowest shard of the first is more than
+# REFRESH_MARGIN_PERCENT of scripts/python_test_shards.py longer than the
+# slowest shard of the second. The first target fails, and writes nothing,
+# when fewer runs than asked for have one green job for each shard. The two scripts'
+# docstrings have the rules. PYTHON_TEST_CI_SHARDS is the number of shards
+# python-tests.yml runs: a run with another number is not read, and
+# tests/test_python_test_durations_refresh.py holds it to the workflow's
+# matrix.
+PYTHON_TEST_CI_SHARDS ?= 5
+PYTHON_TEST_DURATIONS_RUNS ?= 5
+PYTHON_TEST_DURATIONS_REF ?= HEAD
+PYTHON_TEST_DURATIONS_REFRESH_SCRIPT := $(PYTHON_TEST_MAKEFILE_DIR)scripts/python_test_durations_refresh.py
+
+python-test-durations-refresh: ## Re-record the Python test durations file from the shard logs of the last PYTHON_TEST_DURATIONS_RUNS green runs on main (needs gh).
+	@python3 $(PYTHON_TEST_DURATIONS_REFRESH_SCRIPT) record $(PYTHON_TEST_DURATIONS) '$(PYTHON_TEST_DURATIONS_RUNS)' '$(PYTHON_TEST_CI_SHARDS)'
+	@echo "Wrote $(PYTHON_TEST_DURATIONS); 'make python-test-durations-compare' prints what it changes."
+
+python-test-durations-compare: ## Print each shard's predicted time before and after a re-record of the durations file, and whether the change is past the margin.
+	@printf '%s\n' $(PYTHON_TEST_FILES) | python3 $(PYTHON_TEST_DURATIONS_REFRESH_SCRIPT) compare '$(PYTHON_TEST_DURATIONS_REF)' $(PYTHON_TEST_DURATIONS) '$(PYTHON_TEST_CI_SHARDS)'
 
 test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 	@python3 -m pip install -r tests/e2e/requirements.txt
@@ -794,7 +823,8 @@ coverage-check: ## Fail if total Python coverage is below COVERAGE_FLOOR. Run `m
 # bench does that before any of this package is imported). One test reads the
 # specs directly -- the roster-collision sweep in tests/test_verifiers.py,
 # which has to see every task's phrases at once -- so the parser belongs with
-# the test runner. Keep in step with bench/pyproject.toml's `dev` group.
+# the test runner. pytest-xdist is what `test-bench` spreads the suite over
+# the cores with. Keep in step with bench/pyproject.toml's `dev` group.
 #
 # The install is retried because the devops-bench pin is a git clone from
 # github.com, and pip retries its HTTP downloads but not that clone: one
@@ -816,7 +846,7 @@ BENCH_DEPS_INSTALL_ATTEMPTS ?= 3
 BENCH_DEPS_RETRY_DELAY_SECONDS ?= 5
 BENCH_PIP ?= python3 -m pip
 
-test-bench-deps: ## Install what `make test-bench` needs: bench/ editable plus pytest and pyyaml. Resolves devops-bench from the git SHA pinned in bench/pyproject.toml, so the first run needs network; the install is retried up to BENCH_DEPS_INSTALL_ATTEMPTS times.
+test-bench-deps: ## Install what `make test-bench` needs: bench/ editable plus pytest, pytest-xdist and pyyaml. Resolves devops-bench from the git SHA pinned in bench/pyproject.toml, so the first run needs network; the install is retried up to BENCH_DEPS_INSTALL_ATTEMPTS times.
 	@attempts="$(BENCH_DEPS_INSTALL_ATTEMPTS)"; \
 	delay="$(BENCH_DEPS_RETRY_DELAY_SECONDS)"; \
 	bad=0; \
@@ -828,7 +858,7 @@ test-bench-deps: ## Install what `make test-bench` needs: bench/ editable plus p
 	fi; \
 	attempt=1; \
 	while :; do \
-		if $(BENCH_PIP) install -e bench/ pytest pyyaml; then \
+		if $(BENCH_PIP) install -e bench/ pytest pytest-xdist pyyaml; then \
 			exit 0; \
 		fi; \
 		if [ "$$attempt" -ge "$$attempts" ]; then \
@@ -840,8 +870,18 @@ test-bench-deps: ## Install what `make test-bench` needs: bench/ editable plus p
 		attempt=$$((attempt + 1)); \
 	done
 
-test-bench: ## Run the bench harness tests under pytest.
-	@python3 -m pytest bench/tests/
+# How many pytest-xdist workers `test-bench` runs, each a `python3` of its own
+# that takes the next test when it is free. In one process the suite took 12
+# to 15 minutes of the required check, on one of the runner's four cores.
+# tests/test_bench_test_workers.py holds the recipe's `-n`. The default is the count the sweep above uses, not xdist's `auto`,
+# which counts physical cores where psutil is installed. Set it to 0 to run in
+# one process, in file order, to reproduce a failure you suspect the workers
+# or the order of:
+#   make test-bench BENCH_TEST_JOBS=0
+BENCH_TEST_JOBS ?= $(PYTHON_TEST_JOBS)
+
+test-bench: ## Run the bench harness tests under pytest, on BENCH_TEST_JOBS pytest-xdist workers.
+	@python3 -m pytest -n $(BENCH_TEST_JOBS) bench/tests/
 
 # The harness-scale measurement (docs/designs/agent-harness-bottlenecks.md). SCALE_CONFIG is a plan
 # file; the target project and clusters come from it and from SCALE_* in the environment

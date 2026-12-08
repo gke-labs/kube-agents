@@ -400,8 +400,8 @@ leave open:
   worker image. The CRD and the dispatcher's config check both hold paths to it, and
   `deploy/docker/test_script_root_ownership.py` keeps what a Dockerfile puts there root-owned and not
   group- or world-writable (#5622). A task that names no cluster gets
-  no `proxyToken`, except an `unattended` task a trigger started (and a claims-only one,
-  below): it gets a report credential, a
+  no `proxyToken`, except an `unattended` task a trigger started (and a claims-only or
+  repository-read one, below): it gets a report credential, a
   `proxyToken` with no cluster that carries the trigger. The broker admits a report credential to
   the audit-report routes only and refuses it on every other route, `/v1/exec` included (#5619). The worker sends a report credential
   only on the audit-report routes, so its other calls go as a task with no `proxyToken`'s do.
@@ -417,8 +417,12 @@ leave open:
   `requester` may come with it (#8290). The broker binds it as any other and then admits it to
   seven version-control read verbs alone (`identity`, `clone`, `issue-list`, `issue-view`,
   `proposal-list`, `proposal-view`, `branch-view`), refusing it on every other route; the worker
-  sends it on those verbs alone, and the kube-proxy gate refuses it for naming no cluster. Nothing
-  mints it yet: the readers ship a release ahead of the dispatcher's mint.
+  sends it on those verbs alone, and the kube-proxy gate refuses it for naming no cluster. The
+  dispatcher mints it for a task at the built-in `read` tier that names no cluster and no trigger,
+  a child included, when its profile sets `spec.repositoryReads`. It carries the checked
+  `requester`, if any, and logs a dropped `interactive` by name: a person's turn of such a profile
+  gets this credential in place of a claims-only one. A task that names a cluster, carries a
+  trigger or runs at another tier is minted as before, and a profile without the opt-in mints none.
   A person's own turn on a session pod will get the same claims-only shape, signed with the
   session-signing key (`<agent>-a2a-session-signing-key`), a keypair separate from the
   task-signing key whose seed the gateway mounts. The broker trusts its public half
@@ -644,7 +648,8 @@ leave open:
   `no-worker` (an unattended task with no runner, under Job mode below),
   `change-needs-job` (a confirmed change whose tier has no Job runner), `verifier-refused`, `parameters-invalid`,
   `queue-timeout`, `script-not-allowed` (the trigger names a script its profile's `spec.scripts` doesn't list, or one
-  where the profile has no Job mode at an unattended tier, #5622), and for a child of an AgentProfile task
+  where the profile has no Job mode at an unattended tier, #5622), `scripts-only` (the submission names no script
+  and its profile sets `spec.scriptsOnly`, #5622; the gateway refuses the same from the card first), and for a child of an AgentProfile task
   `parent-unchecked`, `parent-cycle` and `outside-parent-scope` (the dispatcher's re-check of the
   gateway's chain and scope rules, from the parent's chain and scope in the child's `via`) at
   admission, and `lease-expired`
