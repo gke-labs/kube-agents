@@ -28,6 +28,8 @@
 # And templates/agentschedule-builtin-admission-policy.yaml: only the operator may
 # make or unmake a built-in AgentSchedule (its origin: builtin label and controller
 # reference) or change a built-in's spec (spec.suspend excepted).
+# And templates/operator-rbac-admission-policy.yaml: the operator's own RBAC writes
+# are held to the names and labels it renders, bindings to its own roles.
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
