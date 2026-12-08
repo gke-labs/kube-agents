@@ -16,10 +16,10 @@ Selection is pod configuration only. It isn't on an agent's card, and no bus sub
 
 Leave either field out to get the default, `core-agent`.
 
-A value the operator or gateway doesn't recognise isn't guessed at:
+The API accepts only `core-agent` and, so that existing objects still validate, `claude-code`. The worker image no longer carries Claude Code, so:
 
-- A profile with an unknown type is marked `Degraded`, and no worker is started for it.
-- A session pod with an unknown type starts on the default, and the gateway records a `Warning` event naming the type.
+- A profile naming `claude-code` is refused: its `IdentityReady` condition is `False` with reason `HarnessNotSupported`, and no worker is started for it.
+- A session pod type the operator doesn't render isn't passed on, and session pods run `core-agent`. The PlatformAgent's `SessionHarness` condition goes `False` with reason `SessionHarnessNotSupported`, and the operator records a `Warning` event naming the type.
 
 ## Each turn
 
@@ -27,6 +27,7 @@ A value the operator or gateway doesn't recognise isn't guessed at:
 - **Background processes end with the turn.** A shell command left running in the background is stopped when the turn ends.
 - **History is kept by the worker.** The next turn of the same conversation resumes from it, for as long as the pod runs.
 - **Steering waits for the turn.** A message sent to a running turn is delivered when that turn ends, as the next turn.
+- **Progress streams.** The model's text reaches the task's progress as it arrives, without a trailing `[next: …]` step line.
 
 ## Tools
 
@@ -35,14 +36,14 @@ A value the operator or gateway doesn't recognise isn't guessed at:
 
 ### Shell commands
 
-- **Profile workers.** A profile worker whose persona grants `shell` can, in effect, run any command. The harness's gate refuses top-level pipes, chains, redirections and expansions, but passes a single command that is an interpreter (`bash -c '…'`, `python3 -c '…'`), which can compose anything. Its boundary is the sandbox and the credential broker, not the gate.
+- **Profile workers.** A profile worker whose persona grants `shell` can run any command, compound ones included. Only the persona's deny rules, core-agent's built-in shell denylist, and best-effort checks on write targets and searches narrow it, and an interpreter (`bash -c '…'`) passes those. Its boundary is the sandbox and the credential broker.
 - **Session pods.** A session pod's shell is limited to its granted prefixes: `kubectl` and `gcloud` under the cluster view, and none without it. Each prefix runs as one simple command with a literal argv. Refused:
   - chaining, pipes, redirections, command substitution, variable expansion and environment prefixes;
   - any interpreter or launcher wrapper: `bash -c`, `sh -c`, `python3 -c`, `env`, `xargs`, `nohup`, `timeout`, `command` and `exec`.
 
 ## Skills and MCP servers
 
-- Skills and MCP servers come only from the persona. Nothing in the workspace is read as configuration.
+- Skills and MCP servers come only from the persona, plus the worker's own delegate server on a turn that may delegate. Nothing in the workspace is read as configuration.
 - MCP calls go through the credential broker's relay, which applies a tool list per server.
 
 ## Models and credentials
