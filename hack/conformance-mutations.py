@@ -5226,6 +5226,18 @@ Mutation(
         "worker has lost the rule with no reviewer asked",
     ),
     Mutation(
+        "A3-session-kubectl-readmitted-at-the-broker",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    CALLER_ROLE_SESSION: frozenset({"gcloud"}),\n',
+         '    CALLER_ROLE_SESSION: frozenset({"kubectl", "gcloud"}),\n'),
+        "test_A3_the_broker_runs_no_kubectl_for_the_session_or_shell_role",
+        "give the session role kubectl at the broker again, as the profile "
+        "role has it, since the broker already holds a session flag allowlist "
+        "-- a session pod's kubectl reaches a cluster only through kube-proxy, "
+        "so the broker's session rules and kube-proxy's then both decide it "
+        "and nothing compares them",
+    ),
+    Mutation(
         "C1-bus-user-env-renamed-on-one-side",
         "a2a/lib/credentials.go",
         ('EnvBusUser = "A2A_BUS_USER"', 'EnvBusUser = "A2A_BUS_PRINCIPAL"'),
