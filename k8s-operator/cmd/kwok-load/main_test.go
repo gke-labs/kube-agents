@@ -65,6 +65,8 @@ func TestParseFlagsRejects(t *testing.T) {
 		{"path with a fragment", []string{"--base-url", "https://127.0.0.1:8443", "--path", "/api/v1/pods?limit=500#frag"}, "must not carry a fragment"},
 		{"path with a bare hash", []string{"--base-url", "https://127.0.0.1:8443", "--path", "/api/v1/pods#"}, "must not carry a fragment"},
 		{"relative path", []string{"--base-url", "https://127.0.0.1:8443", "--path", "api/v1/pods"}, "must start with /"},
+		{"distinct query with a fragment", with("--distinct-query", "worker=#"), "--distinct-query"},
+		{"distinct query with a bare hash", with("--distinct-query", "#"), "--distinct-query"},
 		{"stray argument", append(with(), "extra"), "unexpected argument"},
 	}
 	for _, c := range cases {

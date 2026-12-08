@@ -649,3 +649,31 @@ func TestBoundedRetryAfter(t *testing.T) {
 		}
 	}
 }
+
+// validateTargets looks at the request the flags add up to, so it refuses a
+// fragment whichever flag brought it, including one validate does not name.
+func TestValidateTargetsRefusesAFragmentFromAnyFlag(t *testing.T) {
+	const base = "https://127.0.0.1:8443/clusters/kwok"
+	cases := []struct {
+		name string
+		cfg  config
+		ok   bool
+	}{
+		{"plain", config{baseURL: base, paths: []string{"/api/v1/pods?limit=500"}, distinctQuery: "fieldSelector=x%21%3D"}, true},
+		{"no distinct query", config{baseURL: base, paths: []string{"/api/v1/pods"}}, true},
+		{"fragment in the distinct query", config{baseURL: base, paths: []string{"/api/v1/pods"}, distinctQuery: "worker=#"}, false},
+		{"fragment in a path", config{baseURL: base, paths: []string{"/api/v1/pods#x"}, distinctQuery: "worker="}, false},
+		{"fragment in the base URL", config{baseURL: base + "#x", paths: []string{"/api/v1/pods"}, distinctQuery: "worker="}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := c.cfg.validateTargets()
+			if c.ok && err != nil {
+				t.Errorf("validateTargets() = %v, want nil", err)
+			}
+			if !c.ok && err == nil {
+				t.Error("validateTargets() = nil, want a refusal")
+			}
+		})
+	}
+}

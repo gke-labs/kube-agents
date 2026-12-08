@@ -69,6 +69,9 @@ const (
 	querySeparatorNext  = "&"
 	pathPrefix          = "/"
 	fragmentMarker      = "#"
+	// firstWorkerIndex is the index of the first worker; validateTargets compares
+	// its request with the next worker's.
+	firstWorkerIndex = 0
 
 	// proxyMessagePrefix opens the message of every Status k8s-api-proxy
 	// writes itself (messagePrefix in its policy.go;
@@ -297,6 +300,33 @@ func (c config) validate() error {
 		}
 		if _, err := url.Parse(c.baseURL + path); err != nil {
 			return fmt.Errorf("--path %q: %w", path, err)
+		}
+	}
+	if strings.Contains(c.distinctQuery, fragmentMarker) {
+		return fmt.Errorf("--distinct-query %q must not carry a fragment (%s)", c.distinctQuery, fragmentMarker)
+	}
+	return c.validateTargets()
+}
+
+// validateTargets checks what the flags add up to, not each flag: targetURL
+// joins strings, so this parses the request two workers would make for each
+// path as net/http will, and refuses a run whose requests carry a fragment
+// (which is never sent) or, with --distinct-query, are the same for both.
+func (c config) validateTargets() error {
+	for _, path := range c.paths {
+		first, err := url.Parse(c.targetURL(path, firstWorkerIndex))
+		if err != nil {
+			return fmt.Errorf("--path %q: the request URL does not parse: %w", path, err)
+		}
+		second, err := url.Parse(c.targetURL(path, firstWorkerIndex+1))
+		if err != nil {
+			return fmt.Errorf("--path %q: the request URL does not parse: %w", path, err)
+		}
+		if first.Fragment != "" || second.Fragment != "" {
+			return fmt.Errorf("--path %q: the request URL carries a fragment, which is never sent", path)
+		}
+		if c.distinctQuery != "" && first.RequestURI() == second.RequestURI() {
+			return fmt.Errorf("--path %q with --distinct-query %q: two workers would send the same request", path, c.distinctQuery)
 		}
 	}
 	return nil
