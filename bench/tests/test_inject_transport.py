@@ -3441,6 +3441,27 @@ def test_a_platform_routed_turn_folds_no_children(
     assert final == result.output
 
 
+def test_a_profile_addressed_turn_folds_its_children_and_lifts_its_note_on_either_door(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A [bench:profile ...] turn delegates through child tasks on either
+    front door (#7904): its posted child's answer becomes that child's
+    section, and the working note the relay posted while the child ran
+    ("ℹ️ waiting on 1 delegated task") leaves the graded text, which is the
+    profile's own answer ahead of the section."""
+    for route in (inject.ROUTE_PLATFORM, inject.ROUTE_SESSION):
+        _session_turn(stub_gateway, monkeypatch, route=route, posted_child=True)
+        stub_gateway.entries.insert(
+            2, entry(2, inject.ENTRY_POST, text="ℹ️ waiting on 1 delegated task", messageId="inj-note")
+        )
+
+        result = KubeAgentsHarness().run("[bench:profile name=delegator] check both clusters")
+
+        final = result.metadata["final_message"]
+        assert final == f"{SESSION_ANSWER}\n\nResult of delegated task kid-1:\n{CHILD_RESULT}", route
+        assert "waiting on" not in final and result.output == final, route
+
+
 def test_a_delegated_card_is_graded_on_its_result_not_the_acknowledgement(
     api_executor: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

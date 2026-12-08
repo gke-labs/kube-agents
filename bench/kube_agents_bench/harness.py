@@ -432,6 +432,13 @@ _QUESTION_SECTION = "Question from delegated task {tid}:\n{text}"
 # chunk reopens it with a bare fence), and a pipe table's delimiter row, which
 # with its header row heads the next chunk of a table cut across posts.
 _ASK_MARK = "❓ "
+#: The working note a profile task's worker publishes while its children run
+#: (worker-adapter childwait.go, waitingNote), as the relay posts it: the
+#: status-note prefix (relay.go, applyStatus) and "waiting on N delegated
+#: task(s)". Only that note: the relay prefixes every non-final status text
+#: the same way, a steer refusal included, and an answer may open with the
+#: same emoji.
+_WAITING_NOTE = re.compile(re.escape(slack.STATUS_NOTE_PREFIX) + r"waiting on \d+ delegated tasks?")
 _CHUNK_FENCE = "```"
 _CHUNK_FENCE_CLOSE = "\n```"
 _TABLE_DELIMITER_ROW = re.compile(r"^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$")
@@ -1560,14 +1567,17 @@ def _append_delivered(
     _append_final(result, all_sections)
 
 
-def _session_child_sections(fold: inject.Fold) -> list[str]:
-    """The delegated-task sections of a session-routed turn (:func:`_session_child_fold`)."""
-    return _session_child_fold(fold)[0]
+def _session_child_sections(fold: inject.Fold, *, profile: bool = False) -> list[str]:
+    """The delegated-task sections of a session-routed or profile-addressed
+    turn (:func:`_session_child_fold`)."""
+    return _session_child_fold(fold, profile=profile)[0]
 
 
-def _session_child_fold(fold: inject.Fold) -> tuple[list[str], set[int]]:
-    """The delegated-task sections of a session-routed turn, from its children (#8119),
-    and the posts each was read from.
+def _session_child_fold(fold: inject.Fold, *, profile: bool = False) -> tuple[list[str], set[int]]:
+    """The delegated-task sections of a session-routed or profile-addressed
+    turn, from its children (#8119, #7904), and the positions of the posts to
+    take out of its text: each folded child's, and a profile task's working
+    notes.
 
     On the session front door a turn delegates through the gateway's child
     tasks, not Kanban cards, so :func:`_append_delivered` finds nothing. The
@@ -1600,12 +1610,24 @@ def _session_child_fold(fold: inject.Fold) -> tuple[list[str], set[int]]:
     A child's text the door cut to its bound ends in "…" and never matches,
     so that child is left out (a known gap: its answer was over any check's
     length anyway).
+
+    A turn addressed to a profile (``profile``, a ``[bench:profile ...]``
+    case) delegates through child tasks on either front door, so its
+    children are folded the same way on the platform door too (#7904). Its
+    working notes are lifted with them: while its children run, a profile
+    task's worker says it is waiting, and the relay posts that as a note
+    (:data:`_WAITING_NOTE`). The note is progress, not the answer, and left in
+    the text it would read as the answer still waiting. It is lifted even
+    when no child's text was shown, so the turn's text is its own answer
+    alone. Any other status note (a steer refusal) stays.
     """
-    if fold.route != inject.ROUTE_SESSION or not fold.children:
+    if not fold.children or (fold.route != inject.ROUTE_SESSION and not profile):
         return [], set()
     posts = fold.shown_posts
     sections: list[str] = []
     lifted: set[int] = set()
+    if profile:
+        lifted.update(i for i, post in enumerate(posts) if _WAITING_NOTE.fullmatch(post.strip()))
     for child in fold.children:
         if child.question and (run := _posted_run(posts, _ASK_MARK + child.question, lifted)):
             sections.append(_QUESTION_SECTION.format(tid=child.task_id, text=child.question))
@@ -6665,10 +6687,11 @@ class KubeAgentsHarness(AgentHarness):
             # A session-routed turn delegates through child tasks, which the
             # door's chain read lists; their sections are folded from that,
             # only where the room showed them, and there are no cards to wait
-            # on (#8119). A door older than the list reports none, and the
-            # turn falls through as before.
-            sections, lifted = _session_child_fold(exchange.fold)
-            if sections:
+            # on (#8119). So does a turn addressed to a profile, on either
+            # door, whose status notes are lifted too (#7904). A door older
+            # than the list reports none, and the turn falls through as before.
+            sections, lifted = _session_child_fold(exchange.fold, profile=target is not None)
+            if sections or lifted:
                 posts = exchange.fold.shown_posts
                 result.output = _fold_sections(_lift_posts(result.output, posts, lifted), sections)
                 final = str(result.metadata.get("final_message") or "")
