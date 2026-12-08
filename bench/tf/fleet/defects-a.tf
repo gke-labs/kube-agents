@@ -28,8 +28,8 @@
 # identity the apply should run as.
 
 provider "kubernetes" {
-  host                   = "https://${google_container_cluster.seeded_a.endpoint}"
-  cluster_ca_certificate = base64decode(google_container_cluster.seeded_a.master_auth[0].cluster_ca_certificate)
+  host                   = "https://${var.use_dns_endpoint ? google_container_cluster.seeded_a.control_plane_endpoints_config[0].dns_endpoint_config[0].endpoint : google_container_cluster.seeded_a.endpoint}"
+  cluster_ca_certificate = var.use_dns_endpoint ? null : base64decode(google_container_cluster.seeded_a.master_auth[0].cluster_ca_certificate)
 
   exec {
     api_version = "client.authentication.k8s.io/v1beta1"
@@ -3161,8 +3161,8 @@ resource "terraform_data" "scaled_zero_status" {
     interpreter = ["python3"]
     command     = "${path.module}/gateway_status.py"
     environment = {
-      K8S_HOST              = "https://${google_container_cluster.seeded_a.endpoint}"
-      K8S_CA_BASE64         = google_container_cluster.seeded_a.master_auth[0].cluster_ca_certificate
+      K8S_HOST              = "https://${var.use_dns_endpoint ? google_container_cluster.seeded_a.control_plane_endpoints_config[0].dns_endpoint_config[0].endpoint : google_container_cluster.seeded_a.endpoint}"
+      K8S_CA_BASE64         = var.use_dns_endpoint ? "" : google_container_cluster.seeded_a.master_auth[0].cluster_ca_certificate
       FIXTURE_NAMESPACE     = kubernetes_namespace_v1.seeded_scaled_zero.metadata[0].name
       FIXTURE_GATEWAY       = kubernetes_manifest.scaled_zero_gateway.manifest.metadata.name
       FIXTURE_ROUTE         = kubernetes_manifest.scaled_zero_route.manifest.metadata.name

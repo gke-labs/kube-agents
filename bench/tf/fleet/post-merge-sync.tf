@@ -151,8 +151,8 @@ resource "terraform_data" "post_merge_repo_sync" {
     interpreter = ["python3"]
     command     = "${path.module}/repo_sync.py"
     environment = {
-      K8S_HOST           = "https://${google_container_cluster.seeded_a.endpoint}"
-      K8S_CA_BASE64      = google_container_cluster.seeded_a.master_auth[0].cluster_ca_certificate
+      K8S_HOST           = "https://${var.use_dns_endpoint ? google_container_cluster.seeded_a.control_plane_endpoints_config[0].dns_endpoint_config[0].endpoint : google_container_cluster.seeded_a.endpoint}"
+      K8S_CA_BASE64      = var.use_dns_endpoint ? "" : google_container_cluster.seeded_a.master_auth[0].cluster_ca_certificate
       REPO_SYNC_MANIFEST = jsonencode(local.post_merge_repo_sync_manifest)
     }
   }

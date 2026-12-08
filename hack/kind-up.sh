@@ -61,27 +61,38 @@ docker info >/dev/null 2>&1 || die "the Docker daemon is not reachable"
 [ -n "${GEMINI_API_KEY:-}" ] || die "GEMINI_API_KEY is not set"
 
 # ─── Images (the published ones are linux/amd64 only; build for the daemon) ──
-PLATFORM="linux/$(docker version --format '{{.Server.Arch}}')"
-HERMES_AGENT_TAG="$(sed -n 's/^HERMES_AGENT_TAG=//p' "${REPO_ROOT}/tags.env")"
-log "building images for ${PLATFORM}"
-docker build --platform "${PLATFORM}" --build-arg KUBE_AGENTS_VERSION="${TAG}" --build-arg HERMES_AGENT_TAG="${HERMES_AGENT_TAG}" \
-  --target platform -t "${AGENT_IMAGE}" -f "${REPO_ROOT}/deploy/docker/Dockerfile" "${REPO_ROOT}"
-docker build --platform "${PLATFORM}" --build-arg KUBE_AGENTS_VERSION="${TAG}" --build-arg HERMES_AGENT_TAG="${HERMES_AGENT_TAG}" \
-  --target credential-proxy -t "${PROXY_IMAGE}" -f "${REPO_ROOT}/deploy/docker/Dockerfile" "${REPO_ROOT}"
-docker build --platform "${PLATFORM}" -t "${SANDBOX_IMAGE}" -f "${REPO_ROOT}/deploy/sandbox/Dockerfile" "${REPO_ROOT}"
-docker build --platform "${PLATFORM}" --build-arg VERSION="${TAG}" -t "${OPERATOR_IMAGE}" "${REPO_ROOT}/k8s-operator"
+BRIDGE_IMAGE="kind.local/hermes-bridge:${TAG}"
+KUBE_PROXY_IMAGE="kind.local/kube-proxy:${TAG}"
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+  PLATFORM="linux/$(docker version --format '{{.Server.Arch}}')"
+  HERMES_AGENT_TAG="$(sed -n 's/^HERMES_AGENT_TAG=//p' "${REPO_ROOT}/tags.env")"
+  log "building images for ${PLATFORM}"
+  docker build --platform "${PLATFORM}" --build-arg KUBE_AGENTS_VERSION="${TAG}" --build-arg HERMES_AGENT_TAG="${HERMES_AGENT_TAG}" \
+    --target platform -t "${AGENT_IMAGE}" -f "${REPO_ROOT}/deploy/docker/Dockerfile" "${REPO_ROOT}"
+  docker build --platform "${PLATFORM}" --build-arg KUBE_AGENTS_VERSION="${TAG}" --build-arg HERMES_AGENT_TAG="${HERMES_AGENT_TAG}" \
+    --target credential-proxy -t "${PROXY_IMAGE}" -f "${REPO_ROOT}/deploy/docker/Dockerfile" "${REPO_ROOT}"
+  docker build --platform "${PLATFORM}" -t "${SANDBOX_IMAGE}" -f "${REPO_ROOT}/deploy/sandbox/Dockerfile" "${REPO_ROOT}"
+  docker build --platform "${PLATFORM}" --build-arg VERSION="${TAG}" -t "${OPERATOR_IMAGE}" "${REPO_ROOT}/k8s-operator"
+  docker build --platform "${PLATFORM}" --build-arg PLATFORM_AGENT_IMAGE="${AGENT_IMAGE}" \
+    -t "${BRIDGE_IMAGE}" -f "${REPO_ROOT}/a2a/Dockerfile.hermes-bridge" "${REPO_ROOT}/a2a"
+  docker build --platform "${PLATFORM}" --build-arg KUBE_AGENTS_VERSION="${TAG}" \
+    -t "${KUBE_PROXY_IMAGE}" -f "${REPO_ROOT}/deploy/kube-proxy/Dockerfile" "${REPO_ROOT}"
+else
+  log "SKIP_BUILD=1: using prebuilt images already loaded in Docker daemon"
+fi
 
 # Deploy under tags derived from the image layers, so a changed image gets a
 # new tag and its workload rolls, and an unchanged one does not. (The image ID
 # changes on every build, the layers do not.) The operator derives the
-# credential-proxy image from the agent image's tag, so those two share one
-# tag built from both.
+# credential-proxy and hermes-bridge images from the agent image's tag.
 image_id() { docker image inspect --format '{{join .RootFS.Layers ","}}' "$1" | openssl dgst -sha256 | cut -d' ' -f2 | cut -c1-12; }
 AGENT_TAG="kind-$(image_id "${AGENT_IMAGE}")$(image_id "${PROXY_IMAGE}")"
 SANDBOX_TAG="kind-$(image_id "${SANDBOX_IMAGE}")"
 OPERATOR_TAG="kind-$(image_id "${OPERATOR_IMAGE}")"
 docker tag "${AGENT_IMAGE}" "kind.local/platform-agent:${AGENT_TAG}"
 docker tag "${PROXY_IMAGE}" "kind.local/credential-proxy:${AGENT_TAG}"
+docker tag "${BRIDGE_IMAGE}" "kind.local/hermes-bridge:${AGENT_TAG}"
+docker tag "${KUBE_PROXY_IMAGE}" "kind.local/kube-proxy:${OPERATOR_TAG}"
 docker tag "${SANDBOX_IMAGE}" "kind.local/agent-sandbox:${SANDBOX_TAG}"
 docker tag "${OPERATOR_IMAGE}" "kind.local/k8s-operator:${OPERATOR_TAG}"
 
@@ -92,7 +103,7 @@ if ! grep -qx "${CLUSTER_NAME}" <<<"$(kind get clusters 2>/dev/null)"; then
 fi
 log "loading images"
 kind load docker-image --name "${CLUSTER_NAME}" "kind.local/platform-agent:${AGENT_TAG}" "kind.local/credential-proxy:${AGENT_TAG}" \
-  "kind.local/agent-sandbox:${SANDBOX_TAG}" "kind.local/k8s-operator:${OPERATOR_TAG}"
+  "kind.local/hermes-bridge:${AGENT_TAG}" "kind.local/kube-proxy:${OPERATOR_TAG}" "kind.local/agent-sandbox:${SANDBOX_TAG}" "kind.local/k8s-operator:${OPERATOR_TAG}"
 
 # ─── Credentials: keep what an earlier run generated ─────────────────────────
 existing_key() { kubectl --context "${CONTEXT}" -n "${NAMESPACE}" get secret platform-agent-secrets -o "go-template={{index .data \"$1\" | base64decode}}" 2>/dev/null || true; }
@@ -111,6 +122,10 @@ fi
 # credential proxy uses the cluster it runs in. No gVisor; no PodMonitoring
 # (every PodMonitoring knob follows the cluster and kind serves no such API);
 # one small LiteLLM replica.
+EXTRA_HELM_ARGS=()
+if [ "${DISABLE_LITELLM_NETPOL:-0}" = "1" ]; then
+  EXTRA_HELM_ARGS+=(--set "litellm.networkPolicy=false")
+fi
 log "installing the chart"
 helm --kube-context "${CONTEXT}" upgrade --install kube-agents "${REPO_ROOT}/charts/kube-agents" \
   --namespace "${NAMESPACE}" --create-namespace \
@@ -127,16 +142,17 @@ helm --kube-context "${CONTEXT}" upgrade --install kube-agents "${REPO_ROOT}/cha
   --set-string "platformAgent.credentials.data.GEMINI_API_KEY=${GEMINI_API_KEY}" \
   --set-file "platformAgent.credentials.data.SANDBOX_SSH_PRIVATE_KEY=${KEY_DIR}/id_sandbox" \
   --set-file "platformAgent.credentials.data.SANDBOX_SSH_PUBLIC_KEY=${KEY_DIR}/id_sandbox.pub" \
-  --set-string "litellm.modelProvider=gemini" --set-string "litellm.modelDefaultName=gemini-3.7-flash" --set "litellm.replicaCount=1" \
+  --set-string "litellm.modelProvider=gemini" --set-string "litellm.modelDefaultName=${LITELLM_MODEL_NAME:-gemini-3.7-flash}" --set "litellm.replicaCount=1" \
   --set-string "litellm.resources.requests.memory=256Mi" --set-string "litellm.resources.limits.memory=1Gi" \
   --set "litellm.podDisruptionBudget.enabled=false" --set "litellm.topologySpread.enabled=false" \
   --set "operator.podDisruptionBudget.enabled=false" --set "operator.topologySpread.enabled=false" \
+  "${EXTRA_HELM_ARGS[@]}" \
   --wait --timeout 15m
 
 # The agent container requests 2Gi by default and the chart has no value for
 # spec.deployment.resources yet.
 kubectl --context "${CONTEXT}" -n "${NAMESPACE}" patch platformagent platform-agent --type merge \
-  -p '{"spec":{"deployment":{"resources":{"requests":{"cpu":"250m","memory":"768Mi"},"limits":{"memory":"2Gi"}}}}}' >/dev/null
+  -p '{"spec":{"deployment":{"resources":{"requests":{"cpu":"250m","memory":"2Gi"},"limits":{"memory":"4Gi"}}}}}' >/dev/null
 
 # ─── Wait for what the operator renders ──────────────────────────────────────
 # The operator applies the CR a little after helm returns, so wait for the
@@ -151,6 +167,34 @@ wait_for() { # <kind> <name> <image>
     die "$1/$2 did not roll out"
   }
 }
+# Wait for LiteLLM to actually become Ready: with replicaCount=1 and default
+# maxUnavailable=1, `helm --wait` treats 0 ready replicas as satisfied.
+kubectl --context "${CONTEXT}" -n "${NAMESPACE}" rollout status deployment/litellm --timeout=300s || {
+  kubectl --context "${CONTEXT}" -n "${NAMESPACE}" get pods
+  die "deployment/litellm did not roll out"
+}
+
+# Wait for the operator to confirm LiteLLM has loaded litellm-caller-keys
+# (InferenceKeysServed=True), then wait for both the 4Gi memory limit patch and
+# the LITELLM_API_KEY caller-key injection to land on platform-agent-gateway
+# before checking rollout status; otherwise the gateway rolls mid-test once
+# kubelet syncs the caller-keys Secret (~15-60s after LiteLLM becomes Ready).
+kubectl --context "${CONTEXT}" -n "${NAMESPACE}" wait --for=condition=InferenceKeysServed=True platformagent/platform-agent --timeout=300s || {
+  kubectl --context "${CONTEXT}" -n "${NAMESPACE}" get platformagent platform-agent -o yaml
+  die "platformagent/platform-agent did not reach InferenceKeysServed=True"
+}
+gateway_reconciled=0
+for _ in $(seq 1 90); do
+  mem_limit="$(kubectl --context "${CONTEXT}" -n "${NAMESPACE}" get deployment platform-agent-gateway -o jsonpath='{.spec.template.spec.containers[0].resources.limits.memory}' 2>/dev/null || true)"
+  has_key="$(kubectl --context "${CONTEXT}" -n "${NAMESPACE}" get deployment platform-agent-gateway -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="LITELLM_API_KEY")].name}' 2>/dev/null || true)"
+  if [ "${mem_limit}" = "4Gi" ] && [ "${has_key}" = "LITELLM_API_KEY" ]; then
+    gateway_reconciled=1
+    break
+  fi
+  sleep 2
+done
+[ "${gateway_reconciled}" = "1" ] || die "deployment/platform-agent-gateway did not reconcile 4Gi memory limit and LITELLM_API_KEY"
+
 wait_for deployment platform-agent-credential-proxy "kind.local/credential-proxy:${AGENT_TAG}"
 wait_for deployment platform-agent-gateway "kind.local/platform-agent:${AGENT_TAG}"
 wait_for statefulset platform-agent-shell "kind.local/agent-sandbox:${SANDBOX_TAG}"

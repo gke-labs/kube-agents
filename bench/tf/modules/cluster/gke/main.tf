@@ -267,6 +267,12 @@ resource "google_container_cluster" "primary" {
   min_master_version       = var.kubernetes_version
   resource_labels          = local.bench_labels
 
+  control_plane_endpoints_config {
+    dns_endpoint_config {
+      allow_external_traffic = true
+    }
+  }
+
   dynamic "workload_identity_config" {
     for_each = var.enable_workload_identity ? [1] : []
     content {
