@@ -136,6 +136,17 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 	}
 	mustCreate(ctx, t, admin, legacyRole)
 	mustCreate(ctx, t, admin, legacyBinding)
+	// A legacy kubeagents- binding with the agent's labels and no managed-by
+	// label, which the finalizer's sweep removes: its delete must pass, or the
+	// finalizer never completes on an upgraded install.
+	legacyHyphenBinding := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "kubeagents-legacy-" + agent.Name, Labels: map[string]string{
+			"kubeagents.x-k8s.io/agent-name": agent.Name, "kubeagents.x-k8s.io/agent-namespace": agent.Namespace,
+		}},
+		RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: legacyName},
+		Subjects: []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: agent.Name, Namespace: agent.Namespace}},
+	}
+	mustCreate(ctx, t, admin, legacyHyphenBinding)
 
 	// Every RBAC object the operator renders for an agent, through the code
 	// that writes it where that code takes nothing but the agent, and through
@@ -361,6 +372,9 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 	// profile namespace's by name.
 	if err := r.cleanupAgentRBAC(ctx, agent, true); err != nil {
 		t.Errorf("cleanupAgentRBAC(deleteAll): %v", err)
+	}
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(legacyHyphenBinding), &rbacv1.ClusterRoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the finalizer's sweep left the legacy kubeagents- binding: %v", err)
 	}
 	for _, obj := range rendered {
 		if err := client.IgnoreNotFound(operator.Delete(ctx, obj.DeepCopyObject().(client.Object))); err != nil {

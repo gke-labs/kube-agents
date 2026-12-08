@@ -1531,7 +1531,7 @@ ServiceAccount may create, update and delete Roles, RoleBindings, ClusterRoles
 and ClusterRoleBindings only when the object carries its
 `app.kubernetes.io/managed-by: platformagent-controller` label. It may update or
 delete one only if it was already the operator's: a `kubeagents:` name, or that
-label. A binding it writes may refer only to its own role of the same name (a Role,
+label (or, for a delete, a legacy `kubeagents-` name). A binding it writes may refer only to its own role of the same name (a Role,
 or a `kubeagents:` ClusterRole) or to `system:auth-delegator`, and may name
 ServiceAccounts only. A ClusterRole it writes may not aggregate, or carry a
 label but the operator's own with the value it sets. Everything it writes has a
