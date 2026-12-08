@@ -6,10 +6,13 @@ locals {
     : "${var.chat_service_account_id}@${var.project_id}.iam.gserviceaccount.com"
   ) : ""
   subscriber_service_account_email = local.create_chat_service_account ? local.chat_service_account_email : var.agent_service_account_email
+  project_number                   = var.project_number != "" ? var.project_number : one(data.google_project.this[*].number)
 }
 
+# The fallback for a caller that passes no project_number; the variable says
+# why full-install passes one.
 data "google_project" "this" {
-  count      = var.manage ? 1 : 0
+  count      = var.manage && var.project_number == "" ? 1 : 0
   project_id = var.project_id
 }
 
@@ -101,7 +104,7 @@ resource "google_pubsub_topic_iam_member" "gsuiteaddons_publisher" {
   project = var.project_id
   topic   = google_pubsub_topic.chat_events[0].id
   role    = "roles/pubsub.publisher"
-  member  = "serviceAccount:service-${data.google_project.this[0].number}@gcp-sa-gsuiteaddons.iam.gserviceaccount.com"
+  member  = "serviceAccount:service-${local.project_number}@gcp-sa-gsuiteaddons.iam.gserviceaccount.com"
 
   depends_on = [google_project_service_identity.gsuiteaddons]
 }
