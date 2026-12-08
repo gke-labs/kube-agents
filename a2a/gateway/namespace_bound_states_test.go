@@ -15,7 +15,7 @@ import (
 )
 
 // The state "The gateway is below B" of docs/designs/profile-namespace-bound.md:
-// a gateway that does not know the mark of a bound profile takes the profile's
+// a gateway that does not act on the mark of a bound profile takes the profile's
 // card, gives its task no target, and gives the task's route the scope of the
 // install's namespace. The grant takes its scope from the route; the test
 // mints no grant. The card is a fixture, as release B makes it: it has the
