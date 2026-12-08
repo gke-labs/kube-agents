@@ -245,6 +245,26 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 		if !refusedByThePolicy(err) || !strings.Contains(err.Error(), "rbac.authorization.k8s.io/aggregate-to-view") || strings.Contains(err.Error(), "cost-center") {
 			t.Errorf("a new aggregation label on an update: %v, want refused naming that label alone", err)
 		}
+		// An aggregate-to- label someone else added isn't kept: the
+		// operator's next write to that role is refused.
+		if err := admin.Get(ctx, key, role); err != nil {
+			t.Fatal(err)
+		}
+		role.Labels["rbac.authorization.k8s.io/aggregate-to-edit"] = "true"
+		if err := admin.Update(ctx, role); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.reconcileRBAC(ctx, agent); !refusedByThePolicy(err) {
+			t.Errorf("reconcileRBAC with another manager's aggregate-to-edit label: %v, want refused", err)
+		}
+		// Restore: the label removed again.
+		if err := admin.Get(ctx, key, role); err != nil {
+			t.Fatal(err)
+		}
+		delete(role.Labels, "rbac.authorization.k8s.io/aggregate-to-edit")
+		if err := admin.Update(ctx, role); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// What the operator does not manage, refused.

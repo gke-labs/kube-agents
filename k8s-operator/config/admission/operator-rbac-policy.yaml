@@ -90,7 +90,9 @@ spec:
     # sets, with the values it sets (check 5). On an UPDATE, a label the object
     # already had with the same value passes, so a label another manager added
     # (server-side apply keeps it) doesn't fail every reconcile; a label new to
-    # the object is still refused.
+    # the object is still refused, and so is an rbac.authorization.k8s.io/
+    # aggregate-to- label whoever added it, since it merges the role's rules
+    # into a built-in one.
     - name: refusedClusterRoleLabels
       expression: >-
         request.operation == 'DELETE' || request.resource.resource != 'clusterroles' || !has(object.metadata.labels) ? [] :
@@ -103,7 +105,8 @@ spec:
                   ((object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3]).substring(0, 63).startsWith(object.metadata.labels[k]) &&
                     (object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3]).substring(0, 63).substring(size(object.metadata.labels[k])).matches('^[-_.]*$') &&
                     !object.metadata.labels[k].matches('[-_.]$'))))) ||
-            (request.operation == 'UPDATE' && has(oldObject.metadata.labels) && k in oldObject.metadata.labels &&
+            (request.operation == 'UPDATE' && !k.startsWith('rbac.authorization.k8s.io/aggregate-to-') &&
+              has(oldObject.metadata.labels) && k in oldObject.metadata.labels &&
               oldObject.metadata.labels[k] == object.metadata.labels[k])))
     - name: componentSuffixes
       expression: >-
