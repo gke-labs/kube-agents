@@ -215,7 +215,7 @@ class AgeTest(unittest.TestCase):
         self.assertEqual(out, {"age": "⟦AGEdh_1⟧", "lastSeen": "⟦AGEs_1⟧"})
 
     def test_ago(self):
-        self.assertEqual(norm("restarted 3 (5m ago); done 2 hours ago"), "restarted 3 (⟦AGEms5_1⟧ ago); done ⟦AGEm_1⟧ ago")
+        self.assertEqual(norm("restarted 3 (5m ago); done 2 hours ago"), "restarted 3 (⟦AGEms5_1⟧ ago); done ⟦AGEmWh_1⟧ ago")
 
     def test_crossing_one_of_kubectls_format_steps_keys_apart(self):
         events = "  Type     Reason   Age   From     Message\n  Warning  BackOff  {}  kubelet  Back-off\n"
@@ -245,9 +245,19 @@ class AgeTest(unittest.TestCase):
                 self.assertEqual(norm(f"age: {at}"), f"age: ⟦AGE{names[i + 1]}_1⟧")
                 self.assertNotEqual(fp(request(f"age: {under}")), fp(request(f"age: {at}")))
 
-    def test_an_age_another_tool_writes_lands_where_kubectls_would(self):
-        keys = {fp(request(f"restarted {age} ago")) for age in ("120m", "2h", "2 hours")}
-        self.assertEqual(len(keys), 1)
+    def test_a_compact_age_another_tool_writes_lands_where_kubectls_would(self):
+        self.assertEqual(fp(request("restarted 120m ago")), fp(request("restarted 2h ago")))
+
+    def test_ages_in_words_in_different_units_key_apart(self):
+        pairs = (("10 minutes", "2 hours"), ("52 minutes", "2 hours"), ("90 seconds", "1 minute"),
+                 ("3 days", "1 week"), ("2 weeks", "1 year"), ("23 hours", "1 day"))
+        for a, b in pairs:
+            with self.subTest(a=a, b=b):
+                self.assertNotEqual(fp(request(f"done {a} ago")), fp(request(f"done {b} ago")))
+
+    def test_ages_in_words_in_one_unit_and_step_key_alike(self):
+        self.assertEqual(fp(request("done 3 minutes ago")), fp(request("done 4 minutes ago")))
+        self.assertNotEqual(fp(request("done 3 minutes ago")), fp(request("done 7 minutes ago")))
 
     def test_cpu_quantity_stays_literal(self):
         top = "NAME                   CPU(cores)   MEMORY(bytes)\nweb-7d4b9c8f6d-x2k9p   120m         64Mi\n"

@@ -204,6 +204,12 @@ AGE_WORDS_AGO_RE = re.compile(
     r"(?<![\w.])(\d+)(\s+)(seconds?|minutes?|hours?|days?|weeks?|months?|years?)(?=\s+ago\b)"
 )
 AGE_WORD_UNITS = {"second": "s", "minute": "m", "hour": "h", "day": "d", "week": "w", "month": "mo", "year": "y"}
+# An age in words (`2 hours ago`) keys by its step and by the unit word it is
+# written in, `⟦AGEmWh_1⟧`: a tool writes `52 minutes` and `2 hours` in different
+# words for a reason (relative-time libraries pick the unit from the length), so
+# two word ages in different units stay apart even inside one step. The mark is
+# upper case, which no step name (AGE_BUCKET_EDGES) is.
+AGE_WORD_CLASS_MARK = "W"
 # One number and its unit letter in an age (`4m50s` is two).
 AGE_PART_RE = re.compile(r"(\d+)([smhdy])")
 SECONDS_PER_MINUTE = 60
@@ -233,8 +239,8 @@ KUBELET_MAX_BACKOFF_SECONDS = 5 * SECONDS_PER_MINUTE
 # BackOff 3m ago and one 7m ago, or a pod Pending 4m and one Pending 78m, key
 # apart, while 5m and 5m30s, or 52m and 78m, key alike. Every other edge is where
 # HumanDuration changes format, so the bucket reads the same from `5m` as from
-# `5m0s`, and an age written by another tool (`2h`, `2 hours ago`) lands where
-# kubectl's `120m` would.
+# `5m0s`, and a compact age another tool writes (`2h`) lands where kubectl's
+# `120m` would. An age in words also keys its unit word (AGE_WORD_CLASS_MARK).
 AGE_BUCKET_EDGES = (
     (2 * SECONDS_PER_MINUTE, "s"),
     (KUBELET_MAX_BACKOFF_SECONDS, "ms"),
@@ -803,7 +809,6 @@ SUFFIX_TOKEN_BEFORE = r"(?<![A-Za-z0-9+/=])"
 # `--replicas=-1` is not the number 1, but in `generation is 1.` it is.
 NUMBER_BEFORE = r"(?<![\w.-])"
 NUMBER_AFTER = r"(?!\w|\.\d)"
-DIGIT_RE = re.compile(r"\d")
 # Joins a mapping key's class scope and its value.
 MAPPING_KEY_SEPARATOR = "\0"
 # Classes keyed apart and never swapped into an answer by value: opaque fields,
@@ -2043,9 +2048,10 @@ class Normalizer:
         return m.group(1) + ATTEMPT_AGE_PLACEHOLDER + m.group(4)
 
     def age_words(self, m: "re.Match[str]") -> str:
-        seconds = int(m.group(1)) * AGE_UNIT_SECONDS[AGE_WORD_UNITS[m.group(3).rstrip("s")]]
+        unit = AGE_WORD_UNITS[m.group(3).rstrip("s")]
         value = m.group(1) + m.group(2) + m.group(3)
-        return self.mapping.placeholder(AGE_CLASS + age_bucket(seconds), value)
+        bucket = age_bucket(int(m.group(1)) * AGE_UNIT_SECONDS[unit])
+        return self.mapping.placeholder(AGE_CLASS + bucket + AGE_WORD_CLASS_MARK + unit, value)
 
     def ip(self, m: "re.Match[str]") -> str:
         value = m.group(0)

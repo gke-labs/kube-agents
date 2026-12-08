@@ -128,7 +128,8 @@ The rules that keep this safe:
   number: `5m` and `9m30s` key alike, and so do `52m` and `78m`, but a pod Pending `4m` and one
   Pending `78m`, or a last BackOff `3m` ago and one `7m` ago, key apart, because a pod being just
   created instead of stuck, or still crash-looping instead of stopped, can be the whole finding.
-  Which of two ages in the same step is older is not kept. And
+  An age in words (`2 hours ago`) also keys the unit word it is written in, so `52 minutes ago`
+  and `2 hours ago` stay apart. Which of two ages in the same step is older is not kept. And
   something only counts as an age when it clearly is one: in an `AGE` column, an `age:` or
   `lastSeen` field, or "… ago". Kubernetes writes CPU the same way (`120m` means 0.12 of a core),
   and cases get graded on CPU and memory numbers, so those are never touched. (The prototype
