@@ -205,6 +205,7 @@ class OneProject(ScanHarness):
         # health.py words the pool-drift advice from this: a finding here
         # reds no leased run, so a 403 on the project is the change's.
         self.assertTrue(pool_state.passes_leases("gke/host-otel-scope"))
+        self.assertTrue(pool_state.passes_leases("gke/host-autopilot"))
         self.assertTrue(pool_state.passes_leases(verifier.FINDING_COMPUTE_SWEEPER_MISSING))
         self.assertTrue(pool_state.passes_leases("iam/platform-gsa/missing/calendar-mode-advice-role"))
         self.assertFalse(pool_state.passes_leases(FINDING))
@@ -223,6 +224,7 @@ class OneProject(ScanHarness):
             (
                 FINDING,
                 "gke/host-otel-scope",
+                verifier.FINDING_HOST_AUTOPILOT,
                 verifier.FINDING_COMPUTE_SWEEPER_MISSING,
                 "iam/platform-gsa/missing/calendar-mode-advice-role",
                 "gke/cluster/seeded-b",

@@ -432,13 +432,15 @@ class RequiredApisTest(unittest.TestCase):
 
 
 class GkeAndCmekTest(unittest.TestCase):
-    # The listing is `value(name,databaseEncryption.state,managedOpentelemetryConfig.scope)`:
+    # The listing is `value(name,databaseEncryption.state,managedOpentelemetryConfig.scope,autopilot.enabled)`:
     # tab-separated, an unset column empty. The fleet clusters carry no scope,
-    # as bench/tf/fleet creates them.
-    def _clusters(self, host_state: str, host_scope: str = checker.HOST_OTEL_SCOPE) -> str:
+    # as bench/tf/fleet creates them, and are not held to a cluster mode.
+    def _clusters(
+        self, host_state: str, host_scope: str = checker.HOST_OTEL_SCOPE, host_autopilot: str = checker.HOST_AUTOPILOT_ENABLED
+    ) -> str:
         return "\n".join(
             [
-                f"{checker.HOST_CLUSTER}\t{host_state}\t{host_scope}",
+                f"{checker.HOST_CLUSTER}\t{host_state}\t{host_scope}\t{host_autopilot}",
                 "seeded-a\tENCRYPTED\t",
                 "seeded-b\tENCRYPTED\t",
                 "seeded-c\tENCRYPTED\t",
@@ -493,6 +495,78 @@ class GkeAndCmekTest(unittest.TestCase):
         )
         self.assertNotIn("gke/host-cmek", [f.id for f in result.findings])
 
+    def test_an_autopilot_host_cluster_passes_the_mode_check(self):
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [_ok(self._clusters("ENCRYPTED")), _ok("bucket")]
+            result = checker.check_gke_and_state("kube-agents-evals-4")
+        self.assertTrue(result.passed, result.details)
+        self.assertIn("autopilot.enabled", " ".join(run.call_args_list[0].args[0]))
+        self.assertNotIn("gke/host-autopilot", [f.id for f in result.findings])
+        self.assertIn("Autopilot mode", result.message)
+
+    def test_a_standard_host_cluster_fails_with_the_autopilot_finding(self):
+        # Three pool projects on 2026-11-11 (#5612): CMEK and scope in place,
+        # `autopilot.enabled` unset, an e2-standard-4 node pool. A case leased
+        # there grades on other capacity than on the other 37.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [_ok(self._clusters("ENCRYPTED", host_autopilot="")), _ok("bucket")]
+            result = checker.check_gke_and_state("kube-agents-evals")
+        self.assertFalse(result.passed)
+        self.assertEqual([f.id for f in result.findings], ["gke/host-autopilot"])
+        finding = result.findings[0]
+        self.assertIn("Standard", finding.observed)
+        self.assertIn("'unset'", finding.observed)
+        self.assertIn("Autopilot", finding.observed)
+        self.assertTrue(finding.repair.startswith(checker.REPAIR_CONFIRM_PREFIX), finding.repair)
+        self.assertIn("docs/ci-pool-projects.md section 2", finding.repair)
+        # A recreated host comes back without the scope full-install cannot set.
+        self.assertIn("managed-OTel scope", finding.repair)
+        self.assertEqual(result.message, "GKE/state resources missing")
+
+    def test_a_host_cluster_reading_false_is_standard_too(self):
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [_ok(self._clusters("ENCRYPTED", host_autopilot="False")), _ok("bucket")]
+            result = checker.check_gke_and_state("kube-agents-evals")
+        self.assertFalse(result.passed)
+        finding = next(f for f in result.findings if f.id == "gke/host-autopilot")
+        self.assertIn("'False'", finding.observed)
+
+    def test_fleet_clusters_are_not_held_to_a_cluster_mode(self):
+        # bench/tf/fleet builds the seeded clusters as it likes; only the host
+        # is held to Autopilot. The fixtures' fleet rows carry no mode column.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [_ok(self._clusters("ENCRYPTED")), _ok("bucket")]
+            result = checker.check_gke_and_state("kube-agents-evals-4")
+        self.assertEqual(result.findings, [])
+
+    def test_an_unreadable_cluster_listing_leaves_the_mode_unchecked_not_failed(self):
+        # The same refusal the issue's survey met on five projects: a 403 is
+        # an unperformed read, so the mode is "not checked" (exit 2), never a
+        # Standard finding.
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _fail('ERROR: (gcloud.container.clusters.list) ResponseError: code=403, message='
+                      'Required "container.clusters.list" permission(s) for "projects/p".'),
+                _ok("bucket"),
+            ]
+            result = checker.check_gke_and_state("kube-agents-evals-36")
+        self.assertTrue(result.passed, result.details)
+        self.assertNotIn("gke/host-autopilot", [f.id for f in result.findings])
+        unread = [w for w in result.warnings if isinstance(w, checker.Unread)]
+        self.assertTrue(any("cluster mode" in w for w in unread), result.warnings)
+        self.assertIn("not checked", result.message)
+
+    def test_the_mode_the_verifier_requires_is_the_one_provisioning_builds(self):
+        # provision_ci_pool_project.sh writes no cluster_mode into its tfvars,
+        # so full-install's default decides the host's mode. A pinned
+        # "standard" in either place would make every new project fail here.
+        script = (pathlib.Path(__file__).resolve().parent / "provision_ci_pool_project.sh").read_text()
+        self.assertNotIn("cluster_mode", script)
+        variables = (checker._ROOT / "terraform" / "examples" / "full-install" / "variables.tf").read_text()
+        block = re.search(r'variable "cluster_mode" \{(.*?)\n\}', variables, re.S)
+        self.assertIsNotNone(block, "full-install declares cluster_mode")
+        self.assertRegex(block.group(1), r'default\s*=\s*"autopilot"')
+
     def test_a_host_cluster_with_the_scope_set_to_none_fails(self):
         # The API's enum is SCOPE_UNSPECIFIED, NONE and the collection scope,
         # and `--managed-otel-scope=NONE` is how an operator turns the pipeline
@@ -511,7 +585,7 @@ class GkeAndCmekTest(unittest.TestCase):
         # on the scope side.
         clusters = "\n".join(
             [
-                f"{checker.HOST_CLUSTER}\t\t{checker.HOST_OTEL_SCOPE}",
+                f"{checker.HOST_CLUSTER}\t\t{checker.HOST_OTEL_SCOPE}\t{checker.HOST_AUTOPILOT_ENABLED}",
                 "seeded-a\tENCRYPTED\t",
                 "seeded-b\tENCRYPTED\t",
                 "seeded-c\tENCRYPTED\t",
@@ -544,6 +618,7 @@ class GkeAndCmekTest(unittest.TestCase):
             checker.LEASE_SILENT_FINDINGS,
             frozenset({
                 checker.FINDING_HOST_OTEL_SCOPE,
+                checker.FINDING_HOST_AUTOPILOT,
                 checker.FINDING_COMPUTE_SWEEPER_MISSING,
                 checker.FINDING_DNS_API,
                 checker.FINDING_PLATFORM_CALENDAR_MODE_ROLE,
@@ -614,7 +689,7 @@ class GkeAndCmekTest(unittest.TestCase):
         # set the scope; a fleet cluster with any value, or none, is not drift.
         clusters = "\n".join(
             [
-                f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}",
+                f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}\t{checker.HOST_AUTOPILOT_ENABLED}",
                 "seeded-a\tENCRYPTED\t",
                 "seeded-b\tENCRYPTED\tNONE",
                 "seeded-c\tENCRYPTED",
@@ -653,7 +728,7 @@ class GkeAndCmekTest(unittest.TestCase):
         self.assertEqual(match.group(1), checker.GEMINI_KEY_DISABLED_IN.pattern)
 
     def test_missing_seeded_cluster_fails(self):
-        clusters = f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}\nseeded-a\tENCRYPTED\t\nseeded-b\tENCRYPTED\t"
+        clusters = f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}\t{checker.HOST_AUTOPILOT_ENABLED}\nseeded-a\tENCRYPTED\t\nseeded-b\tENCRYPTED\t"
         with mock.patch.object(checker, "run_cmd") as run:
             run.side_effect = [_ok(clusters), _ok("bucket")]
             result = checker.check_gke_and_state("kube-agents-evals-3")
@@ -704,7 +779,7 @@ class GkeAndCmekTest(unittest.TestCase):
     def test_a_partial_cluster_listing_is_unread_not_missing_clusters(self):
         # gcloud lists the zones that answered and warns about the one that did
         # not, exit 0; a cluster absent from that list was not seen missing.
-        clusters = f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}\nseeded-a\tENCRYPTED\t"
+        clusters = f"{checker.HOST_CLUSTER}\tENCRYPTED\t{checker.HOST_OTEL_SCOPE}\t{checker.HOST_AUTOPILOT_ENABLED}\nseeded-a\tENCRYPTED\t"
         with mock.patch.object(checker, "run_cmd") as run:
             run.side_effect = [
                 (0, clusters, "WARNING: The following zones did not respond: us-central1-a. List results may be incomplete."),
@@ -6795,6 +6870,7 @@ class FindingsCarryRepairsTest(unittest.TestCase):
                 "gke/cluster/seeded-b": checker.REPAIR_FLEET_APPLY.format(project_id="kube-agents-evals-3"),
                 "gke/host-cmek": checker.REPAIR_HOST_CMEK,
                 "gke/host-otel-scope": checker.REPAIR_HOST_OTEL_SCOPE.format(project_id="kube-agents-evals-3"),
+                "gke/host-autopilot": checker.REPAIR_HOST_AUTOPILOT,
                 "gke/state-bucket": checker.REPAIR_STATE_BUCKET.format(project_id="kube-agents-evals-3"),
             },
         )
