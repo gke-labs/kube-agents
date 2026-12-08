@@ -162,8 +162,9 @@ type Options struct {
 	// rules as AudienceCallers keys: one audience name each, none the server or
 	// AudienceCallers already accepts, and token-review in --auth-mode. A caller another
 	// audience admits is refused for a reloadable one on every request rather than at start,
-	// since the set can change. A nil set stops Run with an *AudienceCallersError; an empty
-	// one admits no one.
+	// since the set can change. A nil set, including a nil *tokenreview.CallerList, stops Run
+	// with an *AudienceCallersError; an empty one admits no one, and so does one set bound to
+	// two audiences, since each audience's check finds the caller in the other's set.
 	ReloadableAudienceCallers map[string]tokenreview.CallerSet
 	// CallerLimits is k8sapiproxy.Config.CallerLimits, for an embedder that limits some
 	// callers and not others; nil leaves the limits to --max-in-flight-per-caller and
@@ -530,7 +531,7 @@ func validateReloadableAudienceCallers(reloadable map[string]tokenreview.CallerS
 		if owner, ok := taken[aud]; ok {
 			return audienceCallersErrorf("Options.ReloadableAudienceCallers audience %q is already configured by %s; an embedder's audience must be one the server does not otherwise accept", aud, owner)
 		}
-		if reloadable[aud] == nil {
+		if tokenreview.IsNilCallerSet(reloadable[aud]) {
 			return audienceCallersErrorf("Options.ReloadableAudienceCallers audience %q has no caller set", aud)
 		}
 	}
