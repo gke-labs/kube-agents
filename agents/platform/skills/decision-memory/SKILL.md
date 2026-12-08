@@ -73,7 +73,7 @@ supersedes: []
 
 Escape literal dots inside YAML keys with a backslash: `spec.hard.requests\.memory`.
 
-Other OKF `sources` entries (strings, or mappings of another type) are kept and never checked on a shared record. A project record (`role: project`) lists typed sources alone, at least one, and every one must parse; any other entry is refused as `unknown-source-type`; `validate --project` holds every record to that.
+Other OKF `sources` entries (strings, or mappings of another type) are kept and never checked. A project record (`role: project`) needs at least one typed source, and every typed one must parse; `validate --project` holds every record to that.
 
 ## Commands
 
