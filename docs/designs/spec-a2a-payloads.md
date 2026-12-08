@@ -863,6 +863,14 @@ credential-proxy token.
   outside a not-started batch entry) is skipped: it is no event, where a malformed parameter set
   would change what runs.
 
+The task parameters may also carry `"maxTurns": <n>`, 0 (none) to 1000: a schedule's `spec.maxTurns`, which the
+gateway copies from the trigger submission onto the run's own task and onto no child (#8121). The
+worker runs each of the task's turns with the lower of it and its own per-turn budget (the profile's
+`spec.harness.maxTurns`, `A2A_MAX_TURNS`), so it can lower the profile's cap and never raise it, and
+it reaches the harness as the turn envelope's `max_turns`. When it is set the gateway attaches the
+part even with no parameters, with an empty `parameters` object. Absent means none. A
+dispatcher or worker from before the field ignores it, and the run keeps the profile's cap.
+
 **Child results.** When a child task ends, the gateway publishes a `message` on its parent's `…in`
 carrying `{"childResult": {"childTaskId", "addressee", "state", "text"?, "entry"?, "round"?}}`. The parent's worker
 collects its children's ends and hands them to its model together, as one turn, once each entry has
