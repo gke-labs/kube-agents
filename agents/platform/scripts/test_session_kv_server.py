@@ -16026,7 +16026,7 @@ class TestKeptRefusals(unittest.TestCase):
         with patch.object(session_kv_server.subprocess, "run", return_value=res) as run, \
                 patch.object(session_kv_server.chat_notify, "routes", return_value=False):
             session_kv_server._run_alert_send("google_chat", "an alert")
-        self.assertEqual(run.call_args.kwargs["timeout"], session_kv_server.INITIAL_ALERT_SEND_TIMEOUT_SECONDS)
+        self.assertEqual(run.call_args.kwargs["timeout"], session_kv_server.CHAT_SEND_TIMEOUT_SECONDS)
 
     def test_initial_alert_killed_by_its_timeout_counts_as_sent_and_logs(self):
         """The post may have landed before the hang, so it is not re-sent elsewhere,
@@ -16037,6 +16037,25 @@ class TestKeptRefusals(unittest.TestCase):
             outcome = session_kv_server._post_initial_alert("google_chat", "an alert")
         self.assertEqual(outcome, session_kv_server.ALERT_SENT_WITHOUT_THREAD)
         self.assertIn("did not finish in 600s", "\n".join(logs.output))
+
+    def test_a_chat_send_without_a_deadline_still_runs_under_one(self):
+        """#2460 review: seven _send_to_chat callers pass no timeout, and None meant
+        none. The kill timeout defaults; the CLI's own wait is left to its default."""
+        res = MagicMock(stdout=json.dumps({"message_id": "m1"}))
+        for routed in (False, True):
+            with self.subTest(routed=routed), \
+                    patch.object(session_kv_server.subprocess, "run", return_value=res) as run, \
+                    patch.object(session_kv_server.chat_notify, "routes", return_value=routed):
+                session_kv_server._send_to_chat("google_chat", "a report")
+            self.assertEqual(run.call_args.kwargs["timeout"], session_kv_server.CHAT_SEND_TIMEOUT_SECONDS)
+            self.assertNotIn("--timeout", run.call_args.args[0])
+
+    def test_a_chat_send_with_a_deadline_keeps_it(self):
+        res = MagicMock(stdout=json.dumps({"message_id": "m1"}))
+        with patch.object(session_kv_server.subprocess, "run", return_value=res) as run, \
+                patch.object(session_kv_server.chat_notify, "routes", return_value=False):
+            session_kv_server._send_to_chat("google_chat", "a report", timeout=30)
+        self.assertEqual(run.call_args.kwargs["timeout"], 30)
 
     def test_report_card_kept_by_the_gateway_posts_no_text(self):
         res = MagicMock(returncode=chat_notify.NOTIFY_KEPT, stdout="", stderr="kept")

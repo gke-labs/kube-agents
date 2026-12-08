@@ -3406,11 +3406,13 @@ ALERT_SENT_WITHOUT_THREAD = "\x00alert-sent-without-thread"
 # of a home channel and kept it for the digest it posts once one is set
 # (chat_notify.kept). Nothing posted now; the caller must not re-send.
 ALERT_KEPT_FOR_DIGEST = "\x00alert-kept-for-digest"
-# How long the initial alert's send may run before it is killed. `hermes send`
-# under gVisor spends over a minute on Python startup alone and took minutes per
-# alert on kube-agents-autopush (#2460), so this is generous; what matters is
-# that it is finite, so a hung send ends in a log line instead of nothing.
-INITIAL_ALERT_SEND_TIMEOUT_SECONDS = 600
+# How long a chat send may run before it is killed, when its caller sets no
+# shorter deadline: the initial alert, and every _send_to_chat call that passes
+# no timeout. `hermes send` under gVisor spends over a minute on Python startup
+# alone and took minutes per alert on kube-agents-autopush (#2460), so this is
+# generous; what matters is that it is finite, so a hung send ends in a log line
+# instead of holding its thread forever.
+CHAT_SEND_TIMEOUT_SECONDS = 600
 
 
 def _run_alert_send(active_platform: str, alert_msg: str, session_id: str = "") -> subprocess.CompletedProcess:
@@ -3433,7 +3435,7 @@ def _run_alert_send(active_platform: str, alert_msg: str, session_id: str = "") 
                 text=True,
                 stdin=subprocess.DEVNULL,
                 env=_run_env(),
-                timeout=chat_notify.subprocess_timeout(active_platform, INITIAL_ALERT_SEND_TIMEOUT_SECONDS),
+                timeout=chat_notify.subprocess_timeout(active_platform, CHAT_SEND_TIMEOUT_SECONDS),
             )
         except subprocess.CalledProcessError as exc:
             if delay is None or not chat_notify.route_unavailable(exc.returncode):
@@ -5912,7 +5914,9 @@ def _send_to_chat(
             text=True,
             stdin=subprocess.DEVNULL,
             env=_run_env(),
-            timeout=timeout,
+            # Never unbounded. `timeout` alone sets the CLI's wait above, so a
+            # caller that gave none keeps `a2a notify`'s own default wait.
+            timeout=timeout if timeout is not None else chat_notify.subprocess_timeout(active_platform, CHAT_SEND_TIMEOUT_SECONDS),
         )
     except subprocess.CalledProcessError as exc:
         if chat_notify.outcome_unknown(exc.returncode):

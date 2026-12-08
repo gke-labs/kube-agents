@@ -598,7 +598,7 @@ written. The row goes in before the chat post is attempted: the send runs in a b
 row written afterwards would be lost outright if the process died mid-flight. A send that then fails
 comes back and clears the flag, recording why in `delivery_error` — without that correction the row
 reads as delivered, and the recap prints its ✅ all-clear over a day an alert never reached anyone. A
-send that hangs is killed after 600 seconds (`INITIAL_ALERT_SEND_TIMEOUT_SECONDS`), logging "did not
+send that hangs is killed after 600 seconds (`CHAT_SEND_TIMEOUT_SECONDS`), logging "did not
 finish in 600s and was killed; treating it as sent, unconfirmed". That counts as sent, because the
 post may have landed before the hang, and the row records it as unconfirmed, the same as a send
 whose answer carried no message id.
