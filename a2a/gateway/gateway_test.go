@@ -621,8 +621,12 @@ func startRigWith(t *testing.T, tweak func(*Config)) *rig {
 // the cases that assert on what the gateway logs. nil is the default logger.
 func startRigWithLogger(t *testing.T, tweak func(*Config), logger *slog.Logger) *rig {
 	t.Helper()
-	s := startServer(t)
-	url := s.ClientURL()
+	return startRigOn(t, startServer(t).ClientURL(), tweak, logger)
+}
+
+// startRigOn is startRigWithLogger on a server the test started, at url.
+func startRigOn(t *testing.T, url string, tweak func(*Config), logger *slog.Logger) *rig {
+	t.Helper()
 	provision(t, url)
 
 	mapFile := filepath.Join(t.TempDir(), "principal-map")

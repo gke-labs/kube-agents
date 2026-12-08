@@ -28,27 +28,30 @@ import (
 // and every executor in the install refusing every task.
 //
 // So this one drives run() itself and asserts the exit code, through a real
-// permanent close rather than a stand-in for one: the server's token is
-// changed underneath a live connection, so the client is disconnected and its
-// reconnect answers the old token, which is the double authorization error
-// nats.go's processAuthError aborts the reconnect loop on.
+// permanent close rather than a stand-in for one: the server is replaced, on
+// the same port, by one that wants another token, so the client is
+// disconnected and its reconnect answers the old token, which is the double
+// authorization error nats.go's processAuthError aborts the reconnect loop on.
+//
+// A restart rather than a reload with the new token (#7960). A reload
+// re-authorizes the live connection from the reload goroutine, and nats-server
+// (2.15.3, and its main as of 2026-12-04) reports the refusal from there with
+// a plain read of the client's message counters, which that connection's read
+// loop updates atomically: a data race inside the server that -race reports
+// against this test. A refused reconnect is reported from the refused
+// client's own read loop, so the restart reaches the same close without it.
 func TestRunExitsNonZeroWhenTheBusConnectionEndsForGood(t *testing.T) {
 	const goodToken = "the-token-the-verifier-holds"
 
+	// A reserved port (reservePort), so nothing else can take it while the
+	// server is down between the shutdown and the restart below.
+	port := reservePort(t)
 	opts := &natsserver.Options{
-		Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true,
+		Host: "127.0.0.1", Port: port, NoLog: true, NoSigs: true,
 		JetStream: true, StoreDir: t.TempDir(),
 		Authorization: goodToken,
 	}
-	srv, err := natsserver.NewServer(opts)
-	if err != nil {
-		t.Fatalf("nats server: %v", err)
-	}
-	go srv.Start()
-	if !srv.ReadyForConnections(10 * time.Second) {
-		t.Fatal("nats server did not come up")
-	}
-	t.Cleanup(srv.Shutdown)
+	srv := startVerifierTestServer(t, opts)
 
 	// run() binds the capability bucket at boot and exits 1 if it cannot, so
 	// without this the test would pass for the wrong reason.
@@ -80,15 +83,16 @@ func TestRunExitsNonZeroWhenTheBusConnectionEndsForGood(t *testing.T) {
 	// race is with its boot rather than with its exit path.
 	waitFor(t, 15*time.Second, func() bool { return srv.NumClients() > 0 })
 
-	// Rotate the token out from under the live connection. The server
-	// re-authenticates on reload and disconnects the client; its reconnect
-	// presents the old token and is refused, twice, which is what aborts
-	// nats.go's reconnect loop and fires ClosedHandler for good.
-	reloaded := *opts
-	reloaded.Authorization = "a-token-the-verifier-does-not-have"
-	if err := srv.ReloadOptions(&reloaded); err != nil {
-		t.Fatalf("reload the server with a new token: %v", err)
-	}
+	// Replace the server with one that wants another token, on the same
+	// port. The shutdown disconnects the client; once the new server is up,
+	// its reconnect presents the old token and is refused, twice, which is
+	// what aborts nats.go's reconnect loop and fires ClosedHandler for good.
+	// The new server needs no JetStream: the client never gets past CONNECT.
+	srv.Shutdown()
+	startVerifierTestServer(t, &natsserver.Options{
+		Host: "127.0.0.1", Port: port, NoLog: true, NoSigs: true,
+		Authorization: "a-token-the-verifier-does-not-have",
+	})
 
 	select {
 	case code := <-exit:
@@ -111,4 +115,27 @@ func waitFor(t *testing.T, limit time.Duration, done func() bool) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("timed out waiting for the verifier to come up")
+}
+
+// startVerifierTestServer starts an embedded server and stops it when t ends.
+// The start is retried until the listener binds, in case something else
+// briefly holds the port.
+func startVerifierTestServer(t *testing.T, opts *natsserver.Options) *natsserver.Server {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		srv, err := natsserver.NewServer(opts)
+		if err != nil {
+			t.Fatalf("nats server: %v", err)
+		}
+		go srv.Start()
+		if srv.ReadyForConnections(5 * time.Second) {
+			t.Cleanup(srv.Shutdown)
+			return srv
+		}
+		srv.Shutdown()
+		if time.Now().After(deadline) {
+			t.Fatalf("nats server on port %d did not come up", opts.Port)
+		}
+	}
 }

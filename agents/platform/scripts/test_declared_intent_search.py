@@ -8,6 +8,7 @@ import io
 import json
 import multiprocessing
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -315,6 +316,82 @@ class LinearJwtTokenShapeTest(unittest.TestCase):
             with self.subTest(text=text[:16]):
                 # Well under a second on a laptop; the alternation's `sub` ran for minutes.
                 self.assertTrue(finishes_within(4.0, search._redact_token_shapes, text), "not linear")
+
+
+def redacts_nothing(text):
+    """Raise unless `redact_secrets` returns `text` unchanged: a run that matches can end early."""
+    if search.redact_secrets(text) != text:
+        raise AssertionError("the run holds a match")
+
+
+class LinearRedactSecretsTest(unittest.TestCase):
+    """#8462: `redact_secrets` as a whole, URL credential pattern included, runs in time linear in the text."""
+
+    # The pattern before #8462, which started at the scheme.
+    SCHEME_ANCHORED = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+:)[^\s@/]+(@)")
+
+    URLS = (
+        "--model-url=https://user:hunter2@models.example.com/v1",
+        "postgresql://app:pw@db:5432/x and redis://:pw@cache",
+        "git+ssh://deploy:tok@git.example.com/repo.git",
+        "two: http://a:b@h1/ https://c:d@h2/",
+        "https://example.com/no/credential",
+        "mailto:someone@example.com",
+        "user:pass@host with no scheme",
+    )
+    # Where each character class stops, as (text, redacted). A class that
+    # admits one more character fails its row.
+    BOUNDARIES = (
+        # The user stops at the first `:`, so the rest is the password.
+        ("https://a:b:c@h/x", f"https://a:{search.REDACTED}@h/x"),
+        # Neither half crosses whitespace.
+        ("https://host:8080\nsee me@x", "https://host:8080\nsee me@x"),
+        ("https://u\nx:p@h", "https://u\nx:p@h"),
+        # The password stops at the first `@`; the user holds none.
+        ("postgres://u:p@db?x=a@b", f"postgres://u:{search.REDACTED}@db?x=a@b"),
+        ("https://u@h:p@x", "https://u@h:p@x"),
+        # The user stops at the first `/`: a colon in the path is no credential.
+        ("https://h/p:x@y", "https://h/p:x@y"),
+        # `//` without the colon is no scheme separator.
+        ("a//u:p@h", "a//u:p@h"),
+    )
+    # 256 KiB each: under 0.1 s here, where the scheme-anchored pattern runs for
+    # over a minute on the first two. None of them holds a match, so none can
+    # end early.
+    RUN_CHARS = 256 * 1024
+    RUNS = (
+        # A scheme could start at every word boundary: the run the scheme-anchored pattern read again from each.
+        "eyJ-" * (RUN_CHARS // 4),
+        "a-" * (RUN_CHARS // 2),
+        "eyJAAAAAAAAAA." + "eyJ-" * (RUN_CHARS // 4),
+        "a://" * (RUN_CHARS // 4),
+        "://a:" + "b" * RUN_CHARS,
+        "x://a:b" * (RUN_CHARS // 7),
+    )
+
+    def test_redacts_what_the_scheme_anchored_pattern_redacts(self):
+        for text in self.URLS:
+            with self.subTest(text=text):
+                self.assertEqual(
+                    self.SCHEME_ANCHORED.sub(rf"\1{search.REDACTED}\2", text),
+                    search._URL_CREDENTIAL_RE.sub(rf"\1{search.REDACTED}\2", text),
+                )
+
+    def test_each_character_class_stops_where_the_credential_does(self):
+        for text, redacted in self.BOUNDARIES:
+            with self.subTest(text=text):
+                self.assertEqual(redacted, search.redact_secrets(text))
+
+    def test_redacts_a_credential_after_a_missing_or_malformed_scheme(self):
+        for text in ("://u:hunter2@h", "1a://u:hunter2@h", "_https://u:hunter2@h"):
+            with self.subTest(text=text):
+                self.assertNotIn("hunter2", search.redact_secrets(text))
+
+    def test_many_starts_are_read_in_linear_time(self):
+        for text in self.RUNS:
+            with self.subTest(text=text[:16]):
+                # In the child, so a quadratic pattern fails at the deadline.
+                self.assertTrue(finishes_within(4.0, redacts_nothing, text), "not linear, or a run that matches")
 
 
 if __name__ == "__main__":

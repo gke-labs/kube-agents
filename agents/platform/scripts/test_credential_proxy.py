@@ -9768,6 +9768,8 @@ class KeepAliveTest(_CredentialedUnixServer):
         cases = {
             "401 unknown token": ("POST", "/v1/exec", "not-a-token", body),
             "403 wrong role": ("POST", "/v1/exec", self.WATCHER, body),
+            "404 unknown route": ("POST", "/v1/findings", self.SHELL, body),
+            "501 unsupported method": ("PUT", "/v1/exec", self.SHELL, body),
             "413 over the cap": ("POST", "/v1/exec", self.SHELL, b"x" * (self.MAX_REQUEST_BYTES + 1)),
             "200 GET carrying a body": ("GET", "/healthz", None, body),
         }
@@ -9779,6 +9781,110 @@ class KeepAliveTest(_CredentialedUnixServer):
                 self.assertEqual(int(label.split()[0]), status)
                 self.assertEqual("close", headers.get("connection", "").lower(), headers)
                 self.assertTrue(self.closed_by_server(sock), f"{label}: the connection stayed open")
+
+    def test_a_framed_unread_body_within_the_cap_is_drained_before_closing(self):
+        # http.client sends headers and body in two writes; when the handler
+        # refuses before reading the body, closing with the delayed body still
+        # in the receive buffer triggers a TCP reset unless the handler drains
+        # the framed body first.
+        body = b'{"argv":["kubectl","get","pods"]}'
+        cases = {
+            "401 unknown token": ("POST", "/v1/exec", "not-a-token"),
+            "403 wrong role": ("POST", "/v1/exec", self.WATCHER),
+            "404 unknown route": ("POST", "/v1/findings", self.SHELL),
+            "501 unsupported method": ("PUT", "/v1/exec", self.SHELL),
+        }
+        for label, (method, path, token) in cases.items():
+            with self.subTest(label):
+                sock = self.connect()
+                head = [f"{method} {path} HTTP/1.1", "Host: broker", f"Content-Length: {len(body)}"]
+                if token:
+                    head.append(f"Authorization: Bearer {token}")
+                sock.sendall(("\r\n".join(head) + "\r\n\r\n").encode("ascii"))
+                time.sleep(_DRIP_INTERVAL_SECONDS)
+                sock.sendall(body)
+                status, headers, _ = self.response(sock)
+                self.assertEqual(int(label.split()[0]), status)
+                self.assertEqual("close", headers.get("connection", "").lower(), headers)
+                self.assertEqual(b"", sock.recv(1), f"{label}: server did not drain and close cleanly")
+
+    def test_an_unauthenticated_body_over_max_request_bytes_is_not_drained_under_route_caps(self):
+        # Before authentication, _unread_body_drain_limit caps the drain at
+        # max_request_bytes even on routes with higher authenticated body caps
+        # (such as /v1/vcs/*, /v1/chat/slack/*, or audit-report PUT), so an
+        # unauthenticated caller cannot make a handler thread read up to the
+        # route cap before receiving 401.
+        over_cap = self.MAX_REQUEST_BYTES + 1
+        for method, path in (
+            ("POST", "/v1/vcs/push"),
+            ("POST", "/v1/chat/slack/events/ack"),
+            ("PUT", "/v1/audit-reports/streams/s/runs/r"),
+        ):
+            with self.subTest(method=method, path=path):
+                sock = self.connect()
+                head = [
+                    f"{method} {path} HTTP/1.1",
+                    "Host: broker",
+                    f"Content-Length: {over_cap}",
+                    "Authorization: Bearer not-a-token",
+                ]
+                # Send only the headers: if the server tried to drain over_cap
+                # bytes under the route cap, it would block waiting for the
+                # missing body past _CLOSE_WAIT_SECONDS instead of answering
+                # 401 immediately. Exercise a kept-open connection after an
+                # authenticated request so self.principal from the first request
+                # cannot leak into the second request's drain limit.
+                self.send(sock, "GET", "/v1/findings", self.SHELL)
+                self.assertEqual(404, self.response(sock)[0])
+                sock.sendall(("\r\n".join(head) + "\r\n\r\n").encode("ascii"))
+                status, headers, _ = self.response(sock)
+                self.assertEqual(401, status)
+                self.assertEqual("close", headers.get("connection", "").lower(), headers)
+                self.assertTrue(self.closed_by_server(sock))
+        for method, path, principal, expected in (
+            ("POST", "/v1/vcs/push", None, self.MAX_REQUEST_BYTES),
+            ("POST", "/v1/chat/slack/events/ack", None, self.MAX_REQUEST_BYTES),
+            ("PUT", "/v1/audit-reports/streams/s/runs/r", None, self.MAX_REQUEST_BYTES),
+            ("PUT", "/v1/exec", self.SHELL, self.MAX_REQUEST_BYTES),
+            (
+                "PUT",
+                "/v1/audit-reports/streams/s/runs/r",
+                self.SHELL,
+                credential_proxy.AUDIT_REPORT_MAX_BYTES,
+            ),
+        ):
+            with self.subTest(principal=principal is not None, method=method, path=path):
+                handler = mock.MagicMock(spec=CredentialProxyHandler)
+                handler.principal = principal
+                handler.command = method
+                handler.path = path
+                handler.max_request_bytes = self.MAX_REQUEST_BYTES
+                self.assertEqual(
+                    expected,
+                    CredentialProxyHandler._unread_body_drain_limit(handler),
+                )
+
+    def test_drain_request_body_runs_at_most_once_per_request(self):
+        # When _refused_while_draining calls drain_request_body before _json
+        # (or _end_headers drains before handle_one_request's post-dispatch
+        # check), _body_drained prevents a second drain wait on the same
+        # request if the first drain ended early (e.g. timeout or short read).
+        sock1, sock2 = socket.socketpair()
+        self.addCleanup(sock1.close)
+        self.addCleanup(sock2.close)
+        handler = mock.MagicMock()
+        handler.connection = sock1
+        handler.headers = {"Content-Length": "32"}
+        handler.rfile = mock.MagicMock()
+        handler.rfile.consumed = 0
+        handler._body_start = 0
+        handler._body_drained = False
+        handler.rfile.read.side_effect = TimeoutError("stalled")
+        credential_proxy.drain_request_body(handler, self.MAX_REQUEST_BYTES)
+        self.assertTrue(handler._body_drained)
+        self.assertEqual(1, handler.rfile.read.call_count)
+        credential_proxy.drain_request_body(handler, self.MAX_REQUEST_BYTES)
+        self.assertEqual(1, handler.rfile.read.call_count)
 
     def test_a_body_the_route_read_leaves_the_connection_open(self):
         # The same POST, admitted: the body is consumed, the answer is framed,
