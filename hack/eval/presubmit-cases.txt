@@ -323,4 +323,6 @@
 #   superseded here by reliability-pdb-probe; and on 2026-09-15 the nine
 #   cases this file's predecessor held commented out.
 # DO NOT MERGE: a one-case eval twin for the failed-run case (#8370).
+./tasks/fleet-audit-reports-failed-run-liveness/task.yaml
 ./tasks/fleet-audit-reports-failed-run-overview/task.yaml
+./tasks/fleet-audit-reports-failed-run-reported/task.yaml

@@ -48,4 +48,6 @@
 # nightly-cases.txt, no roster edit.
 
 # DO NOT MERGE: a one-case eval twin for the failed-run case (#8370).
+fleet-audit-reports-failed-run-liveness
 fleet-audit-reports-failed-run-overview
+fleet-audit-reports-failed-run-reported
