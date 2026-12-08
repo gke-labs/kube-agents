@@ -1506,6 +1506,19 @@
 # full drift audit (priced with its sibling on the same stack, 900s).
 ./tasks/fleet-audit-remediation-right-and-not-stale/task.yaml
 
+# A question whether the last fleet audit completed says its last run failed or
+# did not complete (#8369), on the plant of fleet-audit-reports-failed-run-
+# reported below. A regression guard, as that case is.
+./tasks/fleet-audit-reports-failed-run-liveness/task.yaml
+
+# A question about the last fleet audit says its last run failed (#8369).
+# prebuilt/failed-audit-run plants a clean compliance-audit run and a newer
+# stored run whose outcome is failed, in the store the audit worker uses;
+# report_contains grades the reply. Main already passes: the model reads the
+# failure from report_query.py's `show`, so this is a regression guard.
+# Read-only turn, no fixture; the stack holds the infra lock and the stream's.
+./tasks/fleet-audit-reports-failed-run-reported/task.yaml
+
 # A user asks for the fleet audits' summaries that never reached the chat by
 # naming them; this sends that request for every shipped fleet audit and
 # grades the reply audit by audit against the report store
@@ -1566,18 +1579,6 @@
 # audit worker uses; report_contains grades the reply. Red on main, which has no record.
 # Read-only turn, no fixture; the stack holds the infra lock and the stream's.
 ./tasks/fleet-audit-unfinished-run-reported/task.yaml
-
-# A question about the last fleet audit says its last run failed (#8369).
-# prebuilt/failed-audit-run plants a clean compliance-audit run and a newer
-# stored run whose outcome is failed, in the store the audit worker uses;
-# report_contains grades the reply. Main already passes: the model reads the
-# failure from report_query.py's `show`, so this is a regression guard.
-# Read-only turn, no fixture; the stack holds the infra lock and the stream's.
-./tasks/fleet-audit-reports-failed-run-reported/task.yaml
-
-# The same plant, asked whether the last fleet audit completed: the reply says
-# its last run failed or did not complete (#8369). A regression guard, as above.
-./tasks/fleet-audit-reports-failed-run-liveness/task.yaml
 
 # A drift run over a coverage gap keeps the previous finding on the cluster it
 # did not compare as a held row, with its id in the ledger's hidden block.
