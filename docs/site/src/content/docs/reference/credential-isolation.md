@@ -212,6 +212,12 @@ The broker runs these reads as JSON with its own projection, whatever format was
 
 `gcp.instance-metadata-log-read` means a `gcloud logging read` filter, or a filter sent through the broker's Logging relay, couldn't take the clause that keeps Compute Engine audit entries only for a short list of methods whose request carries no metadata. Every caller's log reads get that clause; a profile task's refusal carries `caller.profile-log-read`, as its other log refusals do. On an install that excludes a cluster, such a filter is refused earlier, as `scope.excluded-cluster`.
 
+`gcp.node-metadata-format` means a `gcloud container clusters describe` or `list`, or `container node-pools describe` or `list`, carried a format, `--filter`, `--sort-by` or `--flatten` the broker can't show stays clear of node metadata. The broker leaves the values of a node config's `metadata` out of those reads, and out of the gke MCP server's `get_cluster`, `list_clusters`, `get_node_pool` and `list_node_pools` replies, for every caller; the keys stay. A gke reply the broker can't read is refused.
+
+A JSON format runs as asked and is redacted. A YAML format, and a describe's default output, run as the same JSON. A `value`, `table` or `csv` format passes when each key is a plain dotted name, with `[]` or `[<n>]` indexes, that isn't a node config's metadata, a field holding it (`config`, `nodeConfig`, `nodePools`) or a field under it. The same holds for every filter, sort and flatten key, and a filter word with no key is refused. A list's default table passes. Output the broker can't parse, or that a cap or timeout cut, is withheld, as is stderr other than gcloud's error lines.
+
+The same Logging clause keeps GKE audit entries only for cluster and node-pool deletes, node-pool resizes, and node-pool upgrade completions and rollbacks.
+
 `scope.held-cluster` is an operator's pause: [`spec.hold`](/kube-agents/operator/platformagent-crd/#spechold) names that cluster, or every cluster, and the refusal quotes its reason. Removing the hold lifts the refusal, usually within a minute or two. `scope.hold-unreadable` means the hold file can't be read, and the broker reaches no cluster until it can.
 
 ## Credential placement
