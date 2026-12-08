@@ -5857,7 +5857,7 @@ def main() -> int:
         action="store_true",
         help=(
             "Record that you have opened the GitHub App's installation settings page on github.com and "
-            "seen gke-agentic/<project>-infra in its repository list. This script cannot read that list "
+            "seen gke-agentic/<project>-infra, and gke-agentic/<project>-project beside it, in its repository list. This script cannot read that list "
             "itself -- doing so needs a token authorized to the App, which an operator PAT cannot be -- so "
             "without this flag that one item reports as unverified and the run exits 2. Pass it only after "
             "actually looking; the URL is printed in the warning. The summary still marks the item "

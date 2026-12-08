@@ -113,6 +113,14 @@
       "description": "The fleet-audit AgentProfile's persona (agents/fleet-audit/persona) as a persona image (a2a/Dockerfile.persona-fleet-audit): the manifest, instructions and skill under /files, text only, on Debian for the staging copy."
     },
     {
+      "name": "persona-helpers",
+      "origin": "first-party",
+      "repository": "ghcr.io/gke-labs/kube-agents/persona-helpers",
+      "tagPolicy": "release",
+      "pulledBy": "The worker pods of the helpers AgentProfile, when the chart's profiles.helpers.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
+      "description": "The helpers AgentProfile's persona (agents/helpers/persona) as a persona image (a2a/Dockerfile.persona-helpers): a manifest that grants no tools and a short instructions file under /files, text only, on Debian for the staging copy."
+    },
+    {
       "name": "a2a-authcallout",
       "origin": "first-party",
       "repository": "ghcr.io/gke-labs/kube-agents/a2a-authcallout",

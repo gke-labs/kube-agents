@@ -2805,8 +2805,8 @@ unidentified caller gets an undifferentiated `401` rather than a reason. `CREDEN
 TokenReview usernames the broker will serve — the sandbox's ServiceAccount, which is where
 every credentialed command originates, the gateway's, because the chat relays go through
 the same listener, on every install the A2A gateway's, the A2A MCP server's own
-ServiceAccount unless `A2A_MCP_DOOR=false` (and while this `PlatformAgent` controls it), under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it) the session pods', and, with
-an `AgentProfile` bound, each profile tier's ServiceAccount. The operator grants
+ServiceAccount unless `A2A_MCP_DOOR=false` (and while this `PlatformAgent` controls it), under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it) the session pods'. A profile tier's ServiceAccount is not on it: the profile
+audience admits the identity map's keys (below). The operator grants
 the broker exactly one verb, `create` on `tokenreviews`, to do it.
 
 **The audience is per Pod, and it is what separates the callers.** The sandbox's token is

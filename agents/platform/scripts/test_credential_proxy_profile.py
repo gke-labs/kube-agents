@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -3378,7 +3379,8 @@ REPO_READ_WITH_A_PERMIT = CASES["a repository-read credential with a write permi
 class RepoReadCredentialTest(unittest.TestCase):
     """A repository-read credential (#8290): no target, the version-control read verbs alone.
 
-    Nothing mints it yet; the broker reads it a release ahead.
+    The dispatcher mints it for a read-tier task naming no cluster of a profile
+    that sets spec.repositoryReads.
     """
 
     _restore = staticmethod(ProfileRouteTest._restore)
@@ -3404,6 +3406,20 @@ class RepoReadCredentialTest(unittest.TestCase):
         self.assertIsNone(principal.task.target)
         self.assertIsNone(principal.task_target)
         self.assertEqual(frozenset(), principal.task.permits)
+
+    def test_an_opted_in_persons_turn_gives_up_nothing_for_repo_reads(self):
+        # An opted-in profile's interactive turn is minted a repository-read
+        # credential in place of a claims-only one. The claims-only one is no
+        # task: the gate hands back the principal unchanged, exactly what no
+        # credential gets, so it reaches no route the turn now loses. The
+        # repository-read one keeps the requester and adds the read verbs.
+        gate = CredentialProxyHandler.profile_gate
+        self.assertEqual(gate.admit(self.principal, None), gate.admit(self.principal, CLAIMS_ONLY["token"]))
+        with_requester = CASES["a repository-read credential with a requester"]
+        principal = gate.admit(self.principal, with_requester["token"])
+        self.assertTrue(principal.task.repo_read_only)
+        self.assertIsNotNone(principal.task.requester)
+        self.assertFalse(principal.task.interactive)
 
     def test_the_gate_still_binds_a_repo_read_credential_to_its_pod_and_tier(self):
         for identities in (
@@ -3779,6 +3795,35 @@ class ClaimsOnlyCredentialTest(unittest.TestCase):
                                      (status, body.get("rule"), body.get("code")))
                     self.assertNotEqual(credential_proxy.RULE_REPORT_CREDENTIAL_ROUTE, body.get("rule"), body)
         self.assertEqual([], self.executor.calls)
+
+    def test_refused_routes_with_split_header_and_body_writes_do_not_reset(self):
+        # http.client sends headers and body in two writes; when the handler
+        # refuses before reading the body (role check, report-credential gate,
+        # 404 in do_POST, or 501 in _serve_audit_report_write), it must wait to
+        # drain the framed body so a delayed second write does not land in an
+        # unread receive buffer at socket close and trigger a TCP RST (#8009).
+        body = b"{}"
+        for method, path in (
+            ("POST", "/v1/chat/events/ack"),
+            ("POST", "/v1/findings"),
+            ("PUT", "/v1/exec"),
+            ("PUT", f"{REPORT_STREAM}/runs/{RUN}"),
+        ):
+            for token in (CLAIMS_ONLY["token"], None):
+                with self.subTest(method=method, path=path, token=token is not None):
+                    connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+                    self.addCleanup(connection.close)
+                    connection.putrequest(method, path)
+                    connection.putheader("Content-Type", "application/json")
+                    connection.putheader("Content-Length", str(len(body)))
+                    if token is not None:
+                        connection.putheader(credential_proxy.TASK_CREDENTIAL_HEADER, token)
+                    connection.endheaders()
+                    time.sleep(0.05)
+                    connection.send(body)
+                    response = connection.getresponse()
+                    response.read()
+                    self.assertIn(response.status, (403, 404, 501, 503))
 
 
 class ReportCredentialRoutesTest(unittest.TestCase):

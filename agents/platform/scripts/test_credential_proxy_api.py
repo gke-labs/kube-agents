@@ -32,6 +32,7 @@ from unittest import mock
 import api_policy
 import credential_proxy
 import credential_proxy_client
+import instance_metadata
 import logging_reads
 import no_live_kubectl
 import scope_exclude
@@ -2575,6 +2576,15 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         "pageSize": 1000,
     }
 
+    @staticmethod
+    def _sent_body(body):
+        """body as the broker sends it upstream: every caller's filter gets
+        the compute audit clause (instance_metadata), the clause alone when
+        there is none."""
+        sent = dict(body)
+        sent["filter"] = instance_metadata.filter_without_compute_audit_entries(body.get("filter", ""))
+        return sent
+
     def _entries_list(self, body, token="shell-token", path=None, headers=None):
         raw = body if isinstance(body, bytes) else json.dumps(body).encode()
         return self._json_request(
@@ -2592,10 +2602,11 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
             ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(scratch-)"'
             ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(scratch-)"'
         )
+        compute = instance_metadata.with_compute_audit_clause
         for caller_filter, sent_filter in (
-            (self.ENTRIES_BODY["filter"], f'(\n{self.ENTRIES_BODY["filter"]}\n) AND {clause}'),
-            ('resource.labels.cluster_name="scratch"', f'(\nresource.labels.cluster_name="scratch"\n) AND {clause}'),
-            (None, clause),
+            (self.ENTRIES_BODY["filter"], compute(f'(\n{self.ENTRIES_BODY["filter"]}\n) AND {clause}')),
+            ('resource.labels.cluster_name="scratch"', compute(f'(\nresource.labels.cluster_name="scratch"\n) AND {clause}')),
+            (None, compute(clause)),
         ):
             with self.subTest(filter=caller_filter):
                 self.upstream_bodies.clear()
@@ -2614,6 +2625,17 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         status, _, payload = self._entries_list({**self.ENTRIES_BODY, "filter": 'x="open'})
         self.assertEqual(403, status)
         self.assertEqual(scope_exclude.RULE_EXCLUDED_CLUSTER, payload["rule"])
+        self.assertEqual([], self.upstream_bodies)
+
+    def test_a_shells_entries_list_filter_the_clause_cant_go_on_is_refused(self):
+        # The compute audit clause goes on every caller's relay Logging read
+        # (instance_metadata); a filter that could swallow it is refused and
+        # nothing is sent.
+        body = dict(self.ENTRIES_BODY, filter='resource.type="gce_instance" AND a="open')
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
+            status, _, payload = self._entries_list(body)
+        self.assertEqual(403, status, payload)
+        self.assertEqual(instance_metadata.RULE_METADATA_LOG_READ, payload["rule"])
         self.assertEqual([], self.upstream_bodies)
 
     def test_an_entries_list_reaches_the_upstream_as_the_brokers_own_post(self):
@@ -2635,7 +2657,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual("Bearer broker-token", upstream_headers["Authorization"])
         self.assertEqual("application/json", upstream_headers["Content-Type"])
         [sent] = self.upstream_bodies
-        self.assertEqual(self.ENTRIES_BODY, json.loads(sent))
+        self.assertEqual(self._sent_body(self.ENTRIES_BODY), json.loads(sent))
         started, completed = self._audits(logs)
         self.assertEqual(("gcp-api", "logging", "started"), (started["tool"], started["subcommand"], started["status"]))
         self.assertEqual(("completed", 200), (completed["status"], completed["upstream_status"]))
@@ -2759,7 +2781,10 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
             status, _, _ = self._entries_list(raw)
         self.assertEqual(200, status)
         [sent] = self.upstream_bodies
-        self.assertEqual(b'{"resourceNames":["projects/kagents-dev"],"pageSize":5}', sent)
+        self.assertEqual(
+            json.dumps(self._sent_body({"resourceNames": ["projects/kagents-dev"], "pageSize": 5}), separators=(",", ":")).encode(),
+            sent,
+        )
 
     def test_the_collectors_helper_reads_through_the_client_and_this_handler(self):
         """`logging_reads.read_json` over `ApiSession.post`, this handler and the
@@ -2782,12 +2807,12 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(logged, json.loads(text))
         [sent] = self.upstream_bodies
         self.assertEqual(
-            {
+            self._sent_body({
                 "resourceNames": ["projects/kagents-dev"],
                 "filter": 'resource.type="k8s_cluster"',
                 "orderBy": "timestamp desc",
                 "pageSize": 1000,
-            },
+            }),
             json.loads(sent),
         )
 
@@ -2804,7 +2829,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
             )
         self.assertEqual(200, status)
         self.assertEqual([f"logging.{universe}"], self.relay.hosts)
-        self.assertEqual(self.ENTRIES_BODY, json.loads(self.upstream_bodies[0]))
+        self.assertEqual(self._sent_body(self.ENTRIES_BODY), json.loads(self.upstream_bodies[0]))
         # The commercial host is another universe's: refused, and nothing is sent.
         with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
             status, _, payload = self._entries_list(self.ENTRIES_BODY)

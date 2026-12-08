@@ -67,7 +67,7 @@ Two steps are human-only, and the minter does not work until both are done. `ter
 
 **1. Install the GitHub App on the project's GitOps repository.** A GitHub App installation is not a GCP resource, and creating one needs org-admin rights on the organisation that hosts the pool's repositories. Grant `contents: write`, `pull_requests: write` and `issues: write` on that repository only.
 
-**This is already done for every project onboarded so far.** The pool is served by one App — its numeric ID is `APP_ID` in `scripts/provision_ci_pool_project.sh` — installed on each project's GitOps repository and nothing else. The query below is the list, rather than a copy of it kept here to go stale:
+**This is already done for every project onboarded so far.** The pool is served by one App — its numeric ID is `APP_ID` in `scripts/provision_ci_pool_project.sh` — installed on each project's GitOps repository, and on its project repository once it has one ([`docs/ci-pool-projects.md`](../../../docs/ci-pool-projects.md), section 5.14: a project onboarded before that step gets it by hand), and nothing else. The query below is the list, rather than a copy of it kept here to go stale:
 
 ```bash
 # The organisation half of a gitops_repo_for_project() entry; one organisation hosts every pool repository.
@@ -80,7 +80,7 @@ gh api "/orgs/${GITOPS_ORG}/installations" \
 
 `repository_selection` must read `selected`. If it ever reads `all`, a presubmit can mint for every repository in the organisation and the boundary below is gone.
 
-This installation — not the minty rule, and not `hack/ci-deploy.sh` — is what actually bounds where an eval run can write. A presubmit builds and deploys the pull request's own chart, operator, and agent, so a pull request can in principle rewrite the rule ConfigMap or the resolution table; it cannot make the App mint a token for a repository the App is not installed on. Keep the installation list to the pool's GitOps repositories, and treat adding a repository to it as the security review.
+This installation — not the minty rule, and not `hack/ci-deploy.sh` — is what actually bounds where an eval run can write. A presubmit builds and deploys the pull request's own chart, operator, and agent, so a pull request can in principle rewrite the rule ConfigMap or the resolution table; it cannot make the App mint a token for a repository the App is not installed on. Keep the installation list to the pool's GitOps repositories and their project repositories, and treat adding a repository to it as the security review.
 
 A dedicated App rather than an existing one, deliberately. The organisation already hosts an all-repositories minter App used by the staging deployment, and pointing the pool at it would have meant three things: the staging App's signing key copied into every pool project's KMS, unreviewed presubmit code joining merged code as a caller of the same identity, and any rotation forced by an eval incident taking staging and autopush down with it. The pool's own App costs one creation and removes all three.
 
