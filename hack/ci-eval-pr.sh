@@ -22,6 +22,10 @@
 
 set -euo pipefail
 
+# TWIN ONLY (DO NOT MERGE, #7832 proof): the nightly's main-c shard with the
+# fleet-audit lane on, half b of its cases.
+export EVAL_TIER=nightly EVAL_NIGHTLY_PART=main-c EVAL_FLEET_AUDIT_LANE=true EVAL_TASK_PARALLELISM=6
+
 # The eval rosters, four files beside this script under hack/eval/ (#1546):
 # what every pull request runs, what can red one on a graded failure, what
 # the nightly adds, and what the GitLab lane runs on a pull request (#2394).
@@ -4555,6 +4559,22 @@ case "${EVAL_FLEET_AUDIT_LANE:-false}" in
     exit 1
     ;;
 esac
+
+# TWIN ONLY: keep half b of main-c's cases (alternating), and the lane's
+# canary only in half a; the install's fleet-audit config is on in both.
+TWIN_KEPT=()
+TWIN_I=0
+for TWIN_E in "${TASKS[@]}"; do
+  case "${TWIN_E}" in
+    ./tasks/fleet-audit-canary-shadow-run-stores-only/task.yaml) [ "b" = a ] && TWIN_KEPT+=("${TWIN_E}") ;;
+    *)
+      if { [ "b" = a ] && [ $((TWIN_I % 2)) -eq 0 ]; } || { [ "b" = b ] && [ $((TWIN_I % 2)) -eq 1 ]; }; then TWIN_KEPT+=("${TWIN_E}"); fi
+      TWIN_I=$((TWIN_I + 1))
+      ;;
+  esac
+done
+TASKS=("${TWIN_KEPT[@]}")
+echo "TWIN ONLY: half b, ${#TASKS[@]} task(s)"
 
 # Floor for VerificationCorrectness on a repetition of a task that declares a
 # verification_spec. 1.0 while every declared objective is meant to hold
