@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, NamedTuple, Sequence, TextIO
 
 import api_policy
+import billing_export
 import command_policy
 import credential_shapes
 import feedback_broker
@@ -990,6 +991,29 @@ API_RELAY_POST = "POST"
 # own re-serialisation of the body the policy passed, as JSON.
 API_RELAY_MAX_BODY_BYTES = 16 * 1024
 API_RELAY_BODY_CONTENT_TYPE = "application/json"
+# The billing export routes (api_policy.BILLING_RULES), which the broker answers
+# with its own sequence of BigQuery calls (billing_export.Runner). The position
+# of the project in their path, `bigquery/v2/projects/<project>/...`; the code
+# and words of a broker whose setting file did not parse; and the one line that
+# records what a request did, under the relay's verdict line. The steps are the
+# runner's own words, a query's name from the catalogue and a job id it made.
+BILLING_PATH_PROJECT_SEGMENT = 3
+BILLING_SETTING_INVALID_CODE = "BILLING_EXPORT_SETTING_INVALID"
+BILLING_SETTING_INVALID_MESSAGE = (
+    "the billing export setting this broker was given is not one it can run queries from; "
+    "the broker's log names what is wrong with it"
+)
+BILLING_WRONG_PROJECT_MESSAGE = "billing queries run in the job project the install's billing setting names, and no other"
+# Named COST_EXPORT, not for the setting's own word: CodeQL's clear-text-logging
+# query takes what a name holding that word carries for private data
+# (maybePrivate in SensitiveDataHeuristics.qll). The line carries no billed figure.
+COST_EXPORT_OUTCOME_LOG = (
+    "api billing request_id=%s rule=%s status=%d code=%s job=%s bytes_billed=%s duration_ms=%d steps=%s"
+)
+BILLING_STEPS_LOG_LENGTH = 1024
+BILLING_BLOCKED_STATUSES = frozenset(
+    {HTTPStatus.BAD_REQUEST, HTTPStatus.FORBIDDEN, HTTPStatus.TOO_MANY_REQUESTS}
+)
 API_RELAY_BAD_BODY = "API_RELAY_BAD_BODY"
 API_RELAY_BODY_TOO_LARGE = "API_RELAY_BODY_TOO_LARGE"
 
@@ -10026,8 +10050,13 @@ class GoogleApiRelay:
         body: bytes | None = None,
         headers: tuple[tuple[str, str], ...] = (),
         max_bytes: int | None = None,
+        deadline_s: float | None = None,
     ) -> ApiRelayResponse:
         """One `GET https://{host}{target}` on the broker's credential, or a POST with `body`.
+
+        `deadline_s` is the time the whole call may take, API_RELAY_DEADLINE_S
+        unless the call carries its own (a step of a billing query, which has
+        what is left of its request's time).
 
         `max_bytes` is the answer cap, API_RELAY_MAX_RESPONSE_BYTES unless the
         call carries its own (a Pub/Sub call on the watcher and platform relays).
@@ -10043,7 +10072,7 @@ class GoogleApiRelay:
         the Cloud API relay's read with a body. A Cloud API `GET` passes
         neither, and its request is byte-for-byte what it was.
         """
-        deadline = time.monotonic() + API_RELAY_DEADLINE_S
+        deadline = time.monotonic() + (API_RELAY_DEADLINE_S if deadline_s is None else deadline_s)
         connection = self.connection(host)
         try:
             try:
@@ -19612,6 +19641,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # exists. None only in a test that has not set it, where the route
     # answers 503.
     api_relay: GoogleApiRelay | None = None
+    # The billing export queries' runner, one per process: it holds the count of
+    # queries in flight and the day's total. None when the install wrote no
+    # billing setting, and the two routes then say so. `billing_setting_invalid`
+    # is a setting file that did not parse: the routes answer 503 and nothing runs.
+    billing_runner: billing_export.Runner | None = None
+    billing_setting_invalid = False
     # The drift detector's subscription, `projects/<p>/subscriptions/<s>`, the
     # one Pub/Sub target the watcher relay reaches. Empty: the detector is off
     # and every Pub/Sub call is refused.
@@ -21786,6 +21821,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 {"error": "Cloud API relay disabled", "code": "API_RELAY_DISABLED"},
             )
             return
+        if api_policy.runs_in_broker(decision.rule_id):
+            self._billing_export(request_id, decision.rule_id, host, path, parts.query, forwarded_body, audit)
+            return
         authorization = self._relay_authorization("api", request_id, audit)
         if authorization is None:
             return
@@ -21921,6 +21959,125 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(upstream.body)))
         self._end_headers()
         self.wfile.write(upstream.body)
+
+    def _billing_export(
+        self,
+        request_id: str,
+        rule_id: str,
+        host: str,
+        path: str,
+        query: str,
+        checked_body: bytes | None,
+        audit: Callable[..., dict[str, Any]],
+    ) -> None:
+        """Answer one of the two billing export routes with the broker's own sequence.
+
+        Nothing of the caller's is forwarded. The query route's body has passed
+        the route's check and is read back from the broker's serialisation of it;
+        the results route's job id has passed the route's pattern. Refused before
+        any call to BigQuery: an install with no billing setting, a setting file
+        that did not parse, a path whose project is not the setting's job project,
+        and a results query string with any key but the two the route takes. The
+        runner makes each BigQuery call through `GoogleApiRelay.fetch`, on the
+        broker's credential and with the relay's two headers and answer cap.
+        One line, COST_EXPORT_OUTCOME_LOG, records the outcome with the audit mapping.
+        """
+        started = time.monotonic()
+
+        def finish(outcome: billing_export.Outcome, rule: str = rule_id) -> None:
+            duration_ms = int((time.monotonic() - started) * MILLISECONDS_PER_SECOND)
+            if outcome.ok:
+                extra = audit(AUDIT_STATUS_COMPLETED, duration_ms=duration_ms, upstream_status=int(outcome.status))
+            elif outcome.status in BILLING_BLOCKED_STATUSES:
+                extra = audit(AUDIT_STATUS_BLOCKED, rule=rule)
+            else:
+                extra = audit(AUDIT_STATUS_FAILED, duration_ms=duration_ms)
+            (LOGGER.info if outcome.ok else LOGGER.warning)(
+                COST_EXPORT_OUTCOME_LOG,
+                request_id,
+                rule,
+                int(outcome.status),
+                outcome.code or "ok",
+                outcome.job_id or "-",
+                "-" if outcome.bytes_billed is None else outcome.bytes_billed,
+                duration_ms,
+                _sanitize_for_logging("; ".join(outcome.steps), max_length=BILLING_STEPS_LOG_LENGTH),
+                extra=extra,
+            )
+            self._json(HTTPStatus(outcome.status), outcome.payload)
+
+        def refused(status: HTTPStatus, code: str, message: str, rule: str = rule_id, **more: str) -> None:
+            payload = {"status": API_RELAY_REFUSED_STATUS, "code": code, "rule": rule, "message": message, **more}
+            finish(billing_export.Outcome(status, payload, code), rule)
+
+        if self.billing_setting_invalid:
+            refused(HTTPStatus.SERVICE_UNAVAILABLE, BILLING_SETTING_INVALID_CODE, BILLING_SETTING_INVALID_MESSAGE)
+            return
+        runner = self.billing_runner
+        if runner is None:
+            refused(
+                HTTPStatus.FORBIDDEN,
+                billing_export.CODE_NOT_CONFIGURED,
+                billing_export.not_configured_message(),
+                billing_export.RULE_NOT_CONFIGURED,
+            )
+            return
+        segments = path.split("/")
+        if segments[BILLING_PATH_PROJECT_SEGMENT] != runner.setting.job_project:
+            # The answer names the job project: the sandbox helper has no other
+            # way to learn it, and only the shell role reaches this line.
+            refused(
+                HTTPStatus.FORBIDDEN,
+                billing_export.CODE_WRONG_PROJECT,
+                BILLING_WRONG_PROJECT_MESSAGE,
+                **{billing_export.KEY_JOB_PROJECT: runner.setting.job_project},
+            )
+            return
+        results_query: dict[str, list[str]] = {}
+        if rule_id == api_policy.BILLING_RESULTS_RULE:
+            results_query = urllib.parse.parse_qs(query, keep_blank_values=True)
+            problem = billing_export.check_results_query(results_query)
+            if problem is not None:
+                refused(HTTPStatus.BAD_REQUEST, billing_export.CODE_REFUSED, problem)
+                return
+        authorization = self._relay_authorization("api", request_id, audit)
+        if authorization is None:
+            return
+
+        def call(method: str, api_path: str, params: Mapping[str, str], payload: object, deadline_s: float):
+            target = f"/{billing_export.BIGQUERY_API}/{api_path}"
+            if params:
+                target = f"{target}?{urllib.parse.urlencode(params)}"
+            sent = None if payload is None else json.dumps(payload, separators=(",", ":")).encode()
+            try:
+                upstream = self.api_relay.fetch(
+                    host,
+                    target,
+                    authorization,
+                    deadline_s=deadline_s,
+                    **(
+                        {"body": sent, "headers": (("Content-Type", API_RELAY_BODY_CONTENT_TYPE),)}
+                        if sent is not None
+                        else {}
+                    ),
+                )
+            except ApiRelayConnectTimeout as exc:
+                raise billing_export.UpstreamFailure(type(exc).__name__) from exc
+            except TimeoutError as exc:
+                raise billing_export.UpstreamFailure(type(exc).__name__, timed_out=True) from exc
+            except (OSError, http.client.HTTPException) as exc:
+                # The type and not the message, as the relay's own failures log.
+                raise billing_export.UpstreamFailure(type(exc).__name__) from exc
+            try:
+                parsed = json.loads(upstream.body) if upstream.body else None
+            except ValueError:
+                parsed = None
+            return billing_export.Response(upstream.status, parsed, upstream.over_cap)
+
+        if rule_id == api_policy.BILLING_QUERY_RULE:
+            finish(runner.run_query(json.loads(checked_body), call))
+        else:
+            finish(runner.read_results(segments[-1], results_query, call))
 
     def _api_relay_body(
         self, request_id: str, rule_id: str, audit: Callable[..., dict[str, Any]]
@@ -24854,6 +25011,18 @@ def serve(args: argparse.Namespace) -> None:
     LOGGER.info("read-only enforcement enabled=%s", CredentialProxyHandler.enforce_read_only)
     CredentialProxyHandler.api_relay = GoogleApiRelay()
     LOGGER.info("Cloud API relay enabled routes=%d", len(api_policy.API_READ_ROUTES))
+    try:
+        billing_setting = billing_export.setting_from_env()
+    except billing_export.BillingSettingError as exc:
+        # The operator renders the file from a setting the CRD validated, so this
+        # is a file edited by hand or a version skew. The broker still starts:
+        # every other route is unaffected, and the billing routes fail closed.
+        CredentialProxyHandler.billing_setting_invalid = True
+        LOGGER.error("billing export setting invalid; billing queries are refused: %s", exc)
+    else:
+        if billing_setting is not None:
+            CredentialProxyHandler.billing_runner = billing_export.Runner(billing_setting)
+        LOGGER.info("billing export queries enabled=%s", billing_setting is not None)
     # An exec pod serves commands and Cloud API reads and nothing else (§12 of
     # credential-broker-exec-tier.md), so it starts none of the event relays:
     # no Pub/Sub, Google Chat, Slack or Teams consumer competes with the

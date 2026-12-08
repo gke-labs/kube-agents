@@ -861,6 +861,10 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          comparison helper (VM families, GKE tiers, Standard
 #                          vs. Autopilot) for gke-cost-analysis,
 #                          gke-cost-optimization and gke-rightsizing-checks (#5735)
+#   billing_export_queries.py  billed spend from the install's Cloud Billing
+#                          export, by named query through the broker; says
+#                          whether the install set it (gke-cost-analysis,
+#                          gke-cost-optimization)
 #
 # agents/platform/scripts/test_sandbox_delivery.py holds this list to the agents'
 # instructions: a skill that starts calling a shared script the sandbox does not
@@ -915,6 +919,7 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/machine_family_preflight.py \
      agents/platform/scripts/runbook_lookup.py \
      agents/platform/scripts/cloud_billing_pricing.py \
+     agents/platform/scripts/billing_export_queries.py \
      /opt/defaults/scripts/
 # automation_rules.py reads the kinds of fix from the fix-recipe registry, a
 # package with one directory per kind, so it is its own COPY: a directory in the
