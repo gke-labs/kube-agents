@@ -127,6 +127,8 @@ EVAL_REPETITIONS=1
 # lines; printf is a builtin, so nothing runs between the event and its line.
 # The optional third field carries the dispatcher's launch sequence number.
 event() { printf '%s %s%s\n' "$1" "$2" "${3:+ $3}" >> "${LOG}"; }
+# The minter budget read (#8457) waits on a published document; none here.
+minter_budget_pause() { :; }
 # As run_one_unit does: a unit off lock-infra with a state lock waits for the
 # state; a lock taker with one takes lock-infra, tries the state once, and
 # gives lock-infra back while the state is busy; stack-dies exits holding

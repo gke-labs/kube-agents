@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/feedbacksummary"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -22,7 +23,7 @@ import (
 // lib/feedbacksummary's, which the web console serves the same block from;
 // what is here is the gateway's side: the PlatformAgent and /version reads
 // (one read-only grant on its Role) and the roll-up of its own task records,
-// which count chat turns.
+// one per task it started: a conversation's turn or a trigger's run.
 
 const (
 	//: Shared with the refused-notification digest's retention arithmetic.
@@ -112,13 +113,25 @@ func (s *k8sUsageSource) ServerVersion(ctx context.Context) (string, error) {
 	return info.GitVersion, nil
 }
 
-// addToRollup counts one record's tasks that started inside the window.
+// addToRollup counts one record's tasks that started inside the window, by
+// outcome and by trigger. The record's key says the trigger: a schedule's
+// runs share the record triggerConversationKey names, an event trigger's run
+// has a trigger: record of its own, and every other record is a
+// conversation's, whose tasks (and the children they started) are chat.
 func addToRollup(r *feedbacksummary.TaskRollup, rec *SessionRecord, cutoff time.Time) {
 	for _, task := range rec.Tasks {
 		if task.StartedAt.IsZero() || task.StartedAt.Before(cutoff) {
 			continue
 		}
 		r.Total++
+		switch {
+		case strings.HasPrefix(rec.Key, triggerConversationPrefix+lib.TriggerSourceSchedule+"/"):
+			r.Cron++
+		case strings.HasPrefix(rec.Key, triggerConversationPrefix):
+			r.Event++
+		default:
+			r.Chat++
+		}
 		switch {
 		// Running is spelled as every other reader spells it: a detached
 		// ActiveTask is a stop already sent, and its TaskRef carries Canceled.

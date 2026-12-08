@@ -41,6 +41,8 @@ SOURCES = (
     "agents/platform/scripts/collector_run.py",
     "agents/platform/scripts/broker_admission.py",
     "agents/platform/scripts/declared_intent_search.py",
+    # The fleet consistency drift collector (#5620): collect.py's closure.
+    "agents/platform/skills/fleet-audit/scripts/fleet_drift.py",
 )
 
 # The readiness modules collect.py's webhook check imports, copied to the path
@@ -168,6 +170,39 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
             )
             out = subprocess.run([sys.executable, "collect.py", "--help"], cwd=d, env=env, check=True, capture_output=True, text=True)
             self.assertIn("compliance-audit", out.stdout)
+
+    def test_the_drift_vote_runs_from_the_image_layout(self):
+        """A parent's vote over a child's record, from the flat directory,
+        with no gcloud: the record made by the repository's own collector
+        (the same file, so the same revision)."""
+        scripts = REPO_ROOT / "agents/platform/skills/fleet-audit/scripts"
+        sys.path.insert(0, str(scripts))
+        try:
+            import fleet_drift  # noqa: PLC0415
+            import test_fleet_drift  # noqa: PLC0415
+        finally:
+            sys.path.pop(0)
+        listing = json.dumps([test_fleet_drift.cluster("c0")])
+
+        def run(argv, **kwargs):
+            if "list" in argv and "clusters" in argv:
+                return test_fleet_drift.run_of(0, listing)
+            return test_fleet_drift.run_of(0)
+
+        body, _ = fleet_drift.cluster_record("acme", "us-central1", "c0", run=run)
+        with tempfile.TemporaryDirectory() as tmp:
+            d = scripts_dir(tmp)
+            for src in SOURCES:
+                shutil.copy(REPO_ROOT / src, d / Path(src).name)
+            records = Path(tmp) / "results.txt"
+            records.write_text("the child said:\n" + fleet_drift.seal_record(body) + "\n")
+            env = {"PATH": "/nonexistent", "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
+            out = subprocess.run(
+                [sys.executable, "fleet_drift.py", "--vote-records", f"acme/us-central1/c0={records}"],
+                cwd=d, env=env, check=True, capture_output=True, text=True,
+            )
+        manifest = json.loads(out.stdout)
+        self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [("acme/us-central1/c0", "collected")])
 
     def test_a_dry_run_finish_completes_from_one_directory(self):
         # A real finish on the --dry-run path, which reaches the lazy imports

@@ -4,6 +4,7 @@ Tests argument validation, pure numeric SemVer enforcement, commit SHA resolutio
 missing CLI handling in CI vs local environments, idempotent skip, and GitHub release creation.
 """
 
+import json
 import os
 import pathlib
 import subprocess
@@ -22,15 +23,30 @@ from tests.testing.release import (
     MOCK_TARGET_RELEASE_TAG,
     create_mock_gh_binary,
     create_mock_git_binary,
+    empty_vex_statements_file,
 )
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _PUBLISH_GITHUB_RELEASE_SH = _REPO_ROOT / "scripts" / "release" / "publish_github_release.sh"
 
+MOCK_VEX_STATEMENTS_PATH = "scripts/release/openvex_statements.json"
+MOCK_VEX_STATEMENT = {
+    "vulnerability": "CVE-2026-22222",
+    "images": ["platform-agent"],
+    "status": "affected",
+    "action_statement": "No upstream fix exists.",
+    "assessed": "2026-12-01",
+    "applies_from": "0.1.0",
+}
+
 
 class PublishGithubReleaseScriptTest(unittest.TestCase):
     def _run_script(self, args, env=None, bin_dir=None, cwd=None):
-        full_env = get_isolated_test_env(overrides=env, bin_dir=bin_dir)
+        env = {"VEX_STATEMENTS_FILE": empty_vex_statements_file(self), **(env or {})}
+        # A value of None leaves the variable unset, as a release does.
+        unset = tuple(key for key, value in env.items() if value is None)
+        env = {key: value for key, value in env.items() if value is not None}
+        full_env = get_isolated_test_env(overrides=env, bin_dir=bin_dir, absent=unset)
         return subprocess.run(
             ["bash", str(_PUBLISH_GITHUB_RELEASE_SH)] + args,
             capture_output=True,
@@ -494,6 +510,279 @@ class PublishGithubReleaseScriptTest(unittest.TestCase):
                     self.assertFalse(gh_log.exists(), "no gh call is expected before the previous version is validated")
                 finally:
                     temp_dir.cleanup()
+
+    def _publish_with_statements(
+        self, temp_dir, repo_dir, git, statements, dist_files=None, existing_releases=(), committed=None
+    ):
+        """Runs a CI publish of the target tag with a statements source; returns (proc, gh log, the notes gh was handed).
+
+        The release commit carries the same statements unless `committed` names others.
+        """
+        temp = pathlib.Path(temp_dir.name)
+        bin_dir = temp / "bin"
+        notes_copy = temp / "notes.md"
+        _, gh_log = create_mock_gh_binary(bin_dir, existing_releases=existing_releases, notes_copy=notes_copy)
+        at_commit = statements if committed is None else committed
+        if not isinstance(at_commit, str):
+            path = pathlib.Path(repo_dir) / MOCK_VEX_STATEMENTS_PATH
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"statements": at_commit}))
+            git("add", MOCK_VEX_STATEMENTS_PATH)
+            git("commit", "-m", "chore: statements at the release commit")
+        git("tag", MOCK_TARGET_RELEASE_TAG)
+        source = temp / "statements.json"
+        source.write_text(statements if isinstance(statements, str) else json.dumps({"statements": statements}))
+        dist_dir = temp / "dist"
+        dist_dir.mkdir()
+        for name, content in (dist_files or {}).items():
+            (dist_dir / name).write_text(content)
+        proc = self._run_script(
+            [MOCK_TARGET_RELEASE_TAG],
+            env={
+                "CI": "true",
+                "GH_TOKEN": MOCK_GH_TOKEN,
+                "DIST_DIR": str(dist_dir),
+                "VEX_STATEMENTS_FILE": str(source),
+            },
+            bin_dir=str(bin_dir),
+            cwd=repo_dir,
+        )
+        return proc, gh_log, notes_copy
+
+    def test_release_notes_carry_the_security_section_and_say_when_no_statement_applies(self):
+        temp_dir, repo_dir, git = create_mock_git_repo()
+        try:
+            sbom = f"k8s-operator-{MOCK_TARGET_RELEASE_TAG}.spdx.json"
+            proc, gh_log, notes_copy = self._publish_with_statements(
+                temp_dir, repo_dir, git, [], dist_files={sbom: "{}", "checksums.txt": "x", "checksums.txt.bundle": "x"}
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            create_line = self._release_create_line(gh_log)
+            self.assertIn("--notes-file", create_line)
+            self.assertIn("--generate-notes", create_line)
+            notes = notes_copy.read_text()
+            self.assertTrue(notes.startswith("## Known Issues & Security\n"))
+            self.assertIn("No OpenVEX statement applies to the images of this release", notes)
+            self.assertIn("### Known Issues\n", notes)
+            base = f"https://github.com/gke-labs/kube-agents/releases/download/{MOCK_TARGET_RELEASE_TAG}/"
+            self.assertIn(f"[`{sbom}`]({base}{sbom})", notes)
+            self.assertIn(f"[`checksums.txt.bundle`]({base}checksums.txt.bundle)", notes)
+        finally:
+            temp_dir.cleanup()
+
+    def test_release_notes_summarise_the_attached_openvex_document(self):
+        temp_dir, repo_dir, git = create_mock_git_repo()
+        try:
+            asset = f"kube-agents-{MOCK_TARGET_RELEASE_TAG}.openvex.json"
+            purl = "pkg:oci/platform-agent@sha256%3A" + "a" * 64 + "?repository_url=ghcr.io/gke-labs/kube-agents/platform-agent"
+            document = {
+                "statements": [
+                    {
+                        "vulnerability": {"name": MOCK_VEX_STATEMENT["vulnerability"]},
+                        "products": [{"@id": purl}],
+                        "status": "affected",
+                        "action_statement": MOCK_VEX_STATEMENT["action_statement"],
+                    }
+                ]
+            }
+            proc, gh_log, notes_copy = self._publish_with_statements(
+                temp_dir,
+                repo_dir,
+                git,
+                [MOCK_VEX_STATEMENT],
+                dist_files={asset: json.dumps(document), f"{asset}.bundle": "signature"},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            # Both are attached: the document, and the signature made after checksums.txt was written.
+            create_line = self._release_create_line(gh_log)
+            self.assertIn(f"/{asset} ", create_line)
+            self.assertIn(f"/{asset}.bundle ", create_line)
+            notes = notes_copy.read_text()
+            self.assertIn(
+                f"[`{asset}.bundle`](https://github.com/gke-labs/kube-agents/releases/download/"
+                f"{MOCK_TARGET_RELEASE_TAG}/{asset}.bundle) is its Cosign signature.",
+                notes,
+            )
+            self.assertIn(
+                f"[`{asset}`](https://github.com/gke-labs/kube-agents/releases/download/{MOCK_TARGET_RELEASE_TAG}/{asset})",
+                notes,
+            )
+            self.assertIn(
+                "- `CVE-2026-22222` in `platform-agent`: affected, no upstream fix. `No upstream fix exists.`", notes
+            )
+            self.assertNotIn("No OpenVEX statement applies", notes)
+        finally:
+            temp_dir.cleanup()
+
+    def test_publish_fails_when_a_statement_applies_and_the_document_is_missing(self):
+        """The notes would otherwise say no statement applies while the source holds one."""
+        temp_dir, repo_dir, git = create_mock_git_repo()
+        try:
+            proc, gh_log, _ = self._publish_with_statements(temp_dir, repo_dir, git, [MOCK_VEX_STATEMENT])
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("1 statement(s) apply to release", proc.stderr)
+            self.assertNotIn("release create", gh_log.read_text())
+        finally:
+            temp_dir.cleanup()
+
+    def test_publish_fails_when_the_openvex_document_has_no_signature(self):
+        """A document whose .bundle is missing was not signed; the release must not publish it."""
+        temp_dir, repo_dir, git = create_mock_git_repo()
+        try:
+            asset = f"kube-agents-{MOCK_TARGET_RELEASE_TAG}.openvex.json"
+            document = {
+                "statements": [
+                    {
+                        "vulnerability": {"name": MOCK_VEX_STATEMENT["vulnerability"]},
+                        "products": [{"@id": "pkg:oci/platform-agent@sha256%3A" + "a" * 64}],
+                        "status": "affected",
+                        "action_statement": MOCK_VEX_STATEMENT["action_statement"],
+                    }
+                ]
+            }
+            proc, gh_log, _ = self._publish_with_statements(
+                temp_dir, repo_dir, git, [MOCK_VEX_STATEMENT], dist_files={asset: json.dumps(document)}
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(f"its Cosign signature {asset}.bundle does not", proc.stderr)
+            self.assertNotIn("release create", gh_log.read_text())
+        finally:
+            temp_dir.cleanup()
+
+    def _vex_document(self):
+        return json.dumps(
+            {
+                "statements": [
+                    {
+                        "vulnerability": {"name": MOCK_VEX_STATEMENT["vulnerability"]},
+                        "products": [{"@id": "pkg:oci/platform-agent@sha256%3A" + "a" * 64}],
+                        "status": "affected",
+                        "action_statement": MOCK_VEX_STATEMENT["action_statement"],
+                    }
+                ]
+            }
+        )
+
+    def test_publish_fails_on_a_document_the_release_commit_has_no_statement_for(self):
+        """A document an earlier run left, or one for a statement newer than the release commit, is not published."""
+        temp_dir, repo_dir, git = create_mock_git_repo()
+        try:
+            asset = f"kube-agents-{MOCK_TARGET_RELEASE_TAG}.openvex.json"
+            proc, gh_log, _ = self._publish_with_statements(
+                temp_dir,
+                repo_dir,
+                git,
+                [MOCK_VEX_STATEMENT],
+                committed=[],
+                dist_files={asset: self._vex_document(), f"{asset}.bundle": "signature"},
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(f"no statement applies to release {MOCK_TARGET_RELEASE_TAG} but", proc.stderr)
+            self.assertNotIn("release create", gh_log.read_text())
+        finally:
+            temp_dir.cleanup()
+
+    def test_statement_newer_than_the_release_commit_is_not_in_the_notes(self):
+        temp_dir, repo_dir, git = create_mock_git_repo()
+        try:
+            proc, _, notes_copy = self._publish_with_statements(
+                temp_dir, repo_dir, git, [MOCK_VEX_STATEMENT], committed=[]
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("No OpenVEX statement applies", notes_copy.read_text())
+        finally:
+            temp_dir.cleanup()
+
+    def test_existing_release_refuses_an_unsigned_openvex_document_before_any_upload(self):
+        temp_dir, repo_dir, git = create_mock_git_repo()
+        try:
+            asset = f"kube-agents-{MOCK_TARGET_RELEASE_TAG}.openvex.json"
+            proc, gh_log, _ = self._publish_with_statements(
+                temp_dir,
+                repo_dir,
+                git,
+                [MOCK_VEX_STATEMENT],
+                dist_files={asset: self._vex_document(), "checksums.txt": "x"},
+                existing_releases=[MOCK_TARGET_RELEASE_TAG],
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn(f"its Cosign signature {asset}.bundle does not; nothing uploaded", proc.stderr)
+            self.assertNotIn("release upload", gh_log.read_text())
+        finally:
+            temp_dir.cleanup()
+
+    def test_existing_release_uploads_a_signed_openvex_document(self):
+        temp_dir, repo_dir, git = create_mock_git_repo()
+        try:
+            asset = f"kube-agents-{MOCK_TARGET_RELEASE_TAG}.openvex.json"
+            proc, gh_log, _ = self._publish_with_statements(
+                temp_dir,
+                repo_dir,
+                git,
+                [MOCK_VEX_STATEMENT],
+                dist_files={asset: self._vex_document(), f"{asset}.bundle": "signature"},
+                existing_releases=[MOCK_TARGET_RELEASE_TAG],
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            upload = [line for line in gh_log.read_text().splitlines() if "release upload" in line]
+            self.assertEqual(len(upload), 1)
+            self.assertIn(f"/{asset} ", upload[0])
+            self.assertIn(f"/{asset}.bundle ", upload[0])
+        finally:
+            temp_dir.cleanup()
+
+    def test_default_statements_file_is_the_committed_one(self):
+        """A release sets no VEX_STATEMENTS_FILE; every other test here does."""
+        temp_dir, repo_dir, git = create_mock_git_repo()
+        try:
+            temp = pathlib.Path(temp_dir.name)
+            notes_copy = temp / "notes.md"
+            _, gh_log = create_mock_gh_binary(temp / "bin", notes_copy=notes_copy)
+            git("tag", MOCK_TARGET_RELEASE_TAG)
+            proc = self._run_script(
+                [MOCK_TARGET_RELEASE_TAG],
+                env={"CI": "true", "GH_TOKEN": MOCK_GH_TOKEN, "DIST_DIR": str(temp / "dist"), "VEX_STATEMENTS_FILE": None},
+                bin_dir=str(temp / "bin"),
+                cwd=repo_dir,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("release create", gh_log.read_text())
+            self.assertIn("## Known Issues & Security", notes_copy.read_text())
+            self.assertTrue((_REPO_ROOT / MOCK_VEX_STATEMENTS_PATH).is_file())
+        finally:
+            temp_dir.cleanup()
+
+    def test_publish_fails_on_a_malformed_statements_source(self):
+        temp_dir, repo_dir, git = create_mock_git_repo()
+        try:
+            proc, gh_log, _ = self._publish_with_statements(temp_dir, repo_dir, git, '{"statements": [{}]}')
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("ERROR: statements[0]", proc.stderr)
+            self.assertNotIn("release create", gh_log.read_text())
+        finally:
+            temp_dir.cleanup()
+
+    def test_existing_release_keeps_its_notes(self):
+        """Maintainers add known issues to a published release's body; a re-run uploads assets and writes no notes."""
+        temp_dir, repo_dir, git = create_mock_git_repo()
+        try:
+            proc, gh_log, notes_copy = self._publish_with_statements(
+                temp_dir,
+                repo_dir,
+                git,
+                [MOCK_VEX_STATEMENT],
+                dist_files={"checksums.txt": "x"},
+                existing_releases=[MOCK_TARGET_RELEASE_TAG],
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            gh_calls = gh_log.read_text()
+            self.assertIn("release upload", gh_calls)
+            self.assertNotIn("release create", gh_calls)
+            self.assertNotIn("release edit", gh_calls)
+            self.assertNotIn("--notes-file", gh_calls)
+            self.assertFalse(notes_copy.exists())
+        finally:
+            temp_dir.cleanup()
 
     def test_publish_script_uses_bash_32_guarded_array_syntax(self):
         """Verifies publish_github_release.sh uses ${dist_files[@]+"${dist_files[@]}"} to avoid macOS bash 3.2 unbound variable."""

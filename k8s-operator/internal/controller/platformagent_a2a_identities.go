@@ -547,8 +547,8 @@ func operatorIdentity() (a2aIdentity, bool) {
 		},
 		subscribe: []string{"_INBOX." + a2aOperatorBusUser + ".>"},
 	}
-	// With schedules on (A2A_AGENT_SCHEDULES, the switch that registers the
-	// AgentSchedule reconciler), the operator is the schedule source on
+	// Unless schedules are off (A2A_AGENT_SCHEDULES=false, the switch that
+	// skips registering the AgentSchedule reconciler), the operator is the schedule source on
 	// attested trigger ingress (#5617): it submits a due run, asks after
 	// the runs it started and stops one on request (#6052), and reads the
 	// gateway's answers in its source's reply namespace. Nothing else holds
