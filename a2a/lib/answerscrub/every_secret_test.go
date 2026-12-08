@@ -111,6 +111,7 @@ func TestASecretAfterManyOrBadJSONLinesIsRead(t *testing.T) {
 		// Text that opens with a brace but isn't one JSON value.
 		"after a first line that opens a bracket and isn't JSON": "[INFO] reading \"app-db\n" + one,
 		"after a template line":                                  "{{ template \"x }}\n" + one,
+		"later on the first line, after a value":                 "{\"a\":1} then " + compact(t, one),
 		// Indented, after an indented bad line.
 		"indented, after an indented unclosed quote": "log:\n  {\"msg\": \"unterminated\n  " + strings.ReplaceAll(one, "\n", "\n  "),
 		// Two values on one line, and one straight after another.

@@ -561,10 +561,15 @@ func (c *toolResultCollector) text(t string, depth int) {
 			return
 		}
 		// Not one JSON value: values on their own lines, a value cut short,
-		// or a line that opens with a brace and isn't JSON. Read line by line,
-		// as text that doesn't open with JSON is, so one bad line hides
-		// nothing after it.
-		embedded = strings.Contains(parse, "Secret")
+		// or a line that opens with a brace and isn't JSON. Scanned whole as
+		// cut-short JSON, as before, which also reads a value later on a line;
+		// and read line by line as well, as text that doesn't open with JSON
+		// is, so a bad line that throws the whole scan off hides nothing after
+		// it.
+		if strings.Contains(parse, "Secret") {
+			c.jsonSecretScan(trimmed)
+			embedded = true
+		}
 	} else if depth < toolResultNestDepth && strings.Contains(parse, "Secret") {
 		// The whole text read, not the shape scan's first part of it: a
 		// Secret printed after a long log is still read.
