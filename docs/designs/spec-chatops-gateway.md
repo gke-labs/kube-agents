@@ -2388,7 +2388,12 @@ conversation, or a turn of it waiting at the session cap, the gateway refuses th
 `⚠️ not started: a task is still running here; click the option again once it has finished`, runs
 no turn and queues nothing, and the adapter hears that the click does not go on (`VerifiedObserver`,
 whose word on such a click the gateway holds back until the route is decided), so the clicked
-message keeps its buttons; a message
+message keeps its buttons; the word comes after the session cap's decision, so a click whose
+turn the cap refuses (the wait for the cap check ran out, the count of the session workers
+failed, or the line is full) also hears that it does not go on, while a click whose turn takes a
+place in the cap's line hears that it goes on when it is queued, and its message stays rewritten
+if the line later gives the turn up; a click on a stopped task whose terminal event has not
+arrived (a detached task) is not refused and opens its own turn; a message
 steered into the thread's running task empties the thread's kept reports once the steer is on the
 bus (the session at work there answers it; a report kept since that task opened is not carried
 either), so the next opening turn there is not under a report it was not about (the executor's

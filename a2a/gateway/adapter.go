@@ -277,7 +277,8 @@ type MarkObserver interface {
 // who answered, or titling the thread -- must not act for a sender the
 // gateway drops, and only the gateway holds the principal map. A verified
 // click on an incident option that the gateway refuses (a task is running,
-// or a turn waits at the session cap) is reported as dropped too: no turn
+// a turn waits at the session cap, or the cap refuses the click's own turn)
+// is reported as dropped too: no turn
 // runs, so the clicked message must keep its buttons. Called once per
 // message, on the conversation's inbox worker: before the session lock is
 // taken, but for a verified option click, whose word waits until routeTurn

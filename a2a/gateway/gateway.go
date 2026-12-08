@@ -1356,12 +1356,13 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 
 	backend, principal, ok := g.verifySender(msg)
 	// A verified click on an incident option runs no turn when it finds a
-	// task running (routeTurn refuses it), and then the adapter must hear
-	// that it does not go on, as for a dropped one, so the clicked message
-	// is not rewritten as answered and keeps its buttons. Only routeTurn
-	// knows, under the session lock and after its heal, so the word on such
-	// a click is held back for it; a turn that ends before routeTurn decides
-	// ran nothing, and says so here.
+	// task running (routeTurn refuses it) or when the session cap refuses
+	// its turn, and then the adapter must hear that it does not go on, as
+	// for a dropped one, so the clicked message is not rewritten as answered
+	// and keeps its buttons. Only routeTurn knows, under the session lock
+	// and after its heal and the cap's decision, so the word on such a click
+	// is held back for it; a turn that ends before routeTurn decides ran
+	// nothing, and says so here.
 	verdict := g.heldOptionClickVerdict(msg, ok)
 	if verdict == nil {
 		g.observeInboundVerified(msg, ok)
@@ -1935,10 +1936,6 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			"addressee", rec.Addressee, "taskAge", time.Since(active.SubmittedAt).Round(time.Second))
 		g.steerTask(ctx, rec, msg, backend, authority)
 	default:
-		// An option click that reaches here opens its own turn: the adapter
-		// hears that it goes on, before the task starts, as it hears every
-		// other message's word before the turn (handleInbound).
-		optionClickVerdictFrom(ctx).settle(true)
 		// A turn a client addressed to an AgentProfile (the console's frame
 		// can name one) is resolved, scoped and minted for it
 		// before anything about the conversation's route moves, so a refusal
@@ -2041,6 +2038,13 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 				g.claimOrMint(ctx, rec)
 			}
 		}
+		// An option click that reaches here opens its own turn: the adapter
+		// hears that it goes on, before the task starts, as it hears every
+		// other message's word before the turn (handleInbound). The word
+		// comes after each refusal above, the session cap's included, so a
+		// click that a refusal ends keeps its buttons; a click that takes a
+		// place in the cap's line has had its word there (refuseAtSessionCap).
+		optionClickVerdictFrom(ctx).settle(true)
 		// The busy notice: counted once the task is on the bus, leaving the
 		// task itself out, and shown on the task's status line (showBusy).
 		// fixedRouteAhead answers false off the fixed route. Informational:
@@ -3745,7 +3749,8 @@ func isOptionClick(msg InboundMessage) bool {
 
 // optionClickVerdict is the word a VerifiedObserver is owed on a verified
 // option click, held back until the turn knows it: true once routeTurn is
-// about to start the click's own turn, false when the click was refused or
+// about to start the click's own turn or the turn takes a place in the
+// session cap's line, false when the click was refused, by the cap too, or
 // its turn ended before that. It is settled once, on the inbox worker.
 type optionClickVerdict struct {
 	g    *Gateway
@@ -3758,9 +3763,10 @@ type optionClickVerdictKey struct{}
 
 // heldOptionClickVerdict is the verdict handleInbound holds back for msg,
 // or nil when msg is not a verified option click and its word goes out at
-// once.
+// once. A click's retry from the session cap's line is not held: the click
+// had its word when it took its place in the line (refuseAtSessionCap).
 func (g *Gateway) heldOptionClickVerdict(msg InboundMessage, verified bool) *optionClickVerdict {
-	if !verified || !isOptionClick(msg) {
+	if !verified || !isOptionClick(msg) || msg.capRetry != 0 {
 		return nil
 	}
 	return &optionClickVerdict{g: g, msg: msg}

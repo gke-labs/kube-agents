@@ -610,6 +610,13 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(actions["elements"][0]["style"], "primary")
         self.assertEqual(fold["title"]["text"], "why · what the fix does")
 
+    def test_an_option_with_a_lower_case_letter_gets_no_button(self):
+        # A button's reply is one of the fixed set: a letter in lower case names no option.
+        triage = runtime.parse_triage(REPORT.replace("Option B", "Option b"))
+        self.assertEqual([reply for _label, reply, _recommended in triage["choices"]], ["apply Option A"])
+        self.assertEqual(runtime.SINGLE_REPLY, "apply")
+        self.assertEqual(runtime.OPTION_REPLY.format(letter="B"), "apply Option B")
+
     def test_a_report_with_no_parseable_option_keeps_the_reply(self):
         adapter = _Adapter()
         vague = "## What's wrong\n\nIt broke.\n\n## What to do\n\n- **To authorize:** reply **'apply'**.\n"

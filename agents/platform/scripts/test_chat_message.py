@@ -320,6 +320,7 @@ class ChoicesTest(unittest.TestCase):
         for reply in (
             "apply Option A: Roll back", "apply: Roll back", "Roll back — apply Option A", "Roll back",
             "apply option a", "apply Option AB", "apply Option A\nScale", "apply Option A ", "",
+            "apply:", "apply Option b",
         ):
             with self.subTest(reply=reply):
                 triage = {"headline": "Down.", "fold_title": "why", "links": [], "choices": [("Roll back", reply, True)]}
@@ -328,7 +329,10 @@ class ChoicesTest(unittest.TestCase):
     def test_only_a_fixed_option_reply_may_leave_its_label_out(self):
         for reply in ("apply", "apply Option A", "apply Option Z"):
             self.assertEqual(cm._choice("Roll back", reply), {"text": "Roll back", "reply": reply})
-        for reply in ("apply Option A: Scale", "apply the second one", "apply Option a", "apply Option A\nnow", "Apply"):
+        for reply in (
+            "apply Option A: Scale", "apply the second one", "apply Option a", "apply Option A\nnow", "Apply",
+            "apply:", "apply Option b",
+        ):
             self.assertIsNone(cm._choice("Roll back", reply), reply)
 
     def test_a_link_whose_label_names_another_host_is_dropped(self):

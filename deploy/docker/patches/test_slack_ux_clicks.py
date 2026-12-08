@@ -1661,6 +1661,8 @@ class RuntimeTest(unittest.TestCase):
             ("apply Option B\nRestore the secret", ""),
             ("apply Option B and more", ""),
             ("apply Option B:", ""),
+            ("apply:", ""),
+            ("apply Option b", ""),
             ("Restore the secret", ""),
             ("Restore the secret — apply Option B", ""),
             ("/stop", ""),

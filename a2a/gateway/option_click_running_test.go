@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -242,6 +244,135 @@ func TestAStaleRetryOfAParkedOptionClickIsDroppedWithNoRefusal(t *testing.T) {
 	}
 	if n := len(spawn.calls()); n != 1 {
 		t.Fatalf("%d spawns, want the typed turn alone", n)
+	}
+}
+
+// The session cap refuses an option click's turn and gives it no place in
+// the line: nothing starts, the conversation gets the cap's notice, and the
+// adapter is told that the click does not go on, so the clicked message
+// keeps its buttons. One case for each refusal of refuseAtSessionCap.
+func TestAnOptionClickTheSessionCapRefusesIsToldItDoesNotGoOn(t *testing.T) {
+	cases := map[string]struct {
+		arrange func(t *testing.T, r *rig, spawn *fakeSpawner)
+		notice  string
+	}{
+		"the wait for the cap check ran out": {
+			arrange: func(t *testing.T, r *rig, _ *fakeSpawner) {
+				if !r.g.acquireCapCheck(context.Background()) {
+					t.Fatal("could not hold the cap check")
+				}
+				t.Cleanup(r.g.releaseCapCheck)
+				r.g.turnBudget = 300 * time.Millisecond
+			},
+			notice: "this one waited too long",
+		},
+		"the count of the session workers failed": {
+			arrange: func(_ *testing.T, _ *rig, spawn *fakeSpawner) {
+				spawn.mu.Lock()
+				spawn.liveErr = errors.New("the list of session pods failed")
+				spawn.mu.Unlock()
+			},
+			notice: "can't count the running session workers",
+		},
+		"the line is full": {
+			arrange: func(t *testing.T, r *rig, _ *fakeSpawner) {
+				for i := range sessionCapQueueMax {
+					waiting := fmt.Sprintf("discord:g1/t-line-%d", i)
+					say(r, waiting, fmt.Sprintf("m-line-%d", i), "check the fleet")
+					waitFor(t, "the queue notice of "+waiting, func() bool { return queuedNoticeOf(r, waiting) != "" })
+				}
+			},
+			notice: "already running (cap 1)",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			r, spawn, _ := queueRig(t, 1)
+			tc.arrange(t, r, spawn)
+			const conv = "discord:g1/t-option-click-cap"
+			r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-click", Text: clickTestReply, Click: true, Clicked: "1699.1"}
+			waitFor(t, "the cap's refusal", func() bool {
+				for _, text := range r.adapter.postTextsFor(conv) {
+					if strings.Contains(text, tc.notice) {
+						return true
+					}
+				}
+				return false
+			})
+			awaitVerdict(t, r, "m-click:false")
+			if got := r.adapter.verifiedCalls(); slices.Contains(got, "m-click:true") {
+				t.Fatalf("the adapter was told %q, want the click not to go on", got)
+			}
+			if n := len(spawn.calls()); n != 0 {
+				t.Fatalf("%d spawns, want none: the cap refused the click's turn", n)
+			}
+			if queuedNoticeOf(r, conv) != "" {
+				t.Fatal("the refused click got a place in the line")
+			}
+		})
+	}
+}
+
+// An option click that finds each session worker busy takes a place in the
+// line: the adapter is told then that the click goes on, and the click's
+// own retry starts its turn when a slot frees. The retry is not refused as
+// a click behind a turn that waits: it is that turn.
+func TestAnOptionClickThatWaitsInTheCapLineIsToldItGoesOn(t *testing.T) {
+	r, spawn, free := queueRig(t, 1)
+	const conv = "discord:g1/t-option-click-queued"
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-click", Text: clickTestReply, Click: true, Clicked: "1699.1"}
+	waitFor(t, "the queue notice", noticeReads(r, conv, sessionQueuedNext))
+	awaitVerdict(t, r, "m-click:true")
+	if n := len(spawn.calls()); n != 0 {
+		t.Fatalf("%d spawns before a slot was free, want none", n)
+	}
+	free()
+	waitFor(t, "the spawn of the click's turn", func() bool { return len(spawn.calls()) == 1 })
+	r.awaitTask(t, spawn.calls()[0].Session)
+	if postedContaining(r, noticeTurnNotStarted+noticeOptionClickWhileRunning)() {
+		t.Fatal("the click's own retry was refused as a click behind a waiting turn")
+	}
+	if got := r.adapter.verifiedCalls(); slices.Contains(got, "m-click:false") {
+		t.Fatalf("the adapter was told %q, want no word that the click does not go on", got)
+	}
+}
+
+// The word on a verified option click is held for routeTurn on the click's
+// first pass only. Its retry from the session cap's line is told at once, as
+// each other message is: a retry that goes back to its place in the line
+// must not end with the word that the click does not go on.
+func TestOnlyAnOptionClicksFirstPassHoldsItsWord(t *testing.T) {
+	g := &Gateway{}
+	click := InboundMessage{Conversation: "discord:g1/t-option-click-word", MessageID: "m-click", Text: clickTestReply, Click: true, Clicked: "1699.1"}
+	if g.heldOptionClickVerdict(click, true) == nil {
+		t.Fatal("the first pass of a verified option click holds no word")
+	}
+	if g.heldOptionClickVerdict(click, false) != nil {
+		t.Fatal("a click of a sender that is not verified holds a word")
+	}
+	retry := click
+	retry.capRetry = 7
+	if g.heldOptionClickVerdict(retry, true) != nil {
+		t.Fatal("the retry of an option click from the line holds a word")
+	}
+	typed := click
+	typed.Click = false
+	if g.heldOptionClickVerdict(typed, true) != nil {
+		t.Fatal("a typed option reply holds a word")
+	}
+}
+
+// With room under the session cap an option click opens its turn: the task
+// starts, and the adapter is told that the click goes on.
+func TestAnOptionClickUnderTheSessionCapIsToldItGoesOn(t *testing.T) {
+	r, spawn := startRigWithSpawnerCap(t, RouteSession, 1, nil)
+	const conv = "discord:g1/t-option-click-admitted"
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-click", Text: clickTestReply, Click: true, Clicked: "1699.1"}
+	waitFor(t, "the spawn of the click's turn", func() bool { return len(spawn.calls()) == 1 })
+	r.awaitTask(t, spawn.calls()[0].Session)
+	awaitVerdict(t, r, "m-click:true")
+	if got := r.adapter.verifiedCalls(); slices.Contains(got, "m-click:false") {
+		t.Fatalf("the adapter was told %q, want no word that the click does not go on", got)
 	}
 }
 
