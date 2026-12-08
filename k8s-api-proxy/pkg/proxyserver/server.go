@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/client-go/rest"
 
@@ -99,10 +100,12 @@ const (
 	// --upstream-token-file: the proxy then lends the file's identity to every peer.
 	unauthenticatedTokenWarning = "caller authentication is disabled and an upstream token is attached: a request from any peer that can reach the listen address is forwarded with the token file's identity; bind the listener to loopback or restrict who can reach it" // #nosec G101 -- a log message, not a credential
 
-	// defaultMaxInFlight keeps a replica under its 512Mi limit (kubeProxyMemoryLimit in
-	// k8s-operator/internal/controller/kube_proxy_manifests.go): at the 500-object pages
-	// kubectl reads, a forwarded list held about 9.5 MiB in flight and the proxy was
-	// OOMKilled at 43 to 48 in flight.
+	// defaultMaxInFlight was sized to keep a replica under a 512Mi memory limit: at the
+	// 500-object pages kubectl reads, a forwarded list held about 9.5 MiB in flight and
+	// the proxy was OOMKilled at 43 to 48 in flight. The operator's limit has since been
+	// raised and a response cache added (kubeProxyMemoryLimit in
+	// k8s-operator/internal/controller/kube_proxy_manifests.go), and the cap was not
+	// re-measured.
 	defaultMaxInFlight = 24
 
 	// otelShutdownTimeout bounds the flush of buffered spans on exit.
@@ -152,6 +155,17 @@ type Options struct {
 	// as does a non-empty map without token-review in --auth-mode, each with an
 	// *AudienceCallersError. Empty leaves the server's audiences as the stock binary has them.
 	AudienceCallers map[string][]string
+	// ReloadableAudienceCallers adds TokenReview audiences whose admitted callers may change
+	// while the server runs: each request is checked against the set as it is then
+	// (tokenreview.CallerSet), so an embedder that reloads its callers from a file needs no
+	// restart. The audiences are fixed when the server starts, and are held to the same
+	// rules as AudienceCallers keys: one audience name each, none the server or
+	// AudienceCallers already accepts, and token-review in --auth-mode. A caller another
+	// audience admits is refused for a reloadable one on every request rather than at start,
+	// since the set can change. A nil set, including a nil *tokenreview.CallerList, stops Run
+	// with an *AudienceCallersError; an empty one admits no one, and so does one set bound to
+	// two audiences, since each audience's check finds the caller in the other's set.
+	ReloadableAudienceCallers map[string]tokenreview.CallerSet
 	// CallerLimits is k8sapiproxy.Config.CallerLimits, for an embedder that limits some
 	// callers and not others; nil leaves the limits to --max-in-flight-per-caller and
 	// --max-long-running-per-caller, which the stock binary leaves off. The flags are the
@@ -160,6 +174,14 @@ type Options struct {
 	// whatever the flag says. Its Key and its group fields are the handler's as returned;
 	// no flag sets them.
 	CallerLimits func(*k8sapiproxy.CallerIdentity) k8sapiproxy.CallerLimits
+	// Streams is k8sapiproxy.Config.Streams: the embedder keeps it, and calls its Close to
+	// end the long-running requests of a caller it revokes. Nil tracks none, as the stock
+	// binary does.
+	Streams *k8sapiproxy.Streams
+	// Collectors are the embedder's own Prometheus collectors, registered on the metrics
+	// endpoint beside the server's (k8sapiproxy.Metrics.Register). A collector the registry
+	// refuses, such as one reusing a metric name the server already exports, stops Run.
+	Collectors []prometheus.Collector
 }
 
 type proxyConfig struct {
@@ -410,9 +432,9 @@ func parseSessionAudienceCallers(sessionAud, sessionCallersRaw string) (map[stri
 }
 
 // AudienceCallersError is the error Run and NewHandler return when the server cannot apply
-// the embedder's Options.AudienceCallers: an entry is malformed, collides with an audience
-// or a caller the flags and the environment already configure, or --auth-mode has no
-// token-review. An embedder that fills the option from settings of its own finds it with
+// the embedder's Options.AudienceCallers or Options.ReloadableAudienceCallers: an entry is
+// malformed, collides with an audience or a caller the flags and the environment already
+// configure, or --auth-mode has no token-review. An embedder that fills the option from settings of its own finds it with
 // errors.As and names those settings to its operator.
 type AudienceCallersError struct {
 	// Reason is the error's text.
@@ -488,6 +510,34 @@ func mergeAudienceCallers(configured, embedder map[string][]string, ownAudience 
 	return merged, nil
 }
 
+// validateReloadableAudienceCallers checks the embedder's Options.ReloadableAudienceCallers
+// against configured, the audiences the environment and Options.AudienceCallers bind to
+// callers of their own, and ownAudience, --audience. Each key is one audience name the server
+// does not otherwise accept, with a set. Every error is an *AudienceCallersError.
+func validateReloadableAudienceCallers(reloadable map[string]tokenreview.CallerSet, configured map[string][]string, ownAudience string) error {
+	taken := make(map[string]string, len(configured)+1)
+	for _, aud := range splitList(ownAudience) {
+		taken[aud] = "--audience (or " + audienceEnv + ")"
+	}
+	for raw := range configured {
+		for _, aud := range splitList(raw) {
+			taken[aud] = "another audience's caller list"
+		}
+	}
+	for _, aud := range slices.Sorted(maps.Keys(reloadable)) {
+		if aud == "" || aud != strings.TrimSpace(aud) || strings.Contains(aud, listSeparator) {
+			return audienceCallersErrorf("Options.ReloadableAudienceCallers audience %q is not one audience name: it is empty, padded with whitespace or holds a %q", aud, listSeparator)
+		}
+		if owner, ok := taken[aud]; ok {
+			return audienceCallersErrorf("Options.ReloadableAudienceCallers audience %q is already configured by %s; an embedder's audience must be one the server does not otherwise accept", aud, owner)
+		}
+		if tokenreview.IsNilCallerSet(reloadable[aud]) {
+			return audienceCallersErrorf("Options.ReloadableAudienceCallers audience %q has no caller set", aud)
+		}
+	}
+	return nil
+}
+
 func buildHandler(
 	ctx context.Context,
 	cfg proxyConfig,
@@ -554,12 +604,16 @@ func buildHandler(
 			if err != nil {
 				return nil, err
 			}
+			if err := validateReloadableAudienceCallers(cfg.embedder.ReloadableAudienceCallers, audienceCallers, cfg.audience); err != nil {
+				return nil, err
+			}
 			reviewer, err := tokenreview.NewAuthenticator(tokenreview.Config{
-				Kubernetes:      inCluster,
-				Audience:        cfg.audience,
-				AllowedCallers:  callers,
-				AudienceCallers: audienceCallers,
-				Logger:          logger,
+				Kubernetes:                inCluster,
+				Audience:                  cfg.audience,
+				AllowedCallers:            callers,
+				AudienceCallers:           audienceCallers,
+				ReloadableAudienceCallers: cfg.embedder.ReloadableAudienceCallers,
+				Logger:                    logger,
 			})
 			if err != nil {
 				return nil, fmt.Errorf("failed to initialize TokenReview authenticator: %w", err)
@@ -583,6 +637,9 @@ func buildHandler(
 			}
 			if len(cfg.embedder.AudienceCallers) > 0 {
 				return nil, audienceCallersErrorf("--auth-mode=none cannot be combined with Options.AudienceCallers")
+			}
+			if len(cfg.embedder.ReloadableAudienceCallers) > 0 {
+				return nil, audienceCallersErrorf("--auth-mode=none cannot be combined with Options.ReloadableAudienceCallers")
 			}
 			logger.Warn(
 				"caller authentication is disabled; isolate the listener at the network boundary",
@@ -717,9 +774,15 @@ func buildHandler(
 		TracerProvider:   tp,
 		MaxInFlight:      cfg.maxInFlight,
 		CallerLimits:     callerLimits,
+		Streams:          cfg.embedder.Streams,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize k8s-api-proxy handler: %w", err)
+	}
+	for _, c := range cfg.embedder.Collectors {
+		if err := metrics.Register(c); err != nil {
+			return nil, fmt.Errorf("failed to register an embedder's metrics collector: %w", err)
+		}
 	}
 	return handler, nil
 }

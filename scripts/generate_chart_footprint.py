@@ -82,6 +82,11 @@ _SESSION_ENV = {
 }
 _MAX_SESSIONS_ENV = "A2A_MAX_SESSIONS"
 _SESSION_EPHEMERAL_CONSTANT = "DefaultSessionEphemeralStorage"
+# The session pod's memory limit default on a fleet-tier install (#6988:
+# KUBEAGENTS_KUBECTL_COST_TIER=fleet), which the default golden doesn't render;
+# read from its Go constant, as the ephemeral figure is, for the chart's quota
+# preflight to count on such an install.
+_SESSION_FLEET_MEMORY_LIMIT_CONSTANT = "DefaultSessionMemoryLimitFleet"
 _API_TYPES_DIR = _ROOT / "k8s-operator" / "api" / "v1alpha1"
 # The Teams inbound receiver renders only while spec.integration.teams.inbound is
 # enabled, so the default golden has none. Its requests and limits are fixed
@@ -140,11 +145,12 @@ _A2A_MCP = "a2aMcp"
 _A2A_PROVISION = "a2aProvision"
 _A2A_KV_COMPACT = "a2aKvCompact"
 _HERMES_BRIDGE = "hermesBridge"
-# The agent container's resources, which the operator copies onto the bridge under
-# A2A_BRIDGE_EXECUTOR=cli with no A2A_BRIDGE_RESOURCES (a2aRenderedBridgeResources). The
-# preflight counts the bridge at no less than this whenever operator.extraEnv sets either
-# variable, in any form.
-_HERMES_BRIDGE_CLI = "hermesBridgeCli"
+# The agent container's resources. The preflight counts the bridge at no less than this
+# whenever operator.extraEnv sets A2A_BRIDGE_RESOURCES, in any form: it does not
+# re-implement the operator's reader (a2aRenderedBridgeResources), so an override it cannot
+# read, such as one given by valueFrom, is counted at this stand-in rather than at the
+# default it may exceed.
+_HERMES_BRIDGE_OVERRIDE_FLOOR = "hermesBridgeOverrideFloor"
 _A2A_NATS_WORKLOAD = "platformagent-a2a-nats"
 _BRIDGE_CONTAINER = "hermes-bridge"
 # The provisioning Job's name carries a hash of the bus config it provisions, so it is
@@ -267,6 +273,7 @@ _CREDENTIAL_PROXY_EXEC_TIER = "credentialProxyExecTier"
 _SESSION_POD = "sessionPod"
 _TEAMS_INBOUND_RECEIVER = "teamsInboundReceiver"
 _MAX_SESSIONS_DEFAULT = "maxSessionsDefault"
+_MEMORY_LIMIT_FLEET = "memoryBytesLimitFleet"
 _KUBE_PROXY = "kubeProxy"
 _STORAGE_SECTION = "storage"
 _PERSISTENT_VOLUME_CLAIMS = "persistentVolumeClaims"
@@ -656,16 +663,25 @@ def _exec_tier_entry() -> dict:
     raise ValueError(f"{_EXEC_TIER_WORKLOAD} not found in {_EXEC_TIER_GOLDEN_MANIFEST.name}")
 
 
-def _session_ephemeral_storage(api_dir: pathlib.Path = _API_TYPES_DIR) -> str:
-    """The session pod's fixed ephemeral-storage figure, from its Go constant."""
-    pattern = re.compile(_SESSION_EPHEMERAL_CONSTANT + r'\s*=\s*"([^"]+)"')
+def _api_constant(name: str, what: str, api_dir: pathlib.Path) -> str:
+    """A string constant from the operator's API package, or a ValueError naming what it sizes."""
+    pattern = re.compile(name + r'\s*=\s*"([^"]+)"')
     for path in sorted(api_dir.glob("*.go")):
         match = pattern.search(path.read_text())
         if match:
             return match.group(1)
-    raise ValueError(
-        f"{_SESSION_EPHEMERAL_CONSTANT} not found under {api_dir}: the session pod's"
-        " ephemeral storage cannot be counted"
+    raise ValueError(f"{name} not found under {api_dir}: {what} cannot be counted")
+
+
+def _session_ephemeral_storage(api_dir: pathlib.Path = _API_TYPES_DIR) -> str:
+    """The session pod's fixed ephemeral-storage figure, from its Go constant."""
+    return _api_constant(_SESSION_EPHEMERAL_CONSTANT, "the session pod's ephemeral storage", api_dir)
+
+
+def _session_fleet_memory_limit(api_dir: pathlib.Path = _API_TYPES_DIR) -> str:
+    """The session pod's memory limit default on a fleet-tier install, from its Go constant."""
+    return _api_constant(
+        _SESSION_FLEET_MEMORY_LIMIT_CONSTANT, "the session pod's memory limit on a fleet-tier install", api_dir
     )
 
 
@@ -713,6 +729,10 @@ def _session_pod_entry(docs: list, ephemeral: str) -> dict:
             resources[section][key] = env[name]
         entry = _workload_entry([{_NAME_FIELD: "worker", "resources": resources}], pods=1)
         entry[_MAX_SESSIONS_DEFAULT] = int(env[_MAX_SESSIONS_ENV])
+        # The limit a fleet-tier install's session pod defaults to in place of
+        # memoryBytesLimit; the chart's quota preflight picks it by the tier
+        # platformAgent.deployment.env names.
+        entry[_MEMORY_LIMIT_FLEET] = parse_bytes(_session_fleet_memory_limit())
         return entry
     raise ValueError(f"the A2A gateway's container not found in {_GOLDEN_MANIFEST.name}")
 
@@ -933,7 +953,7 @@ def _extract(golden: pathlib.Path) -> dict:
             _BASE: _workload_entry(agent_pod_base, pods=1),
             _DASHBOARD: _workload_entry([gateway_containers[_DASHBOARD_CONTAINER]], pods=0),
             _HERMES_BRIDGE: _workload_entry([gateway_containers[_BRIDGE_CONTAINER]], pods=0),
-            _HERMES_BRIDGE_CLI: _workload_entry([gateway_containers[_AGENT_CONTAINER]], pods=0),
+            _HERMES_BRIDGE_OVERRIDE_FLOOR: _workload_entry([gateway_containers[_AGENT_CONTAINER]], pods=0),
         },
         _SHELL_SANDBOX: _workload_entry(
             [shell_containers[_SHELL_CONTAINER]], pods=1, replicas=shell_replicas

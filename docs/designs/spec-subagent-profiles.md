@@ -138,7 +138,7 @@ spec:
     image: <registry>/kube-agents/agent-worker:2026.08 # headless-contract runner + adapter
     model: model-default # via LiteLLM, as today
     maxTurns: 250
-    # type: claude-code # optional; absent is claude-code
+    # type: core-agent # optional; absent is core-agent
   tools: # each mounted read-only at /opt/tools/<name>, bin/ on PATH
     - name: helm
       image: <registry>/kube-agents/tools-helm:3.17 # /files/bin/helm
@@ -165,12 +165,12 @@ spec:
 | `persona.image`                         | OCI artifact holding the persona (the neutral layout of #3656: `persona.yaml`, `instructions.md`, `skills/`, `mcp.yaml`) under the image's `/files` directory, mounted read-only at `/persona`. Image volume (with `subPath: files`), the `AgentPlugin` mechanism, including its fallback: where image volumes are unavailable (GKE Autopilot, Kubernetes below 1.35) an init container copies `/files` into an emptyDir, so the image must also ship `/bin/sh`. One image works in both modes. Rendered by `k8s-operator/internal/profilepod`. (Decided 8/24: OCI-only, no `configMapRef` variant.) |
 | `harness.image`                         | The worker image: a harness speaking the headless CLI contract, wrapped by the bus adapter (below).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `harness.model`, `maxTurns`             | Model routing and the turn budget, as in profile config today.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `harness.type`                          | Optional: the harness the worker image runs, passed to the worker as `A2A_HARNESS` only when set. Absent is `claude-code`, the only value accepted today. Pod configuration only: not on the card, and no bus subject or permission depends on it. A type the operator doesn't render refuses the profile (`IdentityReady` False, `HarnessNotSupported`).                                                                                                                                                                                                                                            |
+| `harness.type`                          | Optional: the harness the worker image runs, passed to the worker as `A2A_HARNESS` only when set. Absent is `core-agent`, the harness the worker image carries; `claude-code` is still accepted so an existing profile validates, and the operator refuses it with a condition. Pod configuration only: not on the card, and no bus subject or permission depends on it. A type the operator doesn't render refuses the profile (`IdentityReady` False, `HarnessNotSupported`).                                                                                                                      |
 | `tools`                                 | Optional list of `{name, image, imagePullPolicy}` (name at most 24 characters): OCI images of command-line tools, each with its payload under `/files` mounted read-only at `/opt/tools/<name>` (same mechanism and fallback as `persona.image`), and `/opt/tools/<name>/bin` put on `PATH` in list order, so one tools image serves every harness. A tools image holds no credentials; a tool that needs them gets them from the broker, per task. Rendered by `k8s-operator/internal/profilepod`.                                                                                                  |
 | `bus.publishTopics` / `subscribeTopics` | Topic grants beyond the task subjects every executor gets. The operator renders these into the auth callout's identity-to-permissions map; the deny-by-default posture is the deployment spec's.                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `identity.serviceAccountName`           | The KSA the pod runs as. Optional. Absent means the operator creates a KSA with **zero** RBAC bindings, which is the default posture - the token exists to authenticate to NATS, not to talk to the API server.                                                                                                                                                                                                                                                                                                                                                                                      |
 | `clusterRef`                            | (Cluster agents only.) `{projectId, cluster, location}` as structured fields. The operator renders the scoped read-only kubeconfig from it. This also ends the parse-the-sanitized-name problem: the cluster identity is spec data, not a naming convention.                                                                                                                                                                                                                                                                                                                                         |
-| `yieldToPinned`                         | Optional, default `false`. A task addressed to this profile for a cluster that has a pinned profile (`clusterRef`) goes to the pinned profile. The generic cluster agent sets it; a specialist leaves it unset and keeps tasks addressed to it by name (#5435).                                                                                                                                                                                                                                                                                                                                      |
+| `yieldToPinned`                         | Optional, default `false`. A task addressed to this profile for a cluster that has a pinned profile (`clusterRef`) goes to the pinned profile, unless that profile sets `scriptsOnly`. The generic cluster agent sets it; a specialist leaves it unset and keeps tasks addressed to it by name (#5435).                                                                                                                                                                                                                                                                                              |
 | `lifecycle.activeDeadlineSeconds`       | Hard ceiling on one task's wall clock, enforced by Kubernetes. The clock starts at Job spawn - queue time is bounded separately by `queueTimeoutSeconds`.                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `queueTimeoutSeconds`                   | Optional, default 3600. How stale a queued submission may be before the dispatcher refuses to run it: at dequeue, if the message's JetStream server ingest timestamp is older than this, the dispatcher acks and publishes terminal `failed` (`reason: queue-deadline-exceeded`) instead of spawning a Job. A burst past `concurrency` cannot silently execute hours-stale diagnostics. The arbiter is the server ingest time, deliberately - the envelope's `ts` is publisher-asserted, and a freshness guard keyed to a spoofable field is not a guard.                                            |
 | `lifecycle.ttlSecondsAfterFinished`     | How long a finished Job lingers for `kubectl` inspection before GC.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -382,20 +382,25 @@ What the operator renders per profile, as built (amended 10/6):
   route, `kubectl` and `gcloud` only, with the session pods' `kubectl` flag allowlist; with a
   task credential, the MCP relay for Developer Knowledge's two document reads alone
   (`mcp_policy.PROFILE_SERVER_TOOLS`); the version-control routes under the permit rule
-  below; and the audit-report store's `/v1/audit-reports` routes under the reports allowlist
-  and the builtin-schedule write rule (#5619,
+  below; and the audit-report store's `/v1/audit-reports` routes under the reports allowlist,
+  the own-stream rule (#5622) and the builtin-schedule write rule (#5619,
   [`scheduling-on-profiles.md`](scheduling-on-profiles.md) §1 item 4).
   What the exec route, the MCP relay, the audit-report reads and the forge-text
   version-control reads return to this role, and to the session role, has every credential
   shape replaced with `[REDACTED]` first (`REDACTED_OUTPUT_ROLES`;
   [`credential-isolation-design.md`](../credential-isolation-design.md#cli-commands)).
   The operator renders the audience, an identity map from each tier's ServiceAccount to its
-  (profile, tier) (`CREDENTIAL_PROXY_PROFILE_IDENTITIES`, from the callout map's profile
-  entries), those ServiceAccounts on the broker's callers, and the task-signing public key
+  (profile, tier) (from the callout map's profile entries), and the task-signing public key
   (`A2A_TASK_SIGNING_PUBLIC_KEYS`). It newly reserves five names against `spec.deployment.env`:
   `CREDENTIAL_PROXY_PROFILE_AUDIENCE`, `CREDENTIAL_PROXY_PROFILE_IDENTITIES`,
   `A2A_TASK_SIGNING_PUBLIC_KEYS`, `A2A_TASK_CREDENTIAL_MAX_LIFETIME` and
   `A2A_TASK_SIGNING_SEED_FILE`; `CREDENTIAL_PROXY_ALLOWED_CALLERS` was reserved already.
+  **Amended 12/4 (#8155):** the identity map is a file. The operator writes it to its
+  `<agent>-profile-identities` Secret, mounted on the broker and `kube-proxy`, and renders
+  `CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE` and the map's hash,
+  `CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256`, both newly reserved. The profile
+  ServiceAccounts are no longer on the broker's callers: the profile audience admits the map's
+  keys.
   **Amended 11/5 (#4471):** the operator renders the max lifetime, one value for the callout,
   the broker and the dispatcher. The broker's fence admits the profile namespace and
   the profile namespace's fence lets it out to the broker's credentialed port.
@@ -461,11 +466,15 @@ What the operator renders per profile, as built (amended 10/6):
     `capabilities`, which skip the managed list, and every other write, `branch-delete`
     among them. The shim sends the credential on these calls as it does on an exec. Known
     limits: a task that names no cluster gets no targeted `proxyToken` (at most a report
-    credential, which the broker refuses here), so it reaches no version-control verb at
-    all; and `submit-suggestion` deletes a spent branch with
+    credential, which the broker refuses here, or a repository-read one, below), so it reaches
+    no version-control verb unless its profile sets `spec.repositoryReads`; and `submit-suggestion` deletes a spent branch with
     `branch-delete`, so on a profile worker that one path is refused.
   - A report credential (no target, the `unattended` tier and a trigger; #5619) is refused on
     `/v1/exec` and the MCP relay before any of this runs.
+  - A repository-read credential (no target, `repo_read`; #8290) is refused on every route but
+    seven version-control read verbs, `/v1/exec` and the MCP relay included, before any of this
+    runs. The dispatcher mints it for a `read`-tier task naming no cluster of a profile that
+    sets `spec.repositoryReads`.
   - With a credential, every call is held to its target (`task_confinement.py`). Every
     `kubectl --context`, `--kubeconfig` and `kubeconfigContext` must name the target, and a
     call naming none gets the target, not the host cluster; `--cluster`, `--server`, `--user`
@@ -485,7 +494,11 @@ What the operator renders per profile, as built (amended 10/6):
     the argv rebuilt from that parse (the command words, then each flag as one
     `--name=value` token, then positionals), and its executor reads the parse for the
     kubeconfig, isolation and `get-credentials`, never parsing the argv again. The shim honours no
-    `KUBECONFIG` or `CLOUDSDK_*` override for a task, and says so. Profile calls hold at most
+    `KUBECONFIG` or `CLOUDSDK_*` override for a task, and says so. The one exception is on a worker
+    routed through kube-proxy, whose stock `kubectl` reads `KUBECONFIG`: there a `get-credentials`
+    files its loopback kubeconfig where `KUBECONFIG` names it, if that path is directly in the
+    kubeconfig directory and isn't a symlink. The file names the cluster the broker chose and
+    carries no credential (#7965). Profile calls hold at most
     `CREDENTIAL_PROXY_PROFILE_SLOTS` (default 4) of the broker's command slots, clamped to the
     background share: profile work is background, which holds at most the admitted count less two,
     so on a pod that admits three or more, interactive work keeps two admissions ([`credential-broker-exec-tier.md`](credential-broker-exec-tier.md) §4.2).
@@ -653,7 +666,9 @@ records there and the rule stops a routed worker's task; an unrouted worker's `k
 the broker's, under its two rules.
 
 **Evicted.** Node drains, spot preemptions, and GKE upgrades deliver `SIGTERM` with a
-grace period, and the adapter MUST trap it: flush the pending output buffer, publish
+grace period (a dispatch Job's pod is held by a PodDisruptionBudget against voluntary
+evictions, a scale-down or a drain, for its one task, #8135; a spot preemption still reaches
+it), and the adapter MUST trap it: flush the pending output buffer, publish
 terminal `failed` with `reason: worker-evicted`, exit 143. That keeps an infrastructure
 eviction distinguishable from an agent crash in the audit trail and in the breaker's
 failure classes - the same infra-vs-agent distinction the kanban board's forgiveness

@@ -122,8 +122,11 @@ after the upgrade.
 
 The `appVersion` in a checkout's `Chart.yaml` is a placeholder that never
 corresponds to a published image tag, so checkout installs must override
-**both** image tags with tags that exist (`latest` or a commit SHA — published
-on every push to `main`):
+**both** image tags with tags that exist. A `main` checkout's chart can be
+ahead of the newest release, so for a commit of `main` build its images, and
+set `global.imageRegistry` to the registry that holds them and both tags to the
+tag you pushed. GHCR carries releases: a release version, or `latest` for the
+newest release, as here:
 
 ```bash
 helm install kube-agents ./charts/kube-agents \
@@ -276,6 +279,15 @@ operator render the bus without its exporter sidecar, and the chart then
 renders no PodMonitoring or scrape alert for it. An `extraEnv` entry is the way to
 run the bus without the exporter: a null in `a2aBus.images.prometheusExporter` does
 not omit it, because the chart fills the field from its own pins.
+
+`a2aBus.hopImages` lists the NATS server versions a bus upgrade steps through
+on its way to `a2aBus.images.nats`, each with `version`, `name` (its
+`images.json` entry), `repository` and `tag`. The chart passes them to the
+operator as `A2A_NATS_HOP_IMAGES`, comma-separated `version=image` pairs, each
+image rendered like the four above but under the mirror as
+`<prefix>/<name>:<tag>`, the copy `make mirror-images` writes. An unset or empty
+list takes the chart's pins (`kube-agents.a2aBusHopImageDefaults`), which
+`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin.
 
 ### LiteLLM gateway
 
@@ -1005,6 +1017,17 @@ release where `operator.mcpServer.enabled` defaulted to `false` uses
 [MCP server page](https://gke-labs.github.io/kube-agents/reference/a2a-mcp/) is canonical for
 what it renders and how a client connects.
 
+### Scheduled runs (`operator.agentSchedules.enabled`)
+
+The operator runs `AgentSchedule` objects by default (`operator.agentSchedules.enabled: true`):
+it submits each due run to the A2A gateway as an unattended task and renders the built-in
+schedules. The one built-in row is the compliance-audit canary, which renders only where the fleet-audit profile is enabled (`profiles.fleetAudit.enabled`, off by default) and runs that audit daily in shadow. A user-created schedule is admitted but doesn't fire yet. Setting
+`operator.agentSchedules.enabled: false` sets `A2A_AGENT_SCHEDULES=false` on the controller
+manager: schedules are then stored and nothing fires, and the operator holds no trigger grant
+on the bus. An `A2A_AGENT_SCHEDULES` entry in `operator.extraEnv` still works and wins over the
+value. The [AgentSchedule page](https://gke-labs.github.io/kube-agents/operator/agentschedule-crd/)
+is canonical for what a schedule does.
+
 ### Card stop (`operator.cardStop.enabled`)
 
 `operator.cardStop.enabled: true` sets `A2A_CARD_STOP=true` on the controller manager, which
@@ -1456,14 +1479,15 @@ Exactly one owner creates the broker's KSA, depending on
 ### Secret metadata read access (`platformAgent.security.disallowSecretsRead`)
 
 `platformAgent.security.disallowSecretsRead` sets `spec.security.disallowSecretsRead` on the
-`PlatformAgent` CR. When unset (`null`, the default), a new install grants `get`, `list`, and
-`watch` on core `secrets` to `kubeagents:minimal:<ns>:<name>` so `<name>-kube-proxy` can serve
-redacted `Secret` metadata (`KUBE_PROXY_REDACT_SECRETS=true`), while an existing install keeps
-whatever `secrets` permission its `kubeagents:minimal:<ns>:<name>` `ClusterRole` already holds.
-Set `--set platformAgent.security.disallowSecretsRead=true` (or `--disallow-secrets-read=true` /
-`DISALLOW_SECRETS_READ=true` in `install.sh`) to omit `secrets` from the reader `ClusterRole`, or
-set `--set platformAgent.security.disallowSecretsRead=false` to grant `secrets` on an upgraded
-existing install.
+`PlatformAgent` CR. When unset (`null`, the default), a new install omits core `secrets` from
+`kubeagents:minimal:<ns>:<name>`, while an existing install keeps whatever `secrets` permission
+its `kubeagents:minimal:<ns>:<name>` `ClusterRole` already holds. An existing install whose
+`ClusterRole` was deleted or renamed is treated as new. Set
+`--set platformAgent.security.disallowSecretsRead=false` (or `--disallow-secrets-read=false` /
+`DISALLOW_SECRETS_READ=false` in `install.sh`) to grant `get`, `list`, and `watch` on `secrets`
+so `<name>-kube-proxy` can serve redacted `Secret` metadata (`KUBE_PROXY_REDACT_SECRETS=true`),
+or set `--set platformAgent.security.disallowSecretsRead=true` to omit `secrets` on an existing
+install that holds them.
 
 ### Admission policies
 
@@ -1495,6 +1519,21 @@ everyone but the operator's ServiceAccount from making or unmaking a built-in
 `AgentSchedule`. Nobody else may set, change or remove its
 `kubeagents.x-k8s.io/origin: builtin` label or its controller reference, on create or update, or change a built-in schedule's spec (except `spec.suspend`). The garbage collector may still orphan a schedule. Annotating a built-in schedule (`run-now`) or suspending it (`spec.suspend`) still
 works for anyone the RBAC lets write it.
+
+Another, `kube-agents-agentschedule-creator`, is generated from
+`k8s-operator/config/admission/agentschedule-creator-policy.yaml`. A user
+`AgentSchedule` runs at its creator's tier, named by its
+`kubeagents.x-k8s.io/created-by-backend` and `created-by-subject` annotations,
+so the policy keeps everyone but the operator's ServiceAccount from setting or
+changing them, or the `kubeagents.x-k8s.io/created-under-policy` annotation that
+names the policy a creator was written under (the operator admits a creator only
+when it names the live policy's uid). Anyone else's change to a schedule's spec (except `spec.suspend`)
+must remove them. Where it is rendered, the chart also sets
+`A2A_AGENTSCHEDULE_CREATOR_POLICY=true` on the operator. The operator reads the
+policy and its binding each time it reconciles a user schedule, and admits none
+while either is missing, loosened or exempts anyone but the operator itself, so with `admissionPolicy.enabled=false` or on
+Kubernetes 1.29 every user schedule reads `Accepted=False`
+(`CreatorPolicyMissing`).
 
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
@@ -1577,10 +1616,10 @@ with `platformAgent.harness.tuning.busReplicas: 1`), the two auth callouts, the 
 verifiers, the console, the A2A gateway, the provisioning Job (counted although it runs to
 completion, because the operator runs it again whenever its spec changes and about daily once
 its TTL removes it, with the rest of the release standing), and the
-`hermes-bridge` container in each agent pod: at the `api` default, or, when `operator.extraEnv`
-sets `A2A_BRIDGE_EXECUTOR` or `A2A_BRIDGE_RESOURCES` in any form, at no less than the agent
-container's size (the operator's fallback under `cli`), raised per key by any readable figure
-in `A2A_BRIDGE_RESOURCES`. The chart bounds the operator's reading of those values from above
+`hermes-bridge` container in each agent pod: at the operator's default, or, when `operator.extraEnv`
+sets `A2A_BRIDGE_RESOURCES` in any form, at no less than the agent
+container's size (a stand-in for an override the chart cannot read), raised per key by any readable figure
+in `A2A_BRIDGE_RESOURCES`. `A2A_BRIDGE_EXECUTOR` does not change the count. The chart bounds the operator's reading of those values from above
 rather than re-implementing it, so it can over-count; it never fails the render on them.
 It also counts the standing pods the operator renders only behind an opt-in operator flag,
 listed with their sizes in `files/flagged-pods.yaml` (such as the OKF memory curator when
@@ -1599,9 +1638,8 @@ election, with one gateway pod of surge room for a rollout, unless `operator.ext
 `A2A_GATEWAY_ELECTION` to `false`. It also counts the
 scope publisher's Job pod, sized in `files/transient-pods.yaml`, which the operator starts every
 15 minutes, one at a time, where the gateway pod admission policy is on (rendered by the chart,
-or `A2A_GATEWAY_POD_POLICY` set through `operator.extraEnv`) and `platformAgent.scope` names a
-folder, organization, Shared VPC host or Metrics Scope. A list added to the `PlatformAgent` by
-hand is not seen. The footprint summary prices that pod as if it ran all month, as it does the
+or `A2A_GATEWAY_POD_POLICY` set through `operator.extraEnv`), whatever `platformAgent.scope`
+declares. The footprint summary prices that pod as if it ran all month, as it does the
 provisioning Job, so it overstates both.
 It counts the session pods the gateway spawns on demand at their cap:
 `platformAgent.harness.tuning.maxSessions` (10 by default) times one session pod, from
@@ -1786,11 +1824,15 @@ inventory. It takes no target: it reads no cluster itself, and each cluster's
 checks run as a delegated `cluster` task. Its one parameter, `dry_run`, marks a
 shadow run. Its persona is the `persona-fleet-audit`
 image, built from `agents/fleet-audit/persona`, and its report scripts are in the
-`a2a-worker` image under `/opt/kube-agents/scripts/fleet-audit`. `profiles.fleetAudit.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+`a2a-worker` image under `/opt/kube-agents/scripts/fleet-audit`. `profiles.fleetAudit.{description,persona.image,harness,allowedTiers,delegates,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a scheduled audit runs
 at. It has no `read` tier until its persona can do an on-demand run, since a
-`read` tier would make it a delegate target of every chat session. No schedule
-runs on it yet.
+`read` tier would make it a delegate target of every chat session. With it
+enabled and the operator's schedules on, the operator runs the
+`compliance-audit-canary` built-in on it daily and the
+`fleet-consistency-drift-canary` built-in weekly, shadow runs that keep their
+reports in the report store and post nothing. Its children go to the `cluster` profile,
+which must list `unattended` for a scheduled run's children.
 
 `profiles.custom` is a list of profiles of your own, rendered when
 `platformAgent.enabled` is set, like the built-ins. Each entry renders one

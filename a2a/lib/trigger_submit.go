@@ -100,8 +100,10 @@ func ValidateScheduleDelivery(d ScheduleDelivery) error {
 	return nil
 }
 
-// ScheduleRef names the AgentSchedule a submission is for, for the record
-// and the audit log: the gateway does not read it back from Kubernetes.
+// ScheduleRef names the AgentSchedule a submission is for: the record and the
+// audit log carry it, and with the schedule check on (A2A_SCHEDULE_CHECK) the
+// gateway holds the submission to the AgentSchedule of that name, read from
+// its own watch of the install's namespace.
 type ScheduleRef struct {
 	Namespace string `json:"namespace"`
 	Name      string `json:"name"`
@@ -130,12 +132,33 @@ type TriggerSubmit struct {
 	Skills []string `json:"skills,omitempty"`
 	// Parameters are the task's parameters, as any submission's.
 	Parameters map[string]string `json:"parameters,omitempty"`
-	// ActiveDeadlineSeconds bounds the run; zero takes the profile's.
+	// ActiveDeadlineSeconds is validated and not yet applied: the run has
+	// the profile's deadline (#8276). Applying it needs the schedule
+	// reconciler's Lost deadline to follow first, or an older operator
+	// records a shorter run Lost while it still runs.
 	ActiveDeadlineSeconds int64 `json:"activeDeadlineSeconds,omitempty"`
-	// MaxTurns bounds the run's turns; zero takes the profile's.
+	// MaxTurns caps each of the run's turns' model calls below its profile's
+	// per-turn budget: the
+	// gateway carries it on the task (TaskParameters.MaxTurns), and the
+	// worker runs the task with the lower of the two (#8121).
 	MaxTurns int32 `json:"maxTurns,omitempty"`
 	// Delivery is where the result goes.
 	Delivery ScheduleDelivery `json:"delivery"`
+	// Creator is a user schedule's creator (#5624, Track 7): the verified
+	// requester the schedule tool stamped on it (its
+	// kubeagents.x-k8s.io/created-by-backend and created-by-subject
+	// annotations), the person whose tier the run goes at. Required on an
+	// origin user submission, and never on a built-in one, which runs at the
+	// unattended tier for no person.
+	Creator *TriggerCreator `json:"creator,omitempty"`
+}
+
+// TriggerCreator is a user schedule's creator: a backend and the install's
+// pseudonym for the person on it, the pair tier membership is keyed on
+// (ValidateRequester's shape).
+type TriggerCreator struct {
+	Backend string `json:"backend"`
+	Subject string `json:"subject"`
 }
 
 // TriggerClaim is the trigger as a submission names it: the fields
@@ -173,15 +196,28 @@ func ValidateTriggerSubmit(source string, s TriggerSubmit) error {
 	if !ValidSubjectToken(source) {
 		return fmt.Errorf("trigger source %q is not a dot-free DNS-1123 label", source)
 	}
-	if err := ValidateTrigger(s.Trigger.Name, s.Trigger.Origin, s.Trigger.Stream, s.Trigger.Script); err != nil {
-		return err
-	}
-	bind := validateEventSubmit
-	if source == TriggerSourceSchedule {
-		bind = validateScheduleSubmit
-	}
-	if err := bind(source, s); err != nil {
-		return err
+	if s.Trigger.Origin == TriggerOriginUser {
+		// A user schedule's run (#5624): its tier is its creator's, so it
+		// binds no trigger to its grant and runs no script and writes no
+		// report stream; ValidateTrigger, which every holder of a trigger
+		// shares, stays builtin-only.
+		if err := validateUserScheduleSubmit(source, s); err != nil {
+			return err
+		}
+	} else {
+		if err := ValidateTrigger(s.Trigger.Name, s.Trigger.Origin, s.Trigger.Stream, s.Trigger.Script); err != nil {
+			return err
+		}
+		if s.Creator != nil {
+			return fmt.Errorf("a %s trigger's submission names no creator", s.Trigger.Origin)
+		}
+		bind := validateEventSubmit
+		if source == TriggerSourceSchedule {
+			bind = validateScheduleSubmit
+		}
+		if err := bind(source, s); err != nil {
+			return err
+		}
 	}
 	if !ValidSubjectToken(s.Profile) {
 		return fmt.Errorf("profile %q is not a DNS-1123 label", s.Profile)
@@ -228,6 +264,33 @@ func validateScheduleSubmit(source string, s TriggerSubmit) error {
 	}
 	if s.Schedule.Name != name {
 		return fmt.Errorf("trigger %q does not name schedule %q", s.Trigger.Name, s.Schedule.Name)
+	}
+	return validateIdempotencyKey(s.IdempotencyKey, s.Schedule)
+}
+
+// validateUserScheduleSubmit checks a user schedule's submission: the
+// schedule source only; a trigger named schedule/<name>, both dot-free
+// DNS-1123 labels, with no stream and no script; the schedule it names and a
+// key for a run of it; and a creator in the form tier membership is keyed on.
+func validateUserScheduleSubmit(source string, s TriggerSubmit) error {
+	if source != TriggerSourceSchedule {
+		return fmt.Errorf("an origin %s submission comes from the %s source only, not %q", TriggerOriginUser, TriggerSourceSchedule, source)
+	}
+	src, name, _ := strings.Cut(s.Trigger.Name, "/")
+	if src != source || !ValidSubjectToken(name) {
+		return fmt.Errorf("trigger name %q is not %s/<schedule> for source %q", s.Trigger.Name, source, source)
+	}
+	if s.Trigger.Stream != "" || s.Trigger.Script != "" {
+		return fmt.Errorf("a user schedule's run writes no report stream and runs no script")
+	}
+	if !validDNS1123Label(s.Schedule.Namespace) || s.Schedule.Name != name {
+		return fmt.Errorf("trigger %q does not name schedule %s/%s", s.Trigger.Name, s.Schedule.Namespace, s.Schedule.Name)
+	}
+	if s.Creator == nil {
+		return fmt.Errorf("a user schedule's submission names no creator")
+	}
+	if err := ValidateRequester(s.Creator.Backend, s.Creator.Subject); err != nil {
+		return fmt.Errorf("creator: %w", err)
 	}
 	return validateIdempotencyKey(s.IdempotencyKey, s.Schedule)
 }
@@ -314,6 +377,18 @@ const (
 	TriggerRefusedProfileUnknown = "profile_unknown"
 	TriggerRefusedTierNotAllowed = "tier_not_allowed"
 	TriggerRefusedUnavailable    = "unavailable"
+	// TriggerRefusedCreatorUnauthorized refuses a user schedule's run whose
+	// creator isn't accepted (#5624): the backend is off, its allowlist no
+	// longer admits them, or the target profile's allowlist excludes them.
+	// Not retried; the reconciler counts it in skipCounts.creatorUnauthorized.
+	TriggerRefusedCreatorUnauthorized = "creator_unauthorized"
+	// TriggerRefusedRunClaimsOff refuses every user schedule's run while the
+	// gateway mints no run claims (A2A_MINT_RUN_CLAIMS off, #5624): a user
+	// run never goes without its scheduledRun marker, which the broker's
+	// scheduled-work rule reads. Not retried; the reconciler counts it in
+	// skipCounts.runClaimsOff. Turning the switch on is what enables user
+	// schedules.
+	TriggerRefusedRunClaimsOff = "run_claims_off"
 )
 
 // A trigger's status query (#5617): what state is one task the gateway
@@ -445,4 +520,61 @@ type TriggerStatusReply struct {
 	// only a token the gateway knows (its reason tables). Omitted otherwise.
 	// The reconciler stores it on the run (AgentScheduleRun.reason).
 	Reason string `json:"reason,omitempty"`
+	// DeliveryReason is why the report was not posted, or may not have been:
+	// one of the ScheduleReport* reason tokens below, sent only beside a
+	// Delivery of post_failed or post_unknown, and never the chat platform's
+	// or the gateway's error text, which stays in the report record and the
+	// gateway's log. Omitted otherwise, and by a gateway from before the
+	// field. The reconciler stores it on the run
+	// (AgentScheduleRun.deliveryReason).
+	DeliveryReason string `json:"deliveryReason,omitempty"`
+}
+
+// Why a scheduled report was not posted (Delivery post_failed) or may not
+// have been (post_unknown): the classes the gateway can tell apart from the
+// type or code of the failure, never from its text. The set is fixed; a
+// failure in none of the classes is ScheduleReportOther.
+const (
+	// ScheduleReportChannelRefused: the channel was refused. The chat
+	// platform refused the post (the bot is not a member, or the channel is
+	// archived or not found), or the gateway's own check of the channel did
+	// before posting (a channel shared outside the workspace, a direct
+	// message, a malformed id).
+	ScheduleReportChannelRefused = "channel_refused"
+	// ScheduleReportCredentialRefused: the chat platform refused the
+	// gateway's credential (the bot token or app credential is invalid,
+	// revoked, expired or lacks the scope to post).
+	ScheduleReportCredentialRefused = "credential_refused" // #nosec G101 -- a reason token, not a credential
+	// ScheduleReportRateLimited: the chat platform rate-limited the post.
+	ScheduleReportRateLimited = "rate_limited"
+	// ScheduleReportPlatformUnavailable: the chat platform could not be
+	// reached, timed out, or answered with a server error.
+	ScheduleReportPlatformUnavailable = "platform_unavailable"
+	// ScheduleReportRouteUnavailable: the gateway's own notify route did not
+	// take the post (stopping, not started, or its queue full).
+	ScheduleReportRouteUnavailable = "route_unavailable"
+	// ScheduleReportNoAnswer: the post was handed to the route and no answer
+	// came back in time (post_unknown).
+	ScheduleReportNoAnswer = "no_answer"
+	// ScheduleReportOutcomeLost: a post started and its outcome was never
+	// recorded, as when the gateway stopped mid-post (post_unknown).
+	ScheduleReportOutcomeLost = "outcome_lost"
+	// ScheduleReportNoTime: the batch the run's terminal came in had no time
+	// left to post, and the try could not go back for another (post_failed).
+	ScheduleReportNoTime = "no_time"
+	// ScheduleReportRecordUnavailable: the gateway could not read or write
+	// the report's record, so it posted nothing more.
+	ScheduleReportRecordUnavailable = "record_unavailable"
+	// ScheduleReportOther: a failure in none of the classes above.
+	ScheduleReportOther = "other"
+)
+
+// ScheduleReportReasons lists every DeliveryReason token, for the tests that
+// keep the gateway, this list and the operator's copy in step.
+func ScheduleReportReasons() []string {
+	return []string{
+		ScheduleReportChannelRefused, ScheduleReportCredentialRefused, ScheduleReportRateLimited, ScheduleReportPlatformUnavailable,
+		ScheduleReportRouteUnavailable, ScheduleReportNoAnswer, ScheduleReportOutcomeLost,
+		ScheduleReportNoTime, ScheduleReportRecordUnavailable, ScheduleReportOther,
+	}
 }

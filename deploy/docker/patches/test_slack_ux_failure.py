@@ -375,6 +375,13 @@ class MarkTest(FlagOn):
         self.assertEqual(chat["choices"], [{"text": runtime.OFFER_LABEL}])
         self.assertNotIn("[next:", chat["detail"])
 
+    def test_a_command_hidden_by_a_format_character_leaves_the_try_again(self):
+        # The button strips the zero-width character and refuses the command it reveals,
+        # so the layout must read the step the same way or the reply has no button at all.
+        for step in ("/session\u200b", "delegate\u200b: check", "st\u200bop"):
+            chat = runtime.layout(REPLY + f"\n\n[next: {step}]", True)
+            self.assertEqual(chat["choices"], [{"text": runtime.OFFER_LABEL}], step)
+
     def test_an_unmarked_reply_keeps_its_declared_line(self):
         # Only a failure wake's reply is drawn here; any other is upstream's, line and all.
         self.assertEqual(self.draw(_event(), content=DECLARED_REPLY), _render(DECLARED_REPLY))
@@ -647,9 +654,6 @@ class ApplyTest(unittest.TestCase):
             + applier.START_ANCHOR
             + "        finally:\n"
             + "            pass\n",
-            applier.SLACK_ADAPTER: "from typing import Optional\n\n\nclass SlackAdapter:\n"
-            + applier.BLOCKS_ANCHOR
-            + "        return None\n",
             applier.RUN_TURN: "class R:\n    async def _run_agent_queued_followup(self, turn_ctx, pending_event):\n"
             + applier.FOLLOWUP_ANCHOR
             + "        return None\n",
@@ -660,9 +664,8 @@ class ApplyTest(unittest.TestCase):
 
     def test_each_file_gets_its_call_and_a_second_run_is_refused(self):
         applier.apply(self.root)
-        for rel in (applier.NOTIFIER, applier.BASE, applier.SLACK_ADAPTER, applier.RUN_TURN):
+        for rel in (applier.NOTIFIER, applier.BASE, applier.RUN_TURN):
             self.assertIn(applier.BUILD_MARKER, (self.root / rel).read_text())
-        self.assertIn("def _kage_upstream_maybe_blocks(", (self.root / applier.SLACK_ADAPTER).read_text())
         verifier.check_callers(self.root)
         with self.assertRaises(SystemExit):
             applier.apply(self.root)
@@ -670,7 +673,7 @@ class ApplyTest(unittest.TestCase):
     def test_the_verifier_refuses_a_call_whose_import_is_gone(self):
         applier.apply(self.root)
         imported = applier.GATEWAY_IMPORT.strip().splitlines()[-1]
-        for rel in (applier.NOTIFIER, applier.BASE, applier.SLACK_ADAPTER, applier.RUN_TURN):
+        for rel in (applier.NOTIFIER, applier.BASE, applier.RUN_TURN):
             with self.subTest(rel=rel):
                 path = self.root / rel
                 patched = path.read_text()
@@ -731,19 +734,6 @@ class ApplyTest(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx:
                     verifier.check_callers(self.root)
                 self.assertIn("does not make", str(ctx.exception))
-
-    def test_the_verifier_reads_maybe_blocks_on_the_slack_adapter_only(self):
-        applier.apply(self.root)
-        path = self.root / applier.SLACK_ADAPTER
-        patched = path.read_text()
-        upstream = patched.replace("class SlackAdapter:", "class Other:") + (
-            "\n\nclass SlackAdapter:\n" + applier.BLOCKS_ANCHOR + "        return None\n"
-            "\n    def _kage_upstream_maybe_blocks(self, content):\n        return None\n"
-        )
-        path.write_text(upstream)
-        with self.assertRaises(SystemExit) as ctx:
-            verifier.check_callers(self.root)
-        self.assertIn("SlackAdapter._maybe_blocks does not make", str(ctx.exception))
 
     def test_the_verifier_refuses_a_call_reading_a_name_nothing_binds(self):
         path = self.root / applier.RUN_TURN

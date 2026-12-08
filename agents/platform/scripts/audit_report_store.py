@@ -34,6 +34,12 @@ escaped again, so `gitlab.com%2Fgroup%252Frepo`):
     PUT    /v1/audit-reports/<audit>/<key>/runs/<stamp>    write a ring entry, prune
     GET    /v1/audit-reports/<audit>/<key>/runs/started-<run>  one run-start record
     PUT    /v1/audit-reports/<audit>/<key>/runs/started-<run>  write a run-start record, prune
+    GET    /v1/audit-reports/<audit>/<key>/runs/declared-<run> one run's declared-intent record
+    PUT    /v1/audit-reports/<audit>/<key>/runs/declared-<run> write it once, prune
+    GET    /v1/audit-reports/<audit>/<key>/runs/state-<run>    one run's state record
+    PUT    /v1/audit-reports/<audit>/<key>/runs/state-<run>    write it once, prune
+    GET    /v1/audit-reports/<audit>/<key>/runs/report-<run>   one run's report record
+    PUT    /v1/audit-reports/<audit>/<key>/runs/report-<run>   write it once, prune
     PUT    /v1/audit-reports/<audit>/<key>/latest          copy a ring entry to latest
     DELETE /v1/audit-reports/<audit>/<key>/latest          drop latest (idempotent)
 
@@ -55,8 +61,8 @@ vouch for another envelope; otherwise, or with no sidecar (an envelope written
 before this, or by the file store directly), there is no header. The
 envelope's bytes are never changed.
 
-A run-start record (#6812) is the one name on the run routes that is not a
-stamp: `started-<run>`, with <run> the run's id (a DNS-1123 label: a profile
+A run-start record (#6812) is one of the names on the run routes that are
+not a stamp: `started-<run>`, with <run> the run's id (a DNS-1123 label: a profile
 task's id, or the id `start` made for a run in the shell). `start` writes it
 and `finish` rewrites it with `done_at`, so a reader can tell a stream whose
 newest run started and never finished. It is kept in a sibling directory,
@@ -84,6 +90,33 @@ the stream's store: a PUT for a store that does not exist yet is answered 404,
 because a store that exists is one a run has published to, so a stream's first
 run for a repository is not tracked.
 
+A run's declared-intent record (#7950) is another name on the run routes
+that is not a stamp: `declared-<run>`, with <run> the id of a scheduled
+built-in run, holding the result of the declared-intent search the broker ran
+itself for that run when the run asked for it with an empty PUT
+(credential_proxy.report_declared_permitted), and `finish` reads it back. It is kept outside every stream's store, under
+`_declared/<audit>/<owner>/<name>/<run>.json`: `_` is no audit id, so the
+stream list never reads it, and a run that publishes nothing (a shadow run's
+preview) still has its record. So a PUT creates the directories it needs. A
+record is a JSON object (DECLARED_MAX_BYTES) whose `run_id` is the name's;
+what else it says is `finish`'s to check. It is written once: a PUT of the
+same bytes again (a retried write) is answered 204, and a PUT of other bytes
+for a run that has its record is refused 409, so nothing written later
+replaces the search result `finish` reads. Each store keeps the newest
+DECLARED_HISTORY, by modification time, a bound on disk. The writer header is
+checked as on a ring entry's PUT and not kept: the record is no report.
+
+A run's state and report records (#5619) are kept the same way: `state-<run>`
+under `_state/` and `report-<run>` under `_report/`, each a JSON object whose
+`run_id` is the name's, written once, under its own cap (STATE_MAX_BYTES,
+REPORT_RECORD_MAX_BYTES) and history (STATE_HISTORY, REPORT_RECORD_HISTORY).
+They hold an audit's run-over-run state and the report a reader reads, for an
+audit that keeps them (the upgrade retrospective). Separate caps let the two
+grow independently. The broker lets only the run's own task write its
+records, or the shell write the one-time seed's
+(credential_proxy.report_run_record_permitted). Which record is current is the
+reader's to decide (report_status.current_run_record).
+
 The path is read from the raw request path, not the decoded one, because the
 key's `%2F` is what keeps it one segment. The token is never logged.
 """
@@ -93,6 +126,7 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import dataclasses
 import errno
 import fcntl
 import hashlib
@@ -192,6 +226,36 @@ RUN_START_RECEIVED_KEY = "received_at"
 # strings, `scheduled` a boolean.
 RUN_START_LISTED_KEYS = ("run_id", "started_at", "received_at", "scheduled", "done_at", "outcome")
 RUN_START_OUTCOME_MAX_CHARS = 64
+
+# A run's declared-intent record (#7950; the module docstring). The broker's
+# REPORT_DECLARED_PREFIX mirrors the prefix, which test_audit_report_routes.py
+# holds equal.
+DECLARED_PREFIX = "declared-"
+DECLARED_DIR = "_declared"
+DECLARED_NAME_RE = re.compile(rf"^{DECLARED_PREFIX}(?P<run>{_RUN_ID})\Z")
+DECLARED_HISTORY = 8
+DECLARED_MAX_BYTES = 256 * 1024
+
+# A run's state and report records (#5619; the module docstring): the
+# collector's run-over-run state, and the report a reader reads, for an audit
+# that keeps them (the upgrade retrospective). Kept as declared-intent records
+# are, outside every stream's store, each kind with its own cap so the two
+# grow independently. The broker's REPORT_STATE_PREFIX and
+# REPORT_REPORT_PREFIX mirror the prefixes, which test_audit_report_routes.py
+# holds equal.
+STATE_PREFIX = "state-"
+STATE_DIR = "_state"
+STATE_NAME_RE = re.compile(rf"^{STATE_PREFIX}(?P<run>{_RUN_ID})\Z")
+STATE_HISTORY = 14
+STATE_MAX_BYTES = 1 << 20
+REPORT_RECORD_PREFIX = "report-"
+REPORT_RECORD_DIR = "_report"
+REPORT_RECORD_NAME_RE = re.compile(rf"^{REPORT_RECORD_PREFIX}(?P<run>{_RUN_ID})\Z")
+REPORT_RECORD_HISTORY = 14
+REPORT_RECORD_MAX_BYTES = 1 << 20
+# The one-time seed's run id (credential_proxy.REPORT_SEED_RUN): never pruned,
+# so a stream whose runs never saved a record still has it to start from.
+SEED_RUN = "seed"
 
 AUDIT_REPORTS_PREFIX = "/v1/audit-reports"
 AUDIT_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
@@ -1199,6 +1263,10 @@ def _handle_store(
         if method != "GET":
             raise Refused(405, "method not allowed")
         return 200, [entry[: -len(".json")] for entry in reversed(_ring_of(root, store))], None
+    kept = _kept_record_of(rest[1])
+    if kept is not None:
+        kind, run_id = kept
+        return _handle_kept(kind, root, method, audit_id, store, run_id, body, writer)
     run_id = _run_start_id(rest[1])
     if run_id is not None:
         return _handle_run_start(root, method, audit_id, store, run_id, body, writer)
@@ -1233,6 +1301,138 @@ def _handle_store(
                 os.close(runs_fd)
         return 204, None, None
     raise Refused(405, "method not allowed")
+
+
+@dataclasses.dataclass(frozen=True)
+class _KeptRecord:
+    """A per-run record kept outside every stream's store, `<dir>/<audit>/<owner>/<name>/<run>.json`.
+
+    Each is a JSON object naming its run (`run_id`), written once, under a cap
+    of its own, and pruned to the newest `history` by modification time.
+    """
+
+    label: str
+    name_re: re.Pattern[str]
+    dir: str
+    history: int
+    max_bytes: int
+    # Run ids the prune never removes: the one-time seed a live stream starts
+    # from until a run of its own saves a record (#5619).
+    kept_runs: tuple[str, ...] = ()
+
+
+DECLARED_RECORD = _KeptRecord("declared-intent record", DECLARED_NAME_RE, DECLARED_DIR, DECLARED_HISTORY, DECLARED_MAX_BYTES)
+STATE_RECORD = _KeptRecord("state record", STATE_NAME_RE, STATE_DIR, STATE_HISTORY, STATE_MAX_BYTES, (SEED_RUN,))
+REPORT_RECORD = _KeptRecord(
+    "report record", REPORT_RECORD_NAME_RE, REPORT_RECORD_DIR, REPORT_RECORD_HISTORY, REPORT_RECORD_MAX_BYTES, (SEED_RUN,)
+)
+# Every kept record kind, in the order _handle_store tries their names.
+KEPT_RECORDS = (DECLARED_RECORD, STATE_RECORD, REPORT_RECORD)
+
+
+def _kept_record_of(name: str) -> tuple[_KeptRecord, str] | None:
+    """The kept-record kind and run id a run name carries, or None for any other name."""
+    for kind in KEPT_RECORDS:
+        match = kind.name_re.match(name)
+        if match:
+            return kind, match.group("run")
+    return None
+
+
+def _validated_kept(kind: _KeptRecord, body: bytes, run_id: str) -> bytes:
+    """A kept record's body, once it is a JSON object naming this run (the module docstring)."""
+    if len(body) > kind.max_bytes:
+        raise Refused(413, f"a {kind.label} is over {kind.max_bytes} bytes")
+    try:
+        record = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise Refused(400, "the body is not JSON") from None
+    if not isinstance(record, dict):
+        raise Refused(400, "the body is not a JSON object")
+    if record.get("run_id") != run_id:
+        raise Refused(400, f"the {kind.label} names another run")
+    return body
+
+
+def _handle_kept(
+    kind: _KeptRecord, root: str, method: str, audit_id: str, store: list[str], run_id: str, body: bytes, writer: str | None
+) -> tuple[int, bytes | list | None, str | None]:
+    """GET or PUT one run's kept record, `<dir>/<audit>/<owner>/<name>/<run>.json`."""
+    parts = [kind.dir, *store]
+    name = f"{run_id}.json"
+    if method == "GET":
+        with _DirChain(root, parts, create=False) as chain, _locked(chain.fd):
+            data = _read_at(chain.fd, name)
+        if len(data) > kind.max_bytes:
+            # Only a file written straight to the volume can be this large.
+            raise Refused(409, f"the stored {kind.label} is over {kind.max_bytes} bytes")
+        return 200, data, None
+    if method == "PUT":
+        # Checked as on a ring entry's PUT; not kept, since the record is no report.
+        _validated_writer(writer, audit_id)
+        data = _validated_kept(kind, body, run_id)
+        with _DirChain(root, parts, create=True) as chain, _locked(chain.fd):
+            # Written once, under the lock: the same bytes again is a retry.
+            try:
+                existing = _read_at(chain.fd, name)
+            except Refused as exc:
+                if exc.status != 404:
+                    raise
+                existing = None
+            if existing is not None:
+                if existing != data:
+                    raise Refused(409, f"this run's {kind.label} is written already")
+                return 204, None, None
+            _write_at(chain.fd, name, data)
+            try:
+                _prune_kept(kind, chain.fd)
+            except Exception as exc:  # noqa: BLE001 - the record is written; extra records cost disk only
+                LOGGER.warning("%s prune failed for %s: %s", kind.label, audit_id, exc)
+        return 204, None, None
+    raise Refused(405, "method not allowed")
+
+
+# A temp file _write_at left behind (a crash between create and rename) is
+# dropped by the prune once it is this old; a younger one may be a write in
+# flight in another listener.
+KEPT_STALE_TEMP_SECONDS = 3600
+
+
+def _prune_kept(kind: _KeptRecord, dir_fd: int) -> None:
+    """Keep the newest `kind.history` records by modification time; drop every other file.
+
+    Each entry is decided on its own, so one that can't be removed (a
+    directory, or a race with another prune) doesn't stop the rest. A
+    directory is never removed; a record-named symlink or other non-regular
+    file is dropped as a stray; a dot-named temp file only once it is stale.
+    """
+    records = []
+    now = time.time()
+    for entry in _listdir(dir_fd):
+        stem = entry[: -len(".json")] if entry.endswith(".json") else None
+        try:
+            info = os.stat(entry, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            continue
+        if stem is not None and RUN_ID_RE.match(stem) and stat.S_ISREG(info.st_mode):
+            if stem not in kind.kept_runs:
+                records.append((info.st_mtime_ns, entry))
+            continue
+        if entry.startswith(".") and now - info.st_mtime < KEPT_STALE_TEMP_SECONDS:
+            continue
+        _unlink_quietly(dir_fd, entry)
+    records.sort()
+    for _, entry in records[: -kind.history]:
+        _unlink_quietly(dir_fd, entry)
+
+
+def _unlink_quietly(dir_fd: int, name: str) -> None:
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except OSError as exc:
+        LOGGER.warning("kept-record prune could not remove %s: %s", name, exc)
 
 
 def _run_start_id(name: str) -> str | None:

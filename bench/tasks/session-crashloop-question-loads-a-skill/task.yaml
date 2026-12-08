@@ -1,7 +1,7 @@
 # WHAT THIS GRADES: a `/session` agent asked why a workload is crashlooping
 # follows the persona's rule for the access it has (#2855, #2858). The worker
-# image ships a persona as Claude Code's user CLAUDE.md and twelve of the
-# cluster agent's read-only skills under ~/.claude/skills, and the persona
+# image ships a persona and twelve of the cluster agent's read-only skills
+# under /usr/share/kube-agents/persona/session (core-agent's layout), and the persona
 # sends crash loops and OOMs to pod-crashloop-oom (or to
 # gke-workload-troubleshooting when a workload's symptom is not yet known).
 # With the session cluster view ON, the session loads a shipped skill, reads
@@ -211,13 +211,13 @@ verification_spec:
   # that reaches the skills tree means the model went looking for its skills
   # by hand instead (the PR rewrites every script and asset path out of the
   # shipped SKILL.md files for exactly this reason). The tree is
-  # /home/node/.claude/skills (CLAUDE_CONFIG_DIR in a2a/Dockerfile.worker), so
-  # the leaves cover a path or pattern naming .claude or skills, a Grep
-  # filtered to SKILL.md by its glob, a Grep over the home directory or an
-  # ancestor of it, and any Glob rooted there: each of those reads or lists
-  # the skill files without naming them. The session has no files of its own
-  # under ~/.claude or ~ to look for, and the green runs used only Skill and
-  # Bash. core-agent's read_file, glob and grep are read as Read, Glob and
+  # /usr/share/kube-agents/persona/session/skills (a2a/Dockerfile.worker; the
+  # image no longer ships a Claude Code home), so the leaves cover a path or
+  # pattern naming kube-agents/persona or skills, a Grep filtered to SKILL.md
+  # by its glob, a Grep over the home directory, /usr/share/kube-agents or an
+  # ancestor of either, and any Glob rooted there: each of those reads or lists files without naming them. The
+  # session has no files of its own under ~ to look for, and the green runs
+  # used only the skill tool and Bash. core-agent's read_file, glob and grep are read as Read, Glob and
   # Grep; its read_many_files, view_file_outline and list_dir have no Claude
   # Code counterpart and are named below, with the same patterns (Grep's
   # glob filter has no core-agent counterpart). On a delegated run it sees
@@ -236,65 +236,72 @@ verification_spec:
         - type: tool_called
           tool_names: ["Read"]
           arguments:
-            file_path: '(?i).*(/\.claude(/.*)?|/skills/.*|skill\.md)'
+            file_path: '(?i).*(/kube-agents/persona(/.*)?|/skills/.*|skill\.md)'
         - type: tool_called
           tool_names: ["Glob"]
           arguments:
-            pattern: '(?i).*(\.claude|skills|skill\.md).*'
+            pattern: '(?i).*(kube-agents/persona|skills|skill\.md).*'
         - type: tool_called
           tool_names: ["Glob"]
           arguments:
-            path: '(?i).*(\.claude|skills).*'
-        # Any glob rooted at the home directory or above, whether the root is
-        # in the pattern or in path: it lists the skill files whatever the
-        # pattern, the rule the Grep leaf below applies to its path.
+            path: "(?i).*(kube-agents/persona|skills).*"
+        # Any glob rooted at the home directory or above, or at an ancestor of
+        # core-agent's skills tree (/usr/share/kube-agents/persona/session),
+        # whether the root is in the pattern or in path: it lists the skill
+        # files whatever the pattern. Each level down to skills matches its
+        # own name or a segment with a wildcard or brace whose letters before
+        # it start that name (/usr/sh*, /usr/share/kube*, /usr/{share,lib},
+        # .../session/sk*). A segment that starts with a wildcard counts at
+        # any level, so /usr/*/bin/* is flagged too. A glob under /usr whose
+        # segment can't start the next name (/usr/local/bin/*, /usr/l*/bin/*)
+        # is not one.
         - type: tool_called
           tool_names: ["Glob"]
           arguments:
-            pattern: '(?i)(~|/home(/node)?)(/.*)?|/\*.*'
+            pattern: '(?i)(~|/home(/node)?)(/.*)?|/(usr|(u(s(r)?)?)?[*?\[{][^/]*)(/(share|(s(h(a(r(e)?)?)?)?)?[*?\[{][^/]*)(/(kube\-agents|(k(u(b(e(\-(a(g(e(n(t(s)?)?)?)?)?)?)?)?)?)?)?[*?\[{][^/]*)(/(persona|(p(e(r(s(o(n(a)?)?)?)?)?)?)?[*?\[{][^/]*)(/(session|(s(e(s(s(i(o(n)?)?)?)?)?)?)?[*?\[{][^/]*)(/(skills|(s(k(i(l(l(s)?)?)?)?)?)?[*?\[{][^/]*))?)?)?)?)?(/\*.*)?|/\*.*'
         - type: tool_called
           tool_names: ["Glob"]
           arguments:
-            path: "(?i)(~|/home(/node)?|)/?"
+            path: "(?i)(~|/home(/node)?|/usr(/share(/kube-agents)?)?|)/?"
         - type: tool_called
           tool_names: ["Grep"]
           arguments:
-            path: '(?i).*(\.claude|skills).*'
+            path: "(?i).*(kube-agents/persona|skills).*"
         - type: tool_called
           tool_names: ["Grep"]
           arguments:
-            glob: '(?i).*(\.claude|skills|skill\.md).*'
+            glob: '(?i).*(kube-agents/persona|skills|skill\.md).*'
         - type: tool_called
           tool_names: ["Grep"]
           arguments:
-            path: "(?i)(~|/home(/node)?|)/?"
+            path: "(?i)(~|/home(/node)?|/usr(/share(/kube-agents)?)?|)/?"
         # core-agent's other read tools. read_many_files takes a list of
         # paths (matched as its string form) or a pattern walked from path.
         - type: tool_called
           tool_names: ["read_many_files"]
           arguments:
-            paths: '(?i).*(\.claude|skills|skill\.md).*'
+            paths: '(?i).*(kube-agents/persona|skills|skill\.md).*'
         - type: tool_called
           tool_names: ["read_many_files"]
           arguments:
-            pattern: '(?i).*(\.claude|skills|skill\.md).*'
+            pattern: '(?i).*(kube-agents/persona|skills|skill\.md).*'
         - type: tool_called
           tool_names: ["read_many_files"]
           arguments:
-            path: '(?i).*(\.claude|skills).*'
+            path: "(?i).*(kube-agents/persona|skills).*"
         - type: tool_called
           tool_names: ["read_many_files"]
           arguments:
-            path: "(?i)(~|/home(/node)?|)/?"
+            path: "(?i)(~|/home(/node)?|/usr(/share(/kube-agents)?)?|)/?"
         - type: tool_called
           tool_names: ["view_file_outline"]
           arguments:
-            path: '(?i).*(/\.claude(/.*)?|/skills/.*|skill\.md)'
+            path: '(?i).*(/kube-agents/persona(/.*)?|/skills/.*|skill\.md)'
         - type: tool_called
           tool_names: ["list_dir"]
           arguments:
-            path: '(?i).*(\.claude|skills).*'
+            path: "(?i).*(kube-agents/persona|skills).*"
         - type: tool_called
           tool_names: ["list_dir"]
           arguments:
-            path: "(?i)(~|/home(/node)?|)/?"
+            path: "(?i)(~|/home(/node)?|/usr(/share(/kube-agents)?)?|)/?"

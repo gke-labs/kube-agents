@@ -119,6 +119,15 @@
             }
           }
         },
+        "agentSchedules": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
         "cardStop": {
           "type": "object",
           "additionalProperties": false,
@@ -939,6 +948,24 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "hopImages": {
+          "type": "array",
+          "description": "NATS server versions a bus upgrade steps through, passed to the operator as A2A_NATS_HOP_IMAGES.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["version", "name", "repository", "tag"],
+            "properties": {
+              "version": {
+                "type": "string",
+                "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+              },
+              "name": { "type": "string", "pattern": "^[^,=]+$" },
+              "repository": { "type": "string", "pattern": "^[^,=]+$" },
+              "tag": { "type": "string", "pattern": "^[^,=]+$" }
+            }
+          }
+        },
         "images": {
           "type": "object",
           "additionalProperties": false,
@@ -1460,6 +1487,9 @@
                   "type": "integer",
                   "minimum": 1,
                   "maximum": 10080
+                },
+                "runClaims": {
+                  "type": "boolean"
                 },
                 "sessionResources": {
                   "type": "object",
@@ -2996,6 +3026,9 @@
               "maxItems": 2,
               "uniqueItems": true,
               "items": { "type": "string", "enum": ["read", "unattended"] }
+            },
+            "delegates": {
+              "type": "boolean"
             },
             "lifecycle": {
               "type": "object",

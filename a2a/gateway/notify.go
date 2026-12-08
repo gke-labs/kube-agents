@@ -192,6 +192,16 @@ type notifyChatPoster interface {
 // says where the value came from (homePostHint).
 var homePostChannelErrors = []string{"channel_not_found", "is_archived", "not_in_channel"}
 
+// homePostCredentialErrors are Slack's answers to a post whose token it
+// refuses, whatever the channel: the token is missing, invalid, revoked or
+// expired, its user or workspace is deactivated, its type may not call the
+// method, or it lacks the scope to post. A scheduled report that fails with
+// one is classed credential_refused (scheduledPostReason).
+var homePostCredentialErrors = []string{
+	"invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired",
+	"not_allowed_token_type", "missing_scope",
+}
+
 // errNotifyNoTextEdit is editKeyedWith's answer when the layout did not
 // land and no text edit was allowed (the text does not fit one message):
 // the message is left as it was and the caller posts the text in chunks.
@@ -240,8 +250,8 @@ type Notifier struct {
 	// the gateway's conversations; nil leaves conversation requests refused.
 	convPrefix string
 	conv       NotifyConversations
-	// frames, set on the console notifier only, posts each conversation
-	// request as one notify frame (postConsole).
+	// frames, set on the console and inject notifiers only, posts each
+	// conversation request as one notify frame (postConsole).
 	frames consoleFramePoster
 	log    *slog.Logger
 	jobs   chan notifyJob
@@ -386,6 +396,21 @@ func NewConsoleNotifier(frames consoleFramePoster, log *slog.Logger) *Notifier {
 	return &Notifier{subject: lib.NotifySubjectConsole, frames: frames, log: log, convPrefix: consoleKeyPrefix}
 }
 
+// NewInjectNotifier builds the inject door's notifier: the console route's
+// code path (postConsole) on the inject door's own subject and conversation
+// prefix. A card filed from an eval turn reports back into its inject
+// conversation as one transcript entry (InjectAdapter.PostNotifyFrame), and
+// a report is kept by the root of the task its reply_to names, exactly as on
+// the console, so the eval harness reads it back through the door's read
+// route. The caller builds it only when the inject door is armed: on any
+// other gateway nothing subscribes to chat.notify.inject.
+func NewInjectNotifier(frames consoleFramePoster, log *slog.Logger) *Notifier {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Notifier{subject: lib.NotifySubjectInject, frames: frames, log: log, convPrefix: injectKeyPrefix}
+}
+
 // SetConversations arms requests aimed at a conversation the gateway holds.
 // Call it before Start.
 func (n *Notifier) SetConversations(c NotifyConversations) {
@@ -474,6 +499,17 @@ type notifyJob struct {
 	// postConsole resolved it for the frame; "" when it named none. reply
 	// keeps the post under it.
 	rootTask string
+	// failed, when set, is handed the error behind a refusal just before the
+	// job is answered, so a requester in this process (postHomeReport) can
+	// read the error's type; the answer itself carries only its text.
+	failed func(error)
+}
+
+// fail hands err to the job's failed hook, when it has one.
+func (j notifyJob) fail(err error) {
+	if j.failed != nil {
+		j.failed(err)
+	}
 }
 
 // reply answers the job. When the answer says nothing was posted and the
@@ -861,6 +897,7 @@ func (n *Notifier) post(job notifyJob) {
 			n.log.Warn("notify: the home channel could not be checked; posting as it stands", "home", job.home, "err", err)
 		case refused != "":
 			n.log.Warn("notify refused", "home", job.home, "reason", refused)
+			job.fail(errHomeChannelRefused)
 			n.reply(job, n.refuse(fmt.Sprintf(notifyHomeRefused, refused)))
 			return
 		}
@@ -921,6 +958,7 @@ func (n *Notifier) post(job notifyJob) {
 			}
 			n.log.Error("notify post failed", "home", job.home, "thread", thread, "chunk", i+1, "err", err, "hint", hint)
 			if !answered {
+				job.fail(&homePosterError{err: err})
 				n.reply(job, lib.NotifyReply{Error: "post failed: " + err.Error()})
 			}
 			return
@@ -1665,6 +1703,12 @@ func (c gatewayConversations) ReplyToRoot(ctx context.Context, conversation, tas
 // when root is "" (notifyReportKeeper).
 func (c gatewayConversations) KeepReport(conversation, root, text string) {
 	c.g.reports.put(conversation, root, text)
+}
+
+// KeepPlantedReport keeps a report the inject door's plant route planted,
+// under the root it minted, in the plant route's own cache (ReportKeeper).
+func (c gatewayConversations) KeepPlantedReport(conversation, root, text string) {
+	c.g.planted.put(conversation, root, text)
 }
 
 func (c gatewayConversations) Post(conversation, text string) (string, error) {

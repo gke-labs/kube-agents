@@ -16,12 +16,15 @@ import (
 const scheduleConversation = "trigger:schedule/kubeagents-system/compliance-audit"
 
 // fakeHomeReporter is a chat.notify route as the scheduled delivery sees it:
-// a home channel ("" for none) and a post that fails while fail says so.
+// a home channel ("" for none) and a post that fails while fail says so,
+// with err when it is set.
 type fakeHomeReporter struct {
 	mu    sync.Mutex
 	home  string
 	fail  func(call int) bool
+	err   error
 	posts []string
+	chats []json.RawMessage
 }
 
 func (f *fakeHomeReporter) homeChannel() string {
@@ -30,11 +33,15 @@ func (f *fakeHomeReporter) homeChannel() string {
 	return f.home
 }
 
-func (f *fakeHomeReporter) postHomeReport(_ context.Context, home, thread, text string) (homePost, error) {
+func (f *fakeHomeReporter) postHomeReport(_ context.Context, home, thread, text string, chat json.RawMessage) (homePost, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.posts = append(f.posts, text)
+	f.chats = append(f.chats, chat)
 	if f.fail != nil && f.fail(len(f.posts)) {
+		if f.err != nil {
+			return homePost{}, f.err
+		}
 		return homePost{}, errors.New("slack answered 503")
 	}
 	return homePost{Platform: lib.NotifyPlatformSlack, ChatID: home, ThreadID: "1763100000.000100", MessageID: "1763100000.000100"}, nil
@@ -352,9 +359,9 @@ func TestScheduledReportStatusReadsTheRunsRecord(t *testing.T) {
 	t.Parallel()
 	r := startRig(t)
 	ctx := context.Background()
-	got, err := r.g.scheduledReportStatus(ctx, "compliance-audit", "task-0123456789abcdef")
-	if err != nil || got != "" {
-		t.Fatalf("status with no record = %q, %v; want empty", got, err)
+	got, why, err := r.g.scheduledReportStatus(ctx, "compliance-audit", "task-0123456789abcdef")
+	if err != nil || got != "" || why != "" {
+		t.Fatalf("status with no record = %q (%q), %v; want empty", got, why, err)
 	}
 	kv, err := r.client.KV(ctx, lib.ScheduledReportsBucket)
 	if err != nil {
@@ -364,8 +371,8 @@ func TestScheduledReportStatusReadsTheRunsRecord(t *testing.T) {
 		ScheduledReport{JobKey: "compliance-audit", TaskID: "task-0123456789abcdef", Status: scheduledStoredNoHome}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if got, err = r.g.scheduledReportStatus(ctx, "compliance-audit", "task-0123456789abcdef"); err != nil || got != scheduledStoredNoHome {
-		t.Fatalf("status = %q, %v; want %s", got, err, scheduledStoredNoHome)
+	if got, why, err = r.g.scheduledReportStatus(ctx, "compliance-audit", "task-0123456789abcdef"); err != nil || got != scheduledStoredNoHome || why != "" {
+		t.Fatalf("status = %q (%q), %v; want %s and no reason", got, why, err, scheduledStoredNoHome)
 	}
 }
 
@@ -402,7 +409,7 @@ func TestPostHomeReportGoesThroughTheNotifyWorker(t *testing.T) {
 	n := newTestNotifier(t, p)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := n.postHomeReport(ctx, testHome, "", "Two findings."); err == nil {
+	if _, err := n.postHomeReport(ctx, testHome, "", "Two findings.", nil); err == nil {
 		t.Fatal("a route not started took the post")
 	}
 	if n.homeChannel() != testHome {
@@ -411,7 +418,7 @@ func TestPostHomeReportGoesThroughTheNotifyWorker(t *testing.T) {
 	n.jobs, n.done = make(chan notifyJob, notifyQueueDepth), make(chan struct{})
 	go n.work()
 	t.Cleanup(func() { close(n.jobs) })
-	post, err := n.postHomeReport(ctx, testHome, "", "Two findings.")
+	post, err := n.postHomeReport(ctx, testHome, "", "Two findings.", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +429,7 @@ func TestPostHomeReportGoesThroughTheNotifyWorker(t *testing.T) {
 		t.Fatalf("posts = %+v", got)
 	}
 	p.failAt = 2
-	if _, err := n.postHomeReport(ctx, testHome, "", "Again."); err == nil {
+	if _, err := n.postHomeReport(ctx, testHome, "", "Again.", nil); err == nil {
 		t.Fatal("a failed post answered as posted")
 	}
 	none, err := NewGchatNotifier(p, "", nil)
@@ -489,16 +496,24 @@ func TestAScheduledPostThatOutlastsItsTimeIsUnknownAndNotRetried(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), scheduledKVReserve+500*time.Millisecond)
 	defer cancel()
 	try := terminalTry{redeliverable: true, delivery: 1}
-	for _, taskID := range []string{"task-00000000000000a1", "task-00000000000000a2"} {
+	// Two schedules, so the second's post doesn't wait behind the first's
+	// thread claim for the day (schedule_threads.go).
+	for i, taskID := range []string{"task-00000000000000a1", "task-00000000000000a2"} {
 		rec, ref, s := scheduledChatRun(taskID)
+		jobKey := "compliance-audit"
+		if i == 1 {
+			jobKey = "drift-audit"
+			ref.Delivery = &lib.ScheduleDelivery{Mode: lib.ScheduleDeliveryChat, JobKey: jobKey}
+			rec.Delivery = ref.Delivery
+		}
 		start := time.Now()
 		if r.g.deliverScheduledReport(ctx, rec, ref, taskID, s, "Two findings.", try) {
-			t.Fatalf("%s: a post whose outcome is unknown was handed back", taskID)
+			t.Fatalf("%s: a post whose outcome is unknown was handed back: %+v", taskID, readScheduledReport(t, r, jobKey, taskID))
 		}
 		if waited := time.Since(start); waited > 5*time.Second {
 			t.Fatalf("%s: the post waited %s, past its own timeout", taskID, waited)
 		}
-		rep := readScheduledReport(t, r, "compliance-audit", taskID)
+		rep := readScheduledReport(t, r, jobKey, taskID)
 		if rep == nil || rep.Status != scheduledPostUnknown || rep.Attempts != 1 || !rep.PostStartedAt.IsZero() {
 			t.Fatalf("%s: record = %+v, want post_unknown after one attempt", taskID, rep)
 		}
@@ -690,7 +705,7 @@ func TestAThreadReplyUnderAScheduledReportCarriesTheReport(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	const report = "Scheduled report: two findings on np-quartz-7."
-	post, err := n.postHomeReport(ctx, home, "", report)
+	post, err := n.postHomeReport(ctx, home, "", report, nil)
 	if err != nil || post.ThreadID != landed {
 		t.Fatalf("post = %+v, err %v", post, err)
 	}
@@ -719,7 +734,7 @@ func TestAFailedScheduledReportPostKeepsNothing(t *testing.T) {
 	t.Cleanup(func() { close(n.jobs) })
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := n.postHomeReport(ctx, home, "", "Scheduled report."); err == nil {
+	if _, err := n.postHomeReport(ctx, home, "", "Scheduled report.", nil); err == nil {
 		t.Fatal("a failed post answered as posted")
 	}
 	if _, _, ok := r.g.reports.latest(slackConversationID("", home, landed)); ok {

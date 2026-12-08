@@ -59,6 +59,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 import cluster_metadata_scope  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402
+import fleet_scope_args  # noqa: E402
 import mcp_policy  # noqa: E402
 import scope_exclude  # noqa: E402
 import task_confinement  # noqa: E402
@@ -213,6 +214,29 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/controller/kube_proxy_manifests.go",
         ("func buildKubeProxyDeployment(", "CREDENTIAL_PROXY_SESSION_AUDIENCE", "CREDENTIAL_PROXY_SESSION_CALLERS"),
     ),
+    # A3 reads kube-proxy's task credential gate for the log read rule's
+    # wiring; the suite runs no Go, so the rule's behaviour is in
+    # kube-proxy/taskgate/logrule_test.go.
+    "kube_proxy_taskgate_go": Source(
+        "kube-proxy/taskgate/taskgate.go",
+        ("func (g *gate) authorize(", "admittedMessage"),
+    ),
+    "kube_proxy_logrule_go": Source(
+        "kube-proxy/taskgate/logrule.go",
+        ("func checkLogRead(", "PlatformNamespaceEnv", "ReasonProfileLogRead"),
+    ),
+    # A3 holds each rule the broker applies to a profile caller's kubectl to an
+    # entry of this file: its kube-proxy counterpart, an exemption or a gap.
+    # The row derives the broker's side from the three policy modules; the
+    # counterpart files are named by the fixture, and the row requires each.
+    "profile_kubectl_rules_fixture": Source(
+        "tests/conformance/fixtures/profile-kubectl-rules.json",
+        ('"version": 1', '"rules"', '"outside"', '"gap": true'),
+    ),
+    "task_confinement": Source(
+        "agents/platform/scripts/task_confinement.py",
+        ("RULE_TASK_TARGET", "RULE_PROFILE_LOG_READ", "def confine(", "class ConfinementRefusal("),
+    ),
     "k8s_api_proxy_server_go": Source(
         "k8s-api-proxy/pkg/proxyserver/server.go",
         ("sessionAudienceEnv", "sessionCallersEnv", "func parseSessionAudienceCallers("),
@@ -295,6 +319,7 @@ SOURCES: dict[str, Source] = {
             "shellSandboxServiceAccountName",
             "iam.gke.io/gcp-service-account",
             "func shellSandboxRuntimeClassName(",
+            "profileWorkerScopeDeclared = ",
         ),
     ),
     "agentprofile_pool_go": Source(
@@ -430,6 +455,17 @@ SOURCES: dict[str, Source] = {
         "a2a/gateway/profiles.go",
         ("func (g *Gateway) mintTaskCapability(",),
     ),
+    # The capability chain's own rules for the child-script claim (#8282): a
+    # hop carries it unchanged, and profile.run requires the request's to
+    # equal the grant's both ways.
+    "a2a_capability_narrows": Source(
+        "a2a/capability/entry.go",
+        ("func Narrows(parent, child Entry) error {", "child.ChildScript != parent.ChildScript"),
+    ),
+    "a2a_capability_profile_permit": Source(
+        "a2a/capability/verb.go",
+        ("func PermitsProfile(", "func PermitsProfileScript("),
+    ),
     # The gateway's other two mints, which name no run claims.
     "a2a_trigger_grant": Source(
         "a2a/gateway/trigger_ingress.go",
@@ -443,7 +479,18 @@ SOURCES: dict[str, Source] = {
     # submission: the backstop to isTurnRoot.
     "a2a_dispatch_admission": Source(
         "a2a/dispatch/admission.go",
-        ("func (d *Dispatcher) admit", "case claims.Interactive && hk.kind == lib.SubmitKindChild"),
+        ("func (d *Dispatcher) admit", "case claims.Interactive && hk.kind == lib.SubmitKindChild",
+         "func carriesPermit(", "func profileParentRefusal(", "func taskTarget(", "func takesProjectTarget("),
+    ),
+    # The capability verifier's profile.run answer and the scope kinds it
+    # reads: under a project's grant, that project's own scope alone (#6667).
+    "a2a_capability_verb": Source(
+        "a2a/capability/verb.go",
+        ("func PermitsProfile(", "func Permits("),
+    ),
+    "a2a_capability_entry": Source(
+        "a2a/capability/entry.go",
+        ("func (s Scope) IsProject() bool", "func (s Scope) Contains("),
     ),
     # The operator-rendered Hermes bridge: built from the agent container, so
     # what it drops from that copy is the whole of what keeps it a separate
@@ -801,6 +848,13 @@ SOURCES: dict[str, Source] = {
     "a2a_gateway_delegation": Source(
         "a2a/gateway/delegation.go",
         ("func (g *Gateway) handleDelegateRequest(", "lib.DelegateTextCap"),
+    ),
+    # The profile-parent rules a delegated child meets: no profile twice on a
+    # chain, and no child outside its parent's scope (#6744). A script run's
+    # delegation goes through them unchanged (#8282).
+    "a2a_gateway_delegation_chain": Source(
+        "a2a/gateway/delegation_chain.go",
+        ("func (g *Gateway) profileChildRefusal(", "func (g *Gateway) parentScopeHolds("),
     ),
     # The callout's reader of the static principal list and the fixed-name
     # addressee list the operator renders into its Deployment. The operator

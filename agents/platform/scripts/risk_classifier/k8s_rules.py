@@ -81,6 +81,7 @@ SYSTEM_NAMESPACES = frozenset(
 ENV_LABEL_KEYS = ("kube-agents/environment", "environment", "env", "stage", "tier")
 PRODUCTION_VALUES = frozenset({"prod", "production", "prd", "live"})
 PRODUCTION_PATH_VALUES = frozenset({"prod", "production", "prd"})
+UNKNOWN_RENDERED_NAMESPACE = "kubeagents-unknown-namespace"
 
 CLUSTER_SCOPED_KINDS: frozenset[tuple[str, str]] = frozenset(
     {
@@ -553,7 +554,44 @@ _DANGEROUS_ENV_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 
-_CREDENTIAL_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+# A JWT's first segment as the rule below reads it: `eyJ` and the segment's
+# alphabet, up to the first `.` or other character outside it.
+_JWT_FIRST_SEGMENT = re.compile(r"eyJ[A-Za-z0-9_-]*")
+_JWT_PREFIX = "eyJ"
+_WORD_BOUNDARY_BEFORE_JWT = re.compile(r"\beyJ")
+
+
+class _LinearJwtRule:
+    """The JWT rule's pattern, searched in time linear in the text (#8324).
+
+    The compiled pattern's search tries every `eyJ` in turn, and each try
+    reads the rest of its run before it fails, so a long run of `eyJ-eyJ-...`
+    with no `.` took quadratic time. This answers `search` with the pattern's
+    own matches, but a start that fails past its `\\b` skips the rest of its
+    first segment: every later `eyJ` in that segment reaches the same `.` with
+    a shorter first segment and the same segments after it, so it fails too.
+    """
+
+    def __init__(self, regex: re.Pattern[str]) -> None:
+        self.regex = regex
+        self.pattern = regex.pattern
+
+    def search(self, text: str, pos: int = 0) -> re.Match[str] | None:
+        # A negative `pos` is 0, as `re` reads it; `str.find` would count it
+        # from the end.
+        at = text.find(_JWT_PREFIX, max(pos, 0))
+        while at != -1:
+            if _WORD_BOUNDARY_BEFORE_JWT.match(text, at) is None:
+                at = text.find(_JWT_PREFIX, at + 1)
+                continue
+            match = self.regex.match(text, at)
+            if match is not None:
+                return match
+            at = text.find(_JWT_PREFIX, _JWT_FIRST_SEGMENT.match(text, at).end())
+        return None
+
+
+_CREDENTIAL_VALUE_PATTERNS: tuple[tuple[str, Any], ...] = (
     ("PEM private key", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
     ("GitHub token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
     ("AWS access key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
@@ -565,7 +603,7 @@ _CREDENTIAL_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("HuggingFace token", re.compile(r"\bhf_[A-Za-z0-9]{30,}\b")),
     ("npm access token", re.compile(r"\bnpm_[A-Za-z0-9]{30,}\b")),
     ("SendGrid API key", re.compile(r"\bSG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b")),
-    ("JWT bearer token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    ("JWT bearer token", _LinearJwtRule(re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"))),
     (
         "URI with embedded password",
         re.compile(r"\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^/\s:@]*:[^/\s@]{3,}@"),
@@ -5640,15 +5678,25 @@ def evaluate_resource(
             )
         return _finalize()
 
-    # 3. Missing namespace on a known namespaced resource -> record `unknown` floor and
-    # CONTINUE evaluating security/posture rules so omitting `metadata.namespace` on a
-    # privileged/hostPath Pod or RBAC RoleBinding can never downgrade CRITICAL -> UNKNOWN.
-    if not is_cluster_scoped and not ref.namespace and ref.kind != "TokenRequest":
+    # 3. Missing or unknown rendered namespace on a known namespaced resource -> record `unknown`
+    # floor and CONTINUE evaluating security/posture rules so omitting `metadata.namespace` or
+    # interpolating an unknown `.Release.Namespace` on a privileged/hostPath Pod or RBAC
+    # RoleBinding can never downgrade CRITICAL -> UNKNOWN.
+    if (
+        not is_cluster_scoped
+        and (not ref.namespace or ref.namespace == UNKNOWN_RENDERED_NAMESPACE)
+        and ref.kind != "TokenRequest"
+    ):
+        is_unknown_sentinel = ref.namespace == UNKNOWN_RENDERED_NAMESPACE
         ev.add(
-            "MISSING_NAMESPACE",
+            "UNKNOWN_NAMESPACE" if is_unknown_sentinel else "MISSING_NAMESPACE",
             DIM_BLAST_RADIUS,
             RISK_UNKNOWN if action != ACTION_DELETE else RISK_HIGH,
-            f"namespaced resource {ref.gvk_label()} {ref.name!r} omits metadata.namespace",
+            (
+                f"namespaced resource {ref.gvk_label()} {ref.name!r} targets unknown release namespace"
+                if is_unknown_sentinel
+                else f"namespaced resource {ref.gvk_label()} {ref.name!r} omits metadata.namespace"
+            ),
             blast=BLAST_UNKNOWN,
             revert=REVERT_UNKNOWN,
             disrupt=DISRUPT_DESTRUCTIVE if action == ACTION_DELETE else DISRUPT_UNKNOWN,

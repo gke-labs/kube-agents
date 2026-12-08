@@ -180,6 +180,9 @@ func provision(t *testing.T, url string) {
 	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: lib.ScheduledReportsBucket, History: 1}); err != nil {
 		t.Fatalf("create %s: %v", lib.ScheduledReportsBucket, err)
 	}
+	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: lib.ScheduleThreadsBucket, History: 1, TTL: 48 * time.Hour}); err != nil {
+		t.Fatalf("create %s: %v", lib.ScheduleThreadsBucket, err)
+	}
 }
 
 // deleteTasksStream takes the task stream away, which is how a test makes the
@@ -618,8 +621,12 @@ func startRigWith(t *testing.T, tweak func(*Config)) *rig {
 // the cases that assert on what the gateway logs. nil is the default logger.
 func startRigWithLogger(t *testing.T, tweak func(*Config), logger *slog.Logger) *rig {
 	t.Helper()
-	s := startServer(t)
-	url := s.ClientURL()
+	return startRigOn(t, startServer(t).ClientURL(), tweak, logger)
+}
+
+// startRigOn is startRigWithLogger on a server the test started, at url.
+func startRigOn(t *testing.T, url string, tweak func(*Config), logger *slog.Logger) *rig {
+	t.Helper()
 	provision(t, url)
 
 	mapFile := filepath.Join(t.TempDir(), "principal-map")

@@ -118,57 +118,6 @@ func TestScopeClustersDescriptionStaysInBounds(t *testing.T) {
 	}
 }
 
-// The adapter hands the page to the server's env beside the targets, and the
-// server reads back what the gateway sent. A page that doesn't parse is
-// dropped and the targets still go; a page with no targets list goes
-// nowhere, as the targets' own fallback names platform only.
-func TestTheTurnsScopeClustersReachTheMCPServer(t *testing.T) {
-	want := lib.ScopeClusters{Count: 1, Clusters: []lib.ScopeCluster{{Project: "p", Location: "l", Cluster: "c"}},
-		UnlistedProjects: []string{"q"}, UnlistedCount: 1}
-	scopePart, err := lib.ScopeClustersPart(want)
-	if err != nil {
-		t.Fatal(err)
-	}
-	targetsPart, err := lib.DelegateTargetsPart(*scTargets)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := `{"mcpServers":{"a2a":{"command":"worker-adapter","args":["mcp"]}}}`
-	argv := []string{"claude", MCPConfigFlag, cfg, "-p"}
-	envOf := func(parts ...lib.Part) (map[string]any, bool) {
-		t.Helper()
-		payload, _ := json.Marshal(lib.Message{Role: "user", Parts: append([]lib.Part{{Kind: "text", Text: "sweep"}}, parts...)})
-		out, rewrote := withDelegateTargets(argv, &lib.Envelope{Payload: payload})
-		var parsed map[string]map[string]map[string]any
-		if err := json.Unmarshal([]byte(out[2]), &parsed); err != nil {
-			t.Fatal(err)
-		}
-		env, _ := parsed[MCPServersKey][DelegateMCPServer][MCPEnvKey].(map[string]any)
-		return env, rewrote
-	}
-
-	env, rewrote := envOf(targetsPart, scopePart)
-	if !rewrote || env[EnvDelegateTargets] == nil {
-		t.Fatalf("rewrote=%v env=%v", rewrote, env)
-	}
-	t.Setenv(EnvScopeClusters, env[EnvScopeClusters].(string))
-	if got := ScopeClustersFromEnv(slog.Default()); got == nil || !reflect.DeepEqual(*got, want) {
-		t.Fatalf("server read %+v, want %+v", got, want)
-	}
-
-	bad := lib.Part{Kind: "data", Data: json.RawMessage(`{"scopeClusters":{"count":0,"clusters":[],"truncated":false,"cursor":"x"}}`)}
-	if env, rewrote := envOf(targetsPart, bad); !rewrote || env[EnvDelegateTargets] == nil || env[EnvScopeClusters] != nil {
-		t.Fatalf("a bad page: rewrote=%v env=%v, want the targets alone", rewrote, env)
-	}
-	if env, rewrote := envOf(scopePart); rewrote || env != nil {
-		t.Fatalf("a page without targets: rewrote=%v env=%v, want argv untouched", rewrote, env)
-	}
-	t.Setenv(EnvScopeClusters, `{"count":0,"clusters":[],"truncated":true,"cursor":""}`)
-	if got := ScopeClustersFromEnv(slog.Default()); got != nil {
-		t.Fatalf("an invalid page read as %+v, want none", got)
-	}
-}
-
 // The worker's other readers of a submission (the prompt text, the targets,
 // the width, the task parameters) give the same answer with the
 // scopeClusters part present: each reads text parts or its own data key and
@@ -203,5 +152,76 @@ func TestTheScopeClustersPartLeavesTheWorkersOtherReadersAlone(t *testing.T) {
 	pb, _, errB := lib.TaskParametersOf(with)
 	if errB != nil || !reflect.DeepEqual(pa, pb) {
 		t.Errorf("the task parameters moved: %v %v %v", pa, pb, errB)
+	}
+}
+
+// turnEnvOf is the delegate server env a core-agent turn whose submission
+// carries parts would get (turnDelegateServer, the server's env in the
+// turn's envelope).
+func turnEnvOf(t *testing.T, parts ...lib.Part) map[string]string {
+	t.Helper()
+	payload, err := json.Marshal(lib.Message{Role: "user", Parts: append([]lib.Part{{Kind: "text", Text: "sweep"}}, parts...)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return turnDelegateServer(delegateTemplate("/run/pod.sock"), true, "/run/turn.sock", &lib.Envelope{Payload: payload}).Env
+}
+
+// A turn's scopeClusters part reaches the delegate server beside its
+// targets, and the server reads back the page it was given. A page that
+// doesn't parse is left off and the targets still go; a page with no targets
+// beside it goes nowhere; and the server refuses an invalid page in its env.
+func TestTheTurnsScopeClustersReachTheMCPServer(t *testing.T) {
+	want := lib.ScopeClusters{Count: 1, Clusters: []lib.ScopeCluster{{Project: "p", Location: "l", Cluster: "c"}},
+		UnlistedProjects: []string{"q"}, UnlistedCount: 1}
+	scopePart, err := lib.ScopeClustersPart(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetsPart, err := lib.DelegateTargetsPart(*scTargets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := turnEnvOf(t, targetsPart, scopePart)
+	if env[EnvDelegateTargets] == "" || env[EnvScopeClusters] == "" {
+		t.Fatalf("env=%v, want the targets and the page", env)
+	}
+	t.Setenv(EnvScopeClusters, env[EnvScopeClusters])
+	if got := ScopeClustersFromEnv(slog.Default()); got == nil || !reflect.DeepEqual(*got, want) {
+		t.Fatalf("server read %+v, want %+v", got, want)
+	}
+
+	bad := lib.Part{Kind: "data", Data: json.RawMessage(`{"scopeClusters":{"count":0,"clusters":[],"truncated":false,"cursor":"x"}}`)}
+	if env := turnEnvOf(t, targetsPart, bad); env[EnvDelegateTargets] == "" || env[EnvScopeClusters] != "" {
+		t.Fatalf("a bad page: env=%v, want the targets alone", env)
+	}
+	if env := turnEnvOf(t, scopePart); env[EnvDelegateTargets] != "" || env[EnvScopeClusters] != "" {
+		t.Fatalf("a page without targets: env=%v, want neither", env)
+	}
+	t.Setenv(EnvScopeClusters, `{"count":0,"clusters":[],"truncated":true,"cursor":""}`)
+	if got := ScopeClustersFromEnv(slog.Default()); got != nil {
+		t.Fatalf("an invalid page read as %+v, want none", got)
+	}
+}
+
+// A turn's delegateTargets part reaches the delegate server, which reads it
+// back; a turn with no part gets no list; and the server refuses an invalid
+// list in its env.
+func TestTheTurnsTargetsReachTheMCPServer(t *testing.T) {
+	want := lib.DelegateTargets{Targets: []lib.DelegateTarget{{Name: "platform"}, {Name: "e2e5", Description: "reads"}}}
+	part, err := lib.DelegateTargetsPart(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvDelegateTargets, turnEnvOf(t, part)[EnvDelegateTargets])
+	if got := DelegateTargetsFromEnv(slog.Default()); got == nil || !reflect.DeepEqual(*got, want) {
+		t.Fatalf("server read %+v, want %+v", got, want)
+	}
+	if env := turnEnvOf(t); env[EnvDelegateTargets] != "" {
+		t.Fatalf("no part: env=%v, want no list", env)
+	}
+	t.Setenv(EnvDelegateTargets, `{"targets":[{"name":"a.b"}]}`)
+	if got := DelegateTargetsFromEnv(slog.Default()); got != nil {
+		t.Fatalf("an invalid list read as %+v, want none", got)
 	}
 }

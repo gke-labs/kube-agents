@@ -341,8 +341,8 @@ func TestTheSessionGateCeilingIsTheInstallsLoweredValueOnce(t *testing.T) {
 			if _, keys := envValueCount(env, credentialProxySessionSigningKeysEnvVar); keys != 1 {
 				t.Fatalf("%s x%d, want the session view's key once", credentialProxySessionSigningKeysEnvVar, keys)
 			}
-			if _, identities := envValueCount(env, credentialProxyProfileIdentitiesEnvVar); (identities == 1) != withProfile {
-				t.Fatalf("%s x%d with a profile %v", credentialProxyProfileIdentitiesEnvVar, identities, withProfile)
+			if _, identities := envValueCount(env, credentialProxyProfileIdentitiesFileEnvVar); (identities == 1) != withProfile {
+				t.Fatalf("%s x%d with a profile %v", credentialProxyProfileIdentitiesFileEnvVar, identities, withProfile)
 			}
 			if value, count := envValueCount(env, credentialProxyTaskCredentialMaxLifetimeEnvVar); count != 1 || value != want {
 				t.Errorf("%s = %q (x%d), want the lowered ceiling %q once", credentialProxyTaskCredentialMaxLifetimeEnvVar, value, count, want)
@@ -375,4 +375,24 @@ func secretDataKeys(m map[string][]byte) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// A CR's spec.deployment.env can't choose the bus TLS server name or the bus
+// token file that the broker's revocation process reads.
+func TestTheRevocationProcessBusEnvIsReserved(t *testing.T) {
+	merged := mergeCredentialProxyEnv(nil, []corev1.EnvVar{
+		{Name: a2aNATSTLSServerNameEnv, Value: "theirs.example"},
+		{Name: a2aBusTokenFileEnv, Value: "/tmp/theirs"},
+		{Name: "NATS_URL", Value: "nats://theirs:4222"},
+		{Name: a2aNATSCAFileEnv, Value: "/tmp/theirs-ca"},
+		{Name: "HARMLESS_PLUGIN_SETTING", Value: "kept"},
+	})
+	for _, name := range []string{a2aNATSTLSServerNameEnv, a2aBusTokenFileEnv, "NATS_URL", a2aNATSCAFileEnv} {
+		if _, count := envValueCount(merged, name); count != 0 {
+			t.Errorf("%s survived the merge from spec.deployment.env", name)
+		}
+	}
+	if value, count := envValueCount(merged, "HARMLESS_PLUGIN_SETTING"); count != 1 || value != "kept" {
+		t.Error("the merge dropped an unrelated variable; the reserved list is too wide")
+	}
 }

@@ -117,8 +117,9 @@ data:
 # without updating the other fails here. The A2A stack is in them: the three NATS servers,
 # two callouts, two verifiers, the console, the MCP server, the gateway and its standby, the
 # profile dispatcher, the provisioning Job, the hourly session-state compact Job (50m / 128Mi
-# requested, 200m / 768Mi limits, 128Mi ephemeral), and the hermes-bridge container in the
-# agent pod.
+# requested, 200m / 768Mi limits, 128Mi ephemeral), the scope publisher's Job pod (counted on
+# every scope since #7106; 50m / 192Mi requested, 500m / 512Mi limits), and the hermes-bridge
+# container in the agent pod.
 # The session pods at the default cap (#6028): maxSessions (10) times the operator's
 # DefaultSession* figures, 150m / 320Mi requested, 2 CPU / 2Gi limits, 1088Mi ephemeral.
 _DEFAULT_MAX_SESSIONS = 10
@@ -129,14 +130,14 @@ _SESSION_LIMIT_MILLIS = 2000
 _SESSION_REQUEST_MEMORY_BYTES = 320 * 1024**2
 _SESSION_LIMIT_MEMORY_BYTES = 2 * 1024**3
 _SESSION_EPHEMERAL_BYTES = 1088 * 1024**2
-_DEFAULT_PODS = 23 + _DEFAULT_MAX_SESSIONS
-_DEFAULT_REQUESTS_CPU_MILLIS = 4586 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MILLIS
-_DEFAULT_LIMITS_CPU_MILLIS = 23750 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MILLIS
+_DEFAULT_PODS = 24 + _DEFAULT_MAX_SESSIONS
+_DEFAULT_REQUESTS_CPU_MILLIS = 4636 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MILLIS
+_DEFAULT_LIMITS_CPU_MILLIS = 24250 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MILLIS
 # Memory and ephemeral storage are summed by the same helper as CPU but were asserted
 # nowhere, so a generator that stopped parsing them could be regenerated and committed
 # together with a green `--check` (both sides move at once) and nothing would catch it.
-_DEFAULT_REQUESTS_MEMORY_BYTES = 15376 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MEMORY_BYTES
-_DEFAULT_LIMITS_MEMORY_BYTES = 34080 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MEMORY_BYTES
+_DEFAULT_REQUESTS_MEMORY_BYTES = 15568 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MEMORY_BYTES
+_DEFAULT_LIMITS_MEMORY_BYTES = 34592 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MEMORY_BYTES
 # Ephemeral-storage requests: the footprint's 11Gi (the agent pod's 3Gi and the credential
 # proxy's 8Gi) plus 640Mi (128Mi on each NATS server, on the provisioning Job and on the
 # session-state compact Job), LiteLLM's
@@ -582,14 +583,36 @@ class PreflightDecisionTest(unittest.TestCase):
         self.assertTrue(table)
         for case in table:
             with self.subTest(case=case["name"]):
-                req = self._requirements(values={"platformAgent": {"harness": {"tuning": {
+                values = {"platformAgent": {"harness": {"tuning": {
                     "maxSessions": 1, "sessionResources": case["override"],
-                }}}})
+                }}}}
+                if case.get("tier"):
+                    values["platformAgent"]["deployment"] = {
+                        "env": [{"name": "KUBEAGENTS_KUBECTL_COST_TIER", "value": case["tier"]}],
+                    }
+                req = self._requirements(values=values)
                 want = case["want"]
                 self.assertEqual(req["sessionRequestsCpu"], want["cpuRequestMillis"])
                 self.assertEqual(req["sessionLimitsCpu"], want["cpuLimitMillis"])
                 self.assertEqual(req["sessionRequestsMemory"], want["memoryRequestBytes"])
                 self.assertEqual(req["sessionLimitsMemory"], want["memoryLimitBytes"])
+
+    def test_the_fleet_tier_reads_the_tier_as_the_operator_does(self) -> None:
+        """kubectlCostTier: the first literal KUBEAGENTS_KUBECTL_COST_TIER entry, trimmed and
+        lowercased; a valueFrom entry is never read (#6988)."""
+        def limit(env: list) -> int:
+            return self._requirements(values={"platformAgent": {
+                "harness": {"tuning": {"maxSessions": 1}},
+                "deployment": {"env": env},
+            }})["sessionLimitsMemory"]
+        name = "KUBEAGENTS_KUBECTL_COST_TIER"
+        fleet, default = 6 * 1024**3, 2 * 1024**3
+        self.assertEqual(limit([{"name": name, "value": " Fleet "}]), fleet)
+        self.assertEqual(limit([{"name": "OTHER", "value": "fleet"}]), default)
+        self.assertEqual(limit([{"name": name, "value": "default"}, {"name": name, "value": "fleet"}]), default)
+        self.assertEqual(limit([{"name": name, "valueFrom": {"configMapKeyRef": {"name": "t", "key": "k"}}}]), default)
+        # An empty valueFrom is dropped by the CR template, so the literal value reaches the operator.
+        self.assertEqual(limit([{"name": name, "value": "fleet", "valueFrom": None}]), fleet)
 
     def test_a_limit_below_the_default_request_lowers_the_request_to_it(self) -> None:
         """ResolveSessionResources: per key, then a request above its limit drops to it."""
@@ -741,6 +764,27 @@ class PreflightDecisionTest(unittest.TestCase):
         self.assertNotEqual(none.returncode, 0)
         self.assertNotIn("session pods at the cap", none.stderr)
 
+    def test_the_refusal_names_the_scope_publishers_pod(self) -> None:
+        """Counted on every scope since #7106, so a quota that fit before reads what changed."""
+        quota = {"probe": {"quotas": [{"metadata": {"name": "tight"}, "spec": {"hard": {"pods": "2"}}}]}}
+        sp = yaml.safe_load(_TRANSIENT_PODS.read_text())["scopePublisher"]
+        on = self._render(quota, ["platformAgent.scope.projects[0]=p"])
+        self.assertNotEqual(on.returncode, 0)
+        self.assertIn(
+            f"required includes the scope publisher's Job pod, which the operator starts every 15 minutes"
+            f" wherever the gateway pod policy is on, for every scope since this release", on.stderr)
+        self.assertIn(
+            f"{sp['pods']} pod, {sp['cpuMillisRequest']}m CPU and {sp['memoryBytesRequest'] // 1024**2}Mi memory"
+            f" requested, {sp['cpuMillisLimit']}m CPU and {sp['memoryBytesLimit'] // 1024**2}Mi memory limit", on.stderr)
+        # A folder scope counted the pod before, so its refusal says nothing changed.
+        folder = self._render(quota, ["platformAgent.scope.folders[0]=1"])
+        self.assertNotEqual(folder.returncode, 0)
+        self.assertIn("required includes the scope publisher's Job pod", folder.stderr)
+        self.assertNotIn("since this release", folder.stderr)
+        off = self._render(quota, ["admissionPolicy.enabled=false"])
+        self.assertNotEqual(off.returncode, 0)
+        self.assertNotIn("scope publisher", off.stderr)
+
     def test_the_gate_is_the_one_switch(self) -> None:
         """kube-agents.quotaCountsSessions false keeps the share reported but out of the
         totals, so turning the count off again is that one define."""
@@ -836,32 +880,38 @@ class PreflightDecisionTest(unittest.TestCase):
             with self.subTest(sets=sets):
                 self.assertEqual(self._requirements(sets)[key] - base[key], delta)
 
+    def _without_publisher(self, sets: list[str] | None = None, extra_args: list[str] | None = None) -> dict:
+        """_requirements_without_sessions with the gateway pod policy off, so the scope
+        publisher's Job pod (counted on every scope since #7106, at Autopilot's minimums on
+        Autopilot) doesn't move a total that a test about another workload compares."""
+        return self._requirements_without_sessions(["admissionPolicy.enabled=false", *(sets or [])], extra_args=extra_args)
+
     def test_credential_proxy_on_autopilot_counts_the_autopilot_requests(self) -> None:
         # On Autopilot the operator requests 2 CPU and 2Gi (credentialProxyAutopilot*), and a
         # CPU request the override does not set stays at one CPU per GiB of memory or under.
         autopilot = ["--api-versions", _AUTOPILOT_API]
-        base = self._requirements_without_sessions()
-        on = self._requirements_without_sessions(extra_args=autopilot)
+        base = self._without_publisher()
+        on = self._without_publisher(extra_args=autopilot)
         self.assertEqual(on["requestsCpu"] - base["requestsCpu"], 2000 - 500)
         self.assertEqual(on["requestsMemory"] - base["requestsMemory"], (2048 - 1024) * 1024**2)
         self.assertEqual(on["limitsCpu"], base["limitsCpu"])
-        lowered = self._requirements_without_sessions([f"{_PROXY_VALUE}.limits.memory=1536Mi"], extra_args=autopilot)
+        lowered = self._without_publisher([f"{_PROXY_VALUE}.limits.memory=1536Mi"], extra_args=autopilot)
         self.assertEqual(lowered["requestsMemory"] - base["requestsMemory"], (1536 - 1024) * 1024**2)
         self.assertEqual(lowered["requestsCpu"] - base["requestsCpu"], 1500 - 500)
         # Standard does not hold the CPU request to the band.
-        small = self._requirements_without_sessions([f"{_PROXY_VALUE}.requests.memory=256Mi"])
+        small = self._without_publisher([f"{_PROXY_VALUE}.requests.memory=256Mi"])
         self.assertEqual(small["requestsCpu"], base["requestsCpu"])
-        small_on = self._requirements_without_sessions([f"{_PROXY_VALUE}.requests.memory=256Mi"], extra_args=autopilot)
+        small_on = self._without_publisher([f"{_PROXY_VALUE}.requests.memory=256Mi"], extra_args=autopilot)
         self.assertEqual(small_on["requestsCpu"] - base["requestsCpu"], 250 - 500)
         # A cluster serving the resource at v1beta1 only is Autopilot to the operator too.
-        self.assertEqual(self._requirements_without_sessions(extra_args=["--api-versions", _AUTOPILOT_API_V1BETA1]), on)
-        self.assertEqual(self._requirements_without_sessions(extra_args=["--api-versions", _AUTOPILOT_API_V2]), on)
+        self.assertEqual(self._without_publisher(extra_args=["--api-versions", _AUTOPILOT_API_V1BETA1]), on)
+        self.assertEqual(self._without_publisher(extra_args=["--api-versions", _AUTOPILOT_API_V2]), on)
         # Another resource in the group is not Autopilot: Standard serves auto.gke.io too.
-        self.assertEqual(self._requirements_without_sessions(extra_args=["--api-versions", "auto.gke.io/v1/WorkloadAllowlist"]), base)
+        self.assertEqual(self._without_publisher(extra_args=["--api-versions", "auto.gke.io/v1/WorkloadAllowlist"]), base)
         # Just under 2Gi rounds the CPU request down to the 250m step, as the operator does.
-        under = self._requirements_without_sessions([f"{_PROXY_VALUE}.limits.memory=2147483647"], extra_args=autopilot)
+        under = self._without_publisher([f"{_PROXY_VALUE}.limits.memory=2147483647"], extra_args=autopilot)
         self.assertEqual(under["requestsCpu"] - base["requestsCpu"], 1750 - 500)
-        at_floor = self._requirements_without_sessions([f"{_PROXY_VALUE}.limits.memory=544Mi"], extra_args=autopilot)
+        at_floor = self._without_publisher([f"{_PROXY_VALUE}.limits.memory=544Mi"], extra_args=autopilot)
         self.assertEqual(at_floor["requestsCpu"] - base["requestsCpu"], 500 - 500)
 
     def test_credential_proxy_cpu_written_as_a_float_is_counted(self) -> None:
@@ -1002,18 +1052,18 @@ class PreflightDecisionTest(unittest.TestCase):
         small one: medium requests 2 CPU and 4Gi (the Standard medium row requests 1 CPU),
         fleet 4 CPU and 8Gi. The limits are the row's, as on Standard."""
         autopilot = ["--api-versions", _AUTOPILOT_API]
-        base = self._requirements_without_sessions()
-        small_on = self._requirements_without_sessions(extra_args=autopilot)
-        medium = self._requirements_without_sessions([f"{_SIZING_VALUE}=medium"])
-        medium_on = self._requirements_without_sessions([f"{_SIZING_VALUE}=medium"], extra_args=autopilot)
+        base = self._without_publisher()
+        small_on = self._without_publisher(extra_args=autopilot)
+        medium = self._without_publisher([f"{_SIZING_VALUE}=medium"])
+        medium_on = self._without_publisher([f"{_SIZING_VALUE}=medium"], extra_args=autopilot)
         self.assertEqual(medium_on["requestsCpu"] - base["requestsCpu"], 2000 - 500)
         self.assertEqual(medium_on["requestsCpu"] - medium["requestsCpu"], 2000 - 1000)
         self.assertEqual(medium_on["requestsMemory"] - base["requestsMemory"], 3 * 1024**3)
         self.assertEqual(medium_on["requestsMemory"] - small_on["requestsMemory"], 2 * 1024**3)
         self.assertEqual(medium_on["limitsCpu"], medium["limitsCpu"])
         self.assertEqual(medium_on["limitsMemory"], medium["limitsMemory"])
-        fleet = self._requirements_without_sessions([f"{_SIZING_VALUE}=fleet"])
-        fleet_on = self._requirements_without_sessions([f"{_SIZING_VALUE}=fleet"], extra_args=autopilot)
+        fleet = self._without_publisher([f"{_SIZING_VALUE}=fleet"])
+        fleet_on = self._without_publisher([f"{_SIZING_VALUE}=fleet"], extra_args=autopilot)
         self.assertEqual(fleet_on["requestsCpu"] - base["requestsCpu"], 4000 - 500)
         self.assertEqual(fleet_on["requestsMemory"] - base["requestsMemory"], 7 * 1024**3)
         self.assertEqual(fleet_on["limitsCpu"], fleet["limitsCpu"])
@@ -1474,27 +1524,40 @@ class PreflightDecisionTest(unittest.TestCase):
         req = self._requirements(values={"operator": {"extraEnv": extra_env}})
         return req["requestsCpu"] - base["requestsCpu"]
 
+    def test_the_executor_setting_does_not_change_the_bridges_count(self) -> None:
+        """The bridge runs one executor, api, and the operator sizes it the same whatever
+        A2A_BRIDGE_EXECUTOR says (the retired cli value is refused and renders the api
+        bridge), so the setting adds nothing to the count. It used to raise the bridge to the
+        agent container's size, which the operator copied onto a cli bridge."""
+        for name, env in (
+            ("the retired cli", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "cli"}]),
+            ("api, set explicitly", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "api"}]),
+            ("by valueFrom", [{"name": "A2A_BRIDGE_EXECUTOR",
+                               "valueFrom": {"configMapKeyRef": {"name": "x", "key": "executor"}}}]),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self._bridge_delta(env), 0)
+
     def test_an_overridden_bridge_is_counted_at_least_at_the_agent_containers_size(self) -> None:
-        """The chart does not re-implement the operator's reader of A2A_BRIDGE_EXECUTOR and
-        A2A_BRIDGE_RESOURCES; with either set, in any form, the bridge is counted at no less
-        than the agent container's size, the operator's fallback under cli."""
+        """The chart does not re-implement the operator's reader of A2A_BRIDGE_RESOURCES;
+        with it set, in any form, the bridge is counted at no less than the agent container's
+        size, a stand-in above the default for an override the chart cannot read."""
         bridge = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]["agentPod"]
-        cli = bridge["hermesBridgeCli"]["cpuMillisRequest"] - bridge["hermesBridge"]["cpuMillisRequest"]
+        cli = bridge["hermesBridgeOverrideFloor"]["cpuMillisRequest"] - bridge["hermesBridge"]["cpuMillisRequest"]
         self.assertGreater(cli, 0)
         zero_cpu_limit = (
             '{"requests": {"cpu": "100m", "memory": "256Mi"}, "limits": {"cpu": "0", "memory": "512Mi"}}'
         )
         for name, env in (
-            ("cli", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "cli"}]),
-            ("api, set explicitly", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "api"}]),
-            ("by valueFrom", [{"name": "A2A_BRIDGE_EXECUTOR",
-                               "valueFrom": {"configMapKeyRef": {"name": "x", "key": "executor"}}}]),
-            ("a smaller override beside cli", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "cli"},
-                                               {"name": "A2A_BRIDGE_RESOURCES",
-                                                "value": '{"requests": {"cpu": "100m"}}'}]),
-            ("one the operator refuses (zero cpu limit) beside cli",
-             [{"name": "A2A_BRIDGE_EXECUTOR", "value": "cli"},
-              {"name": "A2A_BRIDGE_RESOURCES", "value": zero_cpu_limit}]),
+            ("by valueFrom", [{"name": "A2A_BRIDGE_RESOURCES",
+                               "valueFrom": {"configMapKeyRef": {"name": "x", "key": "resources"}}}]),
+            ("a smaller override", [{"name": "A2A_BRIDGE_RESOURCES",
+                                     "value": '{"requests": {"cpu": "100m"}}'}]),
+            ("a smaller override beside the retired cli", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "cli"},
+                                                           {"name": "A2A_BRIDGE_RESOURCES",
+                                                            "value": '{"requests": {"cpu": "100m"}}'}]),
+            ("one the operator refuses (zero cpu limit)",
+             [{"name": "A2A_BRIDGE_RESOURCES", "value": zero_cpu_limit}]),
             ("not JSON", [{"name": "A2A_BRIDGE_RESOURCES", "value": "big"}]),
             ("a quantity it cannot read", [{"name": "A2A_BRIDGE_RESOURCES",
                                             "value": '{"limits": {"cpu": "1x"}}'}]),
@@ -1600,30 +1663,48 @@ class PreflightDecisionTest(unittest.TestCase):
         sp = yaml.safe_load(_TRANSIENT_PODS.read_text())["scopePublisher"]
         return {**sp, "replicas": sp["pods"]}  # the shape _assert_counts reads
 
-    def _scope_delta(self, values: dict, extra_args: list[str] | None = None) -> dict:
-        base = self._requirements(extra_args=extra_args)
+    _POLICY_OFF = {"admissionPolicy": {"enabled": False}}
+
+    def _policy_delta(self, values: dict, extra_args: list[str] | None = None) -> dict:
+        """The count values add over the same values with the gateway pod policy off."""
+        off = {**values, **self._POLICY_OFF}
+        if "operator" in values:
+            off = {**off, "operator": {}}
+        base = self._requirements(values=off, extra_args=extra_args)
         req = self._requirements(values=values, extra_args=extra_args)
         return {key: req[key] - base[key] for key in base}
 
-    def test_the_scope_publishers_job_pod_is_counted_for_a_scope_with_members(self) -> None:
-        """The operator starts the scope publisher's Job, one pod at a time, where the gateway
-        pod policy is on and the scope names something to resolve (#4816)."""
+    _SCOPES = (
+        ("no scope", {}),
+        ("projects only", {"platformAgent": {"scope": {"projects": ["p"]}}}),
+        ("empty member lists", {"platformAgent": {"scope": {"folders": [], "metricsScopes": []}}}),
+        ("folders", {"platformAgent": {"scope": {"folders": ["x"]}}}),
+        ("organizations", {"platformAgent": {"scope": {"organizations": ["1"]}}}),
+        ("sharedVpcHosts", {"platformAgent": {"scope": {"sharedVpcHosts": ["h"]}}}),
+        ("metricsScopes", {"platformAgent": {"scope": {"metricsScopes": ["m"]}}}),
+    )
+
+    def test_the_scope_publishers_job_pod_is_counted_for_every_scope(self) -> None:
+        """The operator starts the scope publisher's Job, one pod at a time, wherever the gateway
+        pod policy is on, whatever the scope declares (#4816, #7106)."""
         sp = self._scope_publisher()
-        self.assertEqual(sp["scopeMembers"], ["folders", "organizations", "sharedVpcHosts", "metricsScopes"])
+        self.assertNotIn("scopeMembers", sp)
         self.assertGreater(sp["cpuMillisLimit"], 0, "a limits.cpu quota refuses a pod with none")
-        for field in sp["scopeMembers"]:
-            with self.subTest(field):
-                self._assert_counts(self._scope_delta({"platformAgent": {"scope": {field: ["x"]}}}), sp)
+        for name, values in self._SCOPES:
+            with self.subTest(name):
+                self._assert_counts(self._policy_delta(values), sp)
         for name, env in (
             ("true", {"value": "true"}),
             ("by valueFrom", {"valueFrom": {"configMapKeyRef": {"name": "x", "key": "p"}}}),
             ("a $(VAR) reference", {"value": "$(P)"}),
         ):
             with self.subTest(f"policy off in the chart, on by operator.extraEnv: {name}"):
-                values = {"admissionPolicy": {"enabled": False},
+                values = {**self._POLICY_OFF,
                           "operator": {"extraEnv": [{"name": "A2A_GATEWAY_POD_POLICY", **env}]},
-                          "platformAgent": {"scope": {"folders": ["x"]}}}
-                self._assert_counts(self._scope_delta(values), sp)
+                          "platformAgent": {"scope": {"projects": ["p"]}}}
+                base = self._requirements(values={**self._POLICY_OFF, "platformAgent": values["platformAgent"]})
+                req = self._requirements(values=values)
+                self._assert_counts({key: req[key] - base[key] for key in base}, sp)
 
     def test_the_scope_publishers_job_pod_on_autopilot_is_at_autopilots_per_pod_minimums(self) -> None:
         """On GKE Autopilot the scope publisher's Job pod is admitted at Autopilot's per-Pod
@@ -1637,25 +1718,24 @@ class PreflightDecisionTest(unittest.TestCase):
             "memoryBytesRequest": max(sp["memoryBytesRequest"], 512 * 1024**2),
             "memoryBytesLimit": max(sp["memoryBytesLimit"], 512 * 1024**2),
         }
-        for field in sp["scopeMembers"]:
-            with self.subTest(field):
-                delta = self._scope_delta({"platformAgent": {"scope": {field: ["x"]}}}, extra_args=autopilot)
-                self._assert_counts(delta, want)
+        for name, values in self._SCOPES:
+            with self.subTest(name):
+                self._assert_counts(self._policy_delta(values, extra_args=autopilot), want)
 
     def test_the_scope_publishers_job_pod_is_not_counted_when_it_cannot_run(self) -> None:
         for name, values, extra in (
-            ("projects only", {"platformAgent": {"scope": {"projects": ["p"]}}}, None),
-            ("empty member lists", {"platformAgent": {"scope": {"folders": [], "metricsScopes": []}}}, None),
-            ("policy off", {"admissionPolicy": {"enabled": False},
-                            "platformAgent": {"scope": {"folders": ["x"]}}}, None),
-            ("policy off, extraEnv false", {"admissionPolicy": {"enabled": False},
+            ("policy off", {**self._POLICY_OFF, "platformAgent": {"scope": {"folders": ["x"]}}}, None),
+            ("policy off, extraEnv false", {**self._POLICY_OFF,
                                             "operator": {"extraEnv": [{"name": "A2A_GATEWAY_POD_POLICY", "value": "false"}]},
                                             "platformAgent": {"scope": {"folders": ["x"]}}}, None),
             ("Kubernetes 1.29, where the policy doesn't render",
              {"platformAgent": {"scope": {"folders": ["x"]}}}, ["--kube-version", "1.29.0"]),
         ):
             with self.subTest(name):
-                self.assertEqual(set(self._scope_delta(values, extra).values()), {0})
+                base = self._requirements(values={**self._POLICY_OFF, "platformAgent": {"scope": {"folders": ["x"]}}},
+                                          extra_args=extra)
+                req = self._requirements(values=values, extra_args=extra)
+                self.assertEqual({key: req[key] - base[key] for key in base}, {key: 0 for key in base})
 
     @unittest.skipUnless(_HELM, "helm is not installed")
     def test_a_missing_or_unreadable_transient_pods_file_fails_the_render(self) -> None:
@@ -1663,10 +1743,8 @@ class PreflightDecisionTest(unittest.TestCase):
         for name, damage in (
             ("missing", lambda f: f.unlink()),
             ("unreadable", lambda f: f.write_text("scopePublisher: [unclosed\n")),
-            ("no scopeMembers list", lambda f: f.write_text("scopePublisher: {pods: 1}\n")),
-            ("a scopeMembers entry that isn't a field name", lambda f: f.write_text(
-                f.read_text().replace("[folders, organizations, sharedVpcHosts, metricsScopes]", "[folders, 42]"))),
-            ("cut short after scopeMembers", lambda f: f.write_text(
+            ("no sizes", lambda f: f.write_text("scopePublisher: {pods: 1}\n")),
+            ("cut short before its sizes", lambda f: f.write_text(
                 f.read_text().split("  cpuMillisRequest")[0])),
         ):
             with self.subTest(name):
@@ -1706,7 +1784,7 @@ class PreflightDecisionTest(unittest.TestCase):
         # Every spelling the Kubernetes quantity grammar admits raises it, not only the
         # common suffixes: a JSON number (a float that prints with an exponent), a leading
         # "+", an exponent and a Pi suffix, each above the agent container's 4Gi memory.
-        cli_mem = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]["agentPod"]["hermesBridgeCli"][
+        cli_mem = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]["agentPod"]["hermesBridgeOverrideFloor"][
             "memoryBytesRequest"
         ]
         base = self._requirements()
@@ -1930,7 +2008,8 @@ class PreflightDecisionTest(unittest.TestCase):
                 self.assertGreater(required["chartSurgePods"], 0)
                 self.assertEqual(
                     chart_pods,
-                    required["pods"] - operator_pods - required["sessionPods"] - hook + required["chartSurgePods"],
+                    required["pods"] - operator_pods - required["sessionPods"] - required["scopePublisherPods"] - hook
+                    + required["chartSurgePods"],
                 )
 
     def test_a_chart_count_past_the_operators_cap_fails_the_render(self) -> None:
@@ -2482,7 +2561,7 @@ class PreflightDecisionTest(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, "a too-small limits.cpu quota must fail")
         self.assertIn("  - limits.cpu:", res.stderr)
-        self.assertIn('"limits.cpu":"44250m"', res.stderr)
+        self.assertIn('"limits.cpu":"44750m"', res.stderr)
 
     def test_limits_memory_shortfall_is_enforced(self) -> None:
         """A quota deficient in limits.memory must be refused and named in the patch."""
@@ -2491,7 +2570,7 @@ class PreflightDecisionTest(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, "a too-small limits.memory quota must fail")
         self.assertIn("  - limits.memory:", res.stderr)
-        self.assertIn('"limits.memory":"57632Mi"', res.stderr)
+        self.assertIn('"limits.memory":"58144Mi"', res.stderr)
 
     def test_limits_ephemeral_storage_shortfall_is_enforced(self) -> None:
         """A quota deficient in limits.ephemeral-storage must be refused and named in the patch."""
@@ -2512,8 +2591,8 @@ class PreflightDecisionTest(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, "a too-small cpu shorthand quota must fail")
         self.assertIn("  - cpu:", res.stderr)
-        # The release's 6086m, the session pods at the cap included, plus one LiteLLM surge Pod's 100m.
-        self.assertIn('"cpu":"6186m"', res.stderr)
+        # The release's 6136m, the session pods at the cap included, plus one LiteLLM surge Pod's 100m.
+        self.assertIn('"cpu":"6236m"', res.stderr)
 
     def test_shorthand_memory_spelling_is_enforced(self) -> None:
         """`memory` is the shorthand spelling for `requests.memory` and must be checked."""
@@ -2522,8 +2601,8 @@ class PreflightDecisionTest(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, "a too-small memory shorthand quota must fail")
         self.assertIn("  - memory:", res.stderr)
-        # The release's 18576Mi, the session pods at the cap included, plus one LiteLLM surge Pod's 2Gi.
-        self.assertIn('"memory":"20624Mi"', res.stderr)
+        # The release's 18768Mi, the session pods at the cap included, plus one LiteLLM surge Pod's 2Gi.
+        self.assertIn('"memory":"20816Mi"', res.stderr)
 
     def test_shorthand_ephemeral_storage_spelling_is_enforced(self) -> None:
         """`ephemeral-storage` is the shorthand spelling for `requests.ephemeral-storage`."""

@@ -142,6 +142,11 @@ DECISIONS = (
         SCRIPTS + "providers/transport.py", "HttpTransport._build_opener", BUILD_OPENER, TAKES, KEEP, "the forge's API host",
         "a GitHub, GitLab, Bitbucket or Gitea host; the site tells an operator to set HTTPS_PROXY for this client",
     ),
+    Decision(
+        SCRIPTS + "risk_classifier/helm.py", "<module>._RENDERER_OPENER", BUILD_OPENER, REFUSES, REFUSE,
+        "the in-cluster Helm renderer Service",
+        "an in-cluster http call carrying private repository chart archives; a proxy must not be in its path",
+    ),
     Decision(SCRIPTS + "scope_publisher.py", "_kube_request", BUILD_OPENER, REFUSES, REFUSE, API_SERVER, API_SERVER_BEARER),
     Decision(SCRIPTS + "session_kv_server.py", "<module>._GATEWAY_OPENER", BUILD_OPENER, REFUSES, REFUSE, GATEWAY_API, LOOPBACK_PROMPT),
     Decision(SCRIPTS + "slack_blocks_post.py", "<module>._RELAY_OPENER", BUILD_OPENER, REFUSES, REFUSE, BROKER, BROKER_BEARER),
@@ -165,6 +170,12 @@ DECISIONS = (
     Decision(
         "agents/platform/skills/fleet-audit/scripts/report_status.py", "_broker_opener", BUILD_OPENER, REFUSES, REFUSE, BROKER,
         "a call to the broker that carries two credentials of the caller",
+    ),
+    # The gke-kueue-troubleshooting skill, mirrored from google/skills.
+    Decision(
+        "agents/platform/skills/gke-kueue-troubleshooting/scripts/kueue_schema.py", "_http_get_text", URLOPEN, TAKES, KEEP,
+        "github.com and kueue.sigs.k8s.io",
+        "a public host with no credential; the skill passes --no-remote-schema in the sandbox, so the call is not made there",
     ),
     # The LiteLLM hook of the chart.
     Decision(
@@ -212,6 +223,7 @@ AUDITED_FILES = (
     SCRIPTS + "inventory_findings.py",
     SCRIPTS + "platform_mcp_server.py",
     SCRIPTS + "providers/transport.py",
+    SCRIPTS + "risk_classifier/helm.py",
     SCRIPTS + "scope_publisher.py",
     SCRIPTS + "session_kv_server.py",
     SCRIPTS + "slack_blocks_post.py",
@@ -222,6 +234,7 @@ AUDITED_FILES = (
     SCRIPTS + "wif_credentials.py",
     "agents/platform/skills/decision-memory/scripts/decision_memory.py",
     "agents/platform/skills/fleet-audit/scripts/report_status.py",
+    "agents/platform/skills/gke-kueue-troubleshooting/scripts/kueue_schema.py",
     "charts/kube-agents/files/litellm_oauth2_callback.py",
     PATCHES + "cron_job_template.py",
     PATCHES + "eval_run_tag.py",

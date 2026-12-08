@@ -270,11 +270,12 @@ func (b *Bridge) finalizeCardStopError(run *taskRun, err error) {
 
 // postCardStop asks session-kv to stop sessionID's cards and returns its
 // answer. The conversation is the gateway's key from the authority block when
-// it names a chat conversation (routeFor), else "": the session's own cards
-// are found either way.
+// it names a chat conversation, or an inject conversation on an eval install
+// (routeForWith, Config.InjectRoute), else "": the session's own cards are
+// found either way.
 func (b *Bridge) postCardStop(ctx context.Context, sessionID string, origin *lib.Envelope) (*cardStopResponse, error) {
 	body := cardStopRequest{ContextID: origin.ContextID}
-	if route, err := routeFor(origin); err == nil {
+	if route, err := routeForWith(origin, b.cfg.InjectRoute); err == nil {
 		body.Conversation = route.Conversation
 	}
 	raw, err := json.Marshal(body)

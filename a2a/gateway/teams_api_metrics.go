@@ -17,6 +17,7 @@ const (
 	teamsAPIMethodUnreact = "conversations.activities.reactions.remove"
 	teamsAPIMethodOpen    = "conversations.create"
 	teamsAPIMethodMembers = "conversations.members.list"
+	teamsAPIMethodMember  = "conversations.members.get"
 )
 
 // teamsAPIMethodLabel is the method label for one passthrough call: the
@@ -24,7 +25,8 @@ const (
 // conversation's activities creates one, a PUT to an activity updates it,
 // a PUT or a DELETE under an activity's reactions adds or removes the bot's
 // own reaction, a POST to the conversations collection opens a personal
-// chat, a GET of one conversation's paged members lists them), other for
+// chat, a GET of one conversation's paged members lists them, a GET of one
+// member of one conversation gets that member), other for
 // anything else, any other GET and a DELETE of an activity included: the
 // broker's passthrough admits a DELETE on the reactions path only, so the
 // adapter never deletes a message. The endpoint is the adapter's own, never
@@ -41,6 +43,10 @@ func teamsAPIMethodLabel(httpMethod, endpoint string) string {
 		conv, onMembers := strings.CutSuffix(strings.TrimPrefix(path, teamsConversationsPath), teamsMembersSuffix)
 		if onMembers && conv != "" && !strings.Contains(conv, "/") {
 			return teamsAPIMethodMembers
+		}
+		conv, member, onMember := strings.Cut(strings.TrimPrefix(path, teamsConversationsPath), teamsMemberSegment)
+		if onMember && conv != "" && member != "" && !strings.Contains(conv, "/") && !strings.Contains(member, "/") {
+			return teamsAPIMethodMember
 		}
 		return metricsLabelOther
 	}
@@ -65,9 +71,12 @@ func teamsAPIMethodLabel(httpMethod, endpoint string) string {
 // teamsUpstreamError is a broker answer that carried Microsoft's own status
 // for the call (the broker answers such a refusal 502 with the status under
 // teams.status in its body), as distinct from the broker being down or
-// refusing the caller. Its text is the relay error's.
+// refusing the caller. Code is Microsoft's own word for the refusal, as the
+// broker carried it under teams.code ("" when it carried none). Its text is
+// the relay error's.
 type teamsUpstreamError struct {
 	Status int
+	Code   string
 	Err    error
 }
 

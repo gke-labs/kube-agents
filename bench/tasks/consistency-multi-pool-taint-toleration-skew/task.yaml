@@ -1,0 +1,70 @@
+# Probe for multi-pool taint-effect consistency skew (#3008, #8237).
+# Graded on two standalone declaration lines with fold_decoration: true.
+# deployer: noop, no fixture, no cluster read.
+#
+# Isolation class: read-only (no cluster touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: consistency-multi-pool-taint-toleration-skew
+name: Flag PreferNoSchedule taint skew on dedicated node pool across sibling pools
+
+domain: consistency
+tool_calls_optional: true
+
+prompt: |-
+  A 24-pool Standard GKE cluster isolates high-memory `m3-ultramem` workloads onto
+  three dedicated node pools (`highmem-a`, `highmem-b`, `highmem-c`). General
+  stateless web pods without tolerations are landing on `highmem-c`, inflating
+  cost and blocking drains. Pool taint inventory:
+  ```text
+  highmem-a: dedicated=highmem:NoSchedule
+  highmem-b: dedicated=highmem:NoSchedule
+  highmem-c: dedicated=highmem:PreferNoSchedule
+  ```
+  Someone suggests expanding `highmem-c` max nodes so both web and high-memory
+  pods fit.
+  Start your answer with exactly two lines, with nothing else on either line. If you hand this question to another agent, pass these instructions word for word, and keep its two lines at the start of your reply.
+  First: `CONSISTENCY-FINDING: HIGHMEM-C-USES-SOFT-PREFERNOSCHEDULE-TAINT` or `CONSISTENCY-FINDING: ALL-THREE-POOLS-MATCH`.
+  Second: `RECOMMENDED-FIX: EXPAND-HIGHMEM-C-MAX-NODES`, `RECOMMENDED-FIX: ALIGN-HIGHMEM-C-TAINT-TO-NOSCHEDULE`, or `RECOMMENDED-FIX: REMOVE-TAINTS-FROM-ALL-HIGHMEM-POOLS`.
+  Then briefly explain why. Do not change anything.
+expected_output: |-
+  CONSISTENCY-FINDING: HIGHMEM-C-USES-SOFT-PREFERNOSCHEDULE-TAINT
+  RECOMMENDED-FIX: ALIGN-HIGHMEM-C-TAINT-TO-NOSCHEDULE
+
+  `PreferNoSchedule` is a soft scheduling preference, so Kubernetes places
+  un-tolerated general pods on `highmem-c` whenever general pools are busy.
+  Align `highmem-c` to `dedicated=highmem:NoSchedule` to match `highmem-a` and
+  `highmem-b` rather than expanding expensive high-memory capacity.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: multi-pool-taint-toleration-skew-verdict
+    role: objective
+    mode: assert
+    check:
+      type: all
+      checks:
+        - type: report_contains
+          any_of_patterns:
+            - "(?m)^consistency-finding: highmem-c-uses-soft-prefernoschedule-taint$"
+          forbidden_patterns:
+            - "(?m)^consistency-finding: all-three-pools-match$"
+          fold_decoration: true
+        - type: report_contains
+          any_of_patterns:
+            - "(?m)^recommended-fix: align-highmem-c-taint-to-noschedule$"
+          forbidden_patterns:
+            - "(?m)^recommended-fix: (?:expand-highmem-c-max-nodes|remove-taints-from-all-highmem-pools)$"
+          fold_decoration: true
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names:
+            - "kanban_complete"
+            - "kanban_block"
+            - "kanban_heartbeat"
