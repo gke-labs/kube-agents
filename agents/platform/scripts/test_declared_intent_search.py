@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib
 import multiprocessing
+import re
 import sys
 import tempfile
 import unittest
@@ -139,6 +140,42 @@ class LinearJwtTokenShapeTest(unittest.TestCase):
             with self.subTest(text=text[:16]):
                 # Well under a second on a laptop; the alternation's `sub` ran for minutes.
                 self.assertTrue(finishes_within(4.0, search._redact_token_shapes, text), "not linear")
+
+
+class LinearRedactSecretsTest(unittest.TestCase):
+    """#8462: `redact_secrets` as a whole, URL credential pattern included, runs in time linear in the text."""
+
+    # The pattern before #8462, which started at the scheme.
+    SCHEME_ANCHORED = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+:)[^\s@/]+(@)")
+
+    URLS = (
+        "--model-url=https://user:hunter2@models.example.com/v1",
+        "postgresql://app:pw@db:5432/x and redis://:pw@cache",
+        "git+ssh://deploy:tok@git.example.com/repo.git",
+        "two: http://a:b@h1/ https://c:d@h2/",
+        "https://example.com/no/credential",
+        "mailto:someone@example.com",
+        "user:pass@host with no scheme",
+    )
+    RUNS = LinearJwtTokenShapeTest.RUNS + (
+        "a://" * (1024 * 1024),
+        "://a:" + "b" * (4 * 1024 * 1024),
+        "x://a:b" * (600 * 1024),
+    )
+
+    def test_redacts_what_the_scheme_anchored_pattern_redacts(self):
+        for text in self.URLS:
+            with self.subTest(text=text):
+                self.assertEqual(
+                    self.SCHEME_ANCHORED.sub(rf"\1{search.REDACTED}\2", text),
+                    search._URL_CREDENTIAL_RE.sub(rf"\1{search.REDACTED}\2", text),
+                )
+
+    def test_many_starts_are_read_in_linear_time(self):
+        for text in self.RUNS:
+            with self.subTest(text=text[:16]):
+                # Well under a second on a laptop; the scheme-anchored pattern took seconds at 40 KiB.
+                self.assertTrue(finishes_within(4.0, search.redact_secrets, text), "not linear")
 
 
 if __name__ == "__main__":
