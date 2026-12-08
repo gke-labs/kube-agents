@@ -4928,6 +4928,13 @@ class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
             ["--format=table(nodeConfig.metadata.k)"],
             ["--format=value(config)"],
             ["--format=value(addonsConfig.metadata)"],
+            # gcloud retries a key it can't find camelCased and lowercased.
+            ["--format=value(nodeConfig.METADATA)"],
+            ["--format=value(nodeConfig.metadata_)"],
+            ["--format=value(node__pools)"],
+            ["--format=csv(name,nodePools[0].CONFIG)"],
+            ["--filter=nodeConfig.METADATA.k:v*"],
+            ["--sort-by=nodeConfig.Metadata.k"],
             ["--format=value(name.basename())"],
             ["--format=value"],
             ["--format=json(nodeConfig.metadata.k:label=x)"],

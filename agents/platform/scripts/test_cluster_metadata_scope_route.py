@@ -94,8 +94,10 @@ class MetadataScopeRouteTest(_RouteHarness):
                 self.assertIn(OTHER, body["message"])
 
     def test_an_in_scope_describe_runs_unchanged(self):
+        # Unchanged but for the JSON format a describe runs with
+        # (container_metadata.forced_json).
         argv = ["gcloud", "container", "clusters", "describe", TARGET.cluster, f"--location={TARGET.location}",
-                f"--project={TARGET.project}"]
+                f"--project={TARGET.project}", "--format=json"]
         status, body = self.post({"argv": argv}, token=None)
         self.assertEqual(200, status, body)
         (ran, _), = self.executor.calls

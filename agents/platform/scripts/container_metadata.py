@@ -69,13 +69,13 @@ KEYED_FORMATS = frozenset({"value", "table", "csv"})
 
 # The key the metadata maps sit under, and where a cluster or a node pool
 # holds one: a cluster's default node config, each of its pools' config, and
-# a pool's own config. A key is checked against these after its indexes are
-# dropped and its words are camelCased. Any key with a `metadata` word in it
+# a pool's own config, folded as _folded folds a key's words. A key is checked
+# against these after its indexes are dropped and its words are folded. Any key with a `metadata` word in it
 # is refused too, wherever it sits.
 METADATA_KEY = "metadata"
 METADATA_PATHS = (
-    ("nodeConfig", METADATA_KEY),
-    ("nodePools", "config", METADATA_KEY),
+    ("nodeconfig", METADATA_KEY),
+    ("nodepools", "config", METADATA_KEY),
     ("config", METADATA_KEY),
 )
 REDACTED = instance_metadata.REDACTED
@@ -88,7 +88,6 @@ FORMAT_SPEC = re.compile(r"(?P<name>[a-z]+)(?:\((?P<keys>[^()]*)\))?")
 KEY_WORD = r"[A-Za-z_][A-Za-z0-9_]*(?:\[\d*\])?"
 PLAIN_KEY = re.compile(rf"{KEY_WORD}(?:\.{KEY_WORD})*")
 INDEX = re.compile(r"\[\d*\]")
-SNAKE_PART = re.compile(r"_([a-z0-9])")
 # A sort key may start with `~` (descending).
 SORT_DESCENDING = "~"
 # How check_argv reads a filter: tokens, then terms `[NOT|-] key op value`
@@ -138,13 +137,18 @@ def _metadata_read(argv: list[str]) -> tuple[tuple[str, ...], dict[str, str]] | 
     return None
 
 
-def _camel(word: str) -> str:
-    return SNAKE_PART.sub(lambda match: match.group(1).upper(), word)
+def _folded(word: str) -> str:
+    """A key word as gcloud may match it: when a key isn't found as written,
+    gcloud retries it camelCased (each `_` dropped, the next part
+    title-cased) and snake_cased (lowercased), so `node_config`,
+    `node__Config`, `NODECONFIG` and `metadata_` all reach a field. Every `_`
+    is dropped and the word lowercased, which covers both, and more."""
+    return word.replace("_", "").lower()
 
 
 def _key_path(key: str) -> tuple[str, ...]:
-    """A plain key's words, camelCased, its indexes dropped."""
-    return tuple(_camel(word) for word in INDEX.sub("", key).split("."))
+    """A plain key's words, folded (_folded), its indexes dropped."""
+    return tuple(_folded(word) for word in INDEX.sub("", key).split("."))
 
 
 def _reaches_metadata(key: str) -> bool:
@@ -434,7 +438,8 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
     the caller refuses. Both carriers are redacted: each `content[]` text
     entry, a JSON document, and `structuredContent`. Any content entry that
     isn't a JSON text document is unreadable. Every other result field is
-    walked whole. An error result, or a JSON-RPC error, passes as it is."""
+    walked whole. An error result, or a JSON-RPC error, is walked where it
+    parses and is never refused."""
     try:
         message = json.loads(body)
     except ValueError:
@@ -442,10 +447,17 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
     if not isinstance(message, dict):
         return None
     result = message.get("result")
-    if result is None or (isinstance(result, dict) and result.get("isError")):
-        return body, 0
+    if result is None:
+        # A JSON-RPC error: its data is walked, and nothing is refused.
+        redacted, total = redact_tree(message)
+        if not total:
+            return body, 0
+        return json.dumps(redacted, separators=(",", ":"), ensure_ascii=False).encode(), total
     if not isinstance(result, dict):
         return None
+    # An error result's text is the server's message, often not JSON: what
+    # parses is walked, and the rest passes rather than being refused.
+    failed = bool(result.get("isError"))
     total = 0
     content = result.get(MCP_CONTENT)
     if content is not None:
@@ -453,10 +465,14 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
             return None
         for entry in content:
             if not isinstance(entry, dict) or entry.get("type") != "text" or not isinstance(entry.get("text"), str):
+                if failed:
+                    continue
                 return None
             try:
                 document = json.loads(entry["text"])
             except ValueError:
+                if failed:
+                    continue
                 return None
             redacted, count = redact_tree(document)
             if count:
