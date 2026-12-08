@@ -1177,6 +1177,10 @@ func TestAScriptsKillAsInitReachesAChildInASessionOfItsOwn(t *testing.T) {
 			t.Cleanup(func() { adapterPID, killEveryoneButMe, reapKilledChildren = prevPID, prevKill, prevReap })
 			if tc.asInit {
 				adapterPID = func() int { return containerInitPID }
+			} else {
+				// The package stands in as init by default (TestMain); this
+				// leg is the adapter as an ordinary process.
+				adapterPID = os.Getpid
 			}
 			killEveryoneButMe = func() {
 				killed++
