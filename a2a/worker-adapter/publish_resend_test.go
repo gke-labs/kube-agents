@@ -95,6 +95,11 @@ type busProxy struct {
 	// slowAcks makes the proxy hold each publish ack back for ackLatency
 	// before it forwards it: a bus that takes a while to answer.
 	slowAcks atomic.Bool
+	// dropOnceOn, when set, makes the proxy drop the client connection the
+	// first time a client chunk contains these bytes, holding back the
+	// server's reply on that connection.
+	dropOnceOn  []byte
+	droppedOnce atomic.Int64
 
 	// pubs counts the task publishes clients sent, lost the acks lost,
 	// twinned the twins written, and noResponders the 503 answers the
@@ -212,6 +217,12 @@ func (p *busProxy) pipe(cl, up net.Conn) {
 				}
 			}
 			up.Write(chunk)
+			if len(p.dropOnceOn) > 0 && bytes.Contains(chunk, p.dropOnceOn) && p.droppedOnce.CompareAndSwap(0, 1) {
+				holding.Store(true)
+				cl.Close()
+				up.Close()
+				return
+			}
 		}
 		if err != nil {
 			up.Close()
@@ -457,7 +468,8 @@ func disconnect(t *testing.T, p *busProxy, a *adapter) {
 }
 
 // storedFinals is how many terminal status-updates the stream holds for the
-// task; storedResults is its result artifact-updates, in stream order.
+// task; storedStatuses is its non-final status-updates; storedResults is its
+// result artifact-updates, in stream order.
 func storedFinals(t *testing.T, busURL, session, taskID string) int {
 	t.Helper()
 	finals := 0
@@ -467,6 +479,19 @@ func storedFinals(t *testing.T, busURL, session, taskID string) int {
 		}
 	}
 	return finals
+}
+
+func storedStatuses(t *testing.T, busURL, session, taskID string, state lib.TaskState) int {
+	t.Helper()
+	count := 0
+	for _, env := range replayEvents(t, busURL, session, taskID) {
+		if env.Kind == lib.KindStatusUpdate {
+			if s := statusOf(t, env); !s.Final && s.Status.State == state {
+				count++
+			}
+		}
+	}
+	return count
 }
 
 func storedResults(t *testing.T, busURL, session, taskID string) []lib.ArtifactUpdate {
@@ -501,8 +526,10 @@ func TestAPublishWhoseAckIsLostIsSentAgainAndStoredOnce(t *testing.T) {
 	cases := []struct {
 		name    string
 		publish func(a *adapter) error
-		// finals and results are what the stream holds after.
+		// finals, results, and statusState/statuses are what the stream holds after.
 		finals, results int
+		statusState     lib.TaskState
+		statuses        int
 	}{
 		{
 			name:    "bare terminal",
@@ -520,6 +547,44 @@ func TestAPublishWhoseAckIsLostIsSentAgainAndStoredOnce(t *testing.T) {
 			name:    "result",
 			publish: func(a *adapter) error { _, err := a.completeWith("the answer"); return err },
 			finals:  1, results: 1,
+		},
+		{
+			name:        "submitted status",
+			publish:     func(a *adapter) error { return a.publishStatusAcked(context.Background(), lib.StateSubmitted) },
+			statusState: lib.StateSubmitted,
+			statuses:    1,
+		},
+		{
+			name:        "working status",
+			publish:     func(a *adapter) error { return a.publishStatusAcked(context.Background(), lib.StateWorking) },
+			statusState: lib.StateWorking,
+			statuses:    1,
+		},
+		{
+			name: "script turn",
+			publish: func(a *adapter) error {
+				payload, err := json.Marshal(lib.Message{
+					Role: "user", Parts: []lib.Part{{Kind: "text", Text: "go"}}, MessageID: "msg-" + a.taskID,
+					TaskID: a.taskID, ContextID: a.contextID,
+				})
+				if err != nil {
+					return err
+				}
+				origin, err := lib.NewMessageEnvelope(gatewayParty, a.taskID, a.contextID, a.correlationID,
+					payload, lib.WithTo(lib.Party{Session: a.cfg.Addressee()}))
+				if err != nil {
+					return err
+				}
+				// originSeq 0 begins consumeIn at stream sequence 1 without
+				// publishing the submission through the proxy first, so the
+				// first task publish through the proxy is runScript's working
+				// status.
+				out := a.runScript(context.Background(), origin, 0, &scriptRun{
+					name: "ok", path: "/bin/sh", env: []string{"PATH=/usr/bin:/bin"}, timeout: 10 * time.Second,
+				})
+				return out.err
+			},
+			finals: 1, results: 1, statusState: lib.StateWorking, statuses: 1,
 		},
 	}
 	for i, tc := range cases {
@@ -550,6 +615,11 @@ func TestAPublishWhoseAckIsLostIsSentAgainAndStoredOnce(t *testing.T) {
 			}
 			if got := len(storedResults(t, busURL, session, taskID)); got != tc.results {
 				t.Fatalf("the stream holds %d result chunks, want exactly %d", got, tc.results)
+			}
+			if tc.statusState != "" {
+				if got := storedStatuses(t, busURL, session, taskID, tc.statusState); got != tc.statuses {
+					t.Fatalf("the stream holds %d %s status events, want exactly %d", got, tc.statusState, tc.statuses)
+				}
 			}
 		})
 	}

@@ -688,21 +688,39 @@ func provisionCapBucket(t *testing.T, h *harness) {
 // would skip the subject the whole design rests on.
 func mintAs(t *testing.T, h *harness, taskID, delegate string, scope capability.Scope) capability.Ref {
 	t.Helper()
-	js, err := jetstream.New(gatewayConn(t, h))
+	return mintAsWith(t, gatewayConn(t, h), taskID, delegate, scope, 1, 15*time.Second)
+}
+
+func mintAsWith(t *testing.T, gateway *nats.Conn, taskID, delegate string, scope capability.Scope, attempts int, timeout time.Duration) capability.Ref {
+	t.Helper()
+	js, err := jetstream.New(gateway)
 	if err != nil {
 		t.Fatalf("jetstream: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	ref, err := capability.NewMinter(js).Mint(ctx, taskID, capability.Entry{
-		Tier:     capability.TierDeveloperTeam,
-		Scope:    scope,
-		Delegate: delegate,
-	})
-	if err != nil {
-		t.Fatalf("minting the task capability as the gateway: %v", err)
+	minter := capability.NewMinter(js)
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		reqID := taskID
+		if attempt > 1 {
+			reqID = fmt.Sprintf("%s-%d", taskID, attempt)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		ref, err := minter.Mint(ctx, reqID, capability.Entry{
+			Tier:     capability.TierDeveloperTeam,
+			Scope:    scope,
+			Delegate: delegate,
+		})
+		cancel()
+		if err == nil {
+			return ref
+		}
+		lastErr = err
+		if attempt < attempts {
+			time.Sleep(200 * time.Millisecond)
+		}
 	}
-	return ref
+	t.Fatalf("minting the task capability as the gateway: %v", lastErr)
+	return capability.Ref{}
 }
 
 // submitAs publishes a task's submission as the gateway and hands back the
@@ -741,6 +759,11 @@ func submitAs(t *testing.T, h *harness, addressee, taskID, text string, ref *cap
 // the same reason.
 func publishInboundAs(t *testing.T, h *harness, addressee, taskID, correlationID, text string, ref *capability.Ref) uint64 {
 	t.Helper()
+	return publishInboundAsWith(t, gatewayConn(t, h), addressee, taskID, correlationID, text, ref, 1, 15*time.Second)
+}
+
+func publishInboundAsWith(t *testing.T, gateway *nats.Conn, addressee, taskID, correlationID, text string, ref *capability.Ref, attempts int, timeout time.Duration) uint64 {
+	t.Helper()
 	payload, err := json.Marshal(lib.Message{
 		Role: "user", Parts: []lib.Part{{Kind: "text", Text: text}},
 		MessageID: "msg-" + correlationID, TaskID: taskID, ContextID: "ctx-" + taskID,
@@ -768,20 +791,29 @@ func publishInboundAs(t *testing.T, h *harness, addressee, taskID, correlationID
 	if err != nil {
 		t.Fatalf("marshal envelope: %v", err)
 	}
-	js, err := jetstream.New(gatewayConn(t, h))
+	js, err := jetstream.New(gateway)
 	if err != nil {
 		t.Fatalf("jetstream: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	ack, err := js.Publish(ctx, lib.TaskInSubject(addressee, taskID), raw)
-	if err != nil {
-		t.Fatalf("publishing %s on %s: %v", correlationID, lib.TaskInSubject(addressee, taskID), err)
+	subject := lib.TaskInSubject(addressee, taskID)
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		ack, err := js.Publish(ctx, subject, raw, jetstream.WithMsgID(env.EnvelopeID))
+		cancel()
+		if err == nil {
+			if ack.Sequence == 0 {
+				t.Fatalf("the server acked %s on %s with sequence 0", correlationID, subject)
+			}
+			return ack.Sequence
+		}
+		lastErr = err
+		if attempt < attempts {
+			time.Sleep(200 * time.Millisecond)
+		}
 	}
-	if ack.Sequence == 0 {
-		t.Fatalf("the server acked %s on %s with sequence 0", correlationID, lib.TaskInSubject(addressee, taskID))
-	}
-	return ack.Sequence
+	t.Fatalf("publishing %s on %s: %v", correlationID, subject, lastErr)
+	return 0
 }
 
 // testReaderName is the consumer readEventsOn reads through.

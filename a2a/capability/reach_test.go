@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // The reach window, on a real bus: Check rides out a verifier it cannot reach
@@ -338,5 +342,193 @@ func TestALateAnswerToAnEarlierAskIsUsed(t *testing.T) {
 
 	if err := c.Check(context.Background(), Ref{Key: "root.task-x", Revision: 1}, VerbTaskExecute, "project/P"); err != nil {
 		t.Fatalf("the late answer to the first ask was dropped (%d asks): %v", asks.Load(), err)
+	}
+}
+
+// dropOnceProxy sits in front of upstreamURL and drops the client connection
+// the first time the client sends a chunk containing marker, holding back any
+// server response on that connection.
+func dropOnceProxy(t *testing.T, upstreamURL string, marker []byte) (string, *atomic.Int64) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("proxy listen: %v", err)
+	}
+	upstream := strings.TrimPrefix(upstreamURL, "nats://")
+	var dropped atomic.Int64
+	var mu sync.Mutex
+	var conns []net.Conn
+	t.Cleanup(func() {
+		ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			c.Close()
+		}
+	})
+	go func() {
+		for {
+			cl, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			up, err := net.Dial("tcp", upstream)
+			if err != nil {
+				cl.Close()
+				continue
+			}
+			mu.Lock()
+			conns = append(conns, cl, up)
+			mu.Unlock()
+			var hold atomic.Bool
+			go func() {
+				buf := make([]byte, 64<<10)
+				for {
+					n, rerr := up.Read(buf)
+					if n > 0 && !hold.Load() {
+						_, _ = cl.Write(buf[:n])
+					}
+					if rerr != nil {
+						cl.Close()
+						return
+					}
+				}
+			}()
+			go func() {
+				buf := make([]byte, 64<<10)
+				for {
+					n, rerr := cl.Read(buf)
+					if n > 0 {
+						chunk := buf[:n]
+						_, _ = up.Write(chunk)
+						if bytes.Contains(chunk, marker) && dropped.CompareAndSwap(0, 1) {
+							hold.Store(true)
+							cl.Close()
+							up.Close()
+							return
+						}
+					}
+					if rerr != nil {
+						up.Close()
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return "nats://" + ln.Addr().String(), &dropped
+}
+
+// When the client's connection drops after PublishRequest and before the reply
+// arrives, ask aborts its wait on the disconnect and retries inside the reach
+// window without waiting out the five-second DefaultTimeout.
+func TestAConnectionDropMidAskRetriesWithoutWaitingOutTheAskTimeout(t *testing.T) {
+	s, _, hop := twoHop(t)
+	nc := serveVerifier(t, s)
+	proxyURL, dropped := dropOnceProxy(t, nc.ConnectedUrl(), []byte(VerifyPrefix))
+
+	clientNC, err := nats.Connect(proxyURL, nats.ReconnectWait(50*time.Millisecond), nats.MaxReconnects(-1))
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	t.Cleanup(clientNC.Close)
+	c := clientAs(t, clientNC, podB)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := c.Check(ctx, hop, VerbTaskExecute, "project/P/cluster/C"); err != nil {
+		t.Fatalf("Check failed after a mid-ask connection drop: %v", err)
+	}
+	elapsed := time.Since(start)
+	if dropped.Load() != 1 {
+		t.Fatalf("the proxy dropped %d verify asks, want 1", dropped.Load())
+	}
+	if elapsed >= DefaultTimeout {
+		t.Fatalf("Check took %s across a mid-ask drop, want under DefaultTimeout (%s)", elapsed, DefaultTimeout)
+	}
+}
+
+// When kvStore.GetRevision loses its reply across a connection drop under a
+// long caller deadline, it bounds the attempt by storeGetAttemptTimeout and
+// retries inside storeGetTimeout rather than blocking until the caller's
+// deadline or failing closed on the first lost reply.
+func TestKVStoreGetRevisionBoundsAndRetriesAcrossADropUnderALongDeadline(t *testing.T) {
+	srv, err := natsserver.NewServer(&natsserver.Options{
+		Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	go srv.Start()
+	if !srv.ReadyForConnections(5 * time.Second) {
+		t.Fatal("nats server not ready")
+	}
+	t.Cleanup(func() {
+		srv.Shutdown()
+		srv.WaitForShutdown()
+	})
+
+	directNC, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatalf("direct connect: %v", err)
+	}
+	t.Cleanup(directNC.Close)
+	directJS, err := jetstream.New(directNC)
+	if err != nil {
+		t.Fatalf("direct jetstream: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if _, err := directJS.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: Bucket, History: 1}); err != nil {
+		t.Fatalf("create cap bucket: %v", err)
+	}
+	entry := Entry{Tier: TierDeveloperTeam, Scope: "project/P", Delegate: podA}
+	ref, err := NewMinter(directJS).Mint(ctx, "task-store-drop", entry)
+	if err != nil {
+		t.Fatalf("mint: %v", err)
+	}
+
+	proxyURL, dropped := dropOnceProxy(t, srv.ClientURL(), []byte(".GET."+Stream))
+	storeNC, err := nats.Connect(proxyURL, nats.ReconnectWait(50*time.Millisecond), nats.MaxReconnects(-1))
+	if err != nil {
+		t.Fatalf("store connect: %v", err)
+	}
+	t.Cleanup(storeNC.Close)
+	storeJS, err := jetstream.New(storeNC)
+	if err != nil {
+		t.Fatalf("store jetstream: %v", err)
+	}
+	store, err := NewStore(ctx, storeJS)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	start := time.Now()
+	got, err := store.GetRevision(ctx, ref.Key, ref.Revision)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("GetRevision failed after %s: %v", elapsed, err)
+	}
+	if len(got) == 0 {
+		t.Fatal("GetRevision returned an empty value")
+	}
+	if dropped.Load() != 1 {
+		t.Fatalf("the proxy dropped %d KV get requests, want 1", dropped.Load())
+	}
+	if elapsed >= storeGetTimeout {
+		t.Fatalf("GetRevision took %s across a mid-request drop, want under storeGetTimeout (%s)", elapsed, storeGetTimeout)
+	}
+
+	// Deterministic local key-validation errors return ErrNotFound immediately
+	// without retrying for storeGetTimeout.
+	invalidStart := time.Now()
+	_, err = store.GetRevision(ctx, "invalid key with spaces", 1)
+	invalidElapsed := time.Since(invalidStart)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetRevision on an invalid key returned %v, want ErrNotFound", err)
+	}
+	if invalidElapsed > promptly {
+		t.Fatalf("GetRevision on an invalid key took %s, want immediate return under %s", invalidElapsed, promptly)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -23,6 +24,13 @@ const Bucket = "cap"
 const (
 	Stream        = "KV_" + Bucket
 	SubjectPrefix = "$KV." + Bucket + "."
+
+	// storeGetTimeout bounds one GetRevision call, matching JetStream's
+	// default timeout when ctx has no deadline; storeGetAttemptTimeout
+	// bounds each attempt inside it so a reply lost across a reconnect is
+	// retried before the ask's own timeout expires.
+	storeGetTimeout        = DefaultTimeout
+	storeGetAttemptTimeout = time.Second
 )
 
 // Subject is the wire subject a key lives at.
@@ -57,18 +65,43 @@ func NewStore(ctx context.Context, js jetstream.JetStream) (Store, error) {
 }
 
 func (s kvStore) GetRevision(ctx context.Context, key string, revision uint64) ([]byte, error) {
-	e, err := s.kv.GetRevision(ctx, key, revision)
-	switch {
-	case errors.Is(err, jetstream.ErrKeyNotFound), errors.Is(err, jetstream.ErrKeyDeleted):
-		// GetRevision fetches by stream sequence and then checks the
-		// message's subject matches the key, so a pin that resolves to
-		// some other key's write lands here rather than returning the
-		// wrong entry.
-		return nil, ErrNotFound
-	case err != nil:
-		return nil, err
+	ctx, cancel := context.WithTimeout(ctx, storeGetTimeout)
+	defer cancel()
+	backoff := reachBackoffInitial
+	for {
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, storeGetAttemptTimeout)
+		e, err := s.kv.GetRevision(attemptCtx, key, revision)
+		cancelAttempt()
+		switch {
+		case err == nil:
+			return e.Value(), nil
+		case errors.Is(err, jetstream.ErrKeyNotFound), errors.Is(err, jetstream.ErrKeyDeleted), errors.Is(err, jetstream.ErrInvalidKey):
+			// GetRevision fetches by stream sequence and then checks the
+			// message's subject matches the key, so a pin that resolves to
+			// some other key's write lands here rather than returning the
+			// wrong entry. An invalid key name can never exist in the bucket.
+			return nil, ErrNotFound
+		case !isTransientStoreErr(err) || ctx.Err() != nil:
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, reachBackoffMax)
 	}
-	return e.Value(), nil
+}
+
+func isTransientStoreErr(err error) bool {
+	if errors.Is(err, nats.ErrConnectionClosed) {
+		return false
+	}
+	return errors.Is(err, nats.ErrDisconnected) ||
+		errors.Is(err, nats.ErrConnectionReconnecting) ||
+		errors.Is(err, nats.ErrTimeout) ||
+		errors.Is(err, nats.ErrNoResponders) ||
+		errors.Is(err, context.DeadlineExceeded)
 }
 
 // Minter is the write side, and it is deliberately not a jetstream.KeyValue.
