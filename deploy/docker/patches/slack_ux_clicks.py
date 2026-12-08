@@ -1,9 +1,11 @@
 """Answer clicks on kube-agents' own Slack buttons.
 
 Installed into the image at ``/opt/hermes/gateway/slack_ux_clicks.py``.
-``apply_slack_ux_clicks.py`` makes the Slack adapter call :func:`register`
-when it wires its Bolt listeners, only when ``KAGE_SLACK_UX`` is on. With the
-flag off nothing here is registered and the adapter's listeners are upstream's.
+:func:`register` adds this module's listeners to a Slack adapter's Bolt app.
+No patch wires it into Hermes' own Slack adapter, which an operator install
+does not run, so nothing in the image calls it: the A2A gateway answers the
+clicks. Other gateway modules read this module's rules, and the
+incident-context plugin has a copy of them.
 
 Upstream, and why it changes
 ----------------------------
