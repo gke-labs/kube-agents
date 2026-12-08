@@ -739,6 +739,44 @@ class TestWrappedToken(unittest.TestCase):
                 # Well under a second on a laptop; room left for a loaded runner.
                 self.assertLess(time.monotonic() - started, 4.0)
 
+    def test_a_token_wrapped_across_more_lines_goes_whole(self):
+        # Each line but the last ends in a joiner and is one run alone on its
+        # line; there is no cap on the number of lines.
+        for text, expected in (
+            (f"v {self.HEAD}\nTHREE-\n{self.REST}\nchannel = #alerts\n", f"v {self.MARK}\nchannel = #alerts\n"),
+            (f"v {self.HEAD}\nA-\nB_\nC.\nD-\nEND0\nnext\n", f"v {self.MARK}\nnext\n"),
+            (f"v {self.HEAD}\r\n  MID-  \r\n    {self.REST}\r\n", f"v {self.MARK}\r\n"),
+            (f"v {self.HEAD}\nMID-\n{self.REST})\n", f"v {self.MARK})\n"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(expected, AuditRedactor.redact_text(text))
+
+    def test_a_wrapped_token_stops_at_a_line_that_is_not_one_run_alone(self):
+        for text, expected in (
+            (f"v {self.HEAD}\nMID-\nnext line of the log\n", f"v {self.MARK}\nnext line of the log\n"),
+            (f"v {self.HEAD}\nMID-\n{self.REST}`\n", f"v {self.MARK}\n{self.REST}`\n"),
+            (f"v ({self.HEAD}\nMID-)\nNEXT0\n", f"v ({self.MARK})\nNEXT0\n"),
+            (f"v {self.HEAD}\nMID0\nNEXT0\n", f"v {self.MARK}\nNEXT0\n"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(expected, AuditRedactor.redact_text(text))
+
+    def test_lone_words_ending_in_a_joiner_after_a_wrapped_token_go_with_it(self):
+        # The documented cost of no cap; it fails closed.
+        text = f"v {self.HEAD}\n{self.REST}-\npre-\nThanks\nnext line\n"
+        self.assertEqual(f"v {self.MARK}\nnext line\n", AuditRedactor.redact_text(text))
+
+    def test_a_token_wrapped_across_many_lines_is_read_in_linear_time(self):
+        for text in (
+            f"v {self.HEAD}\n" + "AAAA-\n" * 400_000 + "END0\n",
+            (f"v {self.HEAD}\n" + "AAAA-\n" * 1_000 + "END0\n") * 400,
+        ):
+            with self.subTest(size=len(text)):
+                started = time.monotonic()
+                out = AuditRedactor._redact_wrapped_tokens(text)
+                self.assertLess(time.monotonic() - started, 4.0)
+                self.assertNotIn("AAAA", out)
+
     def test_a_head_ending_in_a_letter_or_digit_keeps_the_next_line(self):
         text = f"xoxb-SYNTHETIC-WHOLE-VALUE0\n{self.HEAD}\n{self.REST}\n"
         self.assertEqual(f"{self.MARK}\n{self.MARK}\n", AuditRedactor.redact_text(text))

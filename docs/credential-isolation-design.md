@@ -1045,7 +1045,10 @@ Consequences:
   or a JWT whose first part ends in `-`, `_` or `.`, when the next line holds
   only the rest, up to its end or closing brackets that a `:` or `=` doesn't
   follow, and the two parts joined are the token's shape, from where the
-  token starts (a prefix glued to it by a joiner stays). The output cap is applied while the command runs,
+  token starts (a prefix glued to it by a joiner stays). A token wrapped
+  across more lines goes on while each line ends in a joiner and the next
+  holds only one run by the same rule, with no cap on the lines; a lone word
+  ending in a joiner after a wrapped token goes with it, failing closed. The output cap is applied while the command runs,
   so the bytes past a cut are never held; the redaction is carried across the
   cut instead: the characters just before it also get the shapes' leading
   literals matched, with their leading boundary and at least four characters
