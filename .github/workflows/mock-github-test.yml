@@ -1,0 +1,70 @@
+name: Mock GitHub Tests
+
+# Unit tests for mocks/github, the PV-backed mock GitHub server used by eval
+# environments (mocks/github/README.md). The module uses only the Go standard
+# library, and its tests run local httptest servers against temp dirs, so the
+# job needs no cluster, no network past the module download and no credential.
+#
+# Not a required check, so the `paths:` filters on the triggers decide whether
+# it runs: a change that does not touch the mock server starts no run. The
+# gosec step builds the scanner from k8s-operator/go.mod's pin (the module
+# declares none), so that module's go.mod and go.sum are inputs of this check
+# too.
+on:
+  pull_request:
+    branches: [main, "release/**"]
+    paths:
+      - "mocks/github/**"
+      - ".github/workflows/mock-github-test.yml"
+      - "k8s-operator/go.mod"
+      - "k8s-operator/go.sum"
+  push:
+    branches: [main]
+    paths:
+      - "mocks/github/**"
+      - ".github/workflows/mock-github-test.yml"
+      - "k8s-operator/go.mod"
+      - "k8s-operator/go.sum"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Run Mock GitHub Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: mocks/github
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "mocks/github/go.mod"
+          cache: false
+
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+
+      - name: Vet
+        run: go vet ./...
+
+      # `-C` is also the directory the program starts in, so the scanner is
+      # built in one step and run from this module's directory in the next.
+      - name: Run gosec
+        run: |
+          go -C ../../k8s-operator build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
+          "$RUNNER_TEMP/gosec" ./...
+
+      - name: Test
+        run: go test -race -count=1 ./...

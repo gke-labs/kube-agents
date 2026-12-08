@@ -234,6 +234,10 @@ check_base_image distroless-static a2a/Dockerfile.hermes-bridge DISTROLESS_IMAGE
 # deployed by hand or by an eval lane, never by an install.
 check_base_image golang hack/ghes-proxy/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static hack/ghes-proxy/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
+# The mock GitHub server, an eval fixture (mocks/github/README.md): built and
+# deployed by an eval lane, never by an install.
+check_base_image golang mocks/github/Dockerfile GOLANG_IMAGE GOLANG_VERSION
+check_base_image debian mocks/github/Dockerfile DEBIAN_IMAGE DEBIAN_VERSION
 # The shadow-mode replay proxy, an eval fixture (hack/replay-proxy/README.md):
 # built by hand or by an eval lane, never by an install.
 check_base_image python hack/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
@@ -378,6 +382,7 @@ check_go_directive a2a/Dockerfile.hermes-bridge GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.console GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.teams-inbound GOLANG_VERSION a2a/go.mod
 check_go_directive hack/ghes-proxy/Dockerfile GOLANG_VERSION hack/ghes-proxy/go.mod
+check_go_directive mocks/github/Dockerfile GOLANG_VERSION mocks/github/go.mod
 check_go_directive a2a/Dockerfile.web-console GOLANG_VERSION a2a/go.mod
 
 # hermes-agent is the one base image whose tag lives outside the Dockerfile —

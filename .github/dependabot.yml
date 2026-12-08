@@ -40,6 +40,7 @@ updates:
       - "/k8s-api-proxy"
       - "/kube-proxy"
       - "/hack/ghes-proxy"
+      - "/mocks/github"
     schedule:
       interval: "weekly"
     cooldown:
