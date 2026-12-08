@@ -345,6 +345,7 @@ class TwoPhaseFanOutTest(unittest.TestCase):
         profile_begin() { :; }
         run_one_unit() { echo "START $2 rep $3"; sleep 1; echo "END $2 rep $3"; }
         fence_live_cards() { echo "FENCE $1"; }
+        minter_budget_pause() { :; }
         """
     )
 
