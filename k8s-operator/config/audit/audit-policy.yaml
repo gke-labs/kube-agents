@@ -4,7 +4,7 @@
 # does against the Kubernetes API. This is the server-generated "action ledger" half of user
 # attribution — it always records the *agent* actor (its ServiceAccount) and the affected
 # object. A planned runtime follow-up carries the *human* who requested the action as the
-# `kubeagents.x-k8s.io/requested-by` annotation on objects the agent creates (see
+# `attribution.kubeagents.x-k8s.io/requested-by` annotation on objects the agent creates (see
 # https://gke-labs.github.io/kube-agents/reference/attribution/), providing supporting
 # correlation data.
 #
@@ -41,7 +41,7 @@ rules:
     verbs: ["create", "update", "patch", "delete", "deletecollection"]
 
   # Capture metadata for all other mutations made by agent service accounts. When present, the
-  # object's `kubeagents.x-k8s.io/requested-by` annotation supports correlation to the requester.
+  # object's `attribution.kubeagents.x-k8s.io/requested-by` annotation supports correlation to the requester.
   # kubeagents-system is the default operator/agent namespace (see
   # config/default/kustomization.yaml). Replace it when agents run in another namespace.
   - level: Metadata

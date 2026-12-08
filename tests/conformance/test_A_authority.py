@@ -13,6 +13,7 @@ mechanism is different, because these assertions run without a cluster.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
 import io
@@ -23,6 +24,7 @@ import io
 import json
 import types
 import re
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -4764,6 +4766,414 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
                 if env["name"] == variable
             ]
             self.assertEqual([proxies[0]["metadata"]["namespace"]], values, fixture)
+
+
+# The file that records, for each rule the broker applies to a profile caller's
+# kubectl, what holds a worker routed through kube-proxy to it.
+PROFILE_KUBECTL_RULES_FIXTURE = "tests/conformance/fixtures/profile-kubectl-rules.json"
+BROKER_SCRIPTS_DIR = "agents/platform/scripts"
+BROKER_MODULE = "credential_proxy"
+CONFINEMENT_MODULE = "task_confinement"
+POLICY_MODULE = "command_policy"
+PROFILE_ROLE_NAME = "CALLER_ROLE_PROFILE"
+# The handler /v1/exec is served by, the path literal that ends its dispatch
+# to the other routes, and the attribute those dispatches test.
+EXEC_HANDLER = "CredentialProxyHandler.do_POST"
+EXEC_ROUTE = "/v1/exec"
+ROUTE_ATTRIBUTE = "self.path"
+SELF_NAME = "self"
+# A rule id's constant, as the broker (RULE_X) and its sibling modules (X_RULE,
+# X_RULE_ID) name one.
+RULE_CONSTANT = re.compile(r"RULE_[A-Z0-9_]+|[A-Z0-9_]+_RULE(_ID)?")
+# The rule ids command_policy gives a kubectl refusal, read as string literals.
+KUBECTL_POLICY_RULE_ID = re.compile(r"(kubernetes|identity)\.[a-z-]+")
+CONFINEMENT_REFUSAL = "ConfinementRefusal"
+# task_confinement's gcloud functions: their refusals are not kubectl's.
+GCLOUD_FUNCTION_MARK = "gcloud"
+KUBECTL_EXECUTABLE = "kubectl"
+# A sibling module's rule constant whose id is in gcloud's namespace is no
+# kubectl rule and no site.
+GCLOUD_RULE_ID_PREFIX = "gcp."
+# How much of a refusal's message names its site, and what stands for an
+# interpolated value in it.
+REFUSAL_KEY_LENGTH = 48
+REFUSAL_VALUE_MARK = "{}"
+# A site that names how many times: `<stem>*<count>`.
+SITE_COUNT = re.compile(r"(?P<stem>.+?) ?\*(?P<count>[0-9]+)")
+PARITY_SITE_KINDS = ("rule:", "table:", "branch:", "call:", "refusal:", "policy:")
+PARITY_CORRESPONDENCES = frozenset({"equal", "stricter", "different-mechanism"})
+PARITY_EXEMPTION_BASES = frozenset({"accepted", "not-applicable"})
+PARITY_CLASSES = ("counterpart", "exemption", "gap")
+PARITY_ISSUE = re.compile(r"gke-labs/kube-agents#[0-9]+")
+MARKDOWN_HEADING_MARK = "#"
+# The rules with no kube-proxy counterpart and no recorded decision. A new gap
+# is added here on purpose, where a reviewer sees it; closing one takes it out.
+PROFILE_KUBECTL_GAPS = ("output-credential-redaction",)
+PARITY_NEW_SITE = (
+    "{site}\n      is in the broker's source and not in " + PROFILE_KUBECTL_RULES_FIXTURE + ". A routed worker's "
+    "kubectl goes through kube-proxy and never reaches the broker. If this is a rule on a profile caller's "
+    "kubectl, add a NEW entry for it with its kube-proxy counterpart, an exemption, or `gap` (or list the site "
+    "in the broker.sites of the entry whose rule it is part of). If it is not one (another executable, "
+    "logging), add the one line `\"{site}\": \"<why>\"` under `outside`."
+)
+PARITY_COUNT_CHANGED = (
+    "{stem}\n      was counted {old} time(s) in the fixture and is there {new} time(s) now. If the change "
+    "adds a rule on a profile caller's kubectl, add a NEW entry for it; do not only change the count on an "
+    "existing entry. If it adds none, change `*{old}` to `*{new}` on that site in " + PROFILE_KUBECTL_RULES_FIXTURE + "."
+)
+PARITY_STALE_SITE = (
+    "{site}\n      is in " + PROFILE_KUBECTL_RULES_FIXTURE + " and no longer in the broker's source: take "
+    "the line out, and the entry with it when its rule is gone from the broker."
+)
+
+
+def _names_in(node) -> list[str]:
+    return [child.id for child in ast.walk(node) if isinstance(child, ast.Name)]
+
+
+def _functions_of(tree) -> dict:
+    """Each function of a module by qualified name, methods included."""
+    found: dict = {}
+
+    def collect(body, prefix: str) -> None:
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                found[prefix + node.name] = node
+            elif isinstance(node, ast.ClassDef):
+                collect(node.body, f"{prefix}{node.name}.")
+
+    collect(tree.body, "")
+    return found
+
+
+def _assigned_name(node) -> str | None:
+    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+        return node.targets[0].id
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+        return node.target.id
+    return None
+
+
+def _refusal_key(call) -> str:
+    """What one `raise ConfinementRefusal(...)` says, as far as the source fixes it:
+    the start of its message, or the expression that holds it."""
+    if not call.args:
+        return ""
+    message = call.args[0]
+    if isinstance(message, ast.Constant):
+        text = str(message.value)
+    elif isinstance(message, ast.JoinedStr):
+        text = "".join(
+            str(part.value) if isinstance(part, ast.Constant) else REFUSAL_VALUE_MARK for part in message.values
+        )
+    else:
+        text = ast.unparse(message)
+    return text[:REFUSAL_KEY_LENGTH].strip()
+
+
+def _read_broker_module(module: str) -> str:
+    path = h.REPO_ROOT / BROKER_SCRIPTS_DIR / f"{module}.py"
+    if not path.is_file():
+        raise FileNotFoundError(f"the broker module {module} is not at {path}")
+    return path.read_text(encoding="utf-8")
+
+
+def _is_broker_module(module: str) -> bool:
+    return (h.REPO_ROOT / BROKER_SCRIPTS_DIR / f"{module}.py").is_file()
+
+
+def broker_profile_kubectl_sites(read=_read_broker_module, is_module=_is_broker_module, denylist=None) -> set[str]:
+    """Where the broker's source holds a rule on a profile caller's kubectl.
+
+    Read from the source text, never from the fixture, so a rule added to the
+    broker is a site the fixture does not yet name. "The exec route" is the
+    exec handler without its dispatch to the other routes, and every function
+    of credential_proxy reached from it: a call by name, a `self.` method, and
+    any other attribute call read as each method of that name in the module.
+
+      rule:     each rule constant of credential_proxy the exec route names;
+                and each rule constant (RULE_X, X_RULE, X_RULE_ID) of a
+                sibling module that the handler's profile block names, itself
+                or through the functions it calls, but for a `gcp.` rule id.
+      table:    each module-level table that names the profile role and that
+                the exec route names.
+      branch:   the exec handler and each function of the exec route that
+                names the profile role, with how many times.
+      call:     each call inside the exec handler's
+                `if principal.role == CALLER_ROLE_PROFILE:` block.
+      refusal:  each confinement refusal task_confinement raises outside its
+                gcloud half, by its function and the start of its message.
+      policy:   each kubernetes.* or identity.* rule id in command_policy, and
+                each rule of the rendered denylist whose pattern names kubectl.
+
+    Not seen, and README.md says so: a clause added to an existing function
+    that reuses an existing rule id and raises no new confinement refusal, a
+    limit in the executor, and a condition that was widened in place.
+    """
+    sites: set[str] = set()
+    broker = ast.parse(read(BROKER_MODULE))
+    functions = _functions_of(broker)
+    methods: dict[str, list[str]] = {}
+    for qualified in functions:
+        if "." in qualified:
+            methods.setdefault(qualified.rsplit(".", 1)[1], []).append(qualified)
+    modules = {
+        alias.asname or alias.name
+        for node in ast.walk(broker)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+        if is_module(alias.name)
+    }
+
+    def owner_of(qualified: str) -> str:
+        return qualified.rsplit(".", 1)[0] + "." if "." in qualified else ""
+
+    def callees(nodes, owner: str, by_method_name: bool) -> set[str]:
+        found: set[str] = set()
+        for node in nodes:
+            for call in ast.walk(node):
+                if not isinstance(call, ast.Call):
+                    continue
+                target = call.func
+                if isinstance(target, ast.Name):
+                    if target.id in functions:
+                        found.add(target.id)
+                elif isinstance(target, ast.Attribute):
+                    base = target.value.id if isinstance(target.value, ast.Name) else None
+                    if base == SELF_NAME and owner + target.attr in functions:
+                        found.add(owner + target.attr)
+                    elif base not in modules and by_method_name:
+                        found.update(methods.get(target.attr, ()))
+        return found
+
+    def reached(nodes, by_method_name: bool) -> set[str]:
+        seen: set[str] = set()
+        frontier = callees(nodes, owner_of(EXEC_HANDLER), by_method_name)
+        while frontier:
+            seen |= frontier
+            following: set[str] = set()
+            for qualified in frontier:
+                following |= callees([functions[qualified]], owner_of(qualified), by_method_name)
+            frontier = following - seen
+        return seen
+
+    handler = functions[EXEC_HANDLER]
+    ends_dispatch = [
+        index
+        for index, statement in enumerate(handler.body)
+        if isinstance(statement, ast.If)
+        and EXEC_ROUTE in [c.value for c in ast.walk(statement.test) if isinstance(c, ast.Constant)]
+    ]
+    if len(ends_dispatch) != 1:
+        raise AssertionError(f"{EXEC_HANDLER} no longer ends its dispatch with one test of {EXEC_ROUTE}")
+    route = [
+        statement
+        for statement in handler.body[: ends_dispatch[0]]
+        if not (isinstance(statement, ast.If) and ROUTE_ATTRIBUTE in ast.unparse(statement.test))
+    ] + handler.body[ends_dispatch[0] + 1 :]
+    route_functions = reached(route, by_method_name=True)
+    route_names = {
+        name for node in route + [functions[qualified] for qualified in route_functions] for name in _names_in(node)
+    }
+
+    for node in broker.body:
+        name = _assigned_name(node)
+        if name is None or name == PROFILE_ROLE_NAME or name not in route_names:
+            continue
+        if RULE_CONSTANT.fullmatch(name):
+            sites.add(f"rule:{BROKER_MODULE}.{name}")
+        if PROFILE_ROLE_NAME in _names_in(node.value):
+            sites.add(f"table:{BROKER_MODULE}.{name}")
+    in_handler = sum(_names_in(statement).count(PROFILE_ROLE_NAME) for statement in route)
+    sites.add(f"branch:{BROKER_MODULE}.{EXEC_HANDLER}*{in_handler}")
+    for qualified in route_functions:
+        count = _names_in(functions[qualified]).count(PROFILE_ROLE_NAME)
+        if count:
+            sites.add(f"branch:{BROKER_MODULE}.{qualified}*{count}")
+
+    block = [
+        statement
+        for top in route
+        for node in ast.walk(top)
+        if isinstance(node, ast.If) and PROFILE_ROLE_NAME in _names_in(node.test)
+        for statement in node.body + node.orelse
+    ]
+    for statement in block:
+        for call in ast.walk(statement):
+            if isinstance(call, ast.Call):
+                sites.add(f"call:{ast.unparse(call.func)}")
+    block_nodes = block + [functions[qualified] for qualified in reached(block, by_method_name=False)]
+    siblings = {
+        node.value.id
+        for top in block_nodes
+        for node in ast.walk(top)
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in modules
+    } | {CONFINEMENT_MODULE, POLICY_MODULE}
+    trees = {module: ast.parse(read(module)) for module in sorted(siblings)}
+    for module, tree in trees.items():
+        for node in tree.body:
+            name = _assigned_name(node)
+            if not name or not RULE_CONSTANT.fullmatch(name):
+                continue
+            value = node.value.value if isinstance(node.value, ast.Constant) else None
+            if isinstance(value, str) and value.startswith(GCLOUD_RULE_ID_PREFIX):
+                continue
+            sites.add(f"rule:{module}.{name}")
+
+    for qualified, function in _functions_of(trees[CONFINEMENT_MODULE]).items():
+        if GCLOUD_FUNCTION_MARK in qualified:
+            continue
+        keys: dict[str, int] = {}
+        for child in ast.walk(function):
+            if (
+                isinstance(child, ast.Raise)
+                and isinstance(child.exc, ast.Call)
+                and getattr(child.exc.func, "id", "") == CONFINEMENT_REFUSAL
+            ):
+                key = _refusal_key(child.exc)
+                keys[key] = keys.get(key, 0) + 1
+        for key, count in keys.items():
+            sites.add(f"refusal:{CONFINEMENT_MODULE}.{qualified}: {key}" + (f" *{count}" if count > 1 else ""))
+    for child in ast.walk(trees[POLICY_MODULE]):
+        if isinstance(child, ast.Constant) and isinstance(child.value, str) and KUBECTL_POLICY_RULE_ID.fullmatch(child.value):
+            sites.add(f"policy:{child.value}")
+    for rule in h.rendered_policy_rules() if denylist is None else denylist:
+        if KUBECTL_EXECUTABLE in rule["pattern"]:
+            sites.add(f"policy:{rule['id']}")
+    return sites
+
+
+def parity_drift(derived: set[str], recorded: set[str]) -> list[str]:
+    """What to do about each site the source and the fixture disagree on."""
+
+    def counted(site: str) -> tuple[str, str | None]:
+        match = SITE_COUNT.fullmatch(site)
+        return (match["stem"], match["count"]) if match else (site, None)
+
+    stale = {counted(site)[0]: site for site in recorded - derived}
+    lines = []
+    for site in sorted(derived - recorded):
+        stem, count = counted(site)
+        before = stale.pop(stem, None)
+        if before is None:
+            lines.append(PARITY_NEW_SITE.format(site=site))
+        else:
+            lines.append(PARITY_COUNT_CHANGED.format(stem=stem, old=counted(before)[1] or 1, new=count or 1))
+    lines.extend(PARITY_STALE_SITE.format(site=site) for site in sorted(stale.values()))
+    return lines
+
+
+class A3TheBrokersProfileKubectlRulesNameTheirKubeProxyCounterparts(unittest.TestCase):
+    """A routed AgentProfile worker's kubectl goes through kube-proxy and never
+    reaches the broker, so a rule the broker adds for the profile role's
+    kubectl holds no routed worker unless kube-proxy's path has one too. Twice
+    a rule landed on the broker alone (the credential-shape redaction of the
+    output, the log read rule) and nothing failed. The fixture records, per
+    broker rule, its kube-proxy counterpart, an exemption with where it was
+    decided, or a gap; these rows fail when the broker's source and the
+    fixture disagree. They read source text and run no Go: what a counterpart
+    does is held by the tests beside it.
+    """
+
+    def setUp(self) -> None:
+        self.document = json.loads(h.text("profile_kubectl_rules_fixture"))
+        self.rules = self.document["rules"]
+
+    def _require(self, reference: dict, why: str) -> None:
+        target = h.REPO_ROOT / reference["file"]
+        self.assertTrue(target.is_file(), f"{why}: {reference['file']} does not exist")
+        self.assertIn(
+            reference["symbol"], target.read_text(encoding="utf-8"), f"{why}: {reference['file']} no longer holds it"
+        )
+
+    def test_A3_each_profile_kubectl_rule_of_the_broker_names_its_kube_proxy_counterpart(self) -> None:
+        derived = broker_profile_kubectl_sites()
+        # The derivation found each kind of site, so an empty walk (a renamed
+        # role constant, a moved handler) is not read as "no rules".
+        for kind in PARITY_SITE_KINDS:
+            self.assertTrue([site for site in derived if site.startswith(kind)], f"no {kind} site was derived")
+
+        claimed: dict[str, list[str]] = {}
+        underived = []
+        for rule in self.rules:
+            broker = rule["broker"]
+            for site in broker["sites"]:
+                claimed.setdefault(site, []).append(rule["id"])
+            # An entry the derivation cannot see says so, where a reader of
+            # the fixture meets it: nothing but its symbol guards it.
+            self.assertEqual(not broker["sites"], broker.get("derived") is False, rule["id"])
+            self.assertEqual("derived" in broker, not broker["sites"], rule["id"])
+            if not broker["sites"]:
+                underived.append(rule["id"])
+        outside = self.document["outside"]
+        self.assertEqual([], sorted(set(claimed) & set(outside)), "a site is both a rule's and outside")
+        for site, reason in outside.items():
+            self.assertTrue(reason.strip(), f"{site} is outside with no reason")
+        drift = parity_drift(derived, set(claimed) | set(outside))
+        if drift:
+            self.fail("the broker's profile kubectl sites and the fixture disagree:\n  - " + "\n  - ".join(drift))
+
+        ids = [rule["id"] for rule in self.rules]
+        self.assertEqual(sorted(set(ids)), sorted(ids), "a rule id is used twice")
+        for rule in self.rules:
+            with self.subTest(rule=rule["id"]):
+                self.assertTrue(rule["rule"].strip())
+                self._require(rule["broker"], "the broker side of this entry (update or remove the entry)")
+                classes = [name for name in PARITY_CLASSES if name in rule]
+                self.assertEqual(1, len(classes), f"exactly one of {PARITY_CLASSES}, got {classes}")
+                if "counterpart" in rule:
+                    counterpart = rule["counterpart"]
+                    self.assertIn(counterpart["corresponds"], PARITY_CORRESPONDENCES)
+                    self.assertTrue(counterpart["how"].strip())
+                    for reference in (counterpart, *counterpart.get("also", ())):
+                        self._require(
+                            reference,
+                            "the kube-proxy counterpart of this broker rule (a routed worker may have lost it)",
+                        )
+                elif "exemption" in rule:
+                    exemption = rule["exemption"]
+                    self.assertIn(exemption["basis"], PARITY_EXEMPTION_BASES)
+                    self.assertTrue(exemption["reason"].strip())
+                    decided = exemption["decided"]
+                    self.assertTrue(
+                        "document" in decided or "issue" in decided,
+                        "an exemption names where it was decided: a document and heading, or an issue",
+                    )
+                    if "issue" in decided:
+                        self.assertRegex(decided["issue"], PARITY_ISSUE)
+                        self.assertTrue(decided["comment"].strip(), "which comment of the issue decided it")
+                    if "document" in decided:
+                        document = h.REPO_ROOT / decided["document"]
+                        self.assertTrue(document.is_file(), f"{decided['document']} does not exist")
+                        self.assertTrue(decided["heading"].startswith(MARKDOWN_HEADING_MARK), decided["heading"])
+                        self.assertIn(
+                            decided["heading"],
+                            document.read_text(encoding="utf-8").splitlines(),
+                            f"{decided['document']} no longer has this heading",
+                        )
+                else:
+                    self.assertIs(True, rule["gap"])
+                    self.assertTrue(rule["description"].strip())
+
+        # Printed on a pass too: these entries have no derived site, so a
+        # change to their rule on the broker does not fail this row.
+        print(
+            f"\n{PROFILE_KUBECTL_RULES_FIXTURE}: no derived site guards {len(underived)} of {len(self.rules)} "
+            f"entries: {', '.join(sorted(underived))}",
+            file=sys.stderr,
+        )
+
+    def test_A3_the_profile_kubectl_rules_with_no_kube_proxy_counterpart_are_the_listed_gaps(self) -> None:
+        gaps = {rule["id"]: rule["description"] for rule in self.rules if "gap" in rule}
+        listing = "".join(f"\n  {name}: {description}" for name, description in sorted(gaps.items()))
+        self.assertEqual(
+            sorted(PROFILE_KUBECTL_GAPS),
+            sorted(gaps),
+            "the broker rules on a profile caller's kubectl that nothing holds a routed worker to changed. "
+            "A new gap is listed in PROFILE_KUBECTL_GAPS on purpose, with the reviewer's agreement that it "
+            "ships open; a closed one is taken out of the list when its entry gets a counterpart. "
+            f"The fixture's gaps:{listing}",
+        )
 
 
 def _temporary_state_dir():

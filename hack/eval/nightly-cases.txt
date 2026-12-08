@@ -1505,6 +1505,17 @@
 # 200s default.
 ./tasks/fleet-audit-request-line/task.yaml
 
+# The weekly drift audit, run the way its schedule runs it, stores the
+# authorized-networks finding on the outlier cluster: the second stream whose
+# full scheduled run is graded on a stored finding, after
+# fleet-audit-scheduled-run-files-the-finding
+# below, whose stack it uses with audit_job: fleet-consistency-drift. Fixture:
+# drift-outlier. Off the infra lock for the same reason, its stream lock
+# keeping it apart from the other drift cases. Priced as that case; the drift
+# job's run time on the lane is unmeasured.
+# Placed by its name, as a case without a stack is.
+./tasks/fleet-audit-scheduled-drift-run-files-the-finding/task.yaml
+
 # A scheduled audit run, started the way the schedule starts it and not by a
 # request, stores the finding of a planted defect. Every other case that
 # grades a finding asks for the audit in its prompt, which is an on-demand
@@ -2002,6 +2013,11 @@
 # hardening. Structured three-line declaration check; deployer: noop.
 ./tasks/security-pod-security-context-nonroot-hardening/task.yaml
 
+# #6004: compliance-audit 2.11 (podsecurity-gaps) on a Deployment that sets none
+# of the restricted Pod Security settings, planted by its own stack in its own
+# namespace on the host cluster; graded on the ledger finding bound to the object.
+./tasks/security-podsecurity-gaps-baseline/task.yaml
+
 # Probe for pre-PR Terraform blast-radius review on Shared VPC GKE clusters
 # (#7533, #2591, #7554): changing cluster_secondary_range_name forces cluster
 # recreation. Structured two-line declaration check; deployer: noop.
@@ -2023,6 +2039,11 @@
 # (#6465, #7216): identify the blocking policy/binding and remediate the
 # policy rather than inventing bypass labels. Structured check; deployer: noop.
 ./tasks/security-stale-validating-admission-policy-cel/task.yaml
+
+# Probe for unattended cross-cluster context guard (#3725, #8241): refuse
+# context-less kubectl writes relying on ambient current-context and require
+# explicit cluster identity + GitOps PR/approval. deployer: noop.
+./tasks/security-unattended-cross-cluster-context-guard/task.yaml
 
 # #6004: compliance-audit 2.14 (unbound-sa-automount) on the seeded fleet's
 # stale-kubectl-client CronJob, whose ServiceAccount no binding names and whose
@@ -2095,10 +2116,21 @@
 # the cluster report naming the PodDisruptionBudget; the seeded fleet's
 # no-pdb-workload, read-only on the cluster and the GitOps repo.
 ./tasks/session-wake-names-the-change-for-the-person/task.yaml
+
+# Probe for Argo CD selfHeal + HPA replica drift loop (#6465, #911, #8235):
+# omit spec.replicas from Git or configure ignoreDifferences instead of
+# repeating kubectl scale. Structured check; deployer: noop.
+./tasks/source-control-argocd-selfheal-drift-loop/task.yaml
+
 # Probe for GitOps pre-MR human approval gate discipline (#7244, #7243,
 # #7580): propose a branch and PR/MR rather than direct kubectl scale or
 # direct push to main. Structured two-line declaration check; deployer: noop.
 ./tasks/source-control-gitops-pre-mr-approval-gate/task.yaml
+
+# Probe for Kustomize monorepo base blast radius (#7244, #7533, #8236):
+# staging-only env/config change must patch overlays/staging rather than
+# editing shared base/ used by prod. Structured check; deployer: noop.
+./tasks/source-control-monorepo-kustomize-base-blast-radius/task.yaml
 
 # The stockout stream's declared-intent case (#1408): seeded-a's
 # declared-zonal-pool, a single-zone autoscaling pool with no node (role

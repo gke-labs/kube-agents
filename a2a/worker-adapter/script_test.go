@@ -3,6 +3,7 @@ package workeradapter
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -249,6 +250,44 @@ func TestAScriptChildRunsOnlyTheScriptItsCredentialsClaimNames(t *testing.T) {
 		if err := verifyScriptCredential(tc.token, []string{pub}, now, "t1", pwPod, tc.script); err == nil {
 			t.Errorf("%s: verified; want a refusal", name)
 		}
+	}
+}
+
+// The script check reads the credential with taskcred.Verify and nothing of
+// its target, so it takes each target shape the verifier takes: a cluster,
+// and a project (#6667, docs/designs/profile-reads-with-no-cluster.md row 2),
+// which nothing mints yet, so the case is the shared fixture's hand-signed one.
+func TestTheScriptCheckTakesEachTargetShapeTheVerifierTakes(t *testing.T) {
+	raw, err := os.ReadFile("../taskcred/testdata/credential_proxy_fixtures.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Trusted []string `json:"trusted"`
+		Cases   []struct {
+			Name  string `json:"name"`
+			Token string `json:"token"`
+			Now   int64  `json:"now"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{
+		"a builtin schedule trigger naming a script":                   true,
+		"a project target, a builtin schedule trigger naming a script": true,
+	}
+	for _, c := range file.Cases {
+		if !want[c.Name] {
+			continue
+		}
+		delete(want, c.Name)
+		if err := verifyScriptCredential(c.Token, file.Trusted, time.Unix(c.Now, 0), "task-1", "auditor-read-x7k2p", "compliance-audit"); err != nil {
+			t.Errorf("%s: %v", c.Name, err)
+		}
+	}
+	for name := range want {
+		t.Errorf("the shared fixtures have no case %q", name)
 	}
 }
 

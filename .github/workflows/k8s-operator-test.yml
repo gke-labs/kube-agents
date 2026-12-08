@@ -47,6 +47,9 @@ on:
       # tests), so a change to them must run this job too, or a stale fixture
       # reds main while every PR that touches only it skips the check.
       - "a2a/authcallout/testdata/**"
+      # TestTheCompiledHopsMatchTheInventory holds the operator's compiled NATS
+      # hop images to this file's nats-hop-* rows.
+      - "images.json"
       # agentprofile_model_key_test.go reads the AI workload audit's patterns
       # from this file.
       - "agents/platform/skills/fleet-audit/scripts/collect.py"
@@ -94,7 +97,11 @@ jobs:
   test:
     name: Run Controller Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # Twelve green runs on main on 12-05 took 16 to 23 minutes, so 25 left about
+    # two minutes of headroom. On a busy runner the job hit the limit mid-suite
+    # with no test failing (#6585, run 47524678835, 13:22-13:48Z). 35 gives a
+    # slow runner room without hiding a hang for long.
+    timeout-minutes: 35
 
     steps:
       - name: Checkout code
@@ -116,6 +123,7 @@ jobs:
             operator:
               - "k8s-operator/**"
               - "a2a/authcallout/testdata/**"
+              - "images.json"
               - "agents/platform/skills/fleet-audit/scripts/collect.py"
               # platformagent_image_cron_test.go holds the operator's list of roster
               # job ids to this file.

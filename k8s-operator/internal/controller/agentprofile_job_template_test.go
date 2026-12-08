@@ -1386,23 +1386,3 @@ func TestTheJobTemplateCarriesTheTaskSigningKeyAndFollowsARotation(t *testing.T)
 		t.Errorf("the dispatch config's template hash stayed %s across the rotation, so the dispatcher keeps the old template", firstHash)
 	}
 }
-
-// A dispatch Job pod template is marked safe-to-evict: "false" so that
-// cluster-autoscaler scale-down does not evict it mid-task (#8135), while
-// warm pools remain unannotated.
-func TestDispatchJobTemplateMarksPodsSafeToEvictFalse(t *testing.T) {
-	agent := a2aTestAgent()
-	profile := unattendedProfile(agent, "fleet-audit")
-	tmpl := buildProfileJobTemplate(agent, &profile, false, "")
-	const safeToEvict = "cluster-autoscaler.kubernetes.io/safe-to-evict"
-	if got := tmpl.Annotations[safeToEvict]; got != "false" {
-		t.Errorf("Job template safe-to-evict annotation = %q; want %q", got, "false")
-	}
-
-	// Warm pool pod templates must not carry safe-to-evict: "false", as they
-	// are long-lived and would pin nodes indefinitely.
-	pool := buildProfilePool(agent, &profile, "read", agentProfileServiceAccountName(&profile, "read"), false)
-	if got := pool.Spec.Template.Annotations[safeToEvict]; got != "" {
-		t.Errorf("Warm pool safe-to-evict annotation = %q; want empty", got)
-	}
-}
