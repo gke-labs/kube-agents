@@ -92,7 +92,8 @@ type AgentProfileSpec struct {
 	ClusterRef *AgentProfileClusterRef `json:"clusterRef,omitempty"`
 
 	// YieldToPinned hands a task addressed to this profile to the profile
-	// pinned to the task's target cluster (clusterRef), when there is one.
+	// pinned to the task's target cluster (clusterRef), when there is one
+	// that doesn't set scriptsOnly.
 	// Set it on the generic cluster agent, whose pinned profiles are its
 	// per-cluster variants. Leave it unset on a specialist: a task addressed
 	// to one by name keeps its own persona on a pinned cluster. It has no
@@ -110,6 +111,19 @@ type AgentProfileSpec struct {
 	// target's allow-lists) whatever this says.
 	// +optional
 	Delegates bool `json:"delegates,omitempty"`
+
+	// RepositoryReads lets this profile's read-tier tasks that name no
+	// cluster read the install's managed repositories. With it set, the
+	// dispatcher mints such a task a repository-read credential: no target,
+	// no permit, and the credential broker admits it to the version-control
+	// read verbs alone (identity, clone, issue list and view, pull request
+	// list and view, branch view). A task that names a cluster, carries a
+	// trigger or runs at another tier is minted as before. Such a task that is
+	// a person's own turn carries the requester on this credential but not
+	// interactive, which it can't carry beside the repository reads. Unset, a
+	// no-cluster task of this profile reaches no version-control verb.
+	// +optional
+	RepositoryReads bool `json:"repositoryReads,omitempty"`
 
 	// Lifecycle bounds one task's wall clock and how long the finished Job
 	// lingers.

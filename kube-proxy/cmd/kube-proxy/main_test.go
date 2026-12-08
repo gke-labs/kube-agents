@@ -101,7 +101,7 @@ func TestOptions(t *testing.T) {
 	t.Cleanup(func() { version = "" })
 
 	t.Run("the gate is off without an identity map", func(t *testing.T) {
-		opts, err := options(nil, envOf(nil), logger)
+		opts, _, err := options(nil, envOf(nil), logger)
 		if err != nil {
 			t.Fatalf("options: %v", err)
 		}
@@ -125,7 +125,7 @@ func TestOptions(t *testing.T) {
 			"malformed limits alone": {taskgate.WorkerMaxInFlightEnv: "many", taskgate.WorkerMaxLongRunningEnv: "-1"},
 			"an empty map":           {taskgate.IdentitiesEnv: "{}", taskgate.WorkerMaxInFlightEnv: "many"},
 		} {
-			opts, err := options(nil, envOf(env), logger)
+			opts, _, err := options(nil, envOf(env), logger)
 			if err != nil {
 				t.Errorf("%s: options: %v", name, err)
 				continue
@@ -163,7 +163,7 @@ func TestOptions(t *testing.T) {
 			for k, v := range tc.env {
 				env[k] = v
 			}
-			opts, err := options(nil, envOf(env), logger)
+			opts, _, err := options(nil, envOf(env), logger)
 			if err != nil {
 				t.Errorf("%s: options: %v", name, err)
 				continue
@@ -199,7 +199,7 @@ func TestOptions(t *testing.T) {
 			"a blank map":  {taskgate.ProfileAudienceEnv: testAudience, taskgate.IdentitiesEnv: " "},
 			"an empty map": {taskgate.ProfileAudienceEnv: testAudience, taskgate.IdentitiesEnv: "{}"},
 		} {
-			opts, err := options(nil, envOf(env), logger)
+			opts, _, err := options(nil, envOf(env), logger)
 			if err != nil {
 				t.Errorf("%s: options: %v", name, err)
 				continue
@@ -211,7 +211,7 @@ func TestOptions(t *testing.T) {
 	})
 
 	t.Run("an identity map turns the gate on", func(t *testing.T) {
-		opts, err := options(nil, envOf(map[string]string{taskgate.IdentitiesEnv: testIdentityMap, taskgate.ProfileAudienceEnv: testAudience}), logger)
+		opts, _, err := options(nil, envOf(map[string]string{taskgate.IdentitiesEnv: testIdentityMap, taskgate.ProfileAudienceEnv: testAudience}), logger)
 		if err != nil {
 			t.Fatalf("options: %v", err)
 		}
@@ -233,7 +233,7 @@ func TestOptions(t *testing.T) {
 	})
 
 	t.Run("the profile audience admits every worker of the map and nobody else", func(t *testing.T) {
-		opts, err := options(nil, envOf(map[string]string{taskgate.IdentitiesEnv: testTwoWorkers, taskgate.ProfileAudienceEnv: " " + testAudience + "\n"}), logger)
+		opts, _, err := options(nil, envOf(map[string]string{taskgate.IdentitiesEnv: testTwoWorkers, taskgate.ProfileAudienceEnv: " " + testAudience + "\n"}), logger)
 		if err != nil {
 			t.Fatalf("options: %v", err)
 		}
@@ -260,7 +260,7 @@ func TestOptions(t *testing.T) {
 	t.Run("a malformed gate stops a serving invocation", func(t *testing.T) {
 		for name, env := range malformed {
 			for _, args := range [][]string{nil, {"--mode=read-only"}, {"--version=false"}, {"--", "--version"}} {
-				if opts, err := options(args, envOf(env), logger); err == nil {
+				if opts, _, err := options(args, envOf(env), logger); err == nil {
 					t.Errorf("%s: options(%q) = %+v, want an error", name, args, opts)
 				}
 			}
@@ -270,7 +270,7 @@ func TestOptions(t *testing.T) {
 	t.Run("a malformed gate does not stop --version or --help, and refuses everyone", func(t *testing.T) {
 		for name, env := range malformed {
 			for _, args := range [][]string{{"--version"}, {"-h"}, {"--help"}} {
-				opts, err := options(args, envOf(env), logger)
+				opts, _, err := options(args, envOf(env), logger)
 				if err != nil {
 					t.Errorf("%s: options(%q): %v", name, args, err)
 					continue
@@ -343,7 +343,7 @@ func (u *heldCluster) RoundTripCluster(_ context.Context, _ string, req *http.Re
 // requests end the workers are served again. The same holds for watches, counted apart.
 func TestWorkersAreLimitedAndOtherCallersAreNot(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
-	opts, err := options(nil, envOf(map[string]string{
+	opts, _, err := options(nil, envOf(map[string]string{
 		taskgate.IdentitiesEnv:                testTwoWorkers,
 		taskgate.ProfileAudienceEnv:           testAudience,
 		taskgate.WorkerMaxInFlightEnv:         "1",

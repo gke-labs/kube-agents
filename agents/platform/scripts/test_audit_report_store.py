@@ -774,11 +774,16 @@ class HardeningTests(StoreTestCase):
             self.call("PUT", f"{STREAM}/latest", json.dumps({"run": 1}).encode())
         self.assertEqual([store.fcntl.LOCK_EX, store.fcntl.LOCK_UN] * 2, calls)
 
+    # The holder takes the port on loopback only, so the test opens nothing to the
+    # network. On Linux, where the listener runs, that still refuses the listener's
+    # all-interfaces bind. BSD and macOS let a SO_REUSEADDR wildcard bind sit beside
+    # a specific address, so the holder would prove nothing there.
+    @unittest.skipUnless(sys.platform.startswith("linux"), "a loopback holder conflicts with a wildcard bind on Linux")
     def test_a_taken_port_is_a_loud_error(self) -> None:
         import socket
 
         holder = socket.socket()
-        holder.bind(("0.0.0.0", 0))
+        holder.bind(("127.0.0.1", 0))
         holder.listen(1)
         self.addCleanup(holder.close)
         port = holder.getsockname()[1]
