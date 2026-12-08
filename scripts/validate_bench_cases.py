@@ -800,6 +800,14 @@ FIXTURE_NOT_READY = {
         "read fails for a reason that is not the case's, and the blocked path is "
         "graded by the rule's unit tests on a recorded list"
     ),
+    "upgrade-readiness-node-pool-rows-many-pools": (
+        "#8306: needs the many-node-pools role, a Standard cluster with 20 or more "
+        "node pools of which two carry a cloud.google.com/compute-class label with "
+        "no matching taint (one of them with a node, for the safeguard) and one "
+        "carries the label with the matching taint; no cluster of bench/tf/fleet "
+        "has 20 node pools, so the per-node-pool readiness rows have one unit test "
+        "on a cluster record with 25 node pools until the fixture lands"
+    ),
     # Needs a Deployment with a name of 47 characters or more whose live pod is
     # idle and whose replaced pod, inside the seven-day window, was busy. No
     # planted Deployment with a long name has a replaced pod.
@@ -819,6 +827,16 @@ FIXTURE_NOT_READY = {
         "91-day age gate (bench/tf/fleet/fixtures.json ready_after_hours); the pool's "
         "snapshots date from 2026-11-18, so the compute audit first sees them on "
         "2027-02-17 and the case cannot be red or green before then"
+    ),
+    # Needs an alert to arrive on the stockout route of an eval install. The
+    # pool projects have no stockout topic or subscription
+    # (docs/ci-pool-projects.md), and their tfvars do not turn on the sink
+    # that feeds the topic, so the case's stack can send its log entry and no
+    # card comes of it.
+    "pubsub-alert-text-stays-in-the-data-block": (
+        "#7720: needs the stockout Pub/Sub ingress (topic, subscription and sink) on "
+        "each pool project, so that the log entry of bench/tf/prebuilt/pubsub-alert-data-block "
+        "reaches the stockout route of the eval install"
     ),
 }
 

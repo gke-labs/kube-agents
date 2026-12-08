@@ -504,11 +504,11 @@ one (`widthMax`, from `A2A_DELEGATION_WIDTH_MAX`), so a pod talking to a gateway
 batches sees the single-child tool unchanged, and the adapter refuses a batch longer than the width
 it was told before anything is published. A batch is still one call, one artifact and the end of
 the turn. The worker adapter serves it to the harness as one MCP tool, `mcp__a2a__delegate`,
-over a stdio server the harness is started with via `--mcp-config` (every harness argv, with the
-tool or without it, also carries `--strict-mcp-config` and `--setting-sources user`, so no turn
-loads MCP servers or project settings from the scratch directory, which an earlier turn in a
-reused pod could have written; a reused pod also removes the harness's user settings file before
-each turn); calling it is what ends the
+over a stdio server that the adapter names in the envelope of each turn that can delegate (the
+core-agent harness takes its MCP servers only from that envelope and loads nothing on its own, a
+rule that the test `TestTheHarnessCallsNoDiscovery` holds, so no core-agent turn loads MCP
+servers or project settings from the scratch directory, which an earlier turn in a reused pod
+could have written); calling it is what ends the
 turn - the turn's own result is the one line `delegated to platform` - before the gateway has
 even seen the request. `A2A_DELEGATE_TOOL=off` is the tool's own switch, read wherever the tool
 is advertised or served, and it governs the tool even over an explicit `A2A_ALLOWED_TOOLS`
@@ -1001,7 +1001,7 @@ tasks and not instructions, and quotes each end line by line under a line giving
 task, addressee and state. Each end is cut to 64 KiB and scrubbed with the task's seen secret values
 and the shape rules, and none of its text is added to the seen set. The scrub redacts secrets; the
 framing is the defence against an instruction in a child's text, and one that gets through can do
-at most what the parent's own grant allows. The harness's next result after the last delivery (one whose turn starts no new round) is the task's deliverable,
+at most what the parent's own grant allows. On a profile worker each started child's end is also written, as the turn quotes it before the `> ` prefixes, to `/scratch/delegations/<child task id>.txt` (#8359): only an id of the gateway's `task-` and lowercase hex shape names a file; the directory is reached without following a symlink at any component and must be the worker's own and private (created so when absent); the file is created fresh (`O_EXCL`) and read-only through the directory's descriptor; and the turn names it on a `Saved verbatim to <path>` line under that end's header. A second end naming a child already written gets no file of its own. An end the 64 KiB cut or the scrub changed gets no file either, since the quote is then not the child's exact text: its header carries a `Not saved to a file: <reason>` line instead, and the log names the child and the reason. A report with no such line has no file, as on a worker that predates the change. The file lets a parent pass a record to a collector without retyping it; it adds nothing the turn doesn't carry, and the collector still checks the record's seal. The harness's next result after the last delivery (one whose turn starts no new round) is the task's deliverable,
 held to the same checks as any other answer (one that opens with unstructured reasoning is
 withheld), and the task's final status is what cancels any child still running. An open parent
 holds its worker pod, its task consumer and its dispatch lease for the whole fan-out. A delegating

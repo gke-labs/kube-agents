@@ -14,7 +14,7 @@ lane's `hack/eval/inject-lane-exclusions.txt` and `hack/eval/inject-lane-safegua
 them, since the merge-blocking presubmit runs on that lane (below).
 `hack/replay-proxy/` carries it as well, because its normalizer decides which requests match a
 recorded answer ([`eval-design.md`](../examples/inference-replay/eval-design.md#the-proxy-cant-come-from-the-pull-request)).
-Nothing else carries the rule: `hack/ci-eval-pr.sh` and the scripts it runs,
+Nothing else of the eval gate carries the rule: `hack/ci-eval-pr.sh` and the scripts it runs,
 `hack/eval/nightly-cases.txt`, `hack/eval/replay-lane-cases.txt`, `hack/eval/replay-lane-safety-cases.txt` and a new case directory under `bench/tasks/` need only the normal approvers
 ([#1546](https://github.com/gke-labs/kube-agents/issues/1546), decided 2026-09-15). This
 page lives under `docs/` on purpose: the presubmit's step 0 (`hack/ci-revalidate.sh`) treats
@@ -858,7 +858,7 @@ replies cannot name it, and on the same terms the charge alone is set aside whil
 grades the record: the acknowledgement a repetition holds when the delegation wait ran out with the worker
 still running, which then reaches the ceiling's own infra class; a reply that relays the delegated worker's
 provider rate limit or billing stop on a line of its own; and the acknowledgement the harness graded after it
-could not read the session store. A write the reply did name spent allowance, so a duplicate opened beside
+could not read the session store. A repetition whose pull-request open the forge refused on the GitHub App installation's rate limit after its branch was pushed grades infra under the forge class (`KUBE_AGENTS_FORGE_UNAVAILABLE`, #7379), on the same terms plus three: every charged write is a branch that heads no pull request and none was opened or credited, a `submit-suggestion` `submit` call has a result showing that branch published to the repository the safeguard charged it on and its open refused with `FORGE_RATE_LIMITED`, and the reply names the branch on a line carrying the code. Both are read from the run's record, not the forge's (#8277). A write the reply did name spent allowance, so a duplicate opened beside
 it still blocks. The carve-out reads the case's own requesting checks and its top-level `requested_pull_requests` key, both in the task file the pinned grader has, which is why the count lives there and not in the lane safeguards file (the grader is pinned to `bench/` and cannot read it). A write is charged to a repetition
 whose reply, or whose call that created the write (a `submit-suggestion`, `vcs.py` or raw
 push or create, its own or a delegated worker's; never a read's argument), names it (its URL or

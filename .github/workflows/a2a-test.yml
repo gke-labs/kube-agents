@@ -49,6 +49,11 @@ on:
       # equal to the operator's, read from this file across the module line, so
       # an operator-only edit of a default has to run it.
       - "k8s-operator/api/v1alpha1/session_resources.go"
+      # hermes-bridge/report_incident_destinations_test.go holds the bridge's
+      # schedule destinations path equal to the operator's mount, read from
+      # this file across the module line, so an operator-only edit of the
+      # directory or the key has to run it.
+      - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
       # cmd/session-persona's tests read these from outside the module: the
       # cluster skills the worker image ships a session copy of, and the
       # broker policy the session's read tables must stay a subset of. An
@@ -169,6 +174,7 @@ jobs:
               - "k8s-operator/go.mod"
               - "k8s-operator/go.sum"
               - "k8s-operator/api/v1alpha1/session_resources.go"
+              - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
               - "agents/cluster/skills/**"
               - "agents/tse/persona/**"
               - "agents/tse/skills/**"

@@ -94,7 +94,11 @@ jobs:
   test:
     name: Run Controller Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # Twelve green runs on main on 12-05 took 16 to 23 minutes, so 25 left about
+    # two minutes of headroom. On a busy runner the job hit the limit mid-suite
+    # with no test failing (#6585, run 47524678835, 13:22-13:48Z). 35 gives a
+    # slow runner room without hiding a hang for long.
+    timeout-minutes: 35
 
     steps:
       - name: Checkout code

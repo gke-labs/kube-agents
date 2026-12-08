@@ -111,6 +111,10 @@ FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS watcher-buil
 ENV GOTOOLCHAIN=local
 ARG TARGETOS
 ARG TARGETARCH
+# go-licenses at the version hack/licenses/go.mod pins, ahead of the sources
+# so its layer caches.
+COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
+RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
 WORKDIR /workspace
 COPY k8s-operator/ /workspace/k8s-operator/
 WORKDIR /workspace/k8s-operator
@@ -123,6 +127,13 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/k8s-event-watcher ./cmd/k8s-event-watcher/ && \
     CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/drift-detector ./cmd/drift-detector/
+# The binaries' third-party license notices, Go's own and this repository's
+# LICENSE (hack/licenses/notices.sh); the build fails on a dependency whose
+# license is not on hack/licenses/allowed-licenses.txt.
+COPY hack/licenses/notices.sh hack/licenses/allowed-licenses.txt /licenses/
+COPY LICENSE /licenses/LICENSE
+RUN GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
+    /licenses/notices.sh save . /workspace/licenses ./cmd/k8s-event-watcher ./cmd/drift-detector
 
 # The a2a CLI — the topics reader/writer for the A2A bus. Same pattern as
 # the event watcher above. The binary ships at /usr/local/bin and is inert
@@ -135,6 +146,10 @@ FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS a2a-builder
 ENV GOTOOLCHAIN=local
 ARG TARGETOS
 ARG TARGETARCH
+# go-licenses at the version hack/licenses/go.mod pins, ahead of the sources
+# so its layer caches.
+COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
+RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
 WORKDIR /workspace
 COPY a2a/ /workspace/a2a/
 WORKDIR /workspace/a2a
@@ -142,6 +157,13 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/bin/a2a ./cmd/a2a/ && \
     CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/bin/curator ./cmd/curator/
+# The binaries' third-party license notices, Go's own and this repository's
+# LICENSE (hack/licenses/notices.sh); the build fails on a dependency whose
+# license is not on hack/licenses/allowed-licenses.txt.
+COPY hack/licenses/notices.sh hack/licenses/allowed-licenses.txt /licenses/
+COPY LICENSE /licenses/LICENSE
+RUN GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
+    /licenses/notices.sh save . /workspace/licenses ./cmd/a2a ./cmd/curator
 
 # The Hermes image as published. Nothing ships FROM it: agent-base copies its
 # files instead, because the copy leaves things out: two packages for their
@@ -483,11 +505,16 @@ assert adapter.TELEGRAM_AVAILABLE is False and adapter.check_telegram_requiremen
     rm -rf /tmp/no-telegram
 
 # 1. Install all common system utilities and dependencies
+# No dnsutils: nothing in this container runs dig, nslookup or host, and the
+# package brought bind9's libraries with it, liblmdb0 and libxml2 among them,
+# which no other package here needs. The model's shell is the sandbox image,
+# which has none of the three either. `getent ahosts <name>` lists the
+# addresses the agent's own processes get for a name, search list included.
+# The last RUN of `platform` fails if the programs or bind9's libraries are back.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     apt-transport-https \
     ca-certificates \
     curl \
-    dnsutils \
     gnupg \
     iputils-ping \
     jq \
@@ -1113,10 +1140,11 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # boilerplate off Slack -- the cron wrapper (other targets, and the Chat relay
 # that routes on it, keep it), the opt-in heartbeat's tool trace (generic
 # phrase instead), the back-online notices, session-database warnings and
-# busy-input hint (not sent), and the restart/shutdown notices, slash-command
-# replies and other system replies (reworded in SlackAdapter.send and
-# edit_message; the steer and auth failure replies are replaced where they
-# are built, so no exception text reaches Slack). See
+# busy-input hint (not sent), and the steer and auth failure replies (replaced
+# where the turn runner builds them; on an operator install that is a card
+# wake's turn, not a user's own turn, which the API server words itself). This
+# patch does not touch Hermes' own SlackAdapter: an operator install does not
+# run it, so Hermes' other system replies keep upstream's wording. See
 # deploy/docker/patches/slack_boilerplate.py.
 # Slack thread context, whatever the flag: a thread root the bot posted itself is
 # labelled "[thread parent, posted by you earlier]" instead of reading as a
@@ -2553,10 +2581,12 @@ COPY --chmod=0755 deploy/shared/docker-entrypoint.sh /usr/local/bin/agent-entryp
 # would give an install without one a process retrying a failing pull for the life
 # of the pod, on a pod that stays Ready while it does.
 COPY --from=watcher-builder --chmod=0755 /workspace/k8s-event-watcher /workspace/drift-detector /usr/local/bin/
+COPY --from=watcher-builder /workspace/licenses/ /usr/share/licenses/kube-agents/k8s-operator/
 
 # The a2a and curator CLIs, ungated (see the a2a-builder stage for why that is
 # safe).
 COPY --from=a2a-builder --chmod=0755 /workspace/bin/a2a /workspace/bin/curator /usr/local/bin/
+COPY --from=a2a-builder /workspace/licenses/ /usr/share/licenses/kube-agents/a2a/
 
 # 6. Expose ports shared by all agent gateways
 EXPOSE 8642
@@ -2699,6 +2729,16 @@ COPY --chown=hermes:hermes a2a/persona/platform/skills/ /opt/a2a-template/skills
 
 COPY --chown=hermes:hermes agents/platform/cron/ /opt/platform-template/cron/
 COPY --chown=hermes:hermes agents/platform/governance/ /opt/platform-template/governance/
+# A prompt of the roster may hold a placeholder where its SOP's line count and
+# checks-section line range go (agents/platform/cron/README.md, "Hard-coded
+# line numbers in prompts"). Write the numbers from the SOPs copied above, so
+# the prompt states the geography of the SOP that this image ships. The script
+# exits non-zero, and the build stops, if a placeholder would stay.
+COPY scripts/generate_sop_geography.py /tmp/generate_sop_geography.py
+RUN /opt/hermes/.venv/bin/python3 /tmp/generate_sop_geography.py --fill \
+        --roster /opt/platform-template/cron/jobs.json \
+        --sop-dir /opt/platform-template/governance && \
+    rm /tmp/generate_sop_geography.py
 # The specialist's Hindsight connection file. Profile-scoped: a kanban worker
 # runs with HERMES_HOME pointed at profiles/platform, and the plugin resolves
 # $HERMES_HOME/hindsight/config.json, so the default profile's copy is not
@@ -2757,6 +2797,12 @@ COPY --chown=hermes:hermes agents/tse/ /opt/tse-template/
 # roster as well as the scheduler: each failure line the scheduler writes still
 # carries the words the relay matches, and the roster still reads as daily.
 #
+# The grep on the roster rides along too: the step after the COPY of the roster
+# writes the SOP numbers over the placeholders of a prompt, and this fails the
+# build if the roster that the image ships still holds one, so an edit that
+# drops that step, or copies the roster again after it, does not ship a prompt
+# with a placeholder in it.
+#
 # The inline import of worker_transcript.py rides along for the layer budget
 # too. The module loads the bench's shell reader when it is imported, and the
 # assert fails the build when that reader is not the copy in
@@ -2781,6 +2827,7 @@ assert cfg.get('agent', {}).get('max_turns') == 150, 'worker iteration budget lo
     cd /opt/hermes && PYTHONPATH=/opt/defaults/scripts /opt/hermes/.venv/bin/python3 /tmp/platform-config/verify_slack_relay_registry_contract.py && \
     cd /opt/hermes && PYTHONPATH=/opt/defaults/scripts /opt/hermes/.venv/bin/python3 /tmp/platform-config/verify_card_stop.py && \
     cd /opt/hermes && PYTHONPATH=/opt/defaults/scripts /opt/hermes/.venv/bin/python3 /tmp/platform-config/verify_scheduler_failure_line.py && \
+    ! grep -n -F -e '{sop-line-count}' -e '{section-line-range}' /opt/platform-template/cron/jobs.json && \
     cd /opt/hermes && PYTHONPATH=/opt/defaults/scripts /opt/hermes/.venv/bin/python3 -c "\
 import worker_transcript as w; \
 assert w.SHELL_READER_PATH == '/opt/defaults/scripts/shell_words.py', 'shell reader loaded from %r' % w.SHELL_READER_PATH" && \
@@ -3058,6 +3105,12 @@ RUN set -eu; \
 RUN set -eu; \
     for program in ffmpeg ffprobe gcc cc g++ c++ cpp make cmake ld as docker Xvfb; do \
       if command -v "${program}" >/dev/null 2>&1; then echo "purged in hermes-cleaned and back in the image: ${program}" >&2; exit 1; fi; \
+    done; \
+    for program in dig nslookup host; do \
+      if command -v "${program}" >/dev/null 2>&1; then echo "dnsutils was dropped from agent-base and is back in the image: ${program}" >&2; exit 1; fi; \
+    done; \
+    for package in bind9-libs liblmdb0 libxml2; do \
+      if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^ii'; then echo "a package brought ${package} back; it came only with dnsutils" >&2; exit 1; fi; \
     done; \
     test ! -e /opt/hermes/.playwright; \
     test ! -e /root/.cache; test ! -e /root/.npm; \

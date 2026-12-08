@@ -9,12 +9,12 @@ Every agent action can be traced back to a requester. The full design rationale 
 
 ## The attribution contract
 
-| Plane                   | Carrier                                                                                                    | Status            |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------- | ----------------- |
-| Agent traces            | `hermes.sender.id=<pseudonym>`, `user.id=<platform>:<pseudonym>`, `session.id=<hermes session>` span attrs | Implemented       |
-| Kubernetes actions      | API audit entry naming the agent ServiceAccount                                                            | Implemented       |
-| LLM calls               | OpenAI `user` field + `metadata.requested_by` on each request to LiteLLM                                   | Runtime follow-up |
-| Created cluster objects | `kubeagents.x-k8s.io/requested-by: <identity>` annotation (+ optional `request-id` trace annotation)       | Runtime follow-up |
+| Plane                   | Carrier                                                                                                          | Status            |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------- | ----------------- |
+| Agent traces            | `hermes.sender.id=<pseudonym>`, `user.id=<platform>:<pseudonym>`, `session.id=<hermes session>` span attrs       | Implemented       |
+| Kubernetes actions      | API audit entry naming the agent ServiceAccount                                                                  | Implemented       |
+| LLM calls               | OpenAI `user` field + `metadata.requested_by` on each request to LiteLLM                                         | Runtime follow-up |
+| Created cluster objects | `attribution.kubeagents.x-k8s.io/requested-by: <identity>` annotation (+ optional `request-id` trace annotation) | Runtime follow-up |
 
 ## What ships today
 
@@ -42,8 +42,8 @@ GKE writes Kubernetes API audit entries to Cloud Logging automatically. Admin Ac
 
 Runtime follow-up will set these on objects the agent creates:
 
-- `kubeagents.x-k8s.io/requested-by` — authenticated requester identity (Google Chat sender email today).
-- `kubeagents.x-k8s.io/request-id` — OpenTelemetry trace ID, when available.
+- `attribution.kubeagents.x-k8s.io/requested-by` — authenticated requester identity (Google Chat sender email today).
+- `attribution.kubeagents.x-k8s.io/request-id` — OpenTelemetry trace ID, when available.
 
 Annotations (not labels) because label values reject characters common in email addresses, and annotations avoid placing PII in selector indexes.
 
@@ -100,7 +100,7 @@ After the cluster-object runtime follow-up lands:
 kubectl get all,configmap,rolebinding -A -o json | \
   jq --arg requester "alice@example.com" '
     .items[]
-    | select(.metadata.annotations["kubeagents.x-k8s.io/requested-by"] == $requester)
+    | select(.metadata.annotations["attribution.kubeagents.x-k8s.io/requested-by"] == $requester)
     | [.apiVersion, .kind, .metadata.namespace, .metadata.name]
     | @tsv
   '
