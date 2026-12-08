@@ -365,7 +365,7 @@ class RecordSourceTests(unittest.TestCase):
 
     def test_a_shared_records_okf_sources_validate_and_project_mode_refuses_them(self):
         # OKF v0.2 lets any entry list free-form sources; a shared record keeps
-        # them, and only validate --project holds it to a typed source.
+        # them, and only validate --project holds it to typed sources alone.
         path = "knowledge/lessons/LES-2026-001-checkout-oom.md"
         text = (self.r.path / path).read_text()
         self.r.write(path, text.replace(

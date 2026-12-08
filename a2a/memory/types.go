@@ -515,7 +515,7 @@ type RecordMeta struct {
 	Supersedes   []string       `json:"supersedes,omitempty" yaml:"supersedes,omitempty"`
 	SupersededBy string         `json:"superseded_by,omitempty" yaml:"superseded_by,omitempty"`
 	// Sources are the items the record's claim rests on. A project record
-	// needs a typed one (SourcesRefusal); on a shared record they're never
+	// takes typed ones alone (SourcesRefusal); on a shared record they're never
 	// refused, and only passing typed entries are tagged.
 	Sources RecordSources `json:"sources,omitempty" yaml:"sources,omitempty"`
 }
