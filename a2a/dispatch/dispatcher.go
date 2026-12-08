@@ -296,9 +296,10 @@ type Dispatcher struct {
 	// good read clears no other bucket's failure.
 	stopStreamErr map[int]string
 	stopReadRetry map[int]time.Time
-	// jobAdmissionErr is the last refusal of a Job by the admission
-	// policy, "" once one is admitted (job.go).
-	jobAdmissionErr string
+	// jobRefusals is each queued task's last refusal of its Job by the
+	// admission policy (job.go): none once a Job is admitted, and a task's
+	// goes once it no longer waits (#8159).
+	jobRefusals map[holdKey]jobRefusal
 }
 
 // regrantSlot is one connection's regrant state.
