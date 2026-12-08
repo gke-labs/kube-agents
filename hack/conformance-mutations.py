@@ -5342,7 +5342,7 @@ Mutation(
         ('    if not PLAIN_KEY.fullmatch(key) or _key_shape(key) not in ALLOWED_SHAPES:\n',
          '    if _key_shape(key) not in ALLOWED_SHAPES:\n'),
         'test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused',
-        "pass a sort or flatten key with a transform",
+        "pass a listed key with an index out of place, which isn't a plain key",
     ),
     Mutation(
         'A3-node-metadata-unlisted-key-admitted',

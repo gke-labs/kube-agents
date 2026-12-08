@@ -4947,6 +4947,9 @@ class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
             ["--filter=v"],
             ["--sort-by=node_config.metadata.k"],
             ["--flatten=nodePools[].config"],
+            # A listed key's words with an index out of place: not a plain key.
+            ["--format=value(nodePools[][].name)"],
+            ["--sort-by=nodePo[]ols[].name"],
         ):
             with self.subTest(extra=extra):
                 with self.assertRaises(h.instance_metadata.MetadataRefusal) as caught:
