@@ -587,10 +587,11 @@ AUDITS: dict[str, AuditSpec] = {
             "missing-nodelocal-dnscache",
             "firewall-health-check-shadowed",
             "firewall-orphaned-cluster-rule",
+            "firewall-orphaned-service-rule",
         ),
         # SOP §2's target rule: one `<project>/<region>/<subnet>` entry per
         # subnet for the IPAM check, one `project/<id>` entry for the other
-        # eight. This stream enumerates no clusters.
+        # nine. This stream enumerates no clusters.
         scopes=(
             ("subnet", ("subnet-ip-exhaustion",)),
             (
@@ -604,6 +605,7 @@ AUDITS: dict[str, AuditSpec] = {
                     "missing-nodelocal-dnscache",
                     "firewall-health-check-shadowed",
                     "firewall-orphaned-cluster-rule",
+                    "firewall-orphaned-service-rule",
                 ),
             ),
         ),
@@ -611,13 +613,14 @@ AUDITS: dict[str, AuditSpec] = {
         # sets, each peered network's MTU, and reads nothing live, so the only
         # one a repository declaration may keep off the ledger (a jumbo-frame
         # network peered with a 1460 one on purpose). One arm, one object kind
-        # (`NetworkPeering/<a>--<b>`), so no arm rule. The other eight are
+        # (`NetworkPeering/<a>--<b>`), so no arm rule. The other nine are
         # faults no declaration excuses: a range under 15% free, a VM at its
         # NAT port ceiling, a rejected PSC connection, a preview or duplicate
         # Cloud Armor rule on a production backend, a management port open to
         # the internet on a live external address, a Standard cluster without
         # NodeLocal DNSCache, a DENY that blocks the health-check probes of
-        # live backends, a GKE rule left by a deleted cluster.
+        # live backends, a GKE rule left by a deleted cluster, a GKE rule left
+        # by a deleted Service.
         declarable=("mtu-packet-fragmentation",),
     ),
     "gce-compute-fleet-audit": AuditSpec(
@@ -787,7 +790,7 @@ SERVICE_OWNED_RULE_PHRASE = "the rule written by GKE for Service(s) "
 # The checks whose fix for that rule is the Service. §2.8 names the Service
 # behind the shadowed allows, not the finding's own rule (a DENY a person
 # owns); §2.9 carries the same clause, but deleting a confirmed orphan is its
-# fix.
+# fix, as deleting the rule of a Service that is gone is §2.10's.
 SERVICE_OWNED_RULE_CHECKS = ("firewall-world-open-ingress",)
 # The finding object of a firewall rule, and the gcloud words that change one.
 FIREWALL_RULE_OBJECT_PREFIX = "FirewallRule/"
@@ -1540,6 +1543,7 @@ CHECK_PHRASES = {
     "missing-nodelocal-dnscache": "{object} cluster runs without NodeLocal DNSCache",
     "firewall-health-check-shadowed": "{object} firewall rule blocks load-balancer health checks",
     "firewall-orphaned-cluster-rule": "{object} firewall rule outlived its GKE cluster",
+    "firewall-orphaned-service-rule": "{object} firewall rule outlived its Service",
     # GCE Compute Engine and MIG Fleet Audit
     "gce-startup-script-status": "{object} startup script failed",
     "mig-convergence-stalled": "{object} instance group isn't converging",
@@ -1982,9 +1986,11 @@ MAX_COMMAND_CHARS = 2000
 MAX_TEXT_CHARS = 1500
 MAX_NOTE_CHARS = 2000
 # A target's `notes`: what the collector read but could not show, written for
-# the reader and never counted as a coverage gap (`scope_notes`). The GCE
-# collector is the one producer: rotated serial consoles, and what its
-# conntrack check could not see (docs/designs/fleet-audit-collector-manifest.md).
+# the reader and never counted as a coverage gap (`scope_notes`): the GCE
+# collector's rotated serial consoles and what its conntrack check could not
+# see, and the networking collector's unmeasured host ranges and undecided
+# `firewall-orphaned-service-rule` rules
+# (docs/designs/fleet-audit-collector-manifest.md).
 SCOPE_NOTES_KEY = "notes"
 # The key on `finish`'s JSON line that holds the targets' notes as
 # `{target, note}` objects (`notes_payload`). It is on the line only when a

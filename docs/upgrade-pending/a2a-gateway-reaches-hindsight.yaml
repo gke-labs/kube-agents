@@ -1,0 +1,2 @@
+change: "the A2A gateway reaches Hindsight on installs that run it"
+meets: "Only installs with `--memory=hindsight` (`spec.harness.memory.provider: kube_agents_memory`). The operator gives the A2A gateway `HINDSIGHT_API_URL` and adds the Hindsight API's port to the `<name>-a2a-gateway-egress` NetworkPolicy, so the gateway can recall and retain per-user memory for the session route. The gateway restarts once. Session pods still can't reach Hindsight. Rolling the operator back removes the variable and restarts the gateway again. Other installs see no change."

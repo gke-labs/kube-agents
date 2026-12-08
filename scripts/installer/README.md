@@ -768,8 +768,12 @@ keys in a new `install.env`, empty included. No flag sets them. `uninstall.sh` b
 value cannot stop a teardown. Only `install.sh`, the Day-2 menu and `upgrade.sh --upgrade-mode=full`
 apply these keys. The operator and harness modes of `upgrade.sh` use the values that the release
 recorded. But each `upgrade.sh` run calls the generator before it selects the mode, so a bad value
-stops the run in every mode. The [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling)
-gives the buckets, the defaults, and what happens to entries added to the CR by hand.
+stops the run in every mode. The closing summary of an `install.sh` run that applies prints the
+ceilings as `install.env` sets them. For an empty key it
+prints a copy of the image default that `install.sh` holds for this text only;
+`tests/test_install_script.py` holds the three copies equal to `session_kv_server.py`. The [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling)
+gives the buckets, the defaults, when the summary leaves the `GitOpsDrift` ceiling out, and what
+happens to entries added to the CR by hand.
 
 ### The gateway's spend ceiling
 

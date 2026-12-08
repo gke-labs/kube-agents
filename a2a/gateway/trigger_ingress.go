@@ -38,7 +38,8 @@ import (
 // trigger:<key>, and each kind its own rate bucket.
 //
 // Only a source the callout grants publish on the subject can reach it: the
-// operator, as the schedule source, while A2A_AGENT_SCHEDULES is on (#5617).
+// operator, as the schedule source, unless A2A_AGENT_SCHEDULES is "false"
+// (#5617).
 // No event source has that grant yet.
 
 const (
@@ -367,7 +368,15 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	// install's namespace scope, or a target the scope file admits; the
 	// parameters the persona declares; a pin's tiers on its cluster. A
 	// target that routes the task to another profile isn't this schedule's.
-	route, err := g.profileRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop)
+	// A scriptsOnly profile takes a run that names a script alone. A pending
+	// run is published with the trigger its grant was minted with
+	// (publishTriggerRun), not the retry's, so its script is the one held to
+	// the card.
+	script := s.Trigger.Script
+	if run := rec.triggerRun(s.IdempotencyKey); run != nil && run.Trigger != nil {
+		script = run.Trigger.Script
+	}
+	route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script)
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, err.Error())
 	}

@@ -4,8 +4,13 @@
 from __future__ import annotations
 
 import importlib
+import io
+import json
 import multiprocessing
+import os
+import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,6 +32,16 @@ class SharedSourceTest(unittest.TestCase):
         for aid in audit_report.AUDITS:
             self.assertEqual(audit_report.audit_declarable_checks(aid), search.declarable_checks(aid))
         self.assertEqual(frozenset(), search.declarable_checks("no-such-stream"))
+
+    def test_a_canary_stream_searches_as_its_audit(self):
+        # A built-in's canary runs under `<audit>-canary`, the stream its
+        # record is named for; it searches as the audit itself does.
+        self.assertEqual("compliance-audit", search.stream_audit_id("compliance-audit-canary"))
+        self.assertEqual("compliance-audit", search.stream_audit_id("compliance-audit"))
+        self.assertEqual("no-such-canary", search.stream_audit_id("no-such-canary"))
+        self.assertEqual("x-canary-canary", search.stream_audit_id("x-canary-canary"))
+        go = (HERE.parents[2] / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_schedules.go").read_text()
+        self.assertIn(f'const builtinCanarySuffix = "{search.CANARY_STREAM_SUFFIX}"', go)
 
     def test_the_harness_uses_the_modules_own_objects(self):
         # Re-exported, not copied: one definition each.
@@ -71,6 +86,167 @@ class SearchTreeTest(unittest.TestCase):
             ("default-sa-automount", "payments", "Deployment/checkout", "acme/gitops", "knowledge/checkout.md"),
             (found[0]["check"], found[0]["namespace"], found[0]["object"], found[0]["repo"], found[0]["path"]),
         )
+
+
+NOTE = (
+    "---\ntype: decision\ndeclares:\n  - check: {check}\n    namespace: payments\n"
+    "    object: Deployment/{name}\n---\nWhy {name} is this way.\n"
+)
+
+
+def git(cwd, *args):
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+    return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True).stdout
+
+
+def fixture_repo(root: Path, intent: str | None = "paths:\n  - knowledge/\n") -> str:
+    """A GitOps repository: notes under the bound and outside it, and a linked note."""
+    git(root, "init", "-q", "-b", "main")
+    if intent is not None:
+        (root / ".kube-agents").mkdir()
+        (root / ".kube-agents" / "intent.yaml").write_text(intent, encoding="utf-8")
+    (root / "knowledge" / "deep").mkdir(parents=True)
+    (root / "knowledge" / "checkout.md").write_text(NOTE.format(check="default-sa-automount", name="checkout"), encoding="utf-8")
+    (root / "knowledge" / "deep" / "cart.md").write_text(NOTE.format(check="netpol-missing", name="cart"), encoding="utf-8")
+    (root / "knowledge" / "fault.md").write_text(NOTE.format(check="blocking-pdb", name="api"), encoding="utf-8")
+    (root / "elsewhere.md").write_text(NOTE.format(check="netpol-missing", name="outside"), encoding="utf-8")
+    os.symlink("../elsewhere.md", root / "knowledge" / "linked.md")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "fixture")
+    return git(root, "rev-parse", "HEAD").decode().strip()
+
+
+def tar_of(members) -> bytes:
+    """A tar built by hand, for member shapes `git archive` never writes."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for info, data in members:
+            tar.addfile(info, io.BytesIO(data) if data is not None else None)
+    return buf.getvalue()
+
+
+def member(name, kind=tarfile.REGTYPE, data=b"x", linkname=""):
+    info = tarfile.TarInfo(name)
+    info.type = kind
+    info.linkname = linkname
+    info.size = len(data) if kind == tarfile.REGTYPE else 0
+    return info, (data if kind == tarfile.REGTYPE else None)
+
+
+class BrokerRecordTest(unittest.TestCase):
+    """The broker's record (#7950): the harness's search, on one revision's archive."""
+
+    AUDIT = "compliance-audit"
+    REPO = "acme/gitops"
+    RUN = "task-0123456789abcdef"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+
+    def broker_side(self, repo_dir: Path, revision: str) -> dict:
+        tree = self.tmp / "copy"
+        tree.mkdir()
+        search.extract_archive(git(repo_dir, "archive", "--format=tar", revision), tree)
+        return search.broker_record(tree, repo=self.REPO, revision=revision, audit_id=self.AUDIT, run_id=self.RUN)
+
+    def test_the_record_matches_the_harness_on_the_same_commit(self):
+        # Parity: `start`'s own search of a checkout of the GitOps repository
+        # and the broker's search of that commit's archive agree, entry for entry.
+        repo_dir = self.tmp / "gitops"
+        repo_dir.mkdir()
+        revision = fixture_repo(repo_dir)
+        harness = importlib.reload(audit_report)
+        harness.set_content_mode(False)
+        declarations, searched, sources = harness.discover_declarations(self.AUDIT, self.REPO, repo_dir, [])
+        record = self.broker_side(repo_dir, revision)
+        self.assertEqual(searched, record["searched"])
+        self.assertEqual(declarations, record["declarations"])
+        self.assertEqual(sources[0]["paths"], record["paths"])
+        self.assertEqual(
+            [("default-sa-automount", "knowledge/checkout.md"), ("netpol-missing", "knowledge/deep/cart.md")],
+            sorted((d["check"], d["path"]) for d in record["declarations"]),
+        )
+        self.assertEqual((self.RUN, self.REPO, "broker"), (record["run_id"], record["repo"], record["computed_by"]))
+
+    def test_the_record_matches_with_no_bound_and_with_a_linked_bound(self):
+        for intent in (None, "symlink"):
+            with self.subTest(intent=intent):
+                repo_dir = self.tmp / f"gitops-{intent}"
+                repo_dir.mkdir()
+                if intent == "symlink":
+                    (repo_dir / "real.yaml").write_text("paths:\n  - knowledge/\n", encoding="utf-8")
+                    (repo_dir / ".kube-agents").mkdir()
+                    os.symlink("../real.yaml", repo_dir / ".kube-agents" / "intent.yaml")
+                revision = fixture_repo(repo_dir, intent=None)
+                harness = importlib.reload(audit_report)
+                harness.set_content_mode(False)
+                declarations, searched, _ = harness.discover_declarations(self.AUDIT, self.REPO, repo_dir, [])
+                copy = self.tmp / "copy"
+                __import__("shutil").rmtree(copy, ignore_errors=True)
+                record = self.broker_side(repo_dir, revision)
+                self.assertEqual((searched, declarations), (record["searched"], record["declarations"]))
+                self.assertIn("outside", json.dumps(record["declarations"]))
+
+    def test_a_link_in_the_copy_points_at_nothing(self):
+        repo_dir = self.tmp / "gitops"
+        repo_dir.mkdir()
+        revision = fixture_repo(repo_dir)
+        tree = self.tmp / "copy"
+        tree.mkdir()
+        search.extract_archive(git(repo_dir, "archive", "--format=tar", revision), tree)
+        link = tree / "knowledge" / "linked.md"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(search.INERT_LINK_TARGET, os.readlink(link))
+        self.assertFalse(link.exists())
+
+    def test_a_stream_with_no_declared_intent_step_searches_nothing(self):
+        record = search.broker_record(self.tmp, repo=self.REPO, revision="a" * 40, audit_id="no-such-stream", run_id=self.RUN)
+        self.assertEqual(([], []), (record["searched"], record["declarations"]))
+
+    def test_no_commit_id_or_an_unreadable_note_is_not_searched(self):
+        repo_dir = self.tmp / "gitops"
+        repo_dir.mkdir()
+        revision = fixture_repo(repo_dir)
+        tree = self.tmp / "copy"
+        tree.mkdir()
+        search.extract_archive(git(repo_dir, "archive", "--format=tar", revision), tree)
+        for bad in ("", "HEAD", "a" * 39):
+            with self.subTest(revision=bad):
+                record = search.broker_record(tree, repo=self.REPO, revision=bad, audit_id=self.AUDIT, run_id=self.RUN)
+                self.assertEqual(([], []), (record["searched"], record["declarations"]))
+        (tree / "knowledge" / "checkout.md").write_bytes(b"\xff\xfe not utf-8")
+        record = search.broker_record(tree, repo=self.REPO, revision=revision, audit_id=self.AUDIT, run_id=self.RUN)
+        self.assertEqual(([], []), (record["searched"], record["declarations"]))
+
+    def test_an_archive_that_would_leave_the_copy_is_refused(self):
+        for members in (
+            [member("/etc/passwd")],
+            [member("../outside.md")],
+            [member("knowledge/../../outside.md")],
+            [member("knowledge/./note.md")],
+            [member("knowledge//note.md")],
+            [member("knowledge/", tarfile.DIRTYPE), member("knowledge/hard.md", tarfile.LNKTYPE, linkname="x")],
+            [member("dev", tarfile.CHRTYPE)],
+            [member("fifo", tarfile.FIFOTYPE)],
+            [member("knowledge", tarfile.SYMTYPE, linkname="/etc"), member("knowledge/passwd")],
+            [member("knowledge", tarfile.SYMTYPE, linkname="/etc"), member("knowledge/sub", tarfile.DIRTYPE)],
+        ):
+            with self.subTest(members=[m[0].name for m in members]):
+                tree = self.tmp / "copy"
+                __import__("shutil").rmtree(tree, ignore_errors=True)
+                tree.mkdir()
+                with self.assertRaises(search.UnsafeArchive):
+                    search.extract_archive(tar_of(members), tree)
+                self.assertFalse((self.tmp / "outside.md").exists())
+
+    def test_a_name_written_twice_is_refused(self):
+        tree = self.tmp / "copy"
+        tree.mkdir()
+        with self.assertRaises(FileExistsError):
+            search.extract_archive(tar_of([member("a.md"), member("a.md")]), tree)
 
 
 def finishes_within(seconds, call, *args):

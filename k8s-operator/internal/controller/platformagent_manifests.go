@@ -1490,6 +1490,20 @@ const defaultMemoryProvider = "multiuser_memory"
 // `hindsight` plugin. An install opts into it; nothing defaults to it.
 const kubeAgentsMemoryProvider = "kube_agents_memory"
 
+// hindsightAPIURLEnv names the Hindsight endpoint in a container's env: the
+// platform pod's memory plugin reads it, and so does the A2A gateway, which
+// recalls and retains per-user memory for the session route.
+const hindsightAPIURLEnv = "HINDSIGHT_API_URL"
+
+// hindsightAPIURLFormat is the in-cluster hindsight-api Service URL, by
+// namespace (the chart's hindsight.yaml Service, port 8888).
+const hindsightAPIURLFormat = "http://hindsight-api.%s.svc.cluster.local:8888"
+
+// hindsightAPIURL is the agent namespace's Hindsight endpoint.
+func hindsightAPIURL(agent *agentv1alpha1.PlatformAgent) string {
+	return fmt.Sprintf(hindsightAPIURLFormat, agent.Namespace)
+}
+
 // memoryProviderNone is how the CR spells "no external memory provider — leave the
 // harness with its built-in store".
 //
@@ -3780,8 +3794,8 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// Kanban workers are subprocesses of this container, so their platform profile
 	// inherits it and needs no second copy.
 	envVars = append(envVars, corev1.EnvVar{
-		Name:  "HINDSIGHT_API_URL",
-		Value: fmt.Sprintf("http://hindsight-api.%s.svc.cluster.local:8888", agent.Namespace),
+		Name:  hindsightAPIURLEnv,
+		Value: hindsightAPIURL(agent),
 	})
 
 	// The effective memory provider, for the entrypoint rather than for Hermes —
@@ -5654,8 +5668,9 @@ func safeSandboxEnvOverrides(custom []corev1.EnvVar) []corev1.EnvVar {
 	//     thread, the thread's cards show as one plan message, and Slack shows
 	//     a session status and title on the thread.
 	//   - Harness messages: the harness's own Slack messages (the
-	//     scheduled-report wrapper, the heartbeat, restart and shutdown
-	//     notices, command and system replies) are reworded or left out.
+	//     scheduled-report wrapper, the heartbeat's tool trace, the
+	//     back-online notices, and the steer and provider-auth failure
+	//     replies) are reworded or left out.
 	//   - Finished answers: a completed card's answer posts as its first
 	//     sentence in bold with the rest in a collapsed "why" fold and a
 	//     closing question below it, in the same thread, with the same text.

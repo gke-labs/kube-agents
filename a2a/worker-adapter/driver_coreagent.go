@@ -127,7 +127,7 @@ func withTurnInstructions(d Driver, lines []string) Driver {
 
 // WithInstructions is d with the worker's system-prompt lines for core-agent,
 // which reads them from each turn's envelope; any other driver is returned as
-// it is (Claude Code gets the same lines on its argv).
+// it is.
 func WithInstructions(d Driver, lines []string) Driver {
 	if c, ok := d.(coreAgentDriver); ok {
 		c.Instructions = append([]string(nil), lines...)
@@ -186,14 +186,6 @@ func (d coreAgentDriver) WithResume(argv []string, id string) []string {
 	}
 	return argv
 }
-
-// WithDelegateServerEnv reports the delegate server unconfigured: MCP
-// servers reach the harness in the Envelope.
-func (coreAgentDriver) WithDelegateServerEnv(argv []string, _, _ string) ([]string, bool) {
-	return argv, false
-}
-
-func (coreAgentDriver) ConfiguresMCP([]string) bool { return false }
 
 // ConfigDirEnv is empty: the harness reads no config directory.
 func (coreAgentDriver) ConfigDirEnv(string) string { return "" }
