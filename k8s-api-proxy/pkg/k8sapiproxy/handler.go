@@ -105,6 +105,14 @@ type Config struct {
 	// Content-Length, Transfer-Encoding, Connection and Upgrade is an error: net/http and
 	// the handler manage those themselves.
 	ExtraCallerHeaders []string
+	// UserAgentSuffix, when non-empty, is appended (space-separated) to the outbound
+	// User-Agent header of every forwarded request after caller header sanitization, or set
+	// as the outbound User-Agent when the caller sent none. Preserving the caller's leading
+	// product token keeps API server client-skew checks and audit-log classifiers working.
+	// AuditEvent.UserAgent continues to record the caller's incoming User-Agent. An invalid
+	// value (control characters, leading/trailing spaces, or over 128 bytes) is an error
+	// from NewHandler. Empty leaves outbound User-Agent unchanged.
+	UserAgentSuffix string
 	// CallerPartition names the upstream credential an authenticated caller's requests use,
 	// for an Upstream that chooses a credential per caller or tenant. Its value is part of
 	// the cache key and the in-flight coalescing key, so requests share a cached response or
@@ -151,6 +159,27 @@ type Config struct {
 	// DefaultClusterID routes requests without a /clusters/<id> prefix to that cluster ID
 	// in single-upstream deployments. Empty requires a /clusters/<id> prefix on every path.
 	DefaultClusterID string
+	// ConnectFailureTTL, when positive, makes the handler answer a cluster's requests
+	// without calling Upstream, for that long, once Upstream has failed to connect to it
+	// (an *UpstreamConnectError) twice: the second attempt begun after the first was seen
+	// to fail, within a minute of it, and with no sign from the cluster between. The
+	// answer is the same 502 as the failure itself, audited as an upstream error with the
+	// reason ReasonUpstreamFailFast. A cluster that cannot be reached then holds one
+	// MaxInFlight slot, its probe's, and not one per request. After the window one request
+	// is forwarded as the probe, and the rest are still answered here until a probe gives
+	// a sign or ends; a probe silent for a whole window is joined by another. A sign that
+	// the cluster is reachable, which is a response of any status or a newly established
+	// connection, ends the window and the count; a probe that fails to connect starts the
+	// next window. No other failure seen while a window is open lengthens it, and a probe
+	// is admitted at most one window after the one before, so a cluster that came back is
+	// refused for less than two windows and the time a probe takes to connect. It is kept per
+	// cluster and partition, in this handler only, and no response is ever replayed.
+	//
+	// Zero, the default, and any negative value turn it off: the handler then forwards
+	// every request and RoundTripUpstream is a plain round trip. Turning it on trades a
+	// short failure of something that is not the cluster, such as an egress proxy or a
+	// resolver, for up to a window of refusals after it recovers.
+	ConnectFailureTTL time.Duration
 }
 
 // auditEventKey carries the request's *AuditEvent to the transport and the error handler.
@@ -183,6 +212,7 @@ type handler struct {
 	holds            *Holds
 	authorize        func(AuthorizeAttributes) error
 	extraHeaders     map[string]struct{}
+	userAgentSuffix  string
 	policy           Policy
 	defaultClusterID string
 	audit            AuditSink
@@ -198,6 +228,9 @@ type handler struct {
 	callers *callerLimiter
 	// streams is Config.Streams.
 	streams *Streams
+	// connectFailures answers for a cluster whose last connection attempts failed; nil
+	// unless Config.ConnectFailureTTL is positive.
+	connectFailures *connectFailures
 }
 
 // NewHandler returns an http.Handler that authenticates the caller, resolves the target
@@ -224,6 +257,9 @@ func NewHandler(cfg Config) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := ValidateUserAgentSuffix(cfg.UserAgentSuffix); err != nil {
+		return nil, fmt.Errorf("k8sapiproxy: Config.UserAgentSuffix %w", err)
+	}
 	var slots chan struct{}
 	if cfg.MaxInFlight > 0 {
 		slots = make(chan struct{}, cfg.MaxInFlight)
@@ -243,11 +279,39 @@ func NewHandler(cfg Config) (http.Handler, error) {
 	metrics.setSlotsCapacity(cfg.MaxInFlight)
 	tp := cfg.TracerProvider
 	cache := newResponseCache(cfg.Cache, metrics)
-	baseRoundTrip := func(req *http.Request) (*http.Response, error) {
+	// nil unless Config.ConnectFailureTTL is positive. Everything it does below sits behind
+	// that check, so a handler without it forwards exactly as before.
+	failures := newConnectFailures(cfg.ConnectFailureTTL)
+	baseRoundTrip := func(req *http.Request) (resp *http.Response, err error) {
 		ev := eventFrom(req)
+		var (
+			key      upstreamKey
+			attempt  *connectAttempt
+			returned bool
+		)
+		if failures != nil {
+			key = upstreamKey{clusterID: ev.ClusterID}
+			key.partition, _ = PartitionFromContext(req.Context())
+			var last error
+			if attempt, last = failures.admit(key); last != nil {
+				return nil, &failFastError{clusterID: ev.ClusterID, ttl: failures.ttl, last: last}
+			}
+			// Deferred, so that a round trip that panics still lets go of the probe.
+			defer func() {
+				if !returned {
+					failures.observe(key, attempt, errRoundTripUnfinished)
+					return
+				}
+				failures.observe(key, attempt, err)
+			}()
+		}
 		upCtx, upSpan := startUpstreamSpan(req.Context(), tp, ev.ClusterID, req.Method)
 		defer upSpan.End()
-		resp, err := upstream.RoundTripCluster(upCtx, ev.ClusterID, req.WithContext(upCtx))
+		if failures != nil {
+			upCtx = failures.watch(upCtx, key, attempt)
+		}
+		resp, err = upstream.RoundTripCluster(upCtx, ev.ClusterID, req.WithContext(upCtx))
+		returned = true
 		// Redacting here rather than in ModifyResponse keeps the plan off resp.Request,
 		// which a transport may replace with a request of its own.
 		if plan, ok := req.Context().Value(secretRedactionKey{}).(*secretRedaction); ok && resp != nil {
@@ -263,6 +327,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 		holds:            cfg.Holds,
 		authorize:        cfg.Authorize,
 		extraHeaders:     extraCallerHeaders,
+		userAgentSuffix:  cfg.UserAgentSuffix,
 		policy:           cfg.Policy,
 		defaultClusterID: cfg.DefaultClusterID,
 		audit:            audit,
@@ -274,6 +339,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 		slots:            slots,
 		callers:          newCallerLimiter(cfg.CallerLimits, cfg.MaxInFlight, logger),
 		streams:          cfg.Streams,
+		connectFailures:  failures,
 		proxy: &httputil.ReverseProxy{
 			// Rewrite rather than Director: the reverse proxy then also drops the caller's
 			// Forwarded, X-Forwarded-For, X-Forwarded-Host and X-Forwarded-Proto headers. The
@@ -312,6 +378,11 @@ func NewHandler(cfg Config) (http.Handler, error) {
 					return
 				default:
 					ev.Outcome = OutcomeUpstreamError
+					var failedFast *failFastError
+					if errors.As(err, &failedFast) {
+						ev.Reason = ReasonUpstreamFailFast
+						metrics.recordUpstreamFailFast()
+					}
 				}
 				writeStatus(w, http.StatusBadGateway, metav1.StatusReasonInternalError,
 					fmt.Sprintf(upstreamFailed, ev.ClusterID))
@@ -450,6 +521,9 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, ev *AuditEvent, 
 	}
 
 	out := r.Clone(r.Context())
+	if out.Header == nil {
+		out.Header = make(http.Header)
+	}
 	out.URL.Path = apiPath
 	out.URL.RawPath = ""
 
@@ -526,6 +600,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, ev *AuditEvent, 
 	}
 
 	sanitizeRequestHeaders(out.Header, h.extraHeaders, h.policy.permitsUpgrade(info))
+	appendUserAgentSuffix(out.Header, h.userAgentSuffix)
 	ev.Outcome = OutcomeForwarded
 	ctx := context.WithValue(out.Context(), auditEventKey{}, ev)
 	if h.partition != nil {

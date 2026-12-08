@@ -51,6 +51,16 @@ def _refusal(stamp, repo="kube-agents-evals-43-infra", detail="installation-deta
     return json.dumps({"severity": severity, "timestamp": stamp, "logger": logger, "message": message})
 
 
+def _profile_write(stamp, task="t_0123456789ab"):
+    """The broker's line for a profile task's write through version control
+    (JsonLineFormatter and _log_profile_write in credential_proxy.py)."""
+    record = {"verb": "proposal-create", "task": task, "jti": "c0ffee", "repository": "evals-a", "number": 7,
+              "url": "https://github.com/gke-agentic/evals-a/pull/7"}
+    message = "profile vcs write " + " ".join(f"{key}={value}" for key, value in record.items())
+    return json.dumps({"severity": "INFO", "timestamp": stamp, "logger": "credential-proxy", "message": message,
+                       "event_type": "profile_vcs_write", **record}, separators=(",", ":"))
+
+
 # A broker line from before the window, so the read covers its start.
 _EARLY = json.dumps({"severity": "INFO", "timestamp": "2026-12-04T20:35:00.000Z", "logger": "credential-proxy",
                      "message": "listening"})
@@ -59,7 +69,9 @@ _EARLY = json.dumps({"severity": "INFO", "timestamp": "2026-12-04T20:35:00.000Z"
 def _lifted():
     text = _CI_ENV.read_text()
     consts = re.findall(r"^readonly CREDENTIAL_PROXY_[A-Z_]*=.*$", text, re.MULTILINE)
-    return "\n".join(consts) + "\n" + lift_function("extract_rep_forge_rate_limits", text, _CI_ENV)
+    # The extract hands its read to the job's event-line artifact as well.
+    return "\n".join(consts) + "\n" + "".join(
+        lift_function(name, text, _CI_ENV) for name in ("keep_credential_proxy_event_lines", "extract_rep_forge_rate_limits"))
 
 
 class ExtractTest(unittest.TestCase):
@@ -76,13 +88,16 @@ class ExtractTest(unittest.TestCase):
         self.run_dir = self.tmp / "run"
         self.run_dir.mkdir()
         self.out = self.run_dir / "credential-proxy-rate-limits.json"
+        self.artifacts = self.tmp / "artifacts"
+        self.event_lines = self.artifacts / "credential-proxy-event-lines.jsonl"
 
     def _run(self, lines=None, exit_code=0, start=_START_MS, end=_END_MS, run_dir=None, **env):
         logs = self.tmp / "logs"
         logs.write_text("".join(line + "\n" for line in (lines or [])))
         script = "set -euo pipefail\n" + _lifted() + 'extract_rep_forge_rate_limits "$@"\necho "rc=$?"\n'
         environ = {"PATH": f"{self.bindir}:/usr/bin:/bin", "FAKE_KUBECTL_CALLS": str(self.calls),
-                   "FAKE_KUBECTL_LOGS": str(logs), "FAKE_KUBECTL_EXIT": str(exit_code), **env}
+                   "FAKE_KUBECTL_LOGS": str(logs), "FAKE_KUBECTL_EXIT": str(exit_code),
+                   "ARTIFACTS": str(self.artifacts), **env}
         proc = subprocess.run([shutil.which("bash"), "-c", script, "extract",
                                str(self.run_dir if run_dir is None else run_dir), str(start), str(end)],
                               env=environ, capture_output=True, text=True, stdin=subprocess.DEVNULL,
@@ -232,6 +247,39 @@ class ExtractTest(unittest.TestCase):
     def test_nothing_is_read_without_a_run_directory(self):
         self._run([_refusal("2026-12-04T20:37:20.000Z")], run_dir=self.tmp / "missing")
         self.assertFalse(self.calls.exists())
+
+    def test_the_read_feeds_the_event_line_artifact_whole_and_outside_the_run_directory(self):
+        """The kept event's lines go to the job's artifact as the broker wrote
+        them, whatever the window, and never into the repetition's own file."""
+        before = _profile_write("2026-12-04T20:33:10.000Z", task="t_before_the_window")
+        inside = _profile_write("2026-12-04T20:37:10.000Z", task="t_inside_the_window")
+        proc = self._run([_EARLY, before, inside, _refusal("2026-12-04T20:37:20.000Z")])
+        self.assertEqual(self.event_lines.read_text().splitlines(), [before, inside])
+        self.assertEqual(proc.stdout.splitlines()[:2],
+                         ["credential-proxy rate-limit extract: collected=true refusals=1 covered=true",
+                          "credential-proxy event lines: added=2 left_out_of_this_read=0"])
+        self.assertNotIn("t_inside_the_window", proc.stdout)
+        self.assertNotIn("profile_vcs_write", self.out.read_text())
+        self.assertEqual([path.name for path in self.run_dir.iterdir()], [self.out.name])
+
+    def test_a_read_without_the_event_writes_no_event_line_artifact(self):
+        self._run([_EARLY, _refusal("2026-12-04T20:37:20.000Z")])
+        self.assertFalse(self.artifacts.exists())
+
+    def test_a_read_that_failed_part_way_feeds_its_whole_lines_and_a_skipped_read_feeds_none(self):
+        """kubectl can return lines and then fail; the whole ones are still
+        the broker's. A read the job skips returns nothing to feed."""
+        whole = _profile_write("2026-12-04T20:37:10.000Z")
+        self._run([whole, whole[:40]], exit_code=1)
+        self.assertEqual(self.event_lines.read_text().splitlines(), [whole])
+        self.assertFalse(self._record()["collected"])
+        self.event_lines.unlink()
+        self.calls.unlink()
+        skip = self.tmp / "unreachable"
+        skip.write_text("")
+        self._run([whole], CREDENTIAL_PROXY_RATE_LIMIT_SKIP_FILE=str(skip))
+        self.assertFalse(self.calls.exists())
+        self.assertFalse(self.event_lines.exists())
 
 
 class RunOneUnitWiringTest(unittest.TestCase):

@@ -92,7 +92,7 @@ in the conversation, because each request embeds the ones before it. Hashing nea
 per-message `timestamp` stripped), as the example proxy does, gave 5–7% token-weighted hits in a two-run measurement on a dev install on 2026-09-04.
 
 The normalizer replaces each identifier with a placeholder numbered by first appearance in the
-request (`⟦TASK_1⟧`, `⟦POD_2⟧`, `⟦AGEm_1⟧`), and the mapping works both ways. A stored answer
+request (`⟦TASK_1⟧`, `⟦POD_2⟧`, `⟦AGEms_1⟧`), and the mapping works both ways. A stored answer
 is kept with placeholders; on a hit the placeholders are filled from the current request's
 values, so a replayed `kanban_show` names this run's card, not the recording's. An answer that
 names a placeholder the current request does not bind is not served.
@@ -121,9 +121,23 @@ The rules that keep this safe:
 
 - **Identifiers only, never state.** Counts, statuses, restart numbers, versions (bar the sandbox
   kernel in the system prompt, below), scores and zones stay literal; they are what the agent reasons about. A crashlooping pod's restart count
-  rises between runs, so cases with a live defect replay less, and that is correct.
-- **Only real ages are treated as ages, and they keep their unit.** `5m` and `3d` get different
-  placeholders, because a pod being minutes old instead of days old can be the whole finding. And
+  rises between runs, so cases with a live defect replay less, and that is correct. A pod name's template
+  hash gets a placeholder of its own, which a `pod-template-hash` label or plain ReplicaSet name
+  (`web-<hash>`) shares once a pod name or label has bound it: later in the request, and anywhere in
+  the same string. A hash the key already kept as written, such as a ReplicaSet named in an earlier
+  message or JSON value than any of its pods, stays as written for the whole request. Still as
+  written: a ReplicaSet named after its pods, or earlier in the same string, as a JSON object key
+  or escaped, shortened or joined by `_`; an all-digit hash, which stays one value with the pod's suffix; and a pod's
+  `generateName`, which keeps `kubectl get pod -o json/yaml` output from matching across builds
+  that change the hash.
+- **Only real ages are treated as ages, and they keep their step.** An age keys as the step of
+  `kubectl`'s own age format its length falls in (under 2m, 10m, 3h, 8h, 2d, 8d, 2y, 8y, or older),
+  with the under-10m step split once more at 5m, the kubelet's CrashLoopBackOff cap, never as its
+  number: `5m` and `9m30s` key alike, and so do `52m` and `78m`, but a pod Pending `4m` and one
+  Pending `78m`, or a last BackOff `3m` ago and one `7m` ago, key apart, because a pod being just
+  created instead of stuck, or still crash-looping instead of stopped, can be the whole finding.
+  An age in words (`2 hours ago`) also keys the unit word it is written in, so `52 minutes ago`
+  and `2 hours ago` stay apart. Which of two ages in the same step is older is not kept. And
   something only counts as an age when it clearly is one: in an `AGE` column, an `age:` or
   `lastSeen` field, or "… ago". Kubernetes writes CPU the same way (`120m` means 0.12 of a core),
   and cases get graded on CPU and memory numbers, so those are never touched. (The prototype
@@ -166,7 +180,10 @@ The rules that keep this safe:
   weekday ("findings for November 04"). In the dev-install trials that was 1 of 153 saved answers. Epoch seconds count only under a key that names a time (`created_at`, `ts`,
   `timestamp`); any other 10-digit number, like `memory: 1717986918`, isn't read as a time. IP
   addresses stay as they are whenever the request mentions a network range (like `10.0.0.0/16`),
-  because then which range an IP falls in can matter.
+  because then which range an IP falls in can matter. Special-purpose addresses always stay as they
+  are: loopback (`127.0.0.0/8`), `0.0.0.0`, link-local (`169.254.0.0/16`, which holds the metadata
+  server) and `255.255.255.255`. Each means the same thing in every run, so a placeholder would only
+  make `127.0.0.1` key like `0.0.0.0`.
 - **Opaque fields are never edited.** Fields named for signatures, `provider_specific_fields`,
   and the `id`/`tool_call_id` of tool calls: LiteLLM embeds Gemini's thought signature in
   tool-call ids (`call_…__thought__<base64>`), and rewriting a digit inside it corrupts the
@@ -302,11 +319,15 @@ The rules that keep this safe:
   `--project=kube-agents-evals-31` is served with this run's project. A numbered name counts
   wherever no letter or digit comes before it (`xkube-agents-evals-31` stays literal). The bare name
   also starts names that are the same in every run and belong to no project
-  (`kube-agents-evals-token-minter`, `kube-agents-evals-large-gitops`), so it counts only on its own
+  (`kube-agents-evals-large-gitops`), so it counts only on its own
   or before `-infra`, `-seeded`, `-platform` or `-us`, the parts a pool project adds to its own
   names; anything else stays literal. A name inside a URL counts after a percent-escape too
   (`project_id%3D%22kube-agents-evals-22%22`). In a run in the bare project, an answer that names
-  one of those constant names still holds the project's name inside it and isn't saved.
+  one of those constant names still holds the project's name inside it and isn't saved. The
+  GitHub App the agent writes as is a per-run name of its own: pool projects can be spread over
+  copies of it (`kube-agents-evals-token-minter`, `kube-agents-evals-token-minter-2`), so the name
+  is bound with or without its number, and an answer that names the App when the request never
+  did isn't saved.
 - **Other per-run names are identifiers too:** a repository's commit, written as
   `owner/repo@<sha>`, in a forge URL (`/blob/<sha>/`) or as a whole lowercase 40-hex value under
   any JSON `sha` key (the runbook lookup's GitOps head, and the repository commits the fleet audit,
@@ -315,9 +336,11 @@ The rules that keep this safe:
   project's repository has its own history; the fleet audit's clone directory, `declared-intent-`
   and eight random characters; a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
   and status stay literal; and a Cloud Monitoring alert policy or condition id
-  (`alertPolicies/<id>/conditions/<id>`, or a Cloud Console link's `/monitoring/alerting/policies/<id>`, which binds to the same placeholder), which the monitoring fixture creates afresh every run. An uppercase or shorter value under either key stays literal, and so does a
-  full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
-  placeholders would lose that one abbreviates the other. A node pool's instance group and its nodes
+  (`alertPolicies/<id>/conditions/<id>`, or a Cloud Console link's `/monitoring/alerting/policies/<id>`, which binds to the same placeholder), which the monitoring fixture creates afresh every run. An uppercase or shorter value under either key stays literal. Any commit, in any of these
+  shapes, also stays literal when the request, anywhere (text the key drops and assistant words
+  included), holds a longer or shorter form of it (`repo@c4d5e6f` beside `/commit/c4d5e6f7a8b9`, a
+  spent revision's 12 hex beside the branch's 40): separate placeholders would lose that one
+  abbreviates the other. An answer that holds a commit kept literal this way, whole, shortened or lengthened, isn't saved. A node pool's instance group and its nodes
   share a hash but get separate placeholders on purpose: nothing infers a node's group or zone from
   the hash (zones come from node labels, which stay literal, and group-to-pool links from
   `instanceGroupUrls`). An answer that quotes a bound commit

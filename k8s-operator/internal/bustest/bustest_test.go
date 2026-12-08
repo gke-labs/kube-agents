@@ -82,6 +82,92 @@ func TestStartFormsAClusterWithOneMetaLeader(t *testing.T) {
 	}
 }
 
+func TestARestartedServerKeepsItsAddressAndItsStreams(t *testing.T) {
+	o := Options{Name: "r", StoreDir: t.TempDir()}
+	first := Start(t, o)
+	nc, err := nats.Connect(first.ClientURL(), nats.MaxReconnects(-1), nats.ReconnectWait(100*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	js, _ := nc.JetStream()
+	if _, err := js.AddStream(&nats.StreamConfig{Name: "S", Subjects: []string{"s.>"}, Storage: nats.FileStorage}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if _, err := js.Publish("s.x", []byte(strconv.Itoa(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	firstPid := 0
+	if p, ok := first.(*Process); ok {
+		firstPid = p.Pid()
+	}
+	second := Restart(t, o, first)
+	if second.ClientURL() != first.ClientURL() {
+		t.Fatalf("restarted at %s, was %s", second.ClientURL(), first.ClientURL())
+	}
+	if p, ok := second.(*Process); ok {
+		if p.Pid() == firstPid {
+			t.Fatalf("the restarted server is the same process %d", firstPid)
+		}
+		select {
+		case <-first.(*Process).Exited():
+		default:
+			t.Fatal("the first process is still running after the restart")
+		}
+	}
+	// The same connection, reconnected: what a2a's clients do across a roll.
+	deadline := time.Now().Add(10 * time.Second)
+	for !nc.IsConnected() {
+		if time.Now().After(deadline) {
+			t.Fatal("the client did not reconnect to the restarted server within 10s")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	var info *nats.StreamInfo
+	for range 50 {
+		if info, err = js.StreamInfo("S"); err == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("stream S after the restart: %v", err)
+	}
+	if info.State.Msgs != 3 {
+		t.Fatalf("stream S holds %d messages after the restart, want 3", info.State.Msgs)
+	}
+}
+
+// With the environment naming a binary, the server a test reaches is that
+// binary at that version: the client's own view of the server, not this
+// package's, so a Start that quietly fell back to the embedded server fails
+// here (#8660). The version workflow runs this in each module's step; with
+// the environment unset there is nothing to check.
+func TestTheNamedBinaryIsTheServerTheTestsReach(t *testing.T) {
+	// A leading v is accepted, as resolveBinary accepts it; the server's own
+	// INFO carries none.
+	want := strings.TrimPrefix(os.Getenv(VersionEnv), "v")
+	if Binary(t) == "" {
+		t.Skip("no binary named; the tests run embedded")
+	}
+	s := Start(t, Options{Name: "v", StoreDir: t.TempDir()})
+	// The type guards a future fallback; the version is what tells a real
+	// binary from the embedded server today, as long as the two differ.
+	if _, ok := s.(*Process); !ok {
+		t.Fatalf("%s names a binary, but Start returned a %T", BinEnv, s)
+	}
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	if got := nc.ConnectedServerVersion(); got != want {
+		t.Fatalf("the server the client reached reports %q, want %q (%s)", got, want, VersionEnv)
+	}
+}
+
 func TestTheEnvironmentIsSetTogetherOrNotAtAll(t *testing.T) {
 	if bin, err := resolveBinary("", ""); bin != "" || err != nil {
 		t.Errorf("nothing set: %q, %v; want embedded", bin, err)
@@ -180,6 +266,32 @@ func countKills(t *testing.T) *int {
 	}
 	t.Cleanup(func() { signalGroup = syscall.Kill })
 	return &kills
+}
+
+// Kill is one SIGKILL to the group and no SIGINT: the abrupt stop a crashed
+// or drained node gives its peers. A second Kill, or a Shutdown after it,
+// signals nothing more.
+func TestKillSendsOneSIGKILLAndNoGracefulStop(t *testing.T) {
+	var sigs []syscall.Signal
+	signalGroup = func(pgid int, sig syscall.Signal) error {
+		sigs = append(sigs, sig)
+		return syscall.Kill(pgid, sig)
+	}
+	t.Cleanup(func() { signalGroup = syscall.Kill })
+	bin := fakeServer(t, "2.10.29", listen(monitorNamed(t, "fake-0"), "", false))
+	p, err := StartProcess(t, bin, writeConf(t, "server_name: x\n"), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Kill()
+	if alive(p.Pid()) {
+		t.Error("the server outlived Kill")
+	}
+	p.Kill()
+	p.Shutdown()
+	if len(sigs) != 1 || sigs[0] != syscall.SIGKILL {
+		t.Errorf("signals sent: %v, want one SIGKILL", sigs)
+	}
 }
 
 // A server that stops on SIGINT is sent no kill: once it is reaped its group

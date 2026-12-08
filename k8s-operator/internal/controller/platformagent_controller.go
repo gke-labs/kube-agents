@@ -1100,7 +1100,10 @@ type PlatformAgentReconciler struct {
 // carries the copy for the profile namespace, and the chart renders the same rules as a Role
 // in the release namespace and in the profile namespace. A PlatformAgent in any other
 // namespace needs that Role and a RoleBinding there. The writers:
-// ensureKubeProxyTLSSecret creates and renews the kube-proxy TLS Secret on every install; the
+// ensureKubeProxyTLSSecret creates and renews the kube-proxy TLS Secret on every install;
+// ensureProfileIdentitiesSecret creates and rewrites the profile identity map's Secret on every
+// install; ensureCredentialProxyControlSecret creates the broker's control Secret under
+// `sizingProfile: auto`; the
 // mode-next A2A stack creates, repairs, patches and deletes the NATS credentials, config, TLS,
 // callout-key, inject-token, door-token and MCP-access Secrets it generates; and
 // reconcileInferenceKeys creates and repairs the inference gateway caller-key Secrets and their
@@ -1529,6 +1532,14 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// kube-proxy keeps the gate it is running with.
 	var brokerProfiles credentialProxyProfileRead
 	brokerProfiles.config, brokerProfiles.err = r.credentialProxyProfileConfigFor(ctx, renderAgent)
+	// The identity map's Secret, before either proxy names the map's hash.
+	// A failed write is a failed read: kube-proxy keeps the gate it runs
+	// with, and the broker step returns it.
+	if brokerProfiles.err == nil {
+		if err := r.ensureProfileIdentitiesSecret(ctx, renderAgent, brokerProfiles.config); err != nil {
+			brokerProfiles.err = err
+		}
+	}
 	// kube-proxy's objects in the profile namespace reconcile with it, here,
 	// so every pass that reconciles kube-proxy keeps them in step: a pass
 	// that returns below (11e's refusal, a failed step) still carries a new
@@ -4438,8 +4449,15 @@ func (r *PlatformAgentReconciler) reconcilePodDisruptionBudget(ctx context.Conte
 // when the live object already agrees, the switch falls through and nothing is
 // patched.
 func (r *PlatformAgentReconciler) clearForeignPDBBudgetField(ctx context.Context, desired *policyv1.PodDisruptionBudget) error {
+	return r.clearForeignPDBBudgetFieldFrom(ctx, r.Client, desired)
+}
+
+// clearForeignPDBBudgetFieldFrom is clearForeignPDBBudgetField reading the
+// live budget through reader: the profile namespace's budgets are read
+// uncached (a2aReader), as everything the operator writes there is.
+func (r *PlatformAgentReconciler) clearForeignPDBBudgetFieldFrom(ctx context.Context, reader client.Reader, desired *policyv1.PodDisruptionBudget) error {
 	var live policyv1.PodDisruptionBudget
-	if err := r.Get(ctx, client.ObjectKeyFromObject(desired), &live); err != nil {
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(desired), &live); err != nil {
 		if errors.IsNotFound(err) {
 			return nil
 		}

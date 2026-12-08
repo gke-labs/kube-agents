@@ -25,7 +25,9 @@ const (
 	OutcomeAuthUnavailable Outcome = "auth_unavailable"
 	// OutcomeRefused is a request the route or the policy refused; Reason says why.
 	OutcomeRefused Outcome = "refused"
-	// OutcomeUpstreamError is a request the upstream transport failed to answer.
+	// OutcomeUpstreamError is a request the upstream transport failed to answer, or, with
+	// the reason ReasonUpstreamFailFast, one the handler answered for it without a
+	// connection attempt because the last ones to that cluster failed.
 	OutcomeUpstreamError Outcome = "upstream_error"
 	// OutcomeAborted is a response that failed mid-copy while the caller was still
 	// connected, such as an upstream that failed mid-stream, or an upgrade whose 101 could not

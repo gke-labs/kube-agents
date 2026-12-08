@@ -280,7 +280,7 @@ That list names the gateway's ServiceAccount and the sandbox's, the A2A gateway'
 install (bound to the `kubeagents-credential-proxy-a2a-reports` and `-a2a-chat` audiences), the Teams inbound receiver's while it runs (bound to `kubeagents-credential-proxy-teams-inbound` through `CREDENTIAL_PROXY_TEAMS_INBOUND_CALLERS`), and, under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it), the session pods' (bound to the audience `kubeagents-credential-proxy-session`; see
 [spec-mode-switch.md](designs/spec-mode-switch.md#switches-inside-next)), and,
 with an `AgentProfile` bound, each profile tier's (bound to the audience
-`kubeagents-credential-proxy-profile`, and listed by the operator though not required there: that audience's callers are the identity map's keys; see
+`kubeagents-credential-proxy-profile`, and not listed there: that audience's callers are the identity map's keys, which the operator writes to the `<agent>-profile-identities` Secret; see
 [spec-subagent-profiles.md](designs/spec-subagent-profiles.md)), and does not vary on
 which one presented the token — the audience and the route table it feeds do — so the
 allowlist itself keeps other workloads out rather than telling those callers apart. The token
@@ -984,6 +984,15 @@ Consequences:
   reported it missing from the fleet (#3375). stdout and the exit code are
   unchanged, any other result comes back as it was, and the line avoids the
   words the refusal stop reads, so it's never counted as a refusal.
+- A `gcloud compute regions describe` that exits 0 and prints a `quotas` list
+  with no `N4_CPUS` or `C4_CPUS` row gets one `[credential-proxy]` line on
+  stderr on the same terms. The output has no per-family CPU row for N4, C4 and
+  the newer families, so the line gives the `gcloud alpha services quota list`
+  read of `compute.googleapis.com/cpus_per_vm_family` that has their limit,
+  with the region and project from the argv when they are plain IDs and
+  placeholders otherwise. It says how to read the value (`-1` is unlimited, an
+  empty value is unconfirmed) and that the read carries no usage. A profile
+  caller's confined call never gets it: task confinement admits no such read.
 - Proxied `kubectl` reads get `--request-timeout=30s` and a 60-second deadline,
   so an unreachable control plane fails in seconds rather than holding a broker
   worker for `kubectl`'s 300-second client default. Commands that are meant to

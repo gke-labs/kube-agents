@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build-time behaviour gate for the KAGE_SLACK_UX button-click patch.
+"""Build-time behaviour gate for the KAGE_SLACK_UX button-click module.
 
 Run by ``deploy/docker/Dockerfile`` against the patched ``/opt/hermes`` tree,
 after the patches in the same ``RUN`` have applied, with ``slack_presenter.py``
@@ -18,10 +18,9 @@ Two things are checked:
    ``_bot_user_id`` and ``_team_bot_user_ids`` in ``__init__``, plus ``_client_for`` for ``slack_ux_incident``;
    the adapter file still defines ``_slack_mention_detection_text(event)`` at module level and still reads the
    ``_hermes_force_process`` marker the click's message carries.
-   ``_register_bolt_handlers`` still wires the plugin
-   action handlers, and the flag guard calling
-   ``_kage_slack_clicks.register(self)`` follows that call directly. The import
-   the guard names is bound at module level.
+   ``_register_bolt_handlers`` still wires listeners onto ``self._app``. No
+   patch wires the module into Hermes' own Slack adapter, so nothing in the image calls
+   :func:`slack_ux_clicks.register`.
 2. The runtime module, loaded by path from ``gateway/`` and driven with a stub
    adapter: flag off it registers nothing; flag on, an authorized choice click
    rewrites the message as answered and reaches the message handler as the
@@ -49,14 +48,10 @@ FLAG_ENV = "KAGE_SLACK_UX"
 FLAG_OFF = "false"
 
 METHOD = "_register_bolt_handlers"
-PLUGIN_WIRING = "_register_plugin_action_handlers"
 #: The Bolt app ``slack_ux_clicks.register()`` adds its listeners to. It is set
 #: outside ``__init__`` and the stub supplies it, so only this check ties it to
 #: upstream: ``METHOD`` must still wire listeners onto it.
 APP_ATTRIBUTE = "_app"
-GUARD_ALIAS = "_kage_slack_clicks"
-IMPORT_MODULE = "gateway"
-IMPORT_NAME = "slack_ux_clicks"
 
 ADAPTER_CLASS = "SlackAdapter"
 #: The adapter members ``slack_ux_clicks`` calls, and ``_client_for``, which
@@ -113,45 +108,6 @@ CHOICE_ID = "kage.choice.0"
 
 def _fail(detail: str) -> SystemExit:
     return SystemExit(f"slack_ux_clicks verify: {detail}")
-
-
-def _is_self_call(stmt: ast.stmt, name: str) -> bool:
-    return (
-        isinstance(stmt, ast.Expr)
-        and isinstance(stmt.value, ast.Call)
-        and isinstance(stmt.value.func, ast.Attribute)
-        and stmt.value.func.attr == name
-        and isinstance(stmt.value.func.value, ast.Name)
-        and stmt.value.func.value.id == "self"
-    )
-
-
-def _is_guard(stmt: ast.stmt) -> bool:
-    """``if _kage_slack_clicks.enabled(): _kage_slack_clicks.register(self)``."""
-    if not isinstance(stmt, ast.If) or stmt.orelse or len(stmt.body) != 1:
-        return False
-    test = stmt.test
-    if not (
-        isinstance(test, ast.Call)
-        and isinstance(test.func, ast.Attribute)
-        and test.func.attr == "enabled"
-        and isinstance(test.func.value, ast.Name)
-        and test.func.value.id == GUARD_ALIAS
-    ):
-        return False
-    body = stmt.body[0]
-    if not (isinstance(body, ast.Expr) and isinstance(body.value, ast.Call)):
-        return False
-    call = body.value
-    return (
-        isinstance(call.func, ast.Attribute)
-        and call.func.attr == "register"
-        and isinstance(call.func.value, ast.Name)
-        and call.func.value.id == GUARD_ALIAS
-        and len(call.args) == 1
-        and isinstance(call.args[0], ast.Name)
-        and call.args[0].id == "self"
-    )
 
 
 def _members(cls: ast.ClassDef) -> dict[str, ast.AST]:
@@ -326,21 +282,6 @@ def check_adapter(root: Path) -> None:
     )
     if not on_app:
         raise _fail(f"{METHOD}() no longer wires listeners onto self.{APP_ATTRIBUTE}, which the runtime adds its listeners to")
-    body = methods[0].body
-    wired = [i for i, stmt in enumerate(body) if _is_self_call(stmt, PLUGIN_WIRING)]
-    if len(wired) != 1:
-        raise _fail(f"{METHOD}() no longer calls self.{PLUGIN_WIRING}() once")
-    after = wired[0] + 1
-    if after >= len(body) or not _is_guard(body[after]):
-        raise _fail(f"{METHOD}() does not run the {FLAG_ENV} guard right after self.{PLUGIN_WIRING}()")
-    bound = any(
-        isinstance(stmt, ast.ImportFrom)
-        and stmt.module == IMPORT_MODULE
-        and any(a.name == IMPORT_NAME and a.asname == GUARD_ALIAS for a in stmt.names)
-        for stmt in tree.body
-    )
-    if not bound:
-        raise _fail(f"{ADAPTER} does not import {IMPORT_MODULE}.{IMPORT_NAME} as {GUARD_ALIAS}")
 
 
 class _App:
@@ -488,7 +429,7 @@ def main(root: Path = Path("/opt/hermes")) -> None:
     check_adapter(root)
     asyncio.run(_drive(_load_runtime(root)))
     print(
-        "slack_ux_clicks verify: registration guarded after the plugin handlers; "
+        "slack_ux_clicks verify: adapter members in the shape the runtime calls; "
         "an authorized choice click is marked answered and runs as the clicker's turn, an unauthorized one does nothing"
     )
 

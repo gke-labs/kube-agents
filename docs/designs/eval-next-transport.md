@@ -667,7 +667,9 @@ archived and purged (a card created before the run started is left, as above). A
 `cli` executor), or a first read of the store that fails three times running, before any card is
 found, falls back to the status-turn wait. That wait takes its card ids from the trajectory, which
 holds none on this path, so it settles at once on the reply and sends no status turn; the last of
-the three cases also puts a line on the record's errors. Once the wait has found the cards and is
+the three cases also puts a line on the record's errors. A session-routed turn whose child results
+were folded has no status-turn wait to fall back to: in the same three cases it is graded on the
+fold alone ([`bench/README.md`](../../bench/README.md)), with the same line on the errors in the last. Once the wait has found the cards and is
 polling, three failed reads in a row end it differently: the repetition is classed as
 infrastructure, the awaited cards' state is purged, and nothing is graded. It
 lives in the case runner and not in the transport, so it can be deleted without touching the

@@ -1,18 +1,25 @@
 # kube-proxy
 
 The binary the `kube-proxy` image runs. It is the [`k8s-api-proxy`](../k8s-api-proxy/README.md)
-server, with the same flags and environment variables, plus one thing that module cannot hold
-because it is specific to kube-agents: the task credential gate, and with it the workers the proxy
-admits and the limits it holds each of them to.
+server, with the same flags and environment variables, plus what that module cannot hold
+because it is specific to kube-agents: the `kube-agents/<version>` outbound `User-Agent` suffix
+and the task credential gate, with the workers the proxy admits and the limits it holds each of
+them to.
 
 `k8s-api-proxy/` stays generic and separately released. This module imports its server
 (`pkg/proxyserver`) and the task credential verifier (`a2a/taskcred`) through `replace` directives,
 and is built only into the image ([`deploy/kube-proxy/Dockerfile`](../deploy/kube-proxy/Dockerfile)).
 
 With the gate off this is the same server with the same flags, and it differs from the generic
-binary in three ways. It is built in this module, so a dependency both modules require resolves to
-the higher of the two versions. The `a2a` credential libraries are linked in. And the credential
-header is stripped from every caller's request before it is forwarded.
+binary in these respects: it is built in this module, so a dependency both modules require resolves
+to the higher of the two versions; the `a2a` credential libraries are linked in; the credential
+header is stripped from every caller's request before it is forwarded; and `Options.UserAgentSuffix`
+is set to `kube-agents/<version>` (with `dev` when the build carries no valid version token), so
+forwarded Kubernetes API requests preserve the caller's leading `User-Agent` (such as `kubectl/v1.x`)
+and append `kube-agents/<version>`, and the proxy's own Container API discovery, WIF/IAM token
+exchange, and host-cluster API calls (TokenReview and pod lookups) carry the same product token.
+Outbound `User-Agent` attribution is metrics-only and must not be used for authorization (callers
+can send their own matching segment, which deduplication preserves).
 
 ## The task credential gate
 
@@ -149,8 +156,10 @@ The gate reads four environment variables, the ones the broker reads, in the sam
 | `A2A_TASK_SIGNING_PUBLIC_KEYS`        | The task-signing public keys, comma separated: one, or two during a key rotation.                                                                                 |
 | `A2A_TASK_CREDENTIAL_MAX_LIFETIME`    | The longest lifetime a credential may have, as a Go duration (`6h` when unset, at most `168h`).                                                                   |
 
-The operator renders all four on `<agent>-kube-proxy` in an install with `AgentProfile` identities,
-with the values it gives the broker
+The operator renders the map as a file instead, so on `<agent>-kube-proxy` in an install with
+`AgentProfile` identities it renders the audience, the signing keys, the lifetime,
+`CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE` and `CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256`, with the
+values it gives the broker
 ([`docs/designs/kube-proxy.md`](../docs/designs/kube-proxy.md#11-deployment-topology-in-kube-agents)).
 
 The worker limits are four more, which only this binary reads. Each is a non-negative integer;

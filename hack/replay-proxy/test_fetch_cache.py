@@ -17,6 +17,8 @@ VERSION = "f246cb61aa625224"
 OTHER_VERSION = "0123456789abcdef"
 NOW = 1_800_000_000.0
 HOUR = 3600
+# A record's runs unless a test says otherwise: a build that graded nothing never sets the night.
+GRADED = ({"case": "a", "rep": 1, "outcome": "pass"},)
 
 
 def fp(n):
@@ -86,7 +88,7 @@ class FetchTest(unittest.TestCase):
 
     NEXT_GITHUB = {"name": "ci-kube-agents-eval-nightly", "mode": "next", "forge": "github"}
 
-    def record(self, build, ms, objects, runs=(), created=NOW, job=NEXT_GITHUB, produced=None, counts=None):
+    def record(self, build, ms, objects, runs=GRADED, created=NOW, job=NEXT_GITHUB, produced=None, counts=None):
         """A publish record; `objects` maps a version to names, or to (name, bytes, target) entries."""
         described = {}
         for version, names in objects.items():
@@ -751,6 +753,91 @@ class PrintCommitTest(FetchTest):
                 status, out, err = self.main()
                 self.assertEqual((status, out), (1, ""))
                 self.assertIn('"refused"', err)
+
+    def test_a_newer_build_that_graded_nothing_does_not_set_the_night(self):
+        # The Slack nightly records as the lane's mode and forge every morning
+        # with no runs, under a newer commit; the shards' commit still wins.
+        self.record("200", 1, {VERSION: [f"answers/{fp(1)}.json"]}, created=NOW - 7 * HOUR, job=self.job(COMMIT_B))
+        self.record("201", 1, {VERSION: [f"answers/{fp(2)}.json"]}, created=NOW - 6 * HOUR, job=self.job(COMMIT_B))
+        self.record("300", 1, {OTHER_VERSION: [f"answers/{fp(3)}.json"]}, runs=(), created=NOW - 1 * HOUR,
+                    job=self.job(COMMIT_C, name="ci-kube-agents-eval-nightly-slack"))
+        self.record("300", 2, {}, runs=(), created=NOW, job=self.job(COMMIT_C, name="ci-kube-agents-eval-nightly-slack"))
+        night = self.fetcher().night_commit()
+        self.assertEqual((night.commit, night.builds, night.commit_builds), (COMMIT_B, ["200", "201"],
+                                                                             {COMMIT_B: ["200", "201"]}))
+        status, out, _ = self.main()
+        self.assertEqual((status, out), (0, COMMIT_B + "\n"))
+
+    def test_the_night_file_leaves_out_a_build_that_graded_nothing_but_fetches_its_objects(self):
+        self.objects(VERSION, f"answers/{fp(1)}.json", f"answers/{fp(2)}.json")
+        self.record("200", 1, {VERSION: [f"answers/{fp(1)}.json"]}, created=NOW - 7 * HOUR, job=self.job(COMMIT_B))
+        self.record("300", 1, {VERSION: [f"answers/{fp(2)}.json"]}, runs=(), created=NOW - 1 * HOUR,
+                    job=self.job(COMMIT_C, name="ci-kube-agents-eval-nightly-slack"))
+        night_out = os.path.join(os.path.dirname(self.runs_out), FC.NIGHT_FILE)
+        result = self.fetcher().fetch(self.dest, self.runs_out, night_out)
+        with open(night_out) as handle:
+            self.assertEqual(json.load(handle), {"builds": ["200"], "commit_builds": {COMMIT_B: ["200"]}})
+        self.assertEqual(sorted(os.listdir(os.path.join(self.dest, "answers"))), [f"{fp(1)}.json", f"{fp(2)}.json"],
+                         "the ungraded build's objects still come in")
+        with open(self.runs_out) as handle:
+            self.assertEqual(json.load(handle), {"200": list(GRADED)},
+                             "runs as before: a build with none never had an entry")
+        self.assertEqual((result.records, result.builds), (2, ["300", "200"]), "its record still counts")
+
+    def test_a_shard_whose_newest_record_graded_nothing_drops_out_and_its_siblings_set_the_night(self):
+        # Shard 202 started last and has not reached its first verdict yet.
+        self.record("200", 1, {}, created=NOW - 3 * HOUR, job=self.job(COMMIT_B))
+        self.record("201", 1, {}, created=NOW - 2 * HOUR, job=self.job(COMMIT_B))
+        self.record("202", 1, {}, runs=(), created=NOW - 1 * HOUR, job=self.job(COMMIT_C))
+        self.record("202", 2, {}, runs=(), created=NOW, job=self.job(COMMIT_C))
+        night = self.fetcher().night_commit()
+        self.assertEqual((night.commit, night.builds, night.commit_builds), (COMMIT_B, ["200", "201"],
+                                                                             {COMMIT_B: ["200", "201"]}))
+        night_out = os.path.join(os.path.dirname(self.runs_out), FC.NIGHT_FILE)
+        self.fetcher().fetch(self.dest, None, night_out)
+        with open(night_out) as handle:
+            self.assertEqual(json.load(handle), {"builds": ["200", "201"], "commit_builds": {COMMIT_B: ["200", "201"]}})
+
+    def test_a_build_whose_newest_record_lists_no_runs_stays_out_of_the_night_file_whatever_its_older_ones_list(self):
+        # publish_cache.py rebuilds `runs` from the verdicts on each pass, so a
+        # build's newest record can list none where an older one listed some.
+        self.record("200", 1, {}, created=NOW - 3 * HOUR, job=self.job(COMMIT_B))
+        self.record("202", 1, {}, created=NOW - 2 * HOUR, job=self.job(COMMIT_C))
+        self.record("202", 2, {}, runs=(), created=NOW, job=self.job(COMMIT_C))
+        night = self.fetcher().night_commit()
+        self.assertEqual((night.commit, night.builds, night.commit_builds), (COMMIT_B, ["200"], {COMMIT_B: ["200"]}))
+        night_out = os.path.join(os.path.dirname(self.runs_out), FC.NIGHT_FILE)
+        self.fetcher().fetch(self.dest, None, night_out)
+        with open(night_out) as handle:
+            written = json.load(handle)
+        self.assertEqual((written["builds"], written["commit_builds"]), (night.builds, night.commit_builds))
+
+    def test_an_older_graded_record_behind_an_unreadable_or_jobless_newest_one_does_not_set_the_night(self):
+        for name, write_newest in (
+                ("unreadable", lambda: self.bucket.put("replay-cache/builds/202/publish-2.json", "{not json", NOW)),
+                ("names no job", lambda: self.record("202", 2, {}, created=NOW, job=None))):
+            with self.subTest(name):
+                self.bucket.created.clear()
+                self.record("200", 1, {}, created=NOW - 3 * HOUR, job=self.job(COMMIT_B))
+                self.record("202", 1, {}, created=NOW - 2 * HOUR, job=self.job(COMMIT_C))
+                write_newest()
+                night = self.fetcher().night_commit()
+                self.assertEqual((night.builds, night.commit_builds), (["200"], {COMMIT_B: ["200"]}))
+                night_out = os.path.join(os.path.dirname(self.runs_out), FC.NIGHT_FILE)
+                self.fetcher().fetch(self.dest, None, night_out)
+                with open(night_out) as handle:
+                    written = json.load(handle)
+                self.assertEqual((written["builds"], written["commit_builds"]), (night.builds, night.commit_builds))
+
+    def test_no_build_that_graded_anything_prints_nothing_and_exits_1(self):
+        self.record("200", 1, {VERSION: [f"answers/{fp(1)}.json"]}, runs=(), created=NOW - 2 * HOUR,
+                    job=self.job(COMMIT_B))
+        self.record("300", 1, {}, runs=(), created=NOW, job=self.job(COMMIT_C, name="ci-kube-agents-eval-nightly-slack"))
+        night = self.fetcher().night_commit()
+        self.assertEqual((night.commit, night.builds, night.records), ("", [], 2))
+        status, out, err = self.main()
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("stays on main", err)
 
     def test_print_commit_needs_no_dest_and_fetch_still_does(self):
         import contextlib

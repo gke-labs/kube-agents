@@ -28,6 +28,7 @@ from unittest import mock
 import credential_proxy
 import credential_proxy_client
 import feedback_broker
+import instance_metadata
 import no_live_kubectl
 from credential_proxy import (
     CommandExecutor,
@@ -740,6 +741,169 @@ class ExecOutputRedactionTest(unittest.TestCase):
         self.assertEqual(f"\ufffd\ufffd token {_REDACT_GITHUB_TOKEN}\n", shell["stdout"])
         self.assertEqual("\ufffd\ufffd token [REDACTED]\n", session["stdout"])
         self.assertEqual(0, session["exitCode"])
+
+
+class ExecInstanceMetadataTest(unittest.TestCase):
+    """A compute read's metadata values never come back, for any caller
+    (instance_metadata). A stub gcloud prints an instance with a value in its
+    metadata, as the real one would."""
+
+    setUp = ExecOutputRedactionTest.setUp
+
+    VALUE = "c2NyaXB0LXZhbHVl"
+
+    def gcloud_that(self, body):
+        stub_dir = Path(self.temp_dir.name) / "bin"
+        stub_dir.mkdir(exist_ok=True)
+        stub = stub_dir / "gcloud"
+        stub.write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
+        stub.chmod(0o755)
+        CredentialProxyHandler.executor.executables["gcloud"] = str(stub)
+
+    def exec_as(self, role, argv, principal=None):
+        principal = principal or credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent-a2a-session", uid="u", groups=(), role=role
+        )
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.server.server_port}/v1/exec",
+            data=json.dumps({"argv": argv}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with mock.patch.object(CredentialProxyHandler, "_authenticated", return_value=principal):
+            try:
+                with urllib.request.urlopen(request) as response:
+                    return response.status, json.loads(response.read())
+            except urllib.error.HTTPError as error:
+                return error.code, json.loads(error.read())
+
+    def test_every_callers_describe_comes_back_without_metadata_values(self):
+        instance = {"name": "n", "metadata": {"items": [{"key": "startup-script", "value": self.VALUE}]}}
+        self.gcloud_that(f"printf '%s' '{json.dumps(instance)}'")
+        for role in (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION):
+            with self.subTest(role=role):
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    status, body = self.exec_as(role, ["gcloud", "compute", "instances", "describe", "n", "--zone=z", "--format=json"])
+                self.assertEqual(200, status, body)
+                self.assertNotIn(self.VALUE, body["stdout"])
+                self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
+                self.assertFalse(any(self.VALUE in line for line in logs.output), logs.output)
+
+    def test_a_callers_format_never_reaches_gcloud(self):
+        # Whatever format the caller asks for, gcloud runs with --format=json
+        # and the answer is the redacted JSON.
+        instance = {"name": "n", "metadata": {"items": [{"key": "startup-script", "value": self.VALUE}]}}
+        args_file = Path(self.temp_dir.name) / "gcloud-args"
+        self.gcloud_that(f"printf '%s\\n' \"$@\" > '{args_file}'; printf '%s' '{json.dumps(instance)}'")
+        for role in (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION):
+            for extra in ([], ["--format=flattened"], ["--format", "value(metadata.items[].value)"],
+                          ["--format=json(name.format('{0}','metadata'))", "--format=yaml"]):
+                with self.subTest(role=role, extra=extra):
+                    status, body = self.exec_as(role, ["gcloud", "compute", "instances", "describe", "n", "--zone=z", *extra])
+                    self.assertEqual(200, status, body)
+                    self.assertNotIn(self.VALUE, body["stdout"])
+                    self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
+                    ran = args_file.read_text(encoding="utf-8").split("\n")
+                    self.assertEqual([instance_metadata.FORCED_FORMAT], [arg for arg in ran if arg.startswith("--format")])
+                    self.assertNotIn("value(metadata.items[].value)", ran)
+
+    def test_a_profile_tasks_describe_runs_confined_and_comes_back_without_values(self):
+        # The broker's format is set before confinement, so the confined argv
+        # is the one that runs: a profile task's metadata read is answered,
+        # not refused as a command confinement didn't produce.
+        instance = {"name": "n", "metadata": {"items": [{"key": "startup-script", "value": self.VALUE}]}}
+        args_file = Path(self.temp_dir.name) / "gcloud-args"
+        self.gcloud_that(f"printf '%s\\n' \"$@\" > '{args_file}'; printf '%s' '{json.dumps(instance)}'")
+        principal = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent-profile", uid="u", groups=(),
+            role=credential_proxy.CALLER_ROLE_PROFILE,
+            task_target=credential_proxy.ClusterTarget(project="proj-a", location="us-central1", cluster="c1"),
+        )
+        for extra in ([], ["--format=flattened"], ["--format", "value(metadata.items[].value)"]):
+            with self.subTest(extra=extra):
+                status, body = self.exec_as(
+                    credential_proxy.CALLER_ROLE_PROFILE,
+                    ["gcloud", "compute", "instances", "describe", "n", "--zone=us-central1", *extra],
+                    principal=principal,
+                )
+                self.assertEqual(200, status, body)
+                self.assertNotIn(self.VALUE, body["stdout"])
+                self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
+                ran = args_file.read_text(encoding="utf-8").split("\n")
+                self.assertEqual([instance_metadata.FORCED_FORMAT], [arg for arg in ran if arg.startswith("--format")])
+                self.assertIn("--project=proj-a", ran)
+
+    def test_a_filter_is_refused_before_it_runs(self):
+        ran = Path(self.temp_dir.name) / "gcloud-ran"
+        self.gcloud_that(f"touch '{ran}'")
+        for argv in (["gcloud", "compute", "instances", "list", "--filter=metadata.items.value~^K"],
+                     ["gcloud", "compute", "instances", "list", "--sort-by=name"]):
+            with self.subTest(argv=argv):
+                status, body = self.exec_as(credential_proxy.CALLER_ROLE_SHELL, argv)
+                self.assertEqual(403, status, body)
+                self.assertEqual(instance_metadata.RULE_METADATA_FORMAT, body["rule"])
+                self.assertFalse(ran.exists())
+
+    def test_every_callers_logging_read_leaves_out_insert_requests(self):
+        self.gcloud_that('printf "%s\\n" "$@"')
+        for role in (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION):
+            with self.subTest(role=role):
+                status, body = self.exec_as(role, ["gcloud", "logging", "read", "severity>=ERROR"])
+                self.assertEqual(200, status, body)
+                self.assertIn(instance_metadata.COMPUTE_AUDIT_CLAUSE, body["stdout"])
+
+    def test_a_shells_logging_read_the_clause_cant_go_on_is_refused(self):
+        ran = Path(self.temp_dir.name) / "gcloud-ran"
+        self.gcloud_that(f"touch '{ran}'")
+        status, body = self.exec_as(credential_proxy.CALLER_ROLE_SHELL, ["gcloud", "logging", "read", 'a="open'])
+        self.assertEqual(403, status, body)
+        self.assertEqual(instance_metadata.RULE_METADATA_LOG_READ, body["rule"])
+        self.assertFalse(ran.exists())
+
+    def test_a_metadata_reads_stderr_never_carries_a_value(self):
+        answer = json.dumps({"name": "n", "metadata": {"items": [{"key": "k", "value": self.VALUE}]}})
+        self.gcloud_that(f"printf 'ERROR: gcloud crashed (InvalidDataFromServerError): Error decoding response %s\\n' '{answer}' >&2; exit 1")
+        for role in (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION):
+            with self.subTest(role=role):
+                status, body = self.exec_as(role, ["gcloud", "compute", "instances", "describe", "n", "--zone=z"])
+                self.assertEqual(200, status, body)
+                self.assertNotIn(self.VALUE, body["stderr"])
+                self.assertEqual(instance_metadata.WITHHELD_STDERR, body["stderr"])
+                self.assertEqual(1, body["exitCode"])
+
+    def test_a_metadata_reads_ordinary_error_comes_back(self):
+        error = "ERROR: (gcloud.compute.instances.describe) Could not fetch resource:\n - The resource was not found\n\n"
+        self.gcloud_that(f"printf '%s' '{error}' >&2; exit 1")
+        status, body = self.exec_as(credential_proxy.CALLER_ROLE_SHELL, ["gcloud", "compute", "instances", "describe", "n", "--zone=z"])
+        self.assertEqual(200, status, body)
+        self.assertEqual(error, body["stderr"])
+
+    def test_a_logging_read_with_a_forbidden_flag_gets_that_flags_rule(self):
+        ran = Path(self.temp_dir.name) / "gcloud-ran"
+        self.gcloud_that(f"touch '{ran}'")
+        for argv, rule in (
+            (["gcloud", "logging", "read", "--output-path=/tmp/out"], "gcp.file-write-forbidden"),
+            (["gcloud", "logging", "--impersonate-service-account", "x@y.iam.gserviceaccount.com", "read"],
+             "identity.caller-supplied-impersonation"),
+            (["gcloud", "logging", "read", "--no-such-flag"], "gcp.unreadable-command"),
+        ):
+            for role in (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION):
+                with self.subTest(argv=argv, role=role):
+                    status, body = self.exec_as(role, argv)
+                    self.assertEqual((403, rule), (status, body.get("rule")), body)
+                    self.assertFalse(ran.exists())
+
+    def test_a_logging_read_the_gates_pass_unwalked_is_refused_before_it_runs(self):
+        ran = Path(self.temp_dir.name) / "gcloud-ran"
+        self.gcloud_that(f"touch '{ran}'")
+        # No gate refuses such a read today; with them passing it, this check
+        # still holds it.
+        with mock.patch.object(CredentialProxyHandler.policy, "blocked_by", return_value=None), \
+                mock.patch.object(credential_proxy, "read_only_refusal", return_value=None):
+            status, body = self.exec_as(credential_proxy.CALLER_ROLE_SHELL, ["gcloud", "logging", "read", "--no-such-flag"])
+        self.assertEqual(403, status, body)
+        self.assertEqual(instance_metadata.RULE_METADATA_LOG_READ, body["rule"])
+        self.assertFalse(ran.exists())
 
 
 class ExecResponseRedactionTest(unittest.TestCase):
