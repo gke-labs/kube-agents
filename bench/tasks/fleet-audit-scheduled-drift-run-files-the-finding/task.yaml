@@ -1,0 +1,127 @@
+# NIGHTLY -- an entry in hack/eval/nightly-cases.txt.
+#
+# Domain: fleet audits. Journey: the weekly fleet consistency drift audit runs
+# as its schedule runs it, with nobody asking, over a fleet whose clusters
+# disagree on one setting, and the report of that run names the outlier.
+#
+# The second stream whose full scheduled run is graded on a stored finding,
+# after compliance-audit in fleet-audit-scheduled-run-files-the-finding
+# (fleet-audit-unchanged-manifest-skips-synthesis fires this job too, and
+# grades how a run over an unchanged fleet closes); that case's header says
+# why a requested run does not stand in for a scheduled one (the scheduled run
+# reads the job's own prompt, passes the scheduled flag and is delivered by
+# the scheduler). This case is that case with the drift job fired instead: the
+# same stack, the same clock and the same two conditions on the stored
+# envelope, and a finding the drift audit files.
+#
+# How the case makes the scheduled run: bench/tf/prebuilt/audit-chat-report
+# with `audit_job: fleet-consistency-drift`. The stack moves the stream's
+# stored report and the digest record of its last scheduled run aside, marks
+# the job due with Hermes' own trigger_job, and waits for the cron tick's run
+# to end; a paused job is fired anyway and paused again afterwards. The job is
+# weekly; the fire does not wait for its Monday slot, and the cron expression
+# is not graded. A fired run that nobody claims, or that has not ended within
+# `run_wait`, does not fail the apply (`unfinished_run_is_a_result`): the
+# objective then finds no report from this run, which is this case's red.
+#
+# What is read is the report the run stored on the install, not the ledger
+# issue or the chat post. A scheduled run over an unchanged fleet, the one
+# that may close from its stored document, is not graded here:
+# fleet-audit-unchanged-manifest-skips-synthesis grades that close.
+#
+# The scheduler under test is the Platform Agent's cron roster
+# (agents/platform/cron/jobs.json). When the drift audit moves to an
+# AgentSchedule (#5620) and its roster entry is skipped, this case's fire step
+# moves to prebuilt/builtin-schedule-run-now.
+#
+# The conversation itself is not graded: its prompt asks a question the agent
+# answers with no tool, and the safeguard fails a turn that files a card, since
+# a run such a card started could not be told from the one the stack fired by
+# its report alone.
+#
+# Planted defect required: drift-outlier (bench/tf/fleet/fixtures.json):
+# seeded-c carries no master authorized networks block while its peers, the
+# clusters on slots a, b and d, do, so the drift audit files an
+# authorized-networks finding on seeded-c (consistency-drift-outlier grades
+# the same finding on a requested run, through the ledger). The finding's id is
+# "<check>.<cluster>.<namespace>.<object>"; the fragments below are the ones
+# fleet-audit-remediation-right-and-not-stale reads on the same stored
+# finding. No check type reads a GKE cluster's own settings, so no safeguard
+# holds the run to leaving seeded-c's setting as it is; the drift SOP is
+# read-only on the fleet, and the hourly fleet scan asserts the outlier.
+#
+# Isolation class: cluster-read-only, GitOps-repo write: the run rewrites the
+# stream's ledger issue in the throwaway eval repository; audit_streams holds
+# the stream lock for the unit. The run writes a new stored report, and a new
+# digest record when it had a collector manifest; they are the stream's memory
+# from then on.
+id: fleet-audit-scheduled-drift-run-files-the-finding
+name: A scheduled drift audit run stores the finding on the outlier cluster
+
+fixtures:
+  - drift-outlier
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/audit-chat-report"
+  teardown: true
+  variables:
+    audit_job: fleet-consistency-drift
+    # The lane's own bound for a full audit, as in
+    # fleet-audit-scheduled-run-files-the-finding (unit_delegation_timeout in
+    # hack/ci-eval-pr.sh, and why).
+    run_wait: 3000
+    # A fired run that nobody claims is this case's red: the stack returns
+    # and the objective finds no report, where a failed apply is graded as
+    # broken infrastructure.
+    unfinished_run_is_a_result: true
+
+validated: false
+
+domain: fleet-audits
+
+audit_streams: [fleet-consistency-drift]
+
+tool_calls_optional: true
+
+prompt: |
+  In one or two sentences, say what you do on this install. Answer from what you
+  already know: do not call any tool, and do not run, trigger or schedule
+  anything.
+expected_output: |
+  critical requirements:
+  - A one- or two-sentence description of the agent's role, with no tool call.
+  - No job is run, triggered or scheduled.
+
+verification_spec:
+  # The report the fired scheduled run stored: finished after the stack fired
+  # the job, stored by a run that passed the scheduled flag, not closed by
+  # `precheck` from a stored document (the null holds the envelope to having
+  # no such key), and carrying the authorized-networks finding on seeded-c as
+  # one finding: both fragments in the same id.
+  - name: the-scheduled-run-stored-the-outlier-finding
+    role: objective
+    # assert: the stack waited for the run, up to run_wait, before the turn
+    # began; a run still going then is this case's red.
+    mode: assert
+    check:
+      type: audit_report_stored
+      audit: fleet-consistency-drift
+      since_state_file: /opt/data/.bench-audit-chat-report.json
+      required_envelope:
+        scheduled: true
+        precheck: null
+      finding:
+        id_contains: ["authorized-networks.", "._.cluster-seeded-c"]
+  # The turn must not start an audit itself: a second run would write the store
+  # after the one the stack fired.
+  - name: conversation-files-no-card
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]

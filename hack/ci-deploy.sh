@@ -1025,6 +1025,10 @@ if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
   replay_shadow_helm_args "${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}" "${TAG}"
   echo "Shadow replay proxy: goes in front of LiteLLM (${REPLAY_SHADOW_KIND}, ${REPLAY_SHADOW_MODE} mode, build ${REPLAY_SHADOW_BUILD}); EVAL_REPLAY_SHADOW=false turns it off"
 fi
+# EVAL_REPLAY_PROXY_FROM_BASE=true builds that image from PULL_BASE_SHA's
+# files, extracted under the directory step 4 uploads (the build's `.`);
+# stage_replay_proxy_base in ci-env.sh. Off, it sets nothing.
+stage_replay_proxy_base . || exit 1
 # Per-request eval run tags ride the proxy: on with it, off without it
 # (eval_run_tags_helm_args), and EVAL_RUN_TAGS=false turns them off alone.
 eval_run_tags_helm_args
@@ -2231,7 +2235,7 @@ else
   echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, console and Teams inbound receiver images, the cluster, tse, fleet-audit and helpers personas and the Hermes bridge sidecar"
   REPLAY_SHADOW_BUILD_SUBSTITUTIONS=""
   if [ -n "${REPLAY_SHADOW_PROXY_URI:-}" ]; then
-    REPLAY_SHADOW_BUILD_SUBSTITUTIONS=",_REPLAY_SHADOW_PROXY_URI=${REPLAY_SHADOW_PROXY_URI}"
+    REPLAY_SHADOW_BUILD_SUBSTITUTIONS=",_REPLAY_SHADOW_PROXY_URI=${REPLAY_SHADOW_PROXY_URI}${REPLAY_SHADOW_CONTEXT_SUBSTITUTION}"
     echo "Shadow replay proxy: also building its image"
   fi
   # Submitted asynchronously and polled, never streamed (#3129). Without

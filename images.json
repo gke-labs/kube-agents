@@ -204,7 +204,7 @@
       "name": "nats",
       "origin": "third-party",
       "repository": "docker.io/library/nats",
-      "tag": "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00",
+      "tag": "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e",
       "override": "A2A_NATS_IMAGE",
       "pulledBy": "The NATS StatefulSet the operator renders. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, with the digest after it (`<repository>:<version>-alpine@sha256:...`): once the bus has run a versioned image, the operator refuses one it can't read a version from (`A2ABusImageHeld`). A digest alone is read only when it is this table's pin.",
       "description": "The JetStream bus behind the A2A stack, which every install runs. The chart sets the env var from a2aBus.images.nats, under global.thirdPartyImageRegistry when that is set; the operator's compiled default is the same pin, for an operator rendered outside the chart."
@@ -216,7 +216,7 @@
       "tag": "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00",
       "override": "A2A_NATS_HOP_IMAGES",
       "pulledBy": "The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it.",
-      "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. Nothing reads the variable yet."
+      "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. The operator walks the bus through them, in order, to the nats pin (#8031)."
     },
     {
       "name": "nats-hop-2-12-15",
@@ -225,7 +225,7 @@
       "tag": "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6",
       "override": "A2A_NATS_HOP_IMAGES",
       "pulledBy": "The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it.",
-      "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. Nothing reads the variable yet."
+      "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. The operator walks the bus through them, in order, to the nats pin (#8031)."
     },
     {
       "name": "nats-hop-2-14-10",
@@ -234,7 +234,7 @@
       "tag": "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e",
       "override": "A2A_NATS_HOP_IMAGES",
       "pulledBy": "The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it.",
-      "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. Nothing reads the variable yet."
+      "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. The operator walks the bus through them, in order, to the nats pin (#8031)."
     },
     {
       "name": "nats-box",

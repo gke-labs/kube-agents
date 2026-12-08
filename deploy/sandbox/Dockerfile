@@ -56,8 +56,18 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # pipes kubectl through jq works in the agent container today and has to keep
 # working. bsdextrautils is an addition rather than a copy — `column`
 # appears 24 times across the shipped skills and is in neither image, because
-# trixie split it out of util-linux. dnsutils is here alone: the agent image
-# dropped it, since the shell that might run dig or nslookup is this one.
+# trixie split it out of util-linux.
+#
+# No dnsutils, as in the agent image: no skill, procedure or script that ships
+# here runs dig, nslookup or host, and the package brought bind9's libraries
+# with it, liblmdb0 and libxml2 among them, which no other package here needs.
+# `getent ahosts <name>` resolves a name with the pod's search list. It asks
+# the resolver the shell's other programs use, so it cannot query a named
+# server or a record type other than an address. An install whose own skills
+# need the three programs adds `dnsutils` to the list below and removes both
+# dnsutils loops (the three programs and the three packages) from the last RUN
+# of this file; smoke-test.sh's check that they are absent then fails, as it
+# should for that image.
 #
 # Left behind on purpose: apt-transport-https and gnupg are in the agent
 # image from when the credential-proxy stage added Google's apt repository on it, and
@@ -78,7 +88,6 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
       bsdextrautils \
       curl \
-      dnsutils \
       iputils-ping \
       jq \
       nano \
@@ -130,9 +139,9 @@ ARG KUBECTL_SHA256_ARM64=4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163
 ARG YQ_VERSION=4.54.3
 ARG YQ_SHA256_AMD64=129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
 ARG YQ_SHA256_ARM64=89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67
-ARG HELM_VERSION=3.22.1
-ARG HELM_SHA256_AMD64=896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea
-ARG HELM_SHA256_ARM64=4c29e286b279d170fa048ddfc3e4e83dcd069ca9c52102766ba672d7149e694d
+ARG HELM_VERSION=3.22.2
+ARG HELM_SHA256_AMD64=ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
+ARG HELM_SHA256_ARM64=1206981b10ab2ec836a94c9b9041712baf465d58bf89841d57366d4e04c80e7d
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
 # It then unsets the session pod's admission settings (session-kubectl.sh), so a sandbox session
@@ -1041,6 +1050,9 @@ RUN set -e; \
 # filesystem, not this one. The `git` the agent does get is /opt/vcs/bin's,
 # which is not on the build PATH either, so a hit below still means a native
 # binary arrived by some other route.
+#
+# The same RUN holds the dnsutils removal (see the apt layer at the top): the
+# three programs, and the three packages that came only with it.
 RUN mkdir -p /opt/credential-proxy/bin && \
     ln -s /usr/local/bin/credential-proxy-exec /opt/credential-proxy/bin/gcloud && \
     test -x /usr/local/bin/kubectl && \
@@ -1048,6 +1060,18 @@ RUN mkdir -p /opt/credential-proxy/bin && \
     for binary in gcloud gh git; do \
         if command -v "${binary}" >/dev/null 2>&1; then \
             echo "unexpected credential-aware CLI in the sandbox image: ${binary}" >&2; \
+            exit 1; \
+        fi; \
+    done && \
+    for program in dig nslookup host; do \
+        if command -v "${program}" >/dev/null 2>&1; then \
+            echo "dnsutils was dropped from the sandbox image and is back: ${program}" >&2; \
+            exit 1; \
+        fi; \
+    done && \
+    for package in bind9-libs liblmdb0 libxml2; do \
+        if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^ii'; then \
+            echo "a package brought ${package} back; it came only with dnsutils" >&2; \
             exit 1; \
         fi; \
     done

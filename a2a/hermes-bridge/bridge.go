@@ -187,6 +187,11 @@ type Config struct {
 	IncidentGchatHome     string
 	IncidentSlackHomeFile string
 	IncidentGchatHomeFile string
+	// IncidentDestinationsFile is the schedule destinations table, whose
+	// channels an incident write may also name
+	// (report_incident_destinations.go). Empty reads no table. The daemon
+	// sets DefaultIncidentDestinationsFile.
+	IncidentDestinationsFile string
 	// InjectRoute records an inject door conversation's route too
 	// (route.go, InjectRouteFromEnv): set only on an eval install, where
 	// the operator names the inject platform in A2A_NOTIFY_CONVERSATIONS.
