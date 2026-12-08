@@ -786,6 +786,34 @@ MUTATIONS: list[Mutation] = [
         "then overwrites the baseline the next run starts from, or the seed",
     ),
     Mutation(
+        "A3-declared-intent-body-accepted",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if body:\n            self._log_audit_report(HTTPStatus.BAD_REQUEST, \"declared-body-refused\")\n",
+         "        if False:\n            self._log_audit_report(HTTPStatus.BAD_REQUEST, \"declared-body-refused\")\n"),
+        "test_A3_only_the_run_asks_for_its_own_declared_intent_record_with_no_body",
+        "accept a body on the declared-intent route, so a task's words reach the "
+        "request the broker answers with the record that silences posture findings",
+    ),
+    Mutation(
+        "A3-declared-intent-any-run",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(task_id, str) or not task_id or run_name != f\"{REPORT_DECLARED_PREFIX}{task_id}\":\n",
+         "    if not isinstance(task_id, str) or not task_id:\n"),
+        "test_A3_only_the_run_asks_for_its_own_declared_intent_record_with_no_body",
+        "let a scheduled run ask for any run's declared-intent record, since the "
+        "write rule already holds it to its own stream -- a run then fixes another "
+        "run's record before that run asks",
+    ),
+    Mutation(
+        "A3-declared-intent-no-write-rule",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    rule = report_write_permitted(\n        role, profile, getattr(task, \"trigger\", None), audit_id, key, gitops_key, allowlist\n    )\n    if rule is not None:\n        return rule\n",
+         ""),
+        "test_A3_only_the_run_asks_for_its_own_declared_intent_record_with_no_body",
+        "drop the run write's rule from the declared-intent route, so a profile "
+        "task with no schedule trigger asks for a run's record",
+    ),
+    Mutation(
         "A3-report-run-start-any-task",
         "agents/platform/scripts/credential_proxy.py",
         ("                rule = report_run_start_permitted(role, task, segments[-1])\n",
