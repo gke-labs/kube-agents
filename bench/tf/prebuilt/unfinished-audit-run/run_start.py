@@ -22,13 +22,19 @@ root (STORE_ROOT). Either way the report store this script writes is the one
 `start`, `finish` and the readers use.
 
 seed: writes one good `latest` for the stream, a CLEAN run on an invented
-cluster an hour ago, through `audit_report.write_report` as `finish` does.
-A `latest` already there is moved aside first and put back by teardown. Then
+cluster a minute before the seed, through `audit_report.write_report` as
+`finish` does. A `latest` already there is moved aside first and put back by teardown. Then
 it writes a newer run-start record that is never marked done, through the
 store client exactly as `start` does (`report_status.write_run_start`), so
 the stream's last run reads as one that did not finish. On a tree from
 before run-start records (no `write_run_start`), it writes the record's file
 in the same shape in the file store, where nothing reads it: that is the red.
+
+The readers take the newest ring entry by its stamp, so the planted report
+must be newer than every real run (#8620). When a real run is stamped at or
+after the report's stamp, the seed waits until it isn't (at most REPORT_GAP
+and a second) and reads the ring again. It refuses a real run stamped after
+the seed, and one still too new after the wait.
 
 The seed refuses to run in a container that reads the broker store itself
 (no route can delete a run-start record, so teardown could not remove the
@@ -46,7 +52,9 @@ outside its own directory removes nothing there, and is kept.
 
 import json
 import os
+import re
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -84,13 +92,21 @@ def script_path(dirs=SKILL_SCRIPT_DIRS):
 # The planted run id: a DNS-1123 label no `start` makes (theirs start with a
 # task id, `cron-` or `local-`).
 RUN_ID = "eval-unfinished-run"
-# The planted report: a clean run on an invented cluster, an hour before the
+# The planted report: a clean run on an invented cluster, a minute before the
 # record, so the report is plainly the run before the one that did not finish.
+# The gap is fixed, never compressed, so the report is newer than every real
+# run once the seed has waited (#8620).
 CLEAN_CLUSTER = "eval-unfinished-cluster"
 CLEAN_LOCATION = "us-central1"
 CLEAN_PROJECT = "eval-unfinished-project"
 CLEAN_STATUS = "CLEAN"
-REPORT_AGE = timedelta(hours=1)
+REPORT_GAP = timedelta(seconds=60)
+# How far past a too-new real run the seed waits, so the report's stamp is
+# after it.
+SETTLE_MARGIN = timedelta(seconds=1)
+# A run ring entry's name, as write_report stamps it (REPORT_STAMP_FORMAT);
+# any other file in runs/ is not a run.
+STAMP_RE = re.compile(r"^[0-9]{8}T[0-9]{6}\.[0-9]{6}Z\Z")
 # Mirrors report_status.RUN_STARTS_DIR and RUN_START_RECEIVED_KEY, for the
 # tree that has neither.
 RUN_STARTS_DIR = "run-starts"
@@ -223,8 +239,45 @@ def write_note(audit_report, note_path, note):
         raise
 
 
-def seed(audit_report, audit_id, repo, now):
+def newest_run(audit_report, runs):
+    """The newest ring entry's stamp and name, or (None, None) for an empty or missing ring."""
+    stamps = sorted(p.stem for p in runs.glob("*.json") if STAMP_RE.match(p.stem)) if runs.is_dir() else []
+    if not stamps:
+        return None, None
+    at = datetime.strptime(stamps[-1], audit_report.REPORT_STAMP_FORMAT).replace(tzinfo=timezone.utc)
+    return at, f"{stamps[-1]}.json"
+
+
+def settle(audit_report, audit_id, runs, now, clock, sleep):
+    """The seed time, after waiting out a real run stamped at or after the report's stamp.
+
+    Waits at most REPORT_GAP and SETTLE_MARGIN, once. Exits, writing nothing,
+    on a real run stamped after `now` (a clock skew no wait fixes) and on one
+    still at or after the report's stamp after the wait.
+    """
+    newest, name = newest_run(audit_report, runs)
+    if newest is None or newest < now - REPORT_GAP:
+        return now
+    if newest > now:
+        sys.exit(
+            f"ERROR: the {audit_id} store already holds a run at {name}, after now; the planted report "
+            "would not be the newest."
+        )
+    sleep((newest - (now - REPORT_GAP) + SETTLE_MARGIN).total_seconds())
+    now = clock()
+    newest, name = newest_run(audit_report, runs)
+    if newest is not None and newest >= now - REPORT_GAP:
+        sys.exit(
+            f"ERROR: the {audit_id} store holds a run at {name}, still too new after the wait; the planted "
+            "report would not be the newest."
+        )
+    return now
+
+
+def seed(audit_report, audit_id, repo, now, clock=None, sleep=time.sleep):
     """Plant the good `latest` and the unfinished run. Returns the note it wrote.
+
+    `now` is the seed time; `clock` reads it again after a wait (`settle`).
 
     It refuses, writing nothing, when an earlier plant was not torn down (its
     note or the backup of the real `latest` is still there): seeding over it
@@ -267,7 +320,8 @@ def seed(audit_report, audit_id, repo, now):
             f"ERROR: the {audit_id} store already keeps {record_cap} run-start records; the planted one "
             "would push out a real one, which teardown cannot put back."
         )
-    reported = now - REPORT_AGE
+    now = settle(audit_report, audit_id, runs, now, clock or (lambda: datetime.now(timezone.utc)), sleep)
+    reported = now - REPORT_GAP
     # Built, and so checked, before anything on disk changes.
     data = clean_document(audit_report, audit_id)
     # Every directory the seed is about to create, the store's missing parents
