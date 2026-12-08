@@ -275,6 +275,10 @@ type schedulePass struct {
 	// legitimately running: the profile's queue timeout, the Job's start
 	// and the profile's capped deadline.
 	activeDeadline time.Duration
+	// offerWindow is how long after submission a run may still be waiting
+	// for the dispatcher's offer: the profile's queue timeout and the Job's
+	// start.
+	offerWindow time.Duration
 	// origin is the schedule's origin (agentScheduleOrigin), once accept()
 	// has read it; "" when accept() stopped before that.
 	origin string
@@ -602,7 +606,8 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 		if d, _ := cappedTaskDeadline(agent, &profile); d > 0 {
 			applied = time.Duration(d) * time.Second
 		}
-		pass.activeDeadline = time.Duration(profile.QueueTimeout())*time.Second + agentScheduleJobStart + applied
+		pass.offerWindow = time.Duration(profile.QueueTimeout())*time.Second + agentScheduleJobStart
+		pass.activeDeadline = pass.offerWindow + applied
 		cond.Message += unappliedRunLimits(sched, applied)
 	}
 	meta.SetStatusCondition(&sched.Status.Conditions, cond)
@@ -804,6 +809,16 @@ func (r *AgentScheduleReconciler) trackActive(ctx context.Context, sched *agentv
 	deadline := pass.activeDeadline
 	if d := st.ActiveTaskDeadlineSeconds; d != nil && *d > 0 {
 		deadline = time.Duration(*d) * time.Second
+		// A run still inside its queue and Job start may not have been
+		// offered yet, and the offer takes the profile's deadline as it is
+		// then. A deadline raised meanwhile is taken up, so the run is never
+		// recorded Lost before the dispatcher ends it; a lowered one is not,
+		// which at worst records it Lost late.
+		if st.ActiveTaskStartedAt != nil && now.Sub(st.ActiveTaskStartedAt.UTC()) <= pass.offerWindow && pass.activeDeadline > deadline {
+			deadline = pass.activeDeadline
+			secs := int64(deadline / time.Second)
+			st.ActiveTaskDeadlineSeconds = &secs
+		}
 	}
 	if deadline <= 0 {
 		// accept sets the profile's deadline on every schedule it accepts,

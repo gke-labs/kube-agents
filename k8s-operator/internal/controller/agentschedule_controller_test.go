@@ -1346,6 +1346,49 @@ func TestAgentScheduleARaisedProfileDeadlineIsLostAtTheGivenDeadline(t *testing.
 	}
 }
 
+// A profile's deadline raised while the run may still be queued is taken up:
+// the dispatcher's offer, which may come after the edit, gives the run the
+// raised deadline, so the run isn't recorded Lost before it ends.
+func TestAgentScheduleADeadlineRaisedWhileQueuedIsTakenUp(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setProfileDeadline(t, 1800)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(6, 5))
+	if d := f.get(t).Status.ActiveTaskDeadlineSeconds; d == nil || *d != 600+300+7200 {
+		t.Fatalf("recorded deadline = %v; want the raised profile's, taken up inside the queue and Job start", d)
+	}
+	f.at(t, hourAt(8, 19))
+	if s := f.get(t); s.Status.ActiveTaskID == "" {
+		t.Fatal("the run was Lost inside the deadline the offer could have given it")
+	}
+	f.at(t, hourAt(8, 21))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
+		t.Fatalf("status = %+v; want Lost past the raised deadline plus grace", s.Status)
+	}
+}
+
+// A profile's deadline lowered while the run may still be queued doesn't
+// shorten the recorded one: the run is at worst recorded Lost late.
+func TestAgentScheduleADeadlineLoweredWhileQueuedKeepsTheRecorded(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.setProfileDeadline(t, 900)
+	f.at(t, hourAt(6, 5))
+	if d := f.get(t).Status.ActiveTaskDeadlineSeconds; d == nil || *d != 600+300+7200 {
+		t.Fatalf("recorded deadline = %v; want it kept", d)
+	}
+}
+
 // A run with no recorded deadline, accepted by an operator that doesn't
 // record one (an upgrade mid-run) or left without it by one (a rollback, whose
 // status write drops the field), is judged as before: against the profile's
