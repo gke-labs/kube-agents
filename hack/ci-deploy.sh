@@ -2645,6 +2645,8 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set-string "platformAgent.deployment.env[6].value=5" \
     --set "profiles.cluster.enabled=true" \
     --set "profiles.tse.enabled=true" \
+    --set "profiles.fleetAudit.enabled=true" \
+    --set "profiles.cluster.allowedTiers={read,unattended}" \
     --set-string "platformAgent.harness.eventWatcher.alertExclude[0].namespace=${EVAL_EVENT_WATCHER_EXCLUDED_NAMESPACE}" \
     --set-string "platformAgent.harness.eventWatcher.alertExclude[1].namespace=${EVAL_EVENT_WATCHER_EXCLUDED_FLEET_NAMESPACE}" \
     --set "platformAgent.harness.driftDetector.enabled=true" \
