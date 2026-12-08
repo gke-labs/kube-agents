@@ -189,6 +189,8 @@ Issuing can take up to 60 minutes after the DNS record and the Gateway exist, an
 
 Microsoft can also hand the bot's messages over connections the install opens outward, which Microsoft calls socket mode. The install then needs no public host name, certificate or route for Teams. Socket mode is a public preview at Microsoft, which recommends the HTTPS endpoint for production, so it is a preview here too.
 
+Microsoft sets three limits on it. Socket mode is for newly created bots only. A bot published to the Teams Store must use an HTTPS endpoint. Microsoft may not have made socket mode available to your tenant yet.
+
 Turn it on in two places:
 
 1. Set `delivery: socket` beside `inbound.enabled` in the Teams block and apply it. With `install.sh`, the same key goes inside `inbound={...}` on the `TF_VAR_extra_helm_values` line, as `delivery="socket"`.
@@ -207,9 +209,9 @@ With `delivery: socket` the operator removes the `<agent>-teams-inbound` Service
 
 Socket mode needs outbound access on port 443 to two sets of Microsoft hosts. The credential broker calls `amer.botapi.skype.com`, `emea.botapi.skype.com` and `apac.botapi.skype.com`. The receiver opens a WebSocket to the host Microsoft names in the answer, under `service.signalr.net`. Where the install has an outbound proxy ([`spec.proxy`](/kube-agents/operator/platformagent-crd/#specproxy)), both go through it, and the proxy must let WebSocket connections through.
 
-To see that it works, check the receiver's pod: it is Ready once at least one region's connection is ready. `kubeagents_teams_inbound_socket_state` is 1 for each `geo` whose connection is ready, and `kubeagents_teams_inbound_socket_connects_total` counts each attempt by `geo` and `outcome`. Then send the bot a message.
+To see that it works, check the receiver's pod: it is Ready once at least one region's connection is ready. `kubeagents_teams_inbound_socket_state` is 1 for each `geo` whose connection is ready, and `kubeagents_teams_inbound_socket_connects_total` counts each attempt by `geo` and `outcome`. All three regions should show 1: with one missing, some conversations do not reach the bot. Then send the bot a message.
 
-While the bot is not in socket mode at Microsoft, the pod stays unready and Teams is silent. The receiver's log says `Microsoft refused a socket` with Microsoft's reason, "Socket mode is not enabled for this bot.", at most once a minute for each region. `kubeagents_teams_inbound_socket_connects_total` grows under `outcome="refused"`. If it grows under `outcome="socket_failed"` instead, Microsoft accepted the bot and the WebSocket could not be opened: check the proxy or firewall.
+While the bot is not in socket mode at Microsoft, or Microsoft has not made socket mode available to your tenant, the pod stays unready and Teams is silent. The receiver's log says `Microsoft refused a socket` with Microsoft's reason, "Socket mode is not enabled for this bot.", at most once a minute for each region. `kubeagents_teams_inbound_socket_connects_total` grows under `outcome="refused"`. If it grows under `outcome="socket_failed"` instead, Microsoft accepted the bot and the WebSocket could not be opened: check the proxy or firewall.
 
 The receiver runs as one pod, and it restarts on an upgrade or a change to its settings. Until the new pod has a connection, Microsoft delivers nothing. In a test of this preview, messages sent during a restart did not arrive after the receiver reconnected, so send them again.
 

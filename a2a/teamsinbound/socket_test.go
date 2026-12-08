@@ -1142,7 +1142,7 @@ func TestANegotiateRedirectIsFollowedOnlyToAnAllowedHost(t *testing.T) {
 	r.ms.negotiate = func(req *http.Request, n int) (int, string) {
 		switch {
 		case n == 1:
-			return http.StatusOK, `{"url":"https://evil.example.com/client/?hub=teams","accessToken":"token-for-elsewhere"}`
+			return http.StatusOK, `{"url":"https://` + foreignHost + `/client/?hub=teams","accessToken":"token-for-elsewhere"}`
 		case strings.HasPrefix(req.Host, "amer."):
 			return http.StatusOK, `{"url":"https://amer-2.service.signalr.net/client/?hub=teams","accessToken":"redirect-token"}`
 		}
@@ -1164,7 +1164,7 @@ func TestANegotiateRedirectIsFollowedOnlyToAnAllowedHost(t *testing.T) {
 	if got := r.metric(`socket_connects_total{geo="amer",outcome="socket_failed"}`); got != 1 {
 		t.Fatalf("the redirect elsewhere should count one socket_failed, got %v", got)
 	}
-	if strings.Contains(r.logs.String(), "evil.example.com") {
+	if strings.Contains(r.logs.String(), foreignHost) {
 		t.Fatal("the refused redirect's URL was logged")
 	}
 
@@ -1210,6 +1210,34 @@ func TestAHubThatRefusesTheHandshakeIsASocketFailure(t *testing.T) {
 	})
 	if !strings.Contains(r.logs.String(), "handshake: the hub refused the handshake") {
 		t.Fatalf("the log does not name the handshake:\n%s", r.logs.String())
+	}
+}
+
+func TestAHubThatNeverAnswersTheHandshakeIsGivenUpOn(t *testing.T) {
+	r := newSocketRig(t)
+	r.srv.socket.timing.handshake = 200 * time.Millisecond
+	silent := make(chan *fakeSocket, 64)
+	r.ms.session = func(fs *fakeSocket) {
+		silent <- fs
+		<-fs.gone
+	}
+	r.start()
+	var fs *fakeSocket
+	select {
+	case fs = <-silent:
+	case <-time.After(testWait):
+		t.Fatal("the receiver opened no socket")
+	}
+	select {
+	case <-fs.gone:
+	case <-time.After(testWait):
+		t.Fatal("a socket whose handshake was never answered was kept open")
+	}
+	r.eventually("the failure counted", func() bool {
+		return r.metric(`socket_connects_total{geo="amer",outcome="socket_failed"}`) >= 1
+	})
+	if !strings.Contains(r.logs.String(), "handshake: timed out") {
+		t.Fatalf("the log does not name the handshake's time limit:\n%s", r.logs.String())
 	}
 }
 

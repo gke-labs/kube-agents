@@ -48,6 +48,10 @@ const (
 	testStableUptime = 50 * time.Millisecond
 	// testEnvelopeID is the envelopeId envelopeFor gives an envelope.
 	testEnvelopeID = "pod-59ceeb2a:e118ef0dde1f40ebb215369ec9cfda28"
+	// foreignHost is outside the allowed hosts, and the fake's certificate
+	// is valid for it: only the receiver's own check keeps it from going
+	// there.
+	foreignHost = "evil.example.com"
 )
 
 // lockedBuffer is a log sink the receiver's goroutines write to and the test
@@ -144,7 +148,7 @@ func newSignalrFake(t *testing.T) *signalrFake {
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 		IsCA:                  true,
-		DNSNames:              []string{socketHostSuffix, "*." + socketHostSuffix},
+		DNSNames:              []string{socketHostSuffix, "*." + socketHostSuffix, foreignHost},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {

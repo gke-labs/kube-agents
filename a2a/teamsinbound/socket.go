@@ -597,7 +597,7 @@ func decodeEnvelope(args []json.RawMessage) (envelope, error) {
 	}
 	if raw[0] == '"' {
 		var text string
-		if err := json.Unmarshal(raw, &text); err != nil {
+		if err := json.Unmarshal(raw, &text); err != nil || text == "" {
 			return envelope{id: id}, errEnvelope
 		}
 		env.payload = []byte(text)
