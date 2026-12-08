@@ -287,6 +287,27 @@ class McpReplyTest(unittest.TestCase):
                     message = json.loads(body)
                     self.assertEqual(7, message["id"])
 
+    def test_the_documented_output_schemas_lose_the_values(self):
+        # The gke server's reference (docs.cloud.google.com/kubernetes-engine/
+        # docs/reference/mcp/tools_list/<tool>) gives each tool's output as an
+        # object whose resource field is a string holding the resource's JSON:
+        # MCPGetClusterResponse {cluster, errors[]}, MCPGetNodePoolResponse
+        # {nodePool, errors[]}, MCPListClustersResponse {clusters[], errors[]},
+        # MCPListNodePoolsResponse {nodePools[], errors[]}.
+        for document in (
+            {"cluster": json.dumps(CLUSTER), "errors": []},
+            {"nodePool": json.dumps(POOL), "errors": []},
+            {"clusters": [json.dumps(CLUSTER)], "errors": []},
+            {"nodePools": [json.dumps(POOL)], "errors": []},
+            {"clusters": [json.dumps({"clusters": [CLUSTER]})], "errors": []},
+        ):
+            with self.subTest(document=list(document)[0]):
+                body, count = redact_mcp_reply(_reply(document))
+                self.assertNotIn(PLANTED.encode(), body)
+                self.assertGreater(count, 0)
+                text = json.loads(json.loads(body)["result"]["content"][0]["text"])
+                self.assertEqual(set(document), set(text))
+
     def test_an_unreadable_reply_is_refused(self):
         for body in (
             b"not json",
