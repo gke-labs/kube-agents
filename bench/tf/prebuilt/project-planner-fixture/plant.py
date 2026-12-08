@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import http.client
 import json
 import math
 import os
@@ -214,7 +215,14 @@ def github_http(
 
     A 5xx or no answer is tried again after ``RETRY_DELAYS_S``. A rate limit
     is waited out (``rate_limit_wait``) until ``RATE_LIMIT_BUDGET_S`` of
-    waiting is spent across the plant or teardown, and then it raises.
+    waiting is spent, and then it raises. The last wait is what is left of
+    the budget, so it can be shorter than the floor. One budget covers one
+    process, apply or destroy. A failed plant's cleanup runs in the same
+    process, so after a plant that spent the budget, the cleanup raises at
+    its first rate-limited call. The pool reset (hack/ci_reset_agent_pulls.py)
+    then removes what the plant left, as it does for a killed unit. A limited
+    request is one GitHub refused without acting on it, so retrying a POST
+    doesn't repeat a write.
     """
     waited = [0.0]
 
@@ -236,7 +244,9 @@ def github_http(
         except urllib.error.HTTPError as exc:
             try:
                 text = exc.read().decode(errors="replace")
-            except OSError:
+            except (OSError, ValueError, http.client.HTTPException):
+                # A body cut short mid-read (IncompleteRead) must not replace the
+                # status, as hack/boskos_pool.py's error_body has it.
                 text = ""
             return exc.code, None, exc.headers or {}, text
         except OSError:

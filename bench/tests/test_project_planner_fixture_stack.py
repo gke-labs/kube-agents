@@ -412,3 +412,41 @@ def test_one_wait_is_at_most_a_slice_whatever_github_asks():
     call, slept, _ = http_with([(429, {"Retry-After": "3600"}, ""), (200, {}, "{}")])
     assert call("GET", "/repos/o/r", None)[0] == 200
     assert slept == [plant.RATE_LIMIT_SLICE_S]
+
+
+class TruncatedBody:
+    """An error body the connection dropped mid-read."""
+
+    def read(self, *_args):
+        import http.client
+
+        raise http.client.IncompleteRead(b"par", 40)
+
+    def close(self):
+        pass
+
+
+def test_an_error_body_cut_short_keeps_its_status_and_a_server_error_is_still_retried():
+    answers = [502, 200]
+    slept = []
+
+    def opener(request, timeout):
+        status = answers.pop(0)
+        if status == 502:
+            raise urllib.error.HTTPError(request.full_url, 502, "bad gateway", {}, TruncatedBody())
+        return FakeOpener([(200, {}, "{}")])(request, timeout)
+
+    call = plant.github_http(lambda: "token", sleep=slept.append, clock=lambda: 0.0, opener=opener)
+    assert call("GET", "/repos/o/r", None) == (200, {})
+    assert slept == [plant.RETRY_DELAYS_S[0]]
+
+
+def test_rate_limit_headers_are_read_whatever_their_case():
+    import email.message
+
+    headers = email.message.Message()
+    headers["x-ratelimit-remaining"] = "0"
+    headers["x-ratelimit-reset"] = "1045"
+    call, slept, _ = http_with([(403, headers, ""), (200, {}, "{}")])
+    assert call("GET", "/repos/o/r", None)[0] == 200
+    assert slept == [46]
