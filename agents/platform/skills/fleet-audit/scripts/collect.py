@@ -1129,13 +1129,15 @@ KUBELET_CONFIG_FIELD = "kubeletConfig"
 MACHINE_TYPE_FIELD = "machineType"
 MACHINE_TYPE_UNKNOWN = "machine type not listed"
 SHELL_BASENAMES = frozenset({"sh", "bash", "ash", "dash", "zsh", "ksh"})
-SHELL_SCRIPT_FLAG = "-c"
+# `-c` alone or in a cluster of short flags (`-lc`, `-ec`): the next word is the script.
+SHELL_SCRIPT_FLAG_RE = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
+SHELL_BACKGROUND_TOKEN = "&"
 PROCESS_SUPERVISOR_BASENAMES = frozenset({"supervisord", "s6-svscan", "runsvdir"})
-# A lone `&`: not `&&`, and not part of a redirection (`2>&1`, `&>`, `<&`, `|&`).
-SHELL_BACKGROUND_JOB_RE = re.compile(r"(?<![&>|<])&(?![&>])")
-# What is removed from a script before that match: quoted text (a URL's `a=1&b=2`, a `sed`
-# replacement) and comments, so a `&` there is not read as a background job.
-SHELL_QUOTED_OR_COMMENT_RE = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"|(?:^|(?<=\s))#[^\n]*")
+# Label keys a node pool listing decides: any pool's `config.labels` key (a pool without it
+# lacks that label), the pool name, and the architecture an arch taint states. A node selector
+# or required affinity on any other key (a label GKE adds to every node, such as
+# `kubernetes.io/os` or the zone) is not decided by the listing, and §3.35 reads it as matching.
+POOL_ARCH_LABELS = ("kubernetes.io/arch", "beta.kubernetes.io/arch")
 PID_FORK_SHELL_TEXT = "a shell script that starts background jobs"
 PID_FORK_SUPERVISOR_TEXT = "the process supervisor {name}"
 PID_POOL_TEMPLATE = "{name} ({machine})"
@@ -8807,13 +8809,52 @@ def _forking_command(container: dict) -> str | None:
     program = posixpath.basename(argv[0])
     if program in PROCESS_SUPERVISOR_BASENAMES:
         return PID_FORK_SUPERVISOR_TEXT.format(name=program)
-    if program in SHELL_BASENAMES and SHELL_SCRIPT_FLAG in argv[1:]:
-        # The script is the one word after `-c`; the words after it are its positional arguments.
-        at = argv.index(SHELL_SCRIPT_FLAG, 1) + 1
-        script = SHELL_QUOTED_OR_COMMENT_RE.sub(" ", argv[at]) if at < len(argv) else ""
-        if SHELL_BACKGROUND_JOB_RE.search(script):
+    if program in SHELL_BASENAMES:
+        flag_at = next((i for i, word in enumerate(argv[1:], 1) if SHELL_SCRIPT_FLAG_RE.match(word)), None)
+        # The script is the one word after the flag; the words after it are its positional arguments.
+        if flag_at is not None and flag_at + 1 < len(argv) and _starts_background_job(argv[flag_at + 1]):
             return PID_FORK_SHELL_TEXT
     return None
+
+
+def _starts_background_job(script: str) -> bool:
+    """Whether a shell script holds a lone `&` operator, read with the shell's
+    quoting and comments: `&&`, `2>&1`, `&>` and a `&` in quotes or a comment are
+    not one. A script whose quotes do not close is not read. A `&` inside a
+    command substitution is not seen."""
+    lexer = shlex.shlex(script, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        return SHELL_BACKGROUND_TOKEN in list(lexer)
+    except ValueError:
+        return False
+
+
+def _listing_label_keys(pools: list[dict]) -> set[str]:
+    """The node label keys a pool listing decides (`POOL_ARCH_LABELS` above)."""
+    keys = {NODE_POOL_LABEL}
+    for pool in pools:
+        config = pool.get("config") or {}
+        keys.update(config.get("labels") or {})
+        if any(t.get("key") in POOL_ARCH_LABELS and t.get("value") for t in config.get("taints") or []):
+            keys.update(POOL_ARCH_LABELS)
+    return keys
+
+
+def _selectors_the_listing_decides(template: dict, known: set[str]) -> dict:
+    """The template with its node selector and required node affinity cut to the
+    keys the pool listing decides: a term left with no expression matches."""
+    view = dict(template)
+    view["nodeSelector"] = {k: v for k, v in (template.get("nodeSelector") or {}).items() if k in known}
+    node_affinity = (template.get("affinity") or {}).get("nodeAffinity") or {}
+    required = node_affinity.get("requiredDuringSchedulingIgnoredDuringExecution") or {}
+    if required.get("nodeSelectorTerms"):
+        terms = [
+            {**term, "matchExpressions": [e for e in term.get("matchExpressions") or [] if e.get("key") in known]}
+            for term in required["nodeSelectorTerms"]
+        ]
+        view["affinity"] = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": terms}}}
+    return view
 
 
 def _pool_pod_pids_limited(pool: dict) -> bool:
@@ -8841,9 +8882,11 @@ def check_pid_exhaustion(workload: dict, context: dict) -> dict | None:
     if not hits or not pools:
         return None
     tolerations = _gke_effective_tolerations(template)
+    decided = _selectors_the_listing_decides(template, _listing_label_keys(pools))
     reachable = [
         p for p in pools
-        if _pool_satisfies_scheduling_selectors(template, p) and _tolerates_pool(tolerations, p)
+        if _pool_satisfies_scheduling_selectors(decided, p)
+        and _tolerates_pool(tolerations, p)
     ]
     open_pools = [p for p in reachable if not _pool_pod_pids_limited(p)]
     if not open_pools:

@@ -20675,15 +20675,16 @@ class TestPidExhaustion(unittest.TestCase):
             (["sh", "-c", "worker & exec server"], None),
             (["/bin/bash", "-c"], ["sleep 1 &\nwait"]),
             (["sh"], ["-c", "a & b"]),
-            (["ash", "-ec", "x"], None),
+            (["ash", "-ec", "w & wait"], None),
+            (["bash", "-lc", "w & wait"], None),
+            (["sh", "-x", "-c", "w & wait"], None),
         ):
             with self.subTest(command=command, args=args):
-                hits = self._hits(forking_worker(command, args))
-                if "-ec" in command:
-                    # `-ec` is not the bare `-c` flag: the script is not read.
-                    self.assertEqual(hits, [])
-                else:
-                    self.assertEqual(len(hits), 1)
+                self.assertEqual(len(self._hits(forking_worker(command, args))), 1)
+        # A flag cluster without `c`, a long option, or a `-c` with no script names no script.
+        for argv in (["bash", "-e", "w & wait"], ["bash", "--norc", "w & wait"], ["sh", "-c"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(self._hits(forking_worker(argv)), [])
 
     def test_and_lists_and_redirections_are_not_background_jobs(self):
         for script in ("a && b", "run 2>&1", "run &> /dev/null", "run >& log", "run <&3", "a |& b", "exec server"):
@@ -20696,6 +20697,8 @@ class TestPidExhaustion(unittest.TestCase):
             ["sh", "-c", "sed 's/a/&/' file"],
             ["sh", "-c", "exec app # not & here"],
             ["sh", "-c", 'exec curl "$1"', "sh", "http://svc/x?a=1&b=2"],
+            ["sh", "-c", "echo a;# x & y"],
+            ["sh", "-c", "echo 'unclosed & quote"],
         ):
             with self.subTest(argv=argv):
                 self.assertEqual(self._hits(forking_worker(argv)), [])
@@ -20734,6 +20737,21 @@ class TestPidExhaustion(unittest.TestCase):
         ]}}}
         self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, affinity=affinity), pools=both), [])
         self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector={"tier": "jobs"}), pools=both), [])
+
+    def test_a_node_label_the_listing_does_not_carry_matches_every_pool(self):
+        """GKE puts `kubernetes.io/os`, the zone and other labels on every node; a pool
+        listing does not carry them, so a selector on one decides nothing here."""
+        zone = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": "topology.kubernetes.io/zone", "operator": "In", "values": ["us-central1-a"]}]}
+        ]}}}
+        for fields in ({"nodeSelector": {"kubernetes.io/os": "linux"}}, {"affinity": zone}):
+            with self.subTest(fields=fields):
+                (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, **fields))
+                self.assertIn("default-pool (e2-standard-4)", hit["excerpt"])
+        # A known key still decides beside an unknown one.
+        both = [PID_OPEN_POOL, PID_LIMITED_POOL]
+        pinned = forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector={"kubernetes.io/os": "linux", "cloud.google.com/gke-nodepool": "limited"})
+        self.assertEqual(self._hits(pinned, pools=both), [])
 
     def test_a_tolerated_taint_brings_its_pool_in(self):
         pools = [PID_LIMITED_POOL, PID_TAINTED_POOL]
