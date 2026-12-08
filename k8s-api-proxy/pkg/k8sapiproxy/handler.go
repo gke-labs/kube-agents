@@ -297,6 +297,12 @@ func NewHandler(cfg Config) (http.Handler, error) {
 				ev := eventFrom(req)
 				ev.Err = err
 				switch {
+				case errors.Is(context.Cause(req.Context()), ErrStreamClosed) && !isHijacked(w):
+					// Streams.Close ended the stream before the upstream answered: the caller
+					// gets what a stream Close reached before it was tracked gets.
+					ev.Outcome = OutcomeCanceled
+					writeStatus(w, http.StatusUnauthorized, metav1.StatusReasonUnauthorized, authFailedMessage)
+					return
 				case req.Context().Err() != nil:
 					ev.Outcome = OutcomeCanceled
 				case isHijacked(w):
