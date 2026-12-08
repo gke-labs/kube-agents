@@ -4228,6 +4228,59 @@ Mutation(
         "parent's child is held to its parent's scope",
     ),
     Mutation(
+        "C-canary-report-no-schedule-check",
+        "a2a/gateway/report_store.go",
+        (
+            "\tsched, ok := g.schedules.get(ref.TriggerStream)\n\tif !ok {\n",
+            "\tsched, _ := g.schedules.get(ref.TriggerStream)\n\tif false {\n",
+        ),
+        "test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule",
+        "accept a shadow canary's envelope without its AgentSchedule in the "
+        "watch: any shadow envelope on an <audit>-canary stream would post "
+        "with no built-in row behind it (#8623)",
+    ),
+    Mutation(
+        "C-canary-report-read-under-the-audit",
+        "a2a/gateway/report_store.go",
+        (
+            "env, err := g.reportStore.latest(ctx, ref.TriggerStream)",
+            "env, err := g.reportStore.latest(ctx, strings.TrimSuffix(ref.TriggerStream, reportStoreCanarySuffix))",
+        ),
+        "test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule",
+        "read the store under the audit the canary's envelope names, not "
+        "the run's stream: a canary run would post the base audit's report",
+    ),
+    Mutation(
+        "C-canary-report-no-suffix-equality",
+        "a2a/gateway/report_store.go",
+        (
+            'if env.AuditID == "" || ref.TriggerStream != env.AuditID+reportStoreCanarySuffix {',
+            'if env.AuditID == "" {',
+        ),
+        "test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule",
+        "drop the stream-is-the-audit's-canary check: a dry-run canary's "
+        "run would post a shadow envelope naming any audit (#8623)",
+    ),
+    Mutation(
+        "C-canary-report-unsynced-watch-passes",
+        "a2a/gateway/report_store.go",
+        (
+            "if g.schedules == nil || !g.schedules.synced() {",
+            "if g.schedules == nil {",
+        ),
+        "test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule",
+        "trust an unsynced schedule watch: before its first list it holds "
+        "nothing, so this only loosens the next check's footing",
+    ),
+    Mutation(
+        "C1-canary-report-suffix-drifts-from-the-operator",
+        "a2a/gateway/report_store.go",
+        ('reportStoreCanarySuffix = "-canary"', 'reportStoreCanarySuffix = "-shadow"'),
+        "test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule",
+        "the gateway's copy of the canary suffix drifts from the operator's "
+        "builtinCanarySuffix: a hand-started shadow run's stream would pass",
+    ),
+    Mutation(
         "C1-delegate-gateway-skips-the-shared-validator",
         "a2a/gateway/delegation.go",
         (
