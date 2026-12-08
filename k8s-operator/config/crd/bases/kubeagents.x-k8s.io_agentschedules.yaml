@@ -220,6 +220,17 @@ spec:
                 AgentScheduleStatus is the schedule's run state. It is the run ledger: no
                 state lives in a pod.
               properties:
+                activeTaskDeadlineSeconds:
+                  description: |-
+                    ActiveTaskDeadlineSeconds is how long after ActiveTaskStartedAt the run
+                    in flight may go without a terminal before it is recorded Lost, less a
+                    grace: its profile's queue timeout, the Job's start and the profile's
+                    capped deadline, as they were when the run was accepted. A profile
+                    edited later doesn't change the deadline the run already has. Unset,
+                    the profile's current deadline is used.
+                  format: int64
+                  minimum: 1
+                  type: integer
                 activeTaskID:
                   description: ActiveTaskID is the run in flight, if any.
                   type: string

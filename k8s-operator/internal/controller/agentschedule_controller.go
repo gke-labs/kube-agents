@@ -796,7 +796,15 @@ func (r *AgentScheduleReconciler) trackActive(ctx context.Context, sched *agentv
 		logf.FromContext(ctx).Error(err, "reading a scheduled run's state", "schedule", sched.Name, "task", st.ActiveTaskID)
 		state = ScheduleTaskState{Found: true}
 	}
+	// The run is judged against the deadline it was given when it was
+	// accepted, not the profile's current one: the dispatcher set the task's
+	// deadline at the offer, and a profile edit since doesn't change it
+	// (#8284). A run accepted by an operator that didn't record it falls back
+	// to the profile's current deadline.
 	deadline := pass.activeDeadline
+	if d := st.ActiveTaskDeadlineSeconds; d != nil && *d > 0 {
+		deadline = time.Duration(*d) * time.Second
+	}
 	if deadline <= 0 {
 		// accept sets the profile's deadline on every schedule it accepts,
 		// and only an accepted schedule's run is tracked, so this is a
@@ -925,6 +933,7 @@ func (r *AgentScheduleReconciler) settle(pass *schedulePass, sched *agentv1alpha
 	pass.count(agentScheduleRunsTotal.WithLabelValues(sched.Name, strings.ToLower(outcome)))
 	st.ActiveTaskID = ""
 	st.ActiveTaskStartedAt = nil
+	st.ActiveTaskDeadlineSeconds = nil
 	st.StoppedTaskID = ""
 }
 
@@ -1008,6 +1017,13 @@ func (r *AgentScheduleReconciler) submitPending(ctx context.Context, sched *agen
 	case err == nil:
 		started := metav1.NewTime(now)
 		st.ActiveTaskID, st.ActiveTaskStartedAt, st.LastTaskID = taskID, &started, taskID
+		// The deadline the run was given, kept so a later profile edit
+		// can't get it recorded Lost while the dispatcher still lets it run
+		// (#8284).
+		st.ActiveTaskDeadlineSeconds = nil
+		if secs := int64(pass.activeDeadline / time.Second); secs > 0 {
+			st.ActiveTaskDeadlineSeconds = &secs
+		}
 		st.RecentRuns = append([]agentv1alpha1.AgentScheduleRun{{TaskID: taskID, SlotTime: p.SlotTime}}, st.RecentRuns...)
 		if len(st.RecentRuns) > agentScheduleRecentRuns {
 			st.RecentRuns = st.RecentRuns[:agentScheduleRecentRuns]
