@@ -171,7 +171,7 @@ NAMESPACE_NAME_RE = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 # of what the refusal stop reads (deploy/docker/patches/permission_refusal_stop.py:
 # the action boundary notice, the `policy rule:`/`policy verb:` lines, and the
 # API-denial shapes), so the hint is never counted as a refusal or a halt.
-# test_credential_proxy.ContextlessKubectlHostHintTest holds it to that.
+# test_credential_proxy_executor.ContextlessKubectlHostHintTest holds it to that.
 KUBECTL_HOST_HINT_VERBS = frozenset({"get", "describe", "events", "logs", "top"})
 # kubectl's prefix for a server NotFound, the only "nothing there" a failed read
 # carries. A client-side "not found" (an unknown resource type, a context the
@@ -385,7 +385,7 @@ BUDGET_MINIMUM_ADMITTED_REQUESTS = 2
 # child_memory_budget_floor_bytes at the 8 MiB output cap the operator sets
 # (CREDENTIAL_PROXY_MAX_OUTPUT_BYTES; the broker's own fallback is not the
 # deployed cap): 544 MiB. Declared as a literal so that the copies elsewhere can
-# be compared with it as text. test_credential_proxy.py holds it to the
+# be compared with it as text. test_credential_proxy_executor.py holds it to the
 # function, and tests/test_credential_proxy_sizing_parity.py holds it equal to
 # the operator's credentialProxyMemoryFloorBytesAtDefaultCap and the chart's
 # kube-agents.credentialProxyMemoryFloorBytes.
@@ -4109,8 +4109,10 @@ def report_credential_permits(method: str, path: str) -> bool:
 # authenticator that yields one) is refused here: it is no identity this can name.
 
 # The operator renders it on every install, reserved against spec.deployment.env
-# (audit_report_store.go): the AgentProfiles whose tasks may use the store,
-# comma-separated. Empty or unset: no profile task reads or writes.
+# (audit_report_store.go): the AgentProfiles whose tasks read every stream,
+# comma-separated. With it set, any other profile's builtin-scheduled task
+# reads and writes its own schedule's stream alone. Empty or unset: no profile task
+# reads or writes.
 REPORT_PROFILES_ENV = "CREDENTIAL_PROXY_REPORT_PROFILES"
 # Where the store listener is, and the projected token the broker presents to
 # it (audit_report_store.go, auditReportStoreBrokerEnv). Both rendered on
@@ -7983,6 +7985,10 @@ class ProfileTaskGate:
             # The verifier admits no other targetless shape; refused here too
             # so a later one it learns is no task with a target of None.
             raise TaskCredentialRefused(f"the task credential names no target (jti {claims.jti})")
+        if not claims.target.is_cluster:
+            # A target that names a project alone (#6667) is confined by no
+            # rule here yet: refused, never read as a cluster.
+            raise TaskCredentialRefused(f"the task credential's target names no cluster (jti {claims.jti})")
         target = task_confinement.target_from_claims(
             claims.target.project, claims.target.location, claims.target.cluster
         )
@@ -18935,8 +18941,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # AUDIT_REPORT_STORE_URL and AUDIT_REPORT_STORE_TOKEN_FILE; None (an exec
     # pod, an operator that predates the store, a test that has not set it) answers the store routes 503.
     report_store: ReportStoreRelay | None = None
-    # REPORT_PROFILES_ENV, set by serve(): the profiles whose tasks use the
-    # store. Empty: no profile task reads or writes it.
+    # REPORT_PROFILES_ENV, set by serve(): the profiles whose tasks read every
+    # stream; with it set, any other profile's builtin-scheduled task reaches
+    # its own schedule's stream alone. Empty: no profile task reads or writes it.
     report_profiles: frozenset[str] = frozenset()
     # Set per request once the caller is identified; read by the policy layer.
     principal: Principal | None = None

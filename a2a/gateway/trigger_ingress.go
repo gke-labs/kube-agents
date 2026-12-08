@@ -38,7 +38,8 @@ import (
 // trigger:<key>, and each kind its own rate bucket.
 //
 // Only a source the callout grants publish on the subject can reach it: the
-// operator, as the schedule source, while A2A_AGENT_SCHEDULES is on (#5617).
+// operator, as the schedule source, unless A2A_AGENT_SCHEDULES is "false"
+// (#5617).
 // No event source has that grant yet.
 
 const (

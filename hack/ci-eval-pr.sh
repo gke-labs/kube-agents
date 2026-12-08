@@ -4341,8 +4341,9 @@ infra_lock_exempt() { # <task-name>
     # on the host cluster, through a kubeconfig of its own. In the install it
     # writes one daemon session, with the ledger row and card that its event
     # produces, which no other stack rewrites, so it needs no state lock.
-    # fleet-audit-scheduled-run-files-the-finding waits out one full scheduled
-    # audit inside its stack's apply, for up to its run_wait, which is past
+    # fleet-audit-scheduled-run-files-the-finding and
+    # fleet-audit-scheduled-drift-run-files-the-finding each wait out one full
+    # scheduled audit inside its stack's apply, for up to its run_wait, past
     # INFRA_LOCK_LONGEST_HOLD_SECONDS. In the install its stack moves one
     # stream's stored report and digest record aside and puts them back, which
     # its stream lock (audit_streams) keeps to one unit at a time, and it
@@ -4350,8 +4351,11 @@ infra_lock_exempt() { # <task-name>
     # oobe-first-run-audits' and unchanged-manifest-digest's stacks write
     # that roster too: the nightly's main part runs their cases in other
     # shards, on other installs (scripts/test_ci_eval_nightly.py holds that),
-    # and a run of every case on one install has no lock between them.
-    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding) return 0 ;;
+    # and a run of every case on one install has no lock between them. The two
+    # audit-chat-report cases also share that stack's state file
+    # (.bench-audit-chat-report.json), which each apply cleans first: they too
+    # run in different shards, and on one install nothing keeps them apart.
+    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding) return 0 ;;
   esac
   return 1
 }
@@ -5098,6 +5102,10 @@ unit_cost_hint() {
     # case above, over compliance-rbac-overgrant's requested run, so it
     # launches early.
     fleet-audit-scheduled-run-files-the-finding) echo 1200 ;;
+    # The same stack firing the weekly drift job instead, over the same full
+    # audit; the scheduled drift run is unmeasured on the lane (the requested
+    # one is consistency-drift-outlier's), priced as the case above.
+    fleet-audit-scheduled-drift-run-files-the-finding) echo 1200 ;;
     # The stack of fleet-audit-unchanged-finding-keeps-wording and the same
     # full drift audit, with another plant state. Unmeasured on the lane.
     fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 900 ;;
@@ -5128,6 +5136,9 @@ unit_cost_hint() {
     # kustomize case runs in the second phase (writes_alone), so its hint
     # orders it only among that phase's units.
     gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress | networking-audit-sop-run-publishes-the-ledger) echo 900 ;;
+    # The obtainability audit of #5076's guided note, registered 2026-12-03
+    # unmeasured, priced as the full audits above.
+    fleet-audit-not-published-note-gives-the-request) echo 900 ;;
     # The networking audit over the health-check-shadowed role, unmeasured:
     # the same full audit as networking-world-open-ingress.
     networking-health-check-shadowed) echo 900 ;;
@@ -5139,6 +5150,9 @@ unit_cost_hint() {
     # FIXTURE_NOT_READY until its fixture is on the pool, and unmeasured.
     networking-orphaned-cluster-firewall-rule) echo 900 ;;
     networking-service-owned-firewall-rules) echo 900 ;;
+    # The same full audit over the orphaned-service-rule role in a Shared VPC
+    # host, parked (#1865) and unmeasured.
+    networking-orphaned-service-firewall-rule) echo 900 ;;
     # Full stockout audits over a hand-planted shared reservation, parked
     # (#1865) and unmeasured: the audit band.
     stockout-shared-reservation-consumers) echo 900 ;;
@@ -5162,6 +5176,10 @@ unit_cost_hint() {
     # A plain chat request that runs the compliance collector's sweep (#2386):
     # the audit band, without the ledger write.
     security-chat-request-runs-collector) echo 900 ;;
+    # The full compliance audit with its ledger write (#6004), after a plant of
+    # one Deployment in its own namespace on the host. Unmeasured: priced at
+    # the audit band.
+    security-podsecurity-gaps-baseline) echo 900 ;;
     # The full compliance audit with its ledger write (#1983), after a plant of
     # four namespaces and at most one CRD on the host. Unmeasured: priced at
     # the audit band.
@@ -5413,6 +5431,7 @@ unit_delegation_timeout() {
     obtainability-planted-orphan-service | obtainability-image-pull-failing) echo 3000 ;;
     obtainability-pdb-overlapping-broad-budget) echo 3000 ;;
     gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress | networking-audit-sop-run-publishes-the-ledger) echo 3000 ;;
+    fleet-audit-not-published-note-gives-the-request) echo 3000 ;;
     obtainability-service-port-name-unresolved) echo 3000 ;;
     networking-health-check-shadowed) echo 3000 ;;
     networking-health-check-shadowed-partial) echo 3000 ;;
@@ -5421,6 +5440,7 @@ unit_delegation_timeout() {
     networking-shared-vpc-host-read) echo 3000 ;;
     networking-orphaned-cluster-firewall-rule) echo 3000 ;;
     networking-service-owned-firewall-rules) echo 3000 ;;
+    networking-orphaned-service-firewall-rule) echo 3000 ;;
     stockout-shared-reservation-consumers) echo 3000 ;;
     stockout-shared-reservation-owner-reference) echo 3000 ;;
     obtainability-pdb-kustomize-overlay) echo 3000 ;;
