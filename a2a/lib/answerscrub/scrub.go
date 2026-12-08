@@ -551,18 +551,23 @@ func (c *toolResultCollector) text(t string, depth int) {
 		return
 	}
 	scan := capBytes(t, toolResultScanCap)
+	parse := capBytes(t, toolResultParseCap)
 	embedded := false
-	if trimmed := strings.TrimSpace(capBytes(t, toolResultParseCap)); depth < toolResultNestDepth && (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) {
+	if trimmed := strings.TrimSpace(parse); depth < toolResultNestDepth && (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) {
 		var v any
 		if json.Unmarshal([]byte(trimmed), &v) == nil {
 			c.value(v, depth+1)
 			c.shapeScan(blankMultilineJSONStrings(scan))
 			return
 		}
-		if strings.Contains(trimmed, "Secret") {
-			c.jsonSecretScan(trimmed)
-		}
-	} else if depth < toolResultNestDepth && strings.Contains(scan, "Secret") {
+		// Not one JSON value: values on their own lines, a value cut short,
+		// or a line that opens with a brace and isn't JSON. Read line by line,
+		// as text that doesn't open with JSON is, so one bad line hides
+		// nothing after it.
+		embedded = strings.Contains(parse, "Secret")
+	} else if depth < toolResultNestDepth && strings.Contains(parse, "Secret") {
+		// The whole text read, not the shape scan's first part of it: a
+		// Secret printed after a long log is still read.
 		embedded = true
 	}
 	if strings.Contains(scan, "Secret") && yamlAnySecretKindPattern.MatchString(scan) {
@@ -573,7 +578,7 @@ func (c *toolResultCollector) text(t string, depth int) {
 	// shape rules too, and their reads must not use up the budget the text
 	// itself is scanned with.
 	if embedded {
-		c.embeddedJSON(capBytes(t, toolResultParseCap), depth)
+		c.embeddedJSON(parse, depth)
 	}
 }
 
@@ -591,7 +596,7 @@ const toolResultEmbeddedStarts = 256
 //
 // A line that doesn't decode (cut short, or a brace that opens no JSON) is
 // scanned as cut-short JSON (jsonSecretScan) only up to the next line that
-// opens a value at its start, the column a top-level value starts in, and
+// opens a value no deeper than the line it started on, and
 // the lines from there are tried again, so one bad line hides nothing after
 // it. A try that fails, at once or after values it read, ends its stretch:
 // the rest of it is scanned, not tried again. So each byte of t is decoded
@@ -619,7 +624,7 @@ func (c *toolResultCollector) embeddedJSON(t string, depth int) {
 			return
 		}
 		tries++
-		end := nextTopLevelValueLine(t, lineEnd)
+		end := nextValueLineAt(t, lineEnd, start-off)
 		stretch := t[start:end]
 		dec := json.NewDecoder(strings.NewReader(stretch))
 		read, failed := 0, false
@@ -656,18 +661,22 @@ func (c *toolResultCollector) embeddedJSON(t string, depth int) {
 	}
 }
 
-// nextTopLevelValueLine is where the first line after from that opens with
-// { or [ in its first column starts, or len(t): where a top-level JSON value
-// printed after the one at from would start. An indented brace is a nested
-// value's, inside the one being read.
-func nextTopLevelValueLine(t string, from int) int {
+// nextValueLineAt is where the first line after from starts that opens with
+// { or [ after at most indent spaces or tabs, or len(t): where a value
+// printed after the one at from, at its depth or shallower, would start. A
+// brace indented deeper is a nested value's, inside the one being read.
+func nextValueLineAt(t string, from, indent int) int {
 	for i := from; i < len(t); {
 		nl := strings.IndexByte(t[i:], '\n')
 		if nl < 0 {
 			return len(t)
 		}
 		i += nl + 1
-		if i < len(t) && (t[i] == '{' || t[i] == '[') {
+		j := i
+		for j < len(t) && j-i <= indent && (t[j] == ' ' || t[j] == '\t') {
+			j++
+		}
+		if j-i <= indent && j < len(t) && (t[j] == '{' || t[j] == '[') {
 			return i
 		}
 	}

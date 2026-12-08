@@ -108,6 +108,17 @@ func TestASecretAfterManyOrBadJSONLinesIsRead(t *testing.T) {
 		"after 400 lines that decode, past the cap":  many(400) + one,
 		"after a line with an unclosed quote":        "log:\n{\"msg\": \"unterminated\n" + one,
 		"after an unclosed quote, then another line": "log:\n[\"half\nnot json\n" + one + "\ndone\n",
+		// Text that opens with a brace but isn't one JSON value.
+		"after a first line that opens a bracket and isn't JSON": "[INFO] reading \"app-db\n" + one,
+		"after a template line":                                  "{{ template \"x }}\n" + one,
+		// Indented, after an indented bad line.
+		"indented, after an indented unclosed quote": "log:\n  {\"msg\": \"unterminated\n  " + strings.ReplaceAll(one, "\n", "\n  "),
+		// Two values on one line, and one straight after another.
+		"second of two values on one line": "pair:\n{\"a\":1} " + compact(t, one),
+		"indented, straight after a value": "pair:\n  {\"a\":1}\n  " + strings.ReplaceAll(one, "\n", "\n  "),
+		// Past the per-line tries, but one bad line among the first lines:
+		// the lines must still be tried one by one there.
+		"after lines that decode with a bad one among them": "events:\n{\"n\":1}\nnext\n{\"msg\": \"unterminated\nnext\n{\"n\":2}\nnext\n" + one,
 	} {
 		t.Run(name, func(t *testing.T) {
 			var s Seen
@@ -116,6 +127,34 @@ func TestASecretAfterManyOrBadJSONLinesIsRead(t *testing.T) {
 				t.Errorf("the Secret's value is not tracked")
 			}
 		})
+	}
+}
+
+// compact is a JSON text on one line.
+func compact(t *testing.T, s string) string {
+	t.Helper()
+	var b strings.Builder
+	var v any
+	if err := json.Unmarshal([]byte(s), &v); err != nil {
+		t.Fatal(err)
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Write(out)
+	return b.String()
+}
+
+// A Secret printed after a long log, past the shape scan's first part of the
+// text, is still read.
+func TestASecretAfterALongLogIsRead(t *testing.T) {
+	one := secretJSON(t, "Opaque", map[string]string{"password": synthEveryC})
+	stdout := strings.Repeat("a log line with nothing in it\n", (toolResultScanCap/30)+1000) + one
+	var s Seen
+	s.CollectToolResult(stdoutResult(t, stdout))
+	if !s.Has(synthEveryC) {
+		t.Errorf("a Secret after %d bytes of log is not tracked", len(stdout)-len(one))
 	}
 }
 
