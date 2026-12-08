@@ -207,9 +207,12 @@ const relayStopDrainTimeout = 15 * time.Second
 // is cache: a gateway restart loses it, and the terminal path falls back to
 // a stream replay to recover the result — the stream is the record.
 type relayState struct {
-	state    lib.TaskState
-	progress string
-	result   []lib.Part
+	// holdNoticeShown is the dispatcher's hold notice already posted for
+	// the task (#4362), so a repeat after its restart isn't posted again.
+	holdNoticeShown bool
+	state           lib.TaskState
+	progress        string
+	result          []lib.Part
 	// lastLine is the rolling line as last rendered, so a display mode that
 	// drops the narration does not burn a backend edit per progress artifact
 	// re-rendering an unchanged line.
@@ -995,6 +998,14 @@ func (g *Gateway) dropCanceledWrite(rec *SessionRecord, taskID, what string) {
 }
 
 func (g *Gateway) applyStatus(ctx context.Context, rec *SessionRecord, rs *relayState, taskID string, s lib.StatusUpdate, source TerminalSource, render bool, try terminalTry) (redeliver bool) {
+	// A non-final status on the supervisor subject is the dispatcher's hold
+	// notice, the only one the subject's agreement lets through
+	// (lib.IsDispatcherHoldNotice, #4362). It says the task is queued, so it
+	// moves neither the task's state nor its line.
+	if !s.Final && source == TerminalFromSupervisor {
+		g.applyHoldNotice(rec, rs, taskID, s)
+		return false
+	}
 	rs.state = s.Status.State
 	switch {
 	case s.Final:
@@ -1036,6 +1047,29 @@ func (g *Gateway) applyStatus(ctx context.Context, rec *SessionRecord, rs *relay
 		}
 	}
 	return false
+}
+
+// applyHoldNotice shows the dispatcher's hold notice to the room as its own
+// words, once per task for this gateway process: a dispatcher that restarts
+// mid-hold may send it again, and the room has already been told. The mark
+// is in memory, so a repeat after a gateway restart is posted once more. It is said only while the task
+// is still submitted, since one that trails the task's start is stale. A
+// door conversation doesn't get it, for the reasons busyNoticeBackend gives:
+// its caller reads every post of a task as output. Nor does a child of a
+// batch, which would put one line per held child in the room.
+func (g *Gateway) applyHoldNotice(rec *SessionRecord, rs *relayState, taskID string, s lib.StatusUpdate) {
+	if rs.holdNoticeShown || !lineStillSubmitted(rs) || isDoorSession(rec.Key) || s.Status.Message == nil {
+		return
+	}
+	if ref, ok := rec.TaskRefFor(taskID); ok && rec.fanOutChild(ref) {
+		return
+	}
+	note := joinTextParts(s.Status.Message.Parts)
+	if note == "" {
+		return
+	}
+	rs.holdNoticeShown = true
+	g.post(rec.Key, "ℹ️ "+note)
 }
 
 func (g *Gateway) applyArtifact(ctx context.Context, rec *SessionRecord, rs *relayState, subject, taskID string, a lib.ArtifactUpdate, render bool) {

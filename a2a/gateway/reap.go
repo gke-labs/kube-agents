@@ -591,12 +591,17 @@ func (g *Gateway) probeTask(ctx context.Context, stream jetstream.Stream, addres
 		if seq == 0 {
 			continue // nothing on this subject
 		}
-		p.empty = false
-		if env == nil || env.Kind != lib.KindStatusUpdate {
+		var status lib.StatusUpdate
+		decoded := env != nil && env.Kind == lib.KindStatusUpdate && json.Unmarshal(env.Payload, &status) == nil
+		if decoded && strings.HasSuffix(subject, "."+lib.TaskClassSupervisor) && lib.IsDispatcherHoldNotice(env, status) {
+			// The dispatcher's hold notice says the task is queued, not
+			// started (#4362): a subject that holds only it is still empty,
+			// so the never-started heal and the first-event check still
+			// end a task the dispatcher never handed out.
 			continue
 		}
-		var status lib.StatusUpdate
-		if json.Unmarshal(env.Payload, &status) != nil {
+		p.empty = false
+		if !decoded {
 			continue
 		}
 		if status.Final {

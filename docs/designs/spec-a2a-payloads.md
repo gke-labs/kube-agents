@@ -602,14 +602,14 @@ Disagreement on any applicable check is a protocol error and the message carries
 identity. A consumer checks it at delivery, a publisher's library refuses it at the
 source, and replay skips and counts it.
 
-| Subject class                        | Admissible kinds                   | `taskId` | Writer the subject implies, and the check                                                                                                                                                                                                                                                        |
-| ------------------------------------ | ---------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `…events`                            | `status-update`, `artifact-update` | = token  | The addressee: `from.session` for a chat session, `from.profile` for a profile-addressed executor; at least one MUST equal the addressee token. Advisory as shipped; hard only once an operator sets `A2A_STRICT_EVENTS_WRITER=true`.                                                            |
-| `…supervisor`                        | `status-update`, `final: true`     | = token  | The supervisor the render assigns that addressee - a lookup against the render, not a token. A consumer that knows its supervisor's name checks `from.session` against it (the gateway's names the dispatcher too); one that does not checks the negative form, `from` is not the addressee.     |
-| `…in`                                | `message`, `cancel`                | = token  | A requester. Not computable from the tokens, so the check is the negative form - `from` is not the addressee. `to` is conventionally present here and checked when it is, but is not required; see the note below.                                                                               |
-| `…submit` (10/22)                    | `message`                          | = token  | The submitter, the gateway. A consumer that names it (`Submitter`, as a dispatcher does) checks `from.session` against it; one that names none uses the negative form, `from` is not the profile (neither `from.session` nor `from.profile`). `to`, where present, MUST equal the profile token. |
-| `a2a.agents.{profile}`               | `agent-card`, `agent-closed`       | absent   | The profile's owner; `from.profile` MUST equal the subject token (the profile binding, mandated 9/9 before any card publisher exists). A card MUST NOT be refused for lacking a `taskId`.                                                                                                        |
-| `agents.hb.>`, `$KV.session-state.>` | no envelope                        | -        | Condition 2 is inapplicable; condition 1 carries them alone. Heartbeat identity is live-only - no stream, no replay, no audit record.                                                                                                                                                            |
+| Subject class                        | Admissible kinds                                                                                | `taskId` | Writer the subject implies, and the check                                                                                                                                                                                                                                                        |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `…events`                            | `status-update`, `artifact-update`                                                              | = token  | The addressee: `from.session` for a chat session, `from.profile` for a profile-addressed executor; at least one MUST equal the addressee token. Advisory as shipped; hard only once an operator sets `A2A_STRICT_EVENTS_WRITER=true`.                                                            |
+| `…supervisor`                        | `status-update`, `final: true`; also the dispatcher's non-final `submitted` hold notice (#4362) | = token  | The supervisor the render assigns that addressee - a lookup against the render, not a token. A consumer that knows its supervisor's name checks `from.session` against it (the gateway's names the dispatcher too); one that does not checks the negative form, `from` is not the addressee.     |
+| `…in`                                | `message`, `cancel`                                                                             | = token  | A requester. Not computable from the tokens, so the check is the negative form - `from` is not the addressee. `to` is conventionally present here and checked when it is, but is not required; see the note below.                                                                               |
+| `…submit` (10/22)                    | `message`                                                                                       | = token  | The submitter, the gateway. A consumer that names it (`Submitter`, as a dispatcher does) checks `from.session` against it; one that names none uses the negative form, `from` is not the profile (neither `from.session` nor `from.profile`). `to`, where present, MUST equal the profile token. |
+| `a2a.agents.{profile}`               | `agent-card`, `agent-closed`                                                                    | absent   | The profile's owner; `from.profile` MUST equal the subject token (the profile binding, mandated 9/9 before any card publisher exists). A card MUST NOT be refused for lacking a `taskId`.                                                                                                        |
+| `agents.hb.>`, `$KV.session-state.>` | no envelope                                                                                     | -        | Condition 2 is inapplicable; condition 1 carries them alone. Heartbeat identity is live-only - no stream, no replay, no audit record.                                                                                                                                                            |
 
 **Where `to` is checked, since the table splits it.** There is no presence rule, on any
 class. An earlier draft of this section said `to` was REQUIRED on `…in`; no assertion
@@ -1531,8 +1531,20 @@ Steering delivery (added 8/25, with the dual-reader rule):
 
 Verified identity (added 9/9):
 
-22. A supervisor emits only terminal `status-update`, and only on `…supervisor`. A
-    non-final or non-status envelope on a supervisor subject is a protocol error; a
+22. A supervisor emits only terminal `status-update`, and only on `…supervisor`, with one
+    exception: the profile dispatcher (`DispatcherSession`) may emit a non-final
+    `submitted` status there, its hold notice, saying it holds the task queued (#4362).
+    It sends one per hold, and a restart may repeat it, so readers tolerate more than one.
+    It sends none after it has dispatched the task or written its terminal: the readers
+    that look only at a subject's newest message would take a notice behind a terminal for
+    a task with no events. The notice's envelope id is never the terminal's, or the
+    stream's duplicate window would let the notice swallow the terminal. A reader that
+    decides whether a task has started counts a stream holding only that notice, on a
+    supervisor subject, as empty (`lib.IsDispatcherHoldNoticeEnvelope`): lib's `TasksGet`
+    and `TaskReplayEmpty`, the gateway's probe and busy count, and the console's task
+    watch. `TaskReplayHeads` and `LastEnvelope` return the notice like any message, so a
+    caller of theirs that decides whether a task has started reads past it itself. A look-alike on `…events` is not the notice. Any other non-final, or non-status,
+    envelope on a supervisor subject is a protocol error; a
     supervisor terminal on an executor's `…events` is a writer-class disagreement. That
     last clause is about the writer set, not about every envelope an install holds: on an
     install that has not taken the split, and for one retention window after one that has,
@@ -1620,7 +1632,7 @@ Calls for @bnaylor, not silently resolved here:
   could not tell. A supervisor now publishes on `…supervisor`, which its grant reaches
   and no executor's does, so the distinction is the subject rather than the field, and
   the writer set enforces it at connect time. That a supervisor emits only terminal
-  `status-update` is still not a connect-time control - NATS permissions cannot see
+  `status-update` (the dispatcher's hold notice aside, assertion 22) is still not a connect-time control - NATS permissions cannot see
   `kind` - but it is now a delivery-time refusal (assertion 22) rather than only a
   conformance assertion.
 - ~~**`contextId` scope.**~~ Settled by the gateway design, 8/24: one per backend
