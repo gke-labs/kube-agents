@@ -2187,6 +2187,10 @@ A2A_OPERATOR_ENV_ARGS=(
   # enables spec.integration.teams.inbound pulls the candidate (#1034).
   --set-string "operator.extraEnv[13].name=${A2A_TEAMS_INBOUND_IMAGE_ENV_VAR}"
   --set-string "operator.extraEnv[13].value=${A2A_TEAMS_INBOUND_URI}"
+  # DO NOT MERGE: twin-only, the schedule reconciler on so the drift
+  # canary renders and the run-now stack can fire it.
+  --set-string "operator.extraEnv[14].name=A2A_AGENT_SCHEDULES"
+  --set-string "operator.extraEnv[14].value=true"
 )
 
 # Skipped whole on the release-candidate path: the candidate's images are what
@@ -2645,6 +2649,8 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set-string "platformAgent.deployment.env[6].value=5" \
     --set "profiles.cluster.enabled=true" \
     --set "profiles.tse.enabled=true" \
+    --set "profiles.fleetAudit.enabled=true" \
+    --set "profiles.cluster.allowedTiers={read,unattended}" \
     --set-string "platformAgent.harness.eventWatcher.alertExclude[0].namespace=${EVAL_EVENT_WATCHER_EXCLUDED_NAMESPACE}" \
     --set-string "platformAgent.harness.eventWatcher.alertExclude[1].namespace=${EVAL_EVENT_WATCHER_EXCLUDED_FLEET_NAMESPACE}" \
     --set "platformAgent.harness.driftDetector.enabled=true" \
