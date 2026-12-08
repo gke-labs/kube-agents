@@ -167,6 +167,7 @@ func TestWebhookRejectsAnExternalMCPCredentialsRefToAnOperatorSecret(t *testing.
 		agentv1alpha1.A2ACredsSecretName("another"), "another-inference-key-platform",
 		agentName+"-a2a-mcp-token", agentName+"-a2a-inject", agentName+"-a2a-door",
 		agentName+"-kube-proxy-tls", agentName+"-credential-proxy-control", "another-kube-proxy-tls",
+		agentName+"-profile-identities", "another-profile-identities",
 		agentName+"-bus-run-20261207t0101")
 	for _, secret := range own {
 		t.Run(secret, func(t *testing.T) {

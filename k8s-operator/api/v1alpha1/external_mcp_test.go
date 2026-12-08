@@ -143,6 +143,7 @@ func TestValidExternalMCPServersHoldsTheClosedLists(t *testing.T) {
 		"a bus Secret of any agent":  {[]ExternalMCPServerSpec{datadogItem("datadoghq.com", A2ACalloutKeysSecretName("another"), "k")}, 0},
 		"the kube-proxy's key":       {[]ExternalMCPServerSpec{datadogItem("datadoghq.com", testMCPAgentName+"-kube-proxy-tls", "tls.key")}, 0},
 		"the A2A MCP access token":   {[]ExternalMCPServerSpec{datadogItem("datadoghq.com", testMCPAgentName+"-a2a-mcp-token", "token")}, 0},
+		"the profile identity map":   {[]ExternalMCPServerSpec{datadogItem("datadoghq.com", testMCPAgentName+"-profile-identities", "k")}, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			in := &PlatformAgentIntegrationSpec{MCPServers: tc.items}
@@ -216,11 +217,11 @@ func TestIsOperatorCredentialSecretName(t *testing.T) {
 
 // The rule of an external MCP server's credentialsRef has each form of
 // IsOperatorCredentialSecretName, the endings of the other credential Secrets
-// that the operator writes, and the form of a bus migration run's Secret, for
-// an agent of any name. An ending alone, with no agent part before it, does
-// not have the form.
+// that the operator writes and of its Secret with the profile identity map,
+// and the form of a bus migration run's Secret, for an agent of any name. An
+// ending alone, with no agent part before it, does not have the form.
 func TestIsExternalMCPReservedSecretName(t *testing.T) {
-	endings := []string{"-a2a-mcp-token", "-a2a-inject", "-a2a-door", "-kube-proxy-tls", "-credential-proxy-control"}
+	endings := []string{"-a2a-mcp-token", "-a2a-inject", "-a2a-door", "-kube-proxy-tls", "-credential-proxy-control", "-profile-identities"}
 	if !reflect.DeepEqual(externalMCPReservedSecretEndings, endings) {
 		t.Fatalf("the endings are %v, expected %v", externalMCPReservedSecretEndings, endings)
 	}

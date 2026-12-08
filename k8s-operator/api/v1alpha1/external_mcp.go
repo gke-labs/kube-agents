@@ -45,19 +45,21 @@ const (
 )
 
 // externalMCPReservedSecretEndings are the endings of the names of the
-// credential Secrets that the operator writes beside the Secrets of
+// Secrets that the operator writes beside the Secrets of
 // IsOperatorCredentialSecretName: the access token of the A2A MCP server, the
 // tokens of the inject door and of the A2A door, the serving key of the
-// kube-proxy, and the control token of the credential broker. The operator
-// package builds each name from the agent's name and the ending, and a test
-// there holds each of those names, and the name of a bus migration run's
-// Secret, against the rule.
+// kube-proxy, the control token of the credential broker, and the profile
+// identity map that the credential broker and the kube-proxy mount, which
+// holds no credential. The operator package builds each name from the
+// agent's name and the ending, and a test there holds each of those names,
+// and the name of a bus migration run's Secret, against the rule.
 var externalMCPReservedSecretEndings = []string{ // #nosec G101 -- Secret name endings, not credentials
 	"-a2a-mcp-token",
 	"-a2a-inject",
 	"-a2a-door",
 	"-kube-proxy-tls",
 	"-credential-proxy-control",
+	"-profile-identities",
 }
 
 // externalMCPServerSites is the closed list of sites of each code entry: the
@@ -103,9 +105,9 @@ type ExternalMCPServerSpec struct {
 	// ends with -a2a-nats-creds, -a2a-nats-config, -a2a-callout-keys,
 	// -a2a-nats-tls, -a2a-nats-ca, -a2a-task-signing-key,
 	// -a2a-session-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
-	// -kube-proxy-tls or -credential-proxy-control, a name of the form
-	// <name>-inference-key-<class> or <name>-bus-run-<run>, and
-	// litellm-caller-keys. The operator leaves such an item out.
+	// -kube-proxy-tls, -credential-proxy-control or -profile-identities, a
+	// name of the form <name>-inference-key-<class> or <name>-bus-run-<run>,
+	// and litellm-caller-keys. The operator leaves such an item out.
 	CredentialsRef ExternalMCPCredentialsRef `json:"credentialsRef"`
 }
 
@@ -157,9 +159,10 @@ func IsOperatorCredentialSecretName(name string) bool {
 // IsOperatorCredentialSecretName, a name and one of the endings of
 // externalMCPReservedSecretEndings, or <name>-bus-run-<run>. These are the
 // name forms of the Secrets that the operator writes: its credential Secrets,
-// and the Secret of a bus migration run. The rule reads the form of the name
-// and no agent's name, so a Secret of an administrator's own that has such a
-// name is refused too. It says nothing of a Secret with another name.
+// the profile identity map, and the Secret of a bus migration run. The rule
+// reads the form of the name and no agent's name, so a Secret of an
+// administrator's own that has such a name is refused too. It says nothing of
+// a Secret with another name.
 func IsExternalMCPReservedSecretName(name string) bool {
 	if IsOperatorCredentialSecretName(name) {
 		return true
