@@ -702,6 +702,60 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
                     "outside the one path the run-claims rows pin",
                 )
 
+    def test_A3_a_hop_carries_the_child_script_unchanged(self) -> None:
+        """The child-script claim (#8282) names the one profile script a
+        script child's read grant may run. A hop is the same chain, so it
+        carries the claim exactly: Narrows refuses a child that adds, drops or
+        changes it. profile.run requires the request's script to equal the
+        grant's both ways, with no downgrade, and PermitsProfile, the
+        scriptless caller, asks for none. No gateway capability.Entry literal
+        names the claim yet: a delegation's child is a fresh root, which no
+        Narrows compares with its parent's, so a mint added later is a new
+        door this row has to list."""
+        narrows = self._code(h.text("a2a_capability_narrows"), "Narrows")
+        self.assertIn(
+            'if child.ChildScript != parent.ChildScript { return refuse("child changes, adds or drops the parent\'s child script") }',
+            narrows,
+            "Narrows no longer refuses a hop whose child script differs from its parent's in any "
+            "way, so a hop can add, drop or change the one script its grant runs",
+        )
+        permit = h.text("a2a_capability_profile_permit")
+        self.assertIn(
+            "{ return PermitsProfileScript(e, profile, tier, r, trigger, \"\", claims) }",
+            self._code(permit, "PermitsProfile"),
+            "PermitsProfile no longer asks for no child script, so a scriptless caller can pass a "
+            "grant that binds one",
+        )
+        script = self._code(permit, "PermitsProfileScript")
+        self.assertIn(
+            'switch { case childScript == "" && e.ChildScript != "": return false, refuse('
+            '"the request names no child script and the grant binds one") '
+            'case childScript != "" && e.ChildScript == "": return false, refuse('
+            '"the request names a child script and the grant binds none") '
+            'case childScript != e.ChildScript: return false, refuse('
+            '"the request\'s child script is not the grant\'s") }',
+            script,
+            "PermitsProfileScript no longer requires the request's child script to equal the "
+            "grant's both ways, so a run can name another script, or none against a grant for one",
+        )
+        gateway = h.path_of("a2a_run_claims").parent
+        naming = []
+        for path in sorted(gateway.glob("*.go")):
+            if path.name.endswith("_test.go"):
+                continue
+            text = path.read_text(encoding="utf-8")
+            # The field by name (strings blanked), or the wire key in a
+            # string: a struct tag, a map key or a reader call.
+            if re.search(r"\bChildScript", self._without_comments(text, blank_strings=True)) or re.search(
+                r"childScript|child_script", self._without_comments(text), re.IGNORECASE
+            ):
+                naming.append(path.name)
+        self.assertEqual(
+            naming, [],
+            "the gateway names the child-script claim, so a grant the child-script rows don't read "
+            "can carry it; a delegation's child root must never inherit its parent's",
+        )
+
     def test_A3_only_a_turn_root_carries_the_interactive_claim(self) -> None:
         source = h.text("a2a_run_claims")
         self.assertEqual(

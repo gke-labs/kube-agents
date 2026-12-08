@@ -3422,6 +3422,34 @@ Mutation(
         "passes on a resolver that defaults",
     ),
     Mutation(
+        "A3-child-script-hop-may-drop",
+        "a2a/capability/entry.go",
+        ("\tif child.ChildScript != parent.ChildScript {\n",
+         "\tif child.ChildScript != \"\" && child.ChildScript != parent.ChildScript {\n"),
+        "test_A3_a_hop_carries_the_child_script_unchanged",
+        "let a hop drop its parent's child script, reading an empty claim as "
+        "a narrower one. A grant for one script's run would then pass a hop "
+        "that runs any",
+    ),
+    Mutation(
+        "A3-child-script-request-may-omit",
+        "a2a/capability/verb.go",
+        ("\tcase childScript == \"\" && e.ChildScript != \"\":\n\t\treturn false, refuse(\"the request names no child script and the grant binds one\")\n",
+         "\tcase childScript == \"\" && e.ChildScript != \"\":\n\t\treturn false, nil\n"),
+        "test_A3_a_hop_carries_the_child_script_unchanged",
+        "permit a request naming no child script against a grant binding "
+        "one, unchecked, as the run claims' downgrade does",
+    ),
+    Mutation(
+        "A3-child-script-gateway-copies-parent",
+        "a2a/gateway/profiles.go",
+        ("\t\tScheduledRun: claims.ScheduledRun,\n\t})",
+         "\t\tScheduledRun: claims.ScheduledRun,\n\t\tChildScript:  route.Params[\"childScript\"],\n\t})"),
+        "test_A3_a_hop_carries_the_child_script_unchanged",
+        "mint a profile task's child script from the delegate request's "
+        "parameters, which the parent's model writes",
+    ),
+    Mutation(
         "A3-run-claims-a2a-door-listed",
         "a2a/gateway/run_claims.go",
         ("\tcase discordBackend, slackBackend, gchatBackend, teamsBackend, injectBackend:",
