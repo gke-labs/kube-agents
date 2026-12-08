@@ -608,6 +608,7 @@ func TestTargetURL(t *testing.T) {
 	}{
 		{"same request for every worker", "https://127.0.0.1:8443/clusters/kwok", "/api/v1/pods?limit=500", "", 7, "https://127.0.0.1:8443/clusters/kwok/api/v1/pods?limit=500"},
 		{"after the path's query", "https://127.0.0.1:8443/clusters/kwok", "/api/v1/pods?limit=500", "fieldSelector=metadata.name%21%3Dcaller-", 7, "https://127.0.0.1:8443/clusters/kwok/api/v1/pods?limit=500&fieldSelector=metadata.name%21%3Dcaller-7"},
+		{"after a path's query of several parameters", "https://127.0.0.1:8443/clusters/kwok", "/api/v1/events?limit=500&resourceVersion=0", "fieldSelector=metadata.name%21%3Dcaller-", 3, "https://127.0.0.1:8443/clusters/kwok/api/v1/events?limit=500&resourceVersion=0&fieldSelector=metadata.name%21%3Dcaller-3"},
 		{"as the only query", "https://127.0.0.1:8443/clusters/kwok", "/api/v1/nodes", "fieldSelector=metadata.name%21%3Dcaller-", 12, "https://127.0.0.1:8443/clusters/kwok/api/v1/nodes?fieldSelector=metadata.name%21%3Dcaller-12"},
 		{"base with a trailing slash", "http://127.0.0.1:8080/", "/healthz", "", 0, "http://127.0.0.1:8080/healthz"},
 	}

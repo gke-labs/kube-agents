@@ -59,6 +59,11 @@ func TestParseFlagsRejects(t *testing.T) {
 		{"zero Retry-After cap", with("--retry-after-cap", "0s"), "--retry-after-cap"},
 		{"base URL without a scheme", []string{"--base-url", "//127.0.0.1:8443", "--path", "/x"}, "http or https"},
 		{"base URL with a query", []string{"--base-url", "https://127.0.0.1:8443/?a=b", "--path", "/x"}, "query"},
+		{"base URL with a bare question mark", []string{"--base-url", "https://127.0.0.1:8443/clusters/kwok?", "--path", "/x"}, "must not carry a query or a fragment"},
+		{"base URL with a fragment", []string{"--base-url", "https://127.0.0.1:8443/clusters/kwok#top", "--path", "/x"}, "must not carry a query or a fragment"},
+		{"base URL with a bare hash", []string{"--base-url", "https://127.0.0.1:8443/clusters/kwok#", "--path", "/x"}, "must not carry a query or a fragment"},
+		{"path with a fragment", []string{"--base-url", "https://127.0.0.1:8443", "--path", "/api/v1/pods?limit=500#frag"}, "must not carry a fragment"},
+		{"path with a bare hash", []string{"--base-url", "https://127.0.0.1:8443", "--path", "/api/v1/pods#"}, "must not carry a fragment"},
 		{"relative path", []string{"--base-url", "https://127.0.0.1:8443", "--path", "api/v1/pods"}, "must start with /"},
 		{"stray argument", append(with(), "extra"), "unexpected argument"},
 	}

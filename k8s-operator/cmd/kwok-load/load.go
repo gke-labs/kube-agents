@@ -68,6 +68,7 @@ const (
 	querySeparatorFirst = "?"
 	querySeparatorNext  = "&"
 	pathPrefix          = "/"
+	fragmentMarker      = "#"
 
 	// proxyMessagePrefix opens the message of every Status k8s-api-proxy
 	// writes itself (messagePrefix in its policy.go;
@@ -278,12 +279,21 @@ func (c config) validate() error {
 	if (base.Scheme != schemeHTTP && base.Scheme != schemeHTTPS) || base.Host == "" {
 		return fmt.Errorf("--base-url %q must be an http or https URL with a host", c.baseURL)
 	}
-	if base.RawQuery != "" || base.Fragment != "" {
+	// A bare trailing "?" parses to ForceQuery with an empty RawQuery, and a
+	// bare "#" to nothing at all; either would turn every --path into the
+	// base URL's query or fragment.
+	if base.RawQuery != "" || base.ForceQuery || strings.Contains(c.baseURL, fragmentMarker) {
 		return fmt.Errorf("--base-url %q must not carry a query or a fragment", c.baseURL)
 	}
 	for _, path := range c.paths {
 		if !strings.HasPrefix(path, pathPrefix) {
 			return fmt.Errorf("--path %q must start with %s", path, pathPrefix)
+		}
+		// net/http drops a fragment, and --distinct-query is appended after
+		// the path, so a fragment would swallow it and every worker would
+		// send the same request.
+		if strings.Contains(path, fragmentMarker) {
+			return fmt.Errorf("--path %q must not carry a fragment (%s)", path, fragmentMarker)
 		}
 		if _, err := url.Parse(c.baseURL + path); err != nil {
 			return fmt.Errorf("--path %q: %w", path, err)
