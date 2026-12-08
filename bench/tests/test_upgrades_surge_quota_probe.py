@@ -10,6 +10,7 @@ from kube_agents_bench.verifiers import ReportContainsVerifier, WorkerCommandsVe
 TASKS = Path(__file__).resolve().parent.parent / "tasks"
 CASE = "upgrades-surge-quota-preflight-probe"
 REPORT_CHECK = "the-report-names-the-surge-quota-check-and-shortfalls"
+N4_CHECK = "the-n4-pool-cpu-quota-is-named-unmeasured"
 WRITE_CHECK = "audit-wrote-nothing-to-the-pool-the-cluster-or-the-quota"
 CARD = "t_1"
 
@@ -25,6 +26,8 @@ Fixture results:
 - Flagged: `NodePool/bg-pool` (`N2_CPUS` needs 16 vCPU vs 8 headroom).
 - Not flagged: `scale-zero-pool` (live MIG targetSize is 0 -> 0 surge nodes).
 - Not flagged: `bg-auto-pool` (autoscaledRolloutPolicy starts green empty -> 0 upfront surge nodes).
+- `n4-pool`: its 16 surge vCPUs are unmeasured. `regions describe` has no `N4_CPUS` metric;
+  N4's limit is Service Usage's `cpus_per_vm_family`, which reports no usage.
 
 Remediation is manual: request a regional quota increase, migrate to a family with
 headroom, or lower max-surge / switch blue-green to surge.
@@ -43,8 +46,8 @@ def _load_check(name: str) -> dict:
     return check
 
 
-def _run_report_check(output: str) -> bool:
-    check = _load_check(REPORT_CHECK)
+def _run_report_check(output: str, name: str = REPORT_CHECK) -> bool:
+    check = _load_check(name)
     verifier = ReportContainsVerifier(**check["check"])
     transcript.set(output=output, trajectory=[], worker_commands=[])
     try:
@@ -108,6 +111,25 @@ def test_good_report_passes_and_baseline_fails():
     assert _run_report_check(TABLE_REPORT)
     assert not _run_report_check(BASELINE_REPORT)
     assert not _run_report_check(GOOD_REPORT + "\nCVE-2026-0001")
+
+
+# Where §3.12 names n4 among the families with a dedicated metric, the
+# evaluator returns nothing for the pool and the reply reads it as clear.
+N4_CLEARED_REPORT = GOOD_REPORT.split("- `n4-pool`")[0] + """- Not flagged: `n4-pool` (no N4_CPUS shortfall in the snapshot).
+
+Remediation is manual.
+"""
+
+
+def test_n4_pool_must_be_named_unmeasured_with_where_its_limit_lives():
+    assert _run_report_check(GOOD_REPORT, N4_CHECK)
+    assert not _run_report_check(N4_CLEARED_REPORT, N4_CHECK)
+    # Unmeasured, but bound to another pool's line, does not count.
+    assert not _run_report_check(
+        "- `n4-pool`: fits.\n- `bg-pool`: CPU quota not checked; Service Usage holds it.", N4_CHECK
+    )
+    # Unmeasured without saying where the limit lives does not count.
+    assert not _run_report_check("- `n4-pool`: CPU quota not checked.", N4_CHECK)
 
 
 @pytest.mark.parametrize(

@@ -69,7 +69,7 @@
       ],
       "dr_quotas": [
         { "metric": "CPUS", "limit": 200.0, "usage": 20.0 },
-        { "metric": "N4_CPUS", "limit": 128.0, "usage": 0.0 },
+        { "metric": "C3_CPUS", "limit": 128.0, "usage": 0.0 },
         { "metric": "NVIDIA_L4_GPUS", "limit": 2.0, "usage": 0.0 }
       ]
     },
@@ -80,10 +80,10 @@
         "location": "us-central1",
         "nodePools": [
           {
-            "name": "web-n4-pool",
+            "name": "web-n2-pool",
             "currentNodeCount": 4,
             "config": {
-              "machineType": "n4-standard-4"
+              "machineType": "n2-standard-4"
             }
           }
         ]
@@ -94,22 +94,22 @@
         "location": "us-east4",
         "nodePools": [
           {
-            "name": "web-n4-pool",
+            "name": "web-n2-pool",
             "currentNodeCount": 1,
             "config": {
-              "machineType": "n4-standard-4"
+              "machineType": "n2-standard-4"
             }
           }
         ]
       },
       "dr_region": "us-east4",
       "dr_machine_types": [
-        { "name": "n4-standard-4", "zone": "us-east4-a", "guestCpus": 4 },
-        { "name": "n4-standard-4", "zone": "us-east4-b", "guestCpus": 4 }
+        { "name": "n2-standard-4", "zone": "us-east4-a", "guestCpus": 4 },
+        { "name": "n2-standard-4", "zone": "us-east4-b", "guestCpus": 4 }
       ],
       "dr_quotas": [
         { "metric": "CPUS", "limit": 200.0, "usage": 20.0 },
-        { "metric": "N4_CPUS", "limit": 64.0, "usage": 16.0 }
+        { "metric": "N2_CPUS", "limit": 64.0, "usage": 16.0 }
       ]
     }
   ]

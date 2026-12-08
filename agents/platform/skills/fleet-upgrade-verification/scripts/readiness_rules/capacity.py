@@ -55,7 +55,8 @@ Engine quotas (`region_quotas`), pending surge pools and standard blue-green poo
 graded against regional CPU, machine-family CPU, GPU, boot-disk and external-IP quota headroom,
 bounded by live node count per zone (`min(maxSurge, live_in_zone)` for surge; full live pool
 for standard blue-green; zero-node pools need nothing): a quota shortfall blocks, and a failed
-`region_quotas` read is `unknown`.
+`region_quotas` read is `unknown`. A pool on N4, C4 or another family whose CPU limit is a
+Service Usage per-family bucket the read lists no metric for is a note naming its unchecked CPUs.
 
 Source for the settings and the strategies:
 https://docs.cloud.google.com/kubernetes-engine/docs/concepts/node-pool-upgrade-strategies
@@ -79,6 +80,7 @@ for _shared_dir in SHARED_SCRIPT_DIRS:
 import collector_run  # noqa: E402
 
 evaluate_pool_surge_quota = collector_run.evaluate_pool_surge_quota
+pool_surge_quota_unmeasured_note = collector_run.pool_surge_quota_unmeasured_note
 format_surge_quota_shortfall = collector_run.format_surge_quota_shortfall
 index_region_quotas = collector_run.index_region_quotas
 pool_settings = collector_run.pool_upgrade_settings
@@ -709,6 +711,11 @@ def _grade_surge_quota(
     if not quota_map:
         return
     for pool, _ in pending:
+        # A family whose CPU limit is a Service Usage bucket the read has no
+        # metric for is a note: its other quotas are still graded.
+        note = pool_surge_quota_unmeasured_note(pool, cluster, quota_map, region=region, nodes=nodes)
+        if note:
+            out["notes"].append(note)
         hit = evaluate_pool_surge_quota(pool, cluster, quota_map, region=region, nodes=nodes)
         if hit is not None:
             out["blocking"].append({FINDING_KEY: FINDING_QUOTA, **hit})

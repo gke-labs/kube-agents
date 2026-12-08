@@ -223,6 +223,38 @@ SURGE_EXCERPT_FORMAT = (
     "pool {pool} ({machine_type}, {strategy_detail}, {live_nodes} live node(s) -> "
     "{surge_nodes} {node_noun} node(s)) needs {clauses}"
 )
+#: The `vm_family` buckets Service Usage's `cpus_per_vm_family` metric carries,
+#: lower case as `machine_family` spells them: read live on two projects on
+#: 2026-12-07 (`gcloud alpha services quota list --service=compute.googleapis.com
+#: --filter=metric=compute.googleapis.com/cpus_per_vm_family`). `regions
+#: describe` lists no `<FAMILY>_CPUS` metric for any of them, so a reader of
+#: that read has nothing to compare their CPUs against. Only these are noted as
+#: unmeasured: a family with no bucket there (Autopilot's `ek`, the GPU-bound
+#: g2/a3/a4/g4, the TPU hosts) has no per-family CPU limit to measure. A family
+#: Google adds later is missed until it is listed here, which errs towards
+#: saying nothing rather than a false note. `fleet_stockout.py` reads this set.
+PER_FAMILY_CPU_QUOTA_FAMILIES = frozenset(
+    {
+        "c3a", "c3d", "c4", "c4a", "c4d", "c4n", "e4", "e4a", "h3", "h4d", "m4", "n4", "n4a",
+        "n4d", "n5d", "u4c", "u4p", "u4s", "x4", "x5", "z3", "z4d", "z4m",
+    }
+)
+#: Why such a family's quota went unmeasured; every unmeasured-family note
+#: ends with it. `{metrics}` is one or more `<FAMILY>_CPUS` names.
+FAMILY_QUOTA_UNMEASURED_REASON = (
+    "`gcloud compute regions describe` lists no {metrics} metric there, and the Service Usage "
+    "read that holds those limits (`compute.googleapis.com/cpus_per_vm_family`) reports no usage"
+)
+#: §3.12's and the readiness report's note for a pool whose surge or green
+#: vCPUs went unchecked: a note, not a coverage gap, because the metric will
+#: never appear in `regions describe`. It carries no node or vCPU count: those
+#: move with the pool's live size, and a note in a manifest entry is digested
+#: by `manifest_delta`, so a count would defeat its precheck on a static fleet.
+SURGE_FAMILY_QUOTA_UNMEASURED_NOTE = (
+    "upgrade surge quota did not measure node pool {pool}'s per-family CPU quota "
+    "({machine_type}) in {region}: " + FAMILY_QUOTA_UNMEASURED_REASON
+)
+UNKNOWN_REGION_LABEL = "its region"
 
 
 class ListKind(NamedTuple):
@@ -967,7 +999,8 @@ def _select_cpu_quota_metric(
     positive, else `PREEMPTIBLE_CPUS` when its limit is positive, else the
     dedicated `<FAMILY>_CPUS` metric. `regions describe` lists no such metric
     for N4, C4, C4D and the other newer families (their limits are Service
-    Usage's `cpus_per_vm_family`), so for those this returns None.
+    Usage's `cpus_per_vm_family`), so for those this returns None and
+    `cpu_family_quota_unmeasured` says so.
     """
     if not family:
         return None
@@ -982,6 +1015,56 @@ def _select_cpu_quota_metric(
         if general_preemptible in quota_map and quota_map[general_preemptible][0] > 0:
             return general_preemptible
     return family_base if family_base in quota_map else None
+
+
+def cpu_family_quota_unmeasured(
+    family: str,
+    quota_map: dict[str, tuple[float, float]],
+    *,
+    preemptible: bool,
+) -> bool:
+    """Whether a pool of `family` draws from a Service Usage per-family CPU
+    bucket (`PER_FAMILY_CPU_QUOTA_FAMILIES`) that `quota_map`, a `regions
+    describe` read, has no metric for, so its CPU demand cannot be checked."""
+    return family in PER_FAMILY_CPU_QUOTA_FAMILIES and _select_cpu_quota_metric(family, quota_map, preemptible=preemptible) is None
+
+
+def pool_surge_quota_unmeasured_note(
+    pool: dict,
+    cluster: dict,
+    quotas: list[dict] | dict[str, tuple[float, float]] | None,
+    *,
+    region: str = "",
+    nodes: list[dict] | None = None,
+    mig_sizes: dict[tuple[str, str], int] | None = None,
+) -> str | None:
+    """The note for a pool whose surge or green vCPUs `evaluate_pool_surge_quota`
+    could not check, because its family's CPU limit is a Service Usage
+    per-family bucket `quotas` has no metric for; None otherwise (Autopilot, no
+    surge nodes, no quota read, a family whose metric is listed or that has no
+    per-family bucket). The pool's other quotas are still checked."""
+    if (cluster.get("autopilot") or {}).get("enabled"):
+        return None
+    quota_map = quotas if isinstance(quotas, dict) else index_region_quotas(quotas)
+    if not quota_map:
+        return None
+    config = pool.get("config") if isinstance(pool.get("config"), dict) else {}
+    machine_type = str(config.get("machineType") or "").strip()
+    vcpus = machine_type_vcpus(machine_type)
+    family = machine_family(machine_type)
+    preemptible = bool(config.get("spot")) or bool(config.get("preemptible"))
+    if not vcpus or not cpu_family_quota_unmeasured(family, quota_map, preemptible=preemptible):
+        return None
+    surge_nodes, _, _ = pool_surge_nodes_needed(pool, cluster, nodes=nodes, mig_sizes=mig_sizes)
+    if surge_nodes <= 0:
+        return None
+    resolved_region = region or region_of(str(cluster.get("location") or cluster.get("zone") or ""))
+    return SURGE_FAMILY_QUOTA_UNMEASURED_NOTE.format(
+        pool=str(pool.get("name") or ""),
+        machine_type=machine_type,
+        region=resolved_region or UNKNOWN_REGION_LABEL,
+        metrics=f"{family.upper()}{FAMILY_CPU_QUOTA_SUFFIX}",
+    )
 
 
 def _pool_uses_private_nodes(pool: dict, cluster: dict) -> bool:
@@ -1016,7 +1099,8 @@ def evaluate_pool_surge_quota(
     no checked regional metric is short, or `quotas` has no applicable metrics.
     Otherwise returns a structured finding dict carrying `pool`, `machine_type`,
     `strategy`, `max_surge`, `live_nodes`, `surge_nodes`, `region`, and
-    `shortfalls[]`.
+    `shortfalls[]`. A pool on a per-family CPU bucket `quotas` lists no metric
+    for has its CPUs unchecked: `pool_surge_quota_unmeasured_note` names it.
     """
     if (cluster.get("autopilot") or {}).get("enabled"):
         return None

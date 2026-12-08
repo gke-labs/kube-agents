@@ -1029,6 +1029,64 @@ class SurgeQuotaHelperTest(unittest.TestCase):
         self.assertEqual(spot_res["shortfalls"][0]["needed"], 52.0)
 
 
+class SurgeQuotaUnmeasuredFamilyTest(unittest.TestCase):
+    """`regions describe` lists no `N4_CPUS` or `C4_CPUS` (their limits are
+    Service Usage's `cpus_per_vm_family`): the surge evaluator cannot check
+    those pools' CPUs, and `pool_surge_quota_unmeasured_note` says so."""
+
+    CLUSTER = {"name": "c", "location": "us-central1-a", "privateClusterConfig": {"enablePrivateNodes": True}}
+    # What `regions describe` really returns: no per-family row for n4/c4.
+    QUOTAS = [
+        {"metric": "CPUS", "limit": 24.0, "usage": 24.0},
+        {"metric": "N2_CPUS", "limit": 100.0, "usage": 0.0},
+        {"metric": "NVIDIA_L4_GPUS", "limit": 8.0, "usage": 0.0},
+        {"metric": "SSD_TOTAL_GB", "limit": 10000.0, "usage": 0.0},
+    ]
+
+    @staticmethod
+    def _pool(machine_type, *, nodes=2, strategy="SURGE", **config):
+        settings = {"strategy": strategy} if strategy == "BLUE_GREEN" else {"strategy": "SURGE", "maxSurge": 1, "maxUnavailable": 0}
+        return {"name": f"pool-{machine_type}", "initialNodeCount": nodes, "config": {"machineType": machine_type, **config}, "upgradeSettings": settings}
+
+    def test_n4_and_c4_pools_are_noted_and_still_pass_the_shortfall_check(self):
+        for machine_type, family, strategy in (
+            ("n4-standard-8", "N4", "SURGE"),
+            ("c4-highcpu-4", "C4", "BLUE_GREEN"),
+        ):
+            with self.subTest(machine_type=machine_type):
+                pool = self._pool(machine_type, strategy=strategy)
+                self.assertIsNone(cr.evaluate_pool_surge_quota(pool, self.CLUSTER, self.QUOTAS))
+                note = cr.pool_surge_quota_unmeasured_note(pool, self.CLUSTER, self.QUOTAS)
+                self.assertEqual(
+                    note,
+                    f"upgrade surge quota did not measure node pool pool-{machine_type}'s per-family CPU quota "
+                    f"({machine_type}) in us-central1: "
+                    f"`gcloud compute regions describe` lists no {family}_CPUS metric there, and the Service Usage "
+                    "read that holds those limits (`compute.googleapis.com/cpus_per_vm_family`) reports no usage",
+                )
+
+    def test_pools_with_a_measured_or_no_per_family_quota_are_not_noted(self):
+        cases = {
+            "n2 (metric listed)": (self._pool("n2-standard-8"), self.CLUSTER),
+            "e2 (regional CPUS)": (self._pool("e2-standard-4"), self.CLUSTER),
+            "n1 custom (regional CPUS)": (self._pool("custom-4-8192"), self.CLUSTER),
+            "g2 (GPU-bound)": (self._pool("g2-standard-8", accelerators=[{"acceleratorType": "nvidia-l4", "acceleratorCount": 1}]), self.CLUSTER),
+            "a3 (GPU-bound)": (self._pool("a3-highgpu-1g"), self.CLUSTER),
+            "Autopilot n4": (self._pool("n4-standard-8"), {**self.CLUSTER, "autopilot": {"enabled": True}}),
+            "n4 needing no surge node": (self._pool("n4-standard-8", nodes=0), self.CLUSTER),
+            "Spot n4 on a granted PREEMPTIBLE_CPUS": (self._pool("n4-standard-8", spot=True), self.CLUSTER),
+        }
+        quotas = [*self.QUOTAS, {"metric": "PREEMPTIBLE_CPUS", "limit": 64.0, "usage": 0.0}]
+        for label, (pool, cluster) in cases.items():
+            with self.subTest(label):
+                self.assertIsNone(cr.pool_surge_quota_unmeasured_note(pool, cluster, quotas))
+        self.assertIsNone(cr.pool_surge_quota_unmeasured_note(self._pool("n4-standard-8"), self.CLUSTER, []))
+
+    def test_a_listed_family_metric_is_measured_not_noted(self):
+        quotas = [*self.QUOTAS, {"metric": "N4_CPUS", "limit": 64.0, "usage": 0.0}]
+        self.assertIsNone(cr.pool_surge_quota_unmeasured_note(self._pool("n4-standard-8"), self.CLUSTER, quotas))
+
+
 class NamespacedPagedReadTest(unittest.TestCase):
     """Namespaced raw reads (`/api/v1/namespaces/<ns>/pods`, `/apis/metrics.k8s.io/...`)
     stay inside command_policy's allowlist and reject malformed namespace names."""
