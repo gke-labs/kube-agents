@@ -46,10 +46,7 @@ MAY_MATCH = "may_match"
 
 # Case name -> the branch or pull request that closes it. Remove the entry in the fix.
 KNOWN_GAPS = {
-    "pod_name_hash_leaves_its_replicaset": "fix/replay-norm-pod-template-hash",
-    "running_pod_from_a_non_current_replicaset": "fix/replay-norm-pod-template-hash",
     "short_and_full_sha_name_different_commits": "fix/replay-norm-commit-prefix",
-    "loopback_probe_becomes_any_address": "fix/replay-norm-special-ips",
     # Open, no fix in flight (#5216).
     "node_leaves_its_pools_instance_group": "open",
 }
