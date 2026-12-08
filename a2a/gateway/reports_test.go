@@ -619,3 +619,21 @@ func TestAReportTheNotifyRoutePostedIntoAThreadReachesTheClickOnIt(t *testing.T)
 		t.Fatalf("the click on the first post carried %+v found=%v err=%v, want the first report", got, found, err)
 	}
 }
+
+// With nothing kept for the conversation, a session turn carries no
+// pushedReport part, replyTo or not, so the session worker's reader (#6870)
+// has nothing to frame: it acts only on a turn the gateway attached a kept
+// report to (a thread reply, or a reply naming a kept report's root).
+func TestASessionTurnWithNothingKeptCarriesNoPushedReport(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawnerRoute(t, RouteSession)
+	r.adapter.roster = []string{consoleAuthor}
+	r.adapter.inbox <- InboundMessage{
+		Conversation: "console:tab-none", Kind: "dm", Backend: consoleBackend,
+		AuthorID: consoleAuthor, MessageID: "m1", Text: "and the other pool?", ReplyTo: "task-root",
+	}
+	waitFor(t, "the session spawned", func() bool { return len(spawn.calls()) == 1 })
+	if _, found, _ := lib.PushedReportOf(messageParts(t, r.awaitTask(t, spawn.calls()[0].Session))); found {
+		t.Fatal("a session turn with nothing kept carried a pushedReport part")
+	}
+}
