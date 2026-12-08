@@ -339,3 +339,49 @@ func TestAnAllowlistOutsideTheScriptRootIsRefused(t *testing.T) {
 		t.Errorf("an allowlist outside the root = %v, want an error", v)
 	}
 }
+
+// A credential shape inside the record line itself is scrubbed from the
+// child's result on its way out: the worker's verbatim record takes the
+// answer scrub like any result, and the parent then saves no file for a
+// result the scrub changed.
+func TestACredentialInTheCollectorsRecordIsScrubbedFromTheChildsResult(t *testing.T) {
+	line := func(v any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	const token = "ghp_SYNTHETIC0000000000000000"
+	record := testDriftPrefix + `{"calls":"eJyrVkrOz0nNTVWyUlAqzy/KSVGqBQBGgwbq","note":"` + token + `","digest":"0123"}`
+	response := line(map[string]any{"exit_code": 0, "stderr": "", "stdout": record + "\n"})
+	lines := []string{
+		line(map[string]any{"type": "init", "session": "s-verbatim-2", "model": "model-default"}),
+		line(map[string]any{"type": "tool_call", "id": "c1", "tool": "bash", "input": map[string]any{"command": driftCmd}}),
+		line(map[string]any{"type": "tool_result", "id": "c1", "tool": "bash", "text": response}),
+		line(map[string]any{"type": "result", "text": "Done."}),
+	}
+	path := filepath.Join(t.TempDir(), "out.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const session, taskID = "chat-verbatim-a2", "task-verbatim-2"
+	url := startServer(t)
+	c := testClient(t, url)
+	submit(t, c, session, taskID, "review cluster c1")
+	cfg := adapterConfig(url, taskID, session, stub(t, fmt.Sprintf("read first || exit 1\ncat %q\n", path)))
+	cfg.Driver = countingDriver{coreAgentDriver: newCoreAgentDriver(), onStart: func() {}}
+	cfg.VerbatimResults = testVerbatim()
+	out := waitOutcome(t, runAdapter(context.Background(), cfg), 30*time.Second)
+	task := foldTask(t, c, session, taskID)
+	if out.err != nil || out.res.State != lib.StateCompleted {
+		t.Fatalf("state=%q err=%v final=%+v", out.res.State, out.err, task.FinalMessage)
+	}
+	got := artifactText(task, lib.ArtifactResult)
+	if !strings.HasPrefix(got, testDriftPrefix) {
+		t.Errorf("the result = %q, want the worker's record at its head", got)
+	}
+	if strings.Contains(got, token) || !strings.Contains(got, answerscrub.Redacted) {
+		t.Errorf("the result = %q, want the token in the record redacted", got)
+	}
+}
