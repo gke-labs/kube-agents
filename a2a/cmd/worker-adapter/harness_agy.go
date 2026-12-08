@@ -72,7 +72,7 @@ func agyPrintTimeout(budget time.Duration) time.Duration {
 
 // env passes the pod environment through: agy reads no model-key
 // placeholder or switch from the worker.
-func (agyBuilder) env(env []string, _ func(string) bool) []string { return env }
+func (agyBuilder) env(env []string) []string { return env }
 
 // userSettings: none. agy's settings live under its HOME (see the type's
 // comment), which #6710 makes per task and resets.

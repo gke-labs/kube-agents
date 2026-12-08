@@ -466,6 +466,9 @@ What the operator renders per profile, as built (amended 10/6):
     `branch-delete`, so on a profile worker that one path is refused.
   - A report credential (no target, the `unattended` tier and a trigger; #5619) is refused on
     `/v1/exec` and the MCP relay before any of this runs.
+  - A repository-read credential (no target, `repo_read`; #8290) is refused on every route but
+    seven version-control read verbs, `/v1/exec` and the MCP relay included, before any of this
+    runs. Nothing mints it yet.
   - With a credential, every call is held to its target (`task_confinement.py`). Every
     `kubectl --context`, `--kubeconfig` and `kubeconfigContext` must name the target, and a
     call naming none gets the target, not the host cluster; `--cluster`, `--server`, `--user`

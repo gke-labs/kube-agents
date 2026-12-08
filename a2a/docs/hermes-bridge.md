@@ -248,7 +248,7 @@ do.
 The bridge connects as the static `bridge` user, whose grants are written for this
 program and nothing else: subscribe `a2a.tasks.platform.*.in`, publish
 `a2a.tasks.platform.*.events`, `$KV.runtime-state.>` both ways for the in-flight
-registry below, `_INBOX.bridge.>`, and the board route's two subjects below. Nothing wider - a bridge that can publish
+registry below, `_INBOX.bridge.>`, and the board and incident routes' two subjects each below. Nothing wider - a bridge that can publish
 submissions is a bridge that can impersonate the gateway.
 
 The board route is the Slack Home tab's read of this pod: the bridge subscribes `chat.board`
@@ -261,6 +261,20 @@ A request with a body is a board action instead (`lib.BoardAction`): a board-hea
 Drop, or a tap on the Home tab's autonomy dial. The
 bridge relays its known fields to session-kv's `POST /v1/board/actions` on a goroutine of its own,
 so a snapshot is not held behind it, and answers with what session-kv said, or the error.
+
+The incident route keeps a scheduled report the gateway posted against the thread it landed
+in, so a reply there is answered with it: the bridge subscribes `chat.incident`, checks the
+request names a channel this install's chat backend serves (the CR's Slack or Google Chat home
+channel, or the Slack or Google Chat home a gateway learned, read from its projected file:
+`A2A_BRIDGE_SLACK_HOME_CHANNEL`, `A2A_BRIDGE_GCHAT_HOME_CHANNEL`, `A2A_BRIDGE_SLACK_HOME_FILE`,
+`A2A_BRIDGE_GCHAT_HOME_FILE`; or a channel the operator's schedule destinations table names for
+the request's platform), stores it with session-kv's `POST /v1/incidents` under the address its own lookup reads, and
+answers under `chat.incident.reply.gateway.`. A request naming any other channel is refused.
+The bridge reads the table at `/etc/kube-agents/schedule-destinations/destinations.json`, a fixed
+path that no environment variable changes, on each request for a channel that is not the home
+channel. A table that is missing or does not parse names no channel, and neither does a value
+that fails the platform's home-channel shape check.
+It is bound on the same condition as the board route. The route stores Slack and Google Chat posts only, so the gateway doesn't ask it to keep a Teams post: a reply there has only the gateway's in-memory copy, which a gateway restart loses.
 
 Two of those grants are the capability check's: publish `a2a.cap.verify.platform` and
 subscribe `a2a.cap.reply.platform.>`. Both are single subjects rather than wildcards,
@@ -872,6 +886,14 @@ a status message is the bridge's own text. There are two passes:
 
 2. **Shape rules.** `answerscrub.ScrubInline` runs over the answer (the classes are listed under
    "Activity" below).
+   A credential-shaped value that a line break splits is redacted whole when each break falls
+   after a joiner (`-`, `_` or `.`) at the end of the line, across any number of lines
+   (`scrubWrappedTokens`). Each further line must be one run alone on its line, and the last may
+   end at its line's end or a closing bracket. The limit: a value folded at a fixed width, such as
+   base64 wrapped at 64 or 76 characters, breaks wherever the width falls, usually not after a
+   joiner, so its lines after the first are not joined. And after a wrapped value (or a whole
+   token that happens to end in a joiner), lines that are each one word ending in a joiner, alone,
+   are read as more of the value, and so is the lone word after them.
 
 The bridge sees a tool's result only through the activity door. Hermes's `post_tool_call`
 delivery carries the tool's whole result (`extra.result`). Under `cli` that comes from the
@@ -889,7 +911,8 @@ What the set does not cover:
   front of it.
 - An exact match misses a transformed copy of a tracked value: JSON-escaped (a value holding a
   quote or a backslash, shown in a JSON block), HTML- or percent-encoded, base64 wrapped across
-  lines, or split across lines.
+  lines, or split across lines anywhere but after a joiner (a value split after a joiner at each
+  line end is tracked joined, as the shape rules read it).
 - The door reads a delivery before its publish lock, so a delivery that arrives after the answer
   was published scrubs nothing. Hermes sends the hook from a background queue, which normally
   drains well before the model's next answer, but nothing orders the two.

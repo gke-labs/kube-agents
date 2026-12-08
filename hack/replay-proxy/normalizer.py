@@ -144,6 +144,21 @@ GCLOUD_PROGRESS_LINE_RE = re.compile(r"^Fetching server config for [a-z0-9-]+$")
 TOOL_ROLE = "tool"
 SKILL_VIEW_TOOL = "skill_view"
 SKILL_LISTING_KEYS = ("linked_files", "available_files")
+# Hermes' search_files(target="files") lists paths in ripgrep's parallel-walk
+# order by default (order="discovery", tools/file_operations_search.py
+# `_search_files_rg`), which differs from install to install for the same files.
+# Its `files` are sorted for the key (sorted_file_search) only for a call left in
+# that order, and only when the result is just `total_count` and every one of
+# those `files`: a truncated or paged result is a walk-order subset, and
+# order="modified" is newest-first, which means something.
+SEARCH_FILES_TOOL = "search_files"
+SEARCH_TARGET_ARG = "target"
+# Hermes' _handle_search_files maps the alias "find" to "files" (tools/file_tools.py).
+SEARCH_TARGETS_FILES = ("files", "find")
+SEARCH_ORDER_ARG = "order"
+SEARCH_DISCOVERY_ORDER = "discovery"
+SEARCH_FILES_KEY = "files"
+SEARCH_TOTAL_KEY = "total_count"
 NUMBER_CLASS = "NUM"
 # A swapped number with at least this many digits counts as repeated wherever an
 # answer has it as a whole token (`kill 4821`). A shorter one counts only next
@@ -189,6 +204,55 @@ AGE_WORDS_AGO_RE = re.compile(
     r"(?<![\w.])(\d+)(\s+)(seconds?|minutes?|hours?|days?|weeks?|months?|years?)(?=\s+ago\b)"
 )
 AGE_WORD_UNITS = {"second": "s", "minute": "m", "hour": "h", "day": "d", "week": "w", "month": "mo", "year": "y"}
+# An age in words (`2 hours ago`) keys by its step and by the unit word it is
+# written in, `⟦AGEmWh_1⟧`: a tool writes `52 minutes` and `2 hours` in different
+# words for a reason (relative-time libraries pick the unit from the length), so
+# two word ages in different units stay apart even inside one step. The mark is
+# upper case, which no step name (AGE_BUCKET_EDGES) is.
+AGE_WORD_CLASS_MARK = "W"
+# One number and its unit letter in an age (`4m50s` is two).
+AGE_PART_RE = re.compile(r"(\d+)([smhdy])")
+SECONDS_PER_MINUTE = 60
+SECONDS_PER_HOUR = 3600
+SECONDS_PER_DAY = 86400
+DAYS_PER_WEEK = 7
+# Also the timestamp buckets' month and year (TIME_BUCKETS). kubectl counts a
+# year as 365 days; a month, which only a sentence names, is 30.
+DAYS_PER_MONTH_BUCKET = 30
+DAYS_PER_YEAR_BUCKET = 365
+AGE_UNIT_SECONDS = {
+    "s": 1, "m": SECONDS_PER_MINUTE, "h": SECONDS_PER_HOUR, "d": SECONDS_PER_DAY,
+    "w": DAYS_PER_WEEK * SECONDS_PER_DAY, "mo": DAYS_PER_MONTH_BUCKET * SECONDS_PER_DAY,
+    "y": DAYS_PER_YEAR_BUCKET * SECONDS_PER_DAY,
+}
+# The kubelet's CrashLoopBackOff delay doubles up to a cap of 5 minutes (its
+# MaxContainerBackOff, 300 s by default), so a container still
+# crash-looping shows a last BackOff under 5m ago, and one seen 5m or more ago
+# has stopped.
+KUBELET_MAX_BACKOFF_SECONDS = 5 * SECONDS_PER_MINUTE
+# An age keys as the step of kubectl's own formatting its length falls in
+# (k8s.io/apimachinery pkg/util/duration HumanDuration), named for the units
+# kubectl writes in that step: under 2m `45s`, under 10m `4m50s`, under 3h `52m`,
+# under 8h `3h15m`, under 2d `20h`, under 8d `2d3h`, under 2y `40d`, under 8y
+# `2y10d`, then `9y`. The `4m50s` step is split once more at the kubelet's backoff
+# cap (`ms5` from 5m). The number is never keyed, but crossing an edge is: a last
+# BackOff 3m ago and one 7m ago, or a pod Pending 4m and one Pending 78m, key
+# apart, while 5m and 5m30s, or 52m and 78m, key alike. Every other edge is where
+# HumanDuration changes format, so the bucket reads the same from `5m` as from
+# `5m0s`, and a compact age another tool writes (`2h`) lands where kubectl's
+# `120m` would. An age in words also keys its unit word (AGE_WORD_CLASS_MARK).
+AGE_BUCKET_EDGES = (
+    (2 * SECONDS_PER_MINUTE, "s"),
+    (KUBELET_MAX_BACKOFF_SECONDS, "ms"),
+    (10 * SECONDS_PER_MINUTE, "ms5"),
+    (3 * SECONDS_PER_HOUR, "m"),
+    (8 * SECONDS_PER_HOUR, "hm"),
+    (48 * SECONDS_PER_HOUR, "h"),
+    (8 * SECONDS_PER_DAY, "dh"),
+    (2 * AGE_UNIT_SECONDS["y"], "d"),
+    (8 * AGE_UNIT_SECONDS["y"], "yd"),
+)
+AGE_BUCKET_LAST = "y"
 # A card view's prior-attempt heading (Hermes kanban_db `_ctx_prior_attempts`):
 # `### Attempt 2 — completed (<profile>, 2026-12-03 07:38, just now)`. The age
 # after the start time is a reading of the clock when the card was polled
@@ -249,11 +313,6 @@ TIME_CLASS = "TIME"
 # buckets at the same positions, so a position names the same field in both.
 TIME_LITERAL_CLASS = "TIMEVAL"
 TIME_POSITION_SEPARATOR = "."
-SECONDS_PER_MINUTE = 60
-SECONDS_PER_HOUR = 3600
-SECONDS_PER_DAY = 86400
-DAYS_PER_MONTH_BUCKET = 30
-DAYS_PER_YEAR_BUCKET = 365
 TIME_BUCKETS = (
     (SECONDS_PER_DAY, "hours"),
     (SECONDS_PER_DAY * DAYS_PER_MONTH_BUCKET, "days"),
@@ -581,8 +640,11 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     # Cloud Monitoring alert policy and condition ids, created afresh by
     # bench/tf/prebuilt/monitoring-alert-policy on every run:
     # alertPolicies/<id>[/conditions/<id>]. The condition is matched after the
-    # policy, so its policy id may already be a placeholder.
+    # policy, so its policy id may already be a placeholder. An answer links the
+    # same policy in the Cloud Console (`…/monitoring/alerting/policies/<id>?project=…`),
+    # where a whole-token swap does not reach an id that follows `/`.
     ("ALERTPOLICY", re.compile(r"\balertPolicies/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
+    ("ALERTPOLICY", re.compile(r"/monitoring/alerting/policies/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
     ("ALERTCOND", re.compile(r"\balertPolicies/(?:" + ALERT_ID_DIGITS + r"|" + re.escape(OPEN) + r"[A-Za-z0-9_]+"
                              + re.escape(CLOSE) + r")/conditions/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
     (NAP_CLASS, NAP_POOL_RE, 1),
@@ -747,7 +809,6 @@ SUFFIX_TOKEN_BEFORE = r"(?<![A-Za-z0-9+/=])"
 # `--replicas=-1` is not the number 1, but in `generation is 1.` it is.
 NUMBER_BEFORE = r"(?<![\w.-])"
 NUMBER_AFTER = r"(?!\w|\.\d)"
-DIGIT_RE = re.compile(r"\d")
 # Joins a mapping key's class scope and its value.
 MAPPING_KEY_SEPARATOR = "\0"
 # Classes keyed apart and never swapped into an answer by value: opaque fields,
@@ -928,6 +989,23 @@ def realign_tables(text: str, regions: List[Tuple[int, int, List[int]]]) -> str:
     return "\n".join(lines)
 
 
+def json_document_and_tail(text: str) -> Tuple[Any, Optional[str]]:
+    """A tool result's JSON document and the text Hermes appended after it (None when nothing was).
+
+    (None, None) when `text` does not start with JSON. A notice Hermes appends to
+    a result (the iteration-budget warning, toolguard guidance, its tool-loop
+    warning) makes the whole text unparseable, so the document is decoded alone.
+    """
+    parsed = Normalizer.parse_json_document(text)
+    if parsed is not None:
+        return parsed, None
+    try:
+        parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
+    except ValueError:
+        return None, None
+    return parsed, text.lstrip()[end:]
+
+
 def sorted_skill_listings(text: str) -> str:
     """A skill_view result with each SKILL_LISTING_KEYS group's file list sorted; any other text as it is.
 
@@ -936,14 +1014,9 @@ def sorted_skill_listings(text: str) -> str:
     is JSON followed by text: its JSON is sorted and written in canonical form, so two pods'
     copies key alike whichever needed the sort, and the appended text is kept as it is.
     """
-    parsed = Normalizer.parse_json_document(text)
-    tail = None
+    parsed, tail = json_document_and_tail(text)
     if parsed is None:
-        try:
-            parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
-        except ValueError:
-            return text
-        tail = text.lstrip()[end:]
+        return text
     if not isinstance(parsed, dict):
         return text
     moved = False
@@ -969,6 +1042,25 @@ def ls_parent_entry(m: "re.Match[str]") -> bool:
     # A table row's cell marks stand for spaces (mark_cell_starts).
     head = text[line_start:m.start()].replace(CELL_START_MARK, " ")
     return tail == LS_PARENT_ENTRY_TAIL and bool(LS_PARENT_ENTRY_HEAD_RE.match(head))
+
+
+def sorted_file_search(text: str) -> str:
+    """A complete search_files file listing with its `files` sorted; any other text as it is.
+
+    A listing Hermes appended a notice to is written in canonical form and the
+    notice kept, as sorted_skill_listings does, so two runs' copies key alike.
+    """
+    parsed, tail = json_document_and_tail(text)
+    if not (isinstance(parsed, dict) and set(parsed) == {SEARCH_TOTAL_KEY, SEARCH_FILES_KEY}):
+        return text
+    files = parsed[SEARCH_FILES_KEY]
+    if not (isinstance(files, list) and all(isinstance(f, str) for f in files)
+            and parsed[SEARCH_TOTAL_KEY] == len(files)):
+        return text
+    parsed[SEARCH_FILES_KEY] = sorted(files)
+    if tail is not None:
+        return json.dumps(parsed, sort_keys=True, ensure_ascii=False) + tail
+    return text if files == parsed[SEARCH_FILES_KEY] else json.dumps(parsed, ensure_ascii=False)
 
 
 def time_bucket(when: float, now: float) -> str:
@@ -1094,14 +1186,9 @@ def without_similar_files(text: str) -> Tuple[str, List[str]]:
     written in canonical form, with or without a list to drop, so two runs'
     copies key alike, and the appended text is kept as it is.
     """
-    parsed = Normalizer.parse_json_document(text)
-    tail = None
+    parsed, tail = json_document_and_tail(text)
     if parsed is None:
-        try:
-            parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
-        except ValueError:
-            return text, []
-        tail = text.lstrip()[end:]
+        return text, []
     error = parsed.get(READ_FILE_ERROR_KEY) if isinstance(parsed, dict) else None
     if not (isinstance(error, str) and error.startswith(READ_FILE_NOT_FOUND_PREFIX)):
         return text, []
@@ -1123,14 +1210,9 @@ def without_queue_fields(text: str) -> Tuple[str, bool, Any]:
     else it might write is read as a wait. A result Hermes appended a notice to
     is written in canonical form and the notice kept, as without_similar_files does.
     """
-    parsed = Normalizer.parse_json_document(text)
-    tail = None
+    parsed, tail = json_document_and_tail(text)
     if parsed is None:
-        try:
-            parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
-        except ValueError:
-            return text, False, None
-        tail = text.lstrip()[end:]
+        return text, False, None
     if not (isinstance(parsed, dict) and all(k in parsed for k in KANBAN_CREATE_RESULT_KEYS)):
         return text, False, None
     held = QUEUED_FIELD in parsed or QUEUE_FIELD in parsed
@@ -1464,8 +1546,14 @@ class Mapping:
         return False
 
 
-def age_unit(value: str) -> str:
-    return DIGIT_RE.sub("", value)[:1]
+def age_bucket(seconds: int) -> str:
+    """The AGE_BUCKET_EDGES step an age `seconds` long falls in."""
+    return next((name for edge, name in AGE_BUCKET_EDGES if seconds < edge), AGE_BUCKET_LAST)
+
+
+def age_seconds(value: str) -> int:
+    """How long a kubectl age (`4m50s`, `2d3h`) is, in seconds."""
+    return sum(int(number) * AGE_UNIT_SECONDS[unit] for number, unit in AGE_PART_RE.findall(value))
 
 
 class Normalizer:
@@ -1501,6 +1589,8 @@ class Normalizer:
         self.skill_view_calls: Set[str] = set()
         # The tool_call ids of the kanban_create calls walked so far (walk_message).
         self.kanban_create_calls: Set[str] = set()
+        # The tool_call ids of the discovery-order file searches walked so far (walk_message).
+        self.file_search_calls: Set[str] = set()
 
     # -- structure ---------------------------------------------------------
     #
@@ -1529,11 +1619,13 @@ class Normalizer:
     def walk_message(self, message: Any) -> Any:
         """Walk one request message; an assistant message's text also gets the answer-only swaps (text).
 
-        An assistant message's read_file and skill_view calls are noted, so the
-        tool message answering one is walked without a not-found's
-        `similar_files` (without_similar_files), or with its file listings
-        sorted (sorted_skill_listings); and its kanban_create calls, so the
-        result answering one is walked without `queued` and `queue`
+        An assistant message's read_file, skill_view and discovery-order
+        search_files(target="files") calls are noted, so the tool message
+        answering one is walked without a not-found's `similar_files`
+        (without_similar_files), with its file listings sorted
+        (sorted_skill_listings), or with a complete result's `files` sorted
+        (sorted_file_search); and its kanban_create calls, so the result
+        answering one is walked without `queued` and `queue`
         (without_queue_fields).
         """
         outer = self.in_answer
@@ -1542,9 +1634,10 @@ class Normalizer:
             self.note_read_file_calls(message)
             self.note_skill_view_calls(message)
             self.note_kanban_create_calls(message)
+            self.note_file_search_calls(message)
         try:
-            return self.walk(self.queue_fields_dropped(self.similar_files_dropped(self.skill_listings_sorted(
-                runtime_kernel_fixed(message)))))
+            return self.walk(self.queue_fields_dropped(self.similar_files_dropped(self.file_search_sorted(
+                self.skill_listings_sorted(runtime_kernel_fixed(message))))))
         finally:
             self.in_answer = outer
 
@@ -1584,6 +1677,30 @@ class Normalizer:
                 and isinstance(message.get(CONTENT_FIELD), str)):
             return message
         content = sorted_skill_listings(message[CONTENT_FIELD])
+        return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
+
+    def note_file_search_calls(self, message: Dict[str, Any]) -> None:
+        calls = message.get(TOOL_CALLS_KEY)
+        for call in calls if isinstance(calls, list) else []:
+            function = call.get(FUNCTION_FIELD) if isinstance(call, dict) else None
+            if not (isinstance(function, dict) and function.get(NAME_FIELD) == SEARCH_FILES_TOOL
+                    and isinstance(call.get(ID_KEY), str) and isinstance(function.get(ARGUMENTS_FIELD), str)):
+                continue
+            try:
+                arguments = json.loads(function[ARGUMENTS_FIELD])
+            except ValueError:
+                continue
+            if (isinstance(arguments, dict) and arguments.get(SEARCH_TARGET_ARG) in SEARCH_TARGETS_FILES
+                    and arguments.get(SEARCH_ORDER_ARG, SEARCH_DISCOVERY_ORDER) == SEARCH_DISCOVERY_ORDER):
+                self.file_search_calls.add(call[ID_KEY])
+
+    def file_search_sorted(self, message: Any) -> Any:
+        """`message`, with its content's `files` sorted when it is a noted file search's complete result."""
+        if not (isinstance(message, dict) and message.get(ROLE_FIELD) == TOOL_ROLE
+                and isinstance(message.get(TOOL_CALL_ID_KEY), str) and message[TOOL_CALL_ID_KEY] in self.file_search_calls
+                and isinstance(message.get(CONTENT_FIELD), str)):
+            return message
+        content = sorted_file_search(message[CONTENT_FIELD])
         return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
 
     def note_kanban_create_calls(self, message: Dict[str, Any]) -> None:
@@ -1790,7 +1907,7 @@ class Normalizer:
         return self.mapping.placeholder(OPAQUE_CLASS, whole)
 
     def age(self, value: str) -> str:
-        return self.mapping.placeholder(AGE_CLASS + age_unit(value), value)
+        return self.mapping.placeholder(AGE_CLASS + age_bucket(age_seconds(value)), value)
 
     # -- text --------------------------------------------------------------
 
@@ -1933,7 +2050,8 @@ class Normalizer:
     def age_words(self, m: "re.Match[str]") -> str:
         unit = AGE_WORD_UNITS[m.group(3).rstrip("s")]
         value = m.group(1) + m.group(2) + m.group(3)
-        return self.mapping.placeholder(AGE_CLASS + unit, value)
+        bucket = age_bucket(int(m.group(1)) * AGE_UNIT_SECONDS[unit])
+        return self.mapping.placeholder(AGE_CLASS + bucket + AGE_WORD_CLASS_MARK + unit, value)
 
     def ip(self, m: "re.Match[str]") -> str:
         value = m.group(0)

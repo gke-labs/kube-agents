@@ -189,8 +189,8 @@ class AgeTest(unittest.TestCase):
             "api-7d4b9c8f6d-q8rtz   1/1     Running   0          5m\n"
         )
         out = norm(table)
-        self.assertIn("⟦AGEd_1⟧", out)
-        self.assertIn("⟦AGEm_1⟧", out)
+        self.assertIn("⟦AGEdh_1⟧", out)
+        self.assertIn("⟦AGEms5_1⟧", out)
         self.assertNotIn("3d2h", out)
 
     def test_age_keeps_its_unit(self):
@@ -207,15 +207,57 @@ class AgeTest(unittest.TestCase):
             "  ----     ------   ----               ----     -------\n"
             "  Warning  BackOff  2m (x5 over 10m)   kubelet  Back-off\n"
         )
-        self.assertIn("⟦AGEm_1⟧ (x5 over ⟦AGEm_2⟧)", norm(table))
+        self.assertIn("⟦AGEms_1⟧ (x5 over ⟦AGEm_1⟧)", norm(table))
 
     def test_age_and_last_seen_fields(self):
-        self.assertEqual(norm('age: 5m, "lastSeen": "3h"'), 'age: ⟦AGEm_1⟧, "lastSeen": "⟦AGEh_1⟧"')
+        self.assertEqual(norm('age: 5m, "lastSeen": "3h"'), 'age: ⟦AGEms5_1⟧, "lastSeen": "⟦AGEhm_1⟧"')
         out = normalizer.Normalizer(NOW, False).walk({"age": "2d", "lastSeen": "45s"})
-        self.assertEqual(out, {"age": "⟦AGEd_1⟧", "lastSeen": "⟦AGEs_1⟧"})
+        self.assertEqual(out, {"age": "⟦AGEdh_1⟧", "lastSeen": "⟦AGEs_1⟧"})
 
     def test_ago(self):
-        self.assertEqual(norm("restarted 3 (5m ago); done 2 hours ago"), "restarted 3 (⟦AGEm_1⟧ ago); done ⟦AGEh_1⟧ ago")
+        self.assertEqual(norm("restarted 3 (5m ago); done 2 hours ago"), "restarted 3 (⟦AGEms5_1⟧ ago); done ⟦AGEmWh_1⟧ ago")
+
+    def test_crossing_one_of_kubectls_format_steps_keys_apart(self):
+        events = "  Type     Reason   Age   From     Message\n  Warning  BackOff  {}  kubelet  Back-off\n"
+        self.assertNotEqual(fp(request(events.format("4m50s"))), fp(request(events.format("52m"))))
+        pods = "NAME                   READY   STATUS    RESTARTS   AGE\nweb-7d4b9c8f6d-x2k9p   0/1     Pending   0          {}\n"
+        self.assertNotEqual(fp(request(pods.format("4m"))), fp(request(pods.format("78m"))))
+
+    def test_a_backoff_past_the_kubelets_cap_keys_apart(self):
+        events = "  Type     Reason   Age   From     Message\n  Warning  BackOff  {}  kubelet  Back-off\n"
+        for still, stopped in (("3m", "7m"), ("4m50s", "9m")):
+            with self.subTest(still=still, stopped=stopped):
+                self.assertNotEqual(fp(request(events.format(still))), fp(request(events.format(stopped))))
+
+    def test_ages_inside_one_step_key_alike(self):
+        for ages in (("2m", "3m", "4m59s"), ("5m", "5m30s", "9m59s"), ("52m", "78m", "179m"), ("3h", "3h15m", "7h59m"), ("40d", "77d")):
+            with self.subTest(ages=ages):
+                self.assertEqual(len({fp(request(f"age: {age}")) for age in ages}), 1)
+
+    def test_each_step_edge(self):
+        # Under and at each edge of k8s.io/apimachinery HumanDuration's formats.
+        edges = (("119s", "2m"), ("4m59s", "5m"), ("9m59s", "10m"), ("179m", "3h"), ("7h59m", "8h"), ("47h", "2d"), ("7d23h", "8d"),
+                 ("729d", "2y"), ("7y364d", "8y"))
+        names = ["s", "ms", "ms5", "m", "hm", "h", "dh", "d", "yd", "y"]
+        for i, (under, at) in enumerate(edges):
+            with self.subTest(under=under, at=at):
+                self.assertEqual(norm(f"age: {under}"), f"age: ⟦AGE{names[i]}_1⟧")
+                self.assertEqual(norm(f"age: {at}"), f"age: ⟦AGE{names[i + 1]}_1⟧")
+                self.assertNotEqual(fp(request(f"age: {under}")), fp(request(f"age: {at}")))
+
+    def test_a_compact_age_another_tool_writes_lands_where_kubectls_would(self):
+        self.assertEqual(fp(request("restarted 120m ago")), fp(request("restarted 2h ago")))
+
+    def test_ages_in_words_in_different_units_key_apart(self):
+        pairs = (("10 minutes", "2 hours"), ("52 minutes", "2 hours"), ("90 seconds", "1 minute"),
+                 ("3 days", "1 week"), ("2 weeks", "1 year"), ("23 hours", "1 day"))
+        for a, b in pairs:
+            with self.subTest(a=a, b=b):
+                self.assertNotEqual(fp(request(f"done {a} ago")), fp(request(f"done {b} ago")))
+
+    def test_ages_in_words_in_one_unit_and_step_key_alike(self):
+        self.assertEqual(fp(request("done 3 minutes ago")), fp(request("done 4 minutes ago")))
+        self.assertNotEqual(fp(request("done 3 minutes ago")), fp(request("done 7 minutes ago")))
 
     def test_cpu_quantity_stays_literal(self):
         top = "NAME                   CPU(cores)   MEMORY(bytes)\nweb-7d4b9c8f6d-x2k9p   120m         64Mi\n"
@@ -284,7 +326,7 @@ class AgeColumnTest(unittest.TestCase):
         line = '{"name":"' + "x" * 28 + '","uid":"6f79db96-15b3-4308-83df-7c4f203b6015","phase":"Pending"}'
         out = norm("\n".join((header, row, line)))
         self.assertIn('"uid":"⟦UID_1⟧"', out)
-        self.assertRegex(out, r"⟦AGEm_\d+⟧")
+        self.assertRegex(out, r"⟦AGEms5_\d+⟧")
 
 
 class TablePaddingTest(unittest.TestCase):
@@ -312,7 +354,7 @@ class TablePaddingTest(unittest.TestCase):
         self.assertNotEqual(norm(self.wide("10.4.4.17", pod="g7vgx")), norm(self.wide("10.4.4.17", pod="hbwvd")).replace("POD_1", "POD_2"))
 
     def test_restarts_with_a_space_inside_realign(self):
-        self.assertEqual(norm(self.wide("10.4.4.17", restarts="5 (2m ago)")), norm(self.wide("10.4.13.170", restarts="5 (9m ago)")))
+        self.assertEqual(norm(self.wide("10.4.4.17", restarts="5 (2m ago)")), norm(self.wide("10.4.13.170", restarts="5 (4m ago)")))
 
     def test_a_blank_cell_leaves_the_table_as_written(self):
         # Which column is blank is the information: re-splitting on gaps would shift cells left.
@@ -336,7 +378,7 @@ class TablePaddingTest(unittest.TestCase):
         table = (
             "  Type     Reason   Age   From     Message\n"
             "  ----     ------   ----  ----     -------\n"
-            "  Warning  BackOff  2m    kubelet  Back-off  restarting 10.4.13.170"
+            "  Warning  BackOff  12m   kubelet  Back-off  restarting 10.4.13.170"
         )
         self.assertEqual(
             norm(table),
@@ -569,6 +611,98 @@ def tool_conversation(tool_name, content, call_id="call_1__thought__QUJD"):
         {"role": "assistant", "content": "", "tool_calls": [call]},
         {"role": "tool", "tool_call_id": call_id, "content": content},
     ]}
+
+
+def file_search(files, total=None, call_id="call_1__thought__QUJD", **arguments):
+    """A search_files call with `arguments` (target="files" unless given) and Hermes' result listing `files`."""
+    arguments = dict({"path": "/opt/data/scratch/repo", "pattern": "*"}, **arguments)
+    arguments.setdefault("target", "files")
+    call = {"id": call_id, "type": "function",
+            "function": {"name": "search_files", "arguments": json.dumps(arguments)}}
+    content = json.dumps({"total_count": len(files) if total is None else total, "files": files}, ensure_ascii=False)
+    return {"model": "m", "messages": [
+        {"role": "user", "content": "open a pull request"},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call_id, "content": content},
+    ]}
+
+
+REPO_FILES = ["/opt/data/scratch/repo/README.md", "/opt/data/scratch/repo/knowledge/relay-no-pdb.md",
+              "/opt/data/scratch/repo/clusters/seeded-a/order-ledger.yaml"]
+
+
+class FileSearchOrderTest(unittest.TestCase):
+    def test_a_discovery_listing_in_another_order_keys_the_same(self):
+        self.assertEqual(fp(file_search(REPO_FILES)), fp(file_search(REPO_FILES[::-1])))
+        self.assertEqual(fp(file_search(REPO_FILES, order="discovery")),
+                         fp(file_search(REPO_FILES[::-1], order="discovery")))
+
+    def test_a_notice_hermes_appended_keeps_the_listing_sorted(self):
+        def with_notice(files, notice="\n\n[Iteration budget: 3 of 90 iterations left.]"):
+            body = file_search(files)
+            body["messages"][-1]["content"] += notice
+            return body
+        self.assertEqual(fp(with_notice(REPO_FILES)), fp(with_notice(REPO_FILES[::-1])))
+        self.assertEqual(fp(with_notice(sorted(REPO_FILES))), fp(with_notice(REPO_FILES[::-1])))
+        self.assertNotEqual(fp(with_notice(REPO_FILES)), fp(with_notice(REPO_FILES, "\n\nanother notice")))
+        self.assertNotEqual(fp(with_notice(REPO_FILES)), fp(with_notice(REPO_FILES[:2])))
+
+    def test_the_find_alias_is_a_file_search(self):
+        # Hermes maps target "find" to "files" before searching.
+        self.assertEqual(fp(file_search(REPO_FILES, target="find")), fp(file_search(REPO_FILES[::-1], target="find")))
+        self.assertNotEqual(fp(file_search(REPO_FILES, target="grep", output_mode="files_only")),
+                            fp(file_search(REPO_FILES[::-1], target="grep", output_mode="files_only")))
+
+    def test_a_different_set_of_files_keys_differently(self):
+        self.assertNotEqual(fp(file_search(REPO_FILES)), fp(file_search(REPO_FILES[:2])))
+        other = REPO_FILES[:2] + ["/opt/data/scratch/repo/clusters/seeded-a/checkout-gateway.yaml"]
+        self.assertNotEqual(fp(file_search(REPO_FILES)), fp(file_search(other)))
+
+    def test_a_modified_order_listing_keeps_its_order(self):
+        # Newest-first carries meaning: which file changed last.
+        self.assertNotEqual(fp(file_search(REPO_FILES, order="modified")),
+                            fp(file_search(REPO_FILES[::-1], order="modified")))
+
+    def test_a_truncated_or_paged_listing_keeps_its_order(self):
+        # Fewer files than total_count is a walk-order subset (the limit, or a later page).
+        self.assertNotEqual(fp(file_search(REPO_FILES, total=51)), fp(file_search(REPO_FILES[::-1], total=51)))
+
+        def truncated(files):
+            body = file_search(files)
+            body["messages"][-1]["content"] = json.dumps({
+                "total_count": 51, "files": files, "truncated": True, "total_count_is_lower_bound": True,
+                "_hint": "Results truncated. Use offset=50 to see more."})
+            return body
+        self.assertNotEqual(fp(truncated(REPO_FILES)), fp(truncated(REPO_FILES[::-1])))
+
+        def timed_out(files):
+            # A walk the timeout cut short lists every file it found, but not every file.
+            body = file_search(files)
+            body["messages"][-1]["content"] = json.dumps({
+                "total_count": len(files), "files": files, "truncated": True, "total_count_is_lower_bound": True,
+                "limit_reason": "search_timeout"})
+            return body
+        self.assertNotEqual(fp(timed_out(REPO_FILES)), fp(timed_out(REPO_FILES[::-1])))
+
+    def test_a_content_search_keeps_its_order(self):
+        self.assertNotEqual(fp(file_search(REPO_FILES, target="content", output_mode="files_only")),
+                            fp(file_search(REPO_FILES[::-1], target="content", output_mode="files_only")))
+
+    def test_a_result_answering_no_file_search_call_keeps_its_order(self):
+        def answering_other(files):
+            body = file_search(files)
+            body["messages"][-1]["tool_call_id"] = "call_2"
+            return body
+        self.assertNotEqual(fp(answering_other(REPO_FILES)), fp(answering_other(REPO_FILES[::-1])))
+
+    def test_an_answer_naming_a_listed_file_is_served_with_the_same_file(self):
+        # Placeholders number by first appearance in the sorted listing, so the
+        # restored path is the file the recorded answer named, in either walk order.
+        listing = REPO_FILES + ["/opt/data/scratch/t_3c176184/findings.json", "/opt/data/scratch/t_9a02e1f7/findings.json"]
+        recorded = normalizer.normalize_request(file_search(listing), NOW).mapping
+        replayed = normalizer.normalize_request(file_search(listing[::-1]), NOW).mapping
+        stored = recorded.apply_to_answer("read /opt/data/scratch/t_9a02e1f7/findings.json")
+        self.assertEqual(replayed.restore(stored), ("read /opt/data/scratch/t_9a02e1f7/findings.json", []))
 
 
 class SkillViewListingTest(unittest.TestCase):
@@ -1380,6 +1514,32 @@ class AlertPolicyIdTest(unittest.TestCase):
                          (f"gcloud monitoring policies describe projects/p/alertPolicies/{self.REPLAYED[0]}; "
                           f"policy {self.REPLAYED[0]} condition {self.REPLAYED[1]}", []))
 
+    def test_an_answer_linking_the_policy_in_the_console_is_saved_with_this_runs(self):
+        recorded = normalizer.normalize_request(request(alert_policy_list(*self.RECORDED)), NOW).mapping
+        replayed = normalizer.normalize_request(request(alert_policy_list(*self.REPLAYED)), NOW).mapping
+        url = "https://console.cloud.google.com/monitoring/alerting/policies/{}?project=p"
+        stored = recorded.apply_to_answer(f"[Cloud Monitoring]({url.format(self.RECORDED[0])})")
+        self.assertEqual(stored, f"[Cloud Monitoring]({url.format('⟦ALERTPOLICY_1⟧')})")
+        self.assertFalse(recorded.identifier_left_literal(stored))
+        self.assertEqual(replayed.restore(stored), (f"[Cloud Monitoring]({url.format(self.REPLAYED[0])})", []))
+
+    def test_the_console_url_and_the_resource_name_share_a_placeholder(self):
+        self.assertEqual(norm("alertPolicies/5333960352572112863 "
+                              "console.cloud.google.com/monitoring/alerting/policies/5333960352572112863?project=p"),
+                         "alertPolicies/⟦ALERTPOLICY_1⟧ "
+                         "console.cloud.google.com/monitoring/alerting/policies/⟦ALERTPOLICY_1⟧?project=p")
+
+    def test_console_urls_differing_only_in_the_policy_id_key_alike(self):
+        url = "see https://console.cloud.google.com/monitoring/alerting/policies/{}?project=p"
+        self.assertEqual(fp(request(url.format(self.RECORDED[0]))), fp(request(url.format(self.REPLAYED[0]))))
+
+    def test_other_policies_urls_stay_literal(self):
+        for text in ("https://console.cloud.google.com/iam-admin/orgpolicies/policies/5333960352572112863",
+                     "https://console.cloud.google.com/net-security/securitypolicies/policies/5333960352572112863",
+                     "organizations/123/policies/5333960352572112863",
+                     "https://console.cloud.google.com/monitoring/alerting/policies/123?project=p"):
+            self.assertEqual(norm(text), text)
+
     def test_an_answer_repeating_the_build_id_is_not_saved(self):
         recorded = normalizer.normalize_request(request(alert_policy_list(*self.RECORDED)), NOW).mapping
         self.assertTrue(recorded.answer_repeats_bare_number(f"label build-id={self.RECORDED[2]}"))
@@ -2123,7 +2283,7 @@ class NestedJsonTest(unittest.TestCase):
     def test_tool_result_json_is_normalized_inside(self):
         content = json.dumps({"output": "pod web-7d4b9c8f6d-x2k9p age: 5m", "exit_code": 0, "pid": 4821})
         self.assertEqual(
-            json.loads(norm(content)), {"exit_code": 0, "output": "pod web-⟦POD_1⟧ age: ⟦AGEm_1⟧", "pid": "⟦NUM_1⟧"}
+            json.loads(norm(content)), {"exit_code": 0, "output": "pod web-⟦POD_1⟧ age: ⟦AGEms5_1⟧", "pid": "⟦NUM_1⟧"}
         )
 
 
@@ -2364,10 +2524,10 @@ class HistorySwapTest(unittest.TestCase):
                  "name": "terminal", "arguments": json.dumps({"command": "kubectl get pod web-5f6c7d8b9c-m8n7q"})}}]},
         ]}, NOW)
         self.assertEqual(n.messages[2], {
-            "content": "web-⟦POD_1⟧ restarted ⟦AGEm_1⟧ ago, pid ⟦NUM_2⟧, see acme/app@⟦COMMIT_1⟧", "role": "assistant",
+            "content": "web-⟦POD_1⟧ restarted ⟦AGEms5_1⟧ ago, pid ⟦NUM_2⟧, see acme/app@⟦COMMIT_1⟧", "role": "assistant",
             "tool_calls": [{"function": {"arguments": json.dumps({"command": "kubectl get pod web-⟦POD_2⟧"}, ensure_ascii=False),
                                          "name": "terminal"}, "id": "⟦OPAQUE_2⟧", "type": "function"}]})
-        self.assertEqual(n.mapping.counts, {"TASK": 1, "POD": 2, "COMMIT": 1, "NUM": 2, "OPAQUE": 2, "IP": 1, "AGEm": 1})
+        self.assertEqual(n.mapping.counts, {"TASK": 1, "POD": 2, "COMMIT": 1, "NUM": 2, "OPAQUE": 2, "IP": 1, "AGEms5": 1})
 
 
 if __name__ == "__main__":

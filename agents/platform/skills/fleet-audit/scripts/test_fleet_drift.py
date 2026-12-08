@@ -3756,6 +3756,10 @@ class ClusterRecordVoteTest(unittest.TestCase):
             varied.append(moved)
         varied.append(cluster("v6", labels={"environment": "prod"}, nodePools=[pool("default-pool", image="UBUNTU_CONTAINERD")]))
         varied.append(cluster("v7", labels={"environment": "prod"}, nodePools=[pool("default-pool", autoscaling=False), pool("b", autoscaling=False)]))
+        # Network policy on, but its add-on off: the facet reads both.
+        varied.append(cluster("v8", labels={"environment": "prod"}, networkPolicy={"enabled": True},
+                              addonsConfig={"networkPolicyConfig": {"disabled": True}},
+                              networkConfig={"datapathProvider": "LEGACY_DATAPATH", "enableIntraNodeVisibility": True}))
         zonal = cluster("z0", labels={"environment": "prod"})
         zonal["zone"] = zonal.pop("location")
         varied.append(zonal)
@@ -3909,6 +3913,27 @@ class ClusterRecordVoteTest(unittest.TestCase):
             },
             "Config Connector read for another cluster": {**base, "config_connector": {T("zz"): {}}},
         }
+        key = json.dumps(["acme", "us-central1", "c0"])
+        # Values the vote would copy as they are: each its own cluster's gap,
+        # never a crash in the report or junk in the manifest.
+        for i, (what, value) in enumerate((
+            ("checks run as a string", "kubelet-cpu-cfs-quota"),
+            ("candidates as a string", "x"),
+            ("checks not applicable as a list of strings", ["x"]),
+            ("a limitation as a list", ["x"]),
+            ("a command override as a string", "x"),
+        )):
+            parts = [{}, {}, {}, {}, {}]
+            parts[i] = {key: value}
+            cases[f"cohort-independent {what}"] = {**base, "cohort_independent": parts}
+        for field, value in (
+            (fd.kcc_health.UNREADY_FIELD, "x"),
+            (fd.kcc_health.UNREADY_FIELD, ["x"]),
+            (fd.kcc_health.UNREAD_FIELD, ["x"]),
+            (fd.kcc_health.KINDS_READ_FIELD, "x"),
+            (fd.kcc_health.KINDS_READ_FIELD, [1]),
+        ):
+            cases[f"Config Connector {field} = {value!r}"] = {**base, "config_connector": {T("c0"): {field: value}}}
         for name, body in cases.items():
             with self.subTest(case=name):
                 manifest = fd.vote_records([(T("c0"), self._resealed(body))], now=NOW)
@@ -4025,6 +4050,28 @@ class ClusterRecordVoteTest(unittest.TestCase):
                 self.assertEqual(fd.main(["--vote-records", *pairs]), 0)
         manifest = json.loads(out.getvalue())
         self.assertEqual(sorted(e["name"] for e in manifest["clusters"]), [T("c0"), T("c1")])
+
+    def test_a_cluster_named_with_a_leading_digit_votes_like_any_other(self):
+        # The scope validators allow a DNS-1123 label with a leading digit, so
+        # a parent can delegate to such a cluster; its record must be readable.
+        run = self._run({"acme": [cluster("1-prod")]})
+        body, _ = fd.cluster_record("acme", "us-central1", "1-prod", run=run, now=NOW)
+        manifest = fd.vote_records([(T("1-prod"), fd.seal_record(body))], now=NOW)
+        self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [(T("1-prod"), "collected")])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "r.txt"
+            path.write_text(fd.seal_record(body))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(fd.main(["--vote-records", f"{T('1-prod')}={path}"]), 0)
+        for target in (T("prod-"), T("-prod"), "acme/-/c0", "acme-/us-central1/c0"):
+            with self.subTest(target=target):
+                self.assertIsNone(fd.RECORD_TARGET.match(target))
+
+    def test_the_summary_counts_a_cluster_without_a_record_as_a_cluster(self):
+        manifest = fd.vote_records([(T("c0"), fd.seal_record(self._one("c0"))), (T("c9"), "no record here")], now=NOW)
+        head = fd.candidate_summary(manifest)[0]
+        self.assertIn("1 cluster(s) not compared", head)
+        self.assertNotIn("project(s) unread", head)
 
     def test_the_cli_refuses_a_record_without_its_cluster(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

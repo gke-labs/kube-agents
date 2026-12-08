@@ -90,7 +90,10 @@ func TestAServerOutsideAProvisionedBusIsNamedAfterTheFloor(t *testing.T) {
 	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != busMetaReasonServerOutside {
 		t.Fatalf("condition = %+v, want False/%s", c, busMetaReasonServerOutside)
 	}
-	for _, want := range []string{"test-agent-a2a-nats-2", "test-agent-a2a-nats-1", "kubectl -n test-ns delete pod test-agent-a2a-nats-2"} {
+	// The operator's repair runs for one stray, and its outcome is the next
+	// step: this rig serves no stream reports, so the repair is held, and
+	// the message names why rather than giving a delete command.
+	for _, want := range []string{"test-agent-a2a-nats-2", "test-agent-a2a-nats-1", a2aBusRepairGuardUnreadable} {
 		if !strings.Contains(c.Message, want) {
 			t.Errorf("message lacks %q: %s", want, c.Message)
 		}
@@ -577,5 +580,66 @@ func TestABusMigrationStillHoldsTheMetaCheck(t *testing.T) {
 	rig.poll()
 	if c := rig.metaCondition(); c != nil {
 		t.Fatalf("condition = %+v during a bus migration, want none", c)
+	}
+}
+
+// A bus migration holds the meta check while it runs, with the provision Job
+// complete or not, and a report standing from before it can't be kept fresh
+// meanwhile: it is removed with its outside record when the hold starts,
+// rather than left False (and Degraded with it) for the length of a run that
+// may wait for a person. The migration reports itself (A2ABusMigrating).
+func TestABusMigrationRemovesAStandingMetaReport(t *testing.T) {
+	rig := newBusMetaRig(t, 3) // a completed provision Job
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	rig.poll()
+	rig.poll()
+	if c := rig.metaCondition(); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("setup: condition = %+v, want False", c)
+	}
+	if _, ok := rig.agent().Annotations[busMetaOutsideAnnotation]; !ok {
+		t.Fatal("setup: no outside record")
+	}
+	agent := rig.agent()
+	agent.Status.BusMigration = &agentv1alpha1.BusMigrationStatus{Leg: string(busMigrationGrow), RunID: "1-3", Phase: string(busMigrationSnapshot)}
+	if err := rig.cl.Status().Update(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	rig.poll()
+	if c := rig.metaCondition(); c != nil {
+		t.Errorf("condition = %+v once a migration holds the check, want it removed", c)
+	}
+	if rec, ok := rig.agent().Annotations[busMetaOutsideAnnotation]; ok {
+		t.Errorf("outside record %q kept once a migration holds the check", rec)
+	}
+	rig.poll()
+	if c := rig.metaCondition(); c != nil {
+		t.Errorf("condition = %+v written during the migration", c)
+	}
+}
+
+// The removal doesn't wait for a settled bus: a migration's own steps leave
+// the bus unsettled for stretches (a shrink changes the StatefulSet, and a
+// Failed run can stop with a server never Ready), and a report kept False
+// through them would hold Degraded for as long as the run waits for a person.
+func TestABusMigrationRemovesAStandingMetaReportWhileTheBusIsUnsettled(t *testing.T) {
+	rig := newBusMetaRig(t, 3)
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	rig.poll()
+	rig.poll()
+	if c := rig.metaCondition(); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("setup: condition = %+v, want False", c)
+	}
+	rig.setReady(2)
+	agent := rig.agent()
+	agent.Status.BusMigration = &agentv1alpha1.BusMigrationStatus{Leg: string(busMigrationShrink), RunID: "3-1", Phase: string(busMigrationShrinking)}
+	if err := rig.cl.Status().Update(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	rig.poll()
+	if c := rig.metaCondition(); c != nil {
+		t.Errorf("condition = %+v kept while a migration holds the check on an unsettled bus, want it removed", c)
+	}
+	if rec, ok := rig.agent().Annotations[busMetaOutsideAnnotation]; ok {
+		t.Errorf("outside record %q kept while a migration holds the check on an unsettled bus", rec)
 	}
 }

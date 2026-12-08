@@ -628,4 +628,5 @@ def is_watch(query: dict[str, Any]) -> bool:
     therefore under the watch caps here.
     """
     values = query.get("watch") or []
-    return bool(values) and values[0].lower() not in WATCH_FALSE
+    # Unicode case folding.
+    return bool(values) and values[0].casefold() not in WATCH_FALSE
