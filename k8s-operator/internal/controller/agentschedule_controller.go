@@ -130,6 +130,13 @@ const (
 )
 
 const (
+	// agentProfileDefaultMaxTurns is the worker's turn budget when its profile
+	// sets no spec.harness.maxTurns (the operator then sets no A2A_MAX_TURNS):
+	// the worker adapter's defaultMaxTurns (a2a/cmd/worker-adapter/main.go). The
+	// two modules don't share code; tests/test_default_max_turns_agree.py holds
+	// them equal.
+	agentProfileDefaultMaxTurns int32 = 20
+
 	// agentScheduleDefaultStartingDeadline and the active deadline are the
 	// CRD defaults, used when a stored object predates the defaulting.
 	agentScheduleDefaultStartingDeadline = 900 * time.Second
@@ -632,6 +639,10 @@ func unappliedRunLimits(sched *agentv1alpha1.AgentSchedule, applied time.Duratio
 	return "; " + strings.Join(notes, "; ")
 }
 
+// userScheduleAdmittedMessage is an admitted user schedule's Accepted
+// message (UserSchedulesDeferred), before any note after it.
+const userScheduleAdmittedMessage = "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the operator submits them (Track 7, #5624)"
+
 // maxTurnsAboveBudgetNote is the note for a schedule whose spec.maxTurns is
 // above its profile's per-turn budget, which its runs get instead (#8659),
 // and "" otherwise. A built-in's condition carries it through
@@ -655,13 +666,6 @@ func agentProfileTurnBudget(profile *agentv1alpha1.AgentProfile) int32 {
 	}
 	return agentProfileDefaultMaxTurns
 }
-
-// agentProfileDefaultMaxTurns is the worker's turn budget when its profile
-// sets no spec.harness.maxTurns (the operator then sets no A2A_MAX_TURNS):
-// the worker adapter's defaultMaxTurns (a2a/cmd/worker-adapter/main.go). The
-// two modules don't share code; tests/test_default_max_turns_agree.py holds
-// them equal.
-const agentProfileDefaultMaxTurns int32 = 20
 
 // ignoreUserRunNow marks a not-admitted user schedule's unhandled run-now
 // token handled, and says so in a Warning naming why the schedule isn't
@@ -1361,7 +1365,7 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 	if over {
 		return agentScheduleReasonUserLimitExceeded, fmt.Sprintf("beyond the install's %d oldest user schedules", maxUserSchedules), nil
 	}
-	msg := "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the operator submits them (Track 7, #5624)"
+	msg := userScheduleAdmittedMessage
 	if n := maxTurnsAboveBudgetNote(sched, &profile); n != "" {
 		msg += "; " + n
 	}

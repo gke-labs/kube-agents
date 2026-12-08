@@ -25,7 +25,9 @@ WORKER = ROOT / "a2a" / "cmd" / "worker-adapter" / "main.go"
 OPERATOR = ROOT / "k8s-operator" / "internal" / "controller" / "agentschedule_controller.go"
 
 WORKER_RE = re.compile(r'^\s*defaultMaxTurns\s*=\s*"(\d+)"', re.MULTILINE)
-OPERATOR_RE = re.compile(r"^\s*const\s+agentProfileDefaultMaxTurns\s+int32\s*=\s*(\d+)", re.MULTILINE)
+# Standalone ("const agentProfileDefaultMaxTurns int32 = 20") or inside a
+# const ( ... ) block, as gofmt aligns it.
+OPERATOR_RE = re.compile(r"^\s*(?:const\s+)?agentProfileDefaultMaxTurns\s+int32\s*=\s*(\d+)", re.MULTILINE)
 
 
 def read_default(path: Path, pattern: re.Pattern[str]) -> int:

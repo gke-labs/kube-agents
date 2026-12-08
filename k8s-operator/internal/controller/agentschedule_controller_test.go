@@ -1307,6 +1307,7 @@ func TestAgentScheduleTheConditionNotesRunLimitsThatAreNotApplied(t *testing.T) 
 		maxTask  int
 		budget   int32 // the profile's spec.harness.maxTurns; 0 leaves the fixture's
 		noBudget bool  // the profile sets no spec.harness.maxTurns
+		exact    string
 		want     []string
 		notWant  []string
 	}{
@@ -1322,7 +1323,9 @@ func TestAgentScheduleTheConditionNotesRunLimitsThatAreNotApplied(t *testing.T) 
 		{name: "turns within the default budget", deadline: ptr.To[int64](3600), turns: ptr.To[int32](20), noBudget: true, notWant: []string{"maxTurns"}},
 		{name: "turns above the default budget", deadline: ptr.To[int64](3600), turns: ptr.To[int32](50), noBudget: true,
 			want: []string{`spec.maxTurns 50 is above AgentProfile "fleet-audit"'s turn budget 20: each turn gets 20`}},
-		{name: "both notes", deadline: ptr.To[int64](900), turns: ptr.To[int32](300), budget: 120, want: []string{"spec.activeDeadlineSeconds 900 is not applied", "spec.maxTurns 300 is above"}},
+		// The whole message, so the join and the notes' order are pinned too.
+		{name: "both notes", deadline: ptr.To[int64](900), turns: ptr.To[int32](300), budget: 120,
+			exact: `the schedule parses and its profile allows the unattended tier; spec.activeDeadlineSeconds 900 is not applied: runs have the profile's 3600; spec.maxTurns 300 is above AgentProfile "fleet-audit"'s turn budget 120: each turn gets 120`},
 		// The install caps the profile's 3600 at 1800, so 1800 is what runs get.
 		{name: "capped equal", deadline: ptr.To[int64](1800), maxTask: 1800, notWant: []string{"not applied"}},
 		{name: "capped differs", deadline: ptr.To[int64](3600), maxTask: 1800, want: []string{"spec.activeDeadlineSeconds 3600 is not applied", "profile's 1800"}},
@@ -1346,6 +1349,9 @@ func TestAgentScheduleTheConditionNotesRunLimitsThatAreNotApplied(t *testing.T) 
 			cond := meta.FindStatusCondition(f.get(t).Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
 			if cond == nil || cond.Status != metav1.ConditionTrue {
 				t.Fatalf("Accepted = %+v; want True (a note, not a refusal)", cond)
+			}
+			if tc.exact != "" && cond.Message != tc.exact {
+				t.Errorf("message %q, want exactly %q", cond.Message, tc.exact)
 			}
 			for _, w := range tc.want {
 				if !strings.Contains(cond.Message, w) {
@@ -1833,9 +1839,40 @@ func TestAnAdmittedUserScheduleAboveItsProfilesTurnBudgetSaysSo(t *testing.T) {
 			if cond == nil || cond.Reason != agentScheduleReasonUserDeferred || !strings.HasPrefix(cond.Message, "admitted") {
 				t.Fatalf("Accepted = %+v, want %s, admitted", cond, agentScheduleReasonUserDeferred)
 			}
-			note := `spec.maxTurns 80 is above AgentProfile "fleet-audit"'s turn budget 50: each turn gets 50`
-			if got := strings.Contains(cond.Message, note); got != c.want {
-				t.Errorf("message %q: note present %v, want %v", cond.Message, got, c.want)
+			// The admission's own wording is the code's; what's pinned is the
+			// note after it and the join.
+			want := userScheduleAdmittedMessage
+			if c.want {
+				want += `; spec.maxTurns 80 is above AgentProfile "fleet-audit"'s turn budget 50: each turn gets 50`
+			}
+			if cond.Message != want {
+				t.Errorf("message %q, want exactly %q", cond.Message, want)
+			}
+		})
+	}
+}
+
+// A prompt schedule on a scriptsOnly profile can't run (the gateway refuses
+// every prompt run there), so its condition says that and carries no
+// maxTurns note: the note is about how a run is capped, and there is no run
+// (#8719).
+func TestAPromptScheduleOnAScriptsOnlyProfileCarriesNoTurnsNote(t *testing.T) {
+	for _, user := range []bool{false, true} {
+		t.Run(map[bool]string{false: "built-in path", true: "user schedule"}[user], func(t *testing.T) {
+			f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+				if user {
+					userScheduleMut(true)(s)
+				}
+				s.Spec.MaxTurns = ptr.To[int32](300)
+			})
+			f.setScriptsOnly(t, true)
+			f.at(t, hourAt(0, 45))
+			cond := acceptedOf(t, f)
+			if cond == nil || cond.Reason != agentScheduleReasonProfileScriptsOnly {
+				t.Fatalf("Accepted = %+v, want %s", cond, agentScheduleReasonProfileScriptsOnly)
+			}
+			if strings.Contains(cond.Message, "maxTurns") {
+				t.Errorf("message %q carries a maxTurns note on a schedule that can't run", cond.Message)
 			}
 		})
 	}
