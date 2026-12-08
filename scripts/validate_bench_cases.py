@@ -2352,7 +2352,8 @@ def validate_case(
         if validated_capabilities is not None and name in validated_capabilities:
             problems.append(
                 f"carries '{SUITE_KEY}: {VALIDATED_CAPABILITIES_SUITE}' and is also in "
-                f"{_display(PRESUBMIT_CASES_FILE)} or {_display(NIGHTLY_CASES_FILE)}; a validated-capabilities case "
+                f"{_display(PRESUBMIT_CASES_FILE)}, {_display(NIGHTLY_CASES_FILE)} or "
+                f"{_display(FLEET_AUDIT_LANE_CASES_FILE)}; a validated-capabilities case "
                 f"runs on that lane only, or it holds two records under one name"
             )
 

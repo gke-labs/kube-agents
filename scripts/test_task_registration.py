@@ -75,8 +75,8 @@ class TestEveryTaskIsRegistered(unittest.TestCase):
         registered = validator.registered_cases()
         self.assertIsNotNone(
             registered,
-            "Could not read hack/eval/presubmit-cases.txt and nightly-cases.txt "
-            "as case lists -- a file is missing or holds a malformed line.",
+            "Could not read hack/eval/presubmit-cases.txt, nightly-cases.txt and "
+            "fleet-audit-lane-cases.txt as case lists -- a file is missing or holds a malformed line.",
         )
         excluded = set(validator.KNOWN_UNREGISTERED) | set(validator.FIXTURE_NOT_READY)
         orphans = sorted(

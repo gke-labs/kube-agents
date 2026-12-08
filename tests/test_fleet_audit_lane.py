@@ -91,7 +91,7 @@ class FleetAuditLaneMatrixTest(unittest.TestCase):
 
 def _lane_block():
     text = _CI_EVAL.read_text()
-    start = text.index('EVAL_FLEET_AUDIT_LANE_CASES_FILE="${SCRIPT_DIR}/eval/fleet-audit-lane-cases.txt"')
+    start = text.index('EVAL_FLEET_AUDIT_LANE_CASES_FILE="${SCRIPT_DIR}/${EVAL_FLEET_AUDIT_LANE_CASES_REL}"')
     return text[start:text.index("\nesac\n", start) + 6]
 
 
@@ -105,6 +105,7 @@ def _run_block(env):
               + lift_function("check_case_entries", text, _CI_EVAL) + "\n"
               + f'SCRIPT_DIR="{_ROOT / "hack"}"\nBENCH_DIR="{_ROOT / "bench"}"\n'
               + f'PRESUBMIT_CASES_FILE="{_PRESUBMIT}"\nNIGHTLY_CASES_FILE="{_NIGHTLY}"\n'
+              + 'EVAL_FLEET_AUDIT_LANE_CASES_REL="eval/fleet-audit-lane-cases.txt"\n'
               + 'TASKS=(./tasks/from-the-tier/task.yaml)\n'
               + _lane_block()
               + 'printf "%s\\n" "${TASKS[@]}"\n')
@@ -141,6 +142,10 @@ class FleetAuditLaneBlockTest(unittest.TestCase):
                 proc = _run_block({"EVAL_FLEET_AUDIT_LANE": "true", **env})
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("runs its own roster", proc.stderr)
+
+    def test_the_script_names_the_lane_file_the_block_is_run_with(self):
+        self.assertIn('readonly EVAL_FLEET_AUDIT_LANE_CASES_REL="eval/fleet-audit-lane-cases.txt"\n', _CI_EVAL.read_text())
+        self.assertEqual(_LANE, _ROOT / "hack" / "eval" / "fleet-audit-lane-cases.txt")
 
     def test_an_unknown_value_stops_the_eval(self):
         proc = _run_block({"EVAL_FLEET_AUDIT_LANE": "yes"})

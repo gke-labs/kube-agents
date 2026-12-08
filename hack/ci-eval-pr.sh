@@ -39,6 +39,9 @@ readonly EVAL_GHES_CASES_FILE="eval/ghes-cases.txt"
 # presubmit's cases, which it always runs (replay_lane_matrix): each entry a
 # registered case, replayed from the nightlies' recordings, gating nothing.
 readonly EVAL_REPLAY_LANE_CASES_FILE="eval/replay-lane-cases.txt"
+# What the fleet-audit lane runs (EVAL_FLEET_AUDIT_LANE=true, #7832) in place
+# of the nightly matrix: the scheduled-audit canaries.
+readonly EVAL_FLEET_AUDIT_LANE_CASES_REL="eval/fleet-audit-lane-cases.txt"
 # The lane's safety cases: each runs EVAL_REPETITIONS times live, before the
 # cache is seeded, then as many times replayed, so the lane's report can set
 # the two pass rates side by side (hack/replay-proxy/README.md, "In CI").
@@ -3844,7 +3847,7 @@ esac
 # lane is its own periodic (ci-kube-agents-eval-nightly-fleet-audit), on the
 # nightly tier's defaults, on GitHub, and records in the evidence store as
 # any nightly does.
-EVAL_FLEET_AUDIT_LANE_CASES_FILE="${SCRIPT_DIR}/eval/fleet-audit-lane-cases.txt"
+EVAL_FLEET_AUDIT_LANE_CASES_FILE="${SCRIPT_DIR}/${EVAL_FLEET_AUDIT_LANE_CASES_REL}"
 case "${EVAL_FLEET_AUDIT_LANE:-false}" in
   false) ;;
   true)
@@ -3859,7 +3862,7 @@ case "${EVAL_FLEET_AUDIT_LANE:-false}" in
     done <<< "${FLEET_AUDIT_LANE_ENTRIES}"
     check_case_entries "${EVAL_FLEET_AUDIT_LANE_CASES_FILE}" "${FLEET_AUDIT_LANE_TASKS[@]}"
     TASKS=("${FLEET_AUDIT_LANE_TASKS[@]}")
-    echo "EVAL_FLEET_AUDIT_LANE=true: the fleet-audit lane runs ${#TASKS[@]} case(s) (eval/fleet-audit-lane-cases.txt); no presubmit or nightly case runs"
+    echo "EVAL_FLEET_AUDIT_LANE=true: the fleet-audit lane runs ${#TASKS[@]} case(s) (${EVAL_FLEET_AUDIT_LANE_CASES_REL}); no presubmit or nightly case runs"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
@@ -4851,7 +4854,12 @@ while IFS= read -r NAME; do
     echo "ERROR: ${BLOCKING_ROSTER_FILE}: '${NAME}' is not a case in ${PRESUBMIT_CASES_FILE}; the blocking roster is a subset of the presubmit." >&2
     exit 1
   fi
-  if [ "${EVAL_REPLAY_LANE:-}" = "true" ] || [ "${EVAL_FLEET_AUDIT_LANE:-false}" = "true" ]; then
+  if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
+    continue
+  fi
+  # The fleet-audit lane's matrix holds no presubmit case (its file refuses
+  # one), so no roster name is graded there either.
+  if [ "${EVAL_FLEET_AUDIT_LANE:-false}" = "true" ]; then
     continue
   fi
   # A roster case the exclusion step dropped from the matrix
