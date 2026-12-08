@@ -494,6 +494,19 @@ READINESS_READ_FAILED_CELL = "read failed"
 READINESS_READ_SKIPPED_CELL = "read skipped"
 READINESS_NOT_EVALUATED_CELL = "not evaluated"
 READINESS_NO_OPENING_CELL = f"none within {readiness.DAYS_PER_WEEK} days"
+NODE_POOL_READINESS_HEADING = "Node-pool readiness, per member (`members[].readiness.node_pools` in the JSON):"
+NODE_POOL_READINESS_COLUMNS = (
+    "project",
+    "cluster",
+    "location",
+    "node pool",
+    "version",
+    "readiness",
+    "skew",
+    "blockers",
+    "risks",
+    "note",
+)
 
 # The reads the per-entry rules take from the project rather than the cluster, made once per
 # project with `--readiness` on (`ProjectReads`) and handed to every member's rules through
@@ -679,7 +692,7 @@ def get_target_projects(cli_projects: list[str] | None = None, listing_errors: l
     if cli_projects:
         # Refused before anything is read: a scoped sandbox without the flags
         # must not describe a project the worker named.
-        if declared_scope.args_missing:
+        if declared_scope.bare_override_refused():
             if listing_errors is not None:
                 listing_errors.append(declared_scope.empty_error())
             return []
@@ -690,7 +703,7 @@ def get_target_projects(cli_projects: list[str] | None = None, listing_errors: l
             # main prints is the right answer, and this remedy would name a
             # scope the install does not have.
             if listing_errors is not None and declared_scope.declared:
-                listing_errors.append(fleet_scope_args.EMPTY_PROJECT_OVERRIDE_ERROR)
+                listing_errors.append(fleet_scope_args.empty_project_override_error())
             return []
         for raw in (p.strip() for p in cli_projects if p.strip()):
             project = _normalise_project_id(raw, listing_errors)
@@ -1497,6 +1510,7 @@ def assess_readiness(cluster: dict, member: dict, read: dict, at: datetime, flee
         "webhooks": webhooks,
         "maintenance": maintenance,
         "skew": skew,
+        "node_pools": readiness.evaluate_node_pool_readiness(pools, skew, rules),
         "rules": rules["rules"],
         "rule_blocking": rules["blocking"],
         "risks": rules["risks"],
@@ -1823,6 +1837,52 @@ def render_readiness(report: dict) -> str:
     return "\n".join(lines)
 
 
+def render_node_pool_readiness(report: dict) -> str:
+    """The per-node-pool readiness table printed after the cluster readiness table: one row per
+    node pool across every graded member (`members[].readiness.node_pools` carries the rows)."""
+    lines = [
+        NODE_POOL_READINESS_HEADING,
+        "",
+        "| " + " | ".join(NODE_POOL_READINESS_COLUMNS) + " |",
+        "| " + " | ".join(TABLE_SEPARATOR_CELL for _ in NODE_POOL_READINESS_COLUMNS) + " |",
+    ]
+    for m in report["members"]:
+        for pool in m["readiness"].get("node_pools") or []:
+            row = (
+                m["project"],
+                m["cluster"],
+                m["location"],
+                pool.get("name"),
+                pool.get("version"),
+                pool.get("status"),
+                _pool_skew_cell(pool.get("skew") or {}),
+                _rule_cell(pool, "blocking"),
+                _rule_cell(pool, "risks"),
+                pool.get("note", ""),
+            )
+            lines.append("| " + " | ".join(_cell(v) for v in row) + " |")
+    return "\n".join(lines)
+
+
+def _pool_skew_cell(pool_skew: dict) -> str:
+    verdict = pool_skew.get("verdict")
+    detail = pool_skew.get("detail") or ""
+    behind = pool_skew.get("minors_behind_target")
+    if verdict == readiness.SKEW_NOT_APPLICABLE:
+        return f"{readiness.SKEW_NOT_APPLICABLE} ({detail})" if detail else readiness.SKEW_NOT_APPLICABLE
+    if verdict == readiness.SKEW_UNKNOWN:
+        return f"{READINESS_NOT_EVALUATED_CELL} ({detail})" if detail else READINESS_NOT_EVALUATED_CELL
+    if verdict == readiness.SKEW_BLOCKS:
+        return detail or readiness.SKEW_BLOCKS
+    if verdict == readiness.SKEW_AT_CEILING:
+        if behind is not None:
+            return f"{readiness.SKEW_AT_CEILING} ({behind} minors behind the target)"
+        return detail or readiness.SKEW_AT_CEILING
+    if behind is not None and behind > 0:
+        return f"{readiness.SKEW_OK} ({behind} minor(s) behind the target)"
+    return readiness.SKEW_OK
+
+
 def render_addons(report: dict) -> str:
     """The add-on inventory table printed after the readiness table: one row per member, the
     image names and tags of the DaemonSets and Deployments in the add-on namespaces, as the
@@ -2100,7 +2160,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", help="Path to write the report as JSON.")
     parser.add_argument("--state-dir", default=DEFAULT_STATE_DIR, help=f"Directory holding one record per target from the previous run (default: {DEFAULT_STATE_DIR}).")
     parser.add_argument("--rollout-in-progress", action="store_true", help="Assert a rollout is under way, so an unchanged, behind member is flagged stalled even when no other member moved.")
-    parser.add_argument("--readiness", action="store_true", help=f"Also grade each member's readiness for the upgrade: drain-blocking PDBs and fail-closed webhooks with an unreachable backend in the upgrade's path, able to refuse the control plane's bootstrap RBAC writes (ClusterRoles and ClusterRoleBindings; Roles and RoleBindings in kube-system and kube-public), or (on clusters running or upgrading to GKE >= 1.35) intercepting non-add-on system CRD writes, maintenance exclusions and window, node-pool skew, then the per-entry rules of the upgrade-failure catalogue (readiness_rules/; {KUBECTL_READS_PER_MEMBER} kubectl reads per member in all, each after the webhook read failing on its own), whose blockers join the verdict and whose risks get a column of their own; three gcloud list reads per project (backend services, instances, operations), the server config per location, and `recommender insights list` (`google.container.DiagnosisInsight`, once per `(project, location)`) feed them, one `clusters describe` and one `operations list` for the cluster confirm a member listed not RUNNING with no RUNNING operation, and the add-on inventory follows the readiness table.")
+    parser.add_argument("--readiness", action="store_true", help=f"Also grade each member's readiness for the upgrade: drain-blocking PDBs and fail-closed webhooks with an unreachable backend in the upgrade's path, able to refuse the control plane's bootstrap RBAC writes (ClusterRoles and ClusterRoleBindings; Roles and RoleBindings in kube-system and kube-public), or (on clusters running or upgrading to GKE >= 1.35) intercepting non-add-on system CRD writes, maintenance exclusions and window, node-pool skew, then the per-entry rules of the upgrade-failure catalogue (readiness_rules/; {KUBECTL_READS_PER_MEMBER} kubectl reads per member in all, each after the webhook read failing on its own), whose blockers join the verdict and whose risks get a column of their own; three gcloud list reads per project (backend services, instances, operations), the server config per location, and `recommender insights list` (`google.container.DiagnosisInsight`, once per `(project, location)`) feed them, one `clusters describe` and one `operations list` for the cluster confirm a member listed not RUNNING with no RUNNING operation, and the node-pool readiness and add-on inventory tables follow the readiness table.")
     parser.add_argument("--at", help="RFC 3339 instant to evaluate maintenance exclusions and the window at (default: now). Only with --readiness.")
     parser.add_argument(READINESS_EXCLUDED_FLAG, default=None, help="project/location/cluster entries, space- or comma-separated, whose versions are graded but whose in-cluster readiness reads are skipped: the clusters spec.scope.exclude.clusters keeps the agents out of. Only with --readiness.")
     parser.add_argument("--kubeconfig-dir", help="Directory for the per-member kubeconfig files --readiness writes (default: $KUBE_AGENTS_KUBECONFIG_DIR, else $HERMES_HOME/.kubeconfigs).")
@@ -2160,6 +2220,8 @@ def main(argv: list[str] | None = None) -> int:
     if readiness_options is not None:
         print()
         print(render_readiness(report))
+        print()
+        print(render_node_pool_readiness(report))
         print()
         print(render_addons(report))
     write_failed = False

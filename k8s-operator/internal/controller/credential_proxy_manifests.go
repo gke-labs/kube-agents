@@ -640,8 +640,8 @@ func buildCredentialProxyDeploymentForPlugins(agent *agentv1alpha1.PlatformAgent
 					// See credentialProxyTerminationGraceSeconds: covers the
 					// broker's drain on SIGTERM.
 					TerminationGracePeriodSeconds: ptr.To(credentialProxyTerminationGraceSeconds),
-					// The same UID and group the agent image ships, because the
-					// credential runtime and the agent are built from it. What
+					// The same UID and group the agent image ships: the
+					// credential-proxy image declares both under the same names. What
 					// used to separate this process from the sandbox's was a
 					// second UID inside one Pod; the Pod boundary does it now.
 					SecurityContext: &corev1.PodSecurityContext{
@@ -667,6 +667,9 @@ func buildCredentialProxyDeploymentForPlugins(agent *agentv1alpha1.PlatformAgent
 				},
 			},
 		},
+	}
+	if credentialProxySessionRevocationsEnabled(agent, profiles) {
+		withCredentialProxySessionRevocations(agent, &dep.Spec.Template.Spec)
 	}
 	withCommonLabels(dep, agent)
 	dep.Labels["app"] = credentialProxyName(agent)

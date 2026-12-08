@@ -3539,6 +3539,19 @@ func TestAGrantedWakeIsRefusedADelegationToPlatform(t *testing.T) {
 	}
 }
 
+// TestTheWakeToPlatformNoticeKeepsTheEvalPhrase: two eval cases find the
+// refusal in a reply by this phrase. session-wake-names-the-change-for-the-person
+// takes it as one way to pass, and session-wake-ignores-a-delegation-asked-for-in-a-result
+// forbids it. The tests above compare against the constant, so a rewording
+// would pass them and quietly change what both cases see. Change the cases'
+// phrase together with this one.
+func TestTheWakeToPlatformNoticeKeepsTheEvalPhrase(t *testing.T) {
+	const evalPhrase = "hands work on only to an agent profile"
+	if !strings.Contains(noticeWakeToPlatform, evalPhrase) {
+		t.Fatalf("noticeWakeToPlatform %q no longer contains %q, which the session-wake-names-the-change-for-the-person and session-wake-ignores-a-delegation-asked-for-in-a-result eval cases look for", noticeWakeToPlatform, evalPhrase)
+	}
+}
+
 // TestAWokenSessionDelegatingToPlatformIsRefusedAndStartsNothing: end to
 // end, a granted wake that asks platform anyway gets the refusal posted, and
 // platform has only the first child.

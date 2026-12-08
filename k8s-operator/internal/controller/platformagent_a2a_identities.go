@@ -302,6 +302,16 @@ const (
 	a2aBoardSubject       = "chat.board"
 	a2aBoardReplySubjects = "chat.board.reply.gateway.>"
 
+	// The incident route (a2a/gateway/report_incident.go,
+	// a2a/hermes-bridge/report_incident.go, a2a/lib/incident.go): a posted
+	// scheduled report, kept by the bridge in the agent pod's incident
+	// store against the thread it landed in. The board route's shape: the
+	// gateway publishes the first and reads the second, the bridge reads
+	// the first and publishes the second, and no other principal holds
+	// either, so no credential reaches session-kv but the bridge's.
+	a2aIncidentSubject       = "chat.incident"
+	a2aIncidentReplySubjects = "chat.incident.reply.gateway.>"
+
 	// a2aBridgeUser is the Hermes bridge sidecar's principal. Static, not
 	// callout — see bridgeIdentity for why a token cannot separate it from
 	// the container above.
@@ -537,8 +547,8 @@ func operatorIdentity() (a2aIdentity, bool) {
 		},
 		subscribe: []string{"_INBOX." + a2aOperatorBusUser + ".>"},
 	}
-	// With schedules on (A2A_AGENT_SCHEDULES, the switch that registers the
-	// AgentSchedule reconciler), the operator is the schedule source on
+	// Unless schedules are off (A2A_AGENT_SCHEDULES=false, the switch that
+	// skips registering the AgentSchedule reconciler), the operator is the schedule source on
 	// attested trigger ingress (#5617): it submits a due run, asks after
 	// the runs it started and stops one on request (#6052), and reads the
 	// gateway's answers in its source's reply namespace. Nothing else holds
@@ -587,6 +597,12 @@ func a2aIdentities(agent *agentv1alpha1.PlatformAgent) []a2aIdentity {
 		agentIdentity(agent, ns),
 		bridgeIdentity(),
 		verifierIdentity(agent, ns),
+	}
+	// The broker's session-credential revocation process
+	// (credential_proxy_session_revocations.go), unless the broker's
+	// ServiceAccount is another principal's.
+	if id, ok := sessionRevocationsIdentityFor(agent, ns); ok {
+		ids = append(ids, id)
 	}
 	// The operator, when the manager was deployed knowing its own
 	// ServiceAccount (agentprofile_identities.go). An install whose manager
@@ -699,6 +715,17 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// The gateway answers only on the asking source's own prefix
 		// (lib.ValidTriggerReplySubject).
 		a2aTriggerReplySubjects,
+		// A posted scheduled report to keep against its thread
+		// (a2aIncidentSubject), answered by the bridge on
+		// a2aIncidentReplySubjects. The bridge stores it only in a channel
+		// this install's chat backend serves.
+		a2aIncidentSubject,
+		// A session turn's end (a2a/gateway/session_credential.go,
+		// publishSessionTurnEnd): core NATS, outside a2a.*, read by the
+		// broker's revocation process alone (sessionRevocationsIdentity).
+		// The gateway is its one writer, which is what makes an end on it
+		// the gateway's.
+		a2aSessionTurnEndSubject,
 	}
 	publish = append(publish, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read (a2a/gateway/profiledir.go): the
@@ -786,6 +813,8 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			a2aTriggerSubmitWildcard,
 			a2aTriggerStatusWildcard,
 			a2aTriggerStopSubjects,
+			// The bridge's answer to an incident write.
+			a2aIncidentReplySubjects,
 			"_INBOX.gateway.>",
 		},
 		// Defence in depth rather than a live subtraction. This deny was
@@ -935,8 +964,10 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 // (no max age), and the gateway deletes keys as a matter of course - a
 // task's, a door task's, a session's, a warm pod's - so every delete leaves a
 // marker that stays until something purges it, and DiscardNew means the
-// bucket refuses every write once markers fill it. The bus runs nats 2.10,
-// which has no marker TTL, so the only bound is a filtered purge.
+// bucket refuses every write once markers fill it. The bus's nats 2.11 has a
+// marker TTL, but turning it on can't be undone on a stream, so it waits
+// until no release that might roll back runs 2.10 (#8031); until then the
+// only bound is a filtered purge.
 //
 // Its own principal rather than a verb on provision or the gateway: provision
 // creates every stream and holds no purge anywhere, which is what keeps it
@@ -1277,6 +1308,11 @@ func bridgeIdentity() a2aIdentity {
 	// it forged would show on the Home tab to the members the gateway admits,
 	// and an outcome it forged on a tapped row; it cannot ask for a tap.
 	publish = append(publish, a2aBoardReplySubjects)
+	// The answer to the gateway's incident write (a2aIncidentSubject):
+	// whether session-kv's POST /v1/incidents kept the report. The same
+	// pod boundary as the board's answer: a forged answer misleads only
+	// the gateway's log line.
+	publish = append(publish, a2aIncidentReplySubjects)
 
 	return a2aIdentity{
 		user:     a2aBridgeUser,
@@ -1299,6 +1335,8 @@ func bridgeIdentity() a2aIdentity {
 			"a2a.cap.reply." + a2aBridgeAddressee + ".>",
 			// The gateway's board request.
 			a2aBoardSubject,
+			// The gateway's incident write.
+			a2aIncidentSubject,
 			"_INBOX." + a2aBridgeUser + ".>",
 		},
 		// Defence in depth rather than a live subtraction. This deny was

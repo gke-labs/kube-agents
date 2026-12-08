@@ -116,7 +116,10 @@ const (
 
 // kubeProxyGateEnvVars are the variables the kube-proxy binary's task
 // credential gate reads (kube-proxy/taskgate), which are the ones
-// credentialProxyProfileEnv renders.
+// credentialProxyProfileEnv renders. The platform namespace, which the gate's
+// log read rule also reads, is not one of them: every render sets it itself
+// (kubeProxyPlatformNamespaceEnv), so a pass that carries these over from the
+// live Deployment carries no second copy of it.
 var kubeProxyGateEnvVars = []string{
 	credentialProxyProfileAudienceEnvVar,
 	credentialProxyProfileIdentitiesEnvVar,
@@ -338,7 +341,8 @@ func (r *PlatformAgentReconciler) routeDispatchJobTemplates(ctx context.Context,
 
 // withProfileWorkerKubeProxy points a worker pod's kubectl at kube-proxy when
 // routed: KUBE_PROXY_URL and KUBE_PROXY_CA_FILE, which start worker-adapter's
-// loopback, KUBE_PROXY_MODE for the kubectl wrapper, and the CA copy in the
+// loopback, KUBE_PROXY_MODE for the kubectl wrapper, SANDBOX_MEMORY_LIMIT_BYTES
+// for its admission, and the CA copy in the
 // profile namespace mounted read-only, so it is outside the per-task reset
 // (profileWorkerResetPaths). Applied to the rendered pod, as
 // withInferenceKeyEnv is, by the warm pools and the Job templates alike.
@@ -355,6 +359,13 @@ func withProfileWorkerKubeProxy(spec *corev1.PodSpec, agent *agentv1alpha1.Platf
 			corev1.EnvVar{Name: kubeProxyURLEnv, Value: kubeProxyURL(agent)},
 			corev1.EnvVar{Name: kubeProxyCAFileEnv, Value: kubeProxyCACertFile},
 			corev1.EnvVar{Name: kubeProxyModeEnv, Value: kubeProxyMode},
+			// The container's own memory limit, for the kubectl admission
+			// the wrapper runs on this path (#8100): under gVisor the guard
+			// can't read it from the cgroup, and without it the admission
+			// holds every read to a fail-closed figure.
+			corev1.EnvVar{Name: shellSandboxMemoryLimitEnvVar, ValueFrom: &corev1.EnvVarSource{
+				ResourceFieldRef: &corev1.ResourceFieldSelector{ContainerName: c.Name, Resource: containerMemoryLimitResource},
+			}},
 		)
 		c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: kubeProxyCAVolumeName, MountPath: kubeProxyCAMountPath, ReadOnly: true})
 	}
@@ -433,8 +444,10 @@ func (r *PlatformAgentReconciler) profileFenceKubeProxyEgress(ctx context.Contex
 
 // kubeProxyProfileEnv is the task credential gate's environment on kube-proxy:
 // the broker's profile-role variables, unchanged. The binary reads those four
-// and no other for the gate, and takes the profile audience's callers from the
-// identity map's keys, so the workers go on no caller list here.
+// for the gate, and takes the profile audience's callers from the identity
+// map's keys, so the workers go on no caller list here. The gate's log read
+// rule also reads the platform namespace, which every kube-proxy render
+// carries (kubeProxyPlatformNamespaceEnv).
 func kubeProxyProfileEnv(gate credentialProxyProfileConfig) []corev1.EnvVar {
 	return credentialProxyProfileEnv(gate)
 }

@@ -220,6 +220,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess  # noqa: F401 -- the tests patch subprocess.run through this module's name
 import sys
 import tempfile
@@ -271,6 +272,37 @@ GUARDS_FILENAME = "guards.json"
 REPORTS_SUBDIR = "reports"
 # One run at a time per store: an exclusive, non-blocking lock on this file.
 LOCK_FILENAME = ".lock"
+
+# On profile work (#5619: a task credential and FLEET_AUDIT_REPORT_STORE=broker;
+# the shell sandbox has the switch and no task, and keeps the files) the run
+# has no /opt/data: its state and report are records in the audit-report
+# store, `state-<task>` and `report-<task>` under the trigger's stream. The
+# current one is the newest published run's record, else the shell's
+# one-time seed (report_status.current_run_record). Only a full scheduled run
+# writes them; the schedule's concurrency policy, not the lock, keeps two
+# runs apart. A record's own version, beside the ledger's and the guards'.
+STATE_RECORD_VERSION = 1
+REPORT_RECORD_VERSION = 1
+# The report record's index: the report JSON's fields a reader reads to decide
+# freshness and coverage. The per-incident detail is the Markdown's.
+REPORT_INDEX_KEYS = ("generated_at", "fleet", "scoped", "scope_reason", "outside_fleet", "families")
+REPORT_INDEX_REVIEW_KEYS = ("cluster", "gate")
+BASELINE_NOT_SAVED_TEXT = "baseline not saved: {error}"
+# The canary row's stream (`<audit>-canary`, the built-in table's convention).
+CANARY_STREAM_SUFFIX = "-canary"
+BROKER_KEY_UNREADABLE_TEXT = "the install's report-store key could not be read: {error}. Nothing written."
+BROKER_STATE_UNREADABLE_TEXT = "the audit-report store's state for {stream} could not be read: {error}. Nothing written."
+BROKER_STATE_SHAPE_TEXT = "the audit-report store's state record {run} for {stream} is not a version-{version} state: {error}. Nothing written."
+EXPORT_DONE_TEXT = "seeded {stream} in the audit-report store: state-{run} and report-{run}"
+EXPORT_STATE_UNREADABLE_TEXT = "{path} can't be seeded: {error}. Nothing written."
+LATEST_REPORT_TWIN_TEXT = "the report's JSON twin {path} can't be read: {error}. Nothing written."
+LATEST_REPORT_RECORD_SOURCE = "the report record report-{run} of {stream} in the audit-report store"
+EXPORT_ALREADY_TEXT = "{stream} already has its {kind} seed in the audit-report store ({run}); nothing written"
+EXPORT_RESET_PENDING_TEXT = "a reset is pending ({path}): run the baseline the reset asks for before seeding, so the seed is not an archived state"
+LATEST_REPORT_WITH_OTHERS_TEXT = "--latest-report takes no other mode, path or scope flag: it prints the newest full report and does nothing else"
+EXPORT_WITH_OTHERS_TEXT = "--export-state takes no other mode flag: it seeds the audit-report store and does nothing else"
+EXPORT_NOTHING_TEXT = "no ledger at {path}: nothing to seed"
+EXPORT_UNAVAILABLE_TEXT = "the audit-report store could not take the seed: {error}"
 REPORT_IS_LINK_TEXT = "--report must not be named {name}: that is the link a full run points at the newest report"
 LOCK_HELD_TEXT = "another retrospective run holds {path} since {since}; waited {minutes} min for it; nothing written"
 # `--probe-lock`, the SOP's probe before `start`: a non-blocking flock attempt
@@ -284,6 +316,10 @@ LOCK_PROBE_RESET_PENDING_FORMAT = "{line}; a reset is pending ({marker}): the ne
 LOCK_PROBE_HELD_TEXT = "another retrospective run holds {path} since {since}; nothing started"
 PROBE_LOCK_WITH_OTHERS_TEXT = "--probe-lock takes no other mode flag: it tests the lock and nothing else"
 PROBE_LOCK_EXCLUSIVE = ("full", "after_upgrade", "cluster", "since", "dry_run", "reset_ledger", "report", "output", "manifest_file", "no_report")
+# What `--export-state` refuses beside it: every flag the lock probe refuses,
+# and the paths and scope it would otherwise ignore, since it always reads the
+# default store, whole (#5619).
+EXPORT_EXCLUSIVE = PROBE_LOCK_EXCLUSIVE + ("project", "ledger", "guards", "scope_projects", "scope_unread", "scope_exclude_clusters", "scope_network_hosts")
 # The reset is the same kind of flag: it archives the store and runs nothing,
 # so a run-mode flag beside it would be ignored silently. --dry-run, --ledger
 # and --guards are its own.
@@ -819,6 +855,10 @@ MANIFEST_OUTCOME_OUT_OF_SCOPE = "out-of-scope"
 PROJECT_TARGET_PREFIX = "project/"
 UNENUMERATED_PROJECTS_TARGET = PROJECT_TARGET_PREFIX + "UNENUMERATED_PROJECTS"
 UNENUMERATED_TARGET_LOCATION = "global"
+# The target standing for a state or report record the store did not take
+# (#5619), named the same way: a `gate-failed` entry the document lists under
+# `scope.skipped`, so `finish` publishes the run as partial and never as clean.
+BASELINE_NOT_SAVED_TARGET = PROJECT_TARGET_PREFIX + "BASELINE_NOT_SAVED"
 # The fleet-audit harness holds a finding only while a candidate carries the
 # same (check, cluster, namespace, object): a guard records the check its
 # finding was filed under, and a held guard the run still observes, or cannot
@@ -1700,6 +1740,395 @@ class StateUnreadable(Exception):
     set-aside ledger or guards file is a crash record, not a re-baseline, and
     a run proceeds as a first run only when neither file nor a record of it
     exists."""
+
+
+class BrokerState(NamedTuple):
+    """Where a profile run keeps its state and report records (#5619)."""
+
+    store: Any
+    stream: str
+    repo: str
+    run: str | None
+    # Whether this run may write the records: a scheduled run of this audit's
+    # stream or its canary's. An on-demand run reads them and writes none.
+    writes: bool
+
+
+def _sibling_scripts() -> None:
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+
+
+def broker_state() -> BrokerState | None:
+    """The run's records' home on profile work, else None (the file store). Raises StateUnreadable.
+
+    Profile work is a task: this pod has a task credential and the report
+    store is the broker's. The shell sandbox has the same store switch on
+    and no task credential, and its scheduled runs keep the file store, the
+    lock and every check on it, as before. The stream is the schedule
+    trigger's when it is this audit's or its canary's (a canary keeps its own
+    baseline); a run with no such trigger reads this audit's stream and
+    writes nothing. The store key is the install's own, the one `finish`
+    publishes to, by the rule the broker applies.
+    """
+    _sibling_scripts()
+    import report_status  # noqa: PLC0415 -- a sibling script, imported where it is used
+
+    run = report_status.task_id_from_credential()
+    if not run:
+        return None
+    store, _ = report_status.select_report_store(None)
+    if not isinstance(store, report_status.BrokerReportStore):
+        return None
+    import audit_report  # noqa: PLC0415
+
+    trigger = report_status.task_trigger_stream()
+    writes = trigger in (AUDIT_ID, AUDIT_ID + CANARY_STREAM_SUFFIX)
+    try:
+        repo = audit_report.shadow_store_repo(AUDIT_ID)
+    except Exception as exc:  # noqa: BLE001 -- any refusal to name the key stops the run with one line
+        raise StateUnreadable(BROKER_KEY_UNREADABLE_TEXT.format(error=exc)) from None
+    return BrokerState(store, trigger if writes else AUDIT_ID, repo, run, writes)
+
+
+def load_broker_state(state: BrokerState) -> tuple[dict, dict]:
+    """The ledger and guards of the current state record; empty ones on a first run. Raises StateUnreadable.
+
+    A store that can't answer, or a record that isn't a state of this version,
+    stops the run with nothing written, as an unreadable state file does: a run
+    from no state would announce every held finding resolved. The broker
+    redacts credential shapes from what a profile reads, as from every store
+    read; the state holds versions, owners and check slugs, not evidence text.
+    """
+    _sibling_scripts()
+    import report_status  # noqa: PLC0415
+
+    try:
+        current = report_status.current_run_record(state.store, report_status.STATE_RECORD_PREFIX, state.stream, state.repo)
+    except (report_status.ReportStoreError, ValueError) as exc:
+        raise StateUnreadable(BROKER_STATE_UNREADABLE_TEXT.format(stream=state.stream, error=exc)) from None
+    if current is None:
+        return empty_ledger(), empty_guards()
+    run, data = current
+
+    def shape(error: str) -> StateUnreadable:
+        return StateUnreadable(BROKER_STATE_SHAPE_TEXT.format(run=run, stream=state.stream, version=STATE_RECORD_VERSION, error=error))
+
+    try:
+        record = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise shape("not JSON") from None
+    if not isinstance(record, dict) or record.get("version") != STATE_RECORD_VERSION:
+        raise shape("an unknown record version")
+    ledger, guards = record.get("ledger"), record.get("guards")
+    if not isinstance(ledger, dict) or ledger.get("version") != LEDGER_VERSION:
+        raise shape(f"no version-{LEDGER_VERSION} ledger")
+    if not isinstance(guards, dict) or guards.get("version") != GUARDS_VERSION:
+        raise shape(f"no version-{GUARDS_VERSION} guards")
+    return ledger, guards
+
+
+def report_index(result: dict) -> dict:
+    """The report JSON's fields its readers read, and none of the per-incident detail.
+
+    A field of the wrong type (a twin read from disk, not the result a run
+    just built) reads as absent, never as a traceback.
+    """
+
+    def rows(value: object) -> list[dict]:
+        return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
+
+    def count(value: object) -> int:
+        return len(value) if isinstance(value, list) else 0
+
+    sections = result.get("sections") if isinstance(result.get("sections"), dict) else {}
+    return {
+        **{key: result.get(key) for key in REPORT_INDEX_KEYS},
+        "reviews": [{key: review.get(key) for key in REPORT_INDEX_REVIEW_KEYS} for review in rows(result.get("reviews"))],
+        # The clusters the run did not review, and those mid-upgrade (`settling`
+        # past the operation, inside the floor): what an on-demand answer says
+        # about a cluster the report has no review of.
+        "unchanged": [row.get("cluster") for row in rows(result.get("unchanged"))],
+        "upgrading": [{"cluster": row.get("cluster"), "settling": bool(row.get("settling"))} for row in rows(result.get("upgrading"))],
+        "counts": {"errors": count(sections.get("errors")), "warnings": count(sections.get("warnings"))},
+    }
+
+
+def _record_bytes(doc: dict) -> bytes:
+    return (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def save_broker_records(state: BrokerState, run: str | None, ledger: dict, guards: dict, markdown: str, index: dict) -> str | None:
+    """Write `run`'s state and report records; the reason they weren't saved, or None.
+
+    A record over its cap, or a run with no task id, is refused here, before
+    any request.
+    """
+    _sibling_scripts()
+    import report_status  # noqa: PLC0415
+
+    if not run:
+        return "this run has no task id to name its records by"
+    try:
+        records = run_records(run, ledger, guards, markdown, index)
+    except ValueError as exc:
+        return str(exc)
+    for prefix, data in records:
+        try:
+            state.store.write_run_record(prefix, state.stream, state.repo, run, data)
+        except (report_status.ReportStoreError, ValueError) as exc:
+            return f"the store refused {prefix}{run}: {exc}"
+    return None
+
+
+def export_state(store_dir: Path, stream: str = AUDIT_ID) -> tuple[int, str]:
+    """`--export-state`: seed `stream`'s records from this file store, once. (exit code, line).
+
+    Run from the platform shell before the shell's volume retires: the
+    ledger, guards and newest full report become `state-seed` and
+    `report-seed`, which a profile run reads until a run of its own saves a
+    record. The file store is read as a run reads it: under the lock, and
+    refused where a run would refuse it (a crash record, guards absent beside
+    a ledger, a reset pending its baseline). Safe to retry: each record the
+    store lacks is written, and one already there is left as it is.
+    """
+    _sibling_scripts()
+    import audit_report  # noqa: PLC0415
+    import report_status  # noqa: PLC0415
+
+    ledger_path, guards_path = store_dir / LEDGER_FILENAME, store_dir / GUARDS_FILENAME
+    if not ledger_path.exists() and not any(ledger_path.parent.glob(ledger_path.name + UNREADABLE_GLOB_SUFFIX)):
+        return 0, EXPORT_NOTHING_TEXT.format(path=ledger_path)
+    lock_path = store_dir / LOCK_FILENAME
+    try:
+        lock = acquire_lock(lock_path)
+    except (OSError, StateUnreadable) as exc:
+        return EXIT_USAGE, EXPORT_UNAVAILABLE_TEXT.format(error=exc)
+    if lock is None:
+        return 1, lock_held_line(lock_path, LOCK_WAIT)
+    try:
+        # Checked once the lock is held: a reset or a run holding it may have
+        # moved the files while this waited, and a missing file reads as empty.
+        refusal = _export_refusal(store_dir, ledger_path, guards_path)
+        if refusal is not None:
+            return refusal
+        # The seed publishes what it reads to the store, so the state files are
+        # read as the report is: never through a symlink at their names.
+        _refuse_symlinked_store_path(store_dir)
+        ledger = _load_state_no_follow(ledger_path, LEDGER_VERSION)
+        guards = _load_state_no_follow(guards_path, GUARDS_VERSION)
+        markdown, index = latest_full_report(store_dir / REPORTS_SUBDIR)
+        store = report_status.BrokerReportStore(os.environ.get(report_status.BROKER_URL_ENV, ""))
+        repo = audit_report.shadow_store_repo(AUDIT_ID)
+        records = run_records(report_status.SEED_RUN, ledger, guards, markdown, index)
+        written = []
+        for prefix, data in records:
+            if store.read_run_record(prefix, stream, repo, report_status.SEED_RUN) is None:
+                store.write_run_record(prefix, stream, repo, report_status.SEED_RUN, data)
+                written.append(prefix)
+    except (StateUnreadable, PermissionError, OSError, ValueError, report_status.ReportStoreError) as exc:
+        return EXIT_USAGE, EXPORT_UNAVAILABLE_TEXT.format(error=exc)
+    except Exception as exc:  # noqa: BLE001 -- the install's key unreadable: one line, never a traceback
+        return EXIT_USAGE, EXPORT_UNAVAILABLE_TEXT.format(error=exc)
+    finally:
+        lock.close()
+    if not written:
+        return 0, EXPORT_ALREADY_TEXT.format(stream=stream, kind="state and report", run=report_status.SEED_RUN)
+    return 0, EXPORT_DONE_TEXT.format(stream=stream, run=report_status.SEED_RUN)
+
+
+def _read_no_follow(path: Path) -> str | None:
+    """A regular file's text, opened without following a symlink at its name; None when it is absent."""
+    try:
+        # O_NONBLOCK: a FIFO planted at the name would otherwise block the
+        # open until a writer came, before the fstat check below could
+        # refuse it, as audit_report_store's reads guard against too.
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise StateUnreadable(f"{path} can't be read: {exc}. Nothing written.") from None
+    with os.fdopen(descriptor, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise StateUnreadable(f"{path} is not a regular file, so it is not read. Nothing written.")
+        try:
+            return handle.read().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise StateUnreadable(f"{path} can't be read: {exc}. Nothing written.") from None
+
+
+def _latest_full_files(reports_dir: Path) -> tuple[str | None, str, dict | None]:
+    """The newest full report's link target, Markdown and parsed JSON twin. Raises StateUnreadable.
+
+    The link is read as `prune_reports` reads it: `os.readlink`, and only a
+    full report's name in `reports/` (REPORT_NAME_RE, not scoped). Both files
+    are opened without following a symlink, and a symlinked `reports/` is
+    refused. A root-run export then can't be pointed, by a link the agent's
+    account planted, at a file outside the store and publish it. No link, or
+    one that names nothing it may read, is `(None, "", None)`. A twin that
+    isn't a JSON object is refused, never read as empty.
+    """
+    _refuse_symlinked_store_path(reports_dir)
+    try:
+        target = os.readlink(reports_dir / LATEST_REPORT_LINK)
+    except OSError:
+        return None, "", None
+    m = REPORT_NAME_RE.match(target)
+    if not m or m.group(2) or m.group(3) != "md":
+        return None, "", None
+    markdown = _read_no_follow(reports_dir / target) or ""
+    text = _read_no_follow(reports_dir / f"{m.group(1)}.json")
+    if text is None:
+        return target, markdown, None
+    try:
+        twin = json.loads(text)
+    except ValueError as exc:
+        raise StateUnreadable(LATEST_REPORT_TWIN_TEXT.format(path=reports_dir / f"{m.group(1)}.json", error=exc)) from None
+    if not isinstance(twin, dict):
+        raise StateUnreadable(LATEST_REPORT_TWIN_TEXT.format(path=reports_dir / f"{m.group(1)}.json", error="not a JSON object"))
+    return target, markdown, twin
+
+
+def _load_state_no_follow(path: Path, version: int) -> dict:
+    """A state file of `version`, opened without following a symlink at its name. Raises StateUnreadable.
+
+    Absent here is refused, never read as empty: the export asks for it only
+    once `_export_refusal` has found it present.
+    """
+    text = _read_no_follow(path)
+    if text is None:
+        raise StateUnreadable(EXPORT_STATE_UNREADABLE_TEXT.format(path=path, error="it is gone"))
+    try:
+        doc = json.loads(text)
+    except ValueError as exc:
+        raise StateUnreadable(EXPORT_STATE_UNREADABLE_TEXT.format(path=path, error=exc)) from None
+    if not isinstance(doc, dict) or doc.get("version") != version:
+        raise StateUnreadable(EXPORT_STATE_UNREADABLE_TEXT.format(path=path, error=f"not a version-{version} file"))
+    return doc
+
+
+def latest_full_report(reports_dir: Path) -> tuple[str, dict]:
+    """The newest full report's Markdown and its JSON twin's index, as the seed carries them (`_latest_full_files`)."""
+    _, markdown, twin = _latest_full_files(reports_dir)
+    return markdown, report_index(twin or {})
+
+
+def latest_report(store_dir: Path) -> dict:
+    """`--latest-report`: the newest full report, where this run's store keeps it. Raises StateUnreadable.
+
+    `{source, generated_at, markdown, index, guards}`: the Markdown a reader
+    quotes, the index of the report JSON's fields that decide freshness and
+    coverage, and the guards of the same run. On profile work these are the
+    current report record and the same run's state record in the
+    audit-report store (#5619); in the shell, the newest full report under
+    `reports/` and its JSON twin, whose `guards` are the file as that run
+    wrote it. `source` names where it came from, for the answer to cite; None,
+    with empty fields, when no full run has saved a report yet. An index key
+    a record predates, or guards no record holds, read as null: unknown, not
+    none. Read-only, and no lock: it reads what the last finished run left.
+    """
+    _sibling_scripts()
+    broker = broker_state()
+    if broker is not None:
+        return _latest_report_record(broker)
+    reports_dir = store_dir / REPORTS_SUBDIR
+    target, markdown, twin = _latest_full_files(reports_dir)
+    if not markdown:
+        return {"source": None, "generated_at": None, "markdown": "", "index": report_index({}), "guards": []}
+    if twin is None:
+        # The Markdown has no JSON twin beside it (a run that wrote its JSON
+        # with --output elsewhere, or one between its two writes): its index
+        # and guards are unknown, never none.
+        return {"source": str(reports_dir / target), "generated_at": None, "markdown": markdown,
+                "index": {key: None for key in report_index({})}, "guards": None}
+    guards = twin.get("guards")
+    return {
+        "source": str(reports_dir / target),
+        "generated_at": twin.get("generated_at"),
+        "markdown": markdown,
+        "index": report_index(twin),
+        "guards": guards if isinstance(guards, list) else None,
+    }
+
+
+def _latest_report_record(broker: BrokerState) -> dict:
+    """`latest_report` on profile work: the current report record and its own run's state record."""
+    import report_status  # noqa: PLC0415
+
+    def refuse(error: object) -> StateUnreadable:
+        return StateUnreadable(BROKER_STATE_UNREADABLE_TEXT.format(stream=broker.stream, error=error))
+
+    try:
+        report = report_status.current_run_record(broker.store, report_status.REPORT_RECORD_PREFIX, broker.stream, broker.repo)
+        if report is None:
+            return {"source": None, "generated_at": None, "markdown": "", "index": report_index({}), "guards": []}
+        run, data = report
+        state = broker.store.read_run_record(report_status.STATE_RECORD_PREFIX, broker.stream, broker.repo, run)
+    except (report_status.ReportStoreError, ValueError) as exc:
+        raise refuse(exc) from None
+    try:
+        record = json.loads(data.decode("utf-8"))
+        state_record = json.loads(state.decode("utf-8")) if state is not None else None
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise refuse(exc) from None
+    if not isinstance(record, dict) or record.get("version") != REPORT_RECORD_VERSION:
+        raise refuse(f"report-{run} is not a version-{REPORT_RECORD_VERSION} report record")
+    stored = record.get("index")
+    if not isinstance(stored, dict):
+        raise refuse(f"report-{run} carries no index")
+    if not isinstance(record.get("markdown"), str) or not record["markdown"]:
+        # A seed exported from a store with no full report: no report to cite.
+        return {"source": None, "generated_at": None, "markdown": "", "index": report_index({}), "guards": []}
+    # Every key the index has today; one a record predates reads as null.
+    index = {key: stored.get(key) for key in report_index({})}
+    guards = None
+    if isinstance(state_record, dict) and isinstance(state_record.get("guards"), dict):
+        held = state_record["guards"].get("guards")
+        guards = held if isinstance(held, list) else None
+    return {
+        "source": LATEST_REPORT_RECORD_SOURCE.format(run=run, stream=broker.stream),
+        "generated_at": index.get("generated_at"),
+        "markdown": record["markdown"],
+        "index": index,
+        "guards": guards,
+    }
+
+
+def _export_refusal(store_dir: Path, ledger_path: Path, guards_path: Path) -> tuple[int, str] | None:
+    """Why the file store may not be seeded now, as (exit code, line), or None. Asked under the lock."""
+    for state_path in (ledger_path, guards_path):
+        crash_records = sorted(state_path.parent.glob(state_path.name + UNREADABLE_GLOB_SUFFIX))
+        if not state_path.exists() and crash_records:
+            return EXIT_USAGE, CRASH_RECORD_TEXT.format(path=crash_records[-1], name=state_path.name)
+    if not ledger_path.exists():
+        return 0, EXPORT_NOTHING_TEXT.format(path=ledger_path)
+    if not guards_path.exists():
+        return EXIT_USAGE, GUARDS_ABSENT_TEXT.format(guards=guards_path, ledger=ledger_path, reports=REPORTS_SUBDIR)
+    if (store_dir / RESET_MARKER_FILENAME).exists():
+        return EXIT_USAGE, EXPORT_RESET_PENDING_TEXT.format(path=store_dir / RESET_MARKER_FILENAME)
+    return None
+
+
+def run_records(run: str, ledger: dict, guards: dict, markdown: str, index: dict) -> list[tuple[str, bytes]]:
+    """`run`'s state and report records, state first. Raises ValueError for a record over its cap.
+
+    State first: a report with no state behind it would describe a baseline
+    the next run never reads.
+    """
+    _sibling_scripts()
+    import report_status  # noqa: PLC0415
+
+    records = [
+        (report_status.STATE_RECORD_PREFIX, report_status.STATE_MAX_BYTES,
+         _record_bytes({"version": STATE_RECORD_VERSION, "run_id": run, "ledger": ledger, "guards": guards})),
+        (report_status.REPORT_RECORD_PREFIX, report_status.REPORT_RECORD_MAX_BYTES,
+         _record_bytes({"version": REPORT_RECORD_VERSION, "run_id": run, "markdown": markdown, "index": index})),
+    ]
+    for prefix, cap, data in records:
+        if len(data) > cap:
+            raise ValueError(f"the {prefix}{run} record is {len(data)} bytes, over the store's {cap}")
+    return [(prefix, data) for prefix, _, data in records]
 
 
 def _set_aside(path: Path, why: str, now: datetime, move: bool = True) -> None:
@@ -6077,6 +6506,17 @@ def validate_args(args: argparse.Namespace, now: datetime | None = None) -> None
     going to proceed. `main` calls it before the lock; `collect` repeats it
     for callers that skip `main`."""
     forced = forced_clusters(args)
+    def given(flag: str) -> bool:
+        # Given at all, an empty string included: `--project ""` is a flag
+        # these modes would otherwise ignore without a word.
+        return getattr(args, flag, None) not in (None, False)
+
+    if getattr(args, "export_state", False) and (getattr(args, "probe_lock", False) or any(given(f) for f in EXPORT_EXCLUSIVE)):
+        raise argparse.ArgumentTypeError(EXPORT_WITH_OTHERS_TEXT)
+    if getattr(args, "latest_report", False) and (
+        getattr(args, "probe_lock", False) or getattr(args, "export_state", False) or any(given(f) for f in EXPORT_EXCLUSIVE)
+    ):
+        raise argparse.ArgumentTypeError(LATEST_REPORT_WITH_OTHERS_TEXT)
     if getattr(args, "probe_lock", False) and any(getattr(args, flag, None) for flag in PROBE_LOCK_EXCLUSIVE):
         raise argparse.ArgumentTypeError(PROBE_LOCK_WITH_OTHERS_TEXT)
     if getattr(args, "reset_ledger", False) and any(getattr(args, flag, None) for flag in RESET_LEDGER_EXCLUSIVE):
@@ -6086,9 +6526,13 @@ def validate_args(args: argparse.Namespace, now: datetime | None = None) -> None
     # readable, or the sandbox's scope guard with no flags is refused here.
     declared_scope.set(getattr(args, "scope_projects", None), getattr(args, "scope_unread", None), getattr(args, "scope_exclude_clusters", None))
     project = project_override(args)
-    if not (getattr(args, "probe_lock", False) or getattr(args, "reset_ledger", False)):
+    # None of these four sweeps the fleet, so none needs the declared scope.
+    if not (
+        getattr(args, "probe_lock", False) or getattr(args, "reset_ledger", False)
+        or getattr(args, "export_state", False) or getattr(args, "latest_report", False)
+    ):
         if project is not None and not project:
-            raise argparse.ArgumentTypeError(fleet_scope_args.EMPTY_PROJECT_OVERRIDE_ERROR)
+            raise argparse.ArgumentTypeError(fleet_scope_args.empty_project_override_error())
         if project:
             override_error = declared_scope.override_error(project)
             if override_error:
@@ -6286,7 +6730,12 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
     since = parse_since(args.since, now)
     ledger_path = Path(args.ledger) if args.ledger else data_dir() / LEDGER_FILENAME
     guards_path = Path(args.guards) if args.guards else data_dir() / GUARDS_FILENAME
-    for state_path in (ledger_path, guards_path):
+    # Profile work keeps the state in the audit-report store (#5619): read it
+    # there, and leave every file-store check below to the shell's runs.
+    # `main` decides it once; a caller that didn't (a test, a library use) gets it decided here.
+    decided = vars(args) if isinstance(args, argparse.Namespace) else {}
+    broker = decided["broker_state"] if "broker_state" in decided else broker_state()
+    for state_path in (ledger_path, guards_path) if broker is None else ():
         if not state_path.exists():
             # Records are named after the file they came from, so a --ledger
             # or --guards path finds its own.
@@ -6297,15 +6746,18 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
                 raise StateUnreadable(CRASH_RECORD_TEXT.format(path=crash_records[-1], name=state_path.name))
     # Before a state file is read: a set-aside would otherwise rename through
     # a planted link, and every write below goes under the same root.
-    _refuse_symlinked_store_path(data_dir())
-    ledger = load_json(ledger_path, empty_ledger(), version=LEDGER_VERSION, now=now, move_aside=not args.dry_run)
-    if ledger_path.exists() and not guards_path.exists():
-        # The write order never leaves this (guards, then ledger, every run):
-        # a hand delete did, and the guards are the memory the hold rule reads.
-        raise StateUnreadable(GUARDS_ABSENT_TEXT.format(guards=guards_path, ledger=ledger_path, reports=REPORTS_SUBDIR))
-    guards = load_json(guards_path, empty_guards(), version=GUARDS_VERSION, now=now, move_aside=not args.dry_run)
+    if broker is not None:
+        ledger, guards = load_broker_state(broker)
+    else:
+        _refuse_symlinked_store_path(data_dir())
+        ledger = load_json(ledger_path, empty_ledger(), version=LEDGER_VERSION, now=now, move_aside=not args.dry_run)
+        if ledger_path.exists() and not guards_path.exists():
+            # The write order never leaves this (guards, then ledger, every run):
+            # a hand delete did, and the guards are the memory the hold rule reads.
+            raise StateUnreadable(GUARDS_ABSENT_TEXT.format(guards=guards_path, ledger=ledger_path, reports=REPORTS_SUBDIR))
+        guards = load_json(guards_path, empty_guards(), version=GUARDS_VERSION, now=now, move_aside=not args.dry_run)
     reset_marker_path = data_dir() / RESET_MARKER_FILENAME
-    reset_marker = read_reset_marker(reset_marker_path)
+    reset_marker = read_reset_marker(reset_marker_path) if broker is None else None
     after_reset = reset_marker is not None
     forced = forced_clusters(args)
     after_upgrade = bool(getattr(args, "after_upgrade", False))
@@ -6767,6 +7219,33 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
     result["report"] = render_report(result)
     if args.dry_run:
         return result
+    if broker is not None:
+        # Profile work: no file is written. A full run saves its state and
+        # report as records before the manifest, so a record the store
+        # refused is a limitation `finish` reports, never a clean run. A
+        # scoped run writes nothing: the state is the scheduled run's.
+        not_saved = None
+        if not scoped and broker.writes:
+            not_saved = save_broker_records(broker, broker.run, new_ledger, new_guards, result["report"], report_index(result))
+            result["baseline_saved"] = not_saved is None
+        if getattr(args, "manifest_file", None):
+            result["manifest"] = build_manifest(result, ledger, started_at=seen_at, finished_at=fmt_ts(now_utc() if not clock_fixed else now))
+            if not_saved:
+                # The harness reads targets, not the top-level note: the gap
+                # reaches `finish` as a skipped target, as the scope note's does.
+                line = BASELINE_NOT_SAVED_TEXT.format(error=not_saved)
+                previous = result["manifest"].get("limitations")
+                result["manifest"]["partial"] = True
+                result["manifest"]["limitations"] = f"{previous}; {line}" if previous else line
+                result["manifest"]["clusters"].append({
+                    "name": BASELINE_NOT_SAVED_TARGET, "project": "", "location": UNENUMERATED_TARGET_LOCATION,
+                    "outcome": MANIFEST_OUTCOME_GATE_FAILED, "error": line[:ERROR_EXCERPT_CHARS],
+                })
+            write_json_atomically(Path(args.manifest_file), result["manifest"])
+            result["manifest_path"] = str(args.manifest_file)
+        elif not_saved:
+            log(BASELINE_NOT_SAVED_TEXT.format(error=not_saved))
+        return result
     # Write order: report, JSON, manifest, guards, ledger last -- each
     # atomic -- so a crash leaves at most a report with no ledger advance,
     # and the pruning after all of them. Names carry the finish time; a
@@ -6883,6 +7362,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-report", action="store_true", help="print the report without writing it to the store")
     parser.add_argument("--manifest-file", help=f"also write the fleet-audit collector manifest here (the contract `audit_report.py finish --manifest-file` cross-checks the SOP's document against); the SOP passes the harness's path for the stream, {harness_manifest_path()}, where `finish`'s --no-collector-manifest waiver and `start`'s scrub look for this run's manifest")
     parser.add_argument("--reset-ledger", action="store_true", help=f"the second remedy for a crash record, after the restore (the record moved back under the file's name, or the guards from the newest {REPORTS_SUBDIR}/<stamp>.json): archive the crash records ({CRASH_RECORD_GLOB}, {GUARDS_RECORD_GLOB}) and the live ledger and guards files (the store's, or --ledger/--guards) under the store's {ARCHIVE_SUBDIR}/<stamp>/ and mark the store, so the next full run is a baseline the SOP files nothing from; does nothing on a store with no record and no file absent beside the other. With no other mode flag (--dry-run, --ledger and --guards apart)")
+    parser.add_argument("--latest-report", action="store_true", help="print the newest full report as JSON (source, generated_at, markdown, index, guards): the records in the audit-report store on profile work, the files under the store directory in the shell. Read-only. With no other mode flag")
+    parser.add_argument("--export-state", action="store_true", help="seed the audit-report store, once, with this file store's ledger, guards and newest full report as state-seed and report-seed, for profile runs to start from; safe to retry, and leaves a seed already there as it is. With no other mode flag")
     parser.add_argument("--probe-lock", action="store_true", help="test the lock without taking it: a non-blocking flock attempt on .lock, held for no time, reading and writing nothing; exit 0 when free, 1 with the holder line when another run holds it. With no other mode flag")
     parser.add_argument("--full", action="store_true", help=f"the fleet-wide run: records and may change the ledger's fleet set, prunes departed projects and clusters (no project when handed the fleet_scope tool's {fleet_scope_args.UNRESOLVED_SCOPE_ROW} row, or when an undeclared install's projects listing failed or did not name the active project: the swept set is then not the fleet), writes {REPORTS_SUBDIR}/<finish-UTC>.md and moves {LATEST_REPORT_LINK}; without it a run is scoped whatever its --project set")
     parser.add_argument("--after-upgrade", action="store_true", help=f"the after-upgrade route: review the clusters with an UPGRADE_MASTER or UPGRADE_NODES that reached DONE at least {int(AFTER_UPGRADE_SETTLE.total_seconds() // SECONDS_PER_MINUTE)} min ago and that the ledger does not list as reviewed, as a scoped run (a cluster with a fresher unreviewed operation waits whole for the next wake); with nothing to review it prints nothing and writes nothing. Not with --full, --cluster or --since")
@@ -7046,6 +7527,17 @@ def main(argv: list[str] | None = None) -> int:
     except argparse.ArgumentTypeError as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_USAGE
+    if args.latest_report:
+        try:
+            print(json.dumps(latest_report(data_dir()), indent=2, sort_keys=True))
+        except (StateUnreadable, PermissionError, OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return EXIT_USAGE
+        return 0
+    if args.export_state:
+        rc, line = export_state(data_dir())
+        print(line, file=sys.stderr if rc else sys.stdout)
+        return rc
     if args.probe_lock:
         try:
             rc, line = probe_lock(data_dir() / LOCK_FILENAME)
@@ -7084,7 +7576,10 @@ def main(argv: list[str] | None = None) -> int:
     exit_tail = exit_projects_text(discovery, forced_clusters(args))
     lock = None
     try:
-        if not args.dry_run:
+        # Profile work has no store volume to lock: the schedule's concurrency
+        # policy keeps two scheduled runs apart, and a scoped run writes nothing.
+        args.broker_state = broker_state()
+        if not args.dry_run and args.broker_state is None:
             lock_path = data_dir() / LOCK_FILENAME
             lock = acquire_lock(lock_path)
             if lock is None:

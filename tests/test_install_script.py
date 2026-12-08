@@ -14053,6 +14053,45 @@ class ScopeCheckWiringTest(unittest.TestCase):
         menu_check = self.text.index('        check_scope_container_access || exit 1\n        check_scope_export_sink_access || exit 1\n        enable_scope_selector_apis "$PROJECT_ID"\n        apply_crd_upgrades "$repo_dir"')
         self.assertLess(menu_check, handoff)
 
+    def test_the_dry_run_plan_goes_through_lifecycle_s_filter(self):
+        # A dry run against an existing install plans the helm_release, whose
+        # metadata repeats every chart value; a failed refresh prints the
+        # values in a diagnostic on stderr. The plan runs through lifecycle.sh's
+        # run_redacted, which filters both streams, as every other plan does.
+        plan = self.text.index('print_info "Previewing the resources a real run would create (terraform plan)..."')
+        block = self.text[plan:self.text.index("\n        )\n", plan)]
+        self.assertIn("KUBE_AGENTS_SOURCE_ONLY=true source ./lifecycle.sh", block)
+        self.assertIn("run_redacted terraform plan -input=false -lock=false", block)
+        self.assertNotIn("\n          terraform plan", block)
+
+    def test_lifecycle_s_filter_sources_cleanly_inside_the_installer(self):
+        # Sourced in the dry run's subshell after install.sh, lifecycle.sh must
+        # not trip over a readonly name install.sh already set, and its
+        # run_redacted must filter a diagnostic on stderr.
+        fake = "fake-dry-run-key-13579"
+        diag = (
+            "\u2577\n"
+            "\u2502 Error: Provider produced inconsistent result after apply\n"
+            "\u2502 When applying changes to helm_release.kube_agents[0], provider\n"
+            "\u2502 new value: .metadata.values: was\n"
+            f'\u2502 cty.StringVal("{{\\"api_key\\":\\"{fake}\\"}}")\n'
+            "\u2575\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            errors = pathlib.Path(tmp) / "diag.txt"
+            errors.write_text(diag)
+            comp = _REPO_ROOT / "terraform" / "examples" / "full-install"
+            script = (
+                f'KUBE_AGENTS_SOURCE_ONLY=true source "{_INSTALL_SH}"\n'
+                f'( cd "{comp}"; KUBE_AGENTS_SOURCE_ONLY=true source ./lifecycle.sh; '
+                f'run_redacted bash -c \'cat "{errors}" >&2; exit 3\' ) || echo "rc=$?"\n'
+            )
+            result = _run_installer_bash(script, get_isolated_test_env(), cwd=_REPO_ROOT)
+        both = result.stdout + result.stderr
+        self.assertIn("rc=3", result.stdout, both)
+        self.assertNotIn(fake, both)
+        self.assertIn("hidden by lifecycle.sh", both)
+
     def test_the_dry_run_skips_its_plan_while_a_selector_api_is_off(self):
         # A dry run enables nothing, so with a selector declared and one of
         # the three APIs off its plan would be refused for a reason the real
@@ -14693,6 +14732,104 @@ main --menu {flag}
                 self.assertIn("--menu takes no --enable-stockout-investigator", combined)
                 self.assertIn("Option 4 -> Option 3", combined)
                 self.assertNotIn("SHOULD_NOT_RUN", combined)
+
+
+class EventWatcherSummaryTest(unittest.TestCase):
+    """The closing summary's lines on alerts: whether the event watcher runs,
+    and the daily alert ceilings in force with the keys that change them."""
+
+    _CEILING_KEYS = ("ALERT_DAILY_LIMIT_CRITICAL", "ALERT_DAILY_LIMIT_WARNING", "ALERT_DAILY_LIMIT_DRIFT")
+    _SESSION_SERVER = _REPO_ROOT / "agents" / "platform" / "scripts" / "session_kv_server.py"
+    _CEILING_PAGE = _REPO_ROOT / "docs" / "site" / "src" / "content" / "docs" / "concepts" / "chatops.md"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._install_env = pathlib.Path(self._tmp.name) / "install.env"
+        self._install_env.write_text("", encoding="utf-8")
+        self._install_env.chmod(0o600)
+
+    def _run_bash(self, body, ceilings=None):
+        script = f'KUBE_AGENTS_SOURCE_ONLY=true source "{_INSTALL_SH}"\n{_SOURCE_INSTALLER_COMMON}\n{body}\n'
+        env = get_isolated_test_env(
+            overrides={"KUBE_AGENTS_INSTALL_ENV": str(self._install_env), "KUBECONFIG": os.devnull, **(ceilings or {})},
+            absent=self._CEILING_KEYS,
+        )
+        return _run_installer_bash(script, env=env, cwd=_REPO_ROOT)
+
+    def _summary(self, state="", ceilings=None):
+        proc = self._run_bash(f"print_event_watcher_summary {shlex.quote(state)}", ceilings)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout
+
+    def test_names_the_watcher_the_ceilings_their_defaults_and_their_keys(self):
+        out = self._summary()
+        self.assertIn("Event Watcher: On (Warning and Critical events in every watched cluster raise alerts)", out)
+        self.assertIn(
+            "Daily Alert Ceiling (install.env): Critical 10 (default), Warning 5 (default), GitOpsDrift 20 (default) "
+            "alerts a day, counted across all clusters",
+            out,
+        )
+        self.assertIn("does not go to chat, and no triage starts. The count resets at 00:00 UTC.", out)
+        for key in self._CEILING_KEYS:
+            self.assertIn(key, out)
+        self.assertIn("in install.env: https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling", out)
+
+    def test_a_key_that_is_set_replaces_its_default(self):
+        out = self._summary(ceilings={"ALERT_DAILY_LIMIT_CRITICAL": "25", "ALERT_DAILY_LIMIT_WARNING": "0",
+                                      "ALERT_DAILY_LIMIT_DRIFT": "08"})
+        self.assertIn("Critical 25, Warning no cap, GitOpsDrift 8 alerts a day", out)
+        self.assertNotIn("(default)", out)
+
+    def test_only_an_explicit_false_reads_off(self):
+        self.assertIn("Event Watcher: Off (spec.harness.eventWatcher.enabled is false", self._summary("false"))
+        self.assertIn("Event Watcher: On (", self._summary("true"))
+        unread = self._summary("unread")
+        self.assertIn("Event Watcher: On by default (this run could not read its state", unread)
+        # The ceilings do not depend on the watcher: the drift detector spends one too.
+        for out in (self._summary("false"), unread):
+            self.assertIn("Daily Alert Ceiling (install.env): Critical 10 (default)", out)
+
+    def test_the_live_read_asks_for_the_field_and_reports_a_failed_read(self):
+        # The probe drops the stub's stderr, so the stub records its arguments in a file.
+        args_file = pathlib.Path(self._tmp.name) / "kubectl-args"
+        cases = (("printf false", "false"), ("printf true", "true"), (":", ""), ("return 1", "unread"))
+        for kubectl_body, want in cases:
+            with self.subTest(kubectl=kubectl_body):
+                proc = self._run_bash(
+                    f'kubectl() {{ printf "%s" "$*" > {shlex.quote(str(args_file))}; {kubectl_body}; }}\n'
+                    'echo "state=[$(live_event_watcher_enabled kubeagents-system ctx-1)]"'
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(f"state=[{want}]", proc.stdout)
+                self.assertEqual(
+                    args_file.read_text(encoding="utf-8"),
+                    "--context ctx-1 --request-timeout=10s get platformagents.kubeagents.x-k8s.io -n kubeagents-system "
+                    "-o jsonpath={.items[0].spec.harness.eventWatcher.enabled}",
+                )
+
+    def test_the_defaults_are_the_session_servers(self):
+        """session_kv_server.py is the home of the defaults; the summary's copies follow it."""
+        server = self._SESSION_SERVER.read_text(encoding="utf-8")
+        drift = re.search(r"^DEFAULT_ALERT_DAILY_LIMIT_DRIFT = (\d+)$", server, re.M).group(1)
+        self.assertIn('_alert_daily_limit("ALERT_DAILY_LIMIT_DRIFT", DEFAULT_ALERT_DAILY_LIMIT_DRIFT)', server)
+        want = {
+            "CRITICAL": re.search(r'_alert_daily_limit\("ALERT_DAILY_LIMIT_CRITICAL", (\d+)\)', server).group(1),
+            "WARNING": re.search(r'_alert_daily_limit\("ALERT_DAILY_LIMIT_WARNING", (\d+)\)', server).group(1),
+            "DRIFT": drift,
+        }
+        source = _INSTALL_SH.read_text(encoding="utf-8")
+        for bucket, value in want.items():
+            self.assertIn(f"readonly ALERT_DAILY_LIMIT_DEFAULT_{bucket}={value}\n", source)
+
+    def test_the_closing_summary_prints_it_and_its_link_has_a_heading(self):
+        source = _INSTALL_SH.read_text(encoding="utf-8")
+        summary = source[source.index('echo -e "${C_BOLD}Component Status Summary:${C_RESET}"'):]
+        self.assertIn(
+            '  print_event_watcher_summary "$(live_event_watcher_enabled "$namespace" "$expected_ctx")"\n',
+            summary[:summary.index("print_chat_setup_checklists")],
+        )
+        self.assertIn("\n### Daily alert ceiling\n", self._CEILING_PAGE.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

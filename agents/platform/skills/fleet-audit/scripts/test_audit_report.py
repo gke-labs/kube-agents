@@ -143,6 +143,8 @@ PRECHECK_STREAMS = frozenset(
         "stockout-prevention",
     }
 )
+# The script that writes the two SOP numbers of a cron prompt, in the checkout.
+SOP_GEOGRAPHY_SCRIPT = Path(__file__).resolve().parents[5] / "scripts" / "generate_sop_geography.py"
 SOP_FILENAMES = {
     "compliance-audit": "compliance_audit_sop.md",
     "security-patch-orchestrator": "security_patch_orchestrator_sop.md",
@@ -3573,8 +3575,16 @@ class TestAuditCatalogue(unittest.TestCase):
         # same anchoring as test_check_rosters_match_the_sops, and same reason.
         trailing = re.compile(r"\((((?:`[^`]+`)(?:,\s*)?)+)\)\s*$")
         token = re.compile(r"`([^`]+)`")
+        # A prompt may hold a placeholder for each of the two numbers, which the
+        # image build replaces (`generate_sop_geography.py --fill`). Grade the
+        # text that the image ships: the fill writes the numbers, and the
+        # assertions below measure the SOP on their own. The fill does not read
+        # a prompt that states numbers.
+        generator = importlib.util.spec_from_file_location("generate_sop_geography", SOP_GEOGRAPHY_SCRIPT)
+        fill = importlib.util.module_from_spec(generator)
+        generator.loader.exec_module(fill)
         for audit_id, spec in audit_report.AUDITS.items():
-            prompt = jobs[audit_id]["prompt"]
+            prompt = fill.rewrite_prompt_line(jobs[audit_id]["prompt"], sop_dir, fill=True)
             name = SOP_FILENAMES[audit_id]
             lines = (sop_dir / name).read_text(encoding="utf-8").splitlines()
             with self.subTest(audit=audit_id):

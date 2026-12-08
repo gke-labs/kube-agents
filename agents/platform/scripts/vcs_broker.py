@@ -82,6 +82,7 @@ import automation_rules
 import automerge_edit
 import automerge_eligibility
 import autonomy_target
+import clean_merges
 import okf_guard
 import risk_classifier
 import scope_exclude
@@ -172,6 +173,7 @@ DM_STATUS_HELD_PREFIX = "held: "
 DECISION_OVERRIDE_PREFIX = "decision-override:"
 FORBIDDEN_LABEL = "FORBIDDEN_LABEL"
 DM_MAX_GUARD_FILE_BYTES = 4 << 20  # 4 MiB ceiling per inspected text/YAML file
+TRACK_RECORD_ERROR_MAX_CHARS = 300
 
 # What `git ls-remote --exit-code` exits with when the remote answered and holds
 # no matching ref; any other failure is a remote it could not ask.
@@ -1048,11 +1050,13 @@ class VcsBroker:
         auto_label_risk: bool = False,
         on_decision_memory_check: Callable[[str], None] | None = None,
         allowed_commit_emails: Callable[[str, str], frozenset[str]] | None = None,
+        track_record_reader: Callable[[str, str], tuple[int, int] | tuple[int, int, int] | None] | None = None,
     ) -> None:
         self.scratch_root = Path(scratch_root)
         self.on_decision_memory_check = on_decision_memory_check
         self._allowed_commit_emails = allowed_commit_emails
         self._auto_label_risk = bool(auto_label_risk)
+        self._track_record_reader = track_record_reader
         self._cluster_exclusions = (
             cluster_exclusions if cluster_exclusions is not None else scope_exclude.Exclusions()
         )
@@ -1150,7 +1154,9 @@ class VcsBroker:
         by the same numbers, presenting its credential's headers for `repo`.
         """
         if forge.transport == "cli" and forge.cli:
-            return CliTransport(self._cli_runner, forge.cli, forge.error_overrides)
+            return CliTransport(
+                self._cli_runner, forge.cli, forge.error_overrides, forge.cli_raw_read_args
+            )
         if forge.transport == "http" and forge.api_url:
             return HttpTransport(
                 forge.api_url,
@@ -1650,6 +1656,79 @@ class VcsBroker:
             "history": SNAPSHOT_HISTORY,
         }
 
+    def declared_intent_record(self, repository: str, audit_id: str, run_id: str) -> dict[str, Any]:
+        """A run's declared-intent record (#7950), computed here from the install's GitOps repository.
+
+        The broker's own read, for the report store's declared route
+        (credential_proxy): one revision of the whole of `repository`,
+        through `snapshot`, so the clone is bare, one revision deep, never
+        checked out, and held to the clone and tar ceilings `snapshot` holds
+        every caller to; the HTTP layer runs this inside the caller's request
+        slot. One read, so the intent file the search applies and the notes it
+        walks are always of the one commit the record names. A repository
+        whose tree is over the tar ceiling is refused (413), and its run has no
+        record. A stream with no declared-intent step reads nothing, and an
+        unmanaged repository is refused before any clone.
+
+        The tar is written into a scratch directory of this broker's
+        (`declared_intent_search.extract_archive`) and searched by the code
+        `start` runs on a checkout, which reads the bound from that copy.
+        Raises on any failure, and nothing is recorded: a run with no record
+        has its declarable postures withheld.
+        """
+        import declared_intent_search
+
+        # The record is named for the run's stream; a canary's is its audit's
+        # stream with the canary suffix, and searches as that audit does.
+        audit_id = declared_intent_search.stream_audit_id(audit_id)
+        # A stream with no declared-intent step searches nothing, so nothing
+        # is read, as the harness's own search returns before any copy.
+        if not declared_intent_search.declarable_checks(audit_id):
+            return declared_intent_search.unsearched_record(repo=repository, run_id=run_id)
+        # The role before any read: a repository the install does not manage
+        # is refused here, not after a clone of it.
+        self._require_managed(repository)
+        answer = self.snapshot({"repository": repository})
+        # Asked again of the answer: the role `snapshot` chose its credential by.
+        if answer.get("role") != ROLE_MANAGED:
+            raise WorkspaceError(
+                f"{repository} is not a repository this install manages; its declared intent is not read",
+                status=403,
+                code="DECLARED_INTENT_NOT_MANAGED",
+            )
+        root = self._scratch("declared")
+        try:
+            tree = root / "tree"
+            tree.mkdir()
+            declared_intent_search.extract_archive(base64.b64decode(answer["archiveBase64"], validate=True), tree)
+            return declared_intent_search.broker_record(
+                tree,
+                repo=repository,
+                revision=str(answer.get("revision") or ""),
+                audit_id=audit_id,
+                run_id=run_id,
+            )
+        finally:
+            self._discard_scratch(root)
+
+    def _require_managed(self, repository: str) -> None:
+        """Refuse a repository this install does not manage, before anything is cloned (403)."""
+        refused = WorkspaceError(
+            f"{repository} is not a repository this install manages; its declared intent is not read",
+            status=403,
+            code="DECLARED_INTENT_NOT_MANAGED",
+        )
+        source, fallback = self.snapshot_source(repository)
+        if fallback is not None or self._repository_role is None:
+            raise refused
+        bound = self._bind({"repository": source})
+        try:
+            role = self._repository_role(bound.forge, bound.repo)
+        except Exception:  # noqa: BLE001 - lists that cannot be read manage nothing
+            raise refused from None
+        if role != ROLE_MANAGED:
+            raise refused
+
     def _snapshot_too_large(
         self,
         repo: str,
@@ -2105,12 +2184,15 @@ class VcsBroker:
                 policy_base_rev,
                 tip,
             )
-            # Strip carried risk:* and auto-merge labels BEFORE pushing so a
-            # synchronize pipeline triggered by the push never sees stale labels
-            # on the new, unjudged head commit.
+            # Strip carried risk:* and auto-merge labels (and any stale
+            # track-record banner) BEFORE pushing so a synchronize pipeline or
+            # reviewer never sees judgements from the previous diff on the new
+            # head commit.
             open_numbers = (
                 self._drop_practice_label(bound, branch) if (existing_head or advance) else []
             )
+            if self._track_record_reader is not None and open_numbers:
+                self._drop_track_record_banner(bound, open_numbers)
             git(root, "push", "origin", f"{_INCOMING}:refs/heads/{branch}")
         finally:
             bundle.unlink(missing_ok=True)
@@ -2123,6 +2205,11 @@ class VcsBroker:
                 )
                 if isinstance(r_res, dict):
                     risk_summaries.append(_risk_summary_payload(r_res))
+        if self._track_record_reader is not None and open_numbers:
+            for num in open_numbers[:_MAX_PUBLISH_RISK_PROPOSALS]:
+                self._best_effort_track_record(
+                    bound, payload, {"number": num}, expected_head_sha=tip
+                )
         result: dict[str, Any] = {"branch": branch, "revision": tip}
         if dm_markdown:
             result["decisionMemoryMarkdown"] = dm_markdown
@@ -3333,22 +3420,26 @@ class VcsBroker:
 
     def proposal_create(self, payload):
         self._refuse_decision_override_labels(payload)
-        created = self._forge_verb("proposal-create", payload, pinned_target=True)
-        if self._auto_label_risk and isinstance(created, dict):
+        send_payload = self._strip_spoofed_track_record(payload)
+        created = self._forge_verb("proposal-create", send_payload, pinned_target=True)
+        if isinstance(created, dict):
             prop = created.get("proposal")
             num = prop.get("number") if isinstance(prop, dict) else None
             if type(num) is int and num > 0:
-                bound = self._bind(payload)
-                raw_sha = str(prop.get("sourceRevision") or "")
-                expected_sha = raw_sha if _OBJECT_ID.fullmatch(raw_sha) else ""
-                if expected_sha:
-                    risk_res = self._best_effort_risk_label(
-                        bound, payload, num, expected_head_sha=expected_sha
-                    )
-                    if isinstance(risk_res, dict):
-                        created["risk"] = _risk_summary_payload(risk_res)
-                        if isinstance(risk_res.get("applied_labels"), list):
-                            prop["labels"] = list(risk_res["applied_labels"])
+                if self._auto_label_risk:
+                    bound = self._bind(send_payload)
+                    raw_sha = str(prop.get("sourceRevision") or "")
+                    expected_sha = raw_sha if _OBJECT_ID.fullmatch(raw_sha) else ""
+                    if expected_sha:
+                        risk_res = self._best_effort_risk_label(
+                            bound, send_payload, num, expected_head_sha=expected_sha
+                        )
+                        if isinstance(risk_res, dict):
+                            created["risk"] = _risk_summary_payload(risk_res)
+                            if isinstance(risk_res.get("applied_labels"), list):
+                                prop["labels"] = list(risk_res["applied_labels"])
+                if self._track_record_reader is not None:
+                    self._best_effort_track_record(self._bind(send_payload), send_payload, prop)
         return created
 
     def proposal_claim(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -3437,21 +3528,22 @@ class VcsBroker:
         # `proposal-create`, and the rule stays true the day an adapter learns
         # to retarget.
         self._refuse_decision_override_labels(payload)
+        send_payload = self._strip_spoofed_track_record(payload)
         updated = self._forge_verb(
-            "proposal-update", payload,
-            pinned_target=payload.get("target") is not None,
+            "proposal-update", send_payload,
+            pinned_target=send_payload.get("target") is not None,
         )
-        if payload.get("target") is not None and isinstance(updated, dict):
+        if send_payload.get("target") is not None and isinstance(updated, dict):
             prop = updated.get("proposal")
             num = prop.get("number") if isinstance(prop, dict) else None
             if type(num) is int and num > 0:
-                bound = self._bind(payload)
+                bound = self._bind(send_payload)
                 if self._auto_label_risk:
                     raw_sha = str(prop.get("sourceRevision") or "")
                     expected_sha = raw_sha if _OBJECT_ID.fullmatch(raw_sha) else ""
                     risk_res = (
                         self._best_effort_risk_label(
-                            bound, payload, num, expected_head_sha=expected_sha
+                            bound, send_payload, num, expected_head_sha=expected_sha
                         )
                         if expected_sha
                         else None
@@ -3470,6 +3562,14 @@ class VcsBroker:
                             prop["labels"] = [lbl for lbl in (prop.get("labels") or []) if lbl not in carried]
                         except Exception as exc:  # noqa: BLE001
                             LOGGER.warning("proposal_update label strip failed repo=%s number=%s: %s", bound.repo, num, exc)
+        if (
+            self._track_record_reader is not None
+            and (isinstance(send_payload.get("body"), str) or send_payload.get("target") is not None)
+            and isinstance(updated, dict)
+        ):
+            prop = updated.get("proposal")
+            if isinstance(prop, dict):
+                self._best_effort_track_record(self._bind(send_payload), send_payload, prop)
         return updated
 
     def proposal_close(self, payload):
@@ -3894,6 +3994,141 @@ class VcsBroker:
         LOGGER.info("practice label: edit verified kind=%s path=%s changes=%s", edit.kind, path, edit.changes)
         return f"the edit is the {edit.kind} recipe's, but edited manifests are not labelled yet"
 
+    def _strip_spoofed_track_record(self, payload: Any) -> Any:
+        """Return ``payload`` with any caller-supplied track-record lines stripped from ``body``."""
+        if not isinstance(payload, dict):
+            return payload
+        body = payload.get("body")
+        if not isinstance(body, str) or not body:
+            return payload
+        cleaned = clean_merges.strip_track_record_lines(body)
+        if cleaned == body:
+            return payload
+        return {**payload, "body": cleaned}
+
+    def _drop_track_record_banner(self, bound: Binding, open_numbers: list[int]) -> None:
+        """Strip any broker-stamped track-record line from open proposals before pushing new commits."""
+        if not open_numbers or "proposal-update" not in getattr(bound.forge, "verbs", ()):
+            return
+        for num in open_numbers[:_MAX_PUBLISH_RISK_PROPOSALS]:
+            try:
+                view = bound.forge.proposal_view(bound.api, bound.repo, {"number": num}) or {}
+                proposal = view.get("proposal") or {}
+                if proposal.get("state") != OPEN_PROPOSAL_STATE:
+                    continue
+                body = proposal.get("body")
+                if not isinstance(body, str) or not body:
+                    continue
+                stripped = clean_merges.strip_track_record_lines(body)
+                if stripped != body:
+                    bound.forge.proposal_update(bound.api, bound.repo, {"number": num, "body": stripped})
+            except Exception as exc:  # noqa: BLE001 -- the push stands either way
+                LOGGER.warning(
+                    "track record strip before push skipped repo=%s number=%s: %s",
+                    bound.repo,
+                    num,
+                    str(exc)[:TRACK_RECORD_ERROR_MAX_CHARS],
+                )
+
+    def _best_effort_track_record(
+        self,
+        bound: Binding,
+        payload: dict[str, Any],
+        prop: dict[str, Any],
+        *,
+        expected_head_sha: str = "",
+    ) -> None:
+        """Stamp the deterministic per-kind, per-repo track record on a recognized fix PR. Never raises."""
+        num = prop.get("number")
+        if type(num) is not int or num <= 0 or self._track_record_reader is None:
+            return
+        try:
+            view = bound.forge.proposal_view(bound.api, bound.repo, {"number": num, "diff": True}) or {}
+            proposal = view.get("proposal") or prop
+            if proposal.get("state") != OPEN_PROPOSAL_STATE:
+                return
+            if expected_head_sha and str(proposal.get("sourceRevision") or "") != expected_head_sha:
+                return
+            current_body = str(
+                proposal.get("body") if proposal.get("body") is not None else (payload.get("body") or "")
+            )
+            kind = self._recognized_recipe_kind(bound, payload, proposal, view.get("diff"))
+            if kind is None:
+                stripped = clean_merges.strip_track_record_lines(current_body)
+                if stripped != current_body:
+                    bound.forge.proposal_update(bound.api, bound.repo, {"number": num, "body": stripped})
+                return
+            repo_url = _proposal_repo_url(proposal.get("url")) or _proposal_repo_url(prop.get("url"))
+            if not repo_url:
+                clone_url_fn = getattr(bound.forge, "clone_url", None)
+                repo_url = str(clone_url_fn(bound.repo) or "") if callable(clone_url_fn) else ""
+            if not repo_url:
+                repo_url = str(payload.get("repository") or "")
+            counts = self._track_record_reader(repo_url, kind)
+            if counts is None:
+                stripped = clean_merges.strip_track_record_lines(current_body)
+                if stripped != current_body:
+                    bound.forge.proposal_update(bound.api, bound.repo, {"number": num, "body": stripped})
+                return
+            if len(counts) == 2:
+                clean, reverted = counts
+                total = None
+            else:
+                clean, reverted, total = counts
+            line = clean_merges.format_pr_track_record(kind, clean, reverted, total=total)
+            if not line:
+                return
+            updated_body = clean_merges.inject_track_record_line(current_body, line)
+            if updated_body != current_body:
+                bound.forge.proposal_update(bound.api, bound.repo, {"number": num, "body": updated_body})
+        except Exception as exc:  # noqa: BLE001 -- never block PR creation or update
+            LOGGER.warning(
+                "track record stamp skipped repo=%s number=%s: %s",
+                bound.repo,
+                num,
+                str(exc)[:TRACK_RECORD_ERROR_MAX_CHARS],
+            )
+
+    def _recognized_recipe_kind(
+        self,
+        bound: Binding,
+        payload: dict[str, Any],
+        proposal: dict[str, Any],
+        diff: Any,
+    ) -> str | None:
+        """Return the recipe kind if `diff` matches any registered `add-manifest` or `edit-manifest` fix recipe."""
+        if not isinstance(diff, str) or not diff:
+            return None
+        for recipe in fix_recipes_registry.recipes():
+            if recipe.verify == "add-manifest":
+                if automerge_eligibility.verify_added_manifest(recipe.kind, diff, check_path=False) is not None:
+                    return recipe.kind
+        edit_recipes = [r for r in fix_recipes_registry.recipes() if r.verify == "edit-manifest"]
+        mod = automerge_edit.modified_file_from_diff(diff) if edit_recipes else None
+        if mod is None:
+            return None
+        path = mod[0]
+        base = self._practice_base(bound)
+        if not base:
+            return None
+        text, _, _ = self._base_file(payload, base, path)
+        if text is None:
+            return None
+        source, revision = str(proposal.get("source") or ""), str(proposal.get("sourceRevision") or "")
+        if not source or not revision:
+            return None
+        head, _, read_at = self._base_file(payload, source, path)
+        if head is None or read_at != revision:
+            return None
+        for recipe in edit_recipes:
+            try:
+                fix = fix_recipes_registry.generator(recipe.kind)
+                automerge_edit.verify_edited_manifest(recipe, fix, diff, path, text, head)
+                return recipe.kind
+            except (automerge_edit.EditRefused, fix_recipes_registry.RecipeError):
+                continue
+        return None
+
     def _is_recognized_recipe_proposal(
         self,
         bound: Binding,
@@ -3902,37 +4137,7 @@ class VcsBroker:
         diff: Any,
     ) -> bool:
         """Return True if `diff` matches any registered `add-manifest` or `edit-manifest` fix recipe."""
-        if not isinstance(diff, str) or not diff:
-            return False
-        for recipe in fix_recipes_registry.recipes():
-            if recipe.verify == "add-manifest":
-                if automerge_eligibility.verify_added_manifest(recipe.kind, diff, check_path=False) is not None:
-                    return True
-        edit_recipes = [r for r in fix_recipes_registry.recipes() if r.verify == "edit-manifest"]
-        mod = automerge_edit.modified_file_from_diff(diff) if edit_recipes else None
-        if mod is None:
-            return False
-        path = mod[0]
-        base = self._practice_base(bound)
-        if not base:
-            return False
-        text, _, _ = self._base_file(payload, base, path)
-        if text is None:
-            return False
-        source, revision = str(proposal.get("source") or ""), str(proposal.get("sourceRevision") or "")
-        if not source or not revision:
-            return False
-        head, _, read_at = self._base_file(payload, source, path)
-        if head is None or read_at != revision:
-            return False
-        for recipe in edit_recipes:
-            try:
-                fix = fix_recipes_registry.generator(recipe.kind)
-                automerge_edit.verify_edited_manifest(recipe, fix, diff, path, text, head)
-                return True
-            except (automerge_edit.EditRefused, fix_recipes_registry.RecipeError):
-                continue
-        return False
+        return self._recognized_recipe_kind(bound, payload, proposal, diff) is not None
 
     def _base_file(self, payload: dict[str, Any], ref: str, path: str) -> tuple[str | None, str, str]:
         """`(text, "", revision)` for `path` on `ref`, or `(None, why, "")`: one
@@ -3985,7 +4190,12 @@ class VcsBroker:
             and bool(getattr(bound.forge, "commit_statuses", False))
             and "proposal-list" in getattr(bound.forge, "verbs", ())
         )
-        if not has_labels and not wants_open_for_status:
+        wants_open_for_track_record = (
+            self._track_record_reader is not None
+            and "proposal-list" in getattr(bound.forge, "verbs", ())
+            and "proposal-update" in getattr(bound.forge, "verbs", ())
+        )
+        if not has_labels and not wants_open_for_status and not wants_open_for_track_record:
             return []
         open_numbers: list[int] = []
         try:
@@ -5627,6 +5837,115 @@ def dial_reported() -> bool:
         return _dial_reported
 
 
+# Per-(repo_key, kind) post-merge track record reported by the agent pod's
+# Session KV server (`POST /v1/track-record`). Kept on the broker's emptyDir so
+# a container restart preserves it, and returned as None when never reported or
+# unreadable so fix PRs omit the line rather than claiming zero prior merges.
+TRACK_RECORD_STATE_FILE = "/var/lib/credential-proxy/track-record.json"
+TRACK_RECORD_MAX_ENTRIES = 10000
+_track_record_lock = threading.Lock()
+_track_record: dict[tuple[str, str], tuple[int, int, int]] | None = None
+
+
+def _track_record_state_path() -> Path:
+    return Path(TRACK_RECORD_STATE_FILE)
+
+
+def _parse_track_record_entries(counts: Any) -> dict[tuple[str, str], tuple[int, int, int]]:
+    if not isinstance(counts, list) or len(counts) > TRACK_RECORD_MAX_ENTRIES:
+        raise ValueError(f"counts must be a list of at most {TRACK_RECORD_MAX_ENTRIES} entries")
+    parsed: dict[tuple[str, str], tuple[int, int, int]] = {}
+    for item in counts:
+        if not isinstance(item, dict):
+            raise ValueError("each count entry must be an object")
+        repo_key = item.get("repo_key")
+        kind = item.get("kind")
+        clean = item.get("clean")
+        reverted = item.get("reverted")
+        total = item.get("total")
+        if (
+            not isinstance(repo_key, str)
+            or not repo_key.strip()
+            or not isinstance(kind, str)
+            or not kind.strip()
+            or type(clean) is not int
+            or clean < 0
+            or type(reverted) is not int
+            or reverted < 0
+            or (total is not None and (type(total) is not int or total < 0))
+        ):
+            raise ValueError("each count entry requires non-empty repo_key, kind and non-negative int clean, reverted")
+        resolved_total = total if total is not None else max(clean, reverted)
+        parsed[(repo_key.strip().lower(), kind.strip())] = (clean, reverted, resolved_total)
+    return parsed
+
+
+def set_track_record(counts: list[dict[str, Any]]) -> dict[tuple[str, str], tuple[int, int, int]]:
+    """Record the per-(repo_key, kind) track record reported by the agent pod; ValueError on bad input."""
+    global _track_record
+    parsed = _parse_track_record_entries(counts)
+    serialized = [
+        {"repo_key": key, "kind": kind, "clean": clean, "reverted": reverted, "total": total}
+        for (key, kind), (clean, reverted, total) in sorted(parsed.items())
+    ]
+    path = _track_record_state_path()
+    with _track_record_lock:
+        _track_record = parsed
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps({"counts": serialized}) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as exc:
+            LOGGER.warning("could not store the track record at %s: %s", path, exc)
+    return parsed
+
+
+_PROPOSAL_URL_MARKERS = ("/pull/", "/-/merge_requests/", "/pulls/", "/pull-requests/")
+
+
+def _proposal_repo_url(url: Any) -> str:
+    """Return the repository URL prefix before the proposal marker, matching ``session_kv_server.proposal_url_parts``."""
+    if not isinstance(url, str):
+        return ""
+    stripped = url.strip()
+    if not stripped or any(ch.isspace() for ch in stripped):
+        return ""
+    best = -1
+    for marker in _PROPOSAL_URL_MARKERS:
+        at = stripped.rfind(marker)
+        while at > 0:
+            rest = stripped[at + len(marker):]
+            end = 0
+            while end < len(rest) and rest[end].isdecimal():
+                end += 1
+            tail = rest[end:]
+            if end > 0 and (not tail or tail[0] in "/?#"):
+                if at > best:
+                    best = at
+                break
+            at = stripped.rfind(marker, 0, at)
+    return stripped[:best] if best > 0 else ""
+
+
+def read_track_record(repo: str, kind: str) -> tuple[int, int, int] | None:
+    """``(clean, reverted, total)`` for ``kind`` in ``repo``, or None when no valid snapshot is stored."""
+    key = clean_merges.repo_key(repo)
+    if not key or not isinstance(kind, str) or not kind.strip():
+        return None
+    with _track_record_lock:
+        snapshot = _track_record
+    if snapshot is None:
+        try:
+            raw = json.loads(_track_record_state_path().read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return None
+            snapshot = _parse_track_record_entries(raw.get("counts"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return None
+    return snapshot.get((key, kind.strip()), (0, 0, 0))
+
+
 def dial_allows_automerge(environ: Mapping[str, str] | None = None) -> bool:
     """Whether the dial lets a fix carry the auto-merge label: off, or at Auto-merge."""
     level = dial_level(environ)
@@ -5803,6 +6122,9 @@ __all__ = [
     "dial_level",
     "dial_reported",
     "set_dial_level",
+    "TRACK_RECORD_STATE_FILE",
+    "set_track_record",
+    "read_track_record",
     "dial_allows_automerge",
     "refuse_dial_gated_labels",
     "write_mode",

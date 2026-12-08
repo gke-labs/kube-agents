@@ -385,6 +385,75 @@ def test_required_envelope_is_checked_before_the_finding_phrases(root):
     assert "precheck" in result.reason
 
 
+# The shape `_declared_intent_gap` writes: "<check> on <cluster>/<ns>/<object>" in the withheld list.
+WITHHELD_GAP = (
+    "declared intent: 1 posture finding(s) withheld (default-sa-automount on "
+    "evals-1/us-central1-a/seeded-a/seeded-token/Deployment/token-sidecar) "
+    "— repositories not searched: acme/fleet-gitops"
+)
+
+
+def test_required_gap_phrases_pass_when_one_gap_holds_them_all(root):
+    _store_with(root, {"coverage_gaps": ["seeded-b: unreachable", WITHHELD_GAP]}, STARTED + timedelta(minutes=12))
+    result = _verify_envelope(root, required_gap_phrases=["token-sidecar", "repositories not searched"])
+    assert result.status == "pass", result.reason
+    assert result.raw["stored"][0]["coverage_gaps"] == ["seeded-b: unreachable", WITHHELD_GAP]
+
+
+def test_a_gap_phrase_in_no_entry_fails_naming_it(root):
+    _store_with(root, {"coverage_gaps": [WITHHELD_GAP]}, STARTED + timedelta(minutes=12))
+    result = _verify_envelope(root, required_gap_phrases=["token-sidecar", "image-pull-secret"])
+    assert result.status == "fail"
+    assert "no entry of its coverage_gaps holds ['image-pull-secret']" in result.reason
+
+
+def test_gap_phrases_split_across_two_entries_fail(root):
+    """A posture withheld in one gap and an unsearched repository named in another are not one record."""
+    gaps = ["declared intent: 1 posture finding(s) withheld (default-sa-automount on "
+            "evals-1/us-central1-a/seeded-a/seeded-token/Deployment/token-sidecar) — no run record from `start`",
+            "repositories not searched: acme/other"]
+    _store_with(root, {"coverage_gaps": gaps}, STARTED + timedelta(minutes=12))
+    result = _verify_envelope(root, required_gap_phrases=["token-sidecar", "repositories not searched"])
+    assert result.status == "fail"
+    assert "no one entry of its coverage_gaps holds all of" in result.reason
+
+
+@pytest.mark.parametrize("extra", [{}, {"coverage_gaps": []}, {"coverage_gaps": None}])
+def test_no_gap_list_fails_the_gap_phrases(root, extra):
+    _store_with(root, extra, STARTED + timedelta(minutes=12))
+    result = _verify_envelope(root, required_gap_phrases=["token-sidecar"])
+    assert result.status == "fail"
+    assert "coverage_gaps is empty or absent" in result.reason
+
+
+def test_gaps_that_are_not_a_list_fail_saying_so(root):
+    """A string holding the phrase is not a gap list: the envelope is malformed, not met."""
+    _store_with(root, {"coverage_gaps": WITHHELD_GAP}, STARTED + timedelta(minutes=12))
+    result = _verify_envelope(root, required_gap_phrases=["token-sidecar"])
+    assert result.status == "fail"
+    assert "coverage_gaps is a str, not a list" in result.reason
+
+
+def test_gap_phrases_are_graded_after_the_finding_phrases(root):
+    _store_with(root, {"coverage_gaps": []}, STARTED + timedelta(minutes=12))
+    result = _verify_envelope(root, required_finding_phrases=["not-there"], required_gap_phrases=["token-sidecar"])
+    assert result.status == "fail"
+    assert "not-there" in result.reason
+
+
+def test_without_gap_phrases_the_gaps_are_not_read(root):
+    _store_with(root, {"coverage_gaps": ["anything"]}, STARTED + timedelta(minutes=12))
+    result = _verify_envelope(root)
+    assert result.status == "pass", result.reason
+    assert "coverage_gaps" not in result.raw["stored"][0]
+
+
+@pytest.mark.parametrize("phrase", ["", "   "])
+def test_an_empty_gap_phrase_fails_at_load(phrase):
+    with pytest.raises(ValueError, match="required_gap_phrases"):
+        AuditReportStoredVerifier(type="audit_report_stored", audit=AUDIT, required_gap_phrases=["token-sidecar", phrase])
+
+
 def _state_shell(state: dict | None):
     def shell(script: str, timeout: float) -> str:
         if script.startswith("cat "):
@@ -931,3 +1000,65 @@ def test_a_stored_finding_of_another_grade_fails_through_the_store(root):
     result = _verify_finding(severity="minor")
     assert result.status == "fail"
     assert "its severity is 'major', not 'minor'" in result.reason
+
+
+# --- the drift audit's scheduled run (fleet-audit-scheduled-drift-run-files-the-finding) ---
+
+SCHEDULED_DRIFT_CASE = REPO / "bench" / "tasks" / "fleet-audit-scheduled-drift-run-files-the-finding" / "task.yaml"
+
+
+def _scheduled_drift_check() -> dict:
+    """The case's objective as its file declares it, less the stack's state file, so the run's start is the bound."""
+    spec = yaml.safe_load(SCHEDULED_DRIFT_CASE.read_text())["verification_spec"]
+    check = dict(next(entry for entry in spec if entry["name"] == "the-scheduled-run-stored-the-outlier-finding")["check"])
+    assert check.pop("since_state_file") == "/opt/data/.bench-audit-chat-report.json"
+    return check
+
+
+def _store_scheduled_drift(root: Path, extra: dict, fid: str = OUTLIER_ID) -> None:
+    _store_finding(root, fid=fid, ring_mark=None)
+    path = root / "fleet-consistency-drift" / "acme" / "infra" / "latest.json"
+    envelope = json.loads(path.read_text(encoding="utf-8"))
+    envelope.update(extra)
+    path.write_text(json.dumps(envelope), encoding="utf-8")
+
+
+def test_the_scheduled_drift_case_declares_the_check():
+    node = parse_node({**_scheduled_drift_check(), "since_state_file": "/opt/data/.bench-audit-chat-report.json"})
+    assert isinstance(node, AuditReportStoredVerifier)
+    assert node.audit == "fleet-consistency-drift"
+    assert node.required_envelope == {"scheduled": True, "precheck": None}
+    assert node.finding is not None and node.finding.id_contains == OUTLIER
+    assert node.required_finding_phrases == []
+
+
+def test_a_scheduled_run_that_stored_the_outlier_finding_passes(root):
+    _store_scheduled_drift(root, {"scheduled": True})
+    result = AuditReportStoredVerifier(**_scheduled_drift_check()).verify(ONE_READ)
+    assert result.status == "pass", result.reason
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({}, id="a-requested-run"),
+        pytest.param({"scheduled": True, "precheck": "unchanged"}, id="closed-by-the-precheck"),
+    ],
+)
+def test_a_report_not_stored_by_a_full_scheduled_run_fails(root, extra):
+    _store_scheduled_drift(root, extra)
+    result = AuditReportStoredVerifier(**_scheduled_drift_check()).verify(ONE_READ)
+    assert result.status == "fail"
+
+
+@pytest.mark.parametrize(
+    "fid",
+    [
+        pytest.param("authorized-networks.acme-us-central1-a-seeded-a._.cluster-seeded-a", id="another-cluster"),
+        pytest.param("no-environment-label.acme-us-central1-a-seeded-c._.cluster-seeded-c", id="another-check"),
+    ],
+)
+def test_a_scheduled_run_without_the_outlier_finding_fails(root, fid):
+    _store_scheduled_drift(root, {"scheduled": True}, fid=fid)
+    result = AuditReportStoredVerifier(**_scheduled_drift_check()).verify(ONE_READ)
+    assert result.status == "fail"
