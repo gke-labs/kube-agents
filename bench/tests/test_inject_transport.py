@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import socket
 import sqlite3
 import subprocess
@@ -3477,7 +3478,10 @@ def test_a_session_turn_waits_for_the_cards_its_platform_child_filed(
     cards still moving. Graded there, the answer is the session's "still
     running" and every check on the report fails, which the platform door
     never shows because its turn's cards are waited on. The cards are waited
-    on here too, and their results go under their headers after the child's."""
+    on here too, and theirs are the delivered results: the child's
+    acknowledgement stays in the turn's text, as the platform door's own
+    acknowledgement does, so a check that grades every delivered result
+    (answer_first) grades the report and not "checking all 3 clusters."."""
     _session_turn_whose_child_filed_a_card(stub_gateway, monkeypatch)
     build_session_store(tmp_path, created=[CARD_A])
     moves = {2: "running", 3: "done"}
@@ -3492,17 +3496,66 @@ def test_a_session_turn_waits_for_the_cards_its_platform_child_filed(
 
     assert not result.errors, result.errors
     final = result.metadata["final_message"]
-    # The session's words lead, then the child's section, then the card's.
-    assert final.startswith(STILL_RUNNING)
-    child = f"Result of delegated task kid-1:\n{PLATFORM_CHILD_ACK}"
+    # The room's posts lead as the door joined them, then the card's section.
     card = f"Result of delegated task {CARD_A}:\n{CARD_REPORT}"
-    assert final.index(STILL_RUNNING) < final.index(child) < final.index(card)
-    assert final.endswith(card)
+    assert final == f"{PLATFORM_CHILD_ACK}{STILL_RUNNING}\n\n{card}"
+    assert re.findall(r"^Result of delegated task (\S+):$", final, flags=re.M) == [CARD_A]
     assert final.count(PLATFORM_CHILD_ACK) == 1 and final.count(CARD_REPORT) == 1
     assert result.output == final
     assert result.metadata["delegated_cards"] == {CARD_A: "done"}
     assert result.metadata["delegated_cards_source"] == f"state.db ({API_SESSION})"
     # Off the board, as on the platform door: no status turn through the model.
+    assert len(stub_gateway.submissions) == 1
+
+
+def test_a_session_turn_with_a_profile_child_beside_the_platform_child_keeps_the_profile_s_section(
+    stub_gateway: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The profile's child answered in its own turn, so its answer is a
+    delivered result; the platform child's acknowledgement is not, because
+    its card carries the answer. The profile's section comes first, then the
+    card's, after the room's own posts."""
+    _session_turn_whose_child_filed_a_card(stub_gateway, monkeypatch)
+    profile_answer = "spend is flat week over week"
+    stub_gateway.entries.insert(3, entry(7, inject.ENTRY_POST, text=profile_answer, messageId="inj-child-2"))
+    stub_gateway.probe_children.append(
+        {"taskId": "kid-2", "addressee": "cost", "executorState": "completed", "final": True, "result": profile_answer}
+    )
+    build_session_store(tmp_path, created=[CARD_A])
+    set_card(tmp_path, CARD_A, "done", result=CARD_REPORT)
+    monkeypatch.setattr(harness, "_agent_shell", local_shell(tmp_path, monkeypatch))
+
+    result = KubeAgentsHarness().run("check upgrade readiness and spend")
+
+    assert not result.errors, result.errors
+    final = result.metadata["final_message"]
+    assert re.findall(r"^Result of delegated task (\S+):$", final, flags=re.M) == ["kid-2", CARD_A]
+    assert final.endswith(
+        f"Result of delegated task kid-2:\n{profile_answer}\n\nResult of delegated task {CARD_A}:\n{CARD_REPORT}"
+    )
+    prose = final.partition("Result of delegated task")[0]
+    assert PLATFORM_CHILD_ACK in prose and STILL_RUNNING in prose and profile_answer not in prose
+    assert final.count(profile_answer) == 1 and final.count(CARD_REPORT) == 1
+    assert result.output == final
+
+
+def test_a_session_turn_that_delegated_only_to_profiles_does_not_read_the_board(
+    stub_gateway: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A profile's child runs in a pod of its own and files nothing in the
+    conversation's session, so there is no card to look for, and the store
+    is not read."""
+    _session_turn_whose_child_filed_a_card(stub_gateway, monkeypatch)
+    stub_gateway.probe_children[0]["addressee"] = "cost"
+    build_session_store(tmp_path, created=[CARD_A])
+    shell = local_shell(tmp_path, monkeypatch)
+    monkeypatch.setattr(harness, "_agent_shell", shell)
+
+    result = KubeAgentsHarness().run("check spend")
+
+    assert not result.errors, result.errors
+    assert result.metadata["final_message"] == f"{STILL_RUNNING}\n\nResult of delegated task kid-1:\n{PLATFORM_CHILD_ACK}"
+    assert shell.reads == []
     assert len(stub_gateway.submissions) == 1
 
 
@@ -3574,8 +3627,7 @@ def test_a_session_turn_whose_child_s_card_runs_to_the_ceiling_says_so(
     result = KubeAgentsHarness().run("check upgrade readiness on every cluster")
 
     final = result.metadata["final_message"]
-    assert final.startswith(f"{STILL_RUNNING}\n\nResult of delegated task kid-1:\n{PLATFORM_CHILD_ACK}")
-    assert CARD_REPORT not in final
+    assert final == f"{PLATFORM_CHILD_ACK}{STILL_RUNNING}"
     assert result.metadata["delegated_cards"] == {CARD_A: "running"}
     assert any(CARD_A in line for line in result.errors), result.errors
 
