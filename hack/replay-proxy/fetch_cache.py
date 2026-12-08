@@ -97,8 +97,12 @@ enough to fetch, of the lane's mode and forge, at any normalizer version
 run of the nightly schedule: its builds all start together from the same main
 and publish over the next hours. A build's start is the creation time of its
 first record, and the newest night is every such build that started within
-NIGHT_SPAN_HOURS of the newest one. A build's records all name its job, so it
-reads the newest record of each build; only when the night's builds name more
+NIGHT_SPAN_HOURS of the newest one. A build whose newest record lists no
+graded run (`runs` empty: one not yet past its first verdict, or a lane that
+grades no case on this matrix, such as the Slack nightly) never sets the
+night, here or in `--night-out`; its objects and runs are fetched as
+before. A build's records all name its job, so it reads the newest record
+of each build; only when the night's builds name more
 than one commit does it read all their records, and print the commit whose
 records confirmed answers to the most keys (a key's several alternates
 counting once), saying so on stderr. Any listed key
@@ -174,13 +178,17 @@ LS_TOTAL_PREFIX = "TOTAL:"
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%S"
 SECONDS_PER_HOUR = 3600
 DEFAULT_MAX_AGE_HOURS = 30.0
-# How far before the newest build's start a build may have started and still
-# be the same night (--print-commit). A build's start is its first record, and
-# a night's shards all start from the 00:00 UTC schedule: their first records
-# land within the first hour or so (00:27-00:47 UTC on 2026-11-11 and -12),
-# a shard that waited for a pool project somewhat later. Four hours covers that
-# and leaves out a nightly rerun from Deck later in the day, which records too
-# and would otherwise compete for the night with a day-old commit.
+# How far before the newest graded build's start a build may have started and
+# still be the same night (--print-commit, --night-out). A build's start is its
+# first record, and a night's shards all start from the 00:00 UTC schedule:
+# their first records land within the first hour or so (00:27-00:47 UTC on
+# 2026-11-11 and -12), a shard that waited for a pool project somewhat later.
+# Four hours keeps those shards together and leaves out builds that started
+# more than four hours before the newest one. It does not leave out a build
+# that started later: a Deck rerun of a nightly shard whose records list
+# graded runs starts after the night and becomes the newest night on its own
+# (gke-labs/kube-agents#8230). A build with no graded run never anchors the
+# night (graded()).
 NIGHT_SPAN_HOURS = 4.0
 # --print-commit's staging: each build's newest record, then a contested night's records.
 NEWEST_RECORDS_DIR = "newest"
@@ -394,11 +402,29 @@ def object_path(dest: str, name: str) -> str:
     return os.path.join(dest, sub, base)
 
 
+def graded(record: Dict[str, object]) -> bool:
+    """Whether a record lists at least one graded run: only such a build can set the newest night.
+
+    A build's records list every run it has graded so far (publish_cache.py
+    rebuilds `runs` from the verdicts on each call), so its newest record
+    speaks for it. A record listing none is a build still before its first
+    verdict, or one that grades no case on the lane's matrix:
+    ci-kube-agents-eval-nightly-slack records as the lane's mode and forge with
+    no runs every morning, and would otherwise anchor any lane run after it on
+    its commit. That holds only while the Slack lane writes no bench-gate
+    case-*.json into the directory it publishes from; if it ever does, its
+    builds count as graded again.
+    """
+    runs = record.get(P.RECORD_RUNS)
+    return isinstance(runs, list) and len(runs) > 0
+
+
 def newest_night(started: Dict[str, float], commits: Dict[str, str]) -> Tuple[List[str], Dict[str, List[str]], int]:
     """The newest night among `commits`' builds (module docstring, --print-commit).
 
     `started` is each build's first record's creation time; `commits` the
-    commit each build of the lane's mode and forge names, empty for none.
+    commit each graded build (graded()) of the lane's mode and forge names,
+    empty for none.
     Returns the night's builds, those by the commit they name, and how many name none.
     """
     if not commits:
@@ -611,6 +637,8 @@ class Fetcher:
                 if not self._same_job(record):
                     result.other_job_records += 1
                     continue
+                if not graded(record):
+                    continue
                 commits[RECORD_KEY_RE.match(key).group(1)] = commit  # type: ignore[union-attr]
             if self.ancestry is not None:
                 commits, result.not_ancestor_builds, result.unknown_ancestry_builds = ancestor_builds(
@@ -782,12 +810,14 @@ class Fetcher:
                 produced_by.setdefault(build, set()).update(produced, counts)
                 for pair, count in counts.items():
                     counted.setdefault(build, {}).setdefault(pair, count)  # newest record first
-                try:
-                    commits.setdefault(build, self._commit(record))
-                except Refused:
-                    # The cache is still fetched: this build counts as naming
-                    # no commit in the night file, and the others keep theirs.
-                    commits.setdefault(build, "")
+                # Objects and runs still come from an ungraded build; only the night skips it.
+                if graded(record):
+                    try:
+                        commits.setdefault(build, self._commit(record))
+                    except Refused:
+                        # The cache is still fetched: this build counts as naming
+                        # no commit in the night file, and the others keep theirs.
+                        commits.setdefault(build, "")
                 for item in items:
                     if P.alternate_parts(item[0]) is not None:
                         alternates.setdefault(item[0], item)

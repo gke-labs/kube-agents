@@ -307,6 +307,12 @@ refuses a ref that is not `main`.
 [`scripts/image_pin_tracking.py`](../scripts/image_pin_tracking.py) holds the rules and the text of
 the issue.
 
+**New pins.** A change that introduces a version (a dependency, a tool, an image, a GitHub Action)
+runs `make new-pins LATEST=1` and pastes what it prints under **Testing**.
+[`dependency_pins.md`](../.agents/rules/dependency_pins.md) owns the rule, the exceptions and what
+the report cannot read. `BASE=<ref>` names another base than `upstream/main`, and
+`GITHUB_TOKEN="$(gh auth token)"` raises the request limit of the GitHub Actions lookups.
+
 **CodeQL alerts.** CodeQL runs here through
 [`codeql.yml`](../.github/workflows/codeql.yml): on every pull request that touches Python, Go,
 JavaScript or workflow files, pull requests from forks included, on pushes to `main` and
@@ -762,7 +768,8 @@ The two labels are the two people:
   `bench/tasks/` fall through to the root approvers (#1546). What the fleet reconcile's requirements backfill grants every pool project
   is fenced the same way, to `eval-crew` alone with `no_parent_owners`: the requirement lists in `scripts/pool_requirements.py`
   ([`scripts/OWNERS`](../scripts/OWNERS)) and `hack/fleet_reconcile.py`, which applies them (`hack/OWNERS`;
-  [`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). The rest of `scripts/`, the pool verifier included, falls through to the root approvers. An approver's
+  [`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). By the same file, a change to `scripts/release/openvex_statements.json`, the source of the OpenVEX statements a release signs, needs an approver from the
+  `security-approvers` alias; the rule and the alias themselves change with a root approver's approval, as the `eval-crew` ones do. The rest of `scripts/`, the pool verifier and the rest of `scripts/release/` included, falls through to the root approvers. An approver's
   "Approve" review sets both labels at once, which is why most pull requests here need exactly one
   review from one person (#1070). An approver's own pull request counts as self-approved, so a
   change from someone in `OWNERS` starts with the `approved` half already satisfied and waits only

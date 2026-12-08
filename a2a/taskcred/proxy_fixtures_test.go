@@ -681,7 +681,8 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	// A repository-read credential (#8290): no target, repo_read true, no
 	// permit, trigger, interactive or run claim, at any tier but the report
 	// tier; a requester may come with it. Both verifiers take it, and neither
-	// reads it as a report or claims-only credential. Nothing mints it yet.
+	// reads it as a report or claims-only credential. The dispatcher mints it
+	// for an opted-in profile's read-tier task naming no cluster.
 	repoRead := func(tier, claims string) string {
 		edits := []string{trig, `,"repo_read":true` + claims}
 		if tier != "read" {
