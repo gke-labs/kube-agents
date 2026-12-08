@@ -39,7 +39,8 @@ none. Both verifiers hold that rule (`agents/platform/scripts/task_credential.py
   `--organization`, `--folder` and `--billing-account`, and `gcloud config` and `gcloud auth`.
 - With no target, a task gets a broker credential only at the `unattended` tier with a trigger.
   That credential reaches the audit-report routes of `REPORT_CREDENTIAL_ROUTES` in
-  `credential_proxy.py` and no other route. Each other task with no cluster gets no broker
+  `credential_proxy.py`, plus the seven version-control read verbs for a schedule the broker's
+  `REPORT_VCS_READ_SCHEDULES` table lists on the task's profile (it ships empty), and no other route. Each other task with no cluster gets no broker
   credential and runs local commands only.
 
 The platform's fleet-wide work reads many projects in one run, and part of it reads no cluster
