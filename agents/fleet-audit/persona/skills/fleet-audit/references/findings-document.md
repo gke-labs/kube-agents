@@ -406,12 +406,6 @@ What `finish` does with it:
   is complete when the harness read every repository. What the worker owes is the rest: the
   repositories `start` listed under `declared_intent_repos` and not under
   `declared_intent_searched`.
-- **A delegated search has nothing to count yet.** A scheduled shadow run's `start` reads no
-  repository: the task's credential reads none, so `start` asks the credential broker to search
-  the install's publish repository itself. Its run record says so, its `declared_intent_searched` is
-  empty, and `finish` joins the broker's record; with no record, every declarable posture is
-  withheld. The broker searches the publish repository alone, so a `context_repos` repository's
-  postures stay withheld. Don't fill the list in by hand to make up for it.
 - **It is owed whenever a declarable check ran.** Keyed on `checks_run`, not on the postures in
   `findings`, for the reason above: a candidate left out without a search reads exactly like one a
   declaration covered. A run on which none of the stream's declarable checks ran anywhere owes nothing.

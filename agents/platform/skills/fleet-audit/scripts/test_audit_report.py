@@ -36846,7 +36846,9 @@ class TestShadowRun(BaseTestCase):
             out = self.start(audit_report.STORE_ONLY_FLAG)
         discover.assert_not_called()
         self.assertEqual(self.only_search_clones(), [])
-        self.assertTrue(out[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
+        # Nothing new reaches the model: the mark is the run record's alone,
+        # and start's output reads as a run whose search found no repository.
+        self.assertNotIn(audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY, out)
         self.assertEqual(out[audit_report.DECLARED_INTENT_SEARCHED_KEY], [])
         self.assertIn("acme/gitops", out[audit_report.DECLARED_INTENT_REPOS_KEY])
         raw = json.loads(Path(audit_report.run_record_path_for(AUDIT)).read_text(encoding="utf-8"))
@@ -36884,7 +36886,8 @@ class TestShadowRun(BaseTestCase):
         real_log = audit_report.log
         with patch.object(audit_report, "log", side_effect=lambda msg: (lines.append(msg), real_log(msg))), patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: f"{AUDIT}-canary"}):
             out = self.start(audit_report.STORE_ONLY_FLAG)
-        self.assertTrue(out[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
+        self.assertIsNotNone(out)
+        self.assertTrue(audit_report.read_run_record(AUDIT)[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
         self.assertTrue(any("computed no record" in line and "withheld" in line for line in lines), lines)
 
     def test_the_task_decides_whether_the_search_is_delegated(self):

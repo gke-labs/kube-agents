@@ -23241,9 +23241,6 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
                 # itself.
                 DECLARED_INTENT_SEARCHED_KEY: searched,
                 DECLARED_INTENT_SOURCES_KEY: sources,
-                # Said outright, so a worker never reads the empty `searched`
-                # above as a search that found nothing to read.
-                **({RUN_RECORD_SEARCH_DELEGATED_KEY: True} if search_delegated else {}),
                 # The complement, as `{repo, ref}`: what the worker copies
                 # itself, at the branch the entry pins. Printed because the
                 # pin appears nowhere else the worker can read — `context_repos`
