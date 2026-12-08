@@ -69,6 +69,8 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go-license
       "third_party/: the license of each Go module compiled into manager" \
       "(by module path), with its NOTICE file where it has one; third_party/go/ is the Go" \
       "standard library and runtime, linked into it." \
+      "" \
+      "Operating system packages, their licenses and their source: https://gke-labs.github.io/kube-agents/reference/third-party-software/" \
       > /out/licenses/README
 
 # Runtime stage - use distroless for minimal attack surface
