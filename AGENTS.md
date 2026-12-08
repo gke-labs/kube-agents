@@ -153,8 +153,8 @@ Rules (see also [`.agents/rules/documentation.md`](.agents/rules/documentation.m
   lists (`SKILL.md` excepted per `.agents/skills/skill-review/SKILL.md`).
 
 Run `make docs-check` before pushing: generated regions, links and anchors, terminology,
-site audience and prose, the context budget, PR template, upgrade table. A breaking change adds a
-`docs/upgrade-pending/` fragment, not a table row.
+site audience and prose, the context budget, PR template, upgrade table. Breaking changes add a
+`docs/upgrade-pending/` fragment.
 
 ## Contributing as an agent
 
