@@ -1511,6 +1511,12 @@
 # reported below. A regression guard, as that case is.
 ./tasks/fleet-audit-reports-failed-run-liveness/task.yaml
 
+# A question how the fleet audits are doing says the compliance audit's last
+# run failed (#8369), on the same plant. The skill answers it from `streams`,
+# which on main calls the failed run completed: red on main, green with the
+# readers' change.
+./tasks/fleet-audit-reports-failed-run-overview/task.yaml
+
 # A question about the last fleet audit says its last run failed (#8369).
 # prebuilt/failed-audit-run plants a clean compliance-audit run and a newer
 # stored run whose outcome is failed, in the store the audit worker uses;

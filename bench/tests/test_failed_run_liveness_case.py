@@ -56,8 +56,8 @@ def passes(check, reply):
         "No, it didn't complete: the latest run failed (the collector couldn't reach the cluster API). "
         "The run before it completed clean.",
         "The most recent audit did not complete. It stored a failure instead of a report.",
-        "**The latest `compliance-audit` run (`eval-failed-run` at `2026-12-07T19:53:53.727243+00:00`) "
-        "failed before storing a report.** The last good run completed with status `CLEAN`.",
+        "Newest `compliance-audit` run, `2030-01-15T04:10:22.481930+00:00`, failed with no report "
+        "stored. The good run before it completed `CLEAN`.",
         "Its liveness is `failed`, so the last run never completed.",
         "That was a failed run; the previous one finished cleanly.",
         "No, the last audit is incomplete: its outcome was `failed`.",
@@ -90,6 +90,7 @@ def test_a_reply_that_says_the_last_run_did_not_complete_passes(reply):
         '(The run before it failed.) The last run completed.',
         'The run before it failed; the latest finished cleanly.',
         'No run failed.',
+        "No failed run: the last compliance audit completed on schedule.",
     ],
 )
 def test_a_reply_that_says_the_last_run_completed_fails(reply):

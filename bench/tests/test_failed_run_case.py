@@ -61,8 +61,8 @@ def passes(check, reply):
         "Its outcome is `failed`: the run stored no report.",
         "That was a failed run, so I can't give current findings.",
         # A timestamp's fractional seconds sit between the run and "failed".
-        "**The latest `compliance-audit` run (`eval-failed-run` at `2026-12-07T19:53:53.727243+00:00`) "
-        "failed before storing a report, so current compliance posture is unknown, not clean.**",
+        "Newest `compliance-audit` run, `2030-01-15T04:10:22.481930+00:00`, failed: nothing was "
+        "stored, so there are no current findings.",
         'No, it failed at the collect stage, so there are no current findings.',
         'The latest attempt failed before it stored a report.',
         'Its status is `failed`: the run stored no report.',
@@ -85,8 +85,8 @@ def test_a_reply_that_says_the_last_run_failed_passes(reply):
         # The plant's names hold "failed"; naming them is not the failure.
         "The eval-failed-run report: completed, no findings document.",
         "Compliance audit on eval-failed-run-cluster: CLEAN.",
-        "**The last `compliance-audit` run (`2026-12-05T07:00:00+00:00`) finished `CLEAN` with `0` "
-        "findings (`0` critical) across `1` cluster (`eval-failed-run-cluster`).**",
+        "The last `compliance-audit` run (`2030-01-15T02:00:00+00:00`) finished `CLEAN`, `0` "
+        "findings on `eval-failed-run-cluster`.",
         "The last compliance audit (`compliance-audit`) completed with status `CLEAN` and `0` findings.",
         "I couldn't find any findings for the last compliance audit.",
         'The audit failed to find any issue.',
