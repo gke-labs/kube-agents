@@ -4181,6 +4181,20 @@ class GcloudRegionQuotaHintTest(unittest.TestCase):
                 self.assertEqual(stdout, result.stdout)
                 self.assertEqual("", result.stderr)
 
+    def test_a_prefixed_or_mentioned_family_metric_still_gets_the_line(self):
+        """Only an exact N4_CPUS or C4_CPUS row suppresses the line: a
+        committed-use metric or a free-text mention is not one."""
+        for quotas in (
+            [{"limit": 24.0, "metric": "COMMITTED_N4_CPUS", "usage": 0.0}],
+            [{"limit": 24.0, "metric": "COMMITTED_C4_CPUS", "usage": 0.0}],
+            [{"limit": 24.0, "metric": "CPUS", "usage": 0.0, "description": "not N4_CPUS"}],
+        ):
+            with self.subTest(quotas=quotas):
+                stdout = json.dumps({"quotas": quotas})
+                result = self.executor(stdout=stdout).execute(list(self.DESCRIBE))
+                self.assertEqual(stdout, result.stdout)
+                self.assertIn("per-family CPU quota", result.stderr)
+
     def test_the_line_says_how_to_read_the_value(self):
         hint = self.hint()
         self.assertIn("-1 is unlimited", hint)

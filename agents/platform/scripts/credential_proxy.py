@@ -237,6 +237,8 @@ GCLOUD_REGION_QUOTA_HINT_QUOTAS_FIELD = "quotas"
 # A describe whose output already lists one of these named a per-family row the
 # line would deny.
 GCLOUD_REGION_QUOTA_HINT_LISTED_METRICS = ("N4_CPUS", "C4_CPUS")
+# The key each `quotas` row names its metric under.
+GCLOUD_REGION_QUOTA_HINT_METRIC_FIELD = "metric"
 GCLOUD_REGION_QUOTA_HINT_PROJECT_FLAG = "--project"
 # Only a plain region or project id is copied into the command; anything else
 # keeps its placeholder rather than carrying caller text into the line.
@@ -11566,8 +11568,8 @@ def _is_get_credentials(argv: list[str]) -> bool:
     return words[:3] == ["container", "clusters", "get-credentials"]
 
 
-def _describe_printed_a_quotas_list(stdout: str) -> bool:
-    """Whether a describe's stdout parses, as JSON or YAML, to an object with a `quotas` list.
+def _describe_printed_quotas(stdout: str) -> list | None:
+    """The `quotas` list a describe's stdout parses to, as JSON or YAML, or None.
 
     stdout is already held to the executor's output cap, and an unparsable
     document is simply no list.
@@ -11580,8 +11582,11 @@ def _describe_printed_a_quotas_list(stdout: str) -> bool:
 
             parsed = yaml.safe_load(stdout)
         except Exception:  # yaml.YAMLError, or pyyaml absent
-            return False
-    return isinstance(parsed, dict) and isinstance(parsed.get(GCLOUD_REGION_QUOTA_HINT_QUOTAS_FIELD), list)
+            return None
+    if not isinstance(parsed, dict):
+        return None
+    quotas = parsed.get(GCLOUD_REGION_QUOTA_HINT_QUOTAS_FIELD)
+    return quotas if isinstance(quotas, list) else None
 
 
 def _with_region_quota_hint(argv: list[str], result: ExecutionResult) -> ExecutionResult:
@@ -11598,8 +11603,6 @@ def _with_region_quota_hint(argv: list[str], result: ExecutionResult) -> Executi
         return result
     if GCLOUD_REGION_QUOTA_HINT_QUOTAS_FIELD not in result.stdout:
         return result
-    if any(metric in result.stdout for metric in GCLOUD_REGION_QUOTA_HINT_LISTED_METRICS):
-        return result
     words, _ = command_policy._gcloud_words_and_flag(argv)
     if not words:
         return result
@@ -11608,7 +11611,11 @@ def _with_region_quota_hint(argv: list[str], result: ExecutionResult) -> Executi
     surface_length = len(GCLOUD_REGION_QUOTA_HINT_WORDS)
     if tuple(words[:surface_length]) != GCLOUD_REGION_QUOTA_HINT_WORDS:
         return result
-    if not _describe_printed_a_quotas_list(result.stdout):
+    quotas = _describe_printed_quotas(result.stdout)
+    if quotas is None:
+        return result
+    # An exact metric match: COMMITTED_N4_CPUS is not an N4_CPUS row.
+    if any(isinstance(row, dict) and row.get(GCLOUD_REGION_QUOTA_HINT_METRIC_FIELD) in GCLOUD_REGION_QUOTA_HINT_LISTED_METRICS for row in quotas):
         return result
     region = words[surface_length] if len(words) > surface_length else ""
     if not GCLOUD_REGION_QUOTA_HINT_REGION_RE.match(region):
