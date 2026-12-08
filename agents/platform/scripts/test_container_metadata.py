@@ -440,6 +440,18 @@ class McpReplyTest(unittest.TestCase):
         # Free text with no object in it passes.
         self.assertEqual(({"detail": "a [b] c"}, 0), redact_tree({"detail": "a [b] c"}))
 
+    def test_a_yaml_rendering_a_sibling_field_and_an_empty_list(self):
+        yaml_text = "name: c\nnodeConfig:\n  metadata:\n    k: %s\n" % PLANTED
+        for message in ({"result": {"content": [{"type": "text", "text": json.dumps({"cluster": yaml_text})}]}},
+                        {"result": {"content": []}, "extra": {"metadata": {"k": PLANTED}}},
+                        {"result": {"isError": True, "content": [{"type": "text", "text": yaml_text}]}}):
+            with self.subTest(message=str(message)[:40]):
+                out = redact_mcp_reply(json.dumps(message).encode())
+                self.assertIsNotNone(out)
+                self.assertNotIn(PLANTED.encode(), out[0])
+        listing = ["gcloud", "container", "clusters", "list"]
+        self.assertEqual(("Listed 0 items.\n", 0), container_metadata.redact_stderr(listing, "Listed 0 items.\n"))
+
     def test_a_lone_surrogate_is_written_back_escaped(self):
         body = b'{"result":{"content":[{"type":"text","text":"{\\"metadata\\":{\\"k\\":\\"\\ud800x\\"}}"}]}}'
         out, count = redact_mcp_reply(body)

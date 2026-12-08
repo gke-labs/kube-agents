@@ -372,14 +372,23 @@ def redact_tree(value: Any) -> tuple[Any, int]:
     return value, 0
 
 
+# A YAML rendering's `metadata:` line, which opens a map the way `{` does.
+YAML_METADATA_LINE = re.compile(r"^\s*metadata\s*:", re.IGNORECASE | re.MULTILINE)
+
+
+def opens_object(value: str) -> bool:
+    """Whether value may hold an object: a `{`, a `{` written as a JSON escape
+    (it opens one for a reader that unescapes the string), or a YAML
+    `metadata:` line."""
+    return "{" in value or "\\u007b" in value.lower() or YAML_METADATA_LINE.search(value) is not None
+
+
 def _redact_string(value: str) -> tuple[str, int]:
     """A string that holds JSON (an object, a list, or a string literal
     wrapping either) read, redacted and written back. One that holds a `{`
     but isn't JSON this walk can read, or that has a repeated key, goes whole
     as REDACTED, counted as one: free text can quote an object."""
-    # A `{` written as a JSON escape opens an object for a reader that
-    # unescapes the string, so it counts the same.
-    opens = "{" in value or "\\u007b" in value.lower()
+    opens = opens_object(value)
     try:
         decoded = json.loads(value, object_pairs_hook=_unique_keys)
     except ValueError:
@@ -421,6 +430,10 @@ def redact_output(argv: list[str], stdout: str, cut: bool) -> tuple[str, int]:
     return json.dumps(redacted, indent=2, sort_keys=True, ensure_ascii=False) + "\n", count
 
 
+# gcloud's stderr line for a list with no rows.
+LISTED_NONE = "Listed 0 items."
+
+
 def redact_stderr(argv: list[str], stderr: str) -> tuple[str, int]:
     """argv's stderr, or WITHHELD_STDERR in its place (counted as one) for a
     cluster or node-pool read whose stderr isn't gcloud's own error lines
@@ -428,7 +441,7 @@ def redact_stderr(argv: list[str], stderr: str) -> tuple[str, int]:
     empty stderr."""
     if not stderr or _metadata_read(argv) is None:
         return stderr, 0
-    if instance_metadata.kept_stderr(stderr):
+    if instance_metadata.kept_stderr(stderr) or stderr.strip() == LISTED_NONE:
         return stderr, 0
     return WITHHELD_STDERR, 1
 
@@ -513,7 +526,7 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
             try:
                 document = json.loads(entry["text"], object_pairs_hook=_unique_keys)
             except ValueError:
-                if failed and "{" not in entry["text"]:
+                if failed and not opens_object(entry["text"]):
                     continue
                 if failed:
                     content[index], total = dict(MCP_WITHHELD_ENTRY), total + 1
@@ -530,6 +543,10 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
     # structuredContent, and any other result field, is walked whole.
     for field in [name for name in result if name != MCP_CONTENT]:
         result[field], count = redact_tree(result[field])
+        total += count
+    # And the message's own fields beside `result`.
+    for field in [name for name in message if name != "result"]:
+        message[field], count = redact_tree(message[field])
         total += count
     if not total:
         return body, 0

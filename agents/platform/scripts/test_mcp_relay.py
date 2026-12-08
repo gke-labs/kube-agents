@@ -734,6 +734,19 @@ class NodeMetadataReplyTest(unittest.TestCase):
         self.assertEqual(status, 502, body)
         self.assertNotIn(self.VALUE.encode(), body)
 
+    def test_an_error_status_body_is_walked_and_a_plain_one_relayed(self):
+        cluster = json.dumps({"name": "c", "nodeConfig": {"metadata": {"k": self.VALUE}}})
+        self.reply["status"] = 500
+        for body in (json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "x", "data": json.loads(cluster)}}).encode(),
+                     f"backend failed on {cluster}".encode()):
+            with self.subTest(body=body[:30]):
+                self.reply["body"] = body
+                status, _, out = self._request(message=self.call("get_cluster", {"name": self.CLUSTER_NAME}))
+                self.assertNotIn(self.VALUE.encode(), out)
+        self.reply["body"] = b"upstream unavailable"
+        status, _, out = self._request(message=self.call("get_cluster", {"name": self.CLUSTER_NAME}))
+        self.assertEqual(b"upstream unavailable", out)
+
     def test_another_tools_reply_is_unchanged(self):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {
             "content": [{"type": "text", "text": json.dumps({"metadata": {"k": "v"}})}]}}).encode()

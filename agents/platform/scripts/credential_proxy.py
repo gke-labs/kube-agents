@@ -21487,13 +21487,16 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if (
             refused is None
             and container_metadata.mcp_tool(server_name, message) is not None
-            and upstream.status < HTTPStatus.MULTIPLE_CHOICES
         ):
-            # A gke 2xx reply that carries a cluster or a node pool loses its
-            # node metadata values, for every caller; one the broker can't read
-            # is refused rather than relayed whole (container_metadata). An
-            # error status is relayed unparsed, as before.
+            # A gke reply that carries a cluster or a node pool loses its node
+            # metadata values, for every caller; a 2xx reply the broker can't
+            # read is refused rather than relayed whole (container_metadata).
+            # So is an error status's body that may hold an object it can't
+            # read; another error body is relayed as it came.
             node_redacted = container_metadata.redact_mcp_reply(reply_body)
+            failed = upstream.status >= HTTPStatus.MULTIPLE_CHOICES
+            if node_redacted is None and failed and not container_metadata.opens_object(reply_body.decode("utf-8", "replace")):
+                node_redacted = (reply_body, 0)
             if node_redacted is None:
                 refused = ("UPSTREAM_UNREADABLE", "the upstream cluster or node-pool reply could not be read")
             else:

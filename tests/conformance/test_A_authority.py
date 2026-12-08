@@ -4987,9 +4987,15 @@ class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
         repeated = '{"metadata":{"k":"%s"},"metadata":null}' % self.VALUE
         self.assertIsNone(cm.redact_mcp_reply(json.dumps({"result": {
             "content": [{"type": "text", "text": repeated}]}}).encode()))
-        # A node config quoted in free text, encoded twice, or in a text
-        # entry's other fields.
+        # A node config quoted in free text, encoded twice, rendered as YAML,
+        # in a text entry's other fields, or beside the result.
         quoted = json.dumps(self.CLUSTER)
+        for message in ({"result": {"content": []}, "extra": self.CLUSTER},
+                        {"result": {"structuredContent": {"cluster": "nodeConfig:\n  metadata:\n    k: " + self.VALUE}}}):
+            with self.subTest(quoted=str(message)[:40]):
+                out = cm.redact_mcp_reply(json.dumps(message).encode())
+                self.assertIsNotNone(out)
+                self.assertNotIn(self.VALUE.encode(), out[0])
         for result in ({"structuredContent": {"detail": "at " + quoted}},
                        {"structuredContent": {"cluster": json.dumps(quoted)}},
                        {"content": [{"type": "text", "text": json.dumps(quoted)}]},
@@ -5040,6 +5046,8 @@ class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
         sent = source.index("        self.wfile.write(reply_body)", redacted)
         self.assertLess(redacted, sent)
         self.assertNotIn("principal", source[mcp - 200:redacted])
+        # On any status: an error body is walked too.
+        self.assertNotIn("upstream.status", source[mcp - 200:redacted])
 
 
 class A2EffectiveAuthorityIsAnIntersection(unittest.TestCase):
