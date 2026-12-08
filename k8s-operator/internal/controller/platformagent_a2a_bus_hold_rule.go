@@ -233,7 +233,10 @@ func (r *PlatformAgentReconciler) a2aBusUnreadBlockers(ctx context.Context, agen
 			}
 		}
 		for _, cs := range pod.Status.ContainerStatuses {
-			if cs.Name == a2aNATSServerContainer && cs.Image != "" && (len(images) == 0 || cs.Image != images[0]) {
+			// The kubelet may report another tag or a bare digest for the
+			// same image: a status image counts only when its tag names a
+			// version.
+			if _, versioned := a2aBusImageVersion(cs.Image); cs.Name == a2aNATSServerContainer && versioned && (len(images) == 0 || cs.Image != images[0]) {
 				images = append(images, cs.Image)
 			}
 		}
@@ -245,4 +248,18 @@ func (r *PlatformAgentReconciler) a2aBusUnreadBlockers(ctx context.Context, agen
 		}
 	}
 	return out
+}
+
+// a2aBusFloor is the newest version known to have run: the record, or the
+// newest server that answered above it. ok is false when neither is known.
+func a2aBusFloor(rec *a2aBusVersionRecord, srv a2aBusServers) (a2aBusServerVersion, bool) {
+	var floor a2aBusServerVersion
+	ok := false
+	if rec != nil {
+		floor, ok = rec.Version, true
+	}
+	if srv.anyRead && (!ok || floor.Less(srv.newest)) {
+		floor, ok = srv.newest, true
+	}
+	return floor, ok
 }

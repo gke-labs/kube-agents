@@ -472,7 +472,14 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			unsafe := x.Less(n) || len(bad) > 0
 			switch {
 			case unsafe && (roll || srv.known):
-				d = a2aBusImageDecision{Refused: a2aBusUnsafeRoll, Live: live, Record: raised, unsafeTarget: x, unsafeNewest: n, unsafeServers: bad, unsafeAtNewest: a2aBusUnsafeTarget(n, n, srv)}
+				// "No image is safe" is judged at the floor (the record, or the
+				// newest server above it), not at x: an image too far above a
+				// uniform bus has a safe one below it.
+				var atFloor []string
+				if floor, ok := a2aBusFloor(rec, srv); ok {
+					atFloor = a2aBusUnsafeTarget(floor, floor, srv)
+				}
+				d = a2aBusImageDecision{Refused: a2aBusUnsafeRoll, Live: live, Record: raised, unsafeTarget: x, unsafeNewest: n, unsafeServers: bad, unsafeAtNewest: atFloor}
 				version = a2aBusVersionState{}
 			case roll && !srv.known:
 				// A roll to the record's version is a repair: it never goes

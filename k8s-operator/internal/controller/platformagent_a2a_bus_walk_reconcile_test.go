@@ -1254,3 +1254,37 @@ func TestTheHoldRuleLeavesAnUnversionedPinWithNoRecord(t *testing.T) {
 		}
 	}
 }
+
+// Hold rule: a pin more than a released line above a uniform bus gets the
+// line-jump message, not "no image is safe": one a line up would be.
+func TestTheHoldRuleGivesTheLineJumpMessageForAPinTooFarAbove(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.10.29", busWalkImage21017, recJSON("2.10.29"))
+	t.Setenv(a2aNATSImageEnvVar, "mirror.example/x/nats:2.12.0-alpine")
+	g := rig.reconcile()
+	if g.image == "mirror.example/x/nats:2.12.0-alpine" || !strings.Contains(g.message, "more than one released minor line above a server") || strings.Contains(g.message, "no image is safe") {
+		t.Fatalf("guard = %+v; want the 2.12 pin held with the line-jump message", g)
+	}
+}
+
+// Hold rule: a status image reported as a bare digest or another tag doesn't
+// block a repair over a server that started at the record.
+func TestTheHoldRuleIgnoresAStatusImageWithNoVersion(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", busWalkImage21215, recJSON("2.14.10"))
+	setBusServerPod(t, rig, "test-agent-a2a-nats-2", busWalkImage21215, true)
+	pod := &corev1.Pod{}
+	if err := rig.cl.Get(context.Background(), types.NamespacedName{Namespace: "test-ns", Name: "test-agent-a2a-nats-2"}, pod); err != nil {
+		t.Fatal(err)
+	}
+	for i := range pod.Status.ContainerStatuses {
+		if pod.Status.ContainerStatuses[i].Name == a2aNATSServerContainer {
+			pod.Status.ContainerStatuses[i].Image = "sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"
+		}
+	}
+	if err := rig.cl.Status().Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	unreadBusServers(rig, "test-agent-a2a-nats-2")
+	if g := rig.reconcile(); g.image != defaultA2ANATSImage {
+		t.Fatalf("guard = %+v; want the repair to 2.14.10, a digest-only status image not blocking it", g)
+	}
+}
