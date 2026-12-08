@@ -57,6 +57,7 @@ BROKEN_MAIN_NOTIFIER = "main-broken-notify.yml"
 BROKEN_MAIN_WATCHED_WORKFLOWS = (
     "A2A Module Tests",
     "Actionlint",
+    "Conformance",
     "Docker Build",
     "Documentation Checks",
     "k8s-api-proxy Tests",
