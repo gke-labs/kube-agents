@@ -382,9 +382,12 @@ spec:
     - name: leeway
       image: {{ printf "%s:%s" $leewayRepo $leewayTag | quote }}
   identity: {}
-  {{- /* Not values: the read tier and scriptsOnly are what the profile is. */}}
+  {{- /* Not values: the read tier and scriptsOnly are what the profile is. An
+  AgentProfile CRD from before scriptsOnly would prune it silently, and the
+  profile would take prompt tasks, so the render fails there instead. */}}
   allowedTiers:
     - read
+  {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpersCluster.enabled" "field" "scriptsOnly") }}
   scriptsOnly: true
   {{- /* The persona's own parameters (agents/helpers-cluster/persona/persona.yaml),
   in its order: the cluster target. */}}

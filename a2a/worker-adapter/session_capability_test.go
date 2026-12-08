@@ -84,7 +84,7 @@ func TestAReusedSessionPodRefusesAForgedTurnAndRunsTheNextOne(t *testing.T) {
 	if p := readRun(t, dir, "prompt", 2); !strings.Contains(p, "third question") || strings.Contains(p, "second question") {
 		t.Errorf("the second harness run read %q; want the third turn's prompt and nothing of the refused one", p)
 	}
-	if a := readRun(t, dir, "argv", 2); !strings.HasSuffix(strings.TrimSpace(a), harnessResumeFlag+" sess-1") {
+	if a := resumedSession(t, dir, 2); a != "sess-1" {
 		t.Errorf("the third turn's harness argv = %q; want it to resume the first turn's session on the same pod", a)
 	}
 	if got := artifactText(foldTask(t, c, session, third), lib.ArtifactResult); got != "answer 2" {

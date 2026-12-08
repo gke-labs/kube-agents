@@ -206,9 +206,10 @@ func UnverifiedTrigger(token string) (*Trigger, error) {
 	return claims.Nats.Trigger, nil
 }
 
-// UnverifiedTarget is the cluster a credential's claims name, read without
+// UnverifiedTarget is the target a credential's claims name, read without
 // checking its signature, nil when they name none (a report or a claims-only
-// credential). It
+// credential). A project target (#6667) is non-nil and names no cluster
+// (IsCluster). It
 // is for routing and for messages only: a worker asks it which cluster a
 // task's kubectl should be pointed at and held to on the worker's own side,
 // where a forged claim can only send a request the verifier then refuses.
@@ -276,12 +277,30 @@ func ValidPublicKey(pub string) bool {
 	return nkeys.IsValidPublicClusterKey(pub)
 }
 
-// Target is the cluster a credential-proxy credential confines a task to: the
-// one the dispatcher checked the grant against.
+// Target is what a credential-proxy credential confines a task to, the one
+// the dispatcher checked the grant against: a cluster with its project and
+// location, or a project alone (#6667). Those are the only two shapes. A
+// project target is written {"project": ...} with no location or cluster key,
+// and Verify refuses a credential that writes either key empty. Mint refuses
+// a project target for now (row 19: the readers ship a release first).
 type Target struct {
 	Project  string `json:"project"`
-	Location string `json:"location"`
-	Cluster  string `json:"cluster"`
+	Location string `json:"location,omitempty"`
+	Cluster  string `json:"cluster,omitempty"`
+}
+
+// IsCluster reports whether t names a cluster: a location and a cluster
+// beside its project. A consumer that routes to a cluster asks this rather
+// than reading a non-nil Target as one, so a project target reaches no
+// cluster there.
+func (t Target) IsCluster() bool {
+	return t.Location != "" && t.Cluster != ""
+}
+
+// IsProject reports whether t names a project and no cluster (#6667): no
+// location and no cluster beside its project.
+func (t Target) IsProject() bool {
+	return t.Project != "" && t.Location == "" && t.Cluster == ""
 }
 
 // Trigger is the unattended trigger that started a task, as the grant the
@@ -320,8 +339,9 @@ type ScheduledRun struct {
 
 // ReportRun is the scheduled built-in run a task below it belongs to (#7950):
 // Task is that run's own task id and Stream the report stream its trigger
-// binds. The broker admits one write to it, the run's declared-intent record
-// (declared-<Task> under Stream), and nothing else. Only
+// binds. Nothing issues it and the broker grants nothing on it: the run's
+// declared-intent record is computed by the broker on the run's own request
+// (#7950), and this reader goes once nothing minted can carry it. Only
 // AudienceCredentialProxy carries one.
 type ReportRun struct {
 	Task   string `json:"task"`
@@ -341,6 +361,10 @@ const TriggerOriginBuiltin = lib.TriggerOriginBuiltin
 // at, and the Python verifier's REPORT_TIER.
 const ReportTier = "unattended"
 
+// ChildScriptTier is the one tier a credential's child script may appear at
+// (#8282): capability.TierRead, the script child's tier.
+const ChildScriptTier = "read"
+
 // Claims is a task credential's content.
 type Claims struct {
 	// Task is the task id: a2a.tasks.<Profile>.<Task>.… on the bus.
@@ -358,7 +382,9 @@ type Claims struct {
 	Expires  time.Time
 
 	// Target is for AudienceCredentialProxy only, and required there except
-	// on a report credential (ReportOnly) and a claims-only one (ClaimsOnly).
+	// on a report credential (ReportOnly), a claims-only one (ClaimsOnly) and
+	// a repository-read one (RepoReadOnly).
+	// It names a cluster or a project alone (#6667); see Target.
 	Target *Target
 
 	// Permits is for AudienceCredentialProxy only: each a known Permit, none
@@ -388,13 +414,21 @@ type Claims struct {
 	// ScheduledRun, and never at ReportTier. Readers came first: nothing mints
 	// it yet.
 	ReportRun *ReportRun
+	// ChildScript is for AudienceCredentialProxy only, and optional there:
+	// the one profile script a script child may run (#8282), the name of an
+	// entry in its profile's spec.scripts. Only at ChildScriptTier, and never
+	// beside a Trigger or Interactive. Mint omits it when empty, so a
+	// credential without it is the same bytes as before, and Verify refuses
+	// it present and empty. Readers came first: nothing mints it yet.
+	ChildScript string
 	// RepoRead marks a repository-read credential (RepoReadOnly): an
 	// AudienceCredentialProxy credential with no Target that the broker
 	// admits on its version-control read verbs alone. It never carries
 	// Permits, a Trigger, Interactive, a ScheduledRun or a ReportRun, and is
 	// never at ReportTier; a Requester may come with it. Mint writes the claim
 	// only when true, and Verify refuses it present and anything but true.
-	// Readers came first: nothing mints it yet.
+	// The dispatcher mints it for a read-tier task naming no cluster of a
+	// profile that set spec.repositoryReads.
 	RepoRead bool
 
 	// IssuedAt, ID (the jti) and Issuer are set by Mint and read back by
@@ -426,6 +460,7 @@ type payload struct {
 	Interactive  bool          `json:"interactive,omitempty"`
 	ScheduledRun *ScheduledRun `json:"scheduled_run,omitempty"`
 	ReportRun    *ReportRun    `json:"report_run,omitempty"`
+	ChildScript  string        `json:"child_script,omitempty"`
 	RepoRead     bool          `json:"repo_read,omitempty"`
 }
 
@@ -452,6 +487,13 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 	}
 	if err := c.validate(); err != nil {
 		return "", err
+	}
+	// The verifiers read a project target one release before anything mints
+	// one (#6667, docs/designs/profile-reads-with-no-cluster.md row 19), so
+	// Mint refuses it here whatever its caller checked. The minting release
+	// removes this with the gateway's resolution of the shape.
+	if c.Target != nil && c.Target.IsProject() {
+		return "", fmt.Errorf("a project target is not minted yet: the verifiers read it one release before the minter writes it")
 	}
 	if c.Expires.IsZero() {
 		return "", fmt.Errorf("a task credential needs an expiry")
@@ -493,6 +535,9 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 	if c.ReportRun != nil {
 		gc.Data["report_run"] = *c.ReportRun
 	}
+	if c.ChildScript != "" {
+		gc.Data["child_script"] = c.ChildScript
+	}
 	if c.RepoRead {
 		gc.Data["repo_read"] = true
 	}
@@ -530,6 +575,9 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 //     only under AudienceCredentialProxy; interactive, when present, is true
 //     and needs a requester; neither interactive nor scheduled_run appears
 //     beside a trigger, with each other, or at ReportTier.
+//   - child_script, likewise only under AudienceCredentialProxy, is a valid
+//     script name, only at ChildScriptTier, never beside trigger or
+//     interactive, and never present and empty.
 //   - report_run, likewise only under AudienceCredentialProxy, stands alone:
 //     never beside a trigger, requester, interactive or scheduled_run, and
 //     never at ReportTier.
@@ -573,10 +621,17 @@ func Verify(token string, trusted []string, aud Audience, now time.Time, maxLife
 	if err != nil {
 		return Claims{}, err
 	}
+	if err := checkTargetKeys(gc.Data); err != nil {
+		return Claims{}, err
+	}
 	// Mint omits an empty permits claim, so one that is present and empty
 	// (or null) wasn't minted here: one credential has one spelling.
 	if _, present := gc.Data["permits"]; present && len(p.Permits) == 0 {
 		return Claims{}, fmt.Errorf("task credential permits is present but empty")
+	}
+	// The same for child_script: Mint writes it only when set.
+	if _, present := gc.Data["child_script"]; present && p.ChildScript == "" {
+		return Claims{}, fmt.Errorf("task credential child_script is present but empty")
 	}
 	// The same for interactive: Mint writes it only when true.
 	if v, present := gc.Data["interactive"]; present && v != true {
@@ -646,6 +701,7 @@ func Verify(token string, trusted []string, aud Audience, now time.Time, maxLife
 		Interactive:  p.Interactive,
 		ScheduledRun: p.ScheduledRun,
 		ReportRun:    p.ReportRun,
+		ChildScript:  p.ChildScript,
 		RepoRead:     p.RepoRead,
 		IssuedAt:     iat,
 		ID:           gc.ID,
@@ -676,14 +732,23 @@ func (c Claims) validate() error {
 		if c.Audience != AudienceCredentialProxy {
 			return fmt.Errorf("a %q task credential may not carry a target; only %q confines one", c.Audience, AudienceCredentialProxy)
 		}
-		for _, f := range []struct{ name, value string }{
-			{"project", c.Target.Project},
-			{"location", c.Target.Location},
-			{"cluster", c.Target.Cluster},
-		} {
+		// Two shapes (#6667): {project, location, cluster} or {project}. A
+		// target with only one of location and cluster is neither, so both
+		// are checked unless both are empty.
+		fields := []struct{ name, value string }{{"project", c.Target.Project}}
+		if !c.Target.IsProject() {
+			fields = append(fields, struct{ name, value string }{"location", c.Target.Location}, struct{ name, value string }{"cluster", c.Target.Cluster})
+		}
+		for _, f := range fields {
 			if !validTargetField(f.value) {
 				return fmt.Errorf("task credential target %s %q is empty, too long or not printable", f.name, f.value)
 			}
+		}
+		// A permit is a write grant, and a project task writes nothing but
+		// its report stream, which needs no permit (#7260 row 2). The rule
+		// is new: no other permit depends on the target.
+		if c.Target.IsProject() && len(c.Permits) > 0 {
+			return fmt.Errorf("a task credential with a project target may not carry permits")
 		}
 	}
 	if len(c.Permits) > 0 {
@@ -712,6 +777,9 @@ func (c Claims) validate() error {
 		}
 	}
 	if err := c.validateRunClaims(); err != nil {
+		return err
+	}
+	if err := c.validateChildScript(); err != nil {
 		return err
 	}
 	if err := c.validateRepoRead(); err != nil {
@@ -758,6 +826,10 @@ func (c Claims) validateRepoRead() error {
 		return fmt.Errorf("a repository-read task credential is interactive or names a scheduled run or a report run")
 	case c.Tier == ReportTier:
 		return fmt.Errorf("a repository-read task credential is at tier %q", ReportTier)
+	case c.ChildScript != "":
+		// A script child is held to its cluster (validateChildScript); a
+		// repository-read credential names none.
+		return fmt.Errorf("a repository-read task credential names a child script")
 	}
 	return nil
 }
@@ -771,20 +843,20 @@ func (c Claims) ReportOnly() bool {
 
 // RepoReadOnly reports whether c is a repository-read credential (#8290): a
 // proxy credential with no target that claims repo_read and carries no
-// permit, trigger, interactive, scheduled run or report run, at any tier but
+// permit, trigger, interactive, scheduled run, report run or child script, at any tier but
 // ReportTier. It confines no cluster; the broker admits it on its
 // version-control read verbs alone and on no other route. Stated in full, as
 // ClaimsOnly is, so a later change to validateRepoRead cannot widen it.
 func (c Claims) RepoReadOnly() bool {
 	return c.Audience == AudienceCredentialProxy && c.Target == nil && c.RepoRead &&
 		len(c.Permits) == 0 && c.Trigger == nil && !c.Interactive && c.ScheduledRun == nil && c.ReportRun == nil &&
-		c.Tier != ReportTier
+		c.ChildScript == "" && c.Tier != ReportTier
 }
 
 // ClaimsOnly reports whether c is a claims-only credential (#5624, Track 7):
 // a proxy credential with no target that carries a person's own turn's run
 // claims and nothing else. It names its Requester and is Interactive, and
-// carries no Permits, no Trigger, no ScheduledRun and no ReportRun, at any tier but
+// carries no Permits, no Trigger, no ScheduledRun, no ReportRun and no ChildScript, at any tier but
 // ReportTier. It confines no cluster and grants nothing: every reader treats
 // its holder as a pod with no task, bound to its pod, UID, profile and tier.
 // The checks are stated here in full, not left to validateRunClaims, so a
@@ -792,7 +864,7 @@ func (c Claims) RepoReadOnly() bool {
 func (c Claims) ClaimsOnly() bool {
 	return c.Audience == AudienceCredentialProxy && c.Target == nil &&
 		c.Requester != nil && c.Interactive &&
-		len(c.Permits) == 0 && c.Trigger == nil && c.ScheduledRun == nil && c.ReportRun == nil &&
+		len(c.Permits) == 0 && c.Trigger == nil && c.ScheduledRun == nil && c.ReportRun == nil && c.ChildScript == "" &&
 		!c.RepoRead && c.Tier != ReportTier
 }
 
@@ -851,6 +923,36 @@ func (c Claims) validateRunClaims() error {
 	return nil
 }
 
+// validateChildScript is the child-script claim's rule (#8282): only
+// AudienceCredentialProxy carries one, at ChildScriptTier, never beside a
+// trigger or interactive, and in lib.ValidateChildScript's shape.
+func (c Claims) validateChildScript() error {
+	if c.ChildScript == "" {
+		return nil
+	}
+	switch {
+	case c.Audience != AudienceCredentialProxy:
+		return fmt.Errorf("a %q task credential may not carry a child script; only %q does", c.Audience, AudienceCredentialProxy)
+	case c.Tier != ChildScriptTier:
+		return fmt.Errorf("task credential names a child script at a tier that is not %q", ChildScriptTier)
+	case c.Trigger != nil:
+		return fmt.Errorf("task credential names both a child script and a trigger")
+	case c.Interactive:
+		return fmt.Errorf("task credential is interactive and names a child script")
+	case c.ReportRun != nil:
+		// A report run stands alone (validateRunClaims).
+		return fmt.Errorf("task credential names both a child script and a report run")
+	case c.RepoRead:
+		// Refused here as well as in validateRepoRead, so neither check
+		// alone decides it.
+		return fmt.Errorf("task credential names both a child script and repo_read")
+	}
+	if err := lib.ValidateChildScript(c.ChildScript); err != nil {
+		return fmt.Errorf("task credential %w", err)
+	}
+	return nil
+}
+
 // validate is a trigger's shape check, lib.ValidateTrigger's.
 func (t Trigger) validate() error {
 	if err := lib.ValidateTrigger(t.Name, t.Origin, t.Stream, t.Script); err != nil {
@@ -888,7 +990,7 @@ func checkHeader(token string) error {
 var (
 	topLevelClaims = map[string]bool{"jti": true, "iat": true, "iss": true, "name": true, "sub": true, "aud": true, "exp": true, "nbf": true, "nats": true}
 	natsClaims     = map[string]bool{"type": true, "version": true, "task": true, "profile": true, "tier": true, "pod": true, "pod_uid": true, "target": true, "permits": true, "trigger": true,
-		"requester": true, "interactive": true, "scheduled_run": true, "report_run": true, "repo_read": true}
+		"requester": true, "interactive": true, "scheduled_run": true, "report_run": true, "child_script": true, "repo_read": true}
 	targetClaims       = map[string]bool{"project": true, "location": true, "cluster": true}
 	triggerClaims      = map[string]bool{"name": true, "origin": true, "stream": true, "script": true}
 	requesterClaims    = map[string]bool{"backend": true, "subject": true}
@@ -971,6 +1073,41 @@ func strictValue(dec *json.Decoder, path string) error {
 		}
 		_, err := dec.Token()
 		return err
+	}
+	return nil
+}
+
+// checkTargetKeys holds the raw target claim to one of its two key sets
+// (#6667): {project, location, cluster} or {project}. Decoding reads an
+// absent key and an empty one alike, so without this a target written
+// {"project": "p", "location": "", "cluster": ""} would read as a project
+// target. Mint writes neither key empty, so one credential has one spelling.
+// The value checks are validate's.
+func checkTargetKeys(nats map[string]interface{}) error {
+	raw, present := nats["target"]
+	if !present {
+		return nil
+	}
+	t, ok := raw.(map[string]interface{})
+	if !ok {
+		// decodePayload refused every other non-null value already; a null
+		// decodes as no target, as before.
+		return nil
+	}
+	_, hasLocation := t["location"]
+	_, hasCluster := t["cluster"]
+	_, hasProject := t["project"]
+	switch {
+	case !hasProject:
+		return fmt.Errorf("task credential target names no project")
+	case hasLocation != hasCluster:
+		return fmt.Errorf("task credential target carries one of location and cluster; a target names both or neither")
+	case hasLocation:
+		for _, k := range []string{"location", "cluster"} {
+			if v, _ := t[k].(string); v == "" {
+				return fmt.Errorf("task credential target %s is present but empty", k)
+			}
+		}
 	}
 	return nil
 }

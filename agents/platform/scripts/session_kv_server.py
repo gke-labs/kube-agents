@@ -125,6 +125,7 @@ SESSION_EVAL_RUN_KEY = "eval_run"
 SESSION_EVAL_RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[0-9]{1,6}")
 # The board's origin stamp (`_stamp_board_task_origin`, the drift backlog's
 # writer), a side table in the kanban database that the first stamp wins.
+KANBAN_TASK_ORIGINS_TABLE = "kanban_task_origins"
 KANBAN_TASK_ORIGINS_SCHEMA = """
     CREATE TABLE IF NOT EXISTS kanban_task_origins (
         task_id TEXT PRIMARY KEY,
@@ -9752,8 +9753,11 @@ def list_intercepted_events(
 # The task columns every feed route returns. `updated_at` is the admin
 # console's definition: the most recent of the lifecycle timestamps the row has.
 # `summary` is the latest run's, which is where `kanban_complete(summary=...)`
-# lands; `result` is the task's full report. `{extra}` is where the detail
-# route adds `body`, which the listings leave out to keep a page of them small.
+# lands; `result` is the task's full report. `origin` is the board's stamp of
+# where the card's work came from (KANBAN_TASK_ORIGINS_TABLE), NULL for a card
+# with none. `{extra}` is where the detail route adds `body`, which the
+# listings leave out to keep a page of them small; `_task_feed_select` fills
+# `{origin}` and `{origin_join}`.
 _TASK_FEED_SELECT = """
     SELECT t.id, t.title, t.assignee, t.status, t.priority, t.session_id,{extra}
            t.created_at, t.started_at, t.completed_at,
@@ -9763,9 +9767,21 @@ _TASK_FEED_SELECT = """
            COALESCE(
                (SELECT r.error FROM task_runs r WHERE r.task_id = t.id ORDER BY r.id DESC LIMIT 1),
                t.last_failure_error
-           ) AS error
-    FROM tasks t
+           ) AS error,
+           {origin} AS origin
+    FROM tasks t{origin_join}
 """
+
+
+def _task_feed_select(conn: sqlite3.Connection, extra: str = "") -> str:
+    """`_TASK_FEED_SELECT` with the origin stamp joined, or a NULL origin on a board
+    that has no stamp table yet (it is created by the first stamp)."""
+    if _has_table(conn, KANBAN_TASK_ORIGINS_TABLE):
+        return _TASK_FEED_SELECT.format(
+            extra=extra, origin="o.origin",
+            origin_join=f" LEFT JOIN {KANBAN_TASK_ORIGINS_TABLE} o ON o.task_id = t.id",
+        )
+    return _TASK_FEED_SELECT.format(extra=extra, origin="NULL", origin_join="")
 
 
 def _read_kanban(read) -> Any:
@@ -9801,7 +9817,7 @@ def _scrub_row_fields(row: Dict[str, Any], fields: tuple[str, ...]) -> Dict[str,
 
 
 def _task_rows(conn: sqlite3.Connection, where: str, params: Sequence[Any], order: str, limit: int) -> Dict[str, Any]:
-    rows = [dict(row) for row in conn.execute(f"{_TASK_FEED_SELECT.format(extra='')} {where} ORDER BY {order} LIMIT ?", (*params, limit + 1))]
+    rows = [dict(row) for row in conn.execute(f"{_task_feed_select(conn)} {where} ORDER BY {order} LIMIT ?", (*params, limit + 1))]
     visible = [_scrub_row_fields(row, _TASK_TEXT_FIELDS) for row in rows[:limit]]
     return {"tasks": visible, "truncated": len(rows) > limit}
 
@@ -10648,7 +10664,7 @@ def get_task(task_id: str) -> Dict[str, Any]:
 
     def read(conn: sqlite3.Connection) -> Dict[str, Any]:
         task = conn.execute(
-            f"{_TASK_FEED_SELECT.format(extra=' t.body,')} WHERE t.id = ?", (task_id,)
+            f"{_task_feed_select(conn, extra=' t.body,')} WHERE t.id = ?", (task_id,)
         ).fetchone()
         if task is None:
             raise HTTPException(status_code=404, detail="no such task")
