@@ -1,10 +1,11 @@
-"""release-publish.yml's job that attaches the validated list to the release it just published.
+"""release-publish.yml's steps that write the validated list into the release before it is created.
 
-The list is report-only, so the job must never be able to stop, slow or redden a release: it
-runs after the release exists, in its own job, bounded and `continue-on-error`, and the
-relabel job does not wait on it. Its Google login must be the pinned one the file already
-uses, followed by the login that makes the credential active (without it every read of the
-lane's bucket runs on anonymous credentials).
+Releases here are immutable, so the list is written into DIST_DIR and attached by the publish
+step at creation; an upload afterwards is refused. The list is report-only, so these steps must
+never be able to stop, slow or redden a release: each is `continue-on-error` and bounded, they
+run after the checksums are signed and before the release is created, and the login that reads
+the lane's bucket is the pinned one the file already uses followed by the login that makes the
+credential active (without it every read runs on anonymous credentials).
 """
 
 import pathlib
@@ -14,77 +15,78 @@ import unittest
 import yaml
 
 _WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release-publish.yml"
-_JOB = "publish-validated-list"
+_PUBLISH_JOB = "publish-release"
+_AUTH_STEP = "Authenticate to Google Cloud (lane-log reader)"
+_WRITE_STEP = "Write the Validated List"
+_SIGN_STEP = "Sign Release Bundle Checksums & OpenVEX Document"
+_CREATE_STEP = "Publish GitHub Release"
 _SCRIPT = "./scripts/release/write_validated_list.sh"
-# The longest the job may run: the workflow's concurrency group is held until it ends.
+# The longest one step may run; the workflow's concurrency group is held until the job ends.
 _MAX_MINUTES = 10
 _PINNED_ACTION_RE = re.compile(r"^[\w.-]+/[\w./-]+@[0-9a-f]{40} # v\d")
 
 
-def _jobs():
+def _workflow():
     return yaml.safe_load(_WORKFLOW.read_text())["jobs"]
 
 
-class PublishValidatedListJobTest(unittest.TestCase):
+class ValidatedListStepsTest(unittest.TestCase):
     def setUp(self):
-        self.jobs = _jobs()
-        self.job = self.jobs[_JOB]
-        self.steps = self.job["steps"]
+        self.jobs = _workflow()
+        self.steps = self.jobs[_PUBLISH_JOB]["steps"]
+        self.names = [s.get("name") for s in self.steps]
+        self.auth = self.steps[self.names.index(_AUTH_STEP)]
+        self.write = self.steps[self.names.index(_WRITE_STEP)]
 
-    def test_it_runs_only_after_a_release_was_published_by_the_canonical_repository(self):
-        self.assertEqual(self.job["needs"], "publish-release")
-        condition = " ".join(self.job["if"].split())
-        for part in (
-            "github.repository == 'gke-labs/kube-agents'",
-            "github.ref == 'refs/heads/main'",
-            "needs.publish-release.outputs.published == 'true'",
-        ):
-            self.assertIn(part, condition)
+    def test_the_list_is_written_after_signing_and_before_the_release_is_created(self):
+        self.assertLess(self.names.index(_SIGN_STEP), self.names.index(_AUTH_STEP))
+        self.assertLess(self.names.index(_AUTH_STEP), self.names.index(_WRITE_STEP))
+        self.assertLess(self.names.index(_WRITE_STEP), self.names.index(_CREATE_STEP))
 
-    def test_it_cannot_stop_or_redden_the_release_and_is_bounded(self):
-        self.assertIs(self.job["continue-on-error"], True)
-        self.assertLessEqual(self.job["timeout-minutes"], _MAX_MINUTES)
+    def test_nothing_uploads_it_after_the_release_exists(self):
+        # An immutable release refuses an upload, so no job or step may be left to attach it.
+        self.assertNotIn("publish-validated-list", self.jobs)
+        text = _WORKFLOW.read_text()
+        self.assertNotIn("release upload", text)
+        self.assertEqual(text.count("write_validated_list"), 1)
 
-    def test_nothing_else_waits_on_it_and_the_publish_job_does_not_run_it(self):
-        for name, job in self.jobs.items():
-            if name == _JOB:
-                continue
-            needs = job.get("needs", [])
-            self.assertNotIn(_JOB, [needs] if isinstance(needs, str) else needs, name)
-        for step in self.jobs["publish-release"]["steps"]:
-            self.assertNotIn("write_validated_list", step.get("run", ""))
+    def test_neither_step_can_stop_or_redden_the_release_and_both_are_bounded(self):
+        for step in (self.auth, self.write):
+            self.assertIs(step["continue-on-error"], True, step["name"])
+            self.assertLessEqual(step["timeout-minutes"], _MAX_MINUTES, step["name"])
 
-    def test_the_steps_log_in_before_the_script_reads_the_bucket(self):
-        uses = [s.get("uses", "").split("@")[0] for s in self.steps]
-        self.assertEqual(uses[:3], ["actions/checkout", "google-github-actions/auth", ""])
-        self.assertIn("gcloud auth login --cred-file=", self.steps[2]["run"])
-        self.assertIn("GOOGLE_GHA_CREDS_PATH", self.steps[2]["run"])
-        self.assertEqual(self.steps[3]["run"], _SCRIPT)
-        self.assertEqual(len(self.steps), 4)
+    def test_both_run_only_for_a_release_that_is_being_made(self):
+        for step in (self.auth, self.write):
+            self.assertIn("steps.verify-eligibility.outputs.skip_release != 'true'", step["if"], step["name"])
 
-    def test_the_checkout_has_the_tags_the_script_counts(self):
-        with_ = self.steps[0]["with"]
-        self.assertEqual((with_["ref"], with_["fetch-tags"], with_["persist-credentials"]), ("refs/heads/main", True, False))
+    def test_the_write_step_waits_for_a_login_that_worked_and_makes_it_the_active_account(self):
+        self.assertIn("steps.lane-log-auth.outcome == 'success'", self.write["if"])
+        self.assertEqual(self.auth["id"], "lane-log-auth")
+        lines = self.write["run"].strip().splitlines()
+        self.assertTrue(lines[0].startswith("gcloud auth login --cred-file="))
+        self.assertIn("GOOGLE_GHA_CREDS_PATH", lines[0])
+        self.assertEqual(lines[1], _SCRIPT)
+        self.assertEqual(len(lines), 2)
+
+    def test_the_script_gets_the_release_version_and_no_token(self):
+        self.assertEqual(self.write["env"], {"RELEASE_VERSION": "${{ steps.calculate-version.outputs.release_version }}"})
 
     def test_the_login_is_the_one_the_publish_job_already_uses(self):
-        publish_auth = [s for s in self.jobs["publish-release"]["steps"] if str(s.get("uses", "")).startswith("google-github-actions/auth")]
-        self.assertTrue(publish_auth)
-        self.assertEqual(self.steps[1]["uses"], publish_auth[0]["uses"])
+        registry = [
+            s
+            for s in self.steps
+            if str(s.get("uses", "")).startswith("google-github-actions/auth") and s.get("name") != _AUTH_STEP
+        ]
+        self.assertTrue(registry)
+        self.assertEqual(self.auth["uses"], registry[0]["uses"])
         for key in ("workload_identity_provider", "service_account"):
-            self.assertEqual(self.steps[1]["with"][key], publish_auth[0]["with"][key])
+            self.assertEqual(self.auth["with"][key], registry[0]["with"][key])
 
-    def test_the_script_step_gets_the_release_and_a_token_that_can_attach_to_it(self):
-        env = self.steps[3]["env"]
-        self.assertEqual(env["RELEASE_VERSION"], "${{ needs.publish-release.outputs.release_version }}")
-        self.assertEqual(env["GH_TOKEN"], "${{ github.token }}")
-        self.assertEqual(self.job["permissions"], {"contents": "write", "id-token": "write"})
-
-    def test_every_action_the_job_uses_is_pinned_to_a_commit_with_a_version_comment(self):
-        raw = _WORKFLOW.read_text().split(f"  {_JOB}:", 1)[1]
+    def test_the_login_action_is_pinned_to_a_commit_with_a_version_comment(self):
+        raw = _WORKFLOW.read_text().split(f"- name: {_AUTH_STEP}", 1)[1].split("- name:", 1)[0]
         used = re.findall(r"uses: (\S+ # \S+)", raw)
-        self.assertEqual(len(used), 2)
-        for action in used:
-            self.assertRegex(action, _PINNED_ACTION_RE)
+        self.assertEqual(len(used), 1)
+        self.assertRegex(used[0], _PINNED_ACTION_RE)
 
 
 if __name__ == "__main__":

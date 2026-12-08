@@ -1,11 +1,11 @@
 """Unit tests for scripts/release/write_validated_list.sh.
 
-The wrapper the GA release workflow runs after the release is published: it reads the
-validated-capabilities lane's builds, writes validated-capabilities.json and attaches it to
-the release. It is report-only, so it must never turn a failed or partial read into a list
-and must say so with a warning annotation. The bucket is a directory the stub `gcloud` reads,
-the release repository is a temporary git repository with GA tags, and the stub `gh` records
-its arguments.
+The wrapper the GA release workflow runs before it creates the release: it reads the
+validated-capabilities lane's builds and writes validated-capabilities.json into DIST_DIR, where
+the publish script attaches it at creation (releases here are immutable, so it never uploads).
+It is report-only, so it must never turn a failed or partial read into a list and must say so
+with a warning annotation. The bucket is a directory the stub `gcloud` reads, the release
+repository is a temporary git repository with GA tags, and the stub `gh` records its arguments.
 """
 
 import json
@@ -141,12 +141,14 @@ class WriteValidatedListTest(unittest.TestCase):
         self.assertEqual((doc["release"], doc["commit"], doc["cases"]), ("0.51.0", _COMMIT, ["a"]))
         self.assertEqual(self.gh(), [], "a local run attaches nothing")
 
-    def test_in_ci_the_file_is_attached_to_the_release_it_ships_with(self):
+    def test_in_ci_the_file_is_left_in_dist_dir_and_nothing_is_uploaded(self):
+        # The release is immutable once created: the publish script attaches what DIST_DIR holds.
         self.tags(49, 52)
         self.graded_weekend()
         done = self.run_script("0.52.0", ci=True)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(self.gh(), [f"release upload 0.52.0 {self.dist / _LIST_FILE} --repo {_REPO_SLUG} --clobber"])
+        self.assertEqual(self.written()["release"], "0.51.0")
+        self.assertEqual(self.gh(), [])
 
     def test_a_release_below_the_newest_tag_carries_no_list(self):
         self.tags(49, 52)
@@ -205,13 +207,6 @@ class WriteValidatedListTest(unittest.TestCase):
         done = self.run_script(f"0.{graded + _MAX_BEHIND}.0")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.written()["release"], f"0.{graded}.0")
-
-    def test_a_failed_upload_warns_and_exits_nonzero(self):
-        self.tags(49, 52)
-        self.graded_weekend()
-        done = self.run_script("0.52.0", ci=True, fail="gh")
-        self.assertEqual(done.returncode, 1)
-        self.assertIn("attaching the file to release 0.52.0 failed", done.stderr)
 
     def test_the_script_names_no_model_and_writes_only_the_listed_fields(self):
         self.tags(49, 52)

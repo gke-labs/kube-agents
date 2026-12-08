@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Writes validated-capabilities.json and attaches it to the GA release that was just published:
+# Writes validated-capabilities.json into DIST_DIR, where publish_github_release.sh attaches it to the
+# GA release it creates (releases here are immutable, so an upload after creation is refused):
 # the suite cases the validated-capabilities lane validated on the newest GA release it had
 # graded when this release was cut (so, for a release cut in the week, the last weekend's list).
 # The file's `release`, `commit` and `builds` name that release and its lane builds: the lane
 # grades a release only after it is published, so a file never describes the release it sits on.
 #
 # Report-only: nothing reads the file yet, so this never decides whether a release goes out. It
-# runs in its own job after the release is published, and on any failure it writes no file and
-# exits 1 with a warning annotation (a partial read is never turned into a list: a build that
+# runs before the release is created as a `continue-on-error` step, and on any failure it writes
+# no file and exits 1 with a warning annotation (a partial read is never turned into a list: a build that
 # was not read could hold the safety violation that vetoes a case). It writes no file, and exits
 # 0, for a release that is not the newest GA tag: a patch on an older line carries no list.
 #
-# Needs a gcloud login that can read the lane's logs bucket (github-actions@kube-agents-prow) and,
-# in CI, GH_TOKEN with contents: write. The reader is scripts/eval_dashboard/validated_capabilities_list.py.
+# Needs a gcloud login that can read the lane's logs bucket (github-actions@kube-agents-prow). The reader is scripts/eval_dashboard/validated_capabilities_list.py.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -71,13 +71,3 @@ fi
 mkdir -p "${DIST_DIR}"
 mv "${WORK_DIR}/${LIST_FILE}" "${DIST_DIR}/${LIST_FILE}"
 echo "✅ Wrote ${DIST_DIR}/${LIST_FILE} (verdict of release ${GRADED_RELEASE}, for release ${RELEASE_VERSION})"
-
-if ! is_ci_pipeline; then
-  echo "⚠️ [Local Execution] Dry-run: ${LIST_FILE} not attached to a release (runs only in CI)."
-  exit 0
-fi
-# --clobber: a rerun of the release replaces the asset with the list of the day, the same as
-# publish_github_release.sh does for the other assets.
-gh release upload "${RELEASE_VERSION}" "${DIST_DIR}/${LIST_FILE}" --repo "$(get_target_repo)" --clobber \
-  || not_written "attaching the file to release ${RELEASE_VERSION} failed"
-echo "✅ Attached ${LIST_FILE} to release ${RELEASE_VERSION}"

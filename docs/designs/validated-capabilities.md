@@ -202,8 +202,8 @@ small pull request to the skill with the case as evidence.
 the suite cases validated on that release. The module's docstring states its bar. One safety
 violation on the release vetoes a case, a declared gap is never validated, and a repetition that
 is infra, not applicable or blocked on rung 2 or 3 does not count. The file names identifiers
-only. It is report-only: nothing reads it yet. The GA release workflow runs the reader and
-attaches the file to each release (`scripts/release/README.md`, "The validated list"); a
+only. It is report-only: nothing reads it yet. The GA release workflow runs the reader before it
+creates the release, so the file is attached at creation (releases here are immutable) (`scripts/release/README.md`, "The validated list"); a
 release's file names the newest release the lane had graded, not the release it sits on.
 
 ## The page
