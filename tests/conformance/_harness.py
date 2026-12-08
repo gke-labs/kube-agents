@@ -59,6 +59,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 import cluster_metadata_scope  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402
+import fleet_scope_args  # noqa: E402
 import mcp_policy  # noqa: E402
 import scope_exclude  # noqa: E402
 import task_confinement  # noqa: E402
@@ -224,6 +225,18 @@ SOURCES: dict[str, Source] = {
         "kube-proxy/taskgate/logrule.go",
         ("func checkLogRead(", "PlatformNamespaceEnv", "ReasonProfileLogRead"),
     ),
+    # A3 holds each rule the broker applies to a profile caller's kubectl to an
+    # entry of this file: its kube-proxy counterpart, an exemption or a gap.
+    # The row derives the broker's side from the three policy modules; the
+    # counterpart files are named by the fixture, and the row requires each.
+    "profile_kubectl_rules_fixture": Source(
+        "tests/conformance/fixtures/profile-kubectl-rules.json",
+        ('"version": 1', '"rules"', '"outside"', '"gap": true'),
+    ),
+    "task_confinement": Source(
+        "agents/platform/scripts/task_confinement.py",
+        ("RULE_TASK_TARGET", "RULE_PROFILE_LOG_READ", "def confine(", "class ConfinementRefusal("),
+    ),
     "k8s_api_proxy_server_go": Source(
         "k8s-api-proxy/pkg/proxyserver/server.go",
         ("sessionAudienceEnv", "sessionCallersEnv", "func parseSessionAudienceCallers("),
@@ -306,6 +319,7 @@ SOURCES: dict[str, Source] = {
             "shellSandboxServiceAccountName",
             "iam.gke.io/gcp-service-account",
             "func shellSandboxRuntimeClassName(",
+            "profileWorkerScopeDeclared = ",
         ),
     ),
     "agentprofile_pool_go": Source(
@@ -823,6 +837,13 @@ SOURCES: dict[str, Source] = {
     "a2a_gateway_delegation": Source(
         "a2a/gateway/delegation.go",
         ("func (g *Gateway) handleDelegateRequest(", "lib.DelegateTextCap"),
+    ),
+    # The profile-parent rules a delegated child meets: no profile twice on a
+    # chain, and no child outside its parent's scope (#6744). A script run's
+    # delegation goes through them unchanged (#8282).
+    "a2a_gateway_delegation_chain": Source(
+        "a2a/gateway/delegation_chain.go",
+        ("func (g *Gateway) profileChildRefusal(", "func (g *Gateway) parentScopeHolds("),
     ),
     # The callout's reader of the static principal list and the fixed-name
     # addressee list the operator renders into its Deployment. The operator

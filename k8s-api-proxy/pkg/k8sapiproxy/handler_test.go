@@ -279,6 +279,8 @@ func TestHandlerRefusals(t *testing.T) {
 		{"non-discovery path", http.MethodGet, "/clusters/in-cluster/debug/pprof", http.StatusForbidden, metav1.StatusReasonForbidden},
 		{"POST to /metrics", http.MethodPost, "/clusters/in-cluster/metrics", http.StatusForbidden, metav1.StatusReasonForbidden},
 		{"unclassifiable path", http.MethodGet, "/clusters/in-cluster/api/v1/watch", http.StatusBadRequest, metav1.StatusReasonBadRequest},
+		{"read verb with DELETE", http.MethodDelete, "/clusters/in-cluster/api/v1/watch/namespaces/default/pods", http.StatusForbidden, metav1.StatusReasonForbidden},
+		{"read verb with POST", http.MethodPost, "/clusters/in-cluster/apis/example.com/v1/watch/namespaces/default/widgets", http.StatusForbidden, metav1.StatusReasonForbidden},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -677,6 +677,8 @@ type a2aDispatchProfile struct {
 	Pinned bool `json:"pinned,omitempty"`
 	// Scripts is lib.DispatchProfile's: the profile's spec.scripts (#5622).
 	Scripts []a2aDispatchScript `json:"scripts,omitempty"`
+	// ScriptsOnly is lib.DispatchProfile's: spec.scriptsOnly (#5622).
+	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
 	// Durables are the shared durables the operator creates for the profile,
 	// one per (tier, kind), which its grant names list
 	// (dispatcherGrantNames). They aren't written (#5479): the dispatcher
@@ -851,6 +853,7 @@ func dispatchProfileEntry(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.A
 		ActiveDeadlineSeconds: func() int { d, _ := cappedTaskDeadline(agent, p); return d }(),
 		Durables:              []a2aDispatchDurable{},
 		JobTemplateRef:        dispatchJobTemplateRef(p.Name, jobTemplates),
+		ScriptsOnly:           p.Spec.ScriptsOnly,
 		Pinned:                p.Spec.ClusterRef != nil,
 	}
 	for _, param := range p.Spec.Parameters {

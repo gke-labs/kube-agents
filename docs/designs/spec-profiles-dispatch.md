@@ -412,6 +412,13 @@ leave open:
   a child (#5624). The broker binds it to the pod,
   UID, profile and tier as any other and then treats it as no task, the audit-report routes
   included; the kube-proxy gate refuses it for naming no cluster (#5624).
+  They read a third `proxyToken` with no cluster too, a repository-read credential: `repo_read`
+  true, no permit, trigger, `interactive`, scheduled run or report run, never at `unattended`; a
+  `requester` may come with it (#8290). The broker binds it as any other and then admits it to
+  seven version-control read verbs alone (`identity`, `clone`, `issue-list`, `issue-view`,
+  `proposal-list`, `proposal-view`, `branch-view`), refusing it on every other route; the worker
+  sends it on those verbs alone, and the kube-proxy gate refuses it for naming no cluster. Nothing
+  mints it yet: the readers ship a release ahead of the dispatcher's mint.
   A person's own turn on a session pod will get the same claims-only shape, signed with the
   session-signing key (`<agent>-a2a-session-signing-key`), a keypair separate from the
   task-signing key whose seed the gateway mounts. The broker trusts its public half
@@ -430,13 +437,16 @@ leave open:
   `taskParameters.changeRequested` is true, the `proxyToken` also carries
   `permits: ["vcs:proposal-create"]`, which admits the worker's version-control writes at the
   broker (#3993). A permit-carrying task runs in its own one-pod Job, never on a pool pod, at
-  whatever tier it was admitted at and of either kind (a confirmed chain's children and wakes
-  inherit the flag, so each of them runs on a Job too): one whose tier has no Job runner is
+  whatever tier it was admitted at and of either kind: one whose tier has no Job runner is
   refused at admission (`change-needs-job`), and the permit is minted only for a task on a Job
-  (#5646). Under Job mode every profile has a Job template at each of its live tiers for
-  this, so the refusal is what an install without Job mode, or a profile without a
-  template, gets. Otherwise it carries no `permits` key at all, never an empty list, so its
-  claims are those of a token minted before the claim existed. The `taskCredential` never
+  (#5646). Every profile task below a confirmed turn inherits the flag at any depth, wakes
+  included, except a wake's children and every task below them (`childChangeRequested` in
+  `a2a/gateway/delegation.go`), so each one that names a cluster and runs on a Job is minted
+  the permit, whatever its profile or persona. Under Job mode every profile has a Job template
+  at each of its live tiers for this, so the refusal is what an install without Job mode, or a
+  profile without a template, gets. When the flag is false the `proxyToken` carries no
+  `permits` key at all, never an empty list, so its claims are those of a token minted before
+  the claim existed. The `taskCredential` never
   carries one, and the callout refuses one that does. Both name the task, its profile and
   tier, the pod, and the pod's UID as the pool saw it at the offer. Both expire at the
   offer's deadline plus the callout's 30s clock skew, and never later than
@@ -634,7 +644,8 @@ leave open:
   `no-worker` (an unattended task with no runner, under Job mode below),
   `change-needs-job` (a confirmed change whose tier has no Job runner), `verifier-refused`, `parameters-invalid`,
   `queue-timeout`, `script-not-allowed` (the trigger names a script its profile's `spec.scripts` doesn't list, or one
-  where the profile has no Job mode at an unattended tier, #5622), and for a child of an AgentProfile task
+  where the profile has no Job mode at an unattended tier, #5622), `scripts-only` (the submission names no script
+  and its profile sets `spec.scriptsOnly`, #5622; the gateway refuses the same from the card first), and for a child of an AgentProfile task
   `parent-unchecked`, `parent-cycle` and `outside-parent-scope` (the dispatcher's re-check of the
   gateway's chain and scope rules, from the parent's chain and scope in the child's `via`) at
   admission, and `lease-expired`

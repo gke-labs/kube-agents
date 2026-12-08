@@ -5,12 +5,15 @@
 #
 # Run by release-publish.yml after it tags RELEASE_VERSION, from a full clone of main with the tags
 # fetched. scripts/relabel_upgrade_table_pending.py rewrites each `pending` row a release contains to
-# that release, by the rule `make docs-check-upgrade-releases` checks, and puts the table back in newest-first
-# order, so the check on main is not left
-# failing until someone relabels the rows by hand. With nothing to relabel it changes nothing. Otherwise
-# it pushes the relabel to one fixed branch and opens a pull request against main, or updates the branch,
-# title and description of the one already open (a re-run, or a later release while the first is unmerged). The pull request still needs a reviewer: this
-# writes no commit to main itself.
+# that release, by the rule `make docs-check-upgrade-releases` checks, and puts the table back in
+# newest-first order, so the check on main is not left failing until someone relabels the rows by
+# hand. It also moves each fragment under docs/upgrade-pending/ that a release contains into the
+# table, deletes the fragment and adds the row's entry to docs/upgrade-table-traces.txt (#8356);
+# it stages every file it changes, and this commits what is staged. With nothing to relabel it
+# changes nothing. Otherwise it pushes the relabel to one fixed branch and opens a pull request
+# against main, or updates the branch, title and description of the one already open (a re-run, or a
+# later release while the first is unmerged). The pull request still needs a reviewer: this writes no
+# commit to main itself.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -50,10 +53,21 @@ fi
 # The upgrade table itself is out of Prettier (prettier-ignore, #6286), so this formats the rest of the page
 # only; a wider label stays as the relabel wrote it.
 env -u GH_TOKEN npx --yes "prettier@${PRETTIER_VERSION}" --write "${UPGRADE_PAGE}" >/dev/null
+git add -- "${UPGRADE_PAGE}"
 
-if git diff --quiet -- "${UPGRADE_PAGE}"; then
+if git diff --cached --quiet; then
   echo "✅ The relabel left the page unchanged; nothing to open."
   exit 0
+fi
+
+# The commit below takes the whole index, so only the relabel's own files may be in it: the page, the
+# fragments it moved and the traces file. Anything else staged, by a later step or a dirty checkout,
+# stops the run rather than riding into the bot's pull request.
+unexpected="$(git diff --cached --name-only | grep -v -x -e "${UPGRADE_PAGE}" -e 'docs/upgrade-table-traces.txt' | grep -v '^docs/upgrade-pending/' || true)"
+if [[ -n "${unexpected}" ]]; then
+  echo "❌ Staged files outside the relabel's own, refusing to commit them:" >&2
+  printf '   %s\n' ${unexpected} >&2
+  exit 1
 fi
 
 # A change cell can hold its own code span, so a cell with a backtick is fenced with two.
@@ -70,7 +84,7 @@ GIT_AUTHOR_NAME="${GIT_USER_NAME}" \
   GIT_AUTHOR_EMAIL="${GIT_USER_EMAIL}" \
   GIT_COMMITTER_NAME="${GIT_USER_NAME}" \
   GIT_COMMITTER_EMAIL="${GIT_USER_EMAIL}" \
-  git commit --quiet -m "${commit_message}" -- "${UPGRADE_PAGE}"
+  git commit --quiet -m "${commit_message}"
 # The branch is this script's own, one for every release, so a re-run replaces it. The checkout keeps no
 # credentials (persist-credentials: false); the token is handed to this one push as a header.
 push_auth=()
@@ -94,7 +108,7 @@ Until the rows are relabelled, \`make docs-check-upgrade-releases\` (Documentati
 
 ## What Changed
 
-\`${UPGRADE_PAGE}\`: the Release cells of these rows change, by the rule that check uses (\`scripts/relabel_upgrade_table_pending.py\`), and the table's rows go back in newest-first order, which the check also holds it to. The change stays inside the breaking-changes table, which is out of \`prettier\` (\`prettier-ignore\`), so no other row of it changes.
+\`${UPGRADE_PAGE}\`: the Release cells of these rows change, by the rule that check uses (\`scripts/relabel_upgrade_table_pending.py\`), and the table's rows go back in newest-first order, which the check also holds it to. The change stays inside the breaking-changes table, which is out of \`prettier\` (\`prettier-ignore\`), so no other row of it changes. A row that was a fragment under \`docs/upgrade-pending/\` is added to the table, its fragment is deleted, and \`docs/upgrade-table-traces.txt\` gains an entry naming the commit that shipped it.
 
 ${rows}
 
