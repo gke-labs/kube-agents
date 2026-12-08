@@ -661,7 +661,8 @@ fetch_region_quotas = collector_run.fetch_region_quotas
 index_region_quotas = collector_run.index_region_quotas
 parse_mig_sizes = collector_run.parse_mig_sizes
 evaluate_pool_surge_quota = collector_run.evaluate_pool_surge_quota
-pool_surge_quota_unmeasured_note = collector_run.pool_surge_quota_unmeasured_note
+pool_surge_quota_unmeasured = collector_run.pool_surge_quota_unmeasured
+surge_quota_unmeasured_note = collector_run.surge_quota_unmeasured_note
 format_surge_quota_shortfall = collector_run.format_surge_quota_shortfall
 MIG_LIST_ARGV = collector_run.MIG_LIST_ARGV
 MIG_LIST_FORMAT = collector_run.MIG_LIST_FORMAT
@@ -1255,9 +1256,9 @@ def check_surge_quota(
     Autopilot clusters return nothing (declared inapplicable at the project
     driver). Pools currently `RECONCILING` or `PROVISIONING` are skipped
     because their surge node is already allocated and counted in quota usage.
-    A pool whose family's CPU quota the read has no metric for is named in
-    `notes_out` (`collector_run.pool_surge_quota_unmeasured_note`), never
-    passed silently.
+    The pools whose family's CPU quota the read has no metric for are named
+    in one note appended to `notes_out` (`collector_run.surge_quota_unmeasured_note`),
+    never passed silently.
     """
     if (cluster.get("autopilot") or {}).get("enabled"):
         return []
@@ -1266,15 +1267,17 @@ def check_surge_quota(
         return []
     resolved_region = region or region_of(cluster.get("location") or cluster.get("zone") or "")
     hits = []
+    unmeasured_pools: list[dict] = []
+    unmeasured_metrics: list[str] = []
     for pool in cluster.get("nodePools") or []:
         if not isinstance(pool, dict):
             continue
         if (pool.get("status") or "") in IN_FLIGHT_POOL_STATUSES:
             continue
-        if notes_out is not None:
-            note = pool_surge_quota_unmeasured_note(pool, cluster, quota_map, region=resolved_region, mig_sizes=mig_sizes)
-            if note:
-                notes_out.append(note)
+        metric = pool_surge_quota_unmeasured(pool, cluster, quota_map, mig_sizes=mig_sizes)
+        if metric:
+            unmeasured_pools.append(pool)
+            unmeasured_metrics.append(metric)
         shortfall = evaluate_pool_surge_quota(
             pool,
             cluster,
@@ -1297,6 +1300,9 @@ def check_surge_quota(
                 ),
             }
         )
+    note = surge_quota_unmeasured_note(cluster, unmeasured_pools, unmeasured_metrics, region=resolved_region)
+    if note and notes_out is not None:
+        notes_out.append(note)
     return hits
 
 

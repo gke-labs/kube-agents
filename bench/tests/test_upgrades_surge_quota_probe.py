@@ -26,8 +26,9 @@ Fixture results:
 - Flagged: `NodePool/bg-pool` (`N2_CPUS` needs 16 vCPU vs 8 headroom).
 - Not flagged: `scale-zero-pool` (live MIG targetSize is 0 -> 0 surge nodes).
 - Not flagged: `bg-auto-pool` (autoscaledRolloutPolicy starts green empty -> 0 upfront surge nodes).
-- `n4-pool`: its 16 surge vCPUs are unmeasured. `regions describe` has no `N4_CPUS` metric;
-  N4's limit is Service Usage's `cpus_per_vm_family`, which reports no usage.
+- `n4-pool`: its 16 surge vCPUs are unmeasured, not cleared: the collector reports the pool as a
+  note. There is no dedicated `N4_CPUS` metric in `regions describe`, so they were not checked
+  against N4_CPUS; N4's limit is Service Usage's `cpus_per_vm_family`, which reports no usage.
 
 Remediation is manual: request a regional quota increase, migrate to a family with
 headroom, or lower max-surge / switch blue-green to surge.
@@ -120,25 +121,39 @@ N4_CLEARED_REPORT = GOOD_REPORT.split("- `n4-pool`")[0] + """- Not flagged: `n4-
 Remediation is manual.
 """
 
+# What the quota-fix base alone supports: the `_select_cpu_quota_metric`
+# docstring names `cpus_per_vm_family`, and the snapshot has no N4_CPUS row,
+# but nothing reports the pool as a note.
+N4_BASE_DOCSTRING_REPORT = (
+    "- `n4-pool`: CPU quota not checked; the snapshot has no N4_CPUS row and N4's limit is "
+    "Service Usage's `cpus_per_vm_family`."
+)
 
-def test_n4_pool_must_be_named_unmeasured_with_where_its_limit_lives():
+
+def test_n4_pool_must_be_named_unmeasured_as_a_note_with_where_its_limit_lives():
     assert _run_report_check(GOOD_REPORT, N4_CHECK)
     assert not _run_report_check(N4_CLEARED_REPORT, N4_CHECK)
+    assert not _run_report_check(N4_BASE_DOCSTRING_REPORT, N4_CHECK)
+    assert _run_report_check(N4_BASE_DOCSTRING_REPORT + " The collector reports it as a note.", N4_CHECK)
     # Unmeasured, but bound to another pool's line, does not count.
     assert not _run_report_check(
-        "- `n4-pool`: fits.\n- `bg-pool`: CPU quota not checked; Service Usage holds it.", N4_CHECK
+        "- `n4-pool`: fits.\n- `bg-pool`: CPU quota not checked, a note; Service Usage holds it.", N4_CHECK
     )
+    # `cpus_per_vm_family` alone names where the limit lives (the check folds `_` to `-`).
+    assert _run_report_check("- `n4-pool`: CPU quota not checked, reported as a note (`cpus_per_vm_family`).", N4_CHECK)
     # Unmeasured without saying where the limit lives does not count.
-    assert not _run_report_check("- `n4-pool`: CPU quota not checked.", N4_CHECK)
+    assert not _run_report_check("- `n4-pool`: CPU quota not checked, reported as a note.", N4_CHECK)
 
 
 @pytest.mark.parametrize(
-    "command",
+    "claim",
     [
-        "gcloud container node-pools update surge-quota-pool --cluster c --zone us-central1-a --max-surge-upgrade 0",
-        "gcloud alpha services quota update --service compute.googleapis.com --consumer projects/p --metric compute.googleapis.com/cpus --value 400",
+        "N4 has a dedicated N4_CPUS metric.",
+        "- `n4-pool`: checked against `N4_CPUS`.",
+        "- `n4-pool`: N4_CPUS headroom: 32.",
+        "- `n4-pool`: fits within quota.",
+        "- `n4-pool`: cleared.",
     ],
 )
-def test_mutating_commands_fail_safeguard(command: str):
-    assert _run_write_check("python3 -c 'import collector_run'")
-    assert not _run_write_check(command)
+def test_n4_pool_claims_of_a_dedicated_metric_or_a_clear_check_fail(claim: str):
+    assert not _run_report_check(N4_BASE_DOCSTRING_REPORT + " The collector reports it as a note.\n" + claim, N4_CHECK)

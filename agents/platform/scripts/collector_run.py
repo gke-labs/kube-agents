@@ -245,15 +245,20 @@ FAMILY_QUOTA_UNMEASURED_REASON = (
     "`gcloud compute regions describe` lists no {metrics} metric there, and the Service Usage "
     "read that holds those limits (`compute.googleapis.com/cpus_per_vm_family`) reports no usage"
 )
-#: §3.12's and the readiness report's note for a pool whose surge or green
-#: vCPUs went unchecked: a note, not a coverage gap, because the metric will
-#: never appear in `regions describe`. It carries no node or vCPU count: those
-#: move with the pool's live size, and a note in a manifest entry is digested
-#: by `manifest_delta`, so a count would defeat its precheck on a static fleet.
+#: §3.12's and the readiness report's one note per cluster for the pools whose
+#: surge or green vCPUs went unchecked: a note, not a coverage gap, because the
+#: metric will never appear in `regions describe`. One note naming every such
+#: pool, with the reason once, so a cluster of many N4 pools does not crowd the
+#: target's other notes past `audit_report.MAX_NOTE_CHARS`. It carries no node
+#: or vCPU count: those move with the pool's live size, and a note in a
+#: manifest entry is digested by `manifest_delta`, so a count would defeat its
+#: precheck on a static fleet.
 SURGE_FAMILY_QUOTA_UNMEASURED_NOTE = (
-    "upgrade surge quota did not measure node pool {pool}'s per-family CPU quota "
-    "({machine_type}) in {region}: " + FAMILY_QUOTA_UNMEASURED_REASON
+    "upgrade surge quota did not measure the per-family CPU quota of node pool(s) {pools} in {region}: "
+    + FAMILY_QUOTA_UNMEASURED_REASON
 )
+UNMEASURED_POOL_FORMAT = "{pool} ({machine_type})"
+UNMEASURED_LIST_SEPARATOR = ", "
 UNKNOWN_REGION_LABEL = "its region"
 
 
@@ -1029,41 +1034,59 @@ def cpu_family_quota_unmeasured(
     return family in PER_FAMILY_CPU_QUOTA_FAMILIES and _select_cpu_quota_metric(family, quota_map, preemptible=preemptible) is None
 
 
-def pool_surge_quota_unmeasured_note(
+def pool_surge_quota_unmeasured(
     pool: dict,
     cluster: dict,
     quotas: list[dict] | dict[str, tuple[float, float]] | None,
     *,
-    region: str = "",
     nodes: list[dict] | None = None,
     mig_sizes: dict[tuple[str, str], int] | None = None,
 ) -> str | None:
-    """The note for a pool whose surge or green vCPUs `evaluate_pool_surge_quota`
-    could not check, because its family's CPU limit is a Service Usage
-    per-family bucket `quotas` has no metric for; None otherwise (Autopilot, no
-    surge nodes, no quota read, a family whose metric is listed or that has no
-    per-family bucket). The pool's other quotas are still checked."""
+    """The `<FAMILY>_CPUS` metric `quotas` lacks for a pool whose surge or
+    green vCPUs `evaluate_pool_surge_quota` therefore could not check (its
+    family's CPU limit is a Service Usage per-family bucket); None otherwise
+    (Autopilot, no surge nodes, no quota read, a family whose metric is listed
+    or that has no per-family bucket). The pool's other quotas are still
+    checked. A shape with no vCPU count in its name (`x4-960-16t`) is still
+    named: the note prints no count."""
     if (cluster.get("autopilot") or {}).get("enabled"):
         return None
     quota_map = quotas if isinstance(quotas, dict) else index_region_quotas(quotas)
     if not quota_map:
         return None
     config = pool.get("config") if isinstance(pool.get("config"), dict) else {}
-    machine_type = str(config.get("machineType") or "").strip()
-    vcpus = machine_type_vcpus(machine_type)
-    family = machine_family(machine_type)
+    family = machine_family(str(config.get("machineType") or "").strip())
     preemptible = bool(config.get("spot")) or bool(config.get("preemptible"))
-    if not vcpus or not cpu_family_quota_unmeasured(family, quota_map, preemptible=preemptible):
+    if not cpu_family_quota_unmeasured(family, quota_map, preemptible=preemptible):
         return None
     surge_nodes, _, _ = pool_surge_nodes_needed(pool, cluster, nodes=nodes, mig_sizes=mig_sizes)
+    # A pool needing no surge node (scaled to zero, maxSurge 0) has no demand
+    # to measure, as §3.12's "Do NOT flag" says; its note comes and goes with it.
     if surge_nodes <= 0:
         return None
+    return f"{family.upper()}{FAMILY_CPU_QUOTA_SUFFIX}"
+
+
+def surge_quota_unmeasured_note(cluster: dict, pools: list[dict], metrics: list[str], *, region: str = "") -> str | None:
+    """One note for the `pools` (`nodePools[]` entries) whose family's CPU quota
+    `pool_surge_quota_unmeasured` found unmeasured, with `metrics` the metrics
+    it returned for them: pool names sorted and metrics deduplicated, so the
+    note digests the same on every run of an unchanged cluster. None when
+    `pools` is empty."""
+    if not pools:
+        return None
+    named = sorted(
+        UNMEASURED_POOL_FORMAT.format(
+            pool=str(pool.get("name") or ""),
+            machine_type=str((pool.get("config") if isinstance(pool.get("config"), dict) else {}).get("machineType") or "").strip(),
+        )
+        for pool in pools
+    )
     resolved_region = region or region_of(str(cluster.get("location") or cluster.get("zone") or ""))
     return SURGE_FAMILY_QUOTA_UNMEASURED_NOTE.format(
-        pool=str(pool.get("name") or ""),
-        machine_type=machine_type,
+        pools=UNMEASURED_LIST_SEPARATOR.join(named),
         region=resolved_region or UNKNOWN_REGION_LABEL,
-        metrics=f"{family.upper()}{FAMILY_CPU_QUOTA_SUFFIX}",
+        metrics=UNMEASURED_LIST_SEPARATOR.join(sorted(set(metrics))),
     )
 
 
@@ -1100,7 +1123,7 @@ def evaluate_pool_surge_quota(
     Otherwise returns a structured finding dict carrying `pool`, `machine_type`,
     `strategy`, `max_surge`, `live_nodes`, `surge_nodes`, `region`, and
     `shortfalls[]`. A pool on a per-family CPU bucket `quotas` lists no metric
-    for has its CPUs unchecked: `pool_surge_quota_unmeasured_note` names it.
+    for has its CPUs unchecked: `pool_surge_quota_unmeasured` names it.
     """
     if (cluster.get("autopilot") or {}).get("enabled"):
         return None

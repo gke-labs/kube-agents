@@ -3841,10 +3841,13 @@ class SurgeQuotaCheckTest(unittest.TestCase):
         self.assertNotIn("checks_unevaluated", entry)
         self.assertNotIn("limitations", entry)
         notes = entry[pr.SURGE_QUOTA_NOTES_KEY]
-        self.assertIn("node pool n4-pool's per-family CPU quota (n4-standard-8) in us-central1", notes)
-        self.assertIn("lists no N4_CPUS metric", notes)
-        self.assertIn("node pool c4-pool's per-family CPU quota", notes)
-        self.assertIn("lists no C4_CPUS metric", notes)
+        # One note for the cluster, pools sorted, the reason said once.
+        self.assertIn(
+            "per-family CPU quota of node pool(s) c4-pool (c4-standard-4), n4-pool (n4-standard-8) in us-central1: "
+            "`gcloud compute regions describe` lists no C4_CPUS, N4_CPUS metric there",
+            notes,
+        )
+        self.assertEqual(notes.count("cpus_per_vm_family"), 1)
         for measured in ("n2-pool", "e2-pool", "n1-pool", "g2-pool"):
             self.assertNotIn(measured, notes)
 
