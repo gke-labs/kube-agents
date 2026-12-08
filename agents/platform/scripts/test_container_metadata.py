@@ -421,6 +421,7 @@ class McpReplyTest(unittest.TestCase):
             json.dumps([json.loads(inner)]),
             f"failed: {inner}",
             json.dumps(inner).replace("{", "\\u007b"),
+            "x" + json.dumps(inner).replace("{", "\\u007B"),
         ):
             with self.subTest(value=value[:30]):
                 out, count = redact_tree({"detail": value})

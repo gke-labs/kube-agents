@@ -377,12 +377,13 @@ def _redact_string(value: str) -> tuple[str, int]:
     wrapping either) read, redacted and written back. One that holds a `{`
     but isn't JSON this walk can read, or that has a repeated key, goes whole
     as REDACTED, counted as one: free text can quote an object."""
-    if "{" not in value and value.lstrip()[:1] not in ('"', "["):
-        return value, 0
+    # A `{` written as a JSON escape opens an object for a reader that
+    # unescapes the string, so it counts the same.
+    opens = "{" in value or "\\u007b" in value.lower()
     try:
         decoded = json.loads(value, object_pairs_hook=_unique_keys)
     except ValueError:
-        return (REDACTED, 1) if "{" in value else (value, 0)
+        return (REDACTED, 1) if opens else (value, 0)
     if isinstance(decoded, str):
         inner, count = _redact_string(decoded)
         return (json.dumps(inner, ensure_ascii=False), count) if count else (value, 0)

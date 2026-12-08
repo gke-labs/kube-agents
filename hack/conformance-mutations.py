@@ -5459,7 +5459,7 @@ Mutation(
     Mutation(
         'A3-node-metadata-quoted-object-passed',
         'agents/platform/scripts/container_metadata.py',
-        ('        return (REDACTED, 1) if "{" in value else (value, 0)\n',
+        ('        return (REDACTED, 1) if opens else (value, 0)\n',
          '        return value, 0\n'),
         'test_A3_a_gke_cluster_or_node_pool_reply_returns_no_node_metadata_values',
         "pass free text that quotes a node config, such as an error's detail",
