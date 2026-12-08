@@ -394,3 +394,66 @@ func TestTheIndexLoadersKeepAHeldProjectRecord(t *testing.T) {
 		t.Errorf("loadSingleDirRecordsForIndex kept %v, want the held project record", ids(got))
 	}
 }
+
+// A shared record whose `sources` is one string or one mapping, not a list,
+// still loads, still blocks, and is still upserted by a sync, as it was
+// before records had a sources field. A list loads as before.
+func TestASharedRecordWithANonListSourcesStillLoadsAndGuards(t *testing.T) {
+	badYAML := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: checkout\n  namespace: payments\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          resources:\n            requests:\n              memory: 128Mi\n"
+	for name, sources := range map[string]string{
+		"string":  "sources: https://example.com/postmortem/42\n",
+		"mapping": "sources: {url: https://example.com/postmortem/42}\n",
+		"list":    "sources: [https://example.com/postmortem/42]\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			repoDir := t.TempDir()
+			dir := filepath.Join(repoDir, "knowledge", "lessons")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			text := "---\ntype: lesson\nid: LES-2026-901\ntitle: checkout OOM below 256Mi\nstatus: active\n" + sources +
+				"declares:\n  - check: oom-kill\n    namespace: payments\n    object: Deployment/checkout\n    cluster: prod-eu\n    file: apps/payments/checkout.yaml\n    path: spec.template.spec.containers[name=app].resources.requests.memory\n    op: \">=\"\n    value: 256Mi\n    severity: block\n    rule: Keep checkout memory request at or above 256Mi.\nevidence:\n  pull_request: \"#31\"\n---\n\nKeep memory >= 256Mi.\n"
+			if err := os.WriteFile(filepath.Join(dir, "LES-2026-901-checkout-oom.md"), []byte(text), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			recs, err := LoadRecords(repoDir)
+			if err != nil || len(recs) != 1 || recs[0].Meta.ID != "LES-2026-901" {
+				t.Fatalf("LoadRecords = %+v, %v; want the record", recs, err)
+			}
+			if errs := ValidateRecord(recs[0]); len(errs) != 0 {
+				t.Errorf("a shared record's sources are never refused: %v", errs)
+			}
+			if rep := CheckChangedFiles(recs, map[string]*string{"apps/payments/checkout.yaml": &badYAML}); rep.Verdict != "block" {
+				t.Errorf("verdict %q, want block", rep.Verdict)
+			}
+			var deleted []string
+			var upserted atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/documents"):
+					_ = json.NewEncoder(w).Encode(map[string]any{"items": []HindsightDocument{
+						{ID: "okf:acme/gitops:LES-2026-901", Tags: []string{SharedTag, "status:active"}, DocumentMetadata: map[string]string{"status": "active"}},
+					}})
+				case r.Method == http.MethodDelete:
+					deleted = append(deleted, r.URL.Path)
+					_, _ = w.Write([]byte(`{}`))
+				default:
+					if strings.Contains(r.URL.Path, "/memories") {
+						upserted.Add(1)
+					}
+					_, _ = w.Write([]byte(`{}`))
+				}
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+			up, _, err := SyncRecordsToHindsight(context.Background(), NewHindsightClient(srv.URL, DefaultBankID), "acme/gitops", repoDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(up, []string{"LES-2026-901"}) || upserted.Load() == 0 || len(deleted) != 0 {
+				t.Errorf("upserted %v (%d writes), deleted %v; want the record upserted and nothing deleted", up, upserted.Load(), deleted)
+			}
+		})
+	}
+}

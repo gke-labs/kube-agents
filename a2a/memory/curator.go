@@ -4496,6 +4496,8 @@ func docStatusIsGitGoverned(doc HindsightDocument) bool {
 
 // SyncRecordListToHindsight upserts the given records for repoID into Hindsight
 // under okf:<repoID>:<ID> and removes stale Git-governed documents for repoID.
+// A project record is never upserted, and any earlier shared copy of one is
+// deleted whatever its status.
 func SyncRecordListToHindsight(ctx context.Context, hs *HindsightClient, repoID string, records []Record) ([]string, []string, error) {
 	if hs == nil {
 		return nil, nil, errors.New("hindsight client is nil")
@@ -4551,7 +4553,9 @@ func SyncRecordListToHindsight(ctx context.Context, hs *HindsightClient, repoID 
 // SyncRecordsToHindsight upserts all valid local OKF records and external
 // documentation records into Hindsight and deletes only removed status:active or
 // status:superseded documents for repoID, preserving pending status:proposed and
-// closed status:rejected or status:retired records in Hindsight.
+// closed status:rejected or status:retired records in Hindsight. A project
+// record is never upserted, and any earlier shared copy of one is deleted
+// whatever its status.
 func SyncRecordsToHindsight(ctx context.Context, hs *HindsightClient, repoID, repoDir string) ([]string, []string, error) {
 	if hs == nil {
 		return nil, nil, errors.New("hindsight client is nil")

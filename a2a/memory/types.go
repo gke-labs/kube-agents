@@ -204,6 +204,9 @@ type RecordSource struct {
 	Ref  string `json:"ref" yaml:"ref"`
 	// raw is the entry as written when it isn't exactly {type, ref} strings.
 	raw string
+	// bare marks a sources value written as one item, not a list
+	// (RecordSources); it is kept as raw, with no type, so nothing checks it.
+	bare bool
 }
 
 // UnmarshalJSON reads a typed entry or keeps a free-form one as written.
@@ -237,6 +240,43 @@ func (s *RecordSource) UnmarshalJSON(b []byte) error {
 		s.raw = string(b)
 	}
 	return nil
+}
+
+// RecordSources is a record's sources list. OKF wants a list, but a record
+// written without that check may hold one string or one mapping instead.
+// decision_memory.py reads such a value as no sources and keeps it as written;
+// so does this: it is one bare entry with no type, never checked or tagged, so
+// the record still loads (and its guard still holds) as it did before records
+// had a sources field, a project record has no typed source, and the value is
+// written back as it came.
+type RecordSources []RecordSource
+
+// UnmarshalJSON reads a list as is, null as no sources, and any other value
+// as one bare entry.
+func (s *RecordSources) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	switch {
+	case len(b) == 0 || bytes.Equal(b, []byte("null")):
+		*s = nil
+		return nil
+	case b[0] != '[':
+		*s = RecordSources{{raw: string(b), bare: true}}
+		return nil
+	}
+	var list []RecordSource
+	if err := json.Unmarshal(b, &list); err != nil {
+		return err
+	}
+	*s = list
+	return nil
+}
+
+// MarshalJSON writes a bare value back as it came and a list as a list.
+func (s RecordSources) MarshalJSON() ([]byte, error) {
+	if len(s) == 1 && s[0].bare {
+		return []byte(s[0].raw), nil
+	}
+	return json.Marshal([]RecordSource(s))
 }
 
 // MarshalJSON writes a free-form entry back as it came.
@@ -480,7 +520,7 @@ type RecordMeta struct {
 	// Sources are the items the record's claim rests on. A project record
 	// needs a typed one (SourcesRefusal); on a shared record they're never
 	// refused, and only passing typed entries are tagged.
-	Sources []RecordSource `json:"sources,omitempty" yaml:"sources,omitempty"`
+	Sources RecordSources `json:"sources,omitempty" yaml:"sources,omitempty"`
 }
 
 // Record is a parsed OKF decision or lesson file.
@@ -855,8 +895,9 @@ func sanitizeUntrustedRecordID(r Record) string {
 }
 
 // NormalizeRepoRecords returns a deep copy of recs stamped with repository and role metadata.
-// The configured role always wins over a role the file declares, so a project repository's
-// records are project records whatever their frontmatter says.
+// The configured role wins over a role the file declares, so a project repository's
+// records are project records whatever their frontmatter says; the one exception is that a
+// file marked role: project is never downgraded to a shared role.
 // When role is "context", it marks records untrusted, strips machine assertions, and downgrades blocking guards.
 func NormalizeRepoRecords(repoID, role string, recs []Record) []Record {
 	if len(recs) == 0 {
