@@ -746,7 +746,8 @@ func runIndex(args []string) error {
 	var allRecords []memory.Record
 	for _, r := range records {
 		if normRole == memory.RoleManaged {
-			if len(memory.ValidateRecord(r)) == 0 {
+			// A held project record is kept so the sync deletes its shared copy.
+			if len(memory.ValidateRecord(r)) == 0 || memory.HeldProjectRecord(r) {
 				allRecords = append(allRecords, r)
 			}
 		} else if strings.TrimSpace(r.Meta.ID) != "" && strings.TrimSpace(r.Meta.Title) != "" {

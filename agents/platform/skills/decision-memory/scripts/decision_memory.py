@@ -253,6 +253,28 @@ BANK_CONFIG = {
 }
 
 
+# A record's sources: the items its claim rests on. A typed entry names a type
+# from the closed set and a ref that type's grammar parses; it is the only form
+# a project record's sources are read in. Any other entry OKF v0.2 allows (a
+# string, or a mapping without a closed-set type) is free-form: kept, never
+# checked, never tagged. Mirrors a2a/memory/types.go (SourceRefusal,
+# SourcesRefusal); testdata/record_sources.json holds both to the same cases.
+SOURCE_TYPES = ("pr", "issue", "incident")
+SOURCE_REFUSAL_NONE = "no-source"
+SOURCE_REFUSAL_UNKNOWN_TYPE = "unknown-source-type"
+SOURCE_REFUSAL_BAD_REF = "unparseable-ref"
+_SOURCE_FORGE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*#[1-9][0-9]*")
+_SOURCE_INCIDENT_REF = re.compile(
+    r"[a-z][a-z0-9-]{4,28}[a-z0-9]/[a-z0-9-]{1,63}/[a-z]([a-z0-9-]{0,38}[a-z0-9])?/"
+    r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?@[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}"
+)
+ROLE_PROJECT = "project"
+
+
+# Go's strings.TrimSpace: str.strip() also strips \x1c-\x1f, which Go keeps.
+_GO_EDGE_SPACE = re.compile(r"^[^\S\x1c-\x1f]+|[^\S\x1c-\x1f]+$")
+
+
 # --------------------------------------------------------------------------
 # Records
 # --------------------------------------------------------------------------
@@ -705,28 +727,6 @@ def render_record(meta: Dict[str, Any], body: str) -> str:
     return "---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True) + "---\n\n" + body.strip() + "\n"
 
 
-# A record's sources: the items its claim rests on. A typed entry names a type
-# from the closed set and a ref that type's grammar parses; it is the only form
-# a project record's sources are read in. Any other entry OKF v0.2 allows (a
-# string, or a mapping without a closed-set type) is free-form: kept, never
-# checked, never tagged. Mirrors a2a/memory/types.go (SourceRefusal,
-# SourcesRefusal); testdata/record_sources.json holds both to the same cases.
-SOURCE_TYPES = ("pr", "issue", "incident")
-SOURCE_REFUSAL_NONE = "no-source"
-SOURCE_REFUSAL_UNKNOWN_TYPE = "unknown-source-type"
-SOURCE_REFUSAL_BAD_REF = "unparseable-ref"
-_SOURCE_FORGE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*#[1-9][0-9]*")
-_SOURCE_INCIDENT_REF = re.compile(
-    r"[a-z][a-z0-9-]{4,28}[a-z0-9]/[a-z0-9-]{1,63}/[a-z]([a-z0-9-]{0,38}[a-z0-9])?/"
-    r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?@[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}"
-)
-ROLE_PROJECT = "project"
-
-
-# Go's strings.TrimSpace: str.strip() also strips \x1c-\x1f, which Go keeps.
-_GO_EDGE_SPACE = re.compile(r"^[^\S\x1c-\x1f]+|[^\S\x1c-\x1f]+$")
-
-
 def _go_trim(value: Any) -> str:
     """A string field as Go reads and trims it, else "" (a non-string never decodes)."""
     return _GO_EDGE_SPACE.sub("", value) if isinstance(value, str) else ""
@@ -769,10 +769,10 @@ def sources_refusal(sources: Any) -> str:
 
 
 def validate_record(rec: Record, require_sources: bool = False) -> List[str]:
-    """A record's frontmatter problems. ``require_sources`` (validate
-    --project) holds every record to having sources, as a project record must;
-    a record that declares ``role: project`` is held to it anyway, and any
-    record's sources are checked wherever present."""
+    """A record's frontmatter problems. Only a project record's sources are
+    checked: one that declares ``role: project``, or every record under
+    ``require_sources`` (validate --project). A shared record's sources are
+    kept as written and never checked."""
     if rec.meta.get("_parse_error"):
         return [str(rec.meta["_parse_error"])]
     errs = []

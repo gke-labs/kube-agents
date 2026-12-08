@@ -974,6 +974,15 @@ func syncsAsShared(r Record) bool {
 	return strings.TrimSpace(r.Meta.ID) != "" && !r.IsProject()
 }
 
+// HeldProjectRecord reports whether r is a project record that fails
+// validation but carries a well-formed record id. A sync never retains it, and
+// uses its id to delete an earlier shared copy, so every loader that feeds a
+// sync keeps it beside the valid records. Only a well-formed id, so an invalid
+// file can't name an arbitrary document for deletion.
+func HeldProjectRecord(r Record) bool {
+	return r.IsProject() && reRecordID.MatchString(r.Meta.ID) && len(ValidateRecord(r)) != 0
+}
+
 // SharedUpsertIDs is the ids a sync of records would report upserted. Every
 // report written without Hindsight (the curator's and the curator CLI's)
 // lists these, so none reports a project record as indexed.
@@ -3880,7 +3889,7 @@ func loadSingleDirRecordsForIndex(dir string) ([]Record, error) {
 	}
 	var out []Record
 	for _, r := range records {
-		if len(ValidateRecord(r)) == 0 {
+		if len(ValidateRecord(r)) == 0 || HeldProjectRecord(r) {
 			out = append(out, r)
 		}
 	}
@@ -3896,7 +3905,7 @@ func filterValidManagedRecords(recs []Record) []Record {
 		if strings.TrimSpace(r.Meta.ID) == "" || strings.TrimSpace(r.Meta.Title) == "" {
 			continue
 		}
-		if reRecordID.MatchString(r.Meta.ID) && len(ValidateRecord(r)) > 0 {
+		if reRecordID.MatchString(r.Meta.ID) && len(ValidateRecord(r)) > 0 && !HeldProjectRecord(r) {
 			continue
 		}
 		out = append(out, r)
@@ -4555,10 +4564,7 @@ func SyncRecordsToHindsight(ctx context.Context, hs *HindsightClient, repoID, re
 	var combined []Record
 	var secondary []Record
 	for _, r := range records {
-		// An invalid project record with a well-formed record id is passed on,
-		// never retained: its id is what deletes an earlier shared copy. Only a
-		// well-formed id, so an invalid file can't name an arbitrary document.
-		if len(ValidateRecord(r)) != 0 && !(r.IsProject() && reRecordID.MatchString(r.Meta.ID)) {
+		if len(ValidateRecord(r)) != 0 && !HeldProjectRecord(r) {
 			continue
 		}
 		recRepo := strings.TrimSpace(r.Meta.Repo)

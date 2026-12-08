@@ -355,3 +355,42 @@ func TestAnInvalidProjectRecordWithAMalformedIDDeletesNothing(t *testing.T) {
 		t.Errorf("deleted %v, want nothing", deleted)
 	}
 }
+
+// IndexRepo's loaders keep a held project record (invalid, well-formed id)
+// so its sync deletes the shared copy; other invalid records stay dropped.
+func TestTheIndexLoadersKeepAHeldProjectRecord(t *testing.T) {
+	held := projectRecord("LES-2026-295") // no sources: invalid
+	held.Meta.Repo = "acme/gitops"
+	shared := held
+	shared.Meta.ID, shared.Meta.Role = "LES-2026-296", "" // invalid shared: no scope paths
+	shared.Meta.Scope.Paths = nil
+	if !HeldProjectRecord(held) || HeldProjectRecord(shared) {
+		t.Fatalf("fixture: held=%v shared=%v", HeldProjectRecord(held), HeldProjectRecord(shared))
+	}
+	if len(ValidateRecord(shared)) == 0 {
+		t.Fatal("fixture: the shared record should be invalid")
+	}
+	ids := func(recs []Record) []string {
+		var out []string
+		for _, r := range recs {
+			out = append(out, r.Meta.ID)
+		}
+		return out
+	}
+	if got := ids(filterValidManagedRecords([]Record{held, shared})); !slices.Equal(got, []string{"LES-2026-295"}) {
+		t.Errorf("filterValidManagedRecords kept %v, want only the held project record", got)
+	}
+	dir := t.TempDir()
+	for _, r := range []Record{held} {
+		if err := SaveRecord(dir, &r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := loadSingleDirRecordsForIndex(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(ids(got), []string{"LES-2026-295"}) {
+		t.Errorf("loadSingleDirRecordsForIndex kept %v, want the held project record", ids(got))
+	}
+}

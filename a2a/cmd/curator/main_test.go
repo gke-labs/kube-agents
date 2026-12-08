@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1562,5 +1563,59 @@ func TestRunIndexLocalReceiptLeavesProjectRecordsOut(t *testing.T) {
 	}
 	if !slices.Equal(receipt.Upserted, []string{"LES-2026-250"}) {
 		t.Errorf("upserted %v, want only the shared record LES-2026-250", receipt.Upserted)
+	}
+}
+
+// `curator index` keeps an invalid project record with a well-formed id, so
+// the sync never retains it and deletes its earlier shared copy.
+func TestRunIndexDeletesTheSharedCopyOfAnInvalidProjectRecord(t *testing.T) {
+	t.Setenv("NATS_URL", "")
+	const staleDoc = "okf:acme/gitops:LES-2026-290"
+	var mu sync.Mutex
+	var deleted, written []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/documents"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []memory.HindsightDocument{
+				{ID: staleDoc, Tags: []string{memory.SharedTag, "status:proposed"}, DocumentMetadata: map[string]string{"status": "proposed"}},
+			}})
+		case r.Method == http.MethodDelete:
+			deleted = append(deleted, r.URL.Path)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			if strings.Contains(r.URL.Path, "/memories") {
+				body, _ := io.ReadAll(r.Body)
+				written = append(written, string(body))
+			}
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+	repoDir := t.TempDir()
+	proj := memory.Record{Meta: memory.RecordMeta{ID: "LES-2026-290", Type: memory.RecordTypeLesson, Status: memory.StatusProposed,
+		Title: "Project checkout note", Date: "2026-12-01", Repo: "acme/gitops", Role: memory.RoleProject,
+		Scope: memory.RecordScope{Paths: []string{"apps/**"}}}, Body: "## Summary\nProject.\n"} // no sources: invalid
+	if len(memory.ValidateRecord(proj)) == 0 {
+		t.Fatal("fixture: the project record should be invalid")
+	}
+	if err := memory.SaveRecord(repoDir, &proj); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := captureStdout(t, func() error {
+		return run([]string{"index", "--repo", repoDir, "--repo-id", "acme/gitops", "--role", "managed", "--hindsight-url", srv.URL})
+	}); err != nil {
+		t.Fatalf("curator index: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(deleted) != 1 || !strings.HasSuffix(deleted[0], url.PathEscape(staleDoc)) && !strings.HasSuffix(deleted[0], staleDoc) {
+		t.Errorf("deleted %v, want the stale shared copy %s", deleted, staleDoc)
+	}
+	for _, w := range written {
+		if strings.Contains(w, "LES-2026-290") {
+			t.Errorf("the invalid project record was written to the shared bank: %s", w)
+		}
 	}
 }
