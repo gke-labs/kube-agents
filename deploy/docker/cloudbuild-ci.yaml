@@ -355,6 +355,9 @@ steps:
   # inside itself for the reason the a2a step gives. Stdlib Python on a slim
   # base, from the repository root because it carries the install's scrubbers
   # from agents/ and their shell reader from bench/; nothing here waits for it.
+  # _REPLAY_SHADOW_PROXY_CONTEXT is that root: `.` unless
+  # EVAL_REPLAY_PROXY_FROM_BASE=true, when hack/ci-deploy.sh points it at the
+  # pull request's base files it extracted into the upload.
   - id: replay-shadow-proxy
     name: "gcr.io/cloud-builders/docker"
     entrypoint: "bash"
@@ -369,6 +372,7 @@ steps:
           echo "replay-shadow-proxy: not requested (EVAL_REPLAY_SHADOW unset); skipping"
           exit 0
         fi
+        cd "$_REPLAY_SHADOW_PROXY_CONTEXT"
         docker build --platform linux/amd64 -t "$_REPLAY_SHADOW_PROXY_URI" -f hack/replay-proxy/Dockerfile \
           --build-arg PYTHON_IMAGE="$_DOCKER_HUB_MIRROR/library/python" .
         docker push "$_REPLAY_SHADOW_PROXY_URI"
@@ -442,3 +446,6 @@ substitutions:
   # Empty means the replay-shadow-proxy step is a no-op; hack/ci-deploy.sh sets
   # it under EVAL_REPLAY_SHADOW=true.
   _REPLAY_SHADOW_PROXY_URI: ""
+  # The directory it builds from; ci-deploy.sh sets it only under
+  # EVAL_REPLAY_PROXY_FROM_BASE=true.
+  _REPLAY_SHADOW_PROXY_CONTEXT: "."

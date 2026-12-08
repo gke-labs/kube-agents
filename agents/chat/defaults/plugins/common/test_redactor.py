@@ -629,6 +629,120 @@ class TestRedactText(unittest.TestCase):
                 self.assertRedacted(text, address)
 
 
+class TestWrappedToken(unittest.TestCase):
+    """#8296: a token wrapped past a line break goes whole, under #8092's rule."""
+
+    # A synthetic Slack-shaped value split after one of its hyphens. Not a real token.
+    HEAD = "xoxb-SYNTHETIC-WRAPPED-"
+    REST = "00-NOT-A-TOKEN"
+    MARK = "[REDACTED_SECRET]"
+
+    def test_a_rest_alone_on_its_line_goes_with_the_head(self):
+        text = f"notifier settings:\nslack-bot-token = {self.HEAD}\n{self.REST}\nchannel = #alerts\n"
+        out = AuditRedactor.redact_text(text)
+        self.assertNotIn(self.REST, out)
+        self.assertIn(f"{self.MARK}\nchannel = #alerts\n", out)
+
+    def test_indent_crlf_trailing_blanks_and_closing_brackets(self):
+        for text, expected in (
+            (f"v {self.HEAD}\r\n    {self.REST}", f"v {self.MARK}"),
+            (f"v {self.HEAD}\n{self.REST} \t\nnext", f"v {self.MARK} \t\nnext"),
+            (f"({self.HEAD}\n{self.REST})\n", f"({self.MARK})\n"),
+            (f"[{self.HEAD}\n{self.REST}], x\n", f"[{self.MARK}], x\n"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(expected, AuditRedactor.redact_text(text))
+
+    def test_the_next_line_is_kept_when_it_is_not_the_rest(self):
+        for line in (
+            "next line of the log",
+            "token) = other",
+            "token)]: other",
+            "kubectl get pods",
+            "example.com/path",
+            f"{self.REST}`",
+            f"{self.REST}, then",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(
+                    f"v {self.MARK}\n{line}\n", AuditRedactor.redact_text(f"v {self.HEAD}\n{line}\n")
+                )
+
+    def test_a_key_on_the_next_line_keeps_its_own_rule(self):
+        out = AuditRedactor.redact_text(f"v {self.HEAD}\npassword: hunter2-synthetic\n")
+        self.assertEqual(f"v {self.MARK}\npassword: {self.MARK}\n", out)
+
+    def test_every_shape_whose_alphabet_holds_a_joiner_takes_part(self):
+        # Synthetic values, each wrapped before its shape's minimum length.
+        for head, rest in (
+            ("AIzaSyNOTAKEY0123456789-", "abcdefghijklmnop"),
+            ("ya29.SYNTHETIC-", "NOTATOKEN0123456789"),
+            ("github_pat_SYNTHETIC_", "NOTATOKEN0123456789"),
+            ("xoxb-SYN-", "NOTATOKEN0"),
+            ("eyJhbGciOiJIUzI1.eyJzdWIiOiIx.SflKxw-", "NOTATOKEN0"),
+            ("sk-proj-SYNTHETICxNOTxA-", "KEYxABCDEFGHIJKLMNOP"),
+            ("sk-ant-SYNTHETIC_", "NOTxAxKEYxABCDEFGHIJKLMNOP"),
+        ):
+            with self.subTest(head=head):
+                self.assertEqual(f"v {self.MARK}\n", AuditRedactor.redact_text(f"v {head}\n{rest}\n"))
+
+    def test_a_token_glued_after_a_prefix_that_fails_its_shape_goes(self):
+        # The prefix starts the head and fails; the token inside the head is
+        # still read as wrapped, from where it starts.
+        for head, rest, kept in (
+            ("eyJAAAA.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxw-", "RJSMeKKF2Q", "eyJAAAA."),
+            ("AIza-xoxb-SYN-", "NOTATOKEN0", "AIza-"),
+            ("keyJson.xoxb-SYN-", "NOTATOKEN0", "keyJson."),
+            ("AIza-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxw-", "RJSMeKKF2Q", "AIza-"),
+            ("sk-proj-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxw-", "RJSMeKKF2Q", "sk-proj-"),
+            ("xoxb-ya29.SYN-", "NOTATOKEN0123456789", "xoxb-"),
+        ):
+            with self.subTest(head=head):
+                self.assertEqual(f"v {kept}{self.MARK}\n", AuditRedactor.redact_text(f"v {head}\n{rest}\n"))
+
+    def test_a_whole_token_before_a_glued_wrapped_one_goes_too(self):
+        key = "AIza" + "SyNOTAKEY" * 3 + "01234567"
+        for glued, rest in (("xoxb-SYN-", "NOTATOKEN0"), ("AIzaSyNOTAKEY0123456789-", "abcdefghijklmnop")):
+            with self.subTest(glued=glued):
+                self.assertEqual(
+                    f"v {self.MARK}-{self.MARK}\n", AuditRedactor.redact_text(f"v {key}-{glued}\n{rest}\n")
+                )
+
+    def test_a_token_whole_on_its_line_keeps_the_next_line(self):
+        key = "AIza" + "SyNOTAKEY" * 3 + "0123456-"
+        self.assertEqual(35, len(key) - len("AIza"))
+        self.assertEqual(f"{self.MARK}\nREST1234\n", AuditRedactor.redact_text(f"{key}\nREST1234\n"))
+
+    def test_a_prefix_with_a_word_after_it_is_not_a_token(self):
+        for text in ("Use ya29.\nThanks\n", "the xoxb-\nprefix\n", "eyJ-\nnot\n"):
+            with self.subTest(text=text):
+                self.assertEqual(text, AuditRedactor.redact_text(text))
+
+    def test_brackets_then_blanks_then_another_bracket_still_end_the_rest(self):
+        self.assertEqual(f"f({self.MARK}) )\n", AuditRedactor.redact_text(f"f({self.HEAD}\n{self.REST}) )\n"))
+
+    def test_many_heads_with_no_wrap_are_read_in_linear_time(self):
+        # Heads with no line break after them: a pattern that required the
+        # break after the head backtracked through the rest of the text from
+        # each one.
+        # And heads glued into one run that wraps at its end.
+        for text in (
+            "sk-proj-AAAA " * 400_000,
+            "xoxb-AAAAAAAAAAAA-\nB " * 200_000,
+            "eyJA." * 800_000 + "-\nNOTATOKEN0\n",
+            "AIza-" * 800_000 + "\nNOTATOKEN0\n",
+        ):
+            with self.subTest(text=text[:24]):
+                started = time.monotonic()
+                AuditRedactor._redact_wrapped_tokens(text)
+                # Well under a second on a laptop; room left for a loaded runner.
+                self.assertLess(time.monotonic() - started, 4.0)
+
+    def test_a_head_ending_in_a_letter_or_digit_keeps_the_next_line(self):
+        text = f"xoxb-SYNTHETIC-WHOLE-VALUE0\n{self.HEAD}\n{self.REST}\n"
+        self.assertEqual(f"{self.MARK}\n{self.MARK}\n", AuditRedactor.redact_text(text))
+
+
 
 def finishes_within(seconds, call, *args):
     """Whether `call(*args)` returns within `seconds`, run in a child process killed at the deadline.

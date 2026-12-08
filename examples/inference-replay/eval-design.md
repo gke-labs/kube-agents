@@ -315,7 +315,7 @@ The rules that keep this safe:
   project's repository has its own history; the fleet audit's clone directory, `declared-intent-`
   and eight random characters; a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
   and status stay literal; and a Cloud Monitoring alert policy or condition id
-  (`alertPolicies/<id>/conditions/<id>`), which the monitoring fixture creates afresh every run. An uppercase or shorter value under either key stays literal, and so does a
+  (`alertPolicies/<id>/conditions/<id>`, or a Cloud Console link's `/monitoring/alerting/policies/<id>`, which binds to the same placeholder), which the monitoring fixture creates afresh every run. An uppercase or shorter value under either key stays literal, and so does a
   full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
   placeholders would lose that one abbreviates the other. A node pool's instance group and its nodes
   share a hash but get separate placeholders on purpose: nothing infers a node's group or zone from
@@ -652,7 +652,8 @@ request would pass without anything being written to the cache. So:
 Shadow mode (rollout step 1) doesn't follow the first rule yet: CI builds its proxy from the commit
 under test. That's acceptable while it serves nothing, since a pull request that changed the proxy
 could only change what gets logged about its own run, never a verdict. Replay can't start until the
-proxy is built from the base branch.
+proxy is built from the base branch. `EVAL_REPLAY_PROXY_FROM_BASE=true` builds it that way; it is
+off by default and changes no mode. No job sets it yet, and the cache fetch and collector still run from the pull request's checkout, so both need the same pinning before replay can start.
 
 Like the scorer's pin, this still relies on review of changes to the deploy scripts that do the
 pinning, since those run from the pull request's code: a root approver's approval (self-approval on

@@ -1051,7 +1051,7 @@ a2aBus:
   images:
     nats:
       repository: docker.io/library/nats
-      tag: "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
+      tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
     natsBox:
       repository: docker.io/natsio/nats-box
       tag: "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
@@ -1061,6 +1061,30 @@ a2aBus:
     prometheusExporter:
       repository: docker.io/natsio/prometheus-nats-exporter
       tag: "0.20.3@sha256:4b8ddc1c86fec360b5cd3d5e1fbc6fb52bdafd5805bba3901cc52926538af255"
+  # The NATS server versions a bus upgrade steps through on its way to
+  # images.nats, passed to the operator as A2A_NATS_HOP_IMAGES: comma-separated
+  # version=image pairs, each image rendered like images.nats (under
+  # global.thirdPartyImageRegistry as <prefix>/<name>:<tag>, the digest dropped).
+  # name is the images.json entry, which is what `make mirror-images` names the
+  # copy. Same pins as images.json and templates/_helpers.tpl's
+  # kube-agents.a2aBusHopImageDefaults; hack/check-image-inventory.sh holds the
+  # three in step. An unset or empty list takes the template's pins. The
+  # operator walks the bus through them, in order, to images.nats (#8031); a
+  # list that leaves out or adds a version, or whose tag says another, isn't
+  # used, and the operator's own hops are.
+  hopImages:
+    - version: "2.11.17"
+      name: nats-hop-2-11-17
+      repository: docker.io/library/nats
+      tag: "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
+    - version: "2.12.15"
+      name: nats-hop-2-12-15
+      repository: docker.io/library/nats
+      tag: "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"
+    - version: "2.14.10"
+      name: nats-hop-2-14-10
+      repository: docker.io/library/nats
+      tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
 
 # The shell sandbox StatefulSet the operator renders beside every agent pod.
 # Same shape as fluentBit above and for the same reason: the chart never renders

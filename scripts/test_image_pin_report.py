@@ -427,6 +427,35 @@ class ReportTest(GitRepoCase):
             self.assertNotEqual(base, report.pins_sha256([dict(pins[0], **change)]), change)
         self.assertNotEqual(base, report.pins_sha256(pins * 2))
 
+    def test_a_nats_hop_holds_its_line_and_still_gets_patch_and_digest_reads(self):
+        """A hop pins the version a bus upgrade steps through: a newer line upstream
+        is never work for it, so it alone must not make the pin due."""
+        repo = "docker.io/library/nats"
+        tags = {repo: ["2.12.15-alpine", "2.12.16-alpine", "2.14.10-alpine"]}
+        digests = {(repo, "2.12.15-alpine"): DIGEST_A}
+        held = {"name": "nats-hop-2-12-15", "repository": repo, "tag": "2.12.15-alpine", "digest": DIGEST_A, "line_held": True}
+        row = report.assess(held, 100, FakeRegistry(tags, digests), report.MAX_AGE_DAYS)
+        self.assertIsNone(row["newer_line"])
+        self.assertEqual(row["newer_patch"], "2.12.16-alpine")
+        self.assertFalse(row["digest_moved"])
+        self.assertTrue(report.is_due(row))
+        tags[repo].remove("2.12.16-alpine")
+        row = report.assess(held, 100, FakeRegistry(tags, digests), report.MAX_AGE_DAYS)
+        self.assertFalse(report.is_due(row))
+        # The same pin without the mark is due for the newer line.
+        row = report.assess(dict(held, line_held=False), 100, FakeRegistry(tags, digests), report.MAX_AGE_DAYS)
+        self.assertEqual(row["newer_line"], "2.14.10-alpine")
+        self.assertTrue(report.is_due(row))
+
+    def test_only_the_hop_override_holds_the_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hop = dict(entry("nats-hop-2-12-15", "2.12.15-alpine"), override="A2A_NATS_HOP_IMAGES")
+            pin = dict(entry("nats", "2.10.29-alpine"), override="A2A_NATS_IMAGE")
+            (root / "images.json").write_text(inventory(pin, hop), encoding="utf-8")
+            held = {p["name"]: p["line_held"] for p in report.load_pins(root)}
+        self.assertEqual(held, {"nats": False, "nats-hop-2-12-15": True})
+
     def test_a_pin_at_the_cadence_is_not_old_and_one_day_more_is(self):
         pin = {"name": "p", "repository": "reg.example/p", "tag": "stable", "digest": ""}
         cadence = report.MAX_AGE_DAYS

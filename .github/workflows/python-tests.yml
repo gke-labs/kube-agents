@@ -529,9 +529,10 @@ jobs:
   # unittest discovery `make test-python` uses -- it sat outside every glob and
   # had never once run in CI. Installing bench/ resolves devops-bench from the
   # git SHA pinned in bench/pyproject.toml. The required join above needs this
-  # job, so a red here holds the merge. Its runs on main took 12-15 minutes in
-  # December 2026, so 15 minutes cancelled it on busy runners (#8111); 25 leaves
-  # room until the bench tests are sharded or made faster.
+  # job, so a red here holds the merge. In one process its runs on main took
+  # 12-15 minutes in December 2026, so 15 minutes cancelled it on busy runners
+  # (#8111). `make test-bench` now spreads the suite over the runner's cores
+  # with pytest-xdist; the 25 stays until main's runs show what that takes.
   bench-tests:
     name: Run Bench Harness Tests
     runs-on: ubuntu-24.04 # pinned, as the test-shard job above says

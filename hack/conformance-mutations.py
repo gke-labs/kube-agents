@@ -1096,6 +1096,29 @@ MUTATIONS: list[Mutation] = [
         "that excludes a cluster",
     ),
     Mutation(
+        "A3-relay-body-gives-a-profile-log-read-no-exclusion-clause",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                    parsed.get(api_policy.LOGGING_FILTER, ""),\n'
+         '                    exclusions,\n',
+         '                    parsed.get(api_policy.LOGGING_FILTER, ""),\n'
+         '                    None,\n'),
+        "test_A3_a_profile_log_read_through_the_relay_leaves_out_the_installs_two_namespaces",
+        "put the namespace clause alone on a profile caller's filter and leave "
+        "the excluded clusters to the profile check, which passes the Logging "
+        "entry while the install excludes a cluster, so the task of a neighbour "
+        "cluster reads the excluded cluster's entries through the relay",
+    ),
+    Mutation(
+        "A3-relay-body-forwards-the-callers-log-filter",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                scoped_filter = cluster_metadata_scope.filter_with_exclusion(caller_filter, exclusions)\n',
+         '                scoped_filter = caller_filter\n'),
+        "test_A3_a_profile_log_read_through_the_relay_leaves_out_the_installs_two_namespaces",
+        "forward the Logging filter of each other role as the caller wrote it, "
+        "since its `gcloud logging read` gets the clause on the exec route, so "
+        "the shell reads an excluded cluster's entries through the relay",
+    ),
+    Mutation(
         "A3-exclusion-keeps-an-excluded-clusters-node-entries",
         "agents/platform/scripts/scope_exclude.py",
         ('    return f"{cluster_term}{LOG_CLAUSE_AND}{node_term}{LOG_CLAUSE_AND}{audit_term}"\n',
@@ -4174,6 +4197,37 @@ Mutation(
         "site instead of referencing lib.ArtifactDelegate",
     ),
     Mutation(
+        "C-delegation-gateway-skips-checks-for-a-script-parent",
+        "a2a/gateway/delegation.go",
+        (
+            "	if profileParent {\n		if !g.profileDelegates(parent.Addressee) {",
+            "	if profileParent && !rec.scriptRun(parent.ID) {\n		if !g.profileDelegates(parent.Addressee) {",
+        ),
+        "test_C_the_gateways_delegation_checks_read_no_script",
+        "skip the spec.delegates opt-in for a script parent: a script run of "
+        "a profile that never opted in could fan out, where a prompt run of "
+        "it is refused (#8282)",
+    ),
+    Mutation(
+        "C-delegation-parent-scope-holds-every-child",
+        "a2a/gateway/delegation_chain.go",
+        ("	return parent.Contains(child)\n}", "	return true\n}"),
+        "test_C_every_profile_parents_child_meets_the_parent_scope_rule",
+        "parentScopeHolds holds every child: a cluster-scoped parent could "
+        "delegate a child on another cluster, wider than its own target",
+    ),
+    Mutation(
+        "C-delegation-entry-check-skips-the-parent-scope-rule",
+        "a2a/gateway/delegation.go",
+        (
+            "		if profileParent {\n			if rule, notice := g.profileChildRefusal(rec, parent, route); rule != \"\" {",
+            "		if false {\n			if rule, notice := g.profileChildRefusal(rec, parent, route); rule != \"\" {",
+        ),
+        "test_C_every_profile_parents_child_meets_the_parent_scope_rule",
+        "delegateEntryCheck stops running profileChildRefusal: no profile "
+        "parent's child is held to its parent's scope",
+    ),
+    Mutation(
         "C1-delegate-gateway-skips-the-shared-validator",
         "a2a/gateway/delegation.go",
         (
@@ -4680,6 +4734,47 @@ Mutation(
         "names the cluster, and the rule is about the namespace. The Go tests "
         "beside the gate go red on this edit too; this suite runs no Go, so "
         "the row is what holds the call here",
+    ),
+    Mutation(
+        "A3-profile-kubectl-rule-on-the-broker-alone",
+        "agents/platform/scripts/task_confinement.py",
+        ('RULE_PROFILE_LOG_READ = "caller.profile-log-read"\n',
+         'RULE_PROFILE_LOG_READ = "caller.profile-log-read"\n'
+         'RULE_PROFILE_EVENT_READ = "caller.profile-event-read"\n'),
+        "test_A3_each_profile_kubectl_rule_of_the_broker_names_its_kube_proxy_counterpart",
+        "add a rule for the profile role's kubectl to the broker's confinement, "
+        "with its tests there, since that is where the role's kubectl was held "
+        "-- a routed worker's kubectl goes through kube-proxy and never meets "
+        "it, as the log read rule and the output redaction did not",
+    ),
+    Mutation(
+        "A3-profile-kubectl-refusal-on-the-broker-alone",
+        "agents/platform/scripts/task_confinement.py",
+        ("    contexts = [value for name, value in flags if name == CONTEXT_FLAG]\n",
+         '    if words[:1] == ["top"]:\n'
+         '        raise ConfinementRefusal("kubectl top is refused for a profile task")\n'
+         "    contexts = [value for name, value in flags if name == CONTEXT_FLAG]\n"),
+        "test_A3_each_profile_kubectl_rule_of_the_broker_names_its_kube_proxy_counterpart",
+        "refuse one more kubectl command for a profile task inside the "
+        "confinement, under the rule id it already answers with, since no new "
+        "rule constant is needed -- the refusal's message is the site, so it "
+        "is a new one, where a count of refusals could be raised in place",
+    ),
+    Mutation(
+        "A3-profile-kubectl-gap-opened-unlisted",
+        "tests/conformance/fixtures/profile-kubectl-rules.json",
+        ('      "counterpart": {\n'
+         '        "file": "kube-proxy/taskgate/taskgate.go",\n'
+         '        "symbol": "admittedMessage = \\"task credential admitted\\"",\n',
+         '      "gap": true,\n'
+         '      "description": "the proxy path names no task",\n'
+         '      "was": {\n'
+         '        "file": "kube-proxy/taskgate/taskgate.go",\n'
+         '        "symbol": "admittedMessage = \\"task credential admitted\\"",\n'),
+        "test_A3_the_profile_kubectl_rules_with_no_kube_proxy_counterpart_are_the_listed_gaps",
+        "record a broker rule whose kube-proxy counterpart went away as a gap, "
+        "since the fixture allows one -- the entry is then well formed and a "
+        "worker has lost the rule with no reviewer asked",
     ),
     Mutation(
         "C1-bus-user-env-renamed-on-one-side",
