@@ -36842,8 +36842,8 @@ class TestShadowRun(BaseTestCase):
         # its start searches nothing, and its record and output say the
         # search is owed by another task, so finish withholds rather than
         # reading an empty `searched` as a search that found nothing.
-        with patch.object(audit_report, "discover_declarations") as discover:
-            out = self.start(audit_report.STORE_ONLY_FLAG, audit_report.SEARCH_DELEGATED_FLAG)
+        with patch.object(audit_report, "discover_declarations") as discover, patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: f"{AUDIT}-canary"}):
+            out = self.start(audit_report.STORE_ONLY_FLAG)
         discover.assert_not_called()
         self.assertEqual(self.only_search_clones(), [])
         self.assertTrue(out[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
@@ -36875,35 +36875,32 @@ class TestShadowRun(BaseTestCase):
         # body, on the run's own stream and under its own task id.
         store = self.delegated_store()
         with patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: f"{AUDIT}-canary"}):
-            self.start(audit_report.STORE_ONLY_FLAG, audit_report.SEARCH_DELEGATED_FLAG)
+            self.start(audit_report.STORE_ONLY_FLAG)
         store.request_declared.assert_called_once_with(f"{AUDIT}-canary", "acme/gitops", "task-1")
 
     def test_a_delegated_start_whose_request_fails_still_starts_and_withholds(self):
         self.delegated_store(fails=RuntimeError("HTTP 502"))
         lines: list[str] = []
         real_log = audit_report.log
-        with patch.object(audit_report, "log", side_effect=lambda msg: (lines.append(msg), real_log(msg))):
-            out = self.start(audit_report.STORE_ONLY_FLAG, audit_report.SEARCH_DELEGATED_FLAG)
+        with patch.object(audit_report, "log", side_effect=lambda msg: (lines.append(msg), real_log(msg))), patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: f"{AUDIT}-canary"}):
+            out = self.start(audit_report.STORE_ONLY_FLAG)
         self.assertTrue(out[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
         self.assertTrue(any("computed no record" in line and "withheld" in line for line in lines), lines)
 
     def test_the_task_decides_whether_the_search_is_delegated(self):
-        # Decided as shadow mode is, not by the model: a shadow run dispatched
-        # from a schedule delegates on its own; nothing else does unless the
-        # flag asks, and never a live run.
-        decide = audit_report.search_is_delegated
-        no_flag, flag = argparse.Namespace(search_delegated=False), argparse.Namespace(search_delegated=True)
-        for stream, shadow, args, want in (
-            (f"{AUDIT}-canary", True, no_flag, True),
-            (f"{AUDIT}-canary", False, no_flag, False),
-            ("", True, no_flag, False),
-            ("", False, no_flag, False),
-            ("", True, flag, True),
-            ("  ", True, no_flag, False),
+        # Decided as shadow mode is, not by the model: only a shadow run
+        # dispatched from a schedule delegates; a shadow run started by hand
+        # (no trigger) and a live run search for themselves.
+        for stream, shadow, want in (
+            (f"{AUDIT}-canary", True, True),
+            (f"{AUDIT}-canary", False, False),
+            ("", True, False),
+            ("", False, False),
+            ("  ", True, False),
         ):
-            with self.subTest(stream=stream, shadow=shadow, flag=args.search_delegated):
+            with self.subTest(stream=stream, shadow=shadow):
                 with patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: stream}):
-                    self.assertEqual(want, decide(args, shadow))
+                    self.assertEqual(want, audit_report.search_is_delegated(shadow))
 
     def test_a_scheduled_shadow_start_delegates_without_the_flag(self):
         store = self.delegated_store()
@@ -36929,7 +36926,7 @@ class TestShadowRun(BaseTestCase):
         self.assertNotIn(audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY, raw)
 
     def delegated_record(self, **edit):
-        """A run record for a delegated search on acme/gitops, as `start --search-delegated` writes one."""
+        """A run record for a delegated search on acme/gitops, as a scheduled shadow run's `start` writes one."""
         record = {"repo": "acme/gitops", "context_repos": [], audit_report.RUN_RECORD_SEARCHED_KEY: [],
                   audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY: True}
         record.update(edit)
@@ -36946,6 +36943,45 @@ class TestShadowRun(BaseTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         return store
+
+    def delegated_doc(self):
+        api = make_finding(fid="api", severity="major", obj="Deployment/api", check="default-sa-automount",
+                           namespace="payments", cluster="prod-us-east", command="kubectl get sa default -n payments",
+                           remediation={"kind": "manifest", "path": "clusters/prod-us-east/payments/sa.yaml", "note": "x"})
+        Path(audit_report.SCRATCH_DIR).mkdir(parents=True, exist_ok=True)
+        audit_report.write_declarations(AUDIT, "acme/gitops", [])
+        return audit_report.validate_findings(make_doc(findings=[api], audit=AUDIT), AUDIT)
+
+    def test_finish_folds_the_brokers_record_and_declares_the_posture_it_covers(self):
+        # Through the join `finish` runs: the broker's record credits the
+        # publish repository's search and its declaration moves the finding.
+        self.stored_declared(json.dumps({
+            "run_id": "task-1", "repo": "acme/gitops", audit_report.RUN_RECORD_SEARCHED_KEY: ["acme/gitops@0123abc"],
+            audit_report.DECLARATIONS_KEY: [{"check": "default-sa-automount", "namespace": "payments",
+                                             "object": "Deployment/api", "repo": "acme/gitops",
+                                             "path": "knowledge/api.md", "excerpt": "why"}],
+        }).encode())
+        doc = self.delegated_doc()
+        with contextlib.redirect_stderr(io.StringIO()):
+            declared_ids, _, _ = audit_report.join_harness_declarations(doc, self.delegated_record(), AUDIT, "acme/gitops")
+        self.assertEqual(["Deployment/api"], [e["object"] for e in doc["declared"]])
+        self.assertEqual([], doc["findings"])
+        self.assertEqual(1, len(declared_ids))
+        self.assertIn("acme/gitops@0123abc", doc.get(audit_report.DECLARED_INTENT_SEARCHED_KEY, []))
+
+    def test_finish_with_no_broker_record_declares_nothing_and_says_so(self):
+        # No record: nothing is declared and no search is credited, so the
+        # withhold takes the posture out; the reason is logged, never silent.
+        self.stored_declared(None)
+        doc = self.delegated_doc()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            declared_ids, _, _ = audit_report.join_harness_declarations(doc, self.delegated_record(), AUDIT, "acme/gitops")
+        self.assertEqual(([], []), (declared_ids, doc.get("declared", [])))
+        self.assertFalse(
+            [e for e in doc.get(audit_report.DECLARED_INTENT_SEARCHED_KEY, []) if e.startswith("acme/gitops@")]
+        )
+        self.assertIn("wrote no record for this run; withheld", err.getvalue())
 
     def test_an_install_with_no_store_repository_reads_no_delegated_record(self):
         store = self.stored_declared(b"{}")
@@ -37031,24 +37067,14 @@ class TestShadowRun(BaseTestCase):
         self.stored_declared(b"{}", run_id=None)
         self.assertIsNone(audit_report.delegated_search_result(AUDIT, self.delegated_record()))
 
-    def test_a_delegated_start_records_the_flag_finish_reads(self):
-        self.start(audit_report.STORE_ONLY_FLAG, audit_report.SEARCH_DELEGATED_FLAG)
+    def test_a_delegated_start_records_the_mark_finish_reads(self):
+        with patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: f"{AUDIT}-canary"}):
+            self.start(audit_report.STORE_ONLY_FLAG)
         record = audit_report.read_run_record(AUDIT)
         self.assertTrue(record[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
         audit_report.release_in_flight(AUDIT)
         self.start(audit_report.STORE_ONLY_FLAG)
         self.assertNotIn(audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY, audit_report.read_run_record(AUDIT))
-
-    def test_a_live_start_refuses_a_delegated_search(self):
-        # A live run's search is the harness's own; skipping it would withhold
-        # every declarable posture from a published report.
-        os.environ[audit_report.SHADOW_TASK_ENV] = "false"
-        with patch.object(audit_report, "discover_declarations") as discover:
-            code = self.run_main(["start", "--audit", AUDIT, audit_report.SEARCH_DELEGATED_FLAG])
-        self.assertNotEqual(code, 0)
-        self.assertIn(audit_report.SEARCH_DELEGATED_FLAG, self.err)
-        discover.assert_not_called()
-        self.assertFalse(Path(audit_report.run_record_path_for(AUDIT)).exists())
 
     def test_a_shadow_start_owes_the_gitops_repositorys_declared_intent_search(self):
         out = self.start(audit_report.STORE_ONLY_FLAG)

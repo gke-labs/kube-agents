@@ -78,9 +78,9 @@ RUN_STAMP_FORMAT = "%Y%m%dT%H%M%S.%fZ"
 # equal), as this file imports nothing (the module docstring).
 RUN_STARTS_DIR = "run-starts"
 RUN_START_PREFIX = "started-"
-# A run's declared-intent record (#7950): the search a task below a scheduled
-# built-in run ran for it, written once under `runs/declared-<run id>` and
-# read back by that run's finish. Mirrored from audit_report_store.DECLARED_PREFIX.
+# A run's declared-intent record (#7950): the declared-intent search the broker
+# ran for a scheduled built-in run when the run asked, stored once under
+# `runs/declared-<run id>` and read back by that run's finish. Mirrored from audit_report_store.DECLARED_PREFIX.
 DECLARED_PREFIX = "declared-"
 RUN_ID_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 RUN_START_HISTORY = 8
