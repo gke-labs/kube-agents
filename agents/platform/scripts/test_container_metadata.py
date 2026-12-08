@@ -88,7 +88,9 @@ class CheckArgvTest(unittest.TestCase):
                 self.assertEqual(RULE_NODE_METADATA_FORMAT, refused(DESCRIBE + [f"--format=value({key})"]))
 
     def test_a_keyed_format_naming_an_ancestor_of_metadata_is_refused(self):
-        for key in ("config", "nodeConfig", "node_config", "nodePools", "node_pools[]", "nodePools[].config",
+        for key in ("nodePools.name.pool1.config", "nodePools.status.RUNNING", "nodePools.name.p",
+                    "node_pools.x.y.config.machineType",
+                    "config", "nodeConfig", "node_config", "nodePools", "node_pools[]", "nodePools[].config",
                     "nodePools[2].config", "node_pools[].config", "CONFIG", "node__pools", "node_Pools",
                     "nodePools[0].CONFIG", "Config_"):
             for fmt in ("value", "table", "csv"):
@@ -129,7 +131,7 @@ class CheckArgvTest(unittest.TestCase):
             'name="a b"',
             "currentMasterVersion>=1.30",
             "name:(a b c)",
-            "nodePools.version:1.33*",
+            "nodePools[].version:1.33*",
             "labels.env=prod",
         ):
             with self.subTest(text=text):
@@ -340,12 +342,30 @@ class McpReplyTest(unittest.TestCase):
             with self.subTest(body=body[:40]):
                 self.assertIsNone(redact_mcp_reply(body))
 
+    def test_a_repeated_key_is_unreadable(self):
+        repeated = '{"metadata":{"k":"%s"},"metadata":null}' % PLANTED
+        self.assertIsNone(redact_mcp_reply(_reply({"cluster": "x"})[:0] or json.dumps(
+            {"result": {"content": [{"type": "text", "text": repeated}]}}).encode()))
+        self.assertIsNone(redact_mcp_reply(b'{"result":{},"result":{}}'))
+        out, count = redact_tree({"cluster": repeated})
+        self.assertEqual(({"cluster": REDACTED}, 1), (out, count))
+        out, count = redact_output(DESCRIBE + ["--format=json"], repeated, False)
+        self.assertNotIn(PLANTED, out)
+
+    def test_a_lone_surrogate_is_written_back_escaped(self):
+        body = b'{"result":{"content":[{"type":"text","text":"{\\"metadata\\":{\\"k\\":\\"\\ud800x\\"}}"}]}}'
+        out, count = redact_mcp_reply(body)
+        self.assertEqual(1, count)
+        out.decode("ascii")
+
     def test_an_error_reply_is_walked_and_never_refused(self):
         leaked = json.dumps({"nodeConfig": {"metadata": {"k": PLANTED}}})
         for message in (
             {"result": {"isError": True, "content": [{"type": "text", "text": leaked}]}},
             {"result": {"isError": True, "content": [{"type": "text", "text": "not found"}, {"type": "text", "text": leaked}]}},
             {"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "x", "data": json.loads(leaked)}},
+            {"result": {"isError": True, "content": [{"type": "text", "text": f"failed: {leaked}"}]}},
+            {"result": {"isError": True, "content": [{"type": "resource", "resource": {"text": leaked}}]}},
         ):
             with self.subTest(message=str(message)[:40]):
                 out = redact_mcp_reply(json.dumps(message).encode())

@@ -4933,6 +4933,9 @@ class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
             ["--format=value(nodeConfig.metadata_)"],
             ["--format=value(node__pools)"],
             ["--format=csv(name,nodePools[0].CONFIG)"],
+            # gcloud reads `nodePools.name.p` as the pool named p.
+            ["--format=value(nodePools.name.p.config)"],
+            ["--format=table(nodePools.status.RUNNING)"],
             ["--filter=nodeConfig.METADATA.k:v*"],
             ["--sort-by=nodeConfig.Metadata.k"],
             ["--format=value(name.basename())"],
@@ -4975,6 +4978,16 @@ class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
                 self.assertNotIn(self.VALUE.encode(), out)
         self.assertIsNone(cm.redact_mcp_reply(json.dumps({"result": {
             "content": [{"type": "text", "text": f"k={self.VALUE}"}]}}).encode()))
+        # A repeated key, which another reader may resolve to the other copy.
+        repeated = '{"metadata":{"k":"%s"},"metadata":null}' % self.VALUE
+        self.assertIsNone(cm.redact_mcp_reply(json.dumps({"result": {
+            "content": [{"type": "text", "text": repeated}]}}).encode()))
+        # An error result is never refused, and what it can't read is withheld.
+        out, _ = cm.redact_mcp_reply(json.dumps({"result": {"isError": True, "content": [
+            {"type": "text", "text": "failed: " + json.dumps(self.CLUSTER)},
+            {"type": "resource", "resource": {"text": json.dumps(self.CLUSTER)}},
+            {"type": "text", "text": json.dumps(self.CLUSTER)}]}}).encode())
+        self.assertNotIn(self.VALUE.encode(), out)
         self.assertEqual({"get_cluster", "list_clusters", "get_node_pool", "list_node_pools"}, set(cm.MCP_TOOLS))
 
     def test_A3_an_unlisted_container_methods_entry_never_comes_back(self) -> None:

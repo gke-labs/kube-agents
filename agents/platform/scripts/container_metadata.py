@@ -78,6 +78,13 @@ METADATA_PATHS = (
     ("nodepools", "config", METADATA_KEY),
     ("config", METADATA_KEY),
 )
+# gcloud reads `<list>.<field>.<value>` as the item of the list whose field
+# equals the value, using up both words (resource_property.Get), so
+# `nodePools.name.p.config` is a pool's config whatever the words between.
+# A key through the node pool list has to index it (`nodePools[]`,
+# `nodePools[0]`), which makes the next word a field of each item, so the
+# path check above holds.
+SELECTED_LISTS = frozenset({"nodepools"})
 REDACTED = instance_metadata.REDACTED
 
 # A format: its name, then optionally its keys in parentheses, and nothing
@@ -153,10 +160,14 @@ def _key_path(key: str) -> tuple[str, ...]:
 
 def _reaches_metadata(key: str) -> bool:
     """Whether a plain key equals a metadata path, is an ancestor of one, or
-    is a descendant of one, or has a `metadata` word anywhere."""
+    is a descendant of one, or has a `metadata` word anywhere, or names the
+    node pool list without an index (SELECTED_LISTS)."""
     path = _key_path(key)
     if METADATA_KEY in path:
         return True
+    for word in key.split("."):
+        if _folded(INDEX.sub("", word)) in SELECTED_LISTS and not INDEX.search(word):
+            return True
     for metadata in METADATA_PATHS:
         shorter = min(len(path), len(metadata))
         if path[:shorter] == metadata[:shorter]:
@@ -365,9 +376,15 @@ def redact_tree(value: Any) -> tuple[Any, int]:
         return out_list, count
     if isinstance(value, str) and value.lstrip()[:1] in ("{", "["):
         try:
-            decoded = json.loads(value)
+            json.loads(value)
         except ValueError:
             return value, 0
+        try:
+            decoded = json.loads(value, object_pairs_hook=_unique_keys)
+        except ValueError:
+            # JSON with a repeated key: another reader may keep the copy
+            # this one drops, so the string goes whole.
+            return REDACTED, 1
         redacted, count = redact_tree(decoded)
         return (json.dumps(redacted, separators=(",", ":"), ensure_ascii=False), count) if count else (value, 0)
     return value, 0
@@ -392,7 +409,7 @@ def redact_output(argv: list[str], stdout: str, cut: bool) -> tuple[str, int]:
     if cut:
         return WITHHELD_OUTPUT.format(why=instance_metadata.WHY_CUT), 1
     try:
-        parsed = json.loads(stdout)
+        parsed = json.loads(stdout, object_pairs_hook=_unique_keys)
     except ValueError:
         return WITHHELD_OUTPUT.format(why=instance_metadata.WHY_UNPARSED), 1
     redacted, count = redact_tree(parsed)
@@ -419,6 +436,23 @@ def redact_stderr(argv: list[str], stderr: str) -> tuple[str, int]:
 # lists, versions or auth state, and no node config.
 MCP_SERVER = "gke"
 MCP_CONTENT = "content"
+# An error result's entry that isn't plain text, or whose text holds an
+# object the broker can't read, is replaced by this.
+MCP_WITHHELD_ENTRY = {
+    "type": "text",
+    "text": "[the broker withheld part of this error: it may carry GKE node settings it could not read]",
+}
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """A JSON object's dict, or ValueError for one with a repeated key, which
+    a reader other than this one may resolve differently."""
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"repeated key {key!r}")
+        out[key] = value
+    return out
 MCP_TOOLS = frozenset({"get_cluster", "list_clusters", "get_node_pool", "list_node_pools"})
 
 
@@ -438,10 +472,12 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
     the caller refuses. Both carriers are redacted: each `content[]` text
     entry, a JSON document, and `structuredContent`. Any content entry that
     isn't a JSON text document is unreadable. Every other result field is
-    walked whole. An error result, or a JSON-RPC error, is walked where it
-    parses and is never refused."""
+    walked whole. A repeated key anywhere makes the reply unreadable. An error
+    result (`isError` true), or a JSON-RPC error, is walked where it parses
+    and is never refused: an entry of it that isn't text, or whose text holds
+    an object that doesn't parse, is replaced by MCP_WITHHELD_ENTRY."""
     try:
-        message = json.loads(body)
+        message = json.loads(body, object_pairs_hook=_unique_keys)
     except ValueError:
         return None
     if not isinstance(message, dict):
@@ -452,26 +488,30 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
         redacted, total = redact_tree(message)
         if not total:
             return body, 0
-        return json.dumps(redacted, separators=(",", ":"), ensure_ascii=False).encode(), total
+        return json.dumps(redacted, separators=(",", ":")).encode(), total
     if not isinstance(result, dict):
         return None
     # An error result's text is the server's message, often not JSON: what
     # parses is walked, and the rest passes rather than being refused.
-    failed = bool(result.get("isError"))
+    failed = result.get("isError") is True
     total = 0
     content = result.get(MCP_CONTENT)
     if content is not None:
         if not isinstance(content, list):
             return None
-        for entry in content:
+        for index, entry in enumerate(content):
             if not isinstance(entry, dict) or entry.get("type") != "text" or not isinstance(entry.get("text"), str):
                 if failed:
+                    content[index], total = dict(MCP_WITHHELD_ENTRY), total + 1
                     continue
                 return None
             try:
-                document = json.loads(entry["text"])
+                document = json.loads(entry["text"], object_pairs_hook=_unique_keys)
             except ValueError:
+                if failed and "{" not in entry["text"]:
+                    continue
                 if failed:
+                    content[index], total = dict(MCP_WITHHELD_ENTRY), total + 1
                     continue
                 return None
             redacted, count = redact_tree(document)
@@ -485,4 +525,4 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
         total += count
     if not total:
         return body, 0
-    return json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode(), total
+    return json.dumps(message, separators=(",", ":")).encode(), total
