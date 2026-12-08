@@ -5818,8 +5818,8 @@ func safeSandboxEnvOverrides(custom []corev1.EnvVar) []corev1.EnvVar {
 		// one run reads and adds no job, path, destination or credential.
 		"POST_MERGE_READS_PER_TICK": {},
 	}
-	// KAGE_SLACK_UX also gates Slack's agent-view manifest text and the
-	// default suggested prompts (`apply_slack_agent_view.py`), under the same
+	// KAGE_SLACK_UX also gates Slack's agent-view manifest text
+	// (`apply_slack_agent_view.py`), under the same
 	// bound: fixed strings in the image, chosen by the flag and nothing else.
 	var result []corev1.EnvVar
 	for _, env := range custom {
