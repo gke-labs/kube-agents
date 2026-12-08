@@ -510,7 +510,27 @@ type subscriber struct {
 	// this process, so a restart is meant to start it again.
 	firstPullAt time.Time
 	pulledAt    time.Time
+
+	// firstPullDeadline is how long Run keeps retrying before its first
+	// successful pull; past it, Run returns a *noPullError. Zero turns it off.
+	firstPullDeadline time.Duration
 }
+
+// noPullError is Run's answer when no pull succeeded within the first-pull
+// deadline. main exits with exitNoPull on it, which the entrypoint counts as a
+// failed start however long the run was (#1936). Without it a subscription
+// that does not exist, or a missing subscriber grant, retries for the life of
+// the pod while the supervisor sees a healthy long-running process.
+type noPullError struct {
+	deadline time.Duration
+	last     error
+}
+
+func (e *noPullError) Error() string {
+	return fmt.Sprintf("no pull succeeded within %s of start (--first-pull-deadline); last error: %v", e.deadline, e.last)
+}
+
+func (e *noPullError) Unwrap() error { return e.last }
 
 // newSubscriber builds the loop. joinBudget is not defaulted when it is zero or
 // negative, the way maxMessages is: realMain rejects those at startup, so the
@@ -542,7 +562,11 @@ func (s *subscriber) clock() time.Time {
 	return s.now()
 }
 
-// Run pulls until the context is cancelled, returning the context's error.
+// Run pulls until the context is cancelled, returning the context's error, or,
+// before its first successful pull, until firstPullDeadline passes, returning a
+// *noPullError. The deadline is checked when a pull fails, so it covers pulls
+// that are refused (NotFound, PermissionDenied), not a pull that hangs without
+// answering.
 //
 // lastDelivery starts at the current time rather than the zero value, so the
 // first idle line is owed idleReportInterval after start-up instead of on the
@@ -551,6 +575,7 @@ func (s *subscriber) clock() time.Time {
 func (s *subscriber) Run(ctx context.Context) error {
 	backoff := pullBackoffInitial
 	lastDelivery := s.clock()
+	started := lastDelivery
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -564,6 +589,12 @@ func (s *subscriber) Run(ctx context.Context) error {
 				return ctx.Err()
 			}
 			s.shrinkWindow(err, pullStart)
+			// Only before the first success: once a pull has worked, the
+			// subscription and the grant exist, and a later outage is retried
+			// as before rather than restarting a detector mid-backlog.
+			if s.firstPullDeadline > 0 && s.firstPullAt.IsZero() && s.clock().Sub(started) >= s.firstPullDeadline {
+				return &noPullError{deadline: s.firstPullDeadline, last: err}
+			}
 			log.Printf("drift-detector: pull failed, retrying in %s: %v", backoff, err)
 			if !sleepCtx(ctx, backoff) {
 				return ctx.Err()

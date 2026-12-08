@@ -909,11 +909,12 @@ type DriftDetectorSpec struct {
 	// the opposite of EventWatcher, and the reason is a dependency rather than
 	// caution: the detector reads a Pub/Sub subscription that exists only where the
 	// drift-pubsub Terraform module was applied. An install without one that started
-	// the detector anyway would get a process that never exits and never reports a
-	// change — the subscription is not checked at startup, and a pull that fails
-	// because it does not exist is retried for the life of the pod. The pod stays
-	// Ready, so an install left on by accident is indistinguishable from a fleet
-	// nobody has touched.
+	// the detector anyway would get a process that never reports a change — the
+	// subscription is not checked at startup, and a pull that fails because it does
+	// not exist is retried until --first-pull-deadline (ten minutes) passes; the
+	// detector then exits and is restarted, and the third such exit logs the
+	// entrypoint's ALERT. The pod stays Ready, so an install left on by accident is
+	// otherwise indistinguishable from a fleet nobody has touched.
 	//
 	// Setting it is necessary and not sufficient. The detector also needs
 	// spec.harness.projectId, .location and .clusterName, because it verifies the

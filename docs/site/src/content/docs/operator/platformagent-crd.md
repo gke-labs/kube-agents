@@ -448,9 +448,11 @@ next `install.sh` or `upgrade.sh` run resolves the default and provisions the th
 
 An install that has neither provisioned the ingress nor applied the module by hand has nothing for
 the detector to pull. Setting this field there anyway — which now takes a hand-edited CR or chart
-value, not the composition — gives a process that retries a failing pull for the life of the pod
-without ever reporting a change, and the pod stays Ready throughout, so an install you switched on
-by mistake looks exactly like a fleet nobody has touched.
+value, not the composition — gives a process that retries a failing pull without ever reporting a
+change. After ten minutes without a successful pull (`--first-pull-deadline`) it exits and is
+restarted, and the third such exit logs an ALERT in the `agent-api-auth` container's log. The pod
+stays Ready throughout, so short of that log line an install you switched on by mistake looks
+exactly like a fleet nobody has touched.
 
 ```yaml
 spec:

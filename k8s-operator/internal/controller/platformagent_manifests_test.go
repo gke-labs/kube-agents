@@ -6590,9 +6590,10 @@ func agentWithDriftDetector(drift *agentv1alpha1.DriftDetectorSpec) *agentv1alph
 // and for a reason the watcher does not have: the detector reads a Pub/Sub
 // subscription that only exists where the drift-pubsub Terraform module was
 // applied. A resolver that read absence as on would start, on every install
-// without one, a process that never exits and never reports a change: the
-// subscription is not checked at startup and the failing pull is retried for the
-// life of the pod, on a pod that stays Ready throughout.
+// without one, a process that never reports a change: the subscription is not
+// checked at startup, the failing pull is retried until the first-pull deadline,
+// and the detector then exits and is restarted for the life of the pod, on a pod
+// that stays Ready throughout.
 func TestDriftDetectorDefaultsOffWhenUnspecified(t *testing.T) {
 	if driftDetectorEnabled(newTestPlatformAgent()) {
 		t.Error("an agent with no harness at all must not run the detector")

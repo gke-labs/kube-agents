@@ -1588,3 +1588,100 @@ func TestProcessBatchSlowAnswersDoNotStarveTheFleet(t *testing.T) {
 		}
 	}
 }
+
+// #1936: a subscription that does not exist, or a missing subscriber grant,
+// fails every pull. Past the first-pull deadline Run gives up with a
+// *noPullError, which main turns into exitNoPull, so the entrypoint's ALERT can
+// fire instead of the detector retrying for the life of the pod.
+func TestRunGivesUpWhenNoPullSucceedsWithinTheDeadline(t *testing.T) {
+	clock := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	notFound := errors.New("pull projects/p/subscriptions/s: NotFound")
+	source := &fakeSource{pullErr: notFound}
+	sub := newSubscriber(source, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub.firstPullDeadline = 10 * time.Minute
+	// Each reading of the clock moves it on three minutes, so the deadline
+	// passes after a few pulls rather than ten real minutes.
+	sub.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		clock = clock.Add(3 * time.Minute)
+		return clock
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	err := sub.Run(ctx)
+
+	var noPull *noPullError
+	if !errors.As(err, &noPull) {
+		t.Fatalf("Run returned %v, want a *noPullError", err)
+	}
+	if !errors.Is(err, notFound) {
+		t.Errorf("the error %q does not carry the last pull's error", err)
+	}
+	if got := exitStatus(fmt.Errorf("subscriber: %w", err)); got != exitNoPull {
+		t.Errorf("exitStatus = %d through realMain's wrapping, want exitNoPull (%d)", got, exitNoPull)
+	}
+}
+
+// Once one pull has succeeded the subscription and the grant exist, so a later
+// outage is retried as before: restarting a detector mid-backlog would cost
+// redeliveries and say nothing new.
+func TestRunKeepsRetryingAfterTheFirstSuccessfulPull(t *testing.T) {
+	clock := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	source := &succeedingThenFailingSource{}
+	sub := newSubscriber(source, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub.firstPullDeadline = time.Minute
+	sub.idleWait = 0
+	sub.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		clock = clock.Add(time.Hour)
+		return clock
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := sub.Run(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Run returned %v, want context.DeadlineExceeded: a failure after a successful pull must not end the run", err)
+	}
+	if source.pulls < 2 {
+		t.Errorf("pulled %d times, want the successful pull and at least one failure after it", source.pulls)
+	}
+}
+
+// Zero turns the deadline off: the loop retries until it is cancelled, as it
+// did before the deadline existed.
+func TestRunWithoutADeadlineRetriesUntilCancelled(t *testing.T) {
+	clock := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	sub := newSubscriber(&fakeSource{pullErr: errors.New("PermissionDenied")}, func(context.Context, AuditRecord) {}, defaultMaxMessages, defaultBatchJoinBudget)
+	sub.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		clock = clock.Add(24 * time.Hour)
+		return clock
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := sub.Run(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Run returned %v with no deadline set, want context.DeadlineExceeded", err)
+	}
+}
+
+// succeedingThenFailingSource answers its first pull with nothing, which is a
+// success, and fails every pull after it.
+type succeedingThenFailingSource struct {
+	fakeSource
+}
+
+func (s *succeedingThenFailingSource) Pull(ctx context.Context, maxMessages int64) ([]receivedMessage, error) {
+	s.pulls++
+	if s.pulls == 1 {
+		return nil, nil
+	}
+	return nil, errors.New("Unavailable")
+}
