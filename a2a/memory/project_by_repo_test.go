@@ -60,23 +60,24 @@ func TestAStaleSharedCopyTheRecallLookupResolvesIsDropped(t *testing.T) {
 	}
 }
 
-// A project record held only in another repository's Git-verified snapshot
-// is refused for an outcome of every kind, whether the event names no
-// repository or a different one, and its id is never handed out again.
-func TestAnOutcomeNamingAProjectRecordInAnotherRepositorysSnapshotIsRefused(t *testing.T) {
+// An outcome reads records from two places: the working repository and the
+// named repository's Git-verified snapshot (the primary's when it names none).
+// A project record in either is refused for every outcome kind, and the
+// refused outcome writes nothing.
+func TestAnOutcomeOnAProjectRecordInTheSnapshotItReadsIsRefused(t *testing.T) {
 	const id = "LES-2026-230"
 	for _, kind := range []OutcomeKind{OutcomeProposed, OutcomeApproved, OutcomeModifiedMerged, OutcomeResolvedMerged, OutcomePRMergedPersists, OutcomeRefused, OutcomeRetired} {
-		for _, evRepo := range []string{"", "acme/infra"} {
+		for _, evRepo := range []string{"", "acme/gitops", "acme/infra"} {
 			t.Run(string(kind)+"/repo="+evRepo, func(t *testing.T) {
 				repoDir, verified := t.TempDir(), t.TempDir()
+				cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, RepoID: "acme/gitops", VerifiedRepoDir: verified})
+				if err != nil {
+					t.Fatal(err)
+				}
 				proj := projectRecord(id, goodPR)
 				proj.Meta.Status = StatusActive
 				proj.Meta.Evidence.PullRequest = "acme/gitops#297"
-				if err := SaveRecord(filepath.Join(verified, verifiedReposSubdir, "other-repo-0123"), &proj); err != nil {
-					t.Fatal(err)
-				}
-				cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, RepoID: "acme/gitops", VerifiedRepoDir: verified})
-				if err != nil {
+				if err := SaveRecord(cur.verifiedRepoDirFor(evRepo), &proj); err != nil {
 					t.Fatal(err)
 				}
 				_, err = cur.ProcessOutcome(context.Background(), OutcomeEvent{
@@ -89,6 +90,50 @@ func TestAnOutcomeNamingAProjectRecordInAnotherRepositorysSnapshotIsRefused(t *t
 				}
 				if recs, _ := LoadRecords(repoDir); len(recs) != 0 {
 					t.Errorf("the refused outcome wrote %d record(s)", len(recs))
+				}
+			})
+		}
+	}
+}
+
+// Record ids are numbered per repository, so a project file in another
+// repository's snapshot doesn't block an outcome on this repository's shared
+// record with the same id; no new record takes its id, though.
+func TestAProjectRecordInAnotherRepositoryDoesNotBlockTheSameIDHere(t *testing.T) {
+	const id = "LES-2026-230"
+	for _, kind := range []OutcomeKind{OutcomeApproved, OutcomeRefused, OutcomeRetired} {
+		for _, evRepo := range []string{"", "acme/gitops"} {
+			t.Run(string(kind)+"/repo="+evRepo, func(t *testing.T) {
+				repoDir, verified := t.TempDir(), t.TempDir()
+				cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, RepoID: "acme/gitops", VerifiedRepoDir: verified})
+				if err != nil {
+					t.Fatal(err)
+				}
+				shared := projectRecord(id, goodPR)
+				shared.Meta.Role, shared.Meta.Repo = "", "acme/gitops"
+				if kind == OutcomeRetired {
+					shared.Meta.Status = StatusActive
+					shared.Meta.Evidence.PullRequest = "acme/gitops#297"
+				}
+				for _, dir := range []string{repoDir, cur.verifiedRepoDirFor("acme/gitops")} {
+					if err := SaveRecord(dir, &shared); err != nil {
+						t.Fatal(err)
+					}
+				}
+				proj := projectRecord(id, goodPR)
+				proj.Meta.Status = StatusActive
+				if err := SaveRecord(cur.verifiedRepoDirFor("acme/infra"), &proj); err != nil {
+					t.Fatal(err)
+				}
+				res, err := cur.ProcessOutcome(context.Background(), OutcomeEvent{
+					Schema: OutcomeSchema, Kind: kind, RecordID: id, RecordType: RecordTypeLesson, Repo: evRepo,
+					PRNumber: 297, Title: "Raise checkout memory limit", Rule: "Keep checkout memory >= 512Mi.",
+				}, "")
+				if err != nil {
+					t.Fatalf("err = %v, want the outcome applied", err)
+				}
+				if res.RecordID != id {
+					t.Errorf("record %q, want %s", res.RecordID, id)
 				}
 			})
 		}
@@ -259,6 +304,30 @@ func TestARoleTrimmedAsPythonTrimsItIsProject(t *testing.T) {
 		}
 		if slices.Contains(r.Tags(), SharedTag) {
 			t.Errorf("role %q is tagged %s", role, SharedTag)
+		}
+	}
+}
+
+// The role key matches in any case, and of several spellings the one that
+// sorts last wins (the lowercase role whenever it is there). decision_memory.py
+// reads it the same way (test_the_role_key_is_read_in_any_case).
+func TestTheRoleKeyIsReadInAnyCase(t *testing.T) {
+	for fm, want := range map[string]string{
+		"Role: project\n":                RoleProject,
+		"ROLE: project\n":                RoleProject,
+		"rOlE: project\n":                RoleProject,
+		"role: managed\nRole: project\n": RoleManaged,
+		"Role: project\nrole: managed\n": RoleManaged,
+		"ROLE: project\nRole: managed\n": RoleManaged,
+		"Role: managed\nROLE: project\n": RoleManaged,
+		"ROLE: managed\nrOlE: project\n": RoleProject,
+	} {
+		r, err := ParseRecord("---\nid: LES-2026-271\ntype: lesson\nstatus: proposed\ntitle: x\n"+fm+"---\n\nx\n", "knowledge/lessons/LES-2026-271.md")
+		if err != nil {
+			t.Fatalf("%q: %v", fm, err)
+		}
+		if strings.TrimSpace(r.Meta.Role) != want {
+			t.Errorf("%q: role %q, want %q", fm, r.Meta.Role, want)
 		}
 	}
 }

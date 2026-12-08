@@ -937,16 +937,26 @@ func (c *Curator) verifiedSnapshotDirs() []string {
 	return dirs
 }
 
-// projectRecordIDs returns the id of every record that declares role: project
-// in the working repository or in any Git-verified snapshot, whichever
-// repository the snapshot is of. Such a file sits in a repository every
-// profile reads, so it is refused at index; its id is still held here so no
-// outcome can target it or take its id. It takes indexMu, so call it before
-// c.mu (the lock order is indexMu, then mu).
-func (c *Curator) projectRecordIDs() map[string]bool {
+// projectRecordIDs returns the ids of records that declare role: project. Such
+// a file sits in a repository every profile reads, so it is refused at index,
+// but its id is still held. all is every such id in the working repository or
+// any Git-verified snapshot, whichever repository the snapshot is of: no new
+// record takes one. inRepo is the ids in the two places an outcome for repoID
+// reads records from, the working repository and repoID's own Git-verified
+// snapshot: no outcome may target one. A project file in another repository
+// can't be reached by that outcome, and record ids are numbered per
+// repository, so it doesn't block the same id here. It takes indexMu, so call
+// it before c.mu (the lock order is indexMu, then mu).
+func (c *Curator) projectRecordIDs(repoID string) (all, inRepo map[string]bool) {
 	c.indexMu.Lock()
 	defer c.indexMu.Unlock()
-	ids := map[string]bool{}
+	all, inRepo = map[string]bool{}, map[string]bool{}
+	outcomeDirs := map[string]bool{}
+	for _, dir := range []string{c.cfg.RepoDir, c.verifiedRepoDirFor(repoID)} {
+		if strings.TrimSpace(dir) != "" {
+			outcomeDirs[filepath.Clean(dir)] = true
+		}
+	}
 	for _, dir := range append([]string{c.cfg.RepoDir}, c.verifiedSnapshotDirs()...) {
 		if strings.TrimSpace(dir) == "" {
 			continue
@@ -961,11 +971,14 @@ func (c *Curator) projectRecordIDs() map[string]bool {
 		}
 		for _, r := range recs {
 			if id := strings.TrimSpace(r.Meta.ID); id != "" && r.IsProject() {
-				ids[id] = true
+				all[id] = true
+				if outcomeDirs[filepath.Clean(dir)] {
+					inRepo[id] = true
+				}
 			}
 		}
 	}
-	return ids
+	return all, inRepo
 }
 
 // syncsAsShared reports whether a sync retains r in the shared bank: it has
@@ -1545,7 +1558,7 @@ func (c *Curator) ProcessOutcome(ctx context.Context, ev OutcomeEvent, correlati
 		gitByID = c.loadGitVerifiedByID(ctx, repoID)
 	}
 	// Read before c.mu: it takes indexMu.
-	projectIDs := c.projectRecordIDs()
+	projectIDs, outcomeProjectIDs := c.projectRecordIDs(repoID)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1577,11 +1590,11 @@ func (c *Curator) ProcessOutcome(ctx context.Context, ev OutcomeEvent, correlati
 		return OutcomeProcessResult{}, fmt.Errorf("outcome sources: %s", why)
 	}
 	// Project records are read-only to the curator: an outcome of any kind may
-	// not target, match, or supersede one, wherever it is held (the working
-	// repository or any repository's Git-verified snapshot), or the rebuilt
-	// record would lose its role and land in the shared bank.
+	// not target, match, or supersede one in the working repository or the
+	// named repository's Git-verified snapshot (the two places it reads), or
+	// the rebuilt record would lose its role and land in the shared bank.
 	if id := strings.TrimSpace(ev.RecordID); id != "" {
-		held := projectIDs[id]
+		held := outcomeProjectIDs[id]
 		for _, r := range records {
 			if r.Meta.ID == id && r.IsProject() {
 				held = true

@@ -271,6 +271,27 @@ _SOURCE_INCIDENT_REF = re.compile(
 ROLE_PROJECT = "project"
 
 
+def _role_key(meta: Dict[str, Any]) -> Optional[str]:
+    """The frontmatter key the record's role is read from, or None. The Go
+    curator matches the key in any case (``Role: project`` is a role), and of
+    several spellings the one that sorts last wins, so the lowercase ``role``
+    whenever it is there. This picks the same key."""
+    keys = [k for k in meta if isinstance(k, str) and k.lower() == "role"]
+    return max(keys) if keys else None
+
+
+def _meta_role(meta: Dict[str, Any]) -> str:
+    """A record's role from its frontmatter, trimmed and lowercased."""
+    key = _role_key(meta)
+    return str(meta.get(key) or "").strip().lower() if key else ""
+
+
+def _default_role(meta: Dict[str, Any], role: str) -> None:
+    """Give a record ``role`` when its frontmatter names none, in any case."""
+    if _role_key(meta) is None:
+        meta["role"] = role
+
+
 # Go's strings.TrimSpace: str.strip() also strips \x1c-\x1f, which Go keeps.
 _GO_EDGE_SPACE = re.compile(r"^[^\S\x1c-\x1f]+|[^\S\x1c-\x1f]+$")
 
@@ -325,7 +346,7 @@ class Record:
 
     @property
     def role(self) -> str:
-        return str(self.meta.get("role") or "").strip().lower()
+        return _meta_role(self.meta)
 
     @property
     def is_untrusted(self) -> bool:
@@ -824,7 +845,7 @@ def validate_record(rec: Record, require_sources: bool = False) -> List[str]:
         errs.append("a superseded record must name superseded_by")
     # Only a project record's sources are checked, as in Go: a shared record's
     # free-form or failing entries are kept and never tagged.
-    if require_sources or str(rec.meta.get("role") or "").strip().lower() == ROLE_PROJECT:
+    if require_sources or _meta_role(rec.meta) == ROLE_PROJECT:
         why = sources_refusal(rec.meta.get("sources"))
         if why:
             errs.append(f"sources: {why}")
@@ -1177,7 +1198,7 @@ def load_external_doc_records(repo: Path, extra_repos: Optional[Iterable[str]] =
                 if not validate_record(r) and r.id not in seen_ids:
                     seen_ids.add(r.id)
                     r_meta = dict(r.meta)
-                    r_meta.setdefault("role", ROLE_CONTEXT)
+                    _default_role(r_meta, ROLE_CONTEXT)
                     out.append(Record(path=f"{prefix}{r.path}", meta=r_meta, body=r.body))
         for d in EXTERNAL_DOC_DIRS:
             base = rdir / d
@@ -1192,7 +1213,7 @@ def load_external_doc_records(repo: Path, extra_repos: Optional[Iterable[str]] =
                 except OSError:
                     continue
                 if idx > 0:
-                    rec.meta.setdefault("role", ROLE_CONTEXT)
+                    _default_role(rec.meta, ROLE_CONTEXT)
                 if rec.id in seen_ids:
                     continue
                 seen_ids.add(rec.id)
@@ -2228,7 +2249,7 @@ def _load_single_repo_external_docs(
             except OSError:
                 continue
             if default_role:
-                rec.meta.setdefault("role", default_role)
+                _default_role(rec.meta, default_role)
             if rec.id and rec.id not in seen:
                 seen.add(rec.id)
                 out.append(rec)
@@ -2272,7 +2293,7 @@ def _build_recall_records_index(
         for r in load_records(rdir):
             if not r.meta.get("_parse_error") and r.id and r.title:
                 r_meta = dict(r.meta)
-                r_meta.setdefault("role", ROLE_CONTEXT)
+                _default_role(r_meta, ROLE_CONTEXT)
                 rec_repo = _canonical_repo_id(r_meta.get("repo")) or extra_id
                 _register(rec_repo, Record(path=f"{prefix}{r.path}", meta=r_meta, body=r.body))
         for r in _load_single_repo_external_docs(rdir, prefix=prefix, default_role=ROLE_CONTEXT):

@@ -508,6 +508,41 @@ class RecordSourceTests(unittest.TestCase):
                 rec = dm.Record(path="knowledge/lessons/x.md", meta={"role": role}, body="")
                 self.assertEqual(rec.role, dm.ROLE_PROJECT)
 
+    def test_the_role_key_is_read_in_any_case(self):
+        # Go's decoder matches the key in any case and the spelling that sorts
+        # last wins (TestTheRoleKeyIsReadInAnyCase holds Go to the same table).
+        cases = {
+            "Role: project\n": "project",
+            "ROLE: project\n": "project",
+            "rOlE: project\n": "project",
+            "role: managed\nRole: project\n": "managed",
+            "Role: project\nrole: managed\n": "managed",
+            "ROLE: project\nRole: managed\n": "managed",
+            "Role: managed\nROLE: project\n": "managed",
+            "ROLE: managed\nrOlE: project\n": "project",
+        }
+        for fm, want in cases.items():
+            with self.subTest(fm=fm):
+                rec = dm.parse_record("---\nid: LES-2026-271\ntype: lesson\nstatus: proposed\ntitle: x\n"
+                                      + fm + "---\n\nx\n", "knowledge/lessons/LES-2026-271.md")
+                self.assertEqual(rec.role, want)
+
+    def test_index_never_retains_a_capitalised_role_project_record(self):
+        # In the indexed repository and in an extra one, where a missing role
+        # defaults to context: a Role key counts as naming one.
+        path = "knowledge/lessons/LES-2026-020-checkout.md"
+        self.r.write(path, PROJECT_LESSON.replace("role: project", "Role: project").format(
+            sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        extra = self.r.path.parent / "extra-capital"
+        p = extra / "knowledge" / "lessons" / "LES-2026-021-checkout.md"
+        p.parent.mkdir(parents=True)
+        p.write_text(PROJECT_LESSON.replace("LES-2026-020", "LES-2026-021").replace("role: project", "Role: project").format(
+            sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        calls = self._index_calls("--extra-repo", str(extra))
+        self.assertNotIn("LES-2026-020", calls)
+        self.assertNotIn("LES-2026-021", calls)
+        self.assertIn("LES-2026-001", calls)
+
     def test_index_never_retains_a_project_record_from_an_extra_repo(self):
         extra = self.r.path.parent / "extra-project"
         p = extra / "knowledge" / "lessons" / "LES-2026-021-checkout.md"
