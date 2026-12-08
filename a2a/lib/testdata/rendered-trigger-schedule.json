@@ -1,0 +1,47 @@
+{
+  "kind": "AgentSchedule",
+  "apiVersion": "kubeagents.x-k8s.io/v1alpha1",
+  "metadata": {
+    "name": "compliance-audit",
+    "namespace": "kubeagents-system",
+    "labels": {
+      "kubeagents.x-k8s.io/origin": "builtin"
+    },
+    "ownerReferences": [
+      {
+        "apiVersion": "kubeagents.x-k8s.io/v1alpha1",
+        "kind": "PlatformAgent",
+        "name": "platform-agent",
+        "uid": "00000000-0000-0000-0000-000000000001",
+        "controller": true
+      }
+    ]
+  },
+  "spec": {
+    "schedule": "20 6 * * *",
+    "profileRef": {
+      "name": "fleet-audit"
+    },
+    "prompt": "Run the compliance audit.",
+    "parameters": {
+      "schedule_mode": "scheduled"
+    },
+    "skills": [
+      "fleet-audit"
+    ],
+    "delivery": {
+      "silentWhenClean": true
+    },
+    "activeDeadlineSeconds": 3600,
+    "maxTurns": 250
+  },
+  "status": {
+    "skipCounts": {
+      "alreadyRunning": 0,
+      "missedWindow": 0,
+      "suspended": 0,
+      "gatewayUnavailable": 0,
+      "rateLimited": 0
+    }
+  }
+}

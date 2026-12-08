@@ -178,6 +178,20 @@ type Config struct {
 	// calls no server it did not ask for. The daemon sets DefaultRouteURL.
 	RouteURL string
 	RouteKey string
+	// The channels this install's chat backend serves, which an incident
+	// write must name (report_incident.go): the Slack and Google Chat home
+	// channels from the CR, and the files the Slack and Google Chat homes a
+	// gateway learned are projected into. Empty serves none, and every
+	// write is refused.
+	IncidentSlackHome     string
+	IncidentGchatHome     string
+	IncidentSlackHomeFile string
+	IncidentGchatHomeFile string
+	// IncidentDestinationsFile is the schedule destinations table, whose
+	// channels an incident write may also name
+	// (report_incident_destinations.go). Empty reads no table. The daemon
+	// sets DefaultIncidentDestinationsFile.
+	IncidentDestinationsFile string
 	// InjectRoute records an inject door conversation's route too
 	// (route.go, InjectRouteFromEnv): set only on an eval install, where
 	// the operator names the inject platform in A2A_NOTIFY_CONVERSATIONS.
@@ -553,6 +567,9 @@ type Bridge struct {
 	apiClient *http.Client
 	// routeClient records conversation routes (route.go).
 	routeClient *http.Client
+	// incidentSlots bounds the incident writes in flight
+	// (report_incident.go), made when the route binds.
+	incidentSlots chan struct{}
 	// storeDown is set once a session-kv request has been refused for a
 	// whole APIConnectRetry window while the API server answers (the store
 	// is gone, the container is not), and cleared by the next request that
@@ -796,6 +813,9 @@ func (b *Bridge) Run(ctx context.Context) error {
 	b.cfg.Logger.Info("hermes bridge consuming", "profile", b.cfg.Profile, "executor", b.cfg.Executor)
 	if board := b.serveBoard(); board != nil {
 		defer board.Stop()
+	}
+	if incidents := b.serveIncidents(); incidents != nil {
+		defer incidents.Stop()
 	}
 	if b.cfg.Executor == ExecutorAPI && b.activityLn != nil && b.cfg.ActivitySecret == "" {
 		// The door is open but nothing can be attributed through it: the

@@ -111,6 +111,11 @@ the chart value `platformAgent.deployment.env`; [Applying it](#applying-it) show
 
 The tier applies to every cluster the install reads, so on a fleet that mixes large and small clusters a small cluster's fleet-wide read is charged the large figure and refused. Unset, the `default` tier charges the small-fleet figures and lets the memory guard stop what does not fit.
 
+A session Pod, or a profile worker routed through `<name>-kube-proxy`, charges each read against
+its own memory limit. The A2A gateway or the operator passes that limit to it through the Downward
+API, since under gVisor, their default runtime, it cannot be read from the cgroup. If such a Pod
+still finds no limit, it charges against 1 GiB rather than running every read unchecked.
+
 The operator passes the tier to the shell sandbox and, under the session cluster view, to the
 session Pods the A2A gateway starts. On the `default` tier at the default session memory limit
 (2 GiB), their kubectl skips the admission, except under gVisor. On the `fleet` tier, a session Pod runs the

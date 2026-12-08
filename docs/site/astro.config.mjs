@@ -1,6 +1,7 @@
 // @ts-check
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
+import upgradePending from './plugins/upgrade-pending.mjs';
 
 const BASE = '/kube-agents';
 const FEEDBACK_FORM_URL =
@@ -147,5 +148,8 @@ export default defineConfig({
         },
       ],
     }),
+    // The upgrade table's pending rows: one per docs/upgrade-pending/ fragment,
+    // put on the upgrade page at build time (plugins/upgrade-pending.mjs).
+    upgradePending(),
   ],
 });

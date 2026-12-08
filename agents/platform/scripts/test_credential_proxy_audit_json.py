@@ -542,8 +542,9 @@ class ListenerFaultsAreJsonTest(_BrokerWithJsonLog):
         def bug(handler):
             raise RuntimeError("handler bug")
 
-        CredentialProxyHandler.do_PUT = bug
-        self.addCleanup(delattr, CredentialProxyHandler, "do_PUT")
+        patcher = mock.patch.object(CredentialProxyHandler, "do_PUT", bug)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         request = urllib.request.Request(self.endpoint + "/v1/exec", data=b"{}", method="PUT")
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
