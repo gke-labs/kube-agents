@@ -798,6 +798,37 @@ class PrintCommitTest(FetchTest):
         with open(night_out) as handle:
             self.assertEqual(json.load(handle), {"builds": ["200", "201"], "commit_builds": {COMMIT_B: ["200", "201"]}})
 
+    def test_a_build_whose_newest_record_lists_no_runs_stays_out_of_the_night_file_whatever_its_older_ones_list(self):
+        # publish_cache.py rebuilds `runs` from the verdicts on each pass, so a
+        # build's newest record can list none where an older one listed some.
+        self.record("200", 1, {}, created=NOW - 3 * HOUR, job=self.job(COMMIT_B))
+        self.record("202", 1, {}, created=NOW - 2 * HOUR, job=self.job(COMMIT_C))
+        self.record("202", 2, {}, runs=(), created=NOW, job=self.job(COMMIT_C))
+        night = self.fetcher().night_commit()
+        self.assertEqual((night.commit, night.builds, night.commit_builds), (COMMIT_B, ["200"], {COMMIT_B: ["200"]}))
+        night_out = os.path.join(os.path.dirname(self.runs_out), FC.NIGHT_FILE)
+        self.fetcher().fetch(self.dest, None, night_out)
+        with open(night_out) as handle:
+            written = json.load(handle)
+        self.assertEqual((written["builds"], written["commit_builds"]), (night.builds, night.commit_builds))
+
+    def test_an_older_graded_record_behind_an_unreadable_or_jobless_newest_one_does_not_set_the_night(self):
+        for name, write_newest in (
+                ("unreadable", lambda: self.bucket.put("replay-cache/builds/202/publish-2.json", "{not json", NOW)),
+                ("names no job", lambda: self.record("202", 2, {}, created=NOW, job=None))):
+            with self.subTest(name):
+                self.bucket.created.clear()
+                self.record("200", 1, {}, created=NOW - 3 * HOUR, job=self.job(COMMIT_B))
+                self.record("202", 1, {}, created=NOW - 2 * HOUR, job=self.job(COMMIT_C))
+                write_newest()
+                night = self.fetcher().night_commit()
+                self.assertEqual((night.builds, night.commit_builds), (["200"], {COMMIT_B: ["200"]}))
+                night_out = os.path.join(os.path.dirname(self.runs_out), FC.NIGHT_FILE)
+                self.fetcher().fetch(self.dest, None, night_out)
+                with open(night_out) as handle:
+                    written = json.load(handle)
+                self.assertEqual((written["builds"], written["commit_builds"]), (night.builds, night.commit_builds))
+
     def test_no_build_that_graded_anything_prints_nothing_and_exits_1(self):
         self.record("200", 1, {VERSION: [f"answers/{fp(1)}.json"]}, runs=(), created=NOW - 2 * HOUR,
                     job=self.job(COMMIT_B))
