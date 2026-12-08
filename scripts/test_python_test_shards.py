@@ -527,6 +527,9 @@ class CommandLineTest(unittest.TestCase):
             header + "12.0\ttests/test_a.py\n",
             header + "1e2\ttests/test_a.py\n",
             header + "twelve\ttests/test_a.py\n",
+            header + "inf\ttests/test_a.py\n",
+            header + "nan\ttests/test_a.py\n",
+            header + "9" * 400 + "\ttests/test_a.py\n",
             header + "12 tests/test_a.py\n",
             header + "12\ttests/test_a.py",
             header + "12\ttests/test_a.py\r\n",
@@ -547,6 +550,18 @@ class CommandLineTest(unittest.TestCase):
         done = self.verify(b"\xff\n")
         self.assertEqual(done.returncode, shards.EXIT_NOT_RECORDED)
         self.assertIn("cannot read", done.stderr)
+
+    def test_verify_writes_nothing(self):
+        for text in (shards.DURATIONS_HEADER + "100\ttests/test_a.py\n", "90\ttests/test_b.py\n100\ttests/test_a.py\n"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                durations = Path(tmp, "durations.tsv")
+                durations.write_text(text)
+                before = durations.stat()
+                self.run_script("verify", str(durations))
+                self.assertEqual(durations.read_text(), text)
+                self.assertEqual(durations.stat().st_mtime_ns, before.st_mtime_ns)
+                self.assertEqual(durations.stat().st_ino, before.st_ino)
+                self.assertEqual([entry.name for entry in Path(tmp).iterdir()], [durations.name])
 
     def test_verify_takes_the_checked_in_file(self):
         done = self.run_script("verify", str(DURATIONS_FILE))

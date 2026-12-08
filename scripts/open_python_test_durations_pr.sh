@@ -146,8 +146,9 @@ if [ "${grep_status}" -ne "${GREP_NO_LINE_SELECTED}" ]; then
   exit 1
 fi
 # The lines have the recorder's form; now the file is one the recorder writes. The recorder of this
-# checkout says so. It reads the copy as data and writes nothing.
-if ! python3 "${REPO_ROOT}/${RECORDER_SCRIPT}" "${RECORDER_VERIFY_MODE}" "${candidate}" >/dev/null 2>&1; then
+# checkout says so. It reads the copy as data and writes nothing. It is the one program that parses
+# the file from the other job, so it gets no token, as the comparison below gets none.
+if ! env -u GH_TOKEN python3 "${REPO_ROOT}/${RECORDER_SCRIPT}" "${RECORDER_VERIFY_MODE}" "${candidate}" >/dev/null 2>&1; then
   echo "❌ ERROR: the re-recorded durations file is not one the recorder writes: its order, a path on two lines, or a number of seconds it does not record." >&2
   exit 1
 fi
@@ -283,8 +284,8 @@ while read -r number head_repository; do
 done <<<"${open_pull_requests}"
 if [ -n "${existing}" ]; then
   # The durations can differ from the run that opened it, so its title and description follow.
-  gh pr edit "${existing}" --title "${PR_TITLE}" --body "${body}"
+  gh pr edit "${existing}" --repo "${REPOSITORY}" --title "${PR_TITLE}" --body "${body}"
   echo "✅ Updated the branch, title and description of the open durations pull request #${existing}."
   exit 0
 fi
-gh pr create --base "${BASE_BRANCH}" --head "${REFRESH_BRANCH}" --title "${PR_TITLE}" --body "${body}"
+gh pr create --repo "${REPOSITORY}" --base "${BASE_BRANCH}" --head "${REFRESH_BRANCH}" --title "${PR_TITLE}" --body "${body}"

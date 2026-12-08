@@ -117,6 +117,8 @@ case "$1" in -Eavn) exit 2 ;; esac
 exec {REAL_GREP} "$@"
 """
 NUL = b"\x00"
+# A recorder that takes any file, but only from a caller that hands it no token.
+RECORDER_REFUSING_A_TOKEN = "import os, sys\nsys.exit(1 if 'GH_TOKEN' in os.environ else 0)\n"
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -221,6 +223,7 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
         self.assertEqual(self.origin_git("log", "-1", "--format=%s", BRANCH).strip(), TITLE)
         create = self.gh_calls("gh pr create")
         self.assertEqual(len(create), 1, self.calls())
+        self.assertIn(f"--repo {REPOSITORY} ", create[0])
         self.assertIn("--base main", create[0])
         self.assertIn(f"--head {BRANCH}", create[0])
         self.assertIn(f"--title {TITLE}", create[0])
@@ -272,6 +275,13 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
             with self.subTest(entries=entries):
                 self.re_record(shards.DURATIONS_HEADER + entries)
                 self.assert_refused_before_anything_ran(self.run_script(), "not one the recorder writes")
+
+    def test_the_recorder_reads_the_file_without_the_token(self):
+        (self.work / RECORDER).write_text(RECORDER_REFUSING_A_TOKEN)
+        self.re_record()
+        result = self.run_script(GH_TOKEN="a-test-token")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.gh_calls("gh pr create")), 1)
 
     def test_a_recorder_that_does_not_run_is_a_refusal(self):
         (self.work / RECORDER).write_text("raise SystemExit(3)\n")
@@ -519,7 +529,7 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
         self.assertTrue(self.origin_has_branch())
         edit = self.gh_calls("gh pr edit")
         self.assertEqual(len(edit), 1, self.calls())
-        self.assertIn("gh pr edit 4242 ", edit[0])
+        self.assertIn(f"gh pr edit 4242 --repo {REPOSITORY} ", edit[0])
         self.assertIn("| slowest shard | 283 s | 192 s |", self.body_given_to("gh pr edit"))
         self.assertFalse(self.gh_calls("gh pr create"))
 
@@ -640,9 +650,36 @@ class WorkflowTest(unittest.TestCase):
             with self.subTest(function=function):
                 self.assertNotIn(function, self.open["if"])
 
+    def test_only_the_pull_request_job_mints_a_token_or_reads_a_repository_credential(self):
+        self.assertEqual(set(self.doc["jobs"]), {"record", "open-pull-request"})
+        for name, job in self.doc["jobs"].items():
+            if job is self.open:
+                continue
+            with self.subTest(job=name):
+                self.assertEqual(self.token_steps(job), [])
+                text = yaml.safe_dump(job)
+                self.assertNotIn("secrets.", text)
+                self.assertNotIn("RELEASE_BOT", text)
+        for step in self.open["steps"]:
+            if step not in self.token_steps(self.open):
+                self.assertNotIn("secrets.", yaml.safe_dump(step))
+
+    def test_the_pull_request_job_runs_the_code_of_the_commit_the_run_started_on(self):
+        # Not the refresh branch, which the token can push to: the token job runs main's script.
+        (checkout,) = [s for s in self.open["steps"] if "actions/checkout" in str(s.get("uses", ""))]
+        self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+        self.assertNotIn("repository", checkout["with"])
+
+    def test_the_download_reads_this_runs_artifact_with_the_default_token(self):
+        (download,) = [s for s in self.open["steps"] if "download-artifact" in str(s.get("uses", ""))]
+        self.assertEqual(set(download["with"]), {"name", "path"})
+        self.assertNotIn("env", download)
+
     def test_the_token_reaches_the_script_alone(self):
         holders = [s for s in self.open["steps"] if "durations-token" in yaml.safe_dump(s.get("env", {}))]
         self.assertEqual([s["run"] for s in holders], [f'./{SCRIPT} "$ARTIFACT_DIR"'])
+        # One read of the token in the whole workflow: no `run:` or `with:` takes it inline.
+        self.assertEqual(yaml.safe_dump(self.doc).count("steps.durations-token"), 1)
         for job in (self.open, self.record):
             for step in job["steps"]:
                 if "actions/checkout" in str(step.get("uses", "")):

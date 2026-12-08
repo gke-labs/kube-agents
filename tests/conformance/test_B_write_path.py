@@ -853,7 +853,12 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
         requests write without Workflows, for the same kind of change: on
         its weekly schedule, or when a person starts it, it may push one
         branch that holds the re-recorded `scripts/python_test_durations.tsv`
-        and open the pull request for it (#8244). The job that reads the
+        and open the pull request for it (#8244). Contents write of this App
+        reaches further than that branch: the App pushes the staging tags
+        past the tag rulesets (`scripts/release/tag_staging_promotion.sh`) and
+        is one of the two that may push a release line
+        (`scripts/release/README.md`). The relabel job holds that reach after
+        a release; this job holds it each week and at each manual start. The job that reads the
         downloaded logs holds no App token; that is held by
         `tests/test_open_python_test_durations_pr.py`
         (`test_the_job_that_reads_the_logs_holds_no_app_token`), not here.

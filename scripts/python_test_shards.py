@@ -290,7 +290,8 @@ def is_recorded(text: str) -> bool:
     a whole number of seconds that is not below MIN_RECORDED_SECONDS."""
     try:
         return record([], parse_durations(text)) == text
-    except ValueError:
+    except (ValueError, OverflowError):
+        # A number that is no number, and one too large to round (`inf`, hundreds of digits).
         return False
 
 
