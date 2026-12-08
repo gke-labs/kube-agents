@@ -20112,7 +20112,7 @@ def request_delegated_search(audit_id: str) -> bool:
     try:
         store.request_declared(shadow_stream(audit_id), store_repo, run_id)
     except Exception as exc:  # noqa: BLE001 - no record is the one answer
-        log(f"Declared intent: the broker computed no record for this run ({exc}); withheld.")
+        log(f"Declared intent: the broker computed no record for this run ({type(exc).__name__}); withheld.")
         return False
     log("Declared intent: the broker searched the publish repository for this run; finish reads its record.")
     return True
@@ -20147,7 +20147,7 @@ def delegated_search_result(audit_id: str, record: dict | None) -> tuple[list[st
     try:
         raw = store.read_declared(shadow_stream(audit_id), repo, run_id)
     except Exception as exc:  # noqa: BLE001 — an unreadable record is no record
-        log(f"Declared intent: the delegated search's record could not be read ({exc}); withheld.")
+        log(f"Declared intent: the delegated search's record could not be read ({type(exc).__name__}); withheld.")
         return None
     if raw is None:
         log("Declared intent: the delegated search wrote no record for this run; withheld.")

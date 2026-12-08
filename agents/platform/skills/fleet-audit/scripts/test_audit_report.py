@@ -36889,6 +36889,9 @@ class TestShadowRun(BaseTestCase):
         self.assertIsNotNone(out)
         self.assertTrue(audit_report.read_run_record(AUDIT)[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
         self.assertTrue(any("computed no record" in line and "withheld" in line for line in lines), lines)
+        # Fixed text only: the exception's type, never its message.
+        self.assertTrue(any("(RuntimeError)" in line for line in lines), lines)
+        self.assertFalse(any("HTTP 502" in line for line in lines), lines)
 
     def test_the_task_decides_whether_the_search_is_delegated(self):
         # Decided as shadow mode is, not by the model: only a shadow run
