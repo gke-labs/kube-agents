@@ -104,6 +104,16 @@ MUTATIONS: list[Mutation] = [
         "there with no binding to hold it",
     ),
     Mutation(
+        "A3-exec-tier-keeps-a-third-secret-volume",
+        "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
+        ("v.Name != outboundCAVolumeName && v.Name != profileIdentitiesVolumeName {",
+         "v.Name != outboundCAVolumeName && v.Name != profileIdentitiesVolumeName && "
+         "!strings.HasPrefix(v.Name, forgeCredentialsVolumePrefix) {"),
+        "test_A3_the_exec_tier_keeps_only_two_secret_volumes",
+        "keep the forge credentials' Secret volumes on the exec tier too, for "
+        "brokered git -- every exec pod then mounts every forge credential",
+    ),
+    Mutation(
         "A3-a2a-chat-callers-env-renamed",
         "agents/platform/scripts/credential_proxy.py",
         ('A2A_CHAT_CALLERS_ENV = "CREDENTIAL_PROXY_A2A_CHAT_CALLERS"\n',
@@ -1241,10 +1251,26 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-metadata-mig-unread',
         'agents/platform/scripts/instance_metadata.py',
-        ('METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST)\n',
-         'METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE)\n'),
+        ('METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST, TEMPLATE_LIST)\n',
+         'METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, TEMPLATE_LIST)\n'),
         'test_A3_a_planted_value_never_comes_back_when_gcloud_ignores_the_projection',
         "leave a managed instance group's instance properties, which carry metadata, unread",
+    ),
+    Mutation(
+        'A3-metadata-template-unread',
+        'agents/platform/scripts/instance_metadata.py',
+        ('METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST, TEMPLATE_LIST)\n',
+         'METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST)\n'),
+        'test_A3_a_planted_value_never_comes_back_when_gcloud_ignores_the_projection',
+        "leave an instance template's properties, which carry metadata, unread",
+    ),
+    Mutation(
+        'A3-metadata-template-filter-loose',
+        'agents/platform/scripts/instance_metadata.py',
+        ('    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.fullmatch(flags.get(FILTER_FLAG, "")):\n',
+         '    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.match(flags.get(FILTER_FLAG, "")):\n'),
+        'test_A3_a_filter_sort_or_flatten_on_a_compute_read_is_refused',
+        "admit a template filter that starts with a tag test and goes on to test metadata values",
     ),
     Mutation(
         'A3-metadata-forced-format-missing',
@@ -4598,6 +4624,59 @@ Mutation(
         "parent's child is held to its parent's scope",
     ),
     Mutation(
+        "C-canary-report-no-schedule-check",
+        "a2a/gateway/report_store.go",
+        (
+            "\tsched, ok := g.schedules.get(ref.TriggerStream)\n\tif !ok {\n",
+            "\tsched, _ := g.schedules.get(ref.TriggerStream)\n\tif false {\n",
+        ),
+        "test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule",
+        "accept a shadow canary's envelope without its AgentSchedule in the "
+        "watch. Defence in depth beside the submission check and the writer "
+        "stamp (#8623)",
+    ),
+    Mutation(
+        "C-canary-report-read-under-the-audit",
+        "a2a/gateway/report_store.go",
+        (
+            "env, err := g.reportStore.latest(ctx, ref.TriggerStream)",
+            "env, err := g.reportStore.latest(ctx, strings.TrimSuffix(ref.TriggerStream, reportStoreCanarySuffix))",
+        ),
+        "test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule",
+        "read the store under the audit the canary's envelope names, not "
+        "the run's stream. Defence in depth beside the writer stamp (#8623)",
+    ),
+    Mutation(
+        "C-canary-report-no-suffix-equality",
+        "a2a/gateway/report_store.go",
+        (
+            'if env.AuditID == "" || ref.TriggerStream != env.AuditID+reportStoreCanarySuffix {',
+            'if env.AuditID == "" {',
+        ),
+        "test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule",
+        "drop the stream-is-the-audit's-canary check, so the envelope's "
+        "audit and stream no longer have to agree (#8623)",
+    ),
+    Mutation(
+        "C-canary-report-unsynced-watch-passes",
+        "a2a/gateway/report_store.go",
+        (
+            "if g.schedules == nil || !g.schedules.synced() {",
+            "if g.schedules == nil {",
+        ),
+        "test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule",
+        "trust an unsynced schedule watch: before its first list it holds "
+        "nothing, so this only loosens the next check's footing",
+    ),
+    Mutation(
+        "C1-canary-report-suffix-drifts-from-the-operator",
+        "a2a/gateway/report_store.go",
+        ('reportStoreCanarySuffix = "-canary"', 'reportStoreCanarySuffix = "-shadow"'),
+        "test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule",
+        "the gateway's copy of the canary suffix drifts from the operator's "
+        "builtinCanarySuffix, so no canary's report is accepted (#8623)",
+    ),
+    Mutation(
         "C1-delegate-gateway-skips-the-shared-validator",
         "a2a/gateway/delegation.go",
         (
@@ -5145,6 +5224,18 @@ Mutation(
         "record a broker rule whose kube-proxy counterpart went away as a gap, "
         "since the fixture allows one -- the entry is then well formed and a "
         "worker has lost the rule with no reviewer asked",
+    ),
+    Mutation(
+        "A3-session-kubectl-readmitted-at-the-broker",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    CALLER_ROLE_SESSION: frozenset({"gcloud"}),\n',
+         '    CALLER_ROLE_SESSION: frozenset({"kubectl", "gcloud"}),\n'),
+        "test_A3_the_broker_runs_no_kubectl_for_the_session_or_shell_role",
+        "give the session role kubectl at the broker again, as the profile "
+        "role has it, since the broker already holds a session flag allowlist "
+        "-- a session pod's kubectl reaches a cluster only through kube-proxy, "
+        "so the broker's session rules and kube-proxy's then both decide it "
+        "and nothing compares them",
     ),
     Mutation(
         "C1-bus-user-env-renamed-on-one-side",

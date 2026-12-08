@@ -19,6 +19,13 @@ Go source they were copied from; the setup it repeats from baseline.sh is
 compared with baseline.sh, so both start the proxy as the same identity; and
 the workflow must run it in a job of its own, on the smoke profile only, with
 its own artifact, and start on a change to the proxy's code.
+
+How a caller's read is classified is the one piece of the sweep's logic that
+is tested and not only wired: `classify_read` is read out of the script,
+each branch's tests are evaluated here against a table of exit codes, stop
+and liveness flags and stderr, and a branch this file cannot read fails the
+test. Bash never runs: what is checked is the rule as written, and the sweep
+is still the only thing that executes it.
 """
 
 import pathlib
@@ -75,6 +82,30 @@ _SHARED_WITH_BASELINE = (
     "METRICS_PATH",
     "WARMUP_ARGS",
 )
+#: `classify_read`, whole, and the forms its body may take: the line of
+#: locals, then if/elif/else branches of one READ_CLASS assignment each.
+_CLASSIFIER = re.compile(r"^classify_read\(\) \{\n(?P<body>.*?)^\}\n", re.MULTILINE | re.DOTALL)
+_CLASSIFIER_LOCALS = '  local rc="$1" stopping="$2" proxy_alive="$3" err="$4"\n'
+_CLASSIFIER_BRANCH = re.compile(
+    r'  (?:(?:if|elif) (?P<condition>.+); then|else)\n    READ_CLASS="\$(?P<result>CLASS_[A-Z_]+)"\n'
+)
+_CLASSIFIER_END = "  fi\n"
+#: The tests a branch may make, joined by ` || `: an exit code against a
+#: number or a constant, a flag against true or false, the stderr pattern.
+_TERM_EXIT_CODE = re.compile(r'\[ "\$rc" -eq (?:(?P<number>\d+)|"\$(?P<constant>[A-Z_]+)") \]')
+_TERM_FLAG = re.compile(r'\[ "\$(?P<flag>stopping|proxy_alive)" = (?P<value>true|false) \]')
+_TERM_STDERR = re.compile(r'grep -qiE "\$(?P<constant>[A-Z_]+)" "\$err"')
+#: How caller_loop derives the two flags and calls the classifier, verbatim.
+_CALLER_FLAGS_BLOCK = """\
+      stopping=false
+      proxy_alive=true
+      if [ "$rc" -ne 0 ]; then
+        if [ -e "$stop_file" ]; then stopping=true; fi
+        if ! kill -0 "$PROXY_PID" 2>/dev/null; then proxy_alive=false; fi
+      fi
+      classify_read "$rc" "$stopping" "$proxy_alive" "$err"
+"""
+_THROTTLED_STDERR = "Error from server (TooManyRequests): the proxy is at its in-flight limit"
 #: Binary suffixes of a Kubernetes quantity, for the operator's memory limit.
 _QUANTITY_SUFFIXES = {"Ki": 1 << 10, "Mi": 1 << 20, "Gi": 1 << 30}
 
@@ -93,6 +124,46 @@ def _go_int_constant(path: pathlib.Path, name: str) -> int:
     if match is None:
         raise AssertionError(f"{path.relative_to(_REPO_ROOT)} no longer declares {name} as an integer")
     return int(match.group(1))
+
+
+def _classifier_branches(text: str) -> list:
+    """`classify_read` as (condition or None, class constant) pairs, in order; fails on any other shape."""
+    function = _CLASSIFIER.search(text)
+    if function is None:
+        raise AssertionError("saturation.sh no longer declares classify_read() at the top level")
+    body = function.group("body")
+    if not body.startswith(_CLASSIFIER_LOCALS) or not body.endswith(_CLASSIFIER_END):
+        raise AssertionError(f"classify_read's body is not its locals, branches and `fi`:\n{body}")
+    middle = body[len(_CLASSIFIER_LOCALS) : -len(_CLASSIFIER_END)]
+    branches = list(_CLASSIFIER_BRANCH.finditer(middle))
+    if "".join(match.group(0) for match in branches) != middle:
+        raise AssertionError(f"classify_read holds a line that is not a branch of one assignment:\n{middle}")
+    return [(match.group("condition"), match.group("result")) for match in branches]
+
+
+def _term_holds(term: str, constants: dict, rc: int, stopping: bool, proxy_alive: bool, stderr: str) -> bool:
+    """One test of a branch, evaluated as bash would; fails on a test this file does not know."""
+    match = _TERM_EXIT_CODE.fullmatch(term)
+    if match:
+        return rc == int(match.group("number") or constants[match.group("constant")])
+    match = _TERM_FLAG.fullmatch(term)
+    if match:
+        flag = stopping if match.group("flag") == "stopping" else proxy_alive
+        return flag == (match.group("value") == "true")
+    match = _TERM_STDERR.fullmatch(term)
+    if match:
+        return re.search(constants[match.group("constant")], stderr, re.IGNORECASE) is not None
+    raise AssertionError(f"classify_read makes a test this file cannot evaluate: {term}")
+
+
+def _classify(text: str, constants: dict, rc: int, stopping: bool, proxy_alive: bool, stderr: str) -> str:
+    """The class `classify_read` gives one invocation: the first branch with a test that holds."""
+    for condition, result in _classifier_branches(text):
+        if condition is None or any(
+            _term_holds(term, constants, rc, stopping, proxy_alive, stderr) for term in condition.split(" || ")
+        ):
+            return constants[result]
+    raise AssertionError("classify_read has no else branch")
 
 
 def _workflow() -> dict:
@@ -246,6 +317,74 @@ class SaturationWiringTest(unittest.TestCase):
         self.assertEqual(self.script["TIMEOUT_EXIT"], "124")
         self.assertEqual(self.script["TIMEOUT_KILLED_EXIT"], "137")
         self.assertIn('[ "$rc" -eq "$TIMEOUT_EXIT" ] || [ "$rc" -eq "$TIMEOUT_KILLED_EXIT" ]', text)
+
+    def test_classifier_is_what_a_caller_writes_down(self):
+        """The table below is only about the sweep if every read goes through the function, flags derived as here."""
+        text = _SATURATION.read_text()
+        loop = re.search(r"^caller_loop\(\) \{\n(.*?)^\}\n", text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(loop)
+        # One block, in this order: the flags are reset for every read, set
+        # only for a read that failed, and handed over as they are.
+        self.assertIn(_CALLER_FLAGS_BLOCK, loop.group(1))
+        self.assertIn('|| rc=$?\n' + _CALLER_FLAGS_BLOCK, loop.group(1))
+        self.assertIn('printf \'%s %s %s\\n\' "$read_name" "$rc" "$READ_CLASS" >>"$results"', loop.group(1))
+        for name in ("stopping", "proxy_alive"):
+            with self.subTest(name=name):
+                self.assertEqual(loop.group(1).count(f"{name}="), 2)
+        self.assertEqual(text.count("classify_read \""), 1)
+
+    def test_classifier_gives_each_read_its_class(self):
+        """Success first, then cut off whatever stderr says, then the 429 wording, then a failure."""
+        text = _SATURATION.read_text()
+        cases = (
+            # exit code, cell stopping, proxy alive, stderr, class
+            (0, False, True, "", "ok"),
+            (0, True, False, "", "ok"),
+            (1, False, True, _THROTTLED_STDERR, "throttled_after_retries"),
+            (1, False, True, "error: Too Many Requests", "throttled_after_retries"),
+            (1, False, True, "Unable to connect to the server: EOF", "failed"),
+            (1, False, True, "", "failed"),
+            (2, False, True, "error: unknown flag", "failed"),
+            (124, False, True, "", "cut_off"),
+            (137, False, True, "", "cut_off"),
+            (124, False, True, _THROTTLED_STDERR, "cut_off"),
+            (1, True, True, _THROTTLED_STDERR, "cut_off"),
+            (1, True, True, "", "cut_off"),
+            (1, False, False, "dial tcp 127.0.0.1:18443: connect: connection refused", "cut_off"),
+            (1, False, False, _THROTTLED_STDERR, "cut_off"),
+        )
+        for rc, stopping, proxy_alive, stderr, expected in cases:
+            with self.subTest(rc=rc, stopping=stopping, proxy_alive=proxy_alive, stderr=stderr):
+                self.assertEqual(_classify(text, self.script, rc, stopping, proxy_alive, stderr), expected)
+
+    def test_each_row_is_on_disk_before_the_next_cell(self):
+        """A sweep that stops half way keeps its finished cells: rows are appended, and the record reads the file."""
+        text = _SATURATION.read_text()
+        self.assertEqual(self.script["ROWS_FILE_SUFFIX"], "-rows.jsonl")
+        self.assertIn('append_row() { printf \'%s\\n\' "$1" >>"$ROWS_FILE"; }', text)
+        for function in ("run_cell", "skip_cell"):
+            with self.subTest(function=function):
+                body = re.search(rf"^{function}\(\) \{{\n(.*?)^\}}\n", text, re.MULTILINE | re.DOTALL)
+                self.assertIsNotNone(body)
+                self.assertIn('  append_row "$row"\n', body.group(1))
+        self.assertIn('--rawfile rows_text "$ROWS_FILE"', text)
+        self.assertNotIn("ROWS_JSON", text)
+        # A cell with its row is no longer the running cell, before anything else can be interrupted.
+        self.assertIn('  append_row "$row"\n  # The cell has its row: from here it is not the cell that was running.\n  RUNNING_CELL=""\n', text)
+        # The exit trap writes the record before it waits on any process.
+        cleanup = re.search(r"^cleanup\(\) \{\n(.*?)^\}\n", text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(cleanup)
+        self.assertLess(cleanup.group(1).index("record_at_exit"), cleanup.group(1).index("signal_callers"))
+        self.assertIn("\ntrap cleanup EXIT\n", text)
+
+    def test_no_stop_waits_on_a_process_without_a_kill(self):
+        """The one `wait` on the proxy is stop_process's, after its bounded SIGTERM and its SIGKILL."""
+        text = _SATURATION.read_text()
+        stop = re.search(r"^stop_process\(\) \{\n(.*?)^\}\n", text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(stop)
+        self.assertLess(stop.group(1).index('kill -KILL "$pid"'), stop.group(1).index('wait "$pid"'))
+        self.assertEqual(text.count('wait "$PROXY_PID"'), 0)
+        self.assertIn('stop_process "$PROXY_PID" "$EXIT_STOP_TIMEOUT_SECONDS"', text)
 
     def test_record_is_built_from_the_arrays_and_moved_into_place(self):
         """A list with a tab or a doubled space must not fail the record after the sweep, nor empty it."""

@@ -165,7 +165,7 @@ to judge, and is still a plain error by choice, so a chain can admit the caller 
 
 `upstream.Transport` (`upstream.New`, distinct from `upstream.StaticTransport` below) sends `in-cluster`, and the proxy's `--host-cluster-id` `gke_` cluster, to the API server through the pod's service account. Any other
 `gke_` cluster is reached with the proxy's Google credentials (Workload Identity Federation or
-Application Default Credentials): it describes the cluster through the Container API and picks its
+Application Default Credentials): it describes the cluster through the Container API (sending `Config.UserAgent` when set, validated with `k8sapiproxy.ValidateUserAgentSuffix`) and picks its
 endpoint by rules 1, 2 and 4 of
 [`private-endpoint-selection.md`](../docs/designs/private-endpoint-selection.md) (the private
 endpoint of rule 3 is not chosen yet). A resolved endpoint is reused for ten minutes and a failed
@@ -377,8 +377,17 @@ func main() {
 ```
 
 `Options.Authorize` and `Options.ExtraCallerHeaders` become the `Config` fields of the same names,
+`Options.UserAgentSuffix` becomes `Config.UserAgentSuffix` (and is also sent on the server's own
+Container API discovery, WIF/IAM token exchange, and host-cluster API requests),
 and `Options.Version` is what `--version` and the startup log report after the name
-`k8s-api-proxy`.
+`k8s-api-proxy`. `Config.UserAgentSuffix` appends a space-separated suffix (without duplicating it when already
+present at whitespace boundaries) to each forwarded request's outbound `User-Agent` after header
+sanitization (or sets `User-Agent` when the caller sent none or named it in `Connection`),
+preserving the caller's leading product token and leaving `AuditEvent.UserAgent` unchanged; a value
+over 128 bytes, with leading/trailing spaces, or with non-printable or non-ASCII bytes
+(`ValidateUserAgentSuffix`) is a startup error. This `User-Agent` stamping is for metrics-only
+attribution and is not an authorization signal (a caller can supply its own suffix segment, which
+deduplication preserves).
 
 `Options.CallerLimits` is `Config.CallerLimits` for an embedder that limits some callers and not
 others. The two per-caller flags stay the limits of a caller it does not answer for: a
@@ -757,6 +766,6 @@ go get github.com/gke-labs/kube-agents/k8s-api-proxy@latest  # or @vX.Y.Z
 
 The module is v0: `Config`, `Policy` and its modes, `CallerAuthenticator`, `CallerIdentity`,
 `AuthorizeAttributes`, `AuthorizeError`, `CallerLimits`, `UpstreamTransport`, `AuditSink`, `CacheStore`,
-`AuditEvent`, `ValidateCallerHeaderNames`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError`, `tokenreview.CallerSet`, `tokenreview.CallerList`, `k8sapiproxy.Streams`, `Metrics.Register` and `pkg/mtlsauth` may change in any release. The version moves with every
+`AuditEvent`, `ValidateCallerHeaderNames`, `ValidateUserAgentSuffix`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError`, `tokenreview.CallerSet`, `tokenreview.CallerList`, `k8sapiproxy.Streams`, `Metrics.Register` and `pkg/mtlsauth` may change in any release. The version moves with every
 kube-agents release, whether or not this module changed; a release at `1.0.0` or later tags no
 module until the module's own versioning is decided.

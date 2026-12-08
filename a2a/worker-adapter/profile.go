@@ -151,6 +151,10 @@ func RunProfileWorker(ctx context.Context, cfg Config, pw ProfileWorkerConfig) e
 	}
 	// Before the bus: a kube-proxy the pod names but can't be reached
 	// through stops the worker before it can be offered a task.
+	pw.KubeProxy.ActiveSkillFile = strings.TrimSpace(pw.KubeProxy.ActiveSkillFile)
+	if pw.KubeProxy.ActiveSkillFile == "" {
+		pw.KubeProxy.ActiveSkillFile = ActiveSkillPathForTokenFile(pw.TaskTokenFile)
+	}
 	kubeProxy, err := startKubeProxyLoopback(pw.KubeProxy, cfg.Logger)
 	if err != nil {
 		return err
@@ -786,8 +790,9 @@ func (w *profileWorker) makeWriteRefusalFile(cfg *Config) func() {
 
 // makeActiveSkillFile binds the per-task active-skill file beside
 // TaskTokenFile (on the task-token tmpfs off /scratch) so core-agent-harness
-// can record loaded skills for mcp-relay and credential_proxy_client. Any
-// leftover file from an earlier task is removed first and again on task exit.
+// can record loaded skills for mcp-relay, credential_proxy_client, and
+// KubeProxyLoopback. Any leftover file from an earlier task is removed first
+// and again on task exit.
 func (w *profileWorker) makeActiveSkillFile(cfg *Config) func() {
 	path := ActiveSkillPathForTokenFile(w.pw.TaskTokenFile)
 	if path == "" {
