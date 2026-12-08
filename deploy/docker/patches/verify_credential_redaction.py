@@ -249,6 +249,11 @@ check(
     "a wrapped token goes whole in terminal output",
     WRAPPED_REST not in R.redact_terminal_output(WRAPPED_SAMPLES["Slack token"], "kubectl get configmap -o yaml"),
 )
+# A head too short to match alone, wrapped over three lines: upstream's own
+# split join masks the whole span, so it runs before the pass.
+three_lines = "t = xoxb-\n1234567890-\nabcdefghij\nnext = 1\n"
+out = R.redact_sensitive_text(three_lines)
+check("a token split over three short lines goes whole", "abcdefghij" not in out, out[:DETAIL_CHARS])
 R.register_vault_redaction_value(VAULT_VALUE)
 try:
     out = R.redact_sensitive_text(f"cfg: {VAULT_VALUE}\n{WRAPPED_REST}\n")

@@ -538,6 +538,56 @@ class WrappedTokenPassTest(unittest.TestCase):
         self.assertIn(cr.DEFAULT_REDACTOR_MODULE, "\n".join(logs.output))
         self.assertEqual(f"x {TOKEN[:6]}...{TOKEN[-4:]}", redact(f"x {TOKEN}"))
 
+    def test_upstreams_split_join_runs_after_the_vault_scrub_and_before_the_pass(self):
+        # Upstream joins a token split over lines whose first line is too
+        # short to match alone, and masks the span whole. Run after the pass,
+        # it would find the head already taken and the rest unjoined.
+        calls = []
+
+        def vault(text):
+            calls.append(("vault", text))
+            return text.replace("VAULTED", "<vault>")
+
+        def split(text, file_read):
+            calls.append(("split", text, file_read))
+            return text.replace("xoxb-\n1234567890-\nabcdefghij", "<joined>")
+
+        def upstream(text, **kwargs):
+            calls.append(("upstream", text))
+            return text
+
+        redact = cr.install_wrapped_token_pass(upstream, lambda: True, vault, split)
+        out = redact("VAULTED\nt = xoxb-\n1234567890-\nabcdefghij\nnext = 1\n")
+        self.assertEqual([c[0] for c in calls], ["vault", "split", "upstream"])
+        self.assertTrue(calls[1][1].startswith("<vault>"), "the join sees the vault scrub's output")
+        self.assertEqual("<vault>\nt = <joined>\nnext = 1\n", out)
+
+    def test_the_split_join_gets_the_calls_file_read(self):
+        seen = []
+        redact = cr.install_wrapped_token_pass(
+            head_masking_redact, lambda: True, no_vault_values, lambda text, file_read: seen.append(file_read) or text
+        )
+        redact("a\nb", force=True)
+        redact("a\nb", force=True, file_read=True)
+        self.assertEqual([False, True], seen)
+
+    def test_text_without_a_line_break_skips_every_step_before_upstream(self):
+        steps = []
+
+        def vault(text):
+            steps.append("vault")
+            return text
+
+        def split(text, file_read):
+            steps.append("split")
+            return text
+
+        redact = cr.install_wrapped_token_pass(head_masking_redact, lambda: True, vault, split)
+        redact(f"token {TOKEN}", force=True)
+        self.assertEqual([], steps)
+        redact(f"token {TOKEN}\nnext", force=True)
+        self.assertEqual(["vault", "split"], steps)
+
     def test_a_second_install_is_a_no_op(self):
         once = self.install()
         self.assertIs(once, cr.install_wrapped_token_pass(once, lambda: True, no_vault_values))
@@ -850,6 +900,22 @@ def redact_registered_vault_values(text):
     return text
 
 
+def _redact_enabled():
+    return True
+
+
+def _mask_control_split_tokens(text, mask_fn):
+    return text
+
+
+def _mask_token(token):
+    return token
+
+
+def _mask_token_nonreusable(token):
+    return token
+
+
 def redact_sensitive_text(text, *, force=False):
     return text
 
@@ -987,6 +1053,32 @@ class ApplierTest(unittest.TestCase):
         self.assertIn("redact_registered_vault_values", str(ctx.exception))
         self.assertNotIn("_kube_agents", target.read_text())
 
+    def test_each_upstream_name_the_wrapped_token_trailer_calls_is_checked_before_writing(self):
+        # A renamed one would raise NameError at import or at the first
+        # multi-line redaction; the build stops here, naming it.
+        for name, _label in apply_credential_redaction.WRAPPED_TOKENS_UPSTREAM_NAMES:
+            with self.subTest(name=name):
+                root = self.write_tree()
+                target = root / apply_credential_redaction.REDACT_RELATIVE
+                target.write_text(UPSTREAM_REDACT.replace(f"def {name}(", f"def {name}_renamed("))
+                with mock.patch("sys.stdout", new_callable=io.StringIO):
+                    with self.assertRaises(SystemExit) as ctx:
+                        apply_credential_redaction.apply(root)
+                self.assertIn(name, str(ctx.exception))
+                self.assertNotIn("_kube_agents", target.read_text())
+
+    def test_a_file_holding_only_the_wrapped_token_marker_is_refused(self):
+        # Without the other two markers, only this one tells a patched file
+        # from a fresh one.
+        root = self.write_tree()
+        target = root / apply_credential_redaction.REDACT_RELATIVE
+        target.write_text(UPSTREAM_REDACT + f"\n{apply_credential_redaction.WRAPPED_TOKENS_MARKER} = None\n")
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            with self.assertRaises(SystemExit) as ctx:
+                apply_credential_redaction.apply(root)
+        self.assertIn("already patched", str(ctx.exception))
+        self.assertIn(apply_credential_redaction.WRAPPED_TOKENS_MARKER, str(ctx.exception))
+
     def test_the_operator_rules_trailer_wraps_the_redactor_outside_the_guard(self):
         root = self.write_tree()
         with mock.patch("sys.stdout", new_callable=io.StringIO):
@@ -1015,7 +1107,7 @@ class ApplierTest(unittest.TestCase):
         patched = self.read(root, apply_credential_redaction.REDACT_RELATIVE)
         install = (
             "    redact_sensitive_text = _kube_agents_install_wrapped_token_pass(\n"
-            "        redact_sensitive_text, _redact_enabled, redact_registered_vault_values\n"
+            "        redact_sensitive_text, _redact_enabled, redact_registered_vault_values, _kube_agents_mask_split_tokens\n"
             "    )\n"
         )
         self.assertEqual(patched.count(install), 1)
