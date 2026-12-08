@@ -186,14 +186,21 @@ readonly EVENTS_URL="https://${TARGET_HOST}${EVENTS_PATH}"
 # reason, a signal included, takes them along.
 reader_pid=""
 watchdog_pid=""
+sleeper_pid=""
 WORK_DIR="$(mktemp -d)"
 readonly WORK_DIR
 cleanup() {
+  [ "${BASHPID:-$$}" = "$$" ] || return 0
   if [ -n "$reader_pid" ]; then
     kill "$reader_pid" 2>/dev/null || true
+    wait "$reader_pid" 2>/dev/null || true
+  fi
+  if [ -n "$sleeper_pid" ]; then
+    kill "$sleeper_pid" 2>/dev/null || true
   fi
   if [ -n "$watchdog_pid" ]; then
     kill "$watchdog_pid" 2>/dev/null || true
+    wait "$watchdog_pid" 2>/dev/null || true
   fi
   rm -rf "$WORK_DIR"
 }
@@ -504,18 +511,30 @@ read_certificate_with_openssl() {
   reader=$!
   reader_pid="$reader"
   # The watchdog waits on its own sleep, so that ending the watchdog ends
-  # the sleep with it and nothing outlives the read.
-  (
-    sleep "$OPENSSL_TIMEOUT_SECONDS" &
+  # the sleep with it and nothing outlives the read. Hand sleeper_pid across
+  # a pipe after resetting inherited traps so tearing down a fast read never
+  # races with subshell startup.
+  IFS= read -r sleeper_pid < <(
+    trap '' EXIT
+    sleeper=""
+    trap '[ -n "$sleeper" ] && { kill "$sleeper" 2>/dev/null || true; wait "$sleeper" 2>/dev/null || true; }; exit 0' HUP INT PIPE TERM
+    sleep "$OPENSSL_TIMEOUT_SECONDS" >/dev/null 2>&1 &
     sleeper=$!
-    trap 'kill "$sleeper" 2>/dev/null' TERM
-    wait "$sleeper" && kill "$reader" 2>/dev/null
-  ) >/dev/null 2>&1 &
+    printf '%s\n' "$sleeper"
+    exec >/dev/null 2>&1
+    wait "$sleeper" && kill "$reader" 2>/dev/null || true
+  ) || true
   watchdog_pid=$!
   wait "$reader" 2>/dev/null || true
   reader_pid=""
-  kill "$watchdog_pid" 2>/dev/null || true
-  wait "$watchdog_pid" 2>/dev/null || true
+  if [ -n "$sleeper_pid" ]; then
+    kill "$sleeper_pid" 2>/dev/null || true
+  fi
+  if [ -n "$watchdog_pid" ]; then
+    kill "$watchdog_pid" 2>/dev/null || true
+    wait "$watchdog_pid" 2>/dev/null || true
+  fi
+  sleeper_pid=""
   watchdog_pid=""
   openssl x509 -in "$SCLIENT_OUT_FILE" -outform PEM >"$CERT_FILE" 2>/dev/null || true
 }
