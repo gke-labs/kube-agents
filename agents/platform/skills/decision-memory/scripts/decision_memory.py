@@ -253,6 +253,49 @@ BANK_CONFIG = {
 }
 
 
+# A record's sources: the items its claim rests on. A typed entry names a type
+# from the closed set and a ref that type's grammar parses; it is the only form
+# a project record's sources are read in. Any other entry OKF v0.2 allows (a
+# string, or a mapping without a closed-set type) is free-form: kept, never
+# checked, never tagged. Mirrors a2a/memory/types.go (SourceRefusal,
+# SourcesRefusal); testdata/record_sources.json holds both to the same cases.
+SOURCE_TYPES = ("pr", "issue", "incident")
+SOURCE_REFUSAL_NONE = "no-source"
+SOURCE_REFUSAL_UNKNOWN_TYPE = "unknown-source-type"
+SOURCE_REFUSAL_BAD_REF = "unparseable-ref"
+_SOURCE_FORGE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*#[1-9][0-9]*")
+_SOURCE_INCIDENT_REF = re.compile(
+    r"[a-z][a-z0-9-]{4,28}[a-z0-9]/[a-z0-9-]{1,63}/[a-z]([a-z0-9-]{0,38}[a-z0-9])?/"
+    r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?@[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}"
+)
+ROLE_PROJECT = "project"
+
+
+def _role_key(meta: Dict[str, Any]) -> Optional[str]:
+    """The frontmatter key the record's role is read from, or None. The Go
+    curator matches the key in any case (``Role: project`` is a role), and of
+    several spellings the one that sorts last wins, so the lowercase ``role``
+    whenever it is there. This picks the same key."""
+    keys = [k for k in meta if isinstance(k, str) and k.lower() == "role"]
+    return max(keys) if keys else None
+
+
+def _meta_role(meta: Dict[str, Any]) -> str:
+    """A record's role from its frontmatter, trimmed and lowercased."""
+    key = _role_key(meta)
+    return str(meta.get(key) or "").strip().lower() if key else ""
+
+
+def _default_role(meta: Dict[str, Any], role: str) -> None:
+    """Give a record ``role`` when its frontmatter names none, in any case."""
+    if _role_key(meta) is None:
+        meta["role"] = role
+
+
+# Go's strings.TrimSpace: str.strip() also strips \x1c-\x1f, which Go keeps.
+_GO_EDGE_SPACE = re.compile(r"^[^\S\x1c-\x1f]+|[^\S\x1c-\x1f]+$")
+
+
 # --------------------------------------------------------------------------
 # Records
 # --------------------------------------------------------------------------
@@ -303,7 +346,7 @@ class Record:
 
     @property
     def role(self) -> str:
-        return str(self.meta.get("role") or "").strip().lower()
+        return _meta_role(self.meta)
 
     @property
     def is_untrusted(self) -> bool:
@@ -705,28 +748,6 @@ def render_record(meta: Dict[str, Any], body: str) -> str:
     return "---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True) + "---\n\n" + body.strip() + "\n"
 
 
-# A record's sources: the items its claim rests on. A typed entry names a type
-# from the closed set and a ref that type's grammar parses; it is the only form
-# a project record's sources are read in. Any other entry OKF v0.2 allows (a
-# string, or a mapping without a closed-set type) is free-form: kept, never
-# checked, never tagged. Mirrors a2a/memory/types.go (SourceRefusal,
-# SourcesRefusal); testdata/record_sources.json holds both to the same cases.
-SOURCE_TYPES = ("pr", "issue", "incident")
-SOURCE_REFUSAL_NONE = "no-source"
-SOURCE_REFUSAL_UNKNOWN_TYPE = "unknown-source-type"
-SOURCE_REFUSAL_BAD_REF = "unparseable-ref"
-_SOURCE_FORGE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*#[1-9][0-9]*")
-_SOURCE_INCIDENT_REF = re.compile(
-    r"[a-z][a-z0-9-]{4,28}[a-z0-9]/[a-z0-9-]{1,63}/[a-z]([a-z0-9-]{0,38}[a-z0-9])?/"
-    r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?@[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}"
-)
-ROLE_PROJECT = "project"
-
-
-# Go's strings.TrimSpace: str.strip() also strips \x1c-\x1f, which Go keeps.
-_GO_EDGE_SPACE = re.compile(r"^[^\S\x1c-\x1f]+|[^\S\x1c-\x1f]+$")
-
-
 def _go_trim(value: Any) -> str:
     """A string field as Go reads and trims it, else "" (a non-string never decodes)."""
     return _GO_EDGE_SPACE.sub("", value) if isinstance(value, str) else ""
@@ -769,10 +790,10 @@ def sources_refusal(sources: Any) -> str:
 
 
 def validate_record(rec: Record, require_sources: bool = False) -> List[str]:
-    """A record's frontmatter problems. ``require_sources`` (validate
-    --project) holds every record to having sources, as a project record must;
-    a record that declares ``role: project`` is held to it anyway, and any
-    record's sources are checked wherever present."""
+    """A record's frontmatter problems. Only a project record's sources are
+    checked: one that declares ``role: project``, or every record under
+    ``require_sources`` (validate --project). A shared record's sources are
+    kept as written and never checked."""
     if rec.meta.get("_parse_error"):
         return [str(rec.meta["_parse_error"])]
     errs = []
@@ -824,7 +845,7 @@ def validate_record(rec: Record, require_sources: bool = False) -> List[str]:
         errs.append("a superseded record must name superseded_by")
     # Only a project record's sources are checked, as in Go: a shared record's
     # free-form or failing entries are kept and never tagged.
-    if require_sources or str(rec.meta.get("role") or "").strip().lower() == ROLE_PROJECT:
+    if require_sources or _meta_role(rec.meta) == ROLE_PROJECT:
         why = sources_refusal(rec.meta.get("sources"))
         if why:
             errs.append(f"sources: {why}")
@@ -1177,7 +1198,7 @@ def load_external_doc_records(repo: Path, extra_repos: Optional[Iterable[str]] =
                 if not validate_record(r) and r.id not in seen_ids:
                     seen_ids.add(r.id)
                     r_meta = dict(r.meta)
-                    r_meta.setdefault("role", ROLE_CONTEXT)
+                    _default_role(r_meta, ROLE_CONTEXT)
                     out.append(Record(path=f"{prefix}{r.path}", meta=r_meta, body=r.body))
         for d in EXTERNAL_DOC_DIRS:
             base = rdir / d
@@ -1192,7 +1213,7 @@ def load_external_doc_records(repo: Path, extra_repos: Optional[Iterable[str]] =
                 except OSError:
                     continue
                 if idx > 0:
-                    rec.meta.setdefault("role", ROLE_CONTEXT)
+                    _default_role(rec.meta, ROLE_CONTEXT)
                 if rec.id in seen_ids:
                     continue
                 seen_ids.add(rec.id)
@@ -2134,7 +2155,13 @@ def cmd_index(a) -> Dict[str, Any]:
                 r_meta["status"] = "proposed"
             records.append(Record(path=r.path, meta=r_meta, body=r.body))
     else:
-        records = [r for r in load_records(repo) if not validate_record(r)]
+        # An invalid project record with a well-formed record id is kept, never
+        # retained: its id is what deletes an earlier shared copy (as
+        # SyncRecordsToHindsight). Only a well-formed id, so an invalid file
+        # can't name an arbitrary document.
+        records = [r for r in load_records(repo)
+                   if not validate_record(r)
+                   or (r.role == ROLE_PROJECT and re.fullmatch(r"(DEC|LES)-\d{4}-\d{3,}", r.id))]
     records.extend(load_external_doc_records(repo, extra_repos))
     if explicit_role == ROLE_CONTEXT:
         for rec in records:
@@ -2222,7 +2249,7 @@ def _load_single_repo_external_docs(
             except OSError:
                 continue
             if default_role:
-                rec.meta.setdefault("role", default_role)
+                _default_role(rec.meta, default_role)
             if rec.id and rec.id not in seen:
                 seen.add(rec.id)
                 out.append(rec)
@@ -2266,7 +2293,7 @@ def _build_recall_records_index(
         for r in load_records(rdir):
             if not r.meta.get("_parse_error") and r.id and r.title:
                 r_meta = dict(r.meta)
-                r_meta.setdefault("role", ROLE_CONTEXT)
+                _default_role(r_meta, ROLE_CONTEXT)
                 rec_repo = _canonical_repo_id(r_meta.get("repo")) or extra_id
                 _register(rec_repo, Record(path=f"{prefix}{r.path}", meta=r_meta, body=r.body))
         for r in _load_single_repo_external_docs(rdir, prefix=prefix, default_role=ROLE_CONTEXT):
@@ -2465,7 +2492,8 @@ def cmd_why(a) -> Dict[str, Any]:
 def _next_id(repo: Path, kind: str, year: int) -> str:
     prefix = "LES" if kind == "lesson" else "DEC"
     n = 0
-    for rec in load_records(repo):
+    # External docs hold ids too: a new draft never takes one.
+    for rec in load_records(repo) + load_external_doc_records(repo):
         m = re.fullmatch(rf"{prefix}-{year}-(\d+)", rec.id)
         if m:
             n = max(n, int(m.group(1)))
@@ -2625,6 +2653,14 @@ def _llm_synthesize_record(
         return None
 
 
+def _project_record_ids(repo: Path) -> set:
+    """The ids of the records in repo that declare ``role: project``. Such a
+    file sits in a repository every profile reads, so it is refused at index;
+    its id is still held, so no outcome draft takes it."""
+    records = load_records(repo) + load_external_doc_records(repo)
+    return {r.id for r in records if r.role == ROLE_PROJECT and r.id}
+
+
 def cmd_from_outcome(a) -> Dict[str, Any]:
     """Draft a lesson or decision from a pull request outcome (`resolved-merged`,
     `modified-merged`, `pr-merged-persists`, or `refused`).
@@ -2737,6 +2773,11 @@ def cmd_from_outcome(a) -> Dict[str, Any]:
     rel = f"{_record_dir_for(repo, record_type)}/{rid}-{slug(title)}.md"
     text = render_record(meta, body)
     errs = validate_record(parse_record(text, rel))
+    # Project records are read-only to outcomes, of every kind, as in the
+    # curator's ProcessOutcome: a draft under a project record's id would be
+    # a shared record that takes its place.
+    if rid in _project_record_ids(repo):
+        errs.append(f"record {rid} is a project record; outcomes can't change it")
     if a.write and not errs:
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(text)

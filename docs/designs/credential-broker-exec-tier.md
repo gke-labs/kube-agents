@@ -340,9 +340,11 @@ shim always takes the fallback and nothing reports it.
   (`scoped_sa_pool.py`), each replica keeps its own token cache, so token mints grow N times.
 - **TokenReview cache:** per replica; one extra review per caller per replica. Small.
 - **Profile callers (#4257):** each exec replica verifies the dispatcher-signed `proxyToken`
-  itself, on every request. So the exec builder mounts the same operator-rendered
-  `CREDENTIAL_PROXY_PROFILE_IDENTITIES` map and the task-credential verification key as the
-  stateful broker. Both are configuration with a public key, and no secret is copied. The
+  itself, on every request. So the exec builder mounts the same operator-rendered profile
+  identity map and the task-credential verification key as the stateful broker. The map is
+  a file in the `<agent>-profile-identities` Secret, the one Secret volume the exec pods keep
+  besides the outbound CA: it names ServiceAccounts and holds no credential. Both are
+  configuration with a public key, and no secret is copied. The
   verification is per request, so nothing is cached across replicas.
 - **Forge tokens:** not on the exec tier (§3.1), so mints do not multiply.
 
