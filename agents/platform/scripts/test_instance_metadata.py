@@ -321,6 +321,8 @@ class ComputeAuditClauseTest(unittest.TestCase):
             "ERROR: (gcloud.compute.instances.describe) bad\nkey: k\nvalue: v\n",
             "ERROR: (gcloud.compute.instances.describe) " + "x" * instance_metadata.STDERR_KEPT_MAX + "\n",
             "WARNING: something\n",
+            "WARNING: Some requests did not succeed:\nvalue: v\n",
+            "\nERROR: (gcloud.compute.instances.describe) x\n",
             "ERROR: (gcloud.compute.instances.describe) answer {\n",
             " - " + "c2NyaXB0LXZhbHVl" * 4 + "\n",
             "ERROR: (gcloud.compute.instances.describe) x\n - detail\nvalue: v\n",
@@ -333,8 +335,12 @@ class ComputeAuditClauseTest(unittest.TestCase):
         describe = ["gcloud", "compute", "instances", "describe", "n", "--zone=z"]
         not_found = "ERROR: (gcloud.compute.instances.describe) Could not fetch resource:\n - The resource was not found\n"
         denied = "ERROR: (gcloud.compute.instances.list) Some requests did not succeed:\n - Required 'compute.instances.list' permission\n"
+        partial = "WARNING: Some requests did not succeed:\n - Invalid value for field 'zone': 'z'. Unknown zone.\n\n"
         for argv, stderr in (
             (describe, not_found),
+            (describe, not_found + "\n"),
+            (["gcloud", "compute", "instances", "list"], partial),
+            (["gcloud", "compute", "instances", "list"], partial.replace(":\n", ".\n", 1)),
             (["gcloud", "compute", "instances", "list"], denied),
             (describe, ""),
             (["gcloud", "container", "clusters", "list"], '{"value": 1}'),

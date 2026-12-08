@@ -5029,7 +5029,7 @@ class ExecInstanceMetadataTest(unittest.TestCase):
                 self.assertEqual(1, body["exitCode"])
 
     def test_a_metadata_reads_ordinary_error_comes_back(self):
-        error = "ERROR: (gcloud.compute.instances.describe) Could not fetch resource:\n - The resource was not found\n"
+        error = "ERROR: (gcloud.compute.instances.describe) Could not fetch resource:\n - The resource was not found\n\n"
         self.gcloud_that(f"printf '%s' '{error}' >&2; exit 1")
         status, body = self.exec_as(credential_proxy.CALLER_ROLE_SHELL, ["gcloud", "compute", "instances", "describe", "n", "--zone=z"])
         self.assertEqual(200, status, body)

@@ -4614,8 +4614,11 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
             argv, "ERROR: (gcloud.compute.instances.describe) x\n - detail\nvalue: v\n"))
         self.assertEqual((withheld, 1), h.instance_metadata.redact_stderr(
             argv, "ERROR: (gcloud.compute.instances.describe) x\n - " + "y" * (h.instance_metadata.STDERR_DETAIL_MAX + 1)))
-        kept = "ERROR: (gcloud.compute.instances.describe) Could not fetch resource:\n - The resource was not found\n"
+        kept = "ERROR: (gcloud.compute.instances.describe) Could not fetch resource:\n - The resource was not found\n\n"
         self.assertEqual((kept, 0), h.instance_metadata.redact_stderr(argv, kept))
+        partial = "WARNING: Some requests did not succeed:\n - Invalid value for field 'zone'\n\n"
+        self.assertEqual((partial, 0), h.instance_metadata.redact_stderr(argv, partial))
+        self.assertEqual((withheld, 1), h.instance_metadata.redact_stderr(argv, "WARNING: other\n - x\n"))
 
     def test_A3_an_unlisted_compute_methods_entry_never_comes_back(self) -> None:
         # A compute audit entry comes back only for a method on the kept list;

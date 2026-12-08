@@ -146,11 +146,14 @@ WITHHELD_STDERR = (
     " left out, and this stderr may carry the API's answer; exit code and stdout are as gcloud gave them]\n"
 )
 # The stderr a metadata read keeps: gcloud's own error head
-# (`ERROR: (gcloud.<command>) ...`) first, then more heads or its ` - ` detail
-# lines of at most STDERR_DETAIL_MAX characters each, none with a `{`, the
-# whole under STDERR_KEPT_MAX characters. Any other stderr, a response gcloud
-# could not decode printed whole included, is replaced by WITHHELD_STDERR.
+# (`ERROR: (gcloud.<command>) ...`) or its partly-failed list head
+# (STDERR_PARTIAL_HEAD) first, then more error heads, empty lines, or ` - `
+# detail lines of at most STDERR_DETAIL_MAX characters each, none with a `{`,
+# the whole under STDERR_KEPT_MAX characters. Any other stderr, a response
+# gcloud could not decode printed whole included, is replaced by
+# WITHHELD_STDERR.
 STDERR_ERROR_HEAD = re.compile(r"ERROR: \(gcloud[.\w-]*\) [^{\n]*")
+STDERR_PARTIAL_HEAD = re.compile(r"WARNING: Some requests did not succeed[.:]")
 STDERR_DETAIL_MAX = 200
 STDERR_DETAIL = re.compile(r" - [^{\n]{1,%d}" % STDERR_DETAIL_MAX)
 STDERR_KEPT_MAX = 1024
@@ -309,13 +312,16 @@ def _redact_resource(value: Any) -> tuple[Any, int]:
 
 def redact_stderr(argv: list[str], stderr: str) -> tuple[str, int]:
     """argv's stderr, or WITHHELD_STDERR in its place (counted as one) when
-    argv is a metadata read and the stderr isn't gcloud's error head and
-    detail lines (STDERR_ERROR_HEAD, STDERR_DETAIL) under STDERR_KEPT_MAX. Unchanged for another command or an empty stderr."""
+    argv is a metadata read and the stderr isn't gcloud's error lines
+    (STDERR_ERROR_HEAD or STDERR_PARTIAL_HEAD first, then error heads, empty
+    lines or STDERR_DETAIL lines) under STDERR_KEPT_MAX. Unchanged for another
+    command or an empty stderr."""
     if not stderr or output_format(argv) is None:
         return stderr, 0
-    head, *rest = stderr.removesuffix("\n").split("\n")
-    if len(stderr) <= STDERR_KEPT_MAX and STDERR_ERROR_HEAD.fullmatch(head) and all(
-        STDERR_ERROR_HEAD.fullmatch(line) or STDERR_DETAIL.fullmatch(line) for line in rest
+    head, *rest = stderr.split("\n")
+    kept_head = STDERR_ERROR_HEAD.fullmatch(head) or STDERR_PARTIAL_HEAD.fullmatch(head)
+    if len(stderr) <= STDERR_KEPT_MAX and kept_head and all(
+        not line or STDERR_ERROR_HEAD.fullmatch(line) or STDERR_DETAIL.fullmatch(line) for line in rest
     ):
         return stderr, 0
     return WITHHELD_STDERR, 1
