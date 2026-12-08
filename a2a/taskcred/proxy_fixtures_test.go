@@ -469,6 +469,47 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	add(refused("a trigger origin as a number", withTrigger(`{"name":"schedule/a","origin":1}`)))
 	add(refused("an empty target field", edited(`"cluster":"cluster-a"`, `"cluster":""`)))
 
+	// A project target (#6667, docs/designs/profile-reads-with-no-cluster.md
+	// row 2): {project} with no location or cluster key, at the read tier
+	// (a child below a scheduled run) or unattended with a builtin schedule
+	// trigger (the run's top task), and a script run's. No other key set is a target, a key that
+	// is present is never empty, and a permit never rides beside it. The
+	// release before refuses every one of these: its readers require all
+	// three keys, non-empty (test_task_credential.py holds that verdict).
+	const clusterTargetJSON = `"target":{"project":"proj-a","location":"us-central1","cluster":"cluster-a"}`
+	projectTarget := func(target string, more ...string) string {
+		return edited(append([]string{clusterTargetJSON, `"target":` + target}, more...)...)
+	}
+	projectClaims := *wantClaims
+	projectClaims.Target = &Target{Project: "proj-a"}
+	add(proxyFixture{Name: "a project target", Token: projectTarget(`{"project":"proj-a"}`), Now: fixtureNow, GoOK: true, ProxyOK: true,
+		Claims: &projectClaims})
+	projectTopClaims := projectClaims
+	projectTopClaims.Tier = ReportTier
+	projectTopClaims.Trigger = &builtin
+	add(proxyFixture{Name: "a project target, unattended, a builtin schedule trigger",
+		Token: projectTarget(`{"project":"proj-a"},"trigger":`+scheduleTrigger, `"tier":"read"`, `"tier":"unattended"`),
+		Now:   fixtureNow, GoOK: true, ProxyOK: true, Claims: &projectTopClaims})
+	projectScriptClaims := projectTopClaims
+	projectScriptClaims.Trigger = &scripted
+	add(proxyFixture{Name: "a project target, a builtin schedule trigger naming a script",
+		Token: projectTarget(`{"project":"proj-a"},"trigger":{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit","script":"compliance-audit"}`,
+			`"tier":"read"`, `"tier":"unattended"`),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: &projectScriptClaims})
+	add(refused("a project target with a permit", projectTarget(`{"project":"proj-a"},"permits":["vcs:proposal-create"]`)))
+	add(refused("a project target with the unattended permit",
+		projectTarget(`{"project":"proj-a"},"permits":["vcs:unattended-write"],"trigger":`+scheduleTrigger)))
+	add(refused("a project target with an empty location and cluster", projectTarget(`{"project":"proj-a","location":"","cluster":""}`)))
+	add(refused("a target with a location and no cluster", projectTarget(`{"project":"proj-a","location":"us-central1"}`)))
+	add(refused("a target with a cluster and no location", projectTarget(`{"project":"proj-a","cluster":"cluster-a"}`)))
+	add(refused("a target with a location, an empty cluster key", projectTarget(`{"project":"proj-a","location":"us-central1","cluster":""}`)))
+	add(refused("a target with no project", projectTarget(`{"location":"us-central1","cluster":"cluster-a"}`)))
+	add(refused("a project target with an empty project", projectTarget(`{"project":""}`)))
+	add(refused("an empty target object", projectTarget(`{}`)))
+	add(refused("a project target with a null location", projectTarget(`{"project":"proj-a","location":null}`)))
+	add(refused("a project target on the nats audience",
+		projectTarget(`{"project":"proj-a"}`, `"aud":"credential-proxy"`, `"aud":"nats"`)))
+
 	// The run claims (#4685, Track 7): optional, read by both verifiers, and
 	// refused when present and malformed.
 	withRun := func(claims string) string { return edited(trig, trig+claims) }

@@ -292,6 +292,47 @@ class AuditRedactor:
     JWT_PATTERN = re.compile(
         r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"
     )
+    # A token wrapped past a line break (#8296; the answer scrubber's rule
+    # from #8092, which the credential broker's tool-output redactor follows
+    # too). The head is a token's prefix and as much of the joiner alphabet
+    # as follows it (WRAPPED_TOKEN_HEAD_PATTERN), ending in one of
+    # WRAPPED_TOKEN_JOINERS; then a line break, the next line's indent, and the
+    # run that starts that line. The head, the break and the run become one
+    # marker when:
+    # - the run is all its line holds up to the line's end (trailing spaces or
+    #   tabs allowed), or up to closing brackets (WRAPPED_TOKEN_ENDS) that
+    #   blanks and then a `:` or `=` don't follow. Anything else after the
+    #   run is the text's own next line, and keeps it: a key and its
+    #   separator, a quoted value, a sentence, a command, a URL;
+    # - and the head and the run, joined, are one of WRAPPED_TOKEN_SHAPES that
+    #   runs on into the run. So a head shorter than its shape's minimum length
+    #   still goes, a token already whole on its line keeps the next line, and
+    #   a prefix with a word after it ("ya29." then "Thanks") is not a token.
+    # A token that ends in a letter or digit before the break isn't read as
+    # wrapped, since a whole token may end there. The shapes whose alphabet
+    # holds no joiner (GitHub's classic tokens, the bare sk- key, an AWS key
+    # id) can't be read as wrapped.
+    WRAPPED_TOKEN_JOINERS = "-_."
+    WRAPPED_TOKEN_ENDS = ")]}>"
+    WRAPPED_TOKEN_SHAPES = (
+        GCP_API_KEY_PATTERN,
+        GCP_OAUTH_TOKEN_PATTERN,
+        GITHUB_PAT_PATTERN,
+        SLACK_TOKEN_PATTERN,
+        JWT_PATTERN,
+        PREFIXED_SK_TOKEN_PATTERN,
+    )
+    # The head is found by itself and the line after it is read from where
+    # the head ends, so a head with no wrap after it costs no backtracking:
+    # many heads with no line break between them are read once.
+    # Every head runs on through the whole joiner alphabet: the head finds
+    # candidates, and `_start_across` checks each shape from where its token
+    # starts, so a token glued after a prefix whose own alphabet stops short
+    # of it (`AIza-` before a JWT's `.`) is still inside the head.
+    WRAPPED_TOKEN_HEAD_PATTERN = re.compile(
+        r"(?:AIza|ya29\.|github_pat_|xox[baprs]-|eyJ|(?<![\w-])sk-(?:ant|proj|svcacct|admin)-)[A-Za-z0-9_.\-]*"
+    )
+    WRAPPED_TOKEN_REST_PATTERN = re.compile(r"\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.\-]*)")
     # A JWT's first segment as JWT_PATTERN reads it, up to its first `.` or
     # other character outside the segment's alphabet (`_mask_jwts`).
     JWT_FIRST_SEGMENT_PATTERN = re.compile(r"eyJ[A-Za-z0-9_\-]*")
@@ -895,6 +936,109 @@ class AuditRedactor:
         return "".join(pieces)
 
     @classmethod
+    def _wrapped_rest_ends_its_line(cls, text: str, at: int) -> bool:
+        """Whether what follows a wrapped token's rest, from `at`, lets the rest be taken.
+
+        Blanks then the line's end, or closing brackets (WRAPPED_TOKEN_ENDS)
+        that blanks and then a `:` or `=` don't follow.
+        """
+        end = len(text)
+        i = at
+        while i < end and text[i] in " \t":
+            i += 1
+        if i == end or text[i] in "\r\n":
+            return True
+        if text[at] not in cls.WRAPPED_TOKEN_ENDS:
+            return False
+        i = at
+        while i < end and text[i] in cls.WRAPPED_TOKEN_ENDS:
+            i += 1
+        while i < end and text[i] in " \t":
+            i += 1
+        return i == end or text[i] not in ":="
+
+    @classmethod
+    def _wrapped_token_span(cls, text: str, head: "re.Match[str]") -> Optional[Tuple[int, int]]:
+        """Where the wrapped token in `head` starts and ends, or None when it isn't wrapped (see WRAPPED_TOKEN_JOINERS).
+
+        The token may start after the head does: an earlier prefix glued to it
+        by a joiner (`eyJAAAA.` before a JWT, `AIza-` before a Slack token)
+        starts the head too, and fails its own shape.
+        """
+        if head.end() == head.start() or text[head.end() - 1] not in cls.WRAPPED_TOKEN_JOINERS:
+            return None
+        rest = cls.WRAPPED_TOKEN_REST_PATTERN.match(text, head.end())
+        if rest is None or not cls._wrapped_rest_ends_its_line(text, rest.end()):
+            return None
+        joined = head.group(0) + rest.group(1)
+        starts = [
+            start
+            for start in (cls._start_across(shape, joined, len(head.group(0))) for shape in cls.WRAPPED_TOKEN_SHAPES)
+            if start is not None
+        ]
+        if not starts:
+            return None
+        return head.start() + min(starts), rest.end()
+
+    @classmethod
+    def _start_across(cls, shape: "re.Pattern[str]", joined: str, split: int) -> Optional[int]:
+        """Where the first match of `shape` in `joined` that runs from before `split` to past it starts, or None.
+
+        Matches are taken left to right without overlap, as `sub` takes them,
+        so a token whole before `split` is passed over and the search goes on
+        after it. Linear in `joined`: each search starts where the last match
+        ended, and JWT_PATTERN is searched as `_mask_jwts` searches it.
+        """
+        position = 0
+        while position < split:
+            match = cls._search_jwt(joined, position) if shape is cls.JWT_PATTERN else shape.search(joined, position)
+            if match is None or match.start() >= split:
+                return None
+            if match.end() > split:
+                return match.start()
+            position = max(match.end(), match.start() + 1)
+        return None
+
+    @classmethod
+    def _search_jwt(cls, text: str, position: int) -> "Optional[re.Match[str]]":
+        """JWT_PATTERN's first match in `text` from `position`, in time linear in the text (see `_mask_jwts`)."""
+        at = text.find("eyJ", position)
+        while at != -1:
+            match = cls.JWT_PATTERN.match(text, at)
+            if match is not None:
+                return match
+            at = text.find("eyJ", cls.JWT_FIRST_SEGMENT_PATTERN.match(text, at).end())
+        return None
+
+    @classmethod
+    def _redact_wrapped_tokens(cls, text: str) -> str:
+        """`text` with each wrapped token replaced whole by REDACTED_SECRET_MARKER.
+
+        Runs before the single-line token shapes, so none of them takes a
+        wrapped token's head and leaves its rest behind. A head that isn't
+        wrapped is left, and the search resumes at its end: the run after it
+        may start the next token.
+        """
+        pieces: List[str] = []
+        last = position = 0
+        while True:
+            head = cls.WRAPPED_TOKEN_HEAD_PATTERN.search(text, position)
+            if head is None:
+                break
+            span = cls._wrapped_token_span(text, head)
+            if span is None:
+                position = max(head.end(), head.start() + 1)
+                continue
+            start, end = span
+            pieces.append(text[last:start])
+            pieces.append(REDACTED_SECRET_MARKER)
+            last = position = end
+        if not pieces:
+            return text
+        pieces.append(text[last:])
+        return "".join(pieces)
+
+    @classmethod
     def _mask_jwts(cls, text: str) -> str:
         """`text` with each JWT_PATTERN match masked, as `JWT_PATTERN.sub` masks it, in time linear in the text (#8322).
 
@@ -926,6 +1070,7 @@ class AuditRedactor:
     def _redact_credentials(cls, text: str) -> str:
         text = cls._redact_nested_json_strings(text)
         text = cls.mask_private_keys(text)
+        text = cls._redact_wrapped_tokens(text)
         text = cls._redact_secret_blocks(text)
         text = cls._redact_json_credential_data(text)
         text = cls._redact_env_pairs(text)
