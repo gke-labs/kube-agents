@@ -101,7 +101,7 @@ MIN_RECORDED_SECONDS = 5
 #: under the margin in all but one pair of 42. At the time of writing one
 #: file is longer than a fifth of the sweep on four workers, and holds the
 #: slowest shard at its own time whatever the split, so a margin under the
-#: noise would open pull requests that change no check's time.
+#: noise would open issues that change no check's time.
 REFRESH_MARGIN_PERCENT = 10
 #: The last line `compare` prints, for a caller to read.
 REFRESH_ANSWER = "refresh={}"

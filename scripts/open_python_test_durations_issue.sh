@@ -46,15 +46,19 @@ readonly RECORDER_BYTES='\11\12\40-\176'
 # grep's exit status when no line is selected: here, no line of another form.
 readonly GREP_NO_LINE_SELECTED=1
 # The account whose token opens the issue: the workflow's own. The listing asks for the open
-# issues that account created, so an issue a person opened under the same title is not in it.
+# issues that account created, so an issue a person opened is not in it, whatever it holds.
 readonly ISSUE_CREATOR="github-actions[bot]"
-# The contributor robot (docs/ownership.md): it works the issues assigned to it.
+# The contributor robot, the account docs/ownership.md names: its runner works the open issues
+# assigned to that account, so the assignment is the hand-off.
 readonly ISSUE_ASSIGNEE="kube-agents-robot"
 # One issue for every refresh: a refresh while an earlier issue is still open rewrites that one,
 # and does not open a second for the same file. The title is also the title the pull request takes.
 readonly ISSUE_TITLE="ci(python-tests): re-record the shard durations file"
-# The numbers of the listed issues that have that title and are not pull requests, one to a line.
-readonly ISSUE_LIST_JQ=".[] | select(.pull_request == null and .title == \"${ISSUE_TITLE}\") | .number"
+# The first line of the issue this script writes, which GitHub does not show. It is what ties an
+# issue to this workflow: another workflow's issue has the same creator, and a title can change.
+readonly ISSUE_MARKER="<!-- python-test-durations-refresh -->"
+# The numbers of the listed issues that start with the marker and are not pull requests, one to a line.
+readonly ISSUE_LIST_JQ=".[] | select(.pull_request == null and ((.body // \"\") | startswith(\"${ISSUE_MARKER}\"))) | .number"
 readonly ISSUES_PER_PAGE=100
 # An issue number, as the listing writes it.
 readonly ISSUE_NUMBER_RE='^[0-9]+$'
@@ -219,6 +223,8 @@ file_text="$(cat "${candidate}")"
 
 # read, not $(cat <<EOF): bash 3.2 misparses an apostrophe in a here-document inside $(...).
 IFS= read -r -d '' body <<EOF || true
+${ISSUE_MARKER}
+
 ## What to do
 
 Replace \`${DURATIONS_FILE}\` with the file under "The re-recorded file" below, byte for byte. Below the two header lines, each line is a number of seconds, one tab character, and the path of a test file. Change no other file.

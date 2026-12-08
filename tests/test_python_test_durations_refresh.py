@@ -194,7 +194,7 @@ class CompareTargetTest(unittest.TestCase):
         self.assertIn("s wall on 3 workers with the checked-in durations", done.stdout)
 
     def test_the_environment_names_the_workers_in_place_of_the_makefiles_number(self):
-        # How the pull request job gets the record job's number to the script's own make.
+        # How the issue job gets the record job's number to the script's own make.
         text = "100\ttests/test_a.py\n90\ttests/test_b.py\n"
         done, _ = self.compare(
             text, text, extra=("PYTHON_TEST_DURATIONS_REF=HEAD",), environment={CI_JOBS_VARIABLE: "7"}

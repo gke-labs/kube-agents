@@ -101,12 +101,16 @@ exit 1
 PASSING_MAKE = """#!/bin/sh
 echo "Wrote the file"
 """
-# A grep that cannot read its input, for the line check alone; any other call is the real grep.
+# A grep that cannot read its input, for one check alone: the call whose flags are {flags}. Any
+# other call is the real grep.
 REAL_GREP = shutil.which("grep")
 UNREADABLE_GREP = f"""#!/bin/sh
-case "$1" in -Eavn) exit 2 ;; esac
+case "$1" in {{flags}}) exit 2 ;; esac
 exec {REAL_GREP} "$@"
 """
+LINE_CHECK_FLAGS = "-Eavn"
+PATH_CHECK_FLAGS = "-Ean"
+MARKER = "<!-- python-test-durations-refresh -->"
 NUL = b"\x00"
 # A recorder that takes any file, but only from a caller that hands it no token.
 RECORDER_REFUSING_A_TOKEN = "import os, sys\nsys.exit(1 if 'GH_TOKEN' in os.environ else 0)\n"
@@ -332,16 +336,30 @@ class OpenPythonTestDurationsIssueTest(unittest.TestCase):
         self.re_record(RE_RECORDED.rstrip("\n"))
         self.assert_refused_before_anything_ran(self.run_script(), "does not end with a newline")
 
-    def test_a_line_check_that_cannot_read_its_input_is_a_refusal(self):
+    def test_a_check_that_cannot_read_its_input_is_a_refusal(self):
         # Only grep's "no line selected" passes: a grep that fails is not a file with no bad line.
-        tools = Path(self.tmp.name, "grep-bin")
-        tools.mkdir()
-        stub = tools / "grep"
-        stub.write_text(UNREADABLE_GREP)
-        stub.chmod(0o755)
+        for flags, message in (
+            (LINE_CHECK_FLAGS, "a line the recorder does not write"),
+            (PATH_CHECK_FLAGS, "a path outside the repository"),
+        ):
+            with self.subTest(flags=flags):
+                tools = Path(self.tmp.name, f"grep-bin{flags}")
+                tools.mkdir()
+                stub = tools / "grep"
+                stub.write_text(UNREADABLE_GREP.format(flags=flags))
+                stub.chmod(0o755)
+                self.re_record()
+                path = f"{tools}{os.pathsep}{self.bin}{os.pathsep}{os.environ['PATH']}"
+                self.assert_refused_before_anything_ran(self.run_script(PATH=path), message)
+
+    def test_a_checked_in_file_with_no_header_is_a_refusal(self):
+        (self.work / DURATIONS).write_text(ENTRIES)
+        git(self.work, "commit", "-q", "-am", "no header")
         self.re_record()
-        path = f"{tools}{os.pathsep}{self.bin}{os.pathsep}{os.environ['PATH']}"
-        self.assert_refused_before_anything_ran(self.run_script(PATH=path), "a line the recorder does not write")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("has no header", result.stderr)
+        self.assertEqual(self.calls(), [])
 
     def test_the_file_in_the_issue_is_the_file_that_was_checked_and_the_artifact_is_left_alone(self):
         self.re_record()
@@ -363,7 +381,7 @@ class OpenPythonTestDurationsIssueTest(unittest.TestCase):
         self.assert_refused_before_anything_ran(self.run_script(), "must hold one regular file")
 
     def test_anything_beside_the_file_is_refused_and_not_copied(self):
-        for extra in ("open_python_test_durations_pr.sh", "python_test_shards.py", ".hidden", "scripts/x.py"):
+        for extra in ("open_python_test_durations_issue.sh", "python_test_shards.py", ".hidden", "scripts/x.py"):
             with self.subTest(extra=extra):
                 self.re_record()
                 path = self.artifact / extra
@@ -422,6 +440,28 @@ class OpenPythonTestDurationsIssueTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assert_nothing_pushed_or_opened()
 
+    def test_a_good_comparison_with_an_answer_it_does_not_know_is_refused(self):
+        shard_lines = REPORT_PAST_MARGIN.rsplit("\n", 1)[0]
+        for answer in ("refresh=maybe", "refresh=TRUE", "refresh=true ", "true"):
+            with self.subTest(answer=answer):
+                self.log.write_text("", encoding="utf-8")
+                self.re_record()
+                result = self.run_script(f"{shard_lines}\n{answer}")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("ended with neither", result.stderr)
+                self.assert_nothing_pushed_or_opened()
+
+    def test_one_line_of_another_form_among_good_lines_is_refused(self):
+        shard_lines, answer = REPORT_PAST_MARGIN.rsplit("\n", 1)
+        for extra in ("something else", "shard 3/2: 1 s wall on 4 workers with the checked-in durations, 2 s re-recorded <b>"):
+            with self.subTest(extra=extra):
+                self.log.write_text("", encoding="utf-8")
+                self.re_record()
+                result = self.run_script(f"{shard_lines}\n{extra}\n{answer}")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("a line of a form this script does not know", result.stderr)
+                self.assert_nothing_pushed_or_opened()
+
     def test_the_comparison_never_sees_the_token(self):
         self.re_record()
         result = self.run_script(GH_TOKEN="a-test-token")
@@ -462,6 +502,8 @@ class OpenPythonTestDurationsIssueTest(unittest.TestCase):
         self.assertIn(f"python3 {RECORDER} verify {DURATIONS}", body)
         self.assertIn(f"with the title `{TITLE}`", text)
         self.assertIn("Change no other file.", text)
+        # The marker is the first line, where the listing looks for it.
+        self.assertEqual(body[0], MARKER)
         # The file is the last thing in the issue: nothing below its fence.
         self.assertEqual([line for line in body if line][-1], FILE_FENCE_CLOSE)
 
@@ -505,15 +547,17 @@ class OpenPythonTestDurationsIssueTest(unittest.TestCase):
     # --- which open issue is the workflow's own ---
 
     def test_the_listing_asks_github_for_the_open_issues_the_workflows_token_created(self):
-        """GitHub filters on the creator, so an issue a person opened under the same title is
-        not in the listing, and the script rewrites only an issue this workflow opened."""
+        """GitHub filters on the creator, so an issue a person opened is not in the listing. Of
+        the rest, only an issue that starts with this script's marker is this workflow's own."""
         self.re_record()
         self.assertEqual(self.run_script().returncode, 0)
         (listed,) = self.gh_calls("gh api")
         self.assertIn(f"api --method GET --paginate repos/{REPOSITORY}/issues ", listed)
         self.assertIn("-f state=open", listed)
         self.assertIn(f"-f creator={CREATOR}", listed)
-        self.assertIn(f'--jq .[] | select(.pull_request == null and .title == "{TITLE}") | .number', listed)
+        self.assertIn(
+            f'--jq .[] | select(.pull_request == null and ((.body // "") | startswith("{MARKER}"))) | .number', listed
+        )
 
     def test_a_re_run_rewrites_the_open_issue_and_opens_no_other(self):
         self.re_record()

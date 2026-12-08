@@ -29,7 +29,7 @@ name: Refresh Python Test Durations
 
 on:
   schedule:
-    # Mondays, 07:43 UTC: the week's first pull requests get the new split.
+    # Mondays, 07:43 UTC: the issue is there at the start of the week.
     - cron: "43 7 * * 1"
   # By hand, after a change that moves many files' times.
   workflow_dispatch:
@@ -44,11 +44,11 @@ permissions: {}
 jobs:
   record:
     name: Re-record the durations
-    # A fork inherits the cron but not main's runs or the release bot. The
+    # A fork inherits the cron but not main's runs. The
     # file is main's, so a dispatch from another branch has nothing to compare.
     if: github.repository == 'gke-labs/kube-agents' && github.ref == 'refs/heads/main'
     # The shard job's runner in python-tests.yml, so that `nproc` here is the
-    # number of workers a shard has (tests/test_open_python_test_durations_pr.py).
+    # number of workers a shard has (tests/test_open_python_test_durations_issue.py).
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
