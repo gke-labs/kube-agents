@@ -501,7 +501,7 @@ func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersi
 		if liveV, ok := a2aBusImageVersion(d.Live); ok {
 			runs = "NATS server " + liveV.String() + " from " + d.Live + ","
 		}
-		return fmt.Sprintf("%s: the bus StatefulSet names %s which isn't this operator's image, and the %s annotation records NATS server %s as the newest version the bus has run. No image this operator knows is that version, and not every bus server runs it, so the bus can't be stepped from it. To go on, set the bus image to one that is NATS server %s; once every server runs it, the operator steps the bus on from there, one version at a time. Don't change the annotation to another version: an older one would put an older server on stores a newer one has written, and one no server has run would let the operator's image roll over servers further behind. Removing the annotation clears this guard, for a bus whose data you can lose.",
+		return fmt.Sprintf("%s: the bus StatefulSet names %s and the %s annotation records NATS server %s as the newest version the bus has run. No image this operator knows is that version, and not every bus server runs it, so the bus can't be stepped from it. To go on, set the bus image to one that is NATS server %s; once every server runs it, the operator steps the bus on from there, one version at a time. Don't change the annotation to another version: an older one would put an older server on stores a newer one has written, and one no server has run would let the operator's image roll over servers further behind. Removing the annotation clears this guard, for a bus whose data you can lose.",
 			kept, runs, a2aBusVersionAnnotation, rec.Version, rec.Version)
 	}
 	if d.Refused == a2aBusRecordUnreadable {

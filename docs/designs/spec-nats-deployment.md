@@ -82,9 +82,13 @@ rolls back, and takes the next step itself once the hop passes. An image set in
 pin's (a mirror of the pin isn't one) is pinned: rendered as set without stepping, still
 guarded, reported as `Pinned`, or `BelowSupportedFloor` under 2.11. A hop list that leaves out
 or adds a version, or whose image tag says another version, isn't used. A record naming a
-version no hop or running image has, over a bus running any other image, holds the bus. A record
-below the version the bus runs is raised to it when the running image is the operator's or a
-hop's own, and holds the bus otherwise, so the walk never renders below what runs. The
+version no hop or running image has, over a bus running any other image, holds the bus. A
+StatefulSet image newer than the record doesn't decide where the walk starts; the servers do.
+The newest version any server reports from `/varz` becomes the record when it's above it. If
+every server still runs the recorded version, the walk goes on from the record and replaces the
+newer image. A server that can't be read holds the bus. A recorded version with no hop or image,
+which not every server runs, holds the bus with advice to set an image at that version. So the
+walk never renders below what has run. The
 last step is gated before `Current`, except after an operator restart during its roll. The walk's
 progress is in the operator's memory; after a restart it resumes on the recorded hop and counts
 its reads afresh. An operator rolled back mid-walk to 0.51.0 or later keeps the newer server

@@ -815,3 +815,15 @@ func TestAHeldBusUnderAForeignOlderImageAdvisesTheNewestServersVersion(t *testin
 		t.Fatalf("message = %q; want advice to set the image to 2.13.4, not to edit the record", g.message)
 	}
 }
+
+// The record hold's message doesn't call the StatefulSet's image foreign:
+// the operator's own image set by hand over mixed servers reaches it too
+// (#8568).
+func TestTheRecordHoldDoesntCallTheOperatorsOwnImageForeign(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.10.29", defaultA2ANATSImage, recJSON("2.10.29"))
+	rig.version["test-agent-a2a-nats-2"] = "2.13.4"
+	g := rig.reconcile()
+	if g.image != "" || strings.Contains(g.message, "isn't this operator's image") || !strings.Contains(g.message, "set the bus image to one that is NATS server 2.13.4") {
+		t.Fatalf("guard = %+v; want the bus held, advice to set 2.13.4, and no claim that the operator's image is foreign", g)
+	}
+}
