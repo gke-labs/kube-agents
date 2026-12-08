@@ -1,0 +1,181 @@
+package memory
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
+
+// A stale shared copy whose document id spells the repository another way
+// (or carries no document id at all) misses an exact document-id lookup, but
+// the recall lookup the filter and framing passes use still resolves it to the
+// project record. Shared recall must drop it.
+func TestAStaleSharedCopyTheRecallLookupResolvesIsDropped(t *testing.T) {
+	var recalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/default/banks/kube-agents-decisions/memories/recall", func(w http.ResponseWriter, _ *http.Request) {
+		recalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": []HindsightRecallResult{
+			{ID: "LES-2026-220", DocumentID: "okf:Acme/Project:LES-2026-220", Text: "stale project text by slug", Tags: []string{SharedTag, "kind:lesson"}},
+			{ID: "LES-2026-221", Text: "stale project text by id tag", Tags: []string{SharedTag, "kind:lesson", "id:LES-2026-221", "repo:" + testProjectRepo}},
+			{ID: "LES-2026-222", DocumentID: "okf:acme/gitops:LES-2026-222", Text: "shared checkout lesson", Tags: []string{SharedTag, "kind:lesson"}},
+		}})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops", Hindsight: NewHindsightClient(srv.URL, DefaultBankID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := projectRecord("LES-2026-222", goodPR)
+	shared.Meta.Role, shared.Meta.Repo = "", "acme/gitops"
+	cur.mu.Lock()
+	cur.indexedRepoRecords = map[string][]Record{
+		testProjectRepo: {projectRecord("LES-2026-220", goodPR), projectRecord("LES-2026-221", goodPR)},
+		"acme/gitops":   {shared},
+	}
+	cur.mu.Unlock()
+	resp := cur.HandleQuery(context.Background(), MemoryQueryRequest{Query: "checkout"})
+	if recalls.Load() == 0 {
+		t.Fatal("the bank was never asked, so its filter went untested")
+	}
+	var ids []string
+	for _, r := range resp.Results {
+		ids = append(ids, r.ID)
+		if r.ID == "LES-2026-220" || r.ID == "LES-2026-221" || strings.Contains(r.Text, "stale project text") {
+			t.Errorf("shared recall returned a stale copy of a project record: %+v", r)
+		}
+	}
+	if !slices.Contains(ids, "LES-2026-222") {
+		t.Errorf("control: the shared hit should come back, got %v", ids)
+	}
+}
+
+// A project record held only in another repository's Git-verified snapshot
+// is refused for an outcome of every kind, whether the event names no
+// repository or a different one, and its id is never handed out again.
+func TestAnOutcomeNamingAProjectRecordInAnotherRepositorysSnapshotIsRefused(t *testing.T) {
+	const id = "LES-2026-230"
+	for _, kind := range []OutcomeKind{OutcomeProposed, OutcomeApproved, OutcomeModifiedMerged, OutcomeResolvedMerged, OutcomePRMergedPersists, OutcomeRefused, OutcomeRetired} {
+		for _, evRepo := range []string{"", "acme/infra"} {
+			t.Run(string(kind)+"/repo="+evRepo, func(t *testing.T) {
+				repoDir, verified := t.TempDir(), t.TempDir()
+				proj := projectRecord(id, goodPR)
+				proj.Meta.Status = StatusActive
+				proj.Meta.Evidence.PullRequest = "acme/gitops#297"
+				if err := SaveRecord(filepath.Join(verified, verifiedReposSubdir, "other-repo-0123"), &proj); err != nil {
+					t.Fatal(err)
+				}
+				cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, RepoID: "acme/gitops", VerifiedRepoDir: verified})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = cur.ProcessOutcome(context.Background(), OutcomeEvent{
+					Schema: OutcomeSchema, Kind: kind, RecordID: id, RecordType: RecordTypeLesson, Repo: evRepo,
+					PRNumber: 301, Title: "Raise checkout memory limit", Rule: "Keep checkout memory >= 512Mi.",
+					Sources: []RecordSource{goodPR},
+				}, "")
+				if err == nil || !strings.Contains(err.Error(), "project record") {
+					t.Fatalf("err = %v, want the project-record refusal", err)
+				}
+				if recs, _ := LoadRecords(repoDir); len(recs) != 0 {
+					t.Errorf("the refused outcome wrote %d record(s)", len(recs))
+				}
+			})
+		}
+	}
+	t.Run("new id", func(t *testing.T) {
+		repoDir, verified := t.TempDir(), t.TempDir()
+		proj := projectRecord("LES-2026-001", goodPR)
+		if err := SaveRecord(filepath.Join(verified, verifiedReposSubdir, "other-repo-0123"), &proj); err != nil {
+			t.Fatal(err)
+		}
+		cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, RepoID: "acme/gitops", VerifiedRepoDir: verified})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := cur.ProcessOutcome(context.Background(), OutcomeEvent{
+			Schema: OutcomeSchema, Kind: OutcomeProposed, RecordType: RecordTypeLesson, Date: "2026-12-08",
+			PRNumber: 302, Title: "Pin the checkout image digest", Rule: "Checkout images are pinned by digest.",
+		}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.RecordID == "LES-2026-001" {
+			t.Errorf("the new record took the project record's id %s", res.RecordID)
+		}
+	})
+}
+
+// A record moved out of a shared repository (into the project repository)
+// leaves no shared copy behind: the next sync of the shared repository
+// deletes it.
+func TestARecordMovedOutOfASharedRepositoryLeavesNoSharedCopy(t *testing.T) {
+	const repo = "acme/gitops"
+	movedDoc := "okf:" + repo + ":LES-2026-240"
+	keptDoc := "okf:" + repo + ":LES-2026-241"
+	var deleted []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/documents"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []HindsightDocument{
+				{ID: movedDoc, Tags: []string{SharedTag, "status:active"}, DocumentMetadata: map[string]string{"status": "active"}},
+				{ID: keptDoc, Tags: []string{SharedTag, "status:active"}, DocumentMetadata: map[string]string{"status": "active"}},
+			}})
+		case r.Method == http.MethodDelete:
+			deleted = append(deleted, r.URL.Path)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	kept := projectRecord("LES-2026-241", goodPR)
+	kept.Meta.Role, kept.Meta.Repo, kept.Meta.Status = "", repo, StatusActive
+	kept.Meta.Evidence.PullRequest = "acme/gitops#297"
+	_, del, err := SyncRecordListToHindsight(context.Background(), NewHindsightClient(srv.URL, DefaultBankID), repo, []Record{kept})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(del, []string{movedDoc}) {
+		t.Errorf("deleted %v, want only the moved record's shared copy %s", del, movedDoc)
+	}
+}
+
+// A startup proposal with no record id is never deduped onto a project
+// record, as in ProcessOutcome.
+func TestAStartupProposalNeverMatchesAProjectRecord(t *testing.T) {
+	proj := projectRecord("LES-2026-260", goodPR)
+	ev := OutcomeEvent{Schema: OutcomeSchema, Kind: OutcomeProposed, RecordType: RecordTypeLesson,
+		Repo: testProjectRepo, Title: proj.Meta.Title, Rule: "Keep checkout memory >= 512Mi."}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	art, err := json.Marshal(lib.Artifact{Parts: []lib.Part{{Kind: "data", Data: raw}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := &lib.Envelope{Payload: art}
+	if _, ok := ExtractOutcomeEvent(env); !ok {
+		t.Fatal("fixture: envelope not read as an outcome event")
+	}
+	shared := proj
+	shared.Meta.Role = ""
+	if !shouldSkipStartupEnvelope(env, []Record{shared}) {
+		t.Fatal("control: the proposal didn't match the same record when shared")
+	}
+	if shouldSkipStartupEnvelope(env, []Record{proj}) {
+		t.Fatal("a startup proposal matched a project record and was skipped")
+	}
+}

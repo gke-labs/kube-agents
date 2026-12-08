@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1448,7 +1449,7 @@ func TestRunDreamViaNATSAndNoRespondersAndLocalFallback(t *testing.T) {
 		var buf bytes.Buffer
 		tw := tar.NewWriter(&buf)
 		files := map[string]string{
-			"clusters/prod/app.yaml": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  replicas: 4\n",
+			"clusters/prod/app.yaml":             "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  replicas: 4\n",
 			"knowledge/decision/DEC-2026-071.md": "---\ntype: decision\nid: DEC-2026-071\ntitle: Daemon broker replica guard\nstatus: active\ndate: \"2026-11-26\"\nscope:\n  clusters:\n    - \"*\"\n  paths:\n    - clusters/**\nguard:\n  rule: Keep replicas >= 2\n  severity: block\n  expect:\n    file: clusters/**/*.yaml\n    path: spec.replicas\n    op: \">=\"\n    value: 2\n---\n\nBroker verified.\n",
 		}
 		for name, content := range files {
@@ -1522,5 +1523,44 @@ func TestRunDreamViaNATSAndNoRespondersAndLocalFallback(t *testing.T) {
 	}
 	if len(localRep.VerifiedActive) != 1 || localRep.VerifiedActive[0] != "DEC-2026-070" {
 		t.Fatalf("expected --local to audit localRepo (DEC-2026-070), got %+v", localRep)
+	}
+}
+
+// Without NATS or Hindsight, `curator index` writes an okf-local receipt. It
+// lists the ids a sync would retain, so a project record is never reported
+// indexed.
+func TestRunIndexLocalReceiptLeavesProjectRecordsOut(t *testing.T) {
+	t.Setenv("NATS_URL", "")
+	t.Setenv("HINDSIGHT_URL", "")
+	repoDir := t.TempDir()
+	for _, r := range []memory.Record{
+		{Meta: memory.RecordMeta{ID: "LES-2026-250", Type: memory.RecordTypeLesson, Status: memory.StatusProposed, Title: "Shared checkout note",
+			Date: "2026-12-01", Repo: "acme/gitops", Scope: memory.RecordScope{Paths: []string{"apps/**"}}}, Body: "## Summary\nShared.\n"},
+		{Meta: memory.RecordMeta{ID: "LES-2026-251", Type: memory.RecordTypeLesson, Status: memory.StatusProposed, Title: "Project checkout note",
+			Date: "2026-12-01", Repo: "acme/gitops", Role: memory.RoleProject, Scope: memory.RecordScope{Paths: []string{"apps/**"}},
+			Sources: []memory.RecordSource{{Type: memory.SourceTypePR, Ref: "acme/gitops#297"}}}, Body: "## Summary\nProject.\n"},
+	} {
+		if err := memory.SaveRecord(repoDir, &r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := captureStdout(t, func() error {
+		return run([]string{"index", "--repo", repoDir, "--repo-id", "acme/gitops", "--role", "managed", "--hindsight-url", ""})
+	})
+	if err != nil {
+		t.Fatalf("curator index: %v", err)
+	}
+	var receipt struct {
+		Backend  string   `json:"backend"`
+		Upserted []string `json:"upserted"`
+	}
+	if err := json.Unmarshal([]byte(out), &receipt); err != nil {
+		t.Fatalf("decode receipt %q: %v", out, err)
+	}
+	if receipt.Backend != "okf-local" {
+		t.Fatalf("backend %q, want okf-local (receipt %s)", receipt.Backend, out)
+	}
+	if !slices.Equal(receipt.Upserted, []string{"LES-2026-250"}) {
+		t.Errorf("upserted %v, want only the shared record LES-2026-250", receipt.Upserted)
 	}
 }

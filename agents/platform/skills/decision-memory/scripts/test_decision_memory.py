@@ -226,6 +226,53 @@ Checkout crash loop.
 SOURCES_FIXTURE = Path(__file__).resolve().parents[5] / "a2a" / "memory" / "testdata" / "record_sources.json"
 
 
+class ProjectRecordOutcomeTests(unittest.TestCase):
+    """The Python twin of the curator's outcome refusal: an outcome of any
+    kind naming a project record is refused, writes nothing, and a new draft
+    never takes a project record's id."""
+
+    KINDS = ("proposed", "approved", "modified-merged", "resolved-merged",
+             "pr-merged-persists", "refused", "retired")
+
+    def setUp(self):
+        self.r = Repo()
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md", PROJECT_LESSON.format(
+            sources="sources:\n  - type: pr\n    ref: acme/gitops#297\n"))
+        self.r.commit("docs: a project record (#45)")
+
+    def tearDown(self):
+        self.r.close()
+
+    def _run_outcome(self, **extra):
+        outcome = {"pull_request": "https://github.com/acme/gitops/pull/46",
+                   "title": "Raise checkout memory limit", "merged_at": "2026-12-08T10:00:00Z",
+                   "files": ["clusters/prod-eu/payments/checkout.yaml"],
+                   "root_cause": "Checkout ran out of memory.", "fix": "Raised the limit.",
+                   "prevention": "Keep checkout memory at 512Mi or more."}
+        outcome.update(extra)
+        f = self.r.path.parent / "outcome.json"
+        f.write_text(json.dumps(outcome))
+        return self.r.run("from-outcome", str(f), "--write", "--no-llm")
+
+    def test_every_outcome_kind_naming_a_project_record_is_refused(self):
+        before = (self.r.path / "knowledge/lessons/LES-2026-020-checkout.md").read_text()
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                _, out = self._run_outcome(outcome=kind, id="LES-2026-020")
+                self.assertFalse(out["written"], out)
+                self.assertTrue(any("project record" in p for p in out["problems"]), out["problems"])
+        self.assertEqual((self.r.path / "knowledge/lessons/LES-2026-020-checkout.md").read_text(), before)
+        self.assertFalse([p for p in (self.r.path / "knowledge").rglob("LES-2026-020-*") if p.name != "LES-2026-020-checkout.md"])
+
+    def test_a_shared_record_id_is_not_refused(self):
+        _, out = self._run_outcome(outcome="resolved-merged", id="LES-2026-030")
+        self.assertFalse(any("project record" in p for p in out["problems"]), out["problems"])
+
+    def test_a_new_draft_never_takes_a_project_record_id(self):
+        _, out = self._run_outcome(outcome="resolved-merged")
+        self.assertNotEqual(out["id"], "LES-2026-020")
+
+
 class RecordSourceTests(unittest.TestCase):
     def setUp(self):
         self.r = Repo()

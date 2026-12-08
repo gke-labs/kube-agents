@@ -2625,6 +2625,13 @@ def _llm_synthesize_record(
         return None
 
 
+def _project_record_ids(repo: Path) -> set:
+    """The ids of the records in repo that declare ``role: project``. Such a
+    file sits in a repository every profile reads, so it is refused at index;
+    its id is still held, so no outcome draft takes it."""
+    return {r.id for r in load_records(repo) if r.role == ROLE_PROJECT and r.id}
+
+
 def cmd_from_outcome(a) -> Dict[str, Any]:
     """Draft a lesson or decision from a pull request outcome (`resolved-merged`,
     `modified-merged`, `pr-merged-persists`, or `refused`).
@@ -2737,6 +2744,11 @@ def cmd_from_outcome(a) -> Dict[str, Any]:
     rel = f"{_record_dir_for(repo, record_type)}/{rid}-{slug(title)}.md"
     text = render_record(meta, body)
     errs = validate_record(parse_record(text, rel))
+    # Project records are read-only to outcomes, of every kind, as in the
+    # curator's ProcessOutcome: a draft under a project record's id would be
+    # a shared record that takes its place.
+    if rid in _project_record_ids(repo):
+        errs.append(f"record {rid} is a project record; outcomes can't change it")
     if a.write and not errs:
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_text(text)

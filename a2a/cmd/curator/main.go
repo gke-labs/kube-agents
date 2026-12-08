@@ -847,11 +847,8 @@ func runIndex(args []string) error {
 		return writeReceipt("hindsight", *bank, "", upserted, deleted)
 	}
 
-	localIDs := make([]string, 0, len(normalized))
-	for _, r := range normalized {
-		localIDs = append(localIDs, r.Meta.ID)
-	}
-	return writeReceipt("okf-local", "", "", localIDs, []string{})
+	// The ids a sync would retain: a project record is never reported indexed.
+	return writeReceipt("okf-local", "", "", memory.SharedUpsertIDs(normalized), []string{})
 }
 
 func runDream(args []string) error {
