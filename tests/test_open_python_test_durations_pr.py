@@ -31,6 +31,7 @@ import python_test_shards as shards  # noqa: E402
 from check_pr_template import sections as template_sections  # noqa: E402
 
 SCRIPT = "scripts/open_python_test_durations_pr.sh"
+RECORDER = "scripts/python_test_shards.py"
 DURATIONS = "scripts/python_test_durations.tsv"
 ARTIFACT_FILE = "python_test_durations.tsv"
 BRANCH = "python-test-durations/refresh"
@@ -136,6 +137,8 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
         git(self.work, "config", "user.email", "fixture@example.invalid")
         (self.work / "scripts").mkdir()
         shutil.copy2(ROOT / SCRIPT, self.work / SCRIPT)
+        # The script holds the artifact to what the recorder of its checkout writes.
+        shutil.copy2(ROOT / RECORDER, self.work / RECORDER)
         (self.work / DURATIONS).write_text(CHECKED_IN)
         git(self.work, "add", ".")
         git(self.work, "commit", "-q", "-m", "start")
@@ -257,6 +260,23 @@ class OpenPythonTestDurationsPrTest(unittest.TestCase):
             with self.subTest(line=line):
                 self.re_record(RE_RECORDED + line)
                 self.assert_refused_before_anything_ran(self.run_script(), "a line the recorder does not write")
+
+    def test_a_file_the_recorder_would_not_write_back_is_refused(self):
+        for entries in (
+            "90\ttests/test_b.py\n100\ttests/test_a.py\n",
+            "100\ttests/test_a.py\n90\ttests/test_a.py\n",
+            f"{shards.MIN_RECORDED_SECONDS - 1}\ttests/test_a.py\n",
+            "007\ttests/test_a.py\n",
+            "0\ttests/test_a.py\n",
+        ):
+            with self.subTest(entries=entries):
+                self.re_record(shards.DURATIONS_HEADER + entries)
+                self.assert_refused_before_anything_ran(self.run_script(), "not one the recorder writes")
+
+    def test_a_recorder_that_does_not_run_is_a_refusal(self):
+        (self.work / RECORDER).write_text("raise SystemExit(3)\n")
+        self.re_record(RE_RECORDED)
+        self.assert_refused_before_anything_ran(self.run_script(), "not one the recorder writes")
 
     def test_a_file_without_the_recorders_header_is_refused(self):
         for text in (ENTRIES, "# Another header.\n" + ENTRIES, shards.DURATIONS_HEADER.splitlines(True)[0] + ENTRIES):

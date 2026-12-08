@@ -10,7 +10,9 @@
 # the file as data. It takes one regular file of the expected name, and refuses a directory with
 # anything else in it. It copies the file once and checks the copy: it refuses a byte the recorder
 # does not write (a NUL, for one), a start that is not byte for byte the header main's file has,
-# and a line `scripts/python_test_shards.py record` would not write. Then it puts the copy
+# a line that is not `<seconds><TAB><path>.py`, and a file that the recorder's `verify` mode says
+# the recorder does not write: its order, one line for each path, its least number of seconds, its
+# form of a number. Then it puts the copy
 # into the checkout and asks `make python-test-durations-compare` whether it moves the slowest
 # shard past the margin. Within the margin it changes nothing more. Otherwise it pushes the file to
 # one fixed branch and opens a pull request against main, or updates the branch, title and
@@ -27,6 +29,10 @@ readonly BASE_BRANCH="main"
 # request and updates it, and does not open a second for the same file.
 readonly REFRESH_BRANCH="python-test-durations/refresh"
 readonly COMPARE_TARGET="python-test-durations-compare"
+# The recorder: `verify <file>` exits 0 only when the file is, byte for byte, the one `record`
+# writes for the entries the file holds.
+readonly RECORDER_SCRIPT="scripts/python_test_shards.py"
+readonly RECORDER_VERIFY_MODE="verify"
 # A line of the durations file below its header: `<seconds><TAB><path of a Python file>`.
 readonly DURATIONS_LINE_RE=$'^[0-9]+\t[A-Za-z0-9_./-]+\\.py$'
 # The header is the lines of main's file down to its first line that is not a comment; awk reads
@@ -137,6 +143,12 @@ bad_line="$(tail -n "+${entries_from}" "${candidate}" | LC_ALL=C grep -Eavn "${D
 if [ "${grep_status}" -ne "${GREP_NO_LINE_SELECTED}" ]; then
   echo "❌ ERROR: the re-recorded durations file holds a line the recorder does not write:" >&2
   printf '%s\n' "${bad_line}" | head -n 1 >&2
+  exit 1
+fi
+# The lines have the recorder's form; now the file is one the recorder writes. The recorder of this
+# checkout says so. It reads the copy as data and writes nothing.
+if ! python3 "${REPO_ROOT}/${RECORDER_SCRIPT}" "${RECORDER_VERIFY_MODE}" "${candidate}" >/dev/null 2>&1; then
+  echo "❌ ERROR: the re-recorded durations file is not one the recorder writes: its order, a path on two lines, or a number of seconds it does not record." >&2
   exit 1
 fi
 

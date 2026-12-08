@@ -492,6 +492,66 @@ class CommandLineTest(unittest.TestCase):
                     self.assertIn("no test file", done.stderr)
                     self.assertNotIn("refresh=", done.stdout)
 
+    def verify(self, text: bytes) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as tmp:
+            durations = Path(tmp, "durations.tsv")
+            durations.write_bytes(text)
+            return self.run_script("verify", str(durations))
+
+    def test_verify_takes_a_file_record_writes(self):
+        header = shards.DURATIONS_HEADER
+        for text in (
+            header,
+            header + f"{shards.MIN_RECORDED_SECONDS}\ttests/test_a.py\n",
+            # A path the checkout does not have: the logs of the last runs can name a file main has since lost.
+            header + "100\tscripts/test_b.py\n90\ttests/no_such_test_file.py\n",
+            shards.record(["==> tests/test_a.py\nRan 3 tests in 41.6s\n"]),
+        ):
+            with self.subTest(text=text):
+                done = self.verify(text.encode())
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stdout, "")
+
+    def test_verify_refuses_a_file_record_does_not_write(self):
+        header = shards.DURATIONS_HEADER
+        for text in (
+            "",
+            "100\ttests/test_a.py\n",
+            header.splitlines(True)[0] + "100\ttests/test_a.py\n",
+            header + "90\ttests/test_b.py\n100\ttests/test_a.py\n",
+            header + "100\ttests/test_a.py\n90\ttests/test_a.py\n",
+            header + "100\ttests/test_a.py\n100\ttests/test_a.py\n",
+            header + f"{shards.MIN_RECORDED_SECONDS - 1}\ttests/test_a.py\n",
+            header + "0\ttests/test_a.py\n",
+            header + "007\ttests/test_a.py\n",
+            header + "12.0\ttests/test_a.py\n",
+            header + "1e2\ttests/test_a.py\n",
+            header + "twelve\ttests/test_a.py\n",
+            header + "12 tests/test_a.py\n",
+            header + "12\ttests/test_a.py",
+            header + "12\ttests/test_a.py\r\n",
+            header + "12\ttests/test_a.py\n\n",
+            header + "# a comment below the header\n12\ttests/test_a.py\n",
+            header + "12\ttests/test_a.py\n" + header,
+        ):
+            with self.subTest(text=text):
+                done = self.verify(text.encode())
+                self.assertEqual(done.returncode, shards.EXIT_NOT_RECORDED)
+                self.assertIn("is not a file `record` writes", done.stderr)
+
+    def test_verify_refuses_a_file_it_cannot_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done = self.run_script("verify", str(Path(tmp, "absent.tsv")))
+        self.assertEqual(done.returncode, shards.EXIT_NOT_RECORDED)
+        self.assertIn("cannot read", done.stderr)
+        done = self.verify(b"\xff\n")
+        self.assertEqual(done.returncode, shards.EXIT_NOT_RECORDED)
+        self.assertIn("cannot read", done.stderr)
+
+    def test_verify_takes_the_checked_in_file(self):
+        done = self.run_script("verify", str(DURATIONS_FILE))
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_anything_else_is_a_usage_error(self):
         for args in (
             (),
@@ -508,6 +568,8 @@ class CommandLineTest(unittest.TestCase):
             ("compare", "a", "b", "2", str(shards.MAX_WORKERS + 1)),
             ("compare", "a", "b", "2", "9" * 30),
             ("compare", "a", "b", "2", "4", "extra"),
+            ("verify",),
+            ("verify", "a", "b"),
         ):
             with self.subTest(args=args):
                 done = self.run_script(*args)

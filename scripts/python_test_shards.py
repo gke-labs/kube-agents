@@ -31,6 +31,14 @@ the shards leave the other shards' entries as they were. Use the logs of green r
 output that looks like another block. `make python-test-durations-refresh`
 downloads the logs (scripts/python_test_durations_refresh.py) and runs ``record``.
 
+``verify`` exits 0 only when a durations file is, byte for byte, the file
+``record`` writes for the entries the file holds: the header, the paths in
+order, each one time, each with a whole number of seconds that ``record``
+keeps. It reads the file and writes nothing, and does not ask whether a path
+exists. scripts/open_python_test_durations_pr.sh runs it on a file from another job:
+
+    python3 scripts/python_test_shards.py verify <durations file>
+
 ``compare`` says whether a re-recorded durations file is worth checking in,
 with the sweep's files on stdin:
 
@@ -122,7 +130,8 @@ FIELD_SEPARATOR = "\t"
 USAGE = (
     "usage: python_test_shards.py assign <durations-file> <k>/<n>   (files on stdin)\n"
     "       python_test_shards.py record <durations-file> <shard-log>...\n"
-    "       python_test_shards.py compare <checked-in-durations> <new-durations> <n> <workers>   (files on stdin)"
+    "       python_test_shards.py compare <checked-in-durations> <new-durations> <n> <workers>   (files on stdin)\n"
+    "       python_test_shards.py verify <durations-file>"
 )
 #: The end of the name a durations file being written has until it is whole.
 #: The name's middle is random (`tempfile.mkstemp`), so no file that is
@@ -132,6 +141,8 @@ PARTIAL_SUFFIX = ".partial"
 #: the owner's alone.
 NEW_FILE_MODE = 0o644
 EXIT_USAGE = 2
+#: `verify`: the file is not one `record` writes.
+EXIT_NOT_RECORDED = 1
 #: The sweep's paths are relative to this: the repository root.
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -273,6 +284,16 @@ def record(logs: list[str], previous: dict[str, float] | None = None) -> str:
     return DURATIONS_HEADER + "".join(lines)
 
 
+def is_recorded(text: str) -> bool:
+    """Whether `text` is, byte for byte, the file `record` writes for the
+    entries `text` holds: the header, the paths in order, each one time, with
+    a whole number of seconds that is not below MIN_RECORDED_SECONDS."""
+    try:
+        return record([], parse_durations(text)) == text
+    except ValueError:
+        return False
+
+
 def write_durations(path: Path, logs: list[str]) -> None:
     """Write the durations file at `path` from the logs' texts, keeping the
     entries no log covers of the files that still exist."""
@@ -329,6 +350,18 @@ def main(argv: list[str]) -> int:
             return EXIT_USAGE
         workers = int(argv[4])
         print(compare_report(*compare(files, current, refreshed, int(argv[3]), workers), workers))
+        return 0
+    if len(argv) == 2 and argv[0] == "verify":
+        try:
+            # No newline translation: a carriage return is a byte `record` does not write.
+            with open(argv[1], newline="") as durations:
+                text = durations.read()
+        except (OSError, ValueError) as error:
+            print(f"python_test_shards.py: cannot read {argv[1]}: {error}", file=sys.stderr)
+            return EXIT_NOT_RECORDED
+        if not is_recorded(text):
+            print(f"python_test_shards.py: {argv[1]} is not a file `record` writes", file=sys.stderr)
+            return EXIT_NOT_RECORDED
         return 0
     print(USAGE, file=sys.stderr)
     return EXIT_USAGE
