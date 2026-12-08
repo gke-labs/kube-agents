@@ -49,3 +49,16 @@ func ValidateTrigger(name, origin, stream, script string) error {
 	}
 	return nil
 }
+
+// ValidateChildScript is the child-script claim's own shape (#8282): the name
+// of one script in the child profile's spec.scripts, a DNS-1123 label and never
+// a path, as a trigger's script is. Every holder shares it: the grant that binds
+// it, the authority block that claims it, and the task credential that carries
+// it to the worker. An empty name is refused here; a holder with no claim
+// spells that by leaving the field out.
+func ValidateChildScript(script string) error {
+	if !ValidSubjectToken(script) {
+		return fmt.Errorf("child script %q is not a DNS-1123 label", script)
+	}
+	return nil
+}
