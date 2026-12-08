@@ -49,8 +49,8 @@ EVAL_CASES="${SCALE_EVAL_CASES:-true}"
 RUN_ID="nightly-${BUILD_ID:-manual-$(date -u +%Y%m%d%H%M%S)}"
 OUT="${ARTIFACTS:-$(mktemp -d)}/scale"
 # The tools the CI image lacks, each installed at a pinned version.
-TOFU_INSTALLER_URL="https://get.opentofu.org/install-opentofu.sh"
-TOFU_VERSION="1.12.6"
+# OpenTofu's pin and checksums live in the installer it runs.
+TOFU_INSTALLER="$REPO/hack/install-opentofu.sh"
 HELM_VERSION="v3.19.0"
 HELM_INSTALLER_URL="https://raw.githubusercontent.com/helm/helm/${HELM_VERSION}/scripts/get-helm-3"
 UV_VERSION="0.11.7"
@@ -67,9 +67,7 @@ log() { printf '%s ci-scale-nightly: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 ensure_tools() {
   if ! command -v tofu >/dev/null; then
     log "installing OpenTofu"
-    curl --proto '=https' --tlsv1.2 -fsSL "$TOFU_INSTALLER_URL" -o /tmp/install-opentofu.sh
-    chmod +x /tmp/install-opentofu.sh
-    /tmp/install-opentofu.sh --install-method standalone --opentofu-version "$TOFU_VERSION" >/dev/null
+    "$TOFU_INSTALLER" >/dev/null
   fi
   if ! command -v helm >/dev/null; then
     log "installing Helm"
