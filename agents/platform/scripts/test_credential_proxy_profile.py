@@ -880,6 +880,29 @@ class ProfileRouteTest(unittest.TestCase):
         self.set_gate(lifetime="forever")
         self.assertIn("A2A_TASK_CREDENTIAL_MAX_LIFETIME", self.refused_credential())
 
+    def test_a_project_target_is_refused_whole_until_the_broker_confines_one(self):
+        # #6667: the verifier reads a project target, and nothing mints one
+        # yet. Until the broker has a project confinement, the gate refuses the
+        # credential itself, for a cluster's kubectl, a gcloud read of its own
+        # project and a local command alike; nothing reaches the executor, and
+        # no route of the broker admits it.
+        project = CASES["a project target"]
+        for argv in (
+            ["kubectl", "get", "pods"],
+            ["gcloud", "container", "clusters", "list"],
+            ["gcloud", "compute", "instances", "list", "--project=proj-a"],
+            ["kubectl", "version", "--client"],
+        ):
+            with self.subTest(argv=argv):
+                status, body = self.post({"argv": argv}, token=project["token"])
+                self.assert_refused(status, body, credential_proxy.RULE_TASK_CREDENTIAL)
+                self.assertIn("target names no cluster", body["message"])
+        for path in broker_route_paths():
+            with self.subTest(path=path):
+                status, body = self.post({"argv": ["kubectl", "get", "pods"]}, token=project["token"], path=path)
+                self.assertEqual(403, status, body)
+        self.assertEqual([], self.executor.calls)
+
     def test_a_refused_credential_is_refused_even_for_a_local_command(self):
         # A presented credential that fails is loud, not a quiet downgrade to
         # local-only.
@@ -3134,7 +3157,8 @@ REPO_READ_WITH_A_PERMIT = CASES["a repository-read credential with a write permi
 class RepoReadCredentialTest(unittest.TestCase):
     """A repository-read credential (#8290): no target, the version-control read verbs alone.
 
-    Nothing mints it yet; the broker reads it a release ahead.
+    The dispatcher mints it for a read-tier task naming no cluster of a profile
+    that sets spec.repositoryReads.
     """
 
     _restore = staticmethod(ProfileRouteTest._restore)
@@ -3160,6 +3184,20 @@ class RepoReadCredentialTest(unittest.TestCase):
         self.assertIsNone(principal.task.target)
         self.assertIsNone(principal.task_target)
         self.assertEqual(frozenset(), principal.task.permits)
+
+    def test_an_opted_in_persons_turn_gives_up_nothing_for_repo_reads(self):
+        # An opted-in profile's interactive turn is minted a repository-read
+        # credential in place of a claims-only one. The claims-only one is no
+        # task: the gate hands back the principal unchanged, exactly what no
+        # credential gets, so it reaches no route the turn now loses. The
+        # repository-read one keeps the requester and adds the read verbs.
+        gate = CredentialProxyHandler.profile_gate
+        self.assertEqual(gate.admit(self.principal, None), gate.admit(self.principal, CLAIMS_ONLY["token"]))
+        with_requester = CASES["a repository-read credential with a requester"]
+        principal = gate.admit(self.principal, with_requester["token"])
+        self.assertTrue(principal.task.repo_read_only)
+        self.assertIsNotNone(principal.task.requester)
+        self.assertFalse(principal.task.interactive)
 
     def test_the_gate_still_binds_a_repo_read_credential_to_its_pod_and_tier(self):
         for identities in (
@@ -3416,6 +3454,32 @@ class ClaimsOnlyCredentialTest(unittest.TestCase):
                 with self.assertRaisesRegex(credential_proxy.TaskCredentialRefused, "names no target"):
                     gate.admit(self.principal, CLAIMS_ONLY["token"])
                 stub.bind.assert_called()
+
+    def test_the_gate_refuses_a_target_that_names_no_cluster(self):
+        # The gate's own guard, past the verifier: were the verifier to admit a
+        # target that names a project alone (#6667), the gate refuses it
+        # rather than reading it as a cluster. The verifier is stubbed to
+        # return the bound fixture's claims with each such target; binding
+        # stays the real one, so only the guard can refuse.
+        good = task_credential.verify(
+            CLAIMS_ONLY["token"], tuple(DOC["trusted"]), CLAIMS_ONLY["now"], DOC["max_lifetime_seconds"], DOC["skew_seconds"],
+        )
+        gate = CredentialProxyHandler.profile_gate
+        for name, target in (
+            ("a project alone", task_credential.TaskTarget("proj", "", "")),
+            ("no cluster", task_credential.TaskTarget("proj", "us-central1", "")),
+            ("no location", task_credential.TaskTarget("proj", "", "alpha")),
+        ):
+            claims = dataclasses.replace(good, target=target)
+            self.assertFalse(claims.target.is_cluster)
+            self.assertFalse(claims.claims_only or claims.report_only)
+            stub = mock.Mock(wraps=task_credential, TaskCredentialError=task_credential.TaskCredentialError)
+            stub.verify.return_value = claims
+            with self.subTest(target=name), mock.patch.object(gate, "_verifier", stub):
+                with self.assertRaisesRegex(credential_proxy.TaskCredentialRefused, "target names no cluster"):
+                    gate.admit(self.principal, CLAIMS_ONLY["token"])
+                stub.bind.assert_called()
+        self.assertTrue(task_credential.TaskTarget("proj", "us-central1", "alpha").is_cluster)
 
     def test_a_stripped_request_never_passes_a_claim_gated_check(self):
         # The planner's three-layer test, layer 3 (layers 1 and 2 are Go's

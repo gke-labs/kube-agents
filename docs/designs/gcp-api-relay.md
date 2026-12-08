@@ -547,7 +547,7 @@ the broker's MCP relay (`mcp_policy.py`), on the broker's credential.
   regex not anchored at both ends, a leading slash, a string path, a write method, an empty
   and a duplicate `rule_id` each raise.
 
-`test_credential_proxy.py`, in the existing `ThreadingHTTPServer` pattern with a fake upstream
+`test_credential_proxy_api.py`, in the existing `ThreadingHTTPServer` pattern with a fake upstream
 standing in for `monitoring.googleapis.com` and the real `GoogleApiRelay.fetch` pointed at it
 (`ApiRelayOverTheSocketTest`):
 

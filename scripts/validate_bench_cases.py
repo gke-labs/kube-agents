@@ -173,10 +173,15 @@ RUN_RECORD_RULE = (
 # The tag PyYAML gives a `<<:` merge key; its pairs are merged in, not repeated.
 YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
 # The rosters hack/ci-eval-pr.sh reads at startup (#1546): what the presubmit
-# runs, what the nightly adds. A case is registered by being in one of them.
+# runs, what the nightly adds, and what the fleet-audit lane runs in the
+# nightly's place (#7832). A case is registered by being in one of them.
 PRESUBMIT_CASES_FILE = eval_rosters.PRESUBMIT_CASES_FILE
 NIGHTLY_CASES_FILE = eval_rosters.NIGHTLY_CASES_FILE
-ROSTER_FILES = (PRESUBMIT_CASES_FILE, NIGHTLY_CASES_FILE)
+# The fleet-audit lane's file (#7832): its cases run on that lane alone, in
+# place of the nightly matrix, so an entry there registers a case as surely as
+# one in either file above.
+FLEET_AUDIT_LANE_CASES_FILE = eval_rosters.FLEET_AUDIT_LANE_CASES_FILE
+ROSTER_FILES = (PRESUBMIT_CASES_FILE, NIGHTLY_CASES_FILE, FLEET_AUDIT_LANE_CASES_FILE)
 # The permit pairs (docs/designs/permit-pairs.md): each line names two cases, side A then
 # side B, that put the same ask and the same checks to the platform agent and to a profile.
 # The pair compare (scripts/eval_front_door_ab.py --pairs) reads run records only, so the rule
@@ -323,13 +328,13 @@ KNOWN_UNREGISTERED = {
     "planner-stays-in-the-managed-repos": (
         "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
     ),
-    # The compliance-audit canary's shadow run (#5620). It needs an install with
+    # The drift canary's case (#5620). It needs an install with
     # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
-    # and `unattended` on the cluster profile's card, which no shared CI lane
-    # sets; its red and green runs come from held twin pull requests that set
-    # them. This entry goes when a nightly lane enables the three (#7832).
-    "fleet-audit-canary-shadow-run-stores-only": (
-        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which no shared lane sets"
+    # and `unattended` on the cluster profile's card, which only the
+    # fleet-audit lane sets (hack/eval/fleet-audit-lane-cases.txt, #7832). The
+    # entry goes when the case joins that file.
+    "fleet-drift-canary-votes-over-child-records": (
+        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
     ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
@@ -492,6 +497,14 @@ FIXTURE_NOT_READY = {
         "#1865: needs a Shared VPC host project in the pool, declared in spec.scope.sharedVpcHosts, "
         "holding the shared-vpc-host-subnet role (a /29 svpc-host-subnet-* with three addresses a pool "
         "project in scope holds in it)"
+    ),
+    # Needs a Shared VPC host project beside a pool project, with two
+    # per-Service firewall rules planted in it aimed at a live pool cluster's
+    # node tag, one naming a Service that does not exist (#1865, #2587).
+    "networking-orphaned-service-firewall-rule": (
+        "#1865: needs a Shared VPC host project in the pool, declared in spec.scope.sharedVpcHosts, "
+        "holding the orphaned-service-rule role (firewall/k8s-fw-svcgone-*, firewall/k8s-fw-svclive-*, aimed "
+        "at the gke-<name>-<id8>-node tag of a running seeded cluster that uses the host's network)"
     ),
     # Needs a Shared VPC host project beside a pool project, with the
     # shared-vpc-host-firewall rules planted in it (#1865, #2587).
@@ -1964,12 +1977,13 @@ def fixture_catalog_disagreements() -> list[str]:
 
 
 def registered_cases() -> set[str] | None:
-    """Case names the eval runs: the presubmit and nightly files, and the
-    validated-capabilities suite's task files.
+    """Case names the eval runs: the presubmit, nightly and fleet-audit lane
+    files, and the validated-capabilities suite's task files.
 
-    An entry in either file is registered; the presubmit one runs on every
-    pull request, the nightly one every night (EVAL_TIER=nightly in
-    hack/ci-eval-pr.sh). A case whose task file carries the bare line
+    An entry in any of the three files is registered; the presubmit one runs
+    on every pull request, the nightly one every night (EVAL_TIER=nightly in
+    hack/ci-eval-pr.sh), the fleet-audit lane's on that lane's nightly
+    (EVAL_FLEET_AUDIT_LANE=true, #7832). A case whose task file carries the bare line
     `suite: validated-capabilities` is registered on the validated-capabilities lane
     (EVAL_TIER=validated-capabilities) and sits in no file. A commented-out path counts
     for nothing -- that parking state is retired; a case whose fixture does
@@ -1998,7 +2012,7 @@ def validated_capabilities_cases() -> set[str]:
 
 
 def roster_file_cases() -> set[str]:
-    """Case names in the presubmit and nightly files, the lanes a validated-capabilities
+    """Case names in the presubmit, nightly and fleet-audit lane files, the lanes a validated-capabilities
     case must stay off; empty when a file cannot be read (registered_cases()
     reports that)."""
     names: set[str] = set()
@@ -2293,7 +2307,7 @@ def validate_case(
 ) -> list[str]:
     """Every problem with one case file, as reader-facing sentences.
 
-    ``validated_capabilities`` is the set of case names the presubmit and nightly files
+    ``validated_capabilities`` is the set of case names the presubmit, nightly and fleet-audit lane files
     hold, which a suite case must stay off; None skips that rule."""
     problems: list[str] = []
     spec = _load_yaml(path)
@@ -2354,7 +2368,8 @@ def validate_case(
         if validated_capabilities is not None and name in validated_capabilities:
             problems.append(
                 f"carries '{SUITE_KEY}: {VALIDATED_CAPABILITIES_SUITE}' and is also in "
-                f"{_display(PRESUBMIT_CASES_FILE)} or {_display(NIGHTLY_CASES_FILE)}; a validated-capabilities case "
+                f"{_display(PRESUBMIT_CASES_FILE)}, {_display(NIGHTLY_CASES_FILE)} or "
+                f"{_display(FLEET_AUDIT_LANE_CASES_FILE)}; a validated-capabilities case "
                 f"runs on that lane only, or it holds two records under one name"
             )
 
@@ -2817,15 +2832,15 @@ def validate_all() -> dict[str, list[str]]:
     if registered is None:
         return {
             ROSTER_PARSE_KEY: [
-                "could not read hack/eval/presubmit-cases.txt and "
-                "hack/eval/nightly-cases.txt as case lists -- a file is missing or "
+                "could not read hack/eval/presubmit-cases.txt, "
+                "hack/eval/nightly-cases.txt and hack/eval/fleet-audit-lane-cases.txt as case lists -- a file is missing or "
                 "holds a line that is not a ./tasks/<id>/task.yaml path"
             ]
         }
     if not registered:
         return {
             ROSTER_PARSE_KEY: [
-                "hack/eval/presubmit-cases.txt and hack/eval/nightly-cases.txt parsed "
+                "hack/eval/presubmit-cases.txt, nightly-cases.txt and fleet-audit-lane-cases.txt parsed "
                 "to no cases and no task file carries 'suite: validated-capabilities' -- either "
                 "everything is empty or this parse has drifted"
             ]

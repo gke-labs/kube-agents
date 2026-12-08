@@ -26,10 +26,12 @@ import (
 // the day's newest.
 // A reply in that thread is then answered with the report as
 // <untrusted_report>, so the bridge writes only into a thread of a channel
-// this install's chat backend serves, its home channel: a write naming any
-// other channel is refused. Whether the gateway in fact posted in that
-// thread is not something the bridge can tell, so within the home channel
-// the gateway's word is taken. Nothing here starts a turn.
+// this install's chat backend serves, its home channel or a channel the
+// schedule destinations table names for the platform
+// (report_incident_destinations.go): a write naming any other channel is
+// refused. Whether the gateway in fact posted in that thread is not
+// something the bridge can tell, so within a served channel the gateway's
+// word is taken. Nothing here starts a turn.
 const (
 	// IncidentSlackHomeEnv, IncidentGchatHomeEnv, IncidentSlackHomeFileEnv
 	// and IncidentGchatHomeFileEnv name the served channels
@@ -191,12 +193,20 @@ func slackTS(s string) bool {
 }
 
 // hostsIncidentChat reports whether chatID is a channel this install's chat
-// backend serves on platform: its Slack or Google Chat home channel, set on
-// the CR or learned by the gateway and projected into the pod.
+// backend serves on platform: its home channel there, or a channel the
+// schedule destinations table names for platform. The table is opened only
+// for a channel that is not a home channel.
 func (b *Bridge) hostsIncidentChat(platform, chatID string) bool {
 	if chatID == "" {
 		return false
 	}
+	return b.incidentHomeChat(platform, chatID) || b.incidentDestinationChat(platform, chatID)
+}
+
+// incidentHomeChat reports whether chatID is the install's Slack or Google
+// Chat home channel, set on the CR or learned by the gateway and projected
+// into the pod.
+func (b *Bridge) incidentHomeChat(platform, chatID string) bool {
 	switch platform {
 	case lib.NotifyPlatformSlack:
 		if home := strings.TrimSpace(b.cfg.IncidentSlackHome); home != "" && home == chatID {

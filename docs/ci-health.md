@@ -716,7 +716,9 @@ than read only as "not evaluated" on every pull request.
 A repetition graded `infra` under a reason that leads with
 `KUBE_AGENTS_FORGE_UNAVAILABLE` is a forge repetition: every check that errored
 did so because a forge read failed for a while during grading (a 5xx, a dropped
-connection, a GitHub rate limit on grading's own token). It is not a storm
+connection, a GitHub rate limit on grading's own token), or the forge refused
+the case's own pull-request open on the App installation's rate limit after
+its branch was pushed (#7379). It is not a storm
 repetition either, so the storm rule and the pass-rate denominators leave it
 out, and a case whose ungraded repetitions are of this kind, with no storm
 repetition, is classed `forge-unavailable` on the run page (its Do is a
