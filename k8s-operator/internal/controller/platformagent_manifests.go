@@ -5668,8 +5668,9 @@ func safeSandboxEnvOverrides(custom []corev1.EnvVar) []corev1.EnvVar {
 	//     thread, the thread's cards show as one plan message, and Slack shows
 	//     a session status and title on the thread.
 	//   - Harness messages: the harness's own Slack messages (the
-	//     scheduled-report wrapper, the heartbeat, restart and shutdown
-	//     notices, command and system replies) are reworded or left out.
+	//     scheduled-report wrapper, the heartbeat's tool trace, the
+	//     back-online notices, and the steer and provider-auth failure
+	//     replies) are reworded or left out.
 	//   - Finished answers: a completed card's answer posts as its first
 	//     sentence in bold with the rest in a collapsed "why" fold and a
 	//     closing question below it, in the same thread, with the same text.

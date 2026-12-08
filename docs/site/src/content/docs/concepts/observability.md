@@ -446,7 +446,7 @@ What the two reach depends on the process. From the gateway the stdout is the co
 
 An install that cannot send telemetry can still share how it is doing: `scripts/feedback-summary.sh` prints one fenced Markdown block, short enough to read in full before pasting it into an email or a chat message. It writes nothing.
 
-It reads the `PlatformAgent` resource with `kubectl get`. Unless `--no-exec` is given, it also reads the cluster's object counts and runs `kubectl exec` into the credential broker pod for its metrics on port `8766`, and into the gateway pod for the task feed and the inference gateway's metrics. A section whose source cannot be read prints as `unavailable` (the `scale` line is omitted when unread), one line on stderr says why. A task count with a `+` means the feed was cut at its ceiling.
+It reads the `PlatformAgent` resource with `kubectl get`. Unless `--no-exec` is given, it also reads the cluster's object counts and runs `kubectl exec` into the credential broker pod for its metrics on port `8766`. It also runs `kubectl exec` into the gateway pod for the task feed, the inference gateway's metrics and the cron store's active job count. A section whose source cannot be read prints as `unavailable` (the `scale` and `active schedules` lines are omitted when unread), one line on stderr says why. A task count with a `+` means the feed was cut at its ceiling.
 
 ```bash
 scripts/feedback-summary.sh --namespace kubeagents-system
@@ -458,13 +458,17 @@ The `reasoning effort:` line under `model:` is the effort configured on that mod
 
 The performance figures open with the token and spend totals since install, read from `status.usage`, which survive a LiteLLM restart; the live LiteLLM figures beneath them do not.
 
+The `active schedules:` line under the scale counts is the number of jobs the Platform Agent's scheduler may fire. The script counts every profile's `cron/jobs.json` inside the gateway pod. It does not count a job that is disabled, paused, completed or in error, and it does not count AgentSchedule objects.
+
+The `tasks (14 days):` line counts the board's cards by state. The `by trigger:` line under it splits the same cards by the origin the board stamped on each card. `cron` is a scheduler-started run. `event` is a cluster event, drift or a claimed GitHub issue. `chat` is chat, a console or an agent-API caller. `unknown` is a card with no stamp: a card filed before the board stamped origins, or a card whose session has no recorded origin. The line lists the triggers above zero.
+
 One `proposals by origin:` line follows the readings. It lists the origins above zero and ends `(as the agent reports)`. It reads `none` when all nine are zero and `no reading` when the status has none.
 
 The operator publishes its own reading of the broker's counter as `status.usage.topTools` every five minutes: the five largest pairs, summed across the broker pods it read. The script prints that list when it cannot read the broker itself, `--no-exec` included, and the in-chat `/feedback summary` always prints it from there, line for line the same block; a status with no list prints `unavailable`.
 
 The script needs more than a read of the resource for a full block. The broker and gateway reads run `kubectl exec`, so they need `pods/exec` (and `pods` list) in the install's namespace; the `scale` line needs cluster-wide `list` on namespaces, deployments, pods, nodes and CustomResourceDefinitions. The resource read alone still prints the counters, the readings and the status's tools list.
 
-It names no cluster, project, namespace, user or workload: the script refuses to print, with exit code 3, if the resource's name or namespace, or any string from the spec blocks that name the install (`harness`, `scope`, `integration`, `security`, `chat`, `telemetry`, `networkPolicy`), appears in the block outside the `model:` and `proposals by origin:` lines as a whole token; booleans, numbers, strings under three characters and the block's own vocabulary are not checked, and the `deployment` block is not read because nothing the block prints draws from it. The task feed is the Platform Agent's own board; per-conversation session pods keep no board.
+It names no cluster, project, namespace, user or workload: the script refuses to print, with exit code 3, if the resource's name or namespace, or any string from the spec blocks that name the install (`harness`, `scope`, `integration`, `security`, `chat`, `telemetry`, `networkPolicy`), appears in the block outside the `model:`, `reasoning effort:`, `proposals by origin:`, `by trigger:` and `active schedules:` lines as a whole token; booleans, numbers, strings under three characters and the block's own vocabulary are not checked, and the `deployment` block is not read because nothing the block prints draws from it. The task feed is the Platform Agent's own board; per-conversation session pods keep no board.
 
 ## Where to go next
 
