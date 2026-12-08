@@ -1,9 +1,9 @@
 # Reads with no cluster from profile work
 
-A proposal for decision. It says how profile work makes the reads that one task for each cluster
-cannot make: the reads of a project that name no cluster. The security approver answers each row
-of [Decisions](#decisions) with yes or no. Rows 1, 4, 6, 7, 8, 9, 17 and 18 each state a
-choice, with the proposed one named.
+A design, decided. It says how profile work makes the reads that one task for each cluster
+cannot make: the reads of a project that name no cluster. Each row of [Decisions](#decisions)
+has the security approver's answer (see [Decided](#decided)). Rows 1, 4, 6, 7, 8, 9, 17 and 18
+each state a choice, with the proposed one named; the proposed one is the answer on each.
 
 The proposal is one new target shape, a project target, for the reads of one project. It adds
 no route and no read to a credential that has no target, it gives no task a read on a folder or
@@ -174,6 +174,18 @@ rows above have the result.
   then holds no cluster child by the verifier too: the cluster page of #7175 has a case for
   such a parent, and with row 10 and this check that case lists nothing.
 
+bnaylor answered every other row on 2026-12-04
+([the record on #6667](https://github.com/gke-labs/kube-agents/issues/6667#issuecomment-7424987305)):
+
+- Rows 2, 3, 5, 6, 7, 8, 10, 17 and 19: yes, as proposed. Where a row states a choice, the proposed
+  one is the answer.
+- Row 4's open point: on an install with no `spec.scope`, a project target admits the management
+  project only.
+- Rows 1 and 18 ([#5424](https://github.com/gke-labs/kube-agents/issues/5424#issuecomment-7423073161)):
+  this document is the design for a built-in schedule's top task and its children. #5424 keeps a
+  person's project-wide turn, decided later, and row 4 refuses it until then.
+- Row 9 has its answer in the review of #7130.
+
 ### An excluded cluster in a moved audit or watch
 
 The record for `spec.scope.exclude.clusters` names these reads of sweeps that still cover an
@@ -266,7 +278,7 @@ For #6667:
    sweep that reads a project with no cluster runs as a profile task on a nightly lane, and its
    pair passes in 3 consecutive nightly runs. Not there today: a profile that takes a project
    target and lists `read` and `unattended`; the `fleet-audit` profile is off by default
-   and sets no `spec.delegates`; the built-in schedule table is empty; no lane sets
+   (it sets `spec.delegates` since #5620); the built-in table holds only the shadow compliance-audit canary; no lane sets
    `A2A_AGENT_SCHEDULES`.
 5. These state the project target: `spec-subagent-profiles.md`, `spec-profiles-dispatch.md`,
    `multi-project-scope.md`, `09-capability-envelope.md` (the scope of a grant), the conformance
@@ -291,7 +303,7 @@ list for a credential with no target; the role set of the listing filter; the re
 whose own target is excluded or held, and that a metadata read does not apply a hold; that the
 broker reads only excluded clusters from the scope file, and the holds from the hold file, for
 callers other than the `scope` role; the IAM roles that Terraform binds on a scoped project;
-the empty built-in schedule table; the `fleet-audit` profile's parameters and its persona's
+the built-in schedule table (the shadow canary alone); the `fleet-audit` profile's parameters and its persona's
 rule on `kubectl` and `gcloud`; section 8 of `scheduling-on-profiles.md`; the attenuation rule
 in the architecture specification.
 

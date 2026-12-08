@@ -51,6 +51,40 @@ func userSubmission() ScheduleSubmission {
 	}
 }
 
+// The AgentSchedule each submission fixture was rendered from, as the API
+// server serves it to the gateway's watch, for the gateway's schedule check
+// to hold the submission to (a2a/gateway TestTheOperatorsSubmissionsPassTheScheduleCheck).
+// A built-in carries the origin label and the PlatformAgent as controller,
+// as the PlatformAgent reconciler renders it.
+const (
+	triggerScheduleFixturePath       = "../../../a2a/lib/testdata/rendered-trigger-schedule.json"
+	triggerScheduleScriptFixturePath = "../../../a2a/lib/testdata/rendered-trigger-schedule-script.json"
+	triggerScheduleUserFixturePath   = "../../../a2a/lib/testdata/rendered-trigger-schedule-user.json"
+)
+
+func TestTheTriggerScheduleFixturesAreTheSubmissionsSchedules(t *testing.T) {
+	builtin := func(sched *agentv1alpha1.AgentSchedule) *agentv1alpha1.AgentSchedule {
+		sched.Labels = map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginBuiltin}
+		sched.OwnerReferences = []metav1.OwnerReference{{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent",
+			Name: "platform-agent", UID: "00000000-0000-0000-0000-000000000001", Controller: ptr.To(true)}}
+		return sched
+	}
+	user := userSubmission().Schedule
+	user.Labels = map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginUser}
+	for path, sched := range map[string]*agentv1alpha1.AgentSchedule{
+		triggerScheduleFixturePath:       builtin(submitterSubmission().Schedule),
+		triggerScheduleScriptFixturePath: builtin(scriptSubmission().Schedule),
+		triggerScheduleUserFixturePath:   user,
+	} {
+		sched.TypeMeta = metav1.TypeMeta{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "AgentSchedule"}
+		body, err := json.MarshalIndent(sched, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkFixture(t, path, string(body)+"\n")
+	}
+}
+
 // TestTheUserTriggerSubmitFixtureIsWhatTheOperatorSends writes the bytes the
 // operator sends for a user schedule's run, for a2a/lib to decode strictly
 // and validate as a user schedule's submission.

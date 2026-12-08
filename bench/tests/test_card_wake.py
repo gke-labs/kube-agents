@@ -1104,3 +1104,20 @@ def test_merge_keeps_the_split_across_sessions_when_both_turns_have_one() -> Non
     assert merged.tokens["cached"] == 390
     assert scoring._tokens_split(merged.tokens) is True
 
+
+
+def test_merged_tokens_keep_usage_partial_a_flag_across_turns() -> None:
+    # Summed as a number, three partial turns would make usage_partial 3 (and
+    # False + True 1), and scoring._tokens_partial counts only ``is True``.
+    tokens: dict = {}
+    for _ in range(3):
+        card_wake._add_tokens(tokens, {"input": 10, "usage_partial": True})
+    assert tokens["usage_partial"] is True and tokens["input"] == 30
+    mixed: dict = {}
+    card_wake._add_tokens(mixed, {"usage_partial": False})
+    card_wake._add_tokens(mixed, {"usage_partial": True})
+    assert mixed["usage_partial"] is True
+    whole: dict = {}
+    card_wake._add_tokens(whole, {"usage_partial": False})
+    card_wake._add_tokens(whole, {"usage_partial": False})
+    assert whole["usage_partial"] is False

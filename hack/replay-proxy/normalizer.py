@@ -91,8 +91,11 @@ OPAQUE_CLASS = "OPAQUE"
 # comment's `lastrowid` (deploy/docker/patches/kanban_comment_status.py), one
 # counter for the whole install's board, so it counts every comment earlier
 # runs left (the Nov 10 lane trial recorded 41 and replayed 43, 44, 45).
+# `build-id` is the label the bench fixtures put on what they plant (a
+# namespace, the monitoring fixture's alert policy): the Prow build id. The
+# text form (`build-id: "<n>"`) already keys through KEYED_NUMBER_TEXT_RE's `id`.
 KEYED_NUMBER_KEYS = ("pid", "PID", "run_id", "id", "comment_id", "resourceVersion", "generation",
-                     "observedGeneration")
+                     "observedGeneration", "build-id")
 # Any key ending in this is a run id too (`current_run_id`, `parent_run_id`).
 RUN_ID_SUFFIX = "_run_id"
 # Kanban card history: heartbeat entries are liveness pings on a timer, so how
@@ -141,6 +144,21 @@ GCLOUD_PROGRESS_LINE_RE = re.compile(r"^Fetching server config for [a-z0-9-]+$")
 TOOL_ROLE = "tool"
 SKILL_VIEW_TOOL = "skill_view"
 SKILL_LISTING_KEYS = ("linked_files", "available_files")
+# Hermes' search_files(target="files") lists paths in ripgrep's parallel-walk
+# order by default (order="discovery", tools/file_operations_search.py
+# `_search_files_rg`), which differs from install to install for the same files.
+# Its `files` are sorted for the key (sorted_file_search) only for a call left in
+# that order, and only when the result is just `total_count` and every one of
+# those `files`: a truncated or paged result is a walk-order subset, and
+# order="modified" is newest-first, which means something.
+SEARCH_FILES_TOOL = "search_files"
+SEARCH_TARGET_ARG = "target"
+# Hermes' _handle_search_files maps the alias "find" to "files" (tools/file_tools.py).
+SEARCH_TARGETS_FILES = ("files", "find")
+SEARCH_ORDER_ARG = "order"
+SEARCH_DISCOVERY_ORDER = "discovery"
+SEARCH_FILES_KEY = "files"
+SEARCH_TOTAL_KEY = "total_count"
 NUMBER_CLASS = "NUM"
 # A swapped number with at least this many digits counts as repeated wherever an
 # answer has it as a whole token (`kill 4821`). A shorter one counts only next
@@ -194,7 +212,8 @@ AGE_WORD_UNITS = {"second": "s", "minute": "m", "hour": "h", "day": "d", "week":
 # unnumbered token: a card polled 50 s or 70 s after the attempt keys alike.
 # Only on that heading line, with real or JSON-escaped line breaks.
 ATTEMPT_HEADING_AGE_RE = re.compile(
-    r"((?:^|(?<=\\n))### Attempt \d+ (?:—|\\u2014) (?:(?!\\n)[^\n])*?, \d{4}-\d{2}-\d{2} \d{2}:\d{2}, )"
+    # `\x00` is CELL_START_MARK: a heading never reads across two table cells.
+    r"((?:^|(?<=\\n))### Attempt \d+ (?:—|\\u2014) (?:(?!\\n)[^\n\x00])*?, \d{4}-\d{2}-\d{2} \d{2}:\d{2}, )"
     r"(just now|(\d+[mhd]) ago)(\))(?=$|\n|\\n|\\?\")",
     re.MULTILINE,
 )
@@ -208,6 +227,31 @@ HEADER_CELL_RE = re.compile(r"\S+(?: \S+)*")
 UPPER_HEADER_RE = re.compile(r"^[ A-Z0-9()_/.%-]+$")
 DESCRIBE_EVENTS_HEADER_RE = re.compile(r"^\s*Type\s+Reason\s+Age\s+From\s+Message\s*$")
 DASH_RULE_RE = re.compile(r"^[\s-]+$")
+# kubectl pads each column to its longest raw cell, so a renamed IP or pod
+# name one character longer shifts every later column. realign_tables
+# re-pads such a table to its normalized cells: cells at least
+# TABLE_MIN_GAP spaces apart, rewritten TABLE_COLUMN_GAP apart (kubectl's
+# tabwriter padding), only when every row has a non-blank cell at each
+# header column start.
+TABLE_MIN_COLUMNS = 2
+TABLE_MIN_GAP = 2
+TABLE_COLUMN_GAP = 3
+TABLE_CELL_GAP_RE = re.compile(r" {%d,}" % TABLE_MIN_GAP)
+# Every header cell names a column; a cell with no letter (`5`, `1/1`) is data.
+HEADER_NAME_RE = re.compile(r"[A-Za-z]")
+# Starts a re-padded table's header line in the key, so a table left as
+# written never keys like one re-padded. Empty brackets: PLACEHOLDER_RE needs
+# a character between them, so restore and the placeholder checks never see it.
+TABLE_MARKER_BRACKETS = OPEN + CLOSE
+TABLE_MARKER = TABLE_MARKER_BRACKETS + " "
+# Put in place of the first space of each gap before a row's cell (same
+# length, so age_columns still reads positions) while the rules run, and split
+# on after: no rule matches it, so none reads across two cells, and each row
+# splits back into its own cells whatever a rule does inside one.
+CELL_START_MARK = "\x00"
+# Whitespace other than a space: a line holding any is never part of a table
+# (a cell of `\r` alone would read as a cell, then strip away).
+NON_SPACE_WHITESPACE_RE = re.compile(r"[^\S ]")
 
 # Timestamps become how far they are from the request time, unnumbered:
 # whether a certificate expired is what matters, not which second it did.
@@ -518,6 +562,9 @@ STAMP_RE = re.compile(
 STAMP_MIN_PREFIX_DIGITS = 8
 DIGIT_RUN_RE = re.compile(r"(?<!\d)\d{" + str(STAMP_MIN_PREFIX_DIGITS) + r",}(?!\d)")
 
+# A Cloud Monitoring alert policy or condition id: a decimal uint64.
+ALERT_ID_DIGITS = r"\d{15,20}"
+
 # (class, pattern, group): identifier classes in the order they are applied.
 # Longer, more specific shapes go first. `group` is the part replaced; the
 # rest of the match stays literal (a pod keeps its workload name).
@@ -546,6 +593,16 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     ("TASK", re.compile(r"\bt_[0-9a-f]{8}\b"), 0),
     ("A2ATASK", re.compile(r"\btask-[0-9a-f]{16}\b"), 0),
     ("INJ", re.compile(r"\binj-\d+\b"), 0),
+    # Cloud Monitoring alert policy and condition ids, created afresh by
+    # bench/tf/prebuilt/monitoring-alert-policy on every run:
+    # alertPolicies/<id>[/conditions/<id>]. The condition is matched after the
+    # policy, so its policy id may already be a placeholder. An answer links the
+    # same policy in the Cloud Console (`…/monitoring/alerting/policies/<id>?project=…`),
+    # where a whole-token swap does not reach an id that follows `/`.
+    ("ALERTPOLICY", re.compile(r"\balertPolicies/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
+    ("ALERTPOLICY", re.compile(r"/monitoring/alerting/policies/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
+    ("ALERTCOND", re.compile(r"\balertPolicies/(?:" + ALERT_ID_DIGITS + r"|" + re.escape(OPEN) + r"[A-Za-z0-9_]+"
+                             + re.escape(CLOSE) + r")/conditions/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
     (NAP_CLASS, NAP_POOL_RE, 1),
     (MIG_CLASS, MIG_RE, 1),
     (POD_RANGE_CLASS, POD_RANGE_RE, 1),
@@ -793,6 +850,117 @@ def progress_lines_last(text: str) -> str:
     if not rest:
         return text
     return LINE_BREAK.join([rest] + progress)
+def table_header_starts(line: str) -> List[int]:
+    """The start column of each cell when `line` is a table header (as age_header_spans reads one), else []."""
+    if not (UPPER_HEADER_RE.match(line) or DESCRIBE_EVENTS_HEADER_RE.match(line)):
+        return []
+    cells = list(HEADER_CELL_RE.finditer(line))
+    if len(cells) < TABLE_MIN_COLUMNS or not all(HEADER_NAME_RE.search(m.group(0)) for m in cells):
+        return []
+    return [m.start() for m in cells]
+
+
+def row_fits(line: str, starts: List[int]) -> bool:
+    """Whether raw `line` has a non-blank cell starting at each of `starts`, TABLE_MIN_GAP spaces after the last.
+
+    A blank cell, a cell spilling past the next column, or a gap of TABLE_MIN_GAP
+    spaces inside any cell but the last fails it: the normalized row is split
+    on such gaps, so each must be a column boundary.
+    """
+    if line[: starts[0]].strip() or NON_SPACE_WHITESPACE_RE.search(line):
+        return False
+    for i, start in enumerate(starts):
+        if len(line) <= start or line[start] == " ":
+            return False
+        if i and line[start - TABLE_MIN_GAP : start] != " " * TABLE_MIN_GAP:
+            return False
+        if i + 1 < len(starts) and TABLE_CELL_GAP_RE.search(line[start : starts[i + 1]].rstrip()):
+            return False
+    return True
+
+
+def table_regions(raw: str) -> List[Tuple[int, int, List[int]]]:
+    """(header line, end line, column starts) of each table in `raw` to re-pad.
+
+    A table is a header line and at least one line after it, up to the next
+    blank line; a header-shaped line inside it is a row, so an all-caps row
+    (`TOTAL  5`) is read against the header above it, never as a header of its
+    own, and a header-shaped line under a line with gaps is not a header.
+    Every line must fit the header's column starts (row_fits).
+    """
+    if CELL_START_MARK in raw:
+        return []
+    lines = raw.split("\n")
+    regions = []
+    index = 0
+    while index < len(lines):
+        # A line with gaps just above would be a header this rule does not read
+        # (`CPU(cores)`), so a line below it is a row of that table.
+        above = lines[index - 1].strip() if index else ""
+        starts = [] if TABLE_CELL_GAP_RE.search(above) else table_header_starts(lines[index])
+        end = index + 1
+        if not starts:
+            index = end
+            continue
+        while end < len(lines) and lines[end].strip():
+            end += 1
+        if end - index > 1 and all(row_fits(lines[k], starts) for k in range(index, end)):
+            regions.append((index, end, starts))
+        index = end
+    return regions
+
+
+def mark_cell_starts(raw: str, regions: List[Tuple[int, int, List[int]]]) -> str:
+    """`raw` with CELL_START_MARK for the first space of each gap before a row's cell (row_fits found two there)."""
+    lines = raw.split("\n")
+    for index, end, starts in regions:
+        for k in range(index + 1, end):
+            line = lines[k]
+            for start in starts[1:]:
+                at = start - TABLE_MIN_GAP
+                line = line[:at] + CELL_START_MARK + line[at + 1 :]
+            lines[k] = line
+    return "\n".join(lines)
+
+
+def realign_tables(text: str, regions: List[Tuple[int, int, List[int]]]) -> str:
+    """Re-pad each table of `regions` in `text` (normalized from mark_cell_starts) to its normalized cells.
+
+    Rows split at CELL_START_MARK, so each keeps exactly its raw cells; the
+    header (left unmarked for age_columns) splits on its gaps, which no rule
+    adds. A table re-padded starts with TABLE_MARKER. One whose header a rule
+    shortened a gap of is left as written, its marks spaces again.
+    """
+    lines = text.split("\n")
+    for index, end, starts in regions:
+        header = TABLE_CELL_GAP_RE.split(lines[index].strip())
+        if len(header) != len(starts):
+            for k in range(index + 1, end):
+                lines[k] = lines[k].replace(CELL_START_MARK, " ")
+            continue
+        cells = [header] + [[cell.strip(" ") for cell in lines[k].split(CELL_START_MARK)] for k in range(index + 1, end)]
+        widths = [max(len(row[col]) for row in cells) + TABLE_COLUMN_GAP for col in range(len(starts) - 1)]
+        for k, row in zip(range(index, end), cells):
+            lines[k] = " " * starts[0] + "".join(c.ljust(w) for c, w in zip(row, widths)) + row[-1]
+        lines[index] = TABLE_MARKER + lines[index]
+    return "\n".join(lines)
+
+
+def json_document_and_tail(text: str) -> Tuple[Any, Optional[str]]:
+    """A tool result's JSON document and the text Hermes appended after it (None when nothing was).
+
+    (None, None) when `text` does not start with JSON. A notice Hermes appends to
+    a result (the iteration-budget warning, toolguard guidance, its tool-loop
+    warning) makes the whole text unparseable, so the document is decoded alone.
+    """
+    parsed = Normalizer.parse_json_document(text)
+    if parsed is not None:
+        return parsed, None
+    try:
+        parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
+    except ValueError:
+        return None, None
+    return parsed, text.lstrip()[end:]
 
 
 def sorted_skill_listings(text: str) -> str:
@@ -803,14 +971,9 @@ def sorted_skill_listings(text: str) -> str:
     is JSON followed by text: its JSON is sorted and written in canonical form, so two pods'
     copies key alike whichever needed the sort, and the appended text is kept as it is.
     """
-    parsed = Normalizer.parse_json_document(text)
-    tail = None
+    parsed, tail = json_document_and_tail(text)
     if parsed is None:
-        try:
-            parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
-        except ValueError:
-            return text
-        tail = text.lstrip()[end:]
+        return text
     if not isinstance(parsed, dict):
         return text
     moved = False
@@ -833,7 +996,28 @@ def ls_parent_entry(m: "re.Match[str]") -> bool:
     line_start = text.rfind("\n", 0, m.start()) + 1
     line_end = text.find("\n", m.end())
     tail = text[m.end():] if line_end < 0 else text[m.end():line_end]
-    return tail == LS_PARENT_ENTRY_TAIL and bool(LS_PARENT_ENTRY_HEAD_RE.match(text[line_start:m.start()]))
+    # A table row's cell marks stand for spaces (mark_cell_starts).
+    head = text[line_start:m.start()].replace(CELL_START_MARK, " ")
+    return tail == LS_PARENT_ENTRY_TAIL and bool(LS_PARENT_ENTRY_HEAD_RE.match(head))
+
+
+def sorted_file_search(text: str) -> str:
+    """A complete search_files file listing with its `files` sorted; any other text as it is.
+
+    A listing Hermes appended a notice to is written in canonical form and the
+    notice kept, as sorted_skill_listings does, so two runs' copies key alike.
+    """
+    parsed, tail = json_document_and_tail(text)
+    if not (isinstance(parsed, dict) and set(parsed) == {SEARCH_TOTAL_KEY, SEARCH_FILES_KEY}):
+        return text
+    files = parsed[SEARCH_FILES_KEY]
+    if not (isinstance(files, list) and all(isinstance(f, str) for f in files)
+            and parsed[SEARCH_TOTAL_KEY] == len(files)):
+        return text
+    parsed[SEARCH_FILES_KEY] = sorted(files)
+    if tail is not None:
+        return json.dumps(parsed, sort_keys=True, ensure_ascii=False) + tail
+    return text if files == parsed[SEARCH_FILES_KEY] else json.dumps(parsed, ensure_ascii=False)
 
 
 def time_bucket(when: float, now: float) -> str:
@@ -959,14 +1143,9 @@ def without_similar_files(text: str) -> Tuple[str, List[str]]:
     written in canonical form, with or without a list to drop, so two runs'
     copies key alike, and the appended text is kept as it is.
     """
-    parsed = Normalizer.parse_json_document(text)
-    tail = None
+    parsed, tail = json_document_and_tail(text)
     if parsed is None:
-        try:
-            parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
-        except ValueError:
-            return text, []
-        tail = text.lstrip()[end:]
+        return text, []
     error = parsed.get(READ_FILE_ERROR_KEY) if isinstance(parsed, dict) else None
     if not (isinstance(error, str) and error.startswith(READ_FILE_NOT_FOUND_PREFIX)):
         return text, []
@@ -988,14 +1167,9 @@ def without_queue_fields(text: str) -> Tuple[str, bool, Any]:
     else it might write is read as a wait. A result Hermes appended a notice to
     is written in canonical form and the notice kept, as without_similar_files does.
     """
-    parsed = Normalizer.parse_json_document(text)
-    tail = None
+    parsed, tail = json_document_and_tail(text)
     if parsed is None:
-        try:
-            parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
-        except ValueError:
-            return text, False, None
-        tail = text.lstrip()[end:]
+        return text, False, None
     if not (isinstance(parsed, dict) and all(k in parsed for k in KANBAN_CREATE_RESULT_KEYS)):
         return text, False, None
     held = QUEUED_FIELD in parsed or QUEUE_FIELD in parsed
@@ -1366,6 +1540,8 @@ class Normalizer:
         self.skill_view_calls: Set[str] = set()
         # The tool_call ids of the kanban_create calls walked so far (walk_message).
         self.kanban_create_calls: Set[str] = set()
+        # The tool_call ids of the discovery-order file searches walked so far (walk_message).
+        self.file_search_calls: Set[str] = set()
 
     # -- structure ---------------------------------------------------------
     #
@@ -1394,11 +1570,13 @@ class Normalizer:
     def walk_message(self, message: Any) -> Any:
         """Walk one request message; an assistant message's text also gets the answer-only swaps (text).
 
-        An assistant message's read_file and skill_view calls are noted, so the
-        tool message answering one is walked without a not-found's
-        `similar_files` (without_similar_files), or with its file listings
-        sorted (sorted_skill_listings); and its kanban_create calls, so the
-        result answering one is walked without `queued` and `queue`
+        An assistant message's read_file, skill_view and discovery-order
+        search_files(target="files") calls are noted, so the tool message
+        answering one is walked without a not-found's `similar_files`
+        (without_similar_files), with its file listings sorted
+        (sorted_skill_listings), or with a complete result's `files` sorted
+        (sorted_file_search); and its kanban_create calls, so the result
+        answering one is walked without `queued` and `queue`
         (without_queue_fields).
         """
         outer = self.in_answer
@@ -1407,9 +1585,10 @@ class Normalizer:
             self.note_read_file_calls(message)
             self.note_skill_view_calls(message)
             self.note_kanban_create_calls(message)
+            self.note_file_search_calls(message)
         try:
-            return self.walk(self.queue_fields_dropped(self.similar_files_dropped(self.skill_listings_sorted(
-                runtime_kernel_fixed(message)))))
+            return self.walk(self.queue_fields_dropped(self.similar_files_dropped(self.file_search_sorted(
+                self.skill_listings_sorted(runtime_kernel_fixed(message))))))
         finally:
             self.in_answer = outer
 
@@ -1449,6 +1628,30 @@ class Normalizer:
                 and isinstance(message.get(CONTENT_FIELD), str)):
             return message
         content = sorted_skill_listings(message[CONTENT_FIELD])
+        return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
+
+    def note_file_search_calls(self, message: Dict[str, Any]) -> None:
+        calls = message.get(TOOL_CALLS_KEY)
+        for call in calls if isinstance(calls, list) else []:
+            function = call.get(FUNCTION_FIELD) if isinstance(call, dict) else None
+            if not (isinstance(function, dict) and function.get(NAME_FIELD) == SEARCH_FILES_TOOL
+                    and isinstance(call.get(ID_KEY), str) and isinstance(function.get(ARGUMENTS_FIELD), str)):
+                continue
+            try:
+                arguments = json.loads(function[ARGUMENTS_FIELD])
+            except ValueError:
+                continue
+            if (isinstance(arguments, dict) and arguments.get(SEARCH_TARGET_ARG) in SEARCH_TARGETS_FILES
+                    and arguments.get(SEARCH_ORDER_ARG, SEARCH_DISCOVERY_ORDER) == SEARCH_DISCOVERY_ORDER):
+                self.file_search_calls.add(call[ID_KEY])
+
+    def file_search_sorted(self, message: Any) -> Any:
+        """`message`, with its content's `files` sorted when it is a noted file search's complete result."""
+        if not (isinstance(message, dict) and message.get(ROLE_FIELD) == TOOL_ROLE
+                and isinstance(message.get(TOOL_CALL_ID_KEY), str) and message[TOOL_CALL_ID_KEY] in self.file_search_calls
+                and isinstance(message.get(CONTENT_FIELD), str)):
+            return message
+        content = sorted_file_search(message[CONTENT_FIELD])
         return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
 
     def note_kanban_create_calls(self, message: Dict[str, Any]) -> None:
@@ -1711,7 +1914,9 @@ class Normalizer:
         binding identifier pass, which would bind part of such a token afresh
         (the uuid of `old_<operation>`); after the age columns, which read
         positions. It binds nothing; a value it swaps is the placeholder the
-        binding pass would have given it.
+        binding pass would have given it. Last, tables are re-padded to their
+        normalized cells (realign_tables), reading columns from the text as it came,
+        outside an answer only.
         """
         text = warnings_last(progress_lines_last(text))
         nested = self.nested_json(text)
@@ -1721,6 +1926,15 @@ class Normalizer:
             self.digest_guards(text)
             text = strip_recent_work(text)
         text = self.ledger_probes_dropped(text)
+        if not self.in_answer:
+            # Empty brackets the text already holds are doubled, so only a
+            # re-padded table's header starts with a lone TABLE_MARKER.
+            text = text.replace(TABLE_MARKER_BRACKETS, TABLE_MARKER_BRACKETS * 2)
+        # Outside an answer only: a served answer keeps the recording's spacing
+        # with this run's values, so its columns may no longer line up.
+        regions = [] if self.in_answer else table_regions(text)
+        line_count = text.count("\n")
+        text = mark_cell_starts(text, regions) if regions else text
         text = self.age_columns(text)
         if self.in_answer:
             # Mapping.apply_to_answer's order: identifiers already bound first
@@ -1742,7 +1956,13 @@ class Normalizer:
         text = self.sub_group(AGE_FIELD_RE, 3, self.age, text)
         text = AGE_AGO_RE.sub(lambda m: self.age(m.group(1)), text)
         text = AGE_WORDS_AGO_RE.sub(self.age_words, text)
-        return text
+        if not regions:
+            return text
+        if text.count("\n") != line_count:
+            # A rule took a line break (a date across two lines): the lines no
+            # longer match the regions.
+            return text.replace(CELL_START_MARK, " ")
+        return realign_tables(text, regions)
 
     def nested_json(self, text: str) -> Any:
         """The JSON object or list `text` holds, else None; parsed once per request (the parse holds container ids)."""

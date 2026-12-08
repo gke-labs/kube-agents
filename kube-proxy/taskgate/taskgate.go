@@ -464,9 +464,13 @@ func (g *gate) authorize(attrs k8sapiproxy.AuthorizeAttributes) error {
 		return refuseCredential("%v (jti %s)", err, claims.ID)
 	}
 	if claims.Target == nil {
-		// A report credential and a claims-only one (#5624) name no cluster,
-		// so neither reaches one.
+		// A report credential, a claims-only one (#5624) and a
+		// repository-read one (#8290) name no cluster, so none reaches one.
 		return refuseCredential("a task credential that names no cluster reaches none (jti %s)", claims.ID)
+	}
+	if !claims.Target.IsCluster() {
+		// A target that names a project alone (#6667) reaches no cluster.
+		return refuseCredential("a task credential whose target names no cluster reaches none (jti %s)", claims.ID)
 	}
 	target, ok := targetClusterID(*claims.Target)
 	if !ok {

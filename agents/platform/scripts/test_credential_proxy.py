@@ -3,6 +3,7 @@ import base64
 import contextlib
 import http.client
 import io
+import itertools
 import json
 import logging
 import math
@@ -25,6 +26,7 @@ import time
 import types
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8774,6 +8776,224 @@ class CommandExecutorTest(unittest.TestCase):
         )
         self.assertEqual(executor.kubectl_timeout_seconds, deadline)
 
+    # ---- A describe keeps its Events on kubectl 1.36 ------------------------
+
+    def test_a_describe_with_no_form_of_show_events_is_run_with_it(self):
+        # kubectl 1.36 prints no Events when a describe matches more than one
+        # object, and whether it will is the server's answer, not the argv's:
+        # so every describe gets the flag, a single name included, where it
+        # changes nothing.
+        executor = self.fake_kubectl(self.executor())
+        timeout = f"--request-timeout={credential_proxy.DEFAULT_KUBECTL_REQUEST_TIMEOUT}"
+        describes = (
+            ["describe", "pods", "-n", "demo"],
+            ["describe", "pod", "api-7d9", "-n", "demo"],
+            ["describe", "pods", "api", "worker", "-n", "demo"],
+            ["describe", "nodes"],
+            ["describe", "pods", "-A", "-l", "app=api"],
+            ["describe", "-f", "manifest.yaml"],
+            ["-n", "demo", "describe", "deploy/api"],
+            ["--namespace=demo", "describe", "pods"],
+            ["--context", "prod", "describe", "pods"],
+            # After `--` a word is a name, so this is not the caller's flag.
+            ["describe", "pods", "-n", "demo", "--", "--show-events=false"],
+            ["describe", "pods", "--", "--show-events"],
+        )
+        for words in describes:
+            with self.subTest(command=" ".join(words)):
+                argv, _ = self.dispatched(executor, ["kubectl", *words])
+                # Directly after the executable, beside the timeout: nothing the
+                # caller wrote, a `--` included, can turn it into a name.
+                self.assertEqual(
+                    [executor.executables["kubectl"], credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, timeout, *words],
+                    argv,
+                )
+
+    def test_defence_in_depth_a_describe_that_arrived_with_show_events_keeps_it(self):
+        # No route delivers such an argv today: the one role that may run kubectl
+        # here is refused the flag first (the allowlist test below). This is what
+        # the executor does if a later change lets one through: it leaves the
+        # caller's flag alone rather than add a second, contradicting one.
+        executor = self.fake_kubectl(self.executor())
+        written = (
+            ["describe", "pods", "-n", "demo", "--show-events=false"],
+            ["describe", "pods", "--show-events=true"],
+            ["describe", "pods", "--show-events"],
+            ["describe", "--show-events=false", "pods"],
+            ["describe", "pods", "--show-events=false", "--", "api"],
+            ["describe", "pods", "--show-events=FALSE"],
+        )
+        for words in written:
+            with self.subTest(command=" ".join(words)):
+                argv, _ = self.dispatched(executor, ["kubectl", *words])
+                self.assertNotIn(credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, argv[:2])
+                self.assertEqual(words, argv[2:])
+                self.assertEqual(
+                    1, len([arg for arg in argv if arg.partition("=")[0] == credential_proxy.KUBECTL_SHOW_EVENTS_FLAG])
+                )
+
+    def test_no_other_verb_is_given_show_events(self):
+        # `--show-events` exists on describe alone; on any other verb kubectl
+        # would refuse the command as an unknown flag.
+        executor = self.fake_kubectl(self.executor())
+        others = (
+            ["get", "pods", "-A"],
+            ["get", "describe"],
+            ["logs", "describe"],
+            ["-n", "describe", "get", "pods"],
+            ["--namespace", "describe", "get", "pods"],
+            ["get", "pods", "-l", "describe"],
+            ["top", "pods"],
+            ["events", "-A"],
+            ["explain", "describe"],
+            ["apply", "-f", "describe.yaml"],
+            ["logs", "-f", "pod/api"],
+            ["rollout", "status", "deployment/describe"],
+            ["version", "--client"],
+        )
+        for words in others:
+            with self.subTest(command=" ".join(words)):
+                argv, _ = self.dispatched(executor, ["kubectl", *words])
+                self.assertFalse([arg for arg in argv if credential_proxy.KUBECTL_SHOW_EVENTS_FLAG in arg], argv)
+                # Otherwise as before: the caller's words, behind at most the timeout.
+                self.assertEqual(words, [arg for arg in argv[1:] if not arg.startswith("--request-timeout=")])
+
+    def test_other_executables_are_never_given_show_events(self):
+        # gcloud has a `describe` of its own, and `execute` asks the helper about kubectl only.
+        executor = self.executor()
+        executor.executables["gcloud"] = "/bin/echo"
+        # The second argv is no gcloud command: it is the shape kubectl's parser would read as a
+        # describe, so it is the one that shows the question is never asked for gcloud.
+        for argv in (["gcloud", "container", "clusters", "describe", "c1"], ["gcloud", "describe", "c1"]):
+            with self.subTest(command=" ".join(argv)):
+                result = executor.execute(argv)
+                self.assertIn("describe c1", result.stdout)
+                self.assertNotIn(credential_proxy.KUBECTL_SHOW_EVENTS_FLAG, result.stdout)
+
+    def test_the_flag_the_broker_adds_turns_events_on(self):
+        self.assertEqual("--show-events=true", credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT)
+
+    def test_a_describe_whose_verb_cannot_be_read_is_left_as_it_came(self):
+        # command_policy refuses these before `execute` is reached; the helper
+        # must not guess at them either.
+        for argv in (["kubectl", "--no-such-flag", "describe", "pods"], ["kubectl"], ["kubectl", "-n", "demo"]):
+            with self.subTest(command=" ".join(argv)):
+                command = ["/usr/bin/kubectl", *argv[1:]]
+                self.assertEqual(command, credential_proxy._kubectl_with_describe_events(command, argv))
+
+    def test_policy_admits_the_callers_describe_and_would_refuse_the_rewritten_one(self):
+        # The decision is made on what the caller wrote. Nothing evaluates the
+        # command the executor builds, and this pins what would happen if
+        # something did: a refusal, not a wider permission.
+        caller = ["kubectl", "describe", "pods", "-n", "demo"]
+        self.assertTrue(credential_proxy.command_policy.evaluate(caller).allowed)
+        rewritten = credential_proxy._kubectl_with_describe_events(list(caller), caller)
+        self.assertEqual(["kubectl", credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, *caller[1:]], rewritten)
+        self.assertFalse(credential_proxy.command_policy.evaluate(rewritten).allowed)
+
+    def test_a_help_request_is_left_as_written(self):
+        # command_policy's parser reads `-h describe` as a describe; kubectl takes
+        # the word after a leading `-h` as its value and runs the root command,
+        # where `--show-events` is an unknown flag, so the help became an error.
+        executor = self.fake_kubectl(self.executor())
+        timeout = f"--request-timeout={credential_proxy.DEFAULT_KUBECTL_REQUEST_TIMEOUT}"
+        for words in (
+            ["-h", "describe"],
+            ["--help", "describe"],
+            ["describe", "--help"],
+            ["describe", "-h"],
+            ["describe", "pods", "-n", "demo", "--help"],
+            ["--help=true", "describe", "pods"],
+        ):
+            with self.subTest(command=" ".join(words)):
+                argv, _ = self.dispatched(executor, ["kubectl", *words])
+                self.assertEqual([executor.executables["kubectl"], timeout, *words], argv)
+        # After `--` it is a name, as for the flag itself.
+        argv, _ = self.dispatched(executor, ["kubectl", "describe", "pods", "--", "-h"])
+        self.assertEqual(credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, argv[1])
+
+    def test_a_help_flag_with_a_false_value_is_not_a_help_request(self):
+        # kubectl reads `--help=false` as help off and runs the describe against
+        # the cluster, so the describe still needs its Events.
+        executor = self.fake_kubectl(self.executor())
+        for flag in ("--help=false", "--help=0", "--help=f", "--help=False", "-h=false", "--help=no", "--help="):
+            with self.subTest(flag=flag):
+                argv, _ = self.dispatched(executor, ["kubectl", "describe", "pods", "-n", "demo", flag])
+                self.assertEqual(credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, argv[1])
+        for flag in ("--help=true", "--help=1", "--help=t", "--help=T", "--help=TRUE", "--help=True"):
+            with self.subTest(flag=flag):
+                argv, _ = self.dispatched(executor, ["kubectl", "describe", "pods", "-n", "demo", flag])
+                self.assertNotIn(credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, argv)
+
+    def describe_target(self):
+        return credential_proxy_client.ClusterTarget(project="demo-project", location="us-central1", cluster="cluster-a")
+
+    def test_a_profile_tasks_describe_is_run_with_show_events(self):
+        # The route a brokered kubectl takes: the profile role's argv, held to
+        # its task's cluster by the real confinement, then run from that parse.
+        import task_confinement
+
+        executor = self.fake_kubectl(self.executor())
+        timeout = f"--request-timeout={credential_proxy.DEFAULT_KUBECTL_REQUEST_TIMEOUT}"
+        context = "gke_demo-project_us-central1_cluster-a"
+        for words, expect in (
+            (["describe", "pods", f"--context={context}", "--namespace=demo"], [credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, timeout]),
+            (["describe", "pods", "--namespace=demo"], [credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, timeout]),
+            (["get", "pods", "--namespace=demo"], [timeout]),
+        ):
+            with self.subTest(command=" ".join(words)):
+                argv = ["kubectl", *words]
+                self.assertIsNone(credential_proxy.session_kubectl_flag_refusal(credential_proxy.CALLER_ROLE_PROFILE, argv))
+                confined = task_confinement.confine(argv, None, self.describe_target())
+                self.assertFalse(confined.isolated)
+                self.assertEqual(words[0], confined.argv[1])
+                with mock.patch.object(executor, "_resolve_kubeconfig", return_value=Path(os.devnull)), \
+                        mock.patch.object(executor, "_execute") as run:
+                    executor.execute(confined.argv, confined=confined)
+                self.assertEqual([executor.executables["kubectl"], *expect, *confined.argv[1:]], run.call_args.args[0])
+
+    def test_a_profile_tasks_help_request_reaches_no_cluster_and_gets_no_flag(self):
+        import task_confinement
+
+        executor = self.fake_kubectl(self.executor())
+        for words in (["-h", "describe"], ["describe", "--help"], ["describe", "pods", "-h"]):
+            with self.subTest(command=" ".join(words)):
+                confined = task_confinement.confine(["kubectl", *words], None, self.describe_target())
+                self.assertTrue(confined.isolated)
+                with mock.patch.object(executor, "_execute") as run:
+                    executor.execute(confined.argv, confined=confined)
+                self.assertEqual([executor.executables["kubectl"], *confined.argv[1:]], run.call_args.args[0])
+
+    def test_a_profile_task_cannot_write_show_events_itself(self):
+        # So on this path Events cannot be turned off: the docs say so
+        # (credential-isolation-design.md, the upgrade table), and this holds it.
+        # Widening either list makes the defence-in-depth branch live, and the
+        # docs wrong.
+        import task_confinement
+
+        context = "gke_demo-project_us-central1_cluster-a"
+        for spelling in ("--show-events=false", "--show-events=true", "--show-events"):
+            argv = ["kubectl", "describe", "pods", f"--context={context}", spelling]
+            for role in (credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_SESSION):
+                with self.subTest(spelling=spelling, role=role):
+                    self.assertEqual(credential_proxy.KUBECTL_SHOW_EVENTS_FLAG, credential_proxy.session_kubectl_flag_refusal(role, argv))
+            with self.subTest(spelling=spelling, layer="confinement"):
+                with self.assertRaisesRegex(task_confinement.ConfinementRefusal, "--show-events"):
+                    task_confinement.confine(argv, None, self.describe_target())
+
+    def test_defence_in_depth_a_confined_describe_that_arrived_with_show_events_keeps_it(self):
+        # Real confinement refuses this argv (the test above), so the parse is
+        # built by hand: what the confined path does if one ever gets through.
+        executor = self.fake_kubectl(self.executor())
+        timeout = f"--request-timeout={credential_proxy.DEFAULT_KUBECTL_REQUEST_TIMEOUT}"
+        argv = ["kubectl", "describe", "pods", "--show-events=false"]
+        confined = mock.Mock(argv=argv, executable="kubectl", isolated=False, get_credentials=False,
+                             kubeconfig_context="gke_p_l_c")
+        with mock.patch.object(executor, "_resolve_kubeconfig", return_value=Path(os.devnull)), \
+                mock.patch.object(executor, "_execute") as run:
+            executor.execute(argv, confined=confined)
+        self.assertEqual([executor.executables["kubectl"], timeout, *argv[1:]], run.call_args.args[0])
+
     def test_hanging_kubectl_read_is_killed_at_the_short_deadline(self):
         # The end-to-end shape of the fix: the broker-wide deadline is long, the
         # kubectl one is short, and a read that cannot answer takes the short one.
@@ -12270,6 +12490,23 @@ class GracefulDrainTest(unittest.TestCase):
                 self.assertEqual(1 if counted else 0, in_flight.wait_idle(time.monotonic()))
                 handler._leave_in_flight()  # what handle_one_request does once answered
                 self.assertEqual(0, in_flight.wait_idle(time.monotonic()))
+
+    def test_a_k8s_request_with_a_raw_semicolon_leaves_the_count_and_is_then_refused(self):
+        # A request that leaves the count as a long poll and has a raw `;` is
+        # refused before it reaches a cluster.
+        in_flight = CredentialProxyHandler.in_flight
+        k8s = credential_proxy.watcher_policy.WATCHER_K8S_PREFIX
+        handler, captured = self._handler(k8s + "kagents-dev/us-central1/prod/api/v1/events?watch=1&limit=5;x=y")
+        handler.command, handler.headers, handler.principal = "GET", {}, None
+        handler._watcher_cluster_endpoint = mock.Mock(return_value=None)
+        in_flight.enter()
+        handler._counted_in_flight = True
+        self.assertFalse(handler._refused_while_draining("GET"))
+        self.assertEqual(0, in_flight.wait_idle(time.monotonic()))
+        handler._handle_watcher_k8s()
+        handler._watcher_cluster_endpoint.assert_not_called()
+        self.assertEqual(HTTPStatus.BAD_REQUEST, captured["status"])
+        self.assertEqual(credential_proxy.API_RELAY_BAD_QUERY, captured["payload"]["code"])
 
     def test_a_request_is_in_flight_from_its_request_line_until_it_is_answered(self):
         # Counted once the request line has arrived (parse_request), not from
@@ -20394,7 +20631,7 @@ class ScopedServiceAccountOverTheSocketTest(unittest.TestCase):
     #
     # `gcloudAttribution` cannot name a cluster, a scope, a context or an
     # account: it is held to one fixed grammar, `agent-skills/<ver> (skill:<name>)`,
-    # with any malformed value answered 400, and it sets only
+    # with any malformed value logged and dropped, and it sets only
     # `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` in the `gcloud` child's environment.
     EXEC_BODY_KEYS = {
         "argv",
@@ -21158,8 +21395,14 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
 
     CALLER = "system:serviceaccount:kubeagents-system:kubeagents-platform-agent-shell"
     ALLOWED = "/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries"
+    # The audit records' broker_pod is the host name, so a fixed one keeps the
+    # "project not in the record" checks off whatever host runs them (#8298).
+    BROKER_POD = "broker-test-0"
 
     def setUp(self):
+        broker_pod = mock.patch.object(credential_proxy, "_broker_pod", return_value=self.BROKER_POD)
+        broker_pod.start()
+        self.addCleanup(broker_pod.stop)
         owner = self
         self.upstream_requests = []
         self.upstream_bodies = []
@@ -21475,6 +21718,23 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertIn(" host=monitoring.googleapis.com status=200 bytes=17 duration_ms=", forwarded[0])
         request_id = opened[0].split()[1]
         self.assertIn(request_id, forwarded[0], "the two lines share one request id")
+
+    def test_a_credential_key_in_another_form_does_not_reach_the_upstream(self):
+        # In another letter case, and after a `;`: the forms that the profile
+        # check reads (strip_credential_query_keys).
+        # Not from the environment of the machine that runs the test.
+        self.addCleanup(
+            self._restore, "universe_domain", "universe_domain" in CredentialProxyHandler.__dict__,
+            CredentialProxyHandler.__dict__.get("universe_domain"),
+        )
+        CredentialProxyHandler.universe_domain = credential_proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+        status, _, _ = self._request(
+            f"{self.ALLOWED}?pageSize=5;KEY=AIzaFAKE&Access_Token=x&filter=a;oauth_token=y;view=FULL&BEARER_TOKEN=z"
+        )
+        self.assertEqual(200, status)
+        self.assertEqual(1, len(self.upstream_requests))
+        path, _ = self.upstream_requests[0]
+        self.assertEqual("/v3/projects/kagents-dev/timeSeries?pageSize=5&filter=a;view=FULL", path)
 
     def test_the_upstream_status_and_body_come_back_unchanged(self):
         for status, content_type, body in (
@@ -22033,7 +22293,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
             "subcommand": "monitoring",
             "broker_tier": credential_proxy.BROKER_TIER_STATEFUL,
             "class": credential_proxy.CLASS_INTERACTIVE,
-            "broker_pod": credential_proxy._broker_pod(),
+            "broker_pod": self.BROKER_POD,
         }
         self.assertEqual({**shared, "status": "started"}, started)
         self.assertEqual(200, completed.pop("upstream_status"))
@@ -22788,7 +23048,7 @@ class ApiRelayAuditSubcommandTest(unittest.TestCase):
 
 
 class ApiRelayQueryStrippingTest(unittest.TestCase):
-    """The credential keys go; every other pair is forwarded as written."""
+    """The credential keys go; what stays is forwarded as written."""
 
     def test_the_four_keys_are_removed_wherever_they_sit(self):
         strip = credential_proxy.strip_credential_query_keys
@@ -22809,6 +23069,88 @@ class ApiRelayQueryStrippingTest(unittest.TestCase):
             "keyed=1&my_access_token=2&oauth_token_x=3",
             credential_proxy.strip_credential_query_keys("keyed=1&my_access_token=2&oauth_token_x=3"),
         )
+
+    def test_a_key_is_removed_in_any_letter_case(self):
+        strip = credential_proxy.strip_credential_query_keys
+        for key in (
+            "KEY", "Key", "kEy", "ACCESS_TOKEN", "Access_Token", "OAUTH_TOKEN", "OAuth_Token", "BEARER_TOKEN",
+            "Bearer_Token", "K%45Y", "%4Bey",
+        ):
+            with self.subTest(key=key):
+                self.assertEqual("filter=x", strip(f"filter=x&{key}=a"))
+                self.assertEqual("filter=x", strip(f"{key}=a&filter=x"))
+                self.assertEqual("filter=x", strip(f"filter=x&{key}"))
+
+    def test_a_key_after_a_semicolon_is_removed(self):
+        # A front end that takes `;` as a separator must not see a key that the
+        # strip did not see. The pieces that stay keep their own separator.
+        strip = credential_proxy.strip_credential_query_keys
+        for key in ("key", "access_token", "oauth_token", "bearer_token", "KEY", "Access_Token", "k%65y"):
+            with self.subTest(key=key):
+                self.assertEqual("filter=x", strip(f"filter=x;{key}=a"))
+                self.assertEqual("filter=x", strip(f"filter=x;{key}"))
+                self.assertEqual("filter=x;pageSize=5", strip(f"filter=x;{key}=a;pageSize=5"))
+                self.assertEqual("filter=x&pageSize=5", strip(f"filter=x;{key}=a&pageSize=5"))
+                self.assertEqual("filter=x;", strip(f"filter=x;{key}=a;"))
+                self.assertEqual("pageSize=5", strip(f";{key}=a&pageSize=5"))
+                self.assertEqual("", strip(f";{key}=a"))
+
+    def test_only_a_piece_with_a_stripped_key_goes(self):
+        # Also when the stripped key is the first piece of its `&` pair: the
+        # pieces behind it stay, with their `;` between them.
+        strip = credential_proxy.strip_credential_query_keys
+        self.assertEqual("filter=x&pageSize=5", strip("key=a;filter=x&pageSize=5"))
+        self.assertEqual("filter=x;view=FULL&pageSize=5", strip("KEY;filter=x;view=FULL&pageSize=5"))
+        self.assertEqual(";filter=x", strip("key=a;;filter=x"))
+
+    def test_no_piece_of_the_result_has_a_stripped_key_and_no_piece_is_new(self):
+        # Each query of up to five of these tokens. The result has no piece
+        # with a stripped key; each piece of it is a piece of the query, in
+        # the same order; and a second strip changes nothing.
+        strip = credential_proxy.strip_credential_query_keys
+        stripped_keys = credential_proxy.API_RELAY_STRIPPED_QUERY_KEYS
+
+        def pieces(query):
+            return re.split("[&;]", query) if query else []
+
+        def has_stripped_key(piece):
+            return urllib.parse.unquote_plus(piece.partition("=")[0]).lower() in stripped_keys
+
+        for length in range(6):
+            for tokens in itertools.product(("key", "KEY", "k%65y", "a", "=", "&", ";", "%3B"), repeat=length):
+                query = "".join(tokens)
+                result = strip(query)
+                wrong = None
+                if any(has_stripped_key(piece) for piece in pieces(result)):
+                    wrong = "a piece of the result has a stripped key"
+                elif strip(result) != result:
+                    wrong = "a second strip changes the result"
+                else:
+                    left = iter(pieces(query))
+                    if not all(piece in left for piece in pieces(result)):
+                        wrong = "a piece of the result is not a piece of the query, in order"
+                    elif not any(has_stripped_key(piece) for piece in pieces(query)) and "&&" not in f"&{query}&":
+                        if result != query:
+                            wrong = "a query with no stripped key is not forwarded as written"
+                if wrong:
+                    self.fail(f"{wrong}: {query!r} gives {result!r}")
+
+    def test_a_value_with_a_raw_semicolon_and_then_a_stripped_key_is_cut_there(self):
+        # The cost of reading `;` as a separator: a front end that does not
+        # split at `;` gets a shorter value. A read that needs the value
+        # encodes the `;`, and then it stays.
+        strip = credential_proxy.strip_credential_query_keys
+        self.assertEqual("pageToken=abc", strip("pageToken=abc;key=def"))
+        self.assertEqual("pageToken=abc%3Bkey=def", strip("pageToken=abc%3Bkey=def"))
+
+    def test_a_semicolon_with_no_stripped_key_behind_it_is_byte_for_byte(self):
+        for query in (
+            "filter=a;b", "filter=a;;b=1;", ";a=1", "a=1;", "filter=x;keyed=1;my_access_token=2",
+            # An encoded `;` is a part of the value, not a separator.
+            "a=1%3Bkey=2", "a=1%3BKEY%3D2",
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(query, credential_proxy.strip_credential_query_keys(query))
 
 
 class KubeProxyClientTest(unittest.TestCase):
@@ -25561,12 +25903,15 @@ class SessionToolBudgetRouteTest(unittest.TestCase):
                 self.assertEqual([argv], self.executor.calls)
                 self.assertEqual([expected], self.executor.attributions)
 
-    def test_a_malformed_gcloud_attribution_is_a_400(self):
+    def test_a_malformed_gcloud_attribution_is_logged_and_dropped(self):
         self._budget(max_calls=0, max_identical_failures=5)
+        secret_like = "ghp_" + "a" * 36
         for bad in (
             "custom/1.0",
             "agent-skills/1.0 (skill:UPPER)",
             "agent-skills/1.0 (skill:foo)\n",
+            "agent-skills/1.0 (skill:foo)\nforged=1\ud800",
+            secret_like,
             "agent-skills/1.0 (skill:foo) extra",
             "agent-skills/" + "1" * 9 + " (skill:foo)",
             "agent-skills/1." + "0" * 9 + " (skill:foo)",
@@ -25575,12 +25920,35 @@ class SessionToolBudgetRouteTest(unittest.TestCase):
             ["agent-skills/1.0 (skill:foo)"],
         ):
             with self.subTest(gcloud_attribution=bad):
-                status, body = self._post(self.LIST, gcloudAttribution=bad)
-                self.assertEqual(400, status)
-                self.assertIn("gcloudAttribution", body["error"])
-        self.assertEqual([], self.executor.calls)
-        status, _ = self._post(self.LIST, gcloudAttribution="")
-        self.assertEqual(200, status)
+                del self.executor.calls[:]
+                del self.executor.attributions[:]
+                with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+                    status, _ = self._post(self.LIST, gcloudAttribution=bad)
+                self.assertEqual(200, status)
+                self.assertEqual([self.LIST], self.executor.calls)
+                self.assertEqual([None], self.executor.attributions)
+                matching = [msg for msg in logs.output if "gcloudAttribution" in msg]
+                self.assertEqual(1, len(matching), logs.output)
+                self.assertIn(f"type={type(bad).__name__}", matching[0])
+                if isinstance(bad, str):
+                    self.assertIn(f"length={len(bad)}", matching[0])
+                # Unvalidated caller text (secrets, forged lines, surrogates) is never echoed.
+                for forbidden in ("\n", "\r", "\\n", "\\ud800", "forged=1", secret_like, "UPPER", "skill:foo"):
+                    self.assertNotIn(forbidden, matching[0])
+                matching[0].encode("utf-8")
+        for label, fields in (
+            ("omitted", {}),
+            ("null", {"gcloudAttribution": None}),
+            ("empty", {"gcloudAttribution": ""}),
+        ):
+            with self.subTest(gcloud_attribution=label):
+                del self.executor.calls[:]
+                del self.executor.attributions[:]
+                with self.assertNoLogs(credential_proxy.LOGGER, level="WARNING"):
+                    status, _ = self._post(self.LIST, **fields)
+                self.assertEqual(200, status)
+                self.assertEqual([self.LIST], self.executor.calls)
+                self.assertEqual([None], self.executor.attributions)
         self.assertEqual("gcloudAttribution", credential_proxy_client.GCLOUD_ATTRIBUTION_FIELD)
 
     def test_go_and_python_active_skill_contracts_match(self):
