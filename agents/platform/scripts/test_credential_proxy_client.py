@@ -1839,7 +1839,7 @@ class TestTaskCredential(SubmittedPayloadTestCase):
             )
         )
         token = next(c["token"] for c in fixtures["cases"] if c["name"] == "a project target")
-        self.assertFalse(credential_proxy_client._is_report_credential(token))
+        self.assertIsNone(credential_proxy_client._targetless_nats(token))
         self.token_path.write_text(token, encoding="utf-8")
         for path in ("/v1/exec", "/v1/mcp/developer_knowledge", "/v1/audit-reports"):
             with self.subTest(path=path):
