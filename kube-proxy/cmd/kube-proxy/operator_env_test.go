@@ -79,7 +79,7 @@ func TestTheBinaryStartsOnExactlyWhatTheOperatorRenders(t *testing.T) {
 			for name := range variables {
 				t.Setenv(name, c.Env[name])
 			}
-			opts, err := options(nil, os.Getenv, logger)
+			opts, _, err := options(nil, os.Getenv, logger)
 			if err == nil {
 				_, err = proxyserver.NewHandler(context.Background(), testFlagSet(), args, opts)
 			}

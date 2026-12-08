@@ -480,6 +480,14 @@ FIXTURE_NOT_READY = {
         "holding the shared-vpc-host-subnet role (a /29 svpc-host-subnet-* with three addresses a pool "
         "project in scope holds in it)"
     ),
+    # Needs a Shared VPC host project beside a pool project, with two
+    # per-Service firewall rules planted in it aimed at a live pool cluster's
+    # node tag, one naming a Service that does not exist (#1865, #2587).
+    "networking-orphaned-service-firewall-rule": (
+        "#1865: needs a Shared VPC host project in the pool, declared in spec.scope.sharedVpcHosts, "
+        "holding the orphaned-service-rule role (firewall/k8s-fw-svcgone-*, firewall/k8s-fw-svclive-*, aimed "
+        "at the gke-<name>-<id8>-node tag of a running seeded cluster that uses the host's network)"
+    ),
     # Needs a Shared VPC host project beside a pool project, with the
     # shared-vpc-host-firewall rules planted in it (#1865, #2587).
     "networking-shared-vpc-host-read": (

@@ -316,7 +316,8 @@ var (
 		"gke-workload-security": {
 			{"/opt/data/scripts/audit_cluster.sh", "bash scripts/audit_cluster.sh", 1},
 			{"**Command:**", "**Command** (run from this skill's directory, the base directory the harness gives when it loads the skill):", 1},
-			// The persona loader reads a word-initial @ as an import.
+			// Written this way while the persona loader read a word-initial @
+			// as an import, a rule since dropped (#8198); the persona keeps it.
 			{"<gsa-name>@<project-id>", "GSA_NAME@PROJECT_ID", 2},
 		},
 	}

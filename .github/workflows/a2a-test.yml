@@ -141,7 +141,17 @@ env:
 jobs:
   test:
     name: Run A2A Module Tests
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest, as a test of where the runner queue is
+    # (#2943). In the week to 2026-12-07 a pull-request job on ubuntu-latest
+    # waited 46 to 54 minutes for a runner at the 90th percentile in weekday
+    # busy hours; a job on ubuntu-24.04 (Python Unit Tests) waited 6.6
+    # minutes. The pin also moves this job from the 26.04 image, which
+    # ubuntu-latest resolves to, to 24.04: an older node on PATH for the
+    # page-harness tests, an older C compiler under -race. Measure this
+    # job's wait again in the week of 2026-12-14 and record the result on
+    # #2943: keep the pin if the wait fell to match, put ubuntu-latest back
+    # if it did not.
+    runs-on: ubuntu-24.04
     # A cold run (no Go cache: modules, the gosec and nats builds, and every
     # test binary under -race compiled from nothing) measured 22 minutes to
     # over 30 in the week of #7607, against 16.5 warm. The fifteen runs the

@@ -16,6 +16,7 @@ import (
 
 	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/k8sapiproxy"
 	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/proxyserver"
+	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/tokenreview"
 	"github.com/gke-labs/kube-agents/kube-proxy/taskgate"
 )
 
@@ -28,6 +29,10 @@ const (
 	flagPrefix = "-"
 	// flagValueSeparator joins a flag to a value given in the same argument.
 	flagValueSeparator = "="
+
+	// gateUnconfiguredMessage is logged when the identity file is set without the profile
+	// audience: the proxy serves, and admits no worker.
+	gateUnconfiguredMessage = "the task credential gate is unconfigured: the profile identity map file is set without the profile audience, so no profile worker is admitted until both are set"
 
 	// workersNotAdmittedFormat is the startup error of a gate whose workers the server
 	// cannot admit for the profile audience. Its arguments are the profile audience's
@@ -52,10 +57,11 @@ var version string
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	opts, err := options(os.Args[1:], os.Getenv, logger)
+	opts, run, err := options(os.Args[1:], os.Getenv, logger)
 	if err != nil {
 		log.Fatal(err)
 	}
+	go run(context.Background())
 	if err := proxyserver.Run(context.Background(), os.Args[1:], opts); err != nil {
 		log.Fatal(startupError(err, opts))
 	}
@@ -67,10 +73,17 @@ func main() {
 // and what to change. Any other error is the server's own.
 func startupError(err error, opts proxyserver.Options) error {
 	var refused *proxyserver.AudienceCallersError
-	if len(opts.AudienceCallers) == 0 || !errors.As(err, &refused) {
+	if !errors.As(err, &refused) {
 		return err
 	}
-	return fmt.Errorf(workersNotAdmittedFormat, taskgate.ProfileAudienceEnv, taskgate.IdentitiesEnv, err)
+	switch {
+	case len(opts.ReloadableAudienceCallers) > 0:
+		return fmt.Errorf(workersNotAdmittedFormat, taskgate.ProfileAudienceEnv, taskgate.IdentitiesFileEnv, err)
+	case len(opts.AudienceCallers) > 0:
+		return fmt.Errorf(workersNotAdmittedFormat, taskgate.ProfileAudienceEnv, taskgate.IdentitiesEnv, err)
+	default:
+		return err
+	}
 }
 
 // options are what this binary adds to the stock server: its version, the task credential
@@ -85,25 +98,66 @@ func startupError(err error, opts proxyserver.Options) error {
 // the usage text: those answer whatever the environment holds. The server then gets a hook
 // that refuses every request, no profile audience and no worker limits, so if args were misread and it serves
 // after all, it serves nothing rather than serving ungated.
-func options(args []string, getenv func(string) string, logger *slog.Logger) (proxyserver.Options, error) {
+func options(args []string, getenv func(string) string, logger *slog.Logger) (proxyserver.Options, func(context.Context), error) {
 	opts := proxyserver.Options{
 		Version:            version,
 		ExtraCallerHeaders: taskgate.CallerHeaders(),
 	}
+	noReload := func(context.Context) {}
+	if path := strings.TrimSpace(getenv(taskgate.IdentitiesFileEnv)); path != "" {
+		return fileOptions(opts, path, args, getenv, logger)
+	}
 	cfg, err := taskgate.LoadConfig(getenv)
 	if err != nil {
 		if !asksForVersionOrHelp(args) {
-			return proxyserver.Options{}, err
+			return proxyserver.Options{}, nil, err
 		}
 		opts.Authorize = refuseAll
-		return opts, nil
+		return opts, noReload, nil
 	}
 	if cfg != nil {
 		opts.Authorize = taskgate.FromConfig(*cfg, logger)
 		opts.AudienceCallers = map[string][]string{cfg.ProfileAudience: cfg.WorkerUsernames()}
 		opts.CallerLimits = cfg.CallerLimits()
 	}
-	return opts, nil
+	return opts, noReload, nil
+}
+
+// fileOptions are options for a gate whose identity map is IdentitiesFileEnv's file at
+// path: the profile audience's callers are the file's workers as last loaded, re-read while
+// the server runs, a reload that takes a worker's admission away closes its open streams,
+// and the map's generation is a metric. IdentitiesEnv is not read. The returned func
+// re-reads the file until its context ends.
+func fileOptions(opts proxyserver.Options, path string, args []string, getenv func(string) string, logger *slog.Logger) (proxyserver.Options, func(context.Context), error) {
+	noReload := func(context.Context) {}
+	files := &taskgate.FileIdentities{}
+	cfg, err := taskgate.LoadFileConfig(getenv, nil)
+	if errors.Is(err, taskgate.ErrNoProfileAudience) {
+		// Not a reason to stop: that would take every agent's kubectl down over a render slip.
+		// No worker can authenticate without the audience, every other caller is served as
+		// without the gate, and the generation says unconfigured, so nothing waiting for this
+		// replica to load a map ever sees it loaded.
+		logger.Error(gateUnconfiguredMessage, "error", err.Error())
+		opts.Collectors = taskgate.UnconfiguredCollectors()
+		return opts, noReload, nil
+	}
+	if err == nil {
+		files = taskgate.NewPinnedFileIdentities(path, getenv(taskgate.IdentitiesSHA256Env), taskgate.DefaultIdentitiesCheckInterval, logger)
+		cfg.Live = files.Live()
+	}
+	if err != nil {
+		if !asksForVersionOrHelp(args) {
+			return proxyserver.Options{}, nil, err
+		}
+		opts.Authorize = refuseAll
+		return opts, noReload, nil
+	}
+	opts.Authorize = taskgate.FromConfig(*cfg, logger)
+	opts.ReloadableAudienceCallers = map[string]tokenreview.CallerSet{cfg.ProfileAudience: files.Callers()}
+	opts.CallerLimits = cfg.CallerLimits()
+	opts.Streams = files.Streams()
+	opts.Collectors = files.Collectors()
+	return opts, files.Run, nil
 }
 
 // asksForVersionOrHelp reports whether args hold the version flag, set true, or a help
