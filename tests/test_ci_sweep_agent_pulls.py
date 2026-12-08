@@ -46,6 +46,7 @@ import io
 import json
 import pathlib
 import subprocess
+import tempfile
 import unittest
 import urllib.error
 import urllib.parse
@@ -405,6 +406,43 @@ class SigningKeyTest(unittest.TestCase):
             ("us-central1", "github-token-minter-keyring", "github-token-minter-key", "1"),
         )
         self.assertEqual(flags["--digest-algorithm"], "sha256")
+
+    def test_with_no_app_named_the_app_and_key_version_are_the_projects_row(self):
+        # The pool's repositories are spread over copies of the App: a moved
+        # project holds its App's key as a later version of the same KMS key.
+        apps = [("111", "9001", "1"), ("222", "9002", "2")]
+        for project, app, version in (
+            ("kube-agents-evals", "111", "1"),
+            ("kube-agents-evals-10", "111", "1"),
+            ("kube-agents-evals-11", "222", "2"),
+            ("kube-agents-evals-21", "111", "1"),
+        ):
+            with self.subTest(project=project):
+                self.assertEqual(sweeper.minter_app_for(project, apps), (app, version))
+        gcloud = _Gcloud()
+        with mock.patch.object(sweeper, "minter_apps", return_value=apps), \
+             mock.patch.object(sweeper, "app_jwt", wraps=sweeper.app_jwt) as jwt, \
+             mock.patch.object(sweeper.urllib.request, "urlopen", _Cluster(_GitHub())):
+            sweeper.scoped_token(None, "kube-agents-evals-12", REPO, runner=gcloud)
+        self.assertEqual(jwt.call_args.args, ("222", "kube-agents-evals-12", gcloud, "2"))
+        self.assertEqual(gcloud.flags()["--version"], "2")
+
+    def test_an_app_named_on_the_command_line_signs_with_the_charts_version(self):
+        gcloud = _Gcloud()
+        with mock.patch.object(sweeper.urllib.request, "urlopen", _Cluster(_GitHub())):
+            sweeper.scoped_token("333", "kube-agents-evals-12", REPO, runner=gcloud)
+        self.assertEqual(gcloud.flags()["--version"], sweeper.KMS_KEY_VERSION)
+
+    def test_the_first_row_of_the_table_is_the_default_app(self):
+        self.assertEqual(sweeper.minter_apps()[0][0], sweeper.DEFAULT_APP_ID)
+
+    def test_a_malformed_or_empty_table_is_refused(self):
+        for text in ("4675512 155534965\n", "# only a comment\n", "1 2 v1\n"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                table = pathlib.Path(tmp) / "minter-apps.txt"
+                table.write_text(text, encoding="utf-8")
+                with self.assertRaises(sweeper.SweepError):
+                    sweeper.minter_apps(table)
 
     def test_a_key_that_will_not_sign_stops_before_github_is_asked(self):
         github = _GitHub()
