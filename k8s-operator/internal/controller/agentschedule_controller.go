@@ -608,17 +608,14 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 
 // unappliedRunLimits is the note an accepted schedule's condition carries for
 // a run limit it sets that its runs don't get: spec.activeDeadlineSeconds
-// other than the profile's applied deadline, and spec.maxTurns. The gateway
-// validates both and passes neither to the run (#8276), so the run has the
-// profile's. Said, not refused: refusing would stop a schedule that runs
-// today, and the run is the same either way.
+// other than the profile's applied deadline, which the gateway validates and
+// doesn't pass to the run (#8276), so the run has the profile's. Said, not
+// refused: refusing would stop a schedule that runs today, and the run is
+// the same either way. spec.maxTurns is applied (#8121) and isn't noted.
 func unappliedRunLimits(sched *agentv1alpha1.AgentSchedule, applied time.Duration) string {
 	var notes []string
 	if d := sched.Spec.ActiveDeadlineSeconds; d != nil && time.Duration(*d)*time.Second != applied {
 		notes = append(notes, fmt.Sprintf("spec.activeDeadlineSeconds %d is not applied: runs have the profile's %d", *d, int64(applied/time.Second)))
-	}
-	if t := sched.Spec.MaxTurns; t != nil {
-		notes = append(notes, fmt.Sprintf("spec.maxTurns %d is not applied: runs have the profile's turn limit or the worker's default", *t))
 	}
 	if len(notes) == 0 {
 		return ""
