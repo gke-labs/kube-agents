@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/client-go/rest"
 
@@ -172,6 +173,14 @@ type Options struct {
 	// whatever the flag says. Its Key and its group fields are the handler's as returned;
 	// no flag sets them.
 	CallerLimits func(*k8sapiproxy.CallerIdentity) k8sapiproxy.CallerLimits
+	// Streams is k8sapiproxy.Config.Streams: the embedder keeps it, and calls its Close to
+	// end the long-running requests of a caller it revokes. Nil tracks none, as the stock
+	// binary does.
+	Streams *k8sapiproxy.Streams
+	// Collectors are the embedder's own Prometheus collectors, registered on the metrics
+	// endpoint beside the server's (k8sapiproxy.Metrics.Register). A collector the registry
+	// refuses, such as one reusing a metric name the server already exports, stops Run.
+	Collectors []prometheus.Collector
 }
 
 type proxyConfig struct {
@@ -764,9 +773,15 @@ func buildHandler(
 		TracerProvider:   tp,
 		MaxInFlight:      cfg.maxInFlight,
 		CallerLimits:     callerLimits,
+		Streams:          cfg.embedder.Streams,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize k8s-api-proxy handler: %w", err)
+	}
+	for _, c := range cfg.embedder.Collectors {
+		if err := metrics.Register(c); err != nil {
+			return nil, fmt.Errorf("failed to register an embedder's metrics collector: %w", err)
+		}
 	}
 	return handler, nil
 }

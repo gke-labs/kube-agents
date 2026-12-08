@@ -183,7 +183,7 @@ const (
 	// A bump changes this string, images.json and the docs table together,
 	// and rolls every running bus once.
 	a2aNATSImageEnvVar      = "A2A_NATS_IMAGE"
-	defaultA2ANATSImage     = "nats:2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
+	defaultA2ANATSImage     = "nats:2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
 	a2aProvisionImageEnvVar = "A2A_PROVISION_IMAGE"
 	// nats-box carries the nats CLI the provisioning script drives.
 	defaultA2AProvisionImage = "natsio/nats-box:0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
@@ -6048,6 +6048,11 @@ func (r *PlatformAgentReconciler) resolveA2ABusReplicas(ctx context.Context, age
 		// a bus whose streams are there.
 		logf.FromContext(ctx).Info("a busReplicas change waits for the A2A bus's provisioning after the last migration",
 			"want", want, "running", running)
+	} else if running != 0 && want != running && r.a2aBusWalking(agent) {
+		// The bus is stepping its NATS server version (#8031): a migration
+		// restores at the running version and rolls the bus itself, so it
+		// starts once the walk has reached the operator's version.
+		r.noteBusMigrationWaitsForWalk(agent, want, running)
 	} else if running != 0 && want != running {
 		// A change between the counts starts a migration; the bus keeps the
 		// count it runs until the migration's phases convert it. Not
@@ -7191,6 +7196,20 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 			Verbs:         []string{"get", "update"},
 		})
 	}
+	// AgentSchedules in its own namespace, read only: the trigger ingress
+	// holds a schedule's submission to the AgentSchedule it names (its
+	// origin, profile, script and parameters) from a watch of them
+	// (a2a/gateway/schedule_check.go), so a run is one its schedule
+	// describes. Rendered with the
+	// reconciler that submits them (AgentSchedulesEnabled), so the grant
+	// never outlives its caller. A Role, so no other namespace's schedules.
+	if AgentSchedulesEnabled() {
+		role.Rules = append(role.Rules, rbacv1.PolicyRule{
+			APIGroups: []string{agentv1alpha1.GroupVersion.Group},
+			Resources: []string{"agentschedules"},
+			Verbs:     []string{"get", "list", "watch"},
+		})
+	}
 	// The resolved scope under mode next, one named ConfigMap, read only:
 	// the scope publisher writes it, for the gateway's admission check to
 	// read under the name in A2A_RESOLVED_SCOPE_CONFIGMAP. Rendered with the
@@ -8087,6 +8106,12 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	if scopePublisherRendered(agent) {
 		env = append(env, corev1.EnvVar{Name: a2aResolvedScopeConfigMapEnvVar, Value: scopeResolvedConfigMapName(agent)})
 	}
+	// The schedule check (a2a/gateway/schedule_check.go), with the
+	// AgentSchedules read its Role carries under the same switch: the trigger
+	// ingress holds a schedule's submission to the AgentSchedule it names.
+	if AgentSchedulesEnabled() {
+		env = append(env, corev1.EnvVar{Name: a2aScheduleCheckEnvVar, Value: "true"})
+	}
 	// The session worker's harness (spec.harness.sessionWorker.type), only
 	// when set: an install that leaves it out renders the gateway it had,
 	// so an operator upgrade doesn't roll the gateway for it. The gateway
@@ -8287,6 +8312,10 @@ type a2aProvisionState struct {
 	// renders the recorded image instead of the operator's own
 	// (guardA2ABusImage), "" otherwise.
 	busImageHeld string
+	// busVersion is the A2ABusServerVersion condition the version walk calls
+	// for, and busWalkRequeue how soon it reads its gate again (#8031).
+	busVersion     a2aBusVersionState
+	busWalkRequeue time.Duration
 	// provisionRetrying is the A2AProvisionRetrying message while the
 	// current provision Job has failed pods and has neither completed nor
 	// given up, "" otherwise. The Job retries up to its backoffLimit before
@@ -8716,12 +8745,14 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	profileNames, _ := dispatcherGrantNames(agent, profiles, draining)
 	// The version guard: the bus never runs an older server than it has,
 	// and a newer one is recorded before the roll that starts it.
-	guard, err := r.guardA2ABusVersion(ctx, agent)
+	confHash := a2aConfigRolloutHash(agent, creds, calloutKeys, natsTLS.ServingFingerprint)
+	guard, err := r.guardA2ABusVersion(ctx, agent, confHash)
 	if err != nil {
 		return state, err
 	}
 	state.busImageHeld = guard.message
-	sts := buildA2ANATSStatefulSet(agent, a2aConfigRolloutHash(agent, creds, calloutKeys, natsTLS.ServingFingerprint))
+	state.busVersion, state.busWalkRequeue = guard.version, guard.requeue
+	sts := buildA2ANATSStatefulSet(agent, confHash)
 	setA2ABusServerImage(sts, guard.image)
 	busHeld, err := r.a2aBusWaitsForCallout(ctx, agent, sts, calloutGeneration)
 	if err != nil {

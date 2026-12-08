@@ -427,10 +427,10 @@ The wrapper sends no environment, with one exception. On a `gcloud` call it
 forwards `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` (or falls back to the worker's
 `CREDENTIAL_PROXY_ACTIVE_SKILL_FILE`) as the `gcloudAttribution` request field
 when the value matches `agent-skills/<ver> (skill:<name>)`. The proxy checks
-the same grammar, answers `400` to anything else, and sets `AI_AGENT=kube-agents`
-alongside the validated `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` on the `gcloud`
-child only, so a skill's usage tag reaches Google Cloud and no other variable
-does.
+the same grammar and logs and drops anything else so attribution never fails a
+command. It sets `AI_AGENT=kube-agents` and any validated
+`CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` on the `gcloud` child only, so usage
+attribution reaches Google Cloud and no other variable does.
 
 Only `gcloud` and `kubectl` are forwarded from the sandbox. The proxy also
 rejects known credential-disclosure, credential-replacement, and
@@ -1039,13 +1039,22 @@ Consequences:
   key's grammar, so up to 16 KiB of other text after a key header may go with
   it, and a BEGIN line inside such a block extends it by its own block
   (`_PrivateKeyBlocks`); a key the cap cut goes from its BEGIN line to the
-  cut (`redact_cut_private_key`). The output cap is applied while the command runs,
+  cut (`redact_cut_private_key`); and a token a tool wrapped past a line
+  break goes whole (`redact_wrapped_tokens`): a Google API key or OAuth
+  token, a fine-grained GitHub token, a prefixed provider key, a Slack token
+  or a JWT whose first part ends in `-`, `_` or `.`, when the next line holds
+  only the rest, up to its end or closing brackets that a `:` or `=` doesn't
+  follow, and the two parts joined are the token's shape, from where the
+  token starts (a prefix glued to it by a joiner stays). The output cap is applied while the command runs,
   so the bytes past a cut are never held; the redaction is carried across the
   cut instead: the characters just before it also get the shapes' leading
   literals matched, with their leading boundary and at least four characters
   of a body (`redact_cut_tail`), so a token the cap left shorter than its
   shape's minimum length is replaced too, and a word ending in `ghs_` or
-  `ASIA` is not. A command killed mid-write, for a timeout or a stop (the
+  `ASIA` is not. A cut inside a wrapped token's next line takes the head, the
+  break and what was kept, from the earliest lead whose alphabet runs to
+  the break (a glued prefix goes with it, failing closed), with the same
+  four characters after the lead counted across the break. A command killed mid-write, for a timeout or a stop (the
   drain, a caller's ceiling), is cut the same way, on both streams. On stderr
   the cut is where the output ended, before any `[credential-proxy]` line the
   broker appends. The exit code,

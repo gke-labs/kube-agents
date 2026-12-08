@@ -53,6 +53,42 @@ the record. The guard sees the bus only through its record and its StatefulSet: 
 a retained volume after both are deleted isn't protected. A later operator that steps the bus
 through several versions keeps the same record. Removing the annotation clears the guard.
 
+**Amended 12/06 (#8031):** the operator walks the bus to the NATS server version it pins one
+minor line at a time, since upstream supports upgrading a cluster that way and an install can
+take several operator releases at once. The hops are listed in `A2A_NATS_HOP_IMAGES` (the chart
+renders it from `a2aBus.hopImages`, with the registry prefix), or in the operator's compiled
+copy when that is unset or unreadable: 2.11.17, 2.12.15 and 2.14.10. From the version in the
+record (or the StatefulSet's, with no record), the operator renders each listed hop above it
+and below its pin in turn, then the pin itself; a hop at the pin's version is skipped. Each hop
+is a rolling restart, recorded before it starts as the guard records any newer version. The
+next is rendered only once the bus is current on the last: the StatefulSet settled, no
+provision Job running, every server's `/varz` reporting the hop, the meta group led by an
+agreed leader that lists every server as current, and every stream's replicas current by its
+own leader's report. A one-server bus needs its server at the hop and `BusStreamsPresent`. It
+has to hold for 4 reads at least 15 seconds apart, and the reconcile requeues every 15 seconds
+while walking. The gate reads servers only, never a client operation: an ephemeral consumer
+create can hang with a server down before 2.14.8 (#7104), which says nothing about the hop.
+That is also why the pin can't go below 2.14.8; a test holds it there.
+
+The walk doesn't step during a bus migration, and no migration starts while it is under way
+(a busReplicas change waits, with a Normal event; a bus reshape is refused). A reconcile that
+also changes the hashed bus config rolls that config alone, at the version the bus runs, so a
+config change and a version step never share a roll; the next step waits for the gate again. A hop whose roll finished 15 minutes ago and that still hasn't passed
+is reported stuck (`A2ABusServerVersion` False, `HopStuck`, with `Degraded` and a Warning
+event), and the bus stays on it: every hop is a version upstream supports, so the operator never
+rolls back, and takes the next step itself once the hop passes. An image set in
+`A2A_NATS_IMAGE` (the chart sets it from `a2aBus.images.nats`) at a version other than the
+pin's (a mirror of the pin isn't one) is pinned: rendered as set without stepping, still
+guarded, reported as `Pinned`, or `BelowSupportedFloor` under 2.11. A hop list that leaves out
+or adds a version, or whose image tag says another version, isn't used. A record naming a
+version no hop or running image has, over a bus running any other image, holds the bus. A record
+below the version the bus runs is raised to it when the running image is the operator's or a
+hop's own, and holds the bus otherwise, so the walk never renders below what runs. The
+last step is gated before `Current`, except after an operator restart during its roll. The walk's
+progress is in the operator's memory; after a restart it resumes on the recorded hop and counts
+its reads afresh. An operator rolled back mid-walk to 0.51.0 or later keeps the newer server
+through the guard; the rollback floor is 0.51.0.
+
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
 server logs show the meta group's raft votes, terms and peer updates. It is never a CR field
@@ -164,7 +200,7 @@ upgrade that rolled a provisioned three-server bus left one server outside the m
 ten minutes, its meta lag rising, with `Ready` still `True`, until a person deleted its pod. The
 check above didn't see it: it runs only before a provision Job. So the bus-stream poller, every five
 minutes on a provisioned bus of more than one server that is settled (no roll or conversion, and no
-bus migration under way), also reads each server's `/jsz` and writes `A2ABusServersCurrent`. A
+bus migration under way: a migration removes the condition and its record for its run), also reads each server's `/jsz` and writes `A2ABusServersCurrent`. A
 provisioning Job held or running doesn't stop it: a roll that re-creates the Job holds it until the
 meta group forms, which is when a stuck server has to be named (reproduced on a live re-baseline,
 where only `A2ABusMetaGroup` said so before). The read
@@ -174,7 +210,7 @@ runs with or without the metrics exporter; without that identity the condition i
 A server the agreed leader hasn't listed as current, seen that way for at least 5 minutes, turns it
 `False` (`ServerOutsideMetaGroup`). The clock is the poller's memory, so an operator restart starts it
 again for a server not yet named; a server already named keeps its time across a restart, from the
-`kubeagents.x-k8s.io/a2a-bus-meta-outside` annotation. A poll that can't read a server pauses it, a server not running (usually one being restarted)
+`kubeagents.x-k8s.io/a2a-bus-meta-outside` annotation. A bus migration removes that record with the condition, so a server still outside after one is timed afresh. A poll that can't read a server pauses it, a server not running (usually one being restarted)
 restarts it, and a check allows a tenth of the poll interval so a poll landing a few seconds early in
 its tick doesn't hold the report a whole extra poll. For one stray the message names the server, the
 leader, since when, and what the operator did about it (its restart, or the guard that holds it back),
@@ -1012,9 +1048,10 @@ Layout:
   route's shape: the gateway user gains publish on `chat.incident` and subscribe on
   `chat.incident.reply.gateway.>`, the bridge user the matching grants, and no other principal
   holds either, so the gateway gains no session-kv credential. The bridge stores a report only
-  in a thread of a channel this install's chat backend serves (its home channel); it cannot
-  tell whether the gateway posted in that thread, so within the home channel the gateway's word
-  is taken. Core NATS.
+  in a thread of a channel this install's chat backend serves (its home channel, or a channel
+  the operator's schedule destinations table names for the platform); it cannot tell whether
+  the gateway posted in that thread, so within a served channel the gateway's word is taken.
+  Core NATS.
 
 - **Bucket access is subject access.** KV and the Object Store ride internal subjects -
   `$KV.{bucket}.>`, `$O.{bucket}.C.>` / `$O.{bucket}.M.>`, plus the `$JS.API` surface for
@@ -1414,8 +1451,12 @@ Every connection to the client listener on 4222 is TLS. nats.conf carries a top-
 clear; a client that dials `nats://` is told to upgrade, and one that cannot verify the
 certificate is refused. Every client the operator renders is handed `tls://` on the NATS
 Service name and trusts the bus CA. The monitoring port, 8222, stays plain HTTP: it carries
-health and stats, not payloads or tokens. The operator reads it by pod IP: `/varz` for a
-server's `start`, `config_load_time` and running `version`, and `/jsz` for the meta group.
+health and stats, not payloads or tokens. The operator reads it by pod IP where it needs one
+particular server: `/varz` for a server's `start`, `config_load_time` and running `version`;
+`/jsz` for the meta group; and `/jsz?streams=true` for the streams each server hosts when the
+meta-group repair judges quorum. The stream and config listing,
+`/jsz?streams=true&config=true`, which the bus migration, a reshape and the session cap read,
+goes by the NATS Service name: every server holds a copy of each stream and its config.
 
 **Reloading permissions without a restart.** The bus pod runs nats-io's
 `nats-server-config-reloader` beside nats-server, in one PID namespace. When the kubelet

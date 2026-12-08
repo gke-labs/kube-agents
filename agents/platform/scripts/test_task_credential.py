@@ -55,7 +55,9 @@ class GoldenFixtureTest(unittest.TestCase):
                     self.assertEqual(want["pod_uid"], claims.pod_uid)
                     self.assertEqual(want["exp"], claims.expires)
                     self.assertEqual(
-                        task_credential.TaskTarget(**want["target"]) if want["target"] else None,
+                        task_credential.TaskTarget(
+                            want["target"]["project"], want["target"].get("location", ""), want["target"].get("cluster", "")
+                        ) if want["target"] else None,
                         claims.target,
                     )
                     self.assertEqual(bool(want.get("report_only")), claims.report_only)
@@ -431,6 +433,80 @@ class ChildScriptTest(unittest.TestCase):
                 self.verify("a child script alone")
         finally:
             task_credential.NATS_CLAIMS = original
+
+
+# The project-target fixtures (#6667, docs/designs/profile-reads-with-no-cluster.md
+# row 2) by name: those both verifiers accept, and those both refuse with the
+# refusal this verifier names.
+PROJECT_TARGET_ACCEPTED = (
+    "a project target",
+    "a project target, unattended, a builtin schedule trigger",
+    "a project target, a builtin schedule trigger naming a script",
+)
+PROJECT_TARGET_REFUSED = (
+    ("a project target with a permit", "project target may not carry permits"),
+    ("a project target with the unattended permit", "project target may not carry permits"),
+    ("a project target with an empty location and cluster", "target location is empty"),
+    ("a target with a location and no cluster", "one of location and cluster"),
+    ("a target with a cluster and no location", "one of location and cluster"),
+    ("a target with a location, an empty cluster key", "target cluster is empty"),
+    ("a target with no project", "nats.target has no 'project'"),
+    ("a project target with an empty project", "target project is empty"),
+    ("an empty target object", "nats.target has no 'project'"),
+    ("a project target with a null location", "one of location and cluster"),
+    ("a project target on the nats audience", "is not for"),
+)
+
+
+class ProjectTargetTest(unittest.TestCase):
+    """The project target (#6667): one more target shape, {project}."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = load_fixtures()
+        cls.cases = {c["name"]: c for c in cls.doc["cases"]}
+
+    def verify(self, name):
+        case = self.cases[name]
+        return task_credential.verify(
+            case["token"], tuple(self.doc["trusted"]), now=case["now"],
+            max_lifetime=self.doc["max_lifetime_seconds"], skew=self.doc["skew_seconds"],
+        )
+
+    def test_a_project_target_is_read_as_a_project_and_never_as_a_cluster(self):
+        for name in PROJECT_TARGET_ACCEPTED:
+            with self.subTest(case=name):
+                target = self.verify(name).target
+                self.assertEqual(task_credential.TaskTarget("proj-a", "", ""), target)
+                self.assertTrue(target.is_project)
+                self.assertFalse(target.is_cluster)
+
+    def test_a_cluster_target_is_never_a_project(self):
+        target = self.verify("valid").target
+        self.assertTrue(target.is_cluster)
+        self.assertFalse(target.is_project)
+
+    def test_each_other_target_shape_is_refused_by_name(self):
+        for name, message in PROJECT_TARGET_REFUSED:
+            with self.subTest(case=name):
+                self.assertFalse(self.cases[name]["go_ok"])
+                with self.assertRaisesRegex(TaskCredentialError, message):
+                    self.verify(name)
+
+    def test_the_release_before_refuses_a_project_target(self):
+        # Row 19: the readers know the shape one release before anything mints
+        # it, and a reader that doesn't know it refuses the whole credential.
+        # The release before read a target with every key of TARGET_CLAIMS
+        # required, each through _target_field; that reading is replayed here
+        # on each accepted project-target fixture's claim.
+        for name in PROJECT_TARGET_ACCEPTED:
+            with self.subTest(case=name):
+                payload = self.cases[name]["token"].split(".")[1]
+                claim = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["nats"]["target"]
+                with self.assertRaisesRegex(TaskCredentialError, "has no '(cluster|location)'"):
+                    task_credential._exact_keys(
+                        claim, task_credential.TARGET_CLAIMS, task_credential.TARGET_CLAIMS, "nats.target"
+                    )
 
 
 class RunClaimsTest(unittest.TestCase):
