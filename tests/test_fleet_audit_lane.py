@@ -1,0 +1,228 @@
+"""The fleet-audit lane (#7832): EVAL_FLEET_AUDIT_LANE=true runs
+hack/eval/fleet-audit-lane-cases.txt in place of the nightly matrix, on an
+install hack/ci-deploy.sh gives the fleet-audit profile, the AgentSchedule
+reconciler and the cluster profile's `unattended` tier.
+
+A lane case runs only where its install is, so the lane file shares no case
+with the presubmit or nightly file, lists each case once, and names at least
+one. The script's fleet_audit_lane_matrix holds those, and
+scripts/eval_rosters.py reads the same file; ci-deploy.sh appends the
+schedules switch at the next free operator env index.
+"""
+
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
+
+import eval_rosters  # noqa: E402
+from _lift_shell import lift_function  # noqa: E402
+
+_ROOT = pathlib.Path(__file__).resolve().parents[1]
+_EVAL = _ROOT / "hack" / "eval"
+_CI_EVAL = _ROOT / "hack" / "ci-eval-pr.sh"
+_CI_DEPLOY = _ROOT / "hack" / "ci-deploy.sh"
+_LANE = _EVAL / "fleet-audit-lane-cases.txt"
+_PRESUBMIT = _EVAL / "presubmit-cases.txt"
+_NIGHTLY = _EVAL / "nightly-cases.txt"
+_ENTRY_RE = re.compile(r"^\./tasks/([^/]+)/task\.yaml$")
+_SHELL_TIMEOUT_SECONDS = 30
+
+
+def _run_matrix(lane, presubmit, nightly):
+    text = _CI_EVAL.read_text()
+    script = (lift_function("roster_entries", text, _CI_EVAL) + "\n"
+              + lift_function("fleet_audit_lane_matrix", text, _CI_EVAL) + "\n"
+              + 'set -euo pipefail\nfleet_audit_lane_matrix "$1" "$2" "$3"\n')
+    return subprocess.run([shutil.which("bash"), "-c", script, "lane", str(lane), str(presubmit), str(nightly)],
+                          capture_output=True, text=True, timeout=_SHELL_TIMEOUT_SECONDS)
+
+
+class FleetAuditLaneMatrixTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.presubmit = self.tmp / "presubmit.txt"
+        self.nightly = self.tmp / "nightly.txt"
+        self.presubmit.write_text("./tasks/a/task.yaml\n")
+        self.nightly.write_text("# a comment\n./tasks/b/task.yaml\n")
+
+    def lane(self, text):
+        path = self.tmp / "lane.txt"
+        path.write_text(text)
+        return path
+
+    def test_the_shipped_files_give_the_python_reader_s_cases(self):
+        proc = _run_matrix(_LANE, _PRESUBMIT, _NIGHTLY)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        names = [_ENTRY_RE.match(line).group(1) for line in proc.stdout.splitlines()]
+        self.assertEqual(names, eval_rosters.fleet_audit_lane_cases())
+        self.assertIn("fleet-audit-canary-shadow-run-stores-only", names)
+
+    def test_a_lane_case_in_another_roster_is_refused(self):
+        for shared in ("./tasks/a/task.yaml", "./tasks/b/task.yaml"):
+            with self.subTest(shared=shared):
+                proc = _run_matrix(self.lane(f"./tasks/c/task.yaml\n{shared}\n"), self.presubmit, self.nightly)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("runs here only", proc.stderr)
+                self.assertEqual(proc.stdout, "")
+
+    def test_a_case_listed_twice_is_refused(self):
+        proc = _run_matrix(self.lane("./tasks/c/task.yaml\n./tasks/c/task.yaml\n"), self.presubmit, self.nightly)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("listed twice", proc.stderr)
+
+    def test_an_empty_lane_is_refused(self):
+        proc = _run_matrix(self.lane("# nothing yet\n\n"), self.presubmit, self.nightly)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("names no case", proc.stderr)
+
+    def test_the_lane_s_order_is_kept(self):
+        proc = _run_matrix(self.lane("./tasks/d/task.yaml # why\n./tasks/c/task.yaml\n"), self.presubmit, self.nightly)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.splitlines(), ["./tasks/d/task.yaml", "./tasks/c/task.yaml"])
+
+
+def _lane_block():
+    text = _CI_EVAL.read_text()
+    start = text.index('EVAL_FLEET_AUDIT_LANE_CASES_FILE="${SCRIPT_DIR}/${EVAL_FLEET_AUDIT_LANE_CASES_REL}"')
+    return text[start:text.index("\nesac\n", start) + 6]
+
+
+def _run_block(env):
+    """The script's real lane block, with its real helpers, under the script's
+    own `set -euo pipefail`, and the variables the script has set by then."""
+    text = _CI_EVAL.read_text()
+    script = ("set -euo pipefail\n"
+              + lift_function("roster_entries", text, _CI_EVAL) + "\n"
+              + lift_function("fleet_audit_lane_matrix", text, _CI_EVAL) + "\n"
+              + lift_function("check_case_entries", text, _CI_EVAL) + "\n"
+              + f'SCRIPT_DIR="{_ROOT / "hack"}"\nBENCH_DIR="{_ROOT / "bench"}"\n'
+              + f'PRESUBMIT_CASES_FILE="{_PRESUBMIT}"\nNIGHTLY_CASES_FILE="{_NIGHTLY}"\n'
+              + 'EVAL_FLEET_AUDIT_LANE_CASES_REL="eval/fleet-audit-lane-cases.txt"\n'
+              + 'TASKS=(./tasks/from-the-tier/task.yaml)\n'
+              + _lane_block()
+              + 'printf "%s\\n" "${TASKS[@]}"\n')
+    base = {"PATH": "/usr/bin:/bin", "EVAL_TIER": "nightly", "LANE_CASES_FILE": "", "EVAL_FORGE": "github"}
+    base.update(env)
+    return subprocess.run([shutil.which("bash"), "-c", script], capture_output=True, text=True,
+                          timeout=_SHELL_TIMEOUT_SECONDS, env=base)
+
+
+class FleetAuditLaneBlockTest(unittest.TestCase):
+    """The block as the periodic runs it: EVAL_TIER=nightly and the lane on,
+    with nothing else set, before the script defaults EVAL_NIGHTLY_PART."""
+
+    def test_the_lane_replaces_the_matrix_with_nothing_else_set(self):
+        proc = _run_block({"EVAL_FLEET_AUDIT_LANE": "true"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        names = [_ENTRY_RE.match(line).group(1) for line in proc.stdout.splitlines() if _ENTRY_RE.match(line)]
+        self.assertEqual(names, eval_rosters.fleet_audit_lane_cases())
+        self.assertNotIn("./tasks/from-the-tier/task.yaml", proc.stdout)
+
+    def test_off_leaves_the_matrix_alone(self):
+        for env in ({}, {"EVAL_FLEET_AUDIT_LANE": "false"}):
+            with self.subTest(env=env):
+                proc = _run_block(env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.splitlines(), ["./tasks/from-the-tier/task.yaml"])
+
+    def test_the_lane_refuses_what_it_cannot_run_with(self):
+        for env, why in (({"EVAL_TIER": "presubmit"}, "nightly tier"),
+                         ({"LANE_CASES_FILE": "/x/gitlab-cases.txt"}, "EVAL_FORGE"),
+                         ({"EVAL_REPLAY_LANE": "true"}, "EVAL_REPLAY_LANE"),
+                         ({"EVAL_NIGHTLY_PART": "main-e"}, "EVAL_NIGHTLY_PART")):
+            with self.subTest(why=why):
+                proc = _run_block({"EVAL_FLEET_AUDIT_LANE": "true", **env})
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("runs its own roster", proc.stderr)
+
+    def test_the_script_names_the_lane_file_the_block_is_run_with(self):
+        self.assertIn('readonly EVAL_FLEET_AUDIT_LANE_CASES_REL="eval/fleet-audit-lane-cases.txt"\n', _CI_EVAL.read_text())
+        self.assertEqual(_LANE, _ROOT / "hack" / "eval" / "fleet-audit-lane-cases.txt")
+
+    def test_an_unknown_value_stops_the_eval(self):
+        proc = _run_block({"EVAL_FLEET_AUDIT_LANE": "yes"})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("must be 'true' or 'false'", proc.stderr)
+
+
+class FleetAuditLaneRosterTest(unittest.TestCase):
+    def test_the_shipped_lane_shares_no_case_with_presubmit_or_nightly(self):
+        lane = set(eval_rosters.fleet_audit_lane_cases())
+        others = set(eval_rosters.presubmit_cases()) | set(eval_rosters.nightly_cases())
+        self.assertFalse(lane & others, f"cases on the fleet-audit lane and another roster: {sorted(lane & others)}")
+
+    def test_every_lane_case_exists(self):
+        for name in eval_rosters.fleet_audit_lane_cases():
+            with self.subTest(case=name):
+                self.assertTrue((_ROOT / "bench" / "tasks" / name / "task.yaml").is_file())
+
+
+class FleetAuditLaneDeployTest(unittest.TestCase):
+    """ci-deploy.sh appends A2A_AGENT_SCHEDULES at the count of the operator
+    env array's extraEnv names, which is the next index only while every entry
+    is a name and a value at consecutive indices from 0."""
+
+    def test_the_operator_env_array_is_name_value_pairs_from_zero(self):
+        text = _CI_DEPLOY.read_text()
+        start = text.index("A2A_OPERATOR_ENV_ARGS=(\n")
+        body = text[start:text.index("\n)\n", start)]
+        sets = re.findall(r'--set-string "operator\.extraEnv\[(\d+)\]\.(name|value)=', body)
+        indices = sorted({int(i) for i, _ in sets})
+        self.assertEqual(indices, list(range(len(indices))))
+        for i in indices:
+            self.assertEqual(sorted(k for j, k in sets if int(j) == i), ["name", "value"], f"extraEnv[{i}]")
+
+    def test_the_lane_puts_the_schedules_switch_at_the_next_index_and_turns_on_the_profiles(self):
+        # Run the real array and the lane's block, with the image variables
+        # empty, and read back what the operator and helm would be given.
+        text = _CI_DEPLOY.read_text()
+        start = text.index("A2A_OPERATOR_ENV_ARGS=(\n")
+        array = text[start:text.index("\n)\n", start) + 3]
+        lane_start = text.index('EVAL_FLEET_AUDIT_LANE="${EVAL_FLEET_AUDIT_LANE:-false}"')
+        lane = text[lane_start:text.index("\nesac\n", lane_start) + 6]
+        script = (array + lane
+                  + 'printf "%s\\n" "${A2A_OPERATOR_ENV_ARGS[@]}" > "$1"\n'
+                  + 'printf "%s\\n" ${FLEET_AUDIT_LANE_HELM_SETS[@]+"${FLEET_AUDIT_LANE_HELM_SETS[@]}"} > "$2"\n')
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        names = len(re.findall(r'--set-string "operator\.extraEnv\[\d+\]\.name=', array))
+        for value, want_lane in (("true", True), ("false", False)):
+            with self.subTest(EVAL_FLEET_AUDIT_LANE=value):
+                env_out, sets_out = tmp / f"env-{value}", tmp / f"sets-{value}"
+                proc = subprocess.run([shutil.which("bash"), "-c", script, "deploy", str(env_out), str(sets_out)],
+                                      capture_output=True, text=True, timeout=_SHELL_TIMEOUT_SECONDS,
+                                      env={"PATH": "/usr/bin:/bin", "EVAL_FLEET_AUDIT_LANE": value})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                env_args = env_out.read_text().splitlines()
+                helm_sets = sets_out.read_text().splitlines()
+                if want_lane:
+                    self.assertIn(f"operator.extraEnv[{names}].name=A2A_AGENT_SCHEDULES", env_args)
+                    self.assertIn(f"operator.extraEnv[{names}].value=true", env_args)
+                    self.assertIn("profiles.fleetAudit.enabled=true", helm_sets)
+                    self.assertIn("profiles.cluster.allowedTiers={read,unattended}", helm_sets)
+                else:
+                    self.assertFalse([a for a in env_args if "A2A_AGENT_SCHEDULES" in a])
+                    self.assertEqual(helm_sets, [""] if helm_sets else [])
+
+    def test_an_unknown_value_stops_the_deploy(self):
+        text = _CI_DEPLOY.read_text()
+        lane_start = text.index('EVAL_FLEET_AUDIT_LANE="${EVAL_FLEET_AUDIT_LANE:-false}"')
+        lane = "A2A_OPERATOR_ENV_ARGS=()\n" + text[lane_start:text.index("\nesac\n", lane_start) + 6]
+        proc = subprocess.run([shutil.which("bash"), "-c", lane], capture_output=True, text=True,
+                              timeout=_SHELL_TIMEOUT_SECONDS, env={"PATH": "/usr/bin:/bin", "EVAL_FLEET_AUDIT_LANE": "yes"})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("must be 'true' or 'false'", proc.stderr)
+
+    def test_the_install_command_takes_the_lane_s_sets(self):
+        self.assertIn('${FLEET_AUDIT_LANE_HELM_SETS[@]+"${FLEET_AUDIT_LANE_HELM_SETS[@]}"}', _CI_DEPLOY.read_text())
+
+if __name__ == "__main__":
+    unittest.main()

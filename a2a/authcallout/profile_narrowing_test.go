@@ -343,6 +343,7 @@ func TestAProfileAdapterRunsAWholeTaskUnderItsOwnGrants(t *testing.T) {
 	submitAs(t, h, auditor, taskID, "audit the thing", nil)
 
 	res, err := workeradapter.Run(ctx, workeradapter.Config{
+		Driver:             stubCoreAgentDriver(),
 		NATSURL:            h.url,
 		BusTokenFile:       tokenFile(t, tokenAuditorPod1),
 		PodName:            auditorPod1,
@@ -354,7 +355,7 @@ func TestAProfileAdapterRunsAWholeTaskUnderItsOwnGrants(t *testing.T) {
 		// first fails the adapter's stdin write and the task ends spawn-failed.
 		HarnessCommand: harnessStub(t, `
 read first || exit 1
-echo '{"type":"result","subtype":"success","result":"audited"}'
+echo '{"type":"result","text":"audited"}'
 `),
 		HarnessEnv:   os.Environ(),
 		TaskDeadline: 30 * time.Second,
@@ -391,6 +392,7 @@ func TestAnAdapterRefusesAProfileExecutorWithASession(t *testing.T) {
 	defer cancel()
 
 	_, err := workeradapter.Run(ctx, workeradapter.Config{
+		Driver:          stubCoreAgentDriver(),
 		NATSURL:         h.url,
 		BusTokenFile:    tokenFile(t, tokenAuditorPod1),
 		PodName:         auditorPod1,
@@ -398,7 +400,7 @@ func TestAnAdapterRefusesAProfileExecutorWithASession(t *testing.T) {
 		Profile:         auditor,
 		Session:         auditorPod1,
 		ProfileExecutor: true,
-		HarnessCommand:  harnessStub(t, `echo '{"type":"result","subtype":"success","result":"x"}'`),
+		HarnessCommand:  harnessStub(t, `echo '{"type":"result","text":"x"}'`),
 		HarnessEnv:      os.Environ(),
 		TaskDeadline:    10 * time.Second,
 	})

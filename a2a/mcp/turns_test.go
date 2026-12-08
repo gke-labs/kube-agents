@@ -1596,7 +1596,7 @@ func TestStreamingStepsFollowedTaskTooLargeToReadIsReadOnceAndSettles(t *testing
 }
 
 // When a streamed delegated turn has aliased step state under root R and
-// followed children C1, C2 while running[token] points to C1, a follow-up
+// followed children C1, C2 while running[token] points to C2 (the last unfinished), a follow-up
 // send_message's awaitRunningTurn waits for the children once without
 // multiplying readers, marks the aliased step state superseded (left for its
 // streaming client, no longer the conversation's running turn), and does not
@@ -1668,22 +1668,21 @@ func TestAwaitRunningTurnSupersedesAliasedDelegatedStepState(t *testing.T) {
 	publishResult(t, js, "cluster-b", "task-deleg2", "child b done")
 	publishStatus(t, js, "cluster-b", "task-deleg2", lib.StateCompleted, true)
 
-	var rootReads, c1Reads, c2Reads atomic.Int32
-	sub, err := js.Conn().Subscribe("$JS.API.CONSUMER.CREATE.>", func(m *nats.Msg) {
-		data := string(m.Data)
-		switch {
-		case strings.Contains(data, "task-root1"):
-			rootReads.Add(1)
-		case strings.Contains(data, "task-deleg1"):
-			c1Reads.Add(1)
-		case strings.Contains(data, "task-deleg2"):
-			c2Reads.Add(1)
-		}
-	})
+	// Count the reads (consumer creates) the second turn makes. The
+	// subscription is synchronous and flushed both ways (#8616): the flush
+	// after subscribing has the server hold the interest before the turn's
+	// first read, and the flush after the turn returns has every create the
+	// server routed before it queued on sub, so draining sub counts them all.
+	// A callback subscription without the flushes could miss a read made
+	// right after subscribing, or count one after the asserts had run.
+	sub, err := js.Conn().SubscribeSync("$JS.API.CONSUMER.CREATE.>")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = sub.Unsubscribe() }()
+	if err := js.Conn().Flush(); err != nil {
+		t.Fatal(err)
+	}
 
 	// Send the second turn; awaitRunningTurn must settle the prior delegated turn cleanly.
 	res2 := callTool(t, s, ToolSendMessage, map[string]any{
@@ -1695,14 +1694,40 @@ func TestAwaitRunningTurnSupersedesAliasedDelegatedStepState(t *testing.T) {
 	}
 	mustContain(t, res2.Content[0].Text, fakeAddressee+"/task-root2", answerText)
 
-	if r := rootReads.Load(); r != 0 {
-		t.Errorf("awaitRunningTurn re-read finished root task-root1 %d times, want 0", r)
+	if err := js.Conn().Flush(); err != nil {
+		t.Fatal(err)
 	}
-	if c1 := c1Reads.Load(); c1 != 1 {
-		t.Errorf("awaitRunningTurn read task-deleg1 %d times, want 1", c1)
+	var rootReads, c1Reads, c2Reads int
+	for {
+		n, _, err := sub.Pending()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			break
+		}
+		m, err := sub.NextMsg(time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := string(m.Data)
+		switch {
+		case strings.Contains(data, "task-root1"):
+			rootReads++
+		case strings.Contains(data, "task-deleg1"):
+			c1Reads++
+		case strings.Contains(data, "task-deleg2"):
+			c2Reads++
+		}
 	}
-	if c2 := c2Reads.Load(); c2 != 1 {
-		t.Errorf("awaitRunningTurn read task-deleg2 %d times, want 1", c2)
+	if rootReads != 0 {
+		t.Errorf("awaitRunningTurn re-read finished root task-root1 %d times, want 0", rootReads)
+	}
+	if c1Reads != 1 {
+		t.Errorf("awaitRunningTurn read task-deleg1 %d times, want 1", c1Reads)
+	}
+	if c2Reads != 1 {
+		t.Errorf("awaitRunningTurn read task-deleg2 %d times, want 1", c2Reads)
 	}
 
 	convs.mu.Lock()
