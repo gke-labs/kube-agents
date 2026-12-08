@@ -390,12 +390,17 @@ What the operator renders per profile, as built (amended 10/6):
   shape replaced with `[REDACTED]` first (`REDACTED_OUTPUT_ROLES`;
   [`credential-isolation-design.md`](../credential-isolation-design.md#cli-commands)).
   The operator renders the audience, an identity map from each tier's ServiceAccount to its
-  (profile, tier) (`CREDENTIAL_PROXY_PROFILE_IDENTITIES`, from the callout map's profile
-  entries), those ServiceAccounts on the broker's callers, and the task-signing public key
+  (profile, tier) (from the callout map's profile entries), and the task-signing public key
   (`A2A_TASK_SIGNING_PUBLIC_KEYS`). It newly reserves five names against `spec.deployment.env`:
   `CREDENTIAL_PROXY_PROFILE_AUDIENCE`, `CREDENTIAL_PROXY_PROFILE_IDENTITIES`,
   `A2A_TASK_SIGNING_PUBLIC_KEYS`, `A2A_TASK_CREDENTIAL_MAX_LIFETIME` and
   `A2A_TASK_SIGNING_SEED_FILE`; `CREDENTIAL_PROXY_ALLOWED_CALLERS` was reserved already.
+  **Amended 12/4 (#8155):** the identity map is a file. The operator writes it to its
+  `<agent>-profile-identities` Secret, mounted on the broker and `kube-proxy`, and renders
+  `CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE` and the map's hash,
+  `CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256`, both newly reserved. The profile
+  ServiceAccounts are no longer on the broker's callers: the profile audience admits the map's
+  keys.
   **Amended 11/5 (#4471):** the operator renders the max lifetime, one value for the callout,
   the broker and the dispatcher. The broker's fence admits the profile namespace and
   the profile namespace's fence lets it out to the broker's credentialed port.
@@ -661,7 +666,9 @@ records there and the rule stops a routed worker's task; an unrouted worker's `k
 the broker's, under its two rules.
 
 **Evicted.** Node drains, spot preemptions, and GKE upgrades deliver `SIGTERM` with a
-grace period, and the adapter MUST trap it: flush the pending output buffer, publish
+grace period (a dispatch Job's pod is held by a PodDisruptionBudget against voluntary
+evictions, a scale-down or a drain, for its one task, #8135; a spot preemption still reaches
+it), and the adapter MUST trap it: flush the pending output buffer, publish
 terminal `failed` with `reason: worker-evicted`, exit 143. That keeps an infrastructure
 eviction distinguishable from an agent crash in the audit trail and in the breaker's
 failure classes - the same infra-vs-agent distinction the kanban board's forgiveness

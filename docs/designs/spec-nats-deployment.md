@@ -1589,7 +1589,8 @@ The browser leg is as private as the port-forward: the tunnel runs over the clie
 connection to the API server, and the console pod accepts nothing else. A TLS front for a
 path that leaves the port-forward model (an Ingress or Gateway in front of the console) is
 not rendered; it would terminate on its own certificate for an external name, not the bus
-CA.
+CA. [`console-gateway-access.md`](console-gateway-access.md) proposes how an install's own
+gateway may reach the consoles.
 
 **Rotation.** The reconcile reissues either certificate once fewer than 30 days remain,
 and replaces whichever Secret it cannot use (unparseable, a key that is not the

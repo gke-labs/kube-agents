@@ -175,7 +175,11 @@ touched, which needed `packages: write`; nothing in the hunks said so.
 weigh blast radius: IAM and RBAC scope, credential handling and redaction, NetworkPolicy reach,
 what an agent is newly permitted to do, and whether a failure mode degrades or destroys. Check
 that third-party GitHub Actions are pinned to a full commit SHA with the version in a trailing
-comment.
+comment. **A version the diff introduces is held to `.agents/rules/dependency_pins.md`.** Read that
+file's "What is a new pin" and "Who checks it" before raising: the first says which added lines are
+not new pins, the second lists the conditions to raise. Never state a latest version from memory;
+with a shell, run `make new-pins LATEST=1` on the range. Each condition is MEDIUM (🟠 Medium in the
+bot's words).
 
 **Angle E — reuse.** The angles above hunt for bugs; this one and the next two hunt for cleanup in
 the changed code. Flag new code that re-implements something the codebase already has — grep

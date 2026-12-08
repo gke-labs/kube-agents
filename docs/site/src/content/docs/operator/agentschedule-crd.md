@@ -1,13 +1,13 @@
 ---
 title: AgentSchedule CRD
-description: Custom resource that runs a prompt, or a built-in schedule's helper script, on an AgentProfile on a cron schedule, each run an Unattended task. Defined, off by default.
+description: Custom resource that runs a prompt, or a built-in schedule's helper script, on an AgentProfile on a cron schedule, each run an Unattended task. On by default.
 sidebar:
   order: 9
 ---
 
 An `AgentSchedule` runs a prompt, or a built-in schedule's helper script, on an `AgentProfile` on a cron schedule. When a slot comes due, the operator submits the run through the A2A gateway as an `Unattended` task, and the profile dispatcher runs it. It is the replacement for the Hermes cron rosters ([scheduling on profiles](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/scheduling-on-profiles.md)).
 
-**Off by default.** The operator reads schedules and submits their runs only with its `A2A_AGENT_SCHEDULES` flag set to `true`. Without it the API server stores schedules and nothing fires. The chart ships no schedules; the operator renders its built-ins.
+**On by default.** The operator reads schedules and submits their runs unless its `A2A_AGENT_SCHEDULES` flag is `false`, which the chart's `operator.agentSchedules.enabled: false` sets. With it off, the API server stores schedules and nothing fires. The chart ships no schedules; the operator renders its built-ins.
 
 ```yaml
 apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -44,7 +44,8 @@ spec:
 - `parameters` (at most 16) go to each run as task parameters. A built-in schedule's report stream is its own name, carried on its trigger, never a parameter.
 - `delivery.jobKey` groups a schedule's posts into one thread per UTC day. It's a DNS-1123 label, defaulting to the schedule's name.
 - `startingDeadlineSeconds` (default 900) is how late a slot may still start. After an outage, one late slot runs if it is still inside the deadline, and the rest are counted once in `status.skipCounts.missedWindow`.
-- A run is bounded by its profile's `lifecycle.activeDeadlineSeconds`, capped by the install's `maxTaskDeadlineSeconds` and counted from when the run starts. A run that reports no end within the profile's queue timeout, five minutes for its Job to start, that deadline and five minutes more is recorded `Lost`, and the schedule moves on. The schedule's own `activeDeadlineSeconds` and `maxTurns` aren't applied to the run yet; a value that differs from what the run gets is noted on the `Accepted` condition. Bound a helper script with the profile's `spec.scripts[].timeoutSeconds`.
+- A run is bounded by its profile's `lifecycle.activeDeadlineSeconds`, capped by the install's `maxTaskDeadlineSeconds` and counted from when the run starts. A run that reports no end within the profile's queue timeout, five minutes for its Job to start, that deadline and five minutes more is recorded `Lost`, and the schedule moves on. The schedule's own `activeDeadlineSeconds` isn't applied to the run yet; a value that differs from what the run gets is noted on the `Accepted` condition. Bound a helper script with the profile's `spec.scripts[].timeoutSeconds`.
+- `maxTurns` caps how many model calls each turn of the run may make, below the profile's turn budget (`spec.harness.maxTurns`, else the worker's default of 20). Each turn gets the lower of the two, so a schedule can lower the profile's cap but not raise it. A turn that resumes the run, such as the answer after a delegation, counts again from zero, as it does under the profile's budget. A task the run delegates to keeps its own profile's cap.
 - `suspend: true` skips every slot. A slot that passes while suspended is counted, not run later. A `run-now` still runs: it is an explicit request.
 - Editing the spec (a new `schedule`, say) moves the next slot to the new schedule's next one from now.
 

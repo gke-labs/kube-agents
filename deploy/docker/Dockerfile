@@ -1037,13 +1037,13 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # the elements it returns.
 # See the module docstring in deploy/docker/patches/apply_slack_code_emphasis.py.
 #
-# Slack agent view, behind KAGE_SLACK_UX (on unless set off; off leaves both files
+# Slack agent view, behind KAGE_SLACK_UX (on unless set off; off leaves the file
 # behaving as upstream). With it on, --agent-view describes the app by its
-# --name, and the adapter answers a new thread or DM open with three suggested
-# prompts when platforms.slack.extra.suggested_prompts is unset. The default
+# --name. This step does not patch Hermes' own Slack adapter; the A2A gateway
+# sets the suggested prompts. The default
 # stays assistant view: agent view is one-way in Slack. Runs after the
 # reactions-scope patch below because both edit slack_cli.py; the verifier
-# drives the real manifest command and prompt reader with the flag off and on.
+# drives the real manifest command with the flag off and on.
 # Rides this COPY and RUN too.
 # See the module docstring in deploy/docker/patches/apply_slack_agent_view.py.
 #
@@ -1086,9 +1086,9 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # than the acknowledgement -- with double_vertical_bar while a card waits on
 # the user and x left on work that failed; nothing is left on work that
 # succeeded. A removal the credential proxy refuses leaves the reaction on and
-# is logged. The two hooks gain a guard that hands over to
-# gateway/slack_ux_reactions.py; with the flag off they run
-# upstream's body untouched. slack_presenter.py is staged here only so the
+# is logged. gateway/slack_ux_reactions.py holds the rules and the kanban
+# notifier calls it; no patch wires it into Hermes' own Slack adapter, since an
+# operator install does not run it. slack_presenter.py is staged here only so the
 # verifier can import it; the image ships it under /opt/defaults/scripts. Also
 # rides this COPY and RUN. See deploy/docker/patches/slack_ux_reactions.py.
 #
@@ -1096,18 +1096,18 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # accepts (processing/suspended/closed) instead of Hermes's free-text phrase,
 # which it refuses on every call; title a channel thread's session after its
 # first ask; and show a thread's delegated cards as one plan message with a row
-# per card, edited in place. The status setter and the message-event builder
-# gain a guard handing over to gateway/slack_ux_status.py; kanban_progress_lines
-# calls it for a Slack card. slack_status.py is staged for the verifier as
+# per card, edited in place. kanban_progress_lines calls
+# gateway/slack_ux_status.py for a Slack card; no patch wires it into Hermes'
+# own Slack adapter. slack_status.py is staged for the verifier as
 # slack_presenter.py is. Also rides this COPY and RUN. See
 # deploy/docker/patches/slack_ux_status.py.
 #
 # Slack: with KAGE_SLACK_UX on, a click on one of our choice buttons runs as the
 # clicker's own reply in the thread, the clicked message rewritten to name who
 # chose what; it passes the
-# same authorization as a typed message. Registered after the plugin action
-# handlers by gateway/slack_ux_clicks.py; with the flag off nothing is
-# registered. Also rides this COPY and RUN. See deploy/docker/patches/slack_ux_clicks.py.
+# same authorization as a typed message. gateway/slack_ux_clicks.py holds those
+# rules; no patch wires it into Hermes' own Slack adapter, so nothing registers
+# its listeners. Also rides this COPY and RUN. See deploy/docker/patches/slack_ux_clicks.py.
 #
 # Slack: with KAGE_SLACK_UX on, a PR a card opened (or a GitLab merge request,
 # on gitlab.com or on the host of a GitLab entry in managed_repos) and a question
@@ -1135,8 +1135,8 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # card's wake is drawn with its first sentence in bold and its closing question,
 # when it has one, as a choice button. The wake marks the thread, the wake's turn
 # claims the mark when it starts (_process_message_background, or the queued
-# follow-up), its final send carries the claim, _maybe_blocks draws it, and a
-# user's turn starting after the mark clears it (apply_slack_ux_failure.py; runs
+# follow-up), its final send carries the claim, the chat.notify stand-in lays it
+# out, and a user's turn starting after the mark clears it (apply_slack_ux_failure.py; runs
 # after apply_slack_ux_moments.py, whose wake line it follows). Also rides this COPY and RUN. See deploy/docker/patches/slack_ux_failure.py.
 # Same flag, same block: gateway/slack_boilerplate.py keeps Hermes' own
 # boilerplate off Slack -- the cron wrapper (other targets, and the Chat relay
@@ -1160,13 +1160,10 @@ COPY deploy/docker/patches/apply_slack_code_emphasis.py \
      deploy/docker/patches/apply_api_platform_hint.py \
      deploy/docker/patches/apply_slack_reactions_scope.py \
      deploy/docker/patches/verify_slack_reactions_scope.py \
-     deploy/docker/patches/apply_slack_ux_reactions.py \
      deploy/docker/patches/verify_slack_ux_reactions.py \
      deploy/docker/patches/slack_ux_reactions.py \
-     deploy/docker/patches/apply_slack_ux_status.py \
      deploy/docker/patches/verify_slack_ux_status.py \
      deploy/docker/patches/slack_ux_status.py \
-     deploy/docker/patches/apply_slack_ux_clicks.py \
      deploy/docker/patches/verify_slack_ux_clicks.py \
      deploy/docker/patches/slack_ux_clicks.py \
      deploy/docker/patches/apply_slack_ux_moments.py \
@@ -1209,14 +1206,8 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_code_emphasis
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_reactions_scope.py /opt/hermes && \
     grep -qF '"reactions:write"' /opt/hermes/hermes_cli/slack_cli.py && \
     install -m 0644 /tmp/message-surface/slack_ux_reactions.py /opt/hermes/gateway/slack_ux_reactions.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_reactions.py /opt/hermes && \
-    grep -qF "_kage_slack_ux.enabled()" /opt/hermes/plugins/platforms/slack/adapter.py && \
     install -m 0644 /tmp/message-surface/slack_ux_status.py /opt/hermes/gateway/slack_ux_status.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_status.py /opt/hermes && \
-    grep -qF "_kage_slack_status.enabled()" /opt/hermes/plugins/platforms/slack/adapter.py && \
     install -m 0644 /tmp/message-surface/slack_ux_clicks.py /opt/hermes/gateway/slack_ux_clicks.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_clicks.py /opt/hermes && \
-    grep -qF "_kage_slack_clicks.enabled()" /opt/hermes/plugins/platforms/slack/adapter.py && \
     install -m 0644 /tmp/message-surface/slack_ux_moments.py /opt/hermes/gateway/slack_ux_moments.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_moments.py /opt/hermes && \
     grep -qF "_kage_moments_wake_text(" /opt/hermes/gateway/kanban_watchers_notifier.py && \
@@ -1228,7 +1219,6 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_code_emphasis
     grep -qF "_kage_slack_answer.adapter_for(" /opt/hermes/gateway/kanban_watchers_notifier.py && \
     install -m 0644 /tmp/message-surface/slack_ux_failure.py /opt/hermes/gateway/slack_ux_failure.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_failure.py /opt/hermes && \
-    grep -qF "_kage_slack_failure.maybe_blocks(" /opt/hermes/plugins/platforms/slack/adapter.py && \
     install -m 0644 /tmp/message-surface/slack_boilerplate.py /opt/hermes/gateway/slack_boilerplate.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_boilerplate.py /opt/hermes && \
     grep -qF "_kage_slack_boilerplate.cron_delivery_text" /opt/hermes/cron/scheduler_delivery.py && \
@@ -1246,7 +1236,6 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_code_emphasis
     cd /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_agent_view.py /opt/hermes && \
     grep -qF "def _kage_slack_ux_on(" /opt/hermes/hermes_cli/slack_cli.py && \
-    grep -qF "_KAGE_SUGGESTED_PROMPTS = " /opt/hermes/plugins/platforms/slack/adapter.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_agent_view.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_code_emphasis.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_reactions_scope.py && \

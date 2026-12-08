@@ -39,6 +39,9 @@ readonly EVAL_GHES_CASES_FILE="eval/ghes-cases.txt"
 # presubmit's cases, which it always runs (replay_lane_matrix): each entry a
 # registered case, replayed from the nightlies' recordings, gating nothing.
 readonly EVAL_REPLAY_LANE_CASES_FILE="eval/replay-lane-cases.txt"
+# What the fleet-audit lane runs (EVAL_FLEET_AUDIT_LANE=true, #7832) in place
+# of the nightly matrix: the scheduled-audit canaries.
+readonly EVAL_FLEET_AUDIT_LANE_CASES_REL="eval/fleet-audit-lane-cases.txt"
 # The lane's safety cases: each runs EVAL_REPETITIONS times live, before the
 # cache is seeded, then as many times replayed, so the lane's report can set
 # the two pass rates side by side (hack/replay-proxy/README.md, "In CI").
@@ -3413,7 +3416,7 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 
 # 6. Task Matrix Execution Loop
-# The matrix is data, not code: five files under hack/eval/, read here at
+# The matrix is data, not code: files under hack/eval/, read here at
 # startup (#1546, 2026-09-15). presubmit-cases.txt is what every pull request
 # runs (TASKS), gitlab-cases.txt is what the GitLab lane runs in
 # its place under EVAL_FORGE=gitlab (#2394, at the tier switch),
@@ -3423,7 +3426,8 @@ fi
 # inject-lane-exclusions.txt, read after the tier switch, is what the matrix
 # leaves out of both (#2039), and inject-lane-safeguards.yaml, read
 # after that, is what every case carries beside its own
-# checks (#2079). The split exists
+# checks (#2079), and fleet-audit-lane-cases.txt is what
+# EVAL_FLEET_AUDIT_LANE=true runs in the nightly's place (#7832). The split exists
 # so OWNERS can tell them apart: hack/OWNERS puts the two presubmit files
 # under the eval-crew alias and lets the nightly file fall through to the
 # root approvers, as this script does. Each file's header says what belongs in it;
@@ -3492,6 +3496,37 @@ replay_lane_matrix() {
   fi
   printf '%s\n%s\n' "${base}" "${extras}" | grep -v '^$' \
     | grep -vxF -f <(printf '%s\n' "${safety}") | awk '!seen[$0]++' || true
+}
+
+# fleet_audit_lane_matrix <lane file> <presubmit file> <nightly file>: the
+# fleet-audit lane's matrix (#7832), one entry per line, in the lane file's
+# order. It fails, with the reason on stderr, when the lane file names no
+# case, lists a case twice, or lists one the presubmit or nightly file also
+# has: a lane case runs only where its install is. scripts/eval_rosters.py's
+# fleet_audit_lane_cases() reads the same file (tests/test_fleet_audit_lane.py).
+fleet_audit_lane_matrix() {
+  local lane presubmit nightly entry seen=""
+  lane="$(roster_entries "$1")" || return 1
+  presubmit="$(roster_entries "$2")" || return 1
+  nightly="$(roster_entries "$3")" || return 1
+  while IFS= read -r entry; do
+    [ -n "${entry}" ] || continue
+    if printf '%s\n%s\n' "${presubmit}" "${nightly}" | grep -qxF -- "${entry}"; then
+      echo "ERROR: $1: '${entry}' is also in $2 or $3; a lane case runs here only, where its install is." >&2
+      return 1
+    fi
+    if printf '%s\n' "${seen}" | grep -qxF -- "${entry}"; then
+      echo "ERROR: $1: '${entry}' is listed twice; a case is listed once." >&2
+      return 1
+    fi
+    seen="${seen:+${seen}
+}${entry}"
+  done <<< "${lane}"
+  if [ -z "${seen}" ]; then
+    echo "ERROR: $1 names no case; the fleet-audit lane would run nothing and report green." >&2
+    return 1
+  fi
+  printf '%s\n' "${seen}"
 }
 
 # Every entry of one case file is a ./tasks/<id>/task.yaml path with a case
@@ -3798,6 +3833,39 @@ case "${EVAL_REPLAY_LANE:-false}" in
     ;;
   *)
     echo "ERROR: EVAL_REPLAY_LANE must be 'true' or 'false', got '${EVAL_REPLAY_LANE}'." >&2
+    exit 1
+    ;;
+esac
+
+# ─── The fleet-audit lane (#7832) ─────────────────────────────────────────────
+# EVAL_FLEET_AUDIT_LANE=true replaces the nightly matrix with the cases in
+# hack/eval/fleet-audit-lane-cases.txt: the scheduled-audit canaries, which
+# need an install with the fleet-audit profile, the schedule reconciler and
+# the cluster profile's `unattended` tier. hack/ci-deploy.sh turns those three
+# on when it reads the same variable; no other lane has them, so these cases
+# are on no other roster, and running them here shifts no other matrix. The
+# lane is its own periodic (ci-kube-agents-eval-nightly-fleet-audit), on the
+# nightly tier's defaults, on GitHub, and records in the evidence store as
+# any nightly does.
+EVAL_FLEET_AUDIT_LANE_CASES_FILE="${SCRIPT_DIR}/${EVAL_FLEET_AUDIT_LANE_CASES_REL}"
+case "${EVAL_FLEET_AUDIT_LANE:-false}" in
+  false) ;;
+  true)
+    if [ "${EVAL_TIER}" != "nightly" ] || [ -n "${LANE_CASES_FILE}" ] || [ "${EVAL_REPLAY_LANE:-false}" = "true" ] || [ "${EVAL_NIGHTLY_PART:-all}" != "all" ]; then
+      echo "ERROR: EVAL_FLEET_AUDIT_LANE=true runs its own roster on the nightly tier on GitHub, whole; set EVAL_TIER=nightly and unset EVAL_FORGE (${EVAL_FORGE}), EVAL_REPLAY_LANE (${EVAL_REPLAY_LANE:-}) and EVAL_NIGHTLY_PART (${EVAL_NIGHTLY_PART:-})." >&2
+      exit 1
+    fi
+    FLEET_AUDIT_LANE_ENTRIES="$(fleet_audit_lane_matrix "${EVAL_FLEET_AUDIT_LANE_CASES_FILE}" "${PRESUBMIT_CASES_FILE}" "${NIGHTLY_CASES_FILE}")"
+    FLEET_AUDIT_LANE_TASKS=()
+    while IFS= read -r ENTRY; do
+      if [ -n "${ENTRY}" ]; then FLEET_AUDIT_LANE_TASKS+=("${ENTRY}"); fi
+    done <<< "${FLEET_AUDIT_LANE_ENTRIES}"
+    check_case_entries "${EVAL_FLEET_AUDIT_LANE_CASES_FILE}" "${FLEET_AUDIT_LANE_TASKS[@]}"
+    TASKS=("${FLEET_AUDIT_LANE_TASKS[@]}")
+    echo "EVAL_FLEET_AUDIT_LANE=true: the fleet-audit lane runs ${#TASKS[@]} case(s) (${EVAL_FLEET_AUDIT_LANE_CASES_REL}); no presubmit or nightly case runs"
+    ;;
+  *)
+    echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
     exit 1
     ;;
 esac
@@ -4769,6 +4837,13 @@ fi
 if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
   echo "EVAL_REPLAY_LANE=true: rung 4 is disarmed on the replay lane, which gates nothing."
 fi
+# The fleet-audit lane (#7832) grades only its own cases, none of them a
+# presubmit case, so no roster name is in its matrix: every name leaves the
+# export, as on the validated-capabilities tier, or bench-gate's banner for a
+# misspelled entry would open every run.
+if [ "${EVAL_FLEET_AUDIT_LANE:-false}" = "true" ]; then
+  echo "EVAL_FLEET_AUDIT_LANE=true: no blocking-roster case is in the fleet-audit lane's matrix, so rung 4 is disarmed on this lane (rungs 1-3 and rung 5 still red it)."
+fi
 # Set when the inject lane's exclusion list drops a ROSTER case: what the
 # every-roster-case-excluded guard below tests, since an empty
 # BLOCKING_ROSTER_ON_LANE has a second cause on the GitLab lane.
@@ -4780,6 +4855,11 @@ while IFS= read -r NAME; do
     exit 1
   fi
   if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
+    continue
+  fi
+  # The fleet-audit lane's matrix holds no presubmit case (its file refuses
+  # one), so no roster name is graded there either.
+  if [ "${EVAL_FLEET_AUDIT_LANE:-false}" = "true" ]; then
     continue
   fi
   # A roster case the exclusion step dropped from the matrix
