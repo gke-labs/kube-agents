@@ -2189,6 +2189,43 @@ A2A_OPERATOR_ENV_ARGS=(
   --set-string "operator.extraEnv[13].value=${A2A_TEAMS_INBOUND_URI}"
 )
 
+# The fleet-audit lane (#7832): EVAL_FLEET_AUDIT_LANE=true, read here and in
+# hack/ci-eval-pr.sh, runs hack/eval/fleet-audit-lane-cases.txt, the
+# scheduled-audit canaries. They need three things no other lane renders: the
+# fleet-audit profile, the AgentSchedule reconciler (A2A_AGENT_SCHEDULES, off
+# by default) that renders the canary's built-in schedule on it, and
+# `unattended` on the cluster profile's card, since a scheduled run's
+# children are offered only profiles that list it and run at read. This is a
+# CI opt-in for this lane's install, not a change to the chart's defaults.
+EVAL_FLEET_AUDIT_LANE="${EVAL_FLEET_AUDIT_LANE:-false}"
+FLEET_AUDIT_LANE_HELM_SETS=()
+case "${EVAL_FLEET_AUDIT_LANE}" in
+  false) ;;
+  true)
+    # The next free operator env index: the array above also carries the
+    # profiles' image sets, so count its extraEnv names, which run from 0.
+    fleet_audit_env_index=0
+    for fleet_audit_arg in "${A2A_OPERATOR_ENV_ARGS[@]}"; do
+      case "${fleet_audit_arg}" in
+        operator.extraEnv\[*\].name=*) fleet_audit_env_index=$((fleet_audit_env_index + 1)) ;;
+      esac
+    done
+    A2A_OPERATOR_ENV_ARGS+=(
+      --set-string "operator.extraEnv[${fleet_audit_env_index}].name=A2A_AGENT_SCHEDULES"
+      --set-string "operator.extraEnv[${fleet_audit_env_index}].value=true"
+    )
+    FLEET_AUDIT_LANE_HELM_SETS=(
+      --set "profiles.fleetAudit.enabled=true"
+      --set "profiles.cluster.allowedTiers={read,unattended}"
+    )
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier"
+    ;;
+  *)
+    echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
+    exit 1
+    ;;
+esac
+
 # Skipped whole on the release-candidate path: the candidate's images are what
 # is being evaluated, and a rebuild from the same source is a different artefact
 # — different base-image digests, different build timestamps, and a different
@@ -2645,6 +2682,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set-string "platformAgent.deployment.env[6].value=5" \
     --set "profiles.cluster.enabled=true" \
     --set "profiles.tse.enabled=true" \
+    ${FLEET_AUDIT_LANE_HELM_SETS[@]+"${FLEET_AUDIT_LANE_HELM_SETS[@]}"} \
     --set-string "platformAgent.harness.eventWatcher.alertExclude[0].namespace=${EVAL_EVENT_WATCHER_EXCLUDED_NAMESPACE}" \
     --set-string "platformAgent.harness.eventWatcher.alertExclude[1].namespace=${EVAL_EVENT_WATCHER_EXCLUDED_FLEET_NAMESPACE}" \
     --set "platformAgent.harness.driftDetector.enabled=true" \
