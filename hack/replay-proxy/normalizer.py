@@ -466,11 +466,12 @@ SHA_FIELD_RE = re.compile(r'(?<!\w)\\*"(?:' + "|".join(SHA_KEYS) + r')\\*"\s*:\s
 # after an escape (`\n<12 hex>` in a JSON-encoded string) still counts.
 RELATED_HEX_RUN_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{" + str(COMMIT_MIN_HEX) + r",}(?![0-9a-f])")
 # A JSON escape at any nesting depth. One ending in hex (`\u2014`, `\f`, `\b`)
-# glued to a short id would extend the run and hide the id, so
-# shas_with_related_hex also reads the text with each escape blanked.
+# glued to a short id would extend the run and hide the id, and one ending in
+# another letter (`\n`) fails HEX_RUN_RE's lookbehind, so shas_with_related_hex
+# and hex_runs also read the text with each escape blanked.
 JSON_ESCAPE_RE = re.compile(r"\\+(?:u[0-9a-fA-F]{4}|[bfnrt])")
 # A run of hex an answer may hold a bound commit as, anywhere, or abbreviate one to
-# (Mapping.apply_to_answer, Mapping.identifier_left_literal).
+# (Mapping.apply_to_answer, hex_runs).
 HEX_RUN_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{" + str(COMMIT_MIN_HEX) + r",}(?![0-9A-Za-z])")
 # A run of hex with a letter in it: one with digits only is a number, not a commit.
 HEX_LETTER_RE = re.compile(r"[a-f]")
@@ -778,6 +779,16 @@ MAPPING_KEY_SEPARATOR = "\0"
 # bare numbers, a spent proposal's number, and timestamp literals (swapped by
 # their own patterns).
 UNSWAPPABLE_CLASSES = (OPAQUE_CLASS, NUMBER_CLASS, SPENT_PROPOSAL_CLASS, TIME_LITERAL_CLASS)
+
+
+def hex_runs(text: str) -> List[str]:
+    """The runs of hex (HEX_RUN_RE) in `text` as written and with its JSON escapes blanked (JSON_ESCAPE_RE).
+
+    A tool call's arguments are saved as written when no swap changed them
+    (Mapping.apply_to_answer), so a commit after `\\n` in them is read only once
+    the escape is blanked.
+    """
+    return HEX_RUN_RE.findall(text) + HEX_RUN_RE.findall(JSON_ESCAPE_RE.sub(" ", text))
 
 
 def token_class(token: str) -> str:
@@ -1388,9 +1399,10 @@ class Mapping:
         pattern binds that.
         A stamp counts also as any run of STAMP_MIN_PREFIX_DIGITS or more digits
         that starts it (`202612030836`). A commit the key kept literal beside
-        a related run (literal_commits) counts the same way.
+        a related run (literal_commits) counts the same way. Runs of hex are
+        read as written and with JSON escapes blanked (hex_runs).
         """
-        hex_runs = None
+        runs = None
         for key, token in self.to_placeholder.items():
             cls, value = key.split(MAPPING_KEY_SEPARATOR, 1)
             if cls or token_class(token) not in IDENTIFIER_CLASSES:
@@ -1398,16 +1410,16 @@ class Mapping:
             if token_class(token) == STAMP_CLASS and any(value.startswith(run) for run in DIGIT_RUN_RE.findall(text)):
                 return True
             if token_class(token) in HEX_PREFIX_CLASSES:
-                if hex_runs is None:
-                    hex_runs = HEX_RUN_RE.findall(text)
-                if any(run.startswith(value) or value.startswith(run) for run in hex_runs):
+                if runs is None:
+                    runs = hex_runs(text)
+                if any(run.startswith(value) or value.startswith(run) for run in runs):
                     return True
             if value not in text:
                 continue
             if token_class(token) != IP_CLASS or re.search(IP_LITERAL_BEFORE + re.escape(value) + IP_LITERAL_AFTER, text):
                 return True
         return any(run.startswith(value) or value.startswith(run)
-                   for run in HEX_RUN_RE.findall(text) for value in self.literal_commits)
+                   for run in hex_runs(text) for value in self.literal_commits)
 
     def has_identifier(self, text: str) -> bool:
         """Whether a normalized answer still holds an identifier shape (ID_CLASSES), or a dropped digest's hex.
@@ -1418,7 +1430,8 @@ class Mapping:
         no identifier shape once an answer writes it as plain hex, so the
         digest's commits are kept to check (dropped_hex). As in
         identifier_left_literal, a run counts when it starts a kept commit or a
-        kept commit starts it: an answer may shorten or lengthen a SHA. A stamp
+        kept commit starts it: an answer may shorten or lengthen a SHA, and runs
+        are read as written and with JSON escapes blanked (hex_runs). A stamp
         counts unless the key left the same stamp literal (literal_stamps).
         """
         for cls, pattern, _ in ID_CLASSES:
@@ -1429,7 +1442,7 @@ class Mapping:
         if not self.dropped_hex:
             return False
         return any(run.startswith(kept) or kept.startswith(run)
-                   for run in HEX_RUN_RE.findall(text) for kept in self.dropped_hex)
+                   for run in hex_runs(text) for kept in self.dropped_hex)
 
     def answer_names_dropped_file(self, text: str) -> bool:
         """Whether an answer names, by its file name, a file a dropped read_file `similar_files` listed.
@@ -1690,7 +1703,13 @@ class Normalizer:
         return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
 
     def id_placeholder(self, cls: str, pattern: "re.Pattern[str]", value: str) -> str:
-        """The placeholder an ID_CLASSES match binds, or the value itself for a `sha` or `revision` field, or a stamp, kept literal."""
+        """The placeholder an ID_CLASSES match binds, or the value itself, kept literal.
+
+        Kept literal: a commit of any shape that another run of hex in the
+        request starts or that starts one (literal_shas, noted in
+        literal_commits), and a stamp not from the hour before the request
+        (stamp_recent, noted in literal_stamps).
+        """
         if cls == COMMIT_CLASS and value in self.literal_shas:
             return self.literal_commit(value)
         if pattern is STAMP_RE:

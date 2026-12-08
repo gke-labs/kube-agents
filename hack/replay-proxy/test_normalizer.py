@@ -1854,6 +1854,23 @@ class CommitPrefixTest(unittest.TestCase):
         mapping = normalizer.normalize_request(request_body, NOW).mapping
         self.assertTrue(mapping.has_identifier("git checkout 12345678"))
 
+    def test_a_commit_kept_literal_after_an_escape_in_tool_call_arguments_is_not_saved(self):
+        # Arguments no swap changed are saved as written, so the commit follows an escape's letter or hex.
+        kept = normalizer.normalize_request(request(deploy_line(SHORT_COMMIT, SAME_COMMIT)), NOW).mapping
+        digest = normalizer.normalize_request(request(
+            "x\n\n## Recent work by @platform\n- t_deadbeef — pushed 1234567 to acme/app@12345678: done"), NOW).mapping
+        cases = [(kept.identifier_left_literal, kept, SHORT_COMMIT), (kept.identifier_left_literal, kept, SAME_COMMIT),
+                 (digest.has_identifier, digest, "12345678")]
+        for check, mapping, commit in cases:
+            for escape in ("\n", "\t", "\r", "—", "\b", "\f", "\\n"):
+                arguments = json.dumps({"path": "pin", "content": f"rev:{escape}{commit}\n"})
+                with self.subTest(commit=commit, arguments=arguments):
+                    stored = mapping.apply_to_answer(arguments)
+                    self.assertEqual(stored, arguments)
+                    self.assertTrue(check(stored))
+        self.assertFalse(kept.identifier_left_literal(json.dumps({"content": "rev:\n0a1b2c3\n"})))
+        self.assertFalse(digest.has_identifier(json.dumps({"content": "rev:\n0a1b2c3\n"})))
+
     def test_a_short_form_glued_to_a_json_escape_still_counts(self):
         # Escaped, `—` is `\u2014` and its hex digits would run into the id; nested once more, the backslashes double.
         for log in ("pushed \u2014c4d5e6f", "pushed \fc4d5e6f", "pushed \bc4d5e6f"):
