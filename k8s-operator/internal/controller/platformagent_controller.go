@@ -603,6 +603,10 @@ type PlatformAgentReconciler struct {
 	// leaves ObservedVersion out of its unchanged check so the write the API
 	// server prunes does not repeat on every pass.
 	prunedObservedVersion sync.Map
+	// driftDetectorNotHonouredRecorded holds, per CR, the UID, generation and
+	// message recordDriftDetectorNotHonoured last wrote, so the Warning is
+	// written once per generation rather than every reconcile.
+	driftDetectorNotHonouredRecorded sync.Map
 
 	// prunedNewerFields records, per CR (usagePollKey) and per newer
 	// status.usage field -- the cluster gauges as one (usageNewerFieldGauges),
@@ -1215,13 +1219,15 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		r.recordIntegrationWarnings(instance)
 	}
 	r.recordRetiredBridgeExecutor(instance)
-	r.recordDriftDetectorNotHonoured(instance)
-
 	// 1. Intercept Deletion
 	if !instance.ObjectMeta.DeletionTimestamp.IsZero() {
 		r.forgetA2ABusWalk(instance)
 		return r.handleDeletion(ctx, instance)
 	}
+
+	// After the deletion intercept: a CR on its way out needs no advice on its
+	// spec, and a pass after handleDeletion forgot the record would re-insert it.
+	r.recordDriftDetectorNotHonoured(instance)
 
 	// 1a. spec.hold, for kube-proxy and the broker, before any step that can
 	// fail or park the reconcile: an operator's kill switch must not wait on an
@@ -6169,7 +6175,7 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.prunedBusMigrationStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.singleServerBusWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedObservedVersion.Delete(client.ObjectKeyFromObject(agent))
-	driftDetectorNotHonouredRecorded.Delete(agent.UID)
+	r.driftDetectorNotHonouredRecorded.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedSizingTier.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedSizingStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.sizingUtilState.Delete(client.ObjectKeyFromObject(agent))
@@ -7322,20 +7328,17 @@ const reasonDriftDetectorNotStarted = "DriftDetectorNotStarted"
 // again.
 func (r *PlatformAgentReconciler) recordDriftDetectorNotHonoured(agent *agentv1alpha1.PlatformAgent) {
 	reason := driftDetectorNotHonoured(agent)
+	objKey := client.ObjectKeyFromObject(agent)
 	if reason == "" {
-		driftDetectorNotHonouredRecorded.Delete(agent.UID)
+		r.driftDetectorNotHonouredRecorded.Delete(objKey)
 		return
 	}
-	key := fmt.Sprintf("%d\x00%s", agent.Generation, reason)
-	if prev, loaded := driftDetectorNotHonouredRecorded.Swap(agent.UID, key); loaded && prev == key {
+	key := fmt.Sprintf("%s\x00%d\x00%s", agent.UID, agent.Generation, reason)
+	if prev, loaded := r.driftDetectorNotHonouredRecorded.Swap(objKey, key); loaded && prev == key {
 		return
 	}
 	r.recordEvent(agent, corev1.EventTypeWarning, reasonDriftDetectorNotStarted, reason)
 }
-
-// driftDetectorNotHonouredRecorded holds, per PlatformAgent UID, the generation
-// and message last written by recordDriftDetectorNotHonoured.
-var driftDetectorNotHonouredRecorded sync.Map
 
 // recordEvent writes an Event on obj through the manager's recorder, and
 // nothing when there is none: tests and the golden harness build the

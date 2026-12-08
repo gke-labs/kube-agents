@@ -4519,7 +4519,17 @@ func eventWatcherEnabled(agent *agentv1alpha1.PlatformAgent) bool {
 // covered, deliberately: deciding whether a location is the one the cluster
 // actually reports needs a GKE API call per reconcile. This half needs no call.
 func driftDetectorEnabled(agent *agentv1alpha1.PlatformAgent) bool {
-	return driftDetectorRequested(agent) && driftDetectorNotHonoured(agent) == ""
+	harness := agent.Spec.Harness
+	if harness == nil || harness.DriftDetector == nil || harness.DriftDetector.Enabled == nil {
+		return false
+	}
+	if !*harness.DriftDetector.Enabled {
+		return false
+	}
+	if isProjectNumber(harness.ProjectID) {
+		return false
+	}
+	return harness.ProjectID != "" && harness.Location != "" && harness.ClusterName != ""
 }
 
 // driftDetectorRequested reports whether the CR sets driftDetector.enabled: true,
@@ -4531,8 +4541,10 @@ func driftDetectorRequested(agent *agentv1alpha1.PlatformAgent) bool {
 
 // driftDetectorNotHonoured says why a driftDetector.enabled: true is turned off
 // by the gate above, naming the fields to fix, or "" when it is honoured or was
-// not asked for. driftDetectorEnabled is defined through it, so the reason and
-// the gate cannot disagree. The reconciler writes it as a Warning Event
+// not asked for. It restates driftDetectorEnabled's rule rather than replacing
+// it, because tests/test_install_script.py holds install.sh's copy of that
+// function to its text; TestADriftDetectorTheOperatorTurnsOffIsAnEventOnTheCR
+// holds the two Go functions to the same answer on every refusal. The reconciler writes it as a Warning Event
 // (recordDriftDetectorNotHonoured, #1933): without it the field is silently
 // ignored, because start-services.sh's disabled branch is quiet on purpose.
 func driftDetectorNotHonoured(agent *agentv1alpha1.PlatformAgent) string {

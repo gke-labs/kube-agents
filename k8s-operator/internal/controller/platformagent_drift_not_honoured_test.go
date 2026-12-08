@@ -131,7 +131,6 @@ func TestTheDriftDetectorEventIsWrittenOncePerGeneration(t *testing.T) {
 	agent.UID = types.UID("uid-once-per-generation")
 	agent.Generation = 1
 	agent.Spec.Harness.ClusterName = ""
-	t.Cleanup(func() { driftDetectorNotHonouredRecorded.Delete(agent.UID) })
 	rec := record.NewFakeRecorder(8)
 	r := &PlatformAgentReconciler{Recorder: rec}
 
@@ -153,5 +152,26 @@ func TestTheDriftDetectorEventIsWrittenOncePerGeneration(t *testing.T) {
 	r.recordDriftDetectorNotHonoured(agent)
 	if events := drainEvents(rec); len(events) != 1 {
 		t.Errorf("a regression after a fix in the same generation wrote %d Events, want 1: %q", len(events), events)
+	}
+}
+
+// The wiring: one Reconcile of a CR whose enabled: true the operator turns off
+// writes the Warning. Deleting the call from Reconcile turns this red, which
+// the tests above, calling the recorder directly, would not.
+func TestReconcileWritesTheDriftDetectorEvent(t *testing.T) {
+	agent := agentWithDriftDetector(&agentv1alpha1.DriftDetectorSpec{Enabled: ptr.To(true)})
+	agent.Spec.Harness.ClusterName = ""
+	r, cl := sizeFixture(t, agent)
+	reconcileOnce(t, r, cl, agent)
+
+	rec := r.Recorder.(*record.FakeRecorder)
+	var found []string
+	for _, event := range drainEvents(rec) {
+		if strings.Contains(event, reasonDriftDetectorNotStarted) {
+			found = append(found, event)
+		}
+	}
+	if len(found) != 1 || !strings.Contains(found[0], "spec.harness.clusterName must be set") {
+		t.Errorf("Reconcile wrote %q, want one %s Warning naming spec.harness.clusterName", found, reasonDriftDetectorNotStarted)
 	}
 }
