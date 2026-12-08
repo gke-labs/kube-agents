@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/memory"
 )
@@ -83,10 +84,13 @@ type projectAsker struct {
 	// the list couldn't be read, which refuses every repository.
 	managed   []string
 	managedOK bool
-	// clusters is the resolved scope's clusters by project; scopeOK is false
-	// when the gateway reads no resolved scope or can't read it.
-	clusters map[string]resolvedClusters
-	scopeOK  bool
+	// inScope says whether a cluster is one the asking task may read: the
+	// gateway's own scope verdict (the declaration, then the resolved scope
+	// for a target only a folder, organization or selector reaches) and the
+	// task's grant scope holding it. scopeOK is false when the declaration or
+	// the resolved scope can't be read, which refuses every incident.
+	inScope func(clusterTarget) bool
+	scopeOK bool
 }
 
 // projectRecordRefusal is why one record is dropped from the part, or "" when
@@ -110,7 +114,7 @@ func projectRecordRefusal(sources *[]memory.RecordSource, a projectAsker) string
 // projectSourceRefusal is why the asker can't see one source, or "". Its
 // grammar is checked first (unknown-source-type, unparseable-ref); then a pr
 // or issue must name a managed repository, and an incident a cluster the
-// resolved scope lists.
+// asking task may read (projectAsker.inScope).
 func projectSourceRefusal(src memory.RecordSource, a projectAsker) string {
 	if why := memory.SourceRefusal(src); why != "" {
 		return why
@@ -125,7 +129,7 @@ func projectSourceRefusal(src memory.RecordSource, a projectAsker) string {
 		}
 		return ""
 	case memory.SourceTypeIncident:
-		if !a.scopeOK {
+		if !a.scopeOK || a.inScope == nil {
 			return projectSourceScopeUnavailable
 		}
 		path, _, _ := strings.Cut(ref, "@")
@@ -133,25 +137,21 @@ func projectSourceRefusal(src memory.RecordSource, a projectAsker) string {
 		if len(parts) != 4 {
 			return memory.SourceRefusalBadRef
 		}
-		entry, ok := a.clusters[parts[0]]
-		if !ok {
+		if !a.inScope(clusterTarget{Project: parts[0], Location: parts[1], Cluster: parts[2]}) {
 			return projectSourceClusterNotInScope
 		}
-		for _, pair := range entry.Clusters {
-			if len(pair) == 2 && pair[0] == parts[1] && pair[1] == parts[2] {
-				return ""
-			}
-		}
-		return projectSourceClusterNotInScope
+		return ""
 	default:
 		return memory.SourceRefusalUnknownType
 	}
 }
 
-// projectRecallAsker reads what the asker could already see: the managed
-// list (an unreadable one refuses every repository) and the resolved scope
-// (one the gateway doesn't read, or can't, refuses every incident).
-func (g *Gateway) projectRecallAsker() projectAsker {
+// projectRecallAsker reads what a task at taskScope could already see: the
+// managed list (an unreadable one refuses every repository) and the clusters
+// the gateway's scope check accepts for a target, held to the task's grant
+// scope, as the scope-clusters page decides them (a declaration or a
+// resolved scope that can't be read refuses every incident).
+func (g *Gateway) projectRecallAsker(taskScope capability.Scope) projectAsker {
 	var a projectAsker
 	if entries, err := g.managedRepos(); err == nil {
 		a.managedOK = true
@@ -161,8 +161,18 @@ func (g *Gateway) projectRecallAsker() projectAsker {
 			}
 		}
 	}
-	if doc, err := g.loadResolvedScope(); err == nil && doc != nil {
-		a.clusters, a.scopeOK = g.resolvedClusters(doc)
+	decl, err := loadScope(g.cfg.ScopeFile)
+	if err != nil {
+		return a
+	}
+	doc, err := g.loadResolvedScope()
+	if err != nil {
+		return a
+	}
+	verdict := g.scopeVerdict(decl, newResolvedIndex(doc, decl), g.resolvedScope != nil, time.Now())
+	a.scopeOK = true
+	a.inScope = func(t clusterTarget) bool {
+		return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope())
 	}
 	return a
 }
@@ -187,10 +197,10 @@ func (g *Gateway) projectRecallQuery(ctx context.Context, req memory.ProjectQuer
 }
 
 // projectRecallParts is the project memory part for a task submitted to
-// profile with the question text, or nothing. credential says the gateway
-// minted the task's grant. It never fails the task: every refusal, error
+// profile at taskScope with the question text, or nothing. credential says
+// the gateway minted the task's grant. It never fails the task: every refusal, error
 // and empty answer returns no part, logged by name and count alone.
-func (g *Gateway) projectRecallParts(ctx context.Context, taskID, profile, text string, credential bool) []lib.Part {
+func (g *Gateway) projectRecallParts(ctx context.Context, taskID, profile string, taskScope capability.Scope, text string, credential bool) []lib.Part {
 	if why := projectRecallRefusal(g.cfg.ProjectPlannerProfile, profile, credential); why != "" {
 		// The common case, every task to any other profile, logs nothing;
 		// only a planner task refused for another reason is worth a line.
@@ -221,7 +231,7 @@ func (g *Gateway) projectRecallParts(ctx context.Context, taskID, profile, text 
 	case resp.Backend != "hindsight":
 		return nil
 	}
-	asker := g.projectRecallAsker()
+	asker := g.projectRecallAsker(taskScope)
 	refused := map[string]int{}
 	var kept []memory.HindsightRecallResult
 	for _, r := range resp.Results {

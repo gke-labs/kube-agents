@@ -3,10 +3,13 @@ package gateway
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/memory"
 )
@@ -41,7 +44,8 @@ func srcs(s ...memory.RecordSource) *[]memory.RecordSource { return &s }
 func TestProjectRecordRefusal(t *testing.T) {
 	asker := projectAsker{
 		managed: []string{"acme/app"}, managedOK: true,
-		clusters: map[string]resolvedClusters{"acme-prod": {Clusters: [][]string{{"us-east1", "prod"}}}}, scopeOK: true,
+		inScope: func(t clusterTarget) bool { return t == clusterTarget{Project: "acme-prod", Location: "us-east1", Cluster: "prod"} },
+		scopeOK: true,
 	}
 	pr := memory.RecordSource{Type: memory.SourceTypePR, Ref: "acme/app#12"}
 	issue := memory.RecordSource{Type: memory.SourceTypeIssue, Ref: "Acme/App#3"}
@@ -276,5 +280,45 @@ func TestAPlannerScheduledRunCarriesTheVisibleProjectRecords(t *testing.T) {
 	calls := fake.calls()
 	if len(calls) != 1 || calls[0].Query != "Review the open work." || calls[0].Task != reply.TaskID {
 		t.Fatalf("requests = %+v, want one for the planner run's prompt", calls)
+	}
+}
+
+// The incident half of the check is the gateway's own scope verdict, held to
+// the asking task's grant scope: a cluster in a declared project passes for
+// a task at the install's scope, a project outside the declaration never
+// does, and a task granted one cluster sees that cluster's incidents alone.
+// With no declaration to read, every incident is scope-unavailable.
+func TestAProjectIncidentSourceGoesThroughTheGatewaysScopeVerdict(t *testing.T) {
+	t.Parallel()
+	scope := filepath.Join(t.TempDir(), "scope.json")
+	if err := os.WriteFile(scope, []byte(`{"present":true,"projects":["acme-prod"]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := startRigWith(t, func(c *Config) { c.ScopeFile = scope; c.Namespace = "kubeagents-system" })
+	r.g.managedReposFn = func() ([]string, error) { return nil, nil }
+	inc := func(ref string) *[]memory.RecordSource {
+		return srcs(memory.RecordSource{Type: memory.SourceTypeIncident, Ref: ref})
+	}
+	install := capability.NamespaceScope("kubeagents-system")
+	oneCluster := clusterTarget{Project: "acme-prod", Location: "us-east1", Cluster: "prod"}.scope()
+	for _, c := range []struct {
+		name  string
+		scope capability.Scope
+		ref   string
+		want  string
+	}{
+		{"a declared project, the install's scope", install, "acme-prod/us-east1/prod/default@inc-1", ""},
+		{"another cluster of it, the install's scope", install, "acme-prod/europe-west1/web/default@inc-1", ""},
+		{"an undeclared project", install, "acme-other/us-east1/prod/default@inc-1", projectSourceClusterNotInScope},
+		{"the task's one cluster", oneCluster, "acme-prod/us-east1/prod/default@inc-1", ""},
+		{"a cluster outside the task's grant", oneCluster, "acme-prod/europe-west1/web/default@inc-1", projectSourceClusterNotInScope},
+	} {
+		if got := projectRecordRefusal(inc(c.ref), r.g.projectRecallAsker(c.scope)); got != c.want {
+			t.Errorf("%s: refusal = %q, want %q", c.name, got, c.want)
+		}
+	}
+	r.g.cfg.ScopeFile = filepath.Join(t.TempDir(), "missing.json")
+	if got := projectRecordRefusal(inc("acme-prod/us-east1/prod/default@inc-1"), r.g.projectRecallAsker(install)); got != projectSourceScopeUnavailable {
+		t.Errorf("no declaration: refusal = %q, want %q", got, projectSourceScopeUnavailable)
 	}
 }

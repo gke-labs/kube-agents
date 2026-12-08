@@ -4141,7 +4141,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// see (project_recall.go). Only a profile task the gateway holds a grant
 	// for qualifies; every miss attaches nothing.
 	if ts.Route != nil {
-		extra = append(extra, g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Text, capRef != nil)...)
+		extra = append(extra, g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Route.Scope, ts.Text, capRef != nil)...)
 	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {

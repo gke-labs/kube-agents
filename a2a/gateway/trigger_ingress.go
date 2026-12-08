@@ -567,7 +567,7 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	extra := g.profileTargetsParts(rec, entry, taskID)
 	// A run of the project planner (its tick) carries the project records
 	// its prompt recalls, as a turn's task does (project_recall.go).
-	extra = append(extra, g.projectRecallParts(ctx, taskID, route.Profile, s.Prompt, run.Capability != nil)...)
+	extra = append(extra, g.projectRecallParts(ctx, taskID, route.Profile, route.Scope, s.Prompt, run.Capability != nil)...)
 	payload, err := submissionPayload(triggerTaskText(s), taskID, rec.ContextID, route, false, extra...)
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the task's message could not be built")
