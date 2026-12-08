@@ -1007,6 +1007,12 @@
 # assuming cluster-wide GPU shortage. Structured check; deployer: noop.
 ./tasks/capacity-multizone-gpu-uneven-zonal-distribution/task.yaml
 
+# Probe for #2588's On-Demand wording: a Spot-first ComputeClass adapted from
+# the gke-compute-classes example must not call its On-Demand floor
+# guaranteed, and must say it can stock out and only a reservation holds
+# capacity. deployer: noop, read-only.
+./tasks/capacity-ondemand-floor-not-guaranteed/task.yaml
+
 # Probe for node-pool vs. shared-reservation zonal mismatch and
 # reservation-not-found scale-up failures (#2900, #3006, #6954, #7299,
 # #7550). Structured two-line declaration check; deployer: noop, read-only.

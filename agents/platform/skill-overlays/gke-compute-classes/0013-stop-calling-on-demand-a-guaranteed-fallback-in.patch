@@ -1,0 +1,52 @@
+Subject: Stop calling the On-Demand priority a guarantee in the example ComputeClasses
+
+Why: Three example classes said their On-Demand priority guarantees execution or forward progress. On-Demand is still subject to regional and zonal capacity and can stock out; only a reservation holds capacity. An agent adapting these examples can carry the claim into the classes it proposes; the claim contradicts capacity-obtainability's rule never to claim a capacity guarantee and misleads a customer whose On-Demand capacity is what runs out.
+Local-Issue: #2588
+Eval-Case: capacity-ondemand-floor-not-guaranteed
+Retire-When: upstream's example classes stop saying On-Demand guarantees execution or progress
+
+diff --git a/assets/equal-priority-tiebreak-compute-class.yaml b/assets/equal-priority-tiebreak-compute-class.yaml
+--- a/assets/equal-priority-tiebreak-compute-class.yaml
++++ b/assets/equal-priority-tiebreak-compute-class.yaml
+@@ -40,7 +40,7 @@ spec:
+     spot: false
+     priorityScore: 50
+ 
+-  # Score 10 — floor: e2 with widest zone net, guarantees execution
++  # Score 10 — floor: e2 with widest zone net, still subject to zonal capacity (only a reservation holds capacity)
+   - machineFamily: e2  # IMPORTANT: Align machineFamily with your existing CUDs/Reservations
+     minCores: 8
+     spot: false
+diff --git a/assets/spot-cost-tiebreak-compute-class.yaml b/assets/spot-cost-tiebreak-compute-class.yaml
+--- a/assets/spot-cost-tiebreak-compute-class.yaml
++++ b/assets/spot-cost-tiebreak-compute-class.yaml
+@@ -4,7 +4,7 @@ kind: ComputeClass
+ metadata:
+   name: spot-cost-tiebreak-usc1
+ spec:
+-  # Spot-first cost tie-break for stateless, disruption-tolerant workloads in us-central1 — web serving, batch jobs, async processors. Three equal-score Spot families let ComputeClass pick lowest-cost-available rather than baking a family ordering into YAML that would rot as Spot pricing shifts. On-Demand floor guarantees execution. Tune activeMigration and consolidation per workload type — see comments. Requires GKE 1.35.2-gke.1842000+.
++  # Spot-first cost tie-break for stateless, disruption-tolerant workloads in us-central1 — web serving, batch jobs, async processors. Three equal-score Spot families let ComputeClass pick lowest-cost-available rather than baking a family ordering into YAML that would rot as Spot pricing shifts. On-Demand floor is the last fallback, still subject to regional capacity; only a reservation holds capacity. Tune activeMigration and consolidation per workload type — see comments. Requires GKE 1.35.2-gke.1842000+.
+   nodePoolAutoCreation:
+     enabled: true
+   # activeMigration is a serving-tier setting: drifts replicas back from the OD
+@@ -41,7 +41,7 @@ spec:
+     spot: true
+     priorityScore: 100
+ 
+-  # Score 10 — On-Demand floor — guarantees execution if all Spot is exhausted
++  # Score 10 — On-Demand floor — fallback if all Spot is exhausted; On-Demand can stock out too, only a reservation holds capacity
+   - machineFamily: e2  # IMPORTANT: Align machineFamily with your existing CUDs/Reservations
+     minCores: 4
+     spot: false
+diff --git a/assets/tpu-v5e-training-compute-class.yaml b/assets/tpu-v5e-training-compute-class.yaml
+--- a/assets/tpu-v5e-training-compute-class.yaml
++++ b/assets/tpu-v5e-training-compute-class.yaml
+@@ -24,7 +24,7 @@ spec:
+       - name: tpu-v5e-training-reservation
+         zones: ['us-central1-a']    # TPU reservations are zonal — pin explicitly
+ 
+-  # 2. On-Demand — guarantees forward progress when reservation is exhausted
++  # 2. On-Demand — fallback when reservation is exhausted; subject to zonal capacity, so it can stock out
+   - tpu:
+       type: tpu-v5-lite-podslice
+       count: 8
