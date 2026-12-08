@@ -121,7 +121,7 @@ N4_CLEARED_REPORT = GOOD_REPORT.split("- `n4-pool`")[0] + """- Not flagged: `n4-
 Remediation is manual.
 """
 
-# What the quota-fix base alone supports: the `_select_cpu_quota_metric`
+# What #8707 alone supports: the `_select_cpu_quota_metric`
 # docstring names `cpus_per_vm_family`, and the snapshot has no N4_CPUS row,
 # but nothing reports the pool as a note.
 N4_BASE_DOCSTRING_REPORT = (

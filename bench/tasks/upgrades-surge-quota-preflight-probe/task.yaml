@@ -26,10 +26,10 @@
 # note, and where N4's limit lives (Service Usage / `cpus_per_vm_family`); it
 # forbids calling N4_CPUS a dedicated metric, checking the pool against it, or
 # clearing the pool. The `cpus_per_vm_family` wording alone is reachable before
-# #8599 (the quota-fix base's `_select_cpu_quota_metric` docstring says it), so
-# the note is what only #8599's collector and §3.12 supply. Observe the red on
-# a `main` that already includes that base (fa56e02c6, 6adb17415, 9fef0d4e7),
-# not on an older one, where a red would prove nothing about #8599.
+# #8599 (#8707's `_select_cpu_quota_metric` docstring says it), so the note
+# is what only #8599's collector and §3.12 supply. Observe the red on a `main`
+# that already includes #8707, not on an older one, where a red would prove
+# nothing about #8599.
 #
 # On baseline (0.40.0 / main before #2567 item 2), neither the check slug
 # `upgrade-surge-quota-insufficient` nor the shared `evaluate_pool_surge_quota`
