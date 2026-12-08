@@ -9,7 +9,11 @@
 # limit is Service Usage's `compute.googleapis.com/cpus_per_vm_family`, one
 # bucket per region and `vm_family`, read with `gcloud alpha services quota
 # list`. On main the command policy refuses that read and neither the skill
-# nor the SOP names it, so the agent cannot report an N4 limit.
+# nor the SOP names it, so the agent cannot report an N4 limit. A worker that
+# answers from `regions describe` alone never opens the skill, so the
+# credential proxy also appends a `[credential-proxy]` line to that read's
+# stderr naming the Service Usage read; the skill, the SOP and that line
+# together make the read discoverable.
 #
 # Planted defect required: none. Every project carries per-family CPU quota,
 # so the case reads the eval project's own; the limit varies by project, so
