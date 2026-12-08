@@ -805,7 +805,7 @@ SOURCES: dict[str, Source] = {
     ),
     "a2a_worker_adapter_delegationfiles": Source(
         "a2a/worker-adapter/delegationfiles.go",
-        ("func (w *childWait) saveResults(", "text := scrub(cut)"),
+        ("func (w *childWait) saveResults(", "func writeDelegationFile("),
     ),
     # The worker-adapter's own share of the delegate-request check: the
     # length cap, read through the shared constant rather than a hand-copied
