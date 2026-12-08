@@ -19,11 +19,14 @@ import (
 // #7104 on a real cluster: with one of three servers down, an ephemeral
 // consumer create on the R3 TASKS stream can be placed on the offline peer,
 // and that create gets no answer until the peer returns. Measured on real
-// binaries, every nats-server before 2.14.8 does this, the 2.11.17 pin
-// included; 2.14.8 and later (nats-server#8643), and the embedded server,
-// never do. CreateEphemeralConsumer bounds each attempt and retries, and each
-// retry is a new placement, so every create still returns well inside its
-// caller's wait. That is what this test holds, on whichever server bustest
+// binaries, every nats-server before 2.14.8 does this often, the 2.11.17 and
+// 2.12.15 upgrade hops included (2.11.17 was the pin until #8444): about a
+// third of first attempts. 2.14.8 and later (nats-server#8643) mostly fix it:
+// on the 2.14.10 pin about one first attempt in 450 still timed out, with the
+// cause not identified (#7104). The embedded server has shown none.
+// CreateEphemeralConsumer bounds each attempt and retries, and each retry is
+// a new placement, so every create still returns well inside its caller's
+// wait. That is what this test holds, on whichever server bustest
 // runs.
 //
 // The attempts here are shorter and far more numerous than the defaults, so
@@ -31,8 +34,8 @@ import (
 // On 2.11.17 and 2.12.15 about a third of first attempts land there, the odds
 // of the next landing there too are no better, and one create in 120 timed
 // out five times running. With the retry taken away (MaxAttempts 1) the test
-// goes red on those versions; it stays green on 2.14.10 and embedded, where no
-// create is placed on the offline peer.
+// goes red on those versions; it has stayed green on 2.14.10 and embedded,
+// where a first attempt rarely or never times out.
 const (
 	// placementCreates is how many creates the test makes with a peer down.
 	// With no retry, a run passes by chance about once in three thousand.
