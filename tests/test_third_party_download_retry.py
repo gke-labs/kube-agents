@@ -90,6 +90,7 @@ DOWNLOAD_SOURCES = (
     REPO_ROOT / "deploy" / "docker" / "Dockerfile",
     REPO_ROOT / "deploy" / "sandbox" / "Dockerfile",
     REPO_ROOT / "hack" / "ci-env.sh",
+    REPO_ROOT / "hack" / "install-opentofu.sh",
     WORKFLOWS_DIR / "validate.yml",
 )
 

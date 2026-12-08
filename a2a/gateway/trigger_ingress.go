@@ -38,7 +38,8 @@ import (
 // trigger:<key>, and each kind its own rate bucket.
 //
 // Only a source the callout grants publish on the subject can reach it: the
-// operator, as the schedule source, while A2A_AGENT_SCHEDULES is on (#5617).
+// operator, as the schedule source, unless A2A_AGENT_SCHEDULES is "false"
+// (#5617).
 // No event source has that grant yet.
 
 const (
@@ -564,11 +565,15 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 		// children are held to when it fans out (#6744).
 		Scope: string(route.Scope),
 	}
+	// The schedule's cap on the run's model turns rides the task, for the
+	// worker to apply below its own (#8121).
+	taskRoute := *route
+	taskRoute.MaxTurns = s.MaxTurns
 	extra := g.profileTargetsParts(rec, entry, taskID)
 	// A run of the project planner (its tick) carries the project records
 	// its prompt recalls, as a turn's task does (project_recall.go).
 	extra = append(extra, g.projectRecallParts(ctx, taskID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil)...)
-	payload, err := submissionPayload(triggerTaskText(s), taskID, rec.ContextID, route, false, extra...)
+	payload, err := submissionPayload(triggerTaskText(s), taskID, rec.ContextID, &taskRoute, false, extra...)
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the task's message could not be built")
 	}

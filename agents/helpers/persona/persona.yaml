@@ -1,0 +1,42 @@
+apiVersion: persona.kube-agents.x-k8s.io/v1alpha1
+name: helpers
+description: >-
+  Runner for the install's deterministic helper scripts: each task runs one
+  script the helpers AgentProfile allowlists in spec.scripts, with no model
+  turn. Grants no tools and has no skills.
+# The non-target parameters helper schedules pass (#5622), each optional and
+# exported to the script as KA_PARAM_<NAME>. Never project, location or
+# cluster: a helper task takes no target, and a lone project is refused at
+# admission as half a target.
+parameters:
+  - name: dry_run
+    description: >-
+      "true" for a canary run: the script reports what it would say and
+      writes no state.
+    required: false
+  - name: namespace
+    description: The install's namespace, for a script that reads its own objects.
+    required: false
+  - name: management_project
+    description: >-
+      The management project's ID, for a script that needs it as an input.
+      Not a target: the task's credential is not confined by it.
+    required: false
+  - name: min_age_minutes
+    description: How old a finding must be, in minutes, before the script reports it.
+    required: false
+  - name: refresh_days
+    description: Days between full refreshes (leeway-watch).
+    required: false
+  - name: min_severity
+    description: "The lowest severity reported: info, warning or critical (leeway-watch)."
+    required: false
+  - name: min_drift
+    description: The smallest drift reported, as a decimal (leeway-watch).
+    required: false
+  - name: min_max_domain_share
+    description: The smallest largest-domain share reported, as a decimal (leeway-watch).
+    required: false
+  - name: min_excess_over_floor
+    description: The smallest excess over the floor reported (leeway-watch).
+    required: false

@@ -37,6 +37,7 @@ const (
 	httpsScheme         = "https"
 	schemeSeparator     = "://"
 	authorizationHeader = "Authorization"
+	userAgentHeader     = "User-Agent"
 	connectionHeader    = "Connection"
 	upgradeToken        = "upgrade"
 	http1Proto          = "http/1.1"
@@ -67,6 +68,9 @@ type Config struct {
 	ContainerAPIURL string
 	// EndpointTTL is how long a resolved GKE endpoint is reused; zero is ten minutes.
 	EndpointTTL time.Duration
+	// UserAgent, when non-empty, is sent as the User-Agent header on GKE Container API
+	// cluster discovery requests. Empty leaves net/http's default User-Agent in place.
+	UserAgent string
 }
 
 // Transport forwards requests to the cluster a request's cluster ID names.
@@ -77,6 +81,7 @@ type Transport struct {
 	tokens          oauth2.TokenSource
 	discovery       *http.Client
 	containerAPIURL string
+	userAgent       string
 	endpointTTL     time.Duration
 	maxRetired      int
 	// dnsCAData, when set, replaces the system roots for a DNS endpoint. Tests only.
@@ -223,6 +228,9 @@ func New(_ context.Context, cfg Config) (*Transport, error) {
 		// The Container API is sent the proxy's Google token.
 		return nil, errors.New("container API URL must be https")
 	}
+	if err := k8sapiproxy.ValidateUserAgentSuffix(cfg.UserAgent); err != nil {
+		return nil, fmt.Errorf("invalid Config.UserAgent: %w", err)
+	}
 	ttl := cfg.EndpointTTL
 	if ttl <= 0 {
 		ttl = defaultEndpointTTL
@@ -234,6 +242,7 @@ func New(_ context.Context, cfg Config) (*Transport, error) {
 		tokens:          tokens,
 		discovery:       &http.Client{Transport: &oauth2.Transport{Source: tokens}, Timeout: discoveryTimeout},
 		containerAPIURL: apiURL,
+		userAgent:       cfg.UserAgent,
 		endpointTTL:     ttl,
 		maxRetired:      maxRetiredTransports,
 		clusters:        make(map[string]clusterEntry),
