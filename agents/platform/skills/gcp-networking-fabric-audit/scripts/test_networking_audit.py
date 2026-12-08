@@ -4092,12 +4092,16 @@ class OrphanedClusterRuleTest(unittest.TestCase):
         sys.path.insert(0, PLATFORM_SCRIPTS)
         self.addCleanup(sys.path.remove, PLATFORM_SCRIPTS)
         import command_policy
+        import instance_metadata
 
         for tags in ((DEAD_TAG,), (DEAD_TAG, "gke-old-cluster-12345678-node")):
             with self.subTest(tags=tags):
                 hits, _ = na.orphaned_cluster_rules([gke_rule(tags=tags)], "acme-prod", {LIVE_ID[:8]})
-                decision = command_policy.evaluate(shlex.split(hits[0]["excerpt"].split("`")[1]))
+                argv = shlex.split(hits[0]["excerpt"].split("`")[1])
+                decision = command_policy.evaluate(argv)
                 self.assertTrue(decision.allowed, decision.message)
+                # The broker's metadata check admits its tag filter.
+                instance_metadata.check_argv(argv)
 
     def test_a_long_excerpt_with_the_command_fits_the_excerpt_cap(self):
         sys.path.insert(0, FLEET_AUDIT_SCRIPTS)
