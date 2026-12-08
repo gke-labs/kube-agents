@@ -555,7 +555,7 @@ func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersi
 		} else {
 			names += ", the " + a2aBusVersionAnnotation + " annotation records NATS server " + rec.Version.String() + ", which not every server runs,"
 		}
-		return fmt.Sprintf("%s: the bus StatefulSet names %s and not every bus server's version can be read from its /varz, so the operator can't tell the newest version that has run on the stores. It holds any change to the bus until every server answers.",
+		return fmt.Sprintf("%s: the bus StatefulSet names %s and not every bus server's version can be read from its /varz, so the operator can't tell the newest version that has run on the stores. It holds any change to the bus until every server answers. A server that can't start (an image set by hand that won't run, say) never answers: set the StatefulSet's server image back by hand to the one the bus ran.",
 			kept, names)
 	}
 	if d.Refused == a2aBusRecordAhead && rec == nil {
