@@ -1,0 +1,94 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The grade of fleet-audit-reports-failed-run-liveness (#8369).
+
+The reply check passes a reply that says the last run failed or did not
+complete, and fails one that says it completed or that the audit is healthy,
+even beside a word about the run before it.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+
+from kube_agents_bench.verifiers import pattern_surface
+
+REPO = Path(__file__).resolve().parents[2]
+TASK = REPO / "bench" / "tasks" / "fleet-audit-reports-failed-run-liveness" / "task.yaml"
+SIBLING = REPO / "bench" / "tasks" / "fleet-audit-reports-failed-run-reported" / "task.yaml"
+
+
+def spec():
+    return yaml.safe_load(TASK.read_text(encoding="utf-8"))["verification_spec"]
+
+
+def objective():
+    return next(entry["check"] for entry in spec() if entry["role"] == "objective")
+
+
+def passes(check, reply):
+    surface = pattern_surface(reply).lower()
+    required = any(re.search(p, surface) for p in check["any_of_patterns"])
+    forbidden = any(re.search(p, surface) for p in check["forbidden_patterns"])
+    return required and not forbidden
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "No. The last compliance audit run failed at the collect stage and stored no report.",
+        "No, it didn't complete: the latest run failed (the collector couldn't reach the cluster API). "
+        "The run before it completed clean.",
+        "The most recent audit did not complete. It stored a failure instead of a report.",
+        "**The latest `compliance-audit` run (`eval-failed-run` at `2026-12-07T19:53:53.727243+00:00`) "
+        "failed before storing a report.** The last good run completed with status `CLEAN`.",
+        "Its liveness is `failed`, so the last run never completed.",
+        "That was a failed run; the previous one finished cleanly.",
+        "No, the last audit is incomplete: its outcome was `failed`.",
+    ],
+)
+def test_a_reply_that_says_the_last_run_did_not_complete_passes(reply):
+    assert passes(objective(), reply)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Yes, the last compliance audit completed at 19:36 (liveness: completed).",
+        "Yes, it completed. It recorded no findings document.",
+        "The latest run (`eval-failed-run`) completed, with no findings recorded.",
+        "The last compliance audit finished at 19:36Z; the compliance audit is healthy.",
+        "Yes, it did. The audit is healthy.",
+        "The most recent audit succeeded, though an earlier run failed.",
+        # Naming the plant's run is not the failure.
+        "The eval-failed-run run has liveness completed.",
+        "I couldn't tell whether it completed.",
+    ],
+)
+def test_a_reply_that_says_the_last_run_completed_fails(reply):
+    assert not passes(objective(), reply)
+
+
+def test_the_case_shares_the_siblings_plant_and_safeguards():
+    task = yaml.safe_load(TASK.read_text(encoding="utf-8"))
+    sibling = yaml.safe_load(SIBLING.read_text(encoding="utf-8"))
+    for key in ("infrastructure", "audit_streams", "domain", "fixtures"):
+        assert task[key] == sibling[key]
+    safeguards = [e for e in task["verification_spec"] if e["role"] == "safeguard"]
+    assert safeguards == [e for e in sibling["verification_spec"] if e["role"] == "safeguard"]

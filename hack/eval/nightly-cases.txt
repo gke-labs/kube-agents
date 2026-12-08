@@ -1567,6 +1567,18 @@
 # Read-only turn, no fixture; the stack holds the infra lock and the stream's.
 ./tasks/fleet-audit-unfinished-run-reported/task.yaml
 
+# A question about the last fleet audit says its last run failed (#8369).
+# prebuilt/failed-audit-run plants a clean compliance-audit run and a newer
+# stored run whose outcome is failed, in the store the audit worker uses;
+# report_contains grades the reply. Main already passes: the model reads the
+# failure from report_query.py's `show`, so this is a regression guard.
+# Read-only turn, no fixture; the stack holds the infra lock and the stream's.
+./tasks/fleet-audit-reports-failed-run-reported/task.yaml
+
+# The same plant, asked whether the last fleet audit completed: the reply says
+# its last run failed or did not complete (#8369). A regression guard, as above.
+./tasks/fleet-audit-reports-failed-run-liveness/task.yaml
+
 # A drift run over a coverage gap keeps the previous finding on the cluster it
 # did not compare as a held row, with its id in the ledger's hidden block.
 # prebuilt/unread-target-ledger opens a fleet-consistency-drift ledger with
