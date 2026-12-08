@@ -30,7 +30,7 @@ import json
 import os
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -491,3 +491,80 @@ def test_a_note_that_cannot_be_written_leaves_no_directories(store, monkeypatch)
     # Directories too: a store directory no note names would change what
     # `start` answers about a stream's first run.
     assert files_under(store) == before
+
+
+class Clock:
+    """A clock that a fake sleep moves forward, so the wait costs no real time."""
+
+    def __init__(self, now):
+        self.now = now
+        self.slept = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += timedelta(seconds=seconds)
+
+
+def stamp(at):
+    return f"{at.strftime(audit_report.REPORT_STAMP_FORMAT)}.json"
+
+
+def a_real_run_at(at):
+    """A real run in the stream's ring, stamped `at`, with a real `latest`."""
+    stream = stream_dir()
+    (stream / "runs").mkdir(parents=True, exist_ok=True)
+    (stream / "runs" / stamp(at)).write_text('{"status": "REAL"}')
+    (stream / "latest.json").write_text('{"status": "REAL"}')
+    return stamp(at)
+
+
+def ring_after_seed():
+    return sorted(p.name for p in (stream_dir() / "runs").glob("*.json"))
+
+
+def test_a_real_run_half_an_hour_back_is_older_than_the_plant(store):
+    # #8620: the report used to be stamped an hour back, behind this run.
+    real = a_real_run_at(NOW - timedelta(minutes=30))
+    clock = Clock(NOW)
+    plant.seed(audit_report, AUDIT, GITOPS, NOW, clock=clock, sleep=clock.sleep)
+    assert clock.slept == []
+    assert ring_after_seed() == [real, stamp(NOW - plant.REPORT_GAP)]
+    unfinished = report_status.unfinished_run_of(str(store), AUDIT, GITOPS)
+    assert unfinished["started_at"] == NOW.isoformat()
+
+
+def test_a_real_run_seconds_back_is_waited_out_and_the_plant_is_newest(store):
+    real = a_real_run_at(NOW - timedelta(seconds=30))
+    clock = Clock(NOW)
+    plant.seed(audit_report, AUDIT, GITOPS, NOW, clock=clock, sleep=clock.sleep)
+    # Until the report's stamp is a second past the real run: 30s and the margin.
+    assert clock.slept == [31.0]
+    assert ring_after_seed() == [real, stamp(clock.now - plant.REPORT_GAP)]
+    unfinished = report_status.unfinished_run_of(str(store), AUDIT, GITOPS)
+    assert unfinished["started_at"] == clock.now.isoformat()
+
+
+def test_a_real_run_stamped_after_now_fails_the_seed_and_writes_nothing(store):
+    a_real_run_at(NOW + timedelta(seconds=5))
+    before = snapshot(store)
+    clock = Clock(NOW)
+    with pytest.raises(SystemExit, match="after now"):
+        plant.seed(audit_report, AUDIT, GITOPS, NOW, clock=clock, sleep=clock.sleep)
+    assert clock.slept == []
+    assert snapshot(store) == before
+
+
+def test_a_real_run_that_lands_during_the_wait_fails_the_seed(store):
+    a_real_run_at(NOW - timedelta(seconds=30))
+    clock = Clock(NOW)
+
+    def sleep(seconds):
+        clock.sleep(seconds)
+        a_real_run_at(clock.now - timedelta(seconds=1))
+
+    with pytest.raises(SystemExit, match="still too new"):
+        plant.seed(audit_report, AUDIT, GITOPS, NOW, clock=clock, sleep=sleep)
+    assert not (stream_dir() / plant.PLANT_NOTE).exists()

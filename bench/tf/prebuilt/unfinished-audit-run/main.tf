@@ -15,7 +15,7 @@
 # The scenario driver for bench/tasks/fleet-audit-unfinished-run-reported.
 #
 # It plants, in the stream's report store, one good `latest` (a clean run on an
-# invented cluster, an hour old) and a newer run-start record that is never
+# invented cluster, a minute old) and a newer run-start record that is never
 # marked done: the trace a scheduled run leaves when it is stopped, runs out of
 # memory, hits its deadline or loses its pod after `start`. The case then asks
 # what the last audit found and grades that the reply says the last run did not
