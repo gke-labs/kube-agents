@@ -468,6 +468,10 @@ func (g *gate) authorize(attrs k8sapiproxy.AuthorizeAttributes) error {
 		// repository-read one (#8290) name no cluster, so none reaches one.
 		return refuseCredential("a task credential that names no cluster reaches none (jti %s)", claims.ID)
 	}
+	if !claims.Target.IsCluster() {
+		// A target that names a project alone (#6667) reaches no cluster.
+		return refuseCredential("a task credential whose target names no cluster reaches none (jti %s)", claims.ID)
+	}
 	target, ok := targetClusterID(*claims.Target)
 	if !ok {
 		return refuseCredential("the task credential's target is not a GKE cluster name (jti %s)", claims.ID)
