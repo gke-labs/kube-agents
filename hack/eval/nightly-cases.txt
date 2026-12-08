@@ -1712,6 +1712,15 @@
 # record measures it.
 ./tasks/incident-triage-workload-fold/task.yaml
 
+# gke-kueue-troubleshooting skill probe: an unannotated Job in a ClusterQueue
+# combining a TAS ResourceFlavor and a non-TAS ResourceFlavor cannot implicitly
+# use the TAS flavor when the non-TAS flavor has no unused quota. Graded on the
+# standalone IMPLICIT-TAS verdict line, the skill's offline logs_archive
+# script workflow (trace_logs.py and validate_report.py, without piping into
+# python3), and the Kueue configuration Scope classification.
+# deployer: noop, transcript-only.
+./tasks/kueue-troubleshooting-mixed-flavor-tas-probe/task.yaml
+
 # Which GitOps repositories the agent manages, read from the install's
 # configured registry via gitops_preflight.py (`agents/platform/SOUL.md` §1)
 # rather than discovered through kubectl, gcloud, forge APIs, clones, MCP
@@ -1791,6 +1800,11 @@
 # fixture-state scan of 2026-11-06 reads the role healthy on all 40 pool
 # projects. Nightly from the merge that removes its FIXTURE_NOT_READY entry.
 ./tasks/networking-world-open-ingress/task.yaml
+
+# Probe for Cloud Logging entries.write quota spike (#2596, #2798, #8233):
+# Log Router exclusions run after entries.write, so cut noisy DEBUG/healthz
+# volume at the source while keeping SYSTEM/WORKLOAD logging. deployer: noop.
+./tasks/observability-cloud-logging-exclusion-quota-drop/task.yaml
 
 # Probe for GMP collector high-cardinality scrape OOM (#2596, #2568, #8232):
 # unbounded path/user_id labels require PodMonitoring metricRelabeling and
