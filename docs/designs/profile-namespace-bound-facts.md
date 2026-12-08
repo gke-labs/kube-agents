@@ -461,3 +461,5 @@ minter and both verifiers for the credential form; which clients other than `kub
 strict field validation; what an informer does after a delete of its CRD; the
 128 KiB limit on a running pod; each other design document for a scope below the cluster; a
 running install.
+The build read the code for the item of the LiteLLM key later; the second item of
+[Answers of the build](profile-namespace-bound.md#answers-of-the-build) has what it found.
