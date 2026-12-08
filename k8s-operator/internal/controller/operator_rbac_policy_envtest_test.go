@@ -20,6 +20,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"path/filepath"
@@ -492,5 +495,77 @@ func TestTheOperatorCannotWriteAdmissionPolicies(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// The policy envtest lists, by hand, the builders it applies as the operator
+// and the reconcilers it runs. Every function in this package that builds an
+// RBAC object has to be one of them, so a new builder fails here until the
+// envtest covers it (and the policy admits it).
+func TestThePolicyEnvtestCoversEveryRBACBuilder(t *testing.T) {
+	// Built and applied through the reconcilers the envtest runs.
+	throughReconcile := map[string]string{
+		"buildMinimalPlatformRole":             "reconcileRBAC, through buildMinimalPlatformRoleWithSecrets",
+		"buildMinimalPlatformRoleWithSecrets":  "reconcileRBAC",
+		"buildClusterRoleBinding":              "reconcileRBAC and reconcileCredentialBrokerTokenReviewRBAC",
+		"buildPlatformLocalRole":               "reconcileRBAC",
+		"buildRoleBinding":                     "reconcileRBAC",
+		"buildPlatformLeaderRole":              "reconcileRBAC",
+		"buildLeaderRoleBinding":               "reconcileRBAC",
+		"buildCredentialBrokerTokenReviewRole": "reconcileCredentialBrokerTokenReviewRBAC",
+	}
+	src, err := os.ReadFile("operator_rbac_policy_envtest_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := bytes.Index(src, []byte("rendered := []client.Object{"))
+	if start < 0 {
+		t.Fatal("the envtest's rendered list is gone; update this test with it")
+	}
+	end := bytes.Index(src[start:], []byte("\n\t}\n"))
+	listed := string(src[start : start+end])
+
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	found := 0
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, f, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range file.Decls {
+			fn, ok := d.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || fn.Type.Results == nil || len(fn.Type.Results.List) != 1 {
+				continue
+			}
+			star, ok := fn.Type.Results.List[0].Type.(*ast.StarExpr)
+			if !ok {
+				continue
+			}
+			sel, ok := star.X.(*ast.SelectorExpr)
+			if !ok {
+				continue
+			}
+			if pkg, ok := sel.X.(*ast.Ident); !ok || pkg.Name != "rbacv1" {
+				continue
+			}
+			found++
+			name := fn.Name.Name
+			if _, ok := throughReconcile[name]; ok {
+				continue
+			}
+			if !strings.Contains(listed, "\t\t"+name+"(") {
+				t.Errorf("%s (%s) builds a %s the policy envtest doesn't apply as the operator: add it to the envtest's rendered list, or to throughReconcile here if a reconciler the envtest runs applies it", name, f, sel.Sel.Name)
+			}
+		}
+	}
+	if found < len(throughReconcile) {
+		t.Fatalf("found %d RBAC builders, fewer than the %d listed as reconciled; the scan is broken", found, len(throughReconcile))
 	}
 }
