@@ -1,33 +1,30 @@
 #!/usr/bin/env bash
-# Opens the pull request that checks in a re-recorded Python test durations file.
+# Opens the issue that asks for a re-recorded Python test durations file to be checked in.
 #
-#   GH_TOKEN=<release bot token> scripts/open_python_test_durations_pr.sh <artifact directory>
+#   GH_TOKEN=<the workflow's own token> scripts/open_python_test_durations_issue.sh <artifact directory>
 #
-# Run by python-test-durations-refresh.yml, from a clone of main. `<artifact directory>` holds the
-# re-recorded durations file and nothing else: `make python-test-durations-refresh` wrote the file
-# in the workflow's first job, which has no write token, and the workflow downloads it outside the
-# checkout, so nothing the first job hands on can replace a file this job runs. This script reads
-# the file as data. It takes one regular file of the expected name, and refuses a directory with
-# anything else in it. It copies the file once and checks the copy: it refuses a byte the recorder
-# does not write (a NUL, for one), a start that is not byte for byte the header main's file has,
-# a line that is not `<seconds><TAB><path>.py`, and a file that the recorder's `verify` mode says
-# the recorder does not write: its order, one line for each path, its least number of seconds, its
-# form of a number. Then it puts the copy
-# into the checkout and asks `make python-test-durations-compare` whether it moves the slowest
-# shard past the margin. Within the margin it changes nothing more. Otherwise it pushes the file to
-# one fixed branch and opens a pull request against main, or updates the branch, title and
-# description of the one this repository already has open from that branch. The pull request still
-# needs a reviewer: this writes no commit to main itself.
+# Run by python-test-durations-refresh.yml, from a clone of main, with a token that can write
+# issues and nothing else. `<artifact directory>` holds the re-recorded durations file and nothing
+# else: `make python-test-durations-refresh` wrote the file in the workflow's first job, and the
+# workflow downloads it outside the checkout, so nothing the first job hands on can replace a file
+# this job runs. This script reads the file as data. It takes one regular file of the expected
+# name, and refuses a directory with anything else in it. It copies the file once and checks the
+# copy: it refuses a byte the recorder does not write (a NUL, for one), a start that is not byte
+# for byte the header main's file has, a line that is not `<seconds><TAB><path>.py`, a path
+# outside the repository, and a file
+# that the recorder's `verify` mode says the recorder does not write: its order, one line for each
+# path, its least number of seconds, its form of a number. Then it puts the copy into the checkout
+# and asks `make python-test-durations-compare` whether it moves the slowest shard past the
+# margin. Within the margin it does nothing more. Otherwise it opens one issue that holds the
+# checked file and the comparison, assigned to the contributor robot, or rewrites the one it
+# already has open. It pushes nothing: the assignee opens the pull request, and a reviewer
+# approves it.
 set -euo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 readonly REPO_ROOT
 readonly DURATIONS_FILE="scripts/python_test_durations.tsv"
 readonly ARTIFACT_FILE_NAME="python_test_durations.tsv"
-readonly BASE_BRANCH="main"
-# One branch for every refresh: a refresh while an earlier one is still open finds that pull
-# request and updates it, and does not open a second for the same file.
-readonly REFRESH_BRANCH="python-test-durations/refresh"
 readonly COMPARE_TARGET="python-test-durations-compare"
 # The recorder: `verify <file>` exits 0 only when the file is, byte for byte, the one `record`
 # writes for the entries the file holds.
@@ -35,6 +32,9 @@ readonly RECORDER_SCRIPT="scripts/python_test_shards.py"
 readonly RECORDER_VERIFY_MODE="verify"
 # A line of the durations file below its header: `<seconds><TAB><path of a Python file>`.
 readonly DURATIONS_LINE_RE=$'^[0-9]+\t[A-Za-z0-9_./-]+\\.py$'
+# A path that line form takes and the sweep cannot name: one from the root of the file system, or
+# one with a `..` part. The sweep's paths are relative to the repository root and stay inside it.
+readonly PATH_OUTSIDE_REPOSITORY_RE=$'\t(/|\\.\\./|.*/\\.\\./)'
 # The header is the lines of main's file down to its first line that is not a comment; awk reads
 # to the end of its input, so the command before it in the pipeline never writes to a closed pipe.
 readonly HEADER_AWK='/^#/ && !below { print; next } { below = 1 }'
@@ -45,15 +45,24 @@ readonly HEADER_AWK='/^#/ && !below { print; next } { below = 1 }'
 readonly RECORDER_BYTES='\11\12\40-\176'
 # grep's exit status when no line is selected: here, no line of another form.
 readonly GREP_NO_LINE_SELECTED=1
-# The open pull requests from this repository's own branch: the REST listing filters on
-# `<owner>:<branch>`, so a fork's pull request from a branch of the same name is not in it, however
-# many there are. One to a line, as `<number> <head repository>`; the head repository is checked
-# again here.
-readonly PR_LIST_JQ='.[] | "\(.number) \(.head.repo.full_name)"'
-# This repository as `<owner>/<name>`, and its owner, as Actions gives them.
+# The account whose token opens the issue: the workflow's own. The listing asks for the open
+# issues that account created, so an issue a person opened under the same title is not in it.
+readonly ISSUE_CREATOR="github-actions[bot]"
+# The contributor robot (docs/ownership.md): it works the issues assigned to it.
+readonly ISSUE_ASSIGNEE="kube-agents-robot"
+# One issue for every refresh: a refresh while an earlier issue is still open rewrites that one,
+# and does not open a second for the same file. The title is also the title the pull request takes.
+readonly ISSUE_TITLE="ci(python-tests): re-record the shard durations file"
+# The numbers of the listed issues that have that title and are not pull requests, one to a line.
+readonly ISSUE_LIST_JQ=".[] | select(.pull_request == null and .title == \"${ISSUE_TITLE}\") | .number"
+readonly ISSUES_PER_PAGE=100
+# An issue number, as the listing writes it.
+readonly ISSUE_NUMBER_RE='^[0-9]+$'
+# The fence around the file in the issue: longer than any run of backticks the header can hold.
+readonly FILE_FENCE='````'
+# This repository as `<owner>/<name>`, as Actions gives it.
 readonly REPOSITORY="${GITHUB_REPOSITORY:-}"
-readonly REPOSITORY_OWNER="${GITHUB_REPOSITORY_OWNER:-${REPOSITORY%%/*}}"
-readonly USAGE="usage: GITHUB_REPOSITORY=<owner>/<name> open_python_test_durations_pr.sh <artifact directory>"
+readonly USAGE="usage: GITHUB_REPOSITORY=<owner>/<name> open_python_test_durations_issue.sh <artifact directory>"
 # The lines the compare target prints: one for each shard, one for the slowest, then the answer.
 readonly SHARD_LINE_RE='^(shard [0-9]+/[0-9]+|slowest shard): ([0-9]+) s wall on ([0-9]+) workers? with the checked-in durations, ([0-9]+) s re-recorded( \(margin [0-9]+%\))?$'
 # The one form PYTHON_TEST_CI_JOBS, which make reads the number of workers from, may have here.
@@ -63,14 +72,10 @@ readonly SHARD_LINE_RE='^(shard [0-9]+/[0-9]+|slowest shard): ([0-9]+) s wall on
 readonly WORKERS_RE='^[1-9][0-9]{0,2}$'
 readonly REFRESH_WARRANTED="refresh=true"
 readonly REFRESH_WITHIN_MARGIN="refresh=false"
-readonly PR_TITLE="ci(python-tests): re-record the shard durations file"
-# Bot user ID 324943056 for kube-agents-release-bot[bot] so GitHub links commits to the App.
-readonly GIT_USER_NAME="${GIT_USER_NAME:-kube-agents-release-bot[bot]}"
-readonly GIT_USER_EMAIL="${GIT_USER_EMAIL:-324943056+kube-agents-release-bot[bot]@users.noreply.github.com}"
-# The workflow run that recorded the file, for the description. Optional.
+# The workflow run that recorded the file, for the issue. Optional.
 readonly WORKFLOW_RUN_URL="${WORKFLOW_RUN_URL:-}"
 
-if [ "$#" -ne 1 ] || [ -z "${1}" ] || [ -z "${REPOSITORY}" ] || [ -z "${REPOSITORY_OWNER}" ]; then
+if [ "$#" -ne 1 ] || [ -z "${1}" ] || [ -z "${REPOSITORY}" ]; then
   echo "${USAGE}" >&2
   exit 2
 fi
@@ -97,7 +102,7 @@ if [ "${entries}" != "${artifact_file}" ] || [ -L "${artifact_file}" ] || [ ! -f
 fi
 
 # One copy, private to this run. Every check below reads the copy, and the copy is what goes into
-# the checkout, so the bytes checked are the bytes committed.
+# the checkout and into the issue, so the bytes checked are the bytes handed on.
 candidate="$(mktemp)"
 main_header="$(mktemp)"
 readonly candidate main_header
@@ -145,6 +150,10 @@ if [ "${grep_status}" -ne "${GREP_NO_LINE_SELECTED}" ]; then
   printf '%s\n' "${bad_line}" | head -n 1 >&2
   exit 1
 fi
+if tail -n "+${entries_from}" "${candidate}" | LC_ALL=C grep -Eaq "${PATH_OUTSIDE_REPOSITORY_RE}"; then
+  echo "❌ ERROR: the re-recorded durations file names a path outside the repository." >&2
+  exit 1
+fi
 # The lines have the recorder's form; now the file is one the recorder writes. The recorder of this
 # checkout says so. It reads the copy as data and writes nothing. It is the one program that parses
 # the file from the other job, so it gets no token, as the comparison below gets none.
@@ -174,8 +183,8 @@ if [ "${answer}" != "${REFRESH_WARRANTED}" ]; then
   exit 1
 fi
 
-# The description's table, from the lines above the answer. A line of another form stops the run:
-# the description is public text, and only the two numbers of a line this script knows go into it.
+# The issue's table, from the lines above the answer. A line of another form stops the run:
+# the issue is public text, and only the two numbers of a line this script knows go into it.
 table="| Shard | Split from main's file | Split from the re-recorded file |"$'\n'"| --- | --- | --- |"
 workers=""
 while IFS= read -r line; do
@@ -201,91 +210,56 @@ if [ -n "${WORKFLOW_RUN_URL}" ]; then
   written_by+=" (${WORKFLOW_RUN_URL})"
 fi
 
-git switch -C "${REFRESH_BRANCH}"
-# Set GIT_AUTHOR_*/GIT_COMMITTER_* inline so caller env and author.*/committer.* git config cannot override.
-GIT_AUTHOR_NAME="${GIT_USER_NAME}" \
-  GIT_AUTHOR_EMAIL="${GIT_USER_EMAIL}" \
-  GIT_COMMITTER_NAME="${GIT_USER_NAME}" \
-  GIT_COMMITTER_EMAIL="${GIT_USER_EMAIL}" \
-  git commit --quiet -m "${PR_TITLE}" -- "${DURATIONS_FILE}"
-# The branch is this script's own, so a re-run replaces it. The checkout keeps no credentials
-# (persist-credentials: false); the token is handed to this one push as a header.
-push_auth=()
-if [ -n "${GH_TOKEN:-}" ]; then
-  push_auth=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\n')")
-fi
-git ${push_auth[@]+"${push_auth[@]}"} push --force origin "HEAD:refs/heads/${REFRESH_BRANCH}"
+# The checked copy, for the issue. $(...) drops the last newline, and the fence line adds one.
+file_text="$(cat "${candidate}")"
 
-# The body answers every section of .github/PULL_REQUEST_TEMPLATE.md: the review bot holds a
-# description to each heading, and a section left out opens a thread that keeps the pull request out
-# of the merge queue. tests/test_open_python_test_durations_pr.py reads this body against the template.
 # read, not $(cat <<EOF): bash 3.2 misparses an apostrophe in a here-document inside $(...).
 IFS= read -r -d '' body <<EOF || true
-## Summary
+## What to do
 
-This change checks in a re-recorded \`${DURATIONS_FILE}\`. The Python test sweep in \`python-tests.yml\` splits its files into shards by the seconds this file records for each test file.
+Replace \`${DURATIONS_FILE}\` with the file under "The re-recorded file" below, byte for byte. Below the two header lines, each line is a number of seconds, one tab character, and the path of a test file. Change no other file.
 
-## Why This Change
+Then run this command. It must exit 0:
 
-The file on main no longer matches the time the test files take. With the re-recorded durations, the split that main's file gives has a slowest shard that is past the margin (\`REFRESH_MARGIN_PERCENT\` in \`scripts/python_test_shards.py\`). The slowest shard sets the time of the required \`Run Python Unit Tests\` check.
+\`\`\`bash
+python3 ${RECORDER_SCRIPT} ${RECORDER_VERIFY_MODE} ${DURATIONS_FILE}
+\`\`\`
 
-## What Changed
+Open a pull request that holds that one file, with the title \`${ISSUE_TITLE}\`.
 
-\`${DURATIONS_FILE}\` only. \`make python-test-durations-refresh\` wrote it from the logs of the shard jobs of the last green \`push\` runs of \`python-tests.yml\` on main. Each entry is the median of those runs.
+## Why
+
+The file on main no longer matches the time the test files take. The Python test sweep in \`python-tests.yml\` splits its files into shards by the seconds this file records for each test file. With the re-recorded durations, the split that main's file gives has a slowest shard that is past the margin (\`REFRESH_MARGIN_PERCENT\` in \`${RECORDER_SCRIPT}\`). The slowest shard sets the time of the required \`Run Python Unit Tests\` check.
 
 The table gives the predicted wall seconds of each shard, with ${workers} worker(s) to a shard, as \`make ${COMPARE_TARGET}\` printed them. The two columns are the split from main's file and the split from the re-recorded file. Both columns use the re-recorded durations. A shard's wall time is not the sum of its files' seconds: the workers share the files, and the shard cannot end before its longest file does. These are predicted sweep seconds from the recorded medians; a job's step takes longer, because it also joins and reports the coverage, and one run can sit tens of seconds off the prediction.
 
 ${table}
 
-## Context
+## Where the file comes from
 
-Written by ${written_by}. A script wrote the change and this description (\`scripts/open_python_test_durations_pr.sh\`); no person and no AI agent did. The script rewrites this description on each run, so an edit made here by hand does not survive the next refresh.
+Written by ${written_by}. \`make python-test-durations-refresh\` wrote the file from the logs of the shard jobs of the last green \`push\` runs of \`python-tests.yml\` on main. Each entry is the median of those runs. A script wrote this issue (\`scripts/open_python_test_durations_issue.sh\`); no person and no AI agent did. The script checked the file with \`${RECORDER_SCRIPT} ${RECORDER_VERIFY_MODE}\` before it wrote the issue. It rewrites the issue on each run, so an edit made here by hand does not survive the next refresh.
 
-## Bug Fix: Preventing Recurrence
+## The re-recorded file
 
-Not a bug fix. The refresh is a routine step.
-
-## Testing
-
-The workflow ran \`make python-test-durations-refresh\` and \`make ${COMPARE_TARGET}\`. The Python Unit Tests check on this pull request runs the sweep with the new split; \`scripts/test_python_test_shards.py\` holds the file to the form the recorder writes.
-
-### Live validation
-
-Not live-tested: the file changes only which shard job runs each Python test file, and no install reads it. A change to CI, which the eval loop exempts.
-
-### UX change
-
-- [x] No user-visible change
-
-## Self-Review
-
-No review pass ran: a script wrote this change, so no author exists to review it. The reviewer is the first reader: confirm that the diff holds only \`${DURATIONS_FILE}\`, and that each line is a number of seconds and the path of a test file.
-
-## Roster Admission
-
-Not a roster admission.
-
-## Risk & Rollout
-
-Low. A wrong duration changes the balance of the shards, not which files run: each test file is in one shard whatever the file says. Revert by reverting the commit.
+${FILE_FENCE}text
+${file_text}
+${FILE_FENCE}
 EOF
 
 # Captured first, so that a failed listing stops the run and is not read as "none open".
-open_pull_requests="$(gh api --method GET "repos/${REPOSITORY}/pulls" \
-  -f "head=${REPOSITORY_OWNER}:${REFRESH_BRANCH}" -f "base=${BASE_BRANCH}" -f "state=open" \
-  --jq "${PR_LIST_JQ}")"
-existing=""
-while read -r number head_repository; do
-  if [ "${head_repository}" != "${REPOSITORY}" ]; then
-    continue
-  fi
-  existing="${number}"
-  break
-done <<<"${open_pull_requests}"
+open_issues="$(gh api --method GET --paginate "repos/${REPOSITORY}/issues" \
+  -f "state=open" -f "creator=${ISSUE_CREATOR}" -f "per_page=${ISSUES_PER_PAGE}" \
+  --jq "${ISSUE_LIST_JQ}")"
+existing="$(printf '%s\n' "${open_issues}" | head -n 1)"
 if [ -n "${existing}" ]; then
-  # The durations can differ from the run that opened it, so its title and description follow.
-  gh pr edit "${existing}" --repo "${REPOSITORY}" --title "${PR_TITLE}" --body "${body}"
-  echo "✅ Updated the branch, title and description of the open durations pull request #${existing}."
+  if [[ ! "${existing}" =~ ${ISSUE_NUMBER_RE} ]]; then
+    echo "❌ ERROR: the listing of open issues gave a line that is not an issue number." >&2
+    exit 1
+  fi
+  # The durations can differ from the run that opened it, so its description follows. The
+  # assignee is named again: a person can have removed it.
+  gh issue edit "${existing}" --repo "${REPOSITORY}" --add-assignee "${ISSUE_ASSIGNEE}" --body "${body}"
+  echo "✅ Rewrote the open durations issue #${existing}."
   exit 0
 fi
-gh pr create --repo "${REPOSITORY}" --base "${BASE_BRANCH}" --head "${REFRESH_BRANCH}" --title "${PR_TITLE}" --body "${body}"
+gh issue create --repo "${REPOSITORY}" --assignee "${ISSUE_ASSIGNEE}" --title "${ISSUE_TITLE}" --body "${body}"

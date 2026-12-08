@@ -1,30 +1,31 @@
 name: Refresh Python Test Durations
 
 # Re-records scripts/python_test_durations.tsv, the file python-tests.yml splits
-# the Python test sweep into shards by, and opens a pull request when the new
-# durations move the slowest shard past the margin. It runs each week and
+# the Python test sweep into shards by, and opens an issue that holds the new
+# file when the new durations move the slowest shard past the margin. It runs each week and
 # when a person starts it. Without it a person
 # refreshes the file by hand, and nothing shows when the file is stale.
 #
-# Two jobs, so that the token that can push never sits beside the code that
-# reads downloaded logs:
+# Two jobs, so that the token that can write an issue never sits beside the
+# code that reads downloaded logs:
 #
-#   record             reads the shard jobs' logs of the last green push runs on
-#                      main and writes the file (`make
-#                      python-test-durations-refresh`), then asks whether the
-#                      change is past the margin (`make
-#                      python-test-durations-compare`). It holds the workflow's
-#                      own token with read scopes only, and hands the file on
-#                      as an artifact.
-#   open-pull-request  runs only on `refresh=true`. It mints the release bot's
-#                      token and runs scripts/open_python_test_durations_pr.sh,
-#                      which takes the one file from a directory outside
-#                      the checkout, checks it line by line, asks the same
-#                      question again, and pushes one fixed branch.
+#   record      reads the shard jobs' logs of the last green push runs on main
+#               and writes the file (`make python-test-durations-refresh`),
+#               then asks whether the change is past the margin (`make
+#               python-test-durations-compare`). It holds the workflow's own
+#               token with read scopes only, and hands the file on as an
+#               artifact.
+#   open-issue  runs only on `refresh=true`. It holds the workflow's own token
+#               with `issues: write` and runs
+#               scripts/open_python_test_durations_issue.sh, which takes the one
+#               file from a directory outside the checkout, checks it line by
+#               line, asks the same question again, and opens or rewrites one
+#               issue that holds the file, assigned to the contributor robot.
 #
-# The pull request goes through review and the merge queue like any other:
-# this workflow writes no commit to main. The Makefile's comment above the two
-# targets, and the two scripts' docstrings, have the rules and the margin.
+# The workflow pushes nothing and mints no App token. The assignee opens the
+# pull request, which goes through review and the merge queue like any other.
+# The Makefile's comment above the two targets, and the two scripts'
+# docstrings, have the rules and the margin.
 
 on:
   schedule:
@@ -33,7 +34,7 @@ on:
   # By hand, after a change that moves many files' times.
   workflow_dispatch:
 
-# One refresh at a time: two would push the same branch.
+# One refresh at a time: two would write the same issue.
 concurrency:
   group: python-test-durations-refresh
   cancel-in-progress: false
@@ -68,7 +69,7 @@ jobs:
       # The target fails, and writes nothing, when fewer green runs with the
       # workflow's number of shards exist than it takes the median of: the
       # week after the shard count changes, for one. The job then fails, the
-      # pull request job does not start, and the summary carries the target's
+      # issue job does not start, and the summary carries the target's
       # last lines, which say how many runs counted.
       - name: Re-record the durations file from main's shard logs
         env:
@@ -81,7 +82,7 @@ jobs:
           cat "$REFRESH_LOG"
           if [ "$status" -ne 0 ]; then
             {
-              echo "The durations file was not re-recorded, and no pull request was opened:"
+              echo "The durations file was not re-recorded, and no issue was opened:"
               echo '```'
               tail -n 5 "$REFRESH_LOG"
               echo '```'
@@ -92,7 +93,7 @@ jobs:
 
       # No token: the comparison reads the checkout and the file alone. It
       # predicts for this runner's cores, which are a shard job's, and hands
-      # the number on so the pull request job asks about the same workers.
+      # the number on so the issue job asks about the same workers.
       - name: Compare the split before and after
         id: compare
         run: |
@@ -115,7 +116,7 @@ jobs:
               ;;
           esac
 
-      - name: Hand the re-recorded file to the pull request job
+      - name: Hand the re-recorded file to the issue job
         if: steps.compare.outputs.refresh == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -124,8 +125,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  open-pull-request:
-    name: Open the Durations Pull Request
+  open-issue:
+    name: Open the Durations Issue
     needs: record
     # The guard is on this job too, not trusted to cascade through `needs`.
     if: |
@@ -135,30 +136,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      contents: read
+      contents: read # check out the code
+      issues: write # open or rewrite the one durations issue, and assign it
     steps:
-      # A pull request opened with the workflow's own GITHUB_TOKEN starts no
-      # workflow, so its required checks would never run: the release bot
-      # opens it, as it opens the upgrade-table relabel (release-publish.yml).
-      # Contents to push the branch and pull requests to open one; no
-      # workflows scope, because the branch holds one data file.
-      - name: Generate Release Bot Token
-        id: durations-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.RELEASE_BOT_APP_ID }}
-          private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
-
-      # The commit the record job compared with, so the branch is cut from the
-      # file the comparison read.
+      # The commit the record job compared with, so the comparison here reads
+      # the file that comparison read.
       - name: Checkout the commit the durations were compared with
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          # The script hands the token to its push alone, so nothing it runs
-          # before (the file check, the comparison) can read it from .git/config.
+          # Nothing the script runs (the file check, the comparison) can read
+          # the token from .git/config.
           persist-credentials: false
 
       # Outside the checkout: an artifact unpacked into scripts/ could replace
@@ -170,9 +158,11 @@ jobs:
           name: python-test-durations
           path: ${{ runner.temp }}/python-test-durations
 
-      - name: Open or update the pull request
+      - name: Open or rewrite the issue
         env:
-          GH_TOKEN: ${{ steps.durations-token.outputs.token }}
+          # The workflow's own token, with this job's scopes: it writes issues
+          # and nothing else. The script hands it to `gh` alone.
+          GH_TOKEN: ${{ github.token }}
           WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           ARTIFACT_DIR: ${{ runner.temp }}/python-test-durations
           # The workers the record job's comparison predicted for, so both
@@ -180,4 +170,4 @@ jobs:
           # from the environment in place of the Makefile's own number, and
           # the script refuses a value that is not a count.
           PYTHON_TEST_CI_JOBS: ${{ needs.record.outputs.workers }}
-        run: ./scripts/open_python_test_durations_pr.sh "$ARTIFACT_DIR"
+        run: ./scripts/open_python_test_durations_issue.sh "$ARTIFACT_DIR"

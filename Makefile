@@ -527,13 +527,13 @@ e2e-tests: ## Run the live E2E promotion test suite against the target GKE clust
 # python-tests.yml runs: a run with another number is not read, and
 # tests/test_python_test_durations_refresh.py holds it to the workflow's
 # matrix. python-test-durations-refresh.yml runs both targets each week, and
-# when a person starts it, and opens a pull request on `refresh=true`.
+# when a person starts it, and opens an issue that holds the file on `refresh=true`.
 # PYTHON_TEST_CI_JOBS is what PYTHON_TEST_JOBS comes to in a shard job:
 # python-tests.yml does not set it, so it is `nproc` on the job's runner, which
 # has four cores. The value here is for a person's machine;
 # python-test-durations-refresh.yml overrides it with the `nproc` of its own
-# runner, and hands that number to its pull request job. Two tests hold the
-# rest: tests/test_open_python_test_durations_pr.py that runner to the shard
+# runner, and hands that number to its issue job. Two tests hold the
+# rest: tests/test_open_python_test_durations_issue.py that runner to the shard
 # job's, and tests/test_python_test_durations_refresh.py this default to that
 # runner's cores and python-tests.yml to not setting the variable. The
 # prediction is of the sweep alone, and close only in-sample: with four workers it was within 3 s under and 29 s over each

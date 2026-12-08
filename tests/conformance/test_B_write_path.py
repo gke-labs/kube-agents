@@ -848,21 +848,7 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
         that relabels the upgrade table's `pending` rows (#5673). It cannot land
         that change itself: main takes a pull request only through review and
         the merge queue, and `lgtm` comes only from the OWNERS file's people,
-        which lists no machine account. `python-test-durations-refresh.yml`'s
-        `open-pull-request` job mints the same two scopes, Contents and Pull
-        requests write without Workflows, for the same kind of change: on
-        its weekly schedule, or when a person starts it, it may push one
-        branch that holds the re-recorded `scripts/python_test_durations.tsv`
-        and open the pull request for it (#8244). Contents write of this App
-        reaches further than that branch: the App pushes the staging tags
-        past the tag rulesets (`scripts/release/tag_staging_promotion.sh`) and
-        is one of the two that may push a release line
-        (`scripts/release/README.md`). The relabel job holds that reach after
-        a release; this job holds it each week and at each manual start. The job that reads the
-        downloaded logs holds no App token; that is held by
-        `tests/test_open_python_test_durations_pr.py`
-        (`test_the_job_that_reads_the_logs_holds_no_app_token`), not here.
-        A new grant is a red test and
+        which lists no machine account. A new grant is a red test and
         a conversation, as for the holder list above, and so is a minting step
         that names no scope, which gets every permission the App holds.
         """
@@ -903,8 +889,6 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
         expected |= {("auto-enqueue.yml", scope) for scope in release | {"permission-pull-requests"}}
         expected.add(("ci-health.yml", "permission-issues"))
         expected.add(("release-publish.yml", "permission-pull-requests"))
-        expected.add(("python-test-durations-refresh.yml", "permission-contents"))
-        expected.add(("python-test-durations-refresh.yml", "permission-pull-requests"))
         self.assertEqual(expected, grants)
         self.assertEqual({"auto-enqueue.yml"}, key_readers)
         self.assertTrue(saw_smoke_trigger_step, "auto-enqueue.yml smoke-trigger-token step missing or renamed")

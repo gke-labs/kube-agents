@@ -35,7 +35,7 @@ downloads the logs (scripts/python_test_durations_refresh.py) and runs ``record`
 ``record`` writes for the entries the file holds: the header, the paths in
 order, each one time, each with a whole number of seconds that ``record``
 keeps. It reads the file and writes nothing, and does not ask whether a path
-exists. scripts/open_python_test_durations_pr.sh runs it on a file from another job:
+exists. scripts/open_python_test_durations_issue.sh runs it on a file from another job:
 
     python3 scripts/python_test_shards.py verify <durations file>
 
@@ -234,7 +234,7 @@ def compare_report(now: list[float], then: list[float], warranted: bool, workers
     """What `compare` prints: one line a shard, the slowest of each split, the answer.
 
     Each line names its unit: predicted wall seconds on `workers` workers.
-    scripts/open_python_test_durations_pr.sh reads these lines for its table.
+    scripts/open_python_test_durations_issue.sh reads these lines for its table.
     """
     unit = f"s wall on {workers} worker{'' if workers == 1 else 's'}"
     lines = [
