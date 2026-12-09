@@ -177,6 +177,8 @@ It holds the Python packages the runtime imports, pinned by hash in `deploy/dock
 
 The build upgrades the Debian packages of the Python base to the newest versions the Debian archive has when that step runs. They are not held to the `DEBIAN_SNAPSHOT` day. A build that reuses cached layers runs that step again when `DEBIAN_SNAPSHOT` moves.
 
+`gsutil` comes without its test directories and test modules, and without its `test` command, which runs them. Three libraries that `gsutil` vendors keep a single module named `test.py`. `gsutil version -l` therefore reports a checksum that differs from the release's.
+
 The image shares no base layer with `platform-agent`. Its last stage copies `agents/*/scripts/` itself, so an edit there rebuilds that one copy and nothing before it.
 
 ### `kube-proxy`
@@ -267,6 +269,14 @@ Before the copy, the build upgrades every Debian package in the Hermes files to 
 `npm` is used only to build `mcp-remote`, in a build stage of its own, and no layer of the image holds it. The copy of the Hermes files leaves out `npm`, `npx` and `corepack`, and the image takes only the built `mcp-remote` from that stage. The upgrade step also moves `uv`, `npm` (for the `mcp-remote` build only) and the Python packages listed in [`deploy/docker/python-security-overrides.txt`](https://github.com/gke-labs/kube-agents/blob/main/deploy/docker/python-security-overrides.txt) to releases that carry published fixes, and the copy leaves out the `node_modules` trees that only Hermes' own build used. The build fails if that install changes a Python package the file does not list.
 
 The same step replaces the Node.js binary of the Hermes files, `/usr/local/bin/node`, with the one of a pinned release from `nodejs.org` (`NODE_VERSION` in the Dockerfile). The build checks the download against a SHA-256 digest that the Dockerfile pins for each platform. The pin is a floor: when the Hermes files hold that release or a newer one, the build keeps their binary and does not reach `nodejs.org`. Move `NODE_VERSION` and the two digests in the Dockerfile to take a newer Node.js release.
+
+The image holds no lockfile, and it leaves out three sets of tests: Hermes' own, `mcp-remote`'s own, and this repository's test modules. The copy leaves out Hermes' `uv.lock`, its `package-lock.json` files, its `pyproject.toml` and its tests, and `mcp-remote` comes without its lockfiles and tests. The root `.dockerignore` keeps this repository's `test_*.py` modules under `agents/` out of every image built from the repository root, which includes the sandbox and worker images. Nothing in the image reads the files that are left out.
+
+An image scanner reads a lockfile as a list of installed packages, at versions older than the ones the image holds, and reports the sample credentials in tests as secrets. The build fails if a lockfile, or a test from one of those three sets, is in the finished image.
+
+Other tests stay. A Python package in the venv and a package under `mcp-remote`'s `node_modules` keep the tests they ship. Hermes' document skills keep their suites, because the PowerPoint skill names its suite as a step. This repository's `testdata` fixtures stay, because an evaluation case has the agent read one from the image.
+
+One value changes in a running agent: Hermes takes `code_version` in `gateway_state.json` from `pyproject.toml`, so it is `null`. `hermes --version` still prints the version.
 
 Three things follow for an install. Voice messages and text-to-speech do not work, because they need `ffmpeg`. The `browser` toolset has no browser to drive, so Hermes does not offer its tools even when a profile enables the toolset. A Python package that has no prebuilt wheel cannot be installed into the image, because there is no compiler.
 
