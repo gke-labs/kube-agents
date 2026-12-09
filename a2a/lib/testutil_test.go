@@ -159,7 +159,10 @@ func testCtx(t *testing.T) context.Context {
 // (#8931). The same hold as the worker adapter's restartableBus.stop.
 //
 // Call release right before starting the replacement server on the port; it
-// is also registered as a cleanup and is safe to call twice.
+// is also registered as a cleanup and is safe to call twice. Call holdPort
+// right after the server's WaitForShutdown: the port is free for the
+// microseconds between them, and a server that takes it in that gap fails
+// this bind with a clear message rather than leaving the test to time out.
 func holdPort(t *testing.T, port int) (release func()) {
 	t.Helper()
 	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
