@@ -269,8 +269,8 @@ What the sweep does not say:
   the proxy liveness check that feed it; only the sweep does.
 - The same test reads and evaluates two more pieces: the loop the proxy's stop waits in, timed
   for every call and held under a ceiling set by where the call is (in `cleanup`, the stops'
-  waits summed against the exit trap's; a cell's anywhere else; a stop in a loop in `cleanup`,
-  or in another function it reaches, fails as one that cannot be summed), and the jq program
+  waits summed against the exit trap's; a cell's anywhere else; a loop anywhere in `cleanup`,
+  or a stop in another function it reaches, fails, since such a stop cannot be summed), and the jq program
   that reads the rows file, applied in Python to a file with a row cut short. Everything else it
   holds is a wiring pin, a check of the script's text and its order. For an interrupted sweep:
   where the record becomes owed and where it stops being; the signal traps, and that they are

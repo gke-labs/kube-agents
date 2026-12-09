@@ -30,9 +30,9 @@ is still the only thing that executes it.
 Two more pieces are read and evaluated the same way: the loop `stop_process`
 waits in, whose longest wait is worked out for every call and held under a
 ceiling set by where the call is (in `cleanup`, the stops' waits summed
-against the exit trap's; a cell's anywhere else; a stop in a loop in
-`cleanup`, or in another function it reaches, fails as one that cannot be
-summed), and the jq program that reads the rows file, which is run here on a
+against the exit trap's; a cell's anywhere else; a loop anywhere in
+`cleanup`, or a stop in another function it reaches, fails, since such a
+stop cannot be summed), and the jq program that reads the rows file, which is run here on a
 file with a row cut short. Everything else is a wiring pin: it holds the
 script's text and its order, says so, and does not show that a cancelled run
 behaves. For an interrupted sweep those are: the order the record is owed
@@ -187,13 +187,12 @@ _FUNCTION = re.compile(r"^(?P<name>[a-z_][a-z0-9_]*)\(\) \{(?:\n[\s\S]*?^\}| .*\
 #: A function definition in either syntax, at any depth, whatever its name:
 #: each must be one `_FUNCTION` read whole.
 _FUNCTION_DEFINITION = re.compile(r"^[ \t]*(?:function[ \t]+[\w:.-]+|[\w:.-]+[ \t]*\(\))", re.MULTILINE)
-#: Where a loop opens and closes, for a stop that would run more than once:
-#: `do` and `done` as words of their own where a command may start, which is
-#: the start of a line or after `;`, `then`, `else`, `{`, `&&` or `||`. Quoted
-#: strings are not set apart, so one that holds `; do` counts as a loop opened.
-_COMMAND_POSITION = r"(?:^|;|(?<![\w-])then|(?<![\w-])else|\{|&&|\|\|)[ \t]*"
-_LOOP_OPEN = re.compile(_COMMAND_POSITION + r"do(?![\w-])", re.MULTILINE)
-_LOOP_CLOSE = re.compile(_COMMAND_POSITION + r"done(?![\w-])", re.MULTILINE)
+#: A loop's `do` or `done`, as a word of its own, wherever it stands. The exit
+#: trap's function may hold neither: a stop in a loop runs more than once and
+#: cannot be summed, and deciding where a shell command may start is bash's
+#: lexer to do, not this file's. Quoted strings are not set apart, so a string
+#: in cleanup that holds the word ` do ` fails too.
+_LOOP_WORD = re.compile(r"(?<![\w$-])(?:do|done)(?![\w-])")
 #: The longest a stop may wait before SIGKILL. In the exit trap: a cancelled
 #: job is killed about ten seconds after its signal. Anywhere else: a minute,
 #: which a sweep of thirty cells can afford in each.
@@ -406,7 +405,8 @@ def _function_spans(code: str) -> dict:
 def _command_rest(code: str, at: int) -> str:
     """From `at` to the end of the command line it is on, backslash continuations included."""
     end = code.index("\n", at)
-    while code[end - 1] == "\\":
+    # An odd run of backslashes ends in one that continues the line; an even run is escaped backslashes.
+    while (end - len(code[:end].rstrip("\\"))) % 2 == 1:
         end = code.index("\n", end + 1)
     return code[at:end]
 
@@ -743,11 +743,10 @@ class SaturationWiringTest(unittest.TestCase):
         loop, a line that cannot be timed, a grace over the ceiling, or a
         call this file cannot read fails. The ceiling is set by where the
         call is, not by what it passes. In `cleanup` the waits of all its
-        stops together are held to the exit trap's, and a stop there in a
-        loop, or in another function `cleanup` reaches, cannot be summed and
-        fails. Anywhere else each is held to a cell's. A loop is found by
-        its `do` and `done` wherever a command may start, on one line or
-        several; a quoted string that holds `; do` is read as a loop opened.
+        stops together are held to the exit trap's. A stop in a loop, or in
+        another function `cleanup` reaches, cannot be summed, so `cleanup`
+        may hold no loop at all (no `do` or `done` as a word, a quoted one
+        included) and no such stop. Anywhere else each is held to a cell's.
         That `cleanup` is the one exit trap, among the traps listed, is a
         wiring pin.
         """
@@ -779,7 +778,9 @@ class SaturationWiringTest(unittest.TestCase):
                 before = code[trap_start : found.start()]
                 self.assertEqual(before.rsplit("\n", 1)[-1].strip(), "", "a stop in cleanup that is not a line of its own")
                 self.assertEqual(
-                    len(_LOOP_OPEN.findall(before)), len(_LOOP_CLOSE.findall(before)), "a stop in a loop in cleanup cannot be summed"
+                    _LOOP_WORD.findall(code[trap_start:trap_end]),
+                    [],
+                    "cleanup holds a loop, so its stops cannot be summed: loop in a function that makes no stop",
                 )
                 exit_seconds.append(seconds)
         # The exit trap stops the proxy itself, and all its stops fit in what a cancelled job has left.
