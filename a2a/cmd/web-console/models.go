@@ -387,11 +387,18 @@ func (s *server) catalogModelsWithStatus(ctx context.Context, candidates []Model
 }
 
 func generateModelHelmValuesYAML(modelID, provider, target, reasoningLevel string) string {
+	return generateModelHelmValuesYAMLWithEndpoint(modelID, provider, target, reasoningLevel, "", 0)
+}
+
+func generateModelHelmValuesYAMLWithEndpoint(modelID, provider, target, reasoningLevel, apiBase string, targetPort int) string {
 	if modelID == "" {
 		return ""
 	}
 	if provider == "" {
 		provider = "vertex_ai"
+	}
+	if apiBase != "" && (provider == liteLLMHostedVLLMProvider || provider == chartOpenAICompatibleProvider) {
+		provider = chartOpenAICompatibleProvider
 	}
 	if target == "" {
 		target = provider + "/" + modelID
@@ -400,6 +407,13 @@ func generateModelHelmValuesYAML(modelID, provider, target, reasoningLevel strin
 	sb.WriteString("litellm:\n")
 	sb.WriteString(fmt.Sprintf("  modelProvider: %s\n", provider))
 	sb.WriteString(fmt.Sprintf("  modelDefaultName: %s\n", modelID))
+	if apiBase != "" && provider == chartOpenAICompatibleProvider {
+		sb.WriteString("  openaiCompatible:\n")
+		sb.WriteString(fmt.Sprintf("    apiBase: %q\n", apiBase))
+		if targetPort >= minCustomTargetPort && targetPort <= maxCustomTargetPort {
+			sb.WriteString(fmt.Sprintf("    egress:\n      targetPort: %d\n", targetPort))
+		}
+	}
 	switch reasoningLevel {
 	case "low", "medium", "high":
 		sb.WriteString(fmt.Sprintf("  reasoningEffort: %s\n", reasoningLevel))
@@ -592,8 +606,16 @@ func (s *server) getActiveModelFromCluster(ctx context.Context) (string, string,
 // the model in use; when the gateway could not be asked, or routes models
 // by pattern, the record stands.
 func (s *server) recordedModelAmong(ctx context.Context, served servedModels, servedOK bool) (string, string, string) {
+	model, target, reasoning, _ := s.recordedModelAndCustomsAmong(ctx, served, servedOK)
+	return model, target, reasoning
+}
+
+// recordedModelAndCustomsAmong reads the PlatformAgent annotations once,
+// returning the active model, target, reasoning level, and parsed custom
+// model records.
+func (s *server) recordedModelAndCustomsAmong(ctx context.Context, served servedModels, servedOK bool) (string, string, string, []CustomModelRecord) {
 	if s.kube == nil || s.cfg.PodNamespace == "" {
-		return "", "", ""
+		return "", "", "", nil
 	}
 	var pa struct {
 		Metadata struct {
@@ -605,12 +627,25 @@ func (s *server) recordedModelAmong(ctx context.Context, served servedModels, se
 		model := pa.Metadata.Annotations[activeModelAnnotation]
 		target := pa.Metadata.Annotations[activeTargetAnnotation]
 		reasoning := pa.Metadata.Annotations[reasoningLevelAnnotation]
-		if servedOK && !served.serves(model, target) && !isRegisteredCustomModel(pa.Metadata.Annotations[customModelsAnnotation], model, target) {
+		var customRecords []CustomModelRecord
+		if raw := strings.TrimSpace(pa.Metadata.Annotations[customModelsAnnotation]); raw != "" {
+			_ = json.Unmarshal([]byte(raw), &customRecords)
+		}
+		if servedOK && !served.serves(model, target) && !hasRegisteredCustomModel(customRecords, model, target) {
 			model, target = "", ""
 		}
-		return model, target, reasoning
+		return model, target, reasoning, customRecords
 	}
-	return "", "", ""
+	return "", "", "", nil
+}
+
+func hasRegisteredCustomModel(records []CustomModelRecord, model, target string) bool {
+	for _, r := range records {
+		if (model != "" && r.ID == model) || (target != "" && r.ModelTarget == target) {
+			return true
+		}
+	}
+	return false
 }
 
 func findCatalogOption(id, target string) (ModelOption, bool) {
@@ -624,7 +659,7 @@ func findCatalogOption(id, target string) (ModelOption, bool) {
 
 func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) ModelsResponse {
 	served, servedOK := s.readServedModels(ctx)
-	activeModel, activeTarget, clusterReasoning := s.recordedModelAmong(ctx, served, servedOK)
+	activeModel, activeTarget, clusterReasoning, customRecords := s.recordedModelAndCustomsAmong(ctx, served, servedOK)
 	recorded := activeModel != ""
 	activeProvider := ""
 	reasoningLevel := clusterReasoning
@@ -717,10 +752,9 @@ func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) Models
 	models := make([]ModelOption, len(verifiedModels))
 	copy(models, verifiedModels)
 
-	// Merge custom OpenAI-compatible models registered on PlatformAgent so they
-	// appear immediately in the On-Prem / Open-Weight group even while LiteLLM
-	// is rolling out, and build the key-free CustomModels summary.
-	customRecords, _ := s.readCustomModelsFromCluster(ctx)
+	// Merge custom OpenAI-compatible models registered on PlatformAgent (read
+	// once above) so they appear immediately in the On-Prem / Open-Weight group
+	// even while LiteLLM is rolling out, and build the key-free summary.
 	var customSummaries []CustomModelSummary
 	if len(customRecords) > 0 {
 		customSummaries = make([]CustomModelSummary, 0, len(customRecords))
@@ -834,12 +868,26 @@ func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) Models
 	if activeTarget == "" {
 		activeTarget = s.gatewayProvider(activeProvider) + "/" + activeModel
 	}
-	if reasoningLevel == "" {
+	var activeCustom *CustomModelRecord
+	for i := range customRecords {
+		if customRecords[i].ModelTarget == activeTarget || (activeTarget == "" && customRecords[i].ID == activeModel) {
+			activeCustom = &customRecords[i]
+			break
+		}
+	}
+	activeAPIBase := ""
+	activeTargetPort := 0
+	if activeCustom != nil {
+		activeProvider = chartOpenAICompatibleProvider
+		activeAPIBase = activeCustom.APIBase
+		activeTargetPort = activeCustom.TargetPort
+	}
+	if reasoningLevel == "" && activeCustom == nil && !isCustomOpenAIEndpoint(activeProvider, activeAPIBase) {
 		reasoningLevel = "dynamic"
 	}
 
 	liveSwitchSupported := s.kube != nil && s.cfg.PodNamespace != "" && s.cfg.LiteLLMURL != ""
-	switchStatus := computeSwitchStatus(liveSwitchSupported, activeModel, modelInUse)
+	switchStatus := computeSwitchStatus(liveSwitchSupported, activeModel, activeTarget, activeAPIBase, clusterReasoning, modelInUse, served.inUse)
 
 	return ModelsResponse{
 		ActiveModel:         activeModel,
@@ -849,18 +897,28 @@ func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) Models
 		LiveSwitchSupported: liveSwitchSupported,
 		SwitchStatus:        switchStatus,
 		ReasoningLevel:      reasoningLevel,
-		HelmValuesYAML:      generateModelHelmValuesYAML(activeModel, activeProvider, activeTarget, reasoningLevel),
+		HelmValuesYAML:      generateModelHelmValuesYAMLWithEndpoint(activeModel, activeProvider, activeTarget, reasoningLevel, activeAPIBase, activeTargetPort),
 		ModelsSource:        modelsSource,
 		Models:              models,
 		CustomModels:        customSummaries,
 	}
 }
 
-func computeSwitchStatus(liveSwitchSupported bool, activeModel, modelInUse string) string {
+func computeSwitchStatus(liveSwitchSupported bool, activeModel, activeTarget, activeAPIBase, desiredReasoning, modelInUse string, inUse ModelOption) string {
 	if activeModel == "" || modelInUse == "" {
 		return ""
 	}
-	if activeModel == modelInUse {
+	synced := activeModel == modelInUse
+	if synced && activeTarget != "" && inUse.ModelTarget != "" && activeTarget != inUse.ModelTarget {
+		synced = false
+	}
+	if synced && activeAPIBase != "" && inUse.APIBase != "" && activeAPIBase != inUse.APIBase {
+		synced = false
+	}
+	if synced && desiredReasoning != "" && inUse.ReasoningLevel != "" && desiredReasoning != inUse.ReasoningLevel {
+		synced = false
+	}
+	if synced {
 		return switchStatusSynced
 	}
 	if liveSwitchSupported {
@@ -1109,13 +1167,13 @@ func (s *server) handleModelsPost(w http.ResponseWriter, r *http.Request) {
 	current := s.getModelsResponse(ctx)
 	writeJSON(w, http.StatusOK, ModelsResponse{
 		ActiveModel:         modelID,
-		ActiveProvider:      provider,
+		ActiveProvider:      current.ActiveProvider,
 		ActiveTarget:        target,
 		ModelInUse:          current.ModelInUse,
 		LiveSwitchSupported: current.LiveSwitchSupported,
-		SwitchStatus:        computeSwitchStatus(current.LiveSwitchSupported, modelID, current.ModelInUse),
+		SwitchStatus:        current.SwitchStatus,
 		ReasoningLevel:      reasoningLevel,
-		HelmValuesYAML:      generateModelHelmValuesYAML(modelID, provider, target, reasoningLevel),
+		HelmValuesYAML:      current.HelmValuesYAML,
 		ModelsSource:        current.ModelsSource,
 		Models:              current.Models,
 		CustomModels:        current.CustomModels,

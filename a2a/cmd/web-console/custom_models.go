@@ -42,8 +42,8 @@ const (
 	// Secret/litellm-custom-model-keys.
 	customModelsAnnotation = "kubeagents.x-k8s.io/custom-models"
 
-	customModelKeysSecretName = "litellm-custom-model-keys" // #nosec G101 -- Kubernetes Secret resource name, not a credential
-	secretsAPIPath            = "/api/v1/namespaces/%s/secrets/%s"
+	customModelKeysSecretName = "litellm-custom-model-keys"        // #nosec G101 -- Kubernetes Secret resource name, not a credential
+	secretsAPIPath            = "/api/v1/namespaces/%s/secrets/%s" // #nosec G101 -- Kubernetes API path template, not a credential
 
 	customModelEnvPrefix       = "CUSTOM_MODEL_KEY_"
 	customModelDefaultSlug     = "MODEL"
@@ -183,7 +183,7 @@ func validateEndpointURL(rawURL string) (*url.URL, string, error) {
 	if u.User != nil {
 		return nil, "", errors.New("endpoint URL must not include embedded credentials; use the API Key field instead")
 	}
-	if u.RawQuery != "" || u.Fragment != "" {
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(trimmed, "?#") {
 		return nil, "", errors.New("endpoint URL must not include a query string or fragment")
 	}
 	rawHost := strings.ToLower(u.Hostname())
@@ -487,22 +487,6 @@ func (s *server) readCustomModelsFromCluster(ctx context.Context) ([]CustomModel
 		return nil, err
 	}
 	return records, nil
-}
-
-func isRegisteredCustomModel(rawAnnotation, model, target string) bool {
-	if strings.TrimSpace(rawAnnotation) == "" || (model == "" && target == "") {
-		return false
-	}
-	var records []CustomModelRecord
-	if err := json.Unmarshal([]byte(rawAnnotation), &records); err != nil {
-		return false
-	}
-	for _, r := range records {
-		if (model != "" && r.ID == model) || (target != "" && r.ModelTarget == target) {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *server) handleModelsCustom(w http.ResponseWriter, r *http.Request) {

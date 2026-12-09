@@ -89,8 +89,14 @@ const (
 	yamlKeyCacheLocation         = "location"
 	yamlKeyCacheRole             = "role"
 	yamlKeyCacheIndex            = "index"
+	yamlKeyCacheControl          = "control"
+	yamlKeyCacheControlType      = "type"
+	yamlKeyCacheControlTTL       = "ttl"
 	yamlValCacheLocationMessage  = "message"
 	yamlValCacheRoleSystem       = "system"
+	yamlValCacheTypeEphemeral    = "ephemeral"
+	yamlValCacheTTL1h            = "1h"
+	yamlValCachePrevTurnIndex    = -3
 	yamlValCacheLastMessageIndex = -1
 
 	providerPrefixVertexAI          = "vertex_ai/"
@@ -321,11 +327,15 @@ func isBlockedCustomEndpointIP(ip net.IP) bool {
 // GKE IPv6 fd20:ce::254), zoned IPv6, shorthand numeric IPv4, multicast, or
 // malformed URLs.
 func validCustomModelAPIBase(raw string) bool {
-	u, err := url.Parse(strings.TrimSpace(raw))
+	trimmed := strings.TrimSpace(raw)
+	if strings.ContainsAny(trimmed, "?#") {
+		return false
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil || u.Host == "" || u.Hostname() == "" || u.User != nil {
 		return false
 	}
-	if u.RawQuery != "" || u.Fragment != "" {
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return false
 	}
 	scheme := strings.ToLower(u.Scheme)
@@ -471,26 +481,32 @@ func reconcileLiteLLMConfigYAML(existingYAML, activeModel, activeTarget, reasoni
 			mutated = true
 		}
 	} else if reasoningLevel != "" {
-		var defaultTarget string
+		var defaultDirectName string
 		for _, entry := range entries {
 			name, _ := entry[yamlKeyModelName].(string)
 			if name == agentModelName {
 				if params, _ := entry[yamlKeyLitellmParams].(map[string]any); params != nil {
-					defaultTarget, _ = params[yamlKeyModel].(string)
+					if target, _ := params[yamlKeyModel].(string); target != "" {
+						if _, m, found := strings.Cut(target, inferenceProviderSeparator); found {
+							defaultDirectName = m
+						} else {
+							defaultDirectName = target
+						}
+					}
 				}
 				break
 			}
 		}
 		for _, entry := range entries {
 			name, _ := entry[yamlKeyModelName].(string)
+			if name != agentModelName && name != hermesAgentModelAlias && (defaultDirectName == "" || name != defaultDirectName) {
+				continue
+			}
 			params, _ := entry[yamlKeyLitellmParams].(map[string]any)
 			if params == nil {
 				continue
 			}
 			existingTarget, _ := params[yamlKeyModel].(string)
-			if name != agentModelName && name != hermesAgentModelAlias && (defaultTarget == "" || existingTarget != defaultTarget) {
-				continue
-			}
 			if applyReasoningLevelToParams(params, existingTarget, reasoningLevel) {
 				mutated = true
 			}
@@ -681,7 +697,15 @@ func reconcileClaudeCacheControl(doc map[string]any, activeTarget string) bool {
 		return false
 	}
 	dlp[yamlKeyCacheControlInjection] = []any{
-		map[string]any{yamlKeyCacheLocation: yamlValCacheLocationMessage, yamlKeyCacheRole: yamlValCacheRoleSystem},
+		map[string]any{
+			yamlKeyCacheLocation: yamlValCacheLocationMessage,
+			yamlKeyCacheRole:     yamlValCacheRoleSystem,
+			yamlKeyCacheControl: map[string]any{
+				yamlKeyCacheControlType: yamlValCacheTypeEphemeral,
+				yamlKeyCacheControlTTL:  yamlValCacheTTL1h,
+			},
+		},
+		map[string]any{yamlKeyCacheLocation: yamlValCacheLocationMessage, yamlKeyCacheIndex: yamlValCachePrevTurnIndex},
 		map[string]any{yamlKeyCacheLocation: yamlValCacheLocationMessage, yamlKeyCacheIndex: yamlValCacheLastMessageIndex},
 	}
 	return true
@@ -722,7 +746,7 @@ func applyReasoningLevelToParams(params map[string]any, target, reasoningLevel s
 			delete(params, yamlKeyThinking)
 			changed = true
 		}
-	case reasoningLevel == reasoningLevelDynamic:
+	case reasoningLevel == reasoningLevelDynamic || reasoningLevel == "":
 		if _, hasEffort := params[yamlKeyReasoningEffort]; hasEffort {
 			delete(params, yamlKeyReasoningEffort)
 			changed = true

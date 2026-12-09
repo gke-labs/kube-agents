@@ -9129,6 +9129,7 @@
         const wrap = $("custom-model-discovered-wrap");
         if (wrap) wrap.hidden = true;
         if ($("custom-model-api-key")) $("custom-model-api-key").value = "";
+        if ($("custom-model-target-port")) $("custom-model-target-port").value = "";
         modal.hidden = false;
         const baseInput = $("custom-model-api-base");
         if (baseInput) baseInput.focus();
@@ -9138,6 +9139,7 @@
         const modal = $("custom-model-modal");
         if (modal) modal.hidden = true;
         if ($("custom-model-api-key")) $("custom-model-api-key").value = "";
+        if ($("custom-model-target-port")) $("custom-model-target-port").value = "";
         const select = $("header-model-select");
         if (lastModels && select) select.value = lastModels.active_model;
       }

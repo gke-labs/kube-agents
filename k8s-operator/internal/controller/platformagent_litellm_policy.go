@@ -411,16 +411,12 @@ func customModelEgressPeer(apiBase string, targetPort int, defaultNamespace stri
 		}
 		port = parsed
 	}
-	// When the Service translates to a different container targetPort,
-	// NetworkPolicy matches the post-DNAT pod port rather than the Service port.
-	if targetPort >= minTCPPortNumber && targetPort <= maxTCPPortNumber {
-		port = targetPort
-	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 	if ip := net.ParseIP(host); ip != nil {
 		if isBlockedCustomEndpointIP(ip) {
 			return networkingv1.NetworkPolicyPeer{}, 0, "", false
 		}
+		// Literal IPs have no Service DNAT; always open the URL port itself.
 		cidr := ip.String() + "/32"
 		if ip.To4() == nil {
 			cidr = ip.String() + "/128"
@@ -431,16 +427,25 @@ func customModelEgressPeer(apiBase string, targetPort int, defaultNamespace stri
 		}, port, key, true
 	}
 	// In-cluster Service DNS: bare <service> (same namespace as PlatformAgent),
-	// or <service>.<namespace>.svc[.cluster.local].
+	// <service>.<namespace>.svc, or <service>.<namespace>.svc.cluster.local.
 	parts := strings.Split(host, ".")
 	var ns string
 	switch {
 	case len(parts) == 1 && len(validation.IsDNS1123Label(host)) == 0 && len(validation.IsDNS1123Label(defaultNamespace)) == 0:
 		ns = defaultNamespace
-	case len(parts) >= 3 && parts[2] == "svc" && len(validation.IsDNS1123Label(parts[1])) == 0:
+	case len(parts) == 3 && parts[2] == "svc" &&
+		len(validation.IsDNS1123Label(parts[0])) == 0 && len(validation.IsDNS1123Label(parts[1])) == 0:
+		ns = parts[1]
+	case len(parts) == 5 && parts[2] == "svc" && parts[3] == "cluster" && parts[4] == "local" &&
+		len(validation.IsDNS1123Label(parts[0])) == 0 && len(validation.IsDNS1123Label(parts[1])) == 0:
 		ns = parts[1]
 	}
 	if ns != "" {
+		// When the Service translates to a different container targetPort,
+		// NetworkPolicy matches the post-DNAT pod port rather than the Service port.
+		if targetPort >= minTCPPortNumber && targetPort <= maxTCPPortNumber {
+			port = targetPort
+		}
 		key := fmt.Sprintf("ns:%s:%d", ns, port)
 		return networkingv1.NetworkPolicyPeer{
 			NamespaceSelector: &metav1.LabelSelector{
