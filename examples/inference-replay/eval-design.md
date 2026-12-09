@@ -461,7 +461,7 @@ Between the two trials we fixed one cause of misses. The model sometimes answers
 in two different ways that do the same thing, such as looking up its own kanban card with no
 arguments one time and with its card's id the next. The cache had saved only one of the two, so a
 replay that got the other answer missed from then on. The fix lets replay accept either answer, as
-long as a recording really gave it ("Different words for the same answer" has the rules).
+long as a recording really gave it ("The same lookup called two ways" has the rules).
 
 | Case (share reused)                          | First trial | Second trial, after that fix |
 | -------------------------------------------- | ----------- | ---------------------------- |
@@ -473,11 +473,12 @@ long as a recording really gave it ("Different words for the same answer" has th
 
 The second column is the first replay pass of the second trial. Its other two passes reused
 nothing, for the midnight reason below. Of its 63%, 10 points (26 of the fleet case's 80) were six
-requests of one conversation served through the second key described under "Different words for the
-same answer". The trial ran that key with the earlier answers' tool calls blanked whole; the key as
+requests of one conversation served through the second key described under "The same lookup called
+two ways". The trial ran that key with the earlier answers' tool calls blanked whole; the key as
 it now stands, with only `kanban_show`'s arguments blanked, serves the same six requests (checked
 offline against the trial's saved requests, with each recorded answer noted and checked the way the
-proxy did before it timed that check by the whole prefix rather than its last message).
+proxy did before it timed that check by the whole prefix rather than its last message). That check
+predates the rule that an earlier answer with words or thinking is never served through it.
 
 Every run passed, recordings and replays. And every replayed conversation that was served saved
 answers got the same pass or fail as the run it reused them from: 33 of 33 conversations in the
@@ -705,20 +706,25 @@ The proxy only saves an answer when it came from the main setup with no fallback
 a fallback's answer as one a recording gave (see the next section). Its tests cover a reply that
 fell back and one from another setup; no live run has fallen back yet.
 
-**Different words for the same answer.** The model doesn't always word an answer the same way: one
-run says "Let me check the card" before a tool call and the next says nothing. The cache keeps one
-answer per request, so if a case's recording took the other wording, the next request (which
-includes that answer) never matches its recording, and the agents after it miss too.
+**The same lookup called two ways.** The model doesn't always call a tool the same way: a worker
+calls `kanban_show()` in one run and `kanban_show(task_id=…)` for its own card in the next. The
+cache keeps one answer per request, so if a case's recording took the other call, the next request
+(which includes that answer) never matches its recording, and the agents after it miss too.
 
-So the proxy also files each saved answer under a second key, where the words of the model's own
-earlier answers are left blank. Their tool calls stay in the key: the tool's name always, and its
-arguments too unless the tool is on a short list of tools that only read. A tool goes on that list
-only when its source shows that calling it changes nothing, with any arguments. Today the list is
-`kanban_show`, which reads a card and writes nothing. A worker that called `kanban_show()` in one
-run and `kanban_show(task_id=…)` for its own card in the next did the same thing, and the card it
-got back is in the key either way. A request
-that misses on the exact key can still be served from the second one, but only if:
+So the proxy also files each saved answer under a second key, where the model's own earlier
+answers are left blank except for their tool calls: the tool's name always, and its arguments too
+unless the tool is on a short list of tools that only read. A tool goes on that list only when its
+source shows that calling it changes nothing, with any arguments. Today the list is `kanban_show`,
+which reads a card and writes nothing, so a worker that called it either way did the same thing,
+and the card it got back is in the key either way. The second key also blanks an answer's words
+and thinking, but the proxy does not serve across those: a request that misses on the exact key can
+still be served from the second one, but only if:
 
+- no earlier answer in it has words or thinking: its text (a string or a list of parts) is empty or
+  whitespace, and so is any reasoning or thinking field. A thought signature is an id, not
+  thinking. An earlier answer with words sends the request to the model, as a miss on both keys
+  does, and its line's `refused` guard says `answer_has_text`. Record mode still files every answer
+  under the second key;
 - every earlier answer in it is one the model really gave to that same point in a recording, and
   that the proxy itself recorded and could have stored: never one the client wrote into the history,
   and never an answer from a fallback. That point is read as of when the proxy first saw it whole

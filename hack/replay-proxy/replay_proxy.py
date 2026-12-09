@@ -143,6 +143,15 @@ DEFAULT_REDACTOR_PATH = "/app/scrubbers/redactor.py"
 DEFAULT_TRANSCRIPT_RULES_PATH = "/app/scrubbers/worker_transcript.py"
 UNSET = ""
 ROLE_KEY = "role"
+# The fields of an earlier assistant message the answer-slot path may serve
+# past while they carry anything: its role and its tool calls, which the slot
+# key keeps by name (and arguments outside normalizer.READ_ONLY_TOOLS). Any
+# other field (content, reasoning_content, thinking_blocks, ...) is wording the
+# slot key blanks, so it must be blank (silent_answer). Fields the normalizer
+# treats as opaque ids (normalizer.OPAQUE_KEY_RE: a thought signature) are not
+# wording either. In a content part, `type` names the part and is not wording.
+SLOT_KEPT_FIELDS = frozenset({ROLE_KEY, normalizer.TOOL_CALLS_KEY})
+PART_TYPE_KEY = "type"
 # A segment is closed after this long open, so a collector copying closed
 # segments is never more than this far behind the proxy.
 DEFAULT_LOG_SEGMENT_SECONDS = 60.0
@@ -594,6 +603,35 @@ def refusal(via: str, guard: str) -> Dict[str, Any]:
     return {F.REFUSED_VIA: via, F.REFUSED_GUARD: guard}
 
 
+def blank(value: Any) -> bool:
+    """Whether `value` carries no wording: None, a whitespace-only string, or containers of blanks.
+
+    A dict's `type` (a content part's kind) and opaque fields (a signature)
+    are skipped; any other value, a number included, counts as wording.
+    """
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, list):
+        return all(blank(item) for item in value)
+    if isinstance(value, dict):
+        return all(blank(v) for k, v in value.items()
+                   if k != PART_TYPE_KEY and not normalizer.OPAQUE_KEY_RE.search(str(k)))
+    return False
+
+
+def silent_answer(message: Any) -> bool:
+    """Whether an assistant message holds nothing the slot key blanks: no text, no thinking or reasoning.
+
+    Its tool calls (ids, thought signatures in them included) are what the
+    slot key keeps; every other field must be blank (SLOT_KEPT_FIELDS).
+    """
+    return isinstance(message, dict) and all(
+        blank(value) for key, value in message.items()
+        if key not in SLOT_KEPT_FIELDS and not normalizer.OPAQUE_KEY_RE.search(str(key)))
+
+
 # A request normalized as of when it arrived, and its exact fingerprint.
 Keyed = Tuple[normalizer.NormalizedRequest, str]
 # A servable replay hit: the restored answer, its saved entry, the fingerprint
@@ -746,6 +784,12 @@ class ShadowProxy:
             recorded = self.cache.load_slot(slot_key) if slots else None
             if recorded is None:
                 return None, None
+            # Slots bridge only kanban_show's arguments: an earlier answer's
+            # words or thinking, which the key also blanks, may differ from the
+            # recording's, and the saved answer followed the recording's.
+            if not all(silent_answer(m) for m in messages
+                       if isinstance(m, dict) and m.get(ROLE_KEY) == normalizer.ASSISTANT_ROLE):
+                return None, refusal(F.VIA_ANSWER_SLOTS, F.GUARD_ANSWER_HAS_TEXT)
             fingerprint, via, saved = recorded, F.VIA_ANSWER_SLOTS, self.cache.answers(recorded)
             if any(entry is not None for _, entry in saved) and not self.answers_recorded(
                     body, messages, digests, prefix_seen, received):

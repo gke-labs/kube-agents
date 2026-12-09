@@ -35,6 +35,17 @@ def sse_message(payload):
     return observer.message, observer.usage, observer.finish_reason
 
 
+def show(arguments, said="", call_id="call_1__thought__c2ln"):
+    """A worker's kanban_show call, its words `said`: the fork slots bridge is {} against its card's id."""
+    return {"role": "assistant", "content": said, "tool_calls": [
+        {"id": call_id, "type": "function", "function": {"name": "kanban_show", "arguments": json.dumps(arguments)}}]}
+
+
+def shown(content, call_id="call_1__thought__c2ln"):
+    """What a tool call returned."""
+    return {"role": "tool", "tool_call_id": call_id, "content": content}
+
+
 class GuardTest(unittest.TestCase):
     def test_replay_refuses_without_allow_serve(self):
         with self.assertRaises(ValueError) as caught:
@@ -106,34 +117,34 @@ class AnswerSlotGuardTest(SlotCacheCase):
     """A saved answer is served through a slot only if every value it names is bound outside the answers."""
 
     @staticmethod
-    def body(said, ticket="ticket Latte"):
+    def body(arguments, ticket="ticket Latte"):
         return {"model": "m", "messages": [
             {"role": "user", "content": "work kanban task t_bbbbbbbb"},
-            {"role": "assistant", "content": said},
-            {"role": "user", "content": ticket},
+            show(arguments),
+            shown(ticket),
         ]}
 
     def test_a_value_only_an_answer_named_is_not_served_through_a_slot(self):
-        # Bob named his own pod in his yes; Alice's yes named another. Neither yes
-        # can be a recorded answer (each names a pod its request never bound),
-        # so record mode refuses them; the slot guard is the second line, met by
-        # noting them by hand.
-        bob = self.body("Yes, web-7d4b9c8f6d-x2k9p.")
-        alice_yes = self.body("Yes please, web-5f6c7d8b9c-m8n7q.")
+        # Bob looked up a card by an id nothing else named; Alice looked up
+        # another, with comments. Neither lookup can be a recorded answer (each
+        # names a card its request never bound), so record mode refuses them; the
+        # slot guard is the second line, met by noting them by hand.
+        bob = self.body({"task_id": "t_cccccccc"})
+        alice_yes = self.body({"task_id": "t_dddddddd", "include": "comments"})
         opening = dict(bob, messages=bob["messages"][:1])
         self.assertEqual(self.recorded(opening, bob["messages"][1])["unstorable"], ["unbound_identifier"])
-        self.recorded(bob, {"role": "assistant", "content": "restart web-7d4b9c8f6d-x2k9p"})
+        self.recorded(bob, {"role": "assistant", "content": "Commenting on t_cccccccc."})
         context = normalizer.KeyContext("abc", "img")
         for said in (bob["messages"][1], alice_yes["messages"][1]):
             replay_cache.AnswerCache(self.cache_dir).add_variant(*normalizer.answer_variant(
                 normalizer.normalize_request(opening, time.time()), said, context))
         hit, refused = self.proxy().lookup(alice_yes, time.time())
-        self.assertIsNone(hit, "Bob's answer would restart the pod Alice's yes named")
+        self.assertIsNone(hit, "Bob's answer would comment on the card Alice's lookup named")
         self.assertEqual(refused, {"via": "answer_slots", "guard": "value_only_in_answers"})
 
     def test_a_value_bound_by_the_tool_output_is_served(self):
-        bob = self.body("Yes.", ticket="ticket Latte for web-7d4b9c8f6d-x2k9p")
-        alice_yes = self.body("Yes please.", ticket="ticket Latte for web-5f6c7d8b9c-m8n7q")
+        bob = self.body({"task_id": "t_bbbbbbbb"}, ticket="ticket Latte for web-7d4b9c8f6d-x2k9p")
+        alice_yes = self.body({}, ticket="ticket Latte for web-5f6c7d8b9c-m8n7q")
         self.record(bob, {"role": "assistant", "content": "restart web-7d4b9c8f6d-x2k9p"}, others=[alice_yes])
         hit, _ = self.proxy().lookup(alice_yes, time.time())
         self.assertIsNotNone(hit)
@@ -145,8 +156,7 @@ class SlotPointerTest(SlotCacheCase):
     """A slot pointer is written after its entry, and one left dangling heals."""
 
     BODY = {"model": "m", "messages": [{"role": "user", "content": "work kanban task t_bbbbbbbb"},
-                                       {"role": "assistant", "content": "Yes."},
-                                       {"role": "user", "content": "ticket Latte"}]}
+                                       show({"task_id": "t_bbbbbbbb"}), shown("ticket Latte")]}
     ANSWER = {"role": "assistant", "content": "done"}
 
     def test_a_failed_entry_write_leaves_no_slot_and_still_logs(self):
@@ -161,9 +171,8 @@ class SlotPointerTest(SlotCacheCase):
                                               normalizer.KeyContext("abc", "img"))
         replay_cache.AnswerCache(self.cache_dir).save_slot(slot_key, "0" * 64)  # an entry never written
         self.record(self.BODY, self.ANSWER)
-        changed = dict(self.BODY, messages=self.BODY["messages"][:1] + [{"role": "assistant", "content": "Sure."}]
-                       + self.BODY["messages"][2:])
-        self.record(dict(changed, messages=changed["messages"][:1]), {"role": "assistant", "content": "Sure."})
+        changed = dict(self.BODY, messages=self.BODY["messages"][:1] + [show({})] + self.BODY["messages"][2:])
+        self.record(dict(changed, messages=changed["messages"][:1]), show({}))
         hit, refused = self.proxy().lookup(changed, time.time())
         self.assertIsNone(refused)
         self.assertEqual((hit[0]["content"], hit[3]), ("done", "answer_slots"))
@@ -434,14 +443,12 @@ class SeveralAnswersTest(SlotCacheCase):
 
     def test_a_slot_draws_among_its_keys_answers(self):
         body = {"model": "m", "messages": [{"role": "user", "content": "work kanban task t_bbbbbbbb"},
-                                           {"role": "assistant", "content": "Yes."},
-                                           {"role": "user", "content": "ticket Latte"}]}
+                                           show({"task_id": "t_bbbbbbbb"}), shown("ticket Latte")]}
         self.record(body, {"role": "assistant", "content": "done"})
         fingerprint = self.recorded(body, {"role": "assistant", "content": "finished"})["fingerprint"]
         order = self.contents(fingerprint)
-        changed = dict(body, messages=body["messages"][:1] + [{"role": "assistant", "content": "Sure."}]
-                       + body["messages"][2:])
-        self.record(dict(changed, messages=changed["messages"][:1]), {"role": "assistant", "content": "Sure."})
+        changed = dict(body, messages=body["messages"][:1] + [show({})] + body["messages"][2:])
+        self.record(dict(changed, messages=changed["messages"][:1]), show({}))
         replay = self.proxy()
         hits = [replay.lookup(changed, time.time(), eval_run=tag(f"run-{i}", 1))[0] for i in range(40)]
         self.assertEqual({hit[3] for hit in hits}, {"answer_slots"})
@@ -477,8 +484,7 @@ class UnreadableEntryTest(SlotCacheCase):
     """A key that points at a missing or broken saved answer is a refused miss, never a served one."""
 
     BODY = {"model": "m", "messages": [{"role": "user", "content": "work kanban task t_bbbbbbbb"},
-                                       {"role": "assistant", "content": "Yes."},
-                                       {"role": "user", "content": "ticket Latte"}]}
+                                       show({"task_id": "t_bbbbbbbb"}), shown("ticket Latte")]}
 
     def test_a_broken_exact_entry(self):
         self.record(self.BODY, {"role": "assistant", "content": "done"})
@@ -554,7 +560,9 @@ class AnswerSlotActionsTest(SlotCacheCase):
     def test_another_tool_with_other_arguments_misses(self):
         self.assertEqual(self.lookups({}, '{"task": "running"}', name="kanban_heartbeat"), (None, None))
 
-    def test_the_same_tool_call_in_other_words_is_served(self):
+    def test_the_same_tool_call_in_other_words_goes_live(self):
+        # Slots bridge only kanban_show's arguments: an earlier answer with words,
+        # which the slot key blanks, is refused even when a recording gave it.
         self.record(self.conversation(self.act("kanban_comment", {"body": "x"}, said="Leaving a note."),
                                       self.result('{"ok": true}')),
                     {"role": "assistant", "content": "Noted on ticket t_bbbbbbbb."},
@@ -563,9 +571,110 @@ class AnswerSlotActionsTest(SlotCacheCase):
         replayed = self.conversation(self.act("kanban_comment", {"body": "x"}, said="Commenting.",
                                               call_id="call_7__thought__bmV3"),
                                      self.result('{"ok": true}', call_id="call_7__thought__bmV3"))
-        hit, _ = self.proxy().lookup(replayed, time.time())
-        self.assertIsNotNone(hit)
-        self.assertEqual((hit[0]["content"], hit[3]), ("Noted on ticket t_bbbbbbbb.", "answer_slots"))
+        self.assertEqual(self.proxy().lookup(replayed, time.time()),
+                         (None, {"via": "answer_slots", "guard": "answer_has_text"}))
+
+
+class SlotWordsTest(SlotCacheCase):
+    """A slot serves only when every earlier answer is silent: no words, no thinking or reasoning."""
+
+    OPENING = AnswerSlotActionsTest.OPENING
+    RUNNING = '{"task": "running"}'
+    REPLAYED_CALL = "call_5__thought__cXJz"
+
+    def setUp(self):
+        super().setUp()
+        # One recording looked its card up by id and went on; another looked it
+        # up with no arguments, so that answer is a recorded one.
+        self.record({"model": "m", "messages": self.OPENING + [show({"task_id": "t_bbbbbbbb"}), shown(self.RUNNING)]},
+                    {"role": "assistant", "content": "Commenting."},
+                    others=[{"model": "m", "messages": self.OPENING + [show({}), shown('{"task": "done"}')]}])
+
+    def lookup(self, **fields):
+        """A replay that looked its card up with no arguments, its answer carrying `fields` too, and got RUNNING."""
+        answer = dict(show({}, call_id=self.REPLAYED_CALL), **fields)
+        replayed = {"model": "m", "messages": self.OPENING + [answer, shown(self.RUNNING, call_id=self.REPLAYED_CALL)]}
+        return self.proxy().lookup(replayed, time.time())
+
+    def assert_served(self, looked_up):
+        hit, refused = looked_up
+        self.assertIsNone(refused)
+        self.assertEqual((hit[0]["content"], hit[3]), ("Commenting.", "answer_slots"))
+
+    def assert_refused(self, looked_up):
+        self.assertEqual(looked_up, (None, {"via": "answer_slots", "guard": "answer_has_text"}))
+
+    def test_a_kanban_show_with_no_words_is_served_with_other_arguments(self):
+        for content in ("", None):
+            with self.subTest(content=content):
+                self.assert_served(self.lookup(content=content))
+
+    def test_words_in_an_earlier_answer_go_live(self):
+        self.assert_refused(self.lookup(content="Let me read my card."))
+
+    def recorded_fork(self, **fields):
+        """Note a third recording's fork answer, show({}) carrying `fields`: the recorded-answer check is exact."""
+        answer = dict(show({}), **fields)
+        self.record({"model": "m", "messages": self.OPENING + [answer, shown('{"task": "blocked"}')]},
+                    {"role": "assistant", "content": "Blocked."})
+
+    def test_whitespace_is_no_words(self):
+        self.recorded_fork(content=" \n\t")
+        self.assert_served(self.lookup(content=" \n\t"))
+
+    def test_a_list_of_parts_with_text_goes_live(self):
+        self.assert_refused(self.lookup(content=[{"type": "text", "text": "Reading the card."}]))
+
+    def test_a_list_of_blank_text_parts_is_no_words(self):
+        self.recorded_fork(content=[{"type": "text", "text": " "}])
+        self.assert_served(self.lookup(content=[{"type": "text", "text": " "}]))
+
+    def test_thinking_or_reasoning_goes_live(self):
+        for fields in (
+            {"reasoning_content": "the card id is in the prompt"},
+            {"thinking_blocks": [{"type": "thinking", "thinking": "look it up"}]},
+            {"thinking_blocks": [{"type": "redacted_thinking", "data": "encrypted"}]},
+            {"content": [{"type": "thinking", "thinking": "look it up"}]},
+        ):
+            with self.subTest(fields=list(fields)):
+                self.assert_refused(self.lookup(**fields))
+
+    def test_empty_reasoning_is_no_words(self):
+        self.assert_served(self.lookup(reasoning_content="", thinking_blocks=[]))
+
+    def test_a_signature_is_no_words(self):
+        # An id, as it is inside a tool call's id. (Through lookup it would add an
+        # opaque placeholder, renumbering the tool result's call id: no slot matches.)
+        self.assertTrue(replay_proxy.silent_answer(dict(show({}), provider_specific_fields={"thought_signature": "c2ln"})))
+        self.assertTrue(replay_proxy.silent_answer(dict(show({}), content=[{"type": "text", "text": "", "signature": "c2ln"}])))
+        self.assertFalse(replay_proxy.silent_answer(dict(show({}), content=[{"type": "thinking", "thinking": "x",
+                                                                            "signature": "c2ln"}])))
+
+    def test_words_in_any_earlier_answer_go_live(self):
+        # Two lookups; only the first, not the last answer, has words.
+        first, second = show({"task_id": "t_bbbbbbbb"}, call_id="call_3"), show({"task_id": "t_bbbbbbbb"})
+        self.record({"model": "m", "messages": self.OPENING + [first, shown("ok", call_id="call_3"),
+                                                               second, shown(self.RUNNING)]},
+                    {"role": "assistant", "content": "Commenting."})
+        replayed = {"model": "m", "messages": self.OPENING + [
+            show({}, said="Starting.", call_id="call_8"), shown("ok", call_id="call_8"),
+            show({}, call_id=self.REPLAYED_CALL), shown(self.RUNNING, call_id=self.REPLAYED_CALL)]}
+        self.assert_refused(self.proxy().lookup(replayed, time.time()))
+
+    def test_an_exact_hit_serves_an_answer_after_words(self):
+        worded = {"model": "m", "messages": self.OPENING + [show({}, said="Let me read my card."), shown(self.RUNNING)]}
+        self.record(worded, {"role": "assistant", "content": "Commenting."})
+        hit, refused = self.proxy().lookup(worded, time.time())
+        self.assertIsNone(refused)
+        self.assertEqual((hit[0]["content"], hit[3]), ("Commenting.", "exact"))
+
+    def test_record_mode_still_writes_the_slot_of_a_history_with_words(self):
+        worded = {"model": "m", "messages": self.OPENING + [show({}, said="Let me read my card."), shown("other")]}
+        line = self.recorded(worded, {"role": "assistant", "content": "Done."})
+        self.assertTrue(line["recorded"])
+        slot_key, _ = normalizer.answer_slots(normalizer.normalize_request(worded, time.time()),
+                                              normalizer.KeyContext("abc", "img"))
+        self.assertEqual(replay_cache.AnswerCache(self.cache_dir).load_slot(slot_key), line["fingerprint"])
 
 
 class VariantContextTest(AnalyzeCase):
@@ -577,13 +686,8 @@ class VariantContextTest(AnalyzeCase):
     placeholders are numbered) can differ between the two.
     """
 
-    @staticmethod
-    def act(said, call_id):
-        return {"role": "assistant", "content": said, "tool_calls": [
-            {"id": call_id, "type": "function", "function": {"name": "terminal", "arguments": '{"command": "ls"}'}}]}
-
     def fork(self, opening, result, settings=None, later=0, seen_before=()):
-        """Two recordings answer `opening` in other words; the second goes on to `result` `later` seconds on.
+        """Two recordings answer `opening` with kanban_show called two ways; the second goes on to `result` `later` seconds on.
 
         A replay that was served the first recording's answer then asks for the
         second recording's next step. Returns the replay's lookup. The replay
@@ -592,7 +696,7 @@ class VariantContextTest(AnalyzeCase):
         """
         settings = settings or {}
         asked = dict(settings, model="m", messages=opening)
-        first, second = self.act("Listing.", "call_1"), self.act("Let me list.", "call_2")
+        first, second = show({}, call_id="call_1"), show({"include": "comments"}, call_id="call_2")
         self.proxy("record", "x").analyze(asked, CLOCK, self.upstream(first))
         recorder = self.proxy("record", "b")
         recorder.analyze(asked, CLOCK, self.upstream(second))
@@ -1283,10 +1387,10 @@ class RecordContinuationTest(ProxyTestCase):
         first = self.lines(1)[0]
         self.assertTrue(first["recorded"])
         self.assertNotIn("prior_answer", first, "an opening holds no answer yet")
-        self.request("POST", COMPLETIONS, ReplayTest.pickup("t_11111111", "answer 1 for t_11111111", "Latte"))
+        self.request("POST", COMPLETIONS, ReplayTest.pickup("t_11111111", {"role": "assistant", "content": "answer 1 for t_11111111"}, "Latte"))
         second = self.lines(2)[1]
         self.assertEqual(second["prior_answer"], first["answer_variant"])
-        self.request("POST", COMPLETIONS, ReplayTest.pickup("t_11111111", "a different answer", "Latte"))
+        self.request("POST", COMPLETIONS, ReplayTest.pickup("t_11111111", {"role": "assistant", "content": "a different answer"}, "Latte"))
         third = self.lines(3)[2]
         self.assertNotEqual(third["prior_answer"], first["answer_variant"],
                             "a conversation that went on from another answer is not evidence for this one")
@@ -1518,20 +1622,40 @@ class ReplayTest(ProxyTestCase):
             {"role": "user", "content": f"work kanban task {task}"},
         ]}
 
+    @staticmethod
+    def show(arguments, said=""):
+        """A worker's kanban_show call, as the assistant message a later request holds."""
+        return {"role": "assistant", "content": said, "tool_calls": [
+            {"id": "call_1__thought__c2ln", "type": "function",
+             "function": {"name": "kanban_show", "arguments": json.dumps(arguments)}}]}
+
+    def answer_with(self, arguments):
+        """The fake's next answers: `show(arguments)`, not streamed, with the headers of FakeLiteLLM.fallbacks."""
+        FakeLiteLLM.custom_body = json.dumps({"choices": [
+            {"index": 0, "finish_reason": "tool_calls", "message": self.show(arguments)}]}).encode()
+        # A custom body carries only the extra headers.
+        FakeLiteLLM.extra_headers = {"x-litellm-model-group": FakeLiteLLM.model_group,
+                                     "x-litellm-attempted-fallbacks": FakeLiteLLM.fallbacks}
+        self.addCleanup(setattr, FakeLiteLLM, "extra_headers", {})
+
     @classmethod
     def pickup(cls, task, said, ticket):
         """A worker's second request: the opening, its answer to it, and what the tool showed."""
         body = cls.opening(task)
-        body["messages"] += [{"role": "assistant", "content": said}, {"role": "user", "content": f"ticket {ticket}"}]
+        body["messages"] += [said, {"role": "user", "content": f"ticket {ticket}"}]
         return body
 
     def record_two_pickups(self):
-        # Two recordings got different answers to the same opening (the fake
-        # numbers its answers by call); the second went on to the Latte ticket.
+        # Two recordings looked their card up at the fork, one with no arguments
+        # and one with its id; the second went on to the Latte ticket.
         _, other_port, other_out = self.start_proxy(mode="record", job_kind="nightly", job_build="8")
-        self.request("POST", COMPLETIONS, self.opening("t_aaaaaaaa"), port=other_port)  # "answer 1 for t_aaaaaaaa"
+        self.answer_with({})
+        self.request("POST", COMPLETIONS, self.opening("t_aaaaaaaa"), port=other_port)
         self.lines(1, other_out)
-        self.record(self.opening("t_bbbbbbbb"), self.pickup("t_bbbbbbbb", "answer 2 for t_bbbbbbbb", "Latte"))
+        self.answer_with({"task_id": "t_bbbbbbbb"})
+        self.record(self.opening("t_bbbbbbbb"))
+        FakeLiteLLM.custom_body = None
+        self.record(self.pickup("t_bbbbbbbb", self.show({"task_id": "t_bbbbbbbb"}), "Latte"))
 
     def test_another_recorded_answer_to_the_same_request_still_matches(self):
         self.record_two_pickups()
@@ -1539,7 +1663,7 @@ class ReplayTest(ProxyTestCase):
         calls = len(FakeLiteLLM.calls)
         # Bob again, but served the other recording's answer at the fork.
         status, headers, payload = self.request(
-            "POST", COMPLETIONS, self.pickup("t_cccccccc", "answer 1 for t_cccccccc", "Latte"), port=port)
+            "POST", COMPLETIONS, self.pickup("t_cccccccc", self.show({}), "Latte"), port=port)
         self.assertEqual(status, 200)
         self.assertEqual(len(FakeLiteLLM.calls), calls, "served without calling the model")
         self.assertEqual(headers["x-replay-served"], "true")
@@ -1547,11 +1671,25 @@ class ReplayTest(ProxyTestCase):
         line = self.lines(1, out)[0]
         self.assertEqual((line["served"], line["served_via"]), (True, "answer_slots"))
 
+    def test_an_earlier_answer_with_words_goes_live(self):
+        # The same call as a recording's, but worded: the slot key blanks the
+        # words, so it matches, and slots bridge only kanban_show's arguments.
+        self.record_two_pickups()
+        _, port, out = self.replay()
+        calls = len(FakeLiteLLM.calls)
+        self.request("POST", COMPLETIONS,
+                     self.pickup("t_cccccccc", self.show({}, said="Let me read the card."), "Latte"), port=port)
+        self.assertEqual(len(FakeLiteLLM.calls), calls + 1)
+        line = self.lines(1, out)[0]
+        self.assertFalse(line["served"])
+        self.assertEqual(line["miss"]["refused"], {"via": "answer_slots", "guard": "answer_has_text"})
+
     def test_an_answer_never_recorded_for_that_request_misses(self):
         self.record_two_pickups()
         _, port, out = self.replay()
         calls = len(FakeLiteLLM.calls)
-        self.request("POST", COMPLETIONS, self.pickup("t_cccccccc", "No, cancel it.", "Latte"), port=port)
+        self.request("POST", COMPLETIONS, self.pickup("t_cccccccc", self.show({"task_id": "t_dddddddd"}), "Latte"),
+                     port=port)
         self.assertEqual(len(FakeLiteLLM.calls), calls + 1)
         line = self.lines(1, out)[0]
         self.assertFalse(line["served"])
@@ -1561,21 +1699,27 @@ class ReplayTest(ProxyTestCase):
         # The first opening's answer came from a fallback, and the client went on
         # with it: the answer is in a recorded history, but no recording stored it.
         FakeLiteLLM.fallbacks = "1"
-        self.record(self.opening("t_aaaaaaaa"))  # "answer 1 for t_aaaaaaaa", unstorable
+        self.answer_with({})
+        self.record(self.opening("t_aaaaaaaa"))  # unstorable
         FakeLiteLLM.fallbacks = "0"
-        self.record(self.pickup("t_aaaaaaaa", "answer 1 for t_aaaaaaaa", "Tea"),
-                    self.opening("t_bbbbbbbb"), self.pickup("t_bbbbbbbb", "answer 3 for t_bbbbbbbb", "Latte"))
+        self.answer_with({"task_id": "t_bbbbbbbb"})
+        self.record(self.opening("t_bbbbbbbb"))
+        FakeLiteLLM.custom_body = None
+        self.record(self.pickup("t_aaaaaaaa", self.show({}), "Tea"),
+                    self.pickup("t_bbbbbbbb", self.show({"task_id": "t_bbbbbbbb"}), "Latte"))
         _, port, out = self.replay()
         calls = len(FakeLiteLLM.calls)
-        self.request("POST", COMPLETIONS, self.pickup("t_cccccccc", "answer 1 for t_cccccccc", "Latte"), port=port)
+        self.request("POST", COMPLETIONS, self.pickup("t_cccccccc", self.show({}), "Latte"), port=port)
         self.assertEqual(len(FakeLiteLLM.calls), calls + 1, "a fallback's answer is not a recorded one")
-        self.assertFalse(self.lines(1, out)[0]["served"])
+        line = self.lines(1, out)[0]
+        self.assertFalse(line["served"])
+        self.assertEqual(line["miss"]["refused"], {"via": "answer_slots", "guard": "answer_not_recorded"})
 
     def test_what_the_tool_showed_still_has_to_match(self):
         self.record_two_pickups()
         _, port, out = self.replay()
         calls = len(FakeLiteLLM.calls)
-        self.request("POST", COMPLETIONS, self.pickup("t_cccccccc", "answer 1 for t_cccccccc", "Mocha"), port=port)
+        self.request("POST", COMPLETIONS, self.pickup("t_cccccccc", self.show({}), "Mocha"), port=port)
         self.assertEqual(len(FakeLiteLLM.calls), calls + 1)
         line = self.lines(1, out)[0]
         self.assertFalse(line["served"])
@@ -1584,8 +1728,22 @@ class ReplayTest(ProxyTestCase):
     def test_an_exact_match_says_so(self):
         self.record_two_pickups()
         _, port, out = self.replay()
-        self.request("POST", COMPLETIONS, self.pickup("t_cccccccc", "answer 2 for t_cccccccc", "Latte"), port=port)
+        self.request("POST", COMPLETIONS, self.pickup("t_cccccccc", self.show({"task_id": "t_cccccccc"}), "Latte"),
+                     port=port)
         self.assertEqual(self.lines(1, out)[0]["served_via"], "exact")
+
+    def test_an_exact_match_with_words_in_an_earlier_answer_is_served(self):
+        # The restriction is the slot path's: an exact key serves whatever the history says.
+        self.record(self.opening("t_bbbbbbbb"))  # "answer 1 for t_bbbbbbbb"
+        self.record(self.pickup("t_bbbbbbbb", {"role": "assistant", "content": "answer 1 for t_bbbbbbbb"}, "Latte"))
+        _, port, out = self.replay()
+        calls = len(FakeLiteLLM.calls)
+        self.request("POST", COMPLETIONS,
+                     self.pickup("t_cccccccc", {"role": "assistant", "content": "answer 1 for t_cccccccc"}, "Latte"),
+                     port=port)
+        self.assertEqual(len(FakeLiteLLM.calls), calls)
+        line = self.lines(1, out)[0]
+        self.assertEqual((line["served"], line["served_via"]), (True, "exact"))
 
     def test_a_miss_is_compared_with_the_most_alike_of_conversations_sharing_its_opening(self):
         # Every worker conversation opens the same way, so the miss must be shown
