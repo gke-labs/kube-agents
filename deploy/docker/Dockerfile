@@ -75,11 +75,12 @@ ARG KUBE_AGENTS_VERSION=dev
 # moving the date is the one edit that takes newer security fixes there, so a
 # cached build cannot hold an old upgrade without the file saying so. That is
 # a claim about the base layer only: the `apt-get install` steps in the later
-# stages read the live archive. Move the date forward to pick up a fix; the
-# stage's own comment says what to check when you do. The form is fixed
-# (YYYYMMDDTHHMMSSZ), and both stages that read it fail the build on any
-# other: hermes-pruned also reads it as the time it gives every file the
-# upgrade wrote.
+# stages read the live archive (proxy-tools upgrades from it, and names the
+# date so that its layer is built again when the date moves). Move the date
+# forward to pick up a fix; the stage's own comment says what to check when
+# you do. The form is fixed (YYYYMMDDTHHMMSSZ), and both Hermes stages that
+# read it fail the build on any other: hermes-pruned also reads it as the time
+# it gives every file the upgrade wrote.
 ARG DEBIAN_SNAPSHOT=20261204T180000Z
 # Where that day is read from: the root that holds the `debian` and
 # `debian-security` archives by day, over https with the CA bundle the Hermes
@@ -236,8 +237,10 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # of DEBIAN_SNAPSHOT. It does that here, not in agent-base, because agent-base
 # copies this tree in as its one base layer: a file an upgrade replaces in a
 # later layer stays in the layer under it, and here the old file is never in a
-# pushed image. The credential-proxy image is built on agent-base and gets the
-# same packages. The archive is the pinned snapshot only for this RUN; the
+# pushed image. The credential-proxy image is not built on this tree: it is
+# built on the python base, and its proxy-tools stage upgrades its own Debian
+# packages from the live archive. The archive is the pinned snapshot only for
+# this RUN; the
 # image keeps Hermes' own sources, so agent-base's later installs read the live
 # archive as before. Nothing is held and nothing is kept back: the two tests
 # after the upgrade fail the build if either changes. The second one simulates
@@ -287,9 +290,9 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # a named package survives, if one of the programs is still on PATH however it
 # was installed (a later Hermes may ship one outside dpkg), or if the purge
 # takes a package the image needs, and the ldd pass fails it if a library the
-# venv, node or uv loads went with them. The last RUN of `platform` and of
-# `credential-proxy` looks for the programs and the browser directory again,
-# since a later `apt-get install` in those stages could bring one back.
+# venv, node or uv loads went with them. The last RUN of `platform` looks for
+# the programs and the browser directory again, since a later `apt-get install`
+# in that stage could bring one back.
 #
 # Last, three bumps for fixes that Hermes' pins do not have yet. uv is a tool
 # the image keeps (the build below uses it, and a configured MCP server may
@@ -3290,7 +3293,26 @@ ARG KUBECTL_SHA256_ARM64=4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163
 ARG GH_VERSION=2.106.0
 ARG GH_SHA256_AMD64=d76d387b8fe7619b9b7bfdf40883fa2b38f6e80cf773a3f4b1fcd5e8070ab346
 ARG GH_SHA256_ARM64=8951c515bd53f48b5b98803441d88673651beac96cebbc07a04c3311867148e5
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# `apt-get upgrade` because `install` leaves a package the python base already
+# holds at the base's version, even when Debian has published a security
+# update for it (openssl, for one). It runs on the same `apt-get update` as the
+# install, so both take the newest version the base's sources (trixie,
+# trixie-updates and trixie-security) offer when the layer is built.
+# `upgrade` installs no new package, so it says nothing about an update that
+# needs one and leaves it out: the two commands after it fail the build if a
+# package is on hold or kept back, as hermes-cleaned does.
+#
+# The layer reads the live archive, not the DEBIAN_SNAPSHOT day. The date is
+# named in the first command only so that a build which reuses layers from a
+# cache runs this one again when the date moves: the edit that takes newer
+# security fixes into the agent image takes them into this image too.
+ARG DEBIAN_SNAPSHOT
+RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSHOT (${DEBIAN_SNAPSHOT}) moves" && \
+    apt-get update && \
+    apt-get upgrade -y --no-install-recommends && \
+    test -z "$(apt-mark showhold)" && \
+    if apt-get -s dist-upgrade | grep -q '^Inst'; then echo "the upgrade kept a package back" >&2; exit 1; fi && \
+    apt-get install -y --no-install-recommends \
       curl \
       git \
       procps && \

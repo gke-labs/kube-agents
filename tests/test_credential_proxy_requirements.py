@@ -574,6 +574,87 @@ class GcloudPinTest(unittest.TestCase):
         self.assertGreaterEqual(pin, GCLOUD_VERSION_FLOOR)
 
 
+# The Debian packages of the tools stage. `apt-get install` does not move a
+# package the base already holds, so the RUN that installs must upgrade first,
+# on the same package lists. It names the snapshot date so that a build which
+# reuses cached layers runs it again when the date moves.
+APT_UPDATE = "apt-get update"
+APT_UPGRADE = "apt-get upgrade"
+APT_INSTALL = "apt-get install"
+# The upgrade as the RUN must write it: answered yes, and the next command
+# only on its success.
+APT_UPGRADE_STEP = "apt-get upgrade -y --no-install-recommends && \\\n"
+# `upgrade` leaves out an update that needs a new package; this simulation
+# lists it, and the RUN fails on it.
+KEPT_BACK_CHECK = "if apt-get -s dist-upgrade | grep -q '^Inst'; then"
+SNAPSHOT_ARG = "DEBIAN_SNAPSHOT"
+SNAPSHOT_REFERENCE = "${" + SNAPSHOT_ARG + "}"
+NOT_FOUND = -1
+
+
+def _apt_layer_problems(stage: str) -> list[str]:
+    """What is wrong with the stage's apt RUNs; empty when each upgrades first."""
+    runs = [run for run in RUN_RE.findall(stage) if APT_INSTALL in run]
+    if not runs:
+        return ["the stage has no RUN that installs packages with apt-get"]
+    problems = []
+    for run in runs:
+        update, upgrade, install = (
+            run.find(command) for command in (APT_UPDATE, APT_UPGRADE_STEP, APT_INSTALL)
+        )
+        if NOT_FOUND in (update, upgrade) or not update < upgrade < install:
+            problems.append(
+                "an apt-get install RUN does not update, then upgrade, first"
+            )
+        if SNAPSHOT_REFERENCE not in run:
+            problems.append(
+                f"an apt-get install RUN does not name {SNAPSHOT_REFERENCE}"
+            )
+        declared = re.search(rf"^ARG {SNAPSHOT_ARG}$", stage, re.MULTILINE)
+        if not declared or declared.start() > stage.find(run):
+            problems.append(
+                f"the stage does not declare ARG {SNAPSHOT_ARG} before the RUN"
+            )
+        kept_back = run.find(KEPT_BACK_CHECK)
+        if kept_back == NOT_FOUND or not upgrade < kept_back < install:
+            problems.append("the RUN does not fail on a package the upgrade kept back")
+    return problems
+
+
+class DebianUpgradeTest(unittest.TestCase):
+    def _stage(self) -> str:
+        return _stage_body(DOCKERFILE.read_text(encoding="utf-8"), PROXY_TOOLS_STAGE)
+
+    def test_the_tools_stage_upgrades_before_it_installs(self) -> None:
+        self.assertEqual(_apt_layer_problems(self._stage()), [])
+
+    def test_the_check_fails_on_a_stage_that_breaks_it(self) -> None:
+        stage = self._stage()
+        broken = {
+            "no upgrade": stage.replace(APT_UPGRADE, "apt-get check"),
+            "upgrade after install": stage.replace(APT_UPGRADE_STEP, "").replace(
+                "mkdir -p /etc/envoy",
+                "mkdir -p /etc/envoy && " + APT_UPGRADE_STEP + "    true",
+            ),
+            "upgrade that cannot fail the RUN": stage.replace(
+                APT_UPGRADE_STEP, "{ apt-get upgrade -y || true; } && \\\n"
+            ),
+            "simulated upgrade": stage.replace(
+                APT_UPGRADE_STEP, "apt-get upgrade -s && \\\n"
+            ),
+            "no kept-back check": stage.replace(KEPT_BACK_CHECK, "if false; then"),
+            "ARG after the RUN": stage.replace(f"ARG {SNAPSHOT_ARG}\n", "")
+            + f"ARG {SNAPSHOT_ARG}\n",
+            "no date in the RUN": stage.replace(SNAPSHOT_REFERENCE, "today"),
+            "no ARG": stage.replace(f"ARG {SNAPSHOT_ARG}\n", ""),
+            "no install": stage.replace(APT_INSTALL, "apt-get check"),
+        }
+        for name, text in broken.items():
+            with self.subTest(name):
+                self.assertNotEqual(stage, text)
+                self.assertNotEqual(_apt_layer_problems(text), [])
+
+
 # A download in the image's stages, as curl writes it, and the check that must
 # follow it in the same RUN: the file's digest, read from a variable.
 CURL_OUTPUT_RE = re.compile(r"\bcurl\b[^&|;]*?\s-o\s+(\S+)")
