@@ -199,6 +199,8 @@ describe("gateway text mirrors", () => {
     // Pre-flip the gateway runs a bare /feedback behind /session as the session's first turn; the page reads it that way.
     expect(turnFate("/session /feedback")).toEqual({ kind: "task", texts: ["/feedback"] });
     expect(turnFate("is acme-prod ready?")).toEqual({ kind: "task", texts: ["is acme-prod ready?"] });
+    // Settled on the session route only, which the page can't see: read conservatively as a task.
+    expect(turnFate("/new")).toEqual({ kind: "task", texts: ["/new"] });
     expect(turnFate("delegate: x")).toEqual({ kind: "task", texts: ["delegate: x", "x"] });
     expect(turnFate("/session delegate: x")).toEqual({ kind: "task", texts: ["delegate: x", "x"] });
     expect(turnFate("/session check it")).toEqual({ kind: "task", texts: ["check it"] });

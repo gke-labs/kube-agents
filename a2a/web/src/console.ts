@@ -247,7 +247,10 @@ export function isSessionOffArg(rest: string): boolean {
  * `task`: it may become a task, and the submission's text is one of `texts`.
  * The gateway may still answer a `task` turn with only a notice (a status
  * question, a session-cap refusal, a full queue): that depends on state the
- * page cannot see.
+ * page cannot see. A bare `/new` (or `/reset`) is one: on the session route the
+ * gateway answers it with a notice and opens no task, but off it the platform
+ * front door takes it as a turn, and the page can't tell the routes apart, so
+ * it stays a `task` here.
  */
 export type TurnFate = { kind: "settled" } | { kind: "task"; texts: string[] };
 

@@ -1213,7 +1213,12 @@ type TurnResult struct {
 // applies (a2a/gateway/gateway.go's command switch, which the console page's
 // turnFate mirrors too): settled turns are answered with a notice and open no
 // task; any other turn opens or steers one under one of texts, the text as
-// sent or, for a delegate turn, its stripped rest.
+// sent or, for a delegate turn, its stripped rest. A bare "/new" (or
+// "/reset") is read as a task, conservatively: on the session route the
+// gateway answers it with a notice and opens none, but off it the platform
+// front door takes it as a turn, and the route isn't known here. Waiting for
+// a task that never opens ends in the "no task yet" note; the other mistake
+// would drop a task the platform did open.
 func turnFate(text string) (settled bool, texts []string) {
 	t := strings.TrimSpace(text)
 	// A bare /feedback and /feedback summary are answered in place, as

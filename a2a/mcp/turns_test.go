@@ -878,6 +878,7 @@ func TestTurnFate(t *testing.T) {
 		"/feedback":                 {true, nil},
 		"/feedback the bot is slow": {false, []string{"/feedback the bot is slow"}},
 		"/feedback summary":         {true, nil},
+		"/new":                      {false, []string{"/new"}},
 	} {
 		settled, texts := turnFate(text)
 		if settled != want.settled || strings.Join(texts, "|") != strings.Join(want.texts, "|") {
