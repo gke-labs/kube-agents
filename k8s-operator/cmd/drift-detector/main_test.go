@@ -22,6 +22,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"testing"
+	"time"
 
 	container "google.golang.org/api/container/v1"
 
@@ -661,6 +662,27 @@ func TestSubscriptionPath(t *testing.T) {
 				t.Errorf("subscriptionPath(%q, %q) = %q, want %q", tc.project, tc.subscription, got, tc.want)
 			}
 		})
+	}
+}
+
+// #1936: the first-pull deadline defaults to ten minutes, takes 0 to turn it
+// off, and refuses a negative value rather than reading it as off.
+func TestFirstPullDeadlineFlag(t *testing.T) {
+	f, err := parseFlags([]string{"--project", "example-project"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.firstPullDeadline != 10*time.Minute {
+		t.Errorf("default --first-pull-deadline = %s, want 10m", f.firstPullDeadline)
+	}
+	if f, err = parseFlags([]string{"--project", "example-project", "--first-pull-deadline", "0"}); err != nil || f.firstPullDeadline != 0 {
+		t.Errorf("--first-pull-deadline 0 parsed to %v, %v; want 0 and no error", f, err)
+	}
+	if err := realMain([]string{"--project", "example-project", "--first-pull-deadline", "-1m"}); err == nil || !strings.Contains(err.Error(), "--first-pull-deadline") {
+		t.Errorf("a negative --first-pull-deadline was not refused: %v", err)
+	}
+	if got := exitStatus(errors.New("anything else")); got != exitFailure {
+		t.Errorf("exitStatus of an ordinary error = %d, want exitFailure (%d)", got, exitFailure)
 	}
 }
 
