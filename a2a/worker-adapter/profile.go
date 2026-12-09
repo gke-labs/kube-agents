@@ -575,6 +575,7 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 	cfg.HarnessEnv = append([]string(nil), w.cfg.HarnessEnv...)
 	// A profile task's tool calls go on the worker's log (toollog.go).
 	cfg.ToolLines = &ToolLines{Skills: w.skills}
+	cfg.VerbatimResults = verbatimFor(h.offer.Kind, w.cfg.VerbatimResults)
 	h.done = make(chan turnOutcome, 1)
 	bus, closeTaskBus := w.b, func() {}
 	if h.taskCredential != "" {

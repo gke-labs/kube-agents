@@ -3769,6 +3769,56 @@ Mutation(
         "mint run claims without anyone listing them",
     ),
     Mutation(
+        "C1-verbatim-result-unscrubbed",
+        "a2a/worker-adapter/adapter.go",
+        ("\tscrubbed := a.scrub(text)\n", "\tscrubbed := text\n"),
+        "test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub",
+        "skip the scrub on a task's result to keep a collector record byte for byte, "
+        "so a credential shape on the collector's stdout reaches the parent",
+    ),
+    Mutation(
+        "C1-verbatim-result-published-beside-the-result",
+        "a2a/worker-adapter/verbatimresult.go",
+        ("func (c *verbatimCapture) compose(modelText string) string {\n",
+         "func (c *verbatimCapture) publishRecord(a *adapter) error {\n"
+         "\treturn a.publishArtifactPart(context.Background(), lib.ArtifactResult, lib.Part{Kind: \"text\", Text: c.record}, false, false)\n"
+         "}\n\n"
+         "func (c *verbatimCapture) compose(modelText string) string {\n"),
+        "test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub",
+        "publish the captured record as its own result part, around the scrub the result's publish runs",
+    ),
+    Mutation(
+        "C1-verbatim-compose-second-use",
+        "a2a/worker-adapter/adapter.go",
+        ("\t\treturn a.completeWith(a.verbatim.compose(resultText))\n",
+         "\t\ta.publishProgress(context.Background(), a.verbatim.compose(resultText))\n"
+         "\t\treturn a.completeWith(a.verbatim.compose(resultText))\n"),
+        "test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub",
+        "show the composed result as progress too, a road the row doesn't follow",
+    ),
+    Mutation(
+        "C1-verbatim-record-read-directly",
+        "a2a/worker-adapter/adapter.go",
+        ("\t\t\t\t\t\ta.verbatim.ended(ev)\n",
+         "\t\t\t\t\t\ta.verbatim.ended(ev)\n\t\t\t\t\t\ta.publishProgress(ctx, a.verbatim.record)\n"),
+        "test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub",
+        "show the captured record as progress the moment its command ends, outside the result's road",
+    ),
+    Mutation(
+        "C1-saved-child-end-unscrubbed",
+        "a2a/worker-adapter/delegationfiles.go",
+        ("\t\ttext := scrub(cut)\n", "\t\ttext := cut\n"),
+        "test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub",
+        "save a child's end before the scrub, so the file a collector reads keeps what the scrub would replace",
+    ),
+    Mutation(
+        "C1-saved-child-end-scrub-change-ignored",
+        "a2a/worker-adapter/delegationfiles.go",
+        ("\t\tcase text != cut:\n", "\t\tcase false:\n"),
+        "test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub",
+        "save an end the scrub changed, under a Saved verbatim line that is no longer true",
+    ),
+    Mutation(
         "A3-run-claims-reassigned-before-mint",
         "a2a/gateway/gateway.go",
         ("\tclaims := g.runClaimsFor(ts)\n",
@@ -5224,6 +5274,18 @@ Mutation(
         "record a broker rule whose kube-proxy counterpart went away as a gap, "
         "since the fixture allows one -- the entry is then well formed and a "
         "worker has lost the rule with no reviewer asked",
+    ),
+    Mutation(
+        "A3-session-kubectl-readmitted-at-the-broker",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    CALLER_ROLE_SESSION: frozenset({"gcloud"}),\n',
+         '    CALLER_ROLE_SESSION: frozenset({"kubectl", "gcloud"}),\n'),
+        "test_A3_the_broker_runs_no_kubectl_for_the_session_or_shell_role",
+        "give the session role kubectl at the broker again, as the profile "
+        "role has it, since the broker already holds a session flag allowlist "
+        "-- a session pod's kubectl reaches a cluster only through kube-proxy, "
+        "so the broker's session rules and kube-proxy's then both decide it "
+        "and nothing compares them",
     ),
     Mutation(
         "C1-bus-user-env-renamed-on-one-side",

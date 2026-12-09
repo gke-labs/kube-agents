@@ -3,16 +3,20 @@
 `make python-test-durations-refresh` and `make python-test-durations-compare`
 run scripts/python_test_durations_refresh.py. That script's own tests hold what
 it does with each answer of `gh` and `git`; these cases hold what make passes
-it, and that the shard count and the job name it looks for are the ones
-`.github/workflows/python-tests.yml` has. A workflow that moves to another
-number of shards, or renames the shard job, would otherwise leave the refresh
-with no run it counts.
+it, and that the shard count, the job name it looks for and the workers of a
+shard are the ones `.github/workflows/python-tests.yml` has. A workflow that
+moves to another number of shards, or renames the shard job, would otherwise
+leave the refresh with no run it counts; one that moves the shard job to a
+runner with another number of cores, or sets PYTHON_TEST_JOBS, would leave the
+comparison predicting a shard nobody runs.
 
 No case reaches the network: `gh` and `git` are the stand-ins of the script's
 tests, first on PATH.
 """
 
 import pathlib
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -43,29 +47,36 @@ SHARD_EXPRESSION = "${{ matrix.shard }}"
 REFRESH_TARGET = "python-test-durations-refresh"
 COMPARE_TARGET = "python-test-durations-compare"
 MAKE_TIMEOUT_SECONDS = 120
-COUNT_MARKER = "CI-SHARDS:"
-#: Prints the shard count the two targets pass.
-COUNT_MAKEFILE = f"""\
-include Makefile
-print-ci-shards:
-\t@echo "{COUNT_MARKER}$(PYTHON_TEST_CI_SHARDS)"
-"""
+VALUE_MARKER = "VALUE:"
+PRINT_TARGET = "print-value"
+SHARDS_VARIABLE = "PYTHON_TEST_CI_SHARDS"
+CI_JOBS_VARIABLE = "PYTHON_TEST_CI_JOBS"
+#: What the sweep hands xargs as its number of workers.
+JOBS_VARIABLE = "PYTHON_TEST_JOBS"
+#: The cores of each GitHub-hosted runner label the shard job may name, which is
+#: what `nproc` prints there. A new label goes here with its cores.
+RUNNER_CORES = {"ubuntu-24.04": 4}
+NPROC = "nproc"
 SWEEP_FILES = "PYTHON_TEST_FILES=tests/test_a.py tests/test_b.py tests/test_c.py tests/test_d.py"
 
 
-def make_ci_shards() -> int:
-    """PYTHON_TEST_CI_SHARDS as make expands it."""
+def make_variable(name: str) -> int:
+    """The Makefile's own value of a variable that holds a count, as make expands it."""
     with tempfile.TemporaryDirectory() as tmp:
         wrapper = pathlib.Path(tmp, "wrapper.mk")
-        wrapper.write_text(COUNT_MAKEFILE)
+        wrapper.write_text(f'include Makefile\n{PRINT_TARGET}:\n\t@echo "{VALUE_MARKER}$({name})"\n')
         done = run_make(
-            ["-I", str(REPO_ROOT), "-f", str(wrapper), "print-ci-shards"],
+            ["-I", str(REPO_ROOT), "-f", str(wrapper), PRINT_TARGET],
             timeout=MAKE_TIMEOUT_SECONDS,
-            drop_env=("PYTHON_TEST_CI_SHARDS",),
+            drop_env=(name,),
         )
-    lines = [line for line in done.stdout.splitlines() if line.startswith(COUNT_MARKER)]
+    lines = [line for line in done.stdout.splitlines() if line.startswith(VALUE_MARKER)]
     assert lines, done.stderr
-    return int(lines[-1][len(COUNT_MARKER) :])
+    return int(lines[-1][len(VALUE_MARKER) :])
+
+
+def make_ci_shards() -> int:
+    return make_variable(SHARDS_VARIABLE)
 
 
 class WorkflowAgreementTest(unittest.TestCase):
@@ -77,6 +88,20 @@ class WorkflowAgreementTest(unittest.TestCase):
 
     def test_the_shard_count_is_the_workflows_matrix(self):
         self.assertEqual(make_ci_shards(), len(self.matrix))
+
+    def test_the_workers_are_the_cores_of_the_shard_jobs_runner(self):
+        runner = self.shard_job["runs-on"]
+        self.assertIn(runner, RUNNER_CORES)
+        self.assertEqual(make_variable(CI_JOBS_VARIABLE), RUNNER_CORES[runner])
+
+    def test_the_workflow_leaves_the_workers_to_the_runners_cores(self):
+        # Set anywhere in the workflow, the variable is no longer `nproc` in the shard job.
+        self.assertNotIn(JOBS_VARIABLE, WORKFLOW.read_text())
+
+    @unittest.skipUnless(shutil.which(NPROC), "the Makefile falls back to a fixed number where nproc is missing")
+    def test_the_sweeps_workers_are_the_machines_cores(self):
+        cores = int(subprocess.run([NPROC], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(make_variable(JOBS_VARIABLE), cores)
 
     def test_the_script_finds_the_workflows_shard_jobs_by_name(self):
         name = self.shard_job["name"]
@@ -131,13 +156,20 @@ class RefreshTargetTest(unittest.TestCase):
 
 
 class CompareTargetTest(unittest.TestCase):
-    def compare(self, checked_in, refreshed, ref=()):
+    def compare(self, checked_in, refreshed, extra=(), environment=None):
         with stand_ins() as (fixtures, env):
+            env = {**env, **(environment or {})}
             (fixtures / CHECKED_IN_FILE).write_text(checked_in)
             durations = fixtures / "durations.tsv"
             durations.write_text(refreshed)
             done = run_make(
-                [COMPARE_TARGET, f"PYTHON_TEST_DURATIONS={durations}", SWEEP_FILES, "PYTHON_TEST_CI_SHARDS=2", *ref],
+                [
+                    COMPARE_TARGET,
+                    f"PYTHON_TEST_DURATIONS={durations}",
+                    SWEEP_FILES,
+                    "PYTHON_TEST_CI_SHARDS=2",
+                    *(extra or (f"{CI_JOBS_VARIABLE}=1",)),
+                ],
                 timeout=MAKE_TIMEOUT_SECONDS,
                 extra_env=env,
             )
@@ -150,7 +182,32 @@ class CompareTargetTest(unittest.TestCase):
         )
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("refresh=true", done.stdout.splitlines())
-        self.assertTrue(made[-1].endswith(f"show HEAD:{refresh.DURATIONS_REPO_PATH}"), made)
+        self.assertTrue(made[-1].endswith(f"show --end-of-options HEAD:{refresh.DURATIONS_REPO_PATH}"), made)
+
+    def test_it_predicts_for_the_workers_a_shard_job_has(self):
+        text = "100\ttests/test_a.py\n90\ttests/test_b.py\n"
+        count = make_variable(CI_JOBS_VARIABLE)
+        done, _ = self.compare(text, text, extra=("PYTHON_TEST_DURATIONS_REF=HEAD", f"{CI_JOBS_VARIABLE}={count}"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(f"s wall on {count} workers with the checked-in durations", done.stdout)
+        done, _ = self.compare(text, text, extra=(f"{CI_JOBS_VARIABLE}=3",))
+        self.assertIn("s wall on 3 workers with the checked-in durations", done.stdout)
+
+    def test_the_environment_names_the_workers_in_place_of_the_makefiles_number(self):
+        # How the issue job gets the record job's number to the script's own make.
+        text = "100\ttests/test_a.py\n90\ttests/test_b.py\n"
+        done, _ = self.compare(
+            text, text, extra=("PYTHON_TEST_DURATIONS_REF=HEAD",), environment={CI_JOBS_VARIABLE: "7"}
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("s wall on 7 workers with the checked-in durations", done.stdout)
+        for bad in ("", "0", str(shards.MAX_WORKERS + 1)):
+            with self.subTest(workers=bad):
+                done, _ = self.compare(
+                    text, text, extra=("PYTHON_TEST_DURATIONS_REF=HEAD",), environment={CI_JOBS_VARIABLE: bad}
+                )
+                self.assertNotEqual(done.returncode, 0)
+                self.assertNotIn("refresh=", done.stdout)
 
     def test_an_unchanged_file_is_not_a_refresh(self):
         text = "100\ttests/test_a.py\n90\ttests/test_b.py\n"
@@ -160,9 +217,9 @@ class CompareTargetTest(unittest.TestCase):
 
     def test_the_ref_can_be_named(self):
         text = "100\ttests/test_a.py\n"
-        done, made = self.compare(text, text, ref=("PYTHON_TEST_DURATIONS_REF=origin/main",))
+        done, made = self.compare(text, text, extra=("PYTHON_TEST_DURATIONS_REF=origin/main",))
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertTrue(made[-1].endswith(f"show origin/main:{refresh.DURATIONS_REPO_PATH}"), made)
+        self.assertTrue(made[-1].endswith(f"show --end-of-options origin/main:{refresh.DURATIONS_REPO_PATH}"), made)
 
 
 class HelpTest(unittest.TestCase):

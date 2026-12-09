@@ -1394,6 +1394,12 @@ type AgentCard struct {
 	// ClusterRef pins a profile to one cluster; absent on a profile that
 	// takes its target as task parameters.
 	ClusterRef *ClusterRef `json:"clusterRef,omitempty"`
+	// TargetShape is the target-shape mark of a bound profile:
+	// TargetShapeNamespace, or empty and absent on a profile with no mark.
+	// The gateway reads it into the card and does not act on it.
+	// ValidTargetShape says whether the mark is one this build knows; a card
+	// with another mark decodes and is kept in the directory with that mark.
+	TargetShape TargetShape `json:"targetShape,omitempty"`
 	// Parameters are the task parameters the profile's persona declares.
 	Parameters []ProfileParameter `json:"parameters,omitempty"`
 	// Delegates says the profile's tasks may delegate (AgentProfile
