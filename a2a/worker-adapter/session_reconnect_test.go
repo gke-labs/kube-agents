@@ -345,9 +345,10 @@ func TestTheRawConnectionOutlastsABusThatRefusesItForAWhile(t *testing.T) {
 
 // While the bus refuses the raw connection, its refusals reach the
 // connection's reconnect delay (lib.RawRedial), which backs off to a longer
-// cap once they have lasted (#8752); the reconnect ends the run.
+// cap once they have lasted (#8752), the connection waits the delays it
+// gives, and the reconnect ends the run. It runs on the real delay, whose
+// first attempts are a fraction of a second apart.
 func TestTheRawConnectionsRefusalsReachItsReconnectDelay(t *testing.T) {
-	fastRawReconnects(t)
 	var redial *lib.RawRedial
 	old := newRawRedial
 	newRawRedial = func() *lib.RawRedial { redial = old(); return redial }
@@ -384,10 +385,14 @@ func TestTheRawConnectionsRefusalsReachItsReconnectDelay(t *testing.T) {
 	startAuthBus(t, port, "pod", "right")
 	waitStatus(t, conns.nc, nats.CONNECTED, 10*time.Second)
 	deadline = time.Now().Add(5 * time.Second)
-	for redial.RefusedFor() != 0 {
+	for redial.LastFailure() != nil || redial.RefusedFor() != 0 {
 		if time.Now().After(deadline) {
-			t.Fatalf("refused for %v after the reconnect; the run did not end", redial.RefusedFor())
+			t.Fatalf("after the reconnect: last failure %v, refused for %v; the run did not end",
+				redial.LastFailure(), redial.RefusedFor())
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if redial.Delays() == 0 {
+		t.Error("the raw connection reconnected without asking its RawRedial for a delay")
 	}
 }

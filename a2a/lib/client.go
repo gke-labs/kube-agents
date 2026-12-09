@@ -308,13 +308,15 @@ func ReconnectDelay(o *nats.Options) error {
 // otherwise closes one on its second. nats.go asks for a delay once per pass
 // over its server pool, and any failure that isn't a refusal ends the run, so
 // a pool where one server refuses and another can't be dialed keeps today's
-// delay. The error callback runs after the delay is asked for, so a run
-// crossing refusedBackoffAfter takes the longer cap one attempt late.
+// delay. The error callback is queued before the delay is asked for and runs
+// on nats.go's callback goroutine, so a run crossing refusedBackoffAfter can
+// take the longer cap one pass late.
 type RawRedial struct {
 	mu         sync.Mutex
 	timer      refusalTimer
 	last       error
 	refusedFor time.Duration
+	delays     int
 	now        func() time.Time
 	// delayFn is what the connection's reconnect delay calls; a test may
 	// wrap it, before the connection is opened.
@@ -355,6 +357,21 @@ func (r *RawRedial) RefusedFor() time.Duration {
 	return r.refusedFor
 }
 
+// LastFailure is the error of the last failed reconnect attempt since the
+// connection last reconnected; nil when there is none.
+func (r *RawRedial) LastFailure() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.last
+}
+
+// Delays is how many reconnect delays the connection has asked for.
+func (r *RawRedial) Delays() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.delays
+}
+
 // failed records a reconnect attempt that failed with err.
 func (r *RawRedial) failed(_ *nats.Conn, err error) {
 	r.mu.Lock()
@@ -367,6 +384,7 @@ func (r *RawRedial) failed(_ *nats.Conn, err error) {
 func (r *RawRedial) delay(attempts int) time.Duration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.delays++
 	return redialDelay(attempts, r.last, r.refusedFor)
 }
 
