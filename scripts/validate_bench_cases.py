@@ -177,9 +177,9 @@ YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
 # nightly's main-c shard (#7832). A case is registered by being in one of them.
 PRESUBMIT_CASES_FILE = eval_rosters.PRESUBMIT_CASES_FILE
 NIGHTLY_CASES_FILE = eval_rosters.NIGHTLY_CASES_FILE
-# The fleet-audit lane's file (#7832): its cases run on that lane alone, in
-# place of the nightly matrix, so an entry there registers a case as surely as
-# one in either file above.
+# The fleet-audit lane's file (#7832): its cases run on the nightly's main-c
+# shard alone, added to its matrix, so an entry there registers a case as
+# surely as one in either file above.
 FLEET_AUDIT_LANE_CASES_FILE = eval_rosters.FLEET_AUDIT_LANE_CASES_FILE
 ROSTER_FILES = (PRESUBMIT_CASES_FILE, NIGHTLY_CASES_FILE, FLEET_AUDIT_LANE_CASES_FILE)
 # The permit pairs (docs/designs/permit-pairs.md): each line names two cases, side A then

@@ -7,7 +7,10 @@
 # install (hack/ci-env.sh picks the shard). So a case here is in no other
 # roster: presubmit-cases.txt and nightly-cases.txt refuse it, the script
 # refuses it here if either has it, and it runs on main-c alone, after the
-# nightly part's split. Main-c was chosen because none of its cases reads
-# schedules, AgentProfiles, the fleet-audit profile or the cluster card's
-# tiers, and its nights run well inside the shard's timeout.
+# nightly part's split. Main-c was chosen because no case of its matrix (on
+# 2026-12-08) read schedules, AgentProfiles, the fleet-audit profile or the
+# cluster card's tiers, and its nights ran well inside the shard's timeout; two
+# held twins with the lane on matched its nights case by case (#7832). The
+# install suspends the canaries' built-in crons (compliance and drift), which
+# a case fires by run-now.
 ./tasks/fleet-audit-canary-shadow-run-stores-only/task.yaml

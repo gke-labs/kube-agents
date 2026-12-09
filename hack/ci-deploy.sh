@@ -2261,9 +2261,11 @@ A2A_OPERATOR_ENV_ARGS=(
 # (A2A_AGENT_SCHEDULES; the chart turns it on, and this sets it outright) and
 # `unattended` on the cluster profile's card, since a scheduled run's
 # children are offered only profiles that list it and run at read. The
-# canary's built-in schedule is suspended: its daily cron would otherwise fire
-# a real run in the middle of the shard, and the case fires it by run-now,
-# which runs a suspended schedule. This is a CI opt-in for this install, not a
+# canaries' built-in schedules (compliance-audit-canary daily, and
+# fleet-consistency-drift-canary weekly, both rendered with the fleet-audit
+# profile) are suspended: their crons would otherwise fire real runs in the
+# middle of the shard, and a case fires one by run-now, which runs a
+# suspended schedule. This is a CI opt-in for this install, not a
 # change to the chart's defaults.
 EVAL_FLEET_AUDIT_LANE="${EVAL_FLEET_AUDIT_LANE:-false}"
 FLEET_AUDIT_LANE_HELM_SETS=()
@@ -2287,8 +2289,10 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
       --set "profiles.cluster.allowedTiers={read,unattended}"
       --set-string "platformAgent.schedules.overrides[0].name=compliance-audit-canary"
       --set "platformAgent.schedules.overrides[0].suspend=true"
+      --set-string "platformAgent.schedules.overrides[1].name=fleet-consistency-drift-canary"
+      --set "platformAgent.schedules.overrides[1].suspend=true"
     )
-    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit canary's cron (the case fires it by run-now)"
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit and drift canaries' crons (a case fires one by run-now)"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2

@@ -93,7 +93,8 @@ class FleetAuditLaneMatrixTest(unittest.TestCase):
 def _lane_block():
     text = _CI_EVAL.read_text()
     start = text.index('EVAL_FLEET_AUDIT_LANE_CASES_FILE="${SCRIPT_DIR}/${EVAL_FLEET_AUDIT_LANE_CASES_REL}"')
-    assert text.index("NIGHTLY_PART_KEPT=()") < start, "the lane must append after the nightly part's split"
+    assert start < text.index("python -m kube_agents_bench.lane"), "the lane must append before the lane safeguards' copies"
+    assert start < text.index("NIGHTLY_PART_KEPT=()"), "the lane must append before the nightly part's split, which keeps it"
     return text[start:text.index("\nesac\n", start) + 6]
 
 
@@ -148,6 +149,22 @@ class FleetAuditLaneBlockTest(unittest.TestCase):
     def test_the_script_names_the_lane_file_the_block_is_run_with(self):
         self.assertIn('readonly EVAL_FLEET_AUDIT_LANE_CASES_REL="eval/fleet-audit-lane-cases.txt"\n', _CI_EVAL.read_text())
         self.assertEqual(_LANE, _ROOT / "hack" / "eval" / "fleet-audit-lane-cases.txt")
+
+    def test_the_nightly_split_keeps_a_lane_case(self):
+        # The lane appends before the split, so the split must keep its cases
+        # in the part that runs the lane, or the cost dealing drops them.
+        text = _CI_EVAL.read_text()
+        split = text[text.index("NIGHTLY_PART_KEPT=()"):text.index("TASKS=(${NIGHTLY_PART_KEPT[@]+")]
+        self.assertIn('grep -qxF -- "${ENTRY}" <<< "${FLEET_AUDIT_LANE_ENTRIES}"; then\n        ENTRY_PART="${EVAL_NIGHTLY_PART}"', split)
+
+    def test_the_canary_is_infra_lock_exempt_like_its_siblings(self):
+        text = _CI_EVAL.read_text()
+        start = text.index("infra_lock_exempt() {")
+        body = text[start:text.index("\n}\n", start) + 3]
+        for name in eval_rosters.fleet_audit_lane_cases():
+            proc = subprocess.run([shutil.which("bash"), "-c", body + f'\ninfra_lock_exempt "{name}"'],
+                                  capture_output=True, text=True, timeout=_SHELL_TIMEOUT_SECONDS)
+            self.assertEqual(proc.returncode, 0, f"{name} waits out a scheduled run in its stack's apply")
 
     def test_an_unknown_value_stops_the_eval(self):
         proc = _run_block({"EVAL_FLEET_AUDIT_LANE": "yes"})
@@ -238,6 +255,8 @@ class FleetAuditLaneDeployTest(unittest.TestCase):
                     self.assertIn("profiles.cluster.allowedTiers={read,unattended}", helm_sets)
                     self.assertIn("platformAgent.schedules.overrides[0].name=compliance-audit-canary", helm_sets)
                     self.assertIn("platformAgent.schedules.overrides[0].suspend=true", helm_sets)
+                    self.assertIn("platformAgent.schedules.overrides[1].name=fleet-consistency-drift-canary", helm_sets)
+                    self.assertIn("platformAgent.schedules.overrides[1].suspend=true", helm_sets)
                 else:
                     self.assertFalse([a for a in env_args if "A2A_AGENT_SCHEDULES" in a])
                     self.assertEqual(helm_sets, [""] if helm_sets else [])

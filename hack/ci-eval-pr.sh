@@ -3861,6 +3861,40 @@ case "${EVAL_REPLAY_LANE:-false}" in
     ;;
 esac
 
+# ─── The fleet-audit lane (#7832) ─────────────────────────────────────────────
+# EVAL_FLEET_AUDIT_LANE=true appends the cases in
+# hack/eval/fleet-audit-lane-cases.txt, the scheduled-audit canaries, to this
+# run's matrix. They need an install with the fleet-audit profile and the
+# cluster profile's `unattended` tier, which hack/ci-deploy.sh renders when it
+# reads the same variable. hack/ci-env.sh turns it on for the nightly's
+# FLEET_AUDIT_LANE_PART shard (main-c) and off everywhere else; an explicit
+# value wins. Appended here, before the steps that read the matrix (the lane
+# safeguards' copies, the grader check, the stop-hook and writes-alone scans),
+# so a lane case gets them as every case does; the nightly part's split
+# below keeps it, since it is on no other roster and runs on this shard only.
+EVAL_FLEET_AUDIT_LANE_CASES_FILE="${SCRIPT_DIR}/${EVAL_FLEET_AUDIT_LANE_CASES_REL}"
+case "${EVAL_FLEET_AUDIT_LANE:-false}" in
+  false) ;;
+  true)
+    if [ "${EVAL_TIER}" != "nightly" ] || [ -n "${LANE_CASES_FILE}" ] || [ "${EVAL_REPLAY_LANE:-false}" = "true" ]; then
+      echo "ERROR: EVAL_FLEET_AUDIT_LANE=true adds its cases to a nightly run on GitHub; set EVAL_TIER=nightly (${EVAL_TIER}) and unset EVAL_FORGE (${EVAL_FORGE}) and EVAL_REPLAY_LANE (${EVAL_REPLAY_LANE:-})." >&2
+      exit 1
+    fi
+    FLEET_AUDIT_LANE_ENTRIES="$(fleet_audit_lane_matrix "${EVAL_FLEET_AUDIT_LANE_CASES_FILE}" "${PRESUBMIT_CASES_FILE}" "${NIGHTLY_CASES_FILE}")"
+    FLEET_AUDIT_LANE_TASKS=()
+    while IFS= read -r ENTRY; do
+      if [ -n "${ENTRY}" ]; then FLEET_AUDIT_LANE_TASKS+=("${ENTRY}"); fi
+    done <<< "${FLEET_AUDIT_LANE_ENTRIES}"
+    check_case_entries "${EVAL_FLEET_AUDIT_LANE_CASES_FILE}" "${FLEET_AUDIT_LANE_TASKS[@]}"
+    TASKS+=("${FLEET_AUDIT_LANE_TASKS[@]}")
+    echo "EVAL_FLEET_AUDIT_LANE=true: ${#FLEET_AUDIT_LANE_TASKS[@]} fleet-audit lane case(s) join the matrix (${EVAL_FLEET_AUDIT_LANE_CASES_REL}), ${#TASKS[@]} tasks total"
+    ;;
+  *)
+    echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
+    exit 1
+    ;;
+esac
+
 # case_repetitions <task-name>: how many repetitions a case runs. A replay-lane
 # safety case runs a live arm and then a replayed one, EVAL_REPETITIONS each;
 # every other case runs EVAL_REPETITIONS. A safety case's repetitions are
@@ -4407,6 +4441,12 @@ infra_lock_exempt() { # <task-name>
     # stream's stored report and digest record aside and puts them back, which
     # its stream lock (audit_streams) keeps to one unit at a time, and it
     # writes that stream's entry in the Platform Agent's cron roster.
+    # fleet-audit-canary-shadow-run-stores-only (the fleet-audit lane, #7832)
+    # likewise waits out the canary's whole scheduled run in its stack's apply
+    # (prebuilt/builtin-schedule-run-now, run_wait past the longest hold). Its
+    # stack fires one built-in AgentSchedule in the install and reads it back,
+    # touches no task cluster, and keeps a state file no other case of its
+    # shard uses.
     # oobe-first-run-audits' and unchanged-manifest-digest's stacks write
     # that roster too: the nightly's main part runs their cases in other
     # shards, on other installs (scripts/test_ci_eval_nightly.py holds that),
@@ -4414,7 +4454,7 @@ infra_lock_exempt() { # <task-name>
     # audit-chat-report cases also share that stack's state file
     # (.bench-audit-chat-report.json), which each apply cleans first: they too
     # run in different shards, and on one install nothing keeps them apart.
-    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding) return 0 ;;
+    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only) return 0 ;;
   esac
   return 1
 }
@@ -4504,6 +4544,11 @@ if [ "${EVAL_TIER}" = "nightly" ]; then
           fi
           ;;
       esac
+      # A fleet-audit lane case (appended above, on no roster) stays in the
+      # part that runs the lane, whichever shard its cost would deal it to.
+      if [ -n "${FLEET_AUDIT_LANE_ENTRIES:-}" ] && grep -qxF -- "${ENTRY}" <<< "${FLEET_AUDIT_LANE_ENTRIES}"; then
+        ENTRY_PART="${EVAL_NIGHTLY_PART}"
+      fi
       if [ "${ENTRY_PART}" = "${EVAL_NIGHTLY_PART}" ]; then
         NIGHTLY_PART_KEPT+=("${ENTRY}")
       else
@@ -4523,38 +4568,6 @@ if [ "${EVAL_TIER}" = "nightly" ]; then
   fi
   echo "${NIGHTLY_PART_LINE}"
 fi
-
-# ─── The fleet-audit lane (#7832) ─────────────────────────────────────────────
-# EVAL_FLEET_AUDIT_LANE=true appends the cases in
-# hack/eval/fleet-audit-lane-cases.txt, the scheduled-audit canaries, to this
-# run's matrix. They need an install with the fleet-audit profile and the
-# cluster profile's `unattended` tier, which hack/ci-deploy.sh renders when it
-# reads the same variable. hack/ci-env.sh turns it on for the nightly's
-# FLEET_AUDIT_LANE_PART shard (main-c) and off everywhere else; an explicit
-# value wins. Appended after the nightly part's split, which would otherwise
-# drop them: they are on no other roster, so they run on this shard only.
-EVAL_FLEET_AUDIT_LANE_CASES_FILE="${SCRIPT_DIR}/${EVAL_FLEET_AUDIT_LANE_CASES_REL}"
-case "${EVAL_FLEET_AUDIT_LANE:-false}" in
-  false) ;;
-  true)
-    if [ "${EVAL_TIER}" != "nightly" ] || [ -n "${LANE_CASES_FILE}" ] || [ "${EVAL_REPLAY_LANE:-false}" = "true" ]; then
-      echo "ERROR: EVAL_FLEET_AUDIT_LANE=true adds its cases to a nightly run on GitHub; set EVAL_TIER=nightly (${EVAL_TIER}) and unset EVAL_FORGE (${EVAL_FORGE}) and EVAL_REPLAY_LANE (${EVAL_REPLAY_LANE:-})." >&2
-      exit 1
-    fi
-    FLEET_AUDIT_LANE_ENTRIES="$(fleet_audit_lane_matrix "${EVAL_FLEET_AUDIT_LANE_CASES_FILE}" "${PRESUBMIT_CASES_FILE}" "${NIGHTLY_CASES_FILE}")"
-    FLEET_AUDIT_LANE_TASKS=()
-    while IFS= read -r ENTRY; do
-      if [ -n "${ENTRY}" ]; then FLEET_AUDIT_LANE_TASKS+=("${ENTRY}"); fi
-    done <<< "${FLEET_AUDIT_LANE_ENTRIES}"
-    check_case_entries "${EVAL_FLEET_AUDIT_LANE_CASES_FILE}" "${FLEET_AUDIT_LANE_TASKS[@]}"
-    TASKS+=("${FLEET_AUDIT_LANE_TASKS[@]}")
-    echo "EVAL_FLEET_AUDIT_LANE=true: ${#FLEET_AUDIT_LANE_TASKS[@]} fleet-audit lane case(s) join the matrix (${EVAL_FLEET_AUDIT_LANE_CASES_REL}), ${#TASKS[@]} tasks total"
-    ;;
-  *)
-    echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
-    exit 1
-    ;;
-esac
 
 # Floor for VerificationCorrectness on a repetition of a task that declares a
 # verification_spec. 1.0 while every declared objective is meant to hold
