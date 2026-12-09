@@ -975,6 +975,77 @@ class TestGluedKey(unittest.TestCase):
                 self.assertLess(time.perf_counter() - start, 5.0)
 
 
+class TestGluedKeyOtherTokens(unittest.TestCase):
+    """#8828: the same glued key after the other open-ended token shapes.
+    Their bodies take a key's letters as ya29.'s does, and a body that stops
+    at `_` or `-` takes the first part of a compound key."""
+
+    VALUE = TestGluedKey.VALUE
+    GLUED = (
+        "ghp_" + "A" * 36 + "token=" + VALUE,
+        "gho_" + "A" * 36 + "secret: " + VALUE,
+        "github_pat_11" + "A" * 70 + "secret: " + VALUE,
+        "github_pat_11" + "A" * 22 + "_" + "b" * 59 + "password=" + VALUE,
+        "xoxb-1234-5678-" + "a" * 24 + "password=" + VALUE,
+        "xoxp-1234-5678-" + "a" * 24 + "-api-key=" + VALUE,
+        "sk-" + "A" * 48 + "token=" + VALUE,
+        "sk-" + "A" * 30 + "api_key=" + VALUE,
+        "sk-proj-" + "A" * 60 + "api_key=" + VALUE,
+        "sk-ant-api03-" + "A" * 60 + "client_secret: " + VALUE,
+        '{"ghp_' + "A" * 36 + 'token": "' + VALUE + '"}',
+        "x ghp_" + "A" * 36 + "token = " + VALUE,
+    )
+
+    def test_the_value_after_a_glued_key_is_masked(self):
+        for glued in self.GLUED:
+            with self.subTest(glued=glued[:20]):
+                out = AuditRedactor.redact(glued)
+                self.assertNotIn(self.VALUE, out)
+                self.assertNotIn("A" * 20, out)
+                self.assertIn(self.VALUE, TestGluedKey._without_the_pass(glued), "the case must leak without the pass")
+
+    def test_each_glued_token_on_a_line_is_masked_up_to_its_key(self):
+        line = (
+            "xoxb-1234-5678-" + "a" * 24 + "token=" + self.VALUE + " ya29." + "C" * 40 + "secret: " + self.VALUE
+            + " sk-" + "B" * 30 + "api_key=" + self.VALUE
+        )
+        self.assertEqual(
+            "[REDACTED_SECRET]token=[REDACTED_SECRET] [REDACTED_SECRET]secret: [REDACTED_SECRET]"
+            " [REDACTED_SECRET]api_key=[REDACTED_SECRET]",
+            AuditRedactor.redact(line),
+        )
+
+    def test_one_token_inside_another_is_masked_once(self):
+        # A ya29. body takes an `sk-` run too: both match up to the same key.
+        line = "ya29." + "a" * 20 + "sk-" + "A" * 30 + "token=" + self.VALUE
+        self.assertEqual("[REDACTED_SECRET]token=[REDACTED_SECRET]", AuditRedactor.redact(line))
+
+    def test_a_token_without_a_glued_credential_key_is_masked_as_before(self):
+        for text in (
+            "sk-" + "A" * 30 + "foo=bar",
+            # The body stops at `_`, and `_token` is a key the rule finds already.
+            "ghp_" + "A" * 36 + "_token=" + self.VALUE,
+            "ghp_" + "A" * 36 + " token=" + self.VALUE,
+            "ghp_" + "A" * 36,
+            "xoxb-1234-5678-" + "a" * 24 + "_" + "x" * 70 + "=v",
+        ):
+            with self.subTest(text=text[:20]):
+                self.assertEqual(TestGluedKey._without_the_pass(text), AuditRedactor.redact(text))
+
+    def test_the_scan_is_linear_on_long_runs_of_every_shape(self):
+        for text in (
+            ("sk-" + "A" * 20 + "_") * 20000,
+            ("ghp_" + "A" * 20 + "_") * 20000 + "=v",
+            ("xoxb-" + "a" * 20 + "_") * 20000 + "=v",
+            ("github_pat_" + "A" * 20 + "-") * 15000 + "=v",
+            ("ghp_" + "A" * 36 + "token=v ") * 5000,
+        ):
+            with self.subTest(text=text[:12], size=len(text)):
+                start = time.perf_counter()
+                AuditRedactor.redact(text)
+                self.assertLess(time.perf_counter() - start, 5.0)
+
+
 class TestMaskPrivateKeys(unittest.TestCase):
     """`PRIVATE_KEY_PATTERN.sub` read to the end of the text from each BEGIN
     line that no END line follows, so a text that repeats a key header cost
