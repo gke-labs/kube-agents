@@ -1456,6 +1456,9 @@ func TestTheStreamPoliciesAreTheProvisionScripts(t *testing.T) {
 			want = busmigrate.StreamPolicy{Name: p.Name, Subjects: []string{"$KV." + bucket + ".>"}, Retention: nats.LimitsPolicy, Storage: nats.FileStorage,
 				MaxBytes: num(f["max-bucket-size"], -1), MaxAge: dur(f["ttl"]), Discard: nats.DiscardNew, MaxMsgsPerSubject: num(f["history"], 1),
 				AllowRollup: true, DenyDelete: true, AllowDirect: true, Replicas: 1}
+			// No script flag for it: the restore's rule for the capability
+			// bucket, whose age only rises (TestOnlyTheCapabilityBucketKeepsAWiderMaxAge).
+			want.KeepWiderMaxAge = p.Name == "KV_cap"
 		}
 		if !reflect.DeepEqual(p, want) {
 			t.Errorf("%s: policy\n %+v\nscript\n %+v", p.Name, p, want)

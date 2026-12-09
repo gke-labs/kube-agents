@@ -78,6 +78,15 @@ type StreamPolicy struct {
 	// older restore pod ignores the field and keeps the snapshot's own,
 	// which is today's behaviour.
 	MaxConsumers int `json:"max_consumers,omitempty"`
+	// KeepWiderMaxAge makes the forward restore keep the snapshot's
+	// max_age when it is wider than MaxAge, no age at all being the widest
+	// (widenedMaxAge), and hold the restored stream to that age. Set for a
+	// stream whose max_age only ever rises, the capability bucket: its age
+	// is raised on the live stream above the render, and lowering it at a
+	// restore would drop entries a task may still resolve. An older restore
+	// pod ignores the field and applies MaxAge, refusing a snapshot older
+	// than it, so the run turns back.
+	KeepWiderMaxAge bool `json:"keep_wider_max_age,omitempty"`
 }
 
 // Check lists every field on which cfg differs from the policy, and names a

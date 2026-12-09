@@ -1979,6 +1979,12 @@ func TestAStreamOverItsCapRefusesAGrowBeforeTheFreeze(t *testing.T) {
 		{"TASKS at its cap, inside its age", true, 3, with("TASKS", a2aBusStream{Bytes: tasks.maxBytes, Msgs: 1, FirstTime: now.Add(-time.Hour)}), nil, true, ""},
 		{"a stream the policies don't name", true, 3, with("SOMETHING_ELSE", a2aBusStream{Bytes: 1 << 40}), nil, true, ""},
 		{"a shrink isn't checked", false, 1, with("TASKS", a2aBusStream{Bytes: tasks.maxBytes + 1}), nil, true, ""},
+		// The capability bucket's age only rises, and the restore keeps a
+		// wider live age (KeepWiderMaxAge): a bucket with no age yet, or
+		// one raised above the render, is judged by its own.
+		{"the capability bucket with no age yet keeps entries past the render's", true, 3, with("KV_cap", a2aBusStream{Bytes: 1, Msgs: 1, FirstTime: now.Add(-a2aCapBucketMinAge - time.Hour)}), nil, true, ""},
+		{"the capability bucket raised above the render keeps entries inside its own age", true, 3, with("KV_cap", a2aBusStream{Bytes: 1, Msgs: 1, FirstTime: now.Add(-a2aCapBucketMinAge - time.Hour), MaxAge: 2 * a2aCapBucketMinAge}), nil, true, ""},
+		{"the capability bucket keeps an entry past its own age", true, 3, with("KV_cap", a2aBusStream{Bytes: 1, Msgs: 1, FirstTime: now.Add(-a2aCapBucketMinAge - time.Hour), MaxAge: a2aCapBucketMinAge}), nil, false, "KV_cap keeps a message"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			agent := a2aTestAgent()
@@ -2036,6 +2042,34 @@ func TestTheJszReportDecodesEachStreamsState(t *testing.T) {
 	want := a2aBusStream{Bytes: 55, Msgs: 1, FirstTime: time.Date(2026, 11, 12, 0, 20, 12, 227001000, time.UTC)}
 	if got["TASKS"] != want {
 		t.Errorf("TASKS = %+v, want %+v", got["TASKS"], want)
+	}
+}
+
+// With config=true, the report carries each stream's max_age, in
+// nanoseconds as nats-server encodes a duration, which the over-cap check
+// reads for the capability bucket.
+func TestTheJszReportDecodesEachStreamsMaxAge(t *testing.T) {
+	body := `{"account_details":[{"name":"A","stream_detail":[{"name":"KV_cap","config":{"max_consumers":-1,"max_age":604800000000000},
+		"state":{"messages":0,"bytes":0}}]}]}`
+	got, err := decodeA2AJsz("jsz", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["KV_cap"].MaxAge != 7*24*time.Hour {
+		t.Errorf("KV_cap max_age = %s, want 168h", got["KV_cap"].MaxAge)
+	}
+}
+
+// Only the capability bucket keeps a wider live max_age at a restore: every
+// other stream is restored at the render's age, as before.
+func TestOnlyTheCapabilityBucketKeepsAWiderMaxAge(t *testing.T) {
+	for _, p := range a2aStreamPolicies(a2aTestAgent(), 1) {
+		if p.KeepWiderMaxAge != (p.Name == "KV_cap") {
+			t.Errorf("%s: KeepWiderMaxAge = %v", p.Name, p.KeepWiderMaxAge)
+		}
+		if p.Name == "KV_cap" && p.MaxAge != a2aCapBucketMinAge {
+			t.Errorf("KV_cap: max_age %s, want %s", p.MaxAge, a2aCapBucketMinAge)
+		}
 	}
 }
 
