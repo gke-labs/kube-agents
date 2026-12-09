@@ -79,13 +79,12 @@ readonly ALERT_DAILY_LIMIT_DOCS_URL="https://gke-labs.github.io/kube-agents/conc
 # What the closing summary reads from the first PlatformAgent of the
 # namespace, with | between the fields: its name,
 # spec.harness.eventWatcher.enabled, spec.harness.driftDetector.enabled, the
-# project id, the location and the cluster name of spec.harness, the name of a
-# WATCHER_ALERT_EXCLUDE entry of spec.deployment.env, and
+# name of a WATCHER_ALERT_EXCLUDE entry of spec.deployment.env, and
 # spec.harness.eventWatcher.alertExclude. The operator takes that entry when
-# the list is empty. A name, a boolean and the three harness values hold no |,
-# and the exclude list comes last. EVENT_WATCHER_STATE_UNREAD is what
-# live_event_watcher_state prints when the read failed.
-readonly EVENT_WATCHER_STATE_JSONPATH='{.items[0].metadata.name}|{.items[0].spec.harness.eventWatcher.enabled}|{.items[0].spec.harness.driftDetector.enabled}|{.items[0].spec.harness.projectId}|{.items[0].spec.harness.location}|{.items[0].spec.harness.clusterName}|{.items[0].spec.deployment.env[?(@.name=="WATCHER_ALERT_EXCLUDE")].name}|{.items[0].spec.harness.eventWatcher.alertExclude}'
+# the list is empty. A name and a boolean hold no |, and the exclude list
+# comes last. EVENT_WATCHER_STATE_UNREAD is what live_event_watcher_state
+# prints when the read failed.
+readonly EVENT_WATCHER_STATE_JSONPATH='{.items[0].metadata.name}|{.items[0].spec.harness.eventWatcher.enabled}|{.items[0].spec.harness.driftDetector.enabled}|{.items[0].spec.deployment.env[?(@.name=="WATCHER_ALERT_EXCLUDE")].name}|{.items[0].spec.harness.eventWatcher.alertExclude}'
 readonly EVENT_WATCHER_STATE_UNREAD="unread"
 # How kubectl prints an alertExclude list that holds no rule.
 readonly EVENT_WATCHER_NO_EXCLUDE_RULES="[]"
@@ -1673,10 +1672,10 @@ print_web_console_access() {
   echo -e "    ${C_YELLOW}Browser URL:${C_RESET} ${C_UNDERLINE}http://localhost:${WEB_CONSOLE_PORT}${C_RESET}"
 }
 
-# The eight fields of EVENT_WATCHER_STATE_JSONPATH on the live PlatformAgent,
-# as "name|watcher|drift|project|location|cluster|exclude entry|exclude list".
-# A field that the PlatformAgent does not set is empty: the watcher then runs,
-# the drift detector does not, and no event is excluded.
+# The five fields of EVENT_WATCHER_STATE_JSONPATH on the live PlatformAgent,
+# as "name|watcher|drift|exclude entry|exclude list". A field that the
+# PlatformAgent does not set is empty: the watcher then runs, the drift
+# detector is not set to run, and no event is excluded.
 # EVENT_WATCHER_STATE_UNREAD when the read failed. $1 namespace, $2 context.
 live_event_watcher_state() {
   local value
@@ -1702,39 +1701,22 @@ alert_daily_limit_summary() {
   fi
 }
 
-# The operator's rule for the drift detector, as the closing summary copies
-# it: spec.harness.driftDetector.enabled is true, the project id is set and is
-# not a number, and the location and the cluster name are set
-# (driftDetectorEnabled in k8s-operator/internal/controller/
-# platformagent_manifests.go; tests/test_install_script.py holds the lines of
-# that function that this copy follows). $1 drift field, $2 project id,
-# $3 location, $4 cluster name.
-drift_detector_runs() {
-  if [ "${1:-}" != "true" ] || [ -z "${2:-}" ] || [ -z "${3:-}" ] || [ -z "${4:-}" ]; then
-    return 1
-  fi
-  case "$2" in
-    *[!0-9]*) return 0 ;;
-  esac
-  return 1
-}
-
 # The closing summary's lines on alerts: whether the event watcher runs, and
 # the daily alert ceilings as install.env sets them, with the keys that change
 # them. $1 is live_event_watcher_state's answer; an empty answer counts as a
 # failed read. Only a watcher field of "false" stops the watcher. The
-# GitOpsDrift ceiling and its key are named only when drift_detector_runs says
-# that the operator starts the detector: with no detector, no alert counts
-# against that ceiling. A failed read keeps the three ceilings, because it
-# says nothing about the detector. The ceilings are not read from the
-# PlatformAgent, so an entry that reached its spec.deployment.env another way
-# is not in this text.
+# GitOpsDrift ceiling and its key follow the drift field: "true" sets the
+# detector to run, and the summary says that it is set to run, not that the
+# operator started it. With another value, no alert counts against that
+# ceiling. A failed read keeps the three ceilings and has no line on the
+# detector, because it says nothing about it. The ceilings are not read from
+# the PlatformAgent, so an entry that reached its spec.deployment.env another
+# way is not in this text.
 print_event_watcher_summary() {
-  local agent="" watcher="${1:-$EVENT_WATCHER_STATE_UNREAD}" drift="" project="" location="" cluster=""
-  local exclude_entry="" exclude="" drift_ceiling=""
+  local agent="" watcher="${1:-$EVENT_WATCHER_STATE_UNREAD}" drift="" exclude_entry="" exclude="" drift_ceiling=""
   local ceiling_keys="${C_BOLD}ALERT_DAILY_LIMIT_CRITICAL${C_RESET} or ${C_BOLD}ALERT_DAILY_LIMIT_WARNING${C_RESET}"
   if [ "$watcher" != "$EVENT_WATCHER_STATE_UNREAD" ]; then
-    IFS='|' read -r agent watcher drift project location cluster exclude_entry exclude <<<"$watcher"
+    IFS='|' read -r agent watcher drift exclude_entry exclude <<<"$watcher"
   fi
   case "$watcher" in
     false)
@@ -1750,13 +1732,15 @@ print_event_watcher_summary() {
         echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} ${C_GREEN}On${C_RESET} (PlatformAgent ${agent}: Warning and Critical events in every watched cluster raise alerts)"
       fi ;;
   esac
-  if [ "$watcher" = "$EVENT_WATCHER_STATE_UNREAD" ] || drift_detector_runs "$drift" "$project" "$location" "$cluster"; then
+  if [ "$watcher" = "$EVENT_WATCHER_STATE_UNREAD" ] || [ "$drift" = "true" ]; then
     drift_ceiling=", GitOpsDrift $(alert_daily_limit_summary ALERT_DAILY_LIMIT_DRIFT "$ALERT_DAILY_LIMIT_DEFAULT_DRIFT")"
     ceiling_keys="${C_BOLD}ALERT_DAILY_LIMIT_CRITICAL${C_RESET}, ${C_BOLD}ALERT_DAILY_LIMIT_WARNING${C_RESET} or ${C_BOLD}ALERT_DAILY_LIMIT_DRIFT${C_RESET}"
   fi
   echo -e "  • ${C_CYAN}Daily Alert Ceiling (install.env):${C_RESET} Critical $(alert_daily_limit_summary ALERT_DAILY_LIMIT_CRITICAL "$ALERT_DAILY_LIMIT_DEFAULT_CRITICAL"), Warning $(alert_daily_limit_summary ALERT_DAILY_LIMIT_WARNING "$ALERT_DAILY_LIMIT_DEFAULT_WARNING")${drift_ceiling} alerts a day, counted across all clusters"
   if [ -z "$drift_ceiling" ]; then
-    echo -e "    The drift detector does not run on the PlatformAgent ${agent}, so no alert counts against a GitOpsDrift ceiling. The operator starts it when spec.harness.driftDetector.enabled is true and spec.harness has a project ID that is not a number, a location and a cluster name."
+    echo -e "    The drift detector is not set to run on the PlatformAgent ${agent} (${C_BOLD}ENABLE_DRIFT_DETECTOR${C_RESET} in install.env), so no alert counts against a GitOpsDrift ceiling."
+  elif [ "$watcher" != "$EVENT_WATCHER_STATE_UNREAD" ]; then
+    echo -e "    The drift detector is set to run on the PlatformAgent ${agent}."
   fi
   echo -e "    An alert past its ceiling does not go to chat, and no triage starts. The count resets at 00:00 UTC."
   echo -e "    Change a ceiling with ${ceiling_keys} in install.env: ${C_UNDERLINE}${ALERT_DAILY_LIMIT_DOCS_URL}${C_RESET}"
