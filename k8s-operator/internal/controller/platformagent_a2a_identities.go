@@ -1090,13 +1090,25 @@ func sessionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 // to make: this program is new and presents a projected token from its first
 // commit. The component that can read every capability in flight should not
 // be reachable by whoever can read a Secret.
+//
+// It also holds STREAM.UPDATE on KV_cap, the one stream update any principal
+// holds on the bucket (#8958): at start the verifier raises an existing
+// bucket's max age to the operator's bound, which the provision Job sets only
+// on a new bucket. An update permits any change to the bucket's config, not
+// only its age, so the grant goes to the principal that already reads every
+// entry rather than to a new one. The verifier's code raises the age and
+// changes nothing else, and it refuses to serve a bucket whose fixed limits
+// have moved (cmd/verifier/capbucket.go). Anyone who can run workloads as the
+// verifier's service account in the agent namespace has the same ability,
+// bounded by that namespace's access controls, as for the reads.
 func verifierIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
 	return a2aIdentity{
 		user:    a2aVerifierUser,
 		account: a2aAccountControl,
 		comment: "answers whether a capability permits a verb; the only principal with read on " +
 			"the cap bucket (09 §4). No consumer surface: a consumer on KV_cap would be a " +
-			"live feed of every capability in flight.",
+			"live feed of every capability in flight. Its one update on the bucket raises " +
+			"the max age at start (#8958).",
 		auth:           a2aAuthCallout,
 		serviceAccount: a2aServiceAccountName(ns, a2aVerifierName(agent)),
 		publish: []string{
@@ -1105,6 +1117,8 @@ func verifierIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity
 			"$JS.API.STREAM.INFO.KV_cap",
 			"$JS.API.DIRECT.GET.KV_cap",
 			"$JS.API.STREAM.MSG.GET.KV_cap",
+			// The max age raise at start; see above.
+			"$JS.API.STREAM.UPDATE.KV_cap",
 			"_INBOX." + a2aVerifierUser + ".>",
 		},
 		subscribe: []string{

@@ -1,0 +1,2 @@
+change: "existing A2A capability buckets get their max age"
+meets: "Every A2A install whose `cap` bucket has no max age, or a shorter one than the operator's bound: the capability verifier restarts once after the upgrade and raises the bucket's max age to the bound (7 days, or longer when a bound AgentProfile's queue timeout needs it). Entries older than that are dropped at once; none is still in use. A verifier that finds the bucket missing one of its fixed limits does not start, and tasks are refused until the bucket is fixed. Rolling back leaves the age in place."

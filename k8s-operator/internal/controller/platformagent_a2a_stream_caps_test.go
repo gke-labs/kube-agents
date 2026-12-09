@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -253,5 +254,43 @@ func TestAnUnlimitedStreamReadsNoLimitInItsEvent(t *testing.T) {
 		if _, _, msg := f.tasksMaxBytes.event("job-a"); !strings.Contains(msg, "no limit") || strings.Contains(msg, "-1") {
 			t.Errorf("safe=%d: %s", safe, msg)
 		}
+	}
+}
+
+// TestOnlyTheVerifierMayUpdateTheCapabilityBucket pins #8958: the verifier
+// holds the one STREAM.UPDATE on KV_cap, named exactly, and no other
+// principal holds it or a pattern that covers it. The verifier holds no
+// other stream update, and no purge, delete or snapshot of the bucket.
+func TestOnlyTheVerifierMayUpdateTheCapabilityBucket(t *testing.T) {
+	t.Setenv(operatorNamespaceEnvVar, testOperatorNamespace)
+	t.Setenv(operatorServiceAccountEnvVar, testOperatorSA)
+	const capUpdate = "$JS.API.STREAM.UPDATE.KV_cap"
+	covers := func(grant string) bool {
+		switch grant {
+		case capUpdate, ">", "$JS.>", "$JS.API.>", "$JS.API.STREAM.>", "$JS.API.STREAM.UPDATE.>",
+			"$JS.API.STREAM.UPDATE.*", "$JS.API.*.*.KV_cap", "$JS.API.*.UPDATE.KV_cap", "$JS.API.STREAM.*.KV_cap":
+			return true
+		}
+		return false
+	}
+	held := false
+	for _, id := range a2aIdentities(a2aTestAgent()) {
+		for _, grant := range id.publish {
+			if !covers(grant) {
+				if id.user == a2aVerifierUser && strings.Contains(grant, "STREAM.") &&
+					!slices.Contains([]string{"$JS.API.STREAM.INFO.KV_cap", "$JS.API.STREAM.MSG.GET.KV_cap"}, grant) {
+					t.Errorf("the verifier holds %s; its only stream verbs are the bucket's read and its update", grant)
+				}
+				continue
+			}
+			if id.user != a2aVerifierUser || grant != capUpdate {
+				t.Errorf("%s holds %s, which covers the capability bucket's update; only the verifier may, by that exact name", id.user, grant)
+				continue
+			}
+			held = true
+		}
+	}
+	if !held {
+		t.Errorf("the verifier lacks %s, which raising an existing capability bucket's age needs", capUpdate)
 	}
 }

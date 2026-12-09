@@ -3324,7 +3324,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "09d387defd404a16",
+      "version": "22eda267f460ec6a",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3448,6 +3448,7 @@ data:
               "$JS.API.STREAM.INFO.KV_cap",
               "$JS.API.DIRECT.GET.KV_cap",
               "$JS.API.STREAM.MSG.GET.KV_cap",
+              "$JS.API.STREAM.UPDATE.KV_cap",
               "_INBOX.verifier.>"
             ],
             "subscribe": [
@@ -3596,7 +3597,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 09d387defd404a16
+    kubeagents.x-k8s.io/a2a-authmap-version: 22eda267f460ec6a
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -5173,6 +5174,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: CAP_BUCKET_MAX_AGE_SECONDS
+              value: "604800"
             - name: A2A_TIERS_FILE
               value: /etc/a2a-tiers/tiers.json
           image: ghcr.io/gke-labs/kube-agents/a2a-verifier:latest

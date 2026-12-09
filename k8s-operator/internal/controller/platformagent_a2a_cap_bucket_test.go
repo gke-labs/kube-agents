@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 
@@ -76,5 +77,42 @@ func TestTheCapabilityBucketAgeBoundFollowsTheDispatchersLimits(t *testing.T) {
 	got, _ := a2aCapBucketAge(unlimited, huge)
 	if want := a2aMaxSubmitRetention + resolveProfileMaxTaskDeadline(unlimited) + time.Hour; got != want {
 		t.Errorf("a submit stream with no age: %s, want the year's cap %s", got, want)
+	}
+}
+
+// The highest bound the operator can render: a submit stream held to the
+// dispatcher's year, the CRD's ceiling on the task deadline cap (21600s, the
+// default), and the longest queue timeout. The verifier refuses a larger one
+// (cmd/verifier capBucketMaxAge, pinned there to the same 31561200 seconds).
+func TestTheVerifiersCeilingIsTheHighestBound(t *testing.T) {
+	agent := a2aTestAgent()
+	agent.Status.ProfileSubmitMaxAgeSeconds = ptr.To(int64(0))
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{Profiles: &agentv1alpha1.ProfileTuning{MaxTaskDeadlineSeconds: ptr.To(21600)}}}
+	got, _ := a2aCapBucketAge(agent, []agentv1alpha1.AgentProfile{capTestProfile("huge", 1<<31-1)})
+	if got != 31561200*time.Second {
+		t.Errorf("the highest bound is %s (%d s), want 31561200 s, the verifier's ceiling", got, int64(got/time.Second))
+	}
+}
+
+// The verifier is given the bound as an env var, so a new bound rolls it, and
+// its start raises the bucket's age (#8958).
+func TestTheVerifierIsGivenTheCapBucketBound(t *testing.T) {
+	agent := a2aTestAgent()
+	for _, c := range []struct {
+		dep  *appsv1.Deployment
+		want string
+	}{
+		{buildA2AVerifierDeployment(agent), "604800"},
+		{buildA2AVerifierDeploymentWithCapAge(agent, 10*24*time.Hour), "864000"},
+	} {
+		got := ""
+		for _, e := range c.dep.Spec.Template.Spec.Containers[0].Env {
+			if e.Name == a2aCapBucketMaxAgeEnv {
+				got = e.Value
+			}
+		}
+		if got != c.want {
+			t.Errorf("%s = %q, want %q", a2aCapBucketMaxAgeEnv, got, c.want)
+		}
 	}
 }

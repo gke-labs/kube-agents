@@ -359,6 +359,9 @@ authenticates and evaluated by the server on every operation**. So, writing a bu
   that does return a capability stays refused for both as for everyone else, which is what makes
   it a carve-out and not a hole, and it is asserted as an allow in the conformance suite so that
   taking the grant away fails there instead of in an install.
+  The verifier also holds `$JS.API.STREAM.UPDATE.KV_cap`, the one stream update on the bucket,
+  to raise an existing bucket's max age at start (#8958). Its code changes nothing else, and it
+  refuses to serve a bucket whose fixed limits have moved.
 
 > **The third bullet was false when it was first implemented, and it is worth knowing how** (9/9).
 > The verifier's own grants were correct. The hole was on the other side: the gateway, the worker
@@ -715,7 +718,8 @@ topology rather than a property of the design, and it stops being true the momen
 outlives the request. Do not read it as expiry. **Amended 10/9:** that moment has come. A session
 pod serves every turn of its conversation (#2825), so an earlier turn's root names a principal that
 stays live for the rest of the conversation, up to `A2A_SESSION_MAX_LIFETIME`. **Amended 12/9
-(#8910):** a newly created bucket has a max age, so it no longer keeps every entry. The age is the
+(#8910):** the bucket has a max age, so it no longer keeps every entry: a new bucket gets it
+at create, and the verifier gives an existing one the same age at start (#8958). The age is the
 longest an entry can still be used, at least 7 days. It bounds the bucket's size, not a
 capability's life: a root stays a valid parent for that whole window. Do not read it as expiry
 either.

@@ -1983,6 +1983,7 @@ func TestEveryA2AContainerHasAHardenedSecurityContext(t *testing.T) {
 		{"gateway", "buildA2AGatewayDeployment", dep.Spec.Template.Spec},
 		{"callout", "buildA2ACalloutDeployment", callout.Spec.Template.Spec},
 		{"verifier", "buildA2AVerifierDeployment", verifier.Spec.Template.Spec},
+		{"verifier", "buildA2AVerifierDeploymentWithCapAge", buildA2AVerifierDeploymentWithCapAge(agent, 10*24*time.Hour).Spec.Template.Spec},
 		{"console", "buildA2AConsoleDeployment", console.Spec.Template.Spec},
 		{"mcp", "buildA2AMCPDeployment", mcp.Spec.Template.Spec},
 		{"curator", "buildA2ACuratorDeployment", curator.Spec.Template.Spec},
@@ -2128,6 +2129,9 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 		// ".". It arrived without the WorkingDir the other two carry, and this
 		// table is what said so.
 		{render: "verifier", builder: "buildA2AVerifierDeployment", container: "verifier", spec: verifier.Spec.Template.Spec,
+			imageWorkDir: "/home/nonroot", usable: []string{"/"}},
+		{render: "verifier", builder: "buildA2AVerifierDeploymentWithCapAge", container: "verifier",
+			spec:         buildA2AVerifierDeploymentWithCapAge(agent, 10*24*time.Hour).Spec.Template.Spec,
 			imageWorkDir: "/home/nonroot", usable: []string{"/"}},
 		// Dockerfile.console ends on the same distroless static nonroot base
 		// as the gateway and the callout: WorkingDir /home/nonroot, User
@@ -4935,9 +4939,11 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 			// capability as it is minted, which is the thing this design
 			// exists not to have. Its grants are enumerated rather than
 			// per-connection because there is one verifier Deployment,
-			// not one per caller.
+			// not one per caller. Plus the bucket's one STREAM.UPDATE, for
+			// the max age raise at start (#8958,
+			// TestOnlyTheVerifierMayUpdateTheCapabilityBucket).
 			callout: true,
-			streams: map[string][]string{kvCap: {"STREAM.INFO", "DIRECT.GET", "STREAM.MSG.GET"}},
+			streams: map[string][]string{kvCap: {"STREAM.INFO", "DIRECT.GET", "STREAM.MSG.GET", "STREAM.UPDATE"}},
 		},
 		a2aSessionRevocationsUser: {
 			// The broker's revocation process: one core subscription,
