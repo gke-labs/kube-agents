@@ -578,7 +578,9 @@ gosec: ## Run gosec from k8s-operator/go.mod's pin over every Go module, the sca
 	@echo "==> build gosec"; cd "$(GOSEC_PIN_MODULE)" && go build -o "$(GOSEC_BIN)" github.com/securego/gosec/v2/cmd/gosec
 	@echo "==> gosec ($(GOSEC_PIN_MODULE))"; cd "$(GOSEC_PIN_MODULE)" && "$(GOSEC_BIN)" -exclude=$(GOSEC_OPERATOR_EXCLUDE) ./...
 	@for m in $(GOSEC_UNEXCLUDED_MODULES); do \
-		echo "==> gosec ($$m)"; (cd "$$m" && "$(GOSEC_BIN)" ./...) || exit 1; \
+		echo "==> gosec ($$m)"; \
+		if [ "$$m" = "." ]; then "$(GOSEC_BIN)" ./pkg/fleetcache/... || exit 1; \
+		else (cd "$$m" && "$(GOSEC_BIN)" ./...) || exit 1; fi; \
 	done
 
 # One command for "is this branch landable": everything a PR must pass, ordered
