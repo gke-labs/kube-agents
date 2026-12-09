@@ -31,7 +31,7 @@ submission's authority block, never from a parameter.
 Nothing cluster-specific is stamped into the image.
 
 `answer.opensWith` is an optional answer contract, from one to eight
-lines the persona's final answer may open with (#8767). The profile worker
+lines the persona's final answer may open with. The profile worker
 takes the answer's first non-empty line and trims it, including a leading
 byte-order mark or zero-width character. It drops `*`, `_`, `"` and `“` from
 the line's start, and `*` and `_` from the rest, so "**Yes**: …" reads as
