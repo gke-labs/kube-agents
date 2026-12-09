@@ -141,7 +141,7 @@ func TestFeedbackSummaryServesTheGatewaysBlock(t *testing.T) {
 
 // TestFeedbackSummaryCarriesEverySection: the fenced block has the
 // environment, usage, tools, performance and feedback sections in order, the
-// spend line off status.usage, and the chat-turns line in the render's
+// spend line off status.usage, and the gateway tasks line in the render's
 // no-roll-up form.
 func TestFeedbackSummaryCarriesEverySection(t *testing.T) {
 	text := getFeedbackSummary(t, feedbackSummaryServer(t, sharedSummaryFixture(t, nil), http.StatusOK)).Text
@@ -155,7 +155,7 @@ func TestFeedbackSummaryCarriesEverySection(t *testing.T) {
 		"\nusage:\n  clustersRegistered: 3\n",
 		"\ntools (top 5, since broker start): unavailable\n",
 		"\nperformance:\n  tokens (since install): in 1200100 / out 34000\n  spend (since install): 3.03 USD\n",
-		"\nchat turns (14 days): unavailable\n",
+		"\ngateway tasks (14 days): unavailable\n",
 		"\nfeedback:\n  Rating:",
 	} {
 		i := strings.Index(text[at:], want)

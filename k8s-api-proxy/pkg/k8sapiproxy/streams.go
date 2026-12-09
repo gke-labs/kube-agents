@@ -29,7 +29,9 @@ var ErrStreamClosed = errors.New("k8sapiproxy: the stream was closed because its
 // back into the Streams. It is also kept while any request that began before the Close is
 // pending, and called from that request's goroutine after Close has returned, so it must be
 // safe for concurrent use and decide on what it captured when Close was called (a fixed set
-// of usernames, say), not on state the embedder goes on changing.
+// of usernames, say), not on state the embedder goes on changing. A match that panics
+// releases the lock as it unwinds: the panic carries on to Close's caller, or to the handler
+// of each pending request it is called for, and every other request is served.
 type Streams struct {
 	mu   sync.Mutex
 	open map[*openStream]struct{}
@@ -105,23 +107,41 @@ func (s *Streams) track(ctx context.Context, caller *CallerIdentity, since uint6
 	if s == nil || caller == nil {
 		return ctx, func() {}, false
 	}
-	s.mu.Lock()
-	for _, c := range s.closes {
-		if c.seq > since && c.match(caller.clone()) {
-			s.mu.Unlock()
-			return ctx, func() {}, true
+	streamCtx, cancel := context.WithCancelCause(ctx)
+	registered := false
+	// A match that panics in register leaves nothing registered: release the context here.
+	defer func() {
+		if !registered {
+			cancel(nil)
 		}
+	}()
+	st, closed := s.register(caller, since, cancel)
+	if closed {
+		return ctx, func() {}, true
 	}
-	ctx, cancel := context.WithCancelCause(ctx)
-	st := &openStream{caller: *caller.clone(), cancel: cancel}
-	s.open[st] = struct{}{}
-	s.mu.Unlock()
-	return ctx, func() {
+	registered = true
+	return streamCtx, func() {
 		s.mu.Lock()
 		delete(s.open, st)
 		s.mu.Unlock()
 		cancel(nil)
 	}, false
+}
+
+// register adds a stream for caller with cancel, unless a Close after since matched the
+// caller first, in which case it adds nothing and reports true. The lock is released by a
+// deferred unlock, so a match that panics does not leave it held.
+func (s *Streams) register(caller *CallerIdentity, since uint64, cancel context.CancelCauseFunc) (*openStream, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.closes {
+		if c.seq > since && c.match(caller.clone()) {
+			return nil, true
+		}
+	}
+	st := &openStream{caller: *caller.clone(), cancel: cancel}
+	s.open[st] = struct{}{}
+	return st, false
 }
 
 // Close ends every tracked stream whose caller match reports true, refuses every stream
@@ -134,21 +154,25 @@ func (s *Streams) Close(match func(*CallerIdentity) bool) int {
 	if s == nil || match == nil {
 		return 0
 	}
+	var hit []*openStream
+	// Deferred so that the streams already taken out of the set are ended even when a later
+	// call to match panics, and run after the deferred unlock below.
+	defer func() {
+		for _, st := range hit {
+			st.cancel(ErrStreamClosed)
+		}
+	}()
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.seq++
 	if len(s.pending) > 0 {
 		s.closes = append(s.closes, closeRecord{seq: s.seq, match: match})
 	}
-	var hit []*openStream
 	for st := range s.open {
 		if match(st.caller.clone()) {
 			hit = append(hit, st)
 			delete(s.open, st)
 		}
-	}
-	s.mu.Unlock()
-	for _, st := range hit {
-		st.cancel(ErrStreamClosed)
 	}
 	return len(hit)
 }

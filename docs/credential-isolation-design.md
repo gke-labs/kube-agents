@@ -280,7 +280,7 @@ That list names the gateway's ServiceAccount and the sandbox's, the A2A gateway'
 install (bound to the `kubeagents-credential-proxy-a2a-reports` and `-a2a-chat` audiences), the Teams inbound receiver's while it runs (bound to `kubeagents-credential-proxy-teams-inbound` through `CREDENTIAL_PROXY_TEAMS_INBOUND_CALLERS`), and, under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it), the session pods' (bound to the audience `kubeagents-credential-proxy-session`; see
 [spec-mode-switch.md](designs/spec-mode-switch.md#switches-inside-next)), and,
 with an `AgentProfile` bound, each profile tier's (bound to the audience
-`kubeagents-credential-proxy-profile`, and listed by the operator though not required there: that audience's callers are the identity map's keys; see
+`kubeagents-credential-proxy-profile`, and not listed there: that audience's callers are the identity map's keys, which the operator writes to the `<agent>-profile-identities` Secret; see
 [spec-subagent-profiles.md](designs/spec-subagent-profiles.md)), and does not vary on
 which one presented the token — the audience and the route table it feeds do — so the
 allowlist itself keeps other workloads out rather than telling those callers apart. The token
@@ -984,6 +984,15 @@ Consequences:
   reported it missing from the fleet (#3375). stdout and the exit code are
   unchanged, any other result comes back as it was, and the line avoids the
   words the refusal stop reads, so it's never counted as a refusal.
+- A `gcloud compute regions describe` that exits 0 and prints a `quotas` list
+  with no `N4_CPUS` or `C4_CPUS` row gets one `[credential-proxy]` line on
+  stderr on the same terms. The output has no per-family CPU row for N4, C4 and
+  the newer families, so the line gives the `gcloud alpha services quota list`
+  read of `compute.googleapis.com/cpus_per_vm_family` that has their limit,
+  with the region and project from the argv when they are plain IDs and
+  placeholders otherwise. It says how to read the value (`-1` is unlimited, an
+  empty value is unconfirmed) and that the read carries no usage. A profile
+  caller's confined call never gets it: task confinement admits no such read.
 - Proxied `kubectl` reads get `--request-timeout=30s` and a 60-second deadline,
   so an unreachable control plane fails in seconds rather than holding a broker
   worker for `kubectl`'s 300-second client default. Commands that are meant to
@@ -1039,20 +1048,36 @@ Consequences:
   key's grammar, so up to 16 KiB of other text after a key header may go with
   it, and a BEGIN line inside such a block extends it by its own block
   (`_PrivateKeyBlocks`); a key the cap cut goes from its BEGIN line to the
-  cut (`redact_cut_private_key`). The output cap is applied while the command runs,
+  cut (`redact_cut_private_key`); and a token a tool wrapped past a line
+  break goes whole (`redact_wrapped_tokens`): a Google API key or OAuth
+  token, a fine-grained GitHub token, a prefixed provider key, a Slack token
+  or a JWT whose first part ends in `-`, `_` or `.`, when the next line holds
+  only the rest, up to its end or closing brackets that a `:` or `=` doesn't
+  follow, and the two parts joined are the token's shape, from where the
+  token starts (a prefix glued to it by a joiner stays). The output cap is applied while the command runs,
   so the bytes past a cut are never held; the redaction is carried across the
   cut instead: the characters just before it also get the shapes' leading
   literals matched, with their leading boundary and at least four characters
   of a body (`redact_cut_tail`), so a token the cap left shorter than its
   shape's minimum length is replaced too, and a word ending in `ghs_` or
-  `ASIA` is not. A command killed mid-write, for a timeout or a stop (the
+  `ASIA` is not. A cut inside a wrapped token's next line takes the head, the
+  break and what was kept, from the earliest lead whose alphabet runs to
+  the break (a glued prefix goes with it, failing closed), with the same
+  four characters after the lead counted across the break. A command killed mid-write, for a timeout or a stop (the
   drain, a caller's ceiling), is cut the same way, on both streams. On stderr
   the cut is where the output ended, before any `[credential-proxy]` line the
   broker appends. The exit code,
   the flags and `bytesWritten` (the command's own stdout bytes the cap kept)
   are the same as for any caller; the log records how many shapes were
   replaced and nothing of what they were. The shell's output is returned as
-  captured: the Hermes runtime behind it redacts tool results on its side.
+  captured: the Hermes runtime behind it redacts tool results on its side,
+  with its own redactor. Before that redactor's masking, and after its
+  exact-match scrub of registered vault values and its own join of a token
+  split over lines, the shared module's wrapped-token pass runs
+  (`AuditRedactor._redact_wrapped_tokens`, applied by
+  `deploy/docker/patches/credential_redaction.py` whenever Hermes masks). So a
+  token wrapped once past a line break goes whole there too; one wrapped
+  across three or more lines can still keep its last line (#8321).
   The same redaction, on every string value and object key of the JSON
   answer, applies to these roles' MCP relay replies, their audit-report reads
   and the `a2a-reports` role's (the A2A gateway's relay, which posts a report

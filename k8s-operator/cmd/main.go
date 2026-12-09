@@ -477,8 +477,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	// The AgentSchedule reconciler (#5617), behind A2A_AGENT_SCHEDULES while
-	// scheduled runs are new, and gated as the Tier one is: a missing CRD or
+	// The AgentSchedule reconciler (#5617), on unless A2A_AGENT_SCHEDULES is
+	// "false", and gated as the Tier one is: a missing CRD or
 	// a role that can't read schedules skips it rather than crashlooping. It
 	// also watches and reads AgentProfiles, so it needs the AgentProfile
 	// controller's gate too: without that kind, or a role that can list it,

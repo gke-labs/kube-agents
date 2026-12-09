@@ -790,6 +790,20 @@ class CheckTeamsEndpointTest(unittest.TestCase):
         self.assertEqual(proc.wait(timeout=60), 0)
         self.assertTrue(self._group_is_empty(proc.pid), "a watchdog or its sleep outlived the run")
 
+    def test_fast_openssl_reads_do_not_race_the_watchdog_teardown(self):
+        for attempt in range(10):
+            with self.subTest(attempt=attempt):
+                command, env, _ = self._prepare(_HOST, STUB_CERTS="", HTTPS_PROXY=_PROXY, STUB_REMOTE_IP=_PROXY_IP)
+                started = time.monotonic()
+                proc = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, text=True, start_new_session=True)
+                stdout, stderr = proc.communicate(timeout=30)
+                elapsed = time.monotonic() - started
+                self.assertEqual(proc.returncode, 0, stdout + stderr)
+                self.assertIn("PASS  Expiry: the certificate is good until ", stdout)
+                self.assertLess(elapsed, 10, "a fast openssl read waited out the watchdog timeout")
+                self.assertTrue(self._group_is_empty(proc.pid), "a watchdog or its sleep outlived the run")
+
     def test_a_terminated_run_takes_openssl_and_the_watchdog_along(self):
         command, env, log = self._prepare(_HOST, STUB_CERTS="", STUB_SCLIENT_SLEEP="40")
         proc = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -798,8 +812,7 @@ class CheckTeamsEndpointTest(unittest.TestCase):
             deadline = time.monotonic() + 30
             while "s_client" not in log.read_text():
                 self.assertLess(time.monotonic(), deadline, "the run never reached openssl")
-                time.sleep(0.05)
-            time.sleep(0.3)
+                time.sleep(0.005)
             os.kill(proc.pid, signal.SIGTERM)
             self.assertEqual(proc.wait(timeout=15), 143)
             self.assertTrue(self._group_is_empty(proc.pid), "openssl or the watchdog outlived a terminated run")

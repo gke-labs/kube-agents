@@ -1828,6 +1828,26 @@ class TestTaskCredential(SubmittedPayloadTestCase):
             with self.subTest(path=path):
                 self.assertEqual({credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for(path))
 
+    def test_a_project_target_credential_is_a_tasks_and_goes_to_exec(self):
+        # #6667: a target naming a project alone is still a target, so the
+        # credential isn't a report's and goes on every route; the broker
+        # decides what a project task may run. The token is the shared
+        # hand-signed fixture's, since nothing mints one yet.
+        fixtures = json.loads(
+            (Path(__file__).resolve().parents[3] / "a2a" / "taskcred" / "testdata" / "credential_proxy_fixtures.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        token = next(c["token"] for c in fixtures["cases"] if c["name"] == "a project target")
+        self.assertIsNone(credential_proxy_client._targetless_nats(token))
+        self.token_path.write_text(token, encoding="utf-8")
+        for path in ("/v1/exec", "/v1/mcp/developer_knowledge", "/v1/audit-reports"):
+            with self.subTest(path=path):
+                self.assertEqual({credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for(path))
+        sent = self.run_shim(["kubectl", "get", "pods"], self.task_env())
+        self.assertEqual("/v1/exec", urllib.parse.urlsplit(sent["request"].full_url).path)
+        self.assertEqual(token, sent["request"].get_header("X-kube-agents-task-credential"))
+
     def test_a_credential_whose_claims_cannot_be_read_is_sent_as_before(self):
         # The broker refuses a bad one loudly; leaving it off would hide that.
         for token in ("a.b.c", "a.-_-.c", "a." + base64.urlsafe_b64encode(b"[1]").decode().rstrip("=") + ".c", "abc"):

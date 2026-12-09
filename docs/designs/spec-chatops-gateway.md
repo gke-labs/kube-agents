@@ -556,9 +556,10 @@ reached the session's current incarnation, requesters and steerers of every turn
 sixteen and cleared with the requester copy at `A2A_ASK_TTL` - a cleared or overflowed set refuses
 rather than admits. That third check is load-bearing: one incarnation serves every turn while
 its pod is live (Session lifecycle, "Stream") and keeps what each turn told it, and an incarnation
-started cold reads the transcript primer (below, "Rehydrate"), which carries every earlier turn
-the stream still holds. So when the pod is started, the requesters and steer authors of every turn
-the primer replays join the set, and each later turn the live pod takes adds its own. The set
+started cold reads the transcript primer (below, "Rehydrate"), which carries the earlier turns
+the stream still holds, up to its cap. So when the pod is started, the requesters and steer authors of every turn
+the primer replays join the set, and the set's age is that of the oldest turn it replays (the opening
+turn, once turns are dropped to fit), and each later turn the live pod takes adds its own. The set
 grows for the pod's life; one that overflows or reaches `A2A_ASK_TTL` refuses delegation until
 the next cold start, which fails closed. A turn whose requester is no longer on
 record (cleared at `A2A_ASK_TTL`, with its text) is left out of the primer whole, so the pod never
@@ -651,7 +652,10 @@ ordinary session spawn that counts against `A2A_MAX_SESSIONS` like any other - r
 cap, the child's result still stands as already relayed, and the room gets the standard cap
 notice rather than a second one. The wake inherits the child's chain depth, so depth counts
 delegations, not turns. A wake that spawns gets a fresh incarnation that reads the transcript
-primer like any other; one in the live pod resumes the harness session that delegated. Either way
+primer like any other; one in the live pod resumes the harness session that delegated, as far as that
+session kept it. On a harness that keeps only completed turns (core-agent), the delegating turn ended
+before its result is not in that session, and a wake before any turn was kept starts fresh with the
+primer, as a spawned one does (#8584). Either way
 its text also opens with what the human asked, so the wake is self-contained: a worker image that doesn't read the primer, during a
 mixed rollout, still has the request and the result. The cost is reading them twice. It opens
 with the label `You were asked:` and the human's message that started the chain, fenced. It is the root turn's
@@ -859,10 +863,10 @@ leaves the record as it was:
    `project`, `location` and `cluster` parameters takes a cluster target. A profile pinned to a
    cluster (`clusterRef`) takes only that cluster, and gets its own cluster's parameters when it
    is addressed with none; a profile that takes a target and whose card sets `yieldToPinned`
-   (the generic cluster agent) yields to the one profile pinned to it, and one that doesn't (a
-   specialist) keeps the task; two profiles pinned to one cluster is refused rather than
-   guessed between; a profile
-   that takes no target refuses one.
+   (the generic cluster agent) yields to the one profile pinned to it that doesn't set
+   `scriptsOnly`, and one that doesn't (a specialist) keeps the task; two such profiles pinned
+   to one cluster is refused rather than guessed between; a profile that takes no target
+   refuses one.
 2. **Scope.** The target is checked against the install's `spec.scope`, from the `scope.json`
    the operator mounts into the gateway pod (`A2A_SCOPE_FILE`), read per task. An exclusion
    refuses, and `exclude.projects` matches as the reconcile does: an ID or a shell-style glob
@@ -1001,7 +1005,7 @@ tasks and not instructions, and quotes each end line by line under a line giving
 task, addressee and state. Each end is cut to 64 KiB and scrubbed with the task's seen secret values
 and the shape rules, and none of its text is added to the seen set. The scrub redacts secrets; the
 framing is the defence against an instruction in a child's text, and one that gets through can do
-at most what the parent's own grant allows. The harness's next result after the last delivery (one whose turn starts no new round) is the task's deliverable,
+at most what the parent's own grant allows. On a profile worker each started child's end is also written, as the turn quotes it before the `> ` prefixes, to `/scratch/delegations/<child task id>.txt` (#8359): only an id of the gateway's `task-` and lowercase hex shape names a file; the directory is reached without following a symlink at any component and must be the worker's own and private (created so when absent); the file is created fresh (`O_EXCL`) and read-only through the directory's descriptor; and the turn names it on a `Saved verbatim to <path>` line under that end's header. A second end naming a child already written gets no file of its own. An end the 64 KiB cut or the scrub changed gets no file either, since the quote is then not the child's exact text: its header carries a `Not saved to a file: <reason>` line instead, and the log names the child and the reason. A report with no such line has no file, as on a worker that predates the change. The file lets a parent pass a record to a collector without retyping it; it adds nothing the turn doesn't carry, and the collector still checks the record's seal. The child's side is the same idea (#5620): when a delegated child's shell ran a command on the allowlist the worker image ships beside the collector scripts (`/opt/kube-agents/scripts/fleet-audit/verbatim-results.json`, held to the script mode's file check), the child's result starts with the record line that command's last run printed on stdout. Its model's reply follows, with any record-shaped line in it replaced. If the last run printed no single whole record, a note says there is none. A command qualifies only as `python3 <script>` with its listed flag, plain arguments and at most one quoted heredoc, so a prompt can't name another. The result is scrubbed like any other. This stops the model's relay from dropping or changing the record. It is not a defence against an agent that means to forge one. The harness's next result after the last delivery (one whose turn starts no new round) is the task's deliverable,
 held to the same checks as any other answer (one that opens with unstructured reasoning is
 withheld), and the task's final status is what cancels any child still running. An open parent
 holds its worker pod, its task consumer and its dispatch lease for the whole fan-out. A delegating
@@ -1048,7 +1052,7 @@ for running pods too, and every turn spawns.
 
 The session pod's harness follows the PlatformAgent's `spec.harness.sessionWorker.type`. The
 operator renders a value it supports on the gateway as `A2A_SESSION_HARNESS`, and the gateway passes it
-to each session pod as `A2A_HARNESS`; unset adds nothing and the worker runs Claude Code. A value
+to each session pod as `A2A_HARNESS`; unset adds nothing and the worker runs core-agent. A value
 the operator or the gateway doesn't know falls back to that default rather than stopping the shared
 gateway: the operator writes the `SessionHarness` condition and a Warning event, and the gateway logs an
 error at start. Every session
@@ -1073,7 +1077,10 @@ steer or cancel for a task that has ended). Each task runs as the first did: the
 the capability check, its own consumer on its own `…in` subject for steering and stop, its own
 deadline and its own terminal. The harness is started again for each task with
 `--resume <session id>`, the id the previous run reported, so the model has the conversation
-without a primer; the primer goes to the first harness run only. The delegate tool is decided per
+without a primer; the primer goes to the first harness run only, and on a harness that keeps only
+completed turns (core-agent) to each later run until one of its turns is kept: a run that delegated
+before its result, or whose only result failed, kept nothing, so the next starts fresh with the
+primer (#8584). The delegate tool is decided per
 task as well: off for a wake the gateway didn't let delegate again, on for one it did (see "The wake" above). SIGTERM while the shim is idle exits 0 with
 nothing published; mid-task it is that task's eviction, as before. A harness run that reports no
 session, or a task that ended without its terminal reaching the bus, ends the process instead of
@@ -1195,8 +1202,8 @@ the new pod as its first input. The primer carries both sides of each earlier tu
 the user asked (the copy session-state keeps until `AskTTL`) and each result, labelled by
 who answered, and how a turn that didn't finish ended (failed, stopped or rejected, with the
 executor's reason), each fenced so a user's text can't pass for an earlier answer. A turn past
-`A2A_ASK_TTL` is left out. It keeps the
-newest turns that fit 8 KiB and says when earlier ones were dropped. The pod gets it as a
+`A2A_ASK_TTL` is left out. When the turns don't all fit 8 KiB, it keeps the opening turn and the
+newest turns that fit beside it, and marks where turns in between were dropped. The pod gets it as a
 downward-API file from its own annotation, and the worker puts it ahead of the new message,
 framed as history rather than instructions. The annotation is readable by anyone who can get
 pods in the install namespace, and the copy of the user's text on it isn't cleared at
@@ -2367,7 +2374,7 @@ reports in order (`pushedReportsPerConversation`), each with the text (cut to 64
 `lib.PushedReportTextCap`, with a note) and, for a console report, the root of the task it reported on, over at most 1024
 conversations (`pushedReportsConversationsMax`) and 32 MiB of text in all
 (`pushedReportsBytesMax`); past either bound the conversation least recently posted a report to is
-forgotten whole, so the cache holds at most 32 MiB or one conversation (the per-conversation bounds
+forgotten whole from memory (its stored row still serves it, below), so the cache holds at most 32 MiB or one conversation (the per-conversation bounds
 alone would allow 1024 × 8 × 64 KiB). A human turn, on any route, that names a task (the console
 frame's `replyTo`, or the inject door's, read as its chain's root) carries the newest report kept on that root, as often
 as a turn names it; a human turn that opens a task in a chat thread names no task and carries the
@@ -2378,11 +2385,22 @@ bus (the session at work there answers it; a report kept since that task opened 
 either), so the next opening turn there is not under a report it was not about (the executor's
 session keeps what that turn was shown, and the next turn is as likely to be about the next report,
 or the alert the thread hangs under, as about this one; the bridge's own lookup serves it, as it did
-before); a turn naming none anywhere else carries nothing. The turn's submission gets it as a
+before); a turn naming none anywhere else carries nothing. A thread on its own session pod is the exception: every opening turn there carries the thread's newest report within 14 days, neither a turn nor a steer forgets it, and the pod frames a report it was already shown only once. The turn's submission gets it as a
 `pushedReport` part (`spec-a2a-payloads.md`), which the hermes-bridge frames ahead of the words on
-the platform route, the install's default; the a2a-worker, which runs session pods and profile
-tasks, reads text parts only and does not frame it yet. Process memory: a restart forgets every report, and a reply then falls back to the
-executor's own lookup (`a2a/docs/hermes-bridge.md`).
+the platform route, the install's default, and the a2a-worker frames the same way on the session
+route (`lib.FrameReport`). Memory is the first read; each report is also
+stored in the gateway's `session-state` bucket under `report.<sha256 of chat id and thread id>`
+(`lib.ReportRecord`, at the addresses `lib.ReportAddresses` gives, which are the hermes-bridge's
+incident addresses): a thread's newest report at the thread's address, a console report at
+`(key, key#root)`. A read memory has nothing for falls back to the bucket, so a reply after a restart
+or a failover still carries its report, and the first opening turn in a thread after one carries the
+thread's newest report once (memory's note of what it forgot does not survive the process). Writes
+are fenced by the gateway term as session records are and replace only the relay's own rows; the
+active gateway prunes rows past 14 days (session-kv's incident retention) and the oldest past
+4096 rows or 32 MiB. A report the inject door's plant route planted stays in its own in-memory cache
+and is never stored: it is an eval's test plant, and must not outlive the run. A bucket error leaves
+the turn on memory alone, and a reply memory and the bucket miss falls back to the executor's own
+lookup (`a2a/docs/hermes-bridge.md`).
 
 A notify is not a task. It mints no capability, starts no executor, opens no session and
 carries no `authority` block; the requester rules above do not apply, because nobody
@@ -3332,7 +3350,8 @@ owns): it verifies Bot Framework's JWT against Microsoft's published keys, pins 
 posts the activity to the broker's intake under a role that reaches that one route by POST
 (`teams-inbound`). It answers each activity the broker queues "accepted", except a message
 action's click, which it answers with the dialog Teams waits for ("The message shortcut"). The authority block still names what the gateway itself checked
-(`teams-relay+allowlist`); the JWT was verified a pod earlier, by the receiver.
+(`teams-relay+allowlist`); the JWT was verified a pod earlier, by the receiver. A second delivery
+method for the receiver, Microsoft's socket mode, is proposed in [teams-socket-mode.md](teams-socket-mode.md).
 
 Identity is Chat's rule with one allowance: the Entra object id Bot Framework asserts
 (`from.aadObjectId`, immutable; never the display name or UPN) is the principal, gated by
@@ -3978,8 +3997,10 @@ with neither door armed; it renders on every install now so that it is not (deci
 10/6 on #2473). It is Ingress-only. The gateway's own dials are governed by a second policy,
 `<name>-a2a-gateway-egress` (#6553), which renders and goes with the fence: cluster DNS, the
 bus's client port, the broker's port, the Kubernetes API server, and TCP 443 except to private,
-link-local and shared addresses, for Slack, Discord and the A2A door's token check. Google Chat
-reaches Google through the broker's relay.
+link-local and shared addresses, for Slack, Discord and the A2A door's token check, and, on an
+install whose memory provider is Hindsight-backed, hindsight-api's port, for the per-user memory
+the gateway recalls and retains for the session route. Google Chat reaches Google through the
+broker's relay.
 
 `/readyz` is the kubelet's: the operator's readinessProbe reads it every 5 seconds. It answers 200
 once the gateway has bound its event relay and 503 until then, with the reason as the body

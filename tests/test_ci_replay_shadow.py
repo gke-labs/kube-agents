@@ -551,9 +551,16 @@ class DeployWiringTest(unittest.TestCase):
 
     def test_the_build_gets_the_proxy_uri_only_when_on(self):
         self.assertIn('${A2A_BUILD_SUBSTITUTIONS}${REPLAY_SHADOW_BUILD_SUBSTITUTIONS}"', self.text)
-        self.assertIn('REPLAY_SHADOW_BUILD_SUBSTITUTIONS=",_REPLAY_SHADOW_PROXY_URI=${REPLAY_SHADOW_PROXY_URI}"',
-                      self.text)
+        self.assertIn('REPLAY_SHADOW_BUILD_SUBSTITUTIONS=",_REPLAY_SHADOW_PROXY_URI=${REPLAY_SHADOW_PROXY_URI}'
+                      '${REPLAY_SHADOW_CONTEXT_SUBSTITUTION}"', self.text)
         self.assertIn('REPLAY_SHADOW_PROXY_URI="${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}:${TAG}"', self.text)
+
+    def test_the_base_context_is_staged_after_the_proxy_uri_and_before_the_build(self):
+        stage = self.lines.index("stage_replay_proxy_base . || exit 1")
+        uri = self.lines.index('  REPLAY_SHADOW_PROXY_URI="${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}:${TAG}"')
+        build = next(i for i, l in enumerate(self.lines) if "gcloud builds submit" in l and not l.lstrip().startswith("#"))
+        self.assertLess(uri, stage)
+        self.assertLess(stage, build)
 
     def test_the_install_expands_the_values_and_is_the_only_upgrade(self):
         install = self.text[self.text.index('helm upgrade --install "${HELM_RELEASE_NAME}"'):]
@@ -570,21 +577,31 @@ class CloudBuildStepTest(unittest.TestCase):
     def setUp(self):
         config = yaml.safe_load(_CLOUDBUILD.read_text())
         self.assertEqual(config["substitutions"]["_REPLAY_SHADOW_PROXY_URI"], "")
+        self.context_default = config["substitutions"]["_REPLAY_SHADOW_PROXY_CONTEXT"]
+        self.assertEqual(self.context_default, ".")
         [step] = [s for s in config["steps"] if s.get("id") == "replay-shadow-proxy"]
         self.assertEqual(step["waitFor"], ["-"])
         self.script = step["args"][1]
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         docker = pathlib.Path(self.tmp, "docker")
-        docker.write_text('#!/usr/bin/env bash\necho "$*" >> "$DOCKER_CALLS"\n')
+        docker.write_text('#!/usr/bin/env bash\necho "$*" >> "$DOCKER_CALLS"\npwd >> "$DOCKER_DIRS"\n')
         docker.chmod(0o755)
         self.calls = pathlib.Path(self.tmp, "calls")
+        self.dirs = pathlib.Path(self.tmp, "dirs")
+        # The build's /workspace: the upload, with a base context dir inside it.
+        self.workspace = pathlib.Path(self.tmp, "workspace")
+        (self.workspace / ".replay-proxy-base").mkdir(parents=True)
 
-    def _run(self, uri):
-        # $_DOCKER_HUB_MIRROR takes its declared default, as Cloud Build fills an unset substitution.
-        script = self.script.replace("$_REPLAY_SHADOW_PROXY_URI", uri).replace("$_DOCKER_HUB_MIRROR", _DOCKER_HUB_MIRROR)
-        env = {"PATH": f"{self.tmp}:/usr/bin:/bin", "DOCKER_CALLS": str(self.calls)}
-        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    def _run(self, uri, context=None):
+        # $_DOCKER_HUB_MIRROR and $_REPLAY_SHADOW_PROXY_CONTEXT take their declared defaults, as
+        # Cloud Build fills an unset substitution.
+        script = (self.script.replace("$_REPLAY_SHADOW_PROXY_URI", uri)
+                  .replace("$_DOCKER_HUB_MIRROR", _DOCKER_HUB_MIRROR)
+                  .replace("$_REPLAY_SHADOW_PROXY_CONTEXT", context or self.context_default))
+        env = {"PATH": f"{self.tmp}:/usr/bin:/bin", "DOCKER_CALLS": str(self.calls), "DOCKER_DIRS": str(self.dirs)}
+        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                              cwd=self.workspace)
 
     def test_empty_uri_is_a_no_op(self):
         proc = self._run("")
@@ -600,6 +617,158 @@ class CloudBuildStepTest(unittest.TestCase):
             f" --build-arg PYTHON_IMAGE={_DOCKER_HUB_MIRROR}/library/python .",
             f"push {uri}",
         ])
+        self.assertEqual(set(self.dirs.read_text().splitlines()), {str(self.workspace.resolve())})
+
+    def test_a_context_builds_the_same_command_from_inside_it(self):
+        uri = "us-central1-docker.pkg.dev/p/kube-agents/replay-proxy-shadow:t1"
+        proc = self._run(uri, context=".replay-proxy-base")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.calls.read_text().splitlines()[0],
+                         f"build --platform linux/amd64 -t {uri} -f hack/replay-proxy/Dockerfile"
+                         f" --build-arg PYTHON_IMAGE={_DOCKER_HUB_MIRROR}/library/python .")
+        self.assertEqual(set(self.dirs.read_text().splitlines()),
+                         {str((self.workspace / ".replay-proxy-base").resolve())})
+
+    def test_a_context_that_is_not_there_fails_the_step(self):
+        proc = self._run("us-central1-docker.pkg.dev/p/kube-agents/replay-proxy-shadow:t1", context=".missing")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(self.calls.exists())
+
+
+def _git(cwd, *args):
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+    return subprocess.run(["git", "-C", str(cwd), *args], env=env, check=True, capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL).stdout.strip()
+
+
+class StageReplayProxyBaseTest(unittest.TestCase):
+    """EVAL_REPLAY_PROXY_FROM_BASE: the proxy's build context from PULL_BASE_SHA, or nothing."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.src = self.tmp / "src"
+        self.src.mkdir()
+        _git(self.src, "init", "-q", "-b", "main")
+        files = {
+            "hack/replay-proxy/Dockerfile": "FROM scratch\n",
+            "hack/replay-proxy/normalizer.py": 'NORMALIZER_VERSION = "base0000base0000"\n',
+            "agents/chat/defaults/plugins/common/redactor.py": "",
+            "agents/platform/scripts/worker_transcript.py": "",
+            "bench/kube_agents_bench/shell_words.py": "",
+            "README.md": "base\n",
+        }
+        for name, body in files.items():
+            (self.src / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.src / name).write_text(body)
+        _git(self.src, "add", "-A")
+        _git(self.src, "commit", "-q", "-m", "base")
+        self.base = _git(self.src, "rev-parse", "HEAD")
+        # The pull request loosens the normalizer and keeps the version string.
+        (self.src / "hack/replay-proxy/normalizer.py").write_text(
+            'NORMALIZER_VERSION = "base0000base0000"\nLOOSENED = True\n')
+        _git(self.src, "commit", "-q", "-am", "pull request")
+        self.base_tree = _git(self.src, "rev-parse", f"{self.base}:hack/replay-proxy")
+
+    def _stage(self, repo, **env):
+        script = ("set -euo pipefail\n" + _lifted("stage_replay_proxy_base")
+                  + 'rc=0\nstage_replay_proxy_base "$1" || rc=$?\necho "rc=${rc}"\n'
+                  + 'echo "sub=${REPLAY_SHADOW_CONTEXT_SUBSTITUTION}"\n')
+        full = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1", "REPLAY_SHADOW_ACTIVE": "true", "PULL_BASE_SHA": self.base,
+                "EVAL_REPLAY_PROXY_FROM_BASE": "true"}
+        for key, value in env.items():
+            if value is None:
+                full.pop(key, None)
+            else:
+                full[key] = value
+        proc = subprocess.run([shutil.which("bash"), "-c", script, "stage", str(repo)], env=full,
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        values = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line and
+                      line.split("=", 1)[0] in ("rc", "sub"))
+        return values, proc.stdout + proc.stderr
+
+    def _context(self, repo):
+        return pathlib.Path(repo, ".replay-proxy-base")
+
+    def test_off_sets_nothing_and_extracts_nothing(self):
+        for value in (None, "false"):
+            with self.subTest(value=value):
+                values, _ = self._stage(self.src, EVAL_REPLAY_PROXY_FROM_BASE=value)
+                self.assertEqual(values, {"rc": "0", "sub": ""})
+                self.assertFalse(self._context(self.src).exists())
+
+    def test_a_switch_that_is_not_true_or_false_is_refused(self):
+        values, out = self._stage(self.src, EVAL_REPLAY_PROXY_FROM_BASE="yes")
+        self.assertEqual(values, {"rc": "1", "sub": ""})
+        self.assertIn("must be true or false", out)
+
+    def test_on_without_a_proxy_has_nothing_to_pin(self):
+        values, out = self._stage(self.src, REPLAY_SHADOW_ACTIVE="false")
+        self.assertEqual(values, {"rc": "0", "sub": ""})
+        self.assertIn("nothing to pin", out)
+        self.assertFalse(self._context(self.src).exists())
+
+    def test_on_builds_from_the_base_tree_not_the_checkout(self):
+        values, out = self._stage(self.src)
+        self.assertEqual(values, {"rc": "0", "sub": ",_REPLAY_SHADOW_PROXY_CONTEXT=.replay-proxy-base"})
+        ctx = self._context(self.src)
+        self.assertEqual((ctx / "hack/replay-proxy/normalizer.py").read_text(),
+                         'NORMALIZER_VERSION = "base0000base0000"\n')
+        for name in ("hack/replay-proxy/Dockerfile", "agents/chat/defaults/plugins/common/redactor.py",
+                     "agents/platform/scripts/worker_transcript.py", "bench/kube_agents_bench/shell_words.py"):
+            self.assertTrue((ctx / name).is_file(), name)
+        self.assertFalse((ctx / "README.md").exists())
+        self.assertIn(f"PULL_BASE_SHA={self.base}", out)
+        self.assertIn(f"tree {self.base_tree}", out)
+        self.assertIn("NORMALIZER_VERSION base0000base0000", out)
+
+    def test_on_replaces_a_stale_context(self):
+        stale = self._context(self.src) / "hack/replay-proxy/stale.py"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("")
+        values, _ = self._stage(self.src)
+        self.assertEqual(values["rc"], "0")
+        self.assertFalse(stale.exists())
+
+    def test_on_without_a_base_is_refused(self):
+        for value in (None, "", "main"):
+            with self.subTest(value=value):
+                values, out = self._stage(self.src, PULL_BASE_SHA=value)
+                self.assertEqual(values, {"rc": "1", "sub": ""})
+                self.assertIn("needs PULL_BASE_SHA", out)
+                self.assertFalse(self._context(self.src).exists())
+
+    def test_a_shallow_checkout_fetches_the_base(self):
+        _git(self.src, "config", "uploadpack.allowAnySHA1InWant", "true")
+        clone = self.tmp / "clone"
+        _git(self.tmp, "clone", "-q", "--depth", "1", f"file://{self.src}", str(clone))
+        with self.assertRaises(subprocess.CalledProcessError):
+            _git(clone, "cat-file", "-e", f"{self.base}^{{commit}}")
+        values, _ = self._stage(clone)
+        self.assertEqual(values["rc"], "0")
+        self.assertEqual((self._context(clone) / "hack/replay-proxy/normalizer.py").read_text(),
+                         'NORMALIZER_VERSION = "base0000base0000"\n')
+
+    def test_a_base_that_cannot_be_fetched_is_refused_not_replaced_by_the_checkout(self):
+        values, out = self._stage(self.src, PULL_BASE_SHA="0" * 40)
+        self.assertEqual(values, {"rc": "1", "sub": ""})
+        self.assertIn("could not be fetched", out)
+        self.assertFalse(self._context(self.src).exists())
+
+    def test_the_paths_cover_every_file_the_dockerfile_copies(self):
+        text = (_ROOT / "hack/replay-proxy/Dockerfile").read_text().replace("\\\n", " ")
+        sources = [arg for line in text.splitlines() if line.startswith("COPY ")
+                   for arg in line.split()[1:-1] if not arg.startswith("--")]
+        self.assertTrue(sources)
+        [paths_line] = re.findall(r"^readonly REPLAY_PROXY_BASE_PATHS=\((.*)\)$", _CI_ENV.read_text(), re.MULTILINE)
+        paths = paths_line.split()
+        for source in sources:
+            with self.subTest(source=source):
+                self.assertTrue(any(source == p or source.startswith(p + "/") for p in paths), source)
 
 
 class _LifecycleBase(unittest.TestCase):

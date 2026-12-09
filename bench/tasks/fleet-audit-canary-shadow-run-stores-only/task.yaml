@@ -1,7 +1,7 @@
-# PARKED — a KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py, on no
-# roster: no shared lane enables the fleet-audit profile, schedules and the
-# cluster profile's `unattended` tier. Held twin pull requests run it; #7832
-# moves it onto a nightly shard, and #7966 and #7832 take its three greens.
+# On the fleet-audit lane (hack/eval/fleet-audit-lane-cases.txt, #7832), the
+# one lane whose install enables the fleet-audit profile, schedules and the
+# cluster profile's `unattended` tier: its nightly periodic runs this case in
+# place of the nightly matrix, and its runs are this case's greens (#7966).
 #
 # Domain: fleet audits. Journey: the compliance-audit canary, the operator's
 # first built-in schedule (#5620), runs the compliance audit in shadow on the

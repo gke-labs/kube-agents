@@ -1,7 +1,5 @@
 package lib
 
-import "strings"
-
 // Session consumer naming — the contract between a session worker and the
 // grants the auth callout mints for it.
 //
@@ -207,23 +205,6 @@ func SessionConsumerName(session, role string) string {
 // /readyz and /healthz on. The operator's readiness probe names it, so the
 // two ends share this number.
 const ProfileWorkerStatusPort = 8080
-
-// The older Claude Code session home's names: its persona file and skills
-// directory. Nothing builds that home now (cmd/session-persona writes the
-// core-agent tree); these go with the dormant Claude Code code (#7795).
-const (
-	SessionHomePersonaFile = "CLAUDE.md"
-	SessionHomeSkillsDir   = "skills"
-)
-
-// SessionHomeCovers reports whether a path relative to the session pod's
-// Claude Code home is part of what the image shipped there, and so what its
-// build-time content manifest covers: the persona file and everything under
-// the skills directory. The harness's own state beside them is not.
-func SessionHomeCovers(rel string) bool {
-	return rel == SessionHomePersonaFile || rel == SessionHomeSkillsDir ||
-		strings.HasPrefix(rel, SessionHomeSkillsDir+"/")
-}
 
 // ProfilePersonaDir is where a profile pod mounts its persona, read-only
 // (#3662). The operator's profilepod.PersonaMountPath is the same path.

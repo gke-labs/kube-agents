@@ -1,5 +1,7 @@
 """Tests for package_release_bundle.sh verifying offline bundle and archive creation."""
 
+import hashlib
+import json
 import os
 import pathlib
 import re
@@ -18,9 +20,12 @@ from tests.testing.common import (
 from tests.testing.release import (
     MOCK_RELEASE_BUNDLE_VERSION,
     MOCK_TARGET_RELEASE_VERSION,
+    create_mock_docker_binary,
     create_mock_go_binary,
     create_mock_helm_binary,
     create_mock_syft_binary,
+    empty_vex_statements_file,
+    link_python3,
 )
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -29,6 +34,7 @@ _PACKAGE_SCRIPT = _REPO_ROOT / "scripts" / "release" / "package_release_bundle.s
 
 class PackageReleaseBundleTest(unittest.TestCase):
     def _run_script(self, args, env=None, bin_dir=None):
+        env = {"VEX_STATEMENTS_FILE": empty_vex_statements_file(self), **(env or {})}
         full_env = get_isolated_test_env(overrides=env, bin_dir=bin_dir)
         return subprocess.run(
             ["bash", str(_PACKAGE_SCRIPT), *args],
@@ -82,7 +88,7 @@ class PackageReleaseBundleTest(unittest.TestCase):
 
     def test_unresolvable_commit_fails(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            bin_dir = create_minimal_tools_bin(temp_dir)
+            bin_dir = link_python3(create_minimal_tools_bin(temp_dir))
             proc = self._run_script(
                 ["99.99.99"],
                 env={"PATH": str(bin_dir), "REGISTRY_PREFIX": MOCK_DEFAULT_REGISTRY_PREFIX},
@@ -92,7 +98,7 @@ class PackageReleaseBundleTest(unittest.TestCase):
 
     def test_invalid_target_commit_fails(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            bin_dir = create_minimal_tools_bin(temp_dir)
+            bin_dir = link_python3(create_minimal_tools_bin(temp_dir))
             proc = self._run_script(
                 [MOCK_TARGET_RELEASE_VERSION],
                 env={
@@ -104,10 +110,163 @@ class PackageReleaseBundleTest(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("Explicit TARGET_COMMIT 'not-a-valid-commit-hash' is not a valid commit", proc.stderr)
 
+    _VEX_STATEMENTS = {
+        "statements": [
+            {
+                "vulnerability": "CVE-2026-33333",
+                "images": ["k8s-operator"],
+                "status": "affected",
+                "action_statement": "No upstream fix exists.",
+                "assessed": "2026-12-01",
+                "applies_from": "0.1.0",
+            }
+        ]
+    }
+    _VEX_ASSET = f"kube-agents-{MOCK_RELEASE_BUNDLE_VERSION}.openvex.json"
+
+    def _commit_carrying_statements(self, statements):
+        """A commit like HEAD whose statements file holds `statements`, on no branch.
+
+        The release keeps a statement only when the release commit's own copy
+        of the file carries it. Built with plumbing and a throwaway index, so
+        the working tree, the index and every ref of this checkout stay as
+        they are; the commit is unreachable and git prunes it in time.
+        """
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env = {**os.environ, "GIT_INDEX_FILE": str(pathlib.Path(temp_dir) / "index")}
+            env.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com"})
+            env.update({"GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"})
+
+            def git(*args, stdin=None):
+                return subprocess.run(
+                    ["git", "-C", str(_REPO_ROOT), *args], input=stdin, env=env, check=True, capture_output=True, text=True
+                ).stdout.strip()
+
+            git("read-tree", "HEAD")
+            blob = git("hash-object", "-w", "--stdin", stdin=json.dumps(statements))
+            git("update-index", "--add", "--cacheinfo", f"100644,{blob},scripts/release/openvex_statements.json")
+            return git("commit-tree", git("write-tree"), "-p", "HEAD", "-m", "test: a candidate with a statement")
+
+    def _package(self, temp_dir, statements, target_commit, with_docker=True):
+        temp_path = pathlib.Path(temp_dir)
+        bin_dir = link_python3(create_minimal_tools_bin(temp_dir))
+        create_mock_helm_binary(bin_dir)
+        create_mock_syft_binary(bin_dir)
+        create_mock_go_binary(bin_dir)
+        if with_docker:
+            create_mock_docker_binary(
+                bin_dir,
+                image_digests={
+                    f"{MOCK_DEFAULT_REGISTRY_PREFIX}/k8s-operator:{MOCK_RELEASE_BUNDLE_VERSION}": "sha256:" + "e" * 64
+                },
+            )
+        source = temp_path / "statements.json"
+        source.write_text(statements if isinstance(statements, str) else json.dumps(statements))
+        return self._run_script(
+            [MOCK_RELEASE_BUNDLE_VERSION],
+            env={
+                "PATH": str(bin_dir),
+                "DIST_DIR": str(temp_path / "dist"),
+                "CI": "true",
+                "REGISTRY_PREFIX": MOCK_DEFAULT_REGISTRY_PREFIX,
+                "TARGET_COMMIT": target_commit,
+                "VEX_STATEMENTS_FILE": str(source),
+            },
+        )
+
+    def _head(self):
+        return subprocess.check_output(["git", "-C", str(_REPO_ROOT), "rev-parse", "HEAD"], text=True).strip()
+
+    def test_openvex_document_is_packaged_and_listed_in_the_checksums(self):
+        """checksums.txt lists the document, so the checksum verification covers it beside its own signature."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            dist_dir = pathlib.Path(temp_dir) / "dist"
+            proc = self._package(temp_dir, self._VEX_STATEMENTS, self._commit_carrying_statements(self._VEX_STATEMENTS))
+            self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+
+            document = dist_dir / self._VEX_ASSET
+            self.assertTrue(document.exists(), "OpenVEX document should exist")
+            (statement,) = json.loads(document.read_text())["statements"]
+            self.assertEqual(statement["vulnerability"]["name"], "CVE-2026-33333")
+            self.assertIn("e" * 64, statement["products"][0]["@id"])
+            listed = dict(
+                reversed(line.split(maxsplit=1)) for line in (dist_dir / "checksums.txt").read_text().splitlines()
+            )
+            self.assertEqual(listed.get(self._VEX_ASSET), hashlib.sha256(document.read_bytes()).hexdigest())
+
+    def test_statement_the_packaged_commit_does_not_carry_is_not_packaged(self):
+        """The statement is in the checkout's file and not in the file of the commit being released."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            candidate = self._commit_carrying_statements({"statements": []})
+            proc = self._package(temp_dir, self._VEX_STATEMENTS, candidate)
+            self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            self.assertEqual(list((pathlib.Path(temp_dir) / "dist").glob("*.openvex.json")), [])
+
+    def test_second_run_with_no_statement_removes_the_first_runs_document_and_signature(self):
+        """Two runs for one version in one folder: the first run's document is not the second run's."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            dist_dir = pathlib.Path(temp_dir) / "dist"
+            candidate = self._commit_carrying_statements(self._VEX_STATEMENTS)
+            first = self._package(temp_dir, self._VEX_STATEMENTS, candidate)
+            self.assertEqual(first.returncode, 0, f"STDOUT:\n{first.stdout}\nSTDERR:\n{first.stderr}")
+            document = dist_dir / self._VEX_ASSET
+            self.assertTrue(document.exists())
+            # What the signing step leaves beside it.
+            bundle = dist_dir / f"{self._VEX_ASSET}.bundle"
+            bundle.write_text("signature of the first run's document")
+
+            second = self._package(temp_dir, {"statements": []}, candidate)
+            self.assertEqual(second.returncode, 0, f"STDOUT:\n{second.stdout}\nSTDERR:\n{second.stderr}")
+            self.assertFalse(document.exists(), "the first run's document should be removed")
+            self.assertFalse(bundle.exists(), "the first run's signature should be removed")
+            self.assertNotIn("openvex", (dist_dir / "checksums.txt").read_text())
+
+    def test_rerun_with_the_same_statement_drops_the_signature_of_the_earlier_document(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            dist_dir = pathlib.Path(temp_dir) / "dist"
+            candidate = self._commit_carrying_statements(self._VEX_STATEMENTS)
+            self.assertEqual(self._package(temp_dir, self._VEX_STATEMENTS, candidate).returncode, 0)
+            bundle = dist_dir / f"{self._VEX_ASSET}.bundle"
+            bundle.write_text("signature of the first run's document")
+            self.assertEqual(self._package(temp_dir, self._VEX_STATEMENTS, candidate).returncode, 0)
+            self.assertTrue((dist_dir / self._VEX_ASSET).exists())
+            self.assertFalse(bundle.exists(), "the signing step makes the bundle again for the new document")
+
+    def test_failed_openvex_generation_fails_the_bundle(self):
+        """A source the generator refuses stops the release step; nothing is promoted."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            proc = self._package(temp_dir, '{"statements": [{}]}', self._head(), with_docker=False)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("ERROR: statements[0]", proc.stderr)
+            self.assertFalse((pathlib.Path(temp_dir) / "dist" / "checksums.txt").exists())
+
+    def test_no_openvex_document_is_packaged_when_no_statement_applies(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bin_dir = link_python3(create_minimal_tools_bin(temp_dir))
+            dist_dir = pathlib.Path(temp_dir) / "dist"
+            create_mock_helm_binary(bin_dir)
+            create_mock_syft_binary(bin_dir)
+            create_mock_go_binary(bin_dir)
+            head_commit = subprocess.check_output(["git", "-C", str(_REPO_ROOT), "rev-parse", "HEAD"], text=True).strip()
+
+            proc = self._run_script(
+                [MOCK_RELEASE_BUNDLE_VERSION],
+                env={
+                    "PATH": str(bin_dir),
+                    "DIST_DIR": str(dist_dir),
+                    "CI": "true",
+                    "REGISTRY_PREFIX": MOCK_DEFAULT_REGISTRY_PREFIX,
+                    "TARGET_COMMIT": head_commit,
+                },
+            )
+            self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            self.assertEqual(list(dist_dir.glob("*.openvex.json")), [])
+            self.assertNotIn("openvex", (dist_dir / "checksums.txt").read_text())
+
     def test_successful_bundle_packaging(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = pathlib.Path(temp_dir)
-            bin_dir = create_minimal_tools_bin(temp_dir)
+            bin_dir = link_python3(create_minimal_tools_bin(temp_dir))
             dist_dir = temp_path / "dist"
 
             create_mock_helm_binary(bin_dir)
@@ -250,7 +409,7 @@ class PackageReleaseBundleTest(unittest.TestCase):
     def test_failed_kube_agents_mcp_build_is_left_out_of_the_checksums(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = pathlib.Path(temp_dir)
-            bin_dir = create_minimal_tools_bin(temp_dir)
+            bin_dir = link_python3(create_minimal_tools_bin(temp_dir))
             dist_dir = temp_path / "dist"
 
             create_mock_helm_binary(bin_dir)
@@ -281,7 +440,7 @@ class PackageReleaseBundleTest(unittest.TestCase):
     def test_idempotent_rerun(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = pathlib.Path(temp_dir)
-            bin_dir = create_minimal_tools_bin(temp_dir)
+            bin_dir = link_python3(create_minimal_tools_bin(temp_dir))
             dist_dir = temp_path / "dist"
 
             create_mock_helm_binary(bin_dir)
@@ -332,7 +491,7 @@ class PackageReleaseBundleTest(unittest.TestCase):
                 untracked_tf_file.write_text("LEAK")
 
                 temp_path = pathlib.Path(temp_dir)
-                bin_dir = create_minimal_tools_bin(temp_dir)
+                bin_dir = link_python3(create_minimal_tools_bin(temp_dir))
                 dist_dir = temp_path / "dist"
                 create_mock_helm_binary(bin_dir)
                 create_mock_syft_binary(bin_dir)

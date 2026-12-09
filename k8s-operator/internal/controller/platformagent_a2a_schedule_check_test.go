@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"os"
 	"slices"
 	"testing"
 
@@ -23,8 +24,15 @@ func TestTheGatewayReadsAgentSchedulesExactlyWithTheReconciler(t *testing.T) {
 		}
 		return out
 	}
-	for value, on := range map[string]bool{"true": true, "false": false} {
+	// Unset is the default, on (#8262): the render that turns schedules on
+	// arms the check with them, whichever way they were turned on.
+	for value, on := range map[string]bool{"true": true, "false": false, "<unset>": true} {
 		t.Setenv(AgentSchedulesEnvVar, value)
+		if value == "<unset>" {
+			if err := os.Unsetenv(AgentSchedulesEnvVar); err != nil {
+				t.Fatal(err)
+			}
+		}
 		agent := a2aTestAgent()
 		got := scheduleRules(buildA2AGatewayRole(agent).Rules)
 		want := []rbacv1.PolicyRule{{APIGroups: []string{agentv1alpha1.GroupVersion.Group}, Resources: []string{"agentschedules"}, Verbs: []string{"get", "list", "watch"}}}

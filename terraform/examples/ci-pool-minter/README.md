@@ -55,7 +55,7 @@ terraform output manual_steps
 
 `terraform plan` before every apply is the check that matters. Onboarding a project that has not been onboarded yet is a create-only plan; **any `destroy` line means the wrong state is loaded** — stop and fix the workspace or the backend prefix rather than confirming.
 
-A project `gitops_repo_for_project()` maps is expected to have this applied, in its own workspace, with the App PEM imported — `gcloud kms keys versions list --location us-central1 --keyring github-token-minter-keyring --key github-token-minter-key --project <project>` shows one `ENABLED` `RSA_SIGN_PKCS1_2048_SHA256` version — and `scripts/verify_ci_pool_project.py` is the check for any one project rather than this paragraph. Applied is not the same as leasable: which projects a presubmit can draw is the Boskos roster, which a project joins after this apply rather than before. The next project onboarded is the create-only case above, in a workspace of its own, and step 2 below has no key to import into until that apply lands.
+A project `gitops_repo_for_project()` maps is expected to have this applied, in its own workspace, with the App PEM imported — `gcloud kms keys versions list --location us-central1 --keyring github-token-minter-keyring --key github-token-minter-key --project <project>` shows the version the project's row of `hack/eval/minter-apps.txt` names as an `ENABLED` `RSA_SIGN_PKCS1_2048_SHA256` version — and `scripts/verify_ci_pool_project.py` is the check for any one project rather than this paragraph. Applied is not the same as leasable: which projects a presubmit can draw is the Boskos roster, which a project joins after this apply rather than before. The next project onboarded is the create-only case above, in a workspace of its own, and step 2 below has no key to import into until that apply lands.
 
 `location` and `namespace` default to the values `hack/ci-env.sh` uses (`us-central1`, `kubeagents-system`) and should only be overridden if that file changes: the chart derives the KMS key path from `platformAgent.harness.location`, which `hack/ci-deploy.sh` sets from `REGION`.
 
@@ -67,20 +67,22 @@ Two steps are human-only, and the minter does not work until both are done. `ter
 
 **1. Install the GitHub App on the project's GitOps repository.** A GitHub App installation is not a GCP resource, and creating one needs org-admin rights on the organisation that hosts the pool's repositories. Grant `contents: write`, `pull_requests: write` and `issues: write` on that repository only.
 
-**This is already done for every project onboarded so far.** The pool is served by one App — its numeric ID is `APP_ID` in `scripts/provision_ci_pool_project.sh` — installed on each project's GitOps repository and nothing else. The query below is the list, rather than a copy of it kept here to go stale:
+**This is already done for every project onboarded so far.** A project's App is its row of `hack/eval/minter-apps.txt` ([`docs/ci-pool-projects.md`](../../../docs/ci-pool-projects.md) 5.2) — the first row's numeric ID is `APP_ID` in `scripts/provision_ci_pool_project.sh` — installed on each of its projects' GitOps repositories, and on a project's project repository once it has one (section 5.14 there: a project onboarded before that step gets it by hand), and nothing else (the first App's installation also keeps a moved project's repositories until no checkout older than its row can deploy it). The query below is the list, rather than a copy of it kept here to go stale:
 
 ```bash
 # The organisation half of a gitops_repo_for_project() entry; one organisation hosts every pool repository.
 GITOPS_ORG="$(sed -nE 's#^[[:space:]]+kube-agents-evals[-0-9]*\) echo "([^/]+)/.*#\1#p' ../../../hack/ci-deploy.sh | head -1)"
-APP_ID="$(sed -n 's/^APP_ID="\(.*\)"$/\1/p' ../../../scripts/provision_ci_pool_project.sh)"
-gh api "/orgs/${GITOPS_ORG}/installations" \
-  --jq ".installations[] | select(.app_id==${APP_ID}) |
-        {app_slug, repository_selection, permissions}"
+# One App per row of the table; each must read "selected".
+sed -e 's/#.*//' ../../../hack/eval/minter-apps.txt | awk 'NF {print $1}' | while read -r APP_ID; do
+  gh api --paginate "/orgs/${GITOPS_ORG}/installations" \
+    --jq ".installations[] | select(.app_id==${APP_ID}) |
+          {app_slug, repository_selection, permissions}"
+done
 ```
 
 `repository_selection` must read `selected`. If it ever reads `all`, a presubmit can mint for every repository in the organisation and the boundary below is gone.
 
-This installation — not the minty rule, and not `hack/ci-deploy.sh` — is what actually bounds where an eval run can write. A presubmit builds and deploys the pull request's own chart, operator, and agent, so a pull request can in principle rewrite the rule ConfigMap or the resolution table; it cannot make the App mint a token for a repository the App is not installed on. Keep the installation list to the pool's GitOps repositories, and treat adding a repository to it as the security review.
+This installation — not the minty rule, and not `hack/ci-deploy.sh` — is what actually bounds where an eval run can write. A presubmit builds and deploys the pull request's own chart, operator, and agent, so a pull request can in principle rewrite the rule ConfigMap or the resolution table; it cannot make the App mint a token for a repository the App is not installed on. Keep the installation list to the pool's GitOps repositories and their project repositories, and treat adding a repository to it as the security review.
 
 A dedicated App rather than an existing one, deliberately. The organisation already hosts an all-repositories minter App used by the staging deployment, and pointing the pool at it would have meant three things: the staging App's signing key copied into every pool project's KMS, unreviewed presubmit code joining merged code as a caller of the same identity, and any rotation forced by an eval incident taking staging and autopush down with it. The pool's own App costs one creation and removes all three.
 
@@ -95,7 +97,7 @@ cd /tmp/minty && go run ./cmd/minty tools import-pk \
   -private-key=@/path/to/app-private-key.pem
 ```
 
-Confirm afterwards that version 1 is `ENABLED`:
+Confirm afterwards that version 1 is `ENABLED` (a new key's first import; a project whose row of `hack/eval/minter-apps.txt` names another version needs its App's key at that version, [`docs/ci-pool-projects.md`](../../../docs/ci-pool-projects.md) 5.2):
 
 ```bash
 gcloud kms keys versions list --key=github-token-minter-key \
@@ -105,6 +107,6 @@ gcloud kms keys versions list --key=github-token-minter-key \
 
 ## Turning the minter on in CI
 
-`hack/ci-deploy.sh` renders `githubMinter.enabled=false` until `EVAL_GITHUB_APP_ID` is set in the job environment, and that variable is the switch meaning "the two manual steps above are done for this project". Its value is the App's ID (`APP_ID` in `scripts/provision_ci_pool_project.sh`) and is the same for every pool project — one App serves the pool. What differs per project is the KMS key its PEM was imported into. The minter Deployment is part of the release `helm --wait` gates on, so enabling it before the key import fails every presubmit rather than degrading quietly.
+`hack/ci-deploy.sh` renders `githubMinter.enabled=false` until `EVAL_GITHUB_APP_ID` is set in the job environment, and that variable is the switch meaning "the two manual steps above are done for this project". Its value is the first minter App's ID (`APP_ID` in `scripts/provision_ci_pool_project.sh`) and is the same for every pool project; the App and key version a pool project is deployed with come from its row of `hack/eval/minter-apps.txt`. What differs per project is the KMS key its PEM was imported into. The minter Deployment is part of the release `helm --wait` gates on, so enabling it before the key import fails every presubmit rather than degrading quietly.
 
-The chart needs nothing else per project. `githubMinter.gsaName` and `githubMinter.allowedServiceAccount` both derive from `platformAgent.harness.projectId`, which `hack/ci-deploy.sh` sets to the leased project, so the rule comes out keyed on that project's `kubeagents-platform-gsa` automatically.
+Beyond the row's App and key version, the chart needs nothing else per project. `githubMinter.gsaName` and `githubMinter.allowedServiceAccount` both derive from `platformAgent.harness.projectId`, which `hack/ci-deploy.sh` sets to the leased project, so the rule comes out keyed on that project's `kubeagents-platform-gsa` automatically.

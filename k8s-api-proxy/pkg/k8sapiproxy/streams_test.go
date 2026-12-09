@@ -380,3 +380,151 @@ func TestMetricsRegisterRefusesAnUncheckedCollector(t *testing.T) {
 		t.Error("the proxy's own metrics are not served")
 	}
 }
+
+// servePanicking serves req and reports the value a panic in the handler carried, or nil.
+func servePanicking(h http.Handler, req *http.Request) (p any) {
+	defer func() { p = recover() }()
+	serve(h, req)
+	return nil
+}
+
+// A Close match that panics fails only the request it ran for: the Streams' lock is
+// released as the panic unwinds, so an unrelated request and another caller's stream are
+// still served. The Authorize hook holds the request between authentication and tracking,
+// so the recorded Close reaches it in track.
+func TestStreamsCloseMatchPanicInTrackLeavesTheProxyServing(t *testing.T) {
+	streams := NewStreams()
+	inHook, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	h, _, up, _ := newLimitedHandler(t, Config{
+		Streams: streams,
+		Authorize: func(attrs AuthorizeAttributes) error {
+			if attrs.Caller.Username == limitedCaller {
+				once.Do(func() { close(inHook) })
+				<-resume
+			}
+			return nil
+		},
+	})
+	panicked := make(chan any, 1)
+	go func() {
+		panicked <- servePanicking(h, callerRequest(context.Background(), limitedCaller, http.MethodGet, limitWatchPath))
+	}()
+	<-inHook
+	streams.Close(func(*CallerIdentity) bool { panic("match failed") })
+	close(resume)
+	select {
+	case p := <-panicked:
+		if p == nil {
+			t.Fatal("the watch whose Close match panicked did not panic")
+		}
+	case <-time.After(streamEndWait):
+		t.Fatal("the watch whose Close match panicked never returned")
+	}
+
+	list := make(chan *httptest.ResponseRecorder, 1)
+	go func() { list <- getAs(h, unlimitedCaller, limitPodsPath) }()
+	select {
+	case rec := <-list:
+		if rec.Code != http.StatusOK {
+			t.Errorf("an unrelated list after the panic: code = %d, want 200", rec.Code)
+		}
+	case <-time.After(streamEndWait):
+		t.Fatal("an unrelated list never returned after a Close match panicked: the lock is still held")
+	}
+	other := up.hold(context.Background(), h, unlimitedCaller, limitWatchPath)
+	if got := streams.Len(); got != 1 {
+		t.Errorf("%d streams tracked, want another caller's 1", got)
+	}
+	up.release()
+	<-other
+}
+
+// A Close match that panics part-way through the tracked streams releases the lock, and the
+// streams it had already matched are still ended, not left running untracked.
+func TestStreamsCloseMatchPanicInCloseEndsWhatItMatched(t *testing.T) {
+	streams := NewStreams()
+	h, _, up, _ := newLimitedHandler(t, Config{Streams: streams})
+	first := up.hold(context.Background(), h, limitedCaller, limitWatchPath)
+	second := up.hold(context.Background(), h, limitedCaller, limitLogPath)
+	calls := 0
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("Close did not carry the match's panic on to its caller")
+			}
+		}()
+		streams.Close(func(*CallerIdentity) bool {
+			if calls++; calls == 1 {
+				return true
+			}
+			panic("match failed")
+		})
+	}()
+	done := make(chan int, 1)
+	go func() { done <- streams.Len() }()
+	select {
+	case got := <-done:
+		if got != 1 {
+			t.Errorf("%d streams tracked after the panic, want the 1 the match never decided", got)
+		}
+	case <-time.After(streamEndWait):
+		t.Fatal("Len blocked after a Close match panicked: the lock is still held")
+	}
+	var left <-chan *httptest.ResponseRecorder
+	select {
+	case <-first:
+		left = second
+	case <-second:
+		left = first
+	case <-time.After(streamEndWait):
+		t.Fatal("neither stream ended, though the match returned true for one before it panicked")
+	}
+	select {
+	case <-left:
+		t.Error("both streams ended, though the match decided only one before it panicked")
+	default:
+		up.release()
+		<-left
+	}
+}
+
+// stallingUpstream holds every request until its context ends, then fails it with that
+// context's error: the upstream has not answered when the request is canceled.
+type stallingUpstream struct{ entered chan struct{} }
+
+func (u stallingUpstream) RoundTripCluster(_ context.Context, _ string, req *http.Request) (*http.Response, error) {
+	u.entered <- struct{}{}
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+// A stream Close ends after it is tracked and before the upstream answers gets the 401 a
+// stream Close reached before it was tracked gets, not a 502 naming the cluster.
+func TestStreamsCloseBeforeTheUpstreamAnswersIsRefused(t *testing.T) {
+	streams := NewStreams()
+	up, sink := stallingUpstream{entered: make(chan struct{}, 1)}, &recordingSink{}
+	h, _ := newTestHandler(t, Config{Streams: streams, Authenticator: headerAuthenticator{}, Upstream: up, Audit: sink})
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- getAs(h, limitedCaller, limitWatchPath) }()
+	<-up.entered
+	if got := streams.Close(isLimitedCaller); got != 1 {
+		t.Fatalf("Close ended %d streams, want the tracked watch", got)
+	}
+	var rec *httptest.ResponseRecorder
+	select {
+	case rec = <-done:
+	case <-time.After(streamEndWait):
+		t.Fatal("the closed watch never returned")
+	}
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), authFailedMessage) {
+		t.Errorf("code = %d body %q, want 401 with %q", rec.Code, rec.Body.String(), authFailedMessage)
+	}
+	if strings.Contains(rec.Body.String(), "could not reach") {
+		t.Errorf("body %q names an upstream failure", rec.Body.String())
+	}
+	ev := lastEvent(t, sink)
+	if ev.Outcome != OutcomeCanceled || !errors.Is(ev.Err, ErrStreamClosed) {
+		t.Errorf("audit = (%q, %v), want (%q, ErrStreamClosed)", ev.Outcome, ev.Err, OutcomeCanceled)
+	}
+}

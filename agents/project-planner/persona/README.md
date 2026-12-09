@@ -2,7 +2,7 @@
 
 The persona of the `project-planner` AgentProfile: a read-only profile that a chat session consults for the install's own history. It answers "is anyone already working on X?", "what happened last time with Y?", who owns a thing and what the team decided, from the managed repositories' issues and pull requests and the decision and lesson records in the GitOps repository's `knowledge/`. [`instructions.md`](instructions.md) is the answer it gives and the rules it keeps.
 
-It's published as the `persona-project-planner` image (`a2a/Dockerfile.persona-project-planner`): this directory under `/files`, on the base image that `images.json` pins for the persona images, as `persona-cluster`, `persona-tse` and `persona-fleet-audit` are. No chart value renders the profile yet.
+It's published as the `persona-project-planner` image (`a2a/Dockerfile.persona-project-planner`): this directory under `/files`, on the base image that `images.json` pins for the persona images, as `persona-cluster`, `persona-tse` and `persona-fleet-audit` are. The chart renders the profile when `profiles.projectPlanner.enabled` is set (`charts/kube-agents/README.md`).
 
 `skills_manifest.sha256` is this directory's content manifest, which the profile worker checks the image's files against at start ([Content manifest](../../../a2a/lib/persona/README.md#content-manifest)). After changing any file here, run `make persona-manifests` (or `make docs-generate`, which runs it) from the repository root; `a2a/cmd/persona`'s tests fail until the manifest matches.
 
@@ -15,7 +15,7 @@ It's published as the `persona-project-planner` image (`a2a/Dockerfile.persona-p
 
 ## What it needs before it runs
 
-Every version-control verb needs a task credential from the dispatcher. Today the dispatcher mints one for a profile task only when the task names a cluster, and a consult names none, so this persona's reads are refused until a credential for a task with no cluster exists. No chart value renders the profile in the meantime.
+Every version-control verb needs a task credential from the dispatcher, and a consult names no cluster. The profile's `spec.repositoryReads: true` (the chart's default for this profile) has the dispatcher mint its read-tier tasks a repository-read credential: the broker admits it to the version-control read verbs alone, and never to a write. Without the opt-in, every read is refused and the persona says it can't read.
 
 ## What it reads, and what it doesn't
 

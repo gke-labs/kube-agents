@@ -77,7 +77,7 @@ jobs:
   # The sweep runs as five shards on five runners (`test-shard`), and `test`
   # joins their coverage and carries the required check's name. On three
   # runners the slowest shard's sweep took 10 to 14 minutes on 2026-12-04,
-  # while the longest single file takes about six; five shards of about equal
+  # while the longest single file takes about five; five shards of about equal
   # time come out near that file's length, and a sixth gains nothing until the
   # file is shorter. The Makefile's PYTHON_TEST_SHARD says how a shard picks
   # its files.

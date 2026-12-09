@@ -291,21 +291,24 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # `credential-proxy` looks for the programs and the browser directory again,
 # since a later `apt-get install` in those stages could bring one back.
 #
-# Last, three bumps for fixes that Hermes' pins do not have yet. uv and npm
-# are tools the image keeps (the build below uses both, and a configured MCP
-# server may start through uvx or npx), so each moves to a pinned release: uv
-# from its release archive, checked against the digest below, and npm to a
-# pinned 11.x release, which Hermes' package.json allows. Each pin is a floor:
-# a Hermes that already ships that release or a newer one keeps its own. The
-# Python packages are the ones in python-security-overrides.txt; that file
+# Last, three bumps for fixes that Hermes' pins do not have yet. uv is a tool
+# the image keeps (the build below uses it, and a configured MCP server may
+# start through uvx). npm is build-only: the mcp-remote-builder stage builds
+# mcp-remote with it, and hermes-pruned leaves npm, npx and corepack out of the
+# copy agent-base starts from, so no shipped layer holds them and a configured
+# MCP server cannot start through npx. Each still moves to a pinned release for
+# the build: uv from its release archive, checked against the digest below, and
+# npm to a pinned 11.x release, which Hermes' package.json allows. Each pin is a
+# floor: a Hermes that already ships that release or a newer one keeps its own.
+# The Python packages are the ones in python-security-overrides.txt; that file
 # says how it is read and which of them Hermes pins, and
-# patches/apply_python_overrides.py holds the rules, each with its tests. A
-# line names a package Hermes' venv holds and is only ever an upgrade: a name
-# the venv does not hold fails the build, and so does a line Hermes has
-# reached or passed, so a Hermes bump cannot be moved back to an older package
-# by a line nobody dropped. Versions are compared as Python versions, not as
-# text. The install may move the file's packages and no other; a dependency it
-# would pull forward needs a line of its own. No line at all installs nothing.
+# patches/apply_python_overrides.py holds the rules, each with its tests. A line
+# names a package Hermes' venv holds and is only ever an upgrade: a name the
+# venv does not hold fails the build, and so does a line Hermes has reached or
+# passed, so a Hermes bump cannot be moved back to an older package by a line
+# nobody dropped. Versions are compared as Python versions, not as text. The
+# install may move the file's packages and no other; a dependency it would pull
+# forward needs a line of its own. No line at all installs nothing.
 #
 # Hermes also compares what is installed with exact pins in its own source:
 # tools/lazy_deps.py decides from them whether a feature such as
@@ -327,9 +330,9 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # build inputs; the Photon sidecar's belongs to an iMessage adapter no install
 # configures. The checks after the copy fail the build if a node_modules
 # directory survives under /opt/hermes or /root, or if either built file is
-# missing. mcp-remote's own tree is installed later, in agent-base. That
-# stage's installs write no cache back (uv runs with --no-cache, npm's is
-# removed), and the last RUN of `platform` and of `credential-proxy` fails the
+# missing. mcp-remote's own tree is built in mcp-remote-builder and copied into
+# agent-base. agent-base's installs write no cache back (uv runs with
+# --no-cache), and the last RUN of `platform` and of `credential-proxy` fails the
 # build if /root/.cache or /root/.npm is there again.
 FROM hermes-upstream AS hermes-cleaned
 ARG DEBIAN_SNAPSHOT
@@ -417,11 +420,14 @@ RUN --mount=type=bind,from=hermes-cleaned,source=/,target=/mnt \
     snapshot_time="$(echo "${DEBIAN_SNAPSHOT}" | sed -E 's/^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$/\1-\2-\3 \4:\5:\6 UTC/')" && \
     date -u -d "${snapshot_time}" >/dev/null && \
     mkdir /out && \
-    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=./opt/hermes/.playwright --exclude=./root/.npm --exclude=./root/.cache --exclude=./opt/hermes/node_modules --exclude=./opt/hermes/ui-tui/node_modules --exclude=./opt/hermes/web/node_modules --exclude=./opt/hermes/plugins/platforms/photon/sidecar/node_modules --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
+    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=./opt/hermes/.playwright --exclude=./root/.npm --exclude=./root/.cache --exclude=./usr/local/lib/node_modules/npm --exclude=./usr/local/lib/node_modules/corepack --exclude=./usr/local/bin/npm --exclude=./usr/local/bin/npx --exclude=./usr/local/bin/corepack --exclude=./opt/hermes/node_modules --exclude=./opt/hermes/ui-tui/node_modules --exclude=./opt/hermes/web/node_modules --exclude=./opt/hermes/plugins/platforms/photon/sidecar/node_modules --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
     test -z "$(find /out \( -path '*/node_modules/gsap*' -o -path '*/node_modules/@gsap' \) -print -quit)" && \
     { grep -rqE 'gsapVersions|GreenSock' /out/opt/hermes/hermes_cli/web_dist /out/opt/hermes/ui-tui/dist /out/opt/hermes/plugins; test $? -eq 1; } && \
     test -z "$(find /out \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
     test -x /out/usr/bin/python3 && \
+    test -x /out/usr/local/bin/node && \
+    for program in npm npx corepack; do { test ! -e "/out/usr/local/bin/${program}" && test ! -L "/out/usr/local/bin/${program}"; } || exit 1; done && \
+    test -z "$(find /out -type d \( -path '*/node_modules/npm' -o -path '*/node_modules/corepack' \) -print -quit)" && \
     test ! -e /out/opt/hermes/.playwright && \
     test -z "$(find /out/opt/hermes /out/root -type d -name node_modules -print -quit)" && \
     test ! -e /out/root/.cache && \
@@ -446,6 +452,31 @@ FROM hermes-upstream AS hermes-upstream-config
 RUN mkdir /hermes-config && \
     env | grep -vE '^(HOSTNAME|PWD|OLDPWD|SHLVL|_|TRACEPARENT|TRACESTATE)=' | sort > /hermes-config/env && \
     pwd > /hermes-config/workdir
+
+# mcp-remote is built here, from the Hermes files with npm still in them, and
+# agent-base copies in only the built tree (section 3 there says what the
+# build is and why it is a fork). npm, npx and corepack never reach a shipped
+# layer: hermes-pruned leaves them out of the copy agent-base starts from, so
+# a scanner that reads each layer, not only the merged filesystem, finds no
+# npm and no tar of npm's. Nothing from this stage ships but /opt/mcp-remote.
+FROM hermes-cleaned AS mcp-remote-builder
+RUN --mount=type=bind,source=deploy/docker/patches/apply_mcp_remote_forward_errors.py,target=/tmp/apply_mcp_remote_forward_errors.py \
+    --mount=type=bind,source=deploy/docker/patches/apply_mcp_remote_bearer_file.py,target=/tmp/apply_mcp_remote_bearer_file.py \
+    --mount=type=bind,source=deploy/docker/patches/patchlib.py,target=/tmp/patchlib.py \
+    apt-get update && apt-get install -y --no-install-recommends git && \
+    git clone https://github.com/bradhoekstra/mcp-remote.git /opt/mcp-remote && \
+    cd /opt/mcp-remote && \
+    git checkout 2ff8f16753d8c744e6982b99e6ed5ab62f44f311 && \
+    npm pkg set devDependencies.@modelcontextprotocol/sdk=1.30.0 && \
+    npm install && \
+    /opt/hermes/.venv/bin/python3 -B /tmp/apply_mcp_remote_forward_errors.py /opt/mcp-remote && \
+    /opt/hermes/.venv/bin/python3 -B /tmp/apply_mcp_remote_bearer_file.py /opt/mcp-remote && \
+    npm run build && \
+    grep -q 'Failed to forward message to remote server' dist/*.js && \
+    grep -q 'MCP_REMOTE_BEARER_FILE' dist/*.js && \
+    npm prune --production && \
+    rm -rf .git && \
+    test -z "$(find /opt/mcp-remote -type d \( -path '*/node_modules/npm' -o -path '*/node_modules/corepack' \) -print -quit)"
 
 FROM scratch AS agent-base
 COPY --from=hermes-pruned /out/ /
@@ -507,8 +538,8 @@ assert adapter.TELEGRAM_AVAILABLE is False and adapter.check_telegram_requiremen
 # 1. Install all common system utilities and dependencies
 # No dnsutils: nothing in this container runs dig, nslookup or host, and the
 # package brought bind9's libraries with it, liblmdb0 and libxml2 among them,
-# which no other package here needs. The model's shell, and the lookup tools it
-# may reach for, are in the sandbox image. `getent ahosts <name>` lists the
+# which no other package here needs. The model's shell is the sandbox image,
+# which has none of the three either. `getent ahosts <name>` lists the
 # addresses the agent's own processes get for a name, search list included.
 # The last RUN of `platform` fails if the programs or bind9's libraries are back.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -684,12 +715,12 @@ COPY --chmod=0644 deploy/docker/patches/cron_run_scope.py \
 # beside the appliers rather than installed -- Python puts the running script's
 # own directory first on sys.path, and nothing else puts /tmp there, so an
 # applier resolves `import patchlib` only against a copy in its OWN directory.
-# Hence this copy for the appliers staged flat in /tmp (this block and
-# mcp-remote, which removes it), and a further copy inside each of the
-# per-patch staging directories below. Those directories exist to keep a block
-# to one COPY instead of one per file: the layer budget at the top of this file
-# is what pays for the duplication, and it is bytes in a discarded build stage
-# rather than layers in the image.
+# Hence this copy for the appliers staged flat in /tmp (this block, which
+# removes it; mcp-remote's appliers mount their own in mcp-remote-builder), and
+# a further copy inside each of the per-patch staging directories below. Those
+# directories exist to keep a block to one COPY instead of one per file: the
+# layer budget at the top of this file is what pays for the duplication, and it
+# is bytes in a discarded build stage rather than layers in the image.
 COPY deploy/docker/patches/patchlib.py \
      deploy/docker/patches/apply_cron_run_scope.py \
      deploy/docker/patches/verify_cron_run_scope.py \
@@ -714,7 +745,7 @@ from tools.cron_job_template import record_job_origin, run_origin; \
 clipped = clip_cron_response(('word ' * 2000) + 'https://example.invalid/issues/27'); \
 exit(1) if ('https://' in clipped or not 3000 < len(clipped) <= 4000) else None" && \
     /opt/hermes/.venv/bin/python3 /tmp/verify_cron_run_scope.py && \
-    rm /tmp/apply_cron_run_scope.py /tmp/verify_cron_run_scope.py
+    rm /tmp/apply_cron_run_scope.py /tmp/verify_cron_run_scope.py /tmp/patchlib.py
 
 # Fix: give a spawned `hermes cron tick` the scheduler lifecycle it never had.
 # The platform profile has no ticker thread -- it is ticked once a minute by
@@ -1035,13 +1066,13 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # the elements it returns.
 # See the module docstring in deploy/docker/patches/apply_slack_code_emphasis.py.
 #
-# Slack agent view, behind KAGE_SLACK_UX (on unless set off; off leaves both files
+# Slack agent view, behind KAGE_SLACK_UX (on unless set off; off leaves the file
 # behaving as upstream). With it on, --agent-view describes the app by its
-# --name, and the adapter answers a new thread or DM open with three suggested
-# prompts when platforms.slack.extra.suggested_prompts is unset. The default
+# --name. This step does not patch Hermes' own Slack adapter; the A2A gateway
+# sets the suggested prompts. The default
 # stays assistant view: agent view is one-way in Slack. Runs after the
 # reactions-scope patch below because both edit slack_cli.py; the verifier
-# drives the real manifest command and prompt reader with the flag off and on.
+# drives the real manifest command with the flag off and on.
 # Rides this COPY and RUN too.
 # See the module docstring in deploy/docker/patches/apply_slack_agent_view.py.
 #
@@ -1084,9 +1115,9 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # than the acknowledgement -- with double_vertical_bar while a card waits on
 # the user and x left on work that failed; nothing is left on work that
 # succeeded. A removal the credential proxy refuses leaves the reaction on and
-# is logged. The two hooks gain a guard that hands over to
-# gateway/slack_ux_reactions.py; with the flag off they run
-# upstream's body untouched. slack_presenter.py is staged here only so the
+# is logged. gateway/slack_ux_reactions.py holds the rules and the kanban
+# notifier calls it; no patch wires it into Hermes' own Slack adapter, since an
+# operator install does not run it. slack_presenter.py is staged here only so the
 # verifier can import it; the image ships it under /opt/defaults/scripts. Also
 # rides this COPY and RUN. See deploy/docker/patches/slack_ux_reactions.py.
 #
@@ -1094,18 +1125,18 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # accepts (processing/suspended/closed) instead of Hermes's free-text phrase,
 # which it refuses on every call; title a channel thread's session after its
 # first ask; and show a thread's delegated cards as one plan message with a row
-# per card, edited in place. The status setter and the message-event builder
-# gain a guard handing over to gateway/slack_ux_status.py; kanban_progress_lines
-# calls it for a Slack card. slack_status.py is staged for the verifier as
+# per card, edited in place. kanban_progress_lines calls
+# gateway/slack_ux_status.py for a Slack card; no patch wires it into Hermes'
+# own Slack adapter. slack_status.py is staged for the verifier as
 # slack_presenter.py is. Also rides this COPY and RUN. See
 # deploy/docker/patches/slack_ux_status.py.
 #
 # Slack: with KAGE_SLACK_UX on, a click on one of our choice buttons runs as the
 # clicker's own reply in the thread, the clicked message rewritten to name who
 # chose what; it passes the
-# same authorization as a typed message. Registered after the plugin action
-# handlers by gateway/slack_ux_clicks.py; with the flag off nothing is
-# registered. Also rides this COPY and RUN. See deploy/docker/patches/slack_ux_clicks.py.
+# same authorization as a typed message. gateway/slack_ux_clicks.py holds those
+# rules; no patch wires it into Hermes' own Slack adapter, so nothing registers
+# its listeners. Also rides this COPY and RUN. See deploy/docker/patches/slack_ux_clicks.py.
 #
 # Slack: with KAGE_SLACK_UX on, a PR a card opened (or a GitLab merge request,
 # on gitlab.com or on the host of a GitLab entry in managed_repos) and a question
@@ -1133,17 +1164,18 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # card's wake is drawn with its first sentence in bold and its closing question,
 # when it has one, as a choice button. The wake marks the thread, the wake's turn
 # claims the mark when it starts (_process_message_background, or the queued
-# follow-up), its final send carries the claim, _maybe_blocks draws it, and a
-# user's turn starting after the mark clears it (apply_slack_ux_failure.py; runs
+# follow-up), its final send carries the claim, the chat.notify stand-in lays it
+# out, and a user's turn starting after the mark clears it (apply_slack_ux_failure.py; runs
 # after apply_slack_ux_moments.py, whose wake line it follows). Also rides this COPY and RUN. See deploy/docker/patches/slack_ux_failure.py.
 # Same flag, same block: gateway/slack_boilerplate.py keeps Hermes' own
 # boilerplate off Slack -- the cron wrapper (other targets, and the Chat relay
 # that routes on it, keep it), the opt-in heartbeat's tool trace (generic
 # phrase instead), the back-online notices, session-database warnings and
-# busy-input hint (not sent), and the restart/shutdown notices, slash-command
-# replies and other system replies (reworded in SlackAdapter.send and
-# edit_message; the steer and auth failure replies are replaced where they
-# are built, so no exception text reaches Slack). See
+# busy-input hint (not sent), and the steer and auth failure replies (replaced
+# where the turn runner builds them; on an operator install that is a card
+# wake's turn, not a user's own turn, which the API server words itself). This
+# patch does not touch Hermes' own SlackAdapter: an operator install does not
+# run it, so Hermes' other system replies keep upstream's wording. See
 # deploy/docker/patches/slack_boilerplate.py.
 # Slack thread context, whatever the flag: a thread root the bot posted itself is
 # labelled "[thread parent, posted by you earlier]" instead of reading as a
@@ -1157,13 +1189,10 @@ COPY deploy/docker/patches/apply_slack_code_emphasis.py \
      deploy/docker/patches/apply_api_platform_hint.py \
      deploy/docker/patches/apply_slack_reactions_scope.py \
      deploy/docker/patches/verify_slack_reactions_scope.py \
-     deploy/docker/patches/apply_slack_ux_reactions.py \
      deploy/docker/patches/verify_slack_ux_reactions.py \
      deploy/docker/patches/slack_ux_reactions.py \
-     deploy/docker/patches/apply_slack_ux_status.py \
      deploy/docker/patches/verify_slack_ux_status.py \
      deploy/docker/patches/slack_ux_status.py \
-     deploy/docker/patches/apply_slack_ux_clicks.py \
      deploy/docker/patches/verify_slack_ux_clicks.py \
      deploy/docker/patches/slack_ux_clicks.py \
      deploy/docker/patches/apply_slack_ux_moments.py \
@@ -1206,14 +1235,8 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_code_emphasis
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_reactions_scope.py /opt/hermes && \
     grep -qF '"reactions:write"' /opt/hermes/hermes_cli/slack_cli.py && \
     install -m 0644 /tmp/message-surface/slack_ux_reactions.py /opt/hermes/gateway/slack_ux_reactions.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_reactions.py /opt/hermes && \
-    grep -qF "_kage_slack_ux.enabled()" /opt/hermes/plugins/platforms/slack/adapter.py && \
     install -m 0644 /tmp/message-surface/slack_ux_status.py /opt/hermes/gateway/slack_ux_status.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_status.py /opt/hermes && \
-    grep -qF "_kage_slack_status.enabled()" /opt/hermes/plugins/platforms/slack/adapter.py && \
     install -m 0644 /tmp/message-surface/slack_ux_clicks.py /opt/hermes/gateway/slack_ux_clicks.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_clicks.py /opt/hermes && \
-    grep -qF "_kage_slack_clicks.enabled()" /opt/hermes/plugins/platforms/slack/adapter.py && \
     install -m 0644 /tmp/message-surface/slack_ux_moments.py /opt/hermes/gateway/slack_ux_moments.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_moments.py /opt/hermes && \
     grep -qF "_kage_moments_wake_text(" /opt/hermes/gateway/kanban_watchers_notifier.py && \
@@ -1225,7 +1248,6 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_code_emphasis
     grep -qF "_kage_slack_answer.adapter_for(" /opt/hermes/gateway/kanban_watchers_notifier.py && \
     install -m 0644 /tmp/message-surface/slack_ux_failure.py /opt/hermes/gateway/slack_ux_failure.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_failure.py /opt/hermes && \
-    grep -qF "_kage_slack_failure.maybe_blocks(" /opt/hermes/plugins/platforms/slack/adapter.py && \
     install -m 0644 /tmp/message-surface/slack_boilerplate.py /opt/hermes/gateway/slack_boilerplate.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_boilerplate.py /opt/hermes && \
     grep -qF "_kage_slack_boilerplate.cron_delivery_text" /opt/hermes/cron/scheduler_delivery.py && \
@@ -1243,7 +1265,6 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_code_emphasis
     cd /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_agent_view.py /opt/hermes && \
     grep -qF "def _kage_slack_ux_on(" /opt/hermes/hermes_cli/slack_cli.py && \
-    grep -qF "_KAGE_SUGGESTED_PROMPTS = " /opt/hermes/plugins/platforms/slack/adapter.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_agent_view.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_code_emphasis.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_reactions_scope.py && \
@@ -2151,6 +2172,15 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
 # kanban_scheduling repair never releases such a follow-up early.
 # See the module docstring in deploy/docker/patches/kanban_self_copy.py.
 #
+# kanban_unknown_assignee: kanban_create refuses a card whose assignee is not
+# a profile the dispatcher can run. No worker claims a card for a name that is
+# no profile, so it waits in `ready` and the card that created it waits for
+# it: on a dev install a platform card composed a Cluster Agent's name, and
+# the run waited out the 1,800 s delegation timeout (#3786). A Cluster Agent
+# profile whose scaffold did not finish is refused too: its worker stops at
+# its preflight. The refusal lists the profiles that can take a card.
+# See the module docstring in deploy/docker/patches/kanban_unknown_assignee.py.
+#
 # credential-redaction: a kanban worker that pasted a GCP access token into a
 # curl left it in plaintext on the PVC (#603). Upstream already redacts
 # agent.log and the terminal-output spill; the two sinks it did not cover are
@@ -2230,6 +2260,9 @@ COPY deploy/docker/patches/kanban_wake_nudge.py \
      deploy/docker/patches/kanban_self_copy.py \
      deploy/docker/patches/apply_kanban_self_copy.py \
      deploy/docker/patches/verify_kanban_self_copy.py \
+     deploy/docker/patches/kanban_unknown_assignee.py \
+     deploy/docker/patches/apply_kanban_unknown_assignee.py \
+     deploy/docker/patches/verify_kanban_unknown_assignee.py \
      deploy/docker/patches/kanban_result_required.py \
      deploy/docker/patches/credential_redaction.py \
      deploy/docker/patches/apply_credential_redaction.py \
@@ -2342,6 +2375,9 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     cp /tmp/latency-patches/kanban_self_copy.py /opt/hermes/tools/kanban_self_copy.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_self_copy.py /opt/hermes && \
     test "$(grep -c '_kanban_refuse_self_copy(self_task, assignee, parents)' /opt/hermes/tools/kanban_tools.py)" = "1" && \
+    cp /tmp/latency-patches/kanban_unknown_assignee.py /opt/hermes/tools/kanban_unknown_assignee.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_unknown_assignee.py /opt/hermes && \
+    test "$(grep -c '_kanban_refuse_unknown_assignee(assignee)' /opt/hermes/tools/kanban_tools.py)" = "1" && \
     install -m 0644 /tmp/latency-patches/credential_redaction.py /opt/hermes/agent/credential_redaction.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_credential_redaction.py /opt/hermes && \
     test "$(grep -c '_kube_agents_register_patterns()' /opt/hermes/agent/redact.py)" = "1" && \
@@ -2375,14 +2411,15 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_eval_run_tag.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_ended_run.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_self_copy.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_unknown_assignee.py && \
     KUBE_AGENTS_REDACTOR_MODULE=/tmp/latency-patches/redactor.py \
       /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_credential_redaction.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_skill_manage_image_owned.py && \
     rm -rf /tmp/latency-patches
 
 
-# 3. Clone and build mcp-remote proxy. Git is a build-only dependency here;
-# the sandbox runtime exposes only the credential-proxy Git wrapper.
+# 3. The mcp-remote proxy, built in the mcp-remote-builder stage above with
+# npm, which agent-base never holds; this copies in only the built tree.
 #
 # The source is a fork, and deliberately so: it is the only build that speaks
 # Google ADC. Its commits ahead of upstream add `google-auth-library`, mint a
@@ -2405,28 +2442,13 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
 # reached. The agent configs send these servers to the proxy's MCP relay, which
 # holds the credential and the tool allowlist; the patch says why. Its marker is
 # grepped in the bundle like the first one's, so a pin advance that drops it
-# fails the build rather than shipping a child that would try ADC.
-COPY deploy/docker/patches/apply_mcp_remote_forward_errors.py \
-     deploy/docker/patches/apply_mcp_remote_bearer_file.py \
-     /tmp/
-RUN apt-get update && apt-get install -y --no-install-recommends git && \
-    git clone https://github.com/bradhoekstra/mcp-remote.git /opt/mcp-remote && \
-    cd /opt/mcp-remote && \
-    git checkout 2ff8f16753d8c744e6982b99e6ed5ab62f44f311 && \
-    npm pkg set devDependencies.@modelcontextprotocol/sdk=1.30.0 && \
-    npm install && \
-    /opt/hermes/.venv/bin/python3 /tmp/apply_mcp_remote_forward_errors.py /opt/mcp-remote && \
-    /opt/hermes/.venv/bin/python3 /tmp/apply_mcp_remote_bearer_file.py /opt/mcp-remote && \
-    npm run build && \
-    grep -q 'Failed to forward message to remote server' dist/*.js && \
-    grep -q 'MCP_REMOTE_BEARER_FILE' dist/*.js && \
-    npm prune --production && \
-    npm cache clean --force && \
-    rm -rf /root/.npm && \
-    rm -rf .git /tmp/apply_mcp_remote_forward_errors.py /tmp/apply_mcp_remote_bearer_file.py /tmp/patchlib.py
+# fails the build rather than shipping a child that would try ADC. Both greps
+# run in mcp-remote-builder.
+COPY --from=mcp-remote-builder /opt/mcp-remote /opt/mcp-remote
 
 # 5. Create base defaults directory and copy shared defaults
-RUN mkdir -p /opt/defaults && chown hermes:hermes /opt/defaults
+RUN apt-get update && apt-get install -y --no-install-recommends git && \
+    mkdir -p /opt/defaults && chown hermes:hermes /opt/defaults
 COPY --chown=hermes:hermes deploy/shared/defaults/ /opt/defaults/
 
 
@@ -2465,6 +2487,20 @@ COPY deploy/docker/ssh_config.d/10-sandbox-profile-home.conf \
 
 # Remove the build-only clone dependency after all plugin installation is done.
 #
+# npm and npx are build-only too, and never reach this stage: hermes-pruned
+# leaves them out and mcp-remote-builder builds mcp-remote with them. This RUN
+# checks they are still absent. mcp-remote runs under `node` (the `command:` of
+# its mcp_servers entries), which stays. No shipped profile starts an MCP server
+# through npx, and Hermes' other npm users are off here: LSP auto-install runs
+# only on a local terminal backend (the backend is pinned to the ssh sandbox),
+# the browser toolset is disabled, and the TUI and WhatsApp setup are not used.
+# npm's bundled tar was the image's fixable High findings with no npm release
+# carrying a fixed tar (gke-labs#8423). The checks fail the layer if npm or npx
+# is still on PATH, and prove node still runs. The search for an npm tree left
+# anywhere is in the `platform` stage's guard, which runs last: a `find /` here
+# would put `/` in a RUN that also runs `install -m`, which
+# test_script_root_ownership.py refuses.
+#
 # The loop is what step 2 above defers to. git is native up to the purge on the
 # line above and nothing by the other six names is ever installed here — they all
 # left with #737 — so a hit is a step someone added rather than a leftover. This
@@ -2485,6 +2521,8 @@ COPY deploy/docker/ssh_config.d/10-sandbox-profile-home.conf \
 # caller's value; sections 4e and 4f of the sandbox smoke test do that.
 RUN apt-get purge -y git && apt-get autoremove -y && \
 	rm -rf /var/lib/apt/lists/* && \
+	! command -v npm >/dev/null 2>&1 && ! command -v npx >/dev/null 2>&1 && \
+	node --version >/dev/null && \
 	for binary in gcloud kubectl gh git helm k9s yq; do \
 		if command -v "${binary}" >/dev/null 2>&1; then \
 			echo "unexpected cluster CLI in the agent image: ${binary}" >&2; \
@@ -2728,6 +2766,16 @@ COPY --chown=hermes:hermes a2a/persona/platform/skills/ /opt/a2a-template/skills
 
 COPY --chown=hermes:hermes agents/platform/cron/ /opt/platform-template/cron/
 COPY --chown=hermes:hermes agents/platform/governance/ /opt/platform-template/governance/
+# A prompt of the roster may hold a placeholder where its SOP's line count and
+# checks-section line range go (agents/platform/cron/README.md, "Hard-coded
+# line numbers in prompts"). Write the numbers from the SOPs copied above, so
+# the prompt states the geography of the SOP that this image ships. The script
+# exits non-zero, and the build stops, if a placeholder would stay.
+COPY scripts/generate_sop_geography.py /tmp/generate_sop_geography.py
+RUN /opt/hermes/.venv/bin/python3 /tmp/generate_sop_geography.py --fill \
+        --roster /opt/platform-template/cron/jobs.json \
+        --sop-dir /opt/platform-template/governance && \
+    rm /tmp/generate_sop_geography.py
 # The specialist's Hindsight connection file. Profile-scoped: a kanban worker
 # runs with HERMES_HOME pointed at profiles/platform, and the plugin resolves
 # $HERMES_HOME/hindsight/config.json, so the default profile's copy is not
@@ -2786,6 +2834,12 @@ COPY --chown=hermes:hermes agents/tse/ /opt/tse-template/
 # roster as well as the scheduler: each failure line the scheduler writes still
 # carries the words the relay matches, and the roster still reads as daily.
 #
+# The grep on the roster rides along too: the step after the COPY of the roster
+# writes the SOP numbers over the placeholders of a prompt, and this fails the
+# build if the roster that the image ships still holds one, so an edit that
+# drops that step, or copies the roster again after it, does not ship a prompt
+# with a placeholder in it.
+#
 # The inline import of worker_transcript.py rides along for the layer budget
 # too. The module loads the bench's shell reader when it is imported, and the
 # assert fails the build when that reader is not the copy in
@@ -2810,6 +2864,7 @@ assert cfg.get('agent', {}).get('max_turns') == 150, 'worker iteration budget lo
     cd /opt/hermes && PYTHONPATH=/opt/defaults/scripts /opt/hermes/.venv/bin/python3 /tmp/platform-config/verify_slack_relay_registry_contract.py && \
     cd /opt/hermes && PYTHONPATH=/opt/defaults/scripts /opt/hermes/.venv/bin/python3 /tmp/platform-config/verify_card_stop.py && \
     cd /opt/hermes && PYTHONPATH=/opt/defaults/scripts /opt/hermes/.venv/bin/python3 /tmp/platform-config/verify_scheduler_failure_line.py && \
+    ! grep -n -F -e '{sop-line-count}' -e '{section-line-range}' /opt/platform-template/cron/jobs.json && \
     cd /opt/hermes && PYTHONPATH=/opt/defaults/scripts /opt/hermes/.venv/bin/python3 -c "\
 import worker_transcript as w; \
 assert w.SHELL_READER_PATH == '/opt/defaults/scripts/shell_words.py', 'shell reader loaded from %r' % w.SHELL_READER_PATH" && \
@@ -3078,6 +3133,10 @@ RUN set -eu; \
 # with nothing but a log line. Each check runs in a scratch HERMES_HOME holding a
 # copy of the template's config.yaml, so Hermes writes nothing into the template.
 #
+# The RUN also fails the build if npm, npx or corepack is back on PATH or an npm
+# tree is back anywhere: hermes-pruned leaves them out of the copy agent-base
+# starts from, and a later install could bring them back.
+#
 # The same --build-check also reads the terminal tool's default call timeout out
 # of this Hermes (TERMINAL_TIMEOUT in tools/terminal_tool.py) and fails the build
 # when /opt/defaults/scripts/cluster_preflight.sh's mirror of it disagrees: the
@@ -3096,6 +3155,10 @@ RUN set -eu; \
     done; \
     test ! -e /opt/hermes/.playwright; \
     test ! -e /root/.cache; test ! -e /root/.npm; \
+    for program in npm npx corepack; do \
+      if command -v "${program}" >/dev/null 2>&1; then echo "left out of agent-base and back in the image: ${program}" >&2; exit 1; fi; \
+    done; \
+    test -z "$(find / -xdev -path /proc -prune -o -type d -name npm -path '*/node_modules/npm' -print -quit)"; \
     test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)"; \
     /opt/hermes/.venv/bin/python3 -c "import importlib.util; assert importlib.util.find_spec('telegram') is None, 'python-telegram-bot is importable'"; \
     if [ -e /opt/credential-proxy ]; then \
@@ -3220,7 +3283,7 @@ ENV PYTHONUNBUFFERED=1 \
 # providers/github/forge.py says why). The code and the binary ship in this one
 # image, so the check after the install is what keeps a pin moved back below
 # that flag from shipping: the build fails instead of every diff read.
-ARG GCLOUD_VERSION=594.0.1
+ARG GCLOUD_VERSION=595.0.0
 ARG KUBECTL_VERSION=1.36.7
 ARG KUBECTL_SHA256_AMD64=b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26
 ARG KUBECTL_SHA256_ARM64=4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163d4f544aaf

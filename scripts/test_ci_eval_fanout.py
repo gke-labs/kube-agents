@@ -253,6 +253,7 @@ class DelegationCeilingTest(unittest.TestCase):
             "networking-shared-vpc-host-read",
             "networking-orphaned-cluster-firewall-rule",
             "networking-service-owned-firewall-rules",
+            "networking-orphaned-service-firewall-rule",
             "stockout-shared-reservation-consumers",
             "stockout-shared-reservation-owner-reference",
             "obtainability-pdb-kustomize-overlay",
@@ -766,12 +767,39 @@ EXEMPT_CASES = (
     "oobe-first-run-audits",
     "autoops-warning-event-no-action-triage",
     "fleet-audit-scheduled-run-files-the-finding",
+    "fleet-audit-scheduled-drift-run-files-the-finding",
+    "fleet-audit-scheduled-obtainability-run-files-the-finding",
+    "fleet-audit-scheduled-stockout-prevention-run-files-the-finding",
+    "fleet-audit-scheduled-networking-run-files-the-finding",
+    "fleet-audit-scheduled-patch-run-files-the-finding",
+    "fleet-audit-scheduled-cost-run-files-the-finding",
 )
 # The two waits of an exempt stack's apply, by name. audit-chat-report waits
 # for a run already going and then for the one it fired, and takes both as
 # variables, which the case may set.
 EXEMPT_STACK_WAITS = ("own_wait", "chain_wait")
-EXEMPT_STACK_WAITS_BY_CASE = {"fleet-audit-scheduled-run-files-the-finding": ("own_wait", "run_wait")}
+# The audit job each scheduled-run case on audit-chat-report fires, past the
+# compliance case's default.
+SCHEDULED_RUN_JOBS = {
+    "fleet-audit-scheduled-drift-run-files-the-finding": "fleet-consistency-drift",
+    "fleet-audit-scheduled-obtainability-run-files-the-finding": "obtainability-audit",
+    "fleet-audit-scheduled-stockout-prevention-run-files-the-finding": "stockout-prevention",
+    "fleet-audit-scheduled-networking-run-files-the-finding": "gcp-networking-fabric-audit",
+    "fleet-audit-scheduled-patch-run-files-the-finding": "security-patch-orchestrator",
+    "fleet-audit-scheduled-cost-run-files-the-finding": "fleet-wide-cost-analysis",
+}
+# The stack whose cases share one state file, and the state lock they hold.
+AUDIT_CHAT_REPORT_STACK = "prebuilt/audit-chat-report"
+AUDIT_CHAT_REPORT_LOCK = "audit-chat-report"
+EXEMPT_STACK_WAITS_BY_CASE = {
+    "fleet-audit-scheduled-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-drift-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-obtainability-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-stockout-prevention-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-networking-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-patch-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-cost-run-files-the-finding": ("own_wait", "run_wait"),
+}
 
 
 def task_stack(case: str) -> str:
@@ -795,8 +823,9 @@ class StateLockTest(unittest.TestCase):
     an exempt case needs two things in its place: a private kubeconfig, since
     devops-bench runs get-credentials for the stack's output on the shared one,
     and a state lock with the cases whose stacks rewrite the same install state.
-    One state is kept apart by the nightly's parts and by no lock: the Platform
-    Agent's cron roster (scripts/test_ci_eval_nightly.py holds the parts).
+    One state is kept apart across stacks by the nightly's parts and by no
+    lock: the Platform Agent's cron roster (scripts/test_ci_eval_nightly.py
+    holds the parts).
     """
 
     def exempt(self, case: str) -> bool:
@@ -842,6 +871,18 @@ class StateLockTest(unittest.TestCase):
             with self.subTest(case=case):
                 self.assertEqual(self.state_lock(case), "onboarding")
         self.assertEqual(self.state_lock("capacity-pinned-pool-probe"), "")
+
+    def test_every_case_on_the_audit_chat_report_stack_holds_its_lock(self):
+        # Against the real files: each apply of the stack clears its one state
+        # file first and the grade reads that file for its clock, so two of its
+        # cases on one install at once would reset each other's clock.
+        cases = [t.parent.name for t in sorted(TASKS_DIR.glob("*/task.yaml")) if task_stack(t.parent.name) == AUDIT_CHAT_REPORT_STACK]
+        self.assertIn("fleet-audit-scheduled-run-files-the-finding", cases)
+        self.assertIn("fleet-audit-scheduled-drift-run-files-the-finding", cases)
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertEqual(self.state_lock(case), AUDIT_CHAT_REPORT_LOCK)
+        self.assertNotEqual(self.state_lock("fleet-audit-unchanged-manifest-skips-synthesis"), AUDIT_CHAT_REPORT_LOCK)
 
     def test_an_exempt_stack_reaches_its_cluster_through_its_own_kubeconfig(self):
         for case in EXEMPT_CASES:
@@ -1004,6 +1045,10 @@ class StateLockTest(unittest.TestCase):
         self.assertEqual(self.stack_variable(case, "own_wait"), "3600")
         self.assertEqual(self.stack_variable(case, "audit_job"), "compliance-audit")
         self.assertIsNone(self.stack_variable(case, "no_such_variable"))
+        # The other cases set the job they fire, which the stream test reads.
+        for case, job in SCHEDULED_RUN_JOBS.items():
+            with self.subTest(case=case):
+                self.assertEqual(self.stack_variable(case, "audit_job"), job)
 
     def test_an_exempt_stack_that_fires_an_audit_job_holds_that_audits_stream(self):
         # Off the infra lock, the stream lock is what keeps a stack that sets

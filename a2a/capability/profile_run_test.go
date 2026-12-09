@@ -7,13 +7,19 @@ import (
 	"testing"
 )
 
-// The scope a profile grant is minted with, and a target inside and outside it.
+// The scope a profile grant is minted with, and a target inside and outside
+// it. The grant is a location's, so it contains a cluster target: under a
+// project's own grant profile.run admits that project alone (projectGrant).
 const (
-	profileGrantScope = Scope("project/P")
+	profileGrantScope = Scope("project/P/location/L")
 	targetInScope     = Scope("project/P/location/L/cluster/C")
 	targetOutOfScope  = Scope("project/Q/location/L/cluster/C")
 	installScope      = Scope("namespace/kubeagents-system")
 )
+
+// projectGrant is a read grant for profile tse whose scope is a project's
+// (#6667, docs/designs/profile-reads-with-no-cluster.md row 3).
+var projectGrant = Entry{Tier: TierRead, Scope: "project/P", Delegate: podA, Profile: "tse"}
 
 func profileGrant(tier Tier, profile string) Entry {
 	return Entry{Tier: tier, Scope: profileGrantScope, Delegate: podA, Profile: profile}
@@ -30,7 +36,11 @@ func TestPermitsProfile(t *testing.T) {
 		refuse  string // "" = allowed
 	}{
 		{"the grant's own profile, tier and an in-scope target", read, "tse", TierRead, targetInScope, ""},
-		{"an unattended grant runs its profile", profileGrant(TierUnattended, "triage"), "triage", TierUnattended, "project/P", ""},
+		// #6667 row 3: under a project's grant, the project's own scope alone.
+		{"a project grant runs its project's own scope", projectGrant, "tse", TierRead, "project/P", ""},
+		{"a project grant admits no cluster of that project", projectGrant, "tse", TierRead, "project/P/location/L/cluster/C", "admits that project's scope alone"},
+		{"a project grant admits no other project", projectGrant, "tse", TierRead, "project/Q", "outside the capability's scope"},
+		{"an unattended grant runs its profile", profileGrant(TierUnattended, "triage"), "triage", TierUnattended, targetInScope, ""},
 		{"a target outside the grant's scope", read, "tse", TierRead, targetOutOfScope, "outside the capability's scope"},
 		{"an empty target", read, "tse", TierRead, "", "not a well-formed scope"},
 		{"a tier above the grant's", read, "tse", TierUnattended, targetInScope, "not the grant's tier"},
@@ -226,5 +236,22 @@ func TestAnAllowedProfileRunSaysItCheckedTheRunClaims(t *testing.T) {
 	refused := ask(Request{Ref: root, Verb: VerbProfileRun, Resource: targetInScope, Profile: "cluster-agent", Tier: TierRead})
 	if refused.Allowed || refused.RunClaimsChecked {
 		t.Fatalf("a refused profile.run = %+v, want neither", refused)
+	}
+}
+
+// IsProject is project/<id> and nothing below or beside it (#6667).
+func TestAProjectScopeIsExactlyAProject(t *testing.T) {
+	for s, want := range map[Scope]bool{
+		"project/P":                      true,
+		"project/P/location/L":           false,
+		"project/P/location/L/cluster/C": false,
+		"namespace/kubeagents-system":    false,
+		"project/":                       false,
+		"project":                        false,
+		"":                               false,
+	} {
+		if got := s.IsProject(); got != want {
+			t.Errorf("Scope(%q).IsProject() = %v, want %v", s, got, want)
+		}
 	}
 }

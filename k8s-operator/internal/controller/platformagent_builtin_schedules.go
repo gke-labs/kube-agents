@@ -91,6 +91,26 @@ const (
 	complianceAuditCanaryPrompt = "Run the compliance-audit fleet audit (audit id compliance-audit) on every cluster the delegate tool lists as in scope."
 )
 
+// The fleet-consistency-drift canary (#5620): the drift audit in shadow on the fleet-audit
+// profile, beside the Hermes job, as the compliance canary is. Drift compares clusters with each
+// other, so no child can judge its own cluster: each child prints its cluster's record
+// (`fleet_drift.py --cluster-record`), and the parent, which reaches no cluster, votes over the
+// records (`--vote-records`), each paired with the cluster its child was delegated, and makes a
+// changed, cut, missing or misnamed one a coverage gap. At the Hermes job's time (agents/platform/cron/jobs.json:
+// fleet-consistency-drift, "20 8 * * 1").
+const (
+	fleetDriftCanaryName     = "fleet-consistency-drift" + builtinCanarySuffix
+	fleetDriftCanarySchedule = "20 8 * * 1"
+	fleetDriftCollector      = "/opt/kube-agents/scripts/fleet-audit/fleet_drift.py"
+	fleetDriftCanaryPrompt   = "Run the fleet-consistency-drift fleet audit (audit id fleet-consistency-drift) on every cluster the delegate tool lists as in scope.\n\n" +
+		"Each cluster task's text: run `python3 " + fleetDriftCollector + " --cluster-record --project <project> --location <location> --cluster <cluster> --scope-projects <project> --config-connector` " +
+		"and return the line it prints, starting FLEET_DRIFT_RECORD, exactly as printed: unchanged, whole, on one line.\n\n" +
+		"When every result is in, write each child's result text to its own file, then run " +
+		"`python3 " + fleetDriftCollector + " --vote-records <project>/<location>/<cluster>=<that child's file> ...`, one pair for each cluster you delegated, a child with no result naming an empty file, " +
+		"and save its output as the collector manifest. Compose the findings document from that manifest, reporting each candidate it names and each gate-failed row as a cluster not compared, " +
+		"and finish with `--manifest-file` naming it."
+)
+
 // builtinSchedules is the install's built-in table. Onboarding (#5623) adds its row later.
 func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 	return []builtinSchedule{{
@@ -100,6 +120,15 @@ func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Schedule:              complianceAuditCanarySchedule,
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
 			Prompt:                complianceAuditCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}, {
+		Name:   fleetDriftCanaryName,
+		Canary: true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              fleetDriftCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
+			Prompt:                fleetDriftCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
 	}}
@@ -133,7 +162,7 @@ var builtinSchedulesConditionReasons = []string{
 }
 
 // builtinScheduleRows is the reconciler's table: BuiltinSchedules when a test sets it, the
-// shipped table otherwise. Off while the schedule reconciler is off (A2A_AGENT_SCHEDULES), so a
+// shipped table otherwise. Off while the schedule reconciler is off (A2A_AGENT_SCHEDULES=false), so a
 // schedule is rendered only where something will run it.
 func (r *PlatformAgentReconciler) builtinScheduleRows(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 	if r.BuiltinSchedules != nil {

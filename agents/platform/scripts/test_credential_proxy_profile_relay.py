@@ -31,6 +31,7 @@ from unittest import mock
 
 import api_policy
 import credential_proxy
+import instance_metadata
 import scope_exclude
 import task_confinement
 import task_credential
@@ -58,6 +59,9 @@ OTHER_CLUSTER_CLAUSE = (
     ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(cluster-b-)" AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(cluster-b-)"'
 )
 CALLER_FILTER = "severity>=ERROR"
+# Every caller's Logging read also leaves out Compute Engine audit entries
+# other than the kept methods (instance_metadata), ANDed on last.
+INSERTS = instance_metadata.COMPUTE_AUDIT_CLAUSE
 
 
 def get_paths(project: str) -> dict[str, tuple[str, str]]:
@@ -540,13 +544,13 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         self.widen()
         status, body = self.logging_read()
         self.assertEqual(200, status, body)
-        self.assertEqual(f"(\n{CALLER_FILTER}\n) AND {NAMESPACE_CLAUSE}", self.forwarded_filter())
+        self.assertEqual(f"(\n{CALLER_FILTER}\n) AND {NAMESPACE_CLAUSE} AND {INSERTS}", self.forwarded_filter())
 
     def test_a_logging_read_with_no_filter_gets_the_clause_as_its_filter(self):
         self.widen()
         status, body = self.logging_read(filter_text=None)
         self.assertEqual(200, status, body)
-        self.assertEqual(NAMESPACE_CLAUSE, self.forwarded_filter())
+        self.assertEqual(f"{NAMESPACE_CLAUSE} AND {INSERTS}", self.forwarded_filter())
 
     def test_a_logging_read_gets_both_clauses_while_the_install_excludes_another_cluster(self):
         self.widen()
@@ -554,7 +558,7 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         status, body = self.logging_read()
         self.assertEqual(200, status, body)
         self.assertEqual(
-            f"(\n{CALLER_FILTER}\n) AND {OTHER_CLUSTER_CLAUSE} AND {NAMESPACE_CLAUSE}", self.forwarded_filter(),
+            f"(\n{CALLER_FILTER}\n) AND {OTHER_CLUSTER_CLAUSE} AND {NAMESPACE_CLAUSE} AND {INSERTS}", self.forwarded_filter(),
         )
 
     def test_a_filter_that_names_the_namespaces_can_not_shed_the_clause(self):
@@ -562,7 +566,7 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         asked = 'resource.labels.namespace_name="kubeagents-system" OR severity>=DEFAULT'
         status, body = self.logging_read(filter_text=asked)
         self.assertEqual(200, status, body)
-        self.assertEqual(f"(\n{asked}\n) AND {NAMESPACE_CLAUSE}", self.forwarded_filter())
+        self.assertEqual(f"(\n{asked}\n) AND {NAMESPACE_CLAUSE} AND {INSERTS}", self.forwarded_filter())
 
     def test_a_filter_that_could_swallow_the_clause_is_refused_with_no_cluster_excluded(self):
         self.widen()
@@ -585,7 +589,7 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         self.assert_refused(answer, task_confinement.RULE_PROFILE_LOG_READ)
         self.assertEqual(credential_proxy.cluster_metadata_scope.WITHHELD_NAMESPACES_UNKNOWN, answer[1]["message"])
 
-    def test_the_shell_role_gets_no_namespace_clause(self):
+    def test_the_shell_role_gets_no_namespace_clause_and_the_inserts_clause(self):
         self.widen()
         CredentialProxyHandler.authenticator = _StubAuthenticator(
             credential_proxy.Principal(
@@ -594,13 +598,13 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         )
         status, body = self.logging_read(token=None)
         self.assertEqual(200, status, body)
-        self.assertEqual(CALLER_FILTER, self.forwarded_filter())
-        # And with a cluster excluded it gets the cluster clause alone, as before.
+        self.assertEqual(f"(\n{CALLER_FILTER}\n) AND {INSERTS}", self.forwarded_filter())
+        # And with a cluster excluded the cluster clause, then the inserts clause.
         self.relay.fetches.clear()
         CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
         status, body = self.logging_read(token=None)
         self.assertEqual(200, status, body)
-        self.assertEqual(f"(\n{CALLER_FILTER}\n) AND {OTHER_CLUSTER_CLAUSE}", self.forwarded_filter())
+        self.assertEqual(f"(\n{CALLER_FILTER}\n) AND {OTHER_CLUSTER_CLAUSE} AND {INSERTS}", self.forwarded_filter())
 
     def test_another_project_is_refused(self):
         self.widen()

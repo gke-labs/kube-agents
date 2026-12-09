@@ -168,8 +168,12 @@ var targetComponent = regexp.MustCompile(`\A[a-z0-9][a-z0-9-]*\z`)
 // Config is what the gate decides with.
 type Config struct {
 	// Identities maps a worker ServiceAccount's TokenReview username to its profile and
-	// tier. A caller outside it is not a worker.
+	// tier. A caller outside it is not a worker. Ignored when Live is set.
 	Identities map[string]Identity
+	// Live, when set, is the map the gate decides with instead of Identities: one that
+	// changes while the proxy runs (FileIdentities). A username it once named and a reload
+	// took out is refused, not passed as a non-worker.
+	Live *LiveIdentities
 	// SigningKeys are the task-signing public keys a credential may be signed by. With
 	// none, every worker is refused.
 	SigningKeys []string
@@ -207,7 +211,7 @@ func (c Config) CallerLimits() func(*k8sapiproxy.CallerIdentity) k8sapiproxy.Cal
 		if caller == nil {
 			return k8sapiproxy.CallerLimits{}
 		}
-		if _, worker := c.Identities[caller.Username]; !worker {
+		if _, worker, _ := c.lookup(caller.Username); !worker {
 			return k8sapiproxy.CallerLimits{}
 		}
 		own := limits
@@ -229,6 +233,9 @@ func orNoWorkerLimit(limit int) int {
 // WorkerUsernames are the ServiceAccount usernames the identity map names, sorted: the
 // callers the proxy admits for ProfileAudience. The slice is the caller's own.
 func (c Config) WorkerUsernames() []string {
+	if c.Live != nil {
+		return c.Live.workers()
+	}
 	return slices.Sorted(maps.Keys(c.Identities))
 }
 
@@ -237,6 +244,34 @@ func (c Config) WorkerUsernames() []string {
 // does not check it still reaches no upstream.
 func CallerHeaders() []string {
 	return []string{CredentialHeader}
+}
+
+// lookup is the identity for username, whether it is a worker, and whether it is a former
+// worker the gate refuses (Live only).
+func (c Config) lookup(username string) (Identity, bool, bool) {
+	if c.Live != nil {
+		return c.Live.lookup(username)
+	}
+	id, ok := c.Identities[username]
+	return id, ok, false
+}
+
+// LoadFileConfig is LoadConfig for a proxy whose identity map comes from IdentitiesFileEnv's
+// file, through live: IdentitiesEnv is not read. The gate is on, whatever the file holds.
+// ProfileAudienceEnv is required: without it the error wraps ErrNoProfileAudience, which the
+// binary serves through (UnconfiguredCollectors) rather than stopping on. The keys, the lifetime and the
+// worker limits are read as LoadConfig reads them.
+func LoadFileConfig(getenv func(string) string, live *LiveIdentities) (*Config, error) {
+	audience := strings.TrimSpace(getenv(ProfileAudienceEnv))
+	if audience == "" {
+		return nil, fmt.Errorf("%w: %s is set and %s is not", ErrNoProfileAudience, IdentitiesFileEnv, ProfileAudienceEnv)
+	}
+	cfg, err := loadGateSettings(getenv)
+	if err != nil {
+		return nil, err
+	}
+	cfg.ProfileAudience, cfg.Live = audience, live
+	return cfg, nil
 }
 
 // LoadConfig reads the gate's configuration from the environment. It returns nil when the
@@ -253,6 +288,21 @@ func LoadConfig(getenv func(string) string) (*Config, error) {
 	if len(identities) == 0 {
 		return nil, nil
 	}
+	audience := strings.TrimSpace(getenv(ProfileAudienceEnv))
+	if audience == "" {
+		return nil, fmt.Errorf("%s is required when %s names a worker: it is the audience the proxy admits them for", ProfileAudienceEnv, IdentitiesEnv)
+	}
+	cfg, err := loadGateSettings(getenv)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Identities, cfg.ProfileAudience = identities, audience
+	return cfg, nil
+}
+
+// loadGateSettings reads what the gate needs besides its workers and its audience: the
+// signing keys, the lifetime ceiling, the worker limits and the platform namespace.
+func loadGateSettings(getenv func(string) string) (*Config, error) {
 	keys, err := ParseSigningKeys(getenv(SigningKeysEnv))
 	if err != nil {
 		return nil, fmt.Errorf("%s is malformed: %w", SigningKeysEnv, err)
@@ -260,10 +310,6 @@ func LoadConfig(getenv func(string) string) (*Config, error) {
 	lifetime, err := ParseMaxLifetime(getenv(MaxLifetimeEnv))
 	if err != nil {
 		return nil, err
-	}
-	audience := strings.TrimSpace(getenv(ProfileAudienceEnv))
-	if audience == "" {
-		return nil, fmt.Errorf("%s is required when %s names a worker: it is the audience the proxy admits them for", ProfileAudienceEnv, IdentitiesEnv)
 	}
 	limits := k8sapiproxy.CallerLimits{}
 	for _, limit := range []struct {
@@ -281,11 +327,9 @@ func LoadConfig(getenv func(string) string) (*Config, error) {
 		}
 	}
 	return &Config{
-		Identities:      identities,
-		SigningKeys:     keys,
-		MaxLifetime:     lifetime,
-		ProfileAudience: audience,
-		WorkerLimits:    limits,
+		SigningKeys:  keys,
+		MaxLifetime:  lifetime,
+		WorkerLimits: limits,
 		// Unset or malformed, it is not a startup error: the rule refuses each worker
 		// log read then, and no other request is refused for it.
 		PlatformNamespace: ParsePlatformNamespace(getenv(PlatformNamespaceEnv)),
@@ -429,7 +473,10 @@ func (g *gate) authorize(attrs k8sapiproxy.AuthorizeAttributes) error {
 	if attrs.Caller == nil {
 		return refuseCredential("the request has no authenticated caller")
 	}
-	identity, worker := g.cfg.Identities[attrs.Caller.Username]
+	identity, worker, revoked := g.cfg.lookup(attrs.Caller.Username)
+	if revoked {
+		return refuseCredential("this caller is no longer a profile worker: a reload of the identity map took it out")
+	}
 	if !worker {
 		return nil
 	}
@@ -467,6 +514,10 @@ func (g *gate) authorize(attrs k8sapiproxy.AuthorizeAttributes) error {
 		// A report credential, a claims-only one (#5624) and a
 		// repository-read one (#8290) name no cluster, so none reaches one.
 		return refuseCredential("a task credential that names no cluster reaches none (jti %s)", claims.ID)
+	}
+	if !claims.Target.IsCluster() {
+		// A target that names a project alone (#6667) reaches no cluster.
+		return refuseCredential("a task credential whose target names no cluster reaches none (jti %s)", claims.ID)
 	}
 	target, ok := targetClusterID(*claims.Target)
 	if !ok {

@@ -56,8 +56,18 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # pipes kubectl through jq works in the agent container today and has to keep
 # working. bsdextrautils is an addition rather than a copy — `column`
 # appears 24 times across the shipped skills and is in neither image, because
-# trixie split it out of util-linux. dnsutils is here alone: the agent image
-# dropped it, since the shell that might run dig or nslookup is this one.
+# trixie split it out of util-linux.
+#
+# No dnsutils, as in the agent image: no skill, procedure or script that ships
+# here runs dig, nslookup or host, and the package brought bind9's libraries
+# with it, liblmdb0 and libxml2 among them, which no other package here needs.
+# `getent ahosts <name>` resolves a name with the pod's search list. It asks
+# the resolver the shell's other programs use, so it cannot query a named
+# server or a record type other than an address. An install whose own skills
+# need the three programs adds `dnsutils` to the list below and removes both
+# dnsutils loops (the three programs and the three packages) from the last RUN
+# of this file; smoke-test.sh's check that they are absent then fails, as it
+# should for that image.
 #
 # Left behind on purpose: apt-transport-https and gnupg are in the agent
 # image from when the credential-proxy stage added Google's apt repository on it, and
@@ -78,7 +88,6 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
       bsdextrautils \
       curl \
-      dnsutils \
       iputils-ping \
       jq \
       nano \
@@ -231,7 +240,8 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # helm, tofu is not one of the tools the command policy governs, because there
 # is nothing here for it to reach. OpenTofu rather than Terraform for its MPL
 # licence. Pinned and checked against the release's SHA256SUMS, per
-# architecture.
+# architecture. hack/install-opentofu.sh, CI's installer, pins the same three
+# values; tests/test_install_opentofu.py fails until both move together.
 ARG OPENTOFU_VERSION=1.13.11
 ARG OPENTOFU_SHA256_AMD64=a1a6709a90d0e83a8ad8108df9a1aeec7e9d33127670e5a4ccbe244125a79e44
 ARG OPENTOFU_SHA256_ARM64=f161e2190a1b1c743748bc73acb2a0d9f139e01334d10fbf5213ced0cf7484aa
@@ -250,12 +260,13 @@ RUN ARCH=$(dpkg --print-architecture) && \
 
 # In the agent container `python3` resolves through PATH into the Hermes venv,
 # so a shell command there gets these for free; here python3 is the bare base
-# image. No skill script imports a third-party module today — the ones that do
-# (credential_proxy.py, platform_mcp_server.py, session_kv_server.py,
-# profile_cron_tick.py, cluster_agent_profile.py) all run in the agent pod — but
-# that is an undeclared contract. Two packages rather than the venv's ~150: a
-# script written on the fly parses YAML or makes an HTTP call, and reaches for
-# the standard library for everything else.
+# image. Skill scripts that parse YAML (`gke-kueue-troubleshooting/scripts/`)
+# depend on `pyyaml` here, while the heavier helper scripts
+# (`credential_proxy.py`, `platform_mcp_server.py`, `session_kv_server.py`,
+# `profile_cron_tick.py`, `cluster_agent_profile.py`) run in the agent pod.
+# Two packages rather than the venv's ~150: skill scripts and scripts written
+# on the fly parse YAML or make an HTTP call, and reach for the standard library
+# for everything else.
 #
 # Not the google-cloud or kubernetes clients, which are the bulk of what is left
 # there. Both authenticate before they are useful and the sandbox holds no
@@ -1041,6 +1052,9 @@ RUN set -e; \
 # filesystem, not this one. The `git` the agent does get is /opt/vcs/bin's,
 # which is not on the build PATH either, so a hit below still means a native
 # binary arrived by some other route.
+#
+# The same RUN holds the dnsutils removal (see the apt layer at the top): the
+# three programs, and the three packages that came only with it.
 RUN mkdir -p /opt/credential-proxy/bin && \
     ln -s /usr/local/bin/credential-proxy-exec /opt/credential-proxy/bin/gcloud && \
     test -x /usr/local/bin/kubectl && \
@@ -1048,6 +1062,18 @@ RUN mkdir -p /opt/credential-proxy/bin && \
     for binary in gcloud gh git; do \
         if command -v "${binary}" >/dev/null 2>&1; then \
             echo "unexpected credential-aware CLI in the sandbox image: ${binary}" >&2; \
+            exit 1; \
+        fi; \
+    done && \
+    for program in dig nslookup host; do \
+        if command -v "${program}" >/dev/null 2>&1; then \
+            echo "dnsutils was dropped from the sandbox image and is back: ${program}" >&2; \
+            exit 1; \
+        fi; \
+    done && \
+    for package in bind9-libs liblmdb0 libxml2; do \
+        if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^ii'; then \
+            echo "a package brought ${package} back; it came only with dnsutils" >&2; \
             exit 1; \
         fi; \
     done

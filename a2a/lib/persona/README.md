@@ -67,16 +67,13 @@ one.
   `---` or starts with `...` or `%` is refused, and so is a byte-order mark
   or a line break other than LF or CRLF anywhere in the file, and one that
   never closes is refused too, so where it ends never depends on a parser;
-- an `@` import in `instructions.md` or a skill's markdown that could leave
-  the persona. The check fails closed rather than parse imports the way the
-  harness does: any `@` token that starts with `/` or `~`, or contains `..`,
-  a backslash or a non-ASCII character, is refused, in fenced blocks too.
-  An `@` that starts a word must also name a file the persona ships, as
-  rendered: `CLAUDE.md` or a file under `skills/`. Staying inside the
-  persona's directory is not enough, because the instructions land in the
-  harness's config directory beside files the persona does not own;
 - unknown and repeated keys in `persona.yaml` and `mcp.yaml`;
 - a file over 1 MiB, or a persona over 16 MiB in total.
+
+An `@` in `instructions.md` or a skill's markdown is plain text: the core-agent
+harness passes it to the model as written and expands no import, so the loader
+refuses none. If a harness ever expands imports, a guard that keeps them inside
+the persona comes back with it.
 
 ## Content manifest
 
@@ -167,8 +164,8 @@ persona adapter yet.
     a persona's shell runs any command, so the list tells the model where the
     scripts are rather than limiting what the shell runs.
   - A profile worker's core-agent tool grant is read from this rendering
-    (`workeradapter.PersonaToolPolicy`) and grants what the Claude Code
-    rendering does: `read_file` the read tools, `shell` any command
+    (`workeradapter.PersonaToolPolicy`). It grants
+    `read_file` the read tools, `shell` any command
     (compound ones included, as Claude Code's Bash), `web_search` Gemini's
     server-side Google Search, and each MCP server's listed tools; no
     file-write tool. A turn whose persona grants the shell runs in

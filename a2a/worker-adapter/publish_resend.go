@@ -93,8 +93,9 @@ func awaitBus(ctx context.Context, ready func() bool) error {
 }
 
 // publishAcked publishes env on subject and waits for the stream's ack, for
-// the publishes a task cannot end without: its result and its terminal
-// event. An ack lost to a dropped connection is not waited for: the stream
+// the publishes a task cannot lose to a dropped ack: its status transitions
+// (submitted, working, and the terminal event) and its result chunks. An ack
+// lost to a dropped connection is not waited for: the stream
 // may hold the message, but the reply went to a connection that is gone
 // (gke-labs#6284). The same envelope is sent again instead:
 //

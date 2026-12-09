@@ -173,7 +173,7 @@ values.yaml.
 {{- define "kube-agents.a2aBusImageDefaults" -}}
 nats:
   repository: docker.io/library/nats
-  tag: "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
+  tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
 natsBox:
   repository: docker.io/natsio/nats-box
   tag: "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
@@ -309,6 +309,11 @@ operator.profileDispatcher.
 {{- $dispatcher := (.Values.operator.profileDispatcher | default dict) -}}
 {{- if and (hasKey $dispatcher "enabled") (eq (toString $dispatcher.enabled) "false") (not (hasKey $named "A2A_PROFILE_DISPATCHER")) }}
 - name: A2A_PROFILE_DISPATCHER
+  value: "false"
+{{- end -}}
+{{- $schedules := (.Values.operator.agentSchedules | default dict) -}}
+{{- if and (hasKey $schedules "enabled") (eq (toString $schedules.enabled) "false") (not (hasKey $named "A2A_AGENT_SCHEDULES")) }}
+- name: A2A_AGENT_SCHEDULES
   value: "false"
 {{- end -}}
 {{- if and (.Values.operator.cardStop | default dict).enabled (not (hasKey $named "A2A_CARD_STOP")) }}

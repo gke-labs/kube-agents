@@ -199,6 +199,12 @@ const envGoogleCloudUniverseDomain = "GOOGLE_CLOUD_UNIVERSE_DOMAIN"
 // file names one: the shell sandbox's name for it, on the session pod.
 const envKubectlCostTier = "KUBEAGENTS_KUBECTL_COST_TIER"
 
+// envSandboxMemoryLimitBytes is the session pod's memory limit in bytes, set
+// from the container's own limit through the Downward API beside
+// envKubectlCostTier, for the kubectl admission and its memory guard
+// (deploy/sandbox/shell-memory-guard.py LIMIT_ENV).
+const envSandboxMemoryLimitBytes = "SANDBOX_MEMORY_LIMIT_BYTES"
+
 // defaultKubectlCostTier is the tier the admission charges when none is
 // named; spawn names it rather than leave the variable unset.
 const defaultKubectlCostTier = "default"

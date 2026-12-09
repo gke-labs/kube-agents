@@ -1,0 +1,597 @@
+{
+  "description": "Every rule the credential broker applies to a profile caller's kubectl on /v1/exec, and what holds a routed worker to it now that its kubectl goes through kube-proxy and never reaches the broker. Read by tests/conformance/test_A_authority.py (A3TheBrokersProfileKubectlRulesNameTheirKubeProxyCounterparts), which derives the broker's side from source: each derived site must be listed in one rule's broker.sites or under outside. A rule the derivation cannot see has no site and says so (sites empty, derived false): nothing but its symbol guards that entry. A rule has exactly one of counterpart (a file on the kube-proxy path and a symbol it must contain, with more under also; corresponds is equal, stricter or different-mechanism), exemption (basis is accepted or not-applicable; decided names a document and a heading in this repository, an issue, or both) or gap (true: no counterpart and no recorded decision; the row pins the set of gaps). outside lists the derived sites that are no rule on a profile caller's kubectl, each with the reason.",
+  "version": 1,
+  "rules": [
+    {
+      "id": "task-credential",
+      "rule": "A worker reaches a cluster only with a task credential that verifies and is bound to its pod, pod UID, profile and tier; a report credential and a repository-read credential name no cluster and reach none.",
+      "broker": {
+        "file": "agents/platform/scripts/credential_proxy.py",
+        "symbol": "class ProfileTaskGate:",
+        "sites": [
+          "rule:credential_proxy.RULE_TASK_CREDENTIAL",
+          "rule:credential_proxy.RULE_REPORT_CREDENTIAL_ROUTE",
+          "rule:credential_proxy.RULE_REPO_READ_CREDENTIAL_ROUTE",
+          "branch:credential_proxy.CredentialProxyHandler._authenticated*1"
+        ]
+      },
+      "counterpart": {
+        "file": "kube-proxy/taskgate/taskgate.go",
+        "symbol": "ReasonTaskCredential k8sapiproxy.RejectionReason = \"caller.task-credential\"",
+        "corresponds": "stricter",
+        "how": "The gate verifies and binds the same credential, refuses one that names no cluster (a report, repository-read or claims-only one), and refuses a worker with none, which the broker admits to commands that reach no cluster."
+      }
+    },
+    {
+      "id": "profile-audience-binding",
+      "rule": "The profile audience is accepted from exactly the identity map's ServiceAccounts, and those present no other audience.",
+      "broker": {
+        "file": "agents/platform/scripts/credential_proxy.py",
+        "symbol": "def _bind_profile(",
+        "sites": [
+          "branch:credential_proxy.ServiceAccountAuthenticator._bind_profile*2",
+          "branch:credential_proxy.ServiceAccountAuthenticator._principal_from*1"
+        ]
+      },
+      "counterpart": {
+        "file": "kube-proxy/cmd/kube-proxy/main.go",
+        "symbol": "opts.AudienceCallers = map[string][]string{cfg.ProfileAudience: cfg.WorkerUsernames()}",
+        "corresponds": "equal",
+        "how": "The binary admits the profile audience from the map's usernames alone, and stops at startup on a map key that is also another caller."
+      }
+    },
+    {
+      "id": "identity-map-reload",
+      "rule": "A worker a change of the identity map took out is refused from the next request.",
+      "broker": {
+        "file": "agents/platform/scripts/credential_proxy.py",
+        "symbol": "class ProfileIdentities:",
+        "sites": [],
+        "derived": false
+      },
+      "counterpart": {
+        "file": "kube-proxy/taskgate/taskgate.go",
+        "symbol": "func LoadConfig(",
+        "corresponds": "different-mechanism",
+        "how": "The gate reads the map from the environment once at startup, and the operator rolls the proxy on each change of it; the broker follows a file."
+      }
+    },
+    {
+      "id": "target-cluster",
+      "rule": "Every call is held to the cluster the task credential names.",
+      "broker": {
+        "file": "agents/platform/scripts/task_confinement.py",
+        "symbol": "RULE_TASK_TARGET = \"caller.task-target\"",
+        "sites": [
+          "rule:task_confinement.RULE_TASK_TARGET",
+          "call:task_confinement.confine",
+          "branch:credential_proxy.CredentialProxyHandler.do_POST*3",
+          "refusal:task_confinement._confine_kubectl: --context must name this task's cluster, {}",
+          "refusal:task_confinement._confine_kubectl: --kubeconfig must name this task's cluster, {}",
+          "refusal:task_confinement._confine_kubectl: the kubeconfig's context must be this task's clu",
+          "refusal:task_confinement._confine_kubectl: this profile task has no target cluster (no vali",
+          "refusal:task_confinement._confine_kubectl: this profile task has no target cluster, so a co",
+          "refusal:task_confinement._confine_kubectl: {} is not a flag the broker can read for a profi",
+          "refusal:task_confinement._detached_value: the value after {} starts with '-', so it can't",
+          "refusal:task_confinement._detached_value: {} needs a value",
+          "refusal:task_confinement._attached_value: the value of {} looks like a flag, which a profi",
+          "refusal:task_confinement.confine: an empty command",
+          "refusal:task_confinement.confine: {} is not an executable a profile task may run"
+        ]
+      },
+      "counterpart": {
+        "file": "kube-proxy/taskgate/taskgate.go",
+        "symbol": "ReasonTaskTarget     k8sapiproxy.RejectionReason = \"caller.task-target\"",
+        "corresponds": "equal",
+        "how": "The gate requires the credential's target to equal the cluster the request path addresses; the worker's loopback checks the same before it forwards."
+      }
+    },
+    {
+      "id": "caller-supplied-credentials",
+      "rule": "The caller supplies no server, credential or kubeconfig entry of its own (--server, --token, --user, --cluster and the like).",
+      "broker": {
+        "file": "agents/platform/scripts/task_confinement.py",
+        "symbol": "KUBECTL_REDIRECT_FLAGS = frozenset({",
+        "sites": [
+          "policy:kubernetes.identity-change-forbidden",
+          "policy:kubernetes.kuberc-forbidden",
+          "refusal:task_confinement._confine_kubectl: {} is refused for a profile task: the cluster an"
+        ]
+      },
+      "counterpart": {
+        "file": "a2a/worker-adapter/kubeproxy.go",
+        "symbol": "kubeProxyAuthorizationHeader = \"Authorization\"",
+        "corresponds": "different-mechanism",
+        "how": "The loopback deletes the caller's Authorization and task credential headers and sets both itself, and the proxy holds the only upstream credential, so a flag changes nothing the proxy sends upstream."
+      }
+    },
+    {
+      "id": "impersonation",
+      "rule": "The caller names no identity to act as (--as, --as-group, --as-uid, --as-user-extra).",
+      "broker": {
+        "file": "agents/platform/scripts/command_policy.py",
+        "symbol": "\"identity.caller-supplied-impersonation\"",
+        "sites": ["policy:identity.caller-supplied-impersonation"]
+      },
+      "counterpart": {
+        "file": "k8s-api-proxy/pkg/k8sapiproxy/headers.go",
+        "symbol": "var identityHeaderPrefixes = []string{\"impersonate-\", \"x-remote-\"}",
+        "corresponds": "different-mechanism",
+        "how": "The proxy strips every Impersonate-* header before it forwards, as the loopback does before it."
+      }
+    },
+    {
+      "id": "excluded-cluster",
+      "rule": "A task whose target the install excludes is refused, every command.",
+      "broker": {
+        "file": "agents/platform/scripts/credential_proxy.py",
+        "symbol": "def _refuse_excluded_cluster(",
+        "sites": [
+          "rule:scope_exclude.RULE_EXCLUDED_CLUSTER",
+          "rule:scope_exclude.RULE_EXCLUDE_UNREADABLE",
+          "call:self.exclusions.check",
+          "call:self._refuse_excluded_cluster"
+        ]
+      },
+      "counterpart": {
+        "file": "k8s-api-proxy/pkg/k8sapiproxy/exclude.go",
+        "symbol": "ReasonExcludedCluster   RejectionReason = \"scope.excluded-cluster\"",
+        "corresponds": "equal",
+        "how": "The proxy refuses every request to an excluded cluster before the gate, policy, cache or upstream.",
+        "also": [
+          {
+            "file": "k8s-api-proxy/pkg/k8sapiproxy/exclude.go",
+            "symbol": "ReasonExcludeUnreadable RejectionReason = \"scope.exclude-unreadable\""
+          }
+        ]
+      }
+    },
+    {
+      "id": "held-cluster",
+      "rule": "A task whose target an operator holds (spec.hold) is refused, every command, through the exclusion check.",
+      "broker": {
+        "file": "agents/platform/scripts/credential_proxy.py",
+        "symbol": "self.exclusions.check(target.project, target.location, target.cluster)",
+        "sites": [
+          "rule:scope_exclude.RULE_HELD_CLUSTER",
+          "rule:scope_exclude.RULE_HOLD_UNREADABLE"
+        ]
+      },
+      "counterpart": {
+        "file": "k8s-api-proxy/pkg/k8sapiproxy/hold.go",
+        "symbol": "ReasonHeldCluster    RejectionReason = \"scope.held-cluster\"",
+        "corresponds": "equal",
+        "how": "The proxy refuses every request to a held cluster at the same point as an excluded one.",
+        "also": [
+          {
+            "file": "k8s-api-proxy/pkg/k8sapiproxy/hold.go",
+            "symbol": "ReasonHoldUnreadable RejectionReason = \"scope.hold-unreadable\""
+          }
+        ]
+      }
+    },
+    {
+      "id": "log-read-rule",
+      "rule": "A log read returns no container log of the profile namespace or of the platform namespace.",
+      "broker": {
+        "file": "agents/platform/scripts/task_confinement.py",
+        "symbol": "RULE_PROFILE_LOG_READ = \"caller.profile-log-read\"",
+        "sites": [
+          "rule:task_confinement.RULE_PROFILE_LOG_READ",
+          "call:withhold_own_logs",
+          "refusal:task_confinement.check_log_namespaces: LOG_NAMESPACES_UNKNOWN",
+          "refusal:task_confinement.check_log_namespaces: LOG_ALL_NAMESPACES_REFUSED",
+          "refusal:task_confinement.check_log_namespaces: LOG_NAMESPACE_REFUSED"
+        ]
+      },
+      "counterpart": {
+        "file": "kube-proxy/taskgate/logrule.go",
+        "symbol": "ReasonProfileLogRead k8sapiproxy.RejectionReason = \"caller.profile-log-read\"",
+        "corresponds": "equal",
+        "how": "The gate refuses the log subresource of pods in the two namespaces, and every worker log read when it cannot name them."
+      }
+    },
+    {
+      "id": "read-only",
+      "rule": "A change to the cluster is refused: only the read verbs run, and a command the policy cannot read is refused.",
+      "broker": {
+        "file": "agents/platform/scripts/command_policy.py",
+        "symbol": "KUBERNETES_READ_ONLY_RULE = \"kubernetes.read-only\"",
+        "sites": [
+          "policy:kubernetes.read-only",
+          "policy:kubernetes.unreadable-command",
+          "rule:command_policy.KUBERNETES_READ_ONLY_RULE",
+          "call:read_only_refusal",
+          "refusal:task_confinement._is_local_only: decision.message"
+        ]
+      },
+      "counterpart": {
+        "file": "k8s-operator/internal/controller/kube_proxy_manifests.go",
+        "symbol": "{Name: \"KUBE_PROXY_MODE\", Value: kubeProxyMode},",
+        "corresponds": "equal",
+        "how": "The operator renders the proxy in a read-only mode, whose verb policy refuses each write that persists (ReasonVerbBlocked, ReasonDryRunRequired in k8s-api-proxy/pkg/k8sapiproxy/policy.go). The dry-run difference is the dry-run-writes entry.",
+        "also": [
+          {
+            "file": "k8s-operator/internal/controller/kube_proxy_manifests.go",
+            "symbol": "const kubeProxyMode = \"read-only-dry-run\""
+          }
+        ]
+      }
+    },
+    {
+      "id": "exec-attach-port-forward-proxy",
+      "rule": "exec, attach, port-forward and proxy are refused: none is a read verb.",
+      "broker": {
+        "file": "agents/platform/scripts/command_policy.py",
+        "symbol": "KUBECTL_READ_VERBS: frozenset[tuple[str, ...]] = frozenset(",
+        "sites": [],
+        "derived": false
+      },
+      "counterpart": {
+        "file": "k8s-api-proxy/pkg/k8sapiproxy/policy.go",
+        "symbol": "ReasonProtocolUpgradeBlocked   RejectionReason = \"protocol_upgrade_blocked\"",
+        "corresponds": "equal",
+        "how": "The proxy refuses the stream subresources and every upgraded connection in the mode the operator renders.",
+        "also": [
+          {
+            "file": "k8s-operator/internal/controller/kube_proxy_manifests.go",
+            "symbol": "const kubeProxyMode = \"read-only-dry-run\""
+          }
+        ]
+      }
+    },
+    {
+      "id": "credential-minting",
+      "rule": "A ServiceAccount token is not minted (kubectl create token) and the kubeconfig's credentials are not printed.",
+      "broker": {
+        "file": "k8s-operator/internal/controller/platformagent_manifests.go",
+        "symbol": "{\"id\":\"kubernetes.token-disclosure\"",
+        "sites": [
+          "policy:kubernetes.token-disclosure",
+          "call:self.policy.blocked_by"
+        ]
+      },
+      "counterpart": {
+        "file": "k8s-api-proxy/pkg/k8sapiproxy/policy.go",
+        "symbol": "var mintingSubresources = sets.New(subEphemeralContainers, subBinding, subToken, subApproval)",
+        "corresponds": "stricter",
+        "how": "The proxy refuses the token, ephemeralcontainers, binding and approval subresources in every mode, and the worker's kubeconfig holds no credential to print."
+      }
+    },
+    {
+      "id": "secret-values",
+      "rule": "A Secret read is refused by kind.",
+      "broker": {
+        "file": "agents/platform/scripts/command_policy.py",
+        "symbol": "KUBERNETES_SECRET_READ_RULE = \"kubernetes.secret-read-forbidden\"",
+        "sites": [
+          "policy:kubernetes.secret-read-forbidden",
+          "rule:command_policy.KUBERNETES_SECRET_READ_RULE"
+        ]
+      },
+      "counterpart": {
+        "file": "k8s-operator/internal/controller/kube_proxy_manifests.go",
+        "symbol": "{Name: \"KUBE_PROXY_REDACT_SECRETS\", Value: \"true\"},",
+        "corresponds": "different-mechanism",
+        "how": "The proxy answers a Secret read with metadata and redacted values (k8s-api-proxy/pkg/k8sapiproxy/secrets.go) where the broker refuses the read; no value reaches the worker on either path.",
+        "also": [
+          {
+            "file": "k8s-api-proxy/pkg/k8sapiproxy/secrets.go",
+            "symbol": "func redactSecretResponse("
+          }
+        ]
+      }
+    },
+    {
+      "id": "scoped-service-account",
+      "rule": "With the scoped service account pool armed, a cluster is read as the account its project maps to, and an unmapped one is refused.",
+      "broker": {
+        "file": "agents/platform/scripts/credential_proxy.py",
+        "symbol": "RULE_SCOPED_SA_UNMAPPED_SCOPE = \"gcp.scoped-sa.unmapped-scope\"",
+        "sites": ["rule:credential_proxy.RULE_SCOPED_SA_UNMAPPED_SCOPE"]
+      },
+      "counterpart": {
+        "file": "k8s-api-proxy/pkg/proxyserver/server.go",
+        "symbol": "loadScopedSAPool(cfg.scopedSAPoolFile)",
+        "corresponds": "different-mechanism",
+        "how": "The proxy builds its upstream transport from the same pool file when the pool is armed."
+      }
+    },
+    {
+      "id": "concurrency",
+      "rule": "Profile callers together hold a bounded share of the broker's command slots, as background work.",
+      "broker": {
+        "file": "agents/platform/scripts/credential_proxy.py",
+        "symbol": "DEFAULT_PROFILE_MAX_CONCURRENT_COMMANDS = 4",
+        "sites": [
+          "table:credential_proxy.ROLE_SLOT_ATTRIBUTES",
+          "table:credential_proxy.BACKGROUND_ROLES"
+        ]
+      },
+      "counterpart": {
+        "file": "kube-proxy/taskgate/taskgate.go",
+        "symbol": "DefaultWorkerGroupMaxInFlight = 16",
+        "corresponds": "different-mechanism",
+        "how": "The gate gives each worker pod, and all of them together, in-flight and long-running request limits; they count HTTP requests where the broker counts commands."
+      }
+    },
+    {
+      "id": "kubectl-memory-cost",
+      "rule": "A cluster-wide read larger than the memory budget can hold is refused before it runs.",
+      "broker": {
+        "file": "agents/platform/scripts/credential_proxy.py",
+        "symbol": "RULE_KUBERNETES_CAPACITY = \"kubernetes.capacity\"",
+        "sites": ["rule:credential_proxy.RULE_KUBERNETES_CAPACITY"]
+      },
+      "counterpart": {
+        "file": "deploy/sandbox/session-kubectl.sh",
+        "symbol": "exec python3 -I /usr/local/libexec/kubectl-admit \"$@\"",
+        "corresponds": "different-mechanism",
+        "how": "kubectl runs in the worker pod, so the wrapper's local admission charges the read against the pod's own memory."
+      }
+    },
+    {
+      "id": "stop-at-first-write-refusal",
+      "rule": "A refused change is marked in the answer, so the worker stops at the first one.",
+      "broker": {
+        "file": "agents/platform/scripts/credential_proxy.py",
+        "symbol": "WRITE_REFUSAL_KEY = \"write_refusal\"",
+        "sites": ["branch:credential_proxy.CredentialProxyHandler.do_POST*3"]
+      },
+      "counterpart": {
+        "file": "deploy/sandbox/session-kubectl.sh",
+        "symbol": "--record-kubectl-write-attempt \"$rc\" \"$@\"",
+        "corresponds": "different-mechanism",
+        "how": "Under a read-only proxy mode the wrapper records a write attempt from the argv and kubectl's exit code; no broker answer marks it."
+      }
+    },
+    {
+      "id": "task-on-the-audit-record",
+      "rule": "Each audit record of a call names the task and the credential's jti in its principal.",
+      "broker": {
+        "file": "agents/platform/scripts/credential_proxy.py",
+        "symbol": "caller=f\"task {claims.task} jti {claims.jti}\",",
+        "sites": [],
+        "derived": false
+      },
+      "counterpart": {
+        "file": "kube-proxy/taskgate/taskgate.go",
+        "symbol": "admittedMessage = \"task credential admitted\"",
+        "corresponds": "different-mechanism",
+        "how": "The hook cannot add a field to the proxy's audit record, so the gate logs each admitted request separately with its task and jti."
+      }
+    },
+    {
+      "id": "dry-run-writes",
+      "rule": "A server-side dry run is refused as the write it is.",
+      "broker": {
+        "file": "agents/platform/scripts/command_policy.py",
+        "symbol": "the dry-run carve-out was never",
+        "sites": [],
+        "derived": false
+      },
+      "exemption": {
+        "basis": "accepted",
+        "reason": "The proxy admits create, update and patch with dryRun=All, as it does for the shell and session pods; a worker gets it for its task's cluster only.",
+        "decided": {
+          "issue": "gke-labs/kube-agents#7278",
+          "comment": "the decision comment of 2026-11-30, point 1",
+          "document": "docs/designs/kube-proxy.md",
+          "heading": "### 6. Request parsing and L7 verb policy (`pkg/k8sapiproxy/policy.go`)"
+        }
+      }
+    },
+    {
+      "id": "watch-and-log-follow",
+      "rule": "No watch and no log follow: the flag allowlist admits neither flag, and a raw read takes no watch key.",
+      "broker": {
+        "file": "agents/platform/scripts/command_policy.py",
+        "symbol": "KUBECTL_RAW_QUERY_KEYS = frozenset(",
+        "sites": [],
+        "derived": false
+      },
+      "exemption": {
+        "basis": "accepted",
+        "reason": "The proxy streams a watch and a log follow, bounded by the per-pod and group long-running limits of the concurrency entry.",
+        "decided": {
+          "issue": "gke-labs/kube-agents#7278",
+          "comment": "the decision comment of 2026-11-30, point 1",
+          "document": "docs/designs/kube-proxy.md",
+          "heading": "### 8. Header sanitization and streaming (`pkg/k8sapiproxy/headers.go`)"
+        }
+      }
+    },
+    {
+      "id": "read-list",
+      "rule": "Reads are the read-verb list's, and a raw read pages only the listed collections; the API server's own endpoints (/metrics) are refused.",
+      "broker": {
+        "file": "agents/platform/scripts/command_policy.py",
+        "symbol": "KUBECTL_RAW_COLLECTIONS: frozenset[str] = frozenset(",
+        "sites": [
+          "policy:kubernetes.raw-path",
+          "rule:command_policy.KUBERNETES_RAW_PATH_RULE",
+          "refusal:task_confinement._confine_kubectl: {} may not read {} for a profile task: the API s"
+        ]
+      },
+      "exemption": {
+        "basis": "accepted",
+        "reason": "At the proxy a read is bounded by the upstream identity's RBAC, not by a list. The proxy is stricter in one place: it refuses the access-review resources, so `kubectl auth can-i`, which the broker admits, does not run.",
+        "decided": {
+          "issue": "gke-labs/kube-agents#7278",
+          "comment": "the decision comment of 2026-11-30, point 1",
+          "document": "docs/designs/kube-proxy.md",
+          "heading": "### 6. Request parsing and L7 verb policy (`pkg/k8sapiproxy/policy.go`)"
+        }
+      }
+    },
+    {
+      "id": "kubectl-flag-allowlist",
+      "rule": "Only kubectl's inspection flags pass: no file input, no file-backed output format.",
+      "broker": {
+        "file": "agents/platform/scripts/credential_proxy.py",
+        "symbol": "RULE_CALLER_KUBECTL_FLAG = \"caller.kubectl-flag\"",
+        "sites": [
+          "rule:credential_proxy.RULE_CALLER_KUBECTL_FLAG",
+          "branch:credential_proxy.session_kubectl_flag_refusal*1"
+        ]
+      },
+      "exemption": {
+        "basis": "not-applicable",
+        "reason": "The rule reads an argv the broker runs beside its own files and credentials. A routed worker's kubectl runs in the worker pod, on a kubeconfig that holds no credential, and the proxy sees HTTP requests, which carry no flag.",
+        "decided": {
+          "issue": "gke-labs/kube-agents#7278",
+          "comment": "question 1 of the comment of 2026-11-27, and the decision comment of 2026-11-30, point 1",
+          "document": "docs/designs/kube-proxy.md",
+          "heading": "### Where `argv` wrapping hits a ceiling"
+        }
+      }
+    },
+    {
+      "id": "executables",
+      "rule": "The profile role hands /v1/exec kubectl and gcloud and nothing else.",
+      "broker": {
+        "file": "agents/platform/scripts/credential_proxy.py",
+        "symbol": "ROLE_EXECUTABLES: dict[str, frozenset[str]] = {",
+        "sites": [
+          "rule:credential_proxy.RULE_CALLER_EXECUTABLE",
+          "rule:credential_proxy.RULE_EXECUTABLE_ALLOWLIST",
+          "table:credential_proxy.ROLE_EXECUTABLES"
+        ]
+      },
+      "exemption": {
+        "basis": "not-applicable",
+        "reason": "The proxy runs no executable for a caller: it forwards Kubernetes API requests.",
+        "decided": {
+          "document": "docs/designs/kube-proxy.md",
+          "heading": "### Where `argv` wrapping hits a ceiling"
+        }
+      }
+    },
+    {
+      "id": "broker-side-files",
+      "rule": "No flag writes a file at a path of the caller's choosing beside the broker, and no kubectl config verb changes or prints the kubeconfig the broker runs on.",
+      "broker": {
+        "file": "agents/platform/scripts/task_confinement.py",
+        "symbol": "KUBECTL_CONFIG_READ_VERBS = frozenset({\"get-contexts\", \"current-context\"})",
+        "sites": [
+          "policy:kubernetes.file-write-forbidden",
+          "refusal:task_confinement._confine_kubectl: kubectl config {} changes the kubeconfig a later"
+        ]
+      },
+      "exemption": {
+        "basis": "not-applicable",
+        "reason": "A routed worker's kubectl writes in the worker pod, and its kubeconfig there holds no credential; nothing of it is the proxy's.",
+        "decided": {
+          "document": "docs/designs/kube-proxy.md",
+          "heading": "### 4. Sandbox `kubectl` and `kubeconfig` setup"
+        }
+      }
+    },
+    {
+      "id": "output-credential-redaction",
+      "rule": "The output a worker's model reads loses its credential shapes.",
+      "broker": {
+        "file": "agents/platform/scripts/credential_proxy.py",
+        "symbol": "def redact_tool_output(",
+        "sites": ["table:credential_proxy.REDACTED_OUTPUT_ROLES"]
+      },
+      "gap": true,
+      "description": "The proxy redacts Secret objects only; a credential shape in a ConfigMap, a log line or an environment variable reaches the worker's model as the API server sent it. The redaction is not to be rebuilt on the kube-proxy path (gke-labs/kube-agents#7278, the decision comment of 2026-12-07, point 2): the inference gateway's redaction hook (litellm.redaction.enabled in charts/kube-agents/values.yaml, charts/kube-agents/files/litellm_redaction_callback.py) redacts what a tool returned on any path before the provider sees it, and it is off by default. The gap closes when that hook is on by default, which is taken up separately."
+    },
+    {
+      "id": "call-ceiling",
+      "rule": "A task's session makes a bounded number of calls.",
+      "broker": {
+        "file": "agents/platform/scripts/credential_proxy.py",
+        "symbol": "RULE_SESSION_TOOL_BUDGET = \"session.tool-budget\"",
+        "sites": [
+          "rule:credential_proxy.RULE_SESSION_TOOL_BUDGET",
+          "table:credential_proxy.SESSION_BUDGET_CEILING_ROLES"
+        ]
+      },
+      "exemption": {
+        "basis": "accepted",
+        "reason": "Nothing on the proxy path counts a task's kubectl calls; the per-pod and group limits bound what is open at once, and the task's own deadline bounds how long it runs.",
+        "decided": {
+          "issue": "gke-labs/kube-agents#7278",
+          "comment": "the decision comment of 2026-12-07 (issuecomment-7494711470), point 1",
+          "document": "docs/designs/kube-proxy.md",
+          "heading": "### 5a. Task credential gate for profile workers (`kube-proxy/taskgate`)"
+        }
+      }
+    },
+    {
+      "id": "loop-breaker",
+      "rule": "A command that failed the same way several times in a row in one session is refused.",
+      "broker": {
+        "file": "agents/platform/scripts/credential_proxy.py",
+        "symbol": "RULE_SESSION_LOOP_BREAKER = \"session.loop-breaker\"",
+        "sites": ["rule:credential_proxy.RULE_SESSION_LOOP_BREAKER"]
+      },
+      "exemption": {
+        "basis": "accepted",
+        "reason": "Nothing on the proxy path sees a repeated failing kubectl command; the worker's stop on a refused write and the task's deadline remain.",
+        "decided": {
+          "issue": "gke-labs/kube-agents#7278",
+          "comment": "the decision comment of 2026-12-07 (issuecomment-7494711470), point 1",
+          "document": "docs/designs/kube-proxy.md",
+          "heading": "### 5a. Task credential gate for profile workers (`kube-proxy/taskgate`)"
+        }
+      }
+    },
+    {
+      "id": "call-deadline",
+      "rule": "A kubectl call ends at the broker's deadline.",
+      "broker": {
+        "file": "agents/platform/scripts/credential_proxy.py",
+        "symbol": "DEFAULT_KUBECTL_TIMEOUT_SECONDS = 60",
+        "sites": [],
+        "derived": false
+      },
+      "exemption": {
+        "basis": "accepted",
+        "reason": "A routed worker's kubectl runs until it ends or its task does, and the loopback closes what a task opened when the task ends.",
+        "decided": {
+          "issue": "gke-labs/kube-agents#7278",
+          "comment": "the decision comment of 2026-12-07 (issuecomment-7494711470), point 1",
+          "document": "docs/designs/kube-proxy.md",
+          "heading": "### 5a. Task credential gate for profile workers (`kube-proxy/taskgate`)"
+        }
+      }
+    },
+    {
+      "id": "output-cap",
+      "rule": "A call's output is cut at the broker's output cap.",
+      "broker": {
+        "file": "agents/platform/scripts/credential_proxy.py",
+        "symbol": "os.getenv(\"CREDENTIAL_PROXY_MAX_OUTPUT_BYTES\"",
+        "sites": [],
+        "derived": false
+      },
+      "exemption": {
+        "basis": "accepted",
+        "reason": "The loopback and the proxy stream a response without a cap; the wrapper's memory admission bounds a read in the worker pod.",
+        "decided": {
+          "issue": "gke-labs/kube-agents#7278",
+          "comment": "the decision comment of 2026-12-07 (issuecomment-7494711470), point 1",
+          "document": "docs/designs/kube-proxy.md",
+          "heading": "### 5a. Task credential gate for profile workers (`kube-proxy/taskgate`)"
+        }
+      }
+    }
+  ],
+  "outside": {
+    "call:LOGGER.warning": "logging and answer plumbing, which holds no rule",
+    "call:_sanitize_for_logging": "logging and answer plumbing, which holds no rule",
+    "call:audit": "logging and answer plumbing, which holds no rule",
+    "call:count": "logging and answer plumbing, which holds no rule",
+    "call:self._json": "logging and answer plumbing, which holds no rule",
+    "call:str": "logging and answer plumbing, which holds no rule",
+    "rule:credential_proxy.RULE_GIT_ARGUMENT_REFUSED": "git, which the profile role cannot hand to /v1/exec",
+    "rule:credential_proxy.RULE_GIT_WORKSPACE_LEASE": "git, which the profile role cannot hand to /v1/exec",
+    "table:credential_proxy.LISTING_FILTERED_ROLES": "gcloud's project-wide cluster listings, which stay on the broker",
+    "table:credential_proxy.ROUTE_ROLES": "which routes the role reaches; a routed worker's kubectl reaches none of them",
+    "refusal:task_confinement._check_embedded: {} names another cluster; a profile task reaches": "a gcloud argument's embedded cluster, not kubectl",
+    "refusal:task_confinement._check_embedded: {} names projects/{}; a profile task reaches onl": "a gcloud argument's embedded project, not kubectl"
+  }
+}

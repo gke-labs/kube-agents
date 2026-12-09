@@ -57,9 +57,8 @@ import (
 // hold a TASKS durable need a restart. The operator has no bus identity that may read stream
 // info, so the read goes through the exporter, which reads 8222 over loopback
 // inside the NATS pod (a2aNATSExporterContainer). The bus fence admits the
-// operator to the exporter's port for this, and to 8222 only for confirming a
-// config reload (planA2ABusReload), which this check doesn't use
-// (buildA2ANATSNetworkPolicy).
+// operator to the exporter's port for this, and to 8222 for its own monitor
+// reads, which this check doesn't use (buildA2ANATSNetworkPolicy lists them).
 //
 // Every scrape of the exporter makes it fetch /jsz?all from its server again,
 // whose cost grows with the bus's consumer count (#5339; about 12 s of CPU at
@@ -1214,21 +1213,12 @@ func (p *BusStreamPoller) busSettled(ctx context.Context, agent *agentv1alpha1.P
 	if owner := metav1.GetControllerOf(sts); owner == nil || owner.UID != agent.UID {
 		return nil, false, nil
 	}
-	replicas := busServers(sts)
-	// The count the CR records for the running bus, when it records one. A
-	// CRD that predates status.busReplicas prunes it, and a2aNATSReplicas
-	// would then answer its default for a new bus, not the running one; the
-	// StatefulSet is the count then.
-	want := replicas
-	if recorded := agent.Status.BusReplicas; recorded == 1 || recorded == 3 {
-		want = recorded
-	}
-	return sts, sts.Status.ObservedGeneration >= sts.Generation &&
-		replicas == want &&
-		sts.Status.Replicas == replicas &&
-		sts.Status.ReadyReplicas == replicas &&
-		sts.Status.UpdatedReplicas == replicas &&
-		sts.Status.CurrentRevision == sts.Status.UpdateRevision, nil
+	// The count the CR records for the running bus, when it records one, is
+	// the one to settle at (a2aBusSettledFor). A CRD that predates
+	// status.busReplicas prunes it, and a2aNATSReplicas would then answer its
+	// default for a new bus, not the running one; the StatefulSet is the
+	// count then.
+	return sts, a2aBusSettledFor(sts, agent), nil
 }
 
 // scrapeServers reads each bus server's exporter. The pods are read by the

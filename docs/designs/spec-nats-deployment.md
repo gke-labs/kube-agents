@@ -53,6 +53,42 @@ the record. The guard sees the bus only through its record and its StatefulSet: 
 a retained volume after both are deleted isn't protected. A later operator that steps the bus
 through several versions keeps the same record. Removing the annotation clears the guard.
 
+**Amended 12/06 (#8031):** the operator walks the bus to the NATS server version it pins one
+minor line at a time, since upstream supports upgrading a cluster that way and an install can
+take several operator releases at once. The hops are listed in `A2A_NATS_HOP_IMAGES` (the chart
+renders it from `a2aBus.hopImages`, with the registry prefix), or in the operator's compiled
+copy when that is unset or unreadable: 2.11.17, 2.12.15 and 2.14.10. From the version in the
+record (or the StatefulSet's, with no record), the operator renders each listed hop above it
+and below its pin in turn, then the pin itself; a hop at the pin's version is skipped. Each hop
+is a rolling restart, recorded before it starts as the guard records any newer version. The
+next is rendered only once the bus is current on the last: the StatefulSet settled, no
+provision Job running, every server's `/varz` reporting the hop, the meta group led by an
+agreed leader that lists every server as current, and every stream's replicas current by its
+own leader's report. A one-server bus needs its server at the hop and `BusStreamsPresent`. It
+has to hold for 4 reads at least 15 seconds apart, and the reconcile requeues every 15 seconds
+while walking. The gate reads servers only, never a client operation: an ephemeral consumer
+create can hang with a server down before 2.14.8 (#7104), which says nothing about the hop.
+That is also why the pin can't go below 2.14.8; a test holds it there.
+
+The walk doesn't step during a bus migration, and no migration starts while it is under way
+(a busReplicas change waits, with a Normal event; a bus reshape is refused). A reconcile that
+also changes the hashed bus config rolls that config alone, at the version the bus runs, so a
+config change and a version step never share a roll; the next step waits for the gate again. A hop whose roll finished 15 minutes ago and that still hasn't passed
+is reported stuck (`A2ABusServerVersion` False, `HopStuck`, with `Degraded` and a Warning
+event), and the bus stays on it: every hop is a version upstream supports, so the operator never
+rolls back, and takes the next step itself once the hop passes. An image set in
+`A2A_NATS_IMAGE` (the chart sets it from `a2aBus.images.nats`) at a version other than the
+pin's (a mirror of the pin isn't one) is pinned: rendered as set without stepping, still
+guarded, reported as `Pinned`, or `BelowSupportedFloor` under 2.11. A hop list that leaves out
+or adds a version, or whose image tag says another version, isn't used. A record naming a
+version no hop or running image has, over a bus running any other image, holds the bus. A record
+below the version the bus runs is raised to it when the running image is the operator's or a
+hop's own, and holds the bus otherwise, so the walk never renders below what runs. The
+last step is gated before `Current`, except after an operator restart during its roll. The walk's
+progress is in the operator's memory; after a restart it resumes on the recorded hop and counts
+its reads afresh. An operator rolled back mid-walk to 0.51.0 or later keeps the newer server
+through the guard; the rollback floor is 0.51.0.
+
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
 server logs show the meta group's raft votes, terms and peer updates. It is never a CR field
@@ -964,7 +1000,7 @@ Layout:
 
   **Amended 10/21 (#3653):** a second console client, the MCP server (`a2a/cmd/mcp`), under
   the operator flag `A2A_MCP_DOOR=true` and only then. It runs in its own Deployment
-  (`<agent>-a2a-mcp`, from the console image) holding the `console` password, one key of the
+  (`<agent>-a2a-mcp`, from the console image then, the `a2a-tools` image since #8701) holding the `console` password, one key of the
   creds Secret like the console's, and dials 4222 over TLS as `console`; the NATS fence
   admits it on 4222 by label and never on 9222. It adds no principal and no grant: what an
   MCP caller can do on the bus is what the console can. Callers authenticate to the server
@@ -1012,9 +1048,10 @@ Layout:
   route's shape: the gateway user gains publish on `chat.incident` and subscribe on
   `chat.incident.reply.gateway.>`, the bridge user the matching grants, and no other principal
   holds either, so the gateway gains no session-kv credential. The bridge stores a report only
-  in a thread of a channel this install's chat backend serves (its home channel); it cannot
-  tell whether the gateway posted in that thread, so within the home channel the gateway's word
-  is taken. Core NATS.
+  in a thread of a channel this install's chat backend serves (its home channel, or a channel
+  the operator's schedule destinations table names for the platform); it cannot tell whether
+  the gateway posted in that thread, so within a served channel the gateway's word is taken.
+  Core NATS.
 
 - **Bucket access is subject access.** KV and the Object Store ride internal subjects -
   `$KV.{bucket}.>`, `$O.{bucket}.C.>` / `$O.{bucket}.M.>`, plus the `$JS.API` surface for
@@ -1417,7 +1454,8 @@ Service name and trusts the bus CA. The monitoring port, 8222, stays plain HTTP:
 health and stats, not payloads or tokens. The operator reads it by pod IP where it needs one
 particular server: `/varz` for a server's `start`, `config_load_time` and running `version`;
 `/jsz` for the meta group; and `/jsz?streams=true` for the streams each server hosts when the
-meta-group repair judges quorum. The stream and config listing,
+meta-group repair judges quorum. The version walk's gate reads both of those `/jsz` forms before
+it lets the walk advance: the meta group, and every stream's replicas current. The stream and config listing,
 `/jsz?streams=true&config=true`, which the bus migration, a reshape and the session cap read,
 goes by the NATS Service name: every server holds a copy of each stream and its config.
 
@@ -1543,7 +1581,8 @@ The browser leg is as private as the port-forward: the tunnel runs over the clie
 connection to the API server, and the console pod accepts nothing else. A TLS front for a
 path that leaves the port-forward model (an Ingress or Gateway in front of the console) is
 not rendered; it would terminate on its own certificate for an external name, not the bus
-CA.
+CA. [`console-gateway-access.md`](console-gateway-access.md) proposes how an install's own
+gateway may reach the consoles.
 
 **Rotation.** The reconcile reissues either certificate once fewer than 30 days remain,
 and replaces whichever Secret it cannot use (unparseable, a key that is not the
