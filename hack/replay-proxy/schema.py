@@ -222,10 +222,15 @@ REFUSED_GUARD = "guard"
 REFUSED_ALTERNATES = "alternates"
 # A slot held an answer no recording stored for its context.
 GUARD_ANSWER_NOT_RECORDED = "answer_not_recorded"
-# A slot matched, but an earlier assistant message carries words or thinking,
-# which the slot key blanks: slots bridge only answers that differ in what the
-# key keeps (a kanban_show call's arguments).
+# A slot matched, but an earlier assistant message, in this request or in the
+# one the recording answered, carries words or thinking, which the slot key
+# blanks: slots bridge only answers that differ in what the key keeps (a
+# kanban_show call's arguments).
 GUARD_ANSWER_HAS_TEXT = "answer_has_text"
+# A slot matched, but the saved messages of the request the recording answered
+# are not in the cache (or unreadable), so whether its earlier answers were
+# silent is unknown: refused rather than assumed.
+GUARD_RECORDED_HISTORY_UNKNOWN = "recorded_history_unknown"
 # Through a slot, the saved answer names a value only an assistant message binds.
 GUARD_VALUE_ONLY_IN_ANSWERS = "value_only_in_answers"
 # The saved answer names a placeholder this request does not bind.

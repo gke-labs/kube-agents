@@ -39,7 +39,8 @@ What goes up, under gs://<bucket>/replay-cache/<normalizer version>/:
   vouches that a model really wrote an earlier answer in a history; what is
   served always comes from an answer above.
 - `messages/<hash>.json`: the normalized, scrubbed messages a replay miss's
-  snippets are drawn from.
+  snippets are drawn from, and an answer slot's check that the recorded
+  request's earlier answers were silent reads.
 And gs://<bucket>/replay-cache/builds/<build>/publish-<ms>.json, one per call
 that changed anything: the graded runs and their outcomes, what was decided,
 how many requests' tags and cards named different runs, and the objects this call confirmed are in the bucket (uploaded now, or there

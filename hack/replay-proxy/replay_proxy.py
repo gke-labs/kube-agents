@@ -786,7 +786,8 @@ class ShadowProxy:
                 return None, None
             # Slots bridge only kanban_show's arguments: an earlier answer's
             # words or thinking, which the key also blanks, may differ from the
-            # recording's, and the saved answer followed the recording's.
+            # recording's, and the saved answer followed the recording's. This
+            # request's side here; the recording's per answer (_servable).
             if not all(silent_answer(m) for m in messages
                        if isinstance(m, dict) and m.get(ROLE_KEY) == normalizer.ASSISTANT_ROLE):
                 return None, refusal(F.VIA_ANSWER_SLOTS, F.GUARD_ANSWER_HAS_TEXT)
@@ -854,6 +855,13 @@ class ShadowProxy:
         if name != replay_cache.LEGACY_ANSWER and entry.get(replay_cache.ENTRY_FINGERPRINT) != fingerprint:
             return None, F.GUARD_UNREADABLE_ENTRY
         if via == F.VIA_ANSWER_SLOTS:
+            # The recording's side of the slot rule lookup checks for this
+            # request: its earlier answers, at the same positions, silent too.
+            silent = self.recorded_history_silent(entry, normalized)
+            if silent is None:
+                return None, F.GUARD_RECORDED_HISTORY_UNKNOWN
+            if not silent:
+                return None, F.GUARD_ANSWER_HAS_TEXT
             named = set(normalizer.PLACEHOLDER_RE.findall(json.dumps(entry[replay_cache.ENTRY_ANSWER], ensure_ascii=False)))
             # A timestamp's positions only ever count non-assistant messages.
             named = {t for t in named if normalizer.token_class(t) != normalizer.TIME_LITERAL_CLASS}
@@ -868,6 +876,33 @@ class ShadowProxy:
         if any(normalized.mapping.answer_names_dropped_file(t) for t in replay_cache.answer_texts(answer)):
             return None, F.GUARD_NAMES_DROPPED_FILE
         return answer, None
+
+    def recorded_history_silent(
+        self, entry: Dict[str, Any], normalized: normalizer.NormalizedRequest,
+    ) -> Optional[bool]:
+        """Whether the request `entry` answered held only silent answers where this request holds answers.
+
+        Read from the scrubbed messages record mode saved by the entry's
+        diag_message_hashes (save_message): None when any of them is not in
+        the cache or cannot be read, which refuses the slot as unknown.
+        """
+        hashes = entry.get(replay_cache.ENTRY_DIAG_MESSAGE_HASHES)
+        roles = normalized.roles()
+        if not isinstance(hashes, list) or len(hashes) != len(roles):
+            return None
+        for message_hash, role in zip(hashes, roles):
+            if role != normalizer.ASSISTANT_ROLE:
+                continue
+            text = self.cache.load_message(message_hash) if isinstance(message_hash, str) else None
+            try:
+                message = json.loads(text) if text is not None else None
+            except ValueError:
+                message = None
+            if not isinstance(message, dict):
+                return None
+            if not silent_answer(message):
+                return False
+        return True
 
     @staticmethod
     def settings_chain(body: Dict[str, Any]) -> str:
@@ -1127,7 +1162,8 @@ class ShadowProxy:
         if slots:
             self.cache.save_slot(slot_key, entry[F.FINGERPRINT])
         # Each distinct message once, normalized and scrubbed, for a later miss's
-        # snippet. Most are already saved (every request repeats its history), so
+        # snippet and for a slot's check that this request's earlier answers
+        # were silent (recorded_history_silent). Most are already saved (every request repeats its history), so
         # only the new ones are scrubbed, against the whole request's secret reads.
         missing = [(h, w) for h, w in zip(entry[F.DIAG_MESSAGE_HASHES], diag_walked) if not self.cache.has_message(h)]
         secret_reads = self._secret_reads(raw_messages, diag_walked) if missing else None

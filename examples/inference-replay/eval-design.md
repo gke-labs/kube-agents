@@ -720,10 +720,13 @@ and the card it got back is in the key either way. The second key also blanks an
 and thinking, but the proxy does not serve across those: a request that misses on the exact key can
 still be served from the second one, but only if:
 
-- no earlier answer in it has words or thinking: its text (a string or a list of parts) is empty or
+- no earlier answer has words or thinking, in this request or in the recorded request the saved
+  answer replied to, at the same positions: its text (a string or a list of parts) is empty or
   whitespace, and so is any reasoning or thinking field. A thought signature is an id, not
-  thinking. An earlier answer with words sends the request to the model, as a miss on both keys
-  does, and its line's `refused` guard says `answer_has_text`. Record mode still files every answer
+  thinking. The recorded side is read from the scrubbed messages record mode saves beside the
+  answer; when they are not in the cache, the slot is refused rather than assumed silent. Either
+  refusal sends the request to the model, as a miss on both keys does, and its line's `refused`
+  guard says `answer_has_text` or `recorded_history_unknown`. Record mode still files every answer
   under the second key;
 - every earlier answer in it is one the model really gave to that same point in a recording, and
   that the proxy itself recorded and could have stored: never one the client wrote into the history,

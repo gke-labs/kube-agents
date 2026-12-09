@@ -677,6 +677,53 @@ class SlotWordsTest(SlotCacheCase):
         self.assertEqual(replay_cache.AnswerCache(self.cache_dir).load_slot(slot_key), line["fingerprint"])
 
 
+class SlotBothSidesTest(SlotCacheCase):
+    """The slot rule holds on both sides: this request's earlier answers and the recording's, at the same positions."""
+
+    OPENING = [{"role": "user", "content": "Work on card t_bbbbbbbb"}]
+    CARD = '{"task": "t_bbbbbbbb", "status": "running"}'
+
+    def conversation(self, answer):
+        return {"model": "m", "messages": self.OPENING + [answer, shown(self.CARD)]}
+
+    def saved(self, answer, today):
+        """Record `answer` at the fork and the answer after it, and note `today` as a recorded answer to the opening."""
+        self.record(self.conversation(answer), {"role": "assistant", "content": "Commenting."},
+                    others=[{"model": "m", "messages": self.OPENING + [today, shown('{"other": 1}')]}])
+        return self.proxy().lookup(self.conversation(today), time.time())
+
+    def test_example_2_both_silent_hits(self):
+        hit, refused = self.saved(show({"task_id": "t_bbbbbbbb"}), show({}))
+        self.assertIsNone(refused)
+        self.assertEqual((hit[0]["content"], hit[3]), ("Commenting.", "answer_slots"))
+
+    def test_example_3_saved_side_has_text_misses(self):
+        self.assertEqual(self.saved(show({}, said="Let me check."), show({"task_id": "t_bbbbbbbb"})),
+                         (None, {"via": "answer_slots", "guard": "answer_has_text"}))
+
+    def test_example_3_reversed_todays_side_has_text_misses(self):
+        self.assertEqual(self.saved(show({}), show({"task_id": "t_bbbbbbbb"}, said="Let me check.")),
+                         (None, {"via": "answer_slots", "guard": "answer_has_text"}))
+
+    def test_both_sides_with_text_miss(self):
+        self.assertEqual(self.saved(show({}, said="Let me check."),
+                                    show({"task_id": "t_bbbbbbbb"}, said="Checking the card.")),
+                         (None, {"via": "answer_slots", "guard": "answer_has_text"}))
+
+    def test_saved_side_thinking_misses(self):
+        self.assertEqual(self.saved(dict(show({}), reasoning_content="the id is in the prompt"),
+                                    show({"task_id": "t_bbbbbbbb"})),
+                         (None, {"via": "answer_slots", "guard": "answer_has_text"}))
+
+    def test_saved_side_unknown_misses(self):
+        # The recording's messages left out of the cache: refused, never assumed silent.
+        self.record(self.conversation(show({"task_id": "t_bbbbbbbb"})), {"role": "assistant", "content": "Commenting."},
+                    others=[{"model": "m", "messages": self.OPENING + [show({}), shown('{"other": 1}')]}])
+        shutil.rmtree(Path(self.cache_dir, replay_cache.MESSAGES_DIR))
+        self.assertEqual(self.proxy().lookup(self.conversation(show({})), time.time()),
+                         (None, {"via": "answer_slots", "guard": "recorded_history_unknown"}))
+
+
 class VariantContextTest(AnalyzeCase):
     """A recorded answer still fills its slot when the later request normalizes what came before it differently.
 
