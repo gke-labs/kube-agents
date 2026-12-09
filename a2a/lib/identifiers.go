@@ -9,9 +9,8 @@ import (
 
 // Identifier minting. taskId travels in the subject as a token, so every id
 // here is lowercase hex behind a lowercase prefix - a dot-free DNS-1123 label
-// that ValidateEmit accepts. nuid, which the envelope id uses, is base62 and
-// mints uppercase; that is fine inside a payload field and wrong in a subject
-// token, so subject-bound ids do not come from it.
+// that ValidateEmit accepts. The envelope id (newEnvelope) is minted the same
+// way: 128 bits from crypto/rand.
 func randomHex(n int) string {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
