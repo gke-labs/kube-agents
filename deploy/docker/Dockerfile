@@ -205,7 +205,8 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # gave it. hermes-cleaned (below) is a RUN, so every file it wrote carries the
 # time of this build; the copy sets each of those to the day DEBIAN_SNAPSHOT
 # names instead. The layer then changes only when the Hermes pin, that day,
-# the cleaning step, the uv or npm pin, or python-security-overrides.txt does.
+# the cleaning step, the uv, Node or npm pin, or python-security-overrides.txt
+# does.
 # The Python upgrade does not read the day's newest release of anything: the
 # build fails if the install moves a package that has no line in that file.
 # npm's own self-update is the one input that is pinned by version only.
@@ -291,7 +292,7 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # `credential-proxy` looks for the programs and the browser directory again,
 # since a later `apt-get install` in those stages could bring one back.
 #
-# Last, three bumps for fixes that Hermes' pins do not have yet. uv is a tool
+# Last, four bumps for fixes that Hermes' pins do not have yet. uv is a tool
 # the image keeps (the build below uses it, and a configured MCP server may
 # start through uvx). npm is build-only: the mcp-remote-builder stage builds
 # mcp-remote with it, and hermes-pruned leaves npm, npx and corepack out of the
@@ -300,6 +301,26 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # the build: uv from its release archive, checked against the digest below, and
 # npm to a pinned 11.x release, which Hermes' package.json allows. Each pin is a
 # floor: a Hermes that already ships that release or a newer one keeps its own.
+#
+# Node is the runtime the image keeps: mcp-remote runs under it (the `command:`
+# of the mcp_servers entries), and so would Hermes' TUI bundle. Hermes' image
+# holds one file of it, /usr/local/bin/node, copied from the official Node
+# image (26.5.1 for v2026.9.14), with npm's tree beside it and no headers. So
+# the bump replaces that one file with the `bin/node` of the official release
+# archive for the platform, checked against the digest below, which is the
+# archive's line in the release's SHASUMS256.txt. It is done here for the same
+# reason as the Debian upgrade: a file replaced in a later layer stays in the
+# layer under it, and here the old binary is never in a pushed image. It comes
+# before the npm bump, so that npm and the mcp-remote build run under the Node
+# that ships. A release of the same major keeps the module ABI
+# (process.versions.modules), and nothing that ships loads a native addon in
+# any case: the `.node` files of the Hermes image are all under the
+# node_modules trees the copy leaves out. Nothing bumps this pin or uv's:
+# Dependabot has no view of an ARG, so each moves only when someone edits it,
+# and tests/test_agent_image_node_pin.py holds Node's at or above the release
+# that fixed the last finding. Drop the three Node lines when the Hermes pin
+# ships that release or a newer one.
+#
 # The Python packages are the ones in python-security-overrides.txt; that file
 # says how it is read and which of them Hermes pins, and
 # patches/apply_python_overrides.py holds the rules, each with its tests. A line
@@ -341,6 +362,9 @@ ARG TARGETARCH
 ARG UV_VERSION=0.13.13
 ARG UV_SHA256_AMD64=926d1122d4033fc7ff0d710d65430d98fdb2fad1fd527ee7fb78ad244910a271
 ARG UV_SHA256_ARM64=f6eab0649a3544e687ef5ecacac27130054fbbb53251f9bc97302bd10cd95fbe
+ARG NODE_VERSION=26.15.0
+ARG NODE_SHA256_AMD64=8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6
+ARG NODE_SHA256_ARM64=9e5b85bcf94d014fa1790a3215f9d72974ad5832fa9f9b9459fa01d415fd30af
 ARG NPM_VERSION=11.21.3
 RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
     --mount=type=bind,source=deploy/docker/patches/apply_python_overrides.py,target=/tmp/apply_python_overrides.py \
@@ -396,6 +420,23 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
       rm -f /tmp/uv.tar.gz; \
     fi; \
     at_least "$(/usr/local/bin/uv --version | cut -d' ' -f2)" "${UV_VERSION}"; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) node_arch=x64; node_sha="${NODE_SHA256_AMD64}" ;; \
+      arm64) node_arch=arm64; node_sha="${NODE_SHA256_ARM64}" ;; \
+      *) echo "no Node build is pinned for TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    if ! at_least "$(/usr/local/bin/node --version | cut -c2-)" "${NODE_VERSION}"; then \
+      curl -fsSL --retry 8 --retry-all-errors -o /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
+      printf '%s  %s\n' "${node_sha}" /tmp/node.tar.xz | sha256sum -c -; \
+      tar -C /usr/local/bin --strip-components=2 --no-same-owner -xJf /tmp/node.tar.xz "node-v${NODE_VERSION}-linux-${node_arch}/bin/node"; \
+      rm -f /tmp/node.tar.xz; \
+      test "$(/usr/local/bin/node --version)" = "v${NODE_VERSION}"; \
+    fi; \
+    at_least "$(/usr/local/bin/node --version | cut -c2-)" "${NODE_VERSION}"; \
+    test "$(command -v node)" = /usr/local/bin/node; \
+    test "$(stat -c '%U:%G %a' /usr/local/bin/node)" = 'root:root 755'; \
+    if ldd /usr/local/bin/node | grep -q 'not found'; then echo "the pinned Node needs a library the image does not have" >&2; exit 1; fi; \
+    node -e "require('node:crypto').createHash('sha256'); require('node:zlib'); require('node:https')"; \
     if ! at_least "$(npm --version)" "${NPM_VERSION}"; then \
       npm install -g --no-audit --no-fund --fetch-retries=5 "npm@${NPM_VERSION}"; \
     fi; \
