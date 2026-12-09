@@ -341,7 +341,8 @@ func (p *pushedReports) current(conversation string) (string, bool) {
 // reportHitTTL, or a miss within reportMissTTL, is answered from the cache.
 // A failed read is logged and read as none, and not cached. A row posted
 // more than reportRetention ago is read as none, though no prune has
-// deleted it yet.
+// deleted it yet. A row read from the bucket, not the cache, is logged at
+// Info with its key, posting time and size, never its text.
 func (p *pushedReports) stored(conversation, root string, want func(*lib.ReportRecord) bool, honorConsumed bool) (*lib.ReportRecord, bool) {
 	addrs := lib.ReportAddresses(conversation, "", root)
 	if len(addrs) == 0 {
@@ -372,6 +373,11 @@ func (p *pushedReports) stored(conversation, root string, want func(*lib.ReportR
 				continue
 			}
 			p.noteHit(key, rec)
+			// The one sign on the gateway that a turn's report came from
+			// the bucket rather than memory; never the text.
+			p.logger().Info("pushed report read from the bucket",
+				"conversation", conversation, "root", root, "key", key,
+				"postedAt", rec.PostedAt, "bytes", len(rec.Text))
 		}
 		if !rec.PostedAt.After(p.clock().Add(-reportRetention)) || !want(rec) || (consumed && !rec.PostedAt.After(through)) {
 			continue

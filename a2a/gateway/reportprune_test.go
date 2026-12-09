@@ -210,3 +210,41 @@ func TestASteerIntoASessionRoutedThreadKeepsItsReport(t *testing.T) {
 		t.Fatal("the steer forgot a session-routed thread's report")
 	}
 }
+
+// A report read back from the bucket logs the read at Info, with the key,
+// the row's posting time and its size, and never its text; a cache hit
+// after it logs nothing more.
+func TestAReportReadFromTheBucketIsLoggedAtInfo(t *testing.T) {
+	clock := time.Date(2026, 11, 23, 9, 0, 0, 0, time.UTC)
+	const thread = "slack:C12/12.1"
+	const text = "card report: np-quartz-7 is at 92%"
+	addr := lib.ReportAddresses(thread, "", "")[0]
+	posted := clock.Add(-time.Hour)
+	store := &fakeReports{rows: map[string]lib.ReportRecord{
+		addr.Key(): {Text: text, Source: lib.ReportSourceRelay, PostedAt: posted, ChatID: addr.ChatID, ThreadID: addr.ThreadID},
+	}}
+	logs := &syncBuffer{}
+	p := &pushedReports{durable: store, now: func() time.Time { return clock },
+		log: slog.New(slog.NewJSONHandler(logs, nil))}
+	if got, ok := p.byRootOrStored(thread, ""); !ok || got != text {
+		t.Fatalf("byRootOrStored = %q %v, want the stored row", got, ok)
+	}
+	recs := logRecords(t, logs, "pushed report read from the bucket")
+	if len(recs) != 1 {
+		t.Fatalf("%d bucket-read lines, want 1; log:\n%s", len(recs), logs.String())
+	}
+	rec := recs[0]
+	if rec["level"] != "INFO" || rec["key"] != addr.Key() || rec["conversation"] != thread ||
+		rec["bytes"] != float64(len(text)) || rec["postedAt"] != posted.Format(time.RFC3339Nano) {
+		t.Fatalf("bucket-read line = %v", rec)
+	}
+	if strings.Contains(logs.String(), "np-quartz-7") {
+		t.Fatalf("the log carries the report's text:\n%s", logs.String())
+	}
+	if _, ok := p.byRootOrStored(thread, ""); !ok {
+		t.Fatal("the second read found nothing")
+	}
+	if n := len(logRecords(t, logs, "pushed report read from the bucket")); n != 1 {
+		t.Fatalf("a cache hit logged a bucket read: %d lines", n)
+	}
+}
