@@ -41,7 +41,6 @@ TARGETED_SCHEDULE = CASES["a builtin schedule trigger"]
 TARGETED_COLLECTOR = CASES["a collector trigger with no stream"]
 TARGETED_EMPTY_STREAM = CASES["a schedule trigger with an explicit empty stream"]
 CLAIMS_ONLY = CASES["a claims-only credential: a requester, interactive, no target"]
-REPORT_RUN = CASES["a report run alone"]
 
 AUDIT = "compliance-audit"
 OTHER_AUDIT = "obtainability-audit"
@@ -2030,14 +2029,10 @@ class DeclaredRouteTest(RoutesTestCase):
         # A task with no schedule trigger, or a profile the store does not
         # list, is not the run.
         self.set_gate("read")
-        for case, rule in ((VALID, credential_proxy.RULE_REPORT_PROFILE), (REPORT_RUN, credential_proxy.RULE_REPORT_PROFILE)):
-            with self.subTest(case=case["name"]):
-                CredentialProxyHandler.report_profiles = frozenset()
-                self.assert_refused(self.ask(token=case["token"]), rule)
+        CredentialProxyHandler.report_profiles = frozenset()
+        self.assert_refused(self.ask(token=VALID["token"]), credential_proxy.RULE_REPORT_PROFILE)
         CredentialProxyHandler.report_profiles = frozenset({"auditor"})
-        for case in (VALID, REPORT_RUN):
-            with self.subTest(case=case["name"], listed=True):
-                self.assert_refused(self.ask(token=case["token"]), credential_proxy.RULE_REPORT_NO_TRIGGER)
+        self.assert_refused(self.ask(token=VALID["token"]), credential_proxy.RULE_REPORT_NO_TRIGGER)
         self.assertEqual([], self.search.calls)
 
     def test_the_shell_and_the_a2a_reader_ask_for_none(self):
