@@ -85,6 +85,7 @@ func TestTheTeamBindingCRDRules(t *testing.T) {
 		{"8 clusters", func(b *agentv1alpha1.TeamBinding) { b.Spec.Clusters = teamBindingClusters(8) }},
 		{"32 namespaces", func(b *agentv1alpha1.TeamBinding) { b.Spec.Clusters[0].Namespaces = teamBindingNamespaces(32) }},
 		{"a user of 128 characters", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = strings.Repeat("u", 128) }},
+		{"a user with a letter that is not ASCII", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "zo\u00eb@example.com" }},
 		{"one member on each backend of the list", func(b *agentv1alpha1.TeamBinding) {
 			b.Spec.Members = nil
 			for _, backend := range []string{"gchat", "slack", "discord", "a2a-google", "a2a-entra"} {
@@ -150,6 +151,22 @@ func TestTheTeamBindingCRDRules(t *testing.T) {
 		{"a user with a space", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana ben" },
 			"spec.members[0].user", "should match"},
 		{"a user with a tab", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\tben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a vertical tab", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\vben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a next line character", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u0085ben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a no-break space", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u00a0ben" },
+			"spec.members[0].user", "should match"},
+		{"a user that is one no-break space", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "\u00a0" },
+			"spec.members[0].user", "should match"},
+		{"a user with an em space", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u2003ben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a line separator", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u2028ben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a paragraph separator", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u2029ben" },
+			"spec.members[0].user", "should match"},
+		{"a user with an ideographic space", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u3000ben" },
 			"spec.members[0].user", "should match"},
 		{"one person two times", func(b *agentv1alpha1.TeamBinding) {
 			b.Spec.Members = []agentv1alpha1.TeamBindingMember{{Backend: "slack", User: "ana"}, {Backend: "slack", User: "ana"}}
