@@ -628,8 +628,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-counts-as-managed",
         "agents/platform/scripts/credential_proxy.py",
-        (" in managed_repositories() and not repository_is_project(repository, forge)\n",
-         " in managed_repositories()\n"),
+        ("return not repository_is_project(repository, forge) and _repository_key(",
+         "return _repository_key("),
         "test_A3_a_project_repository_is_never_a_managed_one",
         "answer the managed list alone, as before, since the operator never lists "
         "one repository twice -- a project repository also listed as managed is "
