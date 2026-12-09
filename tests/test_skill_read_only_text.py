@@ -61,7 +61,7 @@ SWEPT_SKILLS = (
     "gke-compute-classes",
     "gke-cost-analysis",
     "gke-observability",
-    "gke-tpu-dynamic-slices-monitoring",
+    "gke-ai-troubleshooting-tpu-dynamic-slices-monitoring",
     "gke-upgrades",
     "gke-workload-identity",
     "gke-workload-scaling",
