@@ -401,7 +401,10 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	if run := rec.triggerRun(s.IdempotencyKey); run != nil && run.Trigger != nil {
 		script = run.Trigger.Script
 	}
-	route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script)
+	// A schedule or a trigger is no person, so its run is routed for no
+	// author (profile-namespace-bound.md, "Decisions"); a user schedule's
+	// creator sets the run's tier above, and is no author of the run either.
+	route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script, routeAuthors{})
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, err.Error())
 	}

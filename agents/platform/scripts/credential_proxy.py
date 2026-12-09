@@ -215,6 +215,56 @@ KUBECTL_HOST_HINT_UNNAMED = (
     " pass " + CONTEXT_FLAG + " <name>."
 )
 
+# `gcloud compute regions describe` lists `CPUS`, the older families'
+# `<FAMILY>_CPUS` and the GPU metrics, and no row at all for N4, C4 and the
+# newer families. A worker asked about an N4 pool read that output, found no
+# `N4_CPUS`, and answered from it without opening capacity-obtainability, which
+# names the read that has the limit (#7886). So a successful describe that
+# printed its quotas gets one line naming that read, filled with the region and
+# project the argv gives. Same terms as the host hint above: stderr only,
+# stdout and the exit code untouched, never on a failed, cut, timed-out or
+# abandoned run, and the same refusal-stop vocabulary kept out of the text
+# (test_credential_proxy_executor.GcloudRegionQuotaHintTest holds it to that, and to
+# the command passing command_policy). The read is the one
+# capacity-obtainability's "A. Quota Verification" and the stockout SOP's
+# Remediation Feasibility Gate give; keep the three in step. Profile callers
+# never get the line: task confinement admits no `alpha services quota` read.
+GCLOUD_REGION_QUOTA_HINT_WORDS = ("compute", "regions", "describe")
+# The field the describe's output must carry as a list, in `-o json` or the
+# default YAML. Collectors read an exit-0 describe without one as a failed read
+# and quote its stderr as the reason, so it gets no line.
+GCLOUD_REGION_QUOTA_HINT_QUOTAS_FIELD = "quotas"
+# A describe whose output already lists one of these named a per-family row the
+# line would deny.
+GCLOUD_REGION_QUOTA_HINT_LISTED_METRICS = ("N4_CPUS", "C4_CPUS")
+# The key each `quotas` row names its metric under.
+GCLOUD_REGION_QUOTA_HINT_METRIC_FIELD = "metric"
+GCLOUD_REGION_QUOTA_HINT_PROJECT_FLAG = "--project"
+# Only a plain region or project id is copied into the command; anything else
+# keeps its placeholder rather than carrying caller text into the line.
+GCLOUD_REGION_QUOTA_HINT_REGION_RE = re.compile(r"[a-z]+(?:-[a-z]+)+[0-9]+\Z")
+GCLOUD_REGION_QUOTA_HINT_PROJECT_RE = re.compile(r"[a-z][-a-z0-9]{4,28}[a-z0-9]\Z")
+GCLOUD_REGION_QUOTA_HINT_REGION_PLACEHOLDER = "<region>"
+GCLOUD_REGION_QUOTA_HINT_PROJECT_PLACEHOLDER = "<project>"
+GCLOUD_FAMILY_QUOTA_PLACEHOLDER = "<FAMILY>"
+GCLOUD_FAMILY_QUOTA_READ = (
+    "gcloud alpha services quota list --service=compute.googleapis.com --consumer=projects/{project}"
+    ' --flatten="consumerQuotaLimits[].quotaBuckets[]"'
+    ' --filter="metric=compute.googleapis.com/cpus_per_vm_family'
+    " AND consumerQuotaLimits.quotaBuckets.dimensions.region={region}"
+    " AND consumerQuotaLimits.quotaBuckets.dimensions.vm_family=" + GCLOUD_FAMILY_QUOTA_PLACEHOLDER + '"'
+    ' --format="value(consumerQuotaLimits.quotaBuckets.effectiveLimit)"'
+)
+GCLOUD_REGION_QUOTA_HINT = (
+    "gcloud compute regions describe lists no per-family CPU quota row for N4, C4 and the newer families"
+    " (no N4_CPUS or C4_CPUS), and a missing row is not a limit of 0. Their limit is in"
+    " Service Usage, as a limit only with no usage, so the headroom under it is not measured."
+    " The value is the limit in vCPUs: -1 is unlimited, and an empty value is unconfirmed"
+    " (it may be 0), not open."
+    " Read it as its own command, not piped or chained, with " + GCLOUD_FAMILY_QUOTA_PLACEHOLDER
+    + " in upper case (N4, C4): " + GCLOUD_FAMILY_QUOTA_READ
+)
+
 # Bounds on a one-shot kubectl read. kubectl's own client default is 300s, so a
 # control plane that is down, private or firewalled parks a broker worker for
 # five minutes; `_kubectl_runs_long` decides what counts as one-shot.
@@ -11518,6 +11568,68 @@ def _is_get_credentials(argv: list[str]) -> bool:
     return words[:3] == ["container", "clusters", "get-credentials"]
 
 
+def _describe_printed_quotas(stdout: str) -> list | None:
+    """The `quotas` list a describe's stdout parses to, as JSON or YAML, or None.
+
+    stdout is already held to the executor's output cap, and an unparsable
+    document is simply no list.
+    """
+    try:
+        parsed = json.loads(stdout)
+    except ValueError:
+        try:
+            import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
+
+            parsed = yaml.safe_load(stdout)
+        except Exception:  # yaml.YAMLError, or pyyaml absent
+            return None
+    if not isinstance(parsed, dict):
+        return None
+    quotas = parsed.get(GCLOUD_REGION_QUOTA_HINT_QUOTAS_FIELD)
+    return quotas if isinstance(quotas, list) else None
+
+
+def _with_region_quota_hint(argv: list[str], result: ExecutionResult) -> ExecutionResult:
+    """`result`, plus the per-family quota read after a describe that printed its quotas.
+
+    See GCLOUD_REGION_QUOTA_HINT_WORDS. Only `gcloud compute regions describe`
+    (any release track) that exited 0, was not cut, timed out or abandoned,
+    printed a `quotas` list on stdout and listed no N4_CPUS or C4_CPUS row.
+    stdout and the exit code are returned as they came.
+    """
+    if not argv or argv[0] != GCLOUD_EXECUTABLE:
+        return result
+    if result.exit_code != 0 or result.truncated or result.timed_out or result.abandoned:
+        return result
+    if GCLOUD_REGION_QUOTA_HINT_QUOTAS_FIELD not in result.stdout:
+        return result
+    words, _ = command_policy._gcloud_words_and_flag(argv)
+    if not words:
+        return result
+    if words[0] in command_policy._GCLOUD_RELEASE_TRACKS:
+        words = words[1:]
+    surface_length = len(GCLOUD_REGION_QUOTA_HINT_WORDS)
+    if tuple(words[:surface_length]) != GCLOUD_REGION_QUOTA_HINT_WORDS:
+        return result
+    quotas = _describe_printed_quotas(result.stdout)
+    if quotas is None:
+        return result
+    # An exact metric match: COMMITTED_N4_CPUS is not an N4_CPUS row.
+    if any(isinstance(row, dict) and row.get(GCLOUD_REGION_QUOTA_HINT_METRIC_FIELD) in GCLOUD_REGION_QUOTA_HINT_LISTED_METRICS for row in quotas):
+        return result
+    region = words[surface_length] if len(words) > surface_length else ""
+    if not GCLOUD_REGION_QUOTA_HINT_REGION_RE.match(region):
+        region = GCLOUD_REGION_QUOTA_HINT_REGION_PLACEHOLDER
+    project = command_policy._gcloud_single_flag_value(argv, GCLOUD_REGION_QUOTA_HINT_PROJECT_FLAG) or ""
+    if not GCLOUD_REGION_QUOTA_HINT_PROJECT_RE.match(project):
+        project = GCLOUD_REGION_QUOTA_HINT_PROJECT_PLACEHOLDER
+    hint = GCLOUD_REGION_QUOTA_HINT.format(project=project, region=region)
+    stderr = result.stderr
+    if stderr and not stderr.endswith("\n"):
+        stderr += "\n"
+    return replace(result, stderr=f"{stderr}{KUBECTL_HOST_HINT_PREFIX}{hint}\n")
+
+
 def _kubectl_output_format(argv: list[str]) -> str:
     """The value of the last `-o`/`--output` in a kubectl argv, or ""."""
     value = ""
@@ -15049,7 +15161,7 @@ class CommandExecutor:
             and not kubectl_context_flag(argv)
         ):
             return self._with_host_hint(argv, result)
-        return result
+        return _with_region_quota_hint(argv, result)
 
     def _execute_confined(
         self,

@@ -1220,6 +1220,7 @@ func TestA2AReleaseImagesFollowTheAgentImage(t *testing.T) {
 		"worker":  {a2aWorkerImageEnvVar, a2aWorkerImage, "a2a-worker"},
 		"callout": {a2aCalloutImageEnvVar, a2aCalloutImage, "a2a-authcallout"},
 		"console": {a2aConsoleImageEnvVar, a2aConsoleImage, "a2a-console"},
+		"tools":   {a2aToolsImageEnvVar, a2aToolsImage, "a2a-tools"},
 	}
 	for label, r := range resolvers {
 		t.Run(label, func(t *testing.T) {
@@ -1283,7 +1284,7 @@ func TestA2AReleaseImagesFollowTheAgentImage(t *testing.T) {
 // TestNoPublicRegistryWhenMirrored states for the agent Deployment.
 func TestNextRenderFollowsTheAgentImageMirror(t *testing.T) {
 	const mirror = "mirror.corp.internal:5000/kube-agents"
-	for _, v := range []string{a2aGatewayImageEnvVar, a2aWorkerImageEnvVar, a2aCalloutImageEnvVar, a2aConsoleImageEnvVar, operatorImageEnvVar} {
+	for _, v := range []string{a2aGatewayImageEnvVar, a2aWorkerImageEnvVar, a2aCalloutImageEnvVar, a2aConsoleImageEnvVar, a2aToolsImageEnvVar, operatorImageEnvVar} {
 		t.Setenv(v, "")
 	}
 	t.Setenv(platformAgentImageEnvVar, mirror+"/platform-agent:0.3.0")
@@ -1308,6 +1309,14 @@ func TestNextRenderFollowsTheAgentImageMirror(t *testing.T) {
 	console := buildA2AConsoleDeployment(agent).Spec.Template.Spec.Containers[0]
 	if console.Image != mirror+"/a2a-console:0.3.0" {
 		t.Errorf("console image %q does not follow the agent image's mirror", console.Image)
+	}
+	mcp := buildA2AMCPDeployment(agent).Spec.Template.Spec.Containers[0]
+	if mcp.Image != mirror+"/a2a-tools:0.3.0" {
+		t.Errorf("MCP server image %q does not follow the agent image's mirror", mcp.Image)
+	}
+	curator := buildA2ACuratorDeployment(agent).Spec.Template.Spec.Containers[0]
+	if curator.Image != mirror+"/a2a-tools:0.3.0" {
+		t.Errorf("curator image %q does not follow the agent image's mirror", curator.Image)
 	}
 }
 
@@ -2127,8 +2136,8 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 		// traversable is enough.
 		{render: "console", builder: "buildA2AConsoleDeployment", container: "console", spec: console.Spec.Template.Spec,
 			imageWorkDir: "/home/nonroot", usable: []string{"/"}},
-		// The MCP server runs from the console image, so the same base and
-		// the same reasoning: it reads its token and credential files by
+		// Dockerfile.tools, the MCP server's image, ends on the same base,
+		// so the same reasoning: it reads its token and credential files by
 		// absolute path and writes nothing.
 		{render: "mcp", builder: "buildA2AMCPDeployment", container: "mcp", spec: mcp.Spec.Template.Spec,
 			imageWorkDir: "/home/nonroot", usable: []string{"/"}},
@@ -2137,7 +2146,7 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 		// nothing, so traversable is enough; the render sets WorkingDir "/".
 		{render: "teams-inbound", builder: "buildA2ATeamsInboundDeployment", container: teamsInboundContainer, spec: teamsInbound.Spec.Template.Spec,
 			imageWorkDir: "/home/nonroot", usable: []string{"/"}},
-		// The OKF memory curator runs from the console image too, writing only
+		// The OKF memory curator runs from the tools image too, writing only
 		// to its mounted /var/lib/curator emptyDir by absolute path.
 		{render: "curator", builder: "buildA2ACuratorDeployment", container: a2aCuratorContainer, spec: curator.Spec.Template.Spec,
 			imageWorkDir: "/home/nonroot", usable: []string{"/"}},

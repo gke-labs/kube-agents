@@ -245,6 +245,31 @@ every contributor who has not opted in is in.
   deliberate side to err on: a live holder is an agent mid-test, not a stale lock, and `--force` is
   the point at which you have coordinated and know the session is gone.
 
+## Two ways a live test breaks the install it holds
+
+The lease stops two agents from overwriting each other. It does not stop one agent from breaking
+the install it holds. Two traps did that on the shared installs on 2026-12-08 and 2026-12-09, and
+both look clean in `helm upgrade --dry-run`:
+
+- **An agent image override names two images nobody built.** The operator renders the credential
+  broker and the hermes-bridge sidecar from the agent image's registry path and tag. An override of
+  `platformAgent.deployment.image` alone, at a tag only `platform-agent` was built for, sends both
+  pods to ImagePullBackOff. The gateway's old pod is already replaced, so the agent is down, and a
+  `helm upgrade --wait` hangs at `pending-upgrade`. Build all three under the tag
+  (`scripts/dev/dev_rebuild_agent.sh` does), or pin `credentialProxy.image` and `hermesBridge.image`
+  to images that exist. Run `scripts/dev/check_image_override.py` before the upgrade: it names the
+  derived images and fails when one is missing.
+- **A `helm upgrade` or `helm rollback` prunes the revision a restore needs.** Both keep the newest
+  10 revisions unless given `--history-max 0`. On an install with a long history, one test upgrade
+  deletes the baseline revision, and the restore's `helm rollback <baseline>` then has nothing to
+  roll back to. Pass `--history-max 0` on every upgrade and rollback against a shared install.
+  `check_image_override.py --release <name>` names the revisions a default upgrade would delete.
+
+If a killed `--wait` leaves the release at `pending-upgrade` and its record is deleted to unstick
+it, helm then reads the previous revision as the live state. Fields that revision shares with the
+next manifest are never patched back, so compare the live `PlatformAgent` spec with
+`helm get manifest` before calling the install restored.
+
 ## Limits
 
 Enforcement is Claude Code-specific — the CLI is harness-agnostic and can be run from any agent or
