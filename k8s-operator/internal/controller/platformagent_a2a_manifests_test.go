@@ -1929,7 +1929,7 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 		// the render owes nothing.
 		{render: "nats", builder: "buildA2ANATSStatefulSet", container: "nats", spec: sts.Spec.Template.Spec,
 			imageWorkDir: "/", traversable: true},
-		// natsio/nats-box:0.14.5 -- WORKDIR /root, no USER, and /root is
+		// natsio/nats-box:0.20.2 -- WORKDIR /root, no USER, and /root is
 		// drwx------ root:root. This is #1259. The cwd is also the nats CLI's
 		// HOME, so it has to be writable, which leaves the emptyDir.
 		{render: "provision", builder: "buildA2AProvisionJob", container: "provision", spec: job.Spec.Template.Spec,

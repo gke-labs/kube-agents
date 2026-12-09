@@ -6562,7 +6562,7 @@ metadata:
     app.kubernetes.io/name: platform-agent
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: provision
-  name: platformagent-a2a-provision-ec922786
+  name: platformagent-a2a-provision-99b277cc
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -7096,7 +7096,7 @@ spec:
               value: system:serviceaccount:kubeagents-system:platformagent-a2a-provision
             - name: STREAM_REPLICAS
               value: "3"
-          image: natsio/nats-box:0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375
+          image: natsio/nats-box:0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f
           name: provision
           resources:
             limits:
