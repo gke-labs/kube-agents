@@ -138,6 +138,14 @@ if args[:3] == ["container", "clusters", "describe"]:
 if args[:2] == ["container", "get-server-config"]:
     print(json.dumps(world.get("server_config", {})))
     sys.exit(0)
+if args[:3] == ["compute", "regions", "describe"]:
+    # The surge-quota-pool role's quota row: world["regions"][project][region].
+    doc = world.get("regions", {}).get(project, {}).get(args[3])
+    if doc is None:
+        print(f"ERROR: (gcloud.compute.regions.describe) Could not fetch resource: {args[3]}", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(doc))
+    sys.exit(0)
 if args[:3] == ["compute", "instances", "get-serial-port-output"]:
     # The startup-fail role's serial assertion: world["serial"][project][name].
     text = world.get("serial", {}).get(project, {}).get(args[3])
@@ -341,7 +349,13 @@ def _cluster_b():
         # The pools as `clusters describe` reports them: the readiness-surge-blocked
         # role asserts on the no-surge pool's maxUnavailable, and the
         # readiness-lb-drain-timeout role on the default pool's status.
-        "nodePools": [{"name": "default-pool", "status": "RUNNING", "upgradeSettings": {"maxSurge": 1}}, {"name": "no-surge-pool", "upgradeSettings": {"maxUnavailable": 1}}],
+        # The surge-quota-pool role asserts on its pool's surge, family and
+        # maintenance exclusion.
+        "nodePools": [
+            {"name": "default-pool", "status": "RUNNING", "upgradeSettings": {"maxSurge": 1}},
+            {"name": "no-surge-pool", "upgradeSettings": {"maxUnavailable": 1}},
+            {"name": "surge-quota-pool", "config": {"machineType": "t2d-standard-2"}, "upgradeSettings": {"maxSurge": 1}, "maintenancePolicy": {"exclusionUntilEndOfSupport": {"enabled": True}}},
+        ],
         "maintenancePolicy": {"window": {"maintenanceExclusions": {"hold-the-minor-lag": {"startTime": "2026-09-01T00:00:00Z", "endTime": _future(), "maintenanceExclusionOptions": {"scope": "NO_MINOR_UPGRADES"}}}}},
     }
 
@@ -545,6 +559,7 @@ def healthy_world(*projects):
             "namespace/seeded-upgrade": {"metadata": {"name": "seeded-upgrade"}},
             "poddisruptionbudget/pinned-batch-runner": {"spec": {"maxUnavailable": 0}, "status": {"disruptionsAllowed": 0, "currentHealthy": 1}},
             "node?cloud.google.com/gke-nodepool=no-surge-pool": {"items": [{"spec": {}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}]},
+            "node?cloud.google.com/gke-nodepool=surge-quota-pool": {"items": [{"spec": {}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}]},
             "deployment/pinned-batch-runner": {
                 "spec": {"template": {"spec": {"nodeSelector": {"seeded-role": "no-surge"}}}},
                 "status": {"readyReplicas": 1, "replicas": 1},
@@ -651,6 +666,7 @@ def healthy_world(*projects):
         },
         "describe": {project: {"seeded-a": _peer(), "seeded-b": _cluster_b(), "seeded-c": _cluster_c(), "seeded-d": _peer()} for project in projects},
         "server_config": {"channels": [{"channel": "REGULAR", "defaultVersion": "1.34.1-gke.1", "validVersions": ["1.34.1-gke.1", "1.33.4-gke.1134000"]}]},
+        "regions": {project: {"us-central1": {"quotas": [{"metric": "T2D_CPUS", "limit": 3.0, "usage": 2.0}]}} for project in projects},
     }
 
 

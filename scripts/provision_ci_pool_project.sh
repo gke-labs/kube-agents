@@ -525,6 +525,7 @@ gcloud services enable \
   gkehub.googleapis.com \
   recommender.googleapis.com \
   anthosconfigmanagement.googleapis.com \
+  cloudquotas.googleapis.com \
   iam.googleapis.com \
   cloudkms.googleapis.com \
   dns.googleapis.com \
@@ -649,6 +650,9 @@ done
 # here carries; the rejected PSC endpoint adds two VPCs and their subnets, a
 # service attachment (compute.serviceAttachments.*, networkAdmin's alone), two
 # forwarding rules (one a PSC endpoint) and an internal address.
+# cloudquotas.admin: the stack lowers T2D_CPUS in the fleet's region for the
+# surge-quota-pool fixture (bench/tf/fleet/defects-b.tf), which needs
+# cloudquotas.quotas.get and .update; the role holds little else.
 # gkehub.editor: the stack registers seeded-a to the project's fleet and turns
 # on the Config Sync feature for it on a project listed in
 # post_merge_sync_projects (bench/tf/fleet/config-sync.tf), which needs
@@ -667,6 +671,7 @@ for role in \
   roles/compute.storageAdmin \
   roles/compute.viewer \
   roles/container.admin \
+  roles/cloudquotas.admin \
   roles/gkehub.editor \
   roles/iam.roleAdmin \
   roles/iam.serviceAccountAdmin \

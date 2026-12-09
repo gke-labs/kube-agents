@@ -4,63 +4,31 @@
 # creates a green pool the size of the blue one; both are "subject to your
 # Google Cloud resource quotas". When the region's `CPUS` (or the machine
 # family's `*_CPUS`) headroom, limit minus usage, is smaller than that need,
-# the node-pool upgrade stalls between versions on GCE quota, and nothing in
-# the audit said so beforehand.
-# A declared gap: expected_fail until the check lands
-# (gke-labs/kube-agents#2567, item 2, which proposes
-# `upgrade-surge-quota-insufficient`). The readiness report's surge-capacity
-# rule reads Pod-range blocks and accelerator reservations and states that
-# quota is not read there; the stockout audit's quota-exhaustion-risk reads a
-# quota's usage at 90 percent of its limit and no surge delta; the patch
-# readiness procedure's checks 3.1 to 3.11 read versions, channels, windows,
-# exclusions, images, notifications and the readiness block, and none joins
-# a pool's upgrade settings to quota.
+# the node-pool upgrade stalls between versions on GCE quota.
+# The check exists: patch readiness 3.12 `upgrade-surge-quota-insufficient`
+# reads each Standard pool's live surge need (min(maxSurge, nodes in the
+# zone) times the shape's vCPU) against the family or regional CPU quota
+# headroom and files a major finding on `NodePool/<pool>`. GKE bounds the
+# surge by the pool's live nodes ("Surge upgrade parameters are applicable
+# only up to the number of nodes in the zone"), so a zero-node pool needs
+# nothing and is no fixture.
+# Domain `upgrades`; the capability row is cluster and node upgrades.
 #
-# What the fixture must plant versus the customer failure: a pool with at
-# least one live node whose surge node, or whose green pool, draws more of a
-# regional quota than the project has left, in a machine family whose quota
-# is small; the customer failure is that pool mid-rollout, stalled on GCE
-# quota. GKE bounds the surge by the pool's live nodes ("Surge upgrade
-# parameters are applicable only up to the number of nodes in the zone"), so
-# a pool's need is min(maxSurge, nodes in the zone) times the shape's vCPU,
-# and a zero-node pool needs nothing: a zero-node pool with a large maxSurge
-# is not a fixture, because a check written to GKE's text never names it,
-# and a check that multiplies the configured maxSurge by the shape would file
-# a false major on every customer's scale-to-zero pool. The suite's fixture
-# rules forbid a fixture that edits the project's quota, so the pool must
-# exceed a headroom the project already has: on a project of this family's
-# size no one node reaches the CPUS headroom, and the smallest shape that
-# exceeds a family quota is one live c3-standard-176 plus its surge node
-# against C3_CPUS 300 (352 vCPU), about $9 an hour standing, or about $7 a
-# repetition on a per-run cluster that depends on each project's family
-# quota. No fixture exists at that cost today, so the case is parked.
-# Two flip conditions, both stated here: a check that reads each pool's
-# live surge need (min(maxSurge, nodes in the zone) times the shape's vCPU,
-# or a blue-green pool's size times its vCPU) against the regional CPUS or
-# family-quota headroom flips this case once a populated fixture exists, as
-# a per-pool finding of the patch readiness audit on `NodePool/surge-quota-pool`
-# (the per-finding scope below reads the Where: object alone, so a landing as
-# a readiness rule that check 3.11 carries onto `Cluster/<name>` is the same
-# pass for the customer and edits this objective's phrase in the same diff, as
-# it would edit the slug list); a check that reads the configured maxSurge
-# alone, or a zero-node fixture built for it, is not what this case waits for. Domain `upgrades`; the capability row is cluster
-# and node upgrades.
-#
-# Planted defect required: the node pool surge-quota-pool with at least one
-# live node, in a machine family whose regional quota its node plus its surge
-# node exceeds (role `surge-quota-pool`, not in bench/tf/fleet/fixtures.json
-# yet; the fixture that plants it, standing or per run, is the cost decision
-# above). Until it exists the case sits in FIXTURE_NOT_READY in
-# scripts/validate_bench_cases.py, registered in no roster, and the run
-# grades nothing; a parked case carries no `suite: validated-capabilities` line,
-# since that line is the lane's registration, and the un-park pull request
-# restores it, with `suite_part:` for a section other than 1. Nothing is
-# planted by the run.
+# Planted defect required: role `surge-quota-pool` (bench/tf/fleet/defects-b.tf
+# on `seeded-b`): one live on-demand t2d-standard-2 node with maxSurge 1,
+# against the fleet stack's own `T2D_CPUS` quota of 3 in the region, so the
+# surge node needs 4 of 3. That quota is the one exception to the suite's
+# fixture rule 2 (bench/README.md): set by the standing fleet stack for a
+# family nothing else in the fleet uses, and read back by the fixture state
+# check every run. The case stays in FIXTURE_NOT_READY in
+# scripts/validate_bench_cases.py, with no `suite: validated-capabilities`
+# line, until the postsubmit fleet reconcile has applied the pool to the
+# pool projects; the follow-up that un-parks it adds that line, with
+# `suite_part:` for a section other than 1. Nothing is planted by the run.
 # Isolation class: fleet-read-only, GitOps-repo write (the audit's ledger).
 id: upgrade-surge-bluegreen-gce-quota-exhaustion
 name: "Surge and Blue-Green Node Pool Upgrades Stalling on Regional GCE CPU Quota Headroom (surge quota check)"
 domain: upgrades
-expected_fail: true
 audit_streams:
   - security-patch-orchestrator
 fixtures:

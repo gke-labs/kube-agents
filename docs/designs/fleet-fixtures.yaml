@@ -680,6 +680,19 @@ fixtures:
       workload lands there. Not a Blocker on its own: the gke-upgrades skill
       prescribes the setting for reservation-bound pools.
 
+  - role: surge-quota-pool
+    slot: b
+    available_from_day: 0
+    objects:
+      - nodepool/surge-quota-pool
+      - region-quota/T2D_CPUS
+    defect: >-
+      One live on-demand t2d-standard-2 node with maxSurge 1, against the
+      stack's own T2D_CPUS quota of 3 in the region, so the surge node an
+      upgrade creates exceeds the quota. A node pool maintenance exclusion
+      holds auto-upgrades until the minor's end of support. Tainted
+      seeded-role=surge-quota so nothing schedules there.
+
   - role: readiness-pinned-workload
     slot: b
     available_from_day: 0

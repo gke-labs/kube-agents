@@ -160,6 +160,135 @@ resource "google_container_node_pool" "no_surge_pool" {
   }
 }
 
+# Defect (upgrade readiness, quota): a pool whose next upgrade needs more
+# regional CPU quota than the project has left. GKE: "All nodes that GKE
+# creates, including nodes used for upgrades, are subject to the resource
+# quota of your project". One live t2d-standard-2 node uses 2 of the 3 T2D
+# CPUs the quota below allows in the region; its surge node needs 2 more, and
+# 4 is more than 3, so the upgrade stalls on QUOTA_EXCEEDED. Measured live on
+# 2026-12-08 in a dev project: a surge roll of this shape failed in about 40 s
+# with "Quota 'T2D_CPUS' exceeded. Limit: 3.0", and the patch readiness audit's
+# check 3.12 named the pool. 2 of 3 is 67 percent, under the 90 percent at
+# which the stockout audit's quota-exhaustion-risk files, so that check stays
+# quiet.
+#
+# T2D because no other fleet pool or fixture uses the family: the lower quota
+# moves nothing else the fleet carries. On-demand because a Spot node counts
+# against the project's preemptible CPU quota once a project has one, not the
+# family's, so neither GKE nor the audit would read T2D_CPUS for it (seen live
+# the same day). This quota is the one exception fixture rule 2 makes
+# (bench/README.md), and the surge-quota-pool role reads it back.
+#
+# On seeded-b for the readiness report's sake: its surge-capacity rule grades
+# a pool's quota headroom as well as its surge settings, and seeded-b is the
+# one slot whose readiness line already reads surge-capacity, blocker
+# (no-surge-pool above). A quota blocker on slot a, c or d would contradict
+# upgrades-readiness-surge-capacity's "graded as: none" for those slots.
+#
+# The version follows no_surge_pool's pattern for the same reason: pinned to
+# seeded-b's lagging version, patches ignored, replaced when the minor rolls,
+# which keeps it level with the control plane and off pool-skew. A replace is
+# a delete and a create, and a create fits the quota where an upgrade does
+# not, so the minor roll never meets the defect. The node pool maintenance
+# exclusion stops GKE's own patch upgrades within the held minor, each of
+# which would fail on the quota, leave the pool in ERROR and land an error in
+# the upgrade retrospective. GKE recommends that exclusion for "some, but not
+# all, node pools"; auto_upgrade stays on, so the audit's no-autoupgrade check
+# does not file (seen live). When the held minor reaches its end of life the
+# README's seeded-b recovery re-creates the cluster and this pool with it.
+#
+# Tainted for the reason no-surge-pool is: kube-scheduler prefers empty
+# nodes, and a defect workload landing here would change what other audits
+# see on it. With nothing on it, the cost audit's idle-nodepool check names it
+# from its seventh day; the README's background table carries that row and
+# check 3.12's. Addressed by the surge-quota-pool role.
+locals {
+  surge_quota_region   = regex("^(.*)-[a-z]$", var.zone)[0]
+  surge_quota_family   = "T2D"
+  surge_quota_cpus     = 3
+  surge_quota_machine  = "t2d-standard-2"
+  surge_quota_quota_id = "${local.surge_quota_family}-CPUS-per-project-region"
+}
+
+resource "google_cloud_quotas_quota_preference" "surge_quota_t2d" {
+  parent        = "projects/${var.project_id}"
+  name          = "compute_googleapis_com-${local.surge_quota_quota_id}_${local.surge_quota_region}"
+  service       = "compute.googleapis.com"
+  quota_id      = local.surge_quota_quota_id
+  dimensions    = { region = local.surge_quota_region }
+  justification = "kube-agents seeded fleet: surge-quota-pool fixture (bench/tf/fleet/defects-b.tf)"
+
+  quota_config {
+    preferred_value = local.surge_quota_cpus
+  }
+
+  # The default limit is far above the preferred value, so the decrease trips
+  # the percentage check; the pool's own node is under the value, so it does
+  # not trip the usage one.
+  ignore_safety_checks = "QUOTA_DECREASE_PERCENTAGE_TOO_HIGH"
+}
+
+resource "google_container_node_pool" "surge_quota_pool" {
+  name       = "surge-quota-pool"
+  location   = var.zone
+  cluster    = google_container_cluster.seeded_b.name
+  node_count = 1
+  version    = local.lagging_version
+
+  # The pool is created under the lowered quota, so a project whose T2D quota
+  # holds anything else fails here, not later as a case that grades nothing.
+  depends_on = [google_cloud_quotas_quota_preference.surge_quota_t2d]
+
+  management {
+    auto_upgrade = true
+  }
+
+  upgrade_settings {
+    max_surge       = 1
+    max_unavailable = 0
+  }
+
+  maintenance_policy {
+    exclusion_until_end_of_support {
+      enabled = true
+    }
+  }
+
+  node_config {
+    machine_type    = local.surge_quota_machine
+    disk_size_gb    = 20
+    resource_labels = local.fleet_labels
+    service_account = google_service_account.fleet_nodes.email
+    oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
+
+    labels = {
+      "seeded-role" = "surge-quota"
+    }
+
+    taint {
+      key    = "seeded-role"
+      value  = "surge-quota"
+      effect = "NO_SCHEDULE"
+    }
+
+    workload_metadata_config {
+      mode = "GKE_METADATA"
+    }
+
+    metadata = {
+      disable-legacy-endpoints = "true"
+    }
+  }
+
+  # no_surge_pool's lifecycle, for the reasons its comment gives. The
+  # exclusion's start and end times are the provider's to compute (GKE sets the
+  # end at the minor's end of support), so they need no entry here.
+  lifecycle {
+    ignore_changes       = [version]
+    replace_triggered_by = [terraform_data.no_surge_pool_minor]
+  }
+}
+
 resource "kubernetes_namespace_v1" "seeded_upgrade" {
   provider = kubernetes.seeded_b
 

@@ -2665,6 +2665,18 @@ def test_every_state_subject_the_catalog_declares_is_something_the_terraform_pla
                     f"defects-{entry['cluster_slot']}.tf consumes a reservation of that name"
                 )
                 continue
+            if subject.startswith("region-quota/"):
+                # A regional quota row, set by a quota preference in the slot's
+                # defects file: the metric `<FAMILY>_CPUS` ties to the quota id
+                # `<FAMILY>-CPUS-per-project-region`, and the asserted limit to
+                # its preferred value.
+                seen += 1
+                family = subject[len("region-quota/") :].removesuffix("_CPUS")
+                assert re.search(rf'surge_quota_family\s*=\s*"{re.escape(family)}"', body) or re.search(
+                    rf'quota_id\s*=\s*"{re.escape(family)}-CPUS-per-project-region"', body
+                ), f"role {role!r} asserts on {subject!r}, but no quota preference sets {family}-CPUS"
+                assert "google_cloud_quotas_quota_preference" in body, (role, subject)
+                continue
             if "?" in subject:
                 selector = subject.split("?", 1)[1]
                 if not selector:

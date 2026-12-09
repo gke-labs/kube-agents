@@ -5563,6 +5563,8 @@ class ProwRunnerRolesMatchGrantersTest(unittest.TestCase):
 FLEET_RESOURCE_ROLES = {
     "google_container_cluster": {"roles/container.admin", "roles/compute.viewer", "roles/iam.serviceAccountUser"},
     "google_container_node_pool": {"roles/container.admin", "roles/compute.viewer", "roles/iam.serviceAccountUser"},
+    # The surge-quota-pool fixture's T2D_CPUS preference (defects-b.tf).
+    "google_cloud_quotas_quota_preference": {"roles/cloudquotas.admin"},
     "google_compute_disk": {"roles/compute.storageAdmin"},
     "google_compute_firewall": {"roles/compute.securityAdmin", "roles/compute.viewer"},
     "google_compute_instance": {"roles/compute.instanceAdmin.v1", "roles/compute.viewer"},

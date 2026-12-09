@@ -555,18 +555,16 @@ FIXTURE_NOT_READY = {
     "post-merge-verified-fixed": (
         "#6905: needs its own no-PDB workload and a Config Sync reconciler on the seeded fleet"
     ),
-    # Needs a pool with a live node whose surge node, or green pool, draws more
-    # of a regional quota than the project has left. GKE bounds the surge by
-    # the pool's live nodes, so a zero-node pool is not a fixture; the suite's
-    # fixture rules forbid a quota edit; and the smallest honest shape, one
-    # live c3-standard-176 against C3_CPUS 300, costs about $9 an hour
-    # standing or about $7 a repetition on a per-run cluster that depends on
-    # each project's family quota. #2567 item 2 proposes the check and owns
-    # the gap; the fixture is the cost decision its case header states.
+    # Fixture planted in bench/tf/fleet/ (#6005): surge-quota-pool, one live
+    # t2d-standard-2 node against the stack's own T2D_CPUS quota of 3 in
+    # us-central1 (fixture rule 2's one exception). Parked until the postsubmit
+    # fleet reconcile applies it across the pool projects, which first needs
+    # the reconciler's quota role on each of them; a follow-up then gives the
+    # case its suite line.
     "upgrade-surge-bluegreen-gce-quota-exhaustion": (
-        "#2567 item 2: needs a pool with a live node whose surge node or green pool exceeds a "
-        "regional family quota; a zero-node pool surges nothing, and a populated one costs about "
-        "$9 an hour standing or about $7 a run on a per-run cluster"
+        "#6005: needs surge-quota-pool (one t2d-standard-2 node, T2D_CPUS 3 in us-central1) applied "
+        "to every pool project by the postsubmit fleet reconcile, after the reconciler holds the "
+        "quota role there"
     ),
     # #2581 holds the check (its owner's answer of 2026-11-23). The shape that
     # the case reads, the fleet's multi-process workload on a pool with no pod

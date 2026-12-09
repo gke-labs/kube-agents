@@ -66,7 +66,9 @@ the rejected Private Service Connect endpoint) is published as
 are read with `gcloud compute instances list`, `gcloud compute firewall-rules
 list`, `gcloud compute networks list`, `gcloud compute snapshots list` or
 `gcloud compute forwarding-rules list` in the project. A cluster role can carry one such subject too, `reservation/<prefix>*`,
-read with `gcloud compute reservations list`. `serial_contains` reads an instance subject's serial port 1 output as
+read with `gcloud compute reservations list`, and one more project subject of its own, `region-quota/<METRIC>`: the
+row of that regional Compute Engine quota (`metric`, `limit`, `usage`) in the region of the role's cluster, read with
+`gcloud compute regions describe`. `serial_contains` reads an instance subject's serial port 1 output as
 well, with `gcloud compute instances get-serial-port-output`: the startup-fail
 VM's failure line is printed at boot only, and the buffer that holds it rotates
 within weeks; the serial-flood VM's flood filler is the opposite designed
@@ -216,6 +218,16 @@ PROJECT_SUBJECT_RE = re.compile(r"(instance|firewall|network|snapshot|reservatio
 # the reservation that the pool names. It is a state subject only: no probe takes
 # it, because a probe passes when an object is there.
 RESERVATION_KIND = "reservation"
+# A regional Compute Engine quota row, `region-quota/<METRIC>` (T2D_CPUS), read
+# in the region of the role's cluster: the surge-quota-pool role holds the
+# quota the fleet stack lowers for it (bench/tf/fleet/defects-b.tf). A state
+# subject on a cluster role only, since the region is its cluster's; no probe
+# takes it.
+REGION_QUOTA_KIND = "region-quota"
+REGION_QUOTA_SUBJECT_RE = re.compile(r"region-quota/(?P<metric>[A-Z][A-Z0-9_]*)")
+# A zone's region is the zone without its last `-<letter>`; a regional
+# cluster's location is already the region.
+ZONE_SUFFIX_RE = re.compile(r"-[a-z]$")
 # The collection `source_disk_gone` reads beside a snapshot subject.
 DISKS_COLLECTION = "disks"
 # What gcloud prints, with exit 0, when a part of a list did not answer (a zone
@@ -505,6 +517,12 @@ def names_reservations(subject) -> bool:
     return isinstance(subject, str) and subject.startswith((f"{RESERVATION_KIND}/", f"{RESERVATION_KIND}?"))
 
 
+def names_region_quota(subject) -> bool:
+    """Does `subject` name a regional quota row? Like a reservation it is the
+    project's, and never a kubectl kind."""
+    return isinstance(subject, str) and subject.startswith(f"{REGION_QUOTA_KIND}/")
+
+
 def repository_path(subject: str) -> str | None:
     """The path a `repository/<path>` subject names; None for any other subject."""
     match = REPOSITORY_SUBJECT_RE.fullmatch(str(subject))
@@ -601,6 +619,13 @@ def load_assertions(catalog_path: Path) -> dict[str, dict]:
                         f"{where} names {in_repository!r}, which provisioning does not seed "
                         f"(the verifier's GITOPS_SEEDED_FILES: {sorted(_verifier().GITOPS_SEEDED_FILES)})"
                     )
+            elif names_region_quota(subject):
+                # The quota is read in the region of the role's cluster, so a
+                # project-scoped role, which has none, cannot carry it.
+                if project_scoped:
+                    raise CatalogError(f"{where}: a `{REGION_QUOTA_KIND}/<METRIC>` subject needs a cluster role")
+                if not REGION_QUOTA_SUBJECT_RE.fullmatch(subject):
+                    raise CatalogError(f"{where} declares a malformed quota subject {subject!r}")
             elif project_scoped or names_reservations(subject):
                 # Only the Compute Engine shape: a project-scoped role has no
                 # cluster to describe and no kubeconfig to read objects with,
@@ -861,6 +886,37 @@ def read_cluster(project: str, name: str, location: str) -> dict:
         raise Unreadable(f"clusters describe {name} printed an unexpected document")
     return doc
 
+
+
+def region_of(location: str) -> str:
+    """The region a cluster's location is in: a zone loses its last
+    `-<letter>`, and a region is returned as it is."""
+    return ZONE_SUFFIX_RE.sub("", location)
+
+
+def read_region_quota(project: str, region: str, subject: str) -> list[dict]:
+    """The row a `region-quota/<METRIC>` subject names in `region`: a list of
+    one `{metric, limit, usage}` mapping, or an empty list where the region
+    carries no such metric (which `absent` can assert)."""
+    match = REGION_QUOTA_SUBJECT_RE.fullmatch(subject)
+    if not match:
+        raise Unreadable(f"{subject!r} is not a quota subject")
+    cmd = [
+        "gcloud", "compute", "regions", "describe", region,
+        "--project", project, "--format", "json(quotas)",
+    ]
+    rc, out, err = _run(cmd, GCLOUD_TIMEOUT_SECONDS)
+    if rc != 0:
+        raise Unreadable(f"regions describe {region} failed ({rc}): {err.strip().splitlines()[-1] if err.strip() else 'no output'}")
+    try:
+        doc = json.loads(out)
+    except ValueError as exc:
+        raise Unreadable(f"regions describe {region} printed something other than JSON: {exc}") from exc
+    quotas = doc.get("quotas") if isinstance(doc, dict) else None
+    if not isinstance(quotas, list):
+        raise Unreadable(f"regions describe {region} printed no quotas list")
+    metric = match.group("metric")
+    return [row for row in quotas if isinstance(row, dict) and row.get("metric") == metric]
 
 def read_channel(project: str, location: str, channel: str) -> dict | None:
     """`channel`'s entry in get-server-config at `location` (its
@@ -1233,6 +1289,14 @@ class Reader:
             if isinstance(cached, (Unreadable, Unasserted)):
                 raise cached
             return cached
+        if names_region_quota(subject):
+            location = self.context.get(f"{CONTEXT_LOCATION_PREFIX}{spec['cluster_slot']}")
+            if not location:
+                raise Unreadable(
+                    f"{CONTEXT_FILE} records no location for slot {spec['cluster_slot']!r}, so the "
+                    "region of its quota is not known"
+                )
+            return read_region_quota(self.project, region_of(location), subject)
         if spec["cluster_slot"] is None or names_reservations(subject):
             return read_compute(self.project, subject)
         if subject == CLUSTER_SUBJECT:

@@ -1249,6 +1249,10 @@ FLEET_RECONCILER_ROLES = {
     "roles/compute.storageAdmin",
     "roles/compute.viewer",
     "roles/container.admin",
+    # cloudquotas.admin: the stack lowers T2D_CPUS in the fleet's region for
+    # surge-quota-pool (`surge_quota_t2d`, defects-b.tf): cloudquotas.quotas.get
+    # and .update, and nothing wider.
+    "roles/cloudquotas.admin",
     # gkehub.editor: the stack registers seeded-a to the fleet and turns on Config
     # Sync for it (config-sync.tf): gkehub.memberships.* and gkehub.features.*.
     "roles/gkehub.editor",
