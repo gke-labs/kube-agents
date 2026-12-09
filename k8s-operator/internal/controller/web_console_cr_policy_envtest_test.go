@@ -138,6 +138,7 @@ func TestTheWebConsoleCRPolicyHoldsTheConsoleToItsOwnFields(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
 		{"the active model (models.go)", `{"metadata":{"annotations":{"kubeagents.x-k8s.io/active-model":"claude"}}}`},
 		{"the model target (models.go)", `{"metadata":{"annotations":{"kubeagents.x-k8s.io/active-model-target":"vertex"}}}`},
+		{"custom models metadata (custom_models.go)", `{"metadata":{"annotations":{"kubeagents.x-k8s.io/custom-models":"[]"}}}`},
 		{"the reasoning level (models.go)", `{"metadata":{"annotations":{"kubeagents.x-k8s.io/reasoning-level":"high"}}}`},
 		{"the applied PRs (patches.go)", `{"metadata":{"annotations":{"kubeagents.x-k8s.io/applied-prs":"[1,2]"}}}`},
 		{"a console annotation removed", `{"metadata":{"annotations":{"kubeagents.x-k8s.io/reasoning-level":null}}}`},

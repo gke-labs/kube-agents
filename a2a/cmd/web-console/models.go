@@ -58,6 +58,8 @@ type ModelOption struct {
 	Name              string `json:"name"`
 	Provider          string `json:"provider"`
 	ModelTarget       string `json:"model_target"`
+	APIBase           string `json:"api_base,omitempty"`
+	IsCustomEndpoint  bool   `json:"is_custom_endpoint,omitempty"`
 	SupportsReasoning bool   `json:"supports_reasoning"`
 	ReasoningLevel    string `json:"reasoning_level,omitempty"`
 	Description       string `json:"description,omitempty"`
@@ -72,11 +74,14 @@ type ModelsResponse struct {
 	ActiveTarget   string `json:"active_target"`
 	// ModelInUse is the model the gateway's default alias routes to, the
 	// one the agent's requests reach; empty when the console cannot tell.
-	ModelInUse     string        `json:"model_in_use,omitempty"`
-	ReasoningLevel string        `json:"reasoning_level,omitempty"`
-	HelmValuesYAML string        `json:"helm_values_yaml,omitempty"`
-	ModelsSource   string        `json:"models_source"`
-	Models         []ModelOption `json:"models"`
+	ModelInUse          string               `json:"model_in_use,omitempty"`
+	LiveSwitchSupported bool                 `json:"live_switch_supported"`
+	SwitchStatus        string               `json:"switch_status,omitempty"`
+	ReasoningLevel      string               `json:"reasoning_level,omitempty"`
+	HelmValuesYAML      string               `json:"helm_values_yaml,omitempty"`
+	ModelsSource        string               `json:"models_source"`
+	Models              []ModelOption        `json:"models"`
+	CustomModels        []CustomModelSummary `json:"custom_models,omitempty"`
 }
 
 // modelTestFailedResponse answers a pick the gateway did not answer for:
@@ -420,7 +425,8 @@ func parseServedModels(body []byte) (servedModels, error) {
 		Data []struct {
 			ModelName     string `json:"model_name"`
 			LitellmParams struct {
-				Model string `json:"model"`
+				Model   string `json:"model"`
+				APIBase string `json:"api_base"`
 			} `json:"litellm_params"`
 			ModelInfo struct {
 				Key                    string  `json:"key"`
@@ -468,13 +474,20 @@ func parseServedModels(body []byte) (servedModels, error) {
 		if !strings.Contains(raw, "/") && provider != "" {
 			target = provider + "/" + raw
 		}
+		apiBase := strings.TrimRight(strings.TrimSpace(item.LitellmParams.APIBase), "/")
+		isCustom := isCustomOpenAIEndpoint(provider, apiBase)
 		opt := ModelOption{
 			ID:                id,
 			Name:              id,
 			Provider:          provider,
 			ModelTarget:       target,
+			APIBase:           apiBase,
+			IsCustomEndpoint:  isCustom,
 			SupportsReasoning: item.ModelInfo.SupportsReasoning || strings.Contains(strings.ToLower(id), geminiModelMarker),
 			Description:       servedModelDescription,
+		}
+		if isCustom {
+			opt.Description = customModelDescription
 		}
 		if catOpt, found := findCatalogOption(id, target); found {
 			opt.Name = catOpt.Name
@@ -592,7 +605,7 @@ func (s *server) recordedModelAmong(ctx context.Context, served servedModels, se
 		model := pa.Metadata.Annotations[activeModelAnnotation]
 		target := pa.Metadata.Annotations[activeTargetAnnotation]
 		reasoning := pa.Metadata.Annotations[reasoningLevelAnnotation]
-		if servedOK && !served.serves(model, target) {
+		if servedOK && !served.serves(model, target) && !isRegisteredCustomModel(pa.Metadata.Annotations[customModelsAnnotation], model, target) {
 			model, target = "", ""
 		}
 		return model, target, reasoning
@@ -704,6 +717,60 @@ func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) Models
 	models := make([]ModelOption, len(verifiedModels))
 	copy(models, verifiedModels)
 
+	// Merge custom OpenAI-compatible models registered on PlatformAgent so they
+	// appear immediately in the On-Prem / Open-Weight group even while LiteLLM
+	// is rolling out, and build the key-free CustomModels summary.
+	customRecords := s.readCustomModelsFromCluster(ctx)
+	var customSummaries []CustomModelSummary
+	if len(customRecords) > 0 {
+		customSummaries = make([]CustomModelSummary, 0, len(customRecords))
+		existingIdx := make(map[string]int, len(models))
+		for i, m := range models {
+			existingIdx[m.ID] = i
+			if m.ModelTarget != "" {
+				existingIdx[m.ModelTarget] = i
+			}
+		}
+		for _, rec := range customRecords {
+			name := rec.Name
+			if name == "" {
+				name = rec.ID
+			}
+			customSummaries = append(customSummaries, CustomModelSummary{
+				ID:          rec.ID,
+				Name:        name,
+				ModelTarget: rec.ModelTarget,
+				APIBase:     rec.APIBase,
+				HasAPIKey:   rec.CredentialEnv != "",
+			})
+			if idx, ok := existingIdx[rec.ID]; ok {
+				models[idx].APIBase = rec.APIBase
+				models[idx].IsCustomEndpoint = true
+				if rec.Name != "" {
+					models[idx].Name = rec.Name
+				}
+			} else if idx, ok := existingIdx[rec.ModelTarget]; ok {
+				models[idx].APIBase = rec.APIBase
+				models[idx].IsCustomEndpoint = true
+				if rec.Name != "" {
+					models[idx].Name = rec.Name
+				}
+			} else {
+				models = append(models, ModelOption{
+					ID:               rec.ID,
+					Name:             name,
+					Provider:         chartOpenAICompatibleProvider,
+					ModelTarget:      rec.ModelTarget,
+					APIBase:          rec.APIBase,
+					IsCustomEndpoint: true,
+					Description:      customModelDescription,
+					Verified:         true,
+				})
+				existingIdx[rec.ID] = len(models) - 1
+			}
+		}
+	}
+
 	foundActive := false
 	for i, m := range models {
 		if m.ID == activeModel || (activeTarget != "" && m.ModelTarget == activeTarget) {
@@ -770,16 +837,35 @@ func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) Models
 		reasoningLevel = "dynamic"
 	}
 
+	liveSwitchSupported := s.kube != nil && s.cfg.PodNamespace != "" && s.cfg.LiteLLMURL != ""
+	switchStatus := computeSwitchStatus(liveSwitchSupported, activeModel, modelInUse)
+
 	return ModelsResponse{
-		ActiveModel:    activeModel,
-		ActiveProvider: activeProvider,
-		ActiveTarget:   activeTarget,
-		ModelInUse:     modelInUse,
-		ReasoningLevel: reasoningLevel,
-		HelmValuesYAML: generateModelHelmValuesYAML(activeModel, activeProvider, activeTarget, reasoningLevel),
-		ModelsSource:   modelsSource,
-		Models:         models,
+		ActiveModel:         activeModel,
+		ActiveProvider:      activeProvider,
+		ActiveTarget:        activeTarget,
+		ModelInUse:          modelInUse,
+		LiveSwitchSupported: liveSwitchSupported,
+		SwitchStatus:        switchStatus,
+		ReasoningLevel:      reasoningLevel,
+		HelmValuesYAML:      generateModelHelmValuesYAML(activeModel, activeProvider, activeTarget, reasoningLevel),
+		ModelsSource:        modelsSource,
+		Models:              models,
+		CustomModels:        customSummaries,
 	}
+}
+
+func computeSwitchStatus(liveSwitchSupported bool, activeModel, modelInUse string) string {
+	if activeModel == "" || modelInUse == "" {
+		return ""
+	}
+	if activeModel == modelInUse {
+		return switchStatusSynced
+	}
+	if liveSwitchSupported {
+		return switchStatusReconciling
+	}
+	return switchStatusManual
 }
 
 func (s *server) handleModelsGet(w http.ResponseWriter, r *http.Request) {
@@ -1021,13 +1107,16 @@ func (s *server) handleModelsPost(w http.ResponseWriter, r *http.Request) {
 
 	current := s.getModelsResponse(ctx)
 	writeJSON(w, http.StatusOK, ModelsResponse{
-		ActiveModel:    modelID,
-		ActiveProvider: provider,
-		ActiveTarget:   target,
-		ModelInUse:     current.ModelInUse,
-		ReasoningLevel: reasoningLevel,
-		HelmValuesYAML: generateModelHelmValuesYAML(modelID, provider, target, reasoningLevel),
-		ModelsSource:   current.ModelsSource,
-		Models:         current.Models,
+		ActiveModel:         modelID,
+		ActiveProvider:      provider,
+		ActiveTarget:        target,
+		ModelInUse:          current.ModelInUse,
+		LiveSwitchSupported: current.LiveSwitchSupported,
+		SwitchStatus:        computeSwitchStatus(current.LiveSwitchSupported, modelID, current.ModelInUse),
+		ReasoningLevel:      reasoningLevel,
+		HelmValuesYAML:      generateModelHelmValuesYAML(modelID, provider, target, reasoningLevel),
+		ModelsSource:        current.ModelsSource,
+		Models:              current.Models,
+		CustomModels:        current.CustomModels,
 	})
 }

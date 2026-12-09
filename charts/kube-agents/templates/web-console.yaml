@@ -379,12 +379,14 @@ spec:
 {{- /*
 Kubernetes API access for GET /api/environment and PlatformAgent state: the
 ClusterRole counts nodes, namespaces, pods and controllers with list calls and
-discards the items; the namespaced Role lists ReplicaSets for the last rollout
-and gets/patches the named PlatformAgent resource (recording repository
-topology, preferred model annotations, and applied PR annotations; reading
-status.usage for the banner's totals and the feedback attachment, and the
-resource for the block /feedback summary prints). No secrets
-or configmaps are read or modified.
+discards the items; the namespaced Role lists ReplicaSets for the last rollout,
+gets/patches the named PlatformAgent resource (recording repository topology,
+preferred model annotations, custom OpenAI-compatible model metadata, and
+applied PR annotations; reading status.usage for the banner's totals and the
+feedback attachment, and the resource for the block /feedback summary prints),
+and when LiteLLM is enabled may patch (write-only, no get/list/delete) the
+dedicated litellm-custom-model-keys Secret for optional custom endpoint API
+keys. No other secrets or configmaps are read or modified.
 */}}
 apiVersion: v1
 kind: ServiceAccount
@@ -446,6 +448,12 @@ rules:
   - apiGroups: ["apps"]
     resources: ["replicasets"]
     verbs: ["list"]
+  {{- if .Values.litellm.enabled }}
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["litellm-custom-model-keys"]
+    verbs: ["patch"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -463,5 +471,31 @@ subjects:
   - kind: ServiceAccount
     name: {{ .Release.Name }}-web-console
     namespace: {{ .Release.Namespace }}
+{{- if .Values.litellm.enabled }}
+---
+{{- /*
+Dedicated Secret for optional API keys of custom OpenAI-compatible models
+registered via the Web Console. Existing keys are preserved across helm
+upgrades via lookup; the web-console Role holds patch-only access on this
+single Secret name (never get/list/delete).
+*/}}
+{{- $existingCustomKeys := lookup "v1" "Secret" .Release.Namespace "litellm-custom-model-keys" }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: litellm-custom-model-keys
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: web-console
+    app.kubernetes.io/component: web-console
+    {{- include "kube-agents.labels" . | nindent 4 }}
+type: Opaque
+{{- if and $existingCustomKeys $existingCustomKeys.data }}
+data:
+  {{- toYaml $existingCustomKeys.data | nindent 2 }}
+{{- else }}
+data: {}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- end }}

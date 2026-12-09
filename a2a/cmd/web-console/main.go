@@ -505,9 +505,10 @@ type server struct {
 	cfg config
 	// identity checks the ingress gateway's login token on a listed host;
 	// nil without webConsole.gateway.identityToken. See identitytoken.go.
-	identity      *tokenVerifier
-	client        *http.Client
-	createTimeout time.Duration
+	identity             *tokenVerifier
+	client               *http.Client
+	customEndpointClient *http.Client
+	createTimeout        time.Duration
 
 	mu       sync.Mutex
 	inflight map[string]bool
@@ -562,12 +563,13 @@ type server struct {
 
 func newServer(cfg config) *server {
 	s := &server{
-		cfg:           cfg,
-		client:        &http.Client{}, // deadlines come from each request's context
-		createTimeout: sessionCreateTimeout,
-		inflight:      map[string]bool{},
-		resolver:      net.DefaultResolver,
-		peerPort:      litellmMetricsPort,
+		cfg:                  cfg,
+		client:               &http.Client{}, // deadlines come from each request's context
+		customEndpointClient: newCustomEndpointHTTPClient(),
+		createTimeout:        sessionCreateTimeout,
+		inflight:             map[string]bool{},
+		resolver:             net.DefaultResolver,
+		peerPort:             litellmMetricsPort,
 		summaries: summaryCache{
 			entries: map[string]summaryEntry{},
 		},
@@ -610,6 +612,8 @@ func (s *server) routes() http.Handler {
 	mux.Handle("GET /api/models", s.requireLocalHost(http.HandlerFunc(s.handleModelsGet)))
 	mux.Handle("POST /api/models", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleModelsPost))))
 	mux.Handle("POST /api/models/test", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleModelsTest))))
+	mux.Handle("POST /api/models/discover", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleModelsDiscover))))
+	mux.Handle("POST /api/models/custom", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleModelsCustom))))
 	mux.Handle("GET /api/environment", s.requireLocalHost(http.HandlerFunc(s.handleEnvironment)))
 	mux.Handle("GET /api/feedback-summary", s.requireLocalHost(http.HandlerFunc(s.handleFeedbackSummary)))
 	mux.Handle("GET /api/release", s.requireLocalHost(http.HandlerFunc(s.handleRelease)))

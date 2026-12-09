@@ -134,7 +134,7 @@ class PolicyContentTest(unittest.TestCase):
         variable = next(v for v in self.policy["spec"]["variables"] if v["name"] == "consoleAnnotations")
         allowed = set(re.findall(r"'([^']+)'", variable["expression"]))
         self.assertEqual(allowed, console_keys())
-        self.assertEqual(len(allowed), 6)
+        self.assertEqual(len(allowed), 7)
 
     def test_the_allowed_integration_keys_are_the_ones_the_console_writes(self):
         variable = next(v for v in self.policy["spec"]["variables"] if v["name"] == "consoleIntegrationKeys")

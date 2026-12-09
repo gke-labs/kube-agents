@@ -99,7 +99,7 @@ class WebConsoleChartTest(unittest.TestCase):
         self.assertEqual(
             [_kind(d) for d in self.raw_docs],
             ["Deployment", "Service", "NetworkPolicy", "Service", "ServiceAccount", "ClusterRole",
-             "ClusterRoleBinding", "Role", "RoleBinding"],
+             "ClusterRoleBinding", "Role", "RoleBinding", "Secret"],
         )
         self.assertIn("clusterIP: None", self.raw_docs[3])
         service = self.docs["Service"]
@@ -284,7 +284,10 @@ class WebConsoleChartTest(unittest.TestCase):
     def test_environment_role_grants_only_platformagent_and_replicaset_access(self) -> None:
         role = yaml.safe_load(_plain_yaml(self.docs["Role"]))
         resources = [tuple(r.get("resources", ())) for r in role["rules"]]
-        self.assertEqual(resources, [("platformagents",), ("replicasets",)])
+        self.assertEqual(resources, [("platformagents",), ("replicasets",), ("secrets",)])
+        secret_rule = next(r for r in role["rules"] if r.get("resources") == ["secrets"])
+        self.assertEqual(secret_rule.get("resourceNames"), ["litellm-custom-model-keys"])
+        self.assertEqual(secret_rule.get("verbs"), ["patch"])
         cluster_role = yaml.safe_load(_plain_yaml(self.docs["ClusterRole"]))
         for rule in cluster_role["rules"] + role["rules"]:
             if "pods" in rule.get("resources", ()):
@@ -476,7 +479,10 @@ class WebConsoleRenderTest(unittest.TestCase):
         self.assertNotIn("kube-agents-upgrader", sa_names)
         role = next(d for d in docs if d["kind"] == "Role" and d["metadata"]["name"] == "t-web-console-environment")
         resources = [tuple(r.get("resources", ())) for r in role["rules"]]
-        self.assertEqual(resources, [("platformagents",), ("replicasets",)])
+        self.assertEqual(resources, [("platformagents",), ("replicasets",), ("secrets",)])
+        secret_rule = next(r for r in role["rules"] if r.get("resources") == ["secrets"])
+        self.assertEqual(secret_rule.get("resourceNames"), ["litellm-custom-model-keys"])
+        self.assertEqual(secret_rule.get("verbs"), ["patch"])
         cluster_role = next(d for d in docs if d["kind"] == "ClusterRole" and d["metadata"]["name"] == "t-web-console-environment")
         for r in cluster_role["rules"] + role["rules"]:
             if "pods" in (r.get("resources") or []):

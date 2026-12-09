@@ -1680,6 +1680,11 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// condition is written on the way out (2d).
 	inferenceKeys := r.reconcileInferenceKeys(ctx, renderAgent)
 	inferenceKeysServed = inferenceKeys.condition
+	// Reconcile any Web Console live model switch or custom OpenAI-compatible
+	// model registration recorded on PlatformAgent annotations into LiteLLM.
+	if err := r.reconcileLiteLLMActiveModel(ctx, renderAgent); err != nil {
+		return ctrl.Result{}, err
+	}
 	// A gateway pod that hasn't admitted a caller key yet: the kubelet's
 	// refresh of the mounted map moves nothing the operator watches, so
 	// every return from here looks again by then, as for a bus migration.
