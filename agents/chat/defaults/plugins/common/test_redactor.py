@@ -1028,6 +1028,14 @@ class TestGluedKeyOtherTokens(unittest.TestCase):
         self.assertIn("B" * 30, TestGluedKey._without_the_pass(line))
         self.assertEqual("[REDACTED_SECRET]token=[REDACTED_SECRET]", AuditRedactor.redact(line))
 
+    def test_a_glued_key_after_a_bearer_token_keeps_its_key(self):
+        # The bearer rule's value takes `=` but no other sign: run before the
+        # head mask, it would take the key too, and the value would stay.
+        for sign, end in ((": ", ""), (" = ", ""), ('": "', '"'), ("=", "")):
+            with self.subTest(sign=sign):
+                line = ('"' if end else "") + "Bearer ghp_" + "A" * 36 + "token" + sign + self.VALUE + end
+                self.assertNotIn(self.VALUE, AuditRedactor.redact(line))
+
     def test_a_token_without_a_glued_credential_key_is_masked_as_before(self):
         for text in (
             "sk-" + "A" * 30 + "foo=bar",
