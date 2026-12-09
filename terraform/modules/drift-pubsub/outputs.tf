@@ -18,16 +18,6 @@ output "sink_writer_identity" {
   value       = google_logging_project_sink.drift_audit.writer_identity
 }
 
-output "sink_writer_member" {
-  description = "The principal granted roles/pubsub.publisher on the topic for the host sink, as planned: the derived Logging service agent, or sink_writer_identity_override. Unlike sink_writer_identity it is known at plan time whenever the project number is, so a caller can check that a plan keeps the grant rather than replacing it."
-  value       = google_pubsub_topic_iam_member.sink_writer.member
-}
-
-output "source_sink_writer_members" {
-  description = "sink_writer_member for each source project's grant, by project ID."
-  value       = { for project, grant in google_pubsub_topic_iam_member.source_sink_writer : project => grant.member }
-}
-
 output "sink_filter" {
   description = "The Cloud Logging filter the sink exports on. Exported so a caller can diff it against what the detector expects to receive."
   value       = google_logging_project_sink.drift_audit.filter
