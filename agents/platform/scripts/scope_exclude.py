@@ -7,7 +7,8 @@ by its full `projectId`, `location` and `clusterName`. The broker refuses every
 route to that cluster's Kubernetes API, for every caller: a kubeconfig it would
 mint or use, a `get-credentials`, the watcher's cluster relay. A metadata read
 that names it (`clusters describe`, a node-pool read, the gke MCP tools that
-read one cluster) is refused too, so is a serial port read of one of its nodes,
+read one cluster) is refused too, so is a serial port read of one of its nodes
+or a describe of one's node, boot disk or node group by name,
 and a logging read leaves out its entries, its nodes' own entries matched by
 the node's name (cluster_metadata_scope). The project-wide reads (`clusters list`, the
 operations list, the relay's existence check) stay allowed for every caller but

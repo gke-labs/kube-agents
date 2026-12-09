@@ -40,8 +40,9 @@ include_holds).
     name (or the last segment of a URL or resource name) is named as an
     excluded cluster's node: GKE names a node's boot disk and its pool's
     instance group as it names the node. A numeric id names no node to
-    check and passes (#8391). Another spelling the broker can't read is
-    refused while anything is excluded.
+    check and passes (#8391). Another spelling the broker can't read, or a
+    describe naming more than one resource, is refused while anything is
+    excluded.
 
   - `container clusters list` and `container operations list`, for the callers
     credential_proxy.LISTING_FILTERED_ROLES names (sessions and profile tasks),
