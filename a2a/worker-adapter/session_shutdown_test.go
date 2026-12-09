@@ -209,3 +209,37 @@ func taskSubmission(t *testing.T, taskID, text string) ([]byte, string) {
 	}
 	return raw, env.EnvelopeID
 }
+
+// fixedInfoConsumer is a consumer whose CachedInfo is fixed, for
+// shutdownIsOwnServer.
+type fixedInfoConsumer struct {
+	jetstream.Consumer
+	info *jetstream.ConsumerInfo
+}
+
+func (c fixedInfoConsumer) CachedInfo() *jetstream.ConsumerInfo { return c.info }
+
+// The own-server test rests on the watcher's consumer having one replica:
+// nats-server sends its shutdown notice only to pulls on one-replica
+// consumers. A consumer with more replicas, if the watcher's ever had them,
+// counts as the pod's own server's, so the watcher waits for the drop as it
+// does on a bus of one server, rather than go on from a notice whose sender
+// the leader no longer names. The watcher's own consumer is pinned to one
+// replica here too.
+func TestAShutdownNoticeOnAReplicatedConsumerIsTakenAsThePodsOwnServers(t *testing.T) {
+	if got := sessionConsumerConfig("n", "f", jetstream.ConsumerConfig{}).Replicas; got != 1 {
+		t.Fatalf("the watcher's consumer has %d replicas, want 1: shutdownIsOwnServer reads its leader as the notice's sender", got)
+	}
+	nc, err := nats.Connect(startServer(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	other := &jetstream.ClusterInfo{Leader: "some-other-server"}
+	if shutdownIsOwnServer(fixedInfoConsumer{info: &jetstream.ConsumerInfo{Cluster: other, Config: jetstream.ConsumerConfig{Replicas: 1}}}, nc) {
+		t.Fatal("a one-replica consumer led by another server was taken as the pod's own server's")
+	}
+	if !shutdownIsOwnServer(fixedInfoConsumer{info: &jetstream.ConsumerInfo{Cluster: other, Config: jetstream.ConsumerConfig{Replicas: 3}}}, nc) {
+		t.Fatal("a three-replica consumer led by another server was not taken as the pod's own server's")
+	}
+}

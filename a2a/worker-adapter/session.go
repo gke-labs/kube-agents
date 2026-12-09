@@ -700,7 +700,9 @@ func shutdownIsOwnServer(cons jetstream.Consumer, nc *nats.Conn) bool {
 		return true
 	}
 	info := cons.CachedInfo()
-	if info == nil || info.Cluster == nil || info.Cluster.Leader == "" {
+	if info == nil || info.Cluster == nil || info.Cluster.Leader == "" || info.Config.Replicas > 1 {
+		// No cluster information, or a consumer the server signals on no
+		// shutdown of its own: wait, as on a bus of one server.
 		return true
 	}
 	return info.Cluster.Leader == nc.ConnectedServerName()
