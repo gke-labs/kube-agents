@@ -441,6 +441,16 @@ readonly EVAL_DEFERRED_RUN_SECONDS=3600
 # There once the launcher has finished, whether it launched, recorded the repetitions as
 # infrastructure, or failed; join_deferred_launcher waits on it.
 readonly EVAL_DEFERRED_DONE_FILE="deferred-launcher.done"
+# Where the launcher and its units write, under ARTIFACT_DIR: not the job's stdout and stderr,
+# which a unit still running after this script ends would otherwise hold open, keeping the Prow
+# job running after its verdict. join_deferred_launcher prints it into the job log, or the EXIT
+# trap tails it (finish_deferred_launcher_on_exit).
+readonly EVAL_DEFERRED_LOG_FILE="deferred-launcher.log"
+# How long the EXIT trap waits for a launcher still running, so a deferred unit finishing its
+# stack's destroy gets that much more time before the job ends; a stuck one costs no more.
+readonly EVAL_DEFERRED_EXIT_WAIT_SECONDS=120
+# How much of the log the EXIT trap prints when the join has not printed it.
+readonly EVAL_DEFERRED_LOG_TAIL_LINES=200
 # Written when the run stops waiting for the launcher: by join_deferred_launcher at its bound, and
 # by the EXIT trap on every exit (a cancel, a deadline, an error). From then on the launcher starts
 # no further repetition and records nothing, and a repetition of its still running does not grade
@@ -1069,6 +1079,8 @@ profile_and_dump_on_exit() {
   # was captured above and publish_eval_dashboard never returns non-zero, so
   # this cannot change what Prow reports (errexit is already cleared above).
   publish_eval_dashboard
+  # Bounded: the launcher writes to its own log, so this is the only wait on it (start_deferred_launcher).
+  declare -F finish_deferred_launcher_on_exit >/dev/null && finish_deferred_launcher_on_exit
   # Last, after everything slow: the eval-lifetime Boskos heartbeat started
   # below the traps keeps the lease alive through this tail too. On a run
   # past boskosctl's 5h --timeout nothing else beats, and the tail is not
@@ -2978,9 +2990,14 @@ run_deferred_units() { # <owner pid>
 # then, and the deferred case grades that chain; on the 2026-12 presubmits the chain overlapped
 # the writer phase in about half the builds and no fence there found a card live. The done file
 # is written on the launcher's exit, however it ends.
+deferred_launcher_log() {
+  echo "${ARTIFACT_DIR:-${STATE_DIR}}/${EVAL_DEFERRED_LOG_FILE}"
+}
+
 start_deferred_launcher() {
   [ -n "${UNIT_QUEUE_DEFERRED:-}" ] || return 0
-  local done="${STATE_DIR}/${EVAL_DEFERRED_DONE_FILE}" owner=$$
+  local done="${STATE_DIR}/${EVAL_DEFERRED_DONE_FILE}" owner=$$ log
+  log="$(deferred_launcher_log)"
   rm -f "${done}"
   # The path goes into the trap as text: an `exit` inside run_deferred_units runs the trap
   # after this function's locals are gone.
@@ -2989,8 +3006,9 @@ start_deferred_launcher() {
       # shellcheck disable=SC2064 # expanded now, on purpose
       trap ": > $(printf '%q' "${done}")" EXIT
       run_deferred_units "${owner}"
-    ) </dev/null &
+    ) </dev/null >>"${log}" 2>&1 &
   )
+  echo "Deferred units: the launcher for ${DEFERRED_CASES} writes to ${log}; the join prints it"
 }
 
 # Waits for the deferred launcher, before anything that replaces the gateway pod its cases read
@@ -3005,12 +3023,45 @@ join_deferred_launcher() {
   [ -e "${done}" ] || echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] waiting for the deferred units (${DEFERRED_CASES})"
   while [ ! -e "${done}" ]; do
     if [ "$(date -u +%s)" -ge "${bound}" ]; then
+      show_deferred_launcher_log "so far"
       : > "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"
       echo "WARNING: Deferred units: the launcher for ${DEFERRED_CASES} was still running $((EVAL_DEFERRED_STAGE_WAIT_SECONDS + EVAL_DEFERRED_RUN_SECONDS))s into the fan-out; going on without it; it starts no further repetition, and one still running finishes without grading the case" >&2
       return 0
     fi
     sleep "${EVAL_PAUSE_AUDITS_POD_POLL_SECONDS}"
   done
+  show_deferred_launcher_log
+}
+
+# The launcher's log into the job log, once (DEFERRED_LOG_SHOWN): whole from the join, its last
+# EVAL_DEFERRED_LOG_TAIL_LINES lines from the EXIT trap. The file stays in ARTIFACT_DIR either way.
+show_deferred_launcher_log() { # [what, for the header] [tail]
+  local log
+  [ -z "${DEFERRED_LOG_SHOWN:-}" ] || return 0
+  log="$(deferred_launcher_log)"
+  [ -s "${log}" ] || return 0
+  DEFERRED_LOG_SHOWN=1
+  echo "--- deferred launcher log${1:+ (${1})}: ${log} ---"
+  if [ -n "${2:-}" ]; then
+    tail -n "${EVAL_DEFERRED_LOG_TAIL_LINES}" "${log}"
+  else
+    cat "${log}"
+  fi
+  echo "--- end of deferred launcher log ---"
+}
+
+# From the EXIT trap, after the slow captures: a launcher still running (a deferred unit in its
+# stack's destroy, say) gets up to EVAL_DEFERRED_EXIT_WAIT_SECONDS more to finish, then its log is
+# tailed into the job log. It writes to its own file, so the job ends at the bound whatever it does.
+finish_deferred_launcher_on_exit() {
+  [ -n "${UNIT_QUEUE_DEFERRED:-}" ] && [ -n "${STATE_DIR:-}" ] || return 0
+  local done="${STATE_DIR}/${EVAL_DEFERRED_DONE_FILE}" waited=0
+  while [ ! -e "${done}" ] && [ "${waited}" -lt "${EVAL_DEFERRED_EXIT_WAIT_SECONDS}" ]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  [ -e "${done}" ] || echo "WARNING: Deferred units: the launcher for ${DEFERRED_CASES} was still running ${EVAL_DEFERRED_EXIT_WAIT_SECONDS}s into the exit; the job ends without it (its log is below and in ARTIFACT_DIR)" >&2
+  show_deferred_launcher_log "at exit" tail
 }
 
 # A pod of the gateway, once it has settled: as many Ready, non-terminating pods as

@@ -1192,6 +1192,9 @@ class DeferredUnitsTest(unittest.TestCase):
         "EVAL_PAUSE_AUDITS_POD_POLL_SECONDS",
         "EVAL_UNIT_LAUNCH_STAGGER_SECONDS",
         "EVAL_CANCEL_MARKER",
+        "EVAL_DEFERRED_LOG_FILE",
+        "EVAL_DEFERRED_EXIT_WAIT_SECONDS",
+        "EVAL_DEFERRED_LOG_TAIL_LINES",
     )
 
     def constants(self, writable: bool = False) -> str:
@@ -1344,6 +1347,9 @@ class DeferredUnitsTest(unittest.TestCase):
         return "\n".join(
             [
                 self.constants(writable=writable),
+                lifted("deferred_launcher_log"),
+                lifted("show_deferred_launcher_log"),
+                lifted("finish_deferred_launcher_on_exit"),
                 lifted("start_deferred_launcher"),
                 lifted("join_deferred_launcher"),
                 f"STATE_DIR={state}",
@@ -1379,6 +1385,75 @@ class DeferredUnitsTest(unittest.TestCase):
             ))
         self.assertIn("JOINED\n", out.stdout)
         self.assertNotIn("going on without it", out.stderr)
+
+    def test_the_launcher_does_not_hold_the_jobs_stdout_or_stderr(self):
+        """bnaylor's review: a deferred unit still running after the script ends must not keep the
+        Prow job open, so the launcher and its units write to their own log, not the job's pipes."""
+        import time
+        with tempfile.TemporaryDirectory() as state:
+            body = self.join_body(
+                state,
+                'run_deferred_units() { echo LAUNCHER-OUT; echo LAUNCHER-ERR >&2; sleep 4; echo LATE; }',
+                "start_deferred_launcher",
+                "echo SCRIPT-DONE",
+            )
+            started = time.monotonic()
+            out = subprocess.run(["bash", "-c", "set -uo pipefail\n" + body], capture_output=True, text=True,
+                                 check=False, timeout=30)
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 3, "the job's pipes closed while the launcher still ran")
+            self.assertIn("SCRIPT-DONE", out.stdout)
+            for line in ("LAUNCHER-OUT", "LAUNCHER-ERR", "LATE"):
+                self.assertNotIn(line, out.stdout + out.stderr)
+            time.sleep(5)
+            log = pathlib.Path(state, "deferred-launcher.log").read_text(encoding="utf-8")
+            for line in ("LAUNCHER-OUT", "LAUNCHER-ERR", "LATE"):
+                self.assertIn(line, log)
+
+    def test_the_join_prints_the_log_once_and_the_exit_does_not_repeat_it(self):
+        with tempfile.TemporaryDirectory() as state:
+            out = run_bash(self.join_body(
+                state,
+                'run_deferred_units() { echo FROM-THE-LAUNCHER; }',
+                "start_deferred_launcher",
+                "join_deferred_launcher",
+                "finish_deferred_launcher_on_exit",
+            ))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.count("FROM-THE-LAUNCHER"), 1)
+
+    def test_the_exit_waits_only_its_bound_then_tails_the_log(self):
+        import time
+        with tempfile.TemporaryDirectory() as state:
+            pathlib.Path(state, "deferred-launcher.log").write_text("".join(f"line {n}\n" for n in range(300)),
+                                                                     encoding="utf-8")
+            body = self.join_body(state, "EVAL_DEFERRED_EXIT_WAIT_SECONDS=2", "EVAL_DEFERRED_LOG_TAIL_LINES=5",
+                                  "finish_deferred_launcher_on_exit", writable=True)
+            started = time.monotonic()
+            out = run_bash(body)
+            elapsed = time.monotonic() - started
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertGreaterEqual(elapsed, 2)
+        self.assertLess(elapsed, 6)
+        self.assertIn("still running 2s into the exit", out.stderr)
+        self.assertIn("line 299\n", out.stdout)
+        self.assertNotIn("line 294\n", out.stdout)
+
+    def test_the_exit_returns_once_the_launcher_is_done(self):
+        import time
+        with tempfile.TemporaryDirectory() as state:
+            pathlib.Path(state, "deferred-launcher.done").touch()
+            started = time.monotonic()
+            out = run_bash(self.join_body(state, "finish_deferred_launcher_on_exit"))
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2)
+        self.assertNotIn("still running", out.stderr)
+
+    def test_the_exit_trap_waits_after_the_dashboard_and_before_the_heartbeat_stops(self):
+        body = lifted("profile_and_dump_on_exit")
+        wait = body.index("finish_deferred_launcher_on_exit")
+        self.assertLess(body.index("publish_eval_dashboard"), wait)
+        self.assertLess(wait, body.index('kill "${EVAL_HEARTBEAT_PID'))
 
     def test_the_join_gives_up_at_its_bound(self):
         with tempfile.TemporaryDirectory() as state:
