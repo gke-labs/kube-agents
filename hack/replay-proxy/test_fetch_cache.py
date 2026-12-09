@@ -522,6 +522,26 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(int(m.group(1)) * 1024 * 1024, FC.DEFAULT_MAX_MESSAGE_BYTES)
         self.assertIn('--max-message-bytes "${REPLAY_LANE_MESSAGE_MAX_BYTES}"', env)
 
+    def test_the_message_budget_defaults_to_512_mib_through_the_cli_and_the_class(self):
+        # lapis2002's ask: the default itself, not only its agreement with hack/ci-env.sh.
+        self.assertEqual(FC.DEFAULT_MAX_MESSAGE_BYTES, 512 * 1024 * 1024)
+        self.assertEqual(self.fetcher().max_message_bytes, FC.DEFAULT_MAX_MESSAGE_BYTES)
+        seen = {}
+        original_fetcher, original_run = FC.Fetcher, FC.default_run
+
+        class Capturing(FC.Fetcher):
+            def __init__(self, **kwargs):
+                seen.update(kwargs)
+                super().__init__(**kwargs)
+
+        FC.Fetcher, FC.default_run = Capturing, self.bucket
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION])
+        finally:
+            FC.Fetcher, FC.default_run = original_fetcher, original_run
+        self.assertEqual(seen["max_message_bytes"], FC.DEFAULT_MAX_MESSAGE_BYTES)
+
     def test_the_newest_records_answers_come_first(self):
         old, new = f"answers/{fp(1)}.json", f"answers/{fp(2)}.json"
         self.objects(VERSION, old, new)

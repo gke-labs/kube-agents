@@ -886,7 +886,10 @@ spec:
   (REPLAY_LANE_CACHE_MAX_BYTES and REPLAY_LANE_MESSAGE_MAX_BYTES in
   hack/ci-env.sh, fetch_cache.py), so the logs and store get 256 MiB there,
   still far more than a lane writes of them, with the collector emptying each
-  file as it uploads. All three stay 256 MiB under the volume. The budget
+  file as it uploads. The fullest point is the collector's start, after the
+  lane's live arm and the seed: its first pass on the 2026-12-06 to 12-08
+  lanes uploaded about 12 MB from the two pods together, and each lane's whole
+  run wrote under 50 MB. All three stay 256 MiB under the volume. The budget
   stops only the store and log writes, never serving, so an upload that stalls
   costs the lane's report lines first. Replay serves answers, so it renders only
   with allowServe as well; the schema refuses either alone, and this refuses
