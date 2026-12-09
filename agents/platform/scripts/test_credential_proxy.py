@@ -4966,10 +4966,13 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
         sweep._registry = FakeRegistry({REPO: forge})
         sweep._transport_for = lambda f, r: FakeTransport(f)
         sweep._metrics = FakeMetrics()
-        with self.assertLogs(credential_proxy.vcs_readings.LOGGER, level="WARNING"):
+        # The sweep reads the managed list less `project_repos` on every pass.
+        with mock.patch.object(credential_proxy, "managed_repositories", managed), \
+                mock.patch.object(credential_proxy, "project_repositories", return_value=frozenset()):
+            with self.assertLogs(credential_proxy.vcs_readings.LOGGER, level="WARNING"):
+                sweep.run_once()
+            self.assertEqual(([], []), (sweep._metrics.readings, sweep._metrics.failures))
             sweep.run_once()
-        self.assertEqual(([], []), (sweep._metrics.readings, sweep._metrics.failures))
-        sweep.run_once()
         (outcomes, _details), = sweep._metrics.readings
         self.assertEqual((1, 1, 0), (outcomes.open, outcomes.merged, outcomes.closed))
 
