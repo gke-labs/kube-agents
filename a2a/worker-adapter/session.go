@@ -339,13 +339,15 @@ func (w *taskWatcher) nextTask(ctx context.Context) (*lib.Envelope, uint64, erro
 		if ctx.Err() != nil {
 			return nil, 0, ctx.Err()
 		}
-		if errors.Is(err, jetstream.ErrServerShutdown) {
+		if errors.Is(err, jetstream.ErrServerShutdown) && shutdownIsOwnServer(cons, nc) {
 			// The server said it is going down; the connection drops a
 			// moment later. Wait for that, so the next attempt waits for
 			// the bus to come back rather than meeting it mid-shutdown. A
 			// drop since the attempt began already counts: a read returns
 			// at a reconnect (errWatcherConnRenewed), so the attempt's
-			// count is current.
+			// count is current. A notice from another server drops nothing
+			// here; the next attempt recreates the consumer on a server
+			// still up.
 			waitForDrop(ctx, nc, reconnects)
 		}
 		if nc.IsClosed() {
@@ -680,12 +682,29 @@ var errBusClosed = errors.New("the pod's bus connection is closed and will not r
 const busWaitPoll = 250 * time.Millisecond
 
 // shutdownDropWait bounds how long waitForDrop waits for a server that said
-// it is shutting down to drop the connection, and dropPoll is how often it
-// looks.
-const (
-	shutdownDropWait = 10 * time.Second
-	dropPoll         = 10 * time.Millisecond
-)
+// it is shutting down to drop the connection. A variable so a test can tell
+// a wait that runs to the bound from a slow recovery.
+var shutdownDropWait = 10 * time.Second
+
+// dropPoll is how often waitForDrop looks at the connection.
+const dropPoll = 10 * time.Millisecond
+
+// shutdownIsOwnServer reports whether a shutdown notice read from cons came
+// from the server nc is connected to. The server that sends it is the one
+// holding the consumer (nats-server signals pending pulls on its one-replica
+// consumers as it shuts down), and the watcher's consumer has one replica,
+// so its leader is that server for as long as the consumer lives. Without
+// cluster information, a bus of one server, the notice is from nc's server.
+func shutdownIsOwnServer(cons jetstream.Consumer, nc *nats.Conn) bool {
+	if cons == nil {
+		return true
+	}
+	info := cons.CachedInfo()
+	if info == nil || info.Cluster == nil || info.Cluster.Leader == "" {
+		return true
+	}
+	return info.Cluster.Leader == nc.ConnectedServerName()
+}
 
 // waitForDrop returns once nc is no longer the connected one it was at
 // reconnects (it dropped, or dropped and came back), after shutdownDropWait,
