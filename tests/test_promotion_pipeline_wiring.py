@@ -166,17 +166,25 @@ class PromotionPipelineWiringTest(unittest.TestCase):
         self.assertIn("needs.step-1-resolve-candidate.outputs.skip_pipeline != 'true'", job_if)
 
         runs = [str(step.get("run", "")) for step in job["steps"]]
-        self.assertTrue(
-            any("gcloud auth login --cred-file=" in cmd for cmd in runs),
+        login_indices = [i for i, cmd in enumerate(runs) if "gcloud auth login --cred-file=" in cmd]
+        self.assertEqual(
+            len(login_indices),
+            1,
+            "step-3c must activate the Prow-archive reader credential via gcloud auth login --cred-file",
+        )
+        login_idx = login_indices[0]
+        self.assertIn("GOOGLE_GHA_CREDS_PATH", runs[login_idx])
+        gate_indices = [
+            i for i, cmd in enumerate(runs) if "scripts/release/check_slack_canary_gate.py" in cmd
+        ]
+        self.assertEqual(len(gate_indices), 1, "step-3c must have exactly one Slack canary gate step")
+        gate_idx = gate_indices[0]
+        self.assertLess(
+            login_idx,
+            gate_idx,
             "step-3c must activate the Prow-archive reader credential before gcloud storage reads",
         )
-        gate_steps = [
-            step
-            for step in job["steps"]
-            if "scripts/release/check_slack_canary_gate.py" in str(step.get("run", ""))
-        ]
-        self.assertEqual(len(gate_steps), 1, "step-3c must have exactly one Slack canary gate step")
-        gate_step = gate_steps[0]
+        gate_step = job["steps"][gate_idx]
         self.assertNotIn(
             "if",
             gate_step,
