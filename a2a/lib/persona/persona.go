@@ -91,6 +91,46 @@ type Manifest struct {
 	// Harness holds per-harness hints keyed by Harness. An adapter reads its
 	// own key and ignores the others.
 	Harness map[string]map[string]any `json:"harness,omitempty"`
+	// Answer is the shape the persona's final answer takes, which the profile
+	// worker enforces whatever the harness (#8767). Nil means no contract.
+	Answer *Answer `json:"answer,omitempty"`
+}
+
+// Answer is a persona's answer contract: how its final answer opens.
+type Answer struct {
+	// OpensWith are the lines an answer may open with. The profile worker
+	// refuses a final answer whose first non-empty line, trimmed and with
+	// AnswerOpeningMarks dropped from its start, starts with none of them
+	// (case-sensitive). It never trims an answer down to a matching line: a
+	// model's working can quote the same lines.
+	OpensWith []string `json:"opensWith"`
+}
+
+// AnswerOpeningMarks are what the worker drops from the start of an answer's
+// first line before comparing it with Answer.OpensWith: markdown emphasis and
+// quote marks, since a persona's instructions often show the openings bold
+// and quoted (**"Yes: …"**) and a model copies that. An opening can't start
+// with one of them.
+const AnswerOpeningMarks = "*_\"\u201c"
+
+// OpensAsDeclared reports whether answer's first non-empty line, trimmed and
+// with AnswerOpeningMarks dropped from its start, starts with one of
+// opensWith. Lines split on "\n" only.
+func OpensAsDeclared(answer string, opensWith []string) bool {
+	for _, line := range strings.Split(answer, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		line = strings.TrimLeft(line, AnswerOpeningMarks)
+		for _, o := range opensWith {
+			if strings.HasPrefix(line, o) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
 }
 
 // Parameter is one value a task supplies.
@@ -187,6 +227,10 @@ type Output struct {
 	Disallowed []string
 	// Model is the manifest's model hint, for the worker to honour or not.
 	Model string
+	// AnswerOpensWith is the manifest's answer contract (Answer.OpensWith),
+	// for the worker to enforce, or nil. It is the same for every harness,
+	// so the worker sets it after rendering; an adapter leaves it alone.
+	AnswerOpensWith []string
 	// MCPServers are the MCP servers a harness that takes them in-process
 	// starts, for an adapter that renders them so rather than as Args or
 	// Files.

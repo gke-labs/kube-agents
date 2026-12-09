@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -266,6 +267,9 @@ func renderPersona(pw ProfileWorkerConfig, log *slog.Logger) (*persona.Output, [
 	}
 	if err := render.CheckOutput(out); err != nil {
 		return nil, nil, err
+	}
+	if p.Manifest.Answer != nil {
+		out.AnswerOpensWith = slices.Clone(p.Manifest.Answer.OpensWith)
 	}
 	skills := make([]string, 0, len(p.Skills))
 	for _, s := range p.Skills {
@@ -598,6 +602,7 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 	// persona-render init, so the worker writes no per-task copy of it.
 	if w.persona != nil {
 		cfg.PersonaMCP = w.persona.MCPServers
+		cfg.AnswerOpensWith = w.persona.AnswerOpensWith
 	}
 	removeToken := w.writeTaskToken(h.proxyToken)
 	endKubeProxy := w.beginKubeProxyTask(&cfg, h)

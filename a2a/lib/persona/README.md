@@ -11,14 +11,14 @@ This is the persona format. The bus persona content (the session agent's
 persona and the `a2a-topics` skill) is a different thing and lives in
 [`a2a/persona`](../../persona/README.md).
 
-| Path                     | What it holds                                                                                                                                                                                           |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `persona.yaml`           | The manifest: `apiVersion: persona.kube-agents.x-k8s.io/v1alpha1`, `name`, `description` (at most 1024 bytes), `model` (a hint), `tools`, `parameters`, `requires.commands` (a hint), `harness` (hints) |
-| `instructions.md`        | The instructions, AGENTS.md-compatible                                                                                                                                                                  |
-| `skills/<name>/`         | Agent Skills: `SKILL.md` with `name` (the directory name) and `description` (at most 1024 bytes), optionally `license` and `metadata`, plus the skill's files                                           |
-| `mcp.yaml`               | Optional. `servers.<name>` with `broker: <relay server>` and an optional `include` tool list                                                                                                            |
-| `README.md`              | Optional, never rendered                                                                                                                                                                                |
-| `skills_manifest.sha256` | Optional. The build-time content manifest: one `sha256sum` line per file in the persona but itself (see below)                                                                                          |
+| Path                     | What it holds                                                                                                                                                                                                                                     |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `persona.yaml`           | The manifest: `apiVersion: persona.kube-agents.x-k8s.io/v1alpha1`, `name`, `description` (at most 1024 bytes), `model` (a hint), `tools`, `parameters`, `requires.commands` (a hint), `harness` (hints), `answer.opensWith` (optional; see below) |
+| `instructions.md`        | The instructions, AGENTS.md-compatible                                                                                                                                                                                                            |
+| `skills/<name>/`         | Agent Skills: `SKILL.md` with `name` (the directory name) and `description` (at most 1024 bytes), optionally `license` and `metadata`, plus the skill's files                                                                                     |
+| `mcp.yaml`               | Optional. `servers.<name>` with `broker: <relay server>` and an optional `include` tool list                                                                                                                                                      |
+| `README.md`              | Optional, never rendered                                                                                                                                                                                                                          |
+| `skills_manifest.sha256` | Optional. The build-time content manifest: one `sha256sum` line per file in the persona but itself (see below)                                                                                                                                    |
 
 `tools` is the allowlist. An entry is a built-in (`read_file`,
 `web_search`, `shell`), an MCP server from `mcp.yaml` (`gke`), or one of
@@ -29,6 +29,18 @@ A task a schedule's trigger started also gets the trigger's stream and origin
 as `PROFILE_TRIGGER_STREAM` and `PROFILE_TRIGGER_ORIGIN`, from the
 submission's authority block, never from a parameter.
 Nothing cluster-specific is stamped into the image.
+
+`answer.opensWith` is an optional answer contract, from one to eight
+lines the persona's final answer may open with (#8767). The profile worker
+takes the answer's first non-empty line, trimmed and with `*`, `_`, `"` and
+`“` dropped from its start, and refuses the answer when that line starts
+with none of them (case-sensitive). The task then fails as a reply that was
+the model's reasoning, with the `hermes-unstructured-reasoning` token and
+notice, and none of the text is published. The worker never trims an answer
+down to a matching line, because a model's working can quote the same lines.
+The check reads the opening only: an answer that opens as declared and
+carries working after it passes. A turn that delegates isn't checked, and
+neither is a persona without the key. Every harness gets the same check.
 
 A persona holds no image references, no credentials and no secrets. Every
 MCP server is a server on the credential broker's MCP relay, which
