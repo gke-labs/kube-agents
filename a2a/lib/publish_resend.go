@@ -64,6 +64,11 @@ type publishOptions struct {
 // be acked as a duplicate of it and lost (#6883). Re-check the precondition
 // when a principal gains a core subscription on the subject or a publish
 // grant into the stream.
+//
+// While the bus is down, a resending publish waits for a connection up to its
+// caller's deadline or publishResendLimit (60s): a caller with no deadline of
+// its own can be held that long, where a single attempt failed after about
+// 5s. Give such a caller its own deadline if that is too long for it.
 func WithResend() PublishOption {
 	return func(o *publishOptions) { o.resend = true }
 }

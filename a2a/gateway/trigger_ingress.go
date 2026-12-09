@@ -867,7 +867,10 @@ func (g *Gateway) handleTriggerStop(ctx context.Context, subject string, data []
 	// are sent again (the record is one per subject, and a second cancel for
 	// the same task is answered as the first).
 	if ref.Tier != "" {
-		if err := g.client.PublishDispatchStop(ctx, ref.Addressee, ref.ID); err != nil {
+		stopCtx, cancel := context.WithTimeout(ctx, dispatchStopWait)
+		err := g.client.PublishDispatchStop(stopCtx, ref.Addressee, ref.ID)
+		cancel()
+		if err != nil {
 			g.log.Error("trigger stop record publish failed", "taskId", q.TaskID, "profile", ref.Addressee, "err", err)
 			return refuse(lib.TriggerRefusedUnavailable, "the stop record could not be published")
 		}
