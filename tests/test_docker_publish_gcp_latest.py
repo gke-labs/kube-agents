@@ -28,7 +28,8 @@ _LOOP_RE = re.compile(r"for image in ([a-z0-9 -]+); do")
 
 # A fake `git ls-remote` prints the head it is given, or fails; a fake `gcloud` logs each call,
 # says an image exists only when its reference is listed in $FAKE_EXISTING, and otherwise
-# answers with $FAKE_DESCRIBE_ERROR (NOT_FOUND by default).
+# answers with $FAKE_DESCRIBE_ERROR (by default gcloud's own message for a missing image,
+# from googlecloudsdk/command_lib/artifacts/docker_util.py: "Image not found.").
 _FAKE_GIT = textwrap.dedent(
     """\
     #!/usr/bin/env bash
@@ -44,7 +45,7 @@ _FAKE_GCLOUD = textwrap.dedent(
     echo "$*" >> "${FAKE_LOG}"
     if [ "$1 $2 $3 $4" = "artifacts docker images describe" ]; then
       grep -qxF "$5" "${FAKE_EXISTING}" && { echo "sha256:0"; exit 0; }
-      echo "${FAKE_DESCRIBE_ERROR:-ERROR: (gcloud.artifacts.docker.images.describe) NOT_FOUND: Requested entity was not found.}" >&2
+      echo "${FAKE_DESCRIBE_ERROR:-ERROR: (gcloud.artifacts.docker.images.describe) Image not found.}" >&2
       exit 1
     fi
     if [ "$1 $2 $3 $4" = "artifacts docker tags add" ] && [ "${FAKE_TAGS_FAIL:-}" = 1 ]; then
@@ -147,6 +148,12 @@ class LatestStepTest(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(moves, [f"artifacts docker tags add {_REGISTRY}/replay-proxy:{_HEAD} {_REGISTRY}/replay-proxy:latest"])
         self.assertIn(f"pubsub-platform: no image for {_HEAD} yet, so its own run moves latest.", completed.stdout)
+
+    def test_the_api_word_for_a_missing_image_is_read_as_absent_too(self):
+        completed, moves = self.run_step(_HEAD, [], FAKE_DESCRIBE_ERROR="ERROR: NOT_FOUND: Requested entity was not found.")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(moves, [])
+        self.assertEqual(completed.stdout.count("its own run moves latest"), 3)
 
     def test_a_lookup_error_other_than_not_found_fails_the_step_and_is_not_read_as_absent(self):
         completed, moves = self.run_step(_HEAD, [], FAKE_DESCRIBE_ERROR="ERROR: PERMISSION_DENIED: the caller does not have permission")
