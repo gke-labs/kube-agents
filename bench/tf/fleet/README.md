@@ -209,7 +209,7 @@ lists per region (128 in us-central1 on the dev project it was read on):
 
     gcloud beta quotas preferences update compute_googleapis_com-T2D-CPUS-per-project-region_<region> \
       --project=<project> --service=compute.googleapis.com \
-      --quota-id=T2D-CPUS-per-project-region --preferred-value=<limit>
+      --quota-id=T2D-CPUS-per-project-region --dimensions=region=<region> --preferred-value=<limit>
 
 A project holds one preference per quota and region, so an apply fails with a 400 ("Quota
 Preference with dimension '{}' already exist") when the project already has a T2D preference in
