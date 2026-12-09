@@ -15,9 +15,9 @@ The files under hack/eval/ hold what the eval gate runs and what blocks (#1546, 
   in sections by its ``suite_part: N`` line, one periodic each;
 - ``hack/eval/replay-lane-cases.txt`` -- the registered cases ``EVAL_REPLAY_LANE=true``
   replays beyond the presubmit's, which it always replays, gating nothing;
-- ``hack/eval/fleet-audit-lane-cases.txt`` -- what ``EVAL_FLEET_AUDIT_LANE=true`` runs
-  in place of the nightly matrix (#7832): the scheduled-audit canaries, which
-  need the install only that lane has, so they are in no other file.
+- ``hack/eval/fleet-audit-lane-cases.txt`` -- what ``EVAL_FLEET_AUDIT_LANE=true`` adds
+  to the nightly's main-c shard (#7832): the scheduled-audit canaries, which
+  need the install only that shard has, so they are in no other file.
 
 In every file ``#`` starts a comment and blank lines are skipped, which is
 exactly the ``sed | grep`` the script applies; this module is the Python copy
@@ -70,8 +70,8 @@ VALIDATED_CAPABILITIES_SUITE = "validated-capabilities"
 # cases, run live and then replayed, which leave its main matrix.
 REPLAY_LANE_CASES_FILE = EVAL_DIR / "replay-lane-cases.txt"
 REPLAY_LANE_SAFETY_CASES_FILE = EVAL_DIR / "replay-lane-safety-cases.txt"
-# The fleet-audit lane's matrix (#7832): what EVAL_FLEET_AUDIT_LANE=true runs
-# in place of the nightly one, the scheduled-audit canaries. A case here is in
+# The fleet-audit lane's cases (#7832): what EVAL_FLEET_AUDIT_LANE=true adds to
+# the nightly's main-c shard, the scheduled-audit canaries. A case here is in
 # no other roster file; the script refuses one that is.
 FLEET_AUDIT_LANE_CASES_FILE = EVAL_DIR / "fleet-audit-lane-cases.txt"
 VALIDATED_CAPABILITIES_SUITE_LINE_RE = re.compile(r"^suite: validated-capabilities$", re.M)
@@ -102,6 +102,15 @@ CASE_PATH_ANYWHERE_RE = re.compile(r"tasks/([A-Za-z0-9_-]+)/task\.yaml")
 SCRIPT_ROSTER_RE = re.compile(r'BOOTSTRAP_ADMITTED="\$\{BOOTSTRAP_ADMITTED:-([^}]*)\}"')
 # bench-gate accepts comma- or whitespace-separated ids in the variable.
 ROSTER_SEPARATORS_RE = re.compile(r"[,\s]+")
+# hack/ci-eval-pr.sh's stack_creates_cluster, read the same way: a task's
+# `stack:` line, and in that stack's .tf files a google_container_cluster
+# resource on a line of its own or a source of the shared modules/cluster
+# module (STACK_CLUSTER_RESOURCE_RE and STACK_CLUSTER_MODULE_RE there;
+# scripts/test_ci_eval_cluster_stacks.py holds the two to the same answer).
+TF_ROOT = REPO_ROOT / "bench" / "tf"
+TASK_STACK_RE = re.compile(r"^\s*stack:\s*[\"']?([^\"'\s]+)", re.M)
+STACK_CLUSTER_RESOURCE_RE = re.compile(r'^resource\s+"google_container_cluster"', re.M)
+STACK_CLUSTER_MODULE_RE = re.compile(r'^\s*source\s*=\s*"(\.\./)+modules/cluster"', re.M)
 
 
 def entries(text: str) -> list[str]:
@@ -491,6 +500,27 @@ def requests_a_pull_request(case: str, tasks_dir: pathlib.Path = TASKS_DIR) -> b
         return True
     text = (tasks_dir / case / "task.yaml").read_text(encoding="utf-8")
     return any(REQUESTING_CHECK_RE.search(line.split("#", 1)[0]) for line in text.splitlines())
+
+
+def task_stack(case: str, tasks_dir: pathlib.Path = TASKS_DIR) -> str:
+    """The stack the case's task.yaml names, relative to bench/tf; empty for none."""
+    match = TASK_STACK_RE.search((tasks_dir / case / "task.yaml").read_text(encoding="utf-8"))
+    return match.group(1) if match else ""
+
+
+def stack_creates_cluster(stack: str, reuse: bool = False, tf_root: pathlib.Path = TF_ROOT) -> bool:
+    """Whether the stack creates a GKE cluster: the script's stack_creates_cluster.
+    ``reuse`` is a run that points the shared module at a seeded cluster."""
+    if not stack:
+        return False
+    text = "".join(p.read_text(encoding="utf-8") for p in sorted((tf_root / stack).glob("*.tf")))
+    return bool(STACK_CLUSTER_RESOURCE_RE.search(text)) or (not reuse and bool(STACK_CLUSTER_MODULE_RE.search(text)))
+
+
+def creates_cluster(case: str, tasks_dir: pathlib.Path = TASKS_DIR, tf_root: pathlib.Path = TF_ROOT) -> bool:
+    """Whether the case's stack can create a cluster on some run (no seeded
+    reuse), which puts it in the fan-out's last phase (unit_phase 3)."""
+    return stack_creates_cluster(task_stack(case, tasks_dir), reuse=False, tf_root=tf_root)
 
 
 def presubmit_wall_estimate() -> dict[str, object]:

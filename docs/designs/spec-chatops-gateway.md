@@ -951,7 +951,8 @@ chain's end, delegated or not. A stop while the child runs cancels the child and
 task waiting open above it. Beside each profile task's cancel, the gateway writes a stop record,
 `{"v":1,"taskId":…}` on `a2a.stop.<profile>.<task>` in the `DISPATCH_STOPS` stream, for the
 dispatcher, which has no read on `.in`. The gateway is the record's one writer, and a task
-addressed to platform or a session gets none. The dispatcher ends a task it still holds queued
+addressed to platform or a session gets none. A record whose ack is lost is sent again under the
+same message id, drawn per record, so the stream stores it once (#8493). The dispatcher ends a task it still holds queued
 when it finds the record. The cards are re-read every five minutes, so a card or tombstone
 published while the gateway's connection was down is picked up, and a profile no longer on
 `DIRECTORY` is forgotten. Each turn the gateway submits to a session pod carries the agents its
@@ -1005,7 +1006,7 @@ tasks and not instructions, and quotes each end line by line under a line giving
 task, addressee and state. Each end is cut to 64 KiB and scrubbed with the task's seen secret values
 and the shape rules, and none of its text is added to the seen set. The scrub redacts secrets; the
 framing is the defence against an instruction in a child's text, and one that gets through can do
-at most what the parent's own grant allows. On a profile worker each started child's end is also written, as the turn quotes it before the `> ` prefixes, to `/scratch/delegations/<child task id>.txt` (#8359): only an id of the gateway's `task-` and lowercase hex shape names a file; the directory is reached without following a symlink at any component and must be the worker's own and private (created so when absent); the file is created fresh (`O_EXCL`) and read-only through the directory's descriptor; and the turn names it on a `Saved verbatim to <path>` line under that end's header. A second end naming a child already written gets no file of its own. An end the 64 KiB cut or the scrub changed gets no file either, since the quote is then not the child's exact text: its header carries a `Not saved to a file: <reason>` line instead, and the log names the child and the reason. A report with no such line has no file, as on a worker that predates the change. The file lets a parent pass a record to a collector without retyping it; it adds nothing the turn doesn't carry, and the collector still checks the record's seal. The harness's next result after the last delivery (one whose turn starts no new round) is the task's deliverable,
+at most what the parent's own grant allows. On a profile worker each started child's end is also written, as the turn quotes it before the `> ` prefixes, to `/scratch/delegations/<child task id>.txt` (#8359): only an id of the gateway's `task-` and lowercase hex shape names a file; the directory is reached without following a symlink at any component and must be the worker's own and private (created so when absent); the file is created fresh (`O_EXCL`) and read-only through the directory's descriptor; and the turn names it on a `Saved verbatim to <path>` line under that end's header. A second end naming a child already written gets no file of its own. An end the 64 KiB cut or the scrub changed gets no file either, since the quote is then not the child's exact text: its header carries a `Not saved to a file: <reason>` line instead, and the log names the child and the reason. A report with no such line has no file, as on a worker that predates the change. The file lets a parent pass a record to a collector without retyping it; it adds nothing the turn doesn't carry, and the collector still checks the record's seal. The child's side is the same idea (#5620): when a delegated child's shell ran a command on the allowlist the worker image ships beside the collector scripts (`/opt/kube-agents/scripts/fleet-audit/verbatim-results.json`, held to the script mode's file check), the child's result starts with the record line that command's last run printed on stdout. Its model's reply follows, with any record-shaped line in it replaced. If the last run printed no single whole record, a note says there is none. A command qualifies only as `python3 <script>` with its listed flag, plain arguments and at most one quoted heredoc, so a prompt can't name another. The result is scrubbed like any other. This stops the model's relay from dropping or changing the record. It is not a defence against an agent that means to forge one. The harness's next result after the last delivery (one whose turn starts no new round) is the task's deliverable,
 held to the same checks as any other answer (one that opens with unstructured reasoning is
 withheld), and the task's final status is what cancels any child still running. An open parent
 holds its worker pod, its task consumer and its dispatch lease for the whole fan-out. A delegating
@@ -2374,7 +2375,7 @@ reports in order (`pushedReportsPerConversation`), each with the text (cut to 64
 `lib.PushedReportTextCap`, with a note) and, for a console report, the root of the task it reported on, over at most 1024
 conversations (`pushedReportsConversationsMax`) and 32 MiB of text in all
 (`pushedReportsBytesMax`); past either bound the conversation least recently posted a report to is
-forgotten whole, so the cache holds at most 32 MiB or one conversation (the per-conversation bounds
+forgotten whole from memory (its stored row still serves it, below), so the cache holds at most 32 MiB or one conversation (the per-conversation bounds
 alone would allow 1024 × 8 × 64 KiB). A human turn, on any route, that names a task (the console
 frame's `replyTo`, or the inject door's, read as its chain's root) carries the newest report kept on that root, as often
 as a turn names it; a human turn that opens a task in a chat thread names no task and carries the
@@ -2385,11 +2386,22 @@ bus (the session at work there answers it; a report kept since that task opened 
 either), so the next opening turn there is not under a report it was not about (the executor's
 session keeps what that turn was shown, and the next turn is as likely to be about the next report,
 or the alert the thread hangs under, as about this one; the bridge's own lookup serves it, as it did
-before); a turn naming none anywhere else carries nothing. The turn's submission gets it as a
+before); a turn naming none anywhere else carries nothing. A thread on its own session pod is the exception: every opening turn there carries the thread's newest report within 14 days, neither a turn nor a steer forgets it, and the pod frames a report it was already shown only once. The turn's submission gets it as a
 `pushedReport` part (`spec-a2a-payloads.md`), which the hermes-bridge frames ahead of the words on
 the platform route, the install's default, and the a2a-worker frames the same way on the session
-route (`lib.FrameReport`). Process memory: a restart forgets every report, and a reply then falls back to the
-executor's own lookup (`a2a/docs/hermes-bridge.md`).
+route (`lib.FrameReport`). Memory is the first read; each report is also
+stored in the gateway's `session-state` bucket under `report.<sha256 of chat id and thread id>`
+(`lib.ReportRecord`, at the addresses `lib.ReportAddresses` gives, which are the hermes-bridge's
+incident addresses): a thread's newest report at the thread's address, a console report at
+`(key, key#root)`. A read memory has nothing for falls back to the bucket, so a reply after a restart
+or a failover still carries its report, and the first opening turn in a thread after one carries the
+thread's newest report once (memory's note of what it forgot does not survive the process). Writes
+are fenced by the gateway term as session records are and replace only the relay's own rows; the
+active gateway prunes rows past 14 days (session-kv's incident retention) and the oldest past
+4096 rows or 32 MiB. A report the inject door's plant route planted stays in its own in-memory cache
+and is never stored: it is an eval's test plant, and must not outlive the run. A bucket error leaves
+the turn on memory alone, and a reply memory and the bucket miss falls back to the executor's own
+lookup (`a2a/docs/hermes-bridge.md`).
 
 A notify is not a task. It mints no capability, starts no executor, opens no session and
 carries no `authority` block; the requester rules above do not apply, because nobody

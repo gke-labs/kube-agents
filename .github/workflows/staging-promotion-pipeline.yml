@@ -74,16 +74,16 @@ concurrency:
   group: staging-promotion-pipeline
   cancel-in-progress: false
 
-# Step 5's only inputs, and the same two values ci-health.yml declares for the
-# same purpose: the eval's artifacts land in two buckets, the lane's private
-# gs://kube-agents-evals-presubmit-logs (kube-agents-owned) and the Prow
-# cluster's default owned by kube-agents-prow that it logged to before, and
-# github-actions@kube-agents-prow is the read-only identity that reads both
-# from GitHub Actions (objectViewer on the first, that project's own grant on
-# the second). Literals rather than repository
-# variables, matching ci-health.yml — an unset variable resolves to empty in
-# silence, and an empty provider fails with an authentication error that says
-# nothing about which value went missing.
+# Step 3c and Step 5's shared inputs, and the same two values ci-health.yml
+# declares for the same purpose: Step 3c reads the nightly Slack canary archive
+# from gs://kube-agents-evals-nightly-logs, and Step 5 reads the RC eval
+# artifacts from gs://kube-agents-evals-presubmit-logs (kube-agents-owned) and
+# the Prow cluster's default bucket owned by kube-agents-prow.
+# github-actions@kube-agents-prow is the read-only identity that reads them
+# from GitHub Actions. Literals rather than repository variables, matching
+# ci-health.yml — an unset variable resolves to empty in silence, and an empty
+# provider fails with an authentication error that says nothing about which
+# value went missing.
 env:
   PROW_ARCHIVE_WIF_PROVIDER: projects/125393897113/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
   PROW_ARCHIVE_READER_SA: github-actions@kube-agents-prow.iam.gserviceaccount.com
@@ -366,9 +366,51 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  step-3c-check-slack-canary:
+    name: Step 3c - Check Slack Nightly Canary Gate
+    needs: [step-1-resolve-candidate, step-3-run-e2e-matrix]
+    # Runs after a green matrix and before step 4 pushes evalcand_: a red Slack
+    # canary stops promotion without burning hours of RC eval capacity or
+    # stranding an evalcand_ tag on the candidate. Runs on quiet nights too
+    # (read-only) so a quiet night cannot conclude `success` with skipped steps
+    # and auto-close an open stage-broken issue while the canary is still red.
+    if: |
+      github.repository == 'gke-labs/kube-agents' &&
+      needs.step-1-resolve-candidate.outputs.skip_pipeline != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Authenticate to the Prow archive project
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ env.PROW_ARCHIVE_WIF_PROVIDER }}
+          service_account: ${{ env.PROW_ARCHIVE_READER_SA }}
+
+      - name: Make the Prow-archive reader credential the active account
+        run: gcloud auth login --cred-file="${GOOGLE_GHA_CREDS_PATH:?the auth step exported no credential file}" --quiet
+
+      - name: Require last 3 Slack canary nightlies green
+        run: python3 scripts/release/check_slack_canary_gate.py
+
   step-4-nominate-candidate:
     name: Step 4 - Nominate Candidate for Eval
-    needs: [step-1-resolve-candidate, step-3-run-e2e-matrix]
+    needs:
+      [
+        step-1-resolve-candidate,
+        step-3-run-e2e-matrix,
+        step-3c-check-slack-canary,
+      ]
     # The implicit success() on `needs` is the first gate: a red matrix nominates
     # nothing, spends no eval capacity, and leaves staging where it is.
     if: |

@@ -6,13 +6,15 @@ locals {
     : "${var.chat_service_account_id}@${var.project_id}.iam.gserviceaccount.com"
   ) : ""
   subscriber_service_account_email = local.create_chat_service_account ? local.chat_service_account_email : var.agent_service_account_email
-  project_number                   = var.project_number != "" ? var.project_number : one(data.google_project.this[*].number)
+  project_number                   = var.read_project_number ? one(data.google_project.this[*].number) : var.project_number
 }
 
-# The fallback for a caller that passes no project_number; the variable says
-# why full-install passes one.
+# The read for a caller that leaves read_project_number on; the variable says
+# why full-install turns it off and passes project_number instead. Gated on the
+# flag rather than on project_number's value: a number the caller reads can be
+# unknown during `terraform import`, and a count it decides fails every import.
 data "google_project" "this" {
-  count      = var.manage && var.project_number == "" ? 1 : 0
+  count      = var.manage && var.read_project_number ? 1 : 0
   project_id = var.project_id
 }
 
@@ -107,6 +109,13 @@ resource "google_pubsub_topic_iam_member" "gsuiteaddons_publisher" {
   member  = "serviceAccount:service-${local.project_number}@gcp-sa-gsuiteaddons.iam.gserviceaccount.com"
 
   depends_on = [google_project_service_identity.gsuiteaddons]
+
+  lifecycle {
+    precondition {
+      condition     = var.read_project_number || var.project_number != ""
+      error_message = "read_project_number is false and project_number is empty, so the Workspace Add-ons grant has no project number to name. Pass project_number, or leave read_project_number on."
+    }
+  }
 }
 
 resource "google_pubsub_subscription_iam_member" "agent_subscriber" {

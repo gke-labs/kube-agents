@@ -643,9 +643,9 @@ of row 2, the rule id `caller.task-namespace`, the kind `TeamBinding`, and the t
 
 ### Answers of the build
 
-The third item has its answer; the other items have none now. Proposed: the change that an item
-names records its answer here, in one line. The first three items are the three checks of "Done
-when" 9.
+The third item has its answer, and the second item has a part of its answer; the other items
+have none now. Proposed: the change that an item names records its answer here, in one line.
+The first three items are the three checks of "Done when" 9.
 
 - The API requests of `kubectl describe` and `kubectl top pod` for a namespace, against the
   table of [The request rule](#the-request-rule). The change with the handler tests of the gate
@@ -653,6 +653,13 @@ when" 9.
 - What a profile worker's key reads on LiteLLM's own endpoints, and if LiteLLM keeps anything
   of the model's session between two tasks. The change that reads the LiteLLM configuration of
   the install records the answer.
+  The answer: by LiteLLM's caller hook, a worker's key reaches the inference routes, the model
+  list, the model information and `/health`, and the hook refuses each other route that
+  reaches it; LiteLLM answers its probes, `/metrics`, its API reference and the static pages
+  of its UI without a call to the hook; the LiteLLM configuration that the chart renders has
+  no database, no Redis and no response cache; not checked: a request from a worker pod or
+  with a worker's key, and what the LiteLLM process or the model provider keeps of a session
+  between two tasks.
 - What the worker adapter of today does with a target key that it does not know. This is also
   the result of the state "The worker adapter is below A" of row 6. The change with the fixture
   of a namespace target records the answer.

@@ -782,6 +782,7 @@ EXEMPT_CASES = (
     "fleet-audit-scheduled-networking-run-files-the-finding",
     "fleet-audit-scheduled-patch-run-files-the-finding",
     "fleet-audit-scheduled-cost-run-files-the-finding",
+    "fleet-audit-canary-shadow-run-stores-only",
 )
 # The two waits of an exempt stack's apply, by name. audit-chat-report waits
 # for a run already going and then for the one it fired, and takes both as
@@ -808,6 +809,10 @@ EXEMPT_STACK_WAITS_BY_CASE = {
     "fleet-audit-scheduled-networking-run-files-the-finding": ("own_wait", "run_wait"),
     "fleet-audit-scheduled-patch-run-files-the-finding": ("own_wait", "run_wait"),
     "fleet-audit-scheduled-cost-run-files-the-finding": ("own_wait", "run_wait"),
+    # The fleet-audit lane's canary (#7832): its stack
+    # (prebuilt/builtin-schedule-run-now) waits for the schedule to be idle,
+    # out the fired run, and for its delivery, all in its apply.
+    "fleet-audit-canary-shadow-run-stores-only": ("idle_wait", "run_wait", "delivery_wait"),
 }
 
 
@@ -898,9 +903,15 @@ class StateLockTest(unittest.TestCase):
             with self.subTest(case=case):
                 self.assertTrue(self.exempt(case))
                 main = (TF_ROOT / task_stack(case) / "main.tf").read_text(encoding="utf-8")
-                own = re.search(r'KUBECONFIG="\$\w+/config"', main).start()
-                self.assertLess(own, main.index("get-credentials"))
-                self.assertLess(own, main.index("kubectl"))
+                # Code only: a stack's header comment may name kubectl before
+                # any command runs (builtin-schedule-run-now's does).
+                code = re.sub(r"(?m)^\s*#.*$", "", main)
+                own = re.search(r'KUBECONFIG="\$\w+/config"', code).start()
+                self.assertLess(own, code.index("get-credentials"))
+                # builtin-schedule-run-now runs its kubectl through run_now.py,
+                # under the same exported KUBECONFIG, so it may name none here.
+                if "kubectl" in code:
+                    self.assertLess(own, code.index("kubectl"))
 
     def test_the_state_lock_is_taken_after_the_stream_waits_or_with_the_infra_lock(self):
         # Off the infra lock, a unit takes it once its stream locks are held and
