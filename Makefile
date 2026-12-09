@@ -1028,8 +1028,9 @@ docs-generate: persona-manifests ## Regenerate the generated doc regions and fil
 	@python3 scripts/generate_sop_geography.py
 	@python3 scripts/generate_docs.py
 
-# A shipped persona's skills_manifest.sha256 is committed beside it, because a
-# persona image's Dockerfile is only FROM and COPY (hack/check-image-inventory.sh);
+# A shipped persona's skills_manifest.sha256 is committed beside it, because no
+# step of a persona image's build writes one: its Dockerfile is FROM, a fixed
+# package upgrade and COPY (hack/check-image-inventory.sh);
 # a2a/cmd/persona's tests fail while one doesn't match its persona. --git
 # covers only the files a clean checkout holds, which is what CI builds the
 # image from, so an ignored local file (a __pycache__) is left out and left
