@@ -107,7 +107,7 @@ func (b *restartableBus) stop() {
 
 // fastRawReconnects makes the raw connection retry every few milliseconds,
 // so nats.go's default budget of sixty attempts is spent in well under a
-// second. It replaces the library's reconnect delay (lib.ReconnectDelay), a
+// second. It replaces the raw connection's reconnect delay (lib.RawRedial), a
 // custom delay, which nats.go uses in place of ReconnectWait.
 func fastRawReconnects(t *testing.T) {
 	t.Helper()
@@ -341,4 +341,53 @@ func TestTheRawConnectionOutlastsABusThatRefusesItForAWhile(t *testing.T) {
 	s.WaitForShutdown()
 	startAuthBus(t, port, "pod", "right")
 	waitStatus(t, conns.nc, nats.CONNECTED, 10*time.Second)
+}
+
+// While the bus refuses the raw connection, its refusals reach the
+// connection's reconnect delay (lib.RawRedial), which backs off to a longer
+// cap once they have lasted (#8752); the reconnect ends the run.
+func TestTheRawConnectionsRefusalsReachItsReconnectDelay(t *testing.T) {
+	fastRawReconnects(t)
+	var redial *lib.RawRedial
+	old := newRawRedial
+	newRawRedial = func() *lib.RawRedial { redial = old(); return redial }
+	t.Cleanup(func() { newRawRedial = old })
+
+	port := freePort(t)
+	s := startAuthBus(t, port, "pod", "right")
+	cfg := adapterConfig(fmt.Sprintf("nats://127.0.0.1:%d", port), "task-auth-delay", "sess-auth-delay", nil)
+	cfg.NATSUser, cfg.NATSPassword = "pod", "right"
+	cfg.applyDefaults()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conns, closeBus, err := dialBus(ctx, cfg)
+	if err != nil {
+		t.Fatalf("dialBus: %v", err)
+	}
+	defer closeBus()
+	if redial == nil {
+		t.Fatal("the raw connection made no lib.RawRedial")
+	}
+
+	s.Shutdown()
+	s.WaitForShutdown()
+	s = startAuthBus(t, port, "pod", "not-yet")
+	deadline := time.Now().Add(10 * time.Second)
+	for redial.RefusedFor() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the bus refused the raw connection and its reconnect delay never heard")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s.Shutdown()
+	s.WaitForShutdown()
+	startAuthBus(t, port, "pod", "right")
+	waitStatus(t, conns.nc, nats.CONNECTED, 10*time.Second)
+	deadline = time.Now().Add(5 * time.Second)
+	for redial.RefusedFor() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("refused for %v after the reconnect; the run did not end", redial.RefusedFor())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
