@@ -4463,9 +4463,11 @@ def project_read_refusal(role: Any, profile: Any, planner: str, verb: Any) -> st
     - Nobody reads one while ``planner`` (PLANNER_PROFILE_ENV) is empty.
     - The curator's `snapshot` reads one, to index its records under the
       repository's project tag.
-    - A profile caller reads one with `clone` or `snapshot`, only with a task
-      credential whose profile is ``planner`` exactly, after the same strip on
-      both sides. Either presents the read-only credential.
+    - A profile caller reads one with `clone`, only with a task credential
+      whose profile is ``planner`` exactly, after the same strip on both
+      sides. It presents the read-only credential. The profile role reaches
+      no `snapshot` (ROLE_VCS_VERBS), so that branch of the rule serves the
+      curator alone.
     - Every other caller, the shell included, is refused.
     """
     if verb not in PROJECT_READ_VERBS:
@@ -5283,6 +5285,17 @@ def repository_is_project(repository: str, forge: providers.Forge | None = None)
     """
     projects = project_repositories()
     return bool(projects) and _repository_key(repository, forge) in projects
+
+
+def sweep_repositories() -> frozenset[str]:
+    """The managed list less `project_repos`: what the readings sweep reads.
+
+    A repository on both lists is a project one, which no managed credential
+    reaches (`mint_sweep_credential` refuses it, and a static forge token must
+    not read it either), so the sweep never binds it. Raises when either list
+    is unreadable, and the sweep makes no attempt on that pass.
+    """
+    return managed_repositories() - project_repositories()
 
 
 def repository_role(repository: str, forge: providers.Forge | None = None) -> str:
@@ -17286,7 +17299,7 @@ def start_readings_sweep(executor: CommandExecutor, broker) -> None:
         registry=broker.registry,
         transport_for=lambda forge, repo: sweep_transport_for(executor, forge, repo),
         metrics=CredentialProxyHandler.metrics,
-        managed_repositories=managed_repositories,
+        managed_repositories=sweep_repositories,
         app_credential=sweep_app_credential,
     )
     CredentialProxyHandler.readings_sweep = sweep

@@ -3581,7 +3581,7 @@ credential by the repository's role in the broker's ConfigMap:
 | ----------------------------------------- | --------------------------------------------------------------------------------- |
 | managed                                   | The forge's managed credential, made current as `clone` makes it current.         |
 | context                                   | `read_credential(repo)`, never the write token, with `credential.helper` cleared. |
-| project, for the curator or the planner   | `read_credential(repo)`, as for context. Every other caller is refused.           |
+| project, for the curator                  | `read_credential(repo)`, as for context. Every other caller is refused.           |
 | unregistered, or the lists cannot be read | None, with `credential.helper` cleared.                                           |
 
 A `project_repos` list the broker can't read answers `snapshot` with a 503
@@ -3640,8 +3640,9 @@ The write gate does not consult the context role, so a context repository stays 
 by every `/v1/vcs` verb but `capabilities` and `snapshot`, and by the refresh
 route. A repository under `project_repos` is never managed, whatever else lists
 it, so the write gate refuses it too. Only the install's named planner profile
-(`clone`, `snapshot`) and the curator (`snapshot`) read it, on the read-only
-credential. The read-only credential is minted under the request's own memory
+(`clone`; the profile role reaches no `snapshot`) and the curator (`snapshot`)
+read it, on the read-only credential. The proposal-readings sweep leaves it
+out too. The read-only credential is minted under the request's own memory
 reservation.
 
 **A base with more history than the bundle ceiling needs an admin.** The
