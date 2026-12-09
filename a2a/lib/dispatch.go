@@ -58,6 +58,15 @@ const ProfileLeaseRefusedPod = "_refused"
 // read them.
 const DispatcherSession = "dispatcher"
 
+// IsDispatcherHoldNotice is whether s, on env, is the profile dispatcher's
+// hold notice: the one non-final status a supervisor subject carries, a
+// submitted status from DispatcherSession saying the task is held queued
+// (#4362). A reader that decides a task never started, or never sent its
+// first event, reads past it: the task is still queued, not started.
+func IsDispatcherHoldNotice(env *Envelope, s StatusUpdate) bool {
+	return env != nil && !s.Final && env.From.Session == DispatcherSession && s.Status.State == StateSubmitted
+}
+
 // DispatchSubject is where the dispatcher hands a task to one worker pod of
 // a (profile, tier) pool.
 func DispatchSubject(profile, tier, pod string) string {

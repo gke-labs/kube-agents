@@ -269,6 +269,16 @@ class WebConsoleChartTest(unittest.TestCase):
 
     def test_no_access_widening_knobs(self) -> None:
         self.assertNotIn("ALLOWED_HOSTS", self.template)
+        # The one env that carries hosts appears once, inside the
+        # webConsole.gateway conditional.
+        self.assertEqual(self.template.count("- name: GATEWAY_HOSTS"), 1)
+        self.assertRegex(
+            self.template,
+            r'(?s)\{\{- if \$gateway \}\}\s*- name: GATEWAY_HOSTS\s*value: \{\{ join "," \$gateway\.hosts \| quote \}\}\s*'
+            r"\{\{- if \$identityToken \}\}\s*- name: GATEWAY_IDENTITY_TOKEN\s*value: \{\{ toJson \$identityToken \| quote \}\}\s*\{\{- end \}\}\s*\{\{- end \}\}",
+        )
+        self.assertEqual(self.template.count("- name: GATEWAY_IDENTITY_TOKEN"), 1)
+        self.assertIn("{{- $gateway := .Values.webConsole.gateway }}", self.template)
         self.assertFalse((CHART_DIR / "values-poc.yaml").exists(), "values-poc.yaml bypasses install.sh")
 
     def test_environment_role_grants_only_platformagent_and_replicaset_access(self) -> None:
@@ -498,6 +508,240 @@ class WebConsoleRenderTest(unittest.TestCase):
         sa_names = [d["metadata"]["name"] for d in docs if d["kind"] == "ServiceAccount"]
         self.assertNotIn("t-web-console", sa_names)
 
+
+
+GATEWAY_HOST = "console.agents.internal.example"
+GATEWAY_NAMESPACE = "istio-ingress"
+GATEWAY_POD_LABEL = {"kubeagents.x-k8s.io/console-ingress": "true"}
+QUOTA_CHART_PODS_ANNOTATION = "kubeagents.x-k8s.io/a2a-quota-chart-pods"
+GATEWAY_DIGEST_ANNOTATION = "kubeagents.x-k8s.io/web-console-gateway-digest"
+GATEWAY_KINDS_NEVER_RENDERED = {"Gateway", "VirtualService", "HTTPRoute", "AuthorizationPolicy", "Ingress"}
+
+
+@unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+class WebConsoleGatewayTest(unittest.TestCase):
+    """webConsole.gateway: the block that opens the console to an ingress gateway."""
+
+    def _render(self, gateway: object = None, *extra: str) -> subprocess.CompletedProcess:
+        args = ["helm", "template", "t", str(CHART_DIR), "-n", "ns", *HELM_REQUIRED, "--set", "webConsole.enabled=true", *extra]
+        if gateway is not None:
+            args += ["--set-json", "webConsole.gateway=" + json.dumps(gateway)]
+        return subprocess.run(args, capture_output=True, text=True)
+
+    def _docs(self, gateway: object = None, *extra: str) -> list[dict]:
+        out = self._render(gateway, *extra)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return [d for d in yaml.safe_load_all(out.stdout) if d]
+
+    def _block(self, **changes: object) -> dict:
+        block = {"hosts": [GATEWAY_HOST], "ingressFrom": [{"namespace": GATEWAY_NAMESPACE}], "gatewayAuthenticates": True}
+        block.update(changes)
+        return {k: v for k, v in block.items() if v is not None}
+
+    def _console(self, docs: list[dict], kind: str) -> dict:
+        return next(d for d in docs if d["kind"] == kind and d["metadata"]["name"] == "t-web-console")
+
+    def _refused(self, gateway: object, why: str) -> str:
+        out = self._render(gateway)
+        self.assertNotEqual(out.returncode, 0, f"rendered with {why}")
+        return out.stderr
+
+    def test_policy_admits_exactly_the_listed_peers_on_the_console_port(self) -> None:
+        block = self._block(ingressFrom=[{"namespace": GATEWAY_NAMESPACE}, {"namespace": "istio-ingress-next"}])
+        policy = self._console(self._docs(block), "NetworkPolicy")
+        self.assertEqual(policy["spec"]["policyTypes"], ["Ingress"])
+        self.assertEqual(
+            policy["spec"]["ingress"],
+            [
+                {
+                    "from": [
+                        {
+                            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": namespace}},
+                            "podSelector": {"matchLabels": GATEWAY_POD_LABEL},
+                        }
+                        for namespace in (GATEWAY_NAMESPACE, "istio-ingress-next")
+                    ],
+                    "ports": [{"protocol": "TCP", "port": 8080}],
+                }
+            ],
+        )
+
+    def test_default_render_is_closed_and_carries_none_of_the_block(self) -> None:
+        docs = self._docs()
+        self.assertEqual(self._console(docs, "NetworkPolicy")["spec"]["ingress"], [])
+        deployment = self._console(docs, "Deployment")
+        container = deployment["spec"]["template"]["spec"]["containers"][0]
+        self.assertNotIn("GATEWAY_HOSTS", {e["name"] for e in container["env"]})
+        self.assertNotIn("GATEWAY_IDENTITY_TOKEN", {e["name"] for e in container["env"]})
+        self.assertNotIn("strategy", deployment["spec"])
+        self.assertNotIn(GATEWAY_DIGEST_ANNOTATION, deployment["spec"]["template"]["metadata"].get("annotations") or {})
+        self.assertEqual(container["readinessProbe"]["httpGet"]["path"], "/healthz")
+
+    def test_the_block_changes_only_the_deployment_and_the_policy(self) -> None:
+        def stable(docs: list[dict]) -> dict:
+            # The chart generates a LiteLLM key per render; it is not part of the comparison.
+            return {
+                (d["kind"], d["metadata"]["name"]): d
+                for d in docs
+                if not (d["kind"] == "Secret" and "LITELLM_MASTER_KEY" in (d.get("stringData") or d.get("data") or {}))
+            }
+
+        closed, opened = stable(self._docs()), stable(self._docs(self._block()))
+        self.assertEqual(set(closed), set(opened), "the block adds or removes an object")
+        changed = {key for key in closed if closed[key] != opened[key]}
+        # The PlatformAgent changes in one place: its count of the chart's pods drops
+        # by the surge pod a Recreate rollout never adds.
+        agent = ("PlatformAgent", "platform-agent")
+        self.assertEqual(changed, {("Deployment", "t-web-console"), ("NetworkPolicy", "t-web-console"), agent})
+
+        def without_pod_count(doc: dict) -> dict:
+            doc = json.loads(json.dumps(doc))
+            doc["metadata"]["annotations"].pop(QUOTA_CHART_PODS_ANNOTATION)
+            return doc
+
+        self.assertEqual(without_pod_count(closed[agent]), without_pod_count(opened[agent]))
+        pods = [int(doc[agent]["metadata"]["annotations"][QUOTA_CHART_PODS_ANNOTATION]) for doc in (closed, opened)]
+        self.assertEqual(pods[0] - pods[1], 1)
+        self.assertFalse(GATEWAY_KINDS_NEVER_RENDERED & {kind for kind, _ in opened})
+        service = opened[("Service", "t-web-console")]
+        self.assertEqual(service["spec"]["type"], "ClusterIP")
+
+    def test_deployment_carries_the_hosts_and_rolls_by_recreate(self) -> None:
+        block = self._block(hosts=[GATEWAY_HOST, "console-next.agents.internal.example"])
+        deployment = self._console(self._docs(block), "Deployment")
+        container = deployment["spec"]["template"]["spec"]["containers"][0]
+        env = {e["name"]: e.get("value") for e in container["env"]}
+        self.assertEqual(env["GATEWAY_HOSTS"], GATEWAY_HOST + ",console-next.agents.internal.example")
+        self.assertEqual(deployment["spec"]["strategy"], {"type": "Recreate", "rollingUpdate": None})
+        self.assertEqual(deployment["spec"]["replicas"], 1)
+        self.assertEqual(container["readinessProbe"]["httpGet"]["path"], "/healthz/gateway")
+        self.assertEqual(container["livenessProbe"]["httpGet"]["path"], "/healthz")
+
+    def test_a_change_of_hosts_or_peers_replaces_the_pod(self) -> None:
+        def digest(block: dict) -> str:
+            return self._console(self._docs(block), "Deployment")["spec"]["template"]["metadata"]["annotations"][GATEWAY_DIGEST_ANNOTATION]
+
+        base = digest(self._block())
+        self.assertEqual(base, digest(self._block()), "the digest is not stable across renders")
+        self.assertNotEqual(base, digest(self._block(hosts=["other.agents.internal.example"])))
+        self.assertNotEqual(base, digest(self._block(ingressFrom=[{"namespace": "other-ingress"}])))
+
+    def _identity(self, **changes: object) -> dict:
+        block = {
+            "header": "Authorization",
+            "issuer": "https://login.example.com",
+            "audiences": ["kube-agents-console"],
+            "jwksUri": "https://login.example.com/.well-known/jwks.json",
+        }
+        block.update(changes)
+        return {k: v for k, v in block.items() if v is not None}
+
+    def _env(self, gateway: dict) -> dict:
+        container = self._console(self._docs(gateway), "Deployment")["spec"]["template"]["spec"]["containers"][0]
+        return {e["name"]: e.get("value") for e in container["env"]}
+
+    def test_without_identity_token_the_deployment_carries_none_of_it(self) -> None:
+        self.assertNotIn("GATEWAY_IDENTITY_TOKEN", self._env(self._block()))
+
+    def test_identity_token_reaches_the_console_as_written(self) -> None:
+        fetched = self._identity(requiredClaims={"hd": ["example.com"], "groups": ["platform", "sre"]})
+        self.assertEqual(json.loads(self._env(self._block(identityToken=fetched))["GATEWAY_IDENTITY_TOKEN"]), fetched)
+
+    def test_written_in_keys_are_json_text_and_reach_the_console_as_the_key_set(self) -> None:
+        keys = {"keys": [{"kty": "EC", "kid": "k", "crv": "P-256", "x": "AA", "y": "AA"}, {"kty": "RSA", "kid": "r", "n": "AQAB", "e": "AQAB"}]}
+        written = self._identity(jwksUri=None, jwks=json.dumps(keys))
+        passed = json.loads(self._env(self._block(identityToken=written))["GATEWAY_IDENTITY_TOKEN"])
+        self.assertEqual(passed, {**written, "jwks": keys})
+
+    def test_written_in_keys_as_yaml_are_refused_with_the_reason(self) -> None:
+        keys = {"keys": [{"kty": "RSA", "kid": "k", "n": "AQAB", "e": "AQAB"}]}
+        stderr = self._refused(self._block(identityToken=self._identity(jwksUri=None, jwks=keys)), "a key set written as an object")
+        self.assertIn("jwks must be text", stderr)
+        self.assertIn("read as booleans", stderr)
+
+    def test_a_change_of_identity_token_replaces_the_pod(self) -> None:
+        def digest(block: dict) -> str:
+            return self._console(self._docs(block), "Deployment")["spec"]["template"]["metadata"]["annotations"][GATEWAY_DIGEST_ANNOTATION]
+
+        base = digest(self._block(identityToken=self._identity()))
+        self.assertNotEqual(base, digest(self._block()))
+        self.assertNotEqual(base, digest(self._block(identityToken=self._identity(audiences=["another-app"]))))
+
+    def test_an_identity_token_the_console_would_refuse_is_refused_at_render(self) -> None:
+        keys = json.dumps({"keys": [{"kty": "RSA", "kid": "k", "n": "AQAB", "e": "AQAB"}]})
+        for why, identity in {
+            "both jwksUri and jwks": self._identity(jwks=keys),
+            "neither jwksUri nor jwks": self._identity(jwksUri=None),
+            "an http issuer": self._identity(issuer="http://login.example.com"),
+            "an http jwksUri": self._identity(jwksUri="http://login.example.com/keys"),
+            "a jwksUri with a user": self._identity(jwksUri="https://u:p@login.example.com/keys"),
+            "no audiences": self._identity(audiences=[]),
+            "an empty audience": self._identity(audiences=[""]),
+            "no issuer": self._identity(issuer=None),
+            "no header": self._identity(header=None),
+            "a header that is not a header name": self._identity(header="X Login:"),
+            "a required claim with no value": self._identity(requiredClaims={"hd": []}),
+            "a required claim with an empty name": self._identity(requiredClaims={"": ["x"]}),
+            "a required claim with an empty value": self._identity(requiredClaims={"hd": [""]}),
+            "written-in keys with no key": self._identity(jwksUri=None, jwks='{"keys": []}'),
+            "written-in keys that are not JSON": self._identity(jwksUri=None, jwks="{not json"),
+            "written-in keys with no keys list": self._identity(jwksUri=None, jwks='{"kty": "RSA"}'),
+            "written-in keys that are empty text": self._identity(jwksUri=None, jwks=""),
+            "an unknown key": self._identity(algorithms=["none"]),
+        }.items():
+            self._refused(self._block(identityToken=identity), why)
+
+    def test_a_block_that_is_not_whole_is_refused(self) -> None:
+        for why, gateway in {
+            "an empty block": {},
+            "hosts without peers": self._block(ingressFrom=None),
+            "peers without hosts": self._block(hosts=None),
+            "an empty host list": self._block(hosts=[]),
+            "an empty peer list": self._block(ingressFrom=[]),
+            "an unknown key": self._block(serviceType="LoadBalancer"),
+            "socketLifetime, which only the A2A console takes": self._block(socketLifetime="15m"),
+        }.items():
+            self._refused(gateway, why)
+
+    def test_a_block_without_the_acknowledgement_is_refused_with_what_it_states(self) -> None:
+        for why, value in {"no acknowledgement": None, "the acknowledgement set to false": False}.items():
+            stderr = self._refused(self._block(gatewayAuthenticates=value), why)
+            self.assertIn("webConsole.gateway.gatewayAuthenticates must be true", stderr)
+            self.assertIn(
+                "every route on an ingress gateway named here that reaches this console authenticates its users "
+                "and admits only those who should use it",
+                stderr,
+            )
+        self._refused(self._block(gatewayAuthenticates="true"), "the acknowledgement as text")
+
+    def test_hosts_are_exact_lowercase_names(self) -> None:
+        for why, host in {
+            "a wildcard": "*.agents.internal.example",
+            "an IP address": "10.0.0.5",
+            "a scheme": "https://console.agents.internal.example",
+            "a path": "console.agents.internal.example/chat",
+            "a trailing dot": "console.agents.internal.example.",
+            "a port": "console.agents.internal.example:443",
+            "an uppercase letter": "Console.agents.internal.example",
+            "a loopback name": "localhost",
+            "a loopback address": "127.0.0.1",
+        }.items():
+            self._refused(self._block(hosts=[host]), why)
+        five = [f"console-{n}.agents.internal.example" for n in range(5)]
+        self._refused(self._block(hosts=five), "a fifth host")
+        self.assertEqual(self._render(self._block(hosts=five[:4])).returncode, 0, "four hosts are refused")
+
+    def test_peers_are_namespace_names_and_nothing_else(self) -> None:
+        for why, peers in {
+            "a podLabels key": [{"namespace": GATEWAY_NAMESPACE, "podLabels": {"app": "gateway"}}],
+            "an ipBlock": [{"ipBlock": {"cidr": "10.0.0.0/8"}}],
+            "a namespace that is not a DNS label": [{"namespace": "Istio_Ingress"}],
+            "an empty namespace": [{"namespace": ""}],
+            "a fifth entry": [{"namespace": f"ingress-{n}"} for n in range(5)],
+        }.items():
+            self._refused(self._block(ingressFrom=peers), why)
+        err = self._refused(self._block(ingressFrom=[{"namespace": "ns"}]), "the release's own namespace")
+        self.assertIn("own namespace", err)
 
 
 class WebConsoleImageTest(unittest.TestCase):

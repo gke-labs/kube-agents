@@ -528,13 +528,16 @@ const steerEchoCap = 200
 
 // adapter is one task's run state.
 type adapter struct {
-	cfg  Config
-	log  *slog.Logger
-	c    *lib.Client
-	nc   *nats.Conn
-	js   jetstream.JetStream
-	from lib.Party
-	exec *lib.TaskExecution
+	cfg Config
+	// credFetcher fetches a due turn's credential (turnCredentialFetcherFor);
+	// nil is the bus's.
+	credFetcher turnCredentialFetcher
+	log         *slog.Logger
+	c           *lib.Client
+	nc          *nats.Conn
+	js          jetstream.JetStream
+	from        lib.Party
+	exec        *lib.TaskExecution
 	// Identifiers bound from the originating message (assertions 14/15);
 	// the TaskExecution carries them too, but hand-built artifact and
 	// status payloads need them directly.
@@ -889,7 +892,7 @@ type turnOutcome struct {
 func (a *adapter) execute(ctx context.Context, origin *lib.Envelope, originSeq uint64, plan turnPlan) turnOutcome {
 	// Removed after the run however it ends, a panic included: a later turn
 	// or a wake never sees this one's credential.
-	defer a.beginTurnCredential(origin)()
+	defer a.beginTurnCredential(ctx, origin)()
 	var out turnOutcome
 	if perr := taskguard.Guard(a.log, "task", []any{"task", a.cfg.TaskID}, func() {
 		out = a.run(ctx, origin, originSeq, plan)

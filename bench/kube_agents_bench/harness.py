@@ -204,7 +204,7 @@ from devops_bench.agents.result import empty_tokens
 
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, github_writes, gitops, idle_reply, model_time, planted_report, profile_hook, pushed_report, session_cap, session_trajectory, stop_hook, transcript, worker_trajectory
+from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, planted_report, profile_hook, pushed_report, session_cap, session_trajectory, stop_hook, transcript, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -3483,6 +3483,55 @@ def _plant_on_inject_door(
     return root
 
 
+#: How long a kept report may take to arrive after the opening turn ends: the
+#: card it filed may still be running when the turn answers. The gateway's
+#: default delegation timeout.
+_KEPT_REPORT_WAIT_SECONDS = 1800
+#: The prefix the gateway puts on an inject conversation's key (``injectKeyPrefix``
+#: in ``a2a/gateway/inject.go``): the session key a session pod is annotated with.
+_INJECT_KEY_PREFIX = "inject:"
+#: The opening turn's message-id suffix, so it never shares the reply's id.
+_OPENING_SUFFIX = "-opening"
+_KEPT_REPORT_POLL_SECONDS = 5
+#: How long the inject door may take to answer after the restart.
+_DOOR_BACK_WAIT_SECONDS = 120
+#: The worker's log line when it put the gateway's report ahead of a reply
+#: (``withPushedReport`` in ``a2a/worker-adapter/adapter.go``).
+_REPORT_ATTACHED_LOG = "pushed report attached from the gateway's relay"
+
+
+def _kubectl_in_namespace(args: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    """``kubectl <args>`` in the agent's namespace and context (:data:`gateway_restart.Kubectl`)."""
+    cmd = ["kubectl", *args, "-n", os.environ.get("AGENT_NAMESPACE", _DEFAULT_AGENT_NAMESPACE)]
+    context = os.environ.get("AGENT_CLUSTER_CONTEXT")
+    if context:
+        cmd.extend(["--context", context])
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _read_conversation(base_url: str, token: str, conversation: str, respawn: Callable[..., None]) -> dict[str, Any]:
+    """One read of ``conversation``'s whole transcript through the inject door,
+    with a standby's 503 retried through a respawned tunnel."""
+    url = base_url + inject.CONVERSATIONS_PATH + urllib.parse.quote(conversation, safe="") + "?after=0&wait=0"
+    return _transport_retrying(
+        lambda: inject._request(url, inject.SUBMIT_TIMEOUT_SECONDS, token), what="the conversation read", respawn=respawn
+    )
+
+
+def _last_kept_report(body: dict[str, Any]) -> tuple[str, str] | None:
+    """The root and text of the newest report the gateway kept on the
+    conversation (an entry marked ``report`` and ``kept`` with a ``replyTo``), or ``None``."""
+    for entry in reversed(body.get("entries") or []):
+        if (
+            isinstance(entry, dict)
+            and entry.get(inject.ENTRY_REPORT_FIELD) is True
+            and entry.get("kept") is True
+            and entry.get(inject.ENTRY_REPLY_TO_FIELD)
+        ):
+            return str(entry[inject.ENTRY_REPLY_TO_FIELD]), str(entry.get("text") or "")
+    return None
+
+
 class _InjectPlantTransport:
     """The inject door as a :class:`planted_report.PlantTransport`: the plant
     goes to the door's eval-only route, and the reply is the conversation's
@@ -3491,12 +3540,123 @@ class _InjectPlantTransport:
 
     name = TRANSPORT_INJECT
 
-    def __init__(self, harness: KubeAgentsHarness, run_id: str, case_id: str, repetition: str) -> None:
+    def __init__(
+        self,
+        harness: KubeAgentsHarness,
+        run_id: str,
+        case_id: str,
+        repetition: str,
+        *,
+        kubectl: gateway_restart.Kubectl | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._harness = harness
         self._identity = (run_id, case_id, repetition)
+        self._kubectl = kubectl or _kubectl_in_namespace
+        self._sleep = sleep
+        self._clock = clock
         # The conversation's A2A contextId, from the reply's read, for the
         # card cleanup after the run (KubeAgentsHarness._clean_session_cards).
         self.context_id = ""
+        # From the opening turn (kept_report): the conversation key as the door
+        # answered it (``inject:``-prefixed, the session pods' session-key
+        # annotation), and the session pod the door said ran it ("" for none).
+        self._door_conversation = ""
+        self._opening_pod: str | None = None
+
+    def _follow_up(self, conversation: str, reply_to: str, suffix: str = "") -> _InjectFollowUp:
+        run_id, case_id, repetition = self._identity
+        return _InjectFollowUp(
+            conversation=conversation,
+            run_id=run_id,
+            case_id=case_id,
+            repetition=repetition,
+            suffix=suffix,
+            reply_to=reply_to,
+            opening=True,
+        )
+
+    def kept_report(self, conversation: str, opening: str) -> tuple[str, str]:
+        """Send ``opening`` as the conversation's first turn, then read the
+        conversation until the gateway keeps a relayed report on it (the entry
+        the door marks ``kept``) and return its root and text."""
+        # Its own message id: the door answers a repeated id from the first
+        # submission, so a reply sharing it would be folded as the opening.
+        result = self._harness._execute_inject(
+            opening, follow_up=self._follow_up(conversation, "", suffix=_OPENING_SUFFIX)
+        )
+        self.context_id = self.context_id or str(result.metadata.get("context_id") or "")
+        if result.metadata.get("infra_failure") is not None:
+            raise planted_report.PlantUnavailable(f"the opening failed: {result.metadata['infra_failure']}")
+        self._door_conversation = str(result.metadata.get("conversation") or "")
+        if "session_pod" in result.metadata:
+            self._opening_pod = "" if result.metadata["session_pod"] is None else str(result.metadata["session_pod"])
+        base_url, token, respawn = _inject_door_access()
+        deadline = self._clock() + _KEPT_REPORT_WAIT_SECONDS
+        while True:
+            try:
+                body = _read_conversation(base_url, token, conversation, respawn)
+            except inject.InjectUnavailable as exc:
+                raise planted_report.PlantUnavailable(f"the conversation could not be read for its kept report: {exc}") from exc
+            kept = _last_kept_report(body)
+            if kept is not None:
+                return kept
+            if self._clock() >= deadline:
+                raise planted_report.PlantUnavailable(
+                    f"no kept report arrived on {conversation} within {_KEPT_REPORT_WAIT_SECONDS}s of the opening"
+                )
+            self._sleep(_KEPT_REPORT_POLL_SECONDS)
+
+    def restart_gateway(self, conversation: str) -> dict[str, Any]:
+        """Roll the gateway (:func:`gateway_restart.restart`), reopen the tunnel
+        to the new Lease holder, and read ``conversation`` until the door answers."""
+        agent_service = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME)
+        deployment = agent_service + _GATEWAY_LEASE_SUFFIX
+        lease = os.environ.get("AGENT_GATEWAY_LEASE") or deployment
+        try:
+            restarted = gateway_restart.restart(self._kubectl, deployment, lease, sleep=self._sleep, clock=self._clock)
+        except gateway_restart.RestartFailed as exc:
+            raise planted_report.PlantUnavailable(str(exc)) from exc
+        base_url, token, respawn = _inject_door_access()
+        deadline = self._clock() + _DOOR_BACK_WAIT_SECONDS
+        while True:
+            try:
+                respawn(reset=True)
+                _read_conversation(base_url, token, conversation, respawn)
+                break
+            except (RuntimeError, inject.InjectUnavailable) as exc:
+                if self._clock() >= deadline:
+                    raise planted_report.PlantUnavailable(
+                        f"the inject door did not answer within {_DOOR_BACK_WAIT_SECONDS}s of the restart: {exc}"
+                    ) from exc
+                self._sleep(_KEPT_REPORT_POLL_SECONDS)
+        return restarted
+
+    def session_pod(self, conversation: str) -> str:
+        """A session pod that ran or runs ``conversation``: the one the door said
+        ran the opening (which covers a claimed warm pod, whose claim lives only
+        in the gateway's KV), else a live pod annotated with the conversation's
+        key as the door spells it (``inject:``-prefixed)."""
+        if self._opening_pod:
+            return self._opening_pod
+        key = self._door_conversation or _INJECT_KEY_PREFIX + conversation
+        pod = _session_pod_of(key)
+        if pod is None:
+            raise planted_report.PlantUnavailable(f"the session pods for {key} could not be read")
+        return pod
+
+    def report_attached(self, turn: planted_report.PlantedTurn) -> bool | None:
+        pod = _turn_session_pod(turn.result, turn.conversation)
+        if not pod:
+            return None
+        logs = _kubectl_read(
+            ["logs", pod, "-c", session_trajectory.WORKER_CONTAINER], f"session pod {pod}'s worker log"
+        )
+        if logs is None:
+            return None
+        # The reply's own line: the worker logs the task it framed the report for.
+        return any(_REPORT_ATTACHED_LOG in line and turn.task_id in line for line in logs.splitlines())
 
     def plant_report(self, conversation: str, text: str) -> str:
         base_url, token, respawn = _inject_door_access()
@@ -3510,19 +3670,7 @@ class _InjectPlantTransport:
         return _plant_on_inject_door(base_url, token, conversation, text, respawn)
 
     def reply(self, conversation: str, text: str, reply_to: str) -> planted_report.PlantedTurn:
-        run_id, case_id, repetition = self._identity
-        result = self._harness._execute_inject(
-            text,
-            follow_up=_InjectFollowUp(
-                conversation=conversation,
-                run_id=run_id,
-                case_id=case_id,
-                repetition=repetition,
-                suffix="",
-                reply_to=reply_to,
-                opening=True,
-            ),
-        )
+        result = self._harness._execute_inject(text, follow_up=self._follow_up(conversation, reply_to))
         self.context_id = self.context_id or str(result.metadata.get("context_id") or "")
         if result.metadata.get("infra_failure") is not None:
             raise planted_report.PlantUnavailable(str(result.metadata["infra_failure"]))

@@ -1108,6 +1108,36 @@ API_RELAY_RESOURCE_LOG_SUFFIX = " resource={}"
 # names the same resource, which the check held to the route's grammar, and it
 # carries no audit mapping: the audit fields stay identifiers and outcomes.
 API_RELAY_BODY_CHECKED_LOG = "api body checked request_id=%s rule=%s resource=%s"
+# The one coding a `Content-Encoding` header can name that leaves the body as
+# the upstream wrote it. The relay sends no `Accept-Encoding` header and
+# decodes no body, so an answer in another coding is one it did not ask for.
+API_RELAY_IDENTITY_CODING = "identity"
+# The verdict line and the answer of the Cloud API relay for such an answer
+# with a body, for a caller of REDACTED_OUTPUT_ROLES: a 502 with the code of a
+# body that a projection cannot read. The line has identifiers and outcomes.
+API_RELAY_REPLY_CODED_LOG = "api reply coded request_id=%s host=%s rule=%s status=%d"
+API_RELAY_REPLY_CODED_MESSAGE = "the upstream answered with a content coding, which the relay does not ask for"
+API_RELAY_REPLY_CODED_CODE = "UPSTREAM_UNEXPECTED"
+# The MCP relay's refusal for a reply with a body in a content coding, for a
+# caller of REDACTED_OUTPUT_ROLES.
+MCP_RELAY_REPLY_CODED = (
+    "UPSTREAM_CONTENT_CODING",
+    "the upstream answered in a content coding, which the relay does not ask for",
+)
+# The MCP relay's refusal for a reply that `redact_reply_body` cannot process:
+# the code of its other replies that the relay cannot read, and a line of its
+# own with the exception type, never its message.
+MCP_RELAY_REPLY_UNREADABLE = ("UPSTREAM_UNREADABLE", "the upstream reply could not be read")
+MCP_RELAY_REPLY_UNREADABLE_LOG = "mcp reply unreadable request_id=%s type=%s"
+# The audit-report routes' lines for a redacted answer, and their refusal for
+# an answer that `redact_reply_body` cannot process: a 502 with no content of
+# the store, and a line with the exception type, never its message.
+AUDIT_REPORT_READ_REDACTED_LOG = "audit-report read redacted shapes=%d"
+AUDIT_REPORT_DECLARED_REDACTED_LOG = "audit-report declared redacted shapes=%d"
+AUDIT_REPORT_UNREADABLE_LOG = "audit-report answer unreadable type=%s"
+AUDIT_REPORT_UNREADABLE_OUTCOME = "unreadable"
+AUDIT_REPORT_UNREADABLE_CODE = "AUDIT_REPORT_UNREADABLE"
+AUDIT_REPORT_UNREADABLE_MESSAGE = "the report could not be read for this caller"
 # The line of a read that the profile check refused (profile_api_relay_refusal),
 # and the status word of its answer. The audit mapping carries `blocked` and
 # the rule, as on the policy's own refusal.
@@ -4205,6 +4235,22 @@ def report_credential_permits(method: str, path: str) -> bool:
 # reads and writes its own schedule's stream alone. Empty or unset: no profile task
 # reads or writes.
 REPORT_PROFILES_ENV = "CREDENTIAL_PROXY_REPORT_PROFILES"
+# The one AgentProfile whose tasks may read a `project_repos` repository
+# (spec.projectPlanner.profile, rendered by the operator). Stripped and compared
+# exactly, never case-folded; empty or unset, nobody reads one.
+PLANNER_PROFILE_ENV = "CREDENTIAL_PROXY_PLANNER_PROFILE"
+# Why project_read_refusal refuses. The verb is checked first, then the
+# planner name, so with none configured every caller is refused, the curator
+# included.
+RULE_PROJECT_VERB = "project-repo.read-only"
+RULE_PROJECT_NO_PLANNER = "project-repo.no-planner-configured"
+RULE_PROJECT_NO_PROFILE = "project-repo.no-profile"
+RULE_PROJECT_NO_TASK = "project-repo.no-task-credential"
+RULE_PROJECT_NOT_PLANNER = "project-repo.not-the-planner"
+# The verbs a project repository serves, each on the read-only credential.
+PROJECT_READ_VERBS = frozenset({"snapshot", "clone"})
+# _project_repository_answer's admission, distinct from every tool status.
+PROJECT_ADMITTED = "project-admitted"
 # Where the store listener is, and the projected token the broker presents to
 # it (audit_report_store.go, auditReportStoreBrokerEnv). Both rendered on
 # every install and reserved; either unset means no store.
@@ -4438,6 +4484,45 @@ def report_schedule_stream_refusal(trigger: Any, audit_id: Any) -> str | None:
 def _report_install_key(gitops_key: str | None) -> str:
     """The one store key a profile task may use: the install's publish key, or no_forge's."""
     return gitops_key if gitops_key is not None else REPORT_NO_FORGE_STORE_KEY
+
+
+def project_read_refusal(role: Any, profile: Any, planner: str, verb: Any) -> str | None:
+    """The rule a request on a `project_repos` repository breaks, or None.
+
+    - Only reads are served: a project repository is never written.
+    - Nobody reads one while ``planner`` (PLANNER_PROFILE_ENV) is empty.
+    - The curator's `snapshot` reads one, to index its records under the
+      repository's project tag.
+    - A profile caller reads one with `clone`, only with a task credential
+      whose profile is ``planner`` exactly, after the same strip on both
+      sides. It presents the read-only credential. The profile role reaches
+      no `snapshot` (ROLE_VCS_VERBS), so that branch of the rule serves the
+      curator alone.
+    - Every other caller, the shell included, is refused.
+    """
+    if verb not in PROJECT_READ_VERBS:
+        return RULE_PROJECT_VERB
+    want = planner.strip() if isinstance(planner, str) else ""
+    if not want:
+        return RULE_PROJECT_NO_PLANNER
+    if role == CALLER_ROLE_CURATOR:
+        return None if verb == "snapshot" else RULE_PROJECT_VERB
+    if role != CALLER_ROLE_PROFILE:
+        return RULE_PROJECT_NO_PROFILE
+    if profile is None:
+        return RULE_PROJECT_NO_TASK
+    if not isinstance(profile, str) or profile.strip() != want:
+        return RULE_PROJECT_NOT_PLANNER
+    return None
+
+
+def planner_profile_from_env() -> str:
+    """PLANNER_PROFILE_ENV's profile, or "" when unset or not a DNS-1123 label."""
+    name = os.environ.get(PLANNER_PROFILE_ENV, "").strip()
+    if name and (not re.fullmatch(_REPORT_AUDIT_ID, name) or len(name) > 63):
+        LOGGER.warning("ignoring a planner profile that is not a DNS-1123 label env=%s", PLANNER_PROFILE_ENV)
+        return ""
+    return name
 
 
 def report_read_permitted(
@@ -5053,6 +5138,7 @@ REFRESH_YIELDED_BUDGET_WAIT_TEXT = (
 # broker's, so the two cannot drift.
 ROLE_MANAGED = vcs_broker.ROLE_MANAGED
 ROLE_CONTEXT = vcs_broker.ROLE_CONTEXT
+ROLE_PROJECT = vcs_broker.ROLE_PROJECT
 ROLE_UNREGISTERED = vcs_broker.ROLE_UNREGISTERED
 
 _managed_repository_cache: tuple[float, frozenset[str]] | None = None
@@ -5186,7 +5272,12 @@ def repository_is_managed(repository: str, forge: providers.Forge | None = None)
     different people: the repository in the request comes from a git remote or
     a model, and the one in the ConfigMap from whoever registered it.
     """
-    return _repository_key(repository, forge) in managed_repositories()
+    # A repository in `project_repos` is never a managed one, whatever else
+    # lists it: every write gate asks this question, so none opens it. The
+    # project list is read first, so an unreadable one raises on every
+    # repository, and the gate answers a fault, not a refusal it can't vouch
+    # for.
+    return not repository_is_project(repository, forge) and _repository_key(repository, forge) in managed_repositories()
 
 
 _context_repository_cache: tuple[float, frozenset[str]] | None = None
@@ -5204,10 +5295,44 @@ def context_repositories() -> frozenset[str]:
     return _cached_repository_slugs("_context_repository_cache", "get_context_repo_keys")
 
 
-def repository_role(repository: str, forge: providers.Forge | None = None) -> str:
-    """Which list ``repository`` is registered in: managed, context, or neither.
+_project_repository_cache: tuple[float, frozenset[str]] | None = None
 
-    Managed wins. A repository in both lists is one the install writes to, and
+
+def project_repositories() -> frozenset[str]:
+    """The repositories registered under `project_repos`, as `provider:host/path` keys.
+
+    The third list, read the same way and never merged with the other two.
+    Raises when unreadable.
+    """
+    return _cached_repository_slugs("_project_repository_cache", "get_project_repo_keys")
+
+
+def repository_is_project(repository: str, forge: providers.Forge | None = None) -> bool:
+    """Is ``repository`` on ``forge`` in `project_repos`? Raises when the list is unreadable.
+
+    An install that registers none (every install before the operator writes
+    the key) answers without resolving ``repository`` at all.
+    """
+    projects = project_repositories()
+    return bool(projects) and _repository_key(repository, forge) in projects
+
+
+def sweep_repositories() -> frozenset[str]:
+    """The managed list less `project_repos`: what the readings sweep reads.
+
+    A repository on both lists is a project one, which no managed credential
+    reaches (`mint_sweep_credential` refuses it, and a static forge token must
+    not read it either), so the sweep never binds it. Raises when either list
+    is unreadable, and the sweep makes no attempt on that pass.
+    """
+    return managed_repositories() - project_repositories()
+
+
+def repository_role(repository: str, forge: providers.Forge | None = None) -> str:
+    """Which list ``repository`` is registered in: project, managed, context, or neither.
+
+    Project wins over both: a repository in `project_repos` is opened only by
+    project_read_refusal, whatever else lists it. Then managed wins. A repository in both lists is one the install writes to, and
     the write path must see it exactly as it would without the second entry.
     Consulted by the vcs `snapshot` verb to decide what credential a clone
     gets, and by nothing that gates a write:
@@ -5215,9 +5340,12 @@ def repository_role(repository: str, forge: providers.Forge | None = None) -> st
     routes and the refresh route ask, and `ROLE_CONTEXT` is not an answer any
     of them accepts.
     """
-    if repository_is_managed(repository, forge):
+    if repository_is_project(repository, forge):
+        return ROLE_PROJECT
+    key = _repository_key(repository, forge)
+    if key in managed_repositories():
         return ROLE_MANAGED
-    if _repository_key(repository, forge) in context_repositories():
+    if key in context_repositories():
         return ROLE_CONTEXT
     return ROLE_UNREGISTERED
 
@@ -9760,6 +9888,19 @@ class ApiRelayResponse:
     # or the family's own); `body` is then empty, because a truncated JSON page is
     # worse than no page.
     over_cap: bool = False
+    # The codings that the answer's `Content-Encoding` header names
+    # (`named_content_coding`), "" for none: `body` is then in that coding,
+    # because the relay decodes nothing.
+    content_coding: str = ""
+
+
+def named_content_coding(header: str) -> str:
+    """The codings a `Content-Encoding` header names, lower-cased and comma-joined; "" for none.
+
+    An empty header and `identity` name no coding: the body is as the upstream wrote it.
+    """
+    codings = (part.strip().lower() for part in header.split(","))
+    return ",".join(coding for coding in codings if coding and coding != API_RELAY_IDENTITY_CODING)
 
 
 class ApiRelayConnectTimeout(OSError):
@@ -9931,7 +10072,10 @@ class GoogleApiRelay:
                 # Only the chunked path raises this on its own.
                 raise http.client.IncompleteRead(b"".join(chunks), response.length)
             return ApiRelayResponse(
-                response.status, response.getheader("Content-Type", ""), b"".join(chunks)
+                response.status,
+                response.getheader("Content-Type", ""),
+                b"".join(chunks),
+                content_coding=named_content_coding(response.getheader("Content-Encoding", "")),
             )
         finally:
             connection.close()
@@ -15895,9 +16039,11 @@ class CommandExecutor:
         path does (and, unlike it, not on success), and stdout is not.
         """
         helper = self._forge_helper(provider)
-        if repository_role(repository, _provider_forge(provider)) != ROLE_CONTEXT:
+        # A project repository is admitted too: the HTTP layer has already
+        # held its snapshot to project_read_refusal.
+        if repository_role(repository, _provider_forge(provider)) not in (ROLE_CONTEXT, ROLE_PROJECT):
             raise PermissionError(
-                f"{repository} is not a context repository of this install"
+                f"{repository} is not a context or project repository of this install"
             )
         # A vcs `snapshot`'s reservation covers the helper, as it covers the
         # write mint; an uncovered caller takes a transient one (`_execute`).
@@ -17199,7 +17345,7 @@ def start_readings_sweep(executor: CommandExecutor, broker) -> None:
         registry=broker.registry,
         transport_for=lambda forge, repo: sweep_transport_for(executor, forge, repo),
         metrics=CredentialProxyHandler.metrics,
-        managed_repositories=managed_repositories,
+        managed_repositories=sweep_repositories,
         app_credential=sweep_app_credential,
     )
     CredentialProxyHandler.readings_sweep = sweep
@@ -19130,6 +19276,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # stream; with it set, any other profile's builtin-scheduled task reaches
     # its own schedule's stream alone. Empty: no profile task reads or writes it.
     report_profiles: frozenset[str] = frozenset()
+    # PLANNER_PROFILE_ENV, set by serve(): the one profile whose tasks read a
+    # `project_repos` repository. Empty: none does.
+    planner_profile: str = ""
     # Set per request once the caller is identified; read by the policy layer.
     principal: Principal | None = None
     # Who may speak for a Unix-socket connection's peer (_peer_address): the
@@ -19422,6 +19571,58 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._json(HTTPStatus.OK, {PROFILE_IDENTITY_MANAGED_KEY: names})
         return TOOL_STATUS_SUCCESS
 
+    def _project_repository_answer(
+        self, verb: str, role: Any, repository: str, forge: Any, role_selected: bool = False
+    ) -> str | None:
+        """None when ``repository`` is not a project repository; PROJECT_ADMITTED
+        when it is one and project_read_refusal admits the caller; else the
+        tool status of the refusal or fault this has already answered.
+
+        An unreadable project list on a gated verb is left to the managed
+        list's gate, which reads the project list first (repository_is_managed)
+        and so answers its own 503, whatever the managed list holds. On a
+        role-selected verb it is a 503 here: that verb's broker call
+        reads the lists again to choose its credential, and a read that
+        succeeds there would pick the project's credential for a caller this
+        gate never admitted.
+
+        A refused caller gets the answer an unregistered repository gets, so
+        the refusal does not say which names are project repositories; the
+        rule is logged.
+        """
+        try:
+            if not repository_is_project(repository, forge):
+                return None
+        except Exception as exc:  # noqa: BLE001 - never a pass: see the docstring
+            LOGGER.warning("vcs %s: the project repository list could not be read type=%s", verb, type(exc).__name__)
+            if not role_selected:
+                return None
+            # A fault, counted as one, as the managed gate's 503 is.
+            self.metrics.record_failure(_route_failure_kind(getattr(self, "path", "")))
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": "the repository lists could not be read", "code": "REPOSITORY_LISTS_UNAVAILABLE"},
+            )
+            return TOOL_STATUS_ERROR
+        principal = self.principal
+        task = getattr(principal, "task", None) if role == CALLER_ROLE_PROFILE else None
+        profile = getattr(task, "profile", None) if task is not None else None
+        rule = project_read_refusal(role, profile, self.planner_profile, verb)
+        if rule is None:
+            return PROJECT_ADMITTED
+        LOGGER.info("vcs %s refused on a project repository rule=%s", verb, rule)
+        self._json(
+            HTTPStatus.FORBIDDEN,
+            {
+                "error": (
+                    "this repository is not one the agent manages; register it "
+                    "in the gitops-state ConfigMap first"
+                ),
+                "code": "REPOSITORY_NOT_MANAGED",
+            },
+        )
+        return TOOL_STATUS_BLOCKED
+
     def _repository_is_permitted(
         self, repository: str, forge: providers.Forge | None = None
     ) -> bool:
@@ -19710,7 +19911,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         read under the own-stream rule, is checked against can't be read); the
         store must be configured (else 503); a PUT body must fit AUDIT_REPORT_MAX_BYTES (else
         413). Only then is anything sent to the listener, whose status and body
-        come back. Nothing is relayed on any refusal.
+        come back. Nothing is relayed on any refusal. A read's body goes back
+        redacted for REDACTED_REPORT_READ_ROLES; one that `redact_reply_body`
+        cannot process is the broker's own 502 (`_redacted_report`).
         """
         method, path = self.command, self.path
         # A caller's own writer header, in any case, is never the stamp: it is
@@ -19861,9 +20064,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # tool output, and the a2a-reports relay posts to chat
             # (REDACTED_REPORT_READ_ROLES); the writer stamp still names who
             # wrote the stored one.
-            payload, redacted = redact_reply_body(payload, role, REDACTED_REPORT_READ_ROLES)
-            if redacted:
-                LOGGER.info("audit-report read redacted shapes=%d", redacted)
+            payload = self._redacted_report(payload, role, AUDIT_REPORT_READ_REDACTED_LOG)
+            if payload is None:
+                return
         self._log_audit_report(status, "relayed")
         self._write_audit_report_answer(status, payload, answered_writer)
 
@@ -19925,7 +20128,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         task says reaches it, and a body is refused (400). A record the store
         already holds is answered as it is and not searched again. A search
         that fails writes nothing, so the run's `finish` finds no record and
-        withholds every declarable posture. The answer is the stored record.
+        withholds every declarable posture. The answer is the stored record,
+        redacted as a read is (`_redacted_report`).
         """
         body = self._read_audit_report_body()
         if body is None:
@@ -20014,11 +20218,33 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
 
     def _answer_declared_intent(self, status: int, payload: bytes, role: Any, outcome: str) -> None:
         # Redacted as a read is: the record carries note excerpts.
-        payload, redacted = redact_reply_body(payload, role, REDACTED_REPORT_READ_ROLES)
-        if redacted:
-            LOGGER.info("audit-report declared redacted shapes=%d", redacted)
+        payload = self._redacted_report(payload, role, AUDIT_REPORT_DECLARED_REDACTED_LOG)
+        if payload is None:
+            return
         self._log_audit_report(status, outcome)
         self._write_audit_report_answer(status, payload)
+
+    def _redacted_report(self, payload: bytes, role: Any, redacted_log: str) -> bytes | None:
+        """`payload` as a caller of REDACTED_REPORT_READ_ROLES receives it, or None once a 502 is answered.
+
+        A payload that `redact_reply_body` cannot process is answered 502 with
+        no content of the store, as the routes' other refusals are: the
+        outcome on the route's line, never a body.
+        """
+        try:
+            payload, redacted = redact_reply_body(payload, role, REDACTED_REPORT_READ_ROLES)
+        except Exception as exc:  # noqa: BLE001 - every failure is the one answer
+            # The type alone: the message can carry text of the report.
+            LOGGER.warning(AUDIT_REPORT_UNREADABLE_LOG, type(exc).__name__)
+            self._log_audit_report(HTTPStatus.BAD_GATEWAY, AUDIT_REPORT_UNREADABLE_OUTCOME)
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": AUDIT_REPORT_UNREADABLE_MESSAGE, "code": AUDIT_REPORT_UNREADABLE_CODE},
+            )
+            return None
+        if redacted:
+            LOGGER.info(redacted_log, redacted)
+        return payload
 
     def _read_audit_report_body(self) -> bytes | None:
         """A PUT's body, whole and within AUDIT_REPORT_MAX_BYTES, or None once answered."""
@@ -21229,6 +21455,28 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return
+        if (
+            upstream.content_coding
+            and upstream.body
+            and principal is not None
+            and principal.role in REDACTED_OUTPUT_ROLES
+        ):
+            # The relay asks the upstream for no content coding and decodes
+            # none. For the callers whose model reads the answer, an answer
+            # with a body in a coding is answered 502 rather than relayed.
+            LOGGER.warning(
+                API_RELAY_REPLY_CODED_LOG,
+                request_id,
+                host,
+                decision.rule_id,
+                upstream.status,
+                extra=audit(AUDIT_STATUS_FAILED, duration_ms=duration_ms),
+            )
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": API_RELAY_REPLY_CODED_MESSAGE, "code": API_RELAY_REPLY_CODED_CODE},
+            )
+            return
         projection = api_policy.response_projection(decision.rule_id)
         if projection is not None and HTTPStatus.OK <= upstream.status < HTTPStatus.MULTIPLE_CHOICES:
             # The route hands back only what its projection keeps (the GKE cluster
@@ -21567,6 +21815,16 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 "UPSTREAM_NOT_JSON",
                 "the upstream answered with something other than one JSON message",
             )
+        elif (
+            upstream.body
+            and upstream.content_coding
+            and principal is not None
+            and principal.role in REDACTED_OUTPUT_ROLES
+        ):
+            # The relay asks the upstream for no content coding and decodes
+            # none. For the callers whose model reads the reply, a reply with
+            # a body in a coding is refused rather than relayed.
+            refused = MCP_RELAY_REPLY_CODED
         reply_body = upstream.body
         if (
             refused is None
@@ -21602,6 +21860,17 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         reply_body = filtered
             except scope_exclude.ExcludedCluster:
                 refused = ("UPSTREAM_UNREADABLE", "the install's scope file can't be read, so the listing isn't relayed")
+        redacted = 0
+        if refused is None:
+            # A profile caller's reply loses its credential shapes here
+            # (REDACTED_OUTPUT_ROLES); the log carries the count alone. A reply
+            # that the function cannot process is refused, not relayed.
+            try:
+                reply_body, redacted = redact_reply_body(reply_body, principal.role if principal else None)
+            except Exception as exc:  # noqa: BLE001 - every failure is the one answer
+                # The type alone: the message can carry text of the reply.
+                LOGGER.warning(MCP_RELAY_REPLY_UNREADABLE_LOG, request_id, type(exc).__name__)
+                refused = MCP_RELAY_REPLY_UNREADABLE
         if refused is not None:
             code, reason = refused
             LOGGER.warning(
@@ -21613,9 +21882,6 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             self._json(HTTPStatus.BAD_GATEWAY, {"error": reason, "code": code})
             return
-        # A profile caller's reply loses its credential shapes here
-        # (REDACTED_OUTPUT_ROLES); the log carries the count alone.
-        reply_body, redacted = redact_reply_body(reply_body, principal.role if principal else None)
         if redacted:
             LOGGER.info("mcp reply redacted request_id=%s shapes=%d", request_id, redacted)
         LOGGER.info(
@@ -22789,7 +23055,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         return TOOL_STATUS_BLOCKED if refused else TOOL_STATUS_ERROR
                     if not isinstance(forge, providers.StubForge):
                         self.vcs_provider = forge.name
-                    if not role_selected and not self._repository_is_permitted(repository, forge):
+                    project = self._project_repository_answer(verb, role, repository, forge, role_selected)
+                    if project is not None and project != PROJECT_ADMITTED:
+                        return project
+                    if project is None and not role_selected and not self._repository_is_permitted(repository, forge):
                         # Refused on the managed list, or the list itself could
                         # not be read: the first is a refusal, the second a fault.
                         if self.repository_refusal_status == HTTPStatus.SERVICE_UNAVAILABLE:
@@ -24013,6 +24282,7 @@ def serve(args: argparse.Namespace) -> None:
     # that predates it.
     CredentialProxyHandler.report_store = report_store_from_env(role)
     CredentialProxyHandler.report_profiles = report_profiles_from_env()
+    CredentialProxyHandler.planner_profile = planner_profile_from_env()
     if reachable_off_pod(args) and not CredentialProxyHandler.authenticator.authenticates:
         # A listener the cluster can reach, with no authentication, hands the
         # credentials to whoever reaches the port. The sidecar deployment gets

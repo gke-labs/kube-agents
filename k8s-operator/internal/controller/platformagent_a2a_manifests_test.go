@@ -3861,6 +3861,8 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		// status queries, read only.
 		"a2a.trigger.*.submit", "a2a.trigger.*.status", "a2a.trigger.*.stop",
 		"chat.incident.reply.gateway.>",
+		// Session pods' asks for their turn's credential (#7878), read only.
+		"credential.session.turn.*",
 		"_INBOX.gateway.>",
 	}; !reflect.DeepEqual(sub, want) {
 		t.Errorf("gateway subscribe allow-list changed.\n got: %q\nwant: %q", sub, want)
@@ -3895,6 +3897,9 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"chat.incident",
 		// A session turn's end, core NATS; the gateway is its one writer.
 		"credential.session.turnend",
+		// The answer to a session pod's ask for its turn's credential, in
+		// the turn-credential reply namespace; the gateway is its one writer.
+		"credential.session.turnreply.>",
 	}
 	want = append(want, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read: the directory's subject list and a
@@ -5065,6 +5070,12 @@ func grantNamespaceAllowed(g string) bool {
 	if g == a2aSessionTurnEndSubject {
 		return true
 	}
+	// A session pod's ask for its turn's credential and the gateway's answer
+	// (#7878), each admitted as one exact subject for the same reason: the
+	// gateway's two grants, and nothing else under credential. is a grant.
+	if g == a2aSessionTurnCredentialAskWildcard || g == a2aSessionTurnCredentialReplyWildcard {
+		return true
+	}
 	first, _, _ := strings.Cut(g, ".")
 	return slices.Contains([]string{"a2a", "agents", "$JS", "$KV", "_INBOX"}, first)
 }
@@ -5099,6 +5110,14 @@ func TestGrantNamespaceCheckRefusesChatBeyondTheDoor(t *testing.T) {
 		// grow one: a sibling backend, a sibling verb, a suffix under a
 		// door subject, and the namespace wildcard.
 		{"chat.gchat.>", false},
+		// credential.* admits the three exact credential subjects alone.
+		{"credential.session.turnend", true},
+		{"credential.session.turn.*", true},
+		{"credential.session.turnreply.>", true},
+		{"credential.>", false},
+		{"credential.session.>", false},
+		{"credential.session.turn.>", false},
+		{"credential.session.turnreply.*", false},
 		{"chat.discord.*.in", false},
 		{"chat.console.*.status", false},
 		{"chat.console.*.in.x", false},

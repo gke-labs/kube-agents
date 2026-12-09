@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
@@ -1037,10 +1038,21 @@ func truncateBytes(s string, n int) string {
 // to platform or a session has no record. A failed publish is logged and
 // leaves the cancel standing: a held task still gets the cancel, and only
 // one still queued would run.
+// dispatchStopWait bounds one stop record's publish, its resend while the
+// connection comes back included (lib.PublishDispatchStop resends a record
+// whose ack is lost). Long enough to ride out a reconnect, whose delay the
+// library caps at 5s; short enough that a stop, or a stop tree sending one
+// record per task, isn't held for the library's whole limit while the bus is
+// down. The trigger stop handler, which has no deadline of its own, takes it
+// too. A variable so a test can shorten it.
+var dispatchStopWait = 10 * time.Second
+
 func (g *Gateway) publishDispatchStop(ctx context.Context, ref TaskRef) {
 	if ref.Tier == "" {
 		return
 	}
+	ctx, cancel := context.WithTimeout(ctx, dispatchStopWait)
+	defer cancel()
 	if err := g.client.PublishDispatchStop(ctx, ref.Addressee, ref.ID); err != nil {
 		g.log.Error("dispatch stop record failed", "taskId", ref.ID, "profile", ref.Addressee, "err", err)
 	}

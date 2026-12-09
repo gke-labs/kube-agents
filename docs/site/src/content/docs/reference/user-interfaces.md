@@ -5,7 +5,7 @@ sidebar:
   order: 9
 ---
 
-Chat is the primary way to talk to kube-agents ([ChatOps](/kube-agents/concepts/chatops/)). Beside it, an install can offer the browser pages below. Each is opt-in or runs on your own machine. None is published outside the cluster: every in-cluster page is reached through `kubectl`, and the local one binds loopback.
+Chat is the primary way to talk to kube-agents ([ChatOps](/kube-agents/concepts/chatops/)). Beside it, an install can offer the browser pages below. Each is opt-in or runs on your own machine. By default none is published outside the cluster: every in-cluster page is reached through `kubectl`, and the local one binds loopback. The web console's `webConsole.gateway` setting is the one other way in.
 
 ## The surfaces
 
@@ -19,7 +19,7 @@ Chat is the primary way to talk to kube-agents ([ChatOps](/kube-agents/concepts/
 
 ## Web console
 
-The web console is a browser chat page for installs with no chat platform: an evaluation cluster, a workshop seat or a demo. It shows event triage and scheduled checks as channels you can reply in, holds your own chat threads, and shows the model and token usage. The chart renders it when `webConsole.enabled` is true, which `install.sh --enable-web-console` sets; it is off by default. It talks to the agent's own API rather than the bus. [Web console](/kube-agents/deploy/web-console/) is canonical: the port-forward, the layout, the threads, and what the page holds and does not.
+The web console is a browser chat page for installs with no chat platform: an evaluation cluster, a workshop seat or a demo. It shows event triage and scheduled checks as channels you can reply in, holds your own chat threads, and shows the model and token usage. The chart renders it when `webConsole.enabled` is true, which `install.sh --enable-web-console` sets; it is off by default. It talks to the agent's own API rather than the bus. By default the port-forward is the only way in; `webConsole.gateway` opens the console to the install's own ingress gateway as well. [Web console](/kube-agents/deploy/web-console/) is canonical: the port-forward, the ingress gateway setting, the layout, the threads, and what the page holds and does not.
 
 ## Hermes dashboard
 

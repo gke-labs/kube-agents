@@ -612,7 +612,8 @@ type PlatformAgentReconciler struct {
 	// status.usage field -- the cluster gauges as one (usageNewerFieldGauges),
 	// the proposal readings as one (usageNewerFieldReadings), the two people
 	// readings as one (usageNewerFieldPeople), the nine origin readings as one
-	// (usageNewerFieldOrigins), the three inference totals as one
+	// (usageNewerFieldOrigins), the four stockout proposal readings as one
+	// (usageNewerFieldStockoutProposals), the three inference totals as one
 	// (usageNewerFieldInference), lastHumanActiveTime, and each other
 	// counter after the first schema by its name -- the last poll in which the usage counters poller wrote the field
 	// and it came back absent: a served CRD at a previous schema, which has

@@ -2560,9 +2560,10 @@ render rather than be refused, so the count bounds it from above. Takes a dict w
   {{- $w = append $w (dict "name" "github-minter" "standing" true "values" .Values.githubMinter "pods" (include "kube-agents.replicaCount" .Values.githubMinter.replicaCount | int64) "surges" true "maxSurge" 1) -}}
 {{- end -}}
 {{- if .Values.webConsole.enabled -}}
-  {{- /* templates/web-console.yaml renders exactly one replica; see the note there. It sets no
-         strategy, so it rolls with Kubernetes' default maxSurge of 25%. */ -}}
-  {{- $w = append $w (dict "name" "web-console" "standing" true "values" .Values.webConsole "pods" 1 "surges" true "maxSurge" "25%") -}}
+  {{- /* templates/web-console.yaml renders exactly one replica; see the note there. Without
+         webConsole.gateway it sets no strategy and rolls with Kubernetes' default maxSurge of
+         25%; with webConsole.gateway set it rolls with Recreate and adds no surge pod. */ -}}
+  {{- $w = append $w (dict "name" "web-console" "standing" true "values" .Values.webConsole "pods" 1 "surges" (not .Values.webConsole.gateway) "maxSurge" "25%") -}}
 {{- end -}}
 {{- if and .Values.platformAgent.enabled .Values.platformAgent.cleanupHook.enabled -}}
   {{- /* Pre-delete hook Job in templates/platform-agent-cr-cleanup.yaml: runs at helm uninstall
