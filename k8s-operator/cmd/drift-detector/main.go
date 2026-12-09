@@ -155,13 +155,11 @@ type flags struct {
 	maxMessages  int64
 
 	// automationPrincipals and humanDomains configure the tier classifier.
-	// They are flags rather than a mounted config file because that is how
-	// deployment configuration already reaches a sibling adapter: the
-	// PlatformAgent CR sets an environment variable, deploy/shared/start-
-	// services.sh turns it into a flag, exactly as EVENT_WATCHER_* does for
-	// k8s-event-watcher. Both satisfy T2's requirement that the allowlist
-	// change without a rebuild; only one of them matches the deployment path
-	// the operator already reconciles.
+	// They are flags so the allowlist changes without a rebuild (CUJ 3 T2).
+	// No deployment sets them yet: deploy/shared/start-services.sh passes
+	// neither and no CR field or environment variable reaches them, so a
+	// deployed detector runs with both empty and only a hand run sets them
+	// (NewClassifier; the README's flag table).
 	automationPrincipals string
 	humanDomains         string
 

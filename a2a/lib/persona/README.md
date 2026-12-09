@@ -109,7 +109,8 @@ Paths outside the scope are not entered, and a manifest entry outside it is
 refused.
 
 The personas this repository ships commit their manifest beside them, since
-a persona image's Dockerfile is only `FROM` and `COPY`:
+no step of a persona image's build writes one (its Dockerfile is `FROM`, a
+fixed package upgrade and `COPY`):
 `make persona-manifests` (part of `make docs-generate`) writes them with
 `persona manifest --git --in <dir>` (`a2a/cmd/persona`), which covers only
 the files a clean checkout holds and fails if that copy doesn't load. That
