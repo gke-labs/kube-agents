@@ -149,8 +149,8 @@ scripts/dev/repeat_under_load.sh -- python3 -m pytest agents/platform/scripts/te
 ## UX change
 
 A pull request that changes what a user sees shows it. That covers chat replies and cards in Slack
-and Google Chat, the docs site's rendering, the two browser UIs an install ships (the web
-console and the A2A console), and the installer's prompts. The admin console is not in scope:
+and Google Chat, the docs site's rendering, the browser UI an install ships (the web
+console), and the installer's prompts. The admin console is not in scope:
 it is a developer tool that runs on your own machine.
 
 - **At least one screenshot of the new UX goes under Testing → UX change**, and a before shot
