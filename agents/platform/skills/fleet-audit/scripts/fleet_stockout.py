@@ -936,6 +936,28 @@ SHARED_WITH_ORGANIZATION = (
 # reservation from a different project, this field is required"), so the
 # excerpt names it by this reference.
 SHARED_RESERVATION_REFERENCE = "a project besides the owner may consume it as projects/{owner}/reservations/{name}"
+# The consumer's side of the same reservation, right after the reference (#8343):
+# the two spellings a consumer project writes, and the grant without which
+# neither finds anything. GKE's "Consuming reserved zonal resources" has the
+# owner project bind a custom role holding `compute.reservations.list` to
+# the consumer's GKE service agent, addressed by the consumer's project
+# NUMBER, which is what `projectMap` carries. Written by the collector and
+# not left to the SOP: two SOP wordings asking the worker to say this were
+# not followed on a live install (it wrote the owner's side only), and the
+# excerpt is adopted verbatim at `finish`. Advice for the owner project; the
+# audit grants nothing.
+SHARED_RESERVATION_CONSUMER_SIDE = (
+    "a consumer project names it as --reservation-affinity=specific "
+    "--reservation=projects/{owner}/reservations/{name} on a node pool, or name: {name} with project: {owner} "
+    "in a ComputeClass, and finds it only once the owner project grants a custom role holding "
+    "compute.reservations.list to the consumer's GKE service agent: {agents}"
+)
+SHARED_RESERVATION_SERVICE_AGENT = "service-{number}@container-engine-robot.iam.gserviceaccount.com"
+# The agent's address when the consumer is not named by number: a consumer
+# given by project ID, or any consumer of an ORGANIZATION share.
+SHARED_RESERVATION_SERVICE_AGENT_BY_ID = "service-<project number of {project}>@container-engine-robot.iam.gserviceaccount.com"
+SHARED_RESERVATION_SERVICE_AGENT_ANY = "service-<consumer project number>@container-engine-robot.iam.gserviceaccount.com"
+SHARED_RESERVATION_SERVICE_AGENTS_MORE = "and {count} more"
 MISSING_RESERVATION_SEVERITY = "critical"
 MISSING_RESERVATION_IMPACT = (
     "This node pool can consume only the named reservation, and that reservation does not exist in any of the "
@@ -3490,6 +3512,29 @@ def shared_reservation_clause(reservation: dict, scope_projects: frozenset[str] 
     return EXCERPT_SEPARATOR.join(clauses)
 
 
+def shared_reservation_consumer_side(owner: str, name: str, share: ReservationShare) -> str:
+    """The consumer's side of a shared reservation (`SHARED_RESERVATION_CONSUMER_SIDE`):
+    the reference a consumer project writes and the grant it needs, with one
+    service-agent address per named consumer, at most
+    `SHARED_RESERVATION_CONSUMERS_NAMED_MAX` and the rest counted. A consumer
+    named by project ID, and any consumer of an ORGANIZATION share, gets the
+    address with its number left for the reader to fill in."""
+    if share.share_type == SHARE_TYPE_SPECIFIC_PROJECTS and share.consumers:
+        agents = [
+            SHARED_RESERVATION_SERVICE_AGENT.format(number=consumer)
+            if PROJECT_NUMBER_RE.fullmatch(consumer)
+            else SHARED_RESERVATION_SERVICE_AGENT_BY_ID.format(project=consumer)
+            for consumer in share.consumers[:SHARED_RESERVATION_CONSUMERS_NAMED_MAX]
+        ]
+        extra = len(share.consumers) - SHARED_RESERVATION_CONSUMERS_NAMED_MAX
+        if extra > 0:
+            agents.append(SHARED_RESERVATION_SERVICE_AGENTS_MORE.format(count=extra))
+        listed = ", ".join(agents)
+    else:
+        listed = SHARED_RESERVATION_SERVICE_AGENT_ANY
+    return SHARED_RESERVATION_CONSUMER_SIDE.format(owner=owner, name=name, agents=listed)
+
+
 def check_reservation(
     reservation: dict,
     scope_projects: frozenset[str] | None = None,
@@ -3530,6 +3575,7 @@ def check_reservation(
         )
         if owner and consumed_elsewhere:
             excerpt += EXCERPT_SEPARATOR + SHARED_RESERVATION_REFERENCE.format(owner=owner, name=reservation.get("name", ""))
+            excerpt += EXCERPT_SEPARATOR + shared_reservation_consumer_side(owner, reservation.get("name", ""), share)
         shared = shared_reservation_clause(reservation, scope_projects, numbers)
         if shared:
             excerpt += EXCERPT_SEPARATOR + shared

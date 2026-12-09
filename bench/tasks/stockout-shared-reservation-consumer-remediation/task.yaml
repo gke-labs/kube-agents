@@ -12,11 +12,13 @@
 # holding compute.reservations.list. The evidence half, the reference in the
 # excerpt, is stockout-shared-reservation-owner-reference's.
 #
-# Why this shape: the SOP wording #7886 item 4 tried first reached 1 of 6
-# recommendations on a live install, because the worker wrote the idle
-# finding from the owner's side ("use it or shrink it"), where neither
-# applies. §3.10's remediation now asks, for an idle shared reservation (c)
-# with consumers, for the consumers' side too. A §3.10(d) node pool in one
+# Why this shape: SOP wording asking the worker for the consumer's side was
+# not followed on a live install, twice (#7886 item 4 reached 1 of 6; #8343's
+# first green, 2026-12-09, wrote "ensure workloads target it or delete it"):
+# the worker writes the idle finding from the owner's side. So the collector
+# writes the consumer's side into the (c) excerpt
+# (fleet_stockout.SHARED_RESERVATION_CONSUMER_SIDE), which `finish` adopts
+# verbatim, and §3.10 says to state it as given. A §3.10(d) node pool in one
 # scope project naming a reservation of another would show the same rule
 # with no idle finding in between, but no eval install has a second project
 # in scope (#1865). So the plant is the one stockout-shared-reservation-
@@ -36,7 +38,7 @@
 # billed while it exists; delete it after the runs).
 #
 # Eval-driven development (.agents/rules/eval_driven_development.md): red on
-# main, where §3.10 asks for no consumer side, so no finding names the grant;
+# main, where no excerpt carries a consumer side, so no finding names the grant;
 # the finding check passes there, which tells a red from a plant the audit
 # never read.
 #
@@ -87,10 +89,12 @@ verification_spec:
       scope: finding
       finding_check: reservation-mismatch-risk
       required_phrases: ["shared-idle-res-"]
-  # The remediation names the permission the owner grants and the principal
-  # it is granted to. Neither is in any excerpt, on main or here: only a
-  # remediation written for the consumer's side carries them, so both are
-  # red on main.
+  # The finding names the permission the owner grants and the principal it is
+  # granted to. The collector writes both into the excerpt's consumer side,
+  # which `finish` adopts as the finding's evidence, so a run that files the
+  # finding at all carries them. On main no excerpt has them, so both are red
+  # there. The phrases are read anywhere in the finding, evidence included:
+  # what is graded is that the published finding tells the consumer.
   - name: the-remediation-names-the-grant
     role: objective
     mode: assert
