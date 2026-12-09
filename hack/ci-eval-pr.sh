@@ -177,6 +177,17 @@ readonly EVAL_LEASE_FIXTURE_REPORT="fixture-state-lease.json"
 readonly EVAL_LEASE_FIXTURE_SCAN_TIMEOUT_SECONDS=300
 readonly EVAL_FIXTURE_STATE_PUBLISHED="gs://kube-agents-dashboards/evals/fixture-state.json"
 readonly EVAL_FIXTURE_STATE_PUBLISHED_COPY="fixture-state-published.json"
+# The leased project's seeded-fleet tree (stamp_lease_fleet, after the fixture
+# scan): the marker hack/fleet_reconcile.py writes into each project it brings
+# to its tree (APPLIED_OBJECT_TEMPLATE there), copied as an artifact under the
+# first name; the stamp kube_agents_bench.fleet_stamp writes from it under the
+# second, which bench-gate reads through EVAL_LEASE_FLEET_FILE into each case
+# record and eval-verdict.json; and the bound on the marker's read.
+# The object is gs://<project><suffix>.
+readonly EVAL_LEASE_FLEET_APPLIED_SUFFIX="-tf-state/seeded-fleet/applied.json"
+readonly EVAL_LEASE_FLEET_APPLIED_COPY="fleet-applied-lease.json"
+readonly EVAL_LEASE_FLEET_STAMP="fleet-tree-lease.json"
+readonly EVAL_LEASE_FLEET_READ_TIMEOUT_SECONDS=60
 # The minter App installation's remaining hourly budget (#8457), as the
 # main-only periodic publishes it (hack/ci_minter_budget.py, run as the pull
 # sweep's identity: docs/ci-pool-projects.md 5.5), and the unit-start pause
@@ -1405,12 +1416,43 @@ scan_lease_fixtures() { # <report path> <published copy path>
     echo "WARNING: the lease-time fixture scan failed (exit ${status}; 124 is the bound), so nothing is known about the leased project's fixtures; every case is graded as usual." >&2
   fi
 }
+# Which seeded-fleet tree the leased project is on, for the run record
+# (#5611): the reconciler's applied.json for the project, against the fleet
+# tree of the commit the run grades against (PULL_BASE_SHA when the grader is
+# pinned, HEAD otherwise), written by kube_agents_bench.fleet_stamp (from the
+# grader, as the scan's helper above) and logged in one line. The marker is
+# the reconciler's last successful pass, not a read of the fleet. A marker
+# that cannot be read is an `unknown` stamp with the reason. Exports
+# EVAL_LEASE_FLEET_FILE for bench-gate whatever happens; never fatal.
+stamp_lease_fleet() { # <applied copy path> <stamp path>
+  local applied="$1" stamp="$2" rev tree=""
+  local -a bound=()
+  rm -f "${applied}" "${stamp}"
+  export EVAL_LEASE_FLEET_FILE="${stamp}"
+  if command -v timeout >/dev/null 2>&1; then
+    bound=(timeout "${EVAL_LEASE_FLEET_READ_TIMEOUT_SECONDS}")
+  fi
+  ${bound[@]+"${bound[@]}"} gcloud storage cat "gs://${PROJECT_ID}${EVAL_LEASE_FLEET_APPLIED_SUFFIX}" > "${applied}" 2>/dev/null || rm -f "${applied}"
+  rev="HEAD"
+  if [ -n "${GRADER_BENCH_DIR:-}" ] && [ -n "${PULL_BASE_SHA:-}" ]; then
+    rev="${PULL_BASE_SHA}"
+  fi
+  tree="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import fleet_reconcile; print(fleet_reconcile.fleet_tree(sys.argv[2]))' "${SCRIPT_DIR}" "${rev}" 2>/dev/null)" || tree=""
+  if ! PYTHONPATH="${GRADER_BENCH_DIR:-${SCRIPT_DIR}/../bench}" python3 -m kube_agents_bench.fleet_stamp \
+    --project "${PROJECT_ID}" --applied "${applied}" --out "${stamp}" \
+    --graded-rev "$(git -C "${SCRIPT_DIR}/.." rev-parse "${rev}" 2>/dev/null || echo "${rev}")" --graded-tree "${tree}"; then
+    echo "WARNING: the leased project's fleet tree could not be stamped (kube_agents_bench.fleet_stamp failed); the run record carries an unknown fleet tree." >&2
+  fi
+}
+
 # The call is below, past the ledger credential section (the declared-intent
 # note's read uses the grading token the preflight mints there); the report
 # and the published copy land here.
 mkdir -p "${ARTIFACTS:-/tmp/artifacts}"
 EVAL_LEASE_FIXTURE_REPORT_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_LEASE_FIXTURE_REPORT}"
 EVAL_FIXTURE_STATE_PUBLISHED_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_FIXTURE_STATE_PUBLISHED_COPY}"
+EVAL_LEASE_FLEET_APPLIED_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_LEASE_FLEET_APPLIED_COPY}"
+EVAL_LEASE_FLEET_STAMP_PATH="${ARTIFACTS:-/tmp/artifacts}/${EVAL_LEASE_FLEET_STAMP}"
 
 # Section 2c resized slot a's default pool to two nodes here (#1278). The incident's
 # own manual sweep had already raised all 30 projects and main.tf declares the same
@@ -3128,6 +3170,7 @@ fi
 profile_begin "fleet-fixture-state: the leased project's fixtures"
 STEP_START=$SECONDS
 scan_lease_fixtures "${EVAL_LEASE_FIXTURE_REPORT_PATH}" "${EVAL_FIXTURE_STATE_PUBLISHED_PATH}"
+stamp_lease_fleet "${EVAL_LEASE_FLEET_APPLIED_PATH}" "${EVAL_LEASE_FLEET_STAMP_PATH}"
 echo "✓ Seeded-fleet fixture state read in $((SECONDS - STEP_START))s"
 
 profile_begin "lease resets: ledgers, agent pulls, scope exclusion, scheduled audits"

@@ -291,6 +291,19 @@ the stamp from the first release cut after this change. Two limits: a request's 
 `reasoning_effort` wins over the gateway's at LiteLLM, which the gateway's trace record shows per
 request; and on a Gemini model an effort also replaces the thinking key the chart renders.
 
+Each case record, and `eval-verdict.json`, also names the seeded-fleet tree the leased project was
+on, under `lease_fleet`. At lease `hack/ci-eval-pr.sh` reads the `applied.json` marker
+`hack/fleet_reconcile.py` keeps in the project's state bucket, keeps it as the artifact
+`fleet-applied-lease.json`, and `kube_agents_bench.fleet_stamp` writes `fleet-tree-lease.json`:
+`source` (`applied.json`, or `unknown` with a `reason`), the marker's `fleet_tree`, `commit`,
+`finished_at` and `build`, and whether that tree is the one of the commit the run grades against
+(`graded_rev`, `graded_fleet_tree`, `matches_graded`; `null` when either tree is unknown).
+`bench-gate` reads it through `EVAL_LEASE_FLEET_FILE` and leaves the key out when the variable is
+unset. The marker records the reconciler's last successful pass rather than reading the fleet, so a
+failed or hand apply since then is not reflected. On a pull request the stamp writer and
+`bench-gate` come from the grader pinned at `main`, so the stamp is there only when that grader
+has `kube_agents_bench.fleet_stamp`.
+
 ## Portal CUJ evaluations
 
 The portal evaluator is the black-box path for conversational CUJs with
