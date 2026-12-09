@@ -621,3 +621,20 @@ run "reads_off_without_a_source_project_number_is_refused" {
 
   expect_failures = [google_pubsub_topic_iam_member.source_sink_writer["drift-project-3"]]
 }
+
+# The override names the member without a number, so it stands in for one.
+run "reads_off_with_overrides_needs_no_number" {
+  command = plan
+
+  variables {
+    read_project_numbers                  = false
+    sink_writer_identity_override         = "serviceAccount:host-writer@drift-project-1.iam.gserviceaccount.com"
+    source_projects                       = ["drift-project-2"]
+    source_sink_writer_identity_overrides = { "drift-project-2" = "serviceAccount:source-writer@drift-project-2.iam.gserviceaccount.com" }
+  }
+
+  assert {
+    condition     = google_pubsub_topic_iam_member.sink_writer.member == "serviceAccount:host-writer@drift-project-1.iam.gserviceaccount.com" && google_pubsub_topic_iam_member.source_sink_writer["drift-project-2"].member == "serviceAccount:source-writer@drift-project-2.iam.gserviceaccount.com"
+    error_message = "with reads off, an override must name the grant without a project number: ${google_pubsub_topic_iam_member.sink_writer.member}, ${jsonencode(output.source_sink_writer_members)}"
+  }
+}

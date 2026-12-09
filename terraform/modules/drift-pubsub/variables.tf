@@ -39,14 +39,14 @@ variable "read_project_numbers" {
 }
 
 variable "project_number" {
-  description = "project_id's number, used when read_project_numbers is false and required then; ignored otherwise. Pass it from a read outside the module's depends_on (read_project_numbers says why)."
+  description = "project_id's number, used when read_project_numbers is false and required then unless sink_writer_identity_override is set; ignored otherwise. Pass it from a read outside the module's depends_on (read_project_numbers says why)."
   type        = string
   default     = ""
   nullable    = false
 }
 
 variable "source_project_numbers" {
-  description = "Per source project, keyed by its project ID, the project's number: what project_number is for project_id, used when read_project_numbers is false, and then required for every project in source_projects. Ignored otherwise; a key naming a project outside source_projects is ignored too."
+  description = "Per source project, keyed by its project ID, the project's number: what project_number is for project_id, used when read_project_numbers is false, and then required for every project in source_projects that has no source_sink_writer_identity_overrides entry. Ignored otherwise; a key naming a project outside source_projects is ignored too."
   type        = map(string)
   default     = {}
   nullable    = false

@@ -12,6 +12,7 @@ what Terraform does. validate.yml runs the script against the real binary.
 """
 
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -19,11 +20,20 @@ import unittest
 from tests.testing.common import get_isolated_test_env
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
-_SCRIPT = _REPO_ROOT / "hack" / "check-import-walk.sh"
-_COMPOSITION = _REPO_ROOT / "terraform" / "examples" / "full-install"
+# Copied into a temporary root shaped like the checkout, as
+# test_lifecycle_script.py copies lifecycle.sh: the script writes lifecycle.sh's
+# override files beside the Terraform, and in the real tree a parallel test
+# walking terraform/ could list one and find it gone.
+_COPIED = (
+    "hack/check-import-walk.sh",
+    "terraform/examples/full-install/lifecycle.sh",
+    "install.defaults.env",
+)
+_SCRIPT = "hack/check-import-walk.sh"
+_COMPOSITION = "terraform/examples/full-install"
 _OVERRIDES = (
-    _COMPOSITION / "providers_lifecycle_override.tf",
-    _REPO_ROOT / "terraform" / "modules" / "kube-agents-scope-resolver" / "scope_resolver_lifecycle_override.tf",
+    f"{_COMPOSITION}/providers_lifecycle_override.tf",
+    "terraform/modules/kube-agents-scope-resolver/scope_resolver_lifecycle_override.tf",
 )
 
 # The stub `terraform`: `init` succeeds; `import` records its arguments, checks
@@ -58,23 +68,33 @@ esac
 
 
 class CheckImportWalkTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = pathlib.Path(self._tmp.name) / "repo"
+        for relative in _COPIED:
+            target = self.root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(_REPO_ROOT / relative, target)
+        (self.root / _OVERRIDES[1]).parent.mkdir(parents=True)
+
     def _run(self, import_fails=False):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = pathlib.Path(tmp) / "bin"
             bin_dir.mkdir()
             record = pathlib.Path(tmp) / "imports.txt"
             stub = bin_dir / "terraform"
-            stub.write_text(_STUB.replace("OVERRIDES_PLACEHOLDER", " ".join(str(p) for p in _OVERRIDES)))
+            stub.write_text(_STUB.replace("OVERRIDES_PLACEHOLDER", " ".join(str(self.root / p) for p in _OVERRIDES)))
             stub.chmod(0o755)
             overrides = {"RECORD": str(record)}
             if import_fails:
                 overrides["IMPORT_FAILS"] = "1"
             result = subprocess.run(
-                ["bash", str(_SCRIPT)],
+                ["bash", str(self.root / _SCRIPT)],
                 capture_output=True,
                 text=True,
                 env=get_isolated_test_env(overrides=overrides, bin_dir=str(bin_dir)),
-                cwd=str(_REPO_ROOT),
+                cwd=str(self.root),
             )
             imports = record.read_text().splitlines() if record.exists() else []
             return result, imports
@@ -89,7 +109,7 @@ class CheckImportWalkTest(unittest.TestCase):
             self.assertIn("-var=enable_drift_pubsub=true", line)
             self.assertIn("-var=enable_google_chat=true", line)
             self.assertIn("-state=", line)
-            self.assertNotIn(f"-state={_COMPOSITION}", line)
+            self.assertNotIn(f"-state={self.root / _COMPOSITION}", line)
         # The no-scope case is the RC pipeline's shape: no source project, so
         # the root's source-number read has no instance in state.
         self.assertNotIn("-var=scope=", imports[0])
@@ -108,7 +128,7 @@ class CheckImportWalkTest(unittest.TestCase):
             with self.subTest(import_fails=import_fails):
                 self._run(import_fails=import_fails)
                 for override in _OVERRIDES:
-                    self.assertFalse(override.exists(), f"{override} left behind")
+                    self.assertFalse((self.root / override).exists(), f"{override} left behind")
 
 
 if __name__ == "__main__":

@@ -342,8 +342,8 @@ resource "google_pubsub_topic_iam_member" "sink_writer" {
 
   lifecycle {
     precondition {
-      condition     = var.read_project_numbers || var.project_number != ""
-      error_message = "read_project_numbers is false and project_number is empty, so the host's publish grant has no project number to name. Pass project_number, or leave read_project_numbers on."
+      condition     = var.read_project_numbers || var.project_number != "" || var.sink_writer_identity_override != null
+      error_message = "read_project_numbers is false and project_number is empty, so the host's publish grant has no project number to name. Pass project_number, set sink_writer_identity_override, or leave read_project_numbers on."
     }
   }
 }
@@ -506,8 +506,8 @@ resource "google_pubsub_topic_iam_member" "source_sink_writer" {
 
   lifecycle {
     precondition {
-      condition     = local.source_project_numbers[each.key] != ""
-      error_message = "read_project_numbers is false and source_project_numbers has no number for ${each.key}, so its publish grant has no project number to name. Add the project to source_project_numbers, or leave read_project_numbers on."
+      condition     = local.source_project_numbers[each.key] != "" || lookup(var.source_sink_writer_identity_overrides, each.key, "") != ""
+      error_message = "read_project_numbers is false and source_project_numbers has no number for ${each.key}, so its publish grant has no project number to name. Add the project to source_project_numbers, give it a source_sink_writer_identity_overrides entry, or leave read_project_numbers on."
     }
   }
 }
