@@ -52,8 +52,8 @@ infrastructure, so the job exited 2) is not a red either, whatever Prow's
 FAILURE and the final line's `Failed` word say: `is_red` is false for it,
 and it gets the same one-line shape: that some cases could not be graded,
 with the stage that lost them (infrastructure before the agent ran, a forge
-read during grading, or the harness's delegation wait, by the lost cases'
-class), that nothing about the change is implied, and to retest once the
+read during grading, the harness's delegation wait, or an earlier
+repetition's leftovers, by the lost cases' class), that nothing about the change is implied, and to retest once the
 environment is healthy:
 
     ### ⚪ Smoke gate: run not evaluated
@@ -63,7 +63,8 @@ Which words: classify.py's `classify_run` -- the same rules the dashboard's
 run.html and the incident brief use -- decides per case whether it is
 `shared` (the gate's), `only-this-pr` (yours), `storm`, `delegation-ceiling`
 (the harness's wait, nothing graded), `forge-unavailable` (a forge read failed
-during grading) or unexplained; this module only phrases it.
+during grading), `not-independent` (an earlier repetition's leftovers, set
+aside) or unexplained; this module only phrases it.
 
 One comment per pull request, found by a hidden marker and edited in place
 on later runs; a build already commented on is never commented on twice.
@@ -123,6 +124,7 @@ OUTCOME_PARTIAL = classify.OUTCOME_PARTIAL
 OUTCOME_FAILED = classify.OUTCOME_FAILED
 CLS_CEILING = classify.CLS_CEILING
 CLS_FORGE = classify.CLS_FORGE
+CLS_NOT_INDEPENDENT = classify.CLS_NOT_INDEPENDENT
 
 # Links. The run page and the brief are the dashboard's, written by
 # post_health.run_link and, for the brief, brief_link below (post_health's
@@ -243,9 +245,10 @@ NOT_EVALUATED_CAUSE = "infrastructure failed before the agent ran"
 NOT_EVALUATED_CAUSE_BY_CLASS = {
     CLS_FORGE: "a forge read failed during grading, so the checks that read it could not be evaluated",
     CLS_CEILING: "delegated work was still running when the harness stopped waiting",
+    CLS_NOT_INDEPENDENT: "an earlier repetition's cards reached them, so they were not independent and were set aside",
 }
 # Lost cases that all ran the agent, but not of one class: a forge outage on
-# some and the delegation ceiling on others.
+# some and the delegation ceiling or an earlier repetition's leftovers on others.
 NOT_EVALUATED_CAUSE_RAN = "the agent ran, but the harness could not grade the result"
 # While health.json's condition is storm: the same line post_health.py
 # draws, so the comment and the brief agree on what the weather is.

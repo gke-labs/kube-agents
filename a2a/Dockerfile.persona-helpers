@@ -11,10 +11,15 @@
 # base as the other persona images, so this image adds no base of its own.
 #
 # Build with the persona directory as the context:
-#   docker build -f a2a/Dockerfile.persona-helpers -t <registry>/persona-helpers:<tag> agents/helpers/persona
+#   docker build --no-cache -f a2a/Dockerfile.persona-helpers -t <registry>/persona-helpers:<tag> agents/helpers/persona
 #
 # The base is the debian pin in images.json, spelled out because the
-# inventory check (hack/check-image-inventory.sh) compares this exact two-line
+# inventory check (hack/check-image-inventory.sh) compares this exact three-line
 # shape to it, the same as the agent plugin images.
+#
+# The RUN takes the fixes Debian has published since that base was built: the
+# pin is a digest, so without it the image keeps that day's packages until the
+# pin moves. The inventory check holds the line byte for byte.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+RUN apt-get update -o APT::Update::Error-Mode=any && apt-get upgrade -y --no-install-recommends && held="$(apt-mark showhold)" && if [ -n "${held}" ]; then echo "held packages block the upgrade: ${held}" >&2; exit 1; fi && simulated="$(apt-get -s dist-upgrade)" && if printf "%s\n" "${simulated}" | grep "^Inst" >&2; then echo "the upgrade kept a package back" >&2; exit 1; fi && rm -rf /var/lib/apt/lists/*
 COPY . /files/

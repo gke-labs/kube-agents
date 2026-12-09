@@ -472,7 +472,7 @@ FIXTURE_NOT_READY = {
     # allow, is in bench/tf/fleet; once the postsubmit reconcile has applied it
     # to every pool project, a follow-up moves the case to nightly-cases.txt.
     "networking-service-owned-firewall-rules": (
-        "#2587: needs service-owned-firewall-rules (firewall/k8s-fw-svc-mgmt-*, firewall/k8s2-svchc-*-fw, "
+        "#8926: needs service-owned-firewall-rules (firewall/k8s-fw-svc-mgmt-*, firewall/k8s2-svchc-*-fw, "
         "firewall/svc-hc-deny-*) planted in bench/tf/fleet and applied to every pool project by the "
         "postsubmit fleet reconcile"
     ),
@@ -481,14 +481,14 @@ FIXTURE_NOT_READY = {
     # in bench/tf/fleet; once the postsubmit reconcile has applied it to every
     # pool project, a follow-up moves the case to nightly-cases.txt.
     "networking-orphaned-cluster-firewall-rule": (
-        "#2587: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
+        "#8926: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
         "planted in bench/tf/fleet and applied to every pool project by the postsubmit fleet reconcile"
     ),
     # Waiting on the reconcile (#8926): the health-check-shadowed-destination
     # rules are in bench/tf/fleet, the DENY's destination range taken from the
     # world-open VM's address; a follow-up moves the case once they are applied.
     "networking-health-check-shadowed-destination": (
-        "#7678: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
+        "#8926: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
         "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet and applied "
         "to every pool project by the postsubmit fleet reconcile"
     ),
