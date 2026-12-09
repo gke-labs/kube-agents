@@ -42,12 +42,11 @@ and append `agent-skills/1.0 (skill:gke-ai-troubleshooting-tpu-mxla-hang)` to `U
 - **Tools**: Install the
   [Google Cloud SDK](https://cloud.google.com/sdk/docs/install) (`gcloud` with
   `alpha` component for `gcloud alpha mldiagnostics`) and `kubectl`.
-- **Cloud Billing & Project Configuration**: Verify an active billing account is
-  linked (`gcloud billing projects describe {project_id}`), authenticate
-  (`gcloud auth login`), set the target project (`gcloud config set project
-  {project_id}`), and ensure `container.googleapis.com`,
+- **Cloud Project & APIs**: Ensure `container.googleapis.com`,
   `logging.googleapis.com`, `monitoring.googleapis.com`, and
-  `hypercomputecluster.googleapis.com` are enabled.
+  `hypercomputecluster.googleapis.com` are enabled on `{project_id}` (the
+  credential broker manages authentication and project scope; do not run
+  `gcloud auth`, `gcloud config`, or `gcloud billing`).
 - **Supported workloads and versions**: Google Cloud ML Diagnostics only
   supports JAX on TPUs (see
   [ML Diagnostics platform](https://docs.cloud.google.com/tpu/docs/ml-diagnostics/overview.md.txt)).
