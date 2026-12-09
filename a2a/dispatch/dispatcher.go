@@ -1007,10 +1007,9 @@ func (d *Dispatcher) followHolder(ctx context.Context, log *slog.Logger, del lib
 // written the refusal stands, so its terminal is owed even to a stop, for up
 // to reportAfterStop; one still unpublished then (or lost to a crash) stays
 // unpublished, since the redelivery finds the tombstone and is acked as a
-// replay. A repeat terminal after a lost ack is a duplicate the stream drops
-// on the five-token form (its envelope id is fixed per task); on the
-// six-token form, whose id is drawn again after a failed send, it can be a
-// second identical final status, which readers fold past.
+// replay. A repeat terminal after a lost ack, whose id is drawn again after
+// a failed send, can be a second identical final status, which readers fold
+// past.
 func (d *Dispatcher) reject(ctx context.Context, log *slog.Logger, del lib.Delivery, hk holdKey, ref *refusal) {
 	d.endUnstarted(ctx, log, del, hk, lib.StateRejected, ref)
 }
@@ -1837,7 +1836,7 @@ func (d *Dispatcher) publishTerminalRetry(ctx context.Context, log *slog.Logger,
 
 // terminalRefusal is one terminal's retry state across its attempts: the
 // start of its run of permission refusals, for terminalGivenUp's bound, and
-// the six-token terminal's envelope id (sixTokenTerminalID), drawn on the
+// the terminal's envelope id (drawTerminalID), drawn on the
 // first attempt and again after any attempt that fails (publishTerminal).
 type terminalRefusal struct {
 	since time.Time
@@ -1857,8 +1856,8 @@ type terminalRefusal struct {
 // responders, a timeout with no refusal, a JetStream API error) resets it, so
 // a NATS or TASKS outage of any length is retried and the terminal lands
 // after it. An unlatched install keeps retrying, as it always has. A
-// duplicate ack is never a failure: the six-token terminal's id is random per
-// retry loop (sixTokenTerminalID), so a duplicate is that loop's own send.
+// duplicate ack is never a failure: the terminal's id is random per retry
+// loop (drawTerminalID), so a duplicate is that loop's own send.
 //
 // Giving up is loud: the Error log names ReasonTerminalUnpublished, and the
 // health line counts it (supervisorGiveUps). The requester sees no terminal;
