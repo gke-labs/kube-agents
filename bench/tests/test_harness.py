@@ -5192,10 +5192,58 @@ def test_a_run_retries_owed_purges_before_its_agent_is_invoked(
     stub_agent.turns = [_turn(_text("No delegation needed; the answer is 42."))]
 
     with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
-        KubeAgentsHarness().run("What is six times seven?")
+        result = KubeAgentsHarness().run("What is six times seven?")
 
     assert turns_at_retry == [0]
     assert "cards t_prev, left by an earlier run's purge, are still on the board" in caplog.text
+    # #4658: t_prev's summary can reach this run's digest, so the record says it is not independent.
+    (marker,) = [e for e in result.errors if harness.NOT_INDEPENDENT_MARKER in e]
+    assert marker.startswith(f"{harness.NOT_INDEPENDENT_MARKER}: cards t_prev, which an earlier run's purge owed")
+
+
+def test_a_run_whose_owed_purges_all_cleared_is_not_marked(
+    stub_agent: _StubAgentServer, instant_polls: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The twin: the retry deleted everything owed, so nothing of an earlier run is left to read."""
+    def _shell(script: str, timeout: float) -> str:
+        if script == harness._POD_CLOCK_SCRIPT:
+            return f"{_FLOOR}\n{harness._PURGE_PENDING_PRESENT}\n"
+        return "purged\n" if _is_purge(script) else ""
+
+    monkeypatch.setattr(harness, "_agent_shell", _shell)
+    stub_agent.turns = [_turn(_text("No delegation needed; the answer is 42."))]
+
+    result = KubeAgentsHarness().run("What is six times seven?")
+
+    assert not any(harness.NOT_INDEPENDENT_MARKER in e for e in result.errors), result.errors
+
+
+@pytest.mark.parametrize(
+    ("out", "want"),
+    [
+        ("purged\n", None),
+        ("foreign t_old\npurged\n", None),
+        ("kept t_x\npending t_x\npurged\n", "cards t_x, which an earlier run's purge owed"),
+        ("", "the retry of the purges earlier runs left pending failed"),
+        ("kept t_x\n", "cards t_x, which an earlier run's purge owed"),
+    ],
+)
+def test_a_retry_returns_why_the_run_is_not_independent(
+    monkeypatch: pytest.MonkeyPatch, out: str, want: str | None
+) -> None:
+    """A card still owed, or a retry that never finished, is a reason; a clean retry, or a card the
+    floor leaves for good (an earlier run's that was never owed, already warned about), is not."""
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: out)
+    got = harness._retry_pending_purges(5.0)
+    assert got == want if want is None else got.startswith(want)
+
+
+def test_a_record_is_marked_not_independent_once() -> None:
+    """The first cause found is the one named; a second does not add a second line."""
+    result = AgentResult(output="", trajectory=[], errors=["something else"])
+    harness._mark_not_independent(result, "first")
+    harness._mark_not_independent(result, "second")
+    assert result.errors == ["something else", f"{harness.NOT_INDEPENDENT_MARKER}: first"]
 
 
 def test_the_pod_clock_read_is_the_floor_or_none(

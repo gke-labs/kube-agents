@@ -593,6 +593,17 @@ DELEGATION_CEILING_MARKER = "KUBE_AGENTS_DELEGATION_CEILING"
 # ``test_scoring.py`` asserts the two agree.
 DELEGATION_FALLBACK_NOTE = "the delegation wait fell back to the trajectory's cards"
 
+# Leads the errors line that says a repetition was not independent of an
+# earlier one (#4658): cards an earlier run's purge owed were still on the
+# board when this run started, or their retry failed, so its role-history
+# digest could show their summaries; or a card this run waited on was filed
+# before it started, handed back by its idempotency key (#4794). ``scoring.py``
+# matches it and sets the repetition aside like an infrastructure run, under a
+# reason that leads with the marker so the dashboard counts it apart from a
+# quota storm. Written once per record. Duplicated in ``scoring.py`` for the
+# reason the markers above give; ``test_scoring.py`` asserts the two agree.
+NOT_INDEPENDENT_MARKER = "KUBE_AGENTS_NOT_INDEPENDENT"
+
 # The addressee the door reports for a child task handed to the platform agent
 # (a profile's child carries the profile's name). Only that child's turn runs
 # in the conversation's Hermes session, so only it can have filed the cards
@@ -1287,6 +1298,12 @@ def _guardrail_blocked_cards(
             return []
         blocked.append(tid)
     return blocked
+
+
+def _mark_not_independent(result: AgentResult, detail: str) -> None:
+    """Put :data:`NOT_INDEPENDENT_MARKER` on ``result``'s errors, once: the first cause found is the one named."""
+    if not any(NOT_INDEPENDENT_MARKER in str(e) for e in result.errors):
+        result.errors.append(f"{NOT_INDEPENDENT_MARKER}: {detail}")
 
 
 def _mark_result_infra_failure(result: AgentResult, detail: str) -> None:
@@ -2654,7 +2671,7 @@ def _log_retried(lines: list[str], mine: Collection[str] = ()) -> list[str]:
     return [t for t in dict.fromkeys(owed) if t not in mine]
 
 
-def _retry_pending_purges(timeout: float) -> None:
+def _retry_pending_purges(timeout: float) -> str | None:
     """Take on the purges earlier runs could not finish, before this run's agent is invoked.
 
     A purge keeps a card it cannot safely delete (it, or a card in its
@@ -2663,21 +2680,32 @@ def _retry_pending_purges(timeout: float) -> None:
     A later repetition is a separate process, so the retry happens here: by the
     time the next run starts, the card that was running has usually settled,
     and deleting it now keeps its summary out of this run's role-history
-    digest (#4658). What is still owed after this is logged; this run is not
-    independent of it.
+    digest (#4658). What is still owed after this is logged, and returned as
+    the reason this run is not independent of it (``None`` when nothing is):
+    :meth:`KubeAgentsHarness.run` puts it on the record's errors.
     """
     out = _agent_shell(_purge_python([], [], None), timeout)
     lines = out.splitlines()
+    owed: str | None = None
     if still := _log_retried(lines):
         _log.warning(
             "cards %s, left by an earlier run's purge, are still on the board; this run's "
             "role-history digest can show their summaries", ", ".join(still),
+        )
+        owed = (
+            f"cards {', '.join(still)}, which an earlier run's purge owed, were still on the board when "
+            "this run started, so its role-history digest could show their summaries"
         )
     if _PURGE_DONE_MARKER not in lines:
         _log.warning(
             "could not retry the purges earlier runs left pending; their cards' summaries can reach "
             "this run's role-history digest (%s)", out[:_LOG_EXCERPT_CHARS] or "no output",
         )
+        owed = owed or (
+            "the retry of the purges earlier runs left pending failed, so their cards may still have "
+            "been on the board and in this run's role-history digest"
+        )
+    return owed
 
 
 def _fanned_out_closure(
@@ -4514,9 +4542,10 @@ class KubeAgentsHarness(AgentHarness):
         # before this run's first card view digests them.
         self._pod_floor_asked = time.monotonic()
         self._pod_floor, pending = _pod_start()
-        if pending:
-            _retry_pending_purges(_EXEC_TIMEOUT)
+        owed = _retry_pending_purges(_EXEC_TIMEOUT) if pending else None
         result = super().run(prompt, workspace_path)
+        if owed:
+            _mark_not_independent(result, owed)
         transcript.set(
             result.output,
             result.trajectory,
@@ -7066,9 +7095,9 @@ class KubeAgentsHarness(AgentHarness):
         # Each awaited card's ``created_at`` from the last read that had its row,
         # and the awaited cards already logged as filed before the run started
         # (_predates_run): this run did not file them, so it is not independent
-        # whether they settle or leave the board mid-wait (#4794). Logged, not put
-        # on errors, which the scorer reads: what such a run counts for is
-        # #4658's call. A dropped one also gets its errors line.
+        # whether they settle or leave the board mid-wait (#4794). Logged, and
+        # marked on errors (_mark_not_independent) so the scorer sets the
+        # repetition aside (#4658). A dropped one also gets its errors line.
         created: dict[str, int | None] = {}
         predating: set[str] = set()
 
@@ -7115,6 +7144,11 @@ class KubeAgentsHarness(AgentHarness):
                     _log.warning(
                         "awaited card %s was filed before this run started, so this run did not "
                         "file it and this repetition is not independent", t,
+                    )
+                    _mark_not_independent(
+                        result,
+                        f"awaited card {t} was filed before this run started, so this run did not file "
+                        "it (most likely an earlier repetition's card, handed back by its idempotency key)",
                     )
             gone = [t for t in awaited if unknown[t] >= _MAX_UNKNOWN_CARD_READS]
             for t in gone:

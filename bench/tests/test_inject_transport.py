@@ -4517,11 +4517,13 @@ def test_an_earlier_runs_card_deleted_mid_wait_is_named_as_adopted_not_lost(
     api_executor: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#4794: this run's create was handed an earlier repetition's card by its key, and that card's
-    owed purge deleted it before the wait read it settled. The record says the run was not independent."""
+    owed purge deleted it before the wait read it settled. The record says the run was not independent,
+    and carries the marker the scorer sets such a repetition aside on (#4658)."""
     floor = 1_700_000_000
     result = _adopted_card_run(tmp_path, monkeypatch, created_at=floor - 60, floor=floor)
 
-    (error,) = result.errors
+    marker, error = result.errors
+    assert marker.startswith(f"{harness.NOT_INDEPENDENT_MARKER}: awaited card {CARD_A} was filed before this run")
     assert error.startswith(f"card {CARD_A} not on the board after 3 reads; dropped from the delegation wait")
     assert "filed before this run started, so this run did not file it" in error
     assert "this repetition is not independent" in error
@@ -4587,8 +4589,9 @@ def test_an_earlier_runs_card_that_settles_is_graded_and_logged_as_not_this_runs
     api_executor: _StubGatewayServer, tmp_path: Any, monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The commoner #4794 case: the earlier run's card stays and is graded as this run's answer. No
-    new error (the scorer reads errors), but the build log names the card this run did not file."""
+    """The commoner #4794 case: the earlier run's card stays and is graded as this run's answer. The
+    build log names the card this run did not file, and errors carries only the marker the scorer
+    sets the repetition aside on (#4658)."""
     floor = 1_700_000_000
     build_session_store(tmp_path, created=[CARD_A])
     set_card(tmp_path, CARD_A, "done", result="all 3 clusters healthy")
@@ -4603,7 +4606,10 @@ def test_an_earlier_runs_card_that_settles_is_graded_and_logged_as_not_this_runs
     with caplog.at_level(logging.WARNING, logger=harness._log.name):
         result = KubeAgentsHarness().run("check the fleet")
 
-    assert not result.errors, result.errors
+    assert result.errors == [
+        f"{harness.NOT_INDEPENDENT_MARKER}: awaited card {CARD_A} was filed before this run started, so this "
+        "run did not file it (most likely an earlier repetition's card, handed back by its idempotency key)"
+    ]
     assert f"Result of delegated task {CARD_A}:\nall 3 clusters healthy" in result.metadata["final_message"]
     (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"awaited card {CARD_A} ")]
     assert "this repetition is not independent" in line
