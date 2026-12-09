@@ -17,8 +17,10 @@ condition kinds:
   ``transient`` block (the rate-limit exit in ``kanban_guardrail_exit.py``,
   or a worker's ``kanban_block(kind="transient")``, the kind upstream reserves
   for a failure that may clear). The wait per kind is
-  :data:`RETRY_AFTER_SECONDS`. A ``needs_input``, ``capability``, or untyped
-  block is a question for a person and gets no record.
+  :data:`RETRY_AFTER_SECONDS`. A ``needs_input``, ``capability``,
+  ``dependency`` or untyped block is a question for a person and gets no
+  record. So does a ``capacity`` block, the dispatcher's refusal for memory or
+  slots, which the requester answers by changing the request.
 * ``k8s``: a named object on a named cluster, and the predicate its kind
   implies (:data:`PREDICATE_BY_KIND`): a pod is ``Ready``, a deployment is
   ``Available``. Read with one ``kubectl get -o json`` through the shell

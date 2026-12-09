@@ -327,11 +327,13 @@ The reason is one sentence of fact and one of options, in the requester's terms:
 clusters. No process id, file name or setting key, because the front door relays it in its own
 voice and must not have to translate it. The notifier's blocked wake names the card and its status;
 the front door reads the reason from the card with `kanban_show`. Its rule for a `capacity` block
-(`agents/chat/SOUL.md` §2 step 5) promises no retry: the reply says the install could not take the
-work now and that it will not run again on its own, names the options from the reason that fit the
-request, and ends on one of them as a question. The nightly case
-`chat-capacity-block-names-alternatives` replays that wake for a 47-cluster report and checks that
-the reply names one of the options.
+(`agents/chat/SOUL.md` §2 step 5, which owns the wording) promises no retry, because nothing
+retries one: the `kanban-block-recheck` job gives the kind no time record
+([`kanban-block-recheck.md`](kanban-block-recheck.md)). The reply ends on one of the reason's
+options that fits the request. Waiting for the queue fits only a card refused by queue age: a
+worker stopped at its cap meets the same cap when the same request runs again. The nightly case
+`chat-capacity-block-names-alternatives` replays that wake for a fleet-wide report and checks that
+the reply ends on a question offering one of the options.
 
 ### 6. The settings and where they are read
 
@@ -443,9 +445,10 @@ the foreground run cut by the tool-call guard killed with its process tree (R9).
    of them as a question, so the same request again is the user's choice; refiled, it can be
    refused again. A card unblocked and refused again, rather than refiled, reaches the recurrence
    limit and routes to `triage`. Each refusal tells the user why.
-8. The front door's reply is a model turn, so it can miss its rule: promise a retry, or name no
-   option. The nightly case `chat-capacity-block-names-alternatives` grades the reply to a planted
-   `capacity` block, and its record shows when the reply drifts.
+8. The front door's reply is a model turn, so it can miss its rule: promise a retry, or end on no
+   option. The nightly case `chat-capacity-block-names-alternatives` checks that the reply to a
+   planted `capacity` block ends on a question offering one of the reason's options. A promised
+   retry shows only in the case's judged score, which does not fail the case.
 9. The dashboard's memory banner. It keeps reading `/proc/meminfo` through `sample_memory()` and
    describes the sandbox's 10.25 GiB, not the container; the banner is wrong today and stays wrong
    after the first change (open question 9).
