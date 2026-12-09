@@ -5212,6 +5212,12 @@ unit_cost_hint() {
     # case above, over compliance-rbac-overgrant's requested run, so it
     # launches early.
     fleet-audit-scheduled-run-files-the-finding) echo 1200 ;;
+    # The fleet-audit lane's canary (#7832): its stack fires the compliance
+    # canary's built-in schedule and waits out the delegated run, its
+    # children included. Its repetitions took 951 to 1253s on the held twins
+    # of #7825 and #8099. Off the infra lock, priced so it launches early on
+    # main-c, as its scheduled siblings are.
+    fleet-audit-canary-shadow-run-stores-only) echo 1200 ;;
     # The same stack firing the weekly drift job instead, over the same full
     # audit; the scheduled drift run is unmeasured on the lane (the requested
     # one is consistency-drift-outlier's), priced as the case above.
